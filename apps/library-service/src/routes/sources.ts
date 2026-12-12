@@ -255,6 +255,8 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
       if (lock.aborted || !s.repo.isUnlocked(projectId)) throw new ProjectLockedError(projectId);
     }
     check();
+    const initial = await projectPolicy(s.repo, projectId).catch(() => null);
+    check();
     const saved = await readSavedComments(s.repo, projectId, sid, s.closing.signal).catch(() => ({ unreadable: true } as const));
     check();
     const absent = new ApiError(404, "NO_COMMENTS", COMMENTS_TEXT.heading);
@@ -267,10 +269,15 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     // original and effective policy together while no change can commit.
     const pseudonymized = await state.writeQueueTurn(s)(async () => {
       check();
-      const policy = await projectPolicy(s.repo, projectId);
-      const numbered = policy?.identifiability?.pseudonymizeFileNames;
-      if (typeof numbered !== "boolean" || typeof saved.identifiable !== "boolean" || !(await saved.stillCurrent())) return null;
-      return numbered && saved.identifiable;
+      if (typeof saved.identifiable !== "boolean" || !(await saved.stillCurrent())) return null;
+      check();
+      // An external edit can race the file checks. Read the effective rules last
+      // and never loosen the name restriction within a single request.
+      const latest = await projectPolicy(s.repo, projectId);
+      const before = initial?.identifiability?.pseudonymizeFileNames;
+      const after = latest?.identifiability?.pseudonymizeFileNames;
+      if (typeof before !== "boolean" || typeof after !== "boolean") return null;
+      return (before || after) && saved.identifiable;
     }).catch(() => null);
     check();
     if (pseudonymized === null) throw unreadable;

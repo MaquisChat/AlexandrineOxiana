@@ -192,3 +192,60 @@ it.each(["source", "original"])("rejects a changed %s after reading the capture"
   expect(response.statusCode).toBe(500);
   expect(response.json()).toEqual({ error: { code: "COMMENTS_UNREADABLE", message: COMMENTS_TEXT.unreadable } });
 });
+
+it.each(["lock", "governance"])("sends a prompt library.state on %s even when refreshing notices stalls", async (change) => {
+  const repo = await post(change === "lock", false);
+  await svc.state.idle();
+  expect((await call()).body).toContain("@name");
+  const frames = vi.spyOn(svc.state.events, "publish");
+  let done!: () => void;
+  const wait = new Promise<void>(resolve => { done = resolve; });
+  const delay = vi.spyOn(svc.state, "refreshNotices").mockImplementation(() => wait);
+  try {
+    const result = change === "lock" ? await call("POST", `/projects/${pid}/lock`) :
+      await svc.app.inject({ method: "PUT", url: `/projects/${pid}/governance`, headers: { authorization: `Bearer ${token}` },
+        payload: { yaml: rules(true), baseSha256: (await repo.getGovernance(pid)).sha256 } });
+    expect(result.statusCode, result.body).toBe(200);
+    const next = await call();
+    if (change === "lock") expect(next.statusCode).toBe(423);
+    else expect(next.json().pseudonymized).toBe(true);
+    expect(delay).toHaveBeenCalledTimes(1);
+    const updates = () => frames.mock.calls.filter(([type]) => type === "library.state");
+    expect(updates()).toHaveLength(1);
+    expect(frames.mock.invocationCallOrder[frames.mock.calls.indexOf(updates()[0]!)]).toBeLessThan(delay.mock.invocationCallOrder[0]!);
+    done();
+    await svc.state.idle();
+    expect(updates()).toHaveLength(1);
+  } finally {
+    done();
+    delay.mockRestore();
+    frames.mockRestore();
+  }
+});
+
+it("does not return names when the on-disk policy tightens during final record stat", async () => {
+  const repo = await post();
+  const file = join(svc.state.requireSession().lib.root, repo.getProject(pid).folder, "governance.yaml");
+  const actual = await vi.importActual<typeof import("@ao/library")>("@ao/library");
+  vi.mocked(readSavedComments).mockImplementationOnce(async (...args) => {
+    const saved = await actual.readSavedComments(...args);
+    if (!saved || "unreadable" in saved) return saved;
+    return { ...saved, stillCurrent: async () => {
+      await writeFile(file, rules(true));
+      return saved.stillCurrent();
+    }};
+  });
+  const result = await call();
+  expect((await call()).json().pseudonymized).toBe(true);
+  expect(result.json().pseudonymized).toBe(true);
+  expect(result.body).not.toContain("@name");
+});
+
+it("keeps names hidden on an in-flight read when the rules loosen", async () => {
+  const repo = await post(true);
+  const file = join(svc.state.requireSession().lib.root, repo.getProject(pid).folder, "governance.yaml");
+  const result = await duringRead(() => writeFile(file, rules(false)));
+  expect(result.json().pseudonymized).toBe(true);
+  expect(result.body).not.toMatch(/@|secret/);
+  expect((await call()).body).toContain("@name");
+});
