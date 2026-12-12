@@ -235,6 +235,8 @@ it("the button shows N8/N9 with the count, the progress, then N11; hidden when n
 
 ### Task 5: Saved comments shown with their post
 
+**Status (12 December 2026 UTC).** The ordinary viewer is pushed to `held/p2s2-t5` at `1b211c5a` (R1045). Full review with mutations and second looks, workspace typecheck, 128 focused tests and the Chromium viewer rehearsal passed. CI #484 is pending. The viewer uses approved wording. Numbered or shortened views show the first sentence of N16 and the capture date. N19 uses only its first sentence. [CI #484](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48926740542)
+
 **Process:** FULL (R825): it shows third-party personal data, must hide it in a locked project and must not leak names a project pseudonymizes.
 
 **Files:**
@@ -246,10 +248,11 @@ it("the button shows N8/N9 with the count, the progress, then N11; hidden when n
 **Interfaces:**
 - Produces:
 ```ts
-export interface SavedComment { id: string; parentId?: string; author?: string; byUploader?: true; text: string; at?: string }
+export interface SavedComment { id: string; parentId?: string; author?: string; authorId?: string; byUploader?: true; text: string; at?: string }
 export function parseSavedComments(raw: unknown): SavedComment[]; // yt-dlp shape: id, parent ("root" = none), text, author, author_is_uploader, timestamp (s)
-export async function readSavedComments(repo: Repo, projectId: string, sourceId: string): Promise<{ assetId: string; capturedAt: string; comments: SavedComment[] } | { unreadable: true } | undefined>;
-  // the newest platform-comments original by metadata.capturedAt; decrypted in memory
+export async function readSavedComments(repo: Repo, projectId: string, sourceId: string, stop?: AbortSignal): Promise<{
+  assetId: string; capturedAt: string; comments: SavedComment[]; identifiable: boolean; stillCurrent: () => Promise<boolean>;
+} | { unreadable: true } | undefined>;
 export const COMMENTS_MAX_SHOWN = 2_000, COMMENT_MAX_CHARS = 10_000;
 // shared
 export type CommentAuthor = { kind: "name"; text: string } | { kind: "number"; n: number } | { kind: "uploader" } | { kind: "unknown" };
@@ -257,9 +260,9 @@ export interface SavedCommentView { id: string; parentId?: string; author: Comme
 export interface SavedCommentsResponse { capturedAt: string; timeZone?: string; total: number; replies: number; pseudonymized: boolean; comments: SavedCommentView[] }
 GET /projects/:id/sources/:sid/comments → SavedCommentsResponse | 404 NO_COMMENTS | 500 COMMENTS_UNREADABLE (N22) | 423
 ```
-Decisions: entries without a string `text` are skipped; a reply whose parent is missing is shown at the top level; text cut at `COMMENT_MAX_CHARS`; at most `COMMENTS_MAX_SHOWN` sent (N19). When pseudonymized, authors become `number` in order of first appearance per post (the uploader stays `uploader`), done in the route so no name leaves the service; `author_id` never leaves it in any project. The section is closed by default (N17) and open when `openComments` (a comment hit, Task 7).
+The viewer reads the newest uniquely dated local platform-comments snapshot. The reader enforces an 8 MiB per-file limit and JSON complexity checks and refuses tampering, a stale parent or source record, or tied capture times. The service sends at most 2,000 comments and 10,000 code units per comment text. Reply links are opaque, and author IDs stay in the service. The service numbers identifiable commenters when project rules require pseudonymization. The section starts closed for ordinary views. Lock and rule updates invalidate the view immediately. Hide persists across refresh and reconnect. Task 7 handles opening from a comment hit.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```ts
 it("parseSavedComments: top-level and replies, a missing parent shown at the top, entries without text skipped, timestamps as ISO", …)
@@ -271,10 +274,10 @@ it("a comment's markup is shown as text: no img element, the characters visible"
 it("the section shows N15–N18 with the capture date in the project's zone, replies under their comment, N19 past 2,000", …)
 ```
 
-- [ ] **Step 2: Run to verify they fail** — `pnpm --filter @ao/library exec vitest run src/capture/saved-comments.test.ts`; `pnpm --filter @ao/library-service exec vitest run src/comments-routes.test.ts`; `pnpm --filter @ao/ui exec vitest run src/components/SavedComments.test.tsx src/screens/SourceDetail.test.tsx` → FAIL.
-- [ ] **Step 3: Implement** as declared.
-- [ ] **Step 4: Run the same commands** → PASS; `pnpm -r typecheck`.
-- [ ] **Step 5: Commit** `feat: saved comments shown with their post (stage 2, T5)`; push.
+- [x] **Step 2: Run to verify they fail** — `pnpm --filter @ao/library exec vitest run src/capture/saved-comments.test.ts`; `pnpm --filter @ao/library-service exec vitest run src/comments-routes.test.ts`; `pnpm --filter @ao/ui exec vitest run src/components/SavedComments.test.tsx src/screens/SourceDetail.test.tsx` → FAIL.
+- [x] **Step 3: Implement the viewer.**
+- [x] **Step 4: Run the same focused tests and `pnpm -r typecheck`.**
+- [x] **Step 5: Integrate and push the reviewed viewer.** `held/p2s2-t5` at `1b211c5a`.
 
 ---
 
@@ -342,7 +345,7 @@ it("the three index notices read N26, N27 and N28", …)
 
 ### Task 8: A browser scenario and the owner's checks
 
-**Status (12 December 2026 UTC).** Both saved-page Chromium scenarios passed. Steps 1.1 and 1.2 were accepted in R1041. For step 1.3, the test planted an older page while the service was stopped and reopened the library before the press. The active search count rose from 0 to 1, N11 appeared, and the stored record held the researcher edits and all four field declarations (R1044). Step 1.4 and the owner's checks remain pending. Saved-comment work under R1040 requires the explicit D(b) opt-in label and revised N19 wording. The drafted N19 promise that all comments are searchable needs revision. Choices have been sent to the owner and await a reply.
+**Status (12 December 2026 UTC).** Both saved-page Chromium scenarios passed. Steps 1.1 and 1.2 were accepted in R1041. For step 1.3, the test planted an older page while the service was stopped and reopened the library before the press. The active search count rose from 0 to 1, N11 appeared, and the stored record held the researcher edits and all four field declarations (R1044). The Task 5 viewer rehearsal used Chromium and the real service with two synthetic YouTube videos in an encrypted project. It confirmed the section starts closed, Show and Hide work, numbers replace handles, and switching videos closes the section (R1045). The comment-search part of step 1.4 and the owner's checks remain pending. The owner has been sent choices for the D(b) opt-in label and revised N19 wording.
 
 **Process:** routine (R825): a test and a list.
 

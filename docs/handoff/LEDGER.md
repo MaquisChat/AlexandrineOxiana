@@ -4514,4 +4514,12 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (4) Next are A(b) isolation of social-post text and fields from threads and Tasks 5–7 for saved comments under C(a) and D(b). Platform-comments arrays can share a capture time, so avoid choosing by file order. Keep commenter names out of search. Require explicit opt-in for previously saved videos and retain that permission across rebuild, restart and unlock without rewriting original files. The control needs an approved label. Revise N19 because the old promise that all comments are searchable is inaccurate. Choices have been sent to the owner and await a reply. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md)
 
-Next ruling R1045. Next list number FR-902.
+## R1045 — Stage 2 Task 5 saved-comments viewer passes focused acceptance (12 December 2026 UTC)
+
+(1) The ordinary saved-comments viewer is integrated at `1b211c5a`. It reads the newest uniquely dated local platform-comments snapshot, with an 8 MiB per-file limit and JSON complexity checks. The reader refuses tampered files, stale parent or source records, and tied capture times. Responses contain at most 2,000 comments and 10,000 code units per comment text. Reply links are opaque, author IDs stay in the service, and identifiable commenters are numbered when project rules require pseudonymization. Lock and project-rule updates invalidate open views immediately. Hide stays in effect across refresh and reconnect.
+
+(2) The viewer uses approved wording. Numbered or shortened views use the first sentence of N16 with the capture date. N19 uses only its approved first sentence. Full review included planted faults and independent second looks. The coordinator passed workspace typecheck and 128 focused tests (13 engine, 15 service, 11 comments UI and 89 SourceDetail). Chromium with the real service and two synthetic YouTube videos in an encrypted project confirmed the section starts closed, Show and Hide work, numbers replace handles, and switching videos closes the section. The branch is pushed to `held/p2s2-t5`. CI #484 is pending. [CI #484](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48926740542)
+
+(3) Tasks 6 and 7 are in progress. C(a) and D(b) still govern search, and the opt-in label and revised N19 wording await the owner's reply. A(b) social-post isolation remains open separately under R1040. No new build or change to `main`. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md)
+
+Next ruling R1046. Next list number FR-902.
