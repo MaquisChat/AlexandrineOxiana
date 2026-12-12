@@ -5,9 +5,15 @@
  */
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { BIBLIO_FIELDS, SourceType, evidenceSourceName, type Asset, type FieldEvidence, type Source, type SourceFile } from "@ao/core";
+import { BIBLIO_FIELDS, SourceType, evidenceSourceName, timeZoneName, type Asset, type FieldEvidence, type Source, type SourceFile } from "@ao/core";
 import {
   ASSET_TEXT_MAX_BYTES,
+  COMMENTS_MAX_SHOWN,
+  isClosed,
+  LibraryClosedError,
+  projectPolicy,
+  readSavedComments,
+  type SavedComment,
   addTranscriptVersion,
   confirmField,
   createAttach,
@@ -21,8 +27,10 @@ import {
   transcriptVersions,
   type SourcePatch,
 } from "@ao/library";
-import { isReadablePdfAsset } from "@ao/shared";
+import { COMMENTS_TEXT, isReadablePdfAsset } from "@ao/shared";
 import type {
+  CommentAuthor,
+  SavedCommentsResponse,
   EvidenceOrigin,
   FieldConfirmRequest,
   FieldReview,
@@ -233,6 +241,70 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     const projectId = projectParam(ctx, req);
     const sf = await sourceOf(ctx, projectId, paramsOf(req).sid ?? "");
     return withReach(state.requireSession().lib.root, record(sf));
+  });
+
+  app.get("/projects/:id/sources/:sid/comments", async (req, reply): Promise<SavedCommentsResponse> => {
+    void reply.header("Cache-Control", "no-store");
+    const projectId = projectParam(ctx, req);
+    const sid = paramsOf(req).sid ?? "";
+    const s = state.requireSession();
+    const lock = s.repo.lockStopOf(projectId);
+    // A later unlock (or reopening the same library) cannot revive an earlier request.
+    function check() {
+      if (state.session !== s || s.closing.signal.aborted || isClosed(s.lib)) throw new LibraryClosedError();
+      if (lock.aborted || !s.repo.isUnlocked(projectId)) throw new ProjectLockedError(projectId);
+    }
+    check();
+    const saved = await readSavedComments(s.repo, projectId, sid, s.closing.signal).catch(() => ({ unreadable: true } as const));
+    check();
+    const absent = new ApiError(404, "NO_COMMENTS", COMMENTS_TEXT.heading);
+    const unreadable = new ApiError(500, "COMMENTS_UNREADABLE", COMMENTS_TEXT.unreadable);
+    if (!saved) throw absent;
+    if ("unreadable" in saved) throw unreadable;
+    if (!saved.comments.length) throw absent;
+
+    // A rules edit or destruction may have completed during the read. Confirm the same
+    // original and effective policy together while no change can commit.
+    const pseudonymized = await state.writeQueueTurn(s)(async () => {
+      check();
+      const policy = await projectPolicy(s.repo, projectId);
+      const numbered = policy?.identifiability?.pseudonymizeFileNames;
+      if (typeof numbered !== "boolean" || typeof saved.identifiable !== "boolean" || !(await saved.stillCurrent())) return null;
+      return numbered && saved.identifiable;
+    }).catch(() => null);
+    check();
+    if (pseudonymized === null) throw unreadable;
+    const timeZone = timeZoneName(s.repo.getProject(projectId).timeZone ?? "");
+    const shown = saved.comments.slice(0, COMMENTS_MAX_SHOWN);
+    // A platform id can itself be a name or account id. Only expose local reply links.
+    const ids = new Map(shown.map((row, i) => [row.id, String(i + 1)]));
+    const authors = new Map<string, number>();
+    function author(row: SavedComment): CommentAuthor {
+      if (row.byUploader) return { kind: "uploader" };
+      if (!row.author) return { kind: "unknown" };
+      if (!pseudonymized) return { kind: "name", text: row.author };
+      const key = row.authorId ? "id:" + row.authorId : "name:" + row.author;
+      const n = authors.get(key) ?? authors.size + 1;
+      authors.set(key, n);
+      return { kind: "number", n };
+    }
+    return {
+      capturedAt: saved.capturedAt,
+      ...(timeZone ? { timeZone } : {}),
+      total: saved.comments.length,
+      replies: saved.comments.reduce((n, row) => row.parentId ? n + 1 : n, 0),
+      pseudonymized,
+      comments: shown.map((row) => {
+        const parentId = row.parentId && ids.get(row.parentId);
+        return {
+          id: ids.get(row.id)!,
+          ...(parentId ? { parentId } : {}),
+          author: author(row),
+          text: row.text,
+          ...(row.at ? { at: row.at } : {}),
+        };
+      }),
+    };
   });
 
   app.patch("/projects/:id/sources/:sid", async (req) => {
