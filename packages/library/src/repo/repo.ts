@@ -12,7 +12,7 @@ import type { Library } from "../library.js";
 import { acknowledge, type AcknowledgementKind } from "./acknowledge.js";
 import { createAnnotation, deleteAnnotation, listAnnotations, updateAnnotation, type AnnotationDraft, type AnnotationPatch } from "./annotations.js";
 import { addWatchedFolderRecord, recordZoteroWebVersion, removeWatchedFolderRecord, resetZoteroWebVersion, updateWatchedFolderOptions, type WatchedFolderOptionsPatch } from "./import-settings.js";
-import { addDerivedAsset, addDerivedAssets, addDerivedText, addOriginalAsset, currentLocationMode, updatePendingOcr, updatePendingOcrMany, updatePendingProxies, type DerivedAssetInput, type DerivedTextInput, type OriginalAssetInput } from "./assets.js";
+import { addSavedPage, type SavedPage, addDerivedAsset, addDerivedAssets, addDerivedText, addOriginalAsset, currentLocationMode, updatePendingOcr, updatePendingOcrMany, updatePendingProxies, type DerivedAssetInput, type DerivedTextInput, type OriginalAssetInput } from "./assets.js";
 import { AnchorsUnreadableError, AuditStore, checkAnchor, type AnchorProblemKind, type IntegrityWarning } from "./audit-store.js";
 import {
   createCollection,
@@ -2047,4 +2047,16 @@ async function setAsideMarkIn(core: RepoCore, projectId: string, markId: string,
     await m.remove();
     return { recordedIn: "library" as const };
   });
+}
+
+/** Package-internal. Authoritative folders for reading a saved browser page. */
+export function pageFolders(repo: Repo, projectId: string, id: string) {
+  const st = cores.get(repo)!.state(projectId);
+  const folder = st.sources.get(id);
+  return folder ? { folder, project: st.rel } : undefined;
+}
+
+/** Package-internal. A page's text and the details declared by that same original. */
+export function storePageText(repo: Repo, projectId: string, id: string, page: SavedPage) {
+  return addSavedPage(cores.get(repo)!, projectId, id, page);
 }

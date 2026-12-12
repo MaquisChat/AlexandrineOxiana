@@ -23,15 +23,14 @@
  * lock (its `lockStopOf`) its jobs end the same way. `pageTextIdle` resolves when no job of the library waits or runs.
  */
 import { Worker } from "node:worker_threads";
-import type { Asset, SourceFile } from "@ao/core";
-import { isClosed, onClose, type Library } from "../library.js";
+import { closingSignal, isClosed, onClose, type Library } from "../library.js";
 import { DERIVED_TEXT_MAX_CHARS } from "../repo/assets.js";
 import { LibraryClosedError } from "../repo/errors.js";
 import { repoLibrary, type Repo } from "../repo/repo.js";
 import { pageTextWorkerUrl } from "../resources.js";
 
-export const PAGE_TEXT_KIND = "page-text",
-  PAGE_TEXT_MIN_ARTICLE_CHARS = 500,
+export { PAGE_TEXT_KIND, pageTextApplies, pageTextNeeded } from "./page-parent.js";
+export const PAGE_TEXT_MIN_ARTICLE_CHARS = 500,
   /** The repository's limit for a derived text (Ruling R847 (5)): one constant. */
   PAGE_TEXT_MAX_CHARS = DERIVED_TEXT_MAX_CHARS,
   PAGE_TEXT_TIMEOUT_MS = 15_000;
@@ -49,22 +48,6 @@ export const pageTextTuning = { timeoutMs: PAGE_TEXT_TIMEOUT_MS, wholeTimeoutMs:
 export interface PageText {
   text: string;
   method: "readability" | "whole-page";
-}
-
-/**
- * Which sources get a page text: Open point A, answer (a) — a web page (type `webpage`) saved with the browser
- * extension (`browser_capture`). A social post saved with the extension gets none. Answer (b) would be a change of this
- * function alone (and its test).
- */
-export function pageTextApplies(sf: SourceFile): boolean {
-  return sf.source.type === "webpage" && sf.source.provenance.captureMethod === "browser_capture";
-}
-
-/** The webpage's browser_capture `html-snapshot` original that has no `page-text` child yet; undefined when none. */
-export function pageTextNeeded(sf: SourceFile): Asset | undefined {
-  if (!pageTextApplies(sf)) return undefined;
-  const live = sf.assets.filter((a) => a.status !== "destroyed");
-  return live.find((a) => a.role === "original" && a.kind === "html-snapshot" && !live.some((c) => c.kind === PAGE_TEXT_KIND && (c.derivation?.parents ?? []).includes(a.id)));
 }
 
 let active = 0;
@@ -224,7 +207,7 @@ export async function pageTextOf(strippedHtml: string, signal: AbortSignal = NEV
 interface LibraryJobs {
   /** Aborted at the library's close (or `disposePageText`): every job of the library stops. */
   stop: AbortController;
-  running: Set<Promise<void>>;
+  running: Set<Promise<unknown>>;
 }
 const jobsOf = new WeakMap<Library, LibraryJobs>();
 
@@ -253,19 +236,27 @@ function jobsFor(lib: Library): LibraryJobs {
  * Never rejects; nothing of an error is logged.
  */
 export function pageTextJob(repo: Repo, lockStop: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<void>): void {
+  void runPageTextJob(repo, lockStop, run).catch(() => {
+    // The page stays without its text; the press adds it later.
+  });
+}
+
+/** The same lifetime for a foreground press, preserving the result and the reason for a stop. */
+export async function runPageTextJob<T>(repo: Repo, lockStop: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const lib = repoLibrary(repo);
-  if (isClosed(lib) || lockStop?.aborted) return;
+  if (isClosed(lib)) throw new LibraryClosedError();
+  lockStop?.throwIfAborted();
   const jobs = jobsFor(lib);
-  const signal = lockStop ? AbortSignal.any([jobs.stop.signal, lockStop]) : jobs.stop.signal;
-  const job = (async () => {
-    try {
-      await run(signal);
-    } catch {
-      // The page stays without its text; the press adds it later.
-    }
-  })();
+  const closing = closingSignal(lib);
+  const signal = AbortSignal.any([jobs.stop.signal, ...(lockStop ? [lockStop] : []), ...(closing ? [closing] : [])]);
+  signal.throwIfAborted();
+  const job = run(signal);
   jobs.running.add(job);
-  void job.then(() => jobs.running.delete(job));
+  try {
+    return await job;
+  } finally {
+    jobs.running.delete(job);
+  }
 }
 
 /** Resolves when no page-text job of `repo`'s library waits or runs (tests, the smoke script, the later press). */
