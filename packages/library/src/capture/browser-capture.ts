@@ -22,7 +22,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
-import { Creator, EdtfLite, MultiText, cleanAddress, eventDay, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { type Asset, Creator, EdtfLite, MultiText, cleanAddress, eventDay, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
 import { captureBasis } from "@ao/core/blank";
 import { WEB_PAGE_BASIS_CAPTURE_NOTE } from "@ao/shared";
 import { extractHtmlString } from "../extract/html.js";
@@ -32,8 +32,8 @@ import { addCapturedOriginal, projectDataKey, repoClock, repoLibrary, updateSour
 import { browserCaptureDefaults } from "../repo/sources.js";
 import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
-import { pageDerivation } from "./page-parent.js";
-import { PAGE_TEXT_KIND, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
+import type { DerivedTextInput } from "../repo/assets.js";
+import { PAGE_TEXT_KIND, type PageText, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
 import { classifyUrl } from "./platforms.js";
 import { stripSnapshot } from "./snapshot.js";
 import type { CaptureOutcome, LinkCapture } from "./link-capture.js";
@@ -380,13 +380,18 @@ function startCaptureText(repo: Repo, projectId: string, sourceId: string, strip
     if (!parent) return;
     const made = await pageTextOf(strippedHtml, signal);
     if (!made || signal.aborted) return;
-    await repo.addDerivedText(projectId, sourceId, {
-      text: made.text,
-      kind: PAGE_TEXT_KIND,
-      tool: made.method,
-      derivation: pageDerivation(parent.id, made.method, repoClock(repo)().toISOString(), "capture"),
-    });
+    await repo.addDerivedText(projectId, sourceId, pageTextInput(parent, made, repoClock(repo)().toISOString(), "capture"));
   });
+}
+
+/** A capture and a later press produce the same local derivation, distinguished by who asked. */
+export function pageTextInput(parent: Asset, made: PageText, at: string, triggeredBy: "capture" | "researcher"): DerivedTextInput {
+  return {
+    text: made.text,
+    kind: PAGE_TEXT_KIND,
+    tool: made.method,
+    derivation: { parents: [parent.id], operation: "page-text", provider: "ao-library", ranAt: "local", params: { method: made.method }, at, triggeredBy },
+  };
 }
 
 // ------------------------------------------------------------------------------------------

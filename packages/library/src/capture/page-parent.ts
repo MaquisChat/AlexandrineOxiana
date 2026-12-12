@@ -28,8 +28,3 @@ export function olderPageParent(sf: PageRecord): Asset | undefined {
   if (sf.assets.some((a) => a !== parent && (a.id === parent.id || (a.status !== "destroyed" && a.kind === "html-snapshot" && a.role === "original")))) return undefined;
   return parent;
 }
-
-/** The same local derivation for a capture and a later press. */
-export function pageDerivation(parent: string, method: string, at: string, triggeredBy: "capture" | "researcher"): NonNullable<Asset["derivation"]> {
-  return { parents: [parent], operation: "page-text", provider: "ao-library", ranAt: "local", params: { method }, at, triggeredBy };
-}

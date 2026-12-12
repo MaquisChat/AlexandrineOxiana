@@ -1,8 +1,7 @@
 /** Derived assets: new dated files under `derived/`, never overwriting (spec 4.2). */
 import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
-import { olderPageParent, pageDerivation, PAGE_TEXT_KIND } from "../capture/page-parent.js";
-import type { PageText } from "../capture/page-text.js";
+import { olderPageParent, pageTextApplies, pageTextNeeded, PAGE_TEXT_KIND } from "../capture/page-parent.js";
 import { queueUnlistedConflicts, resolveSettledCaptureEntries, type QueuedConflicts } from "./review.js";
 import { createHash } from "node:crypto";
 import {
@@ -119,23 +118,19 @@ export interface SavedPage {
   parent: Asset;
   folder: string;
   seen: BigIntStats;
-  made: PageText;
+  input: DerivedTextInput;
   evidence: FieldEvidence[];
   signal: AbortSignal;
-  at: string;
 }
 
 class PageGone extends Error {}
 class PageChanged extends Error {}
 
 export async function addSavedPage(core: RepoCore, projectId: string, sourceId: string, page: SavedPage): Promise<"added" | "gone" | "unreadable"> {
-  const { text, method } = page.made;
+  const { text } = page.input;
   if (!text || text.length > DERIVED_TEXT_MAX_CHARS) return "unreadable";
   try {
-    await deriveAssets(core, projectId, sourceId, [{
-      text, ext: "txt", kind: PAGE_TEXT_KIND, tool: method,
-      derivation: pageDerivation(page.parent.id, method, page.at, "researcher"),
-    }], { page });
+    await deriveAssets(core, projectId, sourceId, [{ ...page.input, ext: "txt" }], { page });
     return "added";
   } catch (err) {
     if (err instanceof PageGone) return "gone";
@@ -192,6 +187,10 @@ async function deriveAssets(
           }
         }
       }
+      // A manual press may already have committed while the background capture was extracting.
+      const single = inputs.length === 1 ? inputs[0] : undefined;
+      if (!page && single && "text" in single && single.kind === PAGE_TEXT_KIND && single.derivation.triggeredBy === "capture" &&
+          pageTextApplies(cur) && pageTextNeeded(cur)?.id !== single.derivation.parents[0]) throw new PageGone();
       if (internal.completesPendingProxy) {
         // Recorded once (R85 I2), and only if it satisfies the rule as it is now (R85 C1).
         if (!(cur.pendingProxies ?? []).some((j) => j.id === internal.completesPendingProxy && !j.failed)) throw new ProxyRecordRefusedError("ALREADY_RECORDED");

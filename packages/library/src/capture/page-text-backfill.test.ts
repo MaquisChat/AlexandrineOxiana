@@ -11,6 +11,7 @@ import { destroyRaw } from "../retention.js";
 import { confirmField } from "../source-actions.js";
 import { WorkerClient } from "../worker-client.js";
 import { addPageText, pagesWithoutText } from "../index.js";
+import { captureBrowserPage } from "./browser-capture.js";
 import { disposePageText, pageTextIdle, pageTextStats } from "./page-text.js";
 import { holdPageTextWorkers, type HeldPageTextWorker } from "./page-text-testing.js";
 
@@ -207,4 +208,25 @@ it("a lock interrupts an outstanding read before any worker runs, even with imme
   } finally { release(); }
   expect(pageTextStats().started).toBe(count);
   expect(await derives(p)).toHaveLength(0);
+});
+
+it("a press that wins a race with background capture leaves one child and one set of declarations", async () => {
+  const p = await makeProject(kit, GOV);
+  const store = kit.repo.addDerivedText.bind(kit.repo);
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  const late = vi.spyOn(kit.repo, "addDerivedText").mockImplementation(async (...args) => {
+    await waiting;
+    return store(...args);
+  });
+  const { sourceId } = await captureBrowserPage(kit.repo, p.id, { url: "https://example.org", html: HTML, legalBasis: "research" });
+  try {
+    expect(await addPageText(kit.repo, p.id, sourceId)).toBe("added");
+  } finally { release(); }
+  await pageTextIdle(kit.repo);
+  expect(late).toHaveBeenCalledOnce();
+  expect(await derives(p)).toHaveLength(1);
+  const sf = await kit.repo.getSource(p.id, sourceId);
+  expect(declared(sf)).toHaveLength(4);
+  expect(sf.assets.filter((a) => a.kind === "page-text")).toHaveLength(1);
 });

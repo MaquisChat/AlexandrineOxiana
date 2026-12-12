@@ -9,7 +9,7 @@ import { abandonable } from "../fs/source-stop.js";
 import { isLockedRefusal, NotFoundError } from "../repo/errors.js";
 import { absPath, decryptBytes } from "../repo/io.js";
 import { pageFolders, projectDataKey, projectEncrypted, repoClock, repoLibrary, storePageText, type Repo } from "../repo/repo.js";
-import { BROWSER_CAPTURE_LIMITS, pageDeclared } from "./browser-capture.js";
+import { BROWSER_CAPTURE_LIMITS, pageDeclared, pageTextInput } from "./browser-capture.js";
 import { olderPageParent } from "./page-parent.js";
 import { pageTextOf, runPageTextJob } from "./page-text.js";
 
@@ -121,7 +121,7 @@ export function addPageText(repo: Repo, projectId: string, sourceId: string, sto
     const at = repoClock(repo)().toISOString();
     const { evidence } = pageDeclared(page.html, at);
     try {
-      return await storePageText(repo, projectId, sourceId, { ...found, seen: page.seen, made, evidence, signal, at });
+      return await storePageText(repo, projectId, sourceId, { ...found, seen: page.seen, input: pageTextInput(found.parent, made, at, "researcher"), evidence, signal });
     } catch (err) {
       signal.throwIfAborted();
       if (err instanceof NotFoundError) return "gone";
