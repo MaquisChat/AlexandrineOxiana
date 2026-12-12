@@ -4552,4 +4552,14 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (3) The isolated Instagram proof under R1040 A(b) and preparation for the Stage 3 Paste an Address trial started in parallel. No new release.
 
-Next ruling R1050. Next list number FR-902.
+## R1050 — Stage 2 standalone Instagram caption proof (12 December 2026 UTC)
+
+(1) The R1040 A(b) join in `ao-fast-join` is pushed to `held/p2s2-social` at `051c026c`. Caption extraction from new and older standalone Instagram `/p/` posts requires a verified saved HTML parent. The exact post URL and source identity must agree with the article's permalink, and the sanitized saved HTML must match the recorded digest. Ambiguous or conflicting provenance or comment markup prevents extraction, with no generic text fallback. The proof covers synthetic fixtures only. Live layouts remain unverified and equivalent support elsewhere is deferred. Existing title and extension-supplied fields are outside this proof.
+
+(2) Independent reviewers found reply markup and generic fallback issues. Second looks passed, including probes and mutations. Joined tests found that older fixtures used unsanitized HTML. The test fix uses the stored sanitized form and adds a negative control with unstripped HTML.
+
+(3) After the fixture correction, the coordinator passed 187 capture tests, four sealed-purpose scanner checks and four Chromium app scenarios. The Instagram scenario found the caption, excluded replies and handles from search, and found no hits after lock. Host storage policy stopped fourteen other backup tests. CI #488 has started. [CI #488](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48965559776)
+
+(4) Stage 3 local trials cover Task 1 and part of Task 2. The managed browser passed a local synthetic test on Linux. Safety and packaging checks are underway. Full Task 3, previously verified at `cdb80096`, is being integrated. The owner's checks and D(b) wording decisions remain pending. No merge to `main` or release.
+
+Next ruling R1051. Next list number FR-902.
