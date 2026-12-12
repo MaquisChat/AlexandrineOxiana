@@ -6,7 +6,7 @@ every platform (data, pure Python). A platform with no pin carries an `Unavailab
 nothing is ever downloaded from an address that is not written here (yt-dlp excepted, which follows
 ADR 0009: the latest release, checked against that release's published SHA2-256SUMS).
 
-Every pin below was checked on 2026-11-11 by downloading the file and hashing it (the speech
+Except for Chrome Headless Shell (checked 2026-12-12), every pin below was checked on 2026-11-11 by downloading the file and hashing it (the speech
 models' `model.bin` by the SHA-256 Hugging Face publishes for it, which is the hash of the file).
 """
 from __future__ import annotations
@@ -28,10 +28,12 @@ class Download:
     save_as: str | None = None
     # A zip archive: only these members are unpacked, each to the relative path given.
     extract: tuple[tuple[str, str], ...] = ()
-    # A zip archive unpacked whole into this relative folder (a pure-Python wheel).
+    # A zip archive unpacked whole into this relative folder (a pure-Python wheel or browser).
     extract_all_under: str | None = None
     # Bytes the archive holds once unpacked (the limit unpacking is held to).
     unpacked: int = 0
+    # Platform-specific paths, relative to the component folder. The browser program comes first.
+    executables: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -217,10 +219,42 @@ GALLERYDL = Component(
         extract_all_under="lib", unpacked=8_000_000),)},
 )
 
+# ---------- Chrome for Testing Headless Shell (both archives downloaded and hashed 2026-12-12) ----------
+
+_BROWSER_VERSION = "158.0.8127.107"
+
+
+def _browser_download(platform: str, digest: str, size: int, unpacked: int, libraries: tuple[str, ...]) -> Download:
+    folder = f"chrome-headless-shell-{platform}"
+    return Download(
+        f"https://storage.googleapis.com/chrome-for-testing-public/{_BROWSER_VERSION}/{platform}/{folder}.zip",
+        digest, size, extract_all_under="browser", unpacked=unpacked,
+        executables=tuple(f"browser/{folder}/{name}" for name in ("chrome-headless-shell", *libraries)),
+    )
+
+
+PAGE_BROWSER = Component(
+    id="page-browser", name="Browser for saving web pages", version=_BROWSER_VERSION,
+    licence="BSD-3-Clause (Chromium), with the licences in LICENSE.headless_shell", kind="pinned",
+    root="tools", folder="page-browser", hosts=("storage.googleapis.com",),
+    downloads={
+        "macos-arm64": (_browser_download(
+            "mac-arm64", "9ab7c86e4bee7ad5d0d6ae4eb7f23ebf82392cb404ed1e92664095bd152265e7",
+            105_065_585, 240_000_000, ("libEGL.dylib", "libGLESv2.dylib", "libvk_swiftshader.dylib", "libvulkan.dylib"),
+        ),),
+        "linux-x64": (_browser_download(
+            "linux64", "a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af",
+            132_004_236, 320_000_000, ("libEGL.so", "libGLESv2.so", "libvk_swiftshader.so", "libvulkan.so.1"),
+        ),),
+        "macos-x64": Unavailable("The downloaded browser is not made for this kind of Mac, so it could not start."),
+    },
+)
+
+
 COMPONENTS: dict[str, Component] = {
     c.id: c for c in (
         *(_model_component(n) for n in ("tiny", "small", "medium", "large-v3")),
-        YTDLP, DENO, FFMPEG, TESSERACT, TESSDATA, GALLERYDL,
+        YTDLP, DENO, FFMPEG, TESSERACT, TESSDATA, GALLERYDL, PAGE_BROWSER,
     )
 }
 
@@ -248,6 +282,14 @@ TOOLS: dict[str, Tool] = {
              without="Instagram photo posts and TikTok photo carousels cannot be captured.",
              components=("gallery-dl",),
              notice="gallery-dl is free software under the GNU GPL version 2; it runs as its own program."),
+        Tool(id="page-browser", group="capture", name="Browser for saving web pages",
+             purpose="Opens a web address you paste on the Capture screen in a separate browser, signed out and with "
+                     "nothing of yours, and saves a picture of the whole page, a PDF and its text (Chrome Headless Shell, "
+                     "from Chrome for Testing).",
+             without="Web pages cannot be saved from a pasted address; they can still be saved with the browser extension.",
+             components=("page-browser",),
+             notice="This browser is published by Google under the Chromium licences for automated use. The app "
+                    "downloads the exact version it was built with and checks it before every use."),
         Tool(id="ffmpeg", group="media", name="Video tools (ffmpeg)",
              purpose="Joins the best picture and sound when videos are downloaded, makes viewing copies of videos, "
                      "and makes copies that leave out or coarsen a recorded location.",
