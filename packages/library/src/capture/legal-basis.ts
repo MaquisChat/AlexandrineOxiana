@@ -18,3 +18,11 @@ export function legalBasisFor(policy: Pick<GovernanceConfig, "consent"> | null |
   }
   return { category: "none" };
 }
+
+/** Pasted addresses have their own permission. Only extension pages can borrow the older social default. */
+export function pastedPageBasis(policy: Pick<GovernanceConfig, "consent"> | null | undefined, given?: string): LegalChoice {
+  const explicit = captureBasis(given);
+  if (explicit) return { basis: explicit, category: "given" };
+  const page = captureBasis(policy?.consent.defaultLegalBasis?.[WEB_PAGE_LEGAL_CATEGORY]);
+  return page ? { basis: page, category: WEB_PAGE_LEGAL_CATEGORY } : { category: "none" };
+}

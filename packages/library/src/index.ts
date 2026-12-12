@@ -400,6 +400,7 @@ export {
   CONFIRMABLE_FIELDS,
   CONFIRMABLE_IDENTIFIERS,
   checkCaptureAllowed,
+  preflightPastedPage,
   confirmField,
   readAssetText,
   transcriptVersions,

@@ -467,6 +467,8 @@ export async function authorizeOnly(
   projectId: string,
   req: MutateRequest,
   opts: InternalMutateOptions & {
+    /** Recheck capture permission under the same rules as the preflight's store decision. */
+    recheckCapture?: NonNullable<PolicyRequest["capture"]>;
     /** Also audit an allow, as this one event (the caller then skips re-evaluating the request when storing). */
     auditAllow?: { details: Record<string, unknown> };
   } = {},
@@ -479,17 +481,19 @@ export async function authorizeOnly(
     core.assertUnlocked(st);
     const at = core.clock().toISOString();
     const op = opts.op ?? "authorize";
-    const [first] = await decide(core, st, req, at, op, opts.entity, opts.refuse);
+    const requests: MutateRequest[] = opts.recheckCapture ? [{ action: "capture", capture: opts.recheckCapture }, req] : [req];
+    const allowed = await decide(core, st, requests, at, op, opts.entity, opts.refuse, false, undefined, opts.prepareBrowserCapture);
+    const decision = allowed.at(-1)!.d;
     if (opts.auditAllow) {
       await core.auditNow(st, {
         ...core.auditBase(st, at),
         action: req.action,
         entity: opts.entity ?? { type: "project", id: projectId },
-        decision: auditDecision(first!.d),
-        details: { op, ...opts.auditAllow.details, ...(first!.d.warnings.length ? { warnings: first!.d.warnings } : {}) },
+        decision: auditDecision(decision),
+        details: { op, ...opts.auditAllow.details, ...(decision.warnings.length ? { warnings: decision.warnings } : {}) },
       });
     }
-    return first!.d;
+    return decision;
   });
 }
 
