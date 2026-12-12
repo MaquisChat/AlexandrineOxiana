@@ -42,6 +42,25 @@ const entry = (projectId: string, extra: Partial<FindEntry> = {}): FindEntry => 
   ...extra,
 });
 
+// Match the prefix up to the exempt literal so another occurrence in the same file is still checked.
+const NON_PURPOSE_LITERALS = new Map([
+  // The packaged executable in BUNDLE_LAYOUT.jobLauncher.
+  ["resources.ts", { prefix: /^export const BUNDLE_LAYOUT = \{\r?\n  jobLauncher: /mu, literal: '"ao-job-launcher"' }],
+  // The provider recorded in the captured page-text derivation.
+  ["capture/browser-capture.ts", { prefix: /^[\t ]*derivation\s*:\s*\{\s*parents\s*:\s*\[\s*parent\s*\.\s*id\s*\]\s*,\s*operation\s*:\s*"page-text"\s*,\s*provider\s*:\s*(?="ao-library"\s*,\s*ranAt\s*:\s*"local")/mu, literal: '"ao-library"' }],
+  // The temporary directory made by the page-text worker test seam.
+  ["capture/page-text-testing.ts", { prefix: /^[\t ]*const\s+dir\s*=\s*await\s+mkdtemp\s*\(\s*join\s*\(\s*tmpdir\s*\(\s*\)\s*,\s*(?="ao-page-text-held-"\s*(?:,\s*)?\)\s*(?:,\s*)?\)\s*;)/mu, literal: '"ao-page-text-held-"' }],
+]);
+
+function* sourcePurposeCandidates(file: string, text: string) {
+  const exemption = NON_PURPOSE_LITERALS.get(file.replaceAll("\\", "/"));
+  const prefix = exemption?.prefix.exec(text);
+  for (const match of text.matchAll(/["'`](ao-[a-z][a-z-]*)["'`]/gu)) {
+    if (prefix && match.index === prefix.index + prefix[0].length && match[0] === exemption?.literal) continue;
+    yield match[1]!;
+  }
+}
+
 describe("the purposes of line-sealed files are declared in one place", () => {
   it("every purpose constant that is exported is in the list restore goes through, and the list holds nothing else", async () => {
     const exported = Object.entries(purposes)
@@ -65,15 +84,21 @@ describe("the purposes of line-sealed files are declared in one place", () => {
     for await (const f of glob("**/*.ts", { cwd: root })) {
       if (f.endsWith(".test.ts") || f.includes("sealed-purposes") || f.endsWith("test-kit.ts")) continue;
       const text = await readFile(join(root, f), "utf8");
-      // Only the filename in BUNDLE_LAYOUT.jobLauncher is a packaged executable.
-      const layout = f === "resources.ts" ? /^export const BUNDLE_LAYOUT = \{\r?\n  jobLauncher: /mu.exec(text) : null;
-      for (const m of text.matchAll(/["'`](ao-[a-z][a-z-]*)["'`]/gu)) {
-        if (layout && m.index === layout.index + layout[0].length && m[0] === '"ao-job-launcher"') continue;
-        found.set(m[1]!, f);
-      }
+      for (const purpose of sourcePurposeCandidates(f, text)) found.set(purpose, f);
     }
     const unknown = [...found].filter(([p]) => !SEALED_LINE_PURPOSES.includes(p) && !NOT_PROJECT_LINES.has(p));
     expect(unknown).toEqual([]);
+  });
+
+  it.each([
+    ["capture/browser-capture.ts", '      derivation: { parents: [parent.id], operation: "page-text", provider: "ao-library", ranAt: "local" },', '\tderivation: {\n\t  parents: [parent.id],\n\t  operation: "page-text",\n\t  provider :  "ao-library",\n\t  ranAt: "local"\n\t},', "ao-library"],
+    ["capture/page-text-testing.ts", '  const dir = await mkdtemp(join(tmpdir(), "ao-page-text-held-"));', '\tconst dir  = await mkdtemp(\n\t  join(tmpdir(), "ao-page-text-held-"),\n\t);', "ao-page-text-held-"],
+  ])("checks purpose literals in %s across paths and formatting", (file, exemptLine, formatted, purpose) => {
+    expect([...sourcePurposeCandidates(file, exemptLine)]).toEqual([]);
+    expect([...sourcePurposeCandidates(file, `${exemptLine}\nsealLine(key, keyId, projectId, line, "${purpose}");`)]).toEqual([purpose]);
+    expect([...sourcePurposeCandidates("another.ts", exemptLine)]).toEqual([purpose]);
+    expect([...sourcePurposeCandidates(file.replaceAll("/", "\\"), exemptLine)]).toEqual([]);
+    expect([...sourcePurposeCandidates(file, formatted)]).toEqual([]);
   });
 });
 
