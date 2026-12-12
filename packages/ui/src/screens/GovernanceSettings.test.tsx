@@ -665,10 +665,62 @@ describe("capture methods (D11)", () => {
     expect(parse(cap.puts[0]!.body.yaml).consent.defaultLegalBasis).toEqual({ "social-media": "Public task, GDPR Art. 6(1)(e)" });
   });
 
-  const pages = "Default legal basis for web pages saved with the browser extension (recorded with each page that gives none)";
+  const pages = "Default legal basis for web pages (saved with the browser extension or from a pasted address; recorded with each page that gives none)";
   const posts = "Default legal basis for social-media captures (recorded with each capture that gives none)";
   const borrowing = "Web pages saved with the browser extension are recorded under the social-media basis above, because no basis for web pages is set. The extension says so with each page. Set a basis for web pages to stop this.";
   const basis = (name: string) => methods().getByRole("textbox", { name }) as HTMLInputElement;
+
+  const pasted = "Pasted addresses: web pages the app opens and saves in its own browser";
+  const needsPage = "Pasted addresses need a legal basis for web pages, because this project holds identifiable data. Set one above; the social-media basis is not used for them.";
+
+  it("pasted addresses require separate opt-in and a reason even when extension capture already borrows the social basis", async () => {
+    const cap = serve({ yaml: "captureMethods: [browser_capture]\nconsent: {defaultLegalBasis: {social-media: Public}}\n" });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    expect(box(pasted).checked).toBe(false);
+    expect(methods().queryByText(needsPage)).toBeNull();
+    await user.click(box(pasted));
+    const dialog = screen.getByRole("dialog", { name: "Record a reason" });
+    expect(dialog.textContent).toContain(`Allowing “${pasted}” loosens the project's rules`);
+    expect((within(dialog).getByRole("button", { name: "Record reason" }) as HTMLButtonElement).disabled).toBe(true);
+    await user.type(within(dialog).getByRole("textbox", { name: "Reason" }), "Public articles");
+    await user.type(within(dialog).getByRole("textbox", { name: "Approved by" }), "Ana");
+    await user.click(within(dialog).getByRole("button", { name: "Record reason" }));
+    expect(box(pasted).checked).toBe(true);
+    expect(methods().getByText(borrowing)).toBeTruthy();
+    const warning = methods().getByText(needsPage);
+    expect(basis(pages).compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(box(pasted).getAttribute("aria-describedby")?.split(" ")).toContain(warning.id);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    expect(cap.puts[0]!.body.reason).toBe("Public articles (Ana)");
+    expect(parse(cap.puts[0]!.body.yaml).captureMethods).toEqual(["browser_capture", "page_fetch"]);
+  });
+
+  it("pasted addresses use the web default alone and never show extension borrowing on their own", async () => {
+    serve({ yaml: "captureMethods: [page_fetch]\nconsent: {defaultLegalBasis: {social-media: Public, web-page: Articles}}\n" });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(box(pasted).checked).toBe(true);
+    expect(methods().queryByText(needsPage)).toBeNull();
+    const user = userEvent.setup();
+    await user.clear(basis(pages));
+    await user.tab();
+    expect(methods().getByText(needsPage)).toBeTruthy();
+    expect(methods().queryByText(borrowing)).toBeNull();
+    await user.click(box(pasted));
+    expect(methods().queryByText(needsPage)).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it.each(["identifiability: {containsIdentifiable: false}", "consent: {requireLegalBasis: false}"])("pasted addresses need no default with %s", async (rule) => {
+    serve({ yaml: `captureMethods: [page_fetch]\n${rule}\n` });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(box(pasted).checked).toBe(true);
+    expect(methods().queryByText(needsPage)).toBeNull();
+  });
 
   it("edits the two defaults with separate reasons, reloads both and clears only the page basis", async () => {
     const cap = serve({ yaml: `captureMethods: [browser_capture]

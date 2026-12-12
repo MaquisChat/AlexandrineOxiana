@@ -42,6 +42,7 @@ export type CaptureMethod = (typeof CAPTURE_METHODS)[number];
 /** Each capture method in plain words (D11). */
 export const CAPTURE_LABEL: Record<CaptureMethod, string> = {
   browser_capture: "Browser capture: pages and posts saved with the browser extension",
+  page_fetch: "Pasted addresses: web pages the app opens and saves in its own browser",
   downloader: "Downloader: videos and posts saved from their links on the Capture screen",
   official_api: "A platform's official interface (API)",
   manual_upload: "Files you add yourself: dropped, added by path, or imported from a folder or ZIP archive",
@@ -59,9 +60,10 @@ export const ACQUIRE_LABEL: Record<AcquireMethod, string> = {
   library_access: "Through your library's sign-in",
 };
 /** The methods that capture from the web: what a capture also needs (R41) is said next to them. */
-export const WEB_CAPTURE_METHODS: readonly CaptureMethod[] = ["browser_capture", "downloader", "official_api"];
+export const WEB_CAPTURE_METHODS: readonly CaptureMethod[] = ["browser_capture", "page_fetch", "downloader", "official_api"];
 export const WEB_LEGAL_CATEGORY = "social-media";
 export const PAGE_LEGAL_CATEGORY = "web-page";
+export const PASTED_PAGE_NEED = "Pasted addresses need a legal basis for web pages, because this project holds identifiable data. Set one above; the social-media basis is not used for them.";
 
 export function pageBasisBorrowed(cfg: Config): boolean {
   const bases = cfg.consent.defaultLegalBasis;
@@ -284,8 +286,9 @@ export function setManyIn(text: string, entries: Array<[string, unknown]>): stri
 export function captureNeeds(cfg: Config, today: string): string[] {
   const out: string[] = [];
   const bases = cfg.consent.defaultLegalBasis;
-  const fallback = captureBasis(bases?.[PAGE_LEGAL_CATEGORY]) ?? captureBasis(bases?.[WEB_LEGAL_CATEGORY]);
-  if (cfg.identifiability.containsIdentifiable && cfg.consent.requireLegalBasis && !fallback) {
+  const needsPageBasis = cfg.identifiability.containsIdentifiable && cfg.consent.requireLegalBasis && !captureBasis(bases?.[PAGE_LEGAL_CATEGORY]);
+  if (needsPageBasis && Array.isArray(cfg.captureMethods) && cfg.captureMethods.includes("page_fetch")) out.push(PASTED_PAGE_NEED);
+  if (needsPageBasis && !captureBasis(bases?.[WEB_LEGAL_CATEGORY])) {
     out.push(
       "A legal basis, because this project holds identifiable data and its rules require one. The Capture screen asks for it with each capture; the browser extension cannot, so its captures are refused until a default legal basis is set below.",
     );
