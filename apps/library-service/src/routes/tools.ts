@@ -11,9 +11,10 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { WorkerJobError, WorkerUnavailableError, ocrQueueFor, proxyQueueFor, scrubPaths, type WorkerToolsClient } from "@ao/library";
-import { TOOL_ACTIONS, isToolId, type ToolAction, type ToolId, type ToolInfo, type ToolJob, type ToolJobResponse, type ToolsResponse } from "@ao/shared";
+import { PAGE_TRIAL_ERRORS, TOOL_ACTIONS, isToolId, type ToolAction, type ToolId, type ToolInfo, type ToolJob, type ToolJobResponse, type ToolsResponse } from "@ao/shared";
 import { SHELL_ORIGINS } from "../auth.js";
 import { ApiError, notFound } from "../errors.js";
+import { registerPageTrial, toolConflict } from "./page-trial.js";
 import { paramsOf, type Ctx } from "./util.js";
 
 /** Finished tool jobs kept for a reloaded interface (this run of the service only). */
@@ -21,6 +22,10 @@ const KEEP_FINISHED = 50;
 
 /** Plain words for a failed tool job, by the worker's code. */
 const MESSAGES: Record<string, string> = {
+  BROWSER_QUARANTINED: PAGE_TRIAL_ERRORS.quarantined,
+  BROWSER_KILLED: PAGE_TRIAL_ERRORS.killed,
+  BROWSER_WRONG_ARCH: PAGE_TRIAL_ERRORS["wrong-arch"],
+  BROWSER_NOT_EXECUTABLE: PAGE_TRIAL_ERRORS["not-executable"],
   TOOL_DOWNLOAD_FAILED: "The download did not finish. Check the internet connection, then try again.",
   // R476 b: a certificate that could not be verified is not "no connection".
   TOOL_DOWNLOAD_UNTRUSTED:
@@ -59,7 +64,7 @@ function errorOf(err: unknown, roots: Iterable<string>): NonNullable<ToolJob["er
   return { code: "FAILED", message: FALLBACK };
 }
 
-export function registerTools(app: FastifyInstance, ctx: Ctx): void {
+export function registerTools(app: FastifyInstance, ctx: Ctx): () => void {
   const { state } = ctx;
   const jobs = new Map<string, Entry>();
 
@@ -83,6 +88,8 @@ export function registerTools(app: FastifyInstance, ctx: Ctx): void {
   function running(toolId: ToolId): Entry | undefined {
     return [...jobs.values()].find((e) => e.job.toolId === toolId && e.job.status === "running");
   }
+
+  const trial = registerPageTrial(app, ctx, requireShell, () => !!running("page-browser"));
 
   /** After ffmpeg or OCR arrives: retry the open library's failed viewing copies / OCR (they stayed pending). */
   function retryWaitingWork(toolId: ToolId): void {
@@ -159,17 +166,19 @@ export function registerTools(app: FastifyInstance, ctx: Ctx): void {
     const { toolId = "", action = "" } = paramsOf(req);
     if (!isToolId(toolId)) throw notFound("That tool");
     if (!(TOOL_ACTIONS as readonly string[]).includes(action)) throw new ApiError(404, "NOT_FOUND", "There is no such route.");
+    if (toolId === "page-browser" && trial.running()) throw toolConflict();
     const busy = running(toolId);
     if (busy) {
       // A second click, or another window: the same job, not a second download.
       if (busy.job.action === action) return reply.status(202).send({ job: { ...busy.job } });
-      throw new ApiError(409, "CONFLICT", "This tool is being changed already. Wait until that has finished.");
+      throw toolConflict();
     }
     const tools = await toolsClient();
+    if (toolId === "page-browser" && trial.running()) throw toolConflict();
     const again = running(toolId); // another request may have started it while the helper started
     if (again) {
       if (again.job.action === action) return reply.status(202).send({ job: { ...again.job } });
-      throw new ApiError(409, "CONFLICT", "This tool is being changed already. Wait until that has finished.");
+      throw toolConflict();
     }
     return reply.status(202).send({ job: { ...start(tools, toolId, action as ToolAction) } });
   });
@@ -194,6 +203,7 @@ export function registerTools(app: FastifyInstance, ctx: Ctx): void {
     }
     return { job: { ...e.job } };
   });
+  return trial.stop;
 }
 
 function pick(r: Record<string, unknown>): ToolJob["result"] {
