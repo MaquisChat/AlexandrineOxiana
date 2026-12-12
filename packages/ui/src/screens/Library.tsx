@@ -717,10 +717,12 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, projectId, locked, filter, reload, firstReadMs, tries.sources]);
 
+  const searchInput = useRef<HTMLInputElement>(null);
   function openFromTable(id: string) {
     const row = sources?.items.find(item => item.id === id);
     if (!row || row.locked) return;
-    const openComments = listCurrent && row.matchedIn === "comment";
+    // During the typing pause the previous results are still current for the last submitted query.
+    const openComments = listCurrent && row.matchedIn === "comment" && searchInput.current?.value.trim() === searched;
     // FR-853: another click on this title requests a fresh read, including the opening intent.
     setSelection(before => ({
       id, openComments,
@@ -1351,7 +1353,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
         {project && !locked && (
           <>
             <WorkLines client={api.client} projectId={project.id} events={feed.events} />
-            <SearchBox label="Search sources" onSearch={(text) => setFilter((f) => (f.text === text ? f : { ...f, text }))} />
+            <SearchBox label="Search sources" inputRef={searchInput} onSearch={(text) => setFilter((f) => (f.text === text ? f : { ...f, text }))} />
             <DropZone onPaths={(paths) => void attach(paths)} disabled={readOnly || attaching} disabledReason={attaching ? "Attaching…" : readOnlyReason} target={project.name} />
             {attaching && (
               <>

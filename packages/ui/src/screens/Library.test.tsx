@@ -107,7 +107,7 @@ describe("Library screen", () => {
     expect(within(table).getByText(/Needs review/)).toBeTruthy();
   });
 
-  it("opens comments only on a deliberate comment hit, including another click on the same source", async () => {
+  async function renderCommentHit() {
     const feed = mockBackground({});
     const reads = vi.fn();
     server.use(
@@ -138,6 +138,33 @@ describe("Library screen", () => {
     const box = screen.getByRole("searchbox", { name: "Search sources" });
     fireEvent.change(box, { target: { value: "estuary" } });
     await screen.findByText("1 source");
+    return { reads, title, box };
+  }
+
+  it("opens the source without comments when the query changes before the search timer fires", async () => {
+    const { reads, title, box } = await renderCommentHit();
+    const button = title();
+    fireEvent.change(box, { target: { value: "unrelated" } });
+    fireEvent.click(button);
+    await screen.findByText("2 sources");
+    expect(reads).not.toHaveBeenCalled();
+    await screen.findByRole("button", { name: COMMENTS_TEXT.show });
+
+    fireEvent.change(box, { target: { value: "estuary" } });
+    await screen.findByText("1 source");
+    fireEvent.change(box, { target: { value: "estuary town" } });
+    fireEvent.change(box, { target: { value: "estuary " } });
+    fireEvent.click(title());
+    await screen.findByText("An estuary");
+    fireEvent.keyDown(box, { key: "Escape" });
+    fireEvent.click(title());
+    await screen.findByText("2 sources");
+    await screen.findByRole("button", { name: COMMENTS_TEXT.show });
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens comments only on a deliberate comment hit, including another click on the same source", async () => {
+    const { reads, title, box } = await renderCommentHit();
     expect(reads).not.toHaveBeenCalled();
     fireEvent.click(title());
     await screen.findByText("An estuary");
