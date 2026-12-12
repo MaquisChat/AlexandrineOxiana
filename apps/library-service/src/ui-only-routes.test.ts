@@ -109,6 +109,8 @@ const UI_ONLY: ReadonlyArray<readonly [method: "GET" | "POST" | "PUT" | "PATCH" 
   ["PUT", "/settings/search-sources", SOURCES],
   ["POST", "/settings/search-sources/:group/:id/test", SOURCES],
   ["GET", "/tools", TOOLS],
+  ["GET", "/tools/page-browser/trial", TOOLS],
+  ["POST", "/tools/page-browser/trial", TOOLS],
   ["POST", "/tools/:toolId/:action", TOOLS],
   ["GET", "/tools/jobs/:jobId", TOOLS],
   ["POST", "/tools/jobs/:jobId/cancel", TOOLS],
@@ -119,16 +121,18 @@ const addressOf = (url: string) => url.replace(/:[A-Za-z]+/gu, "01234567-89ab-7d
 const bodyOf = (method: string) => (method === "GET" || method === "DELETE" ? {} : { payload: "{}", headers: { "content-type": "application/json" } });
 
 /**
- * A context that answers every property, call and value with itself and holds nothing: the route modules register with
+ * A context that supplies only a temporary config path and answers everything else with itself: the route modules register with
  * it, and a route that refuses before touching its context answers exactly as it would in the service. `touched` lists
  * what a request reached (nothing, for a refused one).
  */
-function inertContext(touched: string[], armed: { on: boolean }): Ctx {
+function inertContext(touched: string[], armed: { on: boolean }, appConfigDir: string): Ctx {
   const node = (path: string): unknown =>
     new Proxy(function () {}, {
       get: (_t, k) => {
         if (k === "then") return undefined;
         if (armed.on) touched.push(`${path}.${String(k)}`);
+        // Page trial registration builds a path here. Keep recording any request-time access.
+        if (path === "ctx.state.deps" && k === "appConfigDir") return appConfigDir;
         return node(`${path}.${String(k)}`);
       },
       apply: () => node(`${path}()`),
@@ -140,11 +144,12 @@ describe("FR-331: the browser extension and the routes for the desktop app only"
   const touched: string[] = [];
   const armed = { on: false };
   let bare: FastifyInstance;
-  let tmp: string;
+  let tmp: string | undefined;
   let svc: LibraryService;
   let extToken: string;
 
   beforeAll(async () => {
+    tmp = await mkdtemp(join(tmpdir(), "ao-ui-only-"));
     // The route modules alone: no global check, every request arriving as the extension.
     bare = Fastify();
     bare.addHook("onRequest", async (req) => {
@@ -155,7 +160,7 @@ describe("FR-331: the browser extension and the routes for the desktop app only"
       const e = toApiError(err);
       void reply.status(e.status).send(errorBody(e, []));
     });
-    const ctx = inertContext(touched, armed);
+    const ctx = inertContext(touched, armed, join(tmp, "bare-config"));
     for (const register of [registerAnnotations, registerCapture, registerScheduledChecks, registerImport, registerAppearance, registerTools, registerMedia, registerDocuments, registerFind, registerZoteroSync, registerSearchSettings, registerYourLibrary]) {
       register(bare, ctx);
     }
@@ -163,7 +168,6 @@ describe("FR-331: the browser extension and the routes for the desktop app only"
     armed.on = true;
 
     // The service as built, with a paired extension.
-    tmp = await mkdtemp(join(tmpdir(), "ao-ui-only-"));
     svc = await createService({ token: TOKEN, deps: { ...deviceDeps(join(tmp, "config")), settleMs: 0 }, worker: null });
     const code = await svc.app.inject({ method: "POST", url: "/extension/pair", headers: { authorization: `Bearer ${TOKEN}` } });
     expect(code.statusCode, code.body).toBe(200);
@@ -175,7 +179,7 @@ describe("FR-331: the browser extension and the routes for the desktop app only"
   afterAll(async () => {
     await bare?.close();
     await svc?.close();
-    await rm(tmp, { recursive: true, force: true });
+    if (tmp !== undefined) await rm(tmp, { recursive: true, force: true });
   });
 
   describe("the route's own check, with no global check in front of it", () => {
