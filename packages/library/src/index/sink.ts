@@ -12,6 +12,15 @@ import { JOBS_FILE, refreshJobRows, upgradeLegacyJobs } from "../job-journal.js"
 import { isLockedRefusal } from "../repo/errors.js";
 import { maySourceFolder } from "../repo/io.js";
 
+// An unlock (including the reload after a rebuild) can overlap a committed edit.
+// Start watching before reading source.json, when we do not yet know its source id.
+// Each set lives for just one file load and records only overlapping publications.
+const loading = new WeakMap<IndexDb, Set<Set<string>>>();
+
+function published(db: IndexDb, id: string) {
+  for (const changed of loading.get(db) ?? []) changed.add(id);
+}
+
 /**
  * (Re)loads an unlocked encrypted project's content into the in-memory TEMP schema: every source
  * (with extracted text from its derived assets) and its collections, tags and fieldwork records.
@@ -50,19 +59,28 @@ export async function indexUnlockedProject(
     if (!still()) break;
     if (!maySourceFolder(name)) continue; // the app's own staging folder (FR-792: the repo's rule)
     const folder = `${entry.rel}/Sources/${name}`;
+    const active = loading.get(db) ?? new Set<Set<string>>();
+    loading.set(db, active);
+    const changed = new Set<string>();
+    active.add(changed);
     try {
       const sf = await readSource(join(root, folder), k);
       await hooks.afterRead?.();
       if (!still()) break;
-      if (!sf) continue;
+      if (!sf || changed.has(sf.source.id)) continue;
       // The project's rows were purged above: nothing is kept, whatever the answer.
-      const texts = await readIndexTexts(root, sf, k, { project: entry.rel, projectId, folder });
+      const texts = await readIndexTexts(root, sf, k, { project: entry.rel, projectId, folder, canRead: still });
       if (!still()) break; // locked meanwhile: insert nothing more
+      if (changed.has(sf.source.id)) continue;
       indexSource(db, sf, texts.extracted, { protected: true, commentText: texts.comments });
+      published(db, sf.source.id);
       out.indexed++;
     } catch (err) {
       if (isLockedRefusal(err)) break; // locked meanwhile (R404): see below
       out.errors.push({ folder, message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      active.delete(changed);
+      if (!active.size) loading.delete(db);
     }
   }
   // Report nothing read before an intervening lock, including errors (R404).
@@ -178,7 +196,12 @@ export function createIndexSink(
         // are read from the folder, as written by the change that just committed.
         const full = ctx ? await withAnnotations(join(ctx.root, sf.source.folder), sf, i.k) : sf;
         // A destruction supplies its own R863 replacement, but still needs the live comments rechecked.
-        const location = i.rel && i.data ? { project: i.rel, projectId: i.data.project.id, folder: sf.source.folder } : undefined;
+        // A running change retains its key to finish saving (R386 b). That grant
+        // does not extend to additional private reads for search.
+        const location = ctx && i.rel && i.data ? {
+          project: i.rel, projectId: i.data.project.id, folder: sf.source.folder,
+          canRead: () => !i.prot || (!!i.k && ctx.keyRing.isPubliclyUnlocked(i.k.keyId) && ctx.keyRing.get(i.k.keyId) === i.k.key),
+        } : undefined;
         const texts = ctx ? await readIndexTexts(ctx.root, sf, i.k, location, extractedText) : { extracted: extractedText };
         await handle.withLiveDb((db) => {
           // Recheck at publication. The running write may still have the key after a lock (R386 b).
@@ -190,6 +213,7 @@ export function createIndexSink(
             if (withTemp && (!i.k || ctx.keyRing.get(i.k.keyId) !== i.k.key)) return;
           }
           indexSource(db, full, texts.extracted, { protected: i.prot, withTemp, commentText: texts.comments });
+          published(db, sf.source.id);
         });
         await stamp(i);
       });
@@ -199,6 +223,7 @@ export function createIndexSink(
         const row = await handle.withLiveDb((db) => {
           const source = db.prepare("SELECT project_id FROM sources WHERE id = ?").get(id) as { project_id: string } | undefined;
           removeSource(db, id);
+          published(db, id);
           return source;
         });
         if (ctx) await stamp(await info(row?.project_id ?? ""));
@@ -216,6 +241,7 @@ export function createIndexSink(
           indexProject(db, p, true);
           for (const m of sources) {
             indexLockedSource(db, { id: m.id, projectId: p.id, type: m.type, folder: m.folder, ...(m.issuedYear ? { issuedYear: m.issuedYear } : {}) });
+            published(db, m.id);
           }
         });
         if (ctx) await stamp(await info(p.id));

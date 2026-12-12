@@ -239,3 +239,47 @@ it("keeps search permission separate from display across a cold start", async ()
   expect(hits("Oldword")).toHaveLength(2);
   expect(await readSavedComments(kit.repo, encrypted.p.id, encrypted.sf.source.id)).toHaveProperty("comments.0.text", "Oldword");
 });
+
+it.each(["before", "metadata", "open"])("stops comment reads when a running edit is locked at %s", async (when) => {
+  const { p, sf, path } = await post(true);
+  const record = join(kit.lib.root, sf.source.folder, "source.json.enc");
+  let lock: Promise<void> | undefined;
+  const events: string[] = [];
+  const old = sink.indexSource;
+  sink.indexSource = async (...args) => {
+    sourceTest.before = async (op, file) => {
+      if (file !== record && file !== path) return;
+      if (lock) events.push(op);
+      if (op === when && !lock) lock = kit.repo.lockProject(p.id);
+    };
+    if (when === "before") lock = kit.repo.lockProject(p.id);
+    await old(...args);
+  };
+  await kit.repo.updateSource(p.id, sf.source.id, { publisher: "edited" });
+  await lock;
+  expect(lock).toBeDefined();
+  expect(hits("Oldword")).toEqual([]);
+  expect(kit.repo.indexErrors).toEqual([]);
+  expect(events).toEqual([]);
+});
+
+it.each(["rebuild", "unlock"])("keeps an edit published while %s reads an encrypted comment", async (loader) => {
+  const { p, sf, path } = await post(true);
+  let updated = false;
+  sourceTest.before = async (op, file) => {
+    if (file !== path || op !== "open") return;
+    delete sourceTest.before;
+    await kit.repo.updateSource(p.id, sf.source.id, { publisher: "edited" });
+    updated = hits("Oldword").length === 1;
+  };
+  if (loader === "rebuild") {
+    const result = await rebuildIndex(handle, kit.ring, kit.lib);
+    expect(result.errors).toEqual([]);
+  } else {
+    await kit.repo.lockProject(p.id);
+    await kit.repo.unlockProject(p.id, PASS);
+  }
+  expect(kit.repo.indexErrors).toEqual([]);
+  expect(updated).toBe(true);
+  expect(hits("Oldword")).toHaveLength(1);
+});

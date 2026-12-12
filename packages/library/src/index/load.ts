@@ -124,6 +124,7 @@ interface Location {
   project: string;
   folder: string;
   signal?: AbortSignal;
+  canRead?: () => boolean;
 }
 
 /** Comments fail closed independently of the R863 keep/clear decision for extracted text. */
