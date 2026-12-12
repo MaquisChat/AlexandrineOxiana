@@ -6,6 +6,9 @@ import { DEID_GOV, PASS, auditEvents, makeKit, makeProject, plainOf, scratchFile
 import { sourceTest } from "../fs/source-stop.js";
 import { createIndexSink, IndexHandle, search } from "../index/index.js";
 import { LibraryClosedError, PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
+import * as io from "../repo/io.js";
+import { projectReviewEntries } from "../repo/repo.js";
+import { pauseBetweenSourceFilesForTests } from "../repo/sources.js";
 import { seams, SimulatedCrash } from "../repo/testing.js";
 import { destroyRaw } from "../retention.js";
 import { confirmField } from "../source-actions.js";
@@ -26,6 +29,7 @@ let held: HeldPageTextWorker | undefined;
 let handle: IndexHandle | undefined;
 beforeEach(async () => { kit = await makeKit("ao-page-backfill-"); });
 afterEach(async () => {
+  pauseBetweenSourceFilesForTests(undefined);
   seams.crashAt = undefined;
   delete sourceTest.before;
   await held?.release();
@@ -106,6 +110,34 @@ it("no text, tampered bytes and a second name for the original do not write; rep
   await rename(original(sf), join(kit.tmp, "old"));
   await writeFile(original(sf), HTML);
   expect(await add()).toBe("added");
+});
+
+it("replacing the snapshot during the write rolls back text, evidence, review and search until retry", async () => {
+  handle = new IndexHandle(kit.lib.root);
+  await kit.reopen({ index: createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring }) });
+  const p = await makeProject(kit, GOV);
+  const sf = await saved(p);
+  const id = sf.source.id;
+  const review = await projectReviewEntries(kit.repo, p.id);
+  const changed = HTML.replace("Declared", "Tampered");
+  const replacement = await scratchFile(kit, "replacement.html", changed);
+  pauseBetweenSourceFilesForTests(async () => {
+    await rename(replacement, original(sf));
+  });
+  expect(await addPageText(kit.repo, p.id, id)).toBe("unreadable");
+  pauseBetweenSourceFilesForTests(undefined);
+  expect(await readFile(original(sf), "utf8")).toBe(changed);
+  expect(await kit.repo.getSource(p.id, id)).toEqual(sf);
+  expect(await walk(join(kit.lib.root, sf.source.folder, "derived"))).toEqual([]);
+  expect(await projectReviewEntries(kit.repo, p.id)).toEqual(review);
+  expect(search(handle.db, { projectId: p.id, text: "unlistedbodyqz" }).items).toEqual([]);
+  expect(await pagesWithoutText(kit.repo, p.id)).toEqual([id]);
+
+  await writeFile(original(sf), HTML);
+  expect(await addPageText(kit.repo, p.id, id)).toBe("added");
+  expect(declared(await kit.repo.getSource(p.id, id))).toHaveLength(4);
+  expect(search(handle.db, { projectId: p.id, text: "unlistedbodyqz" }).items.map((i) => i.id)).toEqual([id]);
+  expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
 });
 
 it("a corrupt record pointing to another source cannot borrow an original or a folder", async () => {
@@ -210,8 +242,8 @@ it("a lock interrupts an outstanding read before any worker runs, even with imme
   expect(await derives(p)).toHaveLength(0);
 });
 
-it("a press that wins a race with background capture leaves one child and one set of declarations", async () => {
-  const p = await makeProject(kit, GOV);
+it.each(["unchanged", "retyped"] as const)("a press that wins a race with background capture leaves one child and one set of declarations (%s)", async (state) => {
+  const p = await makeProject(kit, GOV, state === "retyped");
   const store = kit.repo.addDerivedText.bind(kit.repo);
   let release!: () => void;
   const waiting = new Promise<void>((resolve) => { release = resolve; });
@@ -222,6 +254,7 @@ it("a press that wins a race with background capture leaves one child and one se
   const { sourceId } = await captureBrowserPage(kit.repo, p.id, { url: "https://example.org", html: HTML, legalBasis: "research" });
   try {
     expect(await addPageText(kit.repo, p.id, sourceId)).toBe("added");
+    if (state === "retyped") await kit.repo.updateSource(p.id, sourceId, { type: "social-post" });
   } finally { release(); }
   await pageTextIdle(kit.repo);
   expect(late).toHaveBeenCalledOnce();
@@ -229,4 +262,26 @@ it("a press that wins a race with background capture leaves one child and one se
   const sf = await kit.repo.getSource(p.id, sourceId);
   expect(declared(sf)).toHaveLength(4);
   expect(sf.assets.filter((a) => a.kind === "page-text")).toHaveLength(1);
+});
+
+it("a lock and unlock during the background derivation's initial read still stop the write", async () => {
+  const p = await makeProject(kit, GOV, true);
+  const store = kit.repo.addDerivedText.bind(kit.repo);
+  const read = io.readMaybe;
+  let interrupted = false;
+  vi.spyOn(kit.repo, "addDerivedText").mockImplementationOnce(async (...args) => {
+    vi.spyOn(io, "readMaybe").mockImplementationOnce(async (path, signal) => {
+      await kit.repo.lockProject(p.id);
+      await kit.repo.unlockProject(p.id, PASS);
+      interrupted = path.endsWith("source.json.enc");
+      return read(path, signal);
+    });
+    return store(...args);
+  });
+  const { sourceId } = await captureBrowserPage(kit.repo, p.id, { url: "https://example.org", html: HTML, legalBasis: "research" });
+  await pageTextIdle(kit.repo);
+  expect(interrupted).toBe(true);
+  expect(await derives(p)).toHaveLength(0);
+  expect(await pagesWithoutText(kit.repo, p.id)).toEqual([sourceId]);
+  expect(await addPageText(kit.repo, p.id, sourceId)).toBe("added");
 });
