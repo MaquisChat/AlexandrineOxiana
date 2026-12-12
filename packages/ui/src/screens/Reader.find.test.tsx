@@ -355,12 +355,13 @@ describe("R222: the list handed over is used once; a lost search is said", () =>
     const done = vi.fn();
     reader({ findWords: "habitus", onFindDone: done });
     await screen.findByRole("button", { name: "Try again" });
-    expect(done).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
     expect(screen.queryByText(NOT_CARRIED)).toBeNull();
     ok = true;
     await user.click(screen.getByRole("button", { name: "Try again" }));
     await screen.findByRole("heading", { level: 2, name: "Annotations (2)" });
-    expect(screen.getByText(NOT_CARRIED).getAttribute("role")).toBe("status");
+    expect((await screen.findByText(NOT_CARRIED)).getAttribute("role")).toBe("status");
+    expect(done).toHaveBeenCalledTimes(1);
     expect(shown()).toEqual(["m", "z"]);
     expect(screen.queryByRole("button", { name: "Show all" })).toBeNull();
   });
