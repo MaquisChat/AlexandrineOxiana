@@ -4590,4 +4590,12 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (4) Keep the Task 2 first-use branch and Task 5 branch separate from the Mac #46 trial. Broader verification is pending. The address box, paste and storage wiring are still open. Full Task 4 implementation and review remain ahead of Task 6 storage, Task 7 controls and Task 8.
 
-Next ruling R1054. Next list number FR-902.
+## R1054 — Stage 3 proxy authentication helper held separately (12 December 2026 UTC)
+
+(1) The internal Task 4 helper for R865 is held at `573dbdcd` on `held/p2s3-proxy-auth`, based on `6b91374d`. `installProxyAuth(page, proxy, signal)` is designed to attach before navigation. The Playwright proxy option carries only the server. The Chrome DevTools Protocol supplies credentials once when the proxy source, origin, Basic scheme and realm match exactly. All other challenges are canceled. Protocol failure closes the page, and abort during attachment or enable rejects the installation. Dispose only at browser shutdown because Chromium can cache credentials.
+
+(2) Two cancellation mutations survived the initial independent review. A test-only fix caught each and the second look passed. The coordinator passed 10 helper tests, including both pinned Linux Chromium cases, and 56 proxy tests. CI #492 was requested. Real Mac and other targets remain unverified. The helper awaits integration and the pasted-page flow is unavailable. No PR, `main` merge or release. [CI #492](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48967489212)
+
+(3) Keep the Task 2, Task 5 and Task 4 authentication branches separate from the Mac #46 trial at `6b91374d`. Mac #46 passed the worker check and awaits launch and trial results. Finish the Task 4 lifecycle and private cleanup on lock, stop, close and service death, plus real Chromium filtering, memory and capture limits. Then continue with Tasks 6–8. Hosted checks and the broad UI run are pending. Check for an explicit Mac trial pass. The numbered build request waits under R915. [Mac #46](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48966036722)
+
+Next ruling R1055. Next list number FR-902.
