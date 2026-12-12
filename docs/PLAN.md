@@ -1,10 +1,14 @@
 # PLAN — finishing Phase 1
 
+**Stage 3 Task 4 rendering and browser crash checks (12 December 2026, 15:38 UTC).** Renderer `2311bfd2` and crash regression `8f37196f` are integrated at `19666e1c` on the pushed `held/p2s3-page-render`, based on `8c65f64a` (R1059). The renderer scrolls to load lazy content, clips the picture at 16,384 pixels, prints up to 100 A4 pages using screen styles and probes for page 101. It checks HTML size in Chromium and omits individual oversized parts. Full review corrected animated overflow and missing-body handling. The renderer holds scripts and animation timelines before taking the picture and printing.
+
+The pinned Linux crash fixture verified that the browser exited within five seconds of simulated service death and that a keyless sweep removed only the marked work folder. Full service restart and actual Mac checks remain open. The coordinator passed the 20 renderer tests three times and the join passed 34 tests, including the opt-in large PNG case, plus library typecheck. CI #493 and #494 passed Desktop. CI #496 was requested and full CI #493–496 results are pending. [CI #496](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992597322)
+
+The capture driver, navigation, run budget and SSRF checks are in progress. Address entry, project storage and acceptance remain open. Task 2 stays separate at `fa2ee6a6`, and Mac #46 still applies to the fixed-page trial at `6b91374d`. R915 requires full verification before a numbered build request.
+
 **Stage 3 Task 4 browser ownership (12 December 2026, 15:33 UTC).** The private Chromium helper at `2d49cb97` is integrated at `8c65f64a` on the pushed `held/p2s3-browser-ownership`, based on `e3e3239b` (R1058). An asynchronous `launchPersistentContext` can recreate private folders after cancellation and exposes no immediate child process. The new helper takes ownership of the detached Chromium process before awaiting Playwright's public `connectOverCDP` over private pipe descriptors 3 and 4. One synchronous cleanup covers the process group, pipes and identity-checked work folder. A failed cleanup means discard the capture.
 
-Full review and the second look passed. A matching screenshot response may exceed the ordinary 72 MiB protocol frame limit up to 112 MiB so that the existing 25 MB PNG omission rule can apply and leave the HTML and PDF usable. The coordinator passed 47 focused tests, including the opt-in large PNG case. Another 13 browser and 16 manifest tests and the library typecheck passed on the join. The pinned browser ran on Linux loopback with the test-only sandbox exception. This launcher awaits Mac verification. CI #493 passed Desktop. Full CI #493–495 results are pending. [CI #495](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992107636)
-
-The service-crash proof is pending and rendering is under review. Navigation and private-network filtering, memory and capture limits, address entry, project storage and acceptance remain open. Task 2 stays separate at `fa2ee6a6`. Mac #46 still applies to the fixed-page trial at `6b91374d`. R915 requires full verification before a numbered build request.
+Full review and the second look passed. A matching screenshot response may exceed the ordinary 72 MiB protocol frame limit up to 112 MiB so that the existing 25 MB PNG omission rule can apply and leave the HTML and PDF usable. The coordinator passed 47 focused tests, including the opt-in large PNG case. Another 13 browser and 16 manifest tests and the library typecheck passed on the join. The pinned browser ran on Linux loopback with the test-only sandbox exception. This launcher awaits Mac verification. [CI #495](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992107636)
 
 **Stage 3 Task 4 service lifecycle (12 December 2026, 15:31 UTC).** The internal lifecycle at `3eb3dd74` is integrated at `e3e3239b` on `held/p2s3-page-lifecycle` with the trial checks at `6694ef1b`, proxy helper `573dbdcd` and Task 5 permission `cf601059` (R1057). One capture slot per service cancels immediately on project lock, Stop for the matching capture, an accepted move, folder loss, quit or close. A late result is discarded when a replacement owns the slot.
 
@@ -601,8 +605,9 @@ Update after every task; commit and push.
 
 | Task | Status | Commit | Notes |
 |---|---|---|---|
+| Stage 3 Task 4 rendering and crash checks | Integrated, hosted result pending | `19666e1c` | R1059. Second looks, 34 joined tests and library typecheck passed. [CI #496](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992597322) |
 | Stage 3 Task 4 browser ownership | Integrated, hosted result pending | `8c65f64a` | R1058. Second look, 47 focused checks, 29 joined tests and library typecheck passed. [CI #495](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992107636) |
-| Stage 3 Task 4 service lifecycle | Integrated, hosted result pending | `e3e3239b` | R1057. Full review, 546 joined tests and workspace typecheck passed. [CI #494](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48991858435) |
+| Stage 3 Task 4 service lifecycle | Desktop passed, full CI pending | `e3e3239b` | R1057. Full review, 546 joined tests and workspace typecheck passed. [CI #494](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48991858435) |
 | Stage 3 trial test repairs | Desktop passed, full CI pending | `6694ef1b` | R1056. Both test repairs passed independent review, 286 focused checks and the joined workspace typecheck. [CI #493](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48990737999) |
 | 38 Fix the red build | done | 8500d33 | confirmed by the green run on GitHub at 27d7c6c |
 | 39 Handoff docs in and corrected | done | 1597ad7, 8747f80 | |

@@ -4632,4 +4632,12 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (3) The helper is integrated at `8c65f64a` on the pushed `held/p2s3-browser-ownership`, based on `e3e3239b`. CI #493 passed Desktop, CI #495 started and full CI #493–495 results remain pending. Service-crash proof, rendering review, navigation and private-network filtering, memory and capture limits, address entry, project storage and acceptance remain open. Mac #46 applies to the fixed-address trial at `6b91374d`. The Task 2 offer remains separate at `fa2ee6a6`. R915 requires full verification before a numbered build request. [CI #495](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992107636)
 
-Next ruling R1059. Next list number FR-902.
+## R1059 — Bounded page renderer and crash regression integrated (12 December 2026, 15:38 UTC)
+
+(1) Renderer `2311bfd2` scrolls to load lazy content, clips the picture at 16,384 pixels and prints the first 100 A4 PDF pages using screen styles. It probes page 101 to detect truncation, checks HTML size in Chromium and omits individual oversized parts. Full review caught animated overflow and missing-body handling. Scripts and animation timelines are held before the picture and printing. Chromium may still lay out transitions differently between picture and PDF, and the visible text heuristic can misclassify transparent or shadow DOM content. The coordinator passed all 20 renderer tests three times on pinned Linux Chromium. The second look passed 20 tests and four probes.
+
+(2) Crash regression `8f37196f` forks an owner fixture with pinned Linux Chromium over a private pipe and a local proxy. After simulated service death, no live browser remained within five seconds. A direct keyless sweep removed only the marked work folder and preserved an unrelated file. Process-list failures are reported without the `ps` output. Two mutations were caught and the same reviewer passed the second look. Full service restart and actual Mac verification remain open.
+
+(3) The two changes are integrated at `19666e1c` on the pushed `held/p2s3-page-render`, based on `8c65f64a`. The coordinator passed 34 joined tests, including the opt-in large PNG case, and library typecheck. CI #493 and #494 passed Desktop. CI #496 was requested and full CI #493–496 results are pending. The driver, navigation, run budget and SSRF checks are in progress. Address entry, project storage and acceptance remain open. Task 2 remains separate at `fa2ee6a6`. Mac #46 applies to `6b91374d` and the fixed-address trial. R915 requires full verification before a numbered build request. [CI #496](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992597322)
+
+Next ruling R1060. Next list number FR-902.
