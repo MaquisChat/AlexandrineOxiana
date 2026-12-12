@@ -169,6 +169,10 @@ test("the Library makes an older saved page searchable and records its declarati
   await app.restart(async () => {
     sourceId = plantOlderSavedPage(app, libraryPath, projectId, html);
   });
+  // GET /libraries waits for the restarted service to finish reopening the last library.
+  const libraries = await app.api<{ current?: { name: string } }>("GET", "/libraries");
+  expect(libraries.status).toBe(200);
+  expect(libraries.body.current?.name).toBe("Older saved pages library");
   await gotoWhenQuiet(page, `${APP_ORIGIN}/?project=${encodeURIComponent(projectId)}`);
   const readRecord = async () => {
     const answer = await app.api<SourceFile>("GET", `/projects/${projectId}/sources/${sourceId}`);
