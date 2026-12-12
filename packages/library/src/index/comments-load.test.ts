@@ -1,12 +1,13 @@
 import { readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { readSavedComments } from "../capture/saved-comments.js";
 import { backupProject, restoreBackup } from "../export/backup.js";
 import { DEID_GOV, makeKit, makeProject, PASS, PSEUDO_GOV, scratchFile, type Kit } from "../export/test-kit.js";
 import { sourceTest } from "../fs/source-stop.js";
 import { freshComments } from "../repo/sources.js";
 import { destroyRaw } from "../retention.js";
-import { createIndexSink, INDEX_FILE, IndexHandle, rebuildIndex, search } from "./index.js";
+import { createIndexSink, INDEX_FILE, IndexHandle, indexUnlockedProject, rebuildIndex, search } from "./index.js";
 
 let kit: Kit;
 let handle: IndexHandle;
@@ -27,11 +28,11 @@ const first = "2026-10-02T00:00:00Z";
 const second = "2026-10-02T00:00:00.001Z";
 const hits = (text: string) => search(handle.db, { text }).items;
 
-async function post(encrypted = false, originals: [string, boolean][] = [[first, true]]) {
+async function post(encrypted = false, originals: [string, boolean][] = [[first, true]], body = "Oldword") {
   const p = await makeProject(kit, encrypted ? PSEUDO_GOV : DEID_GOV + "residency:\n  allowed: [device, removable, network]\n", encrypted);
   const files = await Promise.all(originals.map(async ([capturedAt, fresh], i) => ({
     path: await scratchFile(kit, i + ".json", JSON.stringify([
-      { text: i ? "Newword" : "Oldword", author: "Nevername", author_id: "Neverid", id: "Neverkey", commentsSearchable: true },
+      { text: i ? "Newword" : body, author: "Nevername", author_id: "Neverid", id: "Neverkey", commentsSearchable: true },
       { text: "Replyword" }, { text: 34, author: "Neverauthor" },
     ])),
     role: "original" as const, handling: "copy" as const, kind: "platform-comments",
@@ -157,4 +158,84 @@ it("a lock while reading the file prevents a late index write", async () => {
   await sink.indexSource(sf);
   expect(locked).toBe(true);
   expect(hits("Oldword")).toEqual([]);
+});
+
+it("indexes past the display clip and marks a single comment beyond 2 MiB partial", async () => {
+  const a = await post(false, undefined, "hello ".repeat(2000) + "pinesuffix");
+  const b = await post(false, undefined, "budgets ".repeat(262144) + "maplesuffix");
+  const shown = await readSavedComments(kit.repo, a.p.id, a.sf.source.id);
+  expect(shown).toHaveProperty("comments.0.text.length", 10_000);
+  expect.soft(hits("pinesuffix")).toMatchObject([{ id: a.sf.source.id, matchedIn: "comment" }]);
+  expect.soft(hits("budgets")).toMatchObject([{ id: b.sf.source.id, commentsPartial: true }]);
+  expect(hits("maplesuffix")).toEqual([]);
+});
+
+it.each(["rebuild", "sink"])("a stale %s leaves the next unlock's results alone", async (reader) => {
+  const { sf, p, path } = await post(true);
+  let reloaded = false;
+  sourceTest.before = async (op, file) => {
+    if (file !== path || op !== "open") return;
+    delete sourceTest.before;
+    await kit.repo.lockProject(p.id);
+    await kit.repo.unlockProject(p.id, PASS);
+    reloaded = hits("Oldword").length === 1;
+  };
+  if (reader === "rebuild") expect((await rebuildIndex(handle, kit.ring, kit.lib)).errors).toEqual([]);
+  else await sink.indexSource(sf);
+  expect(reloaded).toBe(true);
+  expect(kit.repo.isUnlocked(p.id)).toBe(true);
+  expect(hits("Oldword")).toHaveLength(1);
+});
+
+it("a running edit cannot repopulate TEMP once a lock has been requested", async () => {
+  const { p, sf, path } = await post(true);
+  let lock: Promise<void> | undefined;
+  const old = sink.indexSource;
+  let notify!: () => void;
+  const onceIndexed = new Promise<void>((resolve) => { notify = resolve; });
+  let proceed!: () => void;
+  const held = new Promise<void>((resolve) => { proceed = resolve; });
+  sink.indexSource = async (...args) => {
+    await old(...args);
+    notify();
+    await held;
+  };
+  sourceTest.before = async (op, file) => {
+    if (op === "open" && file === path) lock = kit.repo.lockProject(p.id);
+  };
+  const edit = kit.repo.updateSource(p.id, sf.source.id, { publisher: "edited" });
+  await onceIndexed;
+  const visible = hits("Oldword").length;
+  const unlocked = kit.repo.isUnlocked(p.id);
+  proceed();
+  await edit;
+  await lock;
+  expect(unlocked).toBe(false);
+  expect(hits("Oldword")).toEqual([]);
+  expect(visible).toBe(0);
+});
+
+it("an unlock reload cannot use a key still admitted to a running change", async () => {
+  const { p } = await post(true);
+  kit.ring.markLocking(p.encryption.keyId!, () => true);
+  sink.purgeProject!(p.id);
+  const result = await indexUnlockedProject(handle.db, kit.lib.root, kit.ring, p.id);
+  expect(hits("Oldword")).toEqual([]);
+  expect(result).toEqual({ indexed: 0, errors: [] });
+});
+
+it("keeps search permission separate from display across a cold start", async () => {
+  const fresh = await post(false);
+  const legacy = await post(false, [[first, false]]);
+  const encrypted = await post(true);
+  await kit.repo.lockProject(encrypted.p.id);
+  handle.close();
+  handle = new IndexHandle(kit.lib.root);
+  sink = createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring });
+  await kit.reopen({ index: sink });
+  expect(await readSavedComments(kit.repo, legacy.p.id, legacy.sf.source.id)).toHaveProperty("comments.0.text", "Oldword");
+  expect(hits("Oldword")).toMatchObject([{ id: fresh.sf.source.id }]);
+  await kit.repo.unlockProject(encrypted.p.id, PASS);
+  expect(hits("Oldword")).toHaveLength(2);
+  expect(await readSavedComments(kit.repo, encrypted.p.id, encrypted.sf.source.id)).toHaveProperty("comments.0.text", "Oldword");
 });

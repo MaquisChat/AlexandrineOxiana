@@ -202,7 +202,7 @@ function recheckOriginal(
 }
 
 /** Verified local comments. Display can include legacy captures. Search needs explicit eligibility. */
-export async function readCommentOriginal(location: CommentLocation, indexInput?: SourceFile) {
+async function readOriginal<T>(location: CommentLocation, parse: (rows: unknown[]) => T, indexInput?: SourceFile) {
   const { folder, project, projectId, sourceId, signal } = location;
   if (posix.dirname(folder) !== project + "/Sources") throw Error();
   const encrypted = location.key !== null;
@@ -227,9 +227,25 @@ export async function readCommentOriginal(location: CommentLocation, indexInput?
   const file = await readLocal(location, asset.path, asset);
   signal.throwIfAborted();
   if (!Array.isArray(file.data)) throw Error();
-  const comments = parseSavedComments(file.data);
+  const comments = parse(file.data);
   // A changed record could now name a different newest original. Refuse stale results.
   const stillCurrent = recheckOriginal(signal, location.root, record.path, record.seen, asset.path, file.seen);
   if (!(await stillCurrent())) throw Error();
   return { assetId: asset.id, capturedAt: asset.metadata!.capturedAt!, comments, identifiable: source.provenance.identifiable, stillCurrent };
+}
+
+export function readCommentOriginal(location: CommentLocation) {
+  return readOriginal(location, parseSavedComments);
+}
+
+/** Only the text fields. The index applies its byte budget across the thread, independently of display clipping. */
+export async function readCommentText(location: CommentLocation, indexInput: SourceFile) {
+  const original = await readOriginal(location, (rows) => {
+    const texts: string[] = [];
+    for (const row of rows) {
+      if (row && typeof row === "object" && "text" in row && typeof row.text === "string") texts.push(row.text);
+    }
+    return texts.join("\n");
+  }, indexInput);
+  return original?.comments;
 }

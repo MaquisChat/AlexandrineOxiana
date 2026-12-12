@@ -29,9 +29,14 @@ export async function indexUnlockedProject(
   const entry = (await listProjectEntries(root)).find((e) => e.data?.project.id === projectId);
   if (!entry?.data) return out;
   const k = projectKey(entry.data, keyRing);
-  if (!k) return out;
+  if (!k || !keyRing.isPubliclyUnlocked(k.keyId)) return out;
   // The project can be locked while we await file reads: check the key before every insert.
-  const still = () => keyRing.get(k.keyId) === k.key;
+  const still = () => keyRing.isPubliclyUnlocked(k.keyId) && keyRing.get(k.keyId) === k.key;
+  const interrupted = () => {
+    // A later unlock owns its own TEMP rows. Only purge if the project is still locked.
+    if (!keyRing.isPubliclyUnlocked(k.keyId)) purgeProject(db, projectId);
+    return { indexed: 0, errors: [] };
+  };
   purgeProject(db, projectId);
   indexProject(db, { ...entry.data.project, folder: entry.rel });
   if (still()) indexProjectEntities(db, entry.data, true);
@@ -42,11 +47,13 @@ export async function indexUnlockedProject(
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   for (const name of names.sort()) {
+    if (!still()) break;
     if (!maySourceFolder(name)) continue; // the app's own staging folder (FR-792: the repo's rule)
     const folder = `${entry.rel}/Sources/${name}`;
     try {
       const sf = await readSource(join(root, folder), k);
       await hooks.afterRead?.();
+      if (!still()) break;
       if (!sf) continue;
       // The project's rows were purged above: nothing is kept, whatever the answer.
       const texts = await readIndexTexts(root, sf, k, { project: entry.rel, projectId, folder });
@@ -58,28 +65,19 @@ export async function indexUnlockedProject(
       out.errors.push({ folder, message: err instanceof Error ? err.message : String(err) });
     }
   }
-  if (!still()) {
-    // Locked during the load: nothing may stay in memory, and the answer is the one a locked project gets (nothing
-    // loaded, no error): what was read before the lock is not reported as loaded, nor the lock as errors (R404).
-    purgeProject(db, projectId);
-    return { indexed: 0, errors: [] };
-  }
+  // Report nothing read before an intervening lock, including errors (R404).
+  if (!still()) return interrupted();
   // Job rows (R31): legacy rows of this project are written into its journal now that its key is
   // here, and the rows are made to match the journal (rows hold no payload: persistent is fine, R30).
   try {
     out.errors.push(...(await upgradeLegacyJobs(db, root, keyRing)).errors);
+    if (!still()) return interrupted();
     await refreshJobRows(() => db, root, entry.rel, projectId, k);
   } catch (err) {
-    if (isLockedRefusal(err)) {
-      purgeProject(db, projectId); // locked meanwhile: as above (the job rows are not touched, R386 a)
-      return { indexed: 0, errors: [] };
-    }
+    if (isLockedRefusal(err)) return interrupted();
     out.errors.push({ folder: `${entry.rel}/${JOBS_FILE}`, message: err instanceof Error ? err.message : String(err) });
   }
-  if (!still()) {
-    purgeProject(db, projectId); // locked just after the last read (R435 e): as above
-    return { indexed: 0, errors: [] };
-  }
+  if (!still()) return interrupted();
   return out;
 }
 
@@ -183,9 +181,15 @@ export function createIndexSink(
         const location = i.rel && i.data ? { project: i.rel, projectId: i.data.project.id, folder: sf.source.folder } : undefined;
         const texts = ctx ? await readIndexTexts(ctx.root, sf, i.k, location, extractedText) : { extracted: extractedText };
         await handle.withLiveDb((db) => {
-          // A lock may have removed the key during the file reads or the wait for the swap.
-          const locked = ctx && i.data?.project.encryption.enabled && (!i.k || ctx.keyRing.get(i.k.keyId) !== i.k.key);
-          indexSource(db, full, texts.extracted, { protected: i.prot, withTemp: !locked, commentText: texts.comments });
+          // Recheck at publication. The running write may still have the key after a lock (R386 b).
+          let withTemp = true;
+          if (ctx && i.prot) {
+            const keyId = i.data?.project.encryption.keyId;
+            withTemp = !!keyId && ctx.keyRing.isPubliclyUnlocked(keyId);
+            // Even a manifest-only update would delete the newer unlock's TEMP row.
+            if (withTemp && (!i.k || ctx.keyRing.get(i.k.keyId) !== i.k.key)) return;
+          }
+          indexSource(db, full, texts.extracted, { protected: i.prot, withTemp, commentText: texts.comments });
         });
         await stamp(i);
       });

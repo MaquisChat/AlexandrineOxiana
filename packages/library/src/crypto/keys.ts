@@ -300,6 +300,11 @@ export class KeyRing {
     return this.keys.has(keyId) && !this.hidden(keyId);
   }
 
+  /** Whether reads outside any admitted write can use this key (R386 b). */
+  isPubliclyUnlocked(keyId: string): boolean {
+    return this.keys.has(keyId) && !this.locking.has(keyId);
+  }
+
   get size(): number {
     return this.keys.size;
   }
