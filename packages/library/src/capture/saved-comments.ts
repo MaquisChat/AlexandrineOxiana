@@ -110,19 +110,24 @@ function storedSize(bytes: number, encrypted: boolean) {
   return bytes + (encrypted ? HEADER_LEN + TAG_LEN * Math.max(1, Math.ceil(bytes / CHUNK_SIZE)) : 0);
 }
 
+async function verifyLocalParents(root: string, rel: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  let dir = root;
+  if (!(await lstat(dir)).isDirectory()) throw Error();
+  for (const part of posix.dirname(rel).split("/")) {
+    signal.throwIfAborted();
+    dir = join(dir, part);
+    if (!(await lstat(dir)).isDirectory()) throw Error();
+  }
+  signal.throwIfAborted();
+}
+
 async function readLocal(repo: Repo, projectId: string, rel: string, signal: AbortSignal, asset?: Asset) {
   const root = repoLibrary(repo).root;
   const path = absPath(root, rel);
   const encrypted = projectEncrypted(repo, projectId);
   return abandonable(signal, asset ? "open" : "metadata", path, async () => {
-    signal.throwIfAborted();
-    let dir = root;
-    if (!(await lstat(dir)).isDirectory()) throw Error();
-    for (const part of posix.dirname(rel).split("/")) {
-      signal.throwIfAborted();
-      dir = join(dir, part);
-      if (!(await lstat(dir)).isDirectory()) throw Error();
-    }
+    await verifyLocalParents(root, rel, signal);
     const seen = await lstat(path, { bigint: true });
     if (!seen.isFile() || seen.nlink !== 1n || seen.size > storedSize(MAX_BYTES, encrypted) ||
         (asset && seen.size !== BigInt(storedSize(asset.bytes, encrypted)))) throw Error();
@@ -173,12 +178,19 @@ function newest(assets: Asset[]) {
 }
 
 // A later disclosure check retains only the stamps, paths and original lifetime, never decrypted data.
-function recheckOriginal(signal: AbortSignal, recordPath: string, record: BigIntStats, path: string, file: BigIntStats) {
+function recheckOriginal(
+  signal: AbortSignal, root: string, recordPath: string, record: BigIntStats, rel: string, file: BigIntStats,
+) {
+  const path = absPath(root, rel);
   return async function stillCurrent(): Promise<boolean> {
     try {
       signal.throwIfAborted();
-      const same = await abandonable(signal, "stat", recordPath, async () =>
-        unchanged(file, await lstat(path, { bigint: true })) && unchanged(record, await lstat(recordPath, { bigint: true })));
+      const same = await abandonable(signal, "stat", recordPath, async () => {
+        // The original's parents include the record's folder. A moved directory linked
+        // back into the library would leave both file stamps unchanged.
+        await verifyLocalParents(root, rel, signal);
+        return unchanged(file, await lstat(path, { bigint: true })) && unchanged(record, await lstat(recordPath, { bigint: true }));
+      });
       return same && !signal.aborted;
     } catch {
       return false;
@@ -219,7 +231,7 @@ export async function readSavedComments(repo: Repo, projectId: string, sourceId:
       if (!Array.isArray(file.data)) throw Error();
       const comments = parseSavedComments(file.data);
       // A changed record could now name a different newest original. Refuse stale results.
-      const stillCurrent = recheckOriginal(signal, record.path, record.seen, file.path, file.seen);
+      const stillCurrent = recheckOriginal(signal, repoLibrary(repo).root, record.path, record.seen, asset.path, file.seen);
       if (!(await stillCurrent())) throw Error();
       if (pageFolders(repo, projectId, sourceId)?.folder !== folder) return;
       return { assetId: asset.id, capturedAt: asset.metadata!.capturedAt!, comments, identifiable: source.provenance.identifiable, stillCurrent };

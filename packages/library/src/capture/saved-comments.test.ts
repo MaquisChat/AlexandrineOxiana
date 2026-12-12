@@ -1,5 +1,5 @@
 import { link, readFile, rename, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { addSource, makeKit, makeProject, PASS, PSEUDO_GOV, scratchFile, type Kit } from "../export/test-kit.js";
 import { sourceTest } from "../fs/source-stop.js";
@@ -88,6 +88,28 @@ describe("local saved comments", () => {
     await rename(path, other);
     await (kind === "hard" ? link : symlink)(other, path);
     expect(await read()).toEqual(damaged);
+  });
+
+  it.each(["initial", "later"])("rejects a symlink to the moved original directory at the %s check", async (when) => {
+    const { read, path } = await setup();
+    const dir = dirname(path), outside = join(kit.tmp, "outside");
+    let swapped = false;
+    async function swap() {
+      await rename(dir, outside);
+      await symlink(outside, dir, "dir");
+      swapped = true;
+    }
+    if (when === "initial") {
+      sourceTest.before = async (step) => { if (step === "stat" && !swapped) await swap(); };
+      const result = await read();
+      expect(swapped).toBe(true);
+      expect(result).toEqual(damaged);
+    } else {
+      const result = await read();
+      if (!result || "unreadable" in result) throw Error("expected readable comments");
+      await swap();
+      expect(await result.stillCurrent()).toBe(false);
+    }
   });
 
   it.each(["lock", "close", "stop"])("drops an outstanding read on %s", async (action) => {
