@@ -38,6 +38,7 @@ import type {
 import { ApiError, badRequest, notFound } from "../errors.js";
 import { bodyAs, bodyOf, intParam, optStr, paramsOf, projectParam, queryOf, str, strArray, type Ctx, type Obj } from "./util.js";
 import { isLocalAbsolutePath } from "./local-path.js";
+import { registerPageText } from "./page-text.js";
 
 /** FR-783: a drop's id, made by the page (R735 5: 16 random bytes as hex fit it). */
 const ATTACH_ID = /^[A-Za-z0-9-]{8,64}$/;
@@ -170,6 +171,7 @@ async function sourceOf(ctx: Ctx, projectId: string, sid: string): Promise<Sourc
 }
 
 export function registerSources(app: FastifyInstance, ctx: Ctx): void {
+  registerPageText(app, ctx);
   const { state } = ctx;
 
   app.get("/projects/:id/sources", async (req) => {
