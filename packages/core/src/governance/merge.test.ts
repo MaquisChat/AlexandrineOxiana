@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { effectivePolicy } from "./merge.js";
+import { effectivePolicy, loosenedControls } from "./merge.js";
 import { parseGovernance, parseGovernanceWithWarnings, GovernanceParseError, ACQUIRE_METHODS, DEFAULT_GOVERNANCE, PUBLIC_METADATA_SERVICES } from "./schema.js";
 
 const cfg = (yaml: string) => parseGovernance(yaml);
@@ -33,6 +33,15 @@ describe("parseGovernance", () => {
   it("accepts a declared vendor", () => {
     const c = cfg("vendors: [{ id: deepl, dpa: true }]\nprocessing: { translation: [local, deepl] }");
     expect(c.processing.translation).toEqual(["local", "deepl"]);
+  });
+  it("treats page_fetch as a capture loosening only when explicitly added", () => {
+    const before = effectivePolicy(cfg("captureMethods: [browser_capture]")).policy;
+    const after = effectivePolicy(cfg("captureMethods: [browser_capture, page_fetch]")).policy;
+    expect(before.captureMethods).toEqual(["browser_capture"]);
+    expect(after.captureMethods).toEqual(["browser_capture", "page_fetch"]);
+    expect(loosenedControls(before, after)).toEqual(["captureMethods"]);
+    expect(loosenedControls(after, before)).toEqual([]);
+    expect(() => cfg("acquireMethods: [page_fetch]")).toThrow(/page_fetch is a capture method/);
   });
   it("rejects capture methods outside the provenance enum", () => {
     expect(() => cfg("captureMethods: [carrier_pigeon]")).toThrow(/captureMethods/);

@@ -32,7 +32,7 @@ export type AcquireMethod = (typeof ACQUIRE_METHODS)[number];
 
 const CAPTURE_METHOD_NAMES = [
   "official_api", "browser_capture", "downloader", "manual_upload",
-  "zotero_import", "device_import", "refman_import", "calibre_import",
+  "zotero_import", "device_import", "refman_import", "calibre_import", "page_fetch",
 ] as const;
 
 /** Immutable after creation (enforced in the repository layer). */
