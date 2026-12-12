@@ -4504,4 +4504,14 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (2) Stage 2 Task 4 for ordinary previously saved pages is in progress and awaits acceptance. Preserve existing metadata fields, including empty fields, and record page declarations as evidence for the corresponding fields. Otherwise the press could undo a researcher's choice to clear a field. Retain existing social handling. This round introduced no new screen wording. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md)
 
-Next ruling R1044. Next list number FR-901.
+## R1044 — Stage 2 Task 4 ordinary saved pages pass local acceptance (12 December 2026 UTC)
+
+(1) Task 4 is joined and pushed to `held/p2s2-t4` at `4299616e92894ac7af0ce23e987554a245917928`. For ordinary previously saved web pages, preserve researcher fields, including empty values, and append available title, author, date and site declarations as field evidence. Use one governed, atomic `asset.derive` change per eligible page with eligibility and original identity rechecked before writing. Preserve the original and keep encrypted material sealed on disk. The job works offline from local snapshots and skips social posts and pages with ambiguous originals or multiple HTML snapshots.
+
+(2) The full process used tests first, three adversarial reviews with planted faults, independent fixes and second looks. The reviewed fixes cover concurrent capture or retyping, locking during a write, a swapped snapshot, stale GET counts, late unlock events and reconnects. The completion notice N11 is retained. The coordinator passed `pnpm -r typecheck`, 179 focused tests (57 library, 17 service and 105 UI), and both saved-page Chromium scenarios. For Task 8 step 1.3, the test planted an older page while the service was stopped and reopened the library before the press. The active result count rose from 0 to 1, and the stored record held the researcher edits and four field declarations.
+
+(3) Hosted CI #483 is pending on the Task 4 join. CI #482 for FR-899 is also running. No new build or change to `main`. FR-901 records the known count-read scaling limit under R602. [CI #483](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48923214661) · [CI #482](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48921998406) · [FR-901](../review/final-review/final-review-list.md#fr-901--the-saved-pages-button-can-be-absent-when-the-count-read-times-out)
+
+(4) Next are A(b) isolation of social-post text and fields from threads and Tasks 5–7 for saved comments under C(a) and D(b). Platform-comments arrays can share a capture time, so avoid choosing by file order. Keep commenter names out of search. Require explicit opt-in for previously saved videos and retain that permission across rebuild, restart and unlock without rewriting original files. The control needs an approved label. Revise N19 because the old promise that all comments are searchable is inaccurate. Choices have been sent to the owner and await a reply. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md)
+
+Next ruling R1045. Next list number FR-902.

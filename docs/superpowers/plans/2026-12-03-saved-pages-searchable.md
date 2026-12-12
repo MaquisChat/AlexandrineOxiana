@@ -32,7 +32,7 @@
 1. **An encrypted project's page or comment text left readable.** Pinned in Task 2 (`an encrypted project's page text: sealed on disk, no plain file under .tmp at any point, none in library.sqlite, -wal or -shm`) and Task 6 (`a locked project's comment text is in no index file and gone from TEMP`).
 2. **A commenter's name shown or indexed where it must not be.** Pinned in Task 5 (`a pseudonymizing project: the answer holds Commenter 1 and 2, never a handle or author id`) and Task 6 (`no commenter's name is in the index, in any project`).
 3. **A saved page's script or markup reaching the screen or running.** Pinned in Task 2 (`no script of the page runs and nothing is fetched while its text is made`) and Task 5 (`a comment's markup is shown as text: no img element, the characters visible`).
-4. **The one press changing or re-capturing a source.** Pinned in Task 4 (`the press adds one page-text asset per page and changes nothing else; no worker job, no network`).
+4. **The one press overwriting researcher edits or using a different original.** Task 4 preserves existing field values, appends declarations as evidence and adds text derived from the verified local original in one governed change (R1044).
 5. **A page stored on the wrong legal basis.** Pinned in Task 1 (`web-page default first, social-media borrowed only without one, a social post never takes the web-page basis, refused and audited when neither and one is required`).
 
 ## What reuses what
@@ -186,7 +186,9 @@ it("sourceName({source:{kind:\"page-dom\",provider:\"page-declared\"}}) is N7; t
 
 ### Task 4: "Make saved pages searchable"
 
-**Owner decision B(b), recorded in R1040 and confirmed with N9 approval in R1042 (12 December 2026 UTC).** For previously saved pages, the press makes the text searchable and records the page-declared title, author, date and site with evidence. Preserve researcher edits. Inference must never overwrite those values. This decision supersedes the text-only Task 4 draft below, including its review criterion and test expectations. Task 4 remains unbuilt and its design is pending.
+**Built and locally accepted for ordinary previously saved web pages (R1044, 12 December 2026 UTC).** Join `4299616e` is pushed to `held/p2s2-t4` and CI #483 is pending. Under owner decision B(b), N9 approval in R1042 and the field handling rule in R1043, the press preserves researcher fields including empty values. It appends available title, author, date and site declarations as field evidence. One governed, atomic `asset.derive` change uses the local original, rechecks eligibility and original identity before writing and keeps encrypted material sealed on disk. Pages with ambiguous originals or multiple HTML snapshots are skipped. Social posts are skipped pending A(b) isolation under R1040. [CI #483](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48923214661)
+
+This implementation supersedes the historical text-only draft below, including its interfaces and test expectations. The count-read scale limit is recorded in FR-901. [FR-901](../../review/final-review/final-review-list.md#fr-901--the-saved-pages-button-can-be-absent-when-the-count-read-times-out)
 
 **Process:** FULL (R825): one press writes into many existing sources, encrypted projects included; a fault here damages a library.
 
@@ -339,6 +341,8 @@ it("the three index notices read N26, N27 and N28", …)
 ---
 
 ### Task 8: A browser scenario and the owner's checks
+
+**Status (12 December 2026 UTC).** Both saved-page Chromium scenarios passed. Steps 1.1 and 1.2 were accepted in R1041. For step 1.3, the test planted an older page while the service was stopped and reopened the library before the press. The active search count rose from 0 to 1, N11 appeared, and the stored record held the researcher edits and all four field declarations (R1044). Step 1.4 and the owner's checks remain pending. Saved-comment work under R1040 requires the explicit D(b) opt-in label and revised N19 wording. The drafted N19 promise that all comments are searchable needs revision. Choices have been sent to the owner and await a reply.
 
 **Process:** routine (R825): a test and a list.
 
