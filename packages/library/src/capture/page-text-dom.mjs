@@ -69,13 +69,32 @@ function clean(s) {
     .trim();
 }
 
-/**
- * Readability's article text of `html`, or null when there is no article of at least `minChars` characters (the caller
- * then takes the whole page's text). At most `maxChars` characters, never cut inside a character.
- */
-export function articleText(html, { minChars, maxChars }) {
+// The worker cannot import the application. Refuse declarations on the platform
+// domains in core/capture/platforms.ts, including subdomains and a DNS root dot.
+// Check every declaration before Readability mutates the document.
+function declaresSocialPage(doc) {
+  const origin = "https://example.invalid/";
+  const base = URL.parse(doc.querySelector("base[href]")?.getAttribute("href")?.trim() || "", origin) ?? origin;
+  for (const node of doc.querySelectorAll("link[rel][href], meta[content]")) {
+    const tokens = (name) => node.getAttribute(name)?.toLowerCase().split(/\s+/);
+    const canonical = node.localName === "link";
+    if (canonical ? !tokens("rel").includes("canonical")
+      : !tokens("name")?.includes("og:url") && !tokens("property")?.includes("og:url")) continue;
+    const value = node.getAttribute(canonical ? "href" : "content").trim();
+    const address = URL.parse(value, base) ?? URL.parse(value, origin);
+    if (address && /(?:^|\.)(?:instagram\.com|tiktok\.com|youtube\.com|youtube-nocookie\.com|youtu\.be)\.?$/i.test(address.hostname)) return true;
+  }
+  return false;
+}
+
+/** Undefined forbids any generic extraction. Null permits whole-page text.
+ * A retry skips Readability and needs a DOM only for possible declarations. */
+export function articleText(html, { minChars, maxChars, wholeOnly = false }) {
+  if (wholeOnly && !/<(?:link|meta)\b/i.test(html)) return null;
   const dom = savedPageDom(html);
   try {
+    if (declaresSocialPage(dom.window.document)) return undefined;
+    if (wholeOnly) return null;
     const article = new Readability(dom.window.document, { charThreshold: minChars, serializer: (el) => el }).parse();
     if (!article || !article.content || typeof article.content !== "object") return null;
     const text = cut(blockText(article.content, maxChars), maxChars);

@@ -14,8 +14,9 @@ parentPort.once("message", (m) => {
     if (m.mode === "social-post") {
       reply = { ok: true, text: socialPostText(html, m.postId, m.maxChars), method: "social-post" };
     } else if (m.mode === "article" || m.mode === "whole") {
-      const article = m.mode === "article" ? articleText(html, { minChars: m.minChars, maxChars: m.maxChars }) : null;
-      if (article !== null) reply = { ok: true, text: article, method: "readability" };
+      const article = articleText(html, { minChars: m.minChars, maxChars: m.maxChars, wholeOnly: m.mode === "whole" });
+      if (article === undefined) reply = { ok: true, text: null, method: "whole-page" };
+      else if (article !== null) reply = { ok: true, text: article, method: "readability" };
       else {
         const whole = cut(markupToText(html, m.maxChars), m.maxChars);
         reply = { ok: true, text: whole || null, method: "whole-page" };

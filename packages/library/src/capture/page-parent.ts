@@ -22,9 +22,9 @@ export function socialIdentity({ source }: PageRecord) {
   }
 }
 
-function socialAddress(url: string | undefined): boolean {
-  if (!url || !URL.canParse(url)) return false;
-  const address = new URL(url);
+export function socialAddress(url: string | undefined): boolean {
+  if (!url || !URL.canParse(url, "https://example.invalid/")) return false;
+  const address = new URL(url, "https://example.invalid/");
   address.hostname = address.hostname.replace(/\.$/, "");
   return classifyUrl(address.href).platform !== "other";
 }
@@ -33,6 +33,8 @@ function socialAddress(url: string | undefined): boolean {
 export function pageTextApplies(sf: PageRecord): boolean {
   const { type, provenance, identifiers } = sf.source;
   if (type === "social-post") return !!socialIdentity(sf);
+  const snapshot = provenance.platformSnapshot;
+  if (snapshot && typeof snapshot === "object" && "genericPageText" in snapshot && snapshot.genericPageText === false) return false;
   return type === "webpage" && provenance.captureMethod === "browser_capture" &&
     !identifiers?.platformPostId && (!identifiers?.platform || identifiers.platform === "other") &&
     !socialAddress(provenance.originalUrl) && !socialAddress(identifiers?.url);

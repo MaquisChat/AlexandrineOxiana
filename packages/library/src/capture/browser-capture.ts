@@ -34,7 +34,7 @@ import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
 import type { DerivedTextInput } from "../repo/assets.js";
 import { PAGE_TEXT_KIND, type PageText, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
-import { instagramPermalink, socialIdentity } from "./page-parent.js";
+import { instagramPermalink, socialAddress, socialIdentity } from "./page-parent.js";
 import { classifyUrl } from "./platforms.js";
 import { stripSnapshot } from "./snapshot.js";
 import type { CaptureOutcome, LinkCapture } from "./link-capture.js";
@@ -233,6 +233,10 @@ async function storeBrowserPage(
     normalized.hostname = url.hostname.slice(0, -1);
     c.platform = classifyUrl(normalized.href).platform;
   }
+  // Extension identity can veto generic extraction, never authorize a post or
+  // change the platform used for governance. Persist only the veto for backfill.
+  const conflict = c.platform === "other" && (!!ex.postId || socialAddress(ex.canonicalUrl) ||
+    /^(instagram|tiktok|youtube)$/i.test(ex.platform ?? "") || /^(post|reel|carousel|story-highlight)$/i.test(ex.kind ?? ""));
   let html: string | undefined;
   let htmlNote: string | undefined;
   if (v.html !== undefined) {
@@ -304,7 +308,7 @@ async function storeBrowserPage(
           stop.throwIfAborted();
         }
         // Later attachments have no standalone provenance hash. Never authorize post text from them.
-        if (html && attached && c.platform === "other") startCaptureText(repo, projectId, sourceId, html, stop, { attached });
+        if (html && attached && c.platform === "other" && !conflict) startCaptureText(repo, projectId, sourceId, html, stop, { attached });
         return { sourceId, status: "merged", download, ...(htmlNote ? { htmlNote } : {}) };
       }
     }
@@ -339,6 +343,7 @@ async function storeBrowserPage(
       capturedAt: at,
       // Never the address as given (R391 f).
       originalUrl: c.canonicalUrl || cleanAddress(url.href),
+      ...(conflict ? { platformSnapshot: { genericPageText: false } } : {}),
       // Classification can erase a suffix such as /liked_by/. Retain the refusal, never the raw address.
       ...(c.platform === "instagram" && c.kind === "post" && v.permalink !== c.postId
         ? { platformSnapshot: { instagramPermalink: false } } : {}),

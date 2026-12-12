@@ -8,7 +8,7 @@ import { pauseBetweenSourceFilesForTests } from "../repo/sources.js";
 import { captureBrowserPage } from "./browser-capture.js";
 import type { LinkCapture } from "./link-capture.js";
 import { addPageText, pagesWithoutText } from "./page-text-backfill.js";
-import { pageTextIdle } from "./page-text.js";
+import { PAGE_TEXT_TIMEOUT_MS, pageTextIdle, pageTextOf, pageTextTuning } from "./page-text.js";
 
 const GOV = DEID_GOV.replace("downloader]", "downloader, browser_capture]");
 const url = "https://www.instagram.com/p/C0FAKEPOST1/";
@@ -29,13 +29,13 @@ afterEach(async () => {
   await kit.close();
 });
 
-async function older(projectId: string, originalUrl = url) {
+async function older(projectId: string, originalUrl: string | null = url) {
   const path = await scratchFile(kit, "snapshot.html", html);
   return kit.repo.createSource(projectId, {
     projectIds: [projectId], type: "social-post", title: { variants: [{ lang: "und", kind: "original", value: "Edited" }] },
     creators: [], identifiers, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
   }, [{ path, role: "original", handling: "copy", kind: "html-snapshot", ext: "html", mime: "text/html" }], {
-    provenance: { captureMethod: "browser_capture", capturedAt: kit.clock.now.toISOString(), originalUrl,
+    provenance: { captureMethod: "browser_capture", capturedAt: kit.clock.now.toISOString(), ...(originalUrl ? { originalUrl } : {}),
       tool: { name: "ao-browser-extension", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: true },
   });
 }
@@ -169,4 +169,56 @@ it("refuses an older attachment lacking a provenance digest and a second live sn
     label: "Second", fromPath: await scratchFile(kit, "second.html", html), kind: "html-snapshot", ext: "html",
   });
   expect(await addPageText(kit.repo, p.id, source.id)).toBe("gone");
+});
+
+it("a post without an original URL must not become whole-page text after retyping", async () => {
+  const p = await makeProject(kit, GOV);
+  const sf = await older(p.id, null);
+  await kit.repo.updateSource(p.id, sf.source.id, { type: "webpage", identifiers: {} });
+  await addPageText(kit.repo, p.id, sf.source.id);
+  expect((await kit.repo.getSource(p.id, sf.source.id)).assets.map((a) => a.kind)).toEqual(["html-snapshot"]);
+});
+
+it("a conflicting request URL cannot turn a standalone Instagram fixture into whole-page text", async () => {
+  const p = await makeProject(kit, GOV);
+  const { sourceId } = await captureBrowserPage(kit.repo, p.id, {
+    ...input, url: "https://example.invalid/",
+    extracted: { platform: "instagram", kind: "post", canonicalUrl: url, postId: identifiers.platformPostId },
+  });
+  await pageTextIdle(kit.repo);
+  expect((await kit.repo.getSource(p.id, sourceId)).assets.map((a) => a.kind)).toEqual(["html-snapshot"]);
+});
+
+it.each([
+  { platform: " INSTAGRAM " },
+  { canonicalUrl: "https://www.instagram.com./p/post/?token=private" },
+  { postId: "post" },
+])("retains only a refusal for a transported post identity %j without HTML declarations", async (extracted) => {
+  const p = await makeProject(kit, GOV);
+  const { sourceId } = await captureBrowserPage(kit.repo, p.id, {
+    ...input, url: "https://example.invalid/", html: "<p>Private reply</p>", extracted,
+  });
+  await pageTextIdle(kit.repo);
+  const sf = await kit.repo.getSource(p.id, sourceId);
+  expect(sf.assets.map((a) => a.kind)).toEqual(["html-snapshot"]);
+  expect(JSON.stringify(sf.source.provenance)).not.toContain("token=private");
+  expect(await addPageText(kit.repo, p.id, sourceId)).toBe("gone");
+});
+
+const article = `<article><p>${"A paragraph of ordinary words, with a reply. ".repeat(40)}</p></article>`;
+it.each([false, true])("checks declared identities before generic extraction (force whole retry %s)", async (retry) => {
+  if (retry) pageTextTuning.timeoutMs = 1;
+  try {
+    const ordinary = `<link rel="canonical" href="https://instagram.com.example.org/">
+      <meta property="og:image" content="${url}"><!-- <meta name="og:url" content="${url}"> -->
+      <a href="${url}">Post</a>${article}`;
+    expect((await pageTextOf(ordinary))?.method).toBe(retry ? "whole-page" : "readability");
+    for (const markup of [
+      '<LINK REL="alternate Canoni&#99;al " HREF=" //WWW.Instagr&#97;m.com./p/one/ ">',
+      '<meta property=" OG&#58;URL " content=" https://vm.tiktok.com./one ">',
+      '<base href="https://youtube.com/"><meta NAME="og:url" content="/watch?v=one">',
+    ]) expect.soft(await pageTextOf(markup + article)).toBeUndefined();
+  } finally {
+    pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
+  }
 });
