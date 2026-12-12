@@ -4494,4 +4494,8 @@ Mac #45 passed on application SHA `39a41016`, matching `84aefce3` except for the
 
 (5) The remaining work is recorded in R1040. The owner’s N9 wording choice has been requested and is pending. Implementation of revised copy awaits approval. Proposed wording A (recommended) is “The app makes the text of saved pages searchable. It also records any title, author, date and site the pages provide. Your edits are kept.” Proposed wording B is “The app adds saved pages to search and records their details without replacing your edits.” [CI #480](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48895768518)
 
-Next ruling R1042. Next list number FR-901.
+## R1042 — Replacement N9 approved for previously saved pages (12 December 2026 UTC)
+
+The owner chose option A for N9. “The app makes the text of saved pages searchable. It also records any title, author, date and site the pages provide. Your edits are kept.” B(b) and R1040 supersede the old text-only Task 4 draft for previously saved pages. The press is to record declared details with evidence and preserve researcher edits. Inference must never overwrite those values. Task 4 remains unbuilt, and the CI #480 findings recorded in the current plan remain open. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md) · [Current plan](../PLAN.md)
+
+Next ruling R1043. Next list number FR-901.

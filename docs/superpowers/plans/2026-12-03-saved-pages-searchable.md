@@ -186,6 +186,8 @@ it("sourceName({source:{kind:\"page-dom\",provider:\"page-declared\"}}) is N7; t
 
 ### Task 4: "Make saved pages searchable"
 
+**Owner decision B(b), recorded in R1040 and confirmed with N9 approval in R1042 (12 December 2026 UTC).** For previously saved pages, the press makes the text searchable and records the page-declared title, author, date and site with evidence. Preserve researcher edits. Inference must never overwrite those values. This decision supersedes the text-only Task 4 draft below, including its review criterion and test expectations. Task 4 remains unbuilt and its design is pending.
+
 **Process:** FULL (R825): one press writes into many existing sources, encrypted projects included; a fault here damages a library.
 
 **Files:**
@@ -377,7 +379,7 @@ it("the three index notices read N26, N27 and N28", …)
 
 **Library screen, the press**
 - N8: "1 page saved with the browser extension is not searchable yet." / "{n} pages saved with the browser extension are not searchable yet."
-- N9: "The app reads each saved page and adds its text to the search. Nothing else in the pages is changed."
+- N9 for previously saved pages, approved by the owner on 12 December 2026 UTC (R1042): "The app makes the text of saved pages searchable. It also records any title, author, date and site the pages provide. Your edits are kept."
 - N10 button and progress: "Make saved pages searchable"; progress label "Saved pages progress"; while running: "Reading the saved pages' text."
 - N11: "Finished: 1 page made searchable." / "Finished: {n} pages made searchable." with, when some failed, ", {m} could not be read." in place of the full stop.
 - N12: "Stopped before the end, because the project was locked or the library closed. Press “Make saved pages searchable” again to go on with the pages left."
