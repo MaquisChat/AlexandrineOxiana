@@ -118,8 +118,9 @@ export function socialPostText(html, postId, maxChars) {
     const canonical = only(doc, 'link[rel~="canonical" i]');
     if (!canonical || canonical.parentElement !== doc.head || !matchesUrl(canonical.getAttribute("href"))) return null;
     if (doc.querySelector("base[href]")) return null;
-    for (const meta of doc.querySelectorAll('meta[property="og:url" i], meta[name="og:url" i]')) {
-      if (!matchesUrl(meta.getAttribute("content"))) return null;
+    for (const meta of doc.querySelectorAll("meta[property], meta[name]")) {
+      const isUrl = ["property", "name"].some((key) => meta.getAttribute(key)?.trim().toLowerCase() === "og:url");
+      if (isUrl && !matchesUrl(meta.getAttribute("content"))) return null;
     }
 
     const main = only(doc, "main");
@@ -127,24 +128,54 @@ export function socialPostText(html, postId, maxChars) {
     if (!main || main.parentElement !== doc.body || !article || article.parentElement !== main) return null;
     const time = only(article, "time");
     if (!time?.getAttribute("datetime")?.trim() || only(article, ":scope > div > a[href]") !== time.parentElement) return null;
-    const href = time.parentElement.getAttribute("href");
+    const permalink = time.parentElement;
+    const href = permalink.getAttribute("href");
     if (!matchesPath(href) && !matchesUrl(href)) return null;
+
+    // The only other links in the fixture are the profile and this post's likes.
+    for (const link of article.querySelectorAll("[href]")) {
+      if (link === permalink) continue;
+      const target = link.getAttribute("href");
+      if (link.matches("article > header > a:not([rel])") && /^\/[a-zA-Z0-9_.]+\/$/.test(target)) continue;
+      if (link.matches("article > section > span > a:not([rel])") && target === path + "/liked_by/") continue;
+      return null;
+    }
 
     const list = only(article, "ul");
     const heading = only(article, "h1");
-    if (!list?.matches("ul._a9z6") || list.parentElement !== article || !heading?.matches("h1._ap3a")) return null;
+    if (!list?.matches("ul._a9z6") || list.parentElement !== article || !heading) return null;
+    if (!["_ap3a", "_ap3a _aaco _aacu"].includes(heading.className)) return null;
     const first = list.firstElementChild;
     const wrapper = heading.parentElement;
     if (!first?.matches("li") || !wrapper.matches("div._a9zr") || wrapper.parentElement !== first) return null;
     if (!soleContent(first, wrapper) || !soleContent(wrapper, heading)) return null;
-    const checked = new Set();
-    for (const node of [heading, time]) {
-      for (let el = node; el && !checked.has(el); el = el.parentElement) {
-        checked.add(el);
-        if (el.matches("[hidden], [inert], [aria-hidden], [style]")) return null;
-        const css = dom.window.getComputedStyle(el);
-        if (css.display === "none" || css.visibility === "hidden" || css.visibility === "collapse" || css.opacity === "0") return null;
+    for (const child of list.childNodes) {
+      if (child.nodeName !== "LI" && !(child.nodeType === 3 && !child.data.trim())) return null;
+    }
+
+    // Both paths are direct children at every step. Accept only observed attributes,
+    // so comment or author semantics anywhere on either path invalidate the match.
+    // true allows variable timestamp text.
+    const evidence = [
+      [doc.documentElement, { lang: "en" }],
+      [doc.body, {}],
+      [main, { role: "main" }],
+      [article, { class: "x1iyjqo2" }],
+      [list, { class: "_a9z6" }],
+      [first, { class: "_a9zj" }],
+      [wrapper, { class: "_a9zr" }],
+      [heading, { class: heading.className, dir: "auto" }],
+      [permalink.parentElement, { class: "x1lkfr7t" }],
+      [permalink, { class: "x1i10hfl", href }],
+      [time, { class: "x1p4m5qa", datetime: true, title: true }],
+    ];
+    for (const [el, allowed] of evidence) {
+      for (const { name, value } of el.attributes) {
+        const expected = allowed[name];
+        if (expected !== true && value !== expected) return null;
       }
+      const css = dom.window.getComputedStyle(el);
+      if (css.display === "none" || css.visibility === "hidden" || css.visibility === "collapse" || css.opacity === "0") return null;
     }
     for (const child of heading.childNodes) {
       if (child.nodeType !== 3 && !(child.nodeName === "BR" && !child.attributes.length)) return null;

@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import { sourceResolver, useResolverForTests } from "../resources.js";
 import { stripHtmlSnapshot } from "./browser-capture.js";
+import { stripHtml } from "./html-strip.mjs";
 import { socialPostText } from "./page-text-dom.mjs";
 import { PAGE_TEXT_TIMEOUT_MS, pageTextStats, pageTextTuning, socialPostTextOf } from "./page-text.js";
 
@@ -69,6 +70,24 @@ describe("socialPostTextOf", () => {
 });
 
 describe("Instagram caption evidence", () => {
+  it.each([
+    ["first item marked as comment", "<li>", '<li role="comment">'],
+    ["comment microdata", "<li>", '<li itemscope itemtype="https://schema.org/Comment">'],
+    ["author heading", "<h1", '<h1 itemprop="author"'],
+    ["reply class", "_a9zr", "_a9zr reply"],
+    ["reply label", "<article", '<article aria-label="Replies"'],
+    ["unmarked text before first item", caption, "Original caption" + caption],
+    ["unmarked text after first item", caption, caption + "Other caption"],
+    ["unmarked element after first item", caption, caption + "<span>Other caption</span>"],
+    ["conflicting bookmark", list, '<header><a rel="bookmark" href="/p/Bb/">other</a></header>' + list],
+    ["conflicting absolute link", list, '<header><a href="https://www.instagram.com/p/Bb/">other</a></header>' + list],
+    ["padded og:url", canonical, canonical + '<meta property="og:url " content="https://instagram.com/p/Bb/">'],
+    ["padded name", canonical, canonical + '<meta name=" OG:URL" content="https://instagram.com/p/Bb/">'],
+    ["case change in local permalink", stamp, stamp.replace(path, path.toLowerCase())],
+  ])("rejects %s after snapshot stripping", (_, from, to) => {
+    expect(socialPostText(stripHtml(page.replace(from, to)), id, 500)).toBeNull();
+  });
+
   it.each([
     ["missing canonical", canonical, ""],
     ["duplicate canonical", canonical, canonical + canonical],
