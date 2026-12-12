@@ -4640,4 +4640,12 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (3) The two changes are integrated at `19666e1c` on the pushed `held/p2s3-page-render`, based on `8c65f64a`. The coordinator passed 34 joined tests, including the opt-in large PNG case, and library typecheck. CI #493 and #494 passed Desktop. CI #496 was requested and full CI #493–496 results are pending. The driver, navigation, run budget and SSRF checks are in progress. Address entry, project storage and acceptance remain open. Task 2 remains separate at `fa2ee6a6`. Mac #46 applies to `6b91374d` and the fixed-address trial. R915 requires full verification before a numbered build request. [CI #496](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992597322)
 
-Next ruling R1060. Next list number FR-902.
+## R1060 — Owner approves partial capture wording and temporary copy notice placement (12 December 2026, 15:46 UTC)
+
+(1) For incomplete captures, list only the parts actually persisted using “Picture saved.” “PDF saved.” “Page HTML saved.” If none could be kept, show “The page was not saved. No part of it could be kept.”
+
+(2) The owner approved the notice “While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.” For encrypted projects it appears “Beside the running job and in Governance”. This clarifies the notice placement for decision 38. Storage and screen work remain pending. [Owner's answers](../review/owner-answers-2026-12-08.md#d-supplement--12-december-2026-1546-utc)
+
+(3) The capture driver is in full review. The latest published head is `19666e1c` on `held/p2s3-page-render`. Desktop passed in CI #493–496 and the full results are pending. [CI #496](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992597322)
+
+Next ruling R1061. Next list number FR-902.

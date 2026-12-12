@@ -80,3 +80,15 @@ Not answered (22): start-2, start-3, b24-1, b24-2, b24-3, b24-4, b24-5, b25-1, b
 - "Build request 26": CI run 382 green; "Desktop (macOS)" run 38 green, 24 min 38 s (commit 57d2977).
 - "Build request 25": "Desktop (macOS)" run 37 red after 15 min 11 s; CI run 373 red after 34 min (commit ae8e00d).
 - "Build request 24": "Desktop (macOS)" run 36 red after 15 min 10 s; CI run 367 green (commit e7e6153).
+
+## D. Supplement — 12 December 2026, 15:46 UTC
+
+For an incomplete page capture, the owner selected the following wording. List only the parts actually saved.
+
+> List each part that was saved, using “Picture saved.” “PDF saved.” “Page HTML saved.” If none could be kept, show “The page was not saved. No part of it could be kept.”
+
+The second question clarified decision 38.
+
+> For encrypted projects, where should this notice appear? “While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.”
+
+The owner chose “Beside the running job and in Governance”. Storage and screen work remain pending. [R1060](../handoff/LEDGER.md#r1060--owner-approves-partial-capture-wording-and-temporary-copy-notice-placement-12-december-2026-1546-utc)
