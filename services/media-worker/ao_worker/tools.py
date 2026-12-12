@@ -246,14 +246,73 @@ def _browser_version(c: Component, exe: Path) -> str | None:
 
 def _browser_path_ok(path: Path, *, directory: bool = False) -> bool:
     info = path.lstat()
-    regular = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    regular = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
     return regular and info.st_uid == os.getuid() and not info.st_mode & 0o022
+
+
+def _browser_parents_ok(path: Path) -> bool:
+    """Walk from the filesystem root, stopping before traversing any untrusted directory."""
+    if path.anchor != "/" or ".." in path.parts or path == Path("/"):
+        return False
+    owners = {os.getuid(), Path("/").lstat().st_uid}
+    for parent in reversed(path.parents):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            return True  # The remaining directories will be created privately.
+        if (sys.platform == "darwin" and parent in (Path("/var"), Path("/tmp"))
+                and info.st_uid == 0 and stat.S_ISLNK(info.st_mode)
+                and parent.readlink() == Path("private") / parent.name):
+            continue
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners:
+            return False
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            return False
+    return True
+
+
+def _browser_marker_version(c: Component, folder: Path) -> str | None:
+    path = folder / MARKER
+    if not _browser_path_ok(path):
+        return None
+    # Never follow a substituted link or block on a FIFO.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            return None
+        try:
+            marker = json.loads(stream.read(4096).decode("utf-8"))
+        except (ValueError, RecursionError):
+            return None
+    version = marker.get("version") if isinstance(marker, dict) and marker.get("component") == c.id else None
+    return version if isinstance(version, str) and re.fullmatch(r"[0-9]+(?:[.][0-9]+){3}", version) else None
+
+
+def _check_browser_destination(c: Component, root: Path) -> bool:
+    """Return whether an owned install exists. Refuse to replace an unrelated folder."""
+    if not _browser_parents_ok(root):
+        raise PermissionError()
+    for path in (root, root / c.folder):
+        try:
+            if not _browser_path_ok(path, directory=True):
+                raise PermissionError()
+        except FileNotFoundError:
+            return False
+    if not _browser_marker_version(c, root / c.folder):
+        raise PermissionError()
+    return True
 
 
 def _browser_status(c: Component, managed: Path | None, staged: bool) -> Status:
     override = os.environ.get("AO_PAGE_BROWSER_BIN")
-    if override and not staged:
-        return Status(True, Path(override).is_file() and os.access(override, os.X_OK), "override")
+    if override is not None and not staged:
+        path = Path(override)
+        try:
+            usable = (str(path) == override and _browser_parents_ok(path)
+                      and _browser_path_ok(path) and os.access(path, os.X_OK))
+        except OSError:
+            usable = False
+        return Status(True, usable, "override")
     if managed is None:
         return Status()
     downloads = downloads_for(c)
@@ -263,24 +322,18 @@ def _browser_status(c: Component, managed: Path | None, staged: bool) -> Status:
     unusable = Status(True, False, "managed")
     try:
         # A catalogue lookup must never start a program from a potentially changed tools drive.
+        if not _browser_parents_ok(managed.parent):
+            return unusable
         for directory in (managed.parent, managed, exe.parent.parent, exe.parent):
             if not _browser_path_ok(directory, directory=True):
                 return unusable
-        path = managed / MARKER
-        if not _browser_path_ok(path) or not _browser_path_ok(managed / "files.json") or not _browser_path_ok(exe):
+        if not _browser_path_ok(managed / "files.json") or not _browser_path_ok(exe):
+            return unusable
+        version = _browser_marker_version(c, managed)
+        if not version:
             return unusable
         if staged:
             version = _browser_version(c, exe)
-        else:
-            # A drive swap after lstat must not make the catalogue follow a link or block on a FIFO.
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_size > 1024:
-                    return unusable
-                marker = json.loads(stream.read(1024))
-            version = marker.get("version") if isinstance(marker, dict) and marker.get("component") == c.id else None
-            if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
-                return unusable
     except (OSError, ValueError):
         return unusable
     usable = version == c.version and os.access(exe, os.X_OK)
@@ -575,9 +628,13 @@ def install_component(c: Component, progress: Progress, cancelled: Callable[[], 
     root = root_of(c)
     with _lock(c.id):
         try:
+            if c.id == "page-browser":
+                _check_browser_destination(c, root)
             root.mkdir(parents=True, exist_ok=True, mode=0o700)
             # Private whatever the umask: nobody else may swap a program the worker runs.
-            if os.name != "nt":
+            if c.id == "page-browser":
+                _check_browser_destination(c, root)
+            elif os.name != "nt":
                 os.chmod(root, 0o700)
         except OSError as e:
             raise fetch._write_error(e) from e
@@ -636,6 +693,8 @@ def install_component(c: Component, progress: Progress, cancelled: Callable[[], 
             st = component_status(c, base=files)
             if not (st.installed and st.usable):
                 raise _unusable(c)
+            if c.id == "page-browser":
+                _check_browser_destination(c, root)
             _swap(root, c.folder, files, tag)
         except OSError as e:
             raise fetch._write_error(e) from e
@@ -675,7 +734,13 @@ def remove_component(c: Component) -> bool:
     root = root_of(c)
     final = root / c.folder
     with _lock(c.id):
-        if not os.path.lexists(final) or (c.kind != "model" and not (final / MARKER).is_file()):
+        if c.id == "page-browser":
+            try:
+                if not _check_browser_destination(c, root):
+                    return False
+            except OSError:
+                return False
+        elif not os.path.lexists(final) or (c.kind != "model" and not (final / MARKER).is_file()):
             return False
         trash = root / f".trash.{uuid.uuid4().hex}.{c.folder}"
         os.rename(final, trash)

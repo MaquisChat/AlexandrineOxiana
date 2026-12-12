@@ -101,6 +101,7 @@ def test_failed_self_check_preserves_old_install(files, worker_env, monkeypatch,
     root = worker_env["tools"]
     old = root / c.folder
     old.mkdir()
+    (old / tools.MARKER).write_text(json.dumps({"component": c.id, "version": "1.2.3.4"}))
     (old / "previous").write_bytes(b"still here")
 
     def fail(argv, **kwargs):
@@ -141,4 +142,67 @@ def test_no_group_writable_folders_or_linked_marker(files, worker_env, monkeypat
         path.chmod(mode)
     marker.rename(folder / "other")
     marker.symlink_to("other")
+    assert not tools.component_status(c).usable
+
+
+@pytest.mark.parametrize("fault", ["root-link", "ancestor-link", "target-link", "writable-root",
+                                   "writable-target", "unmarked", "wrong-marker", "linked-marker"])
+def test_refuse_unsafe_destination_before_install_or_remove(tmp_path, monkeypatch, fault):
+    c = toolpins.COMPONENTS["page-browser"]
+    monkeypatch.setattr(tools, "platform_key", lambda: "linux-x64")
+    root = tmp_path / "parent" / "tools"
+    folder = root / c.folder
+    folder.mkdir(parents=True)
+    root.chmod(0o755)
+    note = folder / "note"
+    note.write_bytes(b"preserve")
+    marker = folder / tools.MARKER
+    if fault != "unmarked":
+        component = "other" if fault == "wrong-marker" else c.id
+        marker.write_text(json.dumps({"component": component, "version": VERSION}))
+    if fault.endswith("link") or fault == "linked-marker":
+        link = {"root-link": root, "ancestor-link": root.parent, "target-link": folder, "linked-marker": marker}[fault]
+        link.rename(tmp_path / "outside")
+        link.symlink_to(tmp_path / "outside")
+    elif fault.startswith("writable"):
+        (root if fault == "writable-root" else folder).chmod(0o775)
+    mode = root.stat().st_mode
+    monkeypatch.setenv("AO_TOOLS_DIR", str(root))
+    monkeypatch.setattr(fetch, "download", lambda *a, **kw: pytest.fail("download attempted"))
+    with pytest.raises(fetch.ToolInstallError):
+        install(c)
+    assert root.stat().st_mode == mode
+    assert not tools.remove_component(c)
+    assert note.read_bytes() == b"preserve"
+
+
+def test_update_and_remove_owned_browser(files, worker_env, monkeypatch):
+    c = local_browser(files, monkeypatch)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, VERSION, ""))
+    install(c)
+    folder = worker_env["tools"] / c.folder
+    (folder / tools.MARKER).write_text(json.dumps({"component": c.id, "version": "1.2.3.4"}))
+    install(c)
+    assert tools.component_status(c).usable
+    assert tools.remove_component(c) and not folder.exists()
+    assert not tools.remove_component(c)
+
+
+def test_override_requires_safe_absolute_executable(tmp_path, monkeypatch):
+    c = toolpins.COMPONENTS["page-browser"]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AO_TOOLS_DIR", str(tmp_path / "tools"))
+    exe = tmp_path / "exe"
+    exe.write_bytes(b"stand-in")
+    exe.chmod(0o755)
+    link = tmp_path / "link"
+    link.symlink_to(exe)
+    for path in (exe.name, str(link), str(tmp_path), str(tmp_path) + "/./exe"):
+        monkeypatch.setenv("AO_PAGE_BROWSER_BIN", path)
+        assert not tools.component_status(c).usable
+    monkeypatch.setenv("AO_PAGE_BROWSER_BIN", str(exe))
+    assert tools.component_status(c).usable
+    exe.chmod(0o775)
+    assert not tools.component_status(c).usable
+    exe.chmod(0o644)
     assert not tools.component_status(c).usable
