@@ -205,6 +205,7 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     if (s.index) {
       const found = search(s.index.db, {
         projectId,
+        manifestOnly: startedLocked,
         ...(q.text ? { text: q.text.slice(0, 500) } : {}),
         ...(q.type ? { types: [q.type as SourceType] } : {}),
         ...(q.collection ? { collectionId: q.collection } : {}),
@@ -212,7 +213,10 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
         limit,
         offset,
       });
-      if (startedLocked && found.items.some((i) => !i.locked)) throw new ProjectLockedError(projectId);
+      if (startedLocked) {
+        if (found.items.some((i) => !i.locked)) throw new ProjectLockedError(projectId);
+        return { ...found, ...index };
+      }
       const waiting = waitingForReview(s.index.db, projectId, found.items.map((i) => i.id));
       // A locked project's queue cannot be read (review/pending.jsonl is encrypted): its rows claim
       // nothing (false, as the index stores for locked rows); they show "Locked" instead.

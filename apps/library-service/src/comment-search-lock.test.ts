@@ -38,20 +38,61 @@ residency: { allowed: [device, removable, network] }
   list = `${project}/sources`;
   const { repo, index } = svc.state.requireWritable();
   const sf = await repo.createSource(pid, {
-    projectIds: [pid], type: "video", title: { variants: [{ lang: "en", kind: "original", value: title }] },
+    projectIds: [pid], type: "video", issued: "2024", title: { variants: [{ lang: "en", kind: "original", value: title }] },
     creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" },
     collectionIds: [], tagIds: [], participantIds: [],
   }, [], { provenance: {
     captureMethod: "downloader", capturedAt: "2026-10-02T00:00:00Z", tool: { name: "yt-dlp", version: "1" },
     fileHashes: {}, legal: { status: "public" }, identifiable: true,
   } });
-  indexSource(index.db, sf, undefined, { protected: true, commentText: "pangolin" });
+  indexSource(index.db, {
+    ...sf, source: { ...sf.source, tagIds: ["tag1"], collectionIds: ["collection1"] },
+  }, undefined, { protected: true, commentText: "pangolin" });
 });
 
 afterEach(async () => {
   vi.restoreAllMocks();
   await svc.close();
   await rm(tmp, { recursive: true, force: true });
+});
+
+// Lock still succeeds if purging the TEMP index fails. Leave the unlocked rows
+// in place, including their comment hits and membership, for the next request.
+async function lockWithoutPurge() {
+  const { db } = svc.state.requireWritable().index;
+  db.exec(`CREATE TEMP TRIGGER fail_purge BEFORE DELETE ON t_sources
+    BEGIN SELECT RAISE(ABORT, 'failed purge'); END`);
+  expect((await call("POST", `${project}/lock`)).statusCode).toBe(200);
+  db.exec("DROP TRIGGER temp.fail_purge");
+  expect(db.prepare("SELECT title FROM temp.t_sources").get()).toEqual({ title });
+  return vi.spyOn(db, "prepare");
+}
+
+it("returns no filtered hits or totals past the last page after a failed purge", async () => {
+  const filters = ["text=pangolin", "text=private+pangolin", "tag=tag1", "collection=collection1"];
+  for (const filter of filters) expect((await call("GET", `${list}?${filter}`)).json().total).toBe(1);
+  const prepare = await lockWithoutPurge();
+  for (const filter of filters) {
+    for (const offset of [1, 0]) {
+      const response = await call("GET", `${list}?${filter}&offset=${offset}`);
+      expect(response.json(), response.body).toMatchObject({ total: 0, items: [] });
+    }
+  }
+  expect(prepare.mock.calls.flat().join(" ")).not.toMatch(/temp\.|\bv_source|\bMATCH\b|review_items/i);
+});
+
+it("pages only manifest fields by type after a failed purge", async () => {
+  const [{ id, projectId, folder }] = (await call("GET", list)).json().items;
+  const prepare = await lockWithoutPurge();
+  const page = await call("GET", `${list}?type=video&limit=1`);
+  expect(page.json().items, page.body).toEqual([{
+    id, projectId, folder, type: "video", issuedYear: "2024",
+    title: "", creatorsText: "", locked: true, needsReview: false,
+  }]);
+  expect(page.json().total).toBe(1);
+  expect((await call("GET", `${list}?offset=1`)).json()).toMatchObject({ total: 1, items: [] });
+  expect((await call("GET", `${list}?type=book`)).json()).toMatchObject({ total: 0, items: [] });
+  expect(prepare.mock.calls.flat().join(" ")).not.toMatch(/temp\.|\bv_source|\bMATCH\b|review_items/i);
 });
 
 // Pause after the record has been decrypted, while the route is still waiting for it.

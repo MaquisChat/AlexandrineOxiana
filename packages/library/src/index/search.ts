@@ -5,6 +5,8 @@ import { InvalidInputError } from "../repo/errors.js";
 import { buildMatchQuery, matchTerms } from "./text.js";
 
 export interface SearchQuery {
+  /** A locked project may list only its persisted manifest, even if TEMP cleanup failed. */
+  manifestOnly?: boolean;
   text?: string;
   projectId?: string;
   types?: SourceType[];
@@ -40,6 +42,18 @@ export function search(db: IndexDb, q: SearchQuery): SearchResult {
     where.push(`s.type IN (${q.types.map(() => "?").join(",")})`);
     params.push(...q.types);
   }
+  const limit = Math.max(0, Math.floor(q.limit ?? 50));
+  const offset = Math.max(0, Math.floor(q.offset ?? 0));
+  if (q.manifestOnly) {
+    if (!q.projectId || q.text || q.collectionId || q.tagIds?.length) return { total: 0, items: [], ...incomplete(db) };
+    where.push("s.locked = 1");
+    const from = `FROM main.sources s WHERE ${where.join(" AND ")}`;
+    const total = (db.prepare(`SELECT COUNT(*) AS n ${from}`).get(...params) as { n: number }).n;
+    const rows = db.prepare(`SELECT s.id, s.project_id, s.type, s.issued_year, s.folder, s.locked,
+      '' AS title, '' AS creators_text, 0 AS needs_review, 0 AS annotations_partial, 0 AS comments_partial
+      ${from} ORDER BY s.id LIMIT ? OFFSET ?`).all(...params, limit, offset) as RawRow[];
+    return { total, items: rows.map(toRow), ...incomplete(db) };
+  }
   if (q.collectionId) {
     where.push("EXISTS (SELECT 1 FROM v_source_collections c WHERE c.source_id = s.id AND c.collection_id = ?)");
     params.push(q.collectionId);
@@ -48,8 +62,6 @@ export function search(db: IndexDb, q: SearchQuery): SearchResult {
     where.push("EXISTS (SELECT 1 FROM v_source_tags g WHERE g.source_id = s.id AND g.tag_id = ?)");
     params.push(t);
   }
-  const limit = Math.max(0, Math.floor(q.limit ?? 50));
-  const offset = Math.max(0, Math.floor(q.offset ?? 0));
   const match = q.text ? buildMatchQuery(q.text) : undefined;
 
   if (!match) {
