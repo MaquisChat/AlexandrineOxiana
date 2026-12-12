@@ -27,6 +27,7 @@ import platform as _platform
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -243,6 +244,12 @@ def _browser_version(c: Component, exe: Path) -> str | None:
     return versions[-1] if result.returncode == 0 and versions else None
 
 
+def _browser_path_ok(path: Path, *, directory: bool = False) -> bool:
+    info = path.lstat()
+    regular = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    return regular and info.st_uid == os.getuid() and not info.st_mode & 0o022
+
+
 def _browser_status(c: Component, managed: Path | None, staged: bool) -> Status:
     override = os.environ.get("AO_PAGE_BROWSER_BIN")
     if override and not staged:
@@ -253,23 +260,30 @@ def _browser_status(c: Component, managed: Path | None, staged: bool) -> Status:
     if isinstance(downloads, Unavailable):
         return Status(True, False, "managed")
     exe = managed / downloads[0].executables[0]
-    if staged:
-        version = _browser_version(c, exe)
-    else:
+    unusable = Status(True, False, "managed")
+    try:
         # A catalogue lookup must never start a program from a potentially changed tools drive.
-        try:
-            path = managed / MARKER
-            if managed.is_symlink() or path.is_symlink() or path.stat().st_size > 1024:
-                return Status(True, False, "managed")
-            marker = json.loads(path.read_text(encoding="utf-8"))
+        for directory in (managed.parent, managed, exe.parent.parent, exe.parent):
+            if not _browser_path_ok(directory, directory=True):
+                return unusable
+        path = managed / MARKER
+        if not _browser_path_ok(path) or not _browser_path_ok(managed / "files.json") or not _browser_path_ok(exe):
+            return unusable
+        if staged:
+            version = _browser_version(c, exe)
+        else:
+            # A drive swap after lstat must not make the catalogue follow a link or block on a FIFO.
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 1024:
+                    return unusable
+                marker = json.loads(stream.read(1024))
             version = marker.get("version") if isinstance(marker, dict) and marker.get("component") == c.id else None
-        except (OSError, ValueError):
-            version = None
-        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
-            return Status(True, False, "managed")
-    manifest = managed / "files.json"
-    usable = (version == c.version and exe.is_file() and not exe.is_symlink() and os.access(exe, os.X_OK)
-              and manifest.is_file() and not manifest.is_symlink())
+            if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
+                return unusable
+    except (OSError, ValueError):
+        return unusable
+    usable = version == c.version and os.access(exe, os.X_OK)
     return Status(True, usable, "managed", version, version is not None and version != c.version)
 
 

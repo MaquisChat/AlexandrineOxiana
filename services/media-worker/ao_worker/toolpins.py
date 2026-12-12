@@ -234,7 +234,7 @@ def _browser_download(platform: str, digest: str, size: int, unpacked: int, libr
 
 
 PAGE_BROWSER = Component(
-    id="page-browser", name="Browser for saving web pages (Chrome Headless Shell)", version=_BROWSER_VERSION,
+    id="page-browser", name="Browser for saving web pages", version=_BROWSER_VERSION,
     licence="BSD-3-Clause (Chromium), with the licences in LICENSE.headless_shell", kind="pinned",
     root="tools", folder="page-browser", hosts=("storage.googleapis.com",),
     downloads={
@@ -246,7 +246,7 @@ PAGE_BROWSER = Component(
             "linux64", "a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af",
             132_004_236, 320_000_000, ("libEGL.so", "libGLESv2.so", "libvk_swiftshader.so", "libvulkan.so.1"),
         ),),
-        "macos-x64": Unavailable("Browser for saving web pages is not offered for this kind of computer."),
+        "macos-x64": Unavailable("The downloaded browser is not made for this kind of Mac, so it could not start."),
     },
 )
 

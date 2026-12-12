@@ -34,7 +34,10 @@ PAYLOAD = {
 def test_browser_pin(platform, folder, size, digest, libs):
     c = toolpins.COMPONENTS["page-browser"]
     assert c.version == VERSION and c.hosts == ("storage.googleapis.com",)
-    assert isinstance(c.downloads["macos-x64"], toolpins.Unavailable)
+    assert c.name == toolpins.TOOLS["page-browser"].name == "Browser for saving web pages"
+    assert c.downloads["macos-x64"] == toolpins.Unavailable(
+        "The downloaded browser is not made for this kind of Mac, so it could not start."
+    )
     d, = c.downloads[platform]
     assert d.url == f"https://storage.googleapis.com/chrome-for-testing-public/{VERSION}/{folder}/chrome-headless-shell-{folder}.zip"
     assert (d.size, d.sha256, d.extract_all_under) == (size, digest, "browser")
@@ -131,6 +134,11 @@ def test_no_group_writable_folders_or_linked_marker(files, worker_env, monkeypat
     folder = worker_env["tools"] / c.folder
     assert all(not p.stat().st_mode & 0o022 for p in folder.rglob("*"))
     marker = folder / tools.MARKER
+    for path in (folder, marker, folder / "files.json", folder / "browser"):
+        mode = stat.S_IMODE(path.stat().st_mode)
+        path.chmod(mode | 0o020)
+        assert not tools.component_status(c).usable
+        path.chmod(mode)
     marker.rename(folder / "other")
     marker.symlink_to("other")
     assert not tools.component_status(c).usable
