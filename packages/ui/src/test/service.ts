@@ -274,6 +274,7 @@ export function libraryHandlers(opts: { current?: Record<string, unknown>; state
     http.get(url("/projects/:id/review"), j({ items: [], total: 1, offset: 0, limit: 0 })),
     // FR-717: no project recheck is running.
     http.get(url("/projects/:id/recheck"), j({ running: null })),
+    http.get(url("/projects/:id/page-text"), j({ missing: 0, running: null })),
     http.get(url("/styles"), j(STYLES)),
     http.get(url("/events"), () => sse([{ type: "library.state", data: state }, ...(opts.events ?? [])])),
     // The work lines (whole channels): no download run, and an idle transcription list.

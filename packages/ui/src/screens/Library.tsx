@@ -20,6 +20,7 @@ import { JobsIndicator, type Job } from "../components/JobsIndicator";
 import { PageReads, usePageHost } from "../components/PageReads";
 import { ProjectNav } from "../components/ProjectNav";
 import { RecheckProjectButton, useProjectRecheck } from "../components/RecheckProject";
+import { SavedPagesButton } from "../components/SavedPagesButton";
 import { TranscribeAll } from "../components/TranscribeAll";
 import { useEventFeed, WorkLines } from "../components/WorkLines";
 import { SearchBox } from "../components/SearchBox";
@@ -257,6 +258,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   /** What the Zotero sync's events said (Task Z12: the lines under the header read again after a finished one), and whether the library is still open. */
   const [zoteroEvents, setZoteroEvents] = useState<ZoteroEvents>({ n: 0, finished: 0 });
   const [libraryOpen, setLibraryOpen] = useState(true);
+  const [folderGone, setFolderGone] = useState(false);
   /**
    * FR-756 B: the reads that got no answer (none at all, or none in time), with what is said for each; "Try again" is
    * offered while there is one. `tries` moves each read on: a press, or a new opening of the event stream.
@@ -499,6 +501,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
           const folder = libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder);
           if (e.type === "library.state" || e.type === "source.wait") {
             if (folder?.projectsLocked) markGoneLockedRef.current();
+            if (folder || e.type === "library.state") setFolderGone(!!folder?.gone || !!folder?.otherLibrary);
             if (folder?.gone || folder?.projectsLocked) setPageNotices(undefined);
           }
           // A stream after a drop is open once its first event (the fresh state) arrives: what was missed is asked for.
@@ -541,6 +544,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
           if (e.type === "job.progress" && e.data && typeof e.data === "object") {
             const d = e.data as { kind?: string; jobId?: string; done?: number; total?: number; finished?: boolean };
             if (typeof d.done !== "number" || typeof d.total !== "number") continue;
+            if (d.kind === "page-text") continue; // Only the selected project follows this job, through the feed.
             // A project recheck shows its own progress by its button (announced at start and end only, R113).
             if (d.kind === "recheck") recheckEvent.current(e.data);
             else if (d.kind === "index") {
@@ -1009,6 +1013,11 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             </button>
           )}
           {project && !locked && <RecheckProjectButton control={recheck} projectId={project.id} readOnly={readOnly} reconnects={reconnects} />}
+          {project && !readOnly && libraryOpen && !closedUnder && !folderGone && (!state.libraryId || state.libraryId === current.libraryId) && (
+            <SavedPagesButton key={JSON.stringify([current.libraryId, project.id])} api={api} projectId={project.id} locked={locked}
+              events={feed.events} reload={reload} stateSeq={stateSeq} reconnects={reconnects} firstReadMs={firstReadMs}
+              onLocked={markLocked} onFinished={refresh} />
+          )}
           {!locked && !readOnly && project && (
             <a href={importHref(project.id)} onClick={(e) => follow(e, importHref(project.id))}>
               Import
