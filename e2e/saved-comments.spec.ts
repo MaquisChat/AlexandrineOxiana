@@ -95,4 +95,19 @@ test("saved comments start closed and show numbered authors for the selected vid
     await expect(firstComment).toHaveCount(0);
     await expect(secondComment).toHaveCount(0);
   });
+
+  await test.step("a saved comment finds both videos and the title narrows the hits to one open thread", async () => {
+    const search = page.getByRole("searchbox", { name: "Search sources" });
+    await search.fill("Lovely");
+    await expect(sources.getByText(t.hit, { exact: true })).toHaveCount(2);
+    await search.fill("Lovely low");
+    await expect(sources.getByRole("button", { name: SECOND, exact: true })).toHaveCount(0);
+    const row = sources.getByRole("row").filter({ hasText: FIRST });
+    await expect(row.getByText(t.hit, { exact: true })).toBeVisible();
+    await row.getByRole("button", { name: FIRST, exact: true }).click();
+    await expect(details.getByRole("heading", { name: FIRST, exact: true })).toBeVisible();
+    await expect(hide).toBeVisible();
+    await expect(firstComment).toBeVisible();
+    await expect(comments.getByText(t.commenter(1), { exact: true })).toBeVisible();
+  });
 });

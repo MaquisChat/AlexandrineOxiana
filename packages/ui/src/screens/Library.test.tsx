@@ -3,8 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { StrictMode } from "react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { LOOKUP_WAITING_TEXT, attachClosedSentence } from "@ao/shared";
-import { CURRENT_RW, hang, libraryHandlers, PROJECTS, server, SOURCES, sseAttempts, TAGS, serviceError, testApi, url, useMockService } from "../test/service";
+import { COMMENTS_TEXT, LOOKUP_WAITING_TEXT, attachClosedSentence } from "@ao/shared";
+import { CURRENT_RW, hang, libraryHandlers, PROJECTS, server, SOURCE_FILE, SOURCES, sseAttempts, TAGS, serviceError, testApi, url, useMockService } from "../test/service";
 import { exampleRun, idleList, mockBackground } from "../test/backgroundService";
 import { Library } from "./Library";
 
@@ -105,6 +105,79 @@ describe("Library screen", () => {
     const arabic = within(table).getByText("دراسة ميدانية");
     expect(arabic.getAttribute("dir")).toBe("auto");
     expect(within(table).getByText(/Needs review/)).toBeTruthy();
+  });
+
+  async function renderCommentHit() {
+    const feed = mockBackground({});
+    const reads = vi.fn();
+    server.use(
+      ...feed.handlers,
+      http.get(url("/projects/p1/sources"), ({ request }) => {
+        const hit = new URL(request.url).searchParams.get("text") === "estuary";
+        return HttpResponse.json(hit ? { total: 1, items: [{ ...SOURCES.items[0], matchedIn: "comment" }] } : SOURCES);
+      }),
+      http.get(url("/projects/p1/sources/s1"), () => HttpResponse.json({
+        ...SOURCE_FILE, assets: [{ ...SOURCE_FILE.assets[0], kind: "platform-comments", mime: "application/json" }],
+      })),
+      http.get(url("/zotero/sync"), () => HttpResponse.json({ links: [] })),
+      http.get(url("/projects/p1/sources/s1/watch-origin"), () => HttpResponse.json({ origins: [] })),
+      http.get(url("/projects/p1/sources/s1/comments"), () => {
+        reads();
+        return HttpResponse.json({ capturedAt: "2026-01-01T00:00:00Z", total: 1, replies: 0, pseudonymized: false,
+          comments: [{ id: "a", author: { kind: "unknown" }, text: "An estuary" }] });
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    await waitFor(() => expect(feed.streams()).toBe(1));
+    act(() => feed.emit({ ...CURRENT_RW, open: true } as never, "library.state"));
+    const title = () => screen.getByRole("button", { name: "Ethnography at Work" });
+    await screen.findByRole("button", { name: "Ethnography at Work" });
+    fireEvent.click(title());
+    await screen.findByRole("button", { name: COMMENTS_TEXT.show });
+    const box = screen.getByRole("searchbox", { name: "Search sources" });
+    fireEvent.change(box, { target: { value: "estuary" } });
+    await screen.findByText("1 source");
+    return { reads, title, box };
+  }
+
+  it("opens the source without comments when the query changes before the search timer fires", async () => {
+    const { reads, title, box } = await renderCommentHit();
+    const button = title();
+    fireEvent.change(box, { target: { value: "unrelated" } });
+    fireEvent.click(button);
+    await screen.findByText("2 sources");
+    expect(reads).not.toHaveBeenCalled();
+    await screen.findByRole("button", { name: COMMENTS_TEXT.show });
+
+    fireEvent.change(box, { target: { value: "estuary" } });
+    await screen.findByText("1 source");
+    fireEvent.change(box, { target: { value: "estuary town" } });
+    fireEvent.change(box, { target: { value: "estuary " } });
+    fireEvent.click(title());
+    await screen.findByText("An estuary");
+    fireEvent.keyDown(box, { key: "Escape" });
+    fireEvent.click(title());
+    await screen.findByText("2 sources");
+    await screen.findByRole("button", { name: COMMENTS_TEXT.show });
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens comments only on a deliberate comment hit, including another click on the same source", async () => {
+    const { reads, title, box } = await renderCommentHit();
+    expect(reads).not.toHaveBeenCalled();
+    fireEvent.click(title());
+    await screen.findByText("An estuary");
+    fireEvent.click(screen.getByRole("button", { name: COMMENTS_TEXT.hide }));
+    expect(screen.queryByText("An estuary")).toBeNull();
+    fireEvent.click(title());
+    await screen.findByText("An estuary");
+    fireEvent.change(box, { target: { value: "" } });
+    await screen.findByText("2 sources");
+    fireEvent.click(title());
+    await screen.findByRole("button", { name: COMMENTS_TEXT.show });
+    expect(screen.queryByText("An estuary")).toBeNull();
+    expect(reads).toHaveBeenCalledTimes(2);
   });
 
   it("typing in search asks GET …/sources?text= once, 250 ms after the last key", async () => {

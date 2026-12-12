@@ -244,10 +244,11 @@ export interface SourceRow {
   /** R137, R172: this source has a pending entry of any kind in the project's review queue (nothing else; not field verification). False for a locked row. */
   needsReview: boolean;
   locked: boolean;
-  /** A text search found it through the text of its annotations (Task 58). */
-  matchedIn?: "annotation";
+  /** A text search needed annotations or saved comments to find this source. */
+  matchedIn?: "annotation" | "comment";
   /** Only part of its annotations' text is searchable (R161 b). */
   annotationsPartial?: true;
+  commentsPartial?: true;
   /** The record's availability (Task 69); absent for a locked row or a record that could not be read. */
   availability?: SourceAvailability;
   /** R222: the source has a PDF the reader can open (the service's rule); absent in an older answer: cannot tell. */

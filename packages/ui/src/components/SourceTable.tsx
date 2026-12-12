@@ -10,7 +10,8 @@
  * offered unless it says there is none (an older answer without the field: cannot tell, offered; the
  * reader says "No PDF" for such a source).
  */
-import type { MouseEvent } from "react";
+import { useId, type MouseEvent } from "react";
+import { COMMENTS_TEXT } from "@ao/shared";
 import type { SourceRow } from "../api/library";
 import { AvailabilityMark, availabilityText } from "./AvailabilityMark";
 import { UserText } from "./UserText";
@@ -58,6 +59,7 @@ export interface SourceTableProps {
 }
 
 export function SourceTable({ items, total, onOpen, selectedId, incomplete, limited, rebuilding, reviewHref, onFollow, onShowInReader }: SourceTableProps) {
+  const tableId = useId();
   return (
     <div className="ao-sources">
       <p className="ao-muted" aria-live="polite">
@@ -66,15 +68,15 @@ export function SourceTable({ items, total, onOpen, selectedId, incomplete, limi
       </p>
       {limited ? (
         <p role="note" className="ao-hint">
-          This library is open read-only, so only titles are searched: not the full text, and not annotations.
+          This library is open read-only, so only titles are searched: not the full text, not annotations and not saved comments.
         </p>
       ) : incomplete && rebuilding ? (
         <p role="note" className="ao-hint">
-          The search index is being rebuilt: annotations become searchable when it finishes.
+          The search index is being rebuilt: annotations and saved comments become searchable when it finishes.
         </p>
       ) : incomplete ? (
         <p role="note" className="ao-hint">
-          Annotations are not searchable yet: this library's search index needs rebuilding. To rebuild it now, close the library here and run the command-line tool&apos;s
+          Annotations and saved comments are not searchable yet: this library's search index needs rebuilding. To rebuild it now, close the library here and run the command-line tool&apos;s
           rebuild-index command on it; other searches work meanwhile.
         </p>
       ) : null}
@@ -88,13 +90,16 @@ export function SourceTable({ items, total, onOpen, selectedId, incomplete, limi
           </tr>
         </thead>
         <tbody>
-          {items.map((s) => (
+          {items.map((s, index) => (
             <tr key={s.id} className={s.id === selectedId ? "ao-row--current" : undefined}>
               <td>
                 {s.locked ? (
                   <span className="ao-muted">Locked source</span>
                 ) : (
-                  <button type="button" className="ao-linkish" onClick={() => onOpen(s.id)}>
+                  <button
+                    type="button" className="ao-linkish" onClick={() => onOpen(s.id)}
+                    aria-describedby={s.matchedIn === "comment" || s.commentsPartial ? `${tableId}-comments-${index}` : undefined}
+                  >
                     <UserText>{s.title || "Untitled"}</UserText>
                   </button>
                 )}
@@ -120,6 +125,12 @@ export function SourceTable({ items, total, onOpen, selectedId, incomplete, limi
                       Show in the reader
                     </button>
                   </>
+                )}
+                {!s.locked && (s.matchedIn === "comment" || s.commentsPartial) && (
+                  <span className="ao-muted" id={`${tableId}-comments-${index}`}>
+                    {s.matchedIn === "comment" && ` ${COMMENTS_TEXT.hit}`}
+                    {s.commentsPartial && ` ${COMMENTS_TEXT.searchPartial}`}
+                  </span>
                 )}
                 {s.annotationsPartial && <span className="ao-muted"> (Only part of its annotations is searchable)</span>}
               </td>
