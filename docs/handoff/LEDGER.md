@@ -4670,4 +4670,10 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (2) The initial network mock failed to load the viewer. All three cases passed with a direct synthetic `TranscriptApi` and exercised neither a project lock nor a real recording. This is distinct from FR-900, where the first status read already returned a completed job and the version list was never refreshed. The probe made no product edit and does not establish what happened in the reported incident. R1029 still requires the owner's choice before repairing FR-900. [FR-900](../review/final-review/final-review-list.md#fr-900--the-transcript-screen-can-keep-showing-an-older-version-when-a-job-finishes-as-the-version-list-loads-build-30-isolated-probe)
 
-Next ruling R1064. Next list number FR-902.
+## R1064 — Task 6 guarded page text and storage review (14 December 2026 UTC)
+
+(1) The guarded page-text component is pushed at `6225994a` on `held/p2s3-page-text`, based on `86699a88`. `b170d1bf` adds eligibility for `page_fetch`, rechecks queued writes after retry or retype, keeps the social-source guard and preserves lock handling in backfill. First review ran ten independent probes and caught four mutations. The permanent queued-retype regression is `bf47e323`. The original deterministic test passed its second look, and all 41 page-text checks and 25 backfill checks passed. The ES2022 test-only adjustment `85b7429b` passed a targeted check and library typecheck. The final reviewer approved it after it caught a new mutation, and the coordinator passed all 25 backfill checks on the final join. CI #498 is pending. [CI #498](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49396048782)
+
+(2) The separate storage candidate `4c7ed287` remains under review. Independent audit review ran 15 probes and passed all 23 tests after test-only late-undo cases `2a7cc378`. A new privacy review caught URL credentials reaching titles and folder names and reappearing in backfilled evidence. Correct and verify those paths before accepting storage.
+
+Next ruling R1065. Next list number FR-902.
