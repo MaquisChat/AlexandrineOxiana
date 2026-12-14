@@ -47,6 +47,10 @@ test("a transcription resumed on unlock shows its later cue automatically and ke
   const { items } = (await app.api<{ items: { id: string }[] }>("GET", sources)).body;
   expect(items).toHaveLength(1);
   const base = `${sources}/${items[0]!.id}`;
+  let transcribePosts = 0;
+  page.on("request", request => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === `${base}/transcribe`) transcribePosts++;
+  });
   const versions = async () => (await app.api<TranscriptListResponse>("GET", `${base}/transcripts`)).body.versions;
   const job = async () => (await app.api<TranscriptionJobResponse>("GET", `${base}/transcription`)).body.job;
   const model = page.getByRole("combobox", { name: "Speech model" });
@@ -55,6 +59,7 @@ test("a transcription resumed on unlock shows its later cue automatically and ke
   const segments = page.getByRole("list", { name: "Transcript segments" }).getByRole("listitem");
   const first = { start: 44, end: 48, text: "The first bell rings." };
   const later = { start: 71, end: 75, text: "The second bell rings." };
+  const timings = ["00:00:44.000 --> 00:00:48.000", "00:01:11.000 --> 00:01:15.000"];
 
   // A run stores two assets. The viewer uses the WebVTT id and shows cue starts, not ends.
   async function savedRun(run: TranscriptVersionSummary[], cues: typeof first[]) {
@@ -62,7 +67,15 @@ test("a transcription resumed on unlock shows its later cue automatically and ke
     for (const v of run) {
       const read = await app.api<TranscriptResponse>("GET", `${base}/transcripts/${v.id}`);
       expect(read.status).toBe(200);
-      expect(read.body).toMatchObject({ id: v.id, origin: "machine", segments: cues });
+      expect(read.body).toMatchObject({ id: v.id, format: v.format, origin: "machine", segments: cues });
+      // Either response can take its segments from the companion file. Check each file's own text.
+      if (v.format === "json") {
+        expect(JSON.parse(read.body.text)).toMatchObject(cues);
+      } else {
+        const blocks = read.body.text.replaceAll("\r\n", "\n").trimEnd().split("\n\n")
+          .filter(block => !/^NOTE flags: [^\n]*$/.test(block));
+        expect(blocks).toEqual(["WEBVTT", ...cues.map((cue, i) => `${timings[i]}\n${cue.text}`)]);
+      }
     }
     return run.find(v => v.format === "vtt")!.id;
   }
@@ -120,6 +133,7 @@ test("a transcription resumed on unlock shows its later cue automatically and ke
   expect(saved).toHaveLength(4);
   expect(saved).toEqual(expect.arrayContaining(v1.saved));
   const v2 = await savedRun(saved.filter(v => !v1.saved.some(old => old.id === v.id)), [first, later]);
+  expect(v2).not.toBe(v1.id);
   await savedRun(v1.saved, [first]);
   await test.step("the viewer selects the new saved version without a manual switch", async () => {
     await expect(picker.getByRole("option")).toHaveCount(2);
@@ -131,6 +145,7 @@ test("a transcription resumed on unlock shows its later cue automatically and ke
 
   await test.step("choosing the absent medium model blocks another run and leaves both versions intact", async () => {
     await expect(start).toBeEnabled();
+    expect(transcribePosts).toBe(2);
     await model.selectOption("medium");
     await expect(page.getByText(/The speech model “medium” is not installed on this computer\./)).toBeVisible();
     await expect(start).toBeDisabled();
@@ -140,5 +155,6 @@ test("a transcription resumed on unlock shows its later cue automatically and ke
     await expect(segments.last()).toContainText(first.text);
     await picker.selectOption(v2);
     await expect(segments.last()).toContainText(later.text);
+    expect(transcribePosts).toBe(2);
   });
 });
