@@ -264,6 +264,7 @@ export function ToolsSetup({
   // A trial may hit the restart requirement before the catalogue shows the failed change.
   const trialApi = useMemo<ToolsApi>(() => ({
     ...api,
+    trialStatus: (signal) => api.trialStatus(signal),
     startTrial: async (signal) => {
       try {
         return await api.startTrial(signal);
@@ -317,7 +318,12 @@ export function ToolsSetup({
   /** A job's newest state, from this screen's own request: it supersedes any reading still on its way. */
   const putJob = (job: ToolJob) => {
     loadSeq.current++;
-    setTools((ts) => ts && ts.map((t) => (t.id === job.toolId && (!t.job || t.job.jobId === job.jobId || job.status === "running") ? { ...t, job } : t)));
+    setTools((ts) => ts && ts.map((t) => {
+      if (t.id !== job.toolId) return t;
+      // A late cancel reply can still say "running" after a poll required a restart.
+      if (browserRestartMessage(t.job)) return t;
+      return !t.job || t.job.jobId === job.jobId || job.status === "running" ? { ...t, job } : t;
+    }));
   };
 
   // Progress of the running jobs: read every `pollMs`, one round at a time; a finished job reloads the catalogue.

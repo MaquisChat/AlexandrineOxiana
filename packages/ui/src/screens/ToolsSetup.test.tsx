@@ -424,6 +424,28 @@ describe("an unconfirmed browser change", () => {
     expect(svc.state.requests).not.toContain("POST /tools/page-browser/trial");
   });
 
+  it("keeps the restart notice when the running cancel reply arrives after the final poll", async () => {
+    const api = makeApi();
+    const cancel = api.cancel;
+    let release!: () => void;
+    api.cancel = async (...args) => {
+      const reply = await cancel(...args);
+      await new Promise<void>((resolve) => (release = resolve));
+      return reply;
+    };
+    const { svc, user } = await shown(service(), { api });
+    await user.click(screen.getByRole("button", { name: download }));
+    await user.click(await screen.findByRole("button", { name: `Cancel installing ${browser}` }));
+    await waitFor(() => expect(release).toBeDefined());
+    const error = { code: "CANCEL_UNCONFIRMED", message: restart, restartRequired: true as const };
+    svc.finish(svc.jobOf("page-browser")!.jobId, "failed", error);
+    await screen.findByText(restart);
+    vi.spyOn(api, "job").mockImplementation(() => new Promise(() => {}));
+    await act(async () => release());
+    expect(within(card(browser)).getByRole("alert").textContent).toBe(restart);
+    expect(card(browser).textContent).not.toMatch(/Stopping…|Not installed/);
+  });
+
   it.each([
     { installed: false, button: download, action: "install" },
     { installed: true, button: `Update ${browser}`, action: "update" },
