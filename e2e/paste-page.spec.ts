@@ -150,8 +150,14 @@ test("opt in, save the article, open its picture and PDF and find it by a body w
     await expect(details.getByText(PASTED_PUBLICATION_DATE, { exact: true })).toBeVisible();
     const picture = details.getByRole("img", { name: /^Page screenshot:/ });
     await expect(picture).toBeVisible();
-    await expect(picture).toHaveJSProperty("naturalWidth", 1280);
-    expect(await picture.evaluate((img: HTMLImageElement) => img.naturalHeight)).toBeGreaterThan(800);
+    const size = await picture.evaluate(async (img: HTMLImageElement) => {
+      await img.decode();
+      return { width: img.naturalWidth, height: img.naturalHeight };
+    });
+    // Allow room for a scrollbar in the 1280 × 800 viewport. The lazy image is below the fold.
+    expect(size.width).toBeGreaterThanOrEqual(1200);
+    expect(size.width).toBeLessThanOrEqual(1280);
+    expect(size.height).toBeGreaterThan(800);
     await details.getByRole("link", { name: "Read the PDF", exact: true }).click();
     const first = page.getByRole("region", { name: /^Page 1 of / });
     await expect(first.locator("canvas")).toBeVisible();
