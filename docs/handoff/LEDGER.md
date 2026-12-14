@@ -4688,4 +4688,12 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 The owner approved automatic continuation between sessions under the parallel-work rules in R1062. Check the latest checkpoint before picking up approved work. Allow one coordinator at a time, skip overlapping runs, and preserve ongoing edits. Automatic resumption cannot lift an owner pause, usage warning or permission denial. Hold work awaiting a decision and continue independent approved work where allowed. Existing scope, wording, release and `main` approvals still apply. The next approved work remains the Task 6 service routes from `61a823fd`.
 
-Next ruling R1067. Next list number FR-902.
+## R1067 — Stage 3 legal-basis test correction (14 December 2026 UTC)
+
+CI #498 at `6225994a` failed one of 15,289 tests at line 82 of `legal-basis.test.ts`. The test assumed that calling `setGovernance` put the permission change on the write queue immediately. Holding its initial file read reproduced the failure locally. [CI #498](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49396048782)
+
+The correction waits for the first capture check to allow, completes the real edit before the next check, and asserts a denied capture and exactly one private denial audit. Production permission logic is unchanged. Independent review ran 16 probes, caught three mutations and passed the same reviewer's second look. The coordinator passed 12 legal-basis and 23 checks each for plain and sealed page storage, for 58 total, plus library typecheck. The correction `dfcf86b5` on `61a823fd` is pushed to `held/p2s3-page-permission-test`. CI #499 and #500 are pending. [CI #499](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49396974837) · [CI #500](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49403638479)
+
+Task 6 route candidates `c1d5ce5f` and `38cded3e` remain local pending independent retests of the critical denial-audit repair during moves and the browser change confirmation repair. Include `dfcf86b5` before publishing the routes. A numbered build and Mac verification remain pending. The owner controls changes to `main`.
+
+Next ruling R1068. Next list number FR-902.
