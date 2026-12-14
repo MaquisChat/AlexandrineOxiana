@@ -672,6 +672,28 @@ describe("capture methods (D11)", () => {
 
   const pasted = "Pasted addresses: web pages the app opens and saves in its own browser";
   const needsPage = "Pasted addresses need a legal basis for web pages, because this project holds identifiable data. Set one above; the social-media basis is not used for them.";
+  const copyNotice = "While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.";
+
+  it.each([false, true])("describes the temporary copy in an encrypted project when Pasted addresses is checked: %s", async (enabled) => {
+    serve({ yaml: `captureMethods: [${enabled ? "page_fetch" : "manual_upload"}]\nencryption: {atRest: optional}\n` });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} encrypted />);
+    await loaded();
+    const checkbox = box(pasted);
+    const notice = methods().getByText(copyNotice);
+    const description = (text: string) => text.includes(copyNotice);
+    expect(checkbox.checked).toBe(enabled);
+    expect(checkbox.closest("label")?.nextElementSibling).toBe(notice);
+    expect(methods().getByRole("checkbox", { name: pasted, description })).toBe(checkbox);
+    expect(methods().queryByRole("checkbox", { name: CAPTURE_LABEL.browser_capture, description })).toBeNull();
+  });
+
+  it.each([false, undefined])("omits the temporary copy notice when project encryption is %s even under a required encryption rule", async (encrypted) => {
+    serve({ yaml: "captureMethods: [page_fetch]\nencryption: {atRest: required}\n" });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} encrypted={encrypted} />);
+    await loaded();
+    expect(box(pasted).checked).toBe(true);
+    expect(methods().queryByText(copyNotice)).toBeNull();
+  });
 
   it("pasted addresses require separate opt-in and a reason even when extension capture already borrows the social basis", async () => {
     const cap = serve({ yaml: "captureMethods: [browser_capture]\nconsent: {defaultLegalBasis: {social-media: Public}}\n" });
