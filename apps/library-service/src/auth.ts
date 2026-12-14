@@ -18,6 +18,7 @@
  *    invalidated; confirm calls are rate-limited. `GET /extension/pair/status[/:codeId]` (UI token,
  *    from the shell's origin only) says what became of a code, by its non-secret id (Task 46c).
  */
+import type { FastifyRequest } from "fastify";
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { AppSettingUnreadableError, readAppSettingStrict, setAppSettingAside, updateAppSettingStrict } from "@ao/library";
 import { isCredentialQueryKey, type PairingCodeIssued, type PairingCodeStatus } from "@ao/shared";
@@ -55,6 +56,12 @@ export function hostAllowed(host: string | undefined, port: number | undefined):
 }
 
 export const SHELL_ORIGINS: ReadonlySet<string> = new Set(["tauri://localhost", "http://tauri.localhost"]);
+
+/** Page capture and its events require a positive shell origin as well as the UI token. */
+export function isDesktopShell(req: FastifyRequest): boolean {
+  return req.caller === "ui" && req.headers.origin !== undefined && SHELL_ORIGINS.has(req.headers.origin);
+}
+
 const EXTENSION_ORIGIN = /^(chrome-extension|moz-extension):\/\/[A-Za-z0-9-]{1,64}$/;
 
 export const isExtensionOrigin = (o: string): boolean => EXTENSION_ORIGIN.test(o);

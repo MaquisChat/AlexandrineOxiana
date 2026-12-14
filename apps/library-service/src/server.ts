@@ -19,6 +19,7 @@ import { registerAnnotations } from "./routes/annotations.js";
 import { registerAppearance } from "./routes/appearance.js";
 import { registerAudit } from "./routes/audit.js";
 import { registerLibraryAudit } from "./routes/library-audit.js";
+import { PAGE_CAPTURE_ROUTE, PAGE_STOP_ROUTE, registerPageCapture } from "./routes/page-capture.js";
 import { registerCapture } from "./routes/capture.js";
 import { registerScheduledChecks } from "./routes/scheduled-checks.js";
 import { registerDownloads } from "./routes/downloads.js";
@@ -152,8 +153,8 @@ const MOVE_DEVICE_TEXT = "While the library is being moved, this app changes not
 const MOVE_TOOLS_TEXT = "While the library is being moved, this app installs, updates and removes no tools, and stops none being installed. Try again when the move has finished.";
 /**
  * Requests that are not GETs but write nothing (no file, no setting, nothing in a library): not changes (R466 M4).
- * FR-783 (R752 M3): the two stops — "Stop waiting" and "Stop attaching" — only ask a change already running to end; a
- * move waits for exactly such a change, so they are answered during a move too.
+ * FR-783 (R752 M3): stops only ask a change already running to end. A move waits for such a change,
+ * so "Stop waiting", "Stop attaching" and stopping a page capture are answered during a move too.
  */
 const WRITES_NOTHING = new Set([
   "POST /settings/your-library/derive",
@@ -161,6 +162,7 @@ const WRITES_NOTHING = new Set([
   "POST /settings/search-sources/:group/:id/test",
   "POST /libraries/source-wait/stop",
   "POST /projects/:id/attach/stop",
+  `POST ${PAGE_STOP_ROUTE}`,
 ]);
 
 const EXTENSION_ROUTES = new Set(["POST /capture/browser", "POST /capture/browser/links", "GET /projects", "POST /find/browser/waiting", "POST /find/browser/file/:ticket"]);
@@ -275,6 +277,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
   const PAIRINGS_UNREADABLE = new ApiError(503, "UNAVAILABLE", "This computer's list of paired browsers cannot be read right now. Your browser stays paired; try again in a moment, or open the desktop app's “Browser extension” page.");
 
   app.addHook("onRequest", async (req: FastifyRequest, reply: FastifyReply) => {
+    if (req.routeOptions.url === PAGE_CAPTURE_ROUTE || req.routeOptions.url === PAGE_STOP_ROUTE) reply.header("Cache-Control", "no-store");
     if (closingNow) return fail(reply, new ApiError(503, "UNAVAILABLE", "The library service is shutting down."));
     // The media route itself, by its own configuration (R140 3): no path test decides who skips the token.
     const isMedia = isMediaRoute(req);
@@ -380,6 +383,9 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
       const message = /^\/tools\//.test(url) ? MOVE_TOOLS_TEXT : /^\/(settings|secrets|extension)\//.test(url) || route === "PUT /find/screen" ? MOVE_DEVICE_TEXT : "The library is being moved. Try again when the move has finished.";
       return fail(reply, new ApiError(503, "MOVE_IN_PROGRESS", message));
     }
+    // Page capture tracks both permission checks and the save in the work registry.
+    // An accepted move can cancel a stalled browser check without waiting for its POST.
+    if (route === `POST ${PAGE_CAPTURE_ROUTE}`) return;
     inFlightMutating++;
     reply.raw.once("close", () => inFlightMutating--);
   });
@@ -423,7 +429,8 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
   registerCitations(app, ctx);
   registerAppearance(app, ctx);
   registerJobs(app, ctx);
-  const stopTrial = registerTools(app, ctx);
+  const { stopTrial, browserBusy } = registerTools(app, ctx);
+  registerPageCapture(app, ctx, browserBusy);
   registerMedia(app, ctx);
   registerDocuments(app, ctx);
   registerWatchedFolders(app, ctx);
@@ -530,8 +537,11 @@ export function logUrl(url: string): string {
   const path = url.split("?")[0] ?? "";
   if (isMediaPath(path)) return "/media/[redacted]";
   if (isBrowserFilePath(path)) return "/find/browser/file/[redacted]";
+  // A misplaced address in either id must not be logged, including on a rejected request.
+  const decoded = decodedPath(path);
+  if (/\/page-capture(?:\/|$)/iu.test(path) || /\/page-capture(?:\/|$)/iu.test(decoded)) return PAGE_CAPTURE_ROUTE;
   // An encoded separator could split a ticket into halves shorter than 40: then every run of 16 or
   // more ticket characters is replaced (review M4).
   const run = /%2f|%5c/i.test(path) ? /[A-Za-z0-9_-]{16,}/g : /[A-Za-z0-9_-]{40,}/g;
-  return decodedPath(path).replace(HEX32, "[redacted]").replace(run, "[redacted]");
+  return decoded.replace(HEX32, "[redacted]").replace(run, "[redacted]");
 }

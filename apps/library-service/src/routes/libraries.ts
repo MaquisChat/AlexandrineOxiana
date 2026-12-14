@@ -35,6 +35,7 @@ import {
 import type { LibraryFolderRoomRequest, LibraryFolderRoomResponse, LibrarySuggestedFolderResponse } from "@ao/shared";
 import { MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, moveNotFinishedSplitText, moveNotFinishedText, moveStoppedBeforeSwitchReason, moveStoppedBeforeSwitchText, type OldFolderNotWritable } from "@ao/shared";
 import { ApiError, badRequest, errorBody, errorLogFields, toApiError } from "../errors.js";
+import { isDesktopShell } from "../auth.js";
 import { sseFrame } from "../events.js";
 import { cheapLocationEnv } from "./watched-folders.js";
 import { ndjsonWriter, sseWriter } from "../streams.js";
@@ -677,7 +678,8 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
   });
 
   // Server-sent events; read with fetch streaming and the Authorization header (never a query token).
-  app.get("/events", async (_req: FastifyRequest, reply: FastifyReply) => {
+  app.get("/events", async (req: FastifyRequest, reply: FastifyReply) => {
+    const shell = isDesktopShell(req);
     const s = state.session;
     // FR-786 (R758 7): while the library's own folder does not answer, the stream opens at once with the warnings last
     // read (reading them would wait on that folder).
@@ -686,7 +688,10 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     // A client that falls too far behind is dropped (R99); it reconnects and gets a fresh state.
     const send = sseWriter(reply.raw);
     send(sseFrame({ type: "library.state", data: state.libraryState() }));
-    const off = state.events.subscribe((e) => void send(sseFrame(e)));
+    const off = state.events.subscribe((e) => {
+      if (!shell && e.type === "capture.progress" && e.data.kind === "page") return;
+      send(sseFrame(e));
+    });
     const beat = setInterval(() => send(": keep-alive\n\n"), 25_000);
     beat.unref?.();
     // The response closes when the client goes away (the request's own "close" fires once it is read).
