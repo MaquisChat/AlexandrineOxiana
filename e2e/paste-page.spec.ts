@@ -1,3 +1,4 @@
+import type { Locator } from "@playwright/test";
 import type { SourceFile } from "../packages/core/src/model/source.js";
 import { WEB_PAGE_BASIS_LABEL } from "../packages/shared/src/api/governance.js";
 import { PAGE_CAPTURE_TEXT as t } from "../packages/shared/src/api/page-capture.js";
@@ -74,6 +75,14 @@ async function sources(app: AppHarness, projectId: string) {
   return result.body;
 }
 
+async function expectSavedParts(panel: Locator, expected: string[]) {
+  const saved = panel.getByRole("link", { name: t.show, exact: true });
+  const failure = panel.getByRole("alert").filter({ visible: true });
+  await expect(saved.or(failure).first(), "Wait for a saved capture or a failure alert").toBeVisible({ timeout: 60_000 });
+  expect(await failure.allInnerTexts(), "The capture showed a failure alert").toEqual([]);
+  expect(await panel.getByRole("listitem").allInnerTexts()).toEqual(expected);
+}
+
 test("opt in, save the article, open its picture and PDF and find it by a body word", async ({ app, page, site }) => {
   const { projectId, panel, capture, address, basis, save } = await openCapture(app, page, "off");
   const back = page.getByRole("link", { name: "Back to library" });
@@ -109,7 +118,7 @@ test("opt in, save the article, open its picture and PDF and find it by a body w
     ]);
     expect(start.status()).toBe(202);
     expect(start.request().postDataJSON()).toEqual({ url: site.article });
-    await expect(panel.getByRole("listitem")).toHaveText([...SAVED, BLOCKED], { timeout: 60_000 });
+    await expectSavedParts(panel, [...SAVED, BLOCKED]);
     await expect(panel.getByText(BLOCKED, { exact: true })).toBeVisible();
     expect(site.lazyRequests()).toBeGreaterThan(0);
     expect(site.privateRequests()).toBe(0);
@@ -182,9 +191,9 @@ test("a short 403 page is saved with the status and a link to the browser extens
   const { panel, address, save } = await openCapture(app, page, "on");
   await address.fill(site.consent);
   await save.click();
-  await expect(panel.getByRole("listitem")).toHaveText([
+  await expectSavedParts(panel, [
     ...SAVED, t.errorStatus.replace("{status}", "403"), t.looksBlocked,
-  ], { timeout: 60_000 });
+  ]);
   const extension = panel.getByRole("link", { name: "use the browser extension", exact: true });
   await expect(extension).toBeVisible();
   await expect(extension).toHaveAttribute("href", "/settings/extension");
@@ -205,6 +214,13 @@ test("Stop while the page is still loading leaves no source", async ({ app, page
 
 test("a social-media default alone cannot authorize a pasted page", async ({ app, page, site }) => {
   const { projectId, panel, address, basis, save } = await openCapture(app, page, "social-only");
+  const endpoint = new URL(`/projects/${projectId}/page-capture`, app.baseUrl);
+  let capturePosts = 0;
+  page.on("request", request => {
+    if (request.method() !== "POST") return;
+    const url = new URL(request.url());
+    if (url.origin === endpoint.origin && url.pathname === endpoint.pathname) capturePosts += 1;
+  });
   await address.fill(site.slow);
   await expect(basis).toHaveValue("");
   await save.click();
@@ -212,7 +228,7 @@ test("a social-media default alone cannot authorize a pasted page", async ({ app
   await expect(basis).toBeFocused();
 
   // The form catches the omission locally. Verify the service also refuses before opening the page.
-  const refusal = await fetch(`${app.baseUrl}/projects/${projectId}/page-capture`, {
+  const refusal = await fetch(endpoint, {
     method: "POST", redirect: "error",
     headers: { authorization: `Bearer ${app.token}`, origin: APP_ORIGIN, "content-type": "application/json" },
     body: JSON.stringify({ url: site.slow }),
@@ -223,4 +239,5 @@ test("a social-media default alone cannot authorize a pasted page", async ({ app
   });
   expect(site.slowRequests()).toBe(0);
   expect(await sources(app, projectId)).toMatchObject({ total: 0, items: [] });
+  expect(capturePosts, "The form must reject the missing legal basis before posting").toBe(0);
 });
