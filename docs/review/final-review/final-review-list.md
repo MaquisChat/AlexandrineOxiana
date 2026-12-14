@@ -1096,6 +1096,8 @@ On 12 December 2026 UTC, CI #481 on `54e62226` cleared the scanner and failed on
 
 Found 10 December 2026 on exact Build 30 `8bf98e77` with an isolated one-test Vitest/jsdom fixture (1.67 seconds). After the initial transcript-versions read returned v1, the fixture published v2 with a later cue at 1:10–1:15. The first job-status answer was `done` with v2 paths. `TranscriptViewer.tsx:638–655` saw no queued or running job, made no second versions request, and kept showing v1 without a readiness notice. Reopening fetched v2 and showed the late cue. Whether this happened in Check A remains unverified. [Build 30 owner report](../test-build-30.md#owner-report--10-december-2026)
 
+On 14 December 2026 UTC, synthetic Chromium probes on Build 30 product source `8bf98e77` and development test head `0a88c032` kept showing v1 when the first status read and event connection were delayed until the resumed job finished. Reopening from the Library showed the saved v2. [Internal diagnosis](../transcript-resume-diagnosis.md)
+
 Once the owner chooses this fix (R1029), refresh the version list when the first job status seen is done. Respect the existing session, lock, version and draft guards. Keep the wording unchanged and cover the refresh with a test. If the fix touches lock or data behavior, use the full process. Not built.
 
 ### FR-901 — The saved-pages button can be absent when the count read times out
