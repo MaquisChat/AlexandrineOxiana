@@ -124,10 +124,24 @@ it("a cancellation withdraws consent even if the download wins the race", async 
 });
 
 it("ignores the result of a different trial", async () => {
-  setup(true);
-  server.use(http.get(trial, () => HttpResponse.json({ trialId: "other", running: false, result })));
-  fireEvent.click(await screen.findByText(again));
-  await screen.findByRole("alert");
+  const { view, starts } = setup(true);
+  const other = vi.fn(() => HttpResponse.json({ trialId: "other", running: false, result }));
+  server.use(http.get(trial, other));
+  // Press at first insertion, while a passive mount effect could still cancel the new trial.
+  const observer = new MutationObserver(() => {
+    const button = screen.queryByText(again);
+    if (!button) return;
+    observer.disconnect();
+    fireEvent.click(button);
+  });
+  observer.observe(view.container, { childList: true, subtree: true });
+  try {
+    expect((await screen.findByRole("alert")).textContent).toBe("The library service did not answer in time.");
+  } finally {
+    observer.disconnect();
+  }
+  expect(starts).toHaveBeenCalledOnce();
+  expect(other).toHaveBeenCalledOnce();
   expect(screen.queryByRole("img")).toBeNull();
 });
 
