@@ -137,7 +137,12 @@ export interface ToolJob {
    * cancel could take effect), or `failed` with CANCEL_UNCONFIRMED.
    */
   cancelRequested?: boolean;
-  error?: { code: ToolErrorCode | string; message: string };
+  error?: {
+    code: ToolErrorCode | string;
+    message: string;
+    /** The service cannot confirm the browser change ended and will block further browser use until restart. */
+    restartRequired?: true;
+  };
   /** For a finished job: which parts were installed, updated, removed or already in place. */
   result?: { installed?: string[]; updated?: Array<{ component: string; old: string | null; new: string | null }>; removed?: string[]; skipped?: string[] };
 }

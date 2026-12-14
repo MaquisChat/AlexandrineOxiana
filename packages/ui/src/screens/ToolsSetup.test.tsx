@@ -390,6 +390,60 @@ describe("the optional tools screen", () => {
   });
 });
 
+describe("an unconfirmed browser change", () => {
+  const browser = "Browser for saving web pages";
+  const download = "Download the browser and try it";
+  const restart = "The app could not confirm whether the browser change finished. Quit and reopen the app, then check Optional tools.";
+
+  const service = (installed = false) => toolsService({ tools: [...catalogue(), {
+    ...catalogue()[0]!, id: "page-browser", group: "capture", name: browser,
+    installed, usable: installed, managed: installed, components: [],
+  }] });
+
+  it.each([
+    { code: "TOOL_WRITE_FAILED", cancelRequested: false },
+    { code: "TOOL_WRITE_FAILED", cancelRequested: true },
+    { code: "CANCEL_UNCONFIRMED", cancelRequested: true },
+  ])("shows the restart notice for $code after an install (stop requested: $cancelRequested)", async ({ code, cancelRequested }) => {
+    const { svc, user } = await shown(service());
+    await user.click(screen.getByRole("button", { name: download }));
+    const live = screen.getByRole("status", { name: "Tool progress" });
+    await waitFor(() => expect(live.textContent).toBe(`Installing ${browser} started.`));
+    if (cancelRequested) {
+      await user.click(within(card(browser)).getByRole("button", { name: `Cancel installing ${browser}` }));
+      await within(card(browser)).findByText("Stopping…");
+    }
+    const error = { code, message: restart, restartRequired: true as const };
+    svc.finish(svc.jobOf("page-browser")!.jobId, "failed", error);
+    const alert = await waitFor(() => within(card(browser)).getByRole("alert"));
+    expect(alert.textContent).toBe(restart);
+    expect(within(alert).getByText(restart).dir).toBe("auto");
+    expect(card(browser).textContent).not.toMatch(/stopped|without finishing|What is on this computer now/i);
+    expect(live.textContent).not.toMatch(/did not finish|was stopped|is installed/i);
+    expect(screen.queryByRole("button", { name: /try again|try it again|download the browser/i })).toBeNull();
+    expect(svc.state.requests).not.toContain("POST /tools/page-browser/trial");
+  });
+
+  it.each([
+    { installed: false, button: download, action: "install" },
+    { installed: true, button: `Update ${browser}`, action: "update" },
+    { installed: true, button: "Try it again", action: "trial" },
+  ])("uses the same restart notice when a later $action is refused", async ({ installed, button, action }) => {
+    const { svc, user, view } = await shown(service(installed));
+    svc.state.failNextPost = { status: 409, code: "CONFLICT", message: restart, reason: "browser-restart-required" };
+    await user.click(screen.getByRole("button", { name: button }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(restart);
+    expect(within(alert).getByText(restart).dir).toBe("auto");
+    expect(screen.queryByRole("button", { name: /try again|try it again|download the browser/i })).toBeNull();
+    expect(within(card(browser)).queryByRole("button")).toBeNull();
+    expect(svc.state.requests).toContain(`POST /tools/page-browser/${action}`);
+    view.unmount();
+    await shown(svc);
+    expect((screen.getByRole("button", { name: button }) as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
 describe("the optional tools screen: a first read that never settles (FR-756, R584, R586)", () => {
   const NO_ANSWER = "The library service did not answer in time.";
   const UNREACHABLE = "The library service could not be reached.";

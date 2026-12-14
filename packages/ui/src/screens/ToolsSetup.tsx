@@ -84,6 +84,14 @@ function installedNow(t: ToolInfo): string {
   return `${t.name} is ${t.installed ? "installed" : "not installed"}.`;
 }
 
+function browserRestartMessage(job: ToolJob | undefined): string | undefined {
+  if (job?.toolId === "page-browser" && job.status !== "running" && job.error?.restartRequired === true) return job.error.message;
+}
+
+function isBrowserRestartRefusal(err: unknown): err is ApiClientError {
+  return err instanceof ApiClientError && err.code === "CONFLICT" && err.reason === "browser-restart-required";
+}
+
 /** The route's wrapper: one api object per client; `?tool=<id>` brings that tool into view. */
 export function ToolsSetupRoute({ client, loc, memory }: { client: ApiClient; loc: AppLocation; memory?: FirstUseMemory }) {
   const api = useMemo(() => toolsApi(client), [client]);
@@ -235,6 +243,7 @@ export function ToolsSetup({
   const [loadError, setLoadError] = useState<string | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [reqErrors, setReqErrors] = useState<Partial<Record<ToolId, RequestError>>>({});
+  const [browserRestartRefusal, setBrowserRestartRefusal] = useState<string>();
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   /** Tools whose job was just stopped, while the catalogue is read again. */
   const [checking, setChecking] = useState<ReadonlySet<string>>(new Set());
@@ -251,6 +260,19 @@ export function ToolsSetup({
   const headings = useRef(new Map<string, HTMLHeadingElement>());
   const focused = useRef(false);
   const wasRunning = useRef(new Set<string>());
+
+  // A trial may hit the restart requirement before the catalogue shows the failed change.
+  const trialApi = useMemo<ToolsApi>(() => ({
+    ...api,
+    startTrial: async (signal) => {
+      try {
+        return await api.startTrial(signal);
+      } catch (err) {
+        if (!signal.aborted && isBrowserRestartRefusal(err)) setBrowserRestartRefusal(err.message);
+        throw err;
+      }
+    },
+  }), [api]);
 
   const controller = () => {
     const ac = new AbortController();
@@ -300,6 +322,7 @@ export function ToolsSetup({
 
   // Progress of the running jobs: read every `pollMs`, one round at a time; a finished job reloads the catalogue.
   const browserJob = tools?.find((t) => t.id === "page-browser")?.job;
+  const browserRestart = browserRestartMessage(browserJob) ?? browserRestartRefusal;
   const installId = browserJob?.action === "install" && browserJob.status === "running" ? browserJob.jobId : undefined;
   const runningKey = (tools ?? [])
     .filter((t) => t.job?.status === "running")
@@ -359,7 +382,8 @@ export function ToolsSetup({
     const said: Said[] = [];
     for (const t of tools) {
       const j = t.job;
-      if (!j) continue;
+      // The card's alert announces an unconfirmed browser change on its own.
+      if (!j || browserRestartMessage(j)) continue;
       let m = marks.current.get(j.jobId);
       const v = VERB[j.action] ?? VERB.install;
       if (!m) {
@@ -408,6 +432,11 @@ export function ToolsSetup({
     wasRunning.current = now;
   }, [tools]);
 
+  // A blocked attempt can also remove the focused button without starting a job.
+  useEffect(() => {
+    if (browserRestartRefusal && document.activeElement === document.body) headings.current.get("page-browser")?.focus();
+  }, [browserRestartRefusal]);
+
   // `?tool=<id>`: that tool's heading, once.
   useEffect(() => {
     if (!tools || !focusTool || focused.current) return;
@@ -444,6 +473,10 @@ export function ToolsSetup({
       return job;
     } catch (err) {
       if (!alive.current) return;
+      if (t.id === "page-browser" && isBrowserRestartRefusal(err)) {
+        setBrowserRestartRefusal(err.message);
+        return;
+      }
       setReqErrors((e) => ({
         ...e,
         [t.id]: {
@@ -504,6 +537,30 @@ export function ToolsSetup({
 
   const card = (t: ToolInfo, trial?: TrialControls) => {
     const hid = `${ids}-${t.id}`;
+    const restart = t.id === "page-browser" ? browserRestart : undefined;
+    const Heading = restart ? "h2" : "h3";
+    const heading = (
+      <Heading
+        id={hid}
+        tabIndex={-1}
+        ref={(el) => {
+          if (el) headings.current.set(t.id, el);
+          else headings.current.delete(t.id);
+        }}
+      >
+        <UserText>{t.name}</UserText>
+      </Heading>
+    );
+    if (restart) {
+      return (
+        <section key={t.id} className="ao-card ao-tool" aria-labelledby={hid}>
+          {heading}
+          <div role="alert" className="ao-warning">
+            <UserText as="p">{restart}</UserText>
+          </div>
+        </section>
+      );
+    }
     const job = t.job;
     const running = job?.status === "running";
     const used = usedByApp(t.id);
@@ -525,16 +582,7 @@ export function ToolsSetup({
     const hint = size ? (size === DEFAULT_SPEECH_MODEL ? `The app's default model. ${SPEECH_HINT[size] ?? ""}`.trim() : SPEECH_HINT[size]) : undefined;
     return (
       <section key={t.id} className="ao-card ao-tool" aria-labelledby={hid}>
-        <h3
-          id={hid}
-          tabIndex={-1}
-          ref={(el) => {
-            if (el) headings.current.set(t.id, el);
-            else headings.current.delete(t.id);
-          }}
-        >
-          <UserText>{t.name}</UserText>
-        </h3>
+        {heading}
         {!trial && <UserText as="p">{t.purpose}</UserText>}
         {hint ? <p className="ao-hint">{hint}</p> : null}
         {!used ? <p className="ao-hint">No feature of the app uses it, so it is not offered any more. You can remove it.</p> : null}
@@ -723,9 +771,9 @@ export function ToolsSetup({
           </section>
         ))}
       {background ? <KeepAwake background={background} firstReadMs={firstReadMs} /> : null}
-      {browser && (
+      {browser && (browserRestart ? card(browser) : (
         <PageBrowserTrial
-          api={api}
+          api={trialApi}
           tool={browser}
           connectionVersion={connectionVersion}
           pollMs={pollMs}
@@ -733,7 +781,7 @@ export function ToolsSetup({
           install={() => act(browser, "install")}
           card={(controls) => card(browser, controls)}
         />
-      )}
+      ))}
     </main>
   );
 }
