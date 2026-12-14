@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { DEFAULT_SPEECH_MODEL, SPEECH_MODELS } from "@ao/shared";
+import { DEFAULT_SPEECH_MODEL, isToolId, PAGE_TRIAL_ERRORS, SPEECH_MODELS, type ToolInfo } from "@ao/shared";
 import { http, HttpResponse, type RequestHandler } from "msw";
 import { backgroundApi } from "../api/background";
 import { mockBackground } from "../test/backgroundService";
@@ -390,15 +390,100 @@ describe("the optional tools screen", () => {
   });
 });
 
-describe("an unconfirmed browser change", () => {
+describe("the optional browser for saving web pages", () => {
   const browser = "Browser for saving web pages";
-  const download = "Download the browser and try it";
+  const download = `Install ${browser}`;
   const restart = "The app could not confirm whether the browser change finished. Quit and reopen the app, then check Optional tools.";
 
-  const service = (installed = false) => toolsService({ tools: [...catalogue(), {
-    ...catalogue()[0]!, id: "page-browser", group: "capture", name: browser,
-    installed, usable: installed, managed: installed, components: [],
+  const purpose = "Opens a web address you paste on the Capture screen in a separate browser, signed out and with nothing of yours, and saves a picture of the whole page, a PDF and its text (Chrome Headless Shell, from Chrome for Testing).";
+  const without = "Web pages cannot be saved from a pasted address; they can still be saved with the browser extension.";
+  const notice = "This browser is published by Google under the Chromium licences for automated use. The app downloads the exact version it was built with and checks it before every use.";
+  const service = (installed = false, extra: Partial<ToolInfo> = {}) => toolsService({ tools: [...catalogue(), {
+    ...catalogue()[0]!, id: "page-browser", group: "capture", name: browser, purpose, without, notice,
+    installed, usable: installed, managed: installed, downloadSize: 105_000_000, remainingSize: installed ? 0 : 105_000_000, sizeApproximate: true,
+    components: [{ ...catalogue()[0]!.components[0]!, id: "page-browser", name: browser, installed, usable: installed, hosts: ["storage.googleapis.com"] }],
+    ...extra,
   }] });
+
+  it("keeps the eight distinct real browser errors and drops the trial-only ones and requests", () => {
+    expect(isToolId("page-browser")).toBe(true);
+    expect(Object.keys(PAGE_TRIAL_ERRORS).sort()).toEqual(["changed", "killed", "no-answer", "not-executable", "not-installed", "outdated", "quarantined", "wrong-arch"]);
+    expect(new Set(Object.values(PAGE_TRIAL_ERRORS)).size).toBe(8);
+    expect(makeApi()).not.toHaveProperty("startTrial");
+    expect(makeApi()).not.toHaveProperty("trialStatus");
+  });
+
+  it("lists the browser under Saving from the web with its catalogue wording and no trial or automatic download", async () => {
+    const { svc, view } = await shown(service(), { focusTool: "page-browser" });
+    const group = screen.getByRole("region", { name: "Saving from the web" });
+    const tool = within(group).getByRole("region", { name: browser });
+    await waitFor(() => expect(document.activeElement).toBe(within(tool).getByRole("heading", { name: browser, level: 3 })));
+    for (const words of [purpose, without, notice, "Downloads from: storage.googleapis.com"]) {
+      expect(within(tool).getByText(words).dir).toBe("auto");
+    }
+    expect(tool.textContent).toContain("Download size: about 105 MB");
+    expect(view.container.textContent).not.toMatch(/trial|example\.com|try it again/i);
+    expect(within(tool).getByRole("button", { name: download })).toBeTruthy();
+    expect(svc.state.requests).toEqual(["GET /tools"]);
+  });
+
+  it("installs once on request, recovers progress after remount and removes without opening a page", async () => {
+    const { svc, view } = await shown(service());
+    const button = screen.getByRole("button", { name: download });
+    act(() => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+    await screen.findByRole("progressbar", { name: `Installing ${browser}` });
+    view.unmount();
+    svc.progress("job-1", 0.45);
+    const { user } = await shown(svc);
+    await within(card(browser)).findByText("Installing… 45%");
+    svc.finish("job-1");
+    await within(card(browser)).findByText("Installed");
+    await user.click(within(card(browser)).getByRole("button", { name: `Remove ${browser}` }));
+    await within(card(browser)).findByRole("progressbar", { name: `Removing ${browser}` });
+    expect(within(card(browser)).queryByRole("button")).toBeNull();
+    svc.finish("job-2");
+    await within(card(browser)).findByText("Not installed");
+    expect(svc.state.requests.filter((r) => r.startsWith("POST"))).toEqual(["POST /tools/page-browser/install", "POST /tools/page-browser/remove"]);
+  });
+
+  it("uses the catalogue size in P25 and offers an update without conflicting reinstall advice", async () => {
+    const { svc, user } = await shown(service(true, { usable: false, updateAvailable: true, downloadSize: 132_000_000 }));
+    const c = within(card(browser));
+    const outdated = PAGE_TRIAL_ERRORS.outdated.replace("{size}", "132 MB");
+    expect(c.getByText(outdated).dir).toBe("auto");
+    expect(c.queryByText("Remove it and install it again.")).toBeNull();
+    await user.click(c.getByRole("button", { name: `Update ${browser}` }));
+    await c.findByRole("progressbar");
+    svc.state.tools.find((t) => t.id === "page-browser")!.updateAvailable = false;
+    svc.finish("job-1");
+    await c.findByText("Installed");
+    expect(c.queryByText(outdated)).toBeNull();
+    expect(svc.state.requests.filter((r) => r.startsWith("POST"))).toEqual(["POST /tools/page-browser/update"]);
+  });
+
+  it("offers an explicit retry after an ordinary conflict or a confirmed failed download", async () => {
+    const { svc, user } = await shown(service());
+    const waiting = "This tool is being changed already. Wait until that has finished.";
+    svc.state.failNextPost = { status: 409, code: "CONFLICT", message: waiting };
+    const c = within(card(browser));
+    await user.click(c.getByRole("button", { name: download }));
+    expect((await c.findByRole("alert")).textContent).toContain(waiting);
+    expect(svc.state.jobs).toHaveLength(0);
+    const retry = `Try again: install ${browser}`;
+    await user.click(c.getByRole("button", { name: retry }));
+    await c.findByRole("progressbar");
+    svc.finish("job-1", "failed", { code: "BROWSER_KILLED", message: PAGE_TRIAL_ERRORS.killed });
+    await c.findByText(PAGE_TRIAL_ERRORS.killed);
+    await user.click(c.getByRole("button", { name: retry }));
+    await c.findByRole("progressbar");
+    svc.finish("job-2");
+    await c.findByText("Installed");
+    expect(svc.state.jobs.map((j) => j.action)).toEqual(["install", "install"]);
+    expect(svc.state.requests.filter((r) => r.startsWith("POST"))).toEqual(Array(3).fill("POST /tools/page-browser/install"));
+  });
 
   it.each([
     { code: "TOOL_WRITE_FAILED", cancelRequested: false },
@@ -420,7 +505,8 @@ describe("an unconfirmed browser change", () => {
     expect(within(alert).getByText(restart).dir).toBe("auto");
     expect(card(browser).textContent).not.toMatch(/stopped|without finishing|What is on this computer now/i);
     expect(live.textContent).not.toMatch(/did not finish|was stopped|is installed/i);
-    expect(screen.queryByRole("button", { name: /try again|try it again|download the browser/i })).toBeNull();
+    expect(within(card(browser)).getByRole("heading", { level: 3 })).toBeTruthy();
+    expect(within(card(browser)).queryByRole("button")).toBeNull();
     expect(svc.state.requests).not.toContain("POST /tools/page-browser/trial");
   });
 
@@ -449,7 +535,7 @@ describe("an unconfirmed browser change", () => {
   it.each([
     { installed: false, button: download, action: "install" },
     { installed: true, button: `Update ${browser}`, action: "update" },
-    { installed: true, button: "Try it again", action: "trial" },
+    { installed: true, button: `Remove ${browser}`, action: "remove" },
   ])("uses the same restart notice when a later $action is refused", async ({ installed, button, action }) => {
     const { svc, user, view } = await shown(service(installed));
     svc.state.failNextPost = { status: 409, code: "CONFLICT", message: restart, reason: "browser-restart-required" };
@@ -457,9 +543,10 @@ describe("an unconfirmed browser change", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe(restart);
     expect(within(alert).getByText(restart).dir).toBe("auto");
-    expect(screen.queryByRole("button", { name: /try again|try it again|download the browser/i })).toBeNull();
+    expect(within(card(browser)).getByRole("heading", { level: 3 })).toBeTruthy();
     expect(within(card(browser)).queryByRole("button")).toBeNull();
     expect(svc.state.requests).toContain(`POST /tools/page-browser/${action}`);
+    await waitFor(() => expect(document.activeElement).toBe(within(card(browser)).getByRole("heading")));
     view.unmount();
     await shown(svc);
     expect((screen.getByRole("button", { name: button }) as HTMLButtonElement).disabled).toBe(false);
