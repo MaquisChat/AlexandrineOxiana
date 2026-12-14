@@ -17,7 +17,7 @@
  */
 import type { ToolId, ToolInfo } from "@ao/shared";
 import { useEffect, useId, useRef, useState } from "react";
-import { DEFAULT_SPEECH_MODEL, describeHosts, formatSize, hostsOf, PUBLISHER_SERVERS, remainingOf, speechTool, toolsErrorText, usedByApp, type ToolsApi } from "../api/tools";
+import { BROWSER_RESTART_MESSAGE, browserRestartRequired, DEFAULT_SPEECH_MODEL, describeHosts, formatSize, hostsOf, isBrowserRestartRefusal, PUBLISHER_SERVERS, remainingOf, speechTool, toolsErrorText, usedByApp, type ToolsApi } from "../api/tools";
 import { navigate, PATHS } from "../navigation";
 import { readWithin } from "../api/firstRead";
 import { toolsHref } from "./MissingToolNotice";
@@ -78,7 +78,7 @@ const ACTIVITIES: Activity[] = [
 
 /** Already being installed (from the tools screen): not offered again. */
 const running = (t: ToolInfo) => t.job?.status === "running";
-const selectable = (t: ToolInfo) => t.available && !t.installed && !running(t) && usedByApp(t.id);
+const missing = (t: ToolInfo) => t.available && !t.installed && !running(t) && usedByApp(t.id);
 
 /**
  * Reaching the Optional tools screen, by any route, answers the first-use question (R163, R164): the
@@ -107,6 +107,8 @@ const focusToolsLink = () => setTimeout(() => document.querySelector<HTMLElement
 export function FirstUseTools({ api, memory = localFirstUseMemory, hidden = false, firstReadMs }: { api: ToolsApi; memory?: FirstUseMemory; hidden?: boolean; firstReadMs?: number }) {
   const [tools, setTools] = useState<ToolInfo[] | null>(null);
   const [open, setOpen] = useState(false);
+  // Escape closes the dialogue but does not clear a refusal from this service session.
+  const [restartRefusal, setRestartRefusal] = useState(false);
   const [closed, setClosed] = useState(false);
   const visible = !closed && tools !== null && !hidden;
   // Announced on its first appearance only: when it comes back (after an unlock screen), it is put
@@ -128,7 +130,7 @@ export function FirstUseTools({ api, memory = localFirstUseMemory, hidden = fals
         const list = Array.isArray(r.tools) ? r.tools : [];
         // Asked whenever it has not been answered (R158), whatever is already on this computer; not
         // when nothing at all could be downloaded here.
-        setTools(r.platform !== null && list.some(selectable) ? list : null);
+        setTools(r.platform !== null && list.some(missing) ? list : null);
       },
       () => {
         // The catalogue cannot be read: the app is used without the dialogue.
@@ -172,6 +174,8 @@ export function FirstUseTools({ api, memory = localFirstUseMemory, hidden = fals
         <FirstUseDialog
           api={api}
           tools={tools}
+          restartRefusal={restartRefusal}
+          onRestartRefusal={() => setRestartRefusal(true)}
           onCancel={() => setOpen(false)}
           onNotNow={notNow}
           onStarted={(first) => {
@@ -188,7 +192,15 @@ export function FirstUseTools({ api, memory = localFirstUseMemory, hidden = fals
   );
 }
 
-function FirstUseDialog({ api, tools, onCancel, onNotNow, onStarted }: { api: ToolsApi; tools: ToolInfo[]; onCancel: () => void; onNotNow: () => void; onStarted: (first: ToolId) => void }) {
+function FirstUseDialog({ api, tools, restartRefusal, onRestartRefusal, onCancel, onNotNow, onStarted }: {
+  api: ToolsApi;
+  tools: ToolInfo[];
+  restartRefusal: boolean;
+  onRestartRefusal: () => void;
+  onCancel: () => void;
+  onNotNow: () => void;
+  onStarted: (first: ToolId) => void;
+}) {
   const id = useId();
   const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set());
   const [unticked, setUnticked] = useState<ReadonlySet<ToolId>>(new Set());
@@ -196,6 +208,11 @@ function FirstUseDialog({ api, tools, onCancel, onNotNow, onStarted }: { api: To
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const sending = useRef(false);
+  const restartNotice = useRef<HTMLSpanElement>(null);
+  // Download may now be disabled. Keep keyboard focus inside the dialogue for Tab and Escape.
+  useEffect(() => {
+    if (restartRefusal && !busy) restartNotice.current?.focus();
+  }, [restartRefusal, busy]);
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -205,9 +222,11 @@ function FirstUseDialog({ api, tools, onCancel, onNotNow, onStarted }: { api: To
   }, []);
 
   const byId = new Map(tools.map((t) => [t.id, t]));
+  const restart = browserRestartRequired(byId.get("page-browser")?.job) || restartRefusal;
+  const selectable = (t: ToolInfo) => missing(t) && !(t.id === "page-browser" && restart) && !started.has(t.id);
   const offeredIds = new Set(ACTIVITIES.filter((a) => chosen.has(a.id)).flatMap((a) => a.tools));
   const offered = tools.filter((t) => offeredIds.has(t.id));
-  const ticked = offered.filter((t) => selectable(t) && !unticked.has(t.id) && !started.has(t.id));
+  const ticked = offered.filter((t) => selectable(t) && !unticked.has(t.id));
   const total = ticked.reduce((n, t) => n + remainingOf(t), 0);
   const approx = ticked.some((t) => t.sizeApproximate);
   const hosts = [...new Set(ticked.flatMap((t) => hostsOf(t, { missingOnly: true })))];
@@ -239,6 +258,7 @@ function FirstUseDialog({ api, tools, onCancel, onNotNow, onStarted }: { api: To
     setBusy(true);
     setError(null);
     const failed: string[] = [];
+    let browserBlocked = false;
     let firstError: unknown;
     const ok = new Set(started);
     for (const t of ticked) {
@@ -246,6 +266,11 @@ function FirstUseDialog({ api, tools, onCancel, onNotNow, onStarted }: { api: To
         await api.start(t.id, "install");
         ok.add(t.id);
       } catch (err) {
+        if (t.id === "page-browser" && isBrowserRestartRefusal(err)) {
+          browserBlocked = true;
+          onRestartRefusal();
+          continue;
+        }
         failed.push(t.name);
         firstError ??= err;
       }
@@ -255,7 +280,7 @@ function FirstUseDialog({ api, tools, onCancel, onNotNow, onStarted }: { api: To
     setBusy(false);
     setStarted(ok);
     if (failed.length === 0) {
-      onStarted(ticked[0]!.id);
+      if (!browserBlocked) onStarted(ticked[0]!.id);
       return;
     }
     setError(`${failed.join(", ")} could not be started. ${toolsErrorText(firstError, "The library service did not answer.")} Try again, or choose Not now and install later from the Optional tools screen.`);
@@ -285,8 +310,9 @@ function FirstUseDialog({ api, tools, onCancel, onNotNow, onStarted }: { api: To
         <fieldset>
           <legend>Tools to download</legend>
           {offered.map((t) => {
-            const disabled = busy || !selectable(t) || started.has(t.id);
-            const checked = selectable(t) && !unticked.has(t.id) && !started.has(t.id);
+            const disabled = busy || !selectable(t);
+            const checked = ticked.includes(t);
+            const blocked = t.id === "page-browser" && restart;
             const reasonId = `${id}-${t.id}-why`;
             const why = t.installed
               ? "Already on this computer."
@@ -300,11 +326,15 @@ function FirstUseDialog({ api, tools, onCancel, onNotNow, onStarted }: { api: To
             const known = byId.get(t.id)!;
             return (
               <label key={t.id} className="ao-first-use__option">
-                <input type="checkbox" checked={checked} disabled={disabled} aria-describedby={why ? reasonId : undefined} onChange={(e) => toggleTool(t.id, e.target.checked)} />
+                <input type="checkbox" checked={checked} disabled={disabled} aria-describedby={blocked || why ? reasonId : undefined} onChange={(e) => toggleTool(t.id, e.target.checked)} />
                 <span>
                   <UserText>{known.name}</UserText> ({formatSize(remainingOf(known), known.sizeApproximate)})
                   <br />
-                  {why ? (
+                  {blocked ? (
+                    <span ref={restartNotice} role="alert" tabIndex={-1} id={reasonId} className="ao-warning">
+                      <UserText>{BROWSER_RESTART_MESSAGE}</UserText>
+                    </span>
+                  ) : why ? (
                     <UserText as="span" className="ao-hint">
                       <span id={reasonId}>{why}</span>
                     </UserText>

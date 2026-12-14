@@ -27,7 +27,7 @@ import { backgroundApi, type BackgroundApi } from "../api/background";
 import { ApiClientError, type ApiClient } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firstRead";
 import { errorText } from "../api/library";
-import { DEFAULT_SPEECH_MODEL, describeHosts, formatSize, hostsOf, PUBLISHER_SERVERS, remainingOf, speechSize, toolsApi, toolsErrorText, usedByApp, type ToolsApi } from "../api/tools";
+import { BROWSER_RESTART_MESSAGE, browserRestartRequired, DEFAULT_SPEECH_MODEL, describeHosts, formatSize, hostsOf, isBrowserRestartRefusal, PUBLISHER_SERVERS, remainingOf, speechSize, toolsApi, toolsErrorText, usedByApp, type ToolsApi } from "../api/tools";
 import { recordToolsScreenSeen, type FirstUseMemory } from "../components/FirstUseTools";
 import { ChoiceDialog } from "../components/ReasonDialog";
 import { SavedSwitch } from "../components/SavedSwitch";
@@ -81,14 +81,6 @@ interface Said {
 function installedNow(t: ToolInfo): string {
   if (t.components.length > 1) return `${t.components.map((c) => `${c.name} is ${c.installed ? "installed" : "not installed"}`).join("; ")}.`;
   return `${t.name} is ${t.installed ? "installed" : "not installed"}.`;
-}
-
-function browserRestartMessage(job: ToolJob | undefined): string | undefined {
-  if (job?.toolId === "page-browser" && job.status !== "running" && job.error?.restartRequired === true) return job.error.message;
-}
-
-function isBrowserRestartRefusal(err: unknown): err is ApiClientError {
-  return err instanceof ApiClientError && err.code === "CONFLICT" && err.reason === "browser-restart-required";
 }
 
 /** The route's wrapper: one api object per client; `?tool=<id>` brings that tool into view. */
@@ -241,15 +233,15 @@ export function ToolsSetup({
   const [loadError, setLoadError] = useState<string | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [reqErrors, setReqErrors] = useState<Partial<Record<ToolId, RequestError>>>({});
-  const [browserRestartRefusal, setBrowserRestartRefusal] = useState<string>();
+  const [browserRestartRefusal, setBrowserRestartRefusal] = useState(false);
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
-  /** Tools whose job was just stopped, while the catalogue is read again. */
+  /** Finished jobs need a fresh catalogue before offering any more actions on that tool. */
   const [checking, setChecking] = useState<ReadonlySet<string>>(new Set());
   const [announcement, setAnnouncement] = useState<{ n: number; said: Said[] }>({ n: 0, said: [] });
 
   const alive = useRef(true);
   const aborts = useRef(new Set<AbortController>());
-  const loadSeq = useRef(0);
+  const activeRead = useRef<AbortController | null>(null);
   const inFlight = useRef(new Set<string>());
   /** What the live region has said for each job. */
   const marks = useRef(new Map<string, Set<Mark>>());
@@ -277,19 +269,21 @@ export function ToolsSetup({
 
   /** Reads the catalogue; only the newest reading is kept. */
   const load = useCallback(async () => {
-    const my = ++loadSeq.current;
     const ac = controller();
+    activeRead.current = ac;
     try {
       // FR-756: a reading that never settles is given up after `firstReadMs` (its request cancelled).
       const r = await readWithin((signal) => api.catalogue(signal), firstReadMs, ac.signal);
-      if (!alive.current || my !== loadSeq.current) return;
+      if (!alive.current || activeRead.current !== ac) return;
       setTools(Array.isArray(r.tools) ? r.tools : []);
+      setChecking(new Set());
       setLoadError(null);
     } catch (err) {
-      if (!alive.current || my !== loadSeq.current) return;
+      if (!alive.current || activeRead.current !== ac) return;
       // Given up at the limit: its own sentence alone, not run together with "could not be reached" (R586 M5).
       setLoadError(isNoAnswerInTime(err) ? (err as Error).message : toolsErrorText(err, "The list of optional tools could not be read."));
     } finally {
+      if (activeRead.current === ac) activeRead.current = null;
       release(ac);
     }
   }, [api, firstReadMs]);
@@ -299,19 +293,23 @@ export function ToolsSetup({
   }, [load]);
 
   /** A job's newest state, from this screen's own request: it supersedes any reading still on its way. */
-  const putJob = (job: ToolJob) => {
-    loadSeq.current++;
+  const putJob = (job: ToolJob, source: "start" | "cancel") => {
     setTools((ts) => ts && ts.map((t) => {
       if (t.id !== job.toolId) return t;
-      // A late cancel reply can still say "running" after a poll required a restart.
-      if (browserRestartMessage(t.job)) return t;
-      return !t.job || t.job.jobId === job.jobId || job.status === "running" ? { ...t, job } : t;
+      // A late cancel reply cannot undo a final poll or replace a newer job.
+      if (source === "cancel" && (t.job?.jobId !== job.jobId || t.job.status !== "running")) return t;
+      if (browserRestartRequired(t.job)) return t;
+      return { ...t, job };
     }));
+    // Cancel can be the first request to see the final result. A newer start or stop also
+    // supersedes an in-flight catalogue, so replace that read for the other tools still waiting.
+    if (job.status !== "running") setIn(setChecking, job.toolId, true);
+    if (job.status !== "running" || activeRead.current) void load();
   };
 
   // Progress of the running jobs: read every `pollMs`, one round at a time; a finished job reloads the catalogue.
   const browserJob = tools?.find((t) => t.id === "page-browser")?.job;
-  const browserRestart = browserRestartMessage(browserJob) ?? browserRestartRefusal;
+  const browserRestart = browserRestartRequired(browserJob) || browserRestartRefusal;
   const runningKey = (tools ?? [])
     .filter((t) => t.job?.status === "running")
     .map((t) => t.job!.jobId)
@@ -334,18 +332,17 @@ export function ToolsSetup({
             ts &&
             ts.map((t) => {
               const f = fresh.find((g) => g.j.toolId === t.id && t.job?.jobId === g.id);
-              return f ? { ...t, job: f.j } : t;
+              return f && t.job?.status === "running" ? { ...t, job: f.j } : t;
             }),
           );
         }
         // Ended, or no longer known to the service (it restarted): the catalogue says what is installed
-        // now, and a stopped job's card waits for it before it says anything.
+        // now, and the finished jobs' cards wait for it before offering another action.
         const ended = got.filter((g) => !g.j || g.j.status !== "running");
         if (ended.length) {
           const ids = ended.map((g) => g.j?.toolId).filter((x): x is ToolId => !!x);
           for (const id of ids) setIn(setChecking, id, true);
           await load();
-          if (alive.current) for (const id of ids) setIn(setChecking, id, false);
         }
       } finally {
         reading = false;
@@ -367,7 +364,7 @@ export function ToolsSetup({
     for (const t of tools) {
       const j = t.job;
       // The card's alert announces an unconfirmed browser change on its own.
-      if (!j || browserRestartMessage(j)) continue;
+      if (!j || browserRestartRequired(j)) continue;
       let m = marks.current.get(j.jobId);
       const v = VERB[j.action] ?? VERB.install;
       if (!m) {
@@ -452,12 +449,12 @@ export function ToolsSetup({
       const job = await api.start(t.id, action, ac.signal);
       if (!alive.current) return;
       startedHere.current.add(job.jobId);
-      putJob(job);
+      putJob(job, "start");
       headings.current.get(t.id)?.focus();
     } catch (err) {
       if (!alive.current) return;
       if (t.id === "page-browser" && isBrowserRestartRefusal(err)) {
-        setBrowserRestartRefusal(err.message);
+        setBrowserRestartRefusal(true);
         return;
       }
       setReqErrors((e) => ({
@@ -484,10 +481,8 @@ export function ToolsSetup({
     const ac = controller();
     try {
       const j = await api.cancel(job.jobId, ac.signal);
-      if (!alive.current) return;
-      // The job stays running, with cancelRequested, until the media helper answers (stopped, or
-      // finished first); the poll reads that answer and then the catalogue.
-      putJob(j);
+      if (!alive.current || j.jobId !== job.jobId || j.toolId !== t.id || j.action !== job.action) return;
+      putJob(j, "cancel");
     } catch (err) {
       if (!alive.current) return;
       if (err instanceof ApiClientError && err.code === "NOT_FOUND") {
@@ -517,7 +512,6 @@ export function ToolsSetup({
 
   const card = (t: ToolInfo) => {
     const hid = `${ids}-${t.id}`;
-    const restart = t.id === "page-browser" ? browserRestart : undefined;
     const heading = (
       <h3
         id={hid}
@@ -530,13 +524,21 @@ export function ToolsSetup({
         <UserText>{t.name}</UserText>
       </h3>
     );
-    if (restart) {
+    if (t.id === "page-browser" && browserRestart) {
       return (
         <section key={t.id} className="ao-card ao-tool" aria-labelledby={hid}>
           {heading}
           <div role="alert" className="ao-warning">
-            <UserText as="p">{restart}</UserText>
+            <UserText as="p">{BROWSER_RESTART_MESSAGE}</UserText>
           </div>
+        </section>
+      );
+    }
+    if (checking.has(t.id) && t.job?.status !== "running") {
+      return (
+        <section key={t.id} className="ao-card ao-tool" aria-labelledby={hid}>
+          {heading}
+          {!loadError ? <p>Reading what is installed now…</p> : null}
         </section>
       );
     }
@@ -627,9 +629,7 @@ export function ToolsSetup({
           </div>
         ) : null}
         {job && job.status !== "running" && (job.status === "cancelled" || job.cancelRequested) ? (
-          checking.has(t.id) ? (
-            <p>Reading what is installed now…</p>
-          ) : job.status === "cancelled" ? (
+          job.status === "cancelled" ? (
             <UserText as="p">{`Stopped. ${installedNow(t)}`}</UserText>
           ) : job.status === "done" ? (
             <UserText as="p">{`It finished before the stop took effect. ${installedNow(t)}`}</UserText>
@@ -638,17 +638,13 @@ export function ToolsSetup({
         {failed && failed.error?.code === "CANCEL_UNCONFIRMED" && !reqError ? (
           <div role="alert" className="ao-warning">
             <UserText as="p">{failed.error.message}</UserText>
-            {checking.has(t.id) ? null : <UserText as="p">{`What is on this computer now: ${installedNow(t)}`}</UserText>}
+            <UserText as="p">{`What is on this computer now: ${installedNow(t)}`}</UserText>
           </div>
         ) : null}
         {failed && failed.cancelRequested && failed.error?.code !== "CANCEL_UNCONFIRMED" ? (
           // The media helper ended the job (it stopped, say) after a stop was asked for: the stop is
           // acknowledged, with what the catalogue shows; nothing is offered to start again (N2).
-          checking.has(t.id) ? (
-            <p>Reading what is installed now…</p>
-          ) : (
-            <UserText as="p">{`The stop was asked for, and the job ended without finishing. ${installedNow(t)}`}</UserText>
-          )
+          <UserText as="p">{`The stop was asked for, and the job ended without finishing. ${installedNow(t)}`}</UserText>
         ) : null}
         {failed && !failed.cancelRequested && failed.error?.code !== "CANCEL_UNCONFIRMED" && !reqError ? (
           <div role="alert" className="ao-warning">

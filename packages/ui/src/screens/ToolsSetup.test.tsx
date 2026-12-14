@@ -464,6 +464,57 @@ describe("the optional browser for saving web pages", () => {
     expect(svc.state.requests.filter((r) => r.startsWith("POST"))).toEqual(["POST /tools/page-browser/update"]);
   });
 
+  it.each(["install", "update"])("refreshes when Cancel finds a completed browser %s before the next poll", async (action) => {
+    const update = action === "update";
+    const { svc, user } = await shown(service(update, { usable: false, updateAvailable: update }), { pollMs: 60_000 });
+    const c = within(card(browser));
+    await user.click(c.getByRole("button", { name: update ? `Update ${browser}` : download }));
+    const cancel = await c.findByRole("button", { name: /^Cancel/ });
+    svc.state.tools.find((t) => t.id === "page-browser")!.updateAvailable = false;
+    svc.finish("job-1");
+    await user.click(cancel);
+    await c.findByText("Installed");
+    expect(c.queryByText(PAGE_TRIAL_ERRORS.outdated.replace("{size}", "105 MB"))).toBeNull();
+    expect(c.queryByRole("button", { name: download })).toBeNull();
+    expect(c.getByRole("button", { name: `Remove ${browser}` })).toBeTruthy();
+    expect(svc.state.requests).toEqual(["GET /tools", `POST /tools/page-browser/${action}`, "POST /tools/jobs/job-1/cancel", "GET /tools"]);
+  });
+
+  it("withholds stale browser actions until the catalogue confirms the polled result, even across another start", async () => {
+    const { svc, user } = await shown(service());
+    const c = within(card(browser));
+    await user.click(c.getByRole("button", { name: download }));
+    await c.findByRole("progressbar");
+    let release!: () => void;
+    svc.state.holdCatalogue = new Promise((resolve) => (release = resolve));
+    onTestFinished(() => release());
+    svc.finish("job-1");
+    await waitFor(() => expect(svc.state.requests.filter((r) => r === "GET /tools")).toHaveLength(2));
+    expect(c.queryByRole("button")).toBeNull();
+    expect(c.queryByText("Not installed")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Install Image downloader" }));
+    await screen.findByRole("progressbar", { name: "Installing Image downloader" });
+    release();
+    await c.findByText("Installed");
+    expect(c.getByRole("button", { name: `Remove ${browser}` })).toBeTruthy();
+    expect(screen.getByRole("progressbar", { name: "Installing Image downloader" })).toBeTruthy();
+  });
+
+  it("offers a catalogue retry after a failed refresh without offering the stale browser install", async () => {
+    const { svc, user } = await shown(service());
+    const c = within(card(browser));
+    await user.click(c.getByRole("button", { name: download }));
+    await c.findByRole("progressbar");
+    svc.state.failCatalogue = { status: 503, code: "WORKER_UNAVAILABLE", message: "The media helper is not running." };
+    svc.finish("job-1");
+    const error = await screen.findByRole("alert");
+    expect(c.queryByRole("button")).toBeNull();
+    delete svc.state.failCatalogue;
+    await user.click(within(error).getByRole("button"));
+    await c.findByText("Installed");
+    expect(c.getByRole("button", { name: `Remove ${browser}` })).toBeTruthy();
+  });
+
   it("offers an explicit retry after an ordinary conflict or a confirmed failed download", async () => {
     const { svc, user } = await shown(service());
     const waiting = "This tool is being changed already. Wait until that has finished.";
@@ -498,7 +549,7 @@ describe("the optional browser for saving web pages", () => {
       await user.click(within(card(browser)).getByRole("button", { name: `Cancel installing ${browser}` }));
       await within(card(browser)).findByText("Stopping…");
     }
-    const error = { code, message: restart, restartRequired: true as const };
+    const error = { code, message: "unsafe /Users/ana/tools", restartRequired: true as const };
     svc.finish(svc.jobOf("page-browser")!.jobId, "failed", error);
     const alert = await waitFor(() => within(card(browser)).getByRole("alert"));
     expect(alert.textContent).toBe(restart);
@@ -538,7 +589,7 @@ describe("the optional browser for saving web pages", () => {
     { installed: true, button: `Remove ${browser}`, action: "remove" },
   ])("uses the same restart notice when a later $action is refused", async ({ installed, button, action }) => {
     const { svc, user, view } = await shown(service(installed));
-    svc.state.failNextPost = { status: 409, code: "CONFLICT", message: restart, reason: "browser-restart-required" };
+    svc.state.failNextPost = { status: 409, code: "CONFLICT", message: "unsafe /Users/ana/tools", reason: "browser-restart-required" };
     await user.click(screen.getByRole("button", { name: button }));
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe(restart);
