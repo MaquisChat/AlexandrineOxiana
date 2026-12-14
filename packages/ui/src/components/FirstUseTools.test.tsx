@@ -2,10 +2,11 @@ import type { ToolInfo, ToolsResponse } from "@ao/shared";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
+import { http } from "msw";
 import type { ToolsApi } from "../api/tools";
 import { PATHS, useLocation } from "../navigation";
 import { ToolsSetup, ToolsSetupRoute } from "../screens/ToolsSetup";
-import { catalogue, catalogueWithoutHosts, makeApi, makeClient, memoryStore, onComputer, server, toolsService, useMsw, withoutHostsFor } from "../test/msw-tools";
+import { apiError, catalogue, catalogueWithoutHosts, makeApi, makeClient, memoryStore, onComputer, server, toolsService, url, useMsw, withoutHostsFor } from "../test/msw-tools";
 import { FIRST_USE_QUESTION, FirstUseTools, recordToolsScreenSeen } from "./FirstUseTools";
 
 useMsw();
@@ -346,6 +347,7 @@ describe("the video tools' words in the first-use dialogue (whole channels, Task
 });
 
 describe("saving web pages from their address (P23)", () => {
+  const restart = "The app could not confirm whether the browser change finished. Quit and reopen the app, then check Optional tools.";
   const label = "Save web pages from their address";
   const hint = "Paste a web address on the Capture screen and keep the page as a picture, a PDF and its text.";
   const browser = (): ToolInfo => {
@@ -396,6 +398,65 @@ describe("saving web pages from their address (P23)", () => {
     await user.click(screen.getByRole("button", { name: /^Download 1 tool/ }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(svc.state.requests.filter((r) => r.startsWith("POST"))).toEqual(["POST /tools/image-downloader/install"]);
+  });
+
+  it("excludes an unconfirmed browser change from the download and explains why (R1069)", async () => {
+    const tool = browser();
+    const { user, svc } = await opened(memoryStore(), toolsService({
+      tools: [...catalogue(), tool],
+      jobs: [{
+        jobId: "j9", toolId: "page-browser", action: "install", status: "failed", progress: 0, startedAt: "2026-12-14T10:00:00Z",
+        error: { code: "TOOL_WRITE_FAILED", message: "unsafe /Users/ana/tools", restartRequired: true },
+      }],
+    }));
+    await user.click(activity(/^Save web pages/));
+    const box = toolBox(tool.name) as HTMLInputElement;
+    expect(box.disabled).toBe(true);
+    expect(box.checked).toBe(false);
+    expect(screen.getByText(restart)).toBeTruthy();
+    expect(screen.queryByText(/unsafe/)).toBeNull();
+    expect((screen.getByRole("button", { name: /^Download/ }) as HTMLButtonElement).disabled).toBe(true);
+    await user.click(activity(/save picture posts/i));
+    expect(screen.queryByText(/browser\.test/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: /^Download 1 tool/ }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(svc.state.requests.filter((r) => r.startsWith("POST"))).toEqual(["POST /tools/image-downloader/install"]);
+  });
+
+  it("keeps the exact browser restart refusal across reopening the dialogue, without a retry", async () => {
+    const tool = browser();
+    const { user, svc, opener } = await opened(memoryStore(), toolsService({ tools: [tool] }));
+    await user.click(activity(/^Save web pages/));
+    svc.state.failNextPost = { status: 409, code: "CONFLICT", message: "unsafe /Users/ana/tools", reason: "browser-restart-required" };
+    await user.click(screen.getByRole("button", { name: /^Download/ }));
+    expect((await screen.findByRole("alert")).textContent).toBe(restart);
+    expect((screen.getByRole("button", { name: /^Download/ }) as HTMLButtonElement).disabled).toBe(true);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(opener);
+    await user.click(activity(/^Save web pages/));
+    expect((toolBox(tool.name) as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getByText(restart)).toBeTruthy();
+  });
+
+  it("reports a restart even after another refusal and retries only the other tool", async () => {
+    const tool = browser();
+    const { user, svc } = await opened(memoryStore(), toolsService({ tools: [...catalogue(), tool] }));
+    let attempts = 0;
+    server.use(http.post(url("/tools/page-browser/install"), () => {
+      attempts++;
+      return apiError(409, "CONFLICT", restart, "browser-restart-required");
+    }));
+    await user.click(activity(/save picture posts/i));
+    await user.click(activity(/^Save web pages/));
+    svc.state.failNextPost = { status: 503, code: "WORKER_UNAVAILABLE", message: "The media helper is not running." };
+    await user.click(screen.getByRole("button", { name: /^Download 2 tools/ }));
+    expect(await screen.findByText(restart)).toBeTruthy();
+    expect(screen.getByText(/^Image downloader could not be started/).textContent).toMatch(/Try again/);
+    await user.click(screen.getByRole("button", { name: /^Download 1 tool/ }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(attempts).toBe(1);
+    expect(svc.state.requests.filter((r) => r === "POST /tools/image-downloader/install")).toHaveLength(2);
   });
 
   it("cannot select or install an unavailable browser", async () => {

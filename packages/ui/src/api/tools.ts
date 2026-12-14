@@ -36,6 +36,17 @@ export function toolsErrorText(err: unknown, fallback: string): string {
   return errorText(new ApiClientError(err.status, { code: err.code, message: err.message }), fallback);
 }
 
+/** R1069: the same instruction for a terminal job and later refusals, independent of service text. */
+export const BROWSER_RESTART_MESSAGE = "The app could not confirm whether the browser change finished. Quit and reopen the app, then check Optional tools.";
+
+export function browserRestartRequired(job: ToolJob | undefined): boolean {
+  return job?.toolId === "page-browser" && job.status !== "running" && job.error?.restartRequired === true;
+}
+
+export function isBrowserRestartRefusal(err: unknown): boolean {
+  return err instanceof ApiClientError && err.code === "CONFLICT" && err.reason === "browser-restart-required";
+}
+
 export type { ToolAction, ToolId, ToolInfo, ToolJob } from "@ao/shared";
 
 export interface ToolsApi {
