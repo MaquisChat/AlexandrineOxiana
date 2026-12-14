@@ -313,32 +313,35 @@ it("page_fetch honors a queued retype after reading the old source record", asyn
   const created = await saved(p, "Test", HTML, "webpage", "page_fetch");
   const { id, folder } = created.source;
   const sourcePath = join(kit.lib.root, folder, "source.json");
-  const waiting = Promise.withResolvers<void>();
-  const ready = Promise.withResolvers<boolean>();
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  let reached!: (paused: boolean) => void;
+  const ready = new Promise<boolean>((resolve) => { reached = resolve; });
   // Hold the retype's write turn while the capture job reads the old record.
   pauseBetweenSourceFilesForTests(async () => {
-    ready.resolve(true);
-    await waiting.promise;
+    reached(true);
+    await waiting;
   });
   const edit = kit.repo.updateSource(p.id, id, { type: "social-post" });
   try {
-    expect(await Promise.race([ready.promise, edit.then(() => false)])).toBe(true);
-    const seen = Promise.withResolvers<void>();
+    expect(await Promise.race([ready, edit.then(() => false)])).toBe(true);
+    let markSeen!: () => void;
+    const seen = new Promise<void>((resolve) => { markSeen = resolve; });
     const read = io.readMaybe;
     let capturedRead = false;
     vi.spyOn(io, "readMaybe").mockImplementation(async (path, signal) => {
       const bytes = await read(path, signal);
       if (path === sourcePath && bytes) {
         capturedRead = true;
-        seen.resolve();
+        markSeen();
       }
       return bytes;
     });
     startCaptureText(kit.repo, p.id, id, HTML, kit.repo.lockStopOf(p.id), { created });
-    await Promise.race([seen.promise, pageTextIdle(kit.repo)]);
+    await Promise.race([seen, pageTextIdle(kit.repo)]);
     expect(capturedRead).toBe(true);
   } finally {
-    waiting.resolve();
+    release();
     pauseBetweenSourceFilesForTests(undefined);
   }
   await edit;
