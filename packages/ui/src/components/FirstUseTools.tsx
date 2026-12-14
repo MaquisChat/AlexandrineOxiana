@@ -72,6 +72,7 @@ const ACTIVITIES: Activity[] = [
   },
   { id: "videos", label: "Save videos from the web", hint: "Capture links to YouTube, TikTok and similar video posts.", tools: ["video-downloader", "ffmpeg"] },
   { id: "pictures", label: "Save picture posts from the web", hint: "Capture links to Instagram and similar posts with photos.", tools: ["image-downloader"] },
+  { id: "pages", label: "Save web pages from their address", hint: "Paste a web address on the Capture screen and keep the page as a picture, a PDF and its text.", tools: ["page-browser"] },
   { id: "scans", label: "Read scanned documents", hint: "Recognise the text of scanned pages so they can be searched.", tools: ["ocr"] },
 ];
 
@@ -269,7 +270,7 @@ function FirstUseDialog({ api, tools, onCancel, onNotNow, onStarted }: { api: To
       </p>
       <fieldset>
         <legend>What will you do?</legend>
-        {ACTIVITIES.map((a) => (
+        {ACTIVITIES.filter((a) => a.tools.some((tool) => byId.has(tool))).map((a) => (
           <label key={a.id} className="ao-first-use__option">
             <input type="checkbox" checked={chosen.has(a.id)} disabled={busy} onChange={(e) => toggleActivity(a, e.target.checked)} />
             <span>
