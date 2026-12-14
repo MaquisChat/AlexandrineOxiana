@@ -697,7 +697,7 @@ describe("capture methods (D11)", () => {
 
   it("pasted addresses require separate opt-in and a reason even when extension capture already borrows the social basis", async () => {
     const cap = serve({ yaml: "captureMethods: [browser_capture]\nconsent: {defaultLegalBasis: {social-media: Public}}\n" });
-    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    render(<GovernanceSettings api={makeApi()} projectId={PID} encrypted={false} />);
     await loaded();
     const user = userEvent.setup();
     expect(box(pasted).checked).toBe(false);

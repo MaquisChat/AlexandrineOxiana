@@ -172,7 +172,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const [filter, setFilter] = useState<{ text: string; collection?: string | undefined; tag?: string | undefined }>({ text: "" });
   const [sources, setSources] = useState<SourcePage | undefined>();
   // Keep the reason for opening with that selection. A later search cannot open the thread.
-  const [selection, setSelection] = useState<{ id: string; openComments: boolean; titleClicks: number; fromAddress?: boolean }>();
+  const [selection, setSelection] = useState<{ id: string; openComments: boolean; titleClicks: number; addressOpens?: number }>();
   const openSource = selection?.id;
   const [outcomes, setOutcomes] = useState<AttachOutcome[] | undefined>();
   /** "Resolve…" (R27) is open; focus goes back to the button that opened it. */
@@ -818,7 +818,8 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     (id: string | undefined) => {
       setUnknownProject(false);
       if (id && selectedRef.current) {
-        written.current = id;
+        // FR-151: reselecting the current address does not write a new project to wait for.
+        written.current = id === projectFromAddress ? undefined : id;
         selectedRef.current(id);
       }
       if (id === projectIdRef.current) return;
@@ -835,7 +836,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       setOutcomes(undefined);
       setFilter((f) => ({ text: f.text }));
     },
-    [staleMore],
+    [projectFromAddress, staleMore],
   );
 
   // ---- the project named in the address (41b2 I1): honoured on every way into the library ----
@@ -855,16 +856,18 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       selectProject(projectFromAddress);
       // The service checks membership on the detail read, including pages outside the first results.
       if (sourceFromAddress && addressed.unlocked === true) {
-        setSelection({ id: sourceFromAddress, openComments: false, titleClicks: 0, fromAddress: true });
+        setSelection((before) => ({
+          id: sourceFromAddress, openComments: false, titleClicks: before?.titleClicks ?? 0,
+          addressOpens: (before?.addressOpens ?? 0) + 1,
+        }));
       }
-      // The address already names it, so nothing waits for the address to catch up: a later change
-      // of the address (browser Back or Forward) is followed (FR-151).
-      written.current = undefined;
       return;
     }
     // Not one of this library's projects: select none, so nothing is dropped into the wrong one.
     selectProject(undefined);
     setUnknownProject(true);
+    // Keep the unknown project in the address, consuming only its one-time source request.
+    if (sourceFromAddress) selectedRef.current?.(projectFromAddress);
   }, [projects, projectFromAddress, sourceFromAddress, selectProject]);
 
 
@@ -1468,7 +1471,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             )}
             {selection && (
               <div className="ao-library__detail">
-                <SourceDetail key={project.id} api={api} focusOnOpen={!!selection.fromAddress}
+                <SourceDetail key={project.id} api={api} focusOnOpen={selection.addressOpens ?? 0}
                   commentAccess={comments.access !== null && libraryOpen && !closedUnder && !folderGone && state.libraryId === current.libraryId
                     ? JSON.stringify([current.libraryId, comments.access, reload]) : null}
                   openComments={selection.openComments}

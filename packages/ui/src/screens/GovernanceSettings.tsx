@@ -241,6 +241,9 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
   }, [saved]);
 
   const cfg = parsed.cfg;
+  // R1060: only a new opt-in needs the project list to tell us whether to show the copy notice.
+  const waitForEncryption = typeof encrypted !== "boolean" && !savedCfg?.captureMethods?.includes("page_fetch");
+  const pageOptInPending = waitForEncryption && cfg?.captureMethods?.includes("page_fetch");
 
   /**
    * One control changed through the form; `said` names the change in plain words for the reason dialog. `write`, when
@@ -302,7 +305,15 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
   /** A save in flight: one request per action, however fast the clicks or key repeats (R113). */
   const saving = useRef(false);
   const save = async (extraReason?: string) => {
-    if (!saved || saving.current) return;
+    if (!saved || saving.current || pageOptInPending) return;
+    // As with profile changes, a save from the raw editor can precede its delayed parse.
+    if (waitForEncryption && text !== parseText) {
+      try {
+        if (readConfig(text).captureMethods.includes("page_fetch")) return;
+      } catch {
+        return;
+      }
+    }
     saving.current = true;
     const all = extraReason ? [...reasons, extraReason] : reasons;
     setBusy(true);
@@ -441,7 +452,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
           <CaptureMethods
             cfg={cfg}
             disabled={off}
-            encrypted={encrypted === true}
+            encrypted={encrypted}
             {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})}
             cancelled={cancelled}
             projectZone={projectZone}
@@ -552,7 +563,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
       <BackUpNow api={api} projectId={projectId} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
 
       <div className="ao-actions">
-        <button type="button" onClick={() => void save()} disabled={busy || text === saved.yaml || off}>
+        <button type="button" onClick={() => void save()} disabled={busy || text === saved.yaml || off || pageOptInPending}>
           Save changes
         </button>
         <button type="button" aria-expanded={rawOpen} aria-controls={`${rawId}-raw`} onClick={() => setRawOpen((o) => !o)}>
@@ -840,7 +851,7 @@ function CaptureMethods({
 }: {
   cfg: Config | null;
   disabled: boolean;
-  encrypted: boolean;
+  encrypted: boolean | undefined;
   /** The project's time zone as last read (null: none set, or not read yet): "today" is read in it (FR-808). */
   projectZone: string | null;
   /** The element saying why the rules cannot be changed now. */
@@ -866,7 +877,7 @@ function CaptureMethods({
   };
   const box = (m: CaptureMethod, describedBy?: string) => (
     <label key={m} className="ao-choice">
-      <input type="checkbox" disabled={disabled} checked={on.has(m)} aria-describedby={describedBy} onChange={(e) => toggle(m, e.target.checked)} />
+      <input type="checkbox" disabled={disabled || (m === "page_fetch" && !on.has(m) && typeof encrypted !== "boolean")} checked={on.has(m)} aria-describedby={describedBy} onChange={(e) => toggle(m, e.target.checked)} />
       {CAPTURE_LABEL[m]}
     </label>
   );
