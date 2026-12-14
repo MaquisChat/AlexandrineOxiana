@@ -11,6 +11,7 @@ import { decryptBytes } from "../repo/io.js";
 import { projectDataKey } from "../repo/repo.js";
 import { pauseBetweenSourceFilesForTests } from "../repo/sources.js";
 import { seams, SimulatedCrash } from "../repo/testing.js";
+import { TxnLog } from "../repo/txn.js";
 import { stripHtmlSnapshot } from "./browser-capture.js";
 import { capturePastedPage } from "./page-capture.js";
 import { PageFetchEnded, type FetchedPage } from "./page-fetch/fetch.js";
@@ -106,6 +107,7 @@ afterEach(async () => {
   pauseBetweenSourceFilesForTests(undefined);
   delete seams.crashAt;
   delete seams.failAuditAppendFor;
+  delete seams.failUndo;
   vi.restoreAllMocks();
   await kit.lib.close();
   await pageTextIdle(kit.repo);
@@ -294,6 +296,51 @@ it.each(["during fetch", "writing source", "between audit entries"])("Stop %s ro
   expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
   await expectNothing(p);
 });
+
+it.each(["Stop", "lock", "Stop with interrupted rollback"])(
+  "%s while recording undo for the final audit entry rolls back the page", async fault => {
+    // Each decision starts a new segment, so rollback must also remove the first segment it wrote.
+    await kit.reopen({ auditSegmentSize: 1 });
+    const p = await makeProject(kit, GOV, true);
+    const logs = async (name: string) => {
+      const dir = join(kit.lib.root, p.folder, name);
+      return Promise.all((await readdir(dir)).sort().map(async file => [file, await readFile(join(dir, file))]));
+    };
+    const before = [await logs("changes"), await logs("audit")];
+    let plans = 0;
+    let locking: Promise<void> | undefined;
+    const append = TxnLog.prototype.append;
+    const spy = vi.spyOn(TxnLog.prototype, "append").mockImplementation(async function (this: TxnLog, u) {
+      await append.call(this, u);
+      if (!u.path.includes(sep + "audit" + sep) || ++plans !== 2) return;
+      // Lock signals immediately, but waits for this mutation to leave the write queue.
+      if (fault === "lock") locking = kit.repo.lockProject(p.id);
+      else {
+        if (fault === "Stop with interrupted rollback") seams.failUndo = "append";
+        stop.abort();
+      }
+    });
+    const running = capture(p);
+    if (fault === "lock") await expect(running).rejects.toBeInstanceOf(ProjectLockedError);
+    else await expect(running).rejects.toMatchObject({ end: "stopped" });
+    await locking;
+    spy.mockRestore();
+    expect(plans).toBe(2);
+    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+    if (fault === "Stop with interrupted rollback") {
+      expect(await tmp("txn-")).not.toHaveLength(0);
+      delete seams.failUndo;
+    } else {
+      expect(await tmp("txn-")).toEqual([]);
+      expect([await logs("changes"), await logs("audit")]).toEqual(before);
+    }
+    await kit.reopen({ auditSegmentSize: 1 });
+    expect([await logs("changes"), await logs("audit")]).toEqual(before);
+    if (!kit.repo.isUnlocked(p.id)) await kit.repo.unlockProject(p.id, PASS);
+    expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+    await expectNothing(p);
+  },
+);
 
 it("Stop after the two audit entries preserves the committed source and returns its id", async () => {
   const p = await makeProject(kit, GOV, true);
