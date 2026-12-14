@@ -4700,4 +4700,10 @@ Task 6 route candidates `c1d5ce5f` and `38cded3e` remain local pending independe
 
 The owner selected “Use the matching sentence only when the app knows that much (recommended)” for five supplementary page-capture sentences beside the R1060 saved-part list. The wording reports blocked parts and loading limits at the level the app can establish, requires evidence for the 30-second loading note and distinguishes an opening failure from an unknown save outcome. Confirmed zero parts and committed parts still use R1060. Task 7 UI is pending. [Exact owner-approved wording](../review/owner-answers-2026-12-08.md#e-supplement--14-december-2026-utc)
 
-Next ruling R1069. Next list number FR-902.
+## R1069 — Browser change outcome wording approved (14 December 2026 UTC)
+
+The owner approved a restart message when completion of a browser install, update or removal is unknown, including a later attempt blocked by that state. Use the ordinary waiting message for operations known to be running. Implementation is underway. [Exact owner-approved wording](../review/owner-answers-2026-12-08.md#f-supplement--14-december-2026-utc)
+
+The local Task 6 route head `9d25383b` passed both independent second looks for C1 and I1. Final integration verification is in progress before the routes can be pushed.
+
+Next ruling R1070. Next list number FR-902.

@@ -104,3 +104,11 @@ For the five page-capture sentences beside the R1060 saved-part list, the owner 
 - “The app could not confirm whether the page was saved. Check the library before trying again.” Use when the saved outcome is unknown. Confirmed zero parts and confirmed committed parts use the applicable R1060 wording.
 
 Task 7 UI is pending. [R1068](../handoff/LEDGER.md#r1068--page-capture-outcome-wording-approved-14-december-2026-utc)
+
+## F. Supplement — 14 December 2026 UTC
+
+The owner approved this sentence when the app cannot confirm whether a browser install, update or removal finished, including when that unresolved state blocks a later attempt.
+
+> The app could not confirm whether the browser change finished. Quit and reopen the app, then check Optional tools.
+
+This state requires restarting the app. Use the ordinary waiting message for operations known to be running. [R1069](../handoff/LEDGER.md#r1069--browser-change-outcome-wording-approved-14-december-2026-utc)
