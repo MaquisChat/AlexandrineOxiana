@@ -308,6 +308,47 @@ it("page_fetch indexes the stripped snapshot once through the capture job", asyn
   expect(await addPageText(kit.repo, p.id, id)).toBe("gone");
 });
 
+it("page_fetch honors a queued retype after reading the old source record", async () => {
+  const p = await makeProject(kit, GOV);
+  const created = await saved(p, "Test", HTML, "webpage", "page_fetch");
+  const { id, folder } = created.source;
+  const sourcePath = join(kit.lib.root, folder, "source.json");
+  const waiting = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<boolean>();
+  // Hold the retype's write turn while the capture job reads the old record.
+  pauseBetweenSourceFilesForTests(async () => {
+    ready.resolve(true);
+    await waiting.promise;
+  });
+  const edit = kit.repo.updateSource(p.id, id, { type: "social-post" });
+  try {
+    expect(await Promise.race([ready.promise, edit.then(() => false)])).toBe(true);
+    const seen = Promise.withResolvers<void>();
+    const read = io.readMaybe;
+    let capturedRead = false;
+    vi.spyOn(io, "readMaybe").mockImplementation(async (path, signal) => {
+      const bytes = await read(path, signal);
+      if (path === sourcePath && bytes) {
+        capturedRead = true;
+        seen.resolve();
+      }
+      return bytes;
+    });
+    startCaptureText(kit.repo, p.id, id, HTML, kit.repo.lockStopOf(p.id), { created });
+    await Promise.race([seen.promise, pageTextIdle(kit.repo)]);
+    expect(capturedRead).toBe(true);
+  } finally {
+    waiting.resolve();
+    pauseBetweenSourceFilesForTests(undefined);
+  }
+  await edit;
+  await pageTextIdle(kit.repo);
+  const now = await kit.repo.getSource(p.id, id);
+  expect(now.source.type).toBe("social-post");
+  expect(now.assets).toHaveLength(1);
+  expect(await derives(p)).toHaveLength(0);
+});
+
 it.each(["retry", "retype", "lock"] as const)("page_fetch rechecks before storing a late background result after %s", async (action) => {
   const p = await makeProject(kit, GOV, action === "lock");
   const store = kit.repo.addDerivedText.bind(kit.repo);
