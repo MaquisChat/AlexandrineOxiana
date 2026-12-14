@@ -1,5 +1,5 @@
 import { PAGE_TRIAL_ERRORS, PROBLEMS_TEXT, type ToolInfo, type ToolJob, type TrialResult } from "@ao/shared";
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { SERVICE_NO_ANSWER, SERVICE_UNREACHABLE } from "../api/client";
 import { readWithin } from "../api/firstRead";
 import { formatSize, toolsErrorText, type ToolsApi } from "../api/tools";
@@ -68,8 +68,8 @@ export function PageBrowserTrial({ api, tool, connectionVersion, pollMs, busy, i
     setResult(undefined);
     setError("");
   }, []);
-  // A new desktop connection cannot inherit permission to launch from the previous connection.
-  useEffect(() => {
+  // Clear the previous connection's permission before the first click can grant a new one.
+  useLayoutEffect(() => {
     clear();
     return () => {
       intent.current?.abort();
