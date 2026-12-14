@@ -20,7 +20,7 @@ const terminal = (status: string) => Response.json({ id: "w1", type: "tool.updat
 const refused = (status: number, code: string) => Response.json({ error: { code, message: "fixture" } }, { status });
 function brokenBody() {
   const response = new Response();
-  response.text = async () => { throw new TypeError("connection lost"); };
+  vi.spyOn(response, "text").mockRejectedValue(new TypeError("connection lost"));
   return response;
 }
 let tmp: string, service: LibraryService;
