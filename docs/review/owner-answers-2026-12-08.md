@@ -92,3 +92,15 @@ The second question clarified decision 38.
 > For encrypted projects, where should this notice appear? “While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.”
 
 The owner chose “Beside the running job and in Governance”. Storage and screen work remain pending. [R1060](../handoff/LEDGER.md#r1060--owner-approves-partial-capture-wording-and-temporary-copy-notice-placement-12-december-2026-1546-utc)
+
+## E. Supplement — 14 December 2026 UTC
+
+For the five page-capture sentences beside the R1060 saved-part list, the owner chose “Use the matching sentence only when the app knows that much (recommended)”.
+
+- “Some parts of the page were blocked.” Use when the app confirms that parts were blocked. The sentence leaves open whether a port restriction or a private address caused the block.
+- “The page reached a loading limit.” Use when the app confirms a loading limit was reached. The sentence leaves open whether bytes or request count triggered the limit.
+- “The page was still loading after 30 seconds.” Use only when the app confirms the page was still loading at that point.
+- “The app could not open the page. Try again later.” Use for a confirmed opening failure when the app cannot give a more specific approved reason. An opening failure alone does not establish a 30-second timeout.
+- “The app could not confirm whether the page was saved. Check the library before trying again.” Use when the saved outcome is unknown. Confirmed zero parts and confirmed committed parts use the applicable R1060 wording.
+
+Task 7 UI is pending. [R1068](../handoff/LEDGER.md#r1068--page-capture-outcome-wording-approved-14-december-2026-utc)

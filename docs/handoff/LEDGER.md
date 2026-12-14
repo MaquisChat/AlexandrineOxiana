@@ -4696,4 +4696,8 @@ The correction waits for the first capture check to allow, completes the real ed
 
 Task 6 route candidates `c1d5ce5f` and `38cded3e` remain local pending independent retests of the critical denial-audit repair during moves and the browser change confirmation repair. Include `dfcf86b5` before publishing the routes. A numbered build and Mac verification remain pending. The owner controls changes to `main`.
 
-Next ruling R1068. Next list number FR-902.
+## R1068 — Page capture outcome wording approved (14 December 2026 UTC)
+
+The owner selected “Use the matching sentence only when the app knows that much (recommended)” for five supplementary page-capture sentences beside the R1060 saved-part list. The wording reports blocked parts and loading limits at the level the app can establish, requires evidence for the 30-second loading note and distinguishes an opening failure from an unknown save outcome. Confirmed zero parts and committed parts still use R1060. Task 7 UI is pending. [Exact owner-approved wording](../review/owner-answers-2026-12-08.md#e-supplement--14-december-2026-utc)
+
+Next ruling R1069. Next list number FR-902.

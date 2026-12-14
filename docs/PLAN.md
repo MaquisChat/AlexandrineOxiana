@@ -6,6 +6,8 @@
 
 **Stage 3 Task 6 checkpoint (14 December 2026 UTC, R1067).** The reviewed legal-basis test correction at `dfcf86b5` is pushed. Include it before publishing the service routes. CI #500 is pending. The routes remain local pending independent retests of the critical denial-audit repair during moves and the browser change confirmation repair. Address entry, a numbered build and Mac verification of the new path remain pending. [R1067](handoff/LEDGER.md#r1067--stage-3-legal-basis-test-correction-14-december-2026-utc)
 
+**Stage 3 Task 7 wording (14 December 2026 UTC, R1068).** The owner approved five supplementary sentences beside the R1060 saved-part list. Use the matching sentence only when supported by the capture outcome. The UI is pending. [Exact owner-approved wording](review/owner-answers-2026-12-08.md#e-supplement--14-december-2026-utc)
+
 **Stage 3 Task 6 library (14 December 2026 UTC, R1065).** The library join `61a823fd` is pushed to `held/p2s3-page-storage`. Full review, 124 focused checks on that join, and workspace typecheck across nine packages passed. It rechecks capture permission inside the write queue, seals staged parts for encrypted projects, rolls back interrupted writes, and reports parts from the commit. The metadata fix removes recognized address echoes from capture and backfill metadata. CI #499 is pending. [CI #499](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49396974837)
 
 Speech diagnosis and private web planning proceed independently. FR-900 awaits the owner's choice and its connection to the reported transcript incident remains unverified. Web Path A is a proposal with an offline synthetic first slice. Connected use requires an owner decision. [Private web proposal](review/private-web-proposal-2026-12-14.md)
@@ -623,6 +625,7 @@ Update after every task; commit and push.
 
 | Task | Status | Commit | Notes |
 |---|---|---|---|
+| Stage 3 Task 7 page capture outcomes | Wording approved, UI pending | | R1068 supplements the R1060 saved-part list. [Exact wording](review/owner-answers-2026-12-08.md#e-supplement--14-december-2026-utc) |
 | Stage 3 Task 6 legal-basis test correction | Reviewed and pushed, CI pending | `dfcf86b5` | R1067. Coordinator passed 58 checks and library typecheck. [CI #500](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49403638479) |
 | Stage 3 Task 6 service routes | Local, critical hold | `c1d5ce5f`, `38cded3e` | Independent retests of the move denial audit and browser change confirmation are pending. |
 | Stage 3 Task 6 guarded page text | Reviewed and pushed, CI failed | `6225994a` | R1064. All 41 page-text checks passed. The coordinator passed all 25 backfill checks on the final join. CI failed the legal-basis test covered by R1067. [CI #498](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49396048782) |
