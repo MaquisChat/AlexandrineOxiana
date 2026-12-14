@@ -4749,3 +4749,11 @@ FR-904 records one provisional 403 run that showed a crash alert. FR-905 records
 CI #503 is running. CI #500–502 are still running with Desktop passed. Reconcile all four runs and investigate any failures. If the provisional 403 alert or the shutdown abort recurs, trace it in the synthetic checks without changing production code. Keep the release and numbered build gated. Authorized work can continue on synthetic speech diagnosis and private web planning. Product fixes for FR-900 and FR-903 and any connected private web use require an owner decision. The Stage 2 D(b) label and revised N19 still await owner decisions. Earlier approvals and holds apply. [CI #500](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49403638479) · [CI #501](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49407794706) · [CI #502](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49413150189) · [CI #503](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49417869653)
 
 Next ruling R1073. Next list number FR-906.
+
+## R1073 — Private web offline planning checkpoint (14 December 2026 UTC)
+
+Proposed private read-only Path A examples use offline synthetic data. Counting once per source, `amber` expects 3 matches (2 Cedar, 1 Dune), 2 after page replacement, 1 after transcript withdrawal and 0 at expiry. Excluded terms expect 0 throughout. A machine version requires one authorized VTT and one authorized JSON from the same run, withdrawal clears the affected results and selection, and stale replies cannot restore them. [Proposed offline examples](../review/private-web-proposal-2026-12-14.md#proposed-offline-acceptance-examples)
+
+Planning only. No implementation, priority approval, data sharing or new service. Existing owner holds apply. CI #500–503 are in progress and Desktop passed in each. Synthetic speech diagnosis is next from `6f93213a` (R1072). FR-900 and FR-903 repairs await owner decisions.
+
+Next ruling R1074. Next list number FR-906.
