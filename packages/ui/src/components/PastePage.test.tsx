@@ -230,7 +230,8 @@ it("keeps a committed result through a late Stop reply and an older status read"
   view.rerender(<PastePage {...props} reconnect={1} />);
   await waitFor(() => expect(status.mock.calls.length).toBeGreaterThan(1));
   view.rerender(<PastePage {...props} reconnect={1} progress={finished} />);
-  await screen.findByText(words.pdf);
+  // The reconnect may report a lock. Keep the finish private until that read answers.
+  expect(screen.queryByText(words.pdf)).toBeNull();
   await stopping.resolve(undefined);
   await stale.resolve({ running });
   expect(screen.getByText(words.pdf)).toBeTruthy();
@@ -379,4 +380,207 @@ it("never offers Stop for a different id immediately after starting a capture", 
   await waitFor(() => expect(status).toHaveBeenCalledTimes(2));
   expect(stopButton()).toBeNull();
   expect(screen.getByText(unknown)).toBeTruthy();
+});
+
+it.each(["\n", "\r\n", " "])("rejects two pasted URLs separated by %j before sending either", async separator => {
+  const { props, start } = fixture();
+  render(<PastePage {...props} />);
+  await idle();
+  enter("https://one.invalid/" + separator + url);
+  fireEvent.click(save());
+  expect(start).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert").textContent).toContain(words.invalid);
+  expect(document.activeElement).toBe(screen.getByLabelText(words.label));
+});
+
+const opening = { kind: "page", projectId, ...running, finished: false } as const;
+
+it.each(["finish", "opening", "start", "lost start", "stop"])("honours a reconnect lock despite a late %s", async event => {
+  const { props, status, start, stop } = fixture();
+  const gate = deferred();
+  const post = deferred();
+  const starting = event === "start" || event === "lost start";
+  if (event === "lost start") start.mockImplementation(async () => { await post.promise; throw new Error(); });
+  else start.mockReturnValue(post.promise);
+  stop.mockReturnValue(post.promise);
+  status.mockResolvedValueOnce(starting || event === "opening" ? {} : { running })
+    .mockImplementationOnce(async () => { await gate.promise; throw locked; })
+    .mockRejectedValue(new Error());
+  const view = render(<PastePage {...props} />);
+  if (starting) await submit();
+  else if (event === "opening") await idle();
+  else await screen.findByText(words.opening);
+  if (event === "stop") fireEvent.click(stopButton()!);
+  view.rerender(<PastePage {...props} reconnect={1} />);
+  if (event === "finish" || event === "opening") {
+    view.rerender(<PastePage {...props} reconnect={1} progress={event === "finish" ? finished : opening} />);
+  } else {
+    await post.resolve({ captureId });
+  }
+  await gate.resolve(undefined);
+  expect(props.onLock).toHaveBeenCalledTimes(1);
+  expect(screen.queryByLabelText(words.label)).toBeNull();
+  expect(screen.queryByText(words.pdf)).toBeNull();
+  expect(stopButton()).toBeNull();
+});
+
+it("can stop a confirmed run while the start reply is still outstanding", async () => {
+  const { props, start, status, stop } = fixture();
+  start.mockReturnValue(deferred().promise);
+  status.mockResolvedValueOnce({}).mockResolvedValue({ running });
+  const view = render(<PastePage {...props} />);
+  await submit();
+  view.rerender(<PastePage {...props} progress={opening} />);
+  await screen.findByText(words.opening);
+  fireEvent.click(stopButton()!);
+  expect(stop).toHaveBeenCalledTimes(1);
+  await act(async () => {});
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+it.each(["pending", "lost"])("keeps a confirmed finish and releases Save with a %s start reply", async reply => {
+  const { props, status, start } = fixture();
+  const post = deferred();
+  start.mockImplementation(async () => { await post.promise; throw new Error(); });
+  status.mockResolvedValueOnce({}).mockResolvedValueOnce({ running }).mockResolvedValue({ last });
+  const view = render(<PastePage {...props} />);
+  await submit();
+  view.rerender(<PastePage {...props} progress={opening} />);
+  await screen.findByText(words.opening);
+  view.rerender(<PastePage {...props} progress={finished} />);
+  await screen.findByText(words.pdf);
+  if (reply === "lost") await post.resolve(undefined);
+  view.rerender(<PastePage {...props} reconnect={1} progress={finished} />);
+  await act(async () => {});
+  expect(screen.queryByText(unknown)).toBeNull();
+  expect(screen.getByText(words.pdf)).toBeTruthy();
+  expect(save().disabled).toBe(false);
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+it("never substitutes the previous result when the start reply is lost before a run is confirmed", async () => {
+  const { props, status, start } = fixture();
+  start.mockRejectedValue(new Error());
+  status.mockResolvedValue({ last: { ...last, captureId: previous } });
+  render(<PastePage {...props} />);
+  await screen.findByText(words.pdf);
+  await submit();
+  await idle();
+  expect(screen.getByText(unknown)).toBeTruthy();
+  expect(screen.queryByText(words.pdf)).toBeNull();
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+it("recovers a missed finish and targets only the next confirmed run for Stop", async () => {
+  const { props, status, stop } = fixture();
+  status.mockResolvedValueOnce({ running: { captureId: previous, phase: "saving" } })
+    .mockResolvedValue({ running, last: { ...last, captureId: previous } });
+  const view = render(<PastePage {...props} />);
+  await screen.findByText(words.saving);
+  view.rerender(<PastePage {...props} reconnect={1} />);
+  await act(async () => {});
+  expect(screen.queryByText(unknown)).toBeNull();
+  expect(screen.getByText(words.opening)).toBeTruthy();
+  fireEvent.click(stopButton()!);
+  expect(stop).toHaveBeenCalledTimes(1);
+  await act(async () => {});
+});
+
+it("does not discard a pending Stop lock after a finish and a new Save attempt", async () => {
+  const { props, status, start, stop } = fixture();
+  const gate = deferred();
+  status.mockResolvedValue({ running });
+  stop.mockImplementation(async () => { await gate.promise; throw locked; });
+  start.mockReturnValue(deferred().promise);
+  const view = render(<PastePage {...props} />);
+  await screen.findByText(words.opening);
+  fireEvent.click(stopButton()!);
+  view.rerender(<PastePage {...props} progress={finished} />);
+  await act(async () => {});
+  if (screen.queryByText(words.save)?.closest("button")?.disabled === false) await submit();
+  await gate.resolve(undefined);
+  expect(props.onLock).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(words.pdf)).toBeNull();
+  expect(screen.queryByLabelText(words.label)).toBeNull();
+});
+
+it.each([true, false])("hands focus to the heading only when removing the focused form (focus stays %s)", async stays => {
+  const { props, status } = fixture();
+  const gate = deferred();
+  status.mockResolvedValueOnce({}).mockReturnValue(gate.promise);
+  render(<><button>Other</button><PastePage {...props} /></>);
+  await idle();
+  enter(url);
+  save().focus();
+  fireEvent.click(save());
+  const other = screen.getByRole("button", { name: "Other" });
+  if (!stays) other.focus();
+  await gate.resolve({ running });
+  await screen.findByText(words.opening);
+  expect(document.activeElement).toBe(stays ? screen.getByRole("heading", { name: words.heading }) : other);
+});
+
+it("drops a late lock from an old client without closing the new session", async () => {
+  const old = fixture();
+  const fresh = fixture();
+  const gate = deferred();
+  old.status.mockImplementation(async () => { await gate.promise; throw locked; });
+  const view = render(<PastePage {...old.props} />);
+  view.rerender(<PastePage {...fresh.props} />);
+  await idle();
+  enter(url);
+  await gate.resolve(undefined);
+  expect(old.props.onLock).not.toHaveBeenCalled();
+  expect(fresh.props.onLock).not.toHaveBeenCalled();
+  expect(screen.getByDisplayValue(url)).toBeTruthy();
+});
+
+it("still refuses a stale result after retrying a failed status read for a lost start", async () => {
+  const { props, status, start } = fixture();
+  start.mockRejectedValue(new Error());
+  status.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error())
+    .mockResolvedValue({ last: { ...last, captureId: previous } });
+  render(<PastePage {...props} />);
+  await submit();
+  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  await idle();
+  expect(screen.getByText(unknown)).toBeTruthy();
+  expect(screen.queryByText(words.pdf)).toBeNull();
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+it("confirms a fast finish when both events overtake the running status and the start reply hangs", async () => {
+  const { props, status, start } = fixture();
+  const gate = deferred();
+  start.mockReturnValue(deferred().promise);
+  status.mockResolvedValueOnce({}).mockReturnValueOnce(gate.promise).mockResolvedValue({ last });
+  const view = render(<PastePage {...props} />);
+  await submit();
+  view.rerender(<PastePage {...props} progress={opening} />);
+  view.rerender(<PastePage {...props} progress={finished} />);
+  await gate.resolve({ running });
+  expect(screen.getByText(words.pdf)).toBeTruthy();
+  expect(save().disabled).toBe(false);
+  expect(status).toHaveBeenCalledTimes(3);
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a late finish private while Stop and the access check are outstanding", async () => {
+  const { props, status, stop } = fixture();
+  const gate = deferred();
+  const check = deferred();
+  status.mockResolvedValueOnce({ running }).mockReturnValue(check.promise);
+  stop.mockImplementation(async () => { await gate.promise; throw locked; });
+  const view = render(<PastePage {...props} />);
+  await screen.findByText(words.opening);
+  fireEvent.click(stopButton()!);
+  view.rerender(<PastePage {...props} progress={finished} />);
+  await act(async () => {});
+  expect(screen.queryByText(words.pdf)).toBeNull();
+  expect(screen.queryByLabelText(words.label)).toBeNull();
+  await gate.resolve(undefined);
+  await check.resolve({ last });
+  expect(props.onLock).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(words.pdf)).toBeNull();
+  expect(screen.queryByLabelText(words.label)).toBeNull();
 });

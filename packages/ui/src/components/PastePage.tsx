@@ -32,7 +32,8 @@ const waiting = "This tool is being changed already. Wait until that has finishe
 
 function addressError(url: string) {
   if (blank(url)) return t.address;
-  if (!isWebAddress(url) || /[\p{Cc}\p{Cs}]/u.test(url)) return t.invalid;
+  // Keep line breaks until validation. A text input silently joins pasted lines.
+  if (!isWebAddress(url) || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]|\shttps?:\/\//iu.test(url)) return t.invalid;
   const parsed = new URL(url);
   if (parsed.username || parsed.password) return t.credentials;
   parsed.hostname = parsed.hostname.replace(/\.$/u, "");
@@ -43,7 +44,7 @@ function AddressForm({ needsBasis, disabled, start }: {
   needsBasis: boolean; disabled: boolean; start: (body: PageCaptureRequest) => void;
 }) {
   const id = useId();
-  const address = useRef<HTMLInputElement>(null);
+  const address = useRef<HTMLTextAreaElement>(null);
   const basis = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string>();
   const badAddress = !!error && error !== t.legalRequired;
@@ -74,7 +75,7 @@ function AddressForm({ needsBasis, disabled, start }: {
     <form noValidate autoComplete="off" onSubmit={event => { event.preventDefault(); submit(); }}>
       <p>{t.description}</p>
       <label className="ao-capture__field" htmlFor={id}>{t.label}</label>
-      <input id={id} ref={address} type="text" dir="auto" inputMode="url" spellCheck={false} autoComplete="off"
+      <textarea id={id} ref={address} rows={1} dir="auto" inputMode="url" spellCheck={false} autoComplete="off"
         autoCapitalize="none" autoCorrect="off" aria-required aria-invalid={badAddress || undefined}
         aria-describedby={id + "-hint" + (badAddress ? " " + id + "-error" : "")} onChange={() => setError(undefined)} />
       <span className="ao-capture__hint" id={id + "-hint"}>{t.hint}</span>
@@ -147,8 +148,10 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
   const [offer, setOffer] = useState(0);
   const [restartRequired, setRestartRequired] = useState(false);
   const current = useRef(view);
-  const read = useRef<AbortController | undefined>(undefined);
-  const action = useRef<AbortController | undefined>(undefined);
+  // A lock applies to this entire session, even when the request reporting it is no longer current.
+  const session = useRef<AbortController | undefined>(undefined);
+  const read = useRef<{ again: boolean } | undefined>(undefined);
+  const attempt = useRef(0);
   const expected = useRef<string | undefined>(undefined);
 
   function show(next: View) {
@@ -158,8 +161,8 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
   }
 
   function cancel() {
-    read.current?.abort();
-    action.current?.abort();
+    session.current?.abort();
+    read.current = undefined;
   }
 
   function locked(err: unknown) {
@@ -171,23 +174,42 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
   }
 
   async function refresh() {
-    if (current.current.locked) return;
-    read.current?.abort();
-    const ac = read.current = new AbortController();
+    if (!session.current || current.current.locked) return;
+    // Coalesce follow-ups. A reconnect may be about to tell us the project is locked.
+    if (read.current) {
+      read.current.again = true;
+      return;
+    }
+    const pending = { again: false };
+    read.current = pending;
+    const { signal } = session.current;
     show({ ...current.current, reading: true, readError: undefined });
     try {
-      const { running, last } = await readWithin(signal => api.status(signal), firstReadMs, ac.signal);
-      if (ac.signal.aborted) return;
-      const { starting, stopping, error, running: known } = current.current;
-      if (running) {
-        if (expected.current && expected.current !== running.captureId) {
-          // Never offer Stop for a different job based on a mismatched reply.
-          show({ readError: PAGE_READ_TEXT.unknown, starting });
+      const { running, last } = await readWithin(s => api.status(s), firstReadMs, signal);
+      if (signal.aborted) return;
+      const { starting, stopping, error, running: known, last: finished } = current.current;
+      if (pending.again) {
+        // Preserve the confirmed id even if a finish has already requested the next snapshot.
+        if (running && !expected.current && (starting || error === PAGE_READ_TEXT.unknown)) {
+          expected.current = running.captureId;
+          show({ reading: true });
+        }
+        return;
+      }
+      if (running && finished?.captureId === running.captureId) {
+        // A matching finish overtook this snapshot. The successful read confirms access.
+        expected.current = undefined;
+        show({ last: finished });
+      } else if (running) {
+        if (expected.current && expected.current !== running.captureId && last?.captureId !== expected.current) {
+          // Only a matching last result can account for the previous run.
+          show({ readError: PAGE_READ_TEXT.unknown });
           return;
         }
         expected.current = running.captureId;
-        // A progress event can advance the phase while this read is in flight.
-        show({ running: known?.phase === "saving" ? known : running, starting, stopping });
+        // A confirmed run can be stopped even if the start response never arrives.
+        const same = known?.captureId === running.captureId;
+        show({ running: same && known.phase === "saving" ? known : running, stopping: same && stopping });
       } else if (starting) {
         show({ starting });
       } else if (expected.current && last?.captureId !== expected.current) {
@@ -198,13 +220,21 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
         expected.current = undefined;
       }
     } catch (err) {
-      if (ac.signal.aborted || locked(err)) return;
+      if (signal.aborted || locked(err) || pending.again) return;
       const readError = isNoAnswerInTime(err) ? SERVICE_NO_ANSWER : isUnreachable(err) ? SERVICE_UNREACHABLE : PAGE_READ_TEXT.unknown;
-      show({ starting: current.current.starting, readError });
+      show({ starting: current.current.starting, error: current.current.error, readError });
+    } finally {
+      if (read.current === pending) {
+        read.current = undefined;
+        if (pending.again) void refresh();
+      }
     }
   }
 
-  useLayoutEffect(() => cancel, []);
+  useLayoutEffect(() => {
+    session.current = new AbortController();
+    return cancel;
+  }, []);
   useLayoutEffect(() => { void refresh(); }, [reconnect]);
 
   useLayoutEffect(() => {
@@ -217,62 +247,68 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
     }
     if (state.running.captureId !== progress.captureId) return;
     if (progress.finished) {
-      read.current?.abort();
-      expected.current = undefined;
-      show({ last: progress, starting: state.starting });
+      if (state.reading || state.stopping) {
+        // Keep the source and form hidden until the access check returns.
+        show({ ...state, last: progress });
+        if (!state.reading) void refresh();
+      } else {
+        expected.current = undefined;
+        show({ last: progress });
+      }
     } else if (progress.phase === "saving") {
       show({ ...state, running: { captureId: progress.captureId, phase: progress.phase } });
     }
   }, [progress, projectId]);
 
+  function focusBeforeAction() {
+    // Save and Stop can disappear. Move focus now, before the user can move elsewhere.
+    if (heading.current?.parentElement?.contains(document.activeElement)) heading.current.focus();
+  }
+
   async function start(body: PageCaptureRequest) {
     const state = current.current;
-    if (!allowed || state.locked || state.reading || state.readError || state.starting || state.running || restartRequired) return;
-    action.current?.abort();
-    const ac = action.current = new AbortController();
+    if (!session.current || !allowed || state.locked || state.reading || state.readError || state.starting || state.running || restartRequired) return;
+    const { signal } = session.current;
+    const number = ++attempt.current;
+    focusBeforeAction();
     expected.current = undefined;
     show({ starting: true });
     try {
-      const { captureId } = await api.start(body, ac.signal);
-      if (ac.signal.aborted) return;
-      read.current?.abort();
-      if (current.current.last?.captureId === captureId) {
-        show({ last: current.current.last });
-        return;
-      }
+      const { captureId } = await api.start(body, signal);
+      if (signal.aborted || number !== attempt.current || !current.current.starting) return;
       expected.current = captureId;
-      const known = current.current.running;
-      show({ running: known?.captureId === captureId ? known : undefined });
+      show({ reading: true });
       // Catch even a finished event lost before the POST returned.
       void refresh();
     } catch (err) {
-      if (ac.signal.aborted || locked(err)) return;
-      read.current?.abort();
+      if (signal.aborted || locked(err) || number !== attempt.current || !current.current.starting) return;
+      const reading = !!read.current;
       if (err instanceof ApiClientError && err.code === "TOOL_NOT_INSTALLED" && err.reason === "page-browser") {
         setOffer(n => n + 1);
-        show({});
+        show({ reading });
         return;
       }
       const error = refusal(err);
       if (error === restart) setRestartRequired(true);
-      show({ error: error ?? PAGE_READ_TEXT.unknown });
+      show({ reading, error: error ?? PAGE_READ_TEXT.unknown });
       if (!error || error === t.busy) void refresh();
     }
   }
 
   async function stop() {
-    const { running, reading, starting, stopping } = current.current;
-    if (!running || reading || starting || stopping) return;
-    const ac = action.current = new AbortController();
+    const { running, reading, stopping } = current.current;
+    if (!session.current || !running || reading || stopping) return;
+    const { signal } = session.current;
+    focusBeforeAction();
     show({ running, stopping: true });
     try {
-      await api.stop(running.captureId, ac.signal);
+      await api.stop(running.captureId, signal);
     } catch (err) {
-      if (ac.signal.aborted || locked(err)) return;
+      if (signal.aborted || locked(err)) return;
     }
-    if (ac.signal.aborted || current.current.running?.captureId !== running.captureId) return;
+    if (signal.aborted || current.current.running?.captureId !== running.captureId || current.current.last) return;
     // Even a successful Stop may have arrived after commit.
-    show({ running: current.current.running });
+    show({ running: current.current.running, reading: true });
     void refresh();
   }
 
@@ -297,10 +333,10 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
         {running && encrypted && <p className="ao-capture__note">{notice}</p>}
       </div>
       {running && (
-        <button type="button" disabled={view.reading || view.starting || view.stopping} onClick={() => void stop()}>{t.stop}</button>
+        <button type="button" disabled={view.reading || view.stopping} onClick={() => void stop()}>{t.stop}</button>
       )}
       {view.last && !view.reading && !error && <PageCaptureOutcomeView outcome={view.last} projectId={projectId} />}
-      {(error || restartRequired) && <div role="alert" className="ao-capture__error"><UserText>{restartRequired ? restart : error}</UserText></div>}
+      {((error && !readError) || restartRequired) && <div role="alert" className="ao-capture__error"><UserText>{restartRequired ? restart : error}</UserText></div>}
       {readError && !page.yields && (
         <div role="alert" className="ao-capture__error">
           <p>{readError}</p>
