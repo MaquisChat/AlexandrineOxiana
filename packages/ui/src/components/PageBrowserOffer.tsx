@@ -1,5 +1,5 @@
 import { PAGE_TRIAL_ERRORS, TOOL_ACTIONS, type ToolInfo, type ToolJob } from "@ao/shared";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ApiClientError, SERVICE_NO_ANSWER, SERVICE_UNREACHABLE, type ApiClient } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, readWithin } from "../api/firstRead";
 import { formatSize, toolsApi } from "../api/tools";
@@ -17,6 +17,7 @@ interface Props {
 const restart = "The app could not confirm whether the browser change finished. Quit and reopen the app, then check Optional tools.";
 const waiting = "This tool is being changed already. Wait until that has finished.";
 const unreadable = "The list of optional tools could not be read.";
+const helperUnavailable = "The media helper is not running. Restart the app, then try again.";
 const download = "Downloading the browser…";
 
 type View =
@@ -38,6 +39,8 @@ function failure(job: ToolJob): string {
     case "BROWSER_WRONG_ARCH": return PAGE_TRIAL_ERRORS["wrong-arch"];
     case "BROWSER_NOT_EXECUTABLE": return PAGE_TRIAL_ERRORS["not-executable"];
     case "TOOL_DOWNLOAD_FAILED": return "The download did not finish. Check the internet connection, then try again.";
+    case "TOOL_DOWNLOAD_UNTRUSTED":
+      return "The download was stopped because the secure connection to the publisher could not be verified, so nothing was installed. A VPN, a security program or a network that inspects secure connections can cause this: try again without it, or on another network.";
     case "TOOL_CHECKSUM_MISMATCH": return "The downloaded file did not match its published checksum, so it was not installed. Try again later.";
     default: return job.action === "install" ? "Installing did not finish." : job.action === "update" ? "Updating did not finish." : "Removing did not finish.";
   }
@@ -56,6 +59,13 @@ function availability(browser?: ToolInfo) {
 export function PageBrowserOffer({ client, children, firstReadMs = FIRST_READ_TIMEOUT_MS, pollMs = 1000 }: Props) {
   const [view, setView] = useState<View>({ kind: "reading" });
   const panel = useRef<HTMLDivElement>(null);
+  // A stable ref cleans up before the link disappears, even on the way to a fresh catalogue.
+  const toolsLink = useCallback((element: HTMLParagraphElement | null) => {
+    if (!element) return;
+    return () => {
+      if (element.contains(document.activeElement)) panel.current?.focus();
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const api = toolsApi(client);
@@ -64,14 +74,19 @@ export function PageBrowserOffer({ client, children, firstReadMs = FIRST_READ_TI
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pending = false;
 
-    function failed(err: unknown) {
+    function failed(err: unknown, operation: "catalogue" | "install" | "poll" = "catalogue") {
       if (signal.aborted) return;
       if (err instanceof ApiClientError && err.status === 409 && err.code === "CONFLICT") {
         if (err.reason === "browser-restart-required") setView({ kind: "error", message: restart });
         else setView({ kind: "error", message: waiting, check });
         return;
       }
-      const message = isNoAnswerInTime(err) ? SERVICE_NO_ANSWER : isUnreachable(err) ? SERVICE_UNREACHABLE : unreadable;
+      let message = operation === "catalogue" ? unreadable : "That could not be done. Try again.";
+      if (isNoAnswerInTime(err)) message = SERVICE_NO_ANSWER;
+      else if (isUnreachable(err)) message = SERVICE_UNREACHABLE;
+      else if (operation !== "catalogue" && err instanceof ApiClientError && err.code === "WORKER_UNAVAILABLE") {
+        message = operation === "install" ? `Installing Browser for saving web pages could not be started. ${helperUnavailable}` : helperUnavailable;
+      }
       setView({ kind: "error", message, check });
     }
 
@@ -86,10 +101,10 @@ export function PageBrowserOffer({ client, children, firstReadMs = FIRST_READ_TI
         try {
           const next = await readWithin((s) => api.job(job.jobId, s), firstReadMs, signal);
           if (signal.aborted) return;
-          if (!matches(next, job)) return failed(undefined);
+          if (!matches(next, job)) return failed(undefined, "poll");
           follow(next);
         } catch (err) {
-          failed(err);
+          failed(err, "poll");
         }
       }, pollMs);
     }
@@ -102,10 +117,10 @@ export function PageBrowserOffer({ client, children, firstReadMs = FIRST_READ_TI
       try {
         const job = await readWithin((s) => api.start("page-browser", "install", s), firstReadMs, signal);
         if (signal.aborted) return;
-        if (!matches(job) || job.action !== "install") return failed(undefined);
+        if (!matches(job) || job.action !== "install") return failed(undefined, "install");
         follow(job);
       } catch (err) {
-        failed(err);
+        failed(err, "install");
       }
     }
 
@@ -176,7 +191,7 @@ export function PageBrowserOffer({ client, children, firstReadMs = FIRST_READ_TI
         </>
       )}
       {(view.kind === "running" || (view.kind === "catalogue" && !ready && !view.install)) &&
-        <p><ToolsLink tool="page-browser">Open the Optional tools screen</ToolsLink></p>}
+        <p ref={toolsLink}><ToolsLink tool="page-browser">Open the Optional tools screen</ToolsLink></p>}
       {ready && children}
     </div>
   );

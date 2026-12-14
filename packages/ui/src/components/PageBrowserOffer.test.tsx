@@ -90,6 +90,24 @@ it("accepts a current managed installation and withdraws the form immediately on
   blocked();
 });
 
+it.each(["link", "outside"])("returns focus to the panel only when the disappearing link held it (focus on %s)", async (where) => {
+  const svc = service();
+  render(<><button>Outside</button>{offer()}</>);
+  fireEvent.click(await screen.findByText(download));
+  const link = await screen.findByRole("link");
+  const panel = screen.getByRole("status").parentElement;
+  const outside = screen.getByText("Outside");
+  link.focus();
+  if (where === "outside") outside.focus();
+  await waitFor(() => expect(svc.state.jobs).toHaveLength(1));
+  svc.progress("job-1", 0.5);
+  await screen.findByText("Downloading the browser… 50%");
+  expect(document.activeElement).toBe(where === "link" ? link : outside);
+  svc.finish("job-1");
+  await screen.findByRole("textbox");
+  expect(document.activeElement).toBe(where === "link" ? panel : outside);
+});
+
 it.each([
   { managed: false },
   { usable: false },
@@ -137,13 +155,17 @@ it.each(["remove", "update"] as const)("waits out an existing %s even when the o
   expect(svc.state.requests.filter((r) => r.startsWith("POST"))).toEqual([]);
 });
 
-it("shows a failed install, never installs again on its own, and ignores unapproved error text", async () => {
+it.each([
+  ["BROWSER_WRONG_ARCH", PAGE_TRIAL_ERRORS["wrong-arch"]],
+  ["TOOL_DOWNLOAD_UNTRUSTED", "The download was stopped because the secure connection to the publisher could not be verified, so nothing was installed. A VPN, a security program or a network that inspects secure connections can cause this: try again without it, or on another network."],
+  ["TOOL_DOWNLOAD_FAILED", "The download did not finish. Check the internet connection, then try again."],
+] as const)("explains %s, never installs again on its own, and ignores unapproved error text", async (code, message) => {
   const svc = service();
   render(offer());
   fireEvent.click(await screen.findByText(download));
   await waitFor(() => expect(svc.state.jobs).toHaveLength(1));
-  svc.finish("job-1", "failed", { code: "BROWSER_WRONG_ARCH", message: "private" });
-  await screen.findByText(PAGE_TRIAL_ERRORS["wrong-arch"]);
+  svc.finish("job-1", "failed", { code, message: "private" });
+  expect((await screen.findByRole("alert")).textContent).toBe(message);
   expect(screen.queryByText(/private/)).toBeNull();
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(svc.state.requests.filter((r) => r.startsWith("POST"))).toEqual(["POST /tools/page-browser/install"]);
@@ -181,6 +203,23 @@ it("keeps an ordinary busy refusal distinct and rechecks by GET only", async () 
   fireEvent.click(await screen.findByText(download));
   await screen.findByText(waiting);
   blocked();
+  fireEvent.click(screen.getByText("Try again"));
+  await screen.findByText(download);
+  expect(svc.state.requests).toEqual(["GET /tools", "POST /tools/page-browser/install", "GET /tools"]);
+});
+
+it.each(["install", "poll"])("explains a missing helper during %s and rechecks by GET only", async (operation) => {
+  const svc = service();
+  const error = { code: "WORKER_UNAVAILABLE", message: "private message", reason: "private reason" };
+  if (operation === "install") svc.state.failNextPost = { status: 503, ...error };
+  else server.use(http.get(url("/tools/jobs/job-1"), () => HttpResponse.json({ error }, { status: 503 })));
+  render(offer());
+  fireEvent.click(await screen.findByText(download));
+  const alert = await screen.findByRole("alert");
+  const lead = operation === "install" ? "Installing Browser for saving web pages could not be started. " : "";
+  expect(alert.firstElementChild?.textContent).toBe(lead + "The media helper is not running. Restart the app, then try again.");
+  blocked();
+  if (operation === "poll") svc.finish("job-1", "cancelled");
   fireEvent.click(screen.getByText("Try again"));
   await screen.findByText(download);
   expect(svc.state.requests).toEqual(["GET /tools", "POST /tools/page-browser/install", "GET /tools"]);
