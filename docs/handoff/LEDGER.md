@@ -4664,4 +4664,10 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (2) All five GitHub CI runs #493–497 passed. Task 6 library storage is in progress from `86699a88` in `ao-t6-store` (implementation), `ao-t6-check` (sealed-storage checks) and `ao-t6-text` (text eligibility). Route design, speech diagnosis and web planning proceed independently. The new capture path still awaits Mac verification. FR-900 awaits the owner's choice and its connection to the reported transcript incident remains unverified. Web Path A is a proposal for a private read-only slice using offline synthetic data first. Connected use requires an owner decision. [CI #493](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48990737999) · [CI #497](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48993882989) · [Private web proposal](../review/private-web-proposal-2026-12-14.md)
 
-Next ruling R1063. Next list number FR-902.
+## R1063 — Transcript Viewer journal completion probe (14 December 2026 UTC)
+
+(1) In the viewer, start with a running job and v1 visible. Add v2 including a later cue, emit a finished event with the job ID but no job details, as in `endForgotten`, and answer the status reread with a journal `done` answer without result paths, as in `fromRecord`. The picker lists v2 and the viewer indicates the new transcript is displayed, but v1 stays selected and v2 is never read until selected manually. A live `done` event with v2 result paths selects and opens v2. Repeat that live event with an unsaved draft to verify the draft and v1 remain visible while v2 is available.
+
+(2) The initial network mock failed to load the viewer. All three cases passed with a direct synthetic `TranscriptApi` and exercised neither a project lock nor a real recording. This is distinct from FR-900, where the first status read already returned a completed job and the version list was never refreshed. The probe made no product edit and does not establish what happened in the reported incident. R1029 still requires the owner's choice before repairing FR-900. [FR-900](../review/final-review/final-review-list.md#fr-900--the-transcript-screen-can-keep-showing-an-older-version-when-a-job-finishes-as-the-version-list-loads-build-30-isolated-probe)
+
+Next ruling R1064. Next list number FR-902.
