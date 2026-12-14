@@ -310,6 +310,21 @@ export interface StartOptions {
   env?: Record<string, string>;
 }
 
+/** Only the pasted-page scenario preloads the bridge, with its article server already listening. */
+export function pastedService(port: number | undefined): StartOptions {
+  if (port === undefined) return {};
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("Invalid pasted page port");
+  return {
+    command: [process.execPath, "--max-old-space-size=512", "--import", new URL("./pasted-bridge.mjs", import.meta.url).href, "scripts/dev.mjs"],
+    env: {
+      AO_TEST_PAGE_PORT: String(port),
+      AO_TEST_PAGE_LOOPBACK: "1",
+      ...(process.platform === "linux" ? { AO_TEST_PAGE_NO_SANDBOX: "1" } : {}),
+      ...(process.env.PLAYWRIGHT_BROWSERS_PATH ? { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH } : {}),
+    },
+  };
+}
+
 /** The wrapper a `fakeControl` test's service runs as `tool` (CommonJS: the test folder has no package.json). */
 function fakeWrapper(tool: FakeTool, control: string): string {
   return [
@@ -519,7 +534,7 @@ async function stopService(child: ChildProcess): Promise<string[]> {
   return problems;
 }
 
-export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl: boolean; shellStub: boolean; serviceEnv: Record<string, string> }>({
+export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl: boolean; shellStub: boolean; pastedPagePort: number | undefined; serviceEnv: Record<string, string> }>({
   /** `test.use({ fakeControl: true })`: the test tells the fakes what to answer (app.fakes, FakeControl). */
   fakeControl: [false, { option: true }],
   /** `test.use({ shellStub: true })`: the page believes it runs in the desktop app, whose folder chooser is `app.chooser` (ShellChooser). */
@@ -531,7 +546,10 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
    */
   serviceEnv: [{}, { option: true }],
 
-  app: async ({ fakeControl, shellStub, serviceEnv }, use, testInfo) => {
+  pastedPagePort: [undefined, { option: true }],
+
+  app: async ({ fakeControl, shellStub, serviceEnv, pastedPagePort }, use, testInfo) => {
+    const pasted = pastedService(pastedPagePort);
     const root = await mkdtemp(join(tmpdir(), "ao-e2e-"));
     const configDir = join(root, "config");
     const librariesDir = join(root, "libraries");
@@ -542,7 +560,11 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
     const restartListeners: Array<() => Promise<void>> = [];
     const spawned = new SpawnedServices();
     let fakes: Awaited<ReturnType<typeof fakeControlFor>> | undefined;
-    const start = () => startService(root, { onSpawn: (c) => spawned.track(c), ...(fakes || Object.keys(serviceEnv).length ? { env: { ...fakes?.env, ...serviceEnv } } : {}) });
+    const start = () => startService(root, {
+      ...pasted,
+      onSpawn: (c) => spawned.track(c),
+      env: { ...fakes?.env, ...serviceEnv, ...pasted.env },
+    });
     try {
       await Promise.all([configDir, librariesDir, join(root, "tools"), join(root, "models")].map((d) => mkdir(d, { recursive: true })));
       if (fakeControl) fakes = await fakeControlFor(root);
