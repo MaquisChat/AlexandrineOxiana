@@ -8,6 +8,7 @@ import { browserCaptureDefaults, pageLabel, type SourceInputFile } from "../repo
 import { checkCaptureAllowed, preflightPastedPage } from "../source-actions.js";
 import { activeTemp } from "../tmp-registry.js";
 import { cutUnits, HtmlSnapshotRefusedError, pageDeclared, startCaptureText, stripHtmlSnapshot, writeCaptureFile } from "./browser-capture.js";
+import { cleanPageMetadata } from "./page-capture-metadata.js";
 import { PageFetchEnded, type FetchedPage, type PageNote } from "./page-fetch/fetch.js";
 import { socialAddress } from "./page-parent.js";
 
@@ -88,18 +89,11 @@ async function storePage(
   if (!page.png?.length && !page.pdf?.length && !html) throw new NoPagePartsError();
 
   const at = repoClock(repo)().toISOString();
-  const declared = html ? pageDeclared(html, at) : undefined;
+  const declared = html ? pageDeclared(html, at, "page_fetch") : undefined;
   const requestedUrl = cleanAddress(url);
   const finalUrl = cleanAddress(page.finalUrl);
   const shown = new URL(finalUrl);
-  // A page can echo its own address in the title. Even encrypted projects have readable folder names.
-  const rawTitle = declared?.title || clean(page.title) || shown.hostname + shown.pathname;
-  const title = cutUnits(rawTitle.replace(/https?:\/\/\S+/gi, cleanAddress), 500);
-  const evidence = declared?.evidence ?? [];
-  if (declared?.title && declared.title !== title) {
-    const entry = evidence.find(e => e.field === "/title");
-    if (entry) entry.value = entry.quote = title;
-  }
+  const title = declared?.title || cutUnits(cleanPageMetadata(clean(page.title)) || shown.hostname + shown.pathname, 500);
   const text = (value: string) => ({ variants: [{ lang: "und", kind: "original" as const, value }] });
   const draft: SourceDraft = {
     projectIds: [projectId], type: "webpage", title: text(title), creators: declared?.creators ?? [],
@@ -142,7 +136,7 @@ async function storePage(
           kind: "page-fetch", requestedUrl, finalUrl, status, redirects, driver: "playwright-core 1.65.1", viewport: "1280x800", notes,
         },
       },
-      fieldEvidence: evidence,
+      fieldEvidence: declared?.evidence ?? [],
       [browserCaptureDefaults]: { stop },
     });
 

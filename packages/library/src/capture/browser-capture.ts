@@ -34,6 +34,7 @@ import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
 import type { DerivedTextInput } from "../repo/assets.js";
 import { PAGE_TEXT_KIND, type PageText, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
+import { cleanPageMetadata } from "./page-capture-metadata.js";
 import { instagramPermalink, socialAddress, socialIdentity } from "./page-parent.js";
 import { classifyUrl } from "./platforms.js";
 import { stripSnapshot } from "./snapshot.js";
@@ -167,8 +168,8 @@ interface PageDeclared {
  * R847), each also as `PAGE_DECLARED` evidence whose quote is the value as found, cut at DECLARED_QUOTE_CHARS. A page's
  * values are a stranger's text: kept as text, never logged.
  */
-export function pageDeclared(strippedHtml: string, at: string): PageDeclared {
-  const x = extractHtmlString(strippedHtml, "page.html", { text: false });
+export function pageDeclared(strippedHtml: string, at: string, method?: Provenance["captureMethod"]): PageDeclared {
+  const x = extractHtmlString(strippedHtml, "page.html", { text: false, cleanMetadata: method === "page_fetch" ? cleanPageMetadata : undefined });
   const q = x.declared ?? {};
   // Ruling R877 (C1): a declared value never makes the capture fail. Each value is kept only if the source model's own
   // check of its field accepts it, as the import does (`import/resolve.ts`, EdtfLite); one it refuses is dropped with its
