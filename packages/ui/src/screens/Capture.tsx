@@ -40,6 +40,7 @@ import {
   type CaptureEstimate as Estimate,
   type CapturePlatform,
   type DownloadQuality,
+  type PageCaptureProgressEvent,
 } from "@ao/shared";
 import { ApiClientError, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, oneNoAnswerSentence, readWithin } from "../api/firstRead";
@@ -75,11 +76,14 @@ import {
 } from "../api/capture";
 import { isValidId } from "../api/import";
 import { errorText } from "../api/library";
+import { pageCaptureProgress } from "../api/pageCapture";
+import { libraryFolderOf } from "../api/sourceWait";
 import { CaptureEstimate, initialQuality } from "../components/CaptureEstimate";
 import { CaptureLegalBasis } from "../components/CaptureLegalBasis";
 import { ScheduledChecks, useScheduledChecks } from "../components/ScheduledChecks";
 import { scheduleFromCapture, scheduledDate, scheduleWriteReason } from "../api/scheduledChecks";
 import { CaptureQueue } from "../components/CaptureQueue";
+import { PastePage } from "../components/PastePage";
 import { useEventFeed, WorkLines } from "../components/WorkLines";
 import { PageReads, usePageHost, usePageRead } from "../components/PageReads";
 import { MissingToolNotice, modelOptionLabel, SpeechModelNotice, ToolsLink, useSpeechModels } from "../components/MissingToolNotice";
@@ -362,7 +366,14 @@ export interface CaptureProps {
 /** FR-756: the first reads that "Try again" (and a new opening of the event stream) can make again. */
 type FirstRead = "project" | "policy";
 
-export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: CaptureProps) {
+/** Even a project with the same id must start with fresh reads and empty fields on a new service. */
+export function Capture(props: CaptureProps) {
+  const [service, setService] = useState({ client: props.client, generation: 0 });
+  if (service.client !== props.client) setService({ client: props.client, generation: service.generation + 1 });
+  return <CaptureScreen key={`${service.generation}:${props.projectId}`} {...props} />;
+}
+
+function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: CaptureProps) {
   const api = useMemo(() => captureApi(client), [client]);
   const installedModels = useSpeechModels(useMemo(() => toolsApi(client), [client]));
   const id = useId();
@@ -449,6 +460,12 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
   const [startOut, setStartOut] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [queues, setQueues] = useState<CaptureQueueState[]>([]);
+  const [pageProgress, setPageProgress] = useState<PageCaptureProgressEvent>();
+  const [reconnect, setReconnect] = useState(0);
+  const followPage = useRef(false);
+  const [libraryUnavailable, setLibraryUnavailable] = useState(false);
+  const library = useRef<string | null | undefined>(undefined);
+  const readGeneration = useRef(0);
   /** The work lines follow this screen's own event stream (R679 A2). */
   const feed = useEventFeed();
   const queuesNow = useRef(queues);
@@ -507,10 +524,11 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
   // The project; given up after `firstReadMs` as a read that got no answer (FR-756).
   useEffect(() => {
     const ac = new AbortController();
+    const generation = readGeneration.current;
     out.current.add("project");
     readWithin((signal) => api.projects({ signal }), firstReadMs, ac.signal).then(
       (list) => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || generation !== readGeneration.current) return;
         out.current.delete("project");
         if (!live.current) return;
         // R602 (a): an answered read takes away its earlier give-up sentence.
@@ -521,7 +539,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         setAcknowledged(!!p?.acknowledgements?.includes("cookies"));
       },
       (err: unknown) => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || generation !== readGeneration.current) return;
         out.current.delete("project");
         if (!live.current) return;
         if (isUnreachable(err)) setUnanswered((u) => ({ ...u, project: (err as ApiClientError).message }));
@@ -539,17 +557,18 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
   // Its rules, likewise.
   useEffect(() => {
     const ac = new AbortController();
+    const generation = readGeneration.current;
     out.current.add("policy");
     readWithin((signal) => api.policy(projectId, { signal }), firstReadMs, ac.signal).then(
       (p) => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || generation !== readGeneration.current) return;
         out.current.delete("policy");
         if (!live.current) return;
         setUnanswered(({ policy: _p, ...u }) => u);
         setPolicy(p);
       },
       (err: unknown) => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || generation !== readGeneration.current) return;
         out.current.delete("policy");
         if (!live.current) return;
         // Unreadable rules are read strictly (the service then refuses everything anyway).
@@ -684,6 +703,16 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
     [readOne],
   );
 
+  const refreshProject = useCallback(() => {
+    // A previous answer can still arrive before the old effects have cleaned up.
+    readGeneration.current++;
+    setProject(undefined);
+    setPolicy(undefined);
+    setLoadError(null);
+    setUnanswered({});
+    setTries(t => ({ project: t.project + 1, policy: t.policy + 1 }));
+  }, []);
+
   // capture.progress events of this project, for as long as the screen is shown.
   useEffect(() => {
     const ctl = new AbortController();
@@ -706,11 +735,13 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         let proved = false;
         try {
           const onOpen = () => {
+            if (stop) return;
             opened = true;
             openedAt = Date.now();
             feed.opened();
             connected.current = true;
             conn.current++;
+            setReconnect(n => n + 1);
             if (live.current) setLost(false);
             // Read the queues now: with the stream open, nothing published from here on is missed.
             void readQueues();
@@ -720,8 +751,23 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
           for await (const ev of client.events({ signal: ctl.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
             if (stop) return;
             feed.event(ev);
+            if (ev.type === "library.state" || ev.type === "source.wait") {
+              const state = ev.data as { open?: boolean; libraryId?: string; libraryFolder?: unknown } | null;
+              const folder = libraryFolderOf(state?.libraryFolder);
+              if (state?.open === false || folder?.gone || folder?.projectsLocked || folder?.otherLibrary) {
+                library.current = null;
+                setLibraryUnavailable(true);
+              } else if (ev.type === "library.state" && state?.open === true && typeof state.libraryId === "string") {
+                // A replacement library can have a project with the same id. Re-read both before offering a save.
+                if (library.current !== undefined && library.current !== state.libraryId) refreshProject();
+                library.current = state.libraryId;
+                setLibraryUnavailable(false);
+              }
+            }
             const e = captureProgress(ev, projectId);
-            if (e || backgroundProgress(ev, projectId)) proved = true;
+            const page = followPage.current && pageCaptureProgress(ev, projectId);
+            if (page) setPageProgress(page);
+            if (page || e || backgroundProgress(ev, projectId)) proved = true;
             if (e) onProgress(e);
           }
         } catch (err) {
@@ -750,7 +796,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
       conn.current++;
       ctl.abort();
     };
-  }, [client, projectId, onProgress, readQueues, attempt, streamOpenMs, readAgain, streamQuietMs, feed]);
+  }, [client, projectId, onProgress, readQueues, attempt, streamOpenMs, readAgain, streamQuietMs, feed, refreshProject]);
 
   /** A queue the service has started: its early events are applied now. */
   const addQueue = (q: CaptureQueueState) => {
@@ -1084,6 +1130,17 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
   const schedules = useScheduledChecks(client, projectId, canReadSchedules, firstReadMs, queueState, feed.events, lockGeneration);
   const locked = project?.unlocked === false || schedules.locked;
   const ready = canReadSchedules && !locked;
+  const [wasLocked, setWasLocked] = useState(false);
+  useEffect(() => {
+    if (wasLocked && !locked) refreshProject();
+    setWasLocked(locked);
+  }, [locked, wasLocked, refreshProject]);
+  const page = ready && !wasLocked && !libraryUnavailable && project.unlocked === true &&
+    typeof project.encrypted === "boolean" && policy.readable && policy.page;
+  useLayoutEffect(() => {
+    followPage.current = !!page;
+    if (!page) setPageProgress(undefined);
+  }, [page]);
   useEffect(() => {
     if (!locked) return;
     // A lock ends this project's queues at the service. Discard their addresses and any reads still in flight.
@@ -1443,6 +1500,12 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         </div>
       )}
       {notice && <p role="status"><UserText>{notice}</UserText></p>}
+
+      {page && (
+        <PastePage client={client} projectId={projectId} allowed={page.allowed} needsBasis={page.needsBasis}
+          encrypted={project?.encrypted === true} progress={pageProgress} reconnect={reconnect} firstReadMs={firstReadMs}
+          onLock={schedules.confirmLock} />
+      )}
 
       <p className="ao-capture__hint">
         Captures started earlier or from the browser extension are shown here too, for as long as the library service runs; a finished capture stays listed for up to an hour.
