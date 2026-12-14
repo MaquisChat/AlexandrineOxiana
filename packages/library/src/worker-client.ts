@@ -1756,7 +1756,7 @@ export type ToolAction = "install" | "update" | "remove";
 
 const TOOL_ID = /^[a-z0-9-]{1,64}$/;
 
-async function workerRequest<T>(worker: WorkerEndpoint, method: "GET" | "POST", path: string): Promise<T> {
+async function workerRequest<T>(worker: WorkerEndpoint, method: "GET" | "POST", path: string, onRefused?: () => void): Promise<T> {
   let res: Response;
   try {
     res = await fetch(worker.baseUrl + path, {
@@ -1774,9 +1774,13 @@ async function workerRequest<T>(worker: WorkerEndpoint, method: "GET" | "POST", 
   } catch {
     json = undefined;
   }
-  if (res.status === 401) throw new WorkerUnavailableError("the media worker rejected the token (was it restarted?)");
   if (!res.ok) {
     const e = (json as { error?: { code?: string; message?: string; detail?: string; tool?: string } } | undefined)?.error;
+    // Only these submission errors precede enqueueing in the worker. A 500 can follow it.
+    if ((res.status === 400 && e?.code === "INVALID_REQUEST") ||
+        (res.status === 401 && e?.code === "UNAUTHORIZED") ||
+        (res.status === 404 && (e?.code === "UNKNOWN_TOOL" || e?.code === "NOT_FOUND"))) onRefused?.();
+    if (res.status === 401) throw new WorkerUnavailableError("the media worker rejected the token (was it restarted?)");
     throw workerError({ code: e?.code ?? `HTTP_${res.status}`, message: e?.message ?? `the media worker answered ${res.status}`, detail: e?.detail, tool: e?.tool });
   }
   return json as T;
@@ -1815,10 +1819,21 @@ export class WorkerToolsClient {
   }
 
   /** Runs one install, update or removal to its end; the result is the worker job's result. */
-  async run(action: ToolAction, toolId: string, opts: { onProgress?: (progress: number) => void; signal?: AbortSignal } = {}): Promise<Record<string, unknown>> {
+  async run(action: ToolAction, toolId: string, opts: {
+    onProgress?: (progress: number) => void;
+    signal?: AbortSignal;
+    /** True before submission, false only after refusal or confirmation that this exact job ended. */
+    onPending?: (pending: boolean) => void;
+  } = {}): Promise<Record<string, unknown>> {
     if (!TOOL_ID.test(toolId)) throw new WorkerJobError("UNKNOWN_TOOL", "there is no such tool");
     if (opts.signal?.aborted) throw new WorkerJobError("CANCELLED", "the job was cancelled");
-    const { id } = await workerRequest<{ id: string }>(this.worker, "POST", `/tools/${toolId}/${action}`);
+    const { onPending } = opts;
+    onPending?.(true);
+    const submitted = await workerRequest<{ id: string }>(this.worker, "POST", `/tools/${toolId}/${action}`, () => onPending?.(false));
+    if (onPending && (typeof submitted?.id !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(submitted.id))) {
+      throw new WorkerJobError("FAILED", "the job failed");
+    }
+    const { id } = submitted;
     const jobPath = `/jobs/${encodeURIComponent(id)}`;
     let cancelSent = 0;
     let last = -1;
@@ -1831,7 +1846,7 @@ export class WorkerToolsClient {
       // A job the worker does not end after a cancel is not waited for for ever.
       if (cancelSent && Date.now() - cancelSent > this.cancelGraceMs) throw new WorkerJobError("CANCEL_UNCONFIRMED", "the media worker did not confirm that the job stopped");
       await new Promise((r) => setTimeout(r, this.pollMs));
-      let state: WorkerJobState;
+      let state: WorkerJobState & { type?: string };
       try {
         state = await workerRequest<WorkerJobState>(this.worker, "GET", jobPath);
         failures = 0;
@@ -1839,6 +1854,13 @@ export class WorkerToolsClient {
         if (!(err instanceof WorkerUnavailableError) || ++failures > POLL_RETRIES) throw err;
         await new Promise((r) => setTimeout(r, this.pollMs * 2 ** failures));
         continue;
+      }
+      if (onPending) {
+        if (state?.id !== id || state.type !== `tool.${action}` ||
+            !(state.status === "queued" || state.status === "running" || TERMINAL.has(state.status))) {
+          throw new WorkerJobError("FAILED", "the job failed");
+        }
+        if (TERMINAL.has(state.status)) onPending(false);
       }
       if (typeof state.progress === "number" && state.progress !== last && state.status === "running") {
         last = state.progress;
