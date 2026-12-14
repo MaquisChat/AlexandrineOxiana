@@ -4658,4 +4658,10 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (4) Task 6 storage is next, followed by Tasks 7 and 8. The driver remains internal and address entry and project storage are pending. Mac #46 applies to the separate fixed-page trial at `6b91374d`. The new driver awaits Mac verification and the Task 2 offer remains separate at `fa2ee6a6`. R915 requires full verification before a numbered build request.
 
-Next ruling R1062. Next list number FR-902.
+## R1062 — Parallel work on every resumption (14 December 2026 UTC)
+
+(1) The owner asked to maximize independent work. On every resumption, split work by dependency, assign distinct files and worktrees, and use up to six workers as capacity and independent tasks allow. Stagger implementation and focused checks with planning and fresh reviews. At most three agents may run tests at once. The coordinator runs full verification alone after integration. Existing review and approval requirements, including the owner's control of `main`, still apply.
+
+(2) All five GitHub CI runs #493–497 passed. Task 6 library storage is in progress from `86699a88` in `ao-t6-store` (implementation), `ao-t6-check` (sealed-storage checks) and `ao-t6-text` (text eligibility). Route design, speech diagnosis and web planning proceed independently. The new capture path still awaits Mac verification. FR-900 awaits the owner's choice and its connection to the reported transcript incident remains unverified. Web Path A is a proposal for a private read-only slice using offline synthetic data first. Connected use requires an owner decision. [CI #493](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48990737999) · [CI #497](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48993882989) · [Private web proposal](../review/private-web-proposal-2026-12-14.md)
+
+Next ruling R1063. Next list number FR-902.
