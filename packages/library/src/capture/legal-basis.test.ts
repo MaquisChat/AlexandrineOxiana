@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { auditEvents, makeKit, makeProject, type Kit } from "../export/test-kit.js";
 import { PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
+import * as repository from "../repo/repo.js";
 import { preflightPastedPage } from "../source-actions.js";
 import { legalBasisFor, pastedPageBasis } from "./legal-basis.js";
 
@@ -49,7 +50,7 @@ identifiability: { containsIdentifiable: true }
 consent: { requireLegalBasis: true, defaultLegalBasis: { ${defaults} } }
 `;
   beforeEach(async () => { kit = await makeKit(); });
-  afterEach(async () => { await kit.close(); });
+  afterEach(async () => { vi.restoreAllMocks(); await kit.close(); });
 
   it("refuses a locked project before either policy decision", async () => {
     const p = await makeProject(kit, rules("browser_capture"), true);
@@ -77,10 +78,20 @@ consent: { requireLegalBasis: true, defaultLegalBasis: { ${defaults} } }
   it("honours a revocation queued between the capture and store checks", async () => {
     const p = await makeProject(kit, rules("page_fetch"), true);
     const { sha256 } = await kit.repo.getGovernance(p.id);
+    // setGovernance reads the rules before joining the write queue. Finish the edit
+    // after capture is allowed and before preflight can request the store decision.
+    const authorize = repository.authorizeProcessing;
+    vi.spyOn(repository, "authorizeProcessing").mockImplementationOnce(async (...args) => {
+      expect(args[2].action).toBe("capture");
+      const allowed = await authorize(...args);
+      await kit.repo.setGovernance(p.id, rules(""), { baseSha256: sha256 });
+      return allowed;
+    });
     const check = preflightPastedPage(kit.repo, p.id, url, "given-secret");
-    const edit = kit.repo.setGovernance(p.id, rules(""), { baseSha256: sha256 });
-    await Promise.all([edit, expect(check).rejects.toMatchObject({ action: "capture", reason: "Capture method page_fetch is not enabled for this project" })]);
-    expect((await auditEvents(kit, p)).filter((e) => e.details?.op === "capture.preflight")).toHaveLength(1);
+    await expect(check).rejects.toMatchObject({ action: "capture", reason: "Capture method page_fetch is not enabled for this project" });
+    const events = (await auditEvents(kit, p)).filter((e) => e.details?.op === "capture.preflight");
+    expect(events).toMatchObject([{ action: "capture", decision: { result: "deny" }, details: { legalCategory: "given" } }]);
+    expect(JSON.stringify(events)).not.toMatch(/private\.example|query-secret|given-secret|social-secret/);
   });
 
   it("returns the chosen basis without auditing either allow", async () => {
