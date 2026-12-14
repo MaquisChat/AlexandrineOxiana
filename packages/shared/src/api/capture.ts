@@ -1,3 +1,5 @@
+import type { PageCaptureProgressEvent } from "./page-capture.js";
+
 /**
  * A capture queue's state, readable again (Task 63, R146): the capture screen reads it on opening and
  * after a reconnect, so a running capture is always visible and outcomes it missed are replaced by
@@ -254,7 +256,7 @@ export interface BrowserCaptureProgressEvent {
   finished: true;
 }
 
-export type CaptureProgressEvent = CaptureQueueProgressEvent | BrowserCaptureProgressEvent;
+export type CaptureProgressEvent = CaptureQueueProgressEvent | BrowserCaptureProgressEvent | PageCaptureProgressEvent;
 
 /** `POST /projects/:id/acknowledge`: the one-time browser-session acknowledgement (spec 5.1). */
 export interface AcknowledgeRequest {
