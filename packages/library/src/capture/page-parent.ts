@@ -35,7 +35,7 @@ export function pageTextApplies(sf: PageRecord): boolean {
   if (type === "social-post") return !!socialIdentity(sf);
   const snapshot = provenance.platformSnapshot;
   if (snapshot && typeof snapshot === "object" && "genericPageText" in snapshot && snapshot.genericPageText === false) return false;
-  return type === "webpage" && provenance.captureMethod === "browser_capture" &&
+  return type === "webpage" && (provenance.captureMethod === "browser_capture" || provenance.captureMethod === "page_fetch") &&
     !identifiers?.platformPostId && (!identifiers?.platform || identifiers.platform === "other") &&
     !socialAddress(provenance.originalUrl) && !socialAddress(identifiers?.url);
 }

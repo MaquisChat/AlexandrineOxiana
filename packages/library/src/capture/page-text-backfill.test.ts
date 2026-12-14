@@ -14,11 +14,11 @@ import { destroyRaw } from "../retention.js";
 import { confirmField } from "../source-actions.js";
 import { WorkerClient } from "../worker-client.js";
 import { addPageText, pagesWithoutText } from "../index.js";
-import { captureBrowserPage } from "./browser-capture.js";
+import { captureBrowserPage, startCaptureText, stripHtmlSnapshot } from "./browser-capture.js";
 import { disposePageText, pageTextIdle, pageTextStats } from "./page-text.js";
 import { holdPageTextWorkers, type HeldPageTextWorker } from "./page-text-testing.js";
 
-const GOV = DEID_GOV.replace("downloader]", "downloader, browser_capture]");
+const GOV = DEID_GOV.replace("downloader]", "downloader, browser_capture, page_fetch]");
 const HTML = `<html><head><meta name="citation_title" content="Declaredqz">
 <meta name="citation_author" content="Lima, Ana"><meta name="citation_publication_date" content="2019/03/04">
 <meta property="og:site_name" content="Siteqz"></head><body><p>Tagolder unlistedbodyqz</p>
@@ -43,7 +43,7 @@ afterEach(async () => {
   await kit.close();
 });
 
-async function saved(p: Project, name = "Older", html = HTML, type: SourceType = "webpage", method: "browser_capture" | "manual_upload" = "browser_capture") {
+async function saved(p: Project, name = "Older", html = HTML, type: SourceType = "webpage", method: "browser_capture" | "page_fetch" | "manual_upload" = "browser_capture") {
   const path = await scratchFile(kit, "page.html", html);
   return kit.repo.createSource(p.id, {
     projectIds: [p.id], type, title: title(name), creators: [], identifiers: { url: "https://example.org/page" },
@@ -68,11 +68,11 @@ it("only ordinary browser pages, in folder order, with one unambiguous snapshot"
   expect(await pagesWithoutText(kit.repo, p.id)).toEqual([a.source.id, z.source.id]);
 });
 
-it("one governed change makes text searchable, adds all declarations, preserves a confirmation and never submits or fetches", async () => {
+it.each(["browser_capture", "page_fetch"] as const)("%s retry makes text searchable, adds all declarations, preserves a confirmation and never submits or fetches", async (method) => {
   handle = new IndexHandle(kit.lib.root);
   await kit.reopen({ index: createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring }) });
   const p = await makeProject(kit, GOV);
-  const { source: { id } } = await saved(p);
+  const { source: { id } } = await saved(p, "Older", HTML, "webpage", method);
   const before = await confirmField(kit.repo, p.id, id, "/title", title("My title"));
   const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error());
   const submit = vi.spyOn(WorkerClient.prototype, "submit").mockRejectedValue(new Error());
@@ -284,4 +284,95 @@ it("a lock and unlock during the background derivation's initial read still stop
   expect(await derives(p)).toHaveLength(0);
   expect(await pagesWithoutText(kit.repo, p.id)).toEqual([sourceId]);
   expect(await addPageText(kit.repo, p.id, sourceId)).toBe("added");
+});
+
+async function pasted(p: Project) {
+  const html = await stripHtmlSnapshot(HTML + "<script>unwantedqz</script>");
+  const created = await saved(p, "Pasted", html, "webpage", "page_fetch");
+  startCaptureText(kit.repo, p.id, created.source.id, html, kit.repo.lockStopOf(p.id), { created });
+  return created;
+}
+
+it("page_fetch indexes the stripped snapshot once through the capture job", async () => {
+  handle = new IndexHandle(kit.lib.root);
+  await kit.reopen({ index: createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring }) });
+  const p = await makeProject(kit, GOV);
+  const { source: { id }, assets } = await pasted(p);
+  await pageTextIdle(kit.repo);
+  const sf = await kit.repo.getSource(p.id, id);
+  expect(sf.assets.filter((a) => a.kind === "page-text")).toMatchObject([
+    { derivation: { parents: [assets[0]!.id], triggeredBy: "capture" } },
+  ]);
+  expect(search(handle.db, { projectId: p.id, text: "unlistedbodyqz" }).items.map((i) => i.id)).toEqual([id]);
+  expect(search(handle.db, { projectId: p.id, text: "unwantedqz" }).items).toEqual([]);
+  expect(await addPageText(kit.repo, p.id, id)).toBe("gone");
+});
+
+it("page_fetch honors a queued retype after reading the old source record", async () => {
+  const p = await makeProject(kit, GOV);
+  const created = await saved(p, "Test", HTML, "webpage", "page_fetch");
+  const { id, folder } = created.source;
+  const sourcePath = join(kit.lib.root, folder, "source.json");
+  const waiting = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<boolean>();
+  // Hold the retype's write turn while the capture job reads the old record.
+  pauseBetweenSourceFilesForTests(async () => {
+    ready.resolve(true);
+    await waiting.promise;
+  });
+  const edit = kit.repo.updateSource(p.id, id, { type: "social-post" });
+  try {
+    expect(await Promise.race([ready.promise, edit.then(() => false)])).toBe(true);
+    const seen = Promise.withResolvers<void>();
+    const read = io.readMaybe;
+    let capturedRead = false;
+    vi.spyOn(io, "readMaybe").mockImplementation(async (path, signal) => {
+      const bytes = await read(path, signal);
+      if (path === sourcePath && bytes) {
+        capturedRead = true;
+        seen.resolve();
+      }
+      return bytes;
+    });
+    startCaptureText(kit.repo, p.id, id, HTML, kit.repo.lockStopOf(p.id), { created });
+    await Promise.race([seen.promise, pageTextIdle(kit.repo)]);
+    expect(capturedRead).toBe(true);
+  } finally {
+    waiting.resolve();
+    pauseBetweenSourceFilesForTests(undefined);
+  }
+  await edit;
+  await pageTextIdle(kit.repo);
+  const now = await kit.repo.getSource(p.id, id);
+  expect(now.source.type).toBe("social-post");
+  expect(now.assets).toHaveLength(1);
+  expect(await derives(p)).toHaveLength(0);
+});
+
+it.each(["retry", "retype", "lock"] as const)("page_fetch rechecks before storing a late background result after %s", async (action) => {
+  const p = await makeProject(kit, GOV, action === "lock");
+  const store = kit.repo.addDerivedText.bind(kit.repo);
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  let reached!: () => void;
+  const ready = new Promise<void>((resolve) => { reached = resolve; });
+  const late = vi.spyOn(kit.repo, "addDerivedText").mockImplementationOnce(async (...args) => {
+    reached();
+    await waiting;
+    return store(...args);
+  });
+  const { source: { id } } = await pasted(p);
+  try {
+    await Promise.race([ready, pageTextIdle(kit.repo)]);
+    expect(late).toHaveBeenCalledOnce();
+    if (action === "retry") expect(await addPageText(kit.repo, p.id, id)).toBe("added");
+    if (action === "retype") await kit.repo.updateSource(p.id, id, { type: "social-post" });
+    if (action === "lock") {
+      await kit.repo.lockProject(p.id);
+      await kit.repo.unlockProject(p.id, PASS);
+    }
+  } finally { release(); }
+  await pageTextIdle(kit.repo);
+  expect(await derives(p)).toHaveLength(action === "retry" ? 1 : 0);
+  if (action === "lock") expect(await pagesWithoutText(kit.repo, p.id)).toEqual([id]);
 });
