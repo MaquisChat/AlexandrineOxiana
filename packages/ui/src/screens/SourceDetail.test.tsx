@@ -388,6 +388,19 @@ describe("SourceDetail: pictures (R135: read with the token, shown as blobs)", (
   });
   afterEach(() => blobs.restore());
 
+  it("a saved web page shows its screenshot first and links to the original page PDF", async () => {
+    server.use(...sourceHandlers({
+      ...PICTURE_SOURCE,
+      source: { ...PICTURE_SOURCE.source, type: "webpage", provenance: { captureMethod: "page_fetch" } },
+      assets: [...PICTURE_SOURCE.assets, { ...SOURCE_FILE.assets[0], kind: "page-pdf" }],
+    }));
+    render(<SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} />);
+    const link = await screen.findByRole("link", { name: "Read the PDF" });
+    expect(link.getAttribute("href")).toBe("/reader?project=p1&source=s1");
+    await waitFor(() => expect(screen.getAllByRole("img")).toHaveLength(2));
+    expect(screen.getAllByRole("img").map(i => i.getAttribute("alt"))).toEqual(["Page screenshot: page.png", "Viewing copy: IMG_0001.proxy.jpg"]);
+  });
+
   it("shows the viewing copy and the screenshot as blob pictures read with the token; not the HEIC original, the videos or an SVG", async () => {
     const asked: Array<{ aid: string; auth: string | null }> = [];
     server.use(

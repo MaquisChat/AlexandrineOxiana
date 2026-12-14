@@ -68,6 +68,8 @@ export interface LibraryProps {
    * that is not one of the library's selects nothing and says so. Without one, the first project.
    */
   projectFromAddress?: string | undefined;
+  /** A saved page to show once, only in the project named alongside it. */
+  sourceFromAddress?: string | undefined;
   /** The selected project changed (the route keeps it in the address). */
   onProjectSelected?: (id: string) => void;
   /**
@@ -135,7 +137,7 @@ const OUTCOME_TEXT: Record<AttachOutcome["outcome"], string> = {
 
 const JOB_LABELS: Record<string, string> = { recheck: "Rechecking sources", ocr: "Recognising text", proxy: "Making viewing copies", import: "Importing", transcription: "Transcribing recordings" };
 
-export function Library({ api, current, onSwitchLibrary, navigate, onClosed, projectFromAddress, onProjectSelected, firstUse, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: LibraryProps) {
+export function Library({ api, current, onSwitchLibrary, navigate, onClosed, projectFromAddress, sourceFromAddress, onProjectSelected, firstUse, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: LibraryProps) {
   const [state, setState] = useState<LibraryState>({
     mode: current.mode,
     ...(current.readOnlyReason ? { readOnlyReason: current.readOnlyReason } : {}),
@@ -170,7 +172,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const [filter, setFilter] = useState<{ text: string; collection?: string | undefined; tag?: string | undefined }>({ text: "" });
   const [sources, setSources] = useState<SourcePage | undefined>();
   // Keep the reason for opening with that selection. A later search cannot open the thread.
-  const [selection, setSelection] = useState<{ id: string; openComments: boolean; titleClicks: number }>();
+  const [selection, setSelection] = useState<{ id: string; openComments: boolean; titleClicks: number; fromAddress?: boolean }>();
   const openSource = selection?.id;
   const [outcomes, setOutcomes] = useState<AttachOutcome[] | undefined>();
   /** "Resolve…" (R27) is open; focus goes back to the button that opened it. */
@@ -848,8 +850,13 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       selectProject(projectIdRef.current ?? projects[0]?.id);
       return;
     }
-    if (projects.some((p) => p.id === projectFromAddress)) {
+    const addressed = projects.find((p) => p.id === projectFromAddress);
+    if (addressed) {
       selectProject(projectFromAddress);
+      // The service checks membership on the detail read, including pages outside the first results.
+      if (sourceFromAddress && addressed.unlocked === true) {
+        setSelection({ id: sourceFromAddress, openComments: false, titleClicks: 0, fromAddress: true });
+      }
       // The address already names it, so nothing waits for the address to catch up: a later change
       // of the address (browser Back or Forward) is followed (FR-151).
       written.current = undefined;
@@ -858,7 +865,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     // Not one of this library's projects: select none, so nothing is dropped into the wrong one.
     selectProject(undefined);
     setUnknownProject(true);
-  }, [projects, projectFromAddress, selectProject]);
+  }, [projects, projectFromAddress, sourceFromAddress, selectProject]);
 
 
   // Edits: each goes through the service; a failure is shown, success reloads.
@@ -1461,7 +1468,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             )}
             {selection && (
               <div className="ao-library__detail">
-                <SourceDetail api={api}
+                <SourceDetail key={project.id} api={api} focusOnOpen={!!selection.fromAddress}
                   commentAccess={comments.access !== null && libraryOpen && !closedUnder && !folderGone && state.libraryId === current.libraryId
                     ? JSON.stringify([current.libraryId, comments.access, reload]) : null}
                   openComments={selection.openComments}

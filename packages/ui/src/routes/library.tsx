@@ -7,6 +7,7 @@
  * question is placed on the open library's screen only, never over the chooser (Task 48c, D9).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isId } from "@ao/core/ids";
 import { SERVICE_NO_ANSWER, type ApiClient } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firstRead";
 import { libraryApi, type CurrentLibrary, type LibraryEntry, type LibraryList } from "../api/library";
@@ -46,11 +47,19 @@ export function LibraryRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS
 /** The address with this project in its query, on the same library path. */
 const withProject = (loc: AppLocation, projectId?: string) => {
   const q = new URLSearchParams(loc.search);
+  // A saved source is a one-time request for this project, never part of the next selection.
+  q.delete("source");
   if (projectId) q.set("project", projectId);
   else q.delete("project");
   const s = q.toString();
   return `${normalisePath(loc.pathname)}${s ? `?${s}` : ""}`;
 };
+
+function sourceInQuery(search: string) {
+  const q = new URLSearchParams(search);
+  const sources = q.getAll("source");
+  return q.getAll("project").length === 1 && sources.length === 1 && sources[0] && isId(sources[0]) ? sources[0] : undefined;
+}
 
 function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: AppLocation; firstReadMs: number }) {
   const api = useMemo(() => libraryApi(client), [client]);
@@ -197,9 +206,13 @@ function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: App
           navigate={navigate}
           firstUse={(hidden) => <FirstUseTools api={tools} hidden={hidden} firstReadMs={firstReadMs} />}
           projectFromAddress={projectInQuery(loc.search)}
+          sourceFromAddress={sourceInQuery(loc.search)}
           onProjectSelected={(id) => {
             // Only while the library is the screen shown: never rewrite another screen's address.
-            if (isLibraryPath(window.location.pathname) && projectInQuery(window.location.search) !== id) navigate(withProject({ pathname: window.location.pathname, search: window.location.search }, id), { replace: true });
+            const { pathname, search } = window.location;
+            if (isLibraryPath(pathname) && (projectInQuery(search) !== id || new URLSearchParams(search).has("source"))) {
+              navigate(withProject({ pathname, search }, id), { replace: true });
+            }
           }}
           onClosed={closed}
           onSwitchLibrary={() => {
