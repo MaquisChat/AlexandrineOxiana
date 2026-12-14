@@ -631,6 +631,60 @@ it.each(["replayed", "unrelated", "other project"])("refuses %s history after lo
   expect(start).toHaveBeenCalledTimes(1);
 });
 
+const conflict = new ApiClientError(409, { code: "CONFLICT", message: "This tool is being changed already. Wait until that has finished." });
+const missing = new ApiClientError(409, { code: "TOOL_NOT_INSTALLED", reason: "page-browser", message: url });
+
+it.each([
+  { reply: "pending", refusal: conflict }, { reply: "lost", refusal: conflict },
+  { reply: "pending", refusal: missing }, { reply: "lost", refusal: missing },
+])("ignores an old PDF with a $reply start after $refusal.code", async ({ reply, refusal }) => {
+  const { props, status, start } = fixture();
+  const post = deferred();
+  start.mockRejectedValueOnce(refusal).mockImplementation(async () => { await post.promise; throw new Error(); });
+  status.mockResolvedValue({ last });
+  if (refusal === missing) status.mockResolvedValueOnce({ running });
+  const view = render(<PastePage {...props} />);
+  if (refusal === missing) {
+    await screen.findByText(words.opening);
+    view.rerender(<PastePage {...props} progress={finished} />);
+  }
+  await screen.findByText(words.pdf);
+  await submit();
+  await idle();
+  expect(screen.queryByText(words.pdf)).toBeNull();
+  await submit();
+  view.rerender(<PastePage {...props} progress={{ ...finished }} />);
+  await act(async () => {});
+  if (reply === "lost") await post.resolve(undefined);
+  expect(screen.queryByText(words.pdf)).toBeNull();
+  expect(save().disabled).toBe(reply === "pending");
+  if (reply === "lost") expect(screen.getByText(unknown)).toBeTruthy();
+  expect(start).toHaveBeenCalledTimes(2);
+});
+
+it("recovers a new fast finish after a refusal, a replay and a lost start reply", async () => {
+  const { props, status, start } = fixture();
+  start.mockRejectedValueOnce(conflict).mockRejectedValue(new Error());
+  status.mockResolvedValue({ last: { captureId: previous, end: "stopped" } });
+  const view = render(<PastePage {...props} />);
+  await screen.findByText(words.stopped);
+  await submit();
+  await screen.findByText(conflict.message);
+  await submit();
+  await screen.findByText(unknown);
+  view.rerender(<PastePage {...props} progress={{ ...opening, captureId: previous }} />);
+  await idle();
+  expect(screen.queryByText(words.stopped)).toBeNull();
+  status.mockResolvedValue({ last });
+  view.rerender(<PastePage {...props} reconnect={1} />);
+  await idle();
+  expect(screen.getByText(unknown)).toBeTruthy();
+  view.rerender(<PastePage {...props} reconnect={1} progress={finished} />);
+  await screen.findByText(words.pdf);
+  expect(screen.queryByText(unknown)).toBeNull();
+  expect(start).toHaveBeenCalledTimes(2);
+});
+
 it("checks the status again if the lost start's first progress follows an unconfirmed last result", async () => {
   const { props, status, start } = fixture();
   start.mockRejectedValue(new Error());

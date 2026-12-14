@@ -151,6 +151,8 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
   // A lock applies to this entire session, even when the request reporting it is no longer current.
   const session = useRef<AbortController | undefined>(undefined);
   const read = useRef<{ again: boolean } | undefined>(undefined);
+  // A refusal can hide the previous result while the service still reports it.
+  const lastCaptureId = useRef<string | undefined>(undefined);
   const attempt = useRef<{ previous?: string; observed?: string } | undefined>(undefined);
   const expected = useRef<string | undefined>(undefined);
 
@@ -188,6 +190,9 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
       const { running, last } = await readWithin(s => api.status(s), firstReadMs, signal);
       if (signal.aborted) return;
       const { starting, stopping, error, running: known, last: finished } = current.current;
+      const overtookRead = running && finished?.captureId === running.captureId;
+      const latest = overtookRead ? finished : last;
+      if (latest) lastCaptureId.current = latest.captureId;
       if (pending.again) {
         // Preserve the confirmed id even if a finish has already requested the next snapshot.
         if (running && !expected.current && (starting || error === PAGE_READ_TEXT.unknown)) {
@@ -196,7 +201,7 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
         }
         return;
       }
-      if (running && finished?.captureId === running.captureId) {
+      if (overtookRead) {
         // A matching finish overtook this snapshot. The successful read confirms access.
         expected.current = undefined;
         show({ last: finished });
@@ -260,6 +265,7 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
     }
     if (state.running.captureId !== progress.captureId) return;
     if (progress.finished) {
+      lastCaptureId.current = progress.captureId;
       if (state.reading || state.stopping) {
         // Keep the source and form hidden until the access check returns.
         show({ ...state, last: progress });
@@ -282,7 +288,7 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
     const state = current.current;
     if (!session.current || !allowed || state.locked || state.reading || state.readError || state.starting || state.running || restartRequired) return;
     const { signal } = session.current;
-    const submitted = { previous: state.last?.captureId };
+    const submitted = { previous: lastCaptureId.current };
     attempt.current = submitted;
     focusBeforeAction();
     expected.current = undefined;
