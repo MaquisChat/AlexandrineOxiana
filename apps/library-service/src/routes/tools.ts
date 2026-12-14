@@ -64,7 +64,7 @@ function errorOf(err: unknown, roots: Iterable<string>): NonNullable<ToolJob["er
   return { code: "FAILED", message: FALLBACK };
 }
 
-export function registerTools(app: FastifyInstance, ctx: Ctx): () => void {
+export function registerTools(app: FastifyInstance, ctx: Ctx) {
   const { state } = ctx;
   const jobs = new Map<string, Entry>();
 
@@ -89,7 +89,12 @@ export function registerTools(app: FastifyInstance, ctx: Ctx): () => void {
     return [...jobs.values()].find((e) => e.job.toolId === toolId && e.job.status === "running");
   }
 
-  const trial = registerPageTrial(app, ctx, requireShell, () => !!running("page-browser"));
+  // An unconfirmed cancellation may still be swapping files in the worker. Keep the browser
+  // out of use until this service and its worker stop, even if the job leaves the recent list.
+  let browserUncertain = false;
+  const changingBrowser = () => browserUncertain || !!running("page-browser");
+  const trial = registerPageTrial(app, ctx, requireShell, () => changingBrowser() || !!state.pageCaptures.running());
+  const usingBrowser = () => trial.running() || !!state.pageCaptures.running();
 
   /** After ffmpeg or OCR arrives: retry the open library's failed viewing copies / OCR (they stayed pending). */
   function retryWaitingWork(toolId: ToolId): void {
@@ -135,6 +140,8 @@ export function registerTools(app: FastifyInstance, ctx: Ctx): () => void {
             job.status = "cancelled";
             return;
           }
+          if (toolId === "page-browser" && (err instanceof WorkerUnavailableError ||
+              (err instanceof WorkerJobError && err.code === "CANCEL_UNCONFIRMED"))) browserUncertain = true;
           job.status = "failed";
           job.error = errorOf(err, state.roots);
         },
@@ -166,7 +173,7 @@ export function registerTools(app: FastifyInstance, ctx: Ctx): () => void {
     const { toolId = "", action = "" } = paramsOf(req);
     if (!isToolId(toolId)) throw notFound("That tool");
     if (!(TOOL_ACTIONS as readonly string[]).includes(action)) throw new ApiError(404, "NOT_FOUND", "There is no such route.");
-    if (toolId === "page-browser" && trial.running()) throw toolConflict();
+    if (toolId === "page-browser" && (usingBrowser() || browserUncertain)) throw toolConflict();
     const busy = running(toolId);
     if (busy) {
       // A second click, or another window: the same job, not a second download.
@@ -174,7 +181,7 @@ export function registerTools(app: FastifyInstance, ctx: Ctx): () => void {
       throw toolConflict();
     }
     const tools = await toolsClient();
-    if (toolId === "page-browser" && trial.running()) throw toolConflict();
+    if (toolId === "page-browser" && (usingBrowser() || browserUncertain)) throw toolConflict();
     const again = running(toolId); // another request may have started it while the helper started
     if (again) {
       if (again.job.action === action) return reply.status(202).send({ job: { ...again.job } });
@@ -203,7 +210,7 @@ export function registerTools(app: FastifyInstance, ctx: Ctx): () => void {
     }
     return { job: { ...e.job } };
   });
-  return trial.stop;
+  return { stopTrial: trial.stop, browserBusy: () => trial.running() || changingBrowser() };
 }
 
 function pick(r: Record<string, unknown>): ToolJob["result"] {

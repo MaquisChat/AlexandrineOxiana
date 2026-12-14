@@ -1,0 +1,408 @@
+// Only the browser, verifier and tool installer are synthetic. The library, decisions, writes and shell gate are real.
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { PageFetchEnded, WorkerJobError, checkBrowserBeforeStart, deviceDeps, fetchPage, runTrial, type FetchedPage, type WorkerClient, type WorkerToolsClient } from "@ao/library";
+import { PAGE_TRIAL_ERRORS } from "@ao/shared";
+import { createService, type LibraryService } from "./server.js";
+
+vi.mock("@ao/library", async original => ({
+  ...await original<typeof import("@ao/library")>(),
+  checkBrowserBeforeStart: vi.fn(),
+  fetchPage: vi.fn(),
+  runTrial: vi.fn(),
+}));
+
+const token = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
+const authorization = "Bearer " + token;
+const headers = { authorization, origin: "tauri://localhost" };
+const url = "https://example.invalid/private-marker?token=private-key";
+const found = { executable: "/fixture/browser", version: "1", folder: "/fixture", source: "managed" as const };
+const verified = { ok: true as const, found };
+const rules = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+  defaultLegalBasis: { web-page: private-original }
+captureMethods: [page_fetch]
+processing:
+  metadata_lookup: []
+residency: { allowed: [device, removable, network] }
+`;
+const verify = vi.mocked(checkBrowserBeforeStart);
+const fetch = vi.mocked(fetchPage);
+let tmp: string, service: LibraryService, logs: string, path: string, id: string;
+let events: Record<string, unknown>[];
+const startWorker = vi.fn<() => Promise<void>>();
+const install = vi.fn<WorkerToolsClient["run"]>();
+let duringUpload: (() => Promise<void>) | undefined;
+
+function post(route: string, payload?: Record<string, unknown>) {
+  return service.app.inject({ method: "POST", url: route, headers, payload });
+}
+function get(route = path) {
+  return service.app.inject({ url: route, headers });
+}
+async function project(governanceYaml = rules, encrypted = false) {
+  const res = await post("/projects", {
+    name: encrypted ? "Sealed" : "Plain",
+    encryption: encrypted ? { enabled: true, passphrase: "a synthetic test passphrase" } : { enabled: false },
+    governanceYaml,
+  });
+  expect(res.statusCode, res.body).toBe(200);
+  return res.json().project.id as string;
+}
+function page(): FetchedPage {
+  return {
+    requestedUrl: url, finalUrl: url, status: 404, redirects: 0, notes: ["error-status"],
+    title: "private-title", browserVersion: "1", pdf: Buffer.from("%PDF-1.7\nfixture"),
+  };
+}
+async function start(payload = { url }) {
+  const res = await post(path, payload);
+  expect(res.statusCode, res.body).toBe(202);
+  expect(res.headers["cache-control"]).toBe("no-store");
+  expect(res.json()).toEqual({ captureId: expect.any(String) });
+  return res.json().captureId as string;
+}
+async function last(captureId: string) {
+  return vi.waitFor(async () => {
+    const status = await get();
+    expect(status.statusCode).toBe(200);
+    expect(status.headers["cache-control"]).toBe("no-store");
+    expect(status.json().last?.captureId).toBe(captureId);
+    expect(status.json().running).toBeUndefined();
+    return status.json().last;
+  });
+}
+
+beforeEach(async () => {
+  vi.resetAllMocks();
+  tmp = await mkdtemp(join(tmpdir(), "ao-page-route-"));
+  vi.stubEnv("AO_TOOLS_DIR", join(tmp, "tools"));
+  vi.stubEnv("AO_PAGE_BROWSER_BIN", "/fixture/untrusted");
+  verify.mockResolvedValue(verified);
+  fetch.mockImplementation(async () => page());
+  logs = "";
+  const logStream = new PassThrough();
+  logStream.on("data", chunk => { logs += chunk; });
+  service = await createService({
+    token, deps: { ...deviceDeps(join(tmp, "config")), settleMs: 0 }, logStream, autoStartWorker: false,
+    worker: {
+      async start() {
+        await startWorker();
+        return {
+          clientFor: () => ({ resumePending: async () => [] }) as unknown as WorkerClient,
+          versions: async () => ({}),
+          updateTools: async () => { throw new Error("no updates"); },
+          tools: { run: install } as unknown as WorkerToolsClient,
+          stop: async () => {},
+        };
+      },
+    },
+  });
+  duringUpload = undefined;
+  service.app.addHook("preParsing", async (_req, _reply, payload) => {
+    await duringUpload?.();
+    return payload;
+  });
+  expect((await post("/libraries", { path: join(tmp, "Lib"), name: "Lib" })).statusCode).toBe(200);
+  id = await project();
+  path = "/projects/" + id + "/page-capture";
+  events = [];
+  service.state.events.subscribe(e => { if (e.type === "capture.progress") events.push(e.data); });
+});
+
+afterEach(async () => {
+  await service.close();
+  vi.unstubAllEnvs();
+  await rm(tmp, { recursive: true, force: true });
+  expect(logs + JSON.stringify(events)).not.toMatch(/private-|example\.invalid/);
+});
+
+it("requires both a shell origin and the UI token on every route, before the body or project", async () => {
+  const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+  const { code } = (await post("/extension/pair")).json();
+  const pair = await service.app.inject({ method: "POST", url: "/extension/pair/confirm", headers: { origin }, payload: { code } });
+  const extension = "Bearer " + pair.json().token;
+  for (const caller of [{ authorization }, { origin, authorization }, { origin, authorization: extension }, { ...headers, authorization: extension }]) {
+    for (const [method, route] of [["GET", path], ["POST", path], ["POST", path + "/old/stop"]] as const) {
+      const res = await service.app.inject({ method, url: route, headers: caller });
+      expect(res.statusCode).toBe(403);
+      expect(res.headers["cache-control"]).toBe("no-store");
+    }
+  }
+  expect((await service.app.inject({ url: path, headers: { ...headers, origin: "http://tauri.localhost" } })).json()).toEqual({});
+  expect(verify).not.toHaveBeenCalled();
+});
+
+it("refuses a locked project before query, JSON parsing, size, validation or browser checks", async () => {
+  const sealed = await project(rules, true);
+  await service.state.requireSession().repo.lockProject(sealed);
+  const route = "/projects/" + sealed + "/page-capture";
+  for (const res of [
+    await get(route + "?url=private-query"), await post(route + "/old/stop", { extra: true }),
+    await post(route, { url: "x".repeat(100_000) }), await post(route, { url: "file:invalid" }),
+    await service.app.inject({ method: "POST", url: route, headers: { ...headers, "content-type": "application/json" }, payload: "{" }),
+  ]) {
+    expect(res.statusCode).toBe(423);
+    expect(res.json().error.code).toBe("PROJECT_LOCKED");
+    expect(res.headers["cache-control"]).toBe("no-store");
+  }
+  expect(verify).not.toHaveBeenCalled();
+});
+
+it("checks the web address, credentials and platform in order, including DNS root dots", async () => {
+  for (const [values, message] of [
+    [["", "  ", undefined], "Paste the address of a web page."],
+    [["file:///example", "https://", "https://example.invalid/" + "a".repeat(2048)], "This is not a web address. It must start with https:// or http://."],
+    [["https://user@youtube.com", "http://:secret@example.invalid"], "This link contains a user name or password. Remove it from the link (the part before @), then capture."],
+    [["https://www.youtube.com/watch?v=x", "https://youtu.be./x", "https://instagram.com./p/test", "https://vm.tiktok.com./"],
+      "This is a YouTube, Instagram or TikTok address. Capture it under “Capture links” or “Capture profile” above, which save the post with its details."],
+  ] as const) {
+    for (const value of values) {
+      const res = await post(path, { url: value });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toEqual({ code: "VALIDATION", message });
+    }
+  }
+  expect(verify).not.toHaveBeenCalled();
+});
+
+it("rejects queries, unsupported fields, invalid legal basis values and oversized bodies", async () => {
+  for (const extra of [{ allowLoopback: true }, { workRoot: tmp }, { found }, { legalBasis: null }, { legalBasis: "   " }, { legalBasis: "\ud800" }, { legalBasis: 1 }, { legalBasis: "x".repeat(2001) }]) {
+    expect((await post(path, { url, ...extra })).statusCode).toBe(400);
+  }
+  expect((await post(path, { url: "x".repeat(100_000) })).statusCode).toBe(413);
+  expect((await post(path + "/old/stop", { url })).statusCode).toBe(400);
+  expect((await get(path + "?__proto__=private-query")).statusCode).toBe(400);
+  for (const route of [path, path + "/old/stop"]) expect((await post(route + "?x=private-query", {})).statusCode).toBe(400);
+  expect(verify).not.toHaveBeenCalled();
+});
+
+it("preflights the project before looking for a browser and respects the move gate", async () => {
+  const off = await project(rules.replace("[page_fetch]", "[]"), true);
+  const res = await post("/projects/" + off + "/page-capture", { url });
+  expect(res.statusCode).toBe(403);
+  expect(res.json().error).toMatchObject({ code: "POLICY_DENIED", reason: "Capture method page_fetch is not enabled for this project" });
+  service.state.moving = true;
+  try {
+    expect((await post(path, { url })).json().error.code).toBe("MOVE_IN_PROGRESS");
+  } finally {
+    service.state.moving = false;
+  }
+  expect(verify).not.toHaveBeenCalled();
+});
+
+it("rejects absent, changed, outdated or unmanaged browsers before acceptance and suppresses verifier errors", async () => {
+  for (const root of [undefined, "relative"]) {
+    vi.stubEnv("AO_TOOLS_DIR", root);
+    const res = await post(path, { url });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toMatchObject({ code: "TOOL_NOT_INSTALLED", reason: "page-browser" });
+  }
+  expect(verify).not.toHaveBeenCalled();
+  vi.stubEnv("AO_TOOLS_DIR", join(tmp, "tools"));
+  for (const code of ["changed", "outdated", "not-installed"] as const) {
+    verify.mockResolvedValueOnce({ ok: false, code });
+    const res = await post(path, { url });
+    expect(res.statusCode).toBe(409);
+    if (code === "not-installed") expect(res.json().error).toMatchObject({ code: "TOOL_NOT_INSTALLED", reason: "page-browser" });
+    else expect(res.json().error.message).toBe(PAGE_TRIAL_ERRORS[code].replace("{size}", process.platform === "darwin" ? "105 MB" : "132 MB"));
+  }
+  verify.mockResolvedValueOnce({ ok: true, found: { ...found, source: "override" } });
+  expect((await post(path, { url })).statusCode).toBe(409);
+  verify.mockRejectedValueOnce(new Error("private-verifier"));
+  const failed = await post(path, { url });
+  expect(failed.statusCode).toBe(409);
+  expect(failed.body).not.toContain("private-");
+  expect(fetch).not.toHaveBeenCalled();
+  expect((await get()).json()).toEqual({});
+});
+
+it("reserves the browser during verification and excludes trials and changes in both directions", async () => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  verify.mockImplementationOnce(async () => { await held; return verified; });
+  const request = post(path, { url }).then(res => res);
+  try {
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
+    expect((await post(path, { url })).json().error.code).toBe("PAGE_CAPTURE_RUNNING");
+    for (const action of ["trial", "install", "update", "remove"]) {
+      expect((await post("/tools/page-browser/" + action, {})).statusCode).toBe(409);
+    }
+  } finally {
+    release();
+  }
+  await last((await request).json().captureId);
+  vi.mocked(runTrial).mockImplementationOnce(async (_found, _root, signal) => {
+    await new Promise(resolve => signal!.addEventListener("abort", resolve));
+    throw new Error("trial stopped");
+  });
+  expect((await post("/tools/page-browser/trial", {})).statusCode).toBe(202);
+  expect((await post(path, { url })).statusCode).toBe(409);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([undefined, "private-supplied"])("saves through the real library with basis %s and exposes only the committed outcome", async legalBasis => {
+  const { repo } = service.state.requireSession();
+  const { sha256 } = await repo.getGovernance(id);
+  fetch.mockImplementationOnce(async () => {
+    await repo.setGovernance(id, rules.replace("private-original", "private-new"), { baseSha256: sha256, reason: "Change default" });
+    return page();
+  });
+  const captureId = await start({ url, ...(legalBasis ? { legalBasis } : {}) });
+  const result = await last(captureId);
+  expect(verify).toHaveBeenCalledWith(join(tmp, "tools"), {});
+  expect(fetch).toHaveBeenCalledWith(url, { found, workRoot: join(tmp, "config", "page-work"), allowLoopback: false, stop: expect.any(AbortSignal) });
+  expect(result).toEqual({ captureId, sourceId: expect.any(String), status: 404, notes: ["error-status"], parts: ["pdf"] });
+  expect((await get()).json()).toEqual({ last: result });
+  expect(events.map(e => e.phase)).toEqual(["opening", "saving", "saving"]);
+  expect(events.at(-1)).toMatchObject({ kind: "page", projectId: id, finished: true, ...result });
+  const sf = await repo.getSource(id, result.sourceId);
+  expect(sf.source.provenance.legal.basis).toBe(legalBasis ?? "private-new");
+});
+
+it("only the matching stop aborts the browser and reports stopped without a source", async () => {
+  fetch.mockImplementationOnce((_url, { stop }) => new Promise((_resolve, reject) => {
+    stop.addEventListener("abort", () => reject(new PageFetchEnded("stopped")));
+  }));
+  const captureId = await start();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+  const signal = fetch.mock.calls[0]![1].stop;
+  expect((await get()).json()).toEqual({ running: { captureId, phase: "opening" } });
+  expect((await post(path + "/old/stop")).statusCode).toBe(204);
+  expect(signal.aborted).toBe(false);
+  service.state.moving = service.state.planningMove = true;
+  try {
+    expect((await post(path + "/" + captureId + "/stop", {})).statusCode).toBe(204);
+  } finally {
+    service.state.moving = service.state.planningMove = false;
+  }
+  expect(signal.aborted).toBe(true);
+  expect(await last(captureId)).toEqual({ captureId, end: "stopped" });
+  expect(events.at(-1)).toMatchObject({ finished: true, captureId, end: "stopped" });
+  expect(service.state.requireSession().repo.listSourceIds(id)).toEqual([]);
+});
+
+it("returns typed endings only, without retaining browser exceptions, redirect targets or empty captures", async () => {
+  for (const [error, outcome] of [
+    [new PageFetchEnded("budget"), { end: "budget" }],
+    [new PageFetchEnded("start-failed", "wrong-arch"), { end: "start-failed", detail: "wrong-arch" }],
+    [new Error("private-failure"), { end: "failed" }],
+  ] as const) {
+    fetch.mockRejectedValueOnce(error);
+    const captureId = await start();
+    expect(await last(captureId)).toEqual({ captureId, ...outcome });
+  }
+  expect(events.some(e => e.phase === "saving")).toBe(false);
+  fetch.mockResolvedValueOnce({ ...page(), finalUrl: "https://instagram.com./" });
+  const redirected = await start();
+  expect(await last(redirected)).toEqual({ captureId: redirected, end: "platform" });
+  fetch.mockResolvedValueOnce({ ...page(), pdf: undefined });
+  const empty = await start();
+  expect(await last(empty)).toEqual({ captureId: empty, end: "no-parts" });
+  expect(service.state.requireSession().repo.listSourceIds(id)).toEqual([]);
+});
+
+it("drops a request overtaken by a lock and unlock while reading the body", async () => {
+  const sealed = await project(rules, true);
+  const { repo } = service.state.requireSession();
+  duringUpload = async () => {
+    await repo.lockProject(sealed);
+    await repo.unlockProject(sealed, "a synthetic test passphrase");
+  };
+  const res = await post("/projects/" + sealed + "/page-capture", { url });
+  expect(res.statusCode).toBe(423);
+  expect(verify).not.toHaveBeenCalled();
+});
+
+it("lets a lock overtake even a failed browser verification without disclosing the failure", async () => {
+  const sealed = await project(rules, true);
+  const { repo } = service.state.requireSession();
+  verify.mockImplementationOnce(async () => {
+    await repo.lockProject(sealed);
+    throw new Error("private-verifier");
+  });
+  const res = await post("/projects/" + sealed + "/page-capture", { url });
+  expect(res.statusCode).toBe(423);
+  expect(res.body).not.toContain("private-");
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("maps a policy change during fetch to a denial, without storing the page or retaining the reason", async () => {
+  const { repo } = service.state.requireSession();
+  const { sha256 } = await repo.getGovernance(id);
+  fetch.mockImplementationOnce(async () => {
+    await repo.setGovernance(id, rules.replace("[page_fetch]", "[]"), { baseSha256: sha256, reason: "Disable" });
+    return page();
+  });
+  const captureId = await start();
+  expect(await last(captureId)).toEqual({ captureId, end: "denied" });
+  expect(repo.listSourceIds(id)).toEqual([]);
+});
+
+it("limits just page events to desktop-origin streams, including when a paired extension knows the UI token", async () => {
+  const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+  const { code } = (await post("/extension/pair")).json();
+  const pair = await service.app.inject({ method: "POST", url: "/extension/pair/confirm", headers: { origin }, payload: { code } });
+  expect(pair.statusCode).toBe(200);
+  const port = await service.listen();
+  for (const caller of [{ authorization }, { authorization, origin }, headers]) {
+    const controller = new AbortController();
+    try {
+      const res = await globalThis.fetch(`http://127.0.0.1:${port}/events`, { headers: caller, signal: controller.signal });
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      service.state.events.publish("capture.progress", { kind: "page", captureId: "page-only" });
+      service.state.events.publish("capture.progress", { kind: "link", captureId: "always-visible" });
+      let data = "";
+      while (!data.includes("always-visible")) {
+        const chunk = await reader.read();
+        expect(chunk.done).toBe(false);
+        data += Buffer.from(chunk.value!).toString();
+      }
+      expect(data.includes("page-only")).toBe(caller === headers);
+    } finally {
+      controller.abort();
+    }
+  }
+});
+
+it("checks again after the installer starts, before it can change a reserved browser", async () => {
+  let resume!: () => void;
+  startWorker.mockImplementationOnce(() => new Promise(resolve => { resume = resolve; }));
+  const pending = post("/tools/page-browser/remove").then(res => res);
+  await vi.waitFor(() => expect(startWorker).toHaveBeenCalled());
+  fetch.mockImplementationOnce((_url, { stop }) => new Promise((_resolve, reject) => {
+    stop.addEventListener("abort", () => reject(new PageFetchEnded("stopped")));
+  }));
+  const captureId = await start();
+  resume();
+  expect((await pending).statusCode).toBe(409);
+  expect(install).not.toHaveBeenCalled();
+  await post(path + "/" + captureId + "/stop");
+});
+
+it("does not launch during a browser change or after the installer loses confirmation of its cancellation", async () => {
+  install.mockImplementationOnce((_action, _id, opts) => new Promise((_resolve, reject) => {
+    opts!.signal!.addEventListener("abort", () => reject(new WorkerJobError("CANCEL_UNCONFIRMED", "unconfirmed")));
+  }));
+  const change = await post("/tools/page-browser/update");
+  expect(change.statusCode).toBe(202);
+  expect((await post(path, { url })).statusCode).toBe(409);
+  const job = "/tools/jobs/" + change.json().job.jobId;
+  expect((await post(job + "/cancel")).statusCode).toBe(200);
+  await vi.waitFor(async () => expect((await get(job)).json().job.error?.code).toBe("CANCEL_UNCONFIRMED"));
+  expect((await post(path, { url })).statusCode).toBe(409);
+  expect((await post("/tools/page-browser/trial", {})).statusCode).toBe(409);
+  expect(verify).not.toHaveBeenCalled();
+});
+
+it("keeps pasted data out of path logs even when a client puts an address in the stop id", async () => {
+  expect((await post(path + "/" + encodeURIComponent(url) + "/stop")).statusCode).toBe(204);
+});
