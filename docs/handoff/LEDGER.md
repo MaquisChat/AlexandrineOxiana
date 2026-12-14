@@ -4676,4 +4676,12 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (2) The separate storage candidate `4c7ed287` remains under review. Independent audit review ran 15 probes and passed all 23 tests after test-only late-undo cases `2a7cc378`. A new privacy review caught URL credentials reaching titles and folder names and reappearing in backfilled evidence. Correct and verify those paths before accepting storage.
 
-Next ruling R1065. Next list number FR-902.
+## R1065 — Task 6 library storage reviewed locally (14 December 2026 UTC)
+
+(1) The library-only join `61a823fd` is pushed to `held/p2s3-page-storage`. It combines storage `4c7ed287`, cancellation regressions `2a7cc378` and metadata fix `c3944390` on `6225994a`. `capturePastedPage` reuses Stage 2 storage, rechecks current rules inside the write queue, and handles encrypted staging and rollback, including an abort before or after the final audit record. The outcome reports what actually persisted. Zero parts is a failure, and a redirect to a social source is refused separately.
+
+(2) The metadata fix cleans recognized address echoes before shortening text or splitting creators and applies the same cleanup in backfill. Arbitrary page content can still contain sensitive text. R32 permits readable folder names. The full privacy review closed C1 and I1 on the second look. All 30 adversarial probes passed, and removing the fixes reproduced the defects. The audit second look passed all 23 tests, including interruption while recording the final undo.
+
+(3) On the exact join, the coordinator passed 23 page-capture, 23 sealed page-capture and 25 page-text backfill checks. The extension regression run passed 34 legal and 19 sealed browser-capture checks, for 124 focused checks total. Workspace typecheck passed across all nine packages. CI #498 and #499 are pending. Start the Task 6 service routes from `61a823fd`, followed by Task 7 UI and Task 8 checks. Address entry, a numbered build and Mac verification of the new path remain pending. [CI #498](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49396048782) · [CI #499](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49396974837)
+
+Next ruling R1066. Next list number FR-902.
