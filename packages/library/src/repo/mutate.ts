@@ -79,6 +79,8 @@ export type RefuseHook = (d: Readonly<PolicyDecision>, req: Readonly<PolicyReque
 
 /** Options of the package-internal write path; the public `Repo.mutate` takes only MutateOptions. */
 export interface InternalMutateOptions extends MutateOptions {
+  /** A pasted page remains cancellable until the last allow entry is appended. */
+  pageCaptureStop?: AbortSignal;
   refuse?: RefuseHook;
   /** Finalize a new browser source's store request against this turn's governance, before either decision. */
   prepareBrowserCapture?: (policy: GovernanceConfig | undefined) => LegalChoice["category"];
@@ -528,7 +530,12 @@ export async function runMutation<T>(
     const log = new TxnLog(core.root, projectId, st.rel, allowed.length, st.audit.head?.seq ?? 0);
     const tx = new TxImpl(core, st, conditions, now, log);
     if (opts.entity) tx.entity(opts.entity.type, opts.entity.id);
-    const onPlan = (u: AppendUndo) => log.append(u);
+    // appendDurable writes synchronously after recording the undo. Check even between the two
+    // decisions, while throwing still undoes the source, changes and any first audit entry together.
+    const onPlan = async (u: AppendUndo) => {
+      await log.append(u);
+      opts.pageCaptureStop?.throwIfAborted();
+    };
     let result: T;
     try {
       result = await fn(tx);

@@ -148,7 +148,7 @@ const DECLARED_QUOTE_CHARS = 500;
 const DECLARED_TEXT_CHARS = 500;
 
 /** At most `max` UTF-16 units, never ending in half a surrogate pair. */
-function cutUnits(s: string, max: number): string {
+export function cutUnits(s: string, max: number): string {
   const t = s.slice(0, max);
   return s.length > max && /[\uD800-\uDBFF]$/u.test(t) ? t.slice(0, -1) : t;
 }
@@ -195,6 +195,20 @@ export function pageDeclared(strippedHtml: string, at: string): PageDeclared {
     ...(keptSite ? { site: keptSite } : {}),
     evidence,
   };
+}
+
+/** FR-821: both browser capture paths seal each original before its first write. */
+export async function writeCaptureFile(projectId: string, key: ReturnType<typeof projectDataKey>, path: string, data: Buffer | string) {
+  let bytes = data;
+  if (key) {
+    try {
+      bytes = await encryptBytes(key.key, key.keyId, data);
+    } catch (err) {
+      // A lock landing now wipes the key: answered as for a locked project, as link capture does (FR-700).
+      throw isLockedRefusal(err) ? new ProjectLockedError(projectId) : err;
+    }
+  }
+  await fsp.writeFile(path, bytes, { mode: 0o600 });
 }
 
 /** Stores the page; with `linkCapture`, the downloader runs first and the page joins its source. */
@@ -260,26 +274,14 @@ async function storeBrowserPage(
   try {
     await fsp.mkdir(work, { recursive: true, mode: 0o700 });
     const files: Array<{ path: string; kind: string; ext: string; mime: string; label: string }> = [];
-    const put = async (p: string, data: Buffer | string) => {
-      let bytes = data;
-      if (key) {
-        try {
-          bytes = await encryptBytes(key.key, key.keyId, data);
-        } catch (err) {
-          // A lock landing now wipes the key: answered as for a locked project, as link capture does (FR-700).
-          throw isLockedRefusal(err) ? new ProjectLockedError(projectId) : err;
-        }
-      }
-      await fsp.writeFile(p, bytes, { mode: 0o600 });
-    };
     if (png) {
       const p = join(work, "screenshot.png");
-      await put(p, png);
+      await writeCaptureFile(projectId, key, p, png);
       files.push({ path: p, kind: "screenshot", ext: "png", mime: "image/png", label: "page screenshot" });
     }
     if (html) {
       const p = join(work, "page.html");
-      await put(p, html);
+      await writeCaptureFile(projectId, key, p, html);
       files.push({ path: p, kind: "html-snapshot", ext: "html", mime: "text/html", label: "page snapshot" });
     }
     const at = repoClock(repo)().toISOString(); // the repository's clock, one reading for what is stored and labelled (FR-807)

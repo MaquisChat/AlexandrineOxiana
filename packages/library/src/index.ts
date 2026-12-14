@@ -416,6 +416,8 @@ export type { OcrFailure, OcrQueueOptions, OcrResult } from "./import/ocr.js";
 export { BROWSER_CAPTURE_LIMITS, HtmlSnapshotRefusedError, captureBrowserPage, htmlStripStats } from "./capture/browser-capture.js";
 export { pageWorkRoot, sweepPageWork } from "./capture/page-fetch/work.js";
 export { checkBrowserBeforeStart } from "./capture/page-fetch/verify.js";
+export { fetchPage, PageFetchEnded, type FetchedPage, type FetchEnd, type PageNote } from "./capture/page-fetch/fetch.js";
+export { capturePastedPage, NoPagePartsError, PagePlatformError, type PastedPageResult } from "./capture/page-capture.js";
 export { TrialError, runTrial } from "./capture/page-fetch/browser.js";
 export { disposePageText, pageTextIdle } from "./capture/page-text.js";
 export { addPageText, pagesWithoutText, type BackfillOne } from "./capture/page-text-backfill.js";

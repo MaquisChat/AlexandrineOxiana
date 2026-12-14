@@ -31,7 +31,7 @@ import { GovernanceViolationError, ImmutableProvenanceError, NotFoundError } fro
 import { hashSource } from "../fs/atomic.js";
 import { decryptBytes, deepEqual, foldName, kindFor, mimeFor, namesIn, readMaybe } from "./io.js";
 import { runMutation, type RefuseHook, type InternalMutateOptions, type MutateRequest, type Tx } from "./mutate.js";
-import { legalBasisFor, type LegalChoice } from "../capture/legal-basis.js";
+import { legalBasisFor, pastedPageBasis, type LegalChoice } from "../capture/legal-basis.js";
 import { readFullData, writeProjectData } from "./projects.js";
 import { assignableWorkspaceTags, refuseUnknownTags } from "./collections.js";
 import { assignCodes, loadPseudonyms, participantNames, savePseudonyms } from "./pseudonyms.js";
@@ -47,7 +47,11 @@ import { SOURCE_CHANGE_UNFINISHED, SOURCE_CHANGE_UNFINISHED_READ_ONLY } from "@a
 /** Only link capture sets this. A JSON file or an import's metadata cannot opt a thread in. */
 export const freshComments = Symbol("freshComments");
 
+/** Only the app's page capture supplies dated file labels, never imported metadata. */
+export const pageLabel = Symbol("pageLabel");
+
 export interface SourceInputFile {
+  [pageLabel]?: string;
   [freshComments]?: true;
   path: string;
   role: "original";
@@ -65,7 +69,7 @@ export interface SourceInputFile {
   noFollow?: boolean;
 }
 
-/** Package-internal. Only captureBrowserPage asks to resolve defaults and needs the borrowing decision back. */
+/** Package-internal. Resolve defaults in the write queue. Only the extension may borrow a basis. */
 export const browserCaptureDefaults = Symbol("browserCaptureDefaults");
 
 export interface CreateSourceOptions {
@@ -496,14 +500,18 @@ export async function createSource(
   const requests = createRequests(draft, provenance, opts, internal.captureAuthorized === true);
   const mutation: InternalMutateOptions = { op: "source.create", ...(internal.refuse ? { refuse: internal.refuse } : {}) };
   const browser = opts[browserCaptureDefaults];
-  if (browser && provenance.captureMethod === "browser_capture") {
+  const pasted = provenance.captureMethod === "page_fetch";
+  if (browser && (pasted || provenance.captureMethod === "browser_capture")) {
+    if (pasted) mutation.pageCaptureStop = browser.stop;
     // A rules edit may be ahead of this capture in the write queue. Resolve the basis and identifiability
     // from the very policy that decides the store, and use the same values in the immutable provenance.
     let legalCategory: LegalChoice["category"];
     mutation.prepareBrowserCapture = (cfg) => {
       browser.stop.throwIfAborted();
       const policy = cfg && effectivePolicy(cfg).policy;
-      const choice = legalBasisFor(policy, draft.type === "webpage" ? "web-page" : "social-media", provenance.legal.basis);
+      const choice = pasted
+        ? pastedPageBasis(policy, provenance.legal.basis)
+        : legalBasisFor(policy, draft.type === "webpage" ? "web-page" : "social-media", provenance.legal.basis);
       provenance.identifiable = policy?.identifiability.containsIdentifiable ?? true;
       provenance.legal = { status: "unknown", ...(choice.basis ? { basis: choice.basis } : {}) };
       requests[requests.length - 1] = storeRequest(provenance, opts.hasLocation === true, opts.locationUnread === true);
@@ -511,7 +519,7 @@ export async function createSource(
       legalCategory = choice.category;
       return legalCategory;
     };
-    mutation.auditDetails = () => ({ legalCategory });
+    mutation.auditDetails = () => pasted ? { method: "page_fetch", legalCategory } : { legalCategory };
   }
   return runMutation(
     core,
@@ -627,7 +635,8 @@ async function writeNewSource(
     const assetId = newId();
     const ext =
       f.ext?.replace(/^\.+/, "").toLowerCase() || extname(f.encrypted ? f.path.replace(/\.enc$/i, "") : f.path).slice(1).toLowerCase() || "bin";
-    let name = originalFileName(folderBase, ext);
+    const label = f[pageLabel];
+    let name = originalFileName(label ? `${folderBase.replace(/\s*\[[^\]]*\]$/, "")} - ${label}` : folderBase, ext);
     if (tx.encrypted) name = encName(name);
     name = withCollisionSuffix(name, (n) => used.has(foldName(n)));
     used.add(foldName(name));
