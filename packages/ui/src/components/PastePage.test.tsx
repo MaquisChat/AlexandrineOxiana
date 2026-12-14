@@ -584,3 +584,66 @@ it("keeps a late finish private while Stop and the access check are outstanding"
   expect(screen.queryByText(words.pdf)).toBeNull();
   expect(screen.queryByLabelText(words.label)).toBeNull();
 });
+
+it.each([
+  ["pending", words.port], ["lost", words.port],
+  ["pending", words.pdf], ["lost", words.pdf],
+] as const)("recovers an immediate finish with a %s start reply and no running snapshot (%s)", async (reply, result) => {
+  const { props, status, start } = fixture();
+  const post = deferred();
+  start.mockImplementation(async () => { await post.promise; throw new Error(); });
+  const outcome = result === words.port ? { captureId, end: "port" as const } : last;
+  const done = { ...opening, ...outcome, finished: true } as const;
+  status.mockResolvedValueOnce({ last: { captureId: previous, end: "stopped" } })
+    .mockResolvedValue({ last: outcome });
+  const view = render(<PastePage {...props} />);
+  await screen.findByText(words.stopped);
+  await submit();
+  view.rerender(<PastePage {...props} progress={opening} />);
+  view.rerender(<PastePage {...props} progress={done} />);
+  await act(async () => {});
+  if (reply === "lost") await post.resolve(undefined);
+  view.rerender(<PastePage {...props} reconnect={1} progress={done} />);
+  await act(async () => {});
+  expect(screen.getByText(result)).toBeTruthy();
+  expect(screen.queryByText(unknown)).toBeNull();
+  expect(save().disabled).toBe(false);
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+it.each(["replayed", "unrelated", "other project"])("refuses %s history after losing the start reply", async kind => {
+  const { props, status, start } = fixture();
+  const post = deferred();
+  start.mockImplementation(async () => { await post.promise; throw new Error(); });
+  const old = { ...last, captureId: previous };
+  status.mockResolvedValueOnce({ last: old }).mockResolvedValue({ last: kind === "other project" ? last : old });
+  const view = render(<PastePage {...props} />);
+  await screen.findByText(words.pdf);
+  await submit();
+  const event = { ...finished, captureId: kind === "replayed" ? previous : captureId,
+    projectId: kind === "other project" ? sourceId : projectId };
+  view.rerender(<PastePage {...props} progress={event} />);
+  await post.resolve(undefined);
+  view.rerender(<PastePage {...props} progress={event} reconnect={1} />);
+  await idle();
+  expect(screen.queryByText(words.pdf)).toBeNull();
+  expect(screen.getByText(unknown)).toBeTruthy();
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+it("checks the status again if the lost start's first progress follows an unconfirmed last result", async () => {
+  const { props, status, start } = fixture();
+  start.mockRejectedValue(new Error());
+  status.mockResolvedValueOnce({ last: { captureId: previous, end: "stopped" } })
+    .mockResolvedValue({ last });
+  const view = render(<PastePage {...props} />);
+  await submit();
+  await idle();
+  expect(screen.queryByText(words.pdf)).toBeNull();
+  expect(screen.getByText(unknown)).toBeTruthy();
+  view.rerender(<PastePage {...props} progress={finished} />);
+  await act(async () => {});
+  expect(screen.getByText(words.pdf)).toBeTruthy();
+  expect(status).toHaveBeenCalledTimes(3);
+  expect(start).toHaveBeenCalledTimes(1);
+});
