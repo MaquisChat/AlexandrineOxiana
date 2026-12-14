@@ -1,6 +1,6 @@
 // Loaded with --import only in the explicit pastedPagePort service child.
 // Keep scripts/dev.mjs, the token pipe, service entry and product code unchanged.
-import { registerHooks } from "node:module";
+import { register } from "node:module";
 import { connect } from "node:net";
 
 const port = Number(process.env.AO_TEST_PAGE_PORT);
@@ -12,29 +12,14 @@ function checkMode() {
 }
 checkMode();
 
-const route = new URL("../apps/library-service/src/routes/page-capture.ts", import.meta.url).href;
-const driver = new URL("../packages/library/src/capture/page-fetch/fetch.ts", import.meta.url).href;
-const proxy = new URL("../packages/library/src/capture/page-fetch/proxy.ts", import.meta.url).href;
-let linkedRoute = false;
-let linkedProxy = false;
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (context.parentURL === route && specifier === "@ao/library") {
-      linkedRoute = true;
-      return { url: new URL("./pasted-bridge-library.mjs", import.meta.url).href, shortCircuit: true };
-    }
-    const resolved = nextResolve(specifier, context);
-    if (context.parentURL === driver && resolved.url === proxy) {
-      linkedProxy = true;
-      return { url: import.meta.url, shortCircuit: true };
-    }
-    return resolved;
-  },
-});
+// Node runs module.register hooks on a loader thread. Read both links
+// synchronously before allowing capture, even on Node 22 before registerHooks.
+const links = new Uint8Array(new SharedArrayBuffer(2));
+register("./pasted-bridge-hooks.mjs", import.meta.url, { data: links });
 
 export function checkFixture(url) {
   checkMode();
-  if (!linkedRoute || !linkedProxy) throw new Error("Pasted page fixture not linked");
+  if (!Atomics.load(links, 0) || !Atomics.load(links, 1)) throw new Error("Pasted page fixture not linked");
   const origin = "http://127.0.0.1:" + port;
   if (!url.startsWith(origin + "/") || URL.parse(url)?.origin !== origin) throw new Error("Invalid pasted page address");
 }

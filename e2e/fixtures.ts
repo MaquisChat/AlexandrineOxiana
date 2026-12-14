@@ -314,13 +314,16 @@ export interface StartOptions {
 export function pastedService(port: number | undefined): StartOptions {
   if (port === undefined) return {};
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("Invalid pasted page port");
+  // Playwright resolves relative browser caches in the runner before the service changes cwd.
+  const cache = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const browsers = cache && cache !== "0" && !isAbsolute(cache) ? resolve(process.env.INIT_CWD || process.cwd(), cache) : cache;
   return {
     command: [process.execPath, "--max-old-space-size=512", "--import", new URL("./pasted-bridge.mjs", import.meta.url).href, "scripts/dev.mjs"],
     env: {
       AO_TEST_PAGE_PORT: String(port),
       AO_TEST_PAGE_LOOPBACK: "1",
       ...(process.platform === "linux" ? { AO_TEST_PAGE_NO_SANDBOX: "1" } : {}),
-      ...(process.env.PLAYWRIGHT_BROWSERS_PATH ? { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH } : {}),
+      ...(browsers ? { PLAYWRIGHT_BROWSERS_PATH: browsers } : {}),
     },
   };
 }

@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 
 const origin = "http://127.0.0.1:42231";
 const env = { NODE_ENV: "test", AO_TEST_PAGE_PORT: "42231", AO_TEST_PAGE_LOOPBACK: "1" };
@@ -22,6 +23,27 @@ test("preload refuses to start outside the explicit test fixture", async () => {
     });
     assert.equal(probe.status, 1);
     assert.match(probe.stderr, /Invalid pasted page fixture/);
+  }
+});
+
+test("the two imports link without registerHooks on earlier Node 22 releases", () => {
+  for (const tsxFirst of [false, true]) {
+    const probe = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+      import assert from "node:assert/strict";
+      import Module, { syncBuiltinESMExports } from "node:module";
+      Module.registerHooks = undefined;
+      syncBuiltinESMExports();
+
+      const registerTsx = async () => { (await import("tsx/esm/api")).register(); };
+      if (${tsxFirst}) await registerTsx();
+      const bridge = await import("./e2e/pasted-bridge.mjs");
+      if (!${tsxFirst}) await registerTsx();
+      await import("./packages/library/src/capture/page-fetch/fetch.ts");
+      assert.throws(() => bridge.checkFixture("${origin}/article"), /not linked/);
+      await import("./apps/library-service/src/routes/page-capture.ts");
+      bridge.checkFixture("${origin}/article");
+    `], { env, encoding: "utf8" });
+    assert.equal(probe.status, 0, probe.stderr);
   }
 });
 
@@ -78,4 +100,22 @@ test("ordinary app fixtures keep their launch, even with the page variables in t
   assert.equal(active.env.AO_TEST_PAGE_PORT, "42231");
   assert.equal(active.env.AO_TEST_PAGE_NO_SANDBOX, process.platform === "linux" ? "1" : undefined);
   assert.equal(active.env.AO_PAGE_BROWSER_BIN, undefined);
+});
+
+test("the service uses the runner's browser cache after changing directories", async (t) => {
+  const { pastedService } = await import("./fixtures.ts");
+  const original = process.env;
+  t.after(() => { process.env = original; });
+  const base = resolve("runner");
+  for (const [cwd, path, expected] of [
+    [base, "cache", resolve(base, "cache")],
+    [undefined, "cache", resolve("cache")],
+    [base, "0", "0"],
+    [base, resolve("cache"), resolve("cache")],
+    [base, undefined, undefined],
+  ]) {
+    process.env = { ...original, INIT_CWD: cwd, PLAYWRIGHT_BROWSERS_PATH: path };
+    assert.equal(pastedService(42231).env.PLAYWRIGHT_BROWSERS_PATH, expected);
+    assert.deepEqual(pastedService(undefined), {});
+  }
 });
