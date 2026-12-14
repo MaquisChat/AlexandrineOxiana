@@ -21,7 +21,7 @@
  * - Whole channels (Task 9): the section "While downloads or transcriptions run" holds the switch "Keep this Mac awake
  *   while downloads or transcriptions run" (GET/PUT /settings/background; on by default), saved at once.
  */
-import { KEEP_AWAKE_TEXT, type ToolAction, type ToolId, type ToolInfo, type ToolJob } from "@ao/shared";
+import { KEEP_AWAKE_TEXT, PAGE_TRIAL_ERRORS, type ToolAction, type ToolId, type ToolInfo, type ToolJob } from "@ao/shared";
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { backgroundApi, type BackgroundApi } from "../api/background";
 import { ApiClientError, type ApiClient } from "../api/client";
@@ -29,7 +29,6 @@ import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firs
 import { errorText } from "../api/library";
 import { DEFAULT_SPEECH_MODEL, describeHosts, formatSize, hostsOf, PUBLISHER_SERVERS, remainingOf, speechSize, toolsApi, toolsErrorText, usedByApp, type ToolsApi } from "../api/tools";
 import { recordToolsScreenSeen, type FirstUseMemory } from "../components/FirstUseTools";
-import { PageBrowserTrial, type TrialControls } from "../components/PageBrowserTrial";
 import { ChoiceDialog } from "../components/ReasonDialog";
 import { SavedSwitch } from "../components/SavedSwitch";
 import { TryAgain } from "../components/TryAgain";
@@ -239,7 +238,6 @@ export function ToolsSetup({
 }) {
   const ids = useId();
   const [tools, setTools] = useState<ToolInfo[] | null>(null);
-  const [connectionVersion, setConnectionVersion] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [reqErrors, setReqErrors] = useState<Partial<Record<ToolId, RequestError>>>({});
@@ -260,20 +258,6 @@ export function ToolsSetup({
   const headings = useRef(new Map<string, HTMLHeadingElement>());
   const focused = useRef(false);
   const wasRunning = useRef(new Set<string>());
-
-  // A trial may hit the restart requirement before the catalogue shows the failed change.
-  const trialApi = useMemo<ToolsApi>(() => ({
-    ...api,
-    trialStatus: (signal) => api.trialStatus(signal),
-    startTrial: async (signal) => {
-      try {
-        return await api.startTrial(signal);
-      } catch (err) {
-        if (!signal.aborted && isBrowserRestartRefusal(err)) setBrowserRestartRefusal(err.message);
-        throw err;
-      }
-    },
-  }), [api]);
 
   const controller = () => {
     const ac = new AbortController();
@@ -303,7 +287,6 @@ export function ToolsSetup({
       setLoadError(null);
     } catch (err) {
       if (!alive.current || my !== loadSeq.current) return;
-      setConnectionVersion((version) => version + 1);
       // Given up at the limit: its own sentence alone, not run together with "could not be reached" (R586 M5).
       setLoadError(isNoAnswerInTime(err) ? (err as Error).message : toolsErrorText(err, "The list of optional tools could not be read."));
     } finally {
@@ -329,7 +312,6 @@ export function ToolsSetup({
   // Progress of the running jobs: read every `pollMs`, one round at a time; a finished job reloads the catalogue.
   const browserJob = tools?.find((t) => t.id === "page-browser")?.job;
   const browserRestart = browserRestartMessage(browserJob) ?? browserRestartRefusal;
-  const installId = browserJob?.action === "install" && browserJob.status === "running" ? browserJob.jobId : undefined;
   const runningKey = (tools ?? [])
     .filter((t) => t.job?.status === "running")
     .map((t) => t.job!.jobId)
@@ -347,10 +329,6 @@ export function ToolsSetup({
         const got = await Promise.all(jobIds.map((id) => api.job(id, ac.signal).then((j) => ({ id, j }), () => ({ id, j: undefined as ToolJob | undefined }))));
         if (stopped || !alive.current) return;
         const fresh = got.filter((g): g is { id: string; j: ToolJob } => !!g.j && g.j.jobId === g.id);
-        // A later catalogue can recover progress, but cannot restore permission to launch.
-        if (installId && !fresh.some(({ id, j }) => id === installId && j.toolId === "page-browser" && j.action === "install")) {
-          setConnectionVersion((version) => version + 1);
-        }
         if (fresh.length) {
           setTools((ts) =>
             ts &&
@@ -379,7 +357,7 @@ export function ToolsSetup({
       clearInterval(t);
       ac.abort();
     };
-  }, [runningKey, installId, pollMs, api, load]);
+  }, [runningKey, pollMs, api, load]);
 
   // The live region: the start, half way and the end of each job, never every step; every change
   // seen in one reading is said (not only the last).
@@ -476,7 +454,6 @@ export function ToolsSetup({
       startedHere.current.add(job.jobId);
       putJob(job);
       headings.current.get(t.id)?.focus();
-      return job;
     } catch (err) {
       if (!alive.current) return;
       if (t.id === "page-browser" && isBrowserRestartRefusal(err)) {
@@ -487,8 +464,7 @@ export function ToolsSetup({
         ...e,
         [t.id]: {
           text: toolsErrorText(err, `${VERB[action].doing} ${t.name} could not be started.`),
-          // An install for the trial is retried with its own explicit download-and-try button.
-          retry: t.id === "page-browser" && action === "install" ? undefined : { label: `Try again: ${action} ${t.name}`, run: () => void act(t, action) },
+          retry: { label: `Try again: ${action} ${t.name}`, run: () => void act(t, action) },
         },
       }));
     } finally {
@@ -533,20 +509,17 @@ export function ToolsSetup({
 
   // Only tools a feature uses (R158); one the app installed earlier stays listed so it can be removed.
   const listed = (tools ?? []).filter((t) => usedByApp(t.id) || t.managed);
-  const browser = listed.find((t) => t.id === "page-browser");
-  const regular = listed.filter((t) => t.id !== "page-browser");
-  const groups = GROUPS.map((g) => ({ ...g, tools: regular.filter((t) => t.group === g.id) }));
-  const others = regular.filter((t) => !GROUPS.some((g) => g.id === t.group));
+  const groups = GROUPS.map((g) => ({ ...g, tools: listed.filter((t) => t.group === g.id) }));
+  const others = listed.filter((t) => !GROUPS.some((g) => g.id === t.group));
   if (others.length) groups.push({ id: "documents", title: "Other tools", hint: "", tools: others });
   // "At the addresses listed" only when every tool that can be downloaded lists its hosts (N1).
   const allListed = listed.filter((t) => t.available || t.installed).every((t) => hostsOf(t).length > 0);
 
-  const card = (t: ToolInfo, trial?: TrialControls) => {
+  const card = (t: ToolInfo) => {
     const hid = `${ids}-${t.id}`;
     const restart = t.id === "page-browser" ? browserRestart : undefined;
-    const Heading = restart ? "h2" : "h3";
     const heading = (
-      <Heading
+      <h3
         id={hid}
         tabIndex={-1}
         ref={(el) => {
@@ -555,7 +528,7 @@ export function ToolsSetup({
         }}
       >
         <UserText>{t.name}</UserText>
-      </Heading>
+      </h3>
     );
     if (restart) {
       return (
@@ -575,24 +548,16 @@ export function ToolsSetup({
     const systemOnly = t.installed && !t.managed && t.components.some((c) => c.source === "system" || c.source === "override");
     const reqError = reqErrors[t.id];
     const failed = job?.status === "failed" ? job : undefined;
-    const actBusy = trial?.busy || busy.has(`${t.id}:act`);
-    const changeTool = (action: ToolAction) => {
-      trial?.clear();
-      void act(t, action);
-    };
-    const stopJob = (job: ToolJob) => {
-      trial?.clear();
-      void cancel(t, job);
-    };
+    const actBusy = busy.has(`${t.id}:act`);
     const remaining = remainingOf(t);
     const hint = size ? (size === DEFAULT_SPEECH_MODEL ? `The app's default model. ${SPEECH_HINT[size] ?? ""}`.trim() : SPEECH_HINT[size]) : undefined;
     return (
       <section key={t.id} className="ao-card ao-tool" aria-labelledby={hid}>
         {heading}
-        {!trial && <UserText as="p">{t.purpose}</UserText>}
+        <UserText as="p">{t.purpose}</UserText>
         {hint ? <p className="ao-hint">{hint}</p> : null}
         {!used ? <p className="ao-hint">No feature of the app uses it, so it is not offered any more. You can remove it.</p> : null}
-        {!trial && <p>Without it: <UserText>{t.without}</UserText></p>}
+        <p>Without it: <UserText>{t.without}</UserText></p>
         {t.id === "ffmpeg" && !/proxy pending/i.test(t.without) ? <p>{FFMPEG_WITHOUT}</p> : null}
         {t.components.length > 1 ? (
           <div>
@@ -627,7 +592,11 @@ export function ToolsSetup({
         </p>
         {!t.installed && !t.available && t.unavailableReason ? <UserText as="p">{t.unavailableReason}</UserText> : null}
         {systemOnly ? <p className="ao-hint">Found on this computer (not the app's own copy), so the app uses it and leaves it alone.</p> : null}
-        {t.installed && !t.usable && t.managed ? <p className="ao-hint">Remove it and install it again.</p> : null}
+        {t.id === "page-browser" && t.installed && t.updateAvailable ? (
+          <UserText as="p" className="ao-hint">{PAGE_TRIAL_ERRORS.outdated.replace("{size}", formatSize(t.downloadSize))}</UserText>
+        ) : t.installed && !t.usable && t.managed ? (
+          <p className="ao-hint">Remove it and install it again.</p>
+        ) : null}
         <p className="ao-hint">
           {t.installed ? "Download size: " : remaining > 0 && remaining < t.downloadSize ? `Still to download (of ${formatSize(t.downloadSize, t.sizeApproximate)}): ` : "Download size: "}
           {formatSize(t.installed ? t.downloadSize : remaining || t.downloadSize, t.sizeApproximate)}
@@ -651,7 +620,7 @@ export function ToolsSetup({
             </label>
             {/* A remove cannot be stopped part-way, and a stop asked for once is not asked again. */}
             {job.action !== "remove" && !job.cancelRequested ? (
-              <button type="button" aria-label={`Cancel ${VERB[job.action].doing.toLowerCase()} ${t.name}`} disabled={busy.has(`${job.jobId}:cancel`)} onClick={() => stopJob(job)}>
+              <button type="button" aria-label={`Cancel ${VERB[job.action].doing.toLowerCase()} ${t.name}`} disabled={busy.has(`${job.jobId}:cancel`)} onClick={() => void cancel(t, job)}>
                 Cancel
               </button>
             ) : null}
@@ -686,11 +655,9 @@ export function ToolsSetup({
             <p>
               {VERB[failed.action].doing} did not finish. <UserText>{failed.error?.message ?? "Nothing was left half-installed."}</UserText>
             </p>
-            {(!trial || failed.action !== "install") && (
-              <button type="button" aria-label={`Try again: ${failed.action} ${t.name}`} disabled={actBusy} onClick={(e) => e.detail < 2 && changeTool(failed.action)}>
-                Try again
-              </button>
-            )}
+            <button type="button" aria-label={`Try again: ${failed.action} ${t.name}`} disabled={actBusy} onClick={(e) => e.detail < 2 && void act(t, failed.action)}>
+              Try again
+            </button>
           </div>
         ) : null}
         {reqError ? (
@@ -706,19 +673,19 @@ export function ToolsSetup({
 
         {!running ? (
           <div className="ao-actions">
-            {!trial && !t.installed && t.available && used ? (
+            {!t.installed && t.available && used ? (
               <button type="button" aria-label={`Install ${t.name}`} disabled={actBusy} onClick={(e) => e.detail < 2 && void act(t, "install")}>
                 Install
               </button>
             ) : null}
             {t.installed && t.managed && used ? (
-              <button type="button" aria-label={`Update ${t.name}`} disabled={actBusy} onClick={(e) => e.detail < 2 && changeTool("update")}>
+              <button type="button" aria-label={`Update ${t.name}`} disabled={actBusy} onClick={(e) => e.detail < 2 && void act(t, "update")}>
                 {t.updateAvailable ? "Update (a newer version is available)" : "Update"}
               </button>
             ) : null}
             {/* Any part the app installed can be removed, also a part left by a stopped install. */}
             {t.managed ? (
-              <button type="button" aria-label={`Remove ${t.name}`} disabled={actBusy} onClick={(e) => e.detail < 2 && changeTool("remove")}>
+              <button type="button" aria-label={`Remove ${t.name}`} disabled={actBusy} onClick={(e) => e.detail < 2 && void act(t, "remove")}>
                 Remove
               </button>
             ) : null}
@@ -773,21 +740,10 @@ export function ToolsSetup({
           <section key={g.title} className="ao-tools__group" aria-labelledby={`${ids}-g-${i}`}>
             <h2 id={`${ids}-g-${i}`}>{g.title}</h2>
             {g.hint ? <p className="ao-hint">{g.hint}</p> : null}
-            {g.tools.map((tool) => card(tool))}
+            {g.tools.map(card)}
           </section>
         ))}
       {background ? <KeepAwake background={background} firstReadMs={firstReadMs} /> : null}
-      {browser && (browserRestart ? card(browser) : (
-        <PageBrowserTrial
-          api={trialApi}
-          tool={browser}
-          connectionVersion={connectionVersion}
-          pollMs={pollMs}
-          busy={busy.has("page-browser:act") || checking.has(browser.id)}
-          install={() => act(browser, "install")}
-          card={(controls) => card(browser, controls)}
-        />
-      ))}
     </main>
   );
 }
