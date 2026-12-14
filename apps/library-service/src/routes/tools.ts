@@ -14,8 +14,9 @@ import { WorkerJobError, WorkerUnavailableError, ocrQueueFor, proxyQueueFor, scr
 import { PAGE_TRIAL_ERRORS, TOOL_ACTIONS, isToolId, type ToolAction, type ToolId, type ToolInfo, type ToolJob, type ToolJobResponse, type ToolsResponse } from "@ao/shared";
 import { SHELL_ORIGINS } from "../auth.js";
 import { ApiError, notFound } from "../errors.js";
-import { registerPageTrial, toolConflict } from "./page-trial.js";
 import { paramsOf, type Ctx } from "./util.js";
+
+export const toolConflict = () => new ApiError(409, "CONFLICT", "This tool is being changed already. Wait until that has finished.");
 
 /** Finished tool jobs kept for a reloaded interface (this run of the service only). */
 const KEEP_FINISHED = 50;
@@ -100,11 +101,10 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
     requireKnownBrowserState();
     return !!running("page-browser");
   }
-  const trial = registerPageTrial(app, ctx, requireShell, () => changingBrowser() || !!state.pageCaptures.running());
   function requireChangeAllowed(toolId: ToolId): void {
     if (toolId !== "page-browser") return;
     requireKnownBrowserState();
-    if (trial.running() || state.pageCaptures.running()) throw toolConflict();
+    if (state.pageCaptures.running()) throw toolConflict();
   }
 
   /** After ffmpeg or OCR arrives: retry the open library's failed viewing copies / OCR (they stayed pending). */
@@ -226,7 +226,7 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
     }
     return { job: { ...e.job } };
   });
-  return { stopTrial: trial.stop, browserBusy: () => trial.running() || changingBrowser() };
+  return { browserBusy: changingBrowser };
 }
 
 function pick(r: Record<string, unknown>): ToolJob["result"] {

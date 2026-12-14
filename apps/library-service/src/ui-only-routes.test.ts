@@ -23,6 +23,7 @@ import { registerCapture } from "./routes/capture.js";
 import { registerDocuments } from "./routes/documents.js";
 import { registerFind } from "./routes/find.js";
 import { registerImport } from "./routes/import.js";
+import { registerPageCapture } from "./routes/page-capture.js";
 import { registerScheduledChecks } from "./routes/scheduled-checks.js";
 import { registerSearchSettings } from "./routes/search-settings.js";
 import { registerTools } from "./routes/tools.js";
@@ -39,6 +40,7 @@ const FIND = "Find and acquire is used from the desktop app.";
 const LIBRARY = "Your library is set from the desktop app.";
 const SOURCES = "Search sources are set from the desktop app.";
 const TOOLS = "The tools are managed from the desktop app.";
+const PAGE = "Requests from this origin are not allowed.";
 
 /** Every route with a "desktop app only" check of its own, and the sentence it refuses the extension with. */
 const UI_ONLY: ReadonlyArray<readonly [method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", url: string, sentence: string]> = [
@@ -109,8 +111,9 @@ const UI_ONLY: ReadonlyArray<readonly [method: "GET" | "POST" | "PUT" | "PATCH" 
   ["PUT", "/settings/search-sources", SOURCES],
   ["POST", "/settings/search-sources/:group/:id/test", SOURCES],
   ["GET", "/tools", TOOLS],
-  ["GET", "/tools/page-browser/trial", TOOLS],
-  ["POST", "/tools/page-browser/trial", TOOLS],
+  ["GET", "/projects/:id/page-capture", PAGE],
+  ["POST", "/projects/:id/page-capture", PAGE],
+  ["POST", "/projects/:id/page-capture/:cid/stop", PAGE],
   ["POST", "/tools/:toolId/:action", TOOLS],
   ["GET", "/tools/jobs/:jobId", TOOLS],
   ["POST", "/tools/jobs/:jobId/cancel", TOOLS],
@@ -131,7 +134,7 @@ function inertContext(touched: string[], armed: { on: boolean }, appConfigDir: s
       get: (_t, k) => {
         if (k === "then") return undefined;
         if (armed.on) touched.push(`${path}.${String(k)}`);
-        // Page trial registration builds a path here. Keep recording any request-time access.
+        // Page capture registration builds a path here. Keep recording any request-time access.
         if (path === "ctx.state.deps" && k === "appConfigDir") return appConfigDir;
         return node(`${path}.${String(k)}`);
       },
@@ -161,7 +164,9 @@ describe("FR-331: the browser extension and the routes for the desktop app only"
       void reply.status(e.status).send(errorBody(e, []));
     });
     const ctx = inertContext(touched, armed, join(tmp, "bare-config"));
-    for (const register of [registerAnnotations, registerCapture, registerScheduledChecks, registerImport, registerAppearance, registerTools, registerMedia, registerDocuments, registerFind, registerZoteroSync, registerSearchSettings, registerYourLibrary]) {
+    const { browserBusy } = registerTools(bare, ctx);
+    registerPageCapture(bare, ctx, browserBusy);
+    for (const register of [registerAnnotations, registerCapture, registerScheduledChecks, registerImport, registerAppearance, registerMedia, registerDocuments, registerFind, registerZoteroSync, registerSearchSettings, registerYourLibrary]) {
       register(bare, ctx);
     }
     await bare.ready();
