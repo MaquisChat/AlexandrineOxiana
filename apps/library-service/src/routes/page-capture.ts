@@ -14,7 +14,7 @@ import {
 import { isDesktopShell } from "../auth.js";
 import { ApiError, badRequest } from "../errors.js";
 import type { Session } from "../state.js";
-import { toolConflict } from "./page-trial.js";
+import { toolConflict } from "./tools.js";
 import { bodyAs, bodyOf, paramsOf, projectParam, type Ctx } from "./util.js";
 
 export const PAGE_CAPTURE_ROUTE = "/projects/:id/page-capture";
@@ -107,7 +107,7 @@ export function registerPageCapture(app: FastifyInstance, ctx: Ctx, browserBusy:
     const { url, legalBasis } = input(req);
     const { repo } = session;
     const started = await state.pageCaptures.beginPage(session, projectId, async signal => {
-      // The reservation excludes a trial or tool change throughout both asynchronous checks.
+      // The reservation excludes browser changes throughout both asynchronous checks.
       const checked = trackPreflight();
       try {
         await preflightPastedPage(repo, projectId, url, legalBasis);

@@ -76,7 +76,7 @@ it.each([
   ["poll error claiming cancellation", accepted, () => refused(404, "CANCELLED")],
   ["another job", accepted, () => Response.json({ id: "w2", type: "tool.update", status: "done" })],
   ["another action", accepted, () => Response.json({ id: "w1", type: "tool.remove", status: "cancelled" })],
-] as const)("blocks capture, trial and another browser change after %s", async (_label, submit, poll) => {
+] as const)("blocks capture and another browser change after %s", async (_label, submit, poll) => {
   expect((await post("/libraries", { path: join(tmp, "Lib"), name: "Lib" })).statusCode).toBe(200);
   const project = await post("/projects", {
     name: "Plain", encryption: { enabled: false },
@@ -95,7 +95,7 @@ residency: { allowed: [device, removable, network] }
   expect(save.statusCode).toBe(409);
   const conflict = { code: "CONFLICT", message: recovery, reason: "browser-restart-required" };
   expect.soft(save.json().error).toEqual(conflict);
-  for (const action of ["trial", "install", "update", "remove"]) {
+  for (const action of ["install", "update", "remove"]) {
     const response = await post("/tools/page-browser/" + action);
     expect(response.statusCode).toBe(409);
     expect.soft(response.json().error).toEqual(conflict);
@@ -162,7 +162,7 @@ it("keeps the ordinary wait message during a live change and reuses the job for 
     expect(first.statusCode).toBe(202);
     const again = await post("/tools/page-browser/update");
     expect(again.json().job.jobId).toBe(first.json().job.jobId);
-    for (const action of ["trial", "install", "remove"]) {
+    for (const action of ["install", "remove"]) {
       const response = await post("/tools/page-browser/" + action);
       expect(response.statusCode).toBe(409);
       expect(response.json().error).toEqual({ code: "CONFLICT", message: "This tool is being changed already. Wait until that has finished." });

@@ -429,7 +429,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
   registerCitations(app, ctx);
   registerAppearance(app, ctx);
   registerJobs(app, ctx);
-  const { stopTrial, browserBusy } = registerTools(app, ctx);
+  const { browserBusy } = registerTools(app, ctx);
   registerPageCapture(app, ctx, browserBusy);
   registerMedia(app, ctx);
   registerDocuments(app, ctx);
@@ -457,7 +457,6 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     close() {
       closingNow = true;
       state.shuttingDown = true;
-      stopTrial();
       // Every media ticket ends as the service stops (R135 2), and with them their streams.
       state.media.revokeAll();
       // So do the folder choices not yet used (R207): their paths are forgotten.

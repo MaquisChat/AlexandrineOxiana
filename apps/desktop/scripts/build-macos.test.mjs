@@ -545,14 +545,41 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
     }
   });
 
-  it("runs the page browser trial from the packaged debug app after launch check R", () => {
-    const trial = wf.split(/\n(?= {6}- name: )/).filter(step => step.includes("page-trial.mjs"));
-    assert.equal(trial.length, 1);
-    assert.ok(wf.indexOf(trial[0]) > wf.indexOf("name: Launch check R"));
-    assert.match(trial[0], /^ {8}if: \$\{\{ !cancelled\(\) && steps\.build\.outcome == 'success' \}\}$/m);
-    assert.match(trial[0], /^ {8}timeout-minutes: 8$/m);
-    assert.match(trial[0], /^ {8}run: node apps\/library-service\/scripts\/page-trial\.mjs --app "\$APP_DEBUG"$/m);
-    assert.doesNotMatch(trial[0], /continue-on-error/);
+  it("keeps the packaged Playwright notice check without the fixed-page trial", () => {
+    assert.doesNotMatch(wf, /page-trial\.mjs|page browser trial|\/tools\/page-browser\/trial/i);
+    const steps = wf.split(/\n(?= {6}- name: )/).filter(step => step.includes("check-playwright-notices.mjs"));
+    assert.equal(steps.length, 1);
+    assert.ok(wf.indexOf(steps[0]) > wf.indexOf("name: Launch check R"));
+    assert.match(steps[0], /^ {8}if: \$\{\{ !cancelled\(\) && steps\.build\.outcome == 'success' \}\}$/m);
+    assert.match(steps[0], /^ {8}run: node apps\/library-service\/scripts\/check-playwright-notices\.mjs "\$APP_DEBUG\/Contents\/Resources\/library-service"$/m);
+    assert.doesNotMatch(steps[0], /continue-on-error/);
+  });
+
+  it("requires each Playwright licence in the packaged notices and as a verbatim copy", () => {
+    const service = mkdtempSync(join(root, "packaged service-"));
+    const pkg = join(service, "node_modules", "playwright-core");
+    const copy = join(service, "licences", "npm", "playwright-core@1.2.3");
+    const notices = join(service, "licences", "THIRD-PARTY-LICENCES.txt");
+    for (const dir of [pkg, copy]) mkdirSync(join(dir, "lib"), { recursive: true });
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ version: "1.2.3" }));
+    const files = ["LICENSE", "NOTICE", "ThirdPartyNotices.txt", "lib/serverRegistry.js.LICENSE", "lib/utilsBundle.js.LICENSE", "lib/webp_codec.LICENSE"];
+    const text = file => "Fixture for " + file + "\n";
+    for (const file of files) {
+      writeFileSync(join(pkg, file), text(file));
+      writeFileSync(join(copy, file), text(file));
+    }
+    const check = () => spawnSync(process.execPath, [join(DESKTOP, "..", "library-service", "scripts", "check-playwright-notices.mjs"), service]);
+    writeFileSync(notices, files.map(text).join(""));
+    const valid = check();
+    assert.equal(valid.status, 0, valid.stderr.toString());
+    for (const file of files) {
+      writeFileSync(notices, files.filter(f => f !== file).map(text).join(""));
+      assert.equal(check().status, 1, file);
+      writeFileSync(notices, files.map(text).join(""));
+      writeFileSync(join(copy, file), text(file).trimEnd());
+      assert.equal(check().status, 1, file);
+      writeFileSync(join(copy, file), text(file));
+    }
   });
 
   describe("the held-copy probe (FR-887)", () => {

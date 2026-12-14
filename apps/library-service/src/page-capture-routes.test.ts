@@ -4,16 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { PageFetchEnded, WorkerJobError, checkBrowserBeforeStart, deviceDeps, fetchPage, runTrial, type FetchedPage, type WorkerClient, type WorkerToolsClient } from "@ao/library";
+import { PageFetchEnded, WorkerJobError, checkBrowserBeforeStart, deviceDeps, fetchPage, sweepPageWork, type FetchedPage, type WorkerClient, type WorkerToolsClient } from "@ao/library";
 import { PAGE_TRIAL_ERRORS } from "@ao/shared";
 import { createService, type LibraryService } from "./server.js";
 
-vi.mock("@ao/library", async original => ({
-  ...await original<typeof import("@ao/library")>(),
-  checkBrowserBeforeStart: vi.fn(),
-  fetchPage: vi.fn(),
-  runTrial: vi.fn(),
-}));
+vi.mock("@ao/library", async original => {
+  const library = await original<typeof import("@ao/library")>();
+  return {
+    ...library,
+    checkBrowserBeforeStart: vi.fn(),
+    fetchPage: vi.fn(),
+    sweepPageWork: vi.fn(library.sweepPageWork),
+  };
+});
 
 const token = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const authorization = "Bearer " + token;
@@ -124,6 +127,34 @@ afterEach(async () => {
   expect(logs + JSON.stringify(events)).not.toMatch(/private-|example\.invalid/);
 });
 
+it.each(["GET", "POST"] as const)("returns 404 for an authorized %s on the retired fixed-page trial", async method => {
+  const route = "/tools/page-browser/trial";
+  const res = method === "GET" ? await get(route) : await post(route, {});
+  expect(res.statusCode).toBe(404);
+  expect(res.json().error.code).toBe("NOT_FOUND");
+  expect(verify).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(install).not.toHaveBeenCalled();
+});
+
+it("sweeps page work at startup and leaves the browser idle until capture", async () => {
+  expect(sweepPageWork).toHaveBeenCalledWith(join(tmp, "config", "page-work"));
+  expect((await get()).json()).toEqual({});
+  expect(verify).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(install).not.toHaveBeenCalled();
+});
+
+it("maps installation failures to P8–P11 without disclosing diagnostics", async () => {
+  for (const [code, key] of [["BROWSER_QUARANTINED", "quarantined"], ["BROWSER_KILLED", "killed"], ["BROWSER_WRONG_ARCH", "wrong-arch"], ["BROWSER_NOT_EXECUTABLE", "not-executable"]] as const) {
+    install.mockRejectedValueOnce(new WorkerJobError(code, "private-diagnostic"));
+    const response = await post("/tools/page-browser/install");
+    expect(response.statusCode).toBe(202);
+    const status = await get("/tools/jobs/" + response.json().job.jobId);
+    expect(status.json().job.error).toEqual({ code, message: PAGE_TRIAL_ERRORS[key] });
+  }
+});
+
 it("requires both a shell origin and the UI token on every route, before the body or project", async () => {
   const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
   const { code } = (await post("/extension/pair")).json();
@@ -211,7 +242,7 @@ it("rejects absent, changed, outdated or unmanaged browsers before acceptance an
     verify.mockResolvedValueOnce({ ok: false, code });
     const res = await post(path, { url });
     expect(res.statusCode).toBe(409);
-    if (code === "not-installed") expect(res.json().error).toMatchObject({ code: "TOOL_NOT_INSTALLED", reason: "page-browser" });
+    if (code === "not-installed") expect(res.json().error).toEqual({ code: "TOOL_NOT_INSTALLED", reason: "page-browser", message: PAGE_TRIAL_ERRORS[code] });
     else expect(res.json().error.message).toBe(PAGE_TRIAL_ERRORS[code].replace("{size}", process.platform === "darwin" ? "105 MB" : "132 MB"));
   }
   verify.mockResolvedValueOnce({ ok: true, found: { ...found, source: "override" } });
@@ -224,28 +255,49 @@ it("rejects absent, changed, outdated or unmanaged browsers before acceptance an
   expect((await get()).json()).toEqual({});
 });
 
-it("reserves the browser during verification and excludes trials and changes in both directions", async () => {
+it("excludes duplicate starts and browser changes throughout verification and capture", async () => {
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   verify.mockImplementationOnce(async () => { await held; return verified; });
-  const request = post(path, { url }).then(res => res);
+  let finish!: () => void;
+  const busy = new Promise<void>(resolve => { finish = resolve; });
+  fetch.mockImplementationOnce(async () => { await busy; return page(); });
+  async function checkReserved() {
+    expect((await post(path, { url })).json().error.code).toBe("PAGE_CAPTURE_RUNNING");
+    for (const action of ["install", "update", "remove"]) {
+      const response = await post("/tools/page-browser/" + action, {});
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error).toEqual({ code: "CONFLICT", message: "This tool is being changed already. Wait until that has finished." });
+    }
+    expect(install).not.toHaveBeenCalled();
+  }
+  const request = start();
   try {
     await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
-    expect((await post(path, { url })).json().error.code).toBe("PAGE_CAPTURE_RUNNING");
-    for (const action of ["trial", "install", "update", "remove"]) {
-      expect((await post("/tools/page-browser/" + action, {})).statusCode).toBe(409);
-    }
+    await checkReserved();
   } finally {
     release();
   }
-  await last((await request).json().captureId);
-  vi.mocked(runTrial).mockImplementationOnce(async (_found, _root, signal) => {
-    await new Promise(resolve => signal!.addEventListener("abort", resolve));
-    throw new Error("trial stopped");
-  });
-  expect((await post("/tools/page-browser/trial", {})).statusCode).toBe(202);
-  expect((await post(path, { url })).statusCode).toBe(409);
-  expect(fetch).toHaveBeenCalledTimes(1);
+  const captureId = await request;
+  try {
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    await checkReserved();
+  } finally {
+    finish();
+  }
+  expect(await last(captureId)).toMatchObject({ parts: ["pdf"] });
+});
+
+it("aborts a running browser on shutdown", async () => {
+  fetch.mockImplementationOnce((_url, { stop }) => new Promise((_resolve, reject) => {
+    stop.addEventListener("abort", () => reject(new PageFetchEnded("stopped")));
+  }));
+  await start();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+  const signal = fetch.mock.calls[0]![1].stop;
+  expect(signal.aborted).toBe(false);
+  await service.close();
+  expect(signal.aborted).toBe(true);
 });
 
 it.each([undefined, "private-supplied"])("saves through the real library with basis %s and exposes only the committed outcome", async legalBasis => {
@@ -292,7 +344,8 @@ it("only the matching stop aborts the browser and reports stopped without a sour
 it("returns typed endings only, without retaining browser exceptions, redirect targets or empty captures", async () => {
   for (const [error, outcome] of [
     [new PageFetchEnded("budget"), { end: "budget" }],
-    [new PageFetchEnded("start-failed", "wrong-arch"), { end: "start-failed", detail: "wrong-arch" }],
+    ...(["quarantined", "killed", "wrong-arch", "not-executable", "no-answer", "crashed"] as const)
+      .map(detail => [new PageFetchEnded("start-failed", detail), { end: "start-failed", detail }] as const),
     [new Error("private-failure"), { end: "failed" }],
   ] as const) {
     fetch.mockRejectedValueOnce(error);
@@ -394,12 +447,19 @@ it("does not launch during a browser change or after the installer loses confirm
   }));
   const change = await post("/tools/page-browser/update");
   expect(change.statusCode).toBe(202);
-  expect((await post(path, { url })).statusCode).toBe(409);
+  const busy = await post(path, { url });
+  expect(busy.statusCode).toBe(409);
+  expect(busy.json().error).toEqual({ code: "CONFLICT", message: "This tool is being changed already. Wait until that has finished." });
   const job = "/tools/jobs/" + change.json().job.jobId;
   expect((await post(job + "/cancel")).statusCode).toBe(200);
   await vi.waitFor(async () => expect((await get(job)).json().job.error?.code).toBe("CANCEL_UNCONFIRMED"));
   expect((await post(path, { url })).statusCode).toBe(409);
-  expect((await post("/tools/page-browser/trial", {})).statusCode).toBe(409);
+  for (const action of ["install", "update", "remove"]) {
+    const response = await post("/tools/page-browser/" + action);
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.reason).toBe("browser-restart-required");
+  }
+  expect(install).toHaveBeenCalledTimes(1);
   expect(verify).not.toHaveBeenCalled();
 });
 
