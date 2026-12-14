@@ -4684,4 +4684,8 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (3) On the exact join, the coordinator passed 23 page-capture, 23 sealed page-capture and 25 page-text backfill checks. The extension regression run passed 34 legal and 19 sealed browser-capture checks, for 124 focused checks total. Workspace typecheck passed across all nine packages. CI #498 and #499 are pending. Start the Task 6 service routes from `61a823fd`, followed by Task 7 UI and Task 8 checks. Address entry, a numbered build and Mac verification of the new path remain pending. [CI #498](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49396048782) · [CI #499](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49396974837)
 
-Next ruling R1066. Next list number FR-902.
+## R1066 — Automatic resumption of approved development (14 December 2026 UTC)
+
+The owner approved automatic continuation between sessions under the parallel-work rules in R1062. Check the latest checkpoint before picking up approved work. Allow one coordinator at a time, skip overlapping runs, and preserve ongoing edits. Automatic resumption cannot lift an owner pause, usage warning or permission denial. Hold work awaiting a decision and continue independent approved work where allowed. Existing scope, wording, release and `main` approvals still apply. The next approved work remains the Task 6 service routes from `61a823fd`.
+
+Next ruling R1067. Next list number FR-902.
