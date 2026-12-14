@@ -13,7 +13,7 @@
  *   GET  /tools/versions                 → { versions: { <tool>: version | null } }
  *   POST /tools/update                   → { ytDlp: { old, new, managed }, galleryDl: { version, pinned } }
  *                                          (a failure: 502 TOOL_FAILED, reason the helper's code)
- *   GET  /projects                       → { projects: [{ id, name, unlocked, acknowledgements? … }] }
+ *   GET  /projects                       → { projects: [{ id, name, encrypted, unlocked, acknowledgements? … }] }
  *   GET  /projects/:id/governance        → { yaml, … } (read for the legal-basis rule, R41)
  *
  * Progress comes as `capture.progress` events on GET /events: per link
@@ -33,6 +33,7 @@
 // Only the governance modules: the rest of @ao/core (citation styles, ...) stays out of the bundle.
 import { effectivePolicy } from "@ao/core/governance/merge";
 import { parseGovernance } from "@ao/core/governance/schema";
+import { captureBasis } from "@ao/core/blank";
 // The one classifier and the one acknowledgement text (Task 63, R146): only these modules, no copy.
 import { HELD_SECRET_NOTE, classifyUrl, isWebAddress, type LinkKind, type Platform } from "@ao/core/capture/platforms";
 import { COOKIES_ACKNOWLEDGEMENT } from "@ao/core/capture/acknowledgement";
@@ -113,6 +114,7 @@ export type CaptureProgress = CaptureQueueProgressEvent;
 export interface CaptureProject {
   id: string;
   name: string;
+  encrypted?: boolean;
   unlocked?: boolean;
   acknowledgements?: string[];
 }
@@ -127,6 +129,8 @@ export interface CapturePolicy {
   defaultLegalBasis: string | undefined;
   /** The rules allow capture with the downloader. */
   downloaderAllowed: boolean;
+  /** Absent until the rules are readable. Pasted addresses never borrow the social-media default. */
+  page?: { allowed: boolean; needsBasis: boolean };
   /** The rules could be read (unreadable rules are read strictly: the service refuses everything then). */
   readable: boolean;
 }
@@ -144,10 +148,15 @@ export function capturePolicyFromYaml(yaml: string): CapturePolicy {
   try {
     const p = effectivePolicy(parseGovernance(yaml)).policy;
     const fallback = p.consent.defaultLegalBasis?.[LEGAL_CATEGORY]?.trim();
+    const legalBasisRequired = p.identifiability.containsIdentifiable && p.consent.requireLegalBasis;
     return {
-      legalBasisRequired: p.identifiability.containsIdentifiable && p.consent.requireLegalBasis,
+      legalBasisRequired,
       defaultLegalBasis: fallback || undefined,
       downloaderAllowed: p.captureMethods.includes("downloader"),
+      page: {
+        allowed: p.captureMethods.includes("page_fetch"),
+        needsBasis: legalBasisRequired && !captureBasis(p.consent.defaultLegalBasis["web-page"]),
+      },
       readable: true,
     };
   } catch {
@@ -358,7 +367,7 @@ function isOutcome(v: unknown): v is CaptureOutcome {
 export function captureProgress(e: ServiceEvent, projectId: string): CaptureProgress | undefined {
   if (e.type !== "capture.progress" || !isObj(e.data)) return undefined;
   const d = e.data;
-  if (typeof d.queueId !== "string" || d.projectId !== projectId || typeof d.finished !== "boolean") return undefined;
+  if (d.kind === "page" || typeof d.queueId !== "string" || d.projectId !== projectId || typeof d.finished !== "boolean") return undefined;
   if (!optNum(d.done) || !optNum(d.total)) return undefined;
   if (d.outcome !== undefined && !isOutcome(d.outcome)) return undefined;
   if (d.error !== undefined && typeof d.error !== "string") return undefined;
@@ -608,7 +617,11 @@ export function captureApi(client: ApiClient) {
     /** The rules as the screen reads them; the service's `readable: false` also counts as unreadable (R379 FR-A18). */
     policy: async (projectId: string, o: { signal?: AbortSignal } = {}): Promise<CapturePolicy> => {
       const g = await r<{ yaml: string } & Partial<GovernanceReadability>>("GET", `/projects/${pid(projectId)}/governance`, o);
-      return g.readable === false ? { ...UNREADABLE_POLICY } : capturePolicyFromYaml(g.yaml);
+      if (g.readable === false || typeof g.yaml !== "string") return { ...UNREADABLE_POLICY };
+      const policy = capturePolicyFromYaml(g.yaml);
+      // Older replies without the service's readability check cannot opt in to pasted addresses.
+      if (g.readable !== true) delete policy.page;
+      return policy;
     },
     /** Queues links for the downloader; outcomes arrive as `capture.progress` events. */
     capture: (projectId: string, urls: string[], options: CaptureOptions) => {

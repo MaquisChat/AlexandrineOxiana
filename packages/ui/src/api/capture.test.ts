@@ -229,6 +229,24 @@ describe("capture: the project's rules", () => {
   it("unreadable rules are read strictly", () => {
     expect(capturePolicyFromYaml("profiles: [nonsense\n")).toMatchObject({ legalBasisRequired: true, readable: false });
   });
+  it("reserves pasted addresses for explicit page_fetch permission", () => {
+    for (const yaml of ["", "captureMethods: [downloader, browser_capture]"]) {
+      expect(capturePolicyFromYaml(yaml).page?.allowed).toBe(false);
+    }
+    expect(capturePolicyFromYaml("captureMethods: [page_fetch]")).toMatchObject({
+      downloaderAllowed: false, page: { allowed: true, needsBasis: true },
+    });
+    expect(capturePolicyFromYaml("captureMethods: [page_fetch").page).toBeUndefined();
+  });
+  it("uses only a visible, well-formed web-page default for a required page basis", () => {
+    const page = (extra: string) => capturePolicyFromYaml("captureMethods: [page_fetch]\n" + extra).page;
+    for (const basis of ["social-media: Consent", 'web-page: "\\u200b"', 'web-page: "A\\uD800"']) {
+      expect(page("consent:\n  defaultLegalBasis:\n    " + basis)).toEqual({ allowed: true, needsBasis: true });
+    }
+    expect(page("consent:\n  defaultLegalBasis:\n    web-page: Public task")).toEqual({ allowed: true, needsBasis: false });
+    expect(page("consent:\n  requireLegalBasis: false")?.needsBasis).toBe(false);
+    expect(page("identifiability:\n  containsIdentifiable: false")?.needsBasis).toBe(false);
+  });
 });
 
 describe("capture: progress events", () => {
@@ -239,6 +257,7 @@ describe("capture: progress events", () => {
     expect(captureProgress(ev({ queueId: "q1", projectId: OTHER, done: 1, total: 2, finished: false }), P)).toBeUndefined();
     expect(captureProgress({ type: "import.progress", data: { queueId: "q1", projectId: P, finished: false } }, P)).toBeUndefined();
     expect(captureProgress(ev({ projectId: P, finished: true, kind: "browser" }), P)).toBeUndefined();
+    expect(captureProgress(ev({ projectId: P, finished: true, kind: "page", queueId: "q1" }), P)).toBeUndefined();
     expect(captureProgress(ev("nonsense"), P)).toBeUndefined();
     expect(captureProgress(ev({ queueId: "q1", projectId: P, done: "1", finished: false }), P)).toBeUndefined();
   });

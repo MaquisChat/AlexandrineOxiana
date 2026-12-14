@@ -5,7 +5,7 @@
  */
 import { http, HttpResponse, type RequestHandler } from "msw";
 import { setupServer } from "msw/node";
-import { SCHEDULED_CHECK_TEXT, type CaptureEstimate, type CaptureQueueDetail, type ScheduledChecksResponse, type ScheduledCheckSetRequest, type ScheduledCheckView } from "@ao/shared";
+import { SCHEDULED_CHECK_TEXT, type CaptureEstimate, type CaptureQueueDetail, type PageCaptureStart, type PageCaptureStatus, type ScheduledChecksResponse, type ScheduledCheckSetRequest, type ScheduledCheckView } from "@ao/shared";
 import { createClient, type ApiClient } from "../api/client";
 import { backgroundDefaults } from "./backgroundService";
 
@@ -54,6 +54,9 @@ export interface Recorded {
 
 export interface CaptureSetup {
   governance?: Record<string, string>;
+  encrypted?: string[];
+  pageStatus?: (projectId: string) => PageCaptureStatus;
+  pageStart?: (projectId: string) => PageCaptureStart;
   scheduled?: Record<string, ScheduledChecksResponse>;
   scheduleReadError?: () => Response | undefined;
   scheduleWriteError?: () => Response | undefined;
@@ -167,7 +170,7 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
     ...(o.extra ?? []),
     http.get(url("/projects"), async ({ request }) => {
       await rec(request, "/projects");
-      const p = (id: string, name: string, unlocked = true) => ({ id, name, folder: name, encrypted: false, unlocked, profiles: [], ...(acks.has(id) ? { acknowledgements: ["cookies"] } : {}) });
+      const p = (id: string, name: string, unlocked = true) => ({ id, name, folder: name, encrypted: o.encrypted?.includes(id) ?? false, unlocked, profiles: [], ...(acks.has(id) ? { acknowledgements: ["cookies"] } : {}) });
       return HttpResponse.json({ projects: [p(P1, "Thesis"), p(P2, "Fieldwork")] });
     }),
     http.get(url("/projects/:id/governance"), async ({ request, params }) => {
@@ -187,6 +190,15 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
       await rec(request, `/projects/${params.id as string}/acknowledge`);
       acks.add(params.id as string);
       return HttpResponse.json({ acknowledgements: ["cookies"] });
+    }),
+    http.get(url("/projects/:id/page-capture"), async ({ request, params }) => {
+      await rec(request, `/projects/${params.id}/page-capture`);
+      return HttpResponse.json(o.pageStatus?.(String(params.id)) ?? {});
+    }),
+    http.post(url("/projects/:id/page-capture"), async ({ request, params }) => {
+      await rec(request, `/projects/${params.id}/page-capture`);
+      if (!o.pageStart) return errorResponse(403, "FORBIDDEN", "Requests from this origin are not allowed.");
+      return HttpResponse.json(o.pageStart(String(params.id)), { status: 202 });
     }),
     http.post(url("/projects/:id/capture"), async ({ request, params }) => {
       await rec(request, `/projects/${params.id as string}/capture`);
