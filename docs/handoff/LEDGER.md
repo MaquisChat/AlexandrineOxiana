@@ -4706,4 +4706,20 @@ The owner approved a restart message when completion of a browser install, updat
 
 The local Task 6 route head `9d25383b` passed both independent second looks for C1 and I1. Final integration verification is in progress before the routes can be pushed.
 
-Next ruling R1070. Next list number FR-902.
+## R1070 — Stage 3 Task 6 route verification (14 December 2026 UTC)
+
+CI #499 failed one test at line 130 of `PageBrowserTrial.test.tsx`. A controlled click on first insertion found an enabled button, one POST, an aborted signal, zero status reads and a missing alert. Candidate `6fb9f3ba` resets the temporary trial's permission before paint and checks that the first click rejects the wrong trial ID. CI #500 is pending. [CI #499](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49396974837) · [CI #500](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49403638479)
+
+Local route head `9d25383b` joins test correction `dfcf86b5`, shared contract `db7538cc`, lifecycle `20f7defd`, routes `c1d5ce5f` and fixes `38cded3e` and `0bc537f6`. Both independent second looks passed, with 10 lifecycle route probes and 22 HTTP probes. Removing either preflight drain lost a refusal and left an audit mismatch in the moved copy. Move quiescence drains both permission checks and storage. Browser activity and verification stay outside the drain. A late Stop preserves the committed result. Trials, browser changes and browser use exclude one another, including after a lost installer reply. Capture status and page events go only to the desktop shell and are invalidated on lock, close or move.
+
+Three synthetic sealed captures passed on pinned Chromium 158 at `9d25383b` using test-only verification and loopback. They checked encrypted files and derived text, cleanup after a stalled Stop and a late Stop. Managed installation and Mac verification remain open.
+
+`b70f421f` superseded `a9ffbdf4`, which joined `9d25383b`, R1069 service guidance `2d324a48` and UI `c8fc4ff4`, and trial fix `6fb9f3ba`. The new head corrects a cached trial status method and prevents a late cancel from overwriting a terminal restart warning. Second looks passed, along with seven independent UI probes, 71 UI tests and six service guidance probes. Trial mutations caught stale IDs and bad timing. A connection change invalidates prior trial permission. A synthetic first-insertion click can still be lost in React development StrictMode only. A synthetic in-place client swap retains the restart refusal. Restarting the production desktop app remounts the UI.
+
+The extra `server.test.ts` run had 140 passes and the same 33 failed names on `9d25383b` and unchanged `61a823fd`. After verifying the pinned CSL cache with `pnpm fetch-csl`, both citation tests passed on `b70f421f`. The other 31 background, backup and move checks remain unverified locally, consistent with the R1041 overlay policy and downstream failures. The policy stayed in force.
+
+Task 6 is implemented, reviewed and pushed at `065c893b` on `held/p2s3-page-routes`, with the remote head confirmed. It includes `dfcf86b5`, `b70f421f` and a one-line test mock correction for a read-only `Response.text`. The earlier shared contract approval was verified. On the exact head, 362 focused checks passed across 20 files. The service, shared, UI, worker and browser checks accounted for 210, including three sealed and four lifecycle probes on pinned Linux Chromium 158.0.8127.107. The other 152 covered library capture, policy, extension and page text. Workspace typecheck across nine packages and both UI lint checks passed. CI #500 predates the CI #499 correction. CI #500 and #501 remain pending. [CI #501](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49407794706)
+
+Task 6 is the last completed task before the next coordinator. Start Task 7 from `065c893b` with the separate offer `fa2ee6a6`. Use R1060 and R1068 wording and remove the temporary trial while retaining shared errors, browser conflict checks and uninterrupted reservation. Task 8 uses a test-only bridge with loopback confined to the fixture. Managed installation, Mac verification and a numbered build remain open.
+
+Next ruling R1071. Next list number FR-902.
