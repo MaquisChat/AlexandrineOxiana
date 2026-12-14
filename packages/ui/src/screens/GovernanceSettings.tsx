@@ -20,7 +20,7 @@
  */
 import { captureBasis } from "@ao/core/blank";
 import { dateRuleZone, dayIn } from "@ao/core/dates";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import {
   AUTOMATION_TEXT,
@@ -441,6 +441,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
           <CaptureMethods
             cfg={cfg}
             disabled={off}
+            encrypted={encrypted === true}
             {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})}
             cancelled={cancelled}
             projectZone={projectZone}
@@ -830,6 +831,7 @@ function ControlCard({ title, controls, children, violations }: { title: string;
 function CaptureMethods({
   cfg,
   disabled,
+  encrypted,
   whyId,
   cancelled,
   onChange,
@@ -838,6 +840,7 @@ function CaptureMethods({
 }: {
   cfg: Config | null;
   disabled: boolean;
+  encrypted: boolean;
   /** The project's time zone as last read (null: none set, or not read yet): "today" is read in it (FR-808). */
   projectZone: string | null;
   /** The element saying why the rules cannot be changed now. */
@@ -874,9 +877,20 @@ function CaptureMethods({
         <legend>How sources may come in from the web</legend>
         {WEB_CAPTURE_METHODS.map((m) => {
           const descriptions = [];
+          const copyNoticeId = encrypted && m === "page_fetch" ? `${id}-page-copy` : undefined;
           if (showGeneral) descriptions.push(`${id}-needs`);
           if (needsPage && m === "page_fetch") descriptions.push(`${id}-page-need`);
-          return box(m, descriptions.join(" ") || undefined);
+          if (copyNoticeId) descriptions.push(copyNoticeId);
+          return (
+            <Fragment key={m}>
+              {box(m, descriptions.join(" ") || undefined)}
+              {copyNoticeId && (
+                <p id={copyNoticeId} className="ao-hint">
+                  While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.
+                </p>
+              )}
+            </Fragment>
+          );
         })}
         {showGeneral && (
           <div id={`${id}-needs`} role="note" aria-labelledby={`${id}-needs-h`} className="ao-hint">

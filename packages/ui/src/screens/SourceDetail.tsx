@@ -54,6 +54,7 @@ export interface SourceDetailProps {
   /** Changing it reads the source again (a project-wide recheck finished, R99). */
   refreshKey?: number;
   openComments?: boolean;
+  focusOnOpen?: boolean;
   /** Changes on each library state frame. Null while the host cannot attest access. */
   commentAccess?: string | number | null;
   /** FR-853: changing it (the person clicked this source's title again) reads the source again, unless "Edit details" is open. */
@@ -305,7 +306,7 @@ type RetryState = { state: "idle"; error?: string } | { state: "running" } | { s
 /** Reads of the record after "Try again" before the screen stops following the work. */
 const RETRY_READS = 60;
 
-export function SourceDetail({ api, openComments, commentAccess = 0, projectId, sourceId, readOnly, onClose, onChanged, onLocked, refreshKey = 0, readAgain = 0, retryPollMs = 2000, firstReadMs = FIRST_READ_TIMEOUT_MS }: SourceDetailProps) {
+export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0, projectId, sourceId, readOnly, onClose, onChanged, onLocked, refreshKey = 0, readAgain = 0, retryPollMs = 2000, firstReadMs = FIRST_READ_TIMEOUT_MS }: SourceDetailProps) {
   const [file, setFile] = useState<VerifiedSource | undefined>();
   const [error, setError] = useState<string | undefined>();
   /** FR-756: the record's last read got no answer (none in time, or none at all): its sentence, with "Try again". */
@@ -314,6 +315,9 @@ export function SourceDetail({ api, openComments, commentAccess = 0, projectId, 
   const [tries, setTries] = useState(0);
   const recordOut = useRef(false);
   const closeRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (focusOnOpen) closeRef.current?.focus();
+  }, [focusOnOpen, sourceId]);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState({ title: "", issued: "", publisher: "" });
   const [saving, setSaving] = useState(false);
@@ -450,7 +454,15 @@ export function SourceDetail({ api, openComments, commentAccess = 0, projectId, 
   const title = variants[0]?.value ?? "";
 
   // ---- pictures: fetched with the token, shown as blob URLs, revoked when no longer shown (R135 1) ----
-  const pics = useMemo(() => (file ? picturesOf(file.assets) : []), [file]);
+  const pics = useMemo(() => {
+    if (!file) return [];
+    const pictures = picturesOf(file.assets);
+    const { provenance } = file.source;
+    if (provenance && typeof provenance === "object" && "captureMethod" in provenance && provenance.captureMethod === "page_fetch") {
+      pictures.sort((a, b) => Number(b.kind === "screenshot") - Number(a.kind === "screenshot"));
+    }
+    return pictures;
+  }, [file]);
   const picKey = pics.map((a) => a.id).join("\n");
   // The source the record on screen belongs to: just after a source change the old record is still
   // shown for a moment, and its pictures must not be asked for under the new source (review F6).
