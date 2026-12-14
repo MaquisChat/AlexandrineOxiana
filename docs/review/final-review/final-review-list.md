@@ -1109,3 +1109,15 @@ Minor inconvenience, open, 14 December 2026 UTC. A Task 7 probe confirmed that a
 ### FR-903 — A social capture draft can survive replacement of the library
 
 Open, 14 December 2026 UTC. In a synthetic MSW probe of the existing non-page Capture flow, unsent social links and legal-basis details remained when a replacement library used the same project ID. External submission remains unverified. Investigate before a build. [R1071](../../handoff/LEDGER.md#r1071--stage-3-task-7-ui-verification-14-december-2026-utc)
+
+Follow-up on 14 December 2026 UTC. With Capture still mounted and the project ID matching, the prior project's link and legal basis were posted to MSW only after an explicit press of “Capture links”. This happened in the synthetic route both on direct replacement and when the library was closed and reopened. The old legal basis was also posted with a newly typed link while the legal-basis field was hidden. The coordinator reproduced all three failures on local-only commit `ad9151d4`. A normal same-window switch may unmount Capture. The full-service probe could not confirm the separation between libraries during setup, so an actual app switch, external transmission and persistence remain unverified. The owner’s decision is pending and no product fix was made.
+
+### FR-904 — One synthetic 403 capture reported that the browser stopped
+
+Open and unconfirmed, 14 December 2026 UTC. In one local Chromium run on intermediate commit `36f3919e`, the screen reported before the save that the browser had stopped unexpectedly during a short synthetic 403 capture. The app mapped this outcome to its internal `crashed` status. The run established neither the cause nor whether the browser process died, and no source was claimed. The test waited up to 60 seconds for the success list.
+
+### FR-905 — One service teardown aborted after the 403 saves succeeded
+
+Open and unconfirmed, 14 December 2026 UTC. In a separate run on unchanged intermediate commit `36f3919e`, all five 403 saves succeeded. One service teardown then exited with SIGABRT on Node 22.23.5, with V8 `Module::IsGraphAsync` and `importSyncForRequire` in the stack. All seven 403 checks passed on `95ddb496` after the test loader moved to asynchronous hooks via `module.register`. Two sets of 24 isolated worker probes (two controls and 46 early terminations in total) did not reproduce the abort. The new final head `6f93213a` on `held/p2s3-page-e2e` passed its check of encrypted whole-page text before normal teardown.
+
+Both observations remain unresolved on the intermediate test setup. No production defect or repair was established. Further investigation should distinguish app rendering, shutdown and the test harness. Investigate before proposing a product change.
