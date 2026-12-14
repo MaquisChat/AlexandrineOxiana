@@ -8,6 +8,8 @@ code runs end to end while speech recognition answers from here:
 - `vad.get_speech_timestamps` says the whole 20 s is speech;
 - `WhisperModel.transcribe` gives three English segments, the second with a low average
   log-probability, so the worker's own checks flag it "low-confidence" (hallucination.py);
+- for the transcript resume check only, `speech-48` in the control folder selects 90 s of silence
+  with a cue ending at 48 s. Adding `speech-75` includes a second cue ending at 75 s;
 - while the file `hold-speech` exists in the folder named by AO_FAKE_SPEECH_CONTROL (the harness's
   fake-control folder, `holdSpeech()` / `releaseSpeech()`), `WhisperModel.transcribe` waits before it
   answers, with a marker `held-speech-<worker pid>-<thread>` there for as long as it waits; a held
@@ -38,10 +40,21 @@ SEGMENTS = (
 )
 
 
+def _speech_profile():
+    control = os.environ.get("AO_FAKE_SPEECH_CONTROL")
+    if control and (Path(control) / "speech-48").is_file():
+        cues = ((44.0, 48.0, "The first bell rings.", -0.2),)
+        if (Path(control) / "speech-75").is_file():
+            cues += ((71.0, 75.0, "The second bell rings.", -0.2),)
+        return 90, cues
+    return DURATION_SEC, SEGMENTS
+
+
 def decode_audio(path, sampling_rate: int = SAMPLE_RATE, **_kw):
     with open(path, "rb"):
         pass  # the file must exist and be readable, as for the real one
-    return np.zeros(DURATION_SEC * sampling_rate, dtype=np.float32)
+    duration, _ = _speech_profile()
+    return np.zeros(duration * sampling_rate, dtype=np.float32)
 
 
 def _job_cancelled():
@@ -82,9 +95,10 @@ class WhisperModel:
 
     def transcribe(self, audio, language=None, multilingual=False, vad_filter=True, word_timestamps=False, **_kw):
         _wait_while_held()
+        duration, segments = _speech_profile()
         segs = [
             SimpleNamespace(start=a, end=b, text=f" {t}", avg_logprob=lp, no_speech_prob=0.02, compression_ratio=1.2, words=[])
-            for a, b, t, lp in SEGMENTS
+            for a, b, t, lp in segments
         ]
-        info = SimpleNamespace(language=language or "en", language_probability=0.99, duration=float(DURATION_SEC))
+        info = SimpleNamespace(language=language or "en", language_probability=0.99, duration=float(duration))
         return iter(segs), info
