@@ -63,6 +63,38 @@ describe("Show it in the library", () => {
     expect(reads).toEqual([[pid, sid], [pid, sid]]);
   });
 
+  it("FR-151: reselecting the current project still follows a later address into a locked project", async () => {
+    const reads = open(saved);
+    await screen.findByRole("heading", { name: "Saved page" });
+    await userEvent.setup().click(screen.getByRole("button", { name: /Dissertation/ }));
+    await act(async () => navigate(libraryHref(locked) + "&source=" + sid));
+    expect(screen.queryByRole("region", { name: /Attach files/ })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Source details" })).toBeNull();
+    expect(screen.getByLabelText("Passphrase or recovery code")).toBeTruthy();
+    expect(window.location.search).toBe(`?project=${locked}`);
+    expect(reads).toEqual([[pid, sid]]);
+  });
+
+  it("refocuses open details only when the link is followed again", async () => {
+    open(saved);
+    await screen.findByRole("heading", { name: "Saved page" });
+    const project = screen.getByRole("button", { name: /Dissertation/ });
+    project.focus();
+    await act(async () => navigate(libraryHref(pid), { replace: true }));
+    expect(document.activeElement).toBe(project);
+    await act(async () => navigate(saved));
+    expect(screen.getByRole("region", { name: "Source details" }).contains(document.activeElement)).toBe(true);
+    expect(window.location.search).toBe(`?project=${pid}`);
+  });
+
+  it("consumes a source for an unknown project while keeping the unknown address and no drop target", async () => {
+    const reads = open(libraryHref(sid) + "&source=" + sid + "&keep=1");
+    await screen.findByText(/project named in the address is not/);
+    expect(screen.queryByRole("region", { name: /Attach files/ })).toBeNull();
+    expect(window.location.search).toBe(`?project=${sid}&keep=1`);
+    expect(reads).toEqual([]);
+  });
+
   it("drops a locked project's source instead of opening it under the next project", async () => {
     const user = userEvent.setup();
     const reads = open(libraryHref(locked) + "&source=" + sid);

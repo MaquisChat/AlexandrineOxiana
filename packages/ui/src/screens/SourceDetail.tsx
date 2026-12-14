@@ -54,7 +54,8 @@ export interface SourceDetailProps {
   /** Changing it reads the source again (a project-wide recheck finished, R99). */
   refreshKey?: number;
   openComments?: boolean;
-  focusOnOpen?: boolean;
+  /** Changes for each explicit visit through a saved link, even when this source is already open. */
+  focusOnOpen?: number;
   /** Changes on each library state frame. Null while the host cannot attest access. */
   commentAccess?: string | number | null;
   /** FR-853: changing it (the person clicked this source's title again) reads the source again, unless "Edit details" is open. */

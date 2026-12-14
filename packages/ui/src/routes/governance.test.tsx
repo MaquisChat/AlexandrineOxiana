@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -147,6 +147,60 @@ describe("governance routes (R113, R118)", () => {
     const browser = within(capture).getByRole("checkbox", { name: /Browser capture/ }) as HTMLInputElement;
     expect(browser.checked).toBe(true);
     expect(browser.disabled).toBe(true);
+  });
+
+  it.each([
+    { list: "pending", encrypted: true },
+    { list: "failed", encrypted: false },
+  ])("R1060: only the pasted address opt-in waits for the $list project list", async ({ list, encrypted }) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let first = true;
+    let puts = 0;
+    server.use(
+      ...mockBackground({}, BASE).handlers,
+      http.get(url("/projects"), async () => {
+        if (first && list === "failed") {
+          first = false;
+          return HttpResponse.error();
+        }
+        await gate;
+        return HttpResponse.json({ projects: [{ id: "p1", name: "Clinic", encrypted, unlocked: true }] });
+      }),
+      http.get(url("/libraries"), () => HttpResponse.json({ current: { mode: "read-write" } })),
+      http.get(url("/projects/p1/governance"), () => HttpResponse.json({ yaml: "captureMethods: [manual_upload]\n", sha256: "a".repeat(64), violations: [] })),
+      http.put(url("/projects/p1/governance"), () => {
+        puts++;
+        return HttpResponse.json({ sha256: "b".repeat(64), violations: [] });
+      }),
+      http.get(url("/projects/p1/protocol/documents"), () => HttpResponse.json({ documents: [] })),
+      http.get(url("/projects/p1/retention"), () => HttpResponse.json({ destroyAfter: null, due: [] })),
+    );
+    window.history.replaceState(null, "", "/governance?project=p1");
+    render(<Host />);
+    const methods = within(await screen.findByRole("region", { name: "Capture methods" }));
+    const pasted = methods.getByRole("checkbox", { name: /Pasted addresses/ }) as HTMLInputElement;
+    const copy = () => methods.queryByText(/While this job runs/);
+    try {
+      if (list === "failed") await screen.findByRole("button", { name: "Try again" });
+      expect(methods.getByRole("checkbox", { name: /Browser capture/ }).matches(":disabled")).toBe(false);
+      expect(copy()).toBeNull();
+      const optInDisabled = pasted.disabled;
+      fireEvent.click(screen.getByRole("button", { name: "View governance.yaml" }));
+      const raw = screen.getByRole("textbox", { name: "governance.yaml" });
+      const save = screen.getByRole("button", { name: "Save changes" });
+      fireEvent.change(raw, { target: { value: "captureMethods: [manual_upload, page_fetch]\n" } });
+      fireEvent.click(save); // Before the delayed parse.
+      await waitFor(() => expect(pasted.checked).toBe(true));
+      expect({ optInDisabled, saveDisabled: save.matches(":disabled"), puts }).toEqual({ optInDisabled: true, saveDisabled: true, puts: 0 });
+      fireEvent.change(raw, { target: { value: "captureMethods: [manual_upload]\n# unrelated edit\n" } });
+      await waitFor(() => expect(save.matches(":disabled")).toBe(false));
+      if (list === "failed") fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    } finally {
+      release();
+    }
+    await waitFor(() => expect(pasted.disabled).toBe(false));
+    expect(!!copy()).toBe(encrypted);
   });
 
   it("a project locked in another window while the Governance form is open: the form turns off and says why (FR-389)", async () => {
