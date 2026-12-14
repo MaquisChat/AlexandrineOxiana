@@ -463,7 +463,10 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const [pageProgress, setPageProgress] = useState<PageCaptureProgressEvent>();
   const [reconnect, setReconnect] = useState(0);
   const followPage = useRef(false);
-  const [libraryUnavailable, setLibraryUnavailable] = useState(false);
+  // A page may use only answers from the current access check. Keep the links and
+  // profile controls mounted while the same project's answers are being refreshed.
+  const [pageOnline, setPageOnline] = useState(false);
+  const [checked, setChecked] = useState<Partial<Record<FirstRead, number>>>({});
   const library = useRef<string | null | undefined>(undefined);
   const readGeneration = useRef(0);
   /** The work lines follow this screen's own event stream (R679 A2). */
@@ -536,6 +539,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
         const p = list.find((x) => x.id === projectId) ?? null;
         if (p?.unlocked === false) lockGeneration.current++;
         setProject(p);
+        setChecked(c => ({ ...c, project: tries.project }));
         setAcknowledged(!!p?.acknowledgements?.includes("cookies"));
       },
       (err: unknown) => {
@@ -566,6 +570,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
         if (!live.current) return;
         setUnanswered(({ policy: _p, ...u }) => u);
         setPolicy(p);
+        setChecked(c => ({ ...c, policy: tries.policy }));
       },
       (err: unknown) => {
         if (ac.signal.aborted || generation !== readGeneration.current) return;
@@ -703,15 +708,24 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     [readOne],
   );
 
-  const refreshProject = useCallback(() => {
+  const retirePage = useCallback(() => {
+    // Stop accepting progress immediately, even if consecutive frames are batched.
+    followPage.current = false;
+    setPageProgress(undefined);
+  }, []);
+
+  const refreshProject = useCallback((replacement = false) => {
+    retirePage();
     // A previous answer can still arrive before the old effects have cleaned up.
     readGeneration.current++;
-    setProject(undefined);
-    setPolicy(undefined);
+    if (replacement) {
+      setProject(undefined);
+      setPolicy(undefined);
+    }
     setLoadError(null);
     setUnanswered({});
     setTries(t => ({ project: t.project + 1, policy: t.policy + 1 }));
-  }, []);
+  }, [retirePage]);
 
   // capture.progress events of this project, for as long as the screen is shown.
   useEffect(() => {
@@ -727,8 +741,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
       let tries = 0;
       let attempts = 0;
       while (!stop) {
-        // FR-756: at an opening after a try that failed, dropped or did not open in time, the first reads still out or
-        // unanswered are made again, without waiting for an event.
+        // FR-756: at a new opening, retry even reads still out, without waiting for an event.
+        // Recheck both answers: the gap may have hidden a library change before the first state.
         const again = attempts++ > 0;
         let opened = false;
         let openedAt = 0;
@@ -745,7 +759,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
             if (live.current) setLost(false);
             // Read the queues now: with the stream open, nothing published from here on is missed.
             void readQueues();
-            if (again && live.current) readAgain(true);
+            if (again || attempt > 0) refreshProject();
+            setPageOnline(library.current !== null);
           };
           // FR-756 (R597): a stream not opened within `streamOpenMs` is closed and tried afresh below.
           for await (const ev of client.events({ signal: ctl.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
@@ -754,14 +769,17 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
             if (ev.type === "library.state" || ev.type === "source.wait") {
               const state = ev.data as { open?: boolean; libraryId?: string; libraryFolder?: unknown } | null;
               const folder = libraryFolderOf(state?.libraryFolder);
-              if (state?.open === false || folder?.gone || folder?.projectsLocked || folder?.otherLibrary) {
+              if ((ev.type === "library.state" && state?.open !== true) || state?.open === false ||
+                  folder?.gone || folder?.projectsLocked || folder?.otherLibrary) {
                 library.current = null;
-                setLibraryUnavailable(true);
-              } else if (ev.type === "library.state" && state?.open === true && typeof state.libraryId === "string") {
-                // A replacement library can have a project with the same id. Re-read both before offering a save.
-                if (library.current !== undefined && library.current !== state.libraryId) refreshProject();
-                library.current = state.libraryId;
-                setLibraryUnavailable(false);
+                retirePage();
+                setPageOnline(false);
+              } else if (ev.type === "library.state") {
+                // A lock or rules edit publishes plain library.state even when both ids are unchanged.
+                const next = state?.libraryId;
+                refreshProject(library.current !== undefined && library.current !== next);
+                library.current = next;
+                setPageOnline(true);
               }
             }
             const e = captureProgress(ev, projectId);
@@ -780,6 +798,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
         if (stop || ctl.signal.aborted) return;
         // The stream ended: whatever is published until it is back is missed by every running queue.
         connected.current = false;
+        retirePage();
+        setPageOnline(false);
         conn.current++;
         if (live.current) setQueues((qs) => qs.map(markGap));
         if (proved) tries = 0;
@@ -796,7 +816,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
       conn.current++;
       ctl.abort();
     };
-  }, [client, projectId, onProgress, readQueues, attempt, streamOpenMs, readAgain, streamQuietMs, feed, refreshProject]);
+  }, [client, projectId, onProgress, readQueues, attempt, streamOpenMs, streamQuietMs, feed, refreshProject, retirePage]);
 
   /** A queue the service has started: its early events are applied now. */
   const addQueue = (q: CaptureQueueState) => {
@@ -1135,12 +1155,13 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     if (wasLocked && !locked) refreshProject();
     setWasLocked(locked);
   }, [locked, wasLocked, refreshProject]);
-  const page = ready && !wasLocked && !libraryUnavailable && project.unlocked === true &&
+  const page = ready && !wasLocked && pageOnline && checked.project === tries.project && checked.policy === tries.policy &&
+    project.unlocked === true &&
     typeof project.encrypted === "boolean" && policy.readable && policy.page;
   useLayoutEffect(() => {
     followPage.current = !!page;
     if (!page) setPageProgress(undefined);
-  }, [page]);
+  }, [page, tries.project]);
   useEffect(() => {
     if (!locked) return;
     // A lock ends this project's queues at the service. Discard their addresses and any reads still in flight.
@@ -1502,7 +1523,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
       {notice && <p role="status"><UserText>{notice}</UserText></p>}
 
       {page && (
-        <PastePage client={client} projectId={projectId} allowed={page.allowed} needsBasis={page.needsBasis}
+        <PastePage key={tries.project} client={client} projectId={projectId} allowed={page.allowed} needsBasis={page.needsBasis}
           encrypted={project?.encrypted === true} progress={pageProgress} reconnect={reconnect} firstReadMs={firstReadMs}
           onLock={schedules.confirmLock} />
       )}

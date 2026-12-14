@@ -184,3 +184,115 @@ it("forgets the result and ignores page events received while locked, including 
   await screen.findByLabelText(t.label);
   expect(screen.queryByText(t.pdf)).toBeNull();
 });
+
+const open = { open: true, libraryId: "lib-1" };
+
+it("drops a draft and result on lock even if scheduled checks fail, and sees an unlock on the same stream", async () => {
+  let locked = false;
+  const { m } = setup({
+    extra: [http.get(`${BASE}/projects`, () => HttpResponse.json({
+      projects: [{ id: P1, name: "Private", encrypted: true, unlocked: !locked }],
+    }))],
+    scheduleReadError: () => locked ? HttpResponse.error() : undefined,
+    pageStatus: () => ({ last: saved }),
+  });
+  await screen.findByText(t.pdf);
+  await waitFor(() => expect(m.queueReads()).toBe(1));
+  fireEvent.change(await screen.findByLabelText(t.label), { target: { value: address } });
+  locked = true;
+  act(() => m.emit("library.state", open));
+  await screen.findByText(/This project is locked/);
+  expect(screen.queryByDisplayValue(address)).toBeNull();
+  expect(screen.queryByText(t.pdf)).toBeNull();
+  locked = false;
+  act(() => m.emit("library.state", open));
+  await screen.findByLabelText(t.label);
+  expect(screen.queryByDisplayValue(address)).toBeNull();
+  expect(m.streams()).toBe(1);
+});
+
+it("revokes the page before delayed reads settle, even if an immediate unlock overtakes the lock", async () => {
+  let release!: () => void;
+  const hold = new Promise<void>(r => { release = r; });
+  onTestFinished(release);
+  let locked = false;
+  let waiting = false;
+  const { m } = setup({
+    encrypted: [P1],
+    extra: [
+      http.get(`${BASE}/projects`, async () => {
+        if (!locked) return;
+        await hold;
+        return HttpResponse.json({ projects: [{ id: P1, name: "Private", encrypted: true, unlocked: false }] });
+      }),
+      http.get(`${BASE}/projects/${P1}/scheduled-checks`, async () => {
+        if (!locked) return;
+        waiting = true;
+        await hold;
+        return errorResponse(423, "PROJECT_LOCKED", "Project locked.");
+      }),
+    ],
+  });
+  const input = await screen.findByLabelText(t.label);
+  await waitFor(() => expect(m.settled(`GET /projects/${P1}/scheduled-checks`)).toBe(1));
+  fireEvent.change(input, { target: { value: address } });
+  locked = true;
+  act(() => m.emit("library.state", open));
+  await waitFor(() => expect(waiting).toBe(true));
+  expect(screen.queryByText(t.heading)).toBeNull();
+  act(() => m.emit("capture.progress", event));
+  locked = false;
+  act(() => m.emit("library.state", open));
+  await screen.findByLabelText(t.label);
+  release();
+  await waitFor(() => expect(m.settled(`GET /projects/${P1}/scheduled-checks`)).toBeGreaterThanOrEqual(3));
+  expect(screen.queryByDisplayValue(address)).toBeNull();
+  expect(screen.queryByText(t.pdf)).toBeNull();
+  expect(screen.getByLabelText(t.label)).toBeTruthy();
+});
+
+it("checks new rules on an unchanged library and project without discarding the links form", async () => {
+  const governance = { [P1]: rules };
+  const { m } = setup({ governance });
+  await screen.findByLabelText(t.label);
+  await waitFor(() => expect(m.queueReads()).toBe(1));
+  await act(async () => m.emit("library.state", open));
+  fireEvent.change(await screen.findByLabelText(t.label), { target: { value: address } });
+  fireEvent.change(screen.getByLabelText("Legal basis"), { target: { value: "For links" } });
+  governance[P1] = OPEN_RULES;
+  act(() => m.emit("library.state", open));
+  await screen.findByText(t.off);
+  expect(screen.queryByDisplayValue(address)).toBeNull();
+  expect(screen.getByDisplayValue("For links")).toBeTruthy();
+});
+
+it("losing the stream before its first state retires the draft and checks the replacement project's rules and encryption", async () => {
+  let replaced = false;
+  let status: PageCaptureStatus = {};
+  const governance = { [P1]: withDefault };
+  const { m } = setup({
+    governance,
+    extra: [http.get(`${BASE}/projects`, () => HttpResponse.json({
+      projects: [{ id: P1, name: replaced ? "Second" : "First", encrypted: replaced, unlocked: true }],
+    }))],
+    pageStatus: () => status,
+  });
+  const input = await screen.findByLabelText(t.label);
+  await waitFor(() => expect(m.queueReads()).toBe(1));
+  fireEvent.change(input, { target: { value: address } });
+  await act(async () => m.closeStreams());
+  expect(screen.queryByText(t.heading)).toBeNull();
+  replaced = true;
+  status = { running };
+  governance[P1] = rules;
+  await waitFor(() => expect(m.queueReads()).toBe(2));
+  await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+  await screen.findByText(/temporary, unencrypted copy/);
+  expect(screen.getByText("Second")).toBeTruthy();
+  status = { last: saved };
+  act(() => m.emit("capture.progress", event));
+  await screen.findByLabelText(t.legalBasis);
+  expect(screen.queryByDisplayValue(address)).toBeNull();
+  expect(m.bodies(`POST ${path}`)).toEqual([]);
+  expect(m.streams()).toBe(1);
+});
