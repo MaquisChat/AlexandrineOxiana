@@ -206,9 +206,16 @@ it.each([true, false])("the three private temporary files hold exactly the origi
 it.each(["before-changes", "before-audit", "between-audit", "before-marker-delete"] as const)(
   "a crash at %s leaves one complete sealed source or nothing after recovery", async point => {
     const p = await makeProject(kit, GOV, true);
+    const manifest = join(kit.lib.root, p.folder, "manifest.json");
+    const before = await readFile(manifest);
     seams.crashAt = point;
     await expect(capture(p)).rejects.toBeInstanceOf(SimulatedCrash);
-    expect(await tmp("txn-")).toHaveLength(1);
+    // The encrypted source replaces the manifest. Its old bytes wait beside the marker.
+    const files = (await tmp("txn-")).sort();
+    const txn = /^txn-([0-9a-f-]+)\.json$/.exec(files[0]!)?.[1];
+    expect(txn).toBeDefined();
+    expect(files).toEqual([`txn-${txn}.json`, `txn-${txn}.orig-0`]);
+    expect(await readFile(join(kit.lib.root, ".tmp", files[1]!))).toEqual(before);
     await expectSealed();
     await kit.reopen();
     if (!kit.repo.isUnlocked(p.id)) await kit.repo.unlockProject(p.id, PASS);
@@ -216,6 +223,7 @@ it.each(["before-changes", "before-audit", "between-audit", "before-marker-delet
     expect(await tmp("txn-")).toEqual([]);
     expect(await tmp("capture-")).toEqual([]);
     if (point !== "before-marker-delete") {
+      expect(await readFile(manifest)).toEqual(before);
       await expectNothing(p);
       return;
     }
@@ -224,7 +232,7 @@ it.each(["before-changes", "before-audit", "between-audit", "before-marker-delet
     await expectOriginals(p, ids[0]!);
     const events = await creation(p);
     expect(events.map(e => e.action)).toEqual(["capture", "store"]);
-    expect(events[0]!.details?.txn).toBe(events[1]!.details?.txn);
+    expect(events.map(e => e.details?.txn)).toEqual([txn, txn]);
     await expectSealed();
   },
 );
