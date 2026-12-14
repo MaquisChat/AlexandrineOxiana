@@ -40,6 +40,7 @@ const MESSAGES: Record<string, string> = {
   CANCEL_UNCONFIRMED: "The media helper did not confirm that it stopped. Check the tools list to see whether the tool is installed.",
 };
 const FALLBACK = "The tool job did not finish. Nothing was left half-installed; try again.";
+const BROWSER_RECOVERY = "The app could not confirm whether the browser change finished. Quit and reopen the app, then check Optional tools.";
 
 interface Entry {
   job: ToolJob;
@@ -92,9 +93,19 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
   // A change whose outcome was lost may still be swapping files in the worker. Keep the browser
   // out of use until this service and its worker stop, even if the job leaves the recent list.
   let browserUncertain = false;
-  const changingBrowser = () => browserUncertain || !!running("page-browser");
+  function requireKnownBrowserState(): void {
+    if (browserUncertain) throw new ApiError(409, "CONFLICT", BROWSER_RECOVERY, "browser-restart-required");
+  }
+  function changingBrowser(): boolean {
+    requireKnownBrowserState();
+    return !!running("page-browser");
+  }
   const trial = registerPageTrial(app, ctx, requireShell, () => changingBrowser() || !!state.pageCaptures.running());
-  const usingBrowser = () => trial.running() || !!state.pageCaptures.running();
+  function requireChangeAllowed(toolId: ToolId): void {
+    if (toolId !== "page-browser") return;
+    requireKnownBrowserState();
+    if (trial.running() || state.pageCaptures.running()) throw toolConflict();
+  }
 
   /** After ffmpeg or OCR arrives: retry the open library's failed viewing copies / OCR (they stayed pending). */
   function retryWaitingWork(toolId: ToolId): void {
@@ -139,15 +150,16 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
         (err: unknown) => {
           // A failed HTTP request can carry a job error code, even CANCELLED. Only a matching
           // terminal reply or an explicit refusal clears a pending submission.
-          const uncertain = workerPending ?? (!(err instanceof WorkerJobError) || err.code === "CANCEL_UNCONFIRMED");
-          if (toolId === "page-browser" && uncertain) {
+          const uncertain = toolId === "page-browser" && (workerPending ?? (!(err instanceof WorkerJobError) || err.code === "CANCEL_UNCONFIRMED"));
+          if (uncertain) {
             browserUncertain = true;
           } else if (err instanceof WorkerJobError && err.code === "CANCELLED") {
             job.status = "cancelled";
             return;
           }
           job.status = "failed";
-          job.error = errorOf(err, state.roots);
+          const error = errorOf(err, state.roots);
+          job.error = uncertain ? { code: error.code, message: BROWSER_RECOVERY, restartRequired: true } : error;
         },
       )
       .finally(() => {
@@ -177,7 +189,7 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
     const { toolId = "", action = "" } = paramsOf(req);
     if (!isToolId(toolId)) throw notFound("That tool");
     if (!(TOOL_ACTIONS as readonly string[]).includes(action)) throw new ApiError(404, "NOT_FOUND", "There is no such route.");
-    if (toolId === "page-browser" && (usingBrowser() || browserUncertain)) throw toolConflict();
+    requireChangeAllowed(toolId);
     const busy = running(toolId);
     if (busy) {
       // A second click, or another window: the same job, not a second download.
@@ -185,7 +197,7 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
       throw toolConflict();
     }
     const tools = await toolsClient();
-    if (toolId === "page-browser" && (usingBrowser() || browserUncertain)) throw toolConflict();
+    requireChangeAllowed(toolId);
     const again = running(toolId); // another request may have started it while the helper started
     if (again) {
       if (again.job.action === action) return reply.status(202).send({ job: { ...again.job } });

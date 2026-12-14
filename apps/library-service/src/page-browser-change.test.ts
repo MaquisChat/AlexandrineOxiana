@@ -13,6 +13,7 @@ vi.mock("@ao/library", async original => ({
 
 const token = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const headers = { authorization: "Bearer " + token, origin: "tauri://localhost" };
+const recovery = "The app could not confirm whether the browser change finished. Quit and reopen the app, then check Optional tools.";
 const transport = vi.fn<typeof fetch>();
 const accepted = () => Response.json({ id: "w1" }, { status: 202 });
 const terminal = (status: string) => Response.json({ id: "w1", type: "tool.update", status });
@@ -59,7 +60,7 @@ async function update(tool = "page-browser") {
   return vi.waitFor(async () => {
     const { job } = (await service.app.inject({ url, headers })).json();
     expect(job.status).not.toBe("running");
-    return job.status;
+    return job;
   });
 }
 
@@ -71,6 +72,7 @@ it.each([
   ["lost poll body", accepted, brokenBody],
   ["empty poll", accepted, () => new Response("")],
   ["failed poll", accepted, () => new Response("", { status: 503 })],
+  ["poll with worker details", accepted, () => refused(503, "TOOL_UNAVAILABLE")],
   ["poll error claiming cancellation", accepted, () => refused(404, "CANCELLED")],
   ["another job", accepted, () => Response.json({ id: "w2", type: "tool.update", status: "done" })],
   ["another action", accepted, () => Response.json({ id: "w1", type: "tool.remove", status: "cancelled" })],
@@ -88,14 +90,20 @@ residency: { allowed: [device, removable, network] }
   });
   expect(project.statusCode, project.body).toBe(200);
   transport.mockResolvedValueOnce(submit()).mockResolvedValueOnce(poll?.() ?? terminal("done"));
-  const status = await update();
+  const job = await update();
   const save = await post("/projects/" + project.json().project.id + "/page-capture", { url: "https://example.invalid/" });
-  expect(save.json().error.code).toBe("CONFLICT");
   expect(save.statusCode).toBe(409);
-  expect((await post("/tools/page-browser/trial")).statusCode).toBe(409);
-  expect((await post("/tools/page-browser/remove")).statusCode).toBe(409);
+  const conflict = { code: "CONFLICT", message: recovery, reason: "browser-restart-required" };
+  expect.soft(save.json().error).toEqual(conflict);
+  for (const action of ["trial", "install", "update", "remove"]) {
+    const response = await post("/tools/page-browser/" + action);
+    expect(response.statusCode).toBe(409);
+    expect.soft(response.json().error).toEqual(conflict);
+  }
   expect(checkBrowserBeforeStart).not.toHaveBeenCalled();
-  expect(status).toBe("failed");
+  expect(job.status).toBe("failed");
+  expect(job.error).toMatchObject({ message: recovery, restartRequired: true });
+  if (_label === "poll with worker details") expect(job.error.code).toBe("TOOL_UNAVAILABLE");
   expect(transport).toHaveBeenCalledTimes(poll ? 2 : 1);
 });
 
@@ -109,14 +117,59 @@ it.each([
 ] as const)("allows another change after %s", async (_label, submit, status) => {
   transport.mockResolvedValueOnce(submit());
   if (submit === accepted) transport.mockResolvedValueOnce(terminal(status));
-  expect(await update()).toBe(status);
+  const job = await update();
+  expect(job.status).toBe(status);
+  expect(job.error?.message).not.toBe(recovery);
+  expect(job.error?.restartRequired).toBeUndefined();
   transport.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(terminal("done"));
-  expect(await update()).toBe("done");
+  expect((await update()).status).toBe("done");
 });
 
 it("does not block the browser after another tool loses contact", async () => {
   transport.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(brokenBody());
-  expect(await update("ffmpeg")).toBe("failed");
+  const job = await update("ffmpeg");
+  expect(job.status).toBe("failed");
+  expect(job.error.message).not.toBe(recovery);
+  expect(job.error.restartRequired).toBeUndefined();
   transport.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(terminal("done"));
-  expect(await update()).toBe("done");
+  expect((await update()).status).toBe("done");
+});
+
+it("requires a restart when a requested cancellation is followed by an unreadable poll", async () => {
+  let submit!: (result: Response) => void;
+  transport.mockReturnValueOnce(new Promise(resolve => { submit = resolve; }))
+    .mockResolvedValueOnce(terminal("running"))
+    .mockResolvedValueOnce(brokenBody());
+  const start = await post("/tools/page-browser/update");
+  const url = "/tools/jobs/" + start.json().job.jobId;
+  const cancel = await post(url + "/cancel");
+  expect(cancel.json().job.cancelRequested).toBe(true);
+  submit(accepted());
+  const job = await vi.waitFor(async () => {
+    const { job } = (await service.app.inject({ url, headers })).json();
+    expect(job.status).toBe("failed");
+    return job;
+  });
+  expect(job.cancelRequested).toBe(true);
+  expect(job.error).toEqual({ code: "FAILED", message: recovery, restartRequired: true });
+});
+
+it("keeps the ordinary wait message during a live change and reuses the job for a repeat click", async () => {
+  let finish!: (result: Response) => void;
+  transport.mockResolvedValueOnce(accepted()).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const first = await post("/tools/page-browser/update");
+  try {
+    expect(first.statusCode).toBe(202);
+    const again = await post("/tools/page-browser/update");
+    expect(again.json().job.jobId).toBe(first.json().job.jobId);
+    for (const action of ["trial", "install", "remove"]) {
+      const response = await post("/tools/page-browser/" + action);
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error).toEqual({ code: "CONFLICT", message: "This tool is being changed already. Wait until that has finished." });
+    }
+  } finally {
+    finish(terminal("done"));
+    const url = "/tools/jobs/" + first.json().job.jobId;
+    await vi.waitFor(async () => expect((await service.app.inject({ url, headers })).json().job.status).toBe("done"));
+  }
 });
