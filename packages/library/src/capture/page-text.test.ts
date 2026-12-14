@@ -517,11 +517,23 @@ parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "heap 
   });
 });
 
-describe("pageTextNeeded (Open point A, answer (a): web pages captured in the browser only)", () => {
+describe("pageTextNeeded for captured web pages", () => {
   const asset = (over: Partial<Asset>): Asset => ({ id: "01J0000000000000000000HTML", sourceId: "s", role: "original", kind: "html-snapshot", path: "p", encrypted: false, sha256: "0".repeat(64), bytes: 1, mime: "text/html", ...over }) as Asset;
   const sf = (type: string, captureMethod: string, assets: Asset[]): SourceFile => ({ source: { type, provenance: { captureMethod } }, assets }) as unknown as SourceFile;
   const html = asset({});
   const child = asset({ id: "01J00000000000000000000TXT", role: "derived", kind: "page-text", mime: "text/plain", derivation: { parents: [html.id], operation: "page-text", provider: "ao-library", ranAt: "local", params: {}, at: "2026-12-03T00:00:00.000Z", triggeredBy: "capture" } });
+
+  it("page_fetch needs a live original without a text child and keeps the social exclusions", () => {
+    const page = sf("webpage", "page_fetch", [html]);
+    expect(pageTextApplies(page)).toBe(true);
+    expect(pageTextNeeded(page)).toBe(html);
+    expect(pageTextNeeded(sf("webpage", "page_fetch", [html, child]))).toBeUndefined();
+    expect(pageTextNeeded(sf("webpage", "page_fetch", [asset({ kind: "page-pdf" })]))).toBeUndefined();
+    expect(pageTextNeeded(sf("webpage", "page_fetch", [asset({ status: "destroyed" })]))).toBeUndefined();
+    expect(pageTextNeeded(sf("social-post", "page_fetch", [html]))).toBeUndefined();
+    page.source.provenance.originalUrl = "https://www.instagram.com/p/Test/";
+    expect(pageTextNeeded(page)).toBeUndefined();
+  });
 
   it("the webpage's browser_capture html-snapshot original without a page-text child", () => {
     expect(pageTextNeeded(sf("webpage", "browser_capture", [asset({ id: "01J000000000000000000SHOT", kind: "screenshot" }), html]))).toBe(html);

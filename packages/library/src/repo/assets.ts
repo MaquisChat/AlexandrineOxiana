@@ -198,7 +198,8 @@ async function deriveAssets(
       // A press may have won, or the researcher may have changed the source type during extraction.
       const single = inputs.length === 1 ? inputs[0] : undefined;
       if (!page && single && "text" in single && single.kind === PAGE_TEXT_KIND && single.derivation.triggeredBy === "capture" &&
-          cur.source.provenance.captureMethod === "browser_capture" && (cur.source.type !== "webpage" || pageTextNeeded(cur)?.id !== single.derivation.parents[0])) throw new PageGone();
+          (cur.source.provenance.captureMethod === "browser_capture" || cur.source.provenance.captureMethod === "page_fetch") &&
+          (cur.source.type !== "webpage" || pageTextNeeded(cur)?.id !== single.derivation.parents[0])) throw new PageGone();
       if (internal.completesPendingProxy) {
         // Recorded once (R85 I2), and only if it satisfies the rule as it is now (R85 C1).
         if (!(cur.pendingProxies ?? []).some((j) => j.id === internal.completesPendingProxy && !j.failed)) throw new ProxyRecordRefusedError("ALREADY_RECORDED");

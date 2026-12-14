@@ -383,7 +383,7 @@ async function storeBrowserPage(
  * source stays without its text and the later press finds it by `pageTextNeeded`. Nothing of the page or of an error is
  * logged. `created` (the source as just created) lets the job take its place in the queue at once.
  */
-function startCaptureText(
+export function startCaptureText(
   repo: Repo, projectId: string, sourceId: string, strippedHtml: string, stop: AbortSignal,
   origin: { created: SourceFile } | { attached: Asset },
 ): void {
