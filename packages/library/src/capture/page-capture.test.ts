@@ -2,12 +2,14 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
-import { auditEvents, makeKit, makeProject, OPEN_GOV, type Kit } from "../export/test-kit.js";
+import { auditEvents, makeKit, makeProject, OPEN_GOV, PASS, walk, type Kit } from "../export/test-kit.js";
 import { AuditStore } from "../repo/audit-store.js";
+import { seams, SimulatedCrash } from "../repo/testing.js";
 import { readAssetText } from "../source-actions.js";
 import { PAGE_DECLARED } from "./browser-capture.js";
 import { capturePastedPage, NoPagePartsError, PagePlatformError } from "./page-capture.js";
 import type { FetchedPage } from "./page-fetch/fetch.js";
+import { addPageText } from "./page-text-backfill.js";
 import { pageTextIdle } from "./page-text.js";
 
 const url = "https://example.org/start?token=aB3dE5fG7hJ9kL1mN3pQ5rS7tU9";
@@ -185,4 +187,69 @@ it("bounds a title taken from a long redirect path", async () => {
   const result = await save(p.id, { finalUrl: "https://example.org/" + "a".repeat(800), title: "", png: tinyPng() });
   const sf = await kit.repo.getSource(p.id, result.sourceId);
   expect(sf.source.title.variants[0]!.value).toHaveLength(500);
+});
+
+it.each([
+  ["//reader:SecretPass@example.org/login", "//example.org/login"],
+  ["Error at /read;jsessionid=SecretPath", "Error at /read"],
+  ["example.org/read?access_token=SecretQuery", "example.org/read"],
+  ["Read /path?password=SecretQuery//more", "Read /path"],
+  ["Error at /assets//read;jsessionid=SecretPath", "Error at /assets//read"],
+  ["Error at https://example.org;jsessionid=SecretPath", "Error at https://example.org/"],
+  ["Report at /read?session=12&token=word&password=SecretQuery#SecretHash", "Report at /read?session=12&token=word"],
+  [`Notes at https://reader:SecretPass${"x".repeat(500)}@example.org/login`, "Notes at https://example.org/login"],
+])("keeps address secrets out of readable titles and paths after locking %#", async (title, expected) => {
+  const p = await makeProject(kit, gov, true);
+  const { sourceId } = await save(p.id, { title, html: `<title>${title}</title><p>Article body.</p>` });
+  await pageTextIdle(kit.repo);
+  const sf = await kit.repo.getSource(p.id, sourceId);
+  await kit.repo.lockProject(p.id);
+  expect.soft((await walk(kit.lib.root)).filter(path => /secret/i.test(path))).toEqual([]);
+  expect(sf.source.title.variants[0]!.value).toBe(expected);
+  expect(JSON.stringify(sf.fieldEvidence)).not.toContain("Secret");
+});
+
+it("cleans a declared creator before name parsing, and cleans site and date quotes without changing ordinary titles", async () => {
+  const p = await makeProject(kit, gov, true);
+  const title = "Why now? C# and F# in 2026; issue #3";
+  const { sourceId } = await save(p.id, { html: `<title>${title}</title>
+    <meta name="citation_author" content="By https://reader:SecretPass,${"x".repeat(2000)}@example.org/by">
+    <meta name="citation_publication_date" content="2019-03-04 /read;jsessionid=SecretDate">
+    <meta property="og:site_name" content="Site at //example.org/read?password=SecretSite">
+    <p>Article body.</p>` });
+  await pageTextIdle(kit.repo);
+  const sf = await kit.repo.getSource(p.id, sourceId);
+  await kit.repo.lockProject(p.id);
+  expect.soft((await walk(kit.lib.root)).filter(path => path.includes("Secret"))).toEqual([]);
+  const creators = [{ given: "By", family: "https://example.org/by", role: "author" }];
+  expect(sf.source.creators).toEqual(creators);
+  expect(sf.source.title.variants[0]!.value).toBe(title);
+  expect(sf.source.container?.variants[0]!.value).toBe("Site at //example.org/read");
+  expect(sf.fieldEvidence.map(e => [e.field, e.value, e.quote])).toEqual([
+    ["/title", title, title],
+    ["/creators", creators, "By https://example.org/by"],
+    ["/issued", "2019-03-04", "2019-03-04 /read"],
+    ["/container", "Site at //example.org/read", "Site at //example.org/read"],
+  ]);
+});
+
+it("backfilling text after a crash keeps only the original cleaned title evidence", async () => {
+  const p = await makeProject(kit, gov, true);
+  const title = "Error loading https://example.org/leaf;jsessionid=SecretFinal?password=SecretEnd#SecretHash";
+  seams.crashAt = "before-marker-delete";
+  try {
+    await expect(save(p.id, { title, html: `<title>${title}</title><p>Article body.</p>` })).rejects.toBeInstanceOf(SimulatedCrash);
+  } finally {
+    delete seams.crashAt;
+  }
+  await kit.reopen();
+  if (!kit.repo.isUnlocked(p.id)) await kit.repo.unlockProject(p.id, PASS);
+  const [id] = kit.repo.listSourceIds(p.id);
+  const before = await kit.repo.getSource(p.id, id!);
+  const clean = "Error loading https://example.org/leaf";
+  expect(before.fieldEvidence).toMatchObject([{ field: "/title", value: clean, quote: clean }]);
+  expect(await addPageText(kit.repo, p.id, id!)).toBe("added");
+  const after = await kit.repo.getSource(p.id, id!);
+  expect(after.fieldEvidence).toEqual(before.fieldEvidence);
+  expect(after.source.title).toEqual(before.source.title);
 });

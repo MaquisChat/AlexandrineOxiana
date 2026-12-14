@@ -38,7 +38,7 @@ export async function extractHtml(path: string): Promise<RawExtract> {
  * saved page's text is made in a worker, never on the service's main thread, R847). Also `site` (og:site_name, then
  * citation_publisher, then dc.publisher) and `declared`, read by the browser capture alone (the dispatcher drops both).
  */
-export function extractHtmlString(html: string, fileName: string, opts: { text?: boolean } = {}): RawExtract {
+export function extractHtmlString(html: string, fileName: string, opts: { text?: boolean; cleanMetadata?: (s: string) => string } = {}): RawExtract {
   const name = basename(fileName);
   // One linear pass over the first 512 KB: <meta>, <html lang>, the first complete <title>, <body>.
   const head = html.slice(0, MAX_METADATA_SCAN);
@@ -71,8 +71,12 @@ export function extractHtmlString(html: string, fileName: string, opts: { text?:
   const list = (...keys: string[]) => keys.map((k) => meta.get(k) ?? []).find((v) => v.length) ?? [];
 
   const out: RawExtract = {};
+  // A fetched page may echo an address. Clean the whole declaration before parsing
+  // (in particular, parseName can split or truncate credentials before their "@").
+  const metadata = (s?: string) => s && opts.cleanMetadata ? opts.cleanMetadata(s) : s;
   // R394 a: the meta title, else the <title>, whichever first looks like a title.
-  const metaTitle = first("citation_title", "dc.title", "dcterms.title", "og:title");
+  const metaTitle = metadata(first("citation_title", "dc.title", "dcterms.title", "og:title"));
+  docTitle = metadata(docTitle);
   const fromMeta = embeddedTitle(metaTitle, name);
   const title = fromMeta ?? embeddedTitle(docTitle || undefined, name);
   if (title) out.title = title;
@@ -84,6 +88,7 @@ export function extractHtmlString(html: string, fileName: string, opts: { text?:
   let names = list("citation_author");
   if (!names.length) names = list("dc.creator", "dcterms.creator");
   if (!names.length) names = list("author", "article:author").filter((n) => !/^https?:/iu.test(n));
+  if (opts.cleanMetadata) names = names.map(opts.cleanMetadata);
   const creators = names.map((n) => parseName(n));
   const cs = keepCreators(creators.filter((c): c is Creator => !!c)).slice(0, MAX_CREATORS);
   if (cs.length) {
@@ -91,14 +96,14 @@ export function extractHtmlString(html: string, fileName: string, opts: { text?:
     declared.creators = names;
   }
 
-  const rawIssued = first("citation_publication_date", "citation_date", "citation_online_date", "dc.date", "dcterms.issued", "article:published_time");
+  const rawIssued = metadata(first("citation_publication_date", "citation_date", "citation_online_date", "dc.date", "dcterms.issued", "article:published_time"));
   const issued = normalizeDate(rawIssued);
   if (issued) {
     out.issued = issued;
     declared.issued = rawIssued!;
   }
 
-  const site = first("og:site_name", "citation_publisher", "dc.publisher");
+  const site = metadata(first("og:site_name", "citation_publisher", "dc.publisher"));
   if (site) out.site = declared.site = site;
 
   const language = first("citation_language", "dc.language", "dcterms.language") ?? (lang ? clean(decodeEntities(lang)) : undefined);
