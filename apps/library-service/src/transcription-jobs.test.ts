@@ -53,6 +53,8 @@ interface StubWorker {
   postDelayMs: number;
   /** The progress each poll adds (default 0.25, up to 0.75; with a step set, up to 0.99). */
   progressStep?: number;
+  /** Encrypted projects request both texts in memory. Leave unset for the original file-writing stub. */
+  texts?: { "transcript.vtt": string; "segments.json": string };
   failWith?: { code: string; message: string; tool?: string };
   onPost?: (run: WorkerRun) => void;
   close(): Promise<void>;
@@ -98,6 +100,10 @@ async function stubWorker(): Promise<StubWorker> {
     if (w.failWith) return send(200, { id: run.id, status: "failed", error: w.failWith });
     if (!w.instant && (!released || run.polls < 3)) return send(200, { id: run.id, status: "running", progress: w.progressStep ? Math.min(0.99, run.polls * w.progressStep) : Math.min(0.75, run.polls * 0.25) });
     if (run.type === "audio.transcribe") {
+      if (w.texts) {
+        const meta = { model: run.params.model, detectedLanguages: ["en"], flaggedCount: 0 };
+        return send(200, { id: run.id, status: "done", progress: 1, result: { output: run.output, meta, texts: w.texts } });
+      }
       await mkdir(run.output, { recursive: true });
       await writeFile(join(run.output, "segments.json"), JSON.stringify([{ start: 0, end: 2, text: "Welcome.", lang: "en", flags: ["outside-speech"] }]));
       await writeFile(join(run.output, "transcript.vtt"), "WEBVTT\n\nNOTE flags: outside-speech\n\n00:00:00.000 --> 00:00:02.000\nWelcome.\n");
@@ -417,6 +423,98 @@ describe("fix round 1", () => {
     const unlock = async () => expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
     return { pid, sid, versions, unlock };
   }
+
+  it.each(["done", "failed"] as const)("encrypted re-transcription after lock and unlock (%s): keep the 48s pair and store a later cue only on success", async (status) => {
+    const { pid, sid, unlock } = await encryptedRun();
+    const w = worker!;
+    const source = `/projects/${pid}/sources/${sid}`;
+    const first = { start: 44, end: 48, text: "First.", lang: "en", flags: [] };
+    const late = { start: 75, end: 78, text: "Later.", lang: "en", flags: [] };
+    const short = {
+      "transcript.vtt": "WEBVTT\n\n00:00:44.000 --> 00:00:48.000\nFirst.\n",
+      "segments.json": JSON.stringify([first]),
+    };
+    const full = {
+      "transcript.vtt": short["transcript.vtt"] + "\n00:01:15.000 --> 00:01:18.000\nLater.\n",
+      "segments.json": JSON.stringify([first, late]),
+    };
+    const transcribe = async (model: string) => {
+      const r = await call({ method: "POST", url: `${source}/transcribe`, body: { model } });
+      expect(r.status, r.body).toBe(202);
+      return (r.json.job as TranscriptionJob).jobId;
+    };
+    const versions = async () => {
+      const r = await call({ url: `${source}/transcripts` });
+      expect(r.status, r.body).toBe(200);
+      return (r.json as TranscriptListResponse).versions;
+    };
+    const stores = async () => (await svc!.state.session!.repo.readAudit(pid, { limit: 1000 })).events.filter(
+      (e) => e.action === "store" && e.details?.op === "asset.derive",
+    );
+    const checkPair = async (pair: TranscriptListResponse["versions"], texts: typeof short, segments: TranscriptResponse["segments"]) => {
+      expect(pair.map((v) => v.format).sort()).toEqual(["json", "vtt"]);
+      for (const { id, format } of pair) {
+        const r = await call({ url: `${source}/transcripts/${id}` });
+        expect(r.status, r.body).toBe(200);
+        // Both views can use the JSON sibling for segments. Also check the actual stored WebVTT.
+        const text = format === "json" ? texts["segments.json"] : texts["transcript.vtt"];
+        expect(r.json).toMatchObject({ id, format, origin: "machine", timed: true, text, segments });
+      }
+    };
+
+    w.instant = true;
+    w.texts = short;
+    const initial = await transcribe("small");
+    await svc!.state.idle();
+    const original = await versions();
+    expect(await stateOf(pid, sid)).toMatchObject({ jobId: initial, status: "done" });
+    await checkPair(original, short, [first]);
+    expect(await stores()).toHaveLength(1);
+
+    w.instant = false;
+    const jobId = await transcribe("medium");
+    expect(jobId).not.toBe(initial);
+    const running = { jobId, projectId: pid, sourceId: sid, model: "medium", status: "running" };
+    const expectRunning = async (index: number) => {
+      await until(async () => w.runs.length > index && w.runs[index]!.polls > 0 && (await stateOf(pid, sid))?.status === "running");
+      expect(await stateOf(pid, sid)).toMatchObject(running);
+    };
+    await expectRunning(1);
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    await until(() => w.runs[1]!.cancelled);
+    expect((await call({ url: `${source}/transcription` })).status).toBe(423);
+    await unlock();
+    await expectRunning(2);
+    expect(await versions()).toEqual(original);
+
+    if (status === "done") w.texts = full;
+    else w.failWith = { code: "TOOL_NOT_INSTALLED", message: "Speech model: medium is not installed.", tool: "speech-medium" };
+    w.release();
+    await svc!.state.idle();
+    expect(w.runs.map((r) => [r.params.model, r.params.returnText, r.cancelled])).toEqual([
+      ["small", true, false], ["medium", true, true], ["medium", true, false],
+    ]);
+    const terminal = await stateOf(pid, sid);
+    expect(terminal).toMatchObject({ ...running, status });
+    const all = await versions();
+    expect(all.slice(0, 2)).toEqual(original);
+    await checkPair(original, short, [first]);
+    if (status === "failed") {
+      expect(terminal!.error).toMatchObject({ code: "TOOL_NOT_INSTALLED", reason: "speech-medium", message: expect.stringMatching(/not installed/) });
+      expect(terminal!.result).toBeUndefined();
+      expect(all).toEqual(original);
+      expect(await stores()).toHaveLength(1);
+    } else {
+      expect(terminal!.error).toBeUndefined();
+      expect(all).toHaveLength(4);
+      expect(new Set(all.map((v) => v.id)).size).toBe(4);
+      expect(new Set(all.map((v) => v.path)).size).toBe(4);
+      const newest = all.slice(2);
+      expect(terminal!.result?.files.slice().sort()).toEqual(newest.map((v) => v.path).sort());
+      await checkPair(newest, full, [first, late]);
+      expect(await stores()).toHaveLength(2);
+    }
+  });
 
   it("I2: a lock while the worker runs: cancelled as locked, nothing stored; at the unlock it runs once and one version is stored", async () => {
     const { pid, sid, versions, unlock } = await encryptedRun();
