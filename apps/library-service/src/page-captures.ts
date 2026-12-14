@@ -134,7 +134,7 @@ export class PageCaptures {
     const progress = (phase: PageCapturePhase) => {
       if (signal.aborted || !capture.live() || capture.phase === phase) return;
       if (phase === "saving") {
-        // Only storage is drained. A move must not dispose page text until a committed
+        // The route tracks preflights separately. A move must not dispose page text until a committed
         // save has finished rechecking the source and starting its background text work.
         void this.state.startWork("page-save", () => new Promise<void>((resolve) => { saved = resolve; }));
       }

@@ -383,6 +383,9 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
       const message = /^\/tools\//.test(url) ? MOVE_TOOLS_TEXT : /^\/(settings|secrets|extension)\//.test(url) || route === "PUT /find/screen" ? MOVE_DEVICE_TEXT : "The library is being moved. Try again when the move has finished.";
       return fail(reply, new ApiError(503, "MOVE_IN_PROGRESS", message));
     }
+    // Page capture tracks both permission checks and the save in the work registry.
+    // An accepted move can cancel a stalled browser check without waiting for its POST.
+    if (route === `POST ${PAGE_CAPTURE_ROUTE}`) return;
     inFlightMutating++;
     reply.raw.once("close", () => inFlightMutating--);
   });

@@ -62,6 +62,14 @@ function failure(error: unknown): PageCaptureResult {
 export function registerPageCapture(app: FastifyInstance, ctx: Ctx, browserBusy: () => boolean): void {
   const { state } = ctx;
   const workRoot = pageWorkRoot(state.deps.appConfigDir);
+  // Either permission check can append a refusal. The POST can end first, so keep
+  // the check in the work registry independently until its library work ends.
+  function trackPreflight(): () => void {
+    let finish!: () => void;
+    void state.startWork("page-preflight", () => new Promise<void>(resolve => { finish = resolve; }));
+    return finish;
+  }
+
   // Authenticate and check the lock before Fastify reads the body. A slow upload cannot follow a
   // project through a lock and unlock or cross into a replacement session with the same project id.
   const requests = new WeakMap<FastifyRequest, { session: Session; projectId: string; lock: AbortSignal }>();
@@ -100,16 +108,24 @@ export function registerPageCapture(app: FastifyInstance, ctx: Ctx, browserBusy:
     const { repo } = session;
     const started = await state.pageCaptures.beginPage(session, projectId, async signal => {
       // The reservation excludes a trial or tool change throughout both asynchronous checks.
-      await preflightPastedPage(repo, projectId, url, legalBasis);
+      const checked = trackPreflight();
+      try {
+        await preflightPastedPage(repo, projectId, url, legalBasis);
+      } finally {
+        checked();
+      }
       signal.throwIfAborted();
       if (browserBusy()) throw toolConflict();
       return managedBrowser();
     }, async (found, stop, saving) => {
+      const checked = trackPreflight();
       try {
         return await capturePastedPage(repo, projectId, url, {
           stop,
           ...(legalBasis !== undefined ? { legalBasis } : {}),
           async fetch(signal) {
+            // The library has finished its own preflight. Never drain the browser.
+            checked();
             const page = await fetchPage(url, { found, workRoot, allowLoopback: false, stop: signal });
             saving();
             return page;
@@ -117,6 +133,8 @@ export function registerPageCapture(app: FastifyInstance, ctx: Ctx, browserBusy:
         });
       } catch (error) {
         return failure(error);
+      } finally {
+        checked(); // Also release on a refusal or cancellation before fetch.
       }
     });
     reply.status(202);
