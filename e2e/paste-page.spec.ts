@@ -188,7 +188,7 @@ test("opt in, save the article, open its picture and PDF and find it by a body w
 });
 
 test("a short 403 page is saved with the status and a link to the browser extension", async ({ app, page, site }) => {
-  const { panel, address, save } = await openCapture(app, page, "on");
+  const { projectId, panel, address, save } = await openCapture(app, page, "on");
   await address.fill(site.consent);
   await save.click();
   await expectSavedParts(panel, [
@@ -197,6 +197,19 @@ test("a short 403 page is saved with the status and a link to the browser extens
   const extension = panel.getByRole("link", { name: "use the browser extension", exact: true });
   await expect(extension).toBeVisible();
   await expect(extension).toHaveAttribute("href", "/settings/extension");
+
+  const list = await sources(app, projectId);
+  expect(list.total).toBe(1);
+  expect(list.items).toHaveLength(1);
+  const sourceId = list.items[0]!.id;
+  // Text extraction commits separately after the saved result appears.
+  await expect.poll(async () => {
+    const record = await app.api<SourceFile>("GET", `/projects/${projectId}/sources/${sourceId}`);
+    expect(record.status).toBe(200);
+    return record.body.assets.map(({ kind, role, encrypted, derivation }) => ({
+      kind, role, encrypted, method: derivation?.params.method,
+    }));
+  }).toContainEqual({ kind: "page-text", role: "derived", encrypted: true, method: "whole-page" });
 });
 
 test("Stop while the page is still loading leaves no source", async ({ app, page, site }) => {
