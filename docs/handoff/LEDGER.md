@@ -4722,4 +4722,16 @@ Task 6 is implemented, reviewed and pushed at `065c893b` on `held/p2s3-page-rout
 
 Task 6 is the last completed task before the next coordinator. Start Task 7 from `065c893b` with the separate offer `fa2ee6a6`. Use R1060 and R1068 wording and remove the temporary trial while retaining shared errors, browser conflict checks and uninterrupted reservation. Task 8 uses a test-only bridge with loopback confined to the fixture. Managed installation, Mac verification and a numbered build remain open.
 
-Next ruling R1071. Next list number FR-902.
+## R1071 — Stage 3 Task 7 UI verification (14 December 2026 UTC)
+
+The reviewed Task 7 join is pushed to `held/p2s3-page-ui` at `84e20c1a`, with the remote head verified. It starts from the published Task 6 head `065c893b` and includes the separate browser offer `fa2ee6a6`. It joins address entry and outcomes under R1060, R1068 and R1069, managed browser offer and progress, and source and PDF links. The fixed-page trial is retired from the service, UI and CI. Licence checks remain in place. The internal `runTrial` has no service route. Retain shared errors, browser conflict checks and uninterrupted reservation.
+
+The join includes review fixes for certificate explanations, stale install and restart guidance, lock races, cross-project access and multiple pasted lines forming one address. Sensitive changes passed second looks. When a capture start receives neither a reply nor confirming status, Save stays disabled to avoid submitting the capture twice.
+
+The coordinator passed 1,021 distinct checks across integration, with 907 tests across 22 Vitest files and 114 desktop tests. The final focused passes included 61 PastePage and 12 CapturePage tests. Workspace typecheck across nine packages, both UI lint checks and the diff check passed. CI #502 started and is pending. CI #500 and #501 were pending at this checkpoint. Real browser, managed installation and Mac verification for this path are pending. R915 requires full verification before a numbered build request. [CI #502](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49413150189)
+
+Two review findings remain open. FR-902 records deliberate clearing of an unsent page address or legal basis on library state changes or stream loss, including unrelated imports. FR-903 records a synthetic observation that an existing social capture draft survived a replacement library with the same project ID. External submission remains unverified. Investigate FR-903 before a build. [Final review list](../review/final-review/final-review-list.md#fr-902--a-library-change-can-clear-an-unsent-page-address-and-legal-basis)
+
+After reconciling CI #500, #501 and #502, start Task 8 from `84e20c1a` with a synthetic browser scenario through a test-only bridge. Confine loopback to the fixture and use synthetic data. Rehearse owner checks under R898 before publication. Earlier owner decisions, physical checks and approvals remain open. FR-900 and connected private browsing await the owner's decisions.
+
+Next ruling R1072. Next list number FR-904.

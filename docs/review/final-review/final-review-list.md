@@ -1101,3 +1101,11 @@ Once the owner chooses this fix (R1029), refresh the version list when the first
 ### FR-901 — The saved-pages button can be absent when the count read times out
 
 Minor scale limit recorded on 12 December 2026 UTC (R1044). In a synthetic probe, delaying the eligible-page count to 21 seconds exceeded the R602 20-second side-read timeout. The saved-pages button can then be absent even when eligible pages exist. This button is the only way to start the job. With 100 small real records on warm local storage, the count took 37–67 ms in a plain project and 71–84 ms in an unlocked encrypted project. Slow media and larger projects remain untested. A future fix should bound count reads and preserve the existing timeouts. [R1044](../../handoff/LEDGER.md#r1044--stage-2-task-4-ordinary-saved-pages-pass-local-acceptance-12-december-2026-utc)
+
+### FR-902 — A library change can clear an unsent page address and legal basis
+
+Minor inconvenience, open, 14 December 2026 UTC. A Task 7 probe confirmed that any `library.state` event can clear the unsent address or legal basis, including an unrelated import finishing. Loss of the event stream also clears the draft. The app clears this draft deliberately because the same event can indicate a lock and carrying the draft forward could reuse stale details. [R1071](../../handoff/LEDGER.md#r1071--stage-3-task-7-ui-verification-14-december-2026-utc)
+
+### FR-903 — A social capture draft can survive replacement of the library
+
+Open, 14 December 2026 UTC. In a synthetic MSW probe of the existing non-page Capture flow, unsent social links and legal-basis details remained when a replacement library used the same project ID. External submission remains unverified. Investigate before a build. [R1071](../../handoff/LEDGER.md#r1071--stage-3-task-7-ui-verification-14-december-2026-utc)
