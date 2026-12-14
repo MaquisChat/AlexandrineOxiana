@@ -151,7 +151,7 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
   // A lock applies to this entire session, even when the request reporting it is no longer current.
   const session = useRef<AbortController | undefined>(undefined);
   const read = useRef<{ again: boolean } | undefined>(undefined);
-  const attempt = useRef(0);
+  const attempt = useRef<{ previous?: string; observed?: string } | undefined>(undefined);
   const expected = useRef<string | undefined>(undefined);
 
   function show(next: View) {
@@ -210,6 +210,11 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
         // A confirmed run can be stopped even if the start response never arrives.
         const same = known?.captureId === running.captureId;
         show({ running: same && known.phase === "saving" ? known : running, stopping: same && stopping });
+      } else if (!expected.current && last && last.captureId === attempt.current?.observed &&
+          (starting || error === PAGE_READ_TEXT.unknown)) {
+        // The whole run fit between reads. Only the service's matching result can answer for it.
+        attempt.current = undefined;
+        show({ last });
       } else if (starting) {
         show({ starting });
       } else if (expected.current && last?.captureId !== expected.current) {
@@ -241,8 +246,16 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
     const state = current.current;
     if (!progress || progress.projectId !== projectId || state.locked) return;
     if (!state.running) {
-      // A new or unusually fast job must first be confirmed by the current session.
-      if (state.last?.captureId !== progress.captureId) void refresh();
+      // A progress id seen after Save is a candidate, never proof. Ignore a replay of the
+      // preceding result, and check again even if an earlier read already saw this id.
+      const pending = attempt.current;
+      if (pending && !expected.current && (state.starting || state.error === PAGE_READ_TEXT.unknown) &&
+          progress.captureId !== pending.previous) {
+        pending.observed ??= progress.captureId;
+        void refresh();
+      } else if (state.last?.captureId !== progress.captureId) {
+        void refresh();
+      }
       return;
     }
     if (state.running.captureId !== progress.captureId) return;
@@ -269,19 +282,20 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
     const state = current.current;
     if (!session.current || !allowed || state.locked || state.reading || state.readError || state.starting || state.running || restartRequired) return;
     const { signal } = session.current;
-    const number = ++attempt.current;
+    const submitted = { previous: state.last?.captureId };
+    attempt.current = submitted;
     focusBeforeAction();
     expected.current = undefined;
     show({ starting: true });
     try {
       const { captureId } = await api.start(body, signal);
-      if (signal.aborted || number !== attempt.current || !current.current.starting) return;
+      if (signal.aborted || submitted !== attempt.current || !current.current.starting) return;
       expected.current = captureId;
       show({ reading: true });
       // Catch even a finished event lost before the POST returned.
       void refresh();
     } catch (err) {
-      if (signal.aborted || locked(err) || number !== attempt.current || !current.current.starting) return;
+      if (signal.aborted || locked(err) || submitted !== attempt.current || !current.current.starting) return;
       const reading = !!read.current;
       if (err instanceof ApiClientError && err.code === "TOOL_NOT_INSTALLED" && err.reason === "page-browser") {
         setOffer(n => n + 1);
