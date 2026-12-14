@@ -89,7 +89,7 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
     return [...jobs.values()].find((e) => e.job.toolId === toolId && e.job.status === "running");
   }
 
-  // An unconfirmed cancellation may still be swapping files in the worker. Keep the browser
+  // A change whose outcome was lost may still be swapping files in the worker. Keep the browser
   // out of use until this service and its worker stop, even if the job leaves the recent list.
   let browserUncertain = false;
   const changingBrowser = () => browserUncertain || !!running("page-browser");
@@ -116,9 +116,11 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
     jobs.set(job.jobId, entry);
     prune();
     publish(job);
+    let workerPending: boolean | undefined;
     void tools
       .run(action, toolId, {
         signal: entry.ac.signal,
+        ...(toolId === "page-browser" ? { onPending: (pending: boolean) => { workerPending = pending; } } : {}),
         onProgress: (p) => {
           if (entry.ac.signal.aborted) return;
           if (job.status !== "running" || p <= job.progress) return;
@@ -135,13 +137,15 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
           if (action !== "remove") retryWaitingWork(toolId);
         },
         (err: unknown) => {
-          // Cancelled only when the worker says it stopped (nothing half-installed).
-          if (err instanceof WorkerJobError && err.code === "CANCELLED") {
+          // A failed HTTP request can carry a job error code, even CANCELLED. Only a matching
+          // terminal reply or an explicit refusal clears a pending submission.
+          const uncertain = workerPending ?? (!(err instanceof WorkerJobError) || err.code === "CANCEL_UNCONFIRMED");
+          if (toolId === "page-browser" && uncertain) {
+            browserUncertain = true;
+          } else if (err instanceof WorkerJobError && err.code === "CANCELLED") {
             job.status = "cancelled";
             return;
           }
-          if (toolId === "page-browser" && (err instanceof WorkerUnavailableError ||
-              (err instanceof WorkerJobError && err.code === "CANCEL_UNCONFIRMED"))) browserUncertain = true;
           job.status = "failed";
           job.error = errorOf(err, state.roots);
         },
