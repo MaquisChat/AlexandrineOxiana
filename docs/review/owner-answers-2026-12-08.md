@@ -112,3 +112,15 @@ The owner approved this sentence when the app cannot confirm whether a browser i
 > The app could not confirm whether the browser change finished. Quit and reopen the app, then check Optional tools.
 
 This state requires restarting the app. Use the ordinary waiting message for operations known to be running. [R1069](../handoff/LEDGER.md#r1069--browser-change-outcome-wording-approved-14-december-2026-utc)
+
+## G. Supplement — 14 December 2026 UTC
+
+R1075 records the owner's decision on FR-906 and FR-907.
+
+**Prompt**
+
+> I reproduced two problems in tests. An open transcript can keep showing an old list of speech models. The drive preview can also say “medium” is missing when it can’t reach the folder. This may explain your message. Which fixes should I make?
+
+**Chosen answer**
+
+> Fix both. Refresh the model list and show “The download folder is unavailable. Reconnect the drive or choose another folder.” when confirmed. (Recommended)
