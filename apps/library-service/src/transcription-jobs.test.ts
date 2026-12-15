@@ -1,17 +1,19 @@
 /**
  * Task 62: transcription as a job (R99, R142, R106) and N-5 (a close stops the rerun of interrupted
- * jobs), against the real worker client and a stand-in media worker over HTTP.
+ * jobs), against the real worker client and, except for the catalogue check, a stand-in media worker over HTTP.
  */
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { WorkerClient, WorkerUnavailableError, deviceDeps, type Deps, type WorkerToolsClient } from "@ao/library";
-import type { TranscriptListResponse, TranscriptionJob, TranscriptResponse } from "@ao/shared";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { WorkerClient, WorkerUnavailableError, devWorkerPython, deviceDeps, type Deps, type WorkerToolsClient } from "@ao/library";
+import type { ToolsResponse, TranscriptListResponse, TranscriptionJob, TranscriptResponse } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
-import { workerClientFor } from "./state.js";
+import { defaultWorkerProvider, workerClientFor } from "./state.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -309,6 +311,119 @@ describe("transcription as a job (Task 62)", () => {
     expect((await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: { model: "medium" } })).status).toBe(202);
     await until(async () => (await stateOf(pid, sid))?.status === "failed");
     expect((await stateOf(pid, sid))!.error).toEqual({ code: "TOOL_NOT_INSTALLED", message: expect.stringMatching(/not installed/), reason: "speech-medium" });
+  });
+
+  it.runIf(process.platform !== "win32" && existsSync(devWorkerPython()))("real catalogue: missing medium at first use and after a lock, then recovery with both transcripts intact", async () => {
+    // The long-lived worker checks the catalogue. Each transcription starts a fresh one-job worker.
+    // Both see the same disposable model tree, with the e2e fake faster-whisper for recognition.
+    onTestFinished(() => void vi.unstubAllEnvs());
+    const models = join(tmp, "models");
+    const medium = join(models, "models--Systran--faster-whisper-medium");
+    // /tools also probes unrelated binaries. Use the same overrides as the e2e harness.
+    for (const key of Object.keys(process.env)) if (key.toUpperCase().startsWith("AO_")) vi.stubEnv(key, undefined);
+    const fixtures = fileURLToPath(new URL("../../../packages/library/tests/fixtures/", import.meta.url));
+    vi.stubEnv("AO_WORKER_BIN", join(fixtures, "fake-speech", "ao-worker"));
+    vi.stubEnv("AO_YTDLP_BIN", join(fixtures, "fake-tools", "yt-dlp"));
+    vi.stubEnv("AO_GALLERYDL_BIN", join(fixtures, "fake-tools", "gallery-dl"));
+    vi.stubEnv("AO_MODELS_DIR", models);
+    vi.stubEnv("AO_TOOLS_DIR", join(tmp, "tools"));
+    vi.stubEnv("AO_FAKE_SPEECH_CONTROL", tmp);
+    await start({ worker: defaultWorkerProvider(), autoStartWorker: false });
+    const { pid } = await library(true);
+    const sid = await audioSource(pid);
+    const source = `/projects/${pid}/sources/${sid}`;
+    const transcribe = () => call({ method: "POST", url: `${source}/transcribe`, body: { model: "medium" } });
+    const catalogue = async () => {
+      const r = await call({ url: "/tools" });
+      expect(r.status, r.body).toBe(200);
+      return (r.json as ToolsResponse).tools.find((t) => t.id === "speech-medium");
+    };
+    const saved = async () => {
+      const list = await call({ url: `${source}/transcripts` });
+      expect(list.status, list.body).toBe(200);
+      return Promise.all((list.json as TranscriptListResponse).versions.map(async ({ id, format, path }) => {
+        const r = await call({ url: `${source}/transcripts/${id}` });
+        expect(r.status, r.body).toBe(200);
+        expect(r.json).toMatchObject({ id, format, origin: "machine", timed: true });
+        return { id, format, path, text: (r.json as TranscriptResponse).text };
+      }));
+    };
+    const first = { start: 44, end: 48, text: "The first bell rings." };
+    const later = { start: 71, end: 75, text: "The second bell rings." };
+    const timings = ["00:00:44.000 --> 00:00:48.000", "00:01:11.000 --> 00:01:15.000"];
+    const checkPair = (pair: Awaited<ReturnType<typeof saved>>, job: TranscriptionJob | null, cues: typeof first[]) => {
+      expect(pair.map((v) => v.format).sort()).toEqual(["json", "vtt"]);
+      expect(job?.result?.files.slice().sort()).toEqual(pair.map((v) => v.path).sort());
+      // The service can take segments from a sibling. Check each asset's own stored text.
+      for (const { format, text } of pair) {
+        if (format === "json") {
+          expect(JSON.parse(text)).toMatchObject(cues);
+        } else {
+          const blocks = text.replaceAll("\r\n", "\n").trimEnd().split("\n\n")
+            .filter((block) => !/^NOTE flags: [^\n]*$/.test(block));
+          expect(blocks).toEqual(["WEBVTT", ...cues.map((cue, i) => `${timings[i]}\n${cue.text}`)]);
+        }
+      }
+    };
+    const missing = { code: "TOOL_NOT_INSTALLED", reason: "speech-medium" };
+    expect(await catalogue()).toMatchObject({ installed: false });
+    expect(await transcribe()).toMatchObject({ status: 409, json: { error: missing } });
+    expect(await stateOf(pid, sid)).toBeNull();
+
+    const snapshot = join(medium, "snapshots", "synthetic");
+    await mkdir(join(medium, "refs"), { recursive: true });
+    await mkdir(snapshot, { recursive: true });
+    await writeFile(join(medium, "refs", "main"), "synthetic");
+    for (const name of ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]) await writeFile(join(snapshot, name), "fake");
+    expect(await catalogue()).toMatchObject({ installed: true, usable: true, managed: true });
+    await writeFile(join(tmp, "speech-48"), "");
+    const initial = await transcribe();
+    expect(initial.status, initial.body).toBe(202);
+    await svc!.state.idle();
+    const done = await stateOf(pid, sid);
+    expect(done).toMatchObject({ jobId: initial.json.job.jobId, status: "done", model: "medium" });
+    const original = await saved();
+    checkPair(original, done, [first]);
+
+    await writeFile(join(tmp, "hold-speech"), "");
+    await writeFile(join(tmp, "speech-75"), "");
+    const retry = await transcribe();
+    expect(retry.status, retry.body).toBe(202);
+    const { jobId } = retry.json.job as TranscriptionJob;
+    await until(async () => (await readdir(tmp)).some((name) => name.startsWith("held-speech-")) && (await stateOf(pid, sid))?.status === "running");
+    expect(await stateOf(pid, sid)).toMatchObject({ jobId, status: "running" });
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    await rename(join(tmp, "hold-speech"), join(tmp, "released"));
+    // The accepted job outlives the installation the service checked at submission.
+    await rename(medium, join(tmp, "removed"));
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    await svc!.state.idle();
+    const failed = await stateOf(pid, sid);
+    expect(failed).toMatchObject({ jobId, model: "medium", status: "failed", error: missing });
+    expect(failed!.result).toBeUndefined();
+    // A fresh request checks the model again even before the caller refreshes its tools list.
+    expect(await transcribe()).toMatchObject({ status: 409, json: { error: missing } });
+    expect(await stateOf(pid, sid)).toEqual(failed);
+    const unchanged = await saved();
+    expect(unchanged).toHaveLength(2);
+    expect(unchanged).toEqual(expect.arrayContaining(original));
+    expect(await catalogue()).toMatchObject({ installed: false });
+
+    await rename(join(tmp, "removed"), medium);
+    expect(await catalogue()).toMatchObject({ installed: true, usable: true });
+    const recovered = await transcribe();
+    expect(recovered.status, recovered.body).toBe(202);
+    expect(recovered.json.job.jobId).not.toBe(jobId);
+    await svc!.state.idle();
+    const terminal = await stateOf(pid, sid);
+    expect(terminal).toMatchObject({ jobId: recovered.json.job.jobId, status: "done", model: "medium" });
+    const all = await saved();
+    expect(all).toHaveLength(4);
+    expect(new Set(all.map((v) => v.id)).size).toBe(4);
+    expect(new Set(all.map((v) => v.path)).size).toBe(4);
+    expect(all).toEqual(expect.arrayContaining(original));
+    const newest = all.filter((v) => !original.some((old) => old.id === v.id));
+    checkPair(newest, terminal, [first, later]);
   });
 
   it("a lock before the run starts cancels it as locked (R142); it runs once at the unlock", async () => {

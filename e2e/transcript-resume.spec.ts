@@ -2,29 +2,10 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { TranscriptListResponse, TranscriptResponse, TranscriptionJobResponse, TranscriptVersionSummary } from "../packages/shared/src/api/transcripts.js";
 import { expect, libraryWithProject, test } from "./fixtures.js";
+import { silentWav } from "./silent-wav.js";
 
 test.use({ fakeControl: true });
 test.skip(({ browserName }) => browserName !== "chromium", "This synthetic lock and resume check runs in Chromium.");
-
-// 90 seconds of silence, mono 16-bit PCM. Only the speech recogniser supplies words.
-function silentWav() {
-  const rate = 16000;
-  const bytes = rate * 2 * 90;
-  const wav = Buffer.alloc(44 + bytes);
-  wav.write("RIFF", 0);
-  wav.writeUInt32LE(36 + bytes, 4);
-  wav.write("WAVEfmt ", 8);
-  wav.writeUInt32LE(16, 16);
-  wav.writeUInt16LE(1, 20);
-  wav.writeUInt16LE(1, 22);
-  wav.writeUInt32LE(rate, 24);
-  wav.writeUInt32LE(rate * 2, 28);
-  wav.writeUInt16LE(2, 32);
-  wav.writeUInt16LE(16, 34);
-  wav.write("data", 36);
-  wav.writeUInt32LE(bytes, 40);
-  return wav;
-}
 
 test("a transcription resumed on unlock shows its later cue automatically and keeps the earlier version", async ({ page, app }) => {
   const fakes = app.fakes;
@@ -34,7 +15,7 @@ test("a transcription resumed on unlock shows its later cue automatically and ke
   await fakes.installSpeechModel("tiny");
   const { projectId } = await libraryWithProject(app, page, { library: "Speech study", project, passphrase });
   const wav = join(app.root, "recording.wav");
-  await writeFile(wav, silentWav());
+  await writeFile(wav, silentWav(90));
   await page.getByRole("button", { name: "Attach files…" }).click();
   await page.getByRole("textbox", { name: "File paths, one per line" }).fill(wav);
   await page.getByRole("button", { name: "Attach", exact: true }).click();
