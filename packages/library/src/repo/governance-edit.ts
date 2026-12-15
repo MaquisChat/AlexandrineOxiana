@@ -186,17 +186,19 @@ function checkApprovalState(core: RepoCore, st: ProjectState, locks: number | un
   }
 }
 
-/** A link can point to a file editable outside Governance, even when its bytes match the approval. */
+/** A symlink can point to a file editable outside Governance, even when its bytes match the approval. */
 async function readApprovalRules(core: RepoCore, st: ProjectState): Promise<Buffer> {
   const path = core.abs(`${st.rel}/governance.yaml`);
   try {
     const seen = await lstat(path, { bigint: true });
     if (!seen.isFile()) throw new GovernanceConflictError();
+    const sameFile = (current: typeof seen) => current.isFile() && current.dev === seen.dev && current.ino === seen.ino;
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      const opened = await file.stat({ bigint: true });
-      if (!opened.isFile() || opened.dev !== seen.dev || opened.ino !== seen.ino) throw new GovernanceConflictError();
-      return await file.readFile();
+      if (!sameFile(await file.stat({ bigint: true }))) throw new GovernanceConflictError();
+      const raw = await file.readFile();
+      if (!sameFile(await lstat(path, { bigint: true }))) throw new GovernanceConflictError();
+      return raw;
     } finally {
       await file.close();
     }

@@ -1,4 +1,4 @@
-import { copyFile, readFile, rename, symlink, writeFile } from "node:fs/promises";
+import { copyFile, open, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Project } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -131,6 +131,27 @@ describe("evidence for Instagram picture comments", () => {
       baseSha256: edit.sha256, pictureComments: { action: "carry" },
     })).rejects.toBeInstanceOf(GovernanceConflictError);
     expect(await readFile(file(p, "saved-rules.yaml"), "utf8")).toBe(ON);
+  });
+
+  it("rejects a different regular file substituted during the final rules read", async () => {
+    const { p } = await grant();
+    const path = file(p, "governance.yaml");
+    const probe = await open(path, "r");
+    const proto = Object.getPrototypeOf(probe) as { readFile(): Promise<Buffer> };
+    await probe.close();
+    const read = proto.readFile;
+    let rulesReads = 0;
+    vi.spyOn(proto, "readFile").mockImplementation(async function (this: typeof proto, ...args) {
+      const raw = await read.apply(this, args);
+      if (raw.toString("utf8") === ON && ++rulesReads === 2) {
+        await rename(path, path + ".saved");
+        await writeFile(path, OPEN_GOV);
+      }
+      return raw;
+    });
+    const result = await approved(p);
+    expect(await readFile(path, "utf8")).toBe(OPEN_GOV);
+    expect(result).toBe(false);
   });
 
   it("rejects a carry from a directly edited file even back to the formerly approved bytes", async () => {
