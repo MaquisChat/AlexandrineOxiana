@@ -123,6 +123,8 @@ const describe = (v: unknown) => JSON.stringify(v);
 export interface GovernanceSettingsProps {
   api: GovernanceApi;
   projectId: string;
+  /** The route is still waiting for the open library to identify itself. */
+  libraryIdentityPending?: boolean | undefined;
   /**
    * Why these rules cannot be changed now (a locked project, a read-only library), in plain words;
    * the rules are then shown but every control is off, with this reason.
@@ -156,7 +158,7 @@ export function GovernanceSettings(props: GovernanceSettingsProps) {
   return <ProjectRules key={props.projectId} {...props} />;
 }
 
-function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
+function ProjectRules({ api, projectId, libraryIdentityPending = false, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
   const [saved, setSaved] = useState<Revision | null>(null);
   // Keep this edit apart from both the ordinary draft and its list of reasons. Unticking
   // discards it without round-tripping the original bytes through the YAML writer.
@@ -256,6 +258,15 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
     void load();
   }, [load]);
 
+  // Rules read before the library identified itself may belong to another library with the
+  // same project id and YAML. Recheck approval once, preserving any ordinary draft as on unlock.
+  const [needsIdentityCheck, setNeedsIdentityCheck] = useState(libraryIdentityPending);
+  useLayoutEffect(() => {
+    if (!needsIdentityCheck || libraryIdentityPending || !saved || refreshing || busy || pending) return;
+    setNeedsIdentityCheck(false);
+    if (saved.pictureCommentsApproved !== undefined) void load(text !== saved.yaml ? saved : undefined);
+  }, [needsIdentityCheck, libraryIdentityPending, saved, refreshing, busy, pending, load, text]);
+
   const lastAccess = useRef(access);
   // Leave the editor or lose access while hashing: stop dispatch and ignore late answers.
   useLayoutEffect(() => () => {
@@ -308,6 +319,8 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
   const unavailable = blocked || refreshing || busy || status?.kind === "recheck";
   const editingDisabled = unavailable || !!picture;
   const verified = saved?.readable === true && saved.pictureCommentsApproved === true && savedCfg?.consent?.instagramPictureComments === true;
+  // Never turn a carry into an ordinary save while waiting for proof.
+  const waitForApproval = needsIdentityCheck && saved?.pictureCommentsApproved !== undefined && savedCfg?.consent?.instagramPictureComments === true;
   // R1060: only a new opt-in needs the project list to tell us whether to show the copy notice.
   const waitForEncryption = typeof encrypted !== "boolean" && !savedCfg?.captureMethods?.includes("page_fetch");
   const pageOptInPending = waitForEncryption && cfg?.captureMethods?.includes("page_fetch");
@@ -371,7 +384,7 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
 
   /** A save in flight: one request per action, however fast the clicks or key repeats (R113). */
   const save = async (extraReason?: string) => {
-    if (!saved || saving.current || unavailable || pageOptInPending || (picture && !picture.approval)) return;
+    if (!saved || saving.current || unavailable || waitForApproval || pageOptInPending || (picture && !picture.approval)) return;
     const yaml = picture?.yaml ?? text;
     // As with profile changes, a save from the raw editor can precede its delayed parse.
     let submitted: Config | null;
@@ -475,11 +488,11 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
   const staged = !!picture?.approval;
   // While typing, keep showing the last parsed value like the other cards, but do not
   // allow toggling based on it. Save always decides carry from the submitted bytes.
-  const checked = !projectLocked && !refreshing && status?.kind !== "recheck" &&
+  const checked = !needsIdentityCheck && !projectLocked && !refreshing && status?.kind !== "recheck" &&
     (staged || (verified && cfg?.consent?.instagramPictureComments === true));
   const requested = savedCfg?.consent?.instagramPictureComments;
   const canEnable = saved.pictureCommentsApproved === false && savedCfg && (requested === undefined || requested === false) && text === saved.yaml;
-  const pictureDisabled = unavailable || !!pending || !cfg || text !== parseText || saved.readable !== true || (!checked && !canEnable);
+  const pictureDisabled = needsIdentityCheck || unavailable || !!pending || !cfg || text !== parseText || saved.readable !== true || (!checked && !canEnable);
   const togglePicture = (on: boolean) => {
     if (pictureDisabled) return;
     setStatus(null);
@@ -680,7 +693,7 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
       <BackUpNow api={api} projectId={projectId} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
 
       <div className="ao-actions">
-        <button type="button" onClick={() => void save()} disabled={unavailable || (!staged && (text === saved.yaml || off)) || pageOptInPending}>
+        <button type="button" onClick={() => void save()} disabled={unavailable || waitForApproval || (!staged && (text === saved.yaml || off)) || pageOptInPending}>
           Save changes
         </button>
         <button type="button" aria-expanded={rawOpen} aria-controls={`${rawId}-raw`} onClick={() => setRawOpen((o) => !o)}>
