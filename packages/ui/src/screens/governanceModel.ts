@@ -4,7 +4,7 @@
  * authority and reports violations on save), which direction is "looser" for each control, and
  * edits to the YAML text that keep its comments.
  */
-import { isMap, parseDocument, type Document } from "yaml";
+import { isMap, isScalar, parseDocument, type Document } from "yaml";
 import { captureBasis } from "@ao/core/blank";
 import { effectivePolicy } from "@ao/core/governance/merge";
 import { ACQUIRE_METHODS, CAPTURE_METHODS, DEFAULT_GOVERNANCE, PartialGovernanceSchema } from "@ao/core/governance/schema";
@@ -335,6 +335,41 @@ export function removeIn(text: string, path: string): string {
 /** Sets `path` to `value` in the YAML text, keeping comments and layout elsewhere. */
 export function setIn(text: string, path: string, value: unknown): string {
   return setManyIn(text, [[path, value]]);
+}
+
+/** Off means absent for older readers. Return null if the permission cannot be edited independently. */
+export function editPictureComments(text: string, enabled: boolean): string | null {
+  try {
+    if (new TextEncoder().encode(text).length > GOVERNANCE_MAX_BYTES) return null;
+    const doc = parseDocument(text, { uniqueKeys: true });
+    if (doc.errors.length || (doc.contents && !isMap(doc.contents))) return null;
+    doc.toJS({ maxAliasCount: MAX_ALIASES });
+    const consent = doc.get("consent", true);
+    if (!isMap(consent) && (consent !== undefined || doc.has("consent"))) return null;
+    // Anchored maps may be shared. Alias and merge keys can hide the permission from direct lookup.
+    for (const map of [doc.contents, consent]) {
+      if (map?.anchor || map?.items.some(({ key }) => !isScalar(key) || typeof key.value !== "string" || key.value === "<<")) return null;
+    }
+
+    const field = "instagramPictureComments";
+    const pair = consent?.items.find(({ key }) => isScalar(key) && key.value === field);
+    if (consent && pair) {
+      const { key, value } = pair;
+      if (!isScalar(key) || key.anchor || !isScalar(value) || value.anchor || typeof value.value !== "boolean") return null;
+      if (enabled) value.value = true; // Keep the scalar's inline comment.
+      else {
+        const notes = [key.commentBefore, key.comment, value.commentBefore, value.comment, consent.comment];
+        consent.comment = notes.filter(Boolean).join("\n");
+        consent.delete(field);
+      }
+    } else if (enabled) doc.setIn(["consent", field], true);
+    else return text;
+
+    const result = String(doc);
+    return readConfig(result).consent.instagramPictureComments === (enabled ? true : undefined) ? result : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Appends an exception (spec 6.2: a recorded justification for loosening a profile requirement). */
