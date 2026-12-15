@@ -56,6 +56,8 @@ export interface GovernanceFile extends GovernanceReadability {
   violations: Violation[];
   /** FR-808: the project's time zone (null: none set), in which the protocol's dates are read; absent from an older service. */
   timeZone?: string | null;
+  /** Effective repository approval. An older service omits this field, so approval is off. */
+  pictureCommentsApproved?: boolean;
 }
 
 /** The answer to a save; its readability is that of the text just saved (R379 FR-A18). */
@@ -63,7 +65,11 @@ export interface GovernanceSaved extends GovernanceReadability {
   violations: Violation[];
   loosened: string[];
   sha256: string;
+  /** Effective repository approval of the saved rules. An older service omits this field. */
+  pictureCommentsApproved?: boolean;
 }
+
+export type PictureCommentsEdit = { action: "enable"; reason: string; by: string } | { action: "carry" };
 
 export interface ProtocolDocument {
   name: string;
@@ -265,6 +271,25 @@ export interface ProjectSummary {
 
 const p = (projectId: string) => `/projects/${encodeURIComponent(projectId)}`;
 
+function withPictureCommentsStatus<T extends { pictureCommentsApproved?: boolean }>(response: T): T {
+  const status = response?.pictureCommentsApproved;
+  if (status === undefined || typeof status === "boolean") return response;
+  const safe = { ...response };
+  delete safe.pictureCommentsApproved;
+  return safe;
+}
+
+const pictureCommentsConflict = () => new ApiClientError(409, { code: "CONFLICT", message: "The rules could not be saved." });
+
+async function submittedRulesSha256(yaml: string): Promise<string> {
+  try {
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(yaml));
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  } catch {
+    throw pictureCommentsConflict();
+  }
+}
+
 export function governanceApi(client: ApiClient) {
   const r = client.request;
   return {
@@ -272,10 +297,32 @@ export function governanceApi(client: ApiClient) {
     /** Whether the open library may be changed here (its mode), for screens that say so before a change is refused. */
     libraryMode: async () => (await r<{ current?: { mode?: string } }>("GET", "/libraries")).current?.mode,
 
-    getGovernance: (projectId: string, o: { signal?: AbortSignal } = {}) => r<GovernanceFile>("GET", `${p(projectId)}/governance`, o),
+    getGovernance: (projectId: string, o: { signal?: AbortSignal } = {}) =>
+      r<GovernanceFile>("GET", `${p(projectId)}/governance`, o).then(withPictureCommentsStatus),
     /** Always sends the version the edit was made from (R99). */
-    putGovernance: (projectId: string, yaml: string, baseSha256: string, reason?: string) =>
-      r<GovernanceSaved>("PUT", `${p(projectId)}/governance`, { body: { yaml, baseSha256, ...(reason ? { reason } : {}) } }),
+    putGovernance: (projectId: string, yaml: string, baseSha256: string, reason?: string, pictureComments?: PictureCommentsEdit) => {
+      const path = `${p(projectId)}/governance`;
+      const body = { yaml, baseSha256, ...(reason ? { reason } : {}) };
+      if (pictureComments === undefined) return r<GovernanceSaved>("PUT", path, { body }).then(withPictureCommentsStatus);
+
+      let approval: PictureCommentsEdit;
+      switch (pictureComments?.action) {
+        case "enable":
+          if (reason !== undefined) return Promise.reject(pictureCommentsConflict());
+          approval = { action: "enable", reason: pictureComments.reason, by: pictureComments.by };
+          break;
+        case "carry":
+          approval = { action: "carry" };
+          break;
+        default:
+          return Promise.reject(pictureCommentsConflict());
+      }
+      return submittedRulesSha256(yaml).then(async (sha256) => {
+        const saved = await r<GovernanceSaved>("PUT", path, { body: { ...body, pictureComments: approval } });
+        if (saved?.pictureCommentsApproved !== true || saved.sha256 !== sha256 || saved.readable !== true) throw pictureCommentsConflict();
+        return saved;
+      });
+    },
 
     protocolDocuments: (projectId: string) => r<{ documents: ProtocolDocument[] }>("GET", `${p(projectId)}/protocol/documents`),
     /** One result per file (R117 I6) and the documents now held. */
