@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LOCATION_NEEDS_ENCRYPTION, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, evaluate, type PolicyRequest } from "./engine.js";
+import { LOCATION_NEEDS_ENCRYPTION, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, evaluate, instagramPictureCommentsAllowed, type PolicyRequest } from "./engine.js";
 import { ACQUIRE_METHODS, parseGovernance, type GovernanceConfig } from "./schema.js";
 
 const cfg = (yaml = ""): GovernanceConfig => parseGovernance(yaml);
@@ -12,6 +12,24 @@ const req = (r: Partial<PolicyRequest> & Pick<PolicyRequest, "action">): PolicyR
 });
 const denyReason = (d: ReturnType<typeof evaluate>) => (d.result === "deny" ? d.reason : `not a deny: ${d.result}`);
 const conditions = (d: ReturnType<typeof evaluate>) => (d.result === "allow_with_conditions" ? d.conditions : []);
+
+describe("instagramPictureCommentsAllowed", () => {
+  it("requires an explicit request even with verified approval and a matching exception", () => {
+    const project = "profiles: [gdpr]\nexceptions:\n  - { control: consent.instagramPictureComments, value: true, reason: approved, by: pi, at: 2026-01-01T09:30:00Z }\n";
+    expect(instagramPictureCommentsAllowed(cfg(), false)).toBe(false);
+    expect(instagramPictureCommentsAllowed(cfg(project), true)).toBe(false);
+    expect(instagramPictureCommentsAllowed(cfg(project + "consent: { instagramPictureComments: false }"), true)).toBe(false);
+    const requested = cfg(project + "consent: { instagramPictureComments: true }");
+    expect(instagramPictureCommentsAllowed(requested, false)).toBe(false);
+    expect(instagramPictureCommentsAllowed(requested, true)).toBe(true);
+  });
+  it("requires a verified boolean true from outside the rules", () => {
+    const requested = cfg("consent: { instagramPictureComments: true }");
+    for (const unverified of [undefined, null, "true", 1, {}]) {
+      expect(instagramPictureCommentsAllowed(requested, unverified as boolean)).toBe(false);
+    }
+  });
+});
 
 describe("capture", () => {
   const cap = (method: string, platform?: string) =>

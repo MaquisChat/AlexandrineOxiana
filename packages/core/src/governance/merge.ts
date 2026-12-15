@@ -64,6 +64,7 @@ function leaves(o: unknown, prefix = ""): Array<[string, unknown]> {
 }
 
 const time = (s: unknown): number => (typeof s === "string" ? Date.parse(s) : Number.NaN);
+const PICTURE_COMMENTS = "consent.instagramPictureComments";
 
 /**
  * Strictest of (actual, required) for one control, and whether `actual` was looser.
@@ -122,7 +123,15 @@ export function applyMinimum(
   const loosened: string[] = [];
   const required: Record<string, unknown> = {};
   for (const [path, req] of leaves(minimum)) {
-    const r = tighten(path, getPath(cfg, path), req, exceptionFor(path));
+    const actual = getPath(cfg, path);
+    let r;
+    if (path === PICTURE_COMMENTS) {
+      // Only a project can request this permission. A minimum may restrict it and no exception may waive that.
+      if (actual !== true || req !== false) continue;
+      r = { value: false, loosened: true };
+    } else {
+      r = tighten(path, actual, req, exceptionFor(path));
+    }
     setPath(value, path, r.value);
     if (r.loosened) {
       loosened.push(path);
@@ -205,9 +214,9 @@ export function effectivePolicy(cfg: GovernanceConfig): EffectivePolicy {
 
 /**
  * Controls left out of the generic comparison: descriptive lists (adding to them never loosens
- * anything) and controls with their own rule below (platforms, approvedFrom, default legal bases).
+ * anything) and controls with their own rule below.
  */
-const NOT_PERMISSIONS = new Set(["dmp.formats", "protocol.populations", "protocol.languages", "protocol.platforms", "protocol.approvedFrom", "consent.defaultLegalBasis"]);
+const NOT_PERMISSIONS = new Set(["dmp.formats", "protocol.populations", "protocol.languages", "protocol.platforms", "protocol.approvedFrom", "consent.defaultLegalBasis", PICTURE_COMMENTS]);
 
 /**
  * The controls where `after` is looser than `before` (a governance edit, Task 30): their effective
@@ -230,6 +239,8 @@ export function loosenedControls(before: GovernanceConfig, after: GovernanceConf
   const eb = effectivePolicy(before).policy;
   const ea = effectivePolicy(after).policy;
   const out = new Set(applyMinimum(strip(ea) as unknown as GovernanceConfig, strip(eb) as PartialGovernance).loosened);
+  // An explicit opt-in needs a reason even when a profile currently restricts it.
+  if (before.consent.instagramPictureComments !== true && after.consent.instagramPictureComments === true) out.add(PICTURE_COMMENTS);
   for (const path of DATE_PATHS) {
     if (getPath(eb, path) != null && getPath(ea, path) == null) out.add(path);
   }

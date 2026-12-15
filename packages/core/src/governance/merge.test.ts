@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { effectivePolicy, loosenedControls } from "./merge.js";
+import { applyMinimum, effectivePolicy, loosenedControls } from "./merge.js";
 import { parseGovernance, parseGovernanceWithWarnings, GovernanceParseError, ACQUIRE_METHODS, DEFAULT_GOVERNANCE, PUBLIC_METADATA_SERVICES } from "./schema.js";
 
 const cfg = (yaml: string) => parseGovernance(yaml);
@@ -45,6 +45,48 @@ describe("parseGovernance", () => {
   });
   it("rejects capture methods outside the provenance enum", () => {
     expect(() => cfg("captureMethods: [carrier_pigeon]")).toThrow(/captureMethods/);
+  });
+});
+
+describe("consent.instagramPictureComments", () => {
+  const control = "consent.instagramPictureComments";
+  it("leaves the request absent by default and accepts only booleans in project rules", () => {
+    expect(DEFAULT_GOVERNANCE.consent).not.toHaveProperty("instagramPictureComments");
+    expect(cfg("").consent).not.toHaveProperty("instagramPictureComments");
+    expect(cfg("consent: { requireStatus: false }").consent).not.toHaveProperty("instagramPictureComments");
+    expect(cfg("consent: { instagramPictureComments: false }").consent.instagramPictureComments).toBe(false);
+    expect(cfg("consent: { instagramPictureComments: true }").consent.instagramPictureComments).toBe(true);
+    expect(() => cfg("consent: { instagramPictureComments: true, verifiedApproval: true }")).toThrow(/consent\.verifiedApproval/);
+  });
+  it.each(['"true"', '"false"', "1", "0", "null"])("rejects %s as a non-boolean request", (value) => {
+    expect(() => cfg("consent: { instagramPictureComments: " + value + " }")).toThrow(/consent\.instagramPictureComments: Expected boolean/);
+  });
+  it("a minimum cannot supply a request, even with an exception", () => {
+    const base = cfg(exc(control, "true"));
+    for (const project of [base, { ...base, consent: { ...base.consent, instagramPictureComments: false } }]) {
+      for (const instagramPictureComments of [true, false]) {
+        const r = applyMinimum(project, { consent: { instagramPictureComments } }, () => base.exceptions[0]);
+        expect(r.value).toStrictEqual(project);
+        expect(r.loosened).toEqual([]);
+      }
+    }
+  });
+  it("a false minimum restricts a request even with an exception for true", () => {
+    const project = cfg(exc(control, "true"));
+    project.consent = { ...project.consent, instagramPictureComments: true };
+    const r = applyMinimum(project, { consent: { instagramPictureComments: false } }, () => project.exceptions[0]);
+    expect(r.value.consent.instagramPictureComments).toBe(false);
+    expect(r.loosened).toEqual([control]);
+    expect(r.required).toEqual({ [control]: false });
+    expect(project.consent.instagramPictureComments).toBe(true);
+  });
+  it("leaves unrelated profile minimums and exceptions in force", () => {
+    const p = "profiles: [gdpr]\naudit: { enabled: false }\n" + exc("audit.enabled", "false");
+    const { policy, violations } = effectivePolicy(cfg(p + "consent: { requireLegalBasis: false, instagramPictureComments: true }"));
+    expect(policy.audit.enabled).toBe(false);
+    expect(policy.consent.requireLegalBasis).toBe(true);
+    expect(policy.consent.instagramPictureComments).toBe(true);
+    expect(violations.map((v) => v.control)).toEqual(["consent.requireLegalBasis"]);
   });
 });
 

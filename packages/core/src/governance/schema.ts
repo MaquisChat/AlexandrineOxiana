@@ -141,6 +141,7 @@ export const PartialGovernanceSchema = z
     consent: section({
       requireStatus: z.boolean(),
       requireLegalBasis: z.boolean(),
+      instagramPictureComments: z.boolean(),
       /** Legal basis recorded by default per data category, e.g. `social-media: public task (Art. 6(1)(e))`. */
       defaultLegalBasis: z.record(z.string().min(1), z.string().trim().min(1)),
     }),
@@ -189,7 +190,13 @@ export interface GovernanceConfig {
     pseudonymizeFileNames: boolean;
     deidentifiedExportsOnly: boolean;
   };
-  consent: { requireStatus: boolean; requireLegalBasis: boolean; defaultLegalBasis: Record<string, string> };
+  consent: {
+    requireStatus: boolean;
+    requireLegalBasis: boolean;
+    /** A request only. Approval must be verified separately for these project rules. */
+    instagramPictureComments?: boolean;
+    defaultLegalBasis: Record<string, string>;
+  };
   retention: { rawDataDestroyAfter: string | null };
   audit: { enabled: boolean };
   encryption: { atRest: (typeof ENCRYPTION_LEVELS)[number] };

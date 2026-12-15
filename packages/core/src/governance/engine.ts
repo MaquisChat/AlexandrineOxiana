@@ -453,6 +453,11 @@ function run(cfg: GovernanceConfig, req: PolicyRequest): PolicyDecision {
   }
 }
 
+/** The repository verifies the recorded approval for this project and rules version outside the YAML. */
+export function instagramPictureCommentsAllowed(config: GovernanceConfig, verifiedApproval: boolean): boolean {
+  return verifiedApproval === true && effectivePolicy(config).policy.consent.instagramPictureComments === true;
+}
+
 /** The governance checkpoint: never throws, and any failure to decide is a deny. */
 export function evaluate(cfg: GovernanceConfig, req: PolicyRequest): PolicyDecision {
   try {

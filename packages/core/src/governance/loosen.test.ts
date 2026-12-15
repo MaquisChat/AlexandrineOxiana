@@ -5,6 +5,17 @@ import { parseGovernance } from "./schema.js";
 const g = (yaml: string) => parseGovernance(yaml);
 
 describe("loosenedControls", () => {
+  it("only enabling Instagram picture comments loosens, whether previously absent or false", () => {
+    const profiles = "profiles: [irb, gdpr, hipaa, dmp]\n";
+    const absent = g(profiles);
+    const off = g(profiles + "consent: { instagramPictureComments: false }");
+    const on = g(profiles + "consent: { instagramPictureComments: true }");
+    for (const before of [absent, off, on]) {
+      expect(loosenedControls(before, on)).toEqual(before === on ? [] : ["consent.instagramPictureComments"]);
+      expect(loosenedControls(before, off)).toEqual([]);
+      expect(loosenedControls(before, absent)).toEqual([]);
+    }
+  });
   it("reports nothing for the same or a stricter config", () => {
     expect(loosenedControls(g(""), g(""))).toEqual([]);
     expect(loosenedControls(g("sharing: { locationMetadata: coarsen }"), g("sharing: { locationMetadata: strip }"))).toEqual([]);
