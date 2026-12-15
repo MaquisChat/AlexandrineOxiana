@@ -2,6 +2,7 @@
 import errno
 import hashlib
 import io
+import os
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
@@ -38,6 +39,8 @@ WRITE_FAILED = ("TOOL_WRITE_FAILED", "the tool could not be written to the tools
     ("no-device", errno.ENODEV, UNAVAILABLE),
     ("detached", errno.ENXIO, UNAVAILABLE),
     ("read-only", errno.EROFS, UNAVAILABLE),
+    ("external-access", errno.EACCES, UNAVAILABLE),
+    ("private-access", errno.EACCES, WRITE_FAILED),
     ("disk-full", errno.ENOSPC, LOW_SPACE),
     ("quota", errno.EDQUOT, LOW_SPACE),
     ("generic-io", errno.EIO, WRITE_FAILED),
@@ -89,11 +92,26 @@ def test_large_v3_install_admission(setup, monkeypatch, fault, error, expected):
             raise OSError(error, "private volume")
         return SimpleNamespace(free=private_free)
 
-    monkeypatch.setattr(download_storage.ArtifactDirectory, "volume_space", space)
     monkeypatch.setattr(shutil, "disk_usage", local_space)
-    with monkeypatch.context() as identity:
+    with monkeypatch.context() as admission:
+        if error == errno.EACCES:
+            target = (models if fault == "external-access" else private).stat()
+            access = os.access
+
+            def lose_access(path, mode, *, dir_fd=None, **kwargs):
+                nonlocal checks
+                if dir_fd is not None and os.path.samestat(os.fstat(dir_fd), target):
+                    assert (path, mode) == (".", os.W_OK | os.X_OK)
+                    checks += 1
+                    if checks == fail_at:
+                        return False
+                return access(path, mode, dir_fd=dir_fd, **kwargs)
+
+            admission.setattr(os, "access", lose_access)
+        else:
+            admission.setattr(download_storage.ArtifactDirectory, "volume_space", space)
         if fault == "wrong-volume":
-            identity.setattr(download_storage, "_volume_uuid", lambda fd: "34" * 16)
+            admission.setattr(download_storage, "_volume_uuid", lambda fd: "34" * 16)
         assert models.is_dir()
         entry = catalogue_entry()
         assert entry["available"] == (fault != "wrong-volume")
@@ -107,6 +125,7 @@ def test_large_v3_install_admission(setup, monkeypatch, fault, error, expected):
     assert (failure.value.code, failure.value.message) == expected
 
     # Restore identity and exactly enough space on the same fixture.
+    monkeypatch.setattr(download_storage.ArtifactDirectory, "volume_space", space)
     external_free = private_free = needed
     error = None
     assert catalogue_entry()["available"]

@@ -60,7 +60,7 @@ def download_inputs(
     try:
         external_device, external_free = store.volume_space()
     except OSError as error:
-        if error.errno in (errno.ESTALE, errno.ENODEV, errno.ENXIO, errno.EROFS):
+        if error.errno in (errno.ESTALE, errno.ENODEV, errno.ENXIO, errno.EROFS, errno.EACCES):
             raise JobError("TOOL_UNAVAILABLE", DOWNLOAD_FOLDER_UNAVAILABLE) from error
         raise
     # On one volume the anonymous source files and all new generations coexist.
