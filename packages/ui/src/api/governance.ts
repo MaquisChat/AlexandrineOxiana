@@ -304,8 +304,9 @@ export function governanceApi(client: ApiClient) {
 
     getGovernance: async (projectId: string, o: { signal?: AbortSignal } = {}) => {
       const file = await r<GovernanceFile>("GET", `${p(projectId)}/governance`, o);
-      // An approval for different bytes cannot serve as the base for any edit.
-      if (file?.pictureCommentsApproved === true && (typeof file.yaml !== "string" || file.sha256 !== await rulesSha256(file.yaml, "GET"))) {
+      // An enable also needs the exact base. Unreadable rules may have placeholder text for repair.
+      const verifyRevision = file?.pictureCommentsApproved === true || (file?.pictureCommentsApproved === false && file.readable === true);
+      if (verifyRevision && (typeof file.yaml !== "string" || file.sha256 !== await rulesSha256(file.yaml, "GET"))) {
         throw new PictureCommentsConflict("GET");
       }
       return withPictureCommentsStatus(file);
