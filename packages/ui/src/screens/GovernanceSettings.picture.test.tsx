@@ -92,7 +92,7 @@ describe("Governance approval for Instagram picture comments", () => {
   });
 
   it.each([undefined, "false", "true", null])("disables an old or malformed approval status %j", async (status) => {
-    const { box } = await open({ ...file(base, false), pictureCommentsApproved: status as boolean });
+    const { box } = await open({ ...file(base, false), pictureCommentsApproved: status as unknown as boolean });
     expect(box.checked).toBe(false);
     expect(box.disabled).toBe(true);
   });

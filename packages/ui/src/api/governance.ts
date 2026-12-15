@@ -271,22 +271,27 @@ export interface ProjectSummary {
 
 const p = (projectId: string) => `/projects/${encodeURIComponent(projectId)}`;
 
-function withPictureCommentsStatus<T extends { pictureCommentsApproved?: boolean }>(response: T): T {
+function withPictureCommentsStatus<T extends GovernanceFile | GovernanceSaved>(response: T): T {
   const status = response?.pictureCommentsApproved;
-  if (status === undefined || typeof status === "boolean") return response;
+  if (status === undefined || status === false || (status === true && response.readable === true)) return response;
   const safe = { ...response };
   delete safe.pictureCommentsApproved;
   return safe;
 }
 
-const pictureCommentsConflict = () => new ApiClientError(409, { code: "CONFLICT", message: "The rules could not be saved." });
+/** An unverifiable reply may follow a commit. The screen must reread before another edit. */
+export class PictureCommentsConflict extends ApiClientError {
+  constructor(method: "GET" | "PUT" = "PUT") {
+    super(409, { code: "CONFLICT", message: method === "GET" ? "The rules could not be loaded." : "The rules could not be saved." });
+  }
+}
 
-async function submittedRulesSha256(yaml: string): Promise<string> {
+async function rulesSha256(yaml: string, method: "GET" | "PUT"): Promise<string> {
   try {
     const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(yaml));
     return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
   } catch {
-    throw pictureCommentsConflict();
+    throw new PictureCommentsConflict(method);
   }
 }
 
@@ -297,31 +302,46 @@ export function governanceApi(client: ApiClient) {
     /** Whether the open library may be changed here (its mode), for screens that say so before a change is refused. */
     libraryMode: async () => (await r<{ current?: { mode?: string } }>("GET", "/libraries")).current?.mode,
 
-    getGovernance: (projectId: string, o: { signal?: AbortSignal } = {}) =>
-      r<GovernanceFile>("GET", `${p(projectId)}/governance`, o).then(withPictureCommentsStatus),
+    getGovernance: async (projectId: string, o: { signal?: AbortSignal } = {}) => {
+      const file = await r<GovernanceFile>("GET", `${p(projectId)}/governance`, o);
+      // An approval for different bytes cannot serve as the base for any edit.
+      if (file?.pictureCommentsApproved === true && (typeof file.yaml !== "string" || file.sha256 !== await rulesSha256(file.yaml, "GET"))) {
+        throw new PictureCommentsConflict("GET");
+      }
+      return withPictureCommentsStatus(file);
+    },
     /** Always sends the version the edit was made from (R99). */
-    putGovernance: (projectId: string, yaml: string, baseSha256: string, reason?: string, pictureComments?: PictureCommentsEdit) => {
+    putGovernance: async (projectId: string, yaml: string, baseSha256: string, reason?: string, pictureComments?: PictureCommentsEdit, signal?: AbortSignal) => {
       const path = `${p(projectId)}/governance`;
       const body = { yaml, baseSha256, ...(reason ? { reason } : {}) };
-      if (pictureComments === undefined) return r<GovernanceSaved>("PUT", path, { body }).then(withPictureCommentsStatus);
+      if (pictureComments === undefined) {
+        const saved = await r<GovernanceSaved>("PUT", path, { body });
+        // Ordinary writes clear approval. Older services omit the field and don't require Web Crypto.
+        if (saved?.pictureCommentsApproved === true ||
+          (saved?.pictureCommentsApproved !== undefined && saved.sha256 !== await rulesSha256(yaml, "PUT"))) {
+          throw new PictureCommentsConflict();
+        }
+        return withPictureCommentsStatus(saved);
+      }
 
       let approval: PictureCommentsEdit;
       switch (pictureComments?.action) {
         case "enable":
-          if (reason !== undefined) return Promise.reject(pictureCommentsConflict());
+          if (reason !== undefined) throw new PictureCommentsConflict();
           approval = { action: "enable", reason: pictureComments.reason, by: pictureComments.by };
           break;
         case "carry":
           approval = { action: "carry" };
           break;
         default:
-          return Promise.reject(pictureCommentsConflict());
+          throw new PictureCommentsConflict();
       }
-      return submittedRulesSha256(yaml).then(async (sha256) => {
-        const saved = await r<GovernanceSaved>("PUT", path, { body: { ...body, pictureComments: approval } });
-        if (saved?.pictureCommentsApproved !== true || saved.sha256 !== sha256 || saved.readable !== true) throw pictureCommentsConflict();
-        return saved;
-      });
+      const sha256 = await rulesSha256(yaml, "PUT");
+      // The project may have locked or the editor closed while hashing.
+      signal?.throwIfAborted();
+      const saved = await r<GovernanceSaved>("PUT", path, { body: { ...body, pictureComments: approval } });
+      if (saved?.pictureCommentsApproved !== true || saved.sha256 !== sha256 || saved.readable !== true) throw new PictureCommentsConflict();
+      return saved;
     },
 
     protocolDocuments: (projectId: string) => r<{ documents: ProtocolDocument[] }>("GET", `${p(projectId)}/protocol/documents`),

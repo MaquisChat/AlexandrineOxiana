@@ -1,7 +1,7 @@
 import { createHash, webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClientError, createClient } from "./client";
-import { governanceApi } from "./governance";
+import { governanceApi, PictureCommentsConflict } from "./governance";
 
 const baseUrl = "http://127.0.0.1:4317";
 const token = "t".repeat(40);
@@ -50,6 +50,29 @@ it("ignores a malformed GET status even with raw true in the rules", async () =>
   await expect(api.getGovernance(projectId)).resolves.toEqual(file);
 });
 
+it.each([
+  ["a stale version", { ...file, sha256: baseSha256 }],
+  ["no version", { ...file, sha256: undefined }],
+  ["missing rules", { ...file, yaml: undefined }],
+] as const)("refuses a GET claiming approval with %s", async (_, rules) => {
+  const { api } = setup({ ...rules, pictureCommentsApproved: true });
+  await expect(api.getGovernance(projectId)).rejects.toMatchObject({ ...conflict, message: "The rules could not be loaded." });
+});
+
+it.each([
+  ["unreadable rules", { ...file, readable: false }],
+  ["a malformed readability status", { ...file, readable: "false" }],
+] as const)("does not trust GET approval with %s", async (_, rules) => {
+  const { api } = setup({ ...rules, pictureCommentsApproved: true });
+  await expect(api.getGovernance(projectId)).resolves.toEqual(rules);
+});
+
+it("refuses a GET claiming approval when hashing is unavailable", async () => {
+  vi.stubGlobal("crypto", undefined);
+  const { api } = setup({ ...file, pictureCommentsApproved: true });
+  await expect(api.getGovernance(projectId)).rejects.toMatchObject({ ...conflict, message: "The rules could not be loaded." });
+});
+
 it.each([undefined, "", "Generic test reason"])("preserves the ordinary PUT shape with reason %s", async (reason) => {
   const { api, fetch } = setup(saved);
   vi.stubGlobal("crypto", undefined);
@@ -66,6 +89,17 @@ it("keeps false on an ordinary PUT and ignores a malformed approval status", asy
   await expect(api.putGovernance(projectId, yaml, baseSha256)).resolves.toEqual(answer);
   const { api: malformed } = setup({ ...saved, pictureCommentsApproved: 1 });
   await expect(malformed.putGovernance(projectId, yaml, baseSha256)).resolves.toEqual(saved);
+});
+
+it.each([
+  ["unsolicited approval", { ...saved, pictureCommentsApproved: true }],
+  ["a stale version", { ...saved, pictureCommentsApproved: false, sha256: baseSha256 }],
+  ["no version", { ...saved, pictureCommentsApproved: false, sha256: undefined }],
+] as const)("rejects an ordinary PUT returning %s", async (_, answer) => {
+  const { api } = setup(answer);
+  const denied = api.putGovernance(projectId, yaml, baseSha256);
+  await expect(denied).rejects.toMatchObject(conflict);
+  await expect(denied).rejects.toBeInstanceOf(PictureCommentsConflict);
 });
 
 it.each([enable, carry])("sends only the fields for explicit $action and accepts the matching approval", async (pictureComments) => {
@@ -102,6 +136,15 @@ it.each([enable, carry])("fails an explicit $action before dispatch if exact-byt
   vi.stubGlobal("crypto", undefined);
   const { api, fetch } = setup({ ...saved, pictureCommentsApproved: true });
   await expect(api.putGovernance(projectId, yaml, baseSha256, undefined, action)).rejects.toMatchObject(conflict);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([enable, carry])("does not dispatch $action cancelled while hashing the rules", async (action) => {
+  const { api, fetch } = setup({ ...saved, pictureCommentsApproved: true });
+  const controller = new AbortController();
+  const pending = api.putGovernance(projectId, yaml, baseSha256, undefined, action, controller.signal);
+  controller.abort();
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   expect(fetch).not.toHaveBeenCalled();
 });
 
