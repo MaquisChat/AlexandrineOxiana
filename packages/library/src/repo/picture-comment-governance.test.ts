@@ -23,6 +23,26 @@ afterEach(async () => {
 });
 
 describe("Instagram picture comments in project rules", () => {
+  it("uses the governance text supplied before creation waits in the write queue", async () => {
+    const input = { name: "Study", governanceYaml: OFF, encryption: { enabled: false } };
+    const creating = kit.repo.createProject(input);
+    input.governanceYaml = ON;
+    const { project } = await creating;
+    expect(await kit.repo.getGovernanceText(project.id)).toBe(OFF);
+  });
+
+  it("writes the exact text checked at creation even if a second read would enable comments", async () => {
+    let reads = 0;
+    const { project } = await kit.repo.createProject({
+      name: "Study",
+      encryption: { enabled: false },
+      get governanceYaml() {
+        return ++reads === 1 ? OFF : ON;
+      },
+    });
+    expect(await kit.repo.getGovernanceText(project.id)).toBe(OFF);
+  });
+
   it.each([false, true])("audits a refusal to start enabled (encrypted: %s)", async (encrypted) => {
     const name = "Study";
     await expect(makeProject(kit, ON, encrypted, name)).rejects.toThrow(new GovernanceViolationError(NEEDS_REASON));
@@ -105,12 +125,29 @@ describe("Instagram picture comments in project rules", () => {
     expect(await kit.repo.getGovernanceText(p.id)).toBe(OPEN_GOV);
   });
 
-  it("refuses a stale edit even with a reason", async () => {
+  it("audits the original reason even if a second read would supply different text", async () => {
+    const p = await makeProject(kit, OFF);
+    const { sha256 } = await kit.repo.getGovernance(p.id);
+    let reads = 0;
+    await kit.repo.setGovernance(p.id, ON, {
+      baseSha256: sha256,
+      get reason() {
+        return ++reads === 1 ? REASON : "Replacement";
+      },
+    });
+    const edits = (await auditEvents(kit, p)).filter((e) => e.details?.op === "project.governance");
+    expect(edits).toMatchObject([{ details: { reason: REASON } }]);
+  });
+
+  it("refuses a stale edit even if the caller replaces its version after submission", async () => {
     const p = await makeProject(kit);
     const { sha256 } = await kit.repo.getGovernance(p.id);
-    await kit.repo.setGovernance(p.id, OFF, { baseSha256: sha256 });
+    const current = await kit.repo.setGovernance(p.id, OFF, { baseSha256: sha256 });
     const events = await auditEvents(kit, p);
-    await expect(kit.repo.setGovernance(p.id, ON, { baseSha256: sha256, reason: REASON })).rejects.toBeInstanceOf(GovernanceConflictError);
+    const opts = { baseSha256: sha256, reason: REASON };
+    const editing = kit.repo.setGovernance(p.id, ON, opts);
+    opts.baseSha256 = current.sha256;
+    await expect(editing).rejects.toBeInstanceOf(GovernanceConflictError);
     expect(await kit.repo.getGovernanceText(p.id)).toBe(OFF);
     expect(await auditEvents(kit, p)).toEqual(events);
   });

@@ -87,10 +87,11 @@ export async function createProject(
   input: CreateProjectInput,
 ): Promise<{ project: Project; recoveryCode?: string }> {
   core.assertWritable();
+  const { governanceYaml } = input;
   return core.serial(async () => {
     core.assertWritable();
     if (typeof input.name !== "string" || input.name.trim() === "") throw new TypeError("project name is required");
-    const cfg = parseGovernance(input.governanceYaml);
+    const cfg = parseGovernance(governanceYaml);
     const { policy } = effectivePolicy(cfg);
     const enc = input.encryption;
     const now = core.clock();
@@ -167,7 +168,7 @@ export async function createProject(
         await fsp.rmdir(join(staging, "keys"));
       }
       const data: ProjectJson = { formatVersion: 1, project, collections: [], tags: [], participants: [], sessions: [], consents: [] };
-      await writeFileAtomic(join(staging, "governance.yaml"), input.governanceYaml);
+      await writeFileAtomic(join(staging, "governance.yaml"), governanceYaml);
       await writeFileAtomic(join(staging, "project.json"), JSON.stringify(data, null, 2));
 
       const changes = diffToChanges(null, project, {
