@@ -1,11 +1,12 @@
 import { readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { readSavedComments } from "../capture/saved-comments.js";
 import { backupProject, restoreBackup } from "../export/backup.js";
 import { DEID_GOV, makeKit, makeProject, PASS, PSEUDO_GOV, scratchFile, type Kit } from "../export/test-kit.js";
 import { sourceTest } from "../fs/source-stop.js";
-import { freshComments } from "../repo/sources.js";
+import { freshComments, type SourceInputFile } from "../repo/sources.js";
 import { destroyRaw } from "../retention.js";
 import { createIndexSink, INDEX_FILE, IndexHandle, indexUnlockedProject, rebuildIndex, search } from "./index.js";
 
@@ -79,6 +80,59 @@ it.each([false, true])("searches only freshly authorized text through edits and 
     for (const word of ["Nevername", "Neverid", "Neverkey", ...(encrypted ? ["Oldword", "Replyword"] : [])]) {
       expect(bytes.includes(word)).toBe(false);
     }
+  }
+});
+
+it("reads linked replies on encrypted Instagram picture posts and searches only the newest marked thread", async () => {
+  const p = await makeProject(kit, PSEUDO_GOV, true);
+  // Simulate eligibility here. The gallery-dl path for Instagram picture posts does not set this marker.
+  async function thread(capturedAt: string, text: string, marked: boolean): Promise<SourceInputFile> {
+    const rows = [
+      { id: "Rootkey", parent: "root", text: "River view" },
+      { id: "Replykey", parent: "Rootkey", text, author: "Replyname", author_id: "Replyaccount",
+        author_thumbnail: "https://example.invalid/Replyportrait.png" },
+    ];
+    return {
+      path: await scratchFile(kit, "thread.json", JSON.stringify(rows)),
+      role: "original", handling: "copy", kind: "platform-comments", metadata: { capturedAt },
+      ...(marked ? { [freshComments]: true } : {}),
+    };
+  }
+  async function picture(platformPostId: string, capturedAt: string, ...threads: SourceInputFile[]) {
+    const url = `https://www.instagram.com/p/${platformPostId}/`;
+    return kit.repo.createSource(p.id, {
+      projectIds: [p.id], type: "social-post", title: { variants: [{ lang: "und", kind: "original", value: "Photo" }] },
+      creators: [], identifiers: { platform: "instagram", platformPostId, url }, caseAttributes: {},
+      availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+    }, [{ path: await scratchFile(kit, "picture.png", tinyPng()), role: "original", handling: "copy" }, ...threads], {
+      provenance: { captureMethod: "downloader", capturedAt, originalUrl: url, tool: { name: "gallery-dl", version: "1" },
+        fileHashes: {}, legal: { status: "consented", basis: "test" }, identifiable: true },
+    });
+  }
+  const current = await picture("C0FAKEPOST1", second, await thread(second, "Newwillow", true), await thread(first, "Oldwillow", true));
+  const legacy = await picture("C0FAKEPOST2", first, await thread(first, "Pastwillow", false));
+  expect(kit.repo.indexErrors).toEqual([]);
+  for (const [sf, text] of [[current, "Newwillow"], [legacy, "Pastwillow"]] as const) {
+    expect(sf.assets[0]).toMatchObject({ role: "original", kind: "image", encrypted: true });
+    for (const asset of sf.assets.slice(1)) {
+      expect(asset).toMatchObject({ role: "original", kind: "platform-comments", encrypted: true });
+      expect(asset.commentsSearchable).toBe(sf === current ? true : undefined);
+    }
+    expect(await readSavedComments(kit.repo, p.id, sf.source.id)).toMatchObject({ comments: [
+      { id: "Rootkey", text: "River view" }, { id: "Replykey", parentId: "Rootkey", text },
+    ] });
+  }
+  for (const term of ["River", "Newwillow"]) {
+    expect(hits(term), term).toMatchObject([{ id: current.source.id, matchedIn: "comment" }]);
+  }
+  for (const term of ["Oldwillow", "Pastwillow", "Rootkey", "Replykey", "Replyname", "Replyaccount", "Replyportrait"]) {
+    expect(hits(term), term).toEqual([]);
+  }
+  await kit.repo.lockProject(p.id);
+  expect(hits("River")).toEqual([]);
+  expect(hits("Newwillow")).toEqual([]);
+  for (const sf of [current, legacy]) {
+    expect(await readSavedComments(kit.repo, p.id, sf.source.id)).toEqual({ unreadable: true });
   }
 });
 
