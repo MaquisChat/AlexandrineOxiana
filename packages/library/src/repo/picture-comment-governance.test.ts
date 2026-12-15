@@ -2,12 +2,13 @@ import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OPEN_GOV, PASS, auditEvents, makeKit, makeProject, type Kit } from "../export/test-kit.js";
-import { AUDIT_REASONS_FILE, readProjectReasons, reasonKey, reasonMac } from "./audit-reasons.js";
+import { AUDIT_REASONS_FILE, readProjectReasons, reasonKey, reasonMac, reasonSha256 } from "./audit-reasons.js";
 import { AnchorStore } from "./audit-store.js";
 import { GovernanceViolationError, InvalidInputError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
 import { GovernanceConflictError, GovernanceLooseningError } from "./governance-edit.js";
 import { projectDataKey } from "./repo.js";
 import { openTestRepo } from "./testing.js";
+import { TxnLog } from "./txn.js";
 
 const CONTROL = "consent.instagramPictureComments";
 const ON = OPEN_GOV.replace("consent:", "consent:\n  instagramPictureComments: true");
@@ -194,14 +195,17 @@ describe("verified picture-comment approval", () => {
     const p = await makeProject(kit, encrypted ? OFF : OPEN_GOV, encrypted);
     const { sha256 } = await kit.repo.getGovernance(p.id);
     expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
-    const pictureComments = { ...enable, reason: ` ${REASON}  `, by: " Reviewer " };
+    const why = `${REASON} (scope (notes))`;
+    const by = "Reviewer (board (chair))";
+    const pictureComments = { ...enable, reason: ` ${why}  `, by: ` ${by} ` };
     const saving = kit.repo.setGovernance(p.id, ON, { baseSha256: sha256, pictureComments });
     pictureComments.reason = "Replacement";
     pictureComments.by = "Replacement";
     const edit = await saving;
     const event = (await auditEvents(kit, p)).at(-1)!;
     expect(event.details?.pictureComments).toEqual({ v: 1, action: "enable", beforeSha256: sha256, afterSha256: edit.sha256 });
-    const reason = `${REASON} (Reviewer)`;
+    const reason = `${why} (${by})`;
+    const fields = JSON.stringify(["pictureComments.v1", why, by]);
     expect(await kit.repo.getGovernanceText(p.id)).toBe(ON);
     const response = JSON.stringify([edit, await kit.repo.getGovernance(p.id)]);
     expect(response).not.toContain("Study amendment");
@@ -210,11 +214,13 @@ describe("verified picture-comment approval", () => {
       expect(JSON.stringify(event)).not.toContain("Study amendment");
       expect(JSON.stringify(event)).not.toContain("Reviewer");
       const { key } = projectDataKey(kit.repo, p.id)!;
+      expect(event.details?.pictureCommentFields).toBe(reasonMac(key, fields));
       const mac = reasonMac(key, reason);
       expect(event.details).toMatchObject({ reasonGiven: true, reasonMac: mac });
       const sealed = await readProjectReasons(join(kit.lib.root, p.folder, AUDIT_REASONS_FILE), key, p.id);
       expect(sealed.get(reasonKey(event.seq, event.hash))).toMatchObject({ text: reason, reasonMac: mac });
     } else {
+      expect(event.details?.pictureCommentFields).toBe(reasonSha256(fields));
       expect(event.details?.reason).toBe(reason);
     }
     expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(true);
@@ -222,6 +228,7 @@ describe("verified picture-comment approval", () => {
     const next = await kit.repo.setGovernance(p.id, adjusted, { baseSha256: edit.sha256, pictureComments: carry });
     const carried = (await auditEvents(kit, p)).at(-1)!;
     expect(carried.details?.pictureComments).toEqual({ v: 1, action: "carry", beforeSha256: edit.sha256, afterSha256: next.sha256 });
+    expect(carried.details).not.toHaveProperty("pictureCommentFields");
     expect(carried.details).not.toHaveProperty("reason");
     expect(carried.details).not.toHaveProperty("reasonMac");
     await kit.reopen();
@@ -238,6 +245,23 @@ describe("verified picture-comment approval", () => {
     expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
     await writeFile(join(kit.lib.root, p.folder, "governance.yaml"), adjusted);
     expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+  });
+
+  it("does not treat a byline containing a reason separator as an approval reason", async () => {
+    const p = await makeProject(kit);
+    const { sha256: baseSha256 } = await kit.repo.getGovernance(p.id);
+    const by = "Reviewer (board (chair))";
+    const pictureComments = { ...enable, reason: "\u2800", by };
+    await expect(kit.repo.setGovernance(p.id, ON, { baseSha256, pictureComments })).rejects.toThrow(GovernanceLooseningError);
+    const legacy = await kit.repo.setGovernance(p.id, ON, { baseSha256, reason: `(${by})` });
+    const event = (await auditEvents(kit, p)).at(-1)!;
+    expect(event.details).not.toHaveProperty("pictureCommentFields");
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+    const off = await kit.repo.setGovernance(p.id, OFF, { baseSha256: legacy.sha256 });
+    await kit.repo.setGovernance(p.id, ON, { baseSha256: off.sha256, pictureComments: { ...enable, by } });
+    const approval = (await auditEvents(kit, p)).at(-1)!;
+    expect(approval.details?.pictureCommentFields).toBe(reasonSha256(JSON.stringify(["pictureComments.v1", REASON, by])));
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(true);
   });
 
   it.each(["reason", "by"] as const)("checks %s independently before joining the fields", async (field) => {
@@ -300,6 +324,24 @@ describe("verified picture-comment approval", () => {
     changeDuringRead();
     await expect(kit.repo.setGovernance(p.id, adjusted, { baseSha256: edit.sha256, pictureComments: carry })).rejects.toThrow(GovernanceConflictError);
     expect(await kit.repo.getGovernanceText(p.id)).toBe(OFF);
+  });
+
+  it("keeps an external disable made just as the transaction backs up the rules for a carry", async () => {
+    const p = await makeProject(kit);
+    const { sha256 } = await kit.repo.getGovernance(p.id);
+    const edit = await kit.repo.setGovernance(p.id, ON, { baseSha256: sha256, pictureComments: enable });
+    const events = await auditEvents(kit, p);
+    const path = join(kit.lib.root, p.folder, "governance.yaml");
+    const replaced = TxnLog.prototype.replaced;
+    vi.spyOn(TxnLog.prototype, "replaced").mockImplementationOnce(async function (this: TxnLog, ...args: Parameters<typeof replaced>) {
+      expect(args[0]).toBe(path);
+      await writeFile(path, OFF);
+      return replaced.apply(this, args);
+    });
+    await expect(kit.repo.setGovernance(p.id, adjusted, { baseSha256: edit.sha256, pictureComments: carry })).rejects.toThrow(GovernanceConflictError);
+    expect(await kit.repo.getGovernanceText(p.id)).toBe(OFF);
+    expect(await auditEvents(kit, p)).toEqual(events);
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
   });
 
   it("refuses approval when a shared key is being locked but remains available to a running turn", async () => {

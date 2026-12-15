@@ -22,8 +22,9 @@ import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import { GovernanceViolationError, InvalidInputError, ProjectLockedError } from "./errors.js";
 import { readMaybe } from "./io.js";
 import { auditedReasonIn } from "./audit-reasons.js";
-import { runMutation } from "./mutate.js";
-import { verifyPictureCommentApproval } from "./picture-comment-approval.js";
+import type { Head } from "./audit-store.js";
+import { runMutation, type GovernanceEditGuard } from "./mutate.js";
+import { pictureCommentFields, verifyPictureCommentApproval } from "./picture-comment-approval.js";
 import type { ProjectState, RepoCore } from "./state.js";
 
 /** Longest governance.yaml accepted (bytes). */
@@ -157,14 +158,18 @@ const ordinaryReason = (reason: unknown): string =>
   typeof reason === "string" && reason.replace(/[\s\p{Cf}]/gu, "") !== "" ? reason.trim() : "";
 
 /** Read each field once before queuing. Never let the approver or an unrelated reason mask a blank. */
-function editReason({ reason, pictureComments }: GovernanceEditOptions): { action?: "enable" | "carry"; reason: string } {
+function editReason({ reason, pictureComments }: GovernanceEditOptions):
+  | { action: "enable"; reason: string; why: string; by: string }
+  | { action?: "carry"; reason: string } {
   if (pictureComments === undefined) return { reason: ordinaryReason(reason) };
   if (!pictureComments || typeof pictureComments !== "object") throw new GovernanceConflictError();
   const { action } = pictureComments;
   if (action === "enable") {
-    const { reason: why, by } = pictureComments;
-    if (reason !== undefined || !validField(why) || !validField(by)) throw new GovernanceLooseningError([PICTURE_COMMENTS], []);
-    return { action, reason: `${why.trim()} (${by.trim()})` };
+    const { reason: rawWhy, by: rawBy } = pictureComments;
+    if (reason !== undefined || !validField(rawWhy) || !validField(rawBy)) throw new GovernanceLooseningError([PICTURE_COMMENTS], []);
+    const why = rawWhy.trim();
+    const by = rawBy.trim();
+    return { action, reason: `${why} (${by})`, why, by };
   }
   if (action !== "carry") throw new GovernanceConflictError();
   return { action, reason: ordinaryReason(reason) };
@@ -181,9 +186,15 @@ function checkApprovalState(core: RepoCore, st: ProjectState, locks: number | un
 }
 
 /** Caller holds the serial turn. Re-read the rules after checking the audit and sealed reasons. */
-async function approvedRules(core: RepoCore, st: ProjectState, rules: GovernanceConfig, sha256: string): Promise<boolean> {
+async function approvedRules(
+  core: RepoCore,
+  st: ProjectState,
+  rules: GovernanceConfig,
+  sha256: string,
+  onVerified?: (head: Head, pin: Head) => void,
+): Promise<boolean> {
   if (rules.consent.instagramPictureComments !== true) return false;
-  const verified = await verifyPictureCommentApproval(core, st, sha256);
+  const verified = await verifyPictureCommentApproval(core, st, sha256, onVerified);
   if (!instagramPictureCommentsAllowed(rules, verified)) return false;
   const current = await readGovernanceFile(core, st.project.id);
   return current.file === "present" && current.sha256 === sha256;
@@ -217,7 +228,9 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
   if (typeof baseSha256 !== "string" || !/^[0-9a-f]{64}$/.test(baseSha256)) {
     throw new InvalidInputError("the version of the rules this change was made from (baseSha256) is required");
   }
-  const { action, reason } = editReason(opts);
+  const fields = editReason(opts);
+  const { action, reason } = fields;
+  const governanceEdit: GovernanceEditGuard = { baseSha256, carry: action === "carry", conflict: () => new GovernanceConflictError() };
   const locks = core.lockAsks.get(projectId);
   const afterSha256 = sha256Of(yamlText);
   if (reason.length > 2000) throw new InvalidInputError("the reason must be at most 2000 characters");
@@ -276,7 +289,9 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
             throw new GovernanceConflictError();
           }
         } else {
-          if (!cur || next.consent.instagramPictureComments !== true || !(await approvedRules(core, st, cur, baseSha256))) {
+          // The commit must still have the exact audit head and pin that established approval.
+          const remember = (head: Head, pin: Head) => { governanceEdit.prior = { head, pin }; };
+          if (!cur || next.consent.instagramPictureComments !== true || !(await approvedRules(core, st, cur, baseSha256, remember))) {
             throw new GovernanceConflictError();
           }
           checkApprovalState(core, st, locks);
@@ -291,6 +306,7 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
     },
     {
       op: "project.governance",
+      ...(action ? { governanceEdit } : {}),
       entity: { type: "project", id: projectId },
       // Known once the decision inside the change is made.
       auditDetails: () => details(),
@@ -304,6 +320,8 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
     if (action) checkApprovalState(core, st, locks);
     return {
       ...(action ? { pictureComments: { v: 1, action, beforeSha256: baseSha256, afterSha256 } } : {}),
+      // Keep the original field boundary even when either text includes " (".
+      ...(fields.action === "enable" ? { pictureCommentFields: pictureCommentFields(core, st, fields.why, fields.by) } : {}),
       ...(result.loosened.length ? { loosened: result.loosened } : {}),
       ...(result.fresh.length ? { violations: result.fresh.map((v) => ({ control: v.control, profile: v.profile })) } : {}),
       // R397 a: the file was replaced while the engine could not read it, and why (a word, never a path).
