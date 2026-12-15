@@ -1069,9 +1069,14 @@ describe("FR-796: a save of the rules wakes the entries the rules had refused", 
       const asking = what.startsWith("identifiable");
       const { p, r, id } = await refused(gov(), asking);
       await saveRules(r, p, GOV());
-      await settled(p, id);
-      expect((await entryOf(p, id))!).toMatchObject({ state: "record-complete" });
-      expect((await entryOf(p, id))!.reason).toBeUndefined();
+      // The record is written first; the copy part then records that all copy services are off.
+      await until(async () => {
+        const entry = await entryOf(p, id);
+        return entry?.state === "record-complete" && entry.reason !== undefined;
+      }, "the copy part to rest");
+      const entry = (await entryOf(p, id))!;
+      expect(entry.state).toBe("record-complete");
+      expect(entry.reason).toEqual({ code: "switched-off", by: "settings" });
       // Where the services had answered before the store was refused, their answers are kept by the client (its cache).
       if (!asking) expect(asked.length).toBeGreaterThan(0);
       expect((await sourcesOf(p)).length).toBe(1);
