@@ -11,7 +11,7 @@
  * The tool's name comes from this file's fixed words, never from the error (the raw id is not shown).
  */
 import { isToolId, PAGE_TRIAL_ERRORS, type ToolId } from "@ao/shared";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ApiClientError } from "../api/client";
 import { speechSize, speechTool, type ToolsApi } from "../api/tools";
 import { inAppLink, PATHS } from "../navigation";
@@ -146,44 +146,96 @@ export function useSpeechModels(api: ToolsApi | undefined): Partial<Record<strin
   return useSpeechModelsRead(api).installed;
 }
 
+export const DOWNLOAD_FOLDER_UNAVAILABLE = "The download folder is unavailable. Reconnect the drive or choose another folder.";
+
+type ModelRefresh = (when?: "open" | "idle") => void;
+
 /**
  * The same, and whether the first read of the catalogue is still under way (FR-862): `pending` is true from the
  * start until the read has answered or failed, or until `pendingMs` has passed (R28 F5: then it counts as not known;
  * a later answer still marks the models); false when there is no tools api (nothing is read).
  */
-export function useSpeechModelsRead(api: ToolsApi | undefined, pendingMs?: number): { installed: Partial<Record<string, boolean>> | undefined; pending: boolean } {
+export function useSpeechModelsRead(api: ToolsApi | undefined, pendingMs?: number) {
   const [installed, setInstalled] = useState<Partial<Record<string, boolean>> | undefined>();
+  const [folderUnavailable, setFolderUnavailable] = useState(new Set<string>());
   const [settled, setSettled] = useState(false);
+  const request = useRef<ModelRefresh | undefined>(undefined);
+  const refresh = useCallback<ModelRefresh>((when) => request.current?.(when), []);
+
   useEffect(() => {
     if (!api) return;
-    let live = true;
-    const ac = new AbortController();
-    const bound = pendingMs === undefined ? undefined : setTimeout(() => {
-      if (live) setSettled(true);
-    }, pendingMs);
-    api.catalogue(ac.signal).then(
-      (r) => {
-        if (live) setSettled(true);
-        if (!live || !Array.isArray(r.tools)) return;
-        const out: Partial<Record<string, boolean>> = {};
-        for (const t of r.tools) {
-          const size = speechSize(t.id);
-          if (size) out[size] = t.installed && t.usable;
-        }
-        setInstalled(out);
-      },
-      () => {
-        // Not known (a plain browser, or the media helper is not running): models are offered as they are.
-        if (live) setSettled(true);
-      },
-    );
-    return () => {
-      live = false;
+    let pending = true;
+    let catchUp = false;
+    let current: AbortController | undefined;
+    let overdue: AbortController | undefined;
+    let started = 0;
+    const settle = () => {
+      if (!pending) return;
+      pending = false;
       clearTimeout(bound);
-      ac.abort();
+      setSettled(true);
+      if (catchUp) read("open");
+    };
+    const bound = pendingMs === undefined ? undefined : setTimeout(settle, pendingMs);
+
+    const read: ModelRefresh = (when) => {
+      // A change between the opening snapshot and subscribing has no event. Check once
+      // after the opening read or its original bound, whichever comes first.
+      if (when === "open" && pending) {
+        catchUp = true;
+        return;
+      }
+      if (when === "idle" && current && (pendingMs === undefined || Date.now() - started < pendingMs)) return;
+      catchUp = false;
+      // A definite change supersedes all older reads. At the bound, still accept
+      // a late answer until a newer catalogue arrives (FR-862).
+      if (!when || current) {
+        overdue?.abort();
+        overdue = when ? current : undefined;
+        if (!when) current?.abort();
+      }
+      const ac = new AbortController();
+      current = ac;
+      started = Date.now();
+      api.catalogue(ac.signal).then(
+        (r) => {
+          if (ac.signal.aborted) return;
+          if (Array.isArray(r.tools)) {
+            if (current === ac) overdue?.abort();
+            const out: Partial<Record<string, boolean>> = {};
+            const unavailable = new Set<string>();
+            for (const t of r.tools) {
+              const size = speechSize(t.id);
+              if (!size) continue;
+              out[size] = t.installed && t.usable;
+              if (t.available === false && t.unavailableReason === DOWNLOAD_FOLDER_UNAVAILABLE) unavailable.add(size);
+            }
+            setInstalled(out);
+            setFolderUnavailable(unavailable);
+          }
+          finish();
+        },
+        () => {
+          // Keep the last known state on failure.
+          if (!ac.signal.aborted) finish();
+        },
+      );
+      function finish() {
+        if (current === ac) current = undefined;
+        if (overdue === ac) overdue = undefined;
+        settle();
+      }
+    };
+    request.current = read;
+    read();
+    return () => {
+      request.current = undefined;
+      clearTimeout(bound);
+      current?.abort();
+      overdue?.abort();
     };
   }, [api, pendingMs]);
-  return { installed, pending: api !== undefined && !settled };
+  return { installed, folderUnavailable, pending: api !== undefined && !settled, refresh };
 }
 
 /** An option's words: "(not installed)" added when the catalogue says so. */

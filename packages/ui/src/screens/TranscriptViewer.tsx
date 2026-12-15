@@ -33,8 +33,8 @@ import { errorText, isProjectLocked, type SourceFile } from "../api/library";
 import { TRANSCRIPTION_MODELS, transcriptionJobOf, type TranscriptApi, type TranscriptionModel } from "../api/transcripts";
 import { MediaTicketPlayer, NO_RECORDING_SENTENCE, type PlayerControl } from "../components/MediaTicketPlayer";
 import { isPlayableRecording } from "../components/TranscriptLink";
-import { MissingToolNotice, missingToolOf, modelOptionLabel, SpeechModelNotice, useSpeechModelsRead } from "../components/MissingToolNotice";
-import { DEFAULT_SPEECH_MODEL, speechSize, type ToolsApi } from "../api/tools";
+import { DOWNLOAD_FOLDER_UNAVAILABLE, MissingToolNotice, missingToolOf, modelOptionLabel, SpeechModelNotice, useSpeechModelsRead } from "../components/MissingToolNotice";
+import { DEFAULT_SPEECH_MODEL, speechSize, speechTool, type ToolJob, type ToolsApi } from "../api/tools";
 import { UserText } from "../components/UserText";
 import { blockNavigation } from "../navigation";
 import { buildVtt, flagLabels, formatTime, segmentAt, versionEntries, type VersionEntry } from "./transcriptModel";
@@ -151,6 +151,14 @@ const isPending = (j: TranscriptionJob | null | undefined): j is TranscriptionJo
 const isEnded = (j: TranscriptionJob | null | undefined): j is TranscriptionJob & { status: "done" | "failed" | "cancelled" } =>
   (j?.status === "done" || j?.status === "failed" || j?.status === "cancelled") && !lockWaiting(j);
 
+/** Only the end of a speech tool change calls for a fresh catalogue, never download progress. */
+function speechToolEnded(data: unknown): boolean {
+  const event = data as { kind?: unknown; job?: Partial<ToolJob> } | null;
+  const j = event?.job;
+  return event?.kind === "tool" && (j?.status === "done" || j?.status === "failed" || j?.status === "cancelled")
+    && TRANSCRIPTION_MODELS.some((m) => speechTool(m) === j.toolId);
+}
+
 /** A job's failure as the service error it is, so the words and the missing-tool link are the same as for a refused start. */
 const jobError = (j: TranscriptionJob): ApiClientError | undefined =>
   j.error ? new ApiClientError(j.error.code === "TOOL_NOT_INSTALLED" ? 409 : 502, j.error) : undefined;
@@ -176,7 +184,7 @@ export function TranscriptViewer(props: TranscriptViewerProps) {
 
 function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: TranscriptViewerProps) {
   /** FR-862: toolsPending while the first read of the installed tools has neither answered nor failed. */
-  const { installed: installedModels, pending: toolsPending } = useSpeechModelsRead(tools, firstReadMs);
+  const { installed: installedModels, pending: toolsPending, folderUnavailable, refresh: refreshModels } = useSpeechModelsRead(tools, firstReadMs);
   const id = useId();
   const key = `${projectId}\u0000${sourceId}`;
   const keyRef = useRef(key);
@@ -206,8 +214,7 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
   const [refused, setRefused] = useState(false);
   /** The model the person chose in the list; until they do, the list follows the run or the installed models (FR-847). */
   const [chosenModel, setModel] = useState<TranscriptionModel | undefined>();
-  const [transcribeFailure, setTranscribeFailure] = useState<string | undefined>();
-  const [failedWith, setFailedWith] = useState<unknown>(); // the error behind transcribeFailure (Task 48b)
+  const [transcribeFailure, setTranscribeFailure] = useState<{ model: TranscriptionModel; error: unknown }>();
   /** The source's newest transcription job (Task 62): undefined until read, null when there is none. */
   const [job, setJob] = useState<TranscriptionJob | null | undefined>();
   const [starting, setStarting] = useState(false);
@@ -228,12 +235,10 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
     setFollowed(undefined);
   }
   const model: TranscriptionModel = chosenModel ?? runModel ?? endedModel ?? startingModel(installedModels);
-  // FR-862: a refused start's "… is not installed …" line goes once the list shows another model that is installed
-  // (worked out while rendering, so the line is never shown beside that model); in any other case it stays.
-  const refusedModel = transcribeFailure ? speechSize(missingToolOf(failedWith)?.tool ?? "") : undefined;
+  // FR-862: clear the refusal while rendering so it is never shown beside another installed model.
+  const refusedModel = speechSize(missingToolOf(transcribeFailure?.error)?.tool ?? "");
   if (refusedModel !== undefined && refusedModel !== model && installedModels?.[model] === true) {
     setTranscribeFailure(undefined);
-    setFailedWith(undefined);
   }
   const jobRef = useRef(job);
   jobRef.current = job;
@@ -269,6 +274,22 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
   const player = useRef<PlayerControl | null>(null);
   const items = useRef(new Map<number, HTMLLIElement>());
   const editButtons = useRef(new Map<number, HTMLButtonElement>());
+
+  // Reconnecting a drive sends no tool event. Recheck only while the catalogue reports the folder unavailable.
+  useEffect(() => {
+    if (locked || !tools || !folderUnavailable.size) return;
+    const recheck = () => {
+      if (!document.hidden) refreshModels("idle");
+    };
+    const timer = setInterval(recheck, 10_000);
+    window.addEventListener("focus", recheck);
+    document.addEventListener("visibilitychange", recheck);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", recheck);
+      document.removeEventListener("visibilitychange", recheck);
+    };
+  }, [locked, tools, folderUnavailable.size, refreshModels]);
 
   const segments = transcript?.segments ?? [];
   const dirty = drafts.size > 0 || wholeDraft !== undefined;
@@ -589,6 +610,9 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
     }
   }, [projectId, sourceId, accept, sawLocked]);
 
+  // A live failure can reach the viewer before it ever renders the running job.
+  const liveFailure = useRef<string | undefined>(undefined);
+
   // The job's state on opening, and its events while the screen is open: each (re)connection of the
   // stream reads the state again, so nothing that happened while it was down is missed.
   // FR-756 (R597): a stream not opened within `streamOpenMs` is closed and tried afresh after the same pause; at an
@@ -601,14 +625,21 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
     const listen = async () => {
       const again = opens++ > 0;
       const onOpen = () => {
+        if (ac.signal.aborted) return;
         void readJob();
         if (again) readAgain(true);
+        refreshModels(again || attempt > 0 ? undefined : "open");
       };
       try {
         for await (const e of apiRef.current.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
+          if (ac.signal.aborted) break;
           if (e.type !== "job.progress") continue;
+          if (speechToolEnded(e.data)) refreshModels();
           const j = transcriptionJobOf(e.data);
-          if (j && j.projectId === projectId && j.sourceId === sourceId) accept(j);
+          if (j && j.projectId === projectId && j.sourceId === sourceId) {
+            if (j.status === "failed") liveFailure.current = j.jobId;
+            accept(j);
+          }
           // A bare end of the run shown (one that ended after a lock): its state is read again.
           else if (!j && (e.data as { kind?: unknown; jobId?: unknown } | null)?.kind === "transcription" && (e.data as { jobId?: unknown }).jobId === jobRef.current?.jobId) void readJob();
         }
@@ -646,8 +677,13 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
     }
     stoppingRef.current = false;
     setStopping(false);
-    if (!isEnded(job) || !seen.current.has(job.jobId) || told.current.has(job.jobId)) return;
+    if (!isEnded(job) || told.current.has(job.jobId)) return;
+    const wasPending = seen.current.has(job.jobId);
+    if (!wasPending && liveFailure.current !== job.jobId) return;
     told.current.add(job.jobId);
+    // After a lock, only the journal read following a bare end identifies the missing model.
+    if (job.status === "failed" && speechSize(missingToolOf(job.error)?.tool ?? "")) refreshModels();
+    if (!wasPending) return;
     if (job.status === "done") {
       const n = job.result?.flaggedSegments;
       const flagged = n === undefined ? "" : ` (${n === 1 ? "1 segment is" : `${n} segments are`} flagged for review)`;
@@ -656,7 +692,7 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
     }
     // The Stop button went away with the run: focus is not left on nothing.
     if (!document.activeElement || document.activeElement === document.body) transcribeButton.current?.focus();
-  }, [job, loadVersions]);
+  }, [job, loadVersions, refreshModels]);
 
   const transcribe = async () => {
     if (isPending(job) || startingRef.current) return;
@@ -665,7 +701,6 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
     focusStop.current = document.activeElement === transcribeButton.current;
     setStarting(true);
     setTranscribeFailure(undefined);
-    setFailedWith(undefined);
     setNotice(undefined);
     setJobNote(undefined);
     try {
@@ -687,8 +722,8 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
       }
       focusStop.current = false;
       if (!sawLocked(err)) {
-        setTranscribeFailure(transcribeError(err, chosen));
-        setFailedWith(err);
+        if (err instanceof ApiClientError && err.status === 409 && missingToolOf(err)?.tool === speechTool(chosen)) refreshModels();
+        setTranscribeFailure({ model: chosen, error: err });
       }
     } finally {
       startingRef.current = false;
@@ -716,8 +751,27 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
   const newestVersionAt = versions?.reduce<string | undefined>((m, v) => (v.at && (m === undefined || v.at > m) ? v.at : m), undefined);
   // A run that ended badly: told when this screen saw it run, or when it is newer than the newest version.
   const jobFailure = job && (job.status === "failed" || job.status === "cancelled") && job.error && (seen.current.has(job.jobId) || laterThan(job.updatedAt, newestVersionAt)) ? job : undefined;
-  const failureText = transcribeFailure ?? (jobFailure ? transcribeError(jobError(jobFailure), jobFailure.model ?? model) : undefined);
-  const failureFrom = transcribeFailure ? failedWith : jobFailure ? jobError(jobFailure) : undefined;
+  const failureFrom = transcribeFailure ? transcribeFailure.error : jobFailure ? jobError(jobFailure) : undefined;
+  const failedModel = transcribeFailure?.model ?? jobFailure?.model;
+  const failureText = transcribeFailure || jobFailure ? transcribeError(failureFrom, failedModel ?? model) : undefined;
+  const folderBlocked = folderUnavailable.has(model);
+  const missingModel = speechSize(missingToolOf(failureFrom)?.tool ?? "");
+  // FR-862: an unchanged catalogue saying "installed" cannot disprove a refusal. Only retire the
+  // advice after seeing this failure's model go from missing or blocked to usable. Job rereads keep the id.
+  const failureKey = transcribeFailure ?? jobFailure?.jobId;
+  const [confirmedMissing, setConfirmedMissing] = useState<typeof failureKey>();
+  if (missingModel && (installedModels?.[missingModel] === false || folderUnavailable.has(missingModel)) && confirmedMissing !== failureKey) {
+    setConfirmedMissing(failureKey);
+  }
+  // A later removal gets the usual installation notice, without reviving this failure or changing the job.
+  const [recoveredJobId, setRecoveredJobId] = useState<string>();
+  if (missingModel && confirmedMissing === failureKey && installedModels?.[missingModel] === true && !folderUnavailable.has(missingModel)) {
+    if (transcribeFailure) setTranscribeFailure(undefined);
+    else if (jobFailure && jobFailure.jobId !== recoveredJobId) setRecoveredJobId(jobFailure.jobId);
+  }
+  const recovered = missingModel && !transcribeFailure && jobFailure?.jobId === recoveredJobId;
+  const installAdviceFor = missingModel ?? (failureFrom instanceof ApiClientError && failureFrom.reason === "MODEL_UNAVAILABLE" ? failedModel : undefined);
+  const showFailure = failureText && !busy && !recovered && !(folderBlocked && installAdviceFor && folderUnavailable.has(installAdviceFor));
   const media = useMemo(() => source?.assets.find(isPlayableRecording), [source]);
   const title = source?.source.title.variants[0];
   const human = transcript?.origin === "human-edit";
@@ -999,7 +1053,7 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
                 <select id={`${id}-model`} value={model} disabled={busy} onChange={(e) => setModel(e.target.value as TranscriptionModel)}>
                   {TRANSCRIPTION_MODELS.map((m) => (
                     <option key={m} value={m}>
-                      {modelOptionLabel(MODEL_LABELS[m], m, installedModels)}
+                      {folderUnavailable.has(m) ? MODEL_LABELS[m] : modelOptionLabel(MODEL_LABELS[m], m, installedModels)}
                     </option>
                   ))}
                 </select>
@@ -1007,13 +1061,17 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
                   type="button"
                   ref={transcribeButton}
                   onClick={() => void transcribe()}
-                  disabled={busy || toolsPending || installedModels?.[model] === false}
+                  disabled={busy || toolsPending || folderBlocked || installedModels?.[model] === false}
                   aria-describedby={busy ? `${id}-run` : undefined}
                 >
                   Re-transcribe
                 </button>
               </div>
-              <SpeechModelNotice model={model} installed={installedModels} />
+              {folderBlocked ? (
+                <p className="ao-tool-missing" role="alert">{DOWNLOAD_FOLDER_UNAVAILABLE}</p>
+              ) : !(showFailure && missingModel === model) && (
+                <SpeechModelNotice model={model} installed={installedModels} />
+              )}
               <div id={`${id}-run`} role="status" className="ao-tx__progress">
                 {isPending(job) &&
                   (job.cancelRequested || stopping
@@ -1037,7 +1095,7 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
                   </button>
                 </div>
               )}
-              {failureText && !busy && (
+              {showFailure && (
                 <p role="alert" className="ao-error">
                   <MissingToolNotice from={failureFrom}>{failureText}</MissingToolNotice>
                 </p>
