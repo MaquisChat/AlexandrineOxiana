@@ -185,6 +185,7 @@ it("requires the unlocked project's sealed text, sequence, hash and keyed digest
   const mac = reasonMac(key, text);
   for (const reason of [
     { text, reasonSha256: reasonSha256(text) },
+    { text, reasonMac: reasonMac(key, "other") },
     { text: "\u2800", reasonMac: reasonMac(key, "\u2800") },
     { text, reasonMac: mac, reason: text },
     { text, reasonMac: mac, reasonGiven: false },
@@ -264,6 +265,18 @@ it("rejects field evidence on a carry", async () => {
   await record(enable);
   await record({ ...carry(), pictureCommentFields: plain });
   expect(await check(C)).toBe(false);
+});
+
+it("requires a final newline between two nonempty valid audit segments", async () => {
+  const { record, check, segment } = await fixture();
+  const first = await readFile(segment);
+  await record(enable);
+  const second = (await readFile(segment)).subarray(first.length);
+  await writeFile(segment, first);
+  await writeFile(join(dirname(segment), "0002.jsonl"), second);
+  expect(await check()).toBe(true);
+  await writeFile(segment, first.subarray(0, -1));
+  expect(await check()).toBe(false);
 });
 
 it("checks the final newline of every segment, including one before an empty segment", async () => {
