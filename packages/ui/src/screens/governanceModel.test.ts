@@ -27,7 +27,11 @@ describe("Instagram picture-post comments", () => {
     [false, undefined, false],
     [undefined, false, false],
     [undefined, undefined, false],
-    [null, true, false],
+    [null, true, true],
+    ["true", true, true],
+    [1, true, true],
+    [[], true, true],
+    [{}, true, true],
     [false, "true", false],
   ])("classifies a change from %j to %j as loosening: %j", (previous, next, looser) => {
     expect(isLooser(control, previous, next)).toBe(looser);
@@ -43,6 +47,25 @@ describe("Instagram picture-post comments", () => {
     expect(readConfig("# Project rules\n").consent).not.toHaveProperty("instagramPictureComments");
     expect(readConfig("consent:\n  instagramPictureComments: true\n").consent).toHaveProperty("instagramPictureComments", true);
     expect(readConfig("consent:\n  instagramPictureComments: false\n").consent).toHaveProperty("instagramPictureComments", false);
+  });
+
+  it("keeps an in-memory opt-in local to one read and reports the loosening", () => {
+    const before = readConfig("");
+    const after = readConfig("profiles: []");
+    try {
+      after.consent.instagramPictureComments = true;
+      expect(isLooser(control, before.consent.instagramPictureComments, after.consent.instagramPictureComments)).toBe(true);
+      expect(DEFAULTS.consent).not.toHaveProperty("instagramPictureComments");
+      expect(before.consent).not.toHaveProperty("instagramPictureComments");
+      expect(readConfig("").consent).not.toHaveProperty("instagramPictureComments");
+    } finally {
+      delete DEFAULTS.consent.instagramPictureComments;
+    }
+  });
+
+  it("preserves invalid raw consent values for validation", () => {
+    expect(readConfig("consent: null").consent).toBeNull();
+    expect(readConfig('consent: { instagramPictureComments: "true" }').consent.instagramPictureComments).toBe("true");
   });
 
   it("sets and removes the permission while preserving other rules and comments", () => {

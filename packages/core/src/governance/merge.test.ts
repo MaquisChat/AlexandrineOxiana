@@ -50,6 +50,29 @@ describe("parseGovernance", () => {
 
 describe("consent.instagramPictureComments", () => {
   const control = "consent.instagramPictureComments";
+  it("keeps an in-memory opt-in local to one read and reports the loosening", () => {
+    const before = cfg("");
+    const after = cfg("profiles: []");
+    try {
+      after.consent.instagramPictureComments = true;
+      expect(loosenedControls(before, after)).toEqual([control]);
+      expect(DEFAULT_GOVERNANCE.consent).not.toHaveProperty("instagramPictureComments");
+      expect(before.consent).not.toHaveProperty("instagramPictureComments");
+      expect(cfg("").consent).not.toHaveProperty("instagramPictureComments");
+      expect(after.consent.defaultLegalBasis).not.toBe(before.consent.defaultLegalBasis);
+    } finally {
+      delete DEFAULT_GOVERNANCE.consent.instagramPictureComments;
+    }
+  });
+  it("recognizes the optional control without treating an exception as a request", () => {
+    const { config, warnings, notes } = parseGovernanceWithWarnings(exc(control, "true"));
+    expect(warnings).toEqual([]);
+    expect(notes).toEqual([]);
+    expect(effectivePolicy(config).policy.consent).not.toHaveProperty("instagramPictureComments");
+    expect(parseGovernanceWithWarnings(exc("consent.instagramPictureComment", "true")).notes).toEqual([
+      { code: "exception-unknown-control", key: "exceptions.0.control" },
+    ]);
+  });
   it("leaves the request absent by default and accepts only booleans in project rules", () => {
     expect(DEFAULT_GOVERNANCE.consent).not.toHaveProperty("instagramPictureComments");
     expect(cfg("").consent).not.toHaveProperty("instagramPictureComments");

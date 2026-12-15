@@ -342,7 +342,9 @@ export function parseGovernanceWithWarnings(yamlText: string): { config: Governa
     const issues = formatZodIssues(r.error, "governance.yaml");
     throw new GovernanceParseError(`governance.yaml is invalid:\n${issues.join("\n")}`, issues);
   }
-  const cfg = deepMerge(DEFAULT_GOVERNANCE, r.data) as GovernanceConfig;
+  // An omitted section would otherwise share consent with every project using the defaults.
+  const defaults = { ...DEFAULT_GOVERNANCE, consent: structuredClone(DEFAULT_GOVERNANCE.consent) };
+  const cfg = deepMerge(defaults, r.data) as GovernanceConfig;
 
   const issues: string[] = [];
   const ids = new Set<string>();
@@ -360,6 +362,7 @@ export function parseGovernanceWithWarnings(yamlText: string): { config: Governa
   }
   if (issues.length) throw new GovernanceParseError(`governance.yaml is invalid:\n${issues.join("\n")}`, issues);
   const known = new Set(leafPaths(DEFAULT_GOVERNANCE));
+  known.add("consent.instagramPictureComments"); // Optional and deliberately absent from the defaults.
   const found: Array<GovernanceWarning & { text: string }> = [];
   // The drag-and-drop category was first spelled `manual_upload`; it is `manual-upload` now (R57).
   const bases = cfg.consent.defaultLegalBasis;

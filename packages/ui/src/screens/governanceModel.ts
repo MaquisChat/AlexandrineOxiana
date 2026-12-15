@@ -196,7 +196,8 @@ export function readConfig(text: string): Config {
   if (doc.errors.length) throw new Error(doc.errors[0]!.message.split("\n")[0]);
   const raw = doc.toJS({ maxAliasCount: MAX_ALIASES }) as unknown;
   if (raw !== null && raw !== undefined && !isObj(raw)) throw new Error("The top level of governance.yaml must be a mapping");
-  return merge(DEFAULTS, raw ?? {}) as Config;
+  const defaults = { ...DEFAULTS, consent: { ...DEFAULTS.consent } };
+  return merge(defaults, raw ?? {}) as Config;
 }
 
 /** Profiles (selected) that require something of `control`. */
@@ -223,7 +224,7 @@ export function isLooser(control: string, prev: unknown, next: unknown): boolean
     const b = (next as string[]) ?? [];
     return (a.length > 0 && b.length === 0) || b.some((x) => !a.includes(x));
   }
-  if (control === "consent.instagramPictureComments") return (prev === undefined || prev === false) && next === true;
+  if (control === "consent.instagramPictureComments") return prev !== true && next === true;
   // A new or changed default legal basis lets captures through without one being stated (core merge.ts).
   if (control.startsWith("consent.defaultLegalBasis.")) return typeof next === "string" && next.trim() !== "" && next !== prev;
   if (Array.isArray(prev) || Array.isArray(next)) {
