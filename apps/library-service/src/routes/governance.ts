@@ -34,6 +34,7 @@ import {
   retentionDue,
   scrubPaths,
   setProjectTimeZone,
+  whileOpen,
 } from "@ao/library";
 import { badRequest } from "../errors.js";
 import type { Session } from "../state.js";
@@ -225,11 +226,13 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     // Resolving a list of ETags above may have waited through a lock or session switch.
     if (pictureComments && lock.aborted) throw new ProjectLockedError(projectId);
     if (pictureComments && !current(s, lock)) throw new GovernanceConflictError();
-    const r = await s.repo.setGovernance(projectId, yaml, {
+    // An explicit edit reads the original rules before its write turn. A close during that read
+    // must prevent the turn from starting, while a turn already in progress can still finish.
+    const r = await whileOpen(s.lib, pictureComments ? s.closing.signal : undefined, () => s.repo.setGovernance(projectId, yaml, {
       baseSha256,
       ...(reason ? { reason } : {}),
       ...(pictureComments ? { pictureComments } : {}),
-    }).catch((err: unknown) => {
+    })).catch((err: unknown) => {
       // A dedicated reason cannot cover other loosenings. Keep their internal names out of this dialog.
       if (pictureComments?.action === "enable" && err instanceof GovernanceLooseningError) throw new GovernanceLooseningError([], []);
       throw err;
