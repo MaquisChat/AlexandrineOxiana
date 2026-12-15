@@ -26,22 +26,24 @@ const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
 const box = () => screen.getByRole("checkbox", { name: label }) as HTMLInputElement;
 const save = () => screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement;
 
+const writable = { open: true, libraryId: "a", mode: "read-write" };
+
 async function openProject() {
   vi.stubGlobal("crypto", webcrypto);
   const writes: unknown[] = [];
   const saved = new Map<string, string>();
   const readable = { readable: true, issues: [], violations: [], warnings: [] };
   let unlocked = true;
-  let push!: (mode: string) => void;
+  let push!: (state: Record<string, unknown>) => void;
   const events = new ReadableStream<Uint8Array>({
     start(controller) {
-      push = (mode) => controller.enqueue(new TextEncoder().encode(`event: library.state\ndata: ${JSON.stringify({ open: true, mode })}\n\n`));
-      push("read-write");
+      push = (state) => controller.enqueue(new TextEncoder().encode(`event: library.state\ndata: ${JSON.stringify(state)}\n\n`));
+      push(writable);
     },
   });
   server.use(
     http.get(url("/events"), () => new HttpResponse(events, { headers: { "content-type": "text/event-stream" } })),
-    http.get(url("/libraries"), () => HttpResponse.json({ libraries: [], current: { mode: "read-write" } })),
+    http.get(url("/libraries"), () => HttpResponse.json({ libraries: [], current: writable })),
     http.get(url("/projects"), () => HttpResponse.json({ projects: [
       { id: "p1", name: "First project", encrypted: true, unlocked },
       { id: "p2", name: "Second project", encrypted: true, unlocked: true },
@@ -74,9 +76,10 @@ async function openProject() {
   await waitFor(() => expect(box().disabled).toBe(false));
   return {
     writes,
+    push,
     change(state: "locked" | "read-only" | "read-write") {
       unlocked = state !== "locked";
-      push(state === "read-only" ? state : "read-write");
+      push(state === "read-only" ? { ...writable, mode: state } : writable);
     },
   };
 }
@@ -185,4 +188,86 @@ it("turns a saved approval off on lock and waits for fresh proof on unlock", asy
   }
   await waitFor(() => expect(box().checked).toBe(true));
   expect(writes).toHaveLength(1);
+});
+
+function nextProjectList() {
+  server.use(http.get(url("/projects"), () => HttpResponse.json({
+    projects: [{ id: "p1", name: "Refreshed project", encrypted: true, unlocked: true }],
+  })));
+}
+
+it.each(["closing and reopening", "switching libraries", "batched mode changes", "a closed library response"])(
+  "discards a staged approval after %s even with identical project id and rules",
+  async (scenario) => {
+    const { push, writes } = await openProject();
+    enterDecision(old, true);
+    nextProjectList();
+    if (scenario === "batched mode changes") {
+      push({ ...writable, mode: "read-only" });
+      push(writable);
+    } else if (scenario === "switching libraries") {
+      push({ ...writable, libraryId: "b" });
+    } else {
+      server.use(http.get(url("/projects"), () => HttpResponse.json(
+        { error: { code: "LIBRARY_CLOSED", message: "No library." } }, { status: 409 },
+      ), { once: true }));
+      push(scenario === "a closed library response" ? writable : { open: false });
+      await screen.findByText("No library.");
+      expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+      push(writable);
+    }
+    await screen.findByText(/Refreshed project/);
+    await waitFor(() => expect(box().disabled).toBe(false));
+    if (!save().disabled) {
+      fireEvent.click(save());
+      await screen.findByText("Saved.");
+    }
+    expect(writes).toEqual([]);
+    expectDiscarded();
+    await saveFreshDecision("p1", writes);
+  },
+);
+
+it("keeps ordinary edits through a project list refresh in the same writable library", async () => {
+  const { push } = await openProject();
+  fireEvent.click(screen.getByRole("button", { name: "View governance.yaml" }));
+  const yaml = rules("p1", false) + "# unsaved change\n";
+  fireEvent.change(screen.getByLabelText("governance.yaml"), { target: { value: yaml } });
+  nextProjectList();
+  push(writable);
+  await screen.findByText(/Refreshed project/);
+  expect((screen.getByLabelText("governance.yaml") as HTMLTextAreaElement).value).toBe(yaml);
+  expect(save().disabled).toBe(false);
+});
+
+it("drops an enable still computing its hash when a lock arrives before dispatch", async () => {
+  const { change, writes } = await openProject();
+  enterDecision(old, true);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const digest = webcrypto.subtle.digest.bind(webcrypto.subtle);
+  const spy = vi.spyOn(webcrypto.subtle, "digest").mockImplementationOnce(async (algorithm, bytes) => {
+    await gate;
+    return digest(algorithm, bytes);
+  });
+  try {
+    fireEvent.click(save());
+    expect(spy).toHaveBeenCalled();
+    change("locked");
+    await screen.findByText(locked);
+    expectDiscarded();
+    change("read-write");
+    await waitFor(() => expect(box().disabled).toBe(false));
+    expect(writes).toEqual([]);
+    await act(async () => {
+      release();
+      await spy.mock.results[0]!.value;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(writes).toEqual([]);
+    expectDiscarded();
+  } finally {
+    release();
+    spy.mockRestore();
+  }
 });
