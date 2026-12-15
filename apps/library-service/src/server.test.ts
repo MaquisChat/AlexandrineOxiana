@@ -306,6 +306,12 @@ describe("governance, audit, citations", () => {
   beforeEach(() => start());
 
   const pictureCommentsOn = OPEN_GOV.replace("  requireLegalBasis: false\n", "  requireLegalBasis: false\n  instagramPictureComments: true\n");
+  const enable = { action: "enable", reason: "Synthetic permission 6319", by: "Reviewer 0321" };
+  const carry = { action: "carry" };
+  const otherReason = "Separate amendment 5728";
+  function privateSettings(response: { body: string }) {
+    for (const field of [enable.reason, enable.by, otherReason]) expect(response.body).not.toContain(field);
+  }
 
   it("POST projects refuses pre-enabled picture comments even with a reason", async () => {
     const path = await openNewLibrary();
@@ -343,16 +349,150 @@ describe("governance, audit, citations", () => {
     const privateReason = "Synthetic review approval 4815";
     const saved = await put(pictureCommentsOn, before.json.sha256, privateReason);
     expect(saved.status, saved.body).toBe(200);
+    expect(saved.json.pictureCommentsApproved).toBe(false);
     expect(saved.body).not.toContain(privateReason);
-    const enabled = await call({ url });
-    expect(enabled.json).toMatchObject({ yaml: pictureCommentsOn, sha256: saved.json.sha256 });
-    expect(enabled.body).not.toContain(privateReason);
+    expect((await call({ method: "POST", url: `/projects/${pid}/acknowledge`, body: { kind: "cookies" } })).status).toBe(200);
+    const raw = await call({ url });
+    expect(raw.json).toMatchObject({ yaml: pictureCommentsOn, sha256: saved.json.sha256, pictureCommentsApproved: false });
+    expect(raw.body).not.toContain(privateReason);
+    for (const pictureComments of [enable, carry]) {
+      const retry = await call({ method: "PUT", url, body: { yaml: pictureCommentsOn, baseSha256: saved.json.sha256, pictureComments } });
+      expect(retry.status, retry.body).toBe(409);
+      privateSettings(retry);
+    }
 
     const stale = await put(OPEN_GOV, before.json.sha256);
     expect(stale.status, stale.body).toBe(409);
     expect(stale.json.error.code).toBe("CONFLICT");
     expect((await put(OPEN_GOV, saved.json.sha256)).status).toBe(200);
     expect((await call({ url })).json.yaml).toBe(OPEN_GOV);
+  });
+
+  it.each(["If-Match", "baseSha256"])("PUT governance enables, carries and disables picture comments with %s", async (precondition) => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const url = `/projects/${pid}/governance`;
+    const before = await call({ url });
+    const put = async (yaml: string, sha256: string, pictureComments?: typeof enable | typeof carry, reason?: string) => {
+      const body = { yaml, pictureComments, reason };
+      const response = precondition === "If-Match"
+        ? await call({ method: "PUT", url, body, headers: { "if-match": `W/"${sha256.toUpperCase()}"` } })
+        : await call({ method: "PUT", url, body: { ...body, baseSha256: sha256 } });
+      privateSettings(response);
+      return response;
+    };
+    const check = async (yaml: string, sha256: string, pictureCommentsApproved: boolean) => {
+      const read = await call({ url });
+      expect(read.json).toMatchObject({ yaml, sha256, pictureCommentsApproved });
+      expect(read.headers.etag).toBe(`"${sha256}"`);
+      privateSettings(read);
+    };
+
+    const approved = await put(pictureCommentsOn, before.json.sha256, enable);
+    expect(approved.status, approved.body).toBe(200);
+    expect(before.json.pictureCommentsApproved).toBe(false);
+    expect(approved.json.pictureCommentsApproved).toBe(true);
+    await check(pictureCommentsOn, approved.json.sha256, true);
+    const audit = await call({ url: `/projects/${pid}/audit?limit=5` });
+    expect(audit.json.events).toContainEqual(expect.objectContaining({
+      details: expect.objectContaining({ reason: `${enable.reason} (${enable.by})` }),
+    }));
+
+    const looser = pictureCommentsOn.replace("  requireLegalBasis:", "  requireStatus: false\n  requireLegalBasis:");
+    expect((await put(looser, approved.json.sha256, carry)).status).toBe(400);
+    const kept = await put(looser, approved.json.sha256, carry, otherReason);
+    expect(kept.status, kept.body).toBe(200);
+    expect(kept.json.pictureCommentsApproved).toBe(true);
+    expect(kept.json.sha256).not.toBe(approved.json.sha256);
+    expect((await put(looser, approved.json.sha256, carry)).status).toBe(409);
+    await check(looser, kept.json.sha256, true);
+
+    const off = await put(OPEN_GOV, kept.json.sha256);
+    expect(off.status, off.body).toBe(200);
+    expect(off.json.pictureCommentsApproved).toBe(false);
+    expect((await put(pictureCommentsOn, kept.json.sha256, enable)).status).toBe(409);
+    await check(OPEN_GOV, off.json.sha256, false);
+    privateSettings({ body: logs });
+  });
+
+  it("an identical legacy save loses picture comment approval unless explicitly carried", async () => {
+    await openNewLibrary();
+    const url = `/projects/${await newProject()}/governance`;
+    const before = await call({ url });
+    const approved = await call({ method: "PUT", url, body: { yaml: pictureCommentsOn, baseSha256: before.json.sha256, pictureComments: enable } });
+    expect(approved.status, approved.body).toBe(200);
+    const body = { yaml: pictureCommentsOn, baseSha256: approved.json.sha256 };
+    const kept = await call({ method: "PUT", url, body: { ...body, pictureComments: carry } });
+    expect(kept.json.pictureCommentsApproved).toBe(true);
+    const ordinary = await call({ method: "PUT", url, body });
+    expect(ordinary.status, ordinary.body).toBe(200);
+    expect(ordinary.json).toMatchObject({ sha256: approved.json.sha256, pictureCommentsApproved: false });
+    expect((await call({ url })).json).toMatchObject({ yaml: pictureCommentsOn, pictureCommentsApproved: false });
+    expect((await call({ method: "PUT", url, body: { ...body, pictureComments: carry } })).status).toBe(409);
+  });
+
+  it("picture comment reads while off and ordinary saves skip approval verification", async () => {
+    await openNewLibrary();
+    const url = `/projects/${await newProject()}/governance`;
+    const verify = vi.spyOn(svc.state.session!.repo, "hasPictureCommentApproval");
+    const read = await call({ url });
+    expect(read.json.pictureCommentsApproved).toBe(false);
+    const ordinary = await call({ method: "PUT", url, body: { yaml: pictureCommentsOn, reason: otherReason, baseSha256: read.json.sha256 } });
+    expect(ordinary.status, ordinary.body).toBe(200);
+    expect(ordinary.json.pictureCommentsApproved).toBe(false);
+    expect(verify).not.toHaveBeenCalled();
+    const raw = await call({ url });
+    expect(raw.json.pictureCommentsApproved).toBe(false);
+    expect(verify).toHaveBeenCalledWith(expect.any(String), ordinary.json.sha256);
+  });
+
+  it("PUT governance refuses picture comment enable mixed with unrelated loosening without listing control names", async () => {
+    await openNewLibrary();
+    const url = `/projects/${await newProject()}/governance`;
+    const { sha256 } = (await call({ url })).json;
+    const yaml = pictureCommentsOn.replace("  requireLegalBasis:", "  requireStatus: false\n  requireLegalBasis:");
+    const response = await call({ method: "PUT", url, body: { yaml, baseSha256: sha256, pictureComments: enable } });
+    expect(response.status, response.body).toBe(400);
+    expect(response.json.error.message).toBe("This change loosens the project's rules, so it needs a reason.");
+    privateSettings(response);
+    expect((await call({ url })).json.yaml).toBe(OPEN_GOV);
+  });
+
+  it("picture comment enable requires a version and respects If-Match precedence and lists", async () => {
+    await openNewLibrary();
+    const url = `/projects/${await newProject()}/governance`;
+    const { sha256 } = (await call({ url })).json;
+    const body = { yaml: pictureCommentsOn, pictureComments: enable };
+    const stale = `"${"0".repeat(64)}"`;
+    expect((await call({ method: "PUT", url, body })).status).toBe(400);
+    const mismatch = await call({ method: "PUT", url, body: { ...body, baseSha256: sha256 }, headers: { "if-match": stale } });
+    expect(mismatch.status, mismatch.body).toBe(409);
+    privateSettings(mismatch);
+    const ok = await call({ method: "PUT", url, body, headers: { "if-match": `${stale}, "${sha256}"` } });
+    expect(ok.status, ok.body).toBe(200);
+    expect(ok.json.pictureCommentsApproved).toBe(true);
+  });
+
+  it("PUT governance refuses malformed picture comment intent without saving an ordinary edit", async () => {
+    await openNewLibrary();
+    const url = `/projects/${await newProject()}/governance`;
+    const { sha256 } = (await call({ url })).json;
+    const refuse = async (yaml: string, pictureComments: unknown, reason?: unknown) => {
+      const r = await call({ method: "PUT", url, body: { yaml, baseSha256: sha256, pictureComments, reason } });
+      expect(r.status, r.body).toBe(400);
+      expect(r.json.error.code).toBe("VALIDATION");
+      privateSettings(r);
+    };
+    for (const value of [
+      null, true, "enable", [enable], {}, { action: "approve" }, { ...carry, reason: enable.reason }, { ...carry, by: enable.by },
+    ]) await refuse(`${OPEN_GOV}# ordinary edit\n`, value);
+    for (const value of [
+      { ...enable, extra: false }, { ...enable, by: undefined }, { ...enable, by: 32 }, { ...enable, by: "\u200b" },
+      { ...enable, reason: undefined }, { ...enable, reason: null }, { ...enable, reason: [enable.reason] }, { ...enable, reason: "\u3164" },
+    ]) await refuse(pictureCommentsOn, value);
+    for (const reason of [null, "", otherReason]) await refuse(pictureCommentsOn, enable, reason);
+    expect((await call({ url })).json).toMatchObject({ yaml: OPEN_GOV, sha256, pictureCommentsApproved: false });
+    privateSettings({ body: logs });
   });
 
   it("PUT governance: loosening HIPAA encryption without a reason → 400 listing the violation; with one → saved and audited", async () => {

@@ -317,7 +317,7 @@ describe("retention (spec 6.3(5))", () => {
     const { timeZone: _a, ...restBefore } = before;
     const { timeZone: _b, ...restAfter } = after;
     expect(restAfter).toEqual(restBefore);
-    expect(Object.keys(restAfter).sort()).toEqual(["issues", "notes", "readable", "sha256", "unmet", "violations", "warnings", "yaml"]);
+    expect(Object.keys(restAfter).sort()).toEqual(["issues", "notes", "pictureCommentsApproved", "readable", "sha256", "unmet", "violations", "warnings", "yaml"]);
   });
 });
 

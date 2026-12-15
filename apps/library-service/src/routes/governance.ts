@@ -4,6 +4,8 @@
  * returns the effective policy's violations; a change that loosens the rules needs a `reason`,
  * which is recorded on the audit event (Repo.setGovernance). An edit names the version it was made
  * from (If-Match / `baseSha256`, the sha256 GET returns); a file changed since → 409 CONFLICT.
+ * Only an explicit pictureComments enable or carry can preserve approval after a save. Read and
+ * save report effective approval for the returned revision, never the reason or approver.
  *
  * Also the two governance controls that keep files (Task 36): protocol approval documents dropped
  * onto the protocol record (stored under `<Project>/protocol/`, sealed in encrypted projects), and
@@ -20,8 +22,12 @@ import { GovernanceParseError, effectivePolicy, parseGovernance, parseGovernance
 import { GOVERNANCE_NOTES_SHOWN, andMoreText, type GovernanceReadability, type GovernanceUnmet } from "@ao/shared";
 import {
   GOVERNANCE_MAX_BYTES,
+  GovernanceConflictError,
+  GovernanceLooseningError,
+  ProjectLockedError,
   addProtocolDocuments,
   destroyRaw,
+  isClosed,
   listDestructions,
   listProtocolDocuments,
   researcherName,
@@ -30,7 +36,8 @@ import {
   setProjectTimeZone,
 } from "@ao/library";
 import { badRequest } from "../errors.js";
-import { bodyOf, optBool, optStr, projectParam, str, strArray, type Ctx } from "./util.js";
+import type { Session } from "../state.js";
+import { bodyOf, optBool, optStr, projectParam, str, strArray, type Ctx, type Obj } from "./util.js";
 import { isLocalAbsolutePath } from "./local-path.js";
 
 
@@ -141,18 +148,42 @@ export const GOVERNANCE_MISSING_ISSUE = "The rules file (governance.yaml) is mis
 /** The single issue when something that cannot be opened is in the rules file's place: a folder, a file without permission (R397 e), a link to a file that is not there (R421 b). */
 export const GOVERNANCE_UNOPENABLE_ISSUE = "The rules file could not be opened.";
 
+/** Only omission is an ordinary edit. Let the repository validate both visible fields and their combined length. */
+function pictureCommentIntent(body: Obj) {
+  if (!Object.hasOwn(body, "pictureComments")) return undefined;
+  const value = body.pictureComments;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const { action, reason, by } = value as Obj;
+    const keys = Object.keys(value);
+    if (action === "carry" && keys.length === 1 && keys.includes("action")) return { action } as const;
+    if (action === "enable" && !Object.hasOwn(body, "reason") && typeof reason === "string" && typeof by === "string"
+      && keys.length === 3 && keys.every((key) => key === "action" || key === "reason" || key === "by")) {
+      return { action, reason, by } as const;
+    }
+  }
+  throw new GovernanceLooseningError([], []);
+}
+
 export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
   const { state } = ctx;
+
+  // Keep the stop from request start. An intervening lock still counts after a subsequent unlock.
+  const current = (s: Session, lock: AbortSignal) =>
+    state.session === s && !s.closing.signal.aborted && !isClosed(s.lib) && !lock.aborted;
 
   app.get("/projects/:id/governance", async (req, reply) => {
     const s = state.requireSession();
     const projectId = projectParam(ctx, req);
+    const lock = s.repo.lockStopOf(projectId);
     const { yaml, sha256, file } = await s.repo.getGovernance(projectId);
     // The version an edit is made from: send it back as If-Match (or `baseSha256`).
     void reply.header("ETag", `"${sha256}"`);
     let violations: unknown[] = [];
+    let pictureCommentsRequested = false;
     try {
-      violations = effectivePolicy(parseGovernance(yaml)).violations;
+      const rules = parseGovernance(yaml);
+      violations = effectivePolicy(rules).violations;
+      pictureCommentsRequested = rules.consent.instagramPictureComments === true;
     } catch {
       // unreadable rules: every request is denied; the text is still shown for fixing
     }
@@ -165,8 +196,10 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
           : governanceReadability(yaml, state.roots);
     const project = s.repo.getProject(projectId);
     const unmet = readability.readable ? unmetRules(yaml, project.encryption.enabled) : [];
+    const pictureCommentsApproved = pictureCommentsRequested && !lock.aborted
+      && await s.repo.hasPictureCommentApproval(projectId, sha256) && current(s, lock);
     // FR-808: the project's time zone (null: none) comes with the rules, so the capture card reads them in it.
-    return { yaml, sha256, violations, ...readability, unmet, timeZone: project.timeZone ?? null };
+    return { yaml, sha256, violations, ...readability, unmet, timeZone: project.timeZone ?? null, pictureCommentsApproved };
   });
 
   app.put("/projects/:id/governance", async (req) => {
@@ -174,6 +207,8 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     const projectId = projectParam(ctx, req);
     const b = bodyOf(req);
     const yaml = str(b, "yaml", 2 * GOVERNANCE_MAX_BYTES);
+    const pictureComments = pictureCommentIntent(b);
+    const lock = s.repo.lockStopOf(projectId);
     const reason = optStr(b, "reason", 2000);
     // If-Match: one or more ETags (weak or strong); hex compared case-insensitively (R101 N3). Any
     // listed tag that is the current version counts; otherwise the first one is used (→ 409).
@@ -187,11 +222,26 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
       throw badRequest("Say which version of the rules this change was made from: the sha256 from GET, as If-Match or baseSha256.");
     }
     safeYamlCheck(yaml);
-    const r = await s.repo.setGovernance(projectId, yaml, { baseSha256, ...(reason ? { reason } : {}) });
+    // Resolving a list of ETags above may have waited through a lock or session switch.
+    if (pictureComments && lock.aborted) throw new ProjectLockedError(projectId);
+    if (pictureComments && !current(s, lock)) throw new GovernanceConflictError();
+    const r = await s.repo.setGovernance(projectId, yaml, {
+      baseSha256,
+      ...(reason ? { reason } : {}),
+      ...(pictureComments ? { pictureComments } : {}),
+    }).catch((err: unknown) => {
+      // A dedicated reason cannot cover other loosenings. Keep their internal names out of this dialog.
+      if (pictureComments?.action === "enable" && err instanceof GovernanceLooseningError) throw new GovernanceLooseningError([], []);
+      throw err;
+    });
     state.publishState(s);
     // R282 f: the project's Find and acquire entries the rules had stopped are looked at again under the new rules.
     state.resumeFind(s, projectId);
-    return { violations: r.violations, loosened: r.loosened, sha256: r.sha256, ...governanceReadability(yaml, state.roots), unmet: unmetRules(yaml, s.repo.getProject(projectId).encryption.enabled) };
+    // Ordinary commits always clear approval, even for identical bytes. Only explicit edits need proof.
+    const pictureCommentsApproved = pictureComments !== undefined
+      && await s.repo.hasPictureCommentApproval(projectId, r.sha256) && current(s, lock);
+    if (pictureComments && !pictureCommentsApproved) throw new GovernanceConflictError();
+    return { violations: r.violations, loosened: r.loosened, sha256: r.sha256, pictureCommentsApproved, ...governanceReadability(yaml, state.roots), unmet: unmetRules(yaml, s.repo.getProject(projectId).encryption.enabled) };
   });
 
   app.get("/projects/:id/protocol/documents", async (req) => {
