@@ -23,8 +23,9 @@ async function reasonVerified(core: RepoCore, st: ProjectState, event: AuditEven
   if (!core.keyRing.isPubliclyUnlocked(keyId)) return false;
   const path = core.abs(`${st.rel}/${AUDIT_REASONS_FILE}`);
   if (await incompleteTail(path)) return false;
-  const reasons = await readProjectReasons(path, key, st.project.id);
-  const sealed = reasons.get(reasonKey(event.seq, event.hash));
+  const id = reasonKey(event.seq, event.hash);
+  const reasons = await readProjectReasons(path, key, st.project.id, id);
+  const sealed = reasons.get(id);
   return core.keyRing.isPubliclyUnlocked(keyId) && sealed?.seq === event.seq && sealed.hash === event.hash &&
     sealed.reasonSha256 === undefined && sealed.reasonMac === d.reasonMac &&
     visible(sealed.text) && sealed.text.length <= 2000 && reasonMatches(d, sealed.text, key);
