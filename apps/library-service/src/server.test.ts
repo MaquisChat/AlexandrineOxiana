@@ -305,6 +305,56 @@ describe("libraries, projects, sources", () => {
 describe("governance, audit, citations", () => {
   beforeEach(() => start());
 
+  const pictureCommentsOn = OPEN_GOV.replace("  requireLegalBasis: false\n", "  requireLegalBasis: false\n  instagramPictureComments: true\n");
+
+  it("POST projects refuses pre-enabled picture comments even with a reason", async () => {
+    const path = await openNewLibrary();
+    const name = "Pre-enabled";
+    const r = await call({
+      method: "POST",
+      url: "/projects",
+      body: { name, governanceYaml: pictureCommentsOn, encryption: { enabled: false }, reason: "Synthetic creation reason" },
+    });
+    expect(r.status, r.body).toBe(400);
+    expect(r.json.error.code).toBe("VALIDATION");
+    expect((await call({ url: "/projects" })).json.projects).toEqual([]);
+    expect(existsSync(join(path, "Projects", name))).toBe(false);
+  });
+
+  it.each([
+    { precondition: "If-Match", reason: undefined },
+    { precondition: "baseSha256", reason: "\u200B\u3164 \uFEFF" },
+  ])("PUT governance requires a visible reason for picture comments with $precondition", async ({ precondition, reason }) => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const url = `/projects/${pid}/governance`;
+    const before = await call({ url });
+    expect(before.json.yaml).toBe(OPEN_GOV);
+    const put = (yaml: string, sha256: string, reason?: string) => precondition === "If-Match"
+      ? call({ method: "PUT", url, body: { yaml, reason }, headers: { "if-match": `"${sha256}"` } })
+      : call({ method: "PUT", url, body: { yaml, reason, baseSha256: sha256 } });
+
+    const refused = await put(pictureCommentsOn, before.json.sha256, reason);
+    expect(refused.status, refused.body).toBe(400);
+    expect(refused.json.error).toMatchObject({ code: "VALIDATION", message: expect.stringMatching(/needs a reason/i) });
+    expect(refused.body).not.toContain("instagramPictureComments");
+    expect((await call({ url })).json).toMatchObject({ yaml: OPEN_GOV, sha256: before.json.sha256 });
+
+    const privateReason = "Synthetic review approval 4815";
+    const saved = await put(pictureCommentsOn, before.json.sha256, privateReason);
+    expect(saved.status, saved.body).toBe(200);
+    expect(saved.body).not.toContain(privateReason);
+    const enabled = await call({ url });
+    expect(enabled.json).toMatchObject({ yaml: pictureCommentsOn, sha256: saved.json.sha256 });
+    expect(enabled.body).not.toContain(privateReason);
+
+    const stale = await put(OPEN_GOV, before.json.sha256);
+    expect(stale.status, stale.body).toBe(409);
+    expect(stale.json.error.code).toBe("CONFLICT");
+    expect((await put(OPEN_GOV, saved.json.sha256)).status).toBe(200);
+    expect((await call({ url })).json.yaml).toBe(OPEN_GOV);
+  });
+
   it("PUT governance: loosening HIPAA encryption without a reason → 400 listing the violation; with one → saved and audited", async () => {
     await openNewLibrary();
     const pid = await newProject(HIPAA_GOV, true, "Clinic");
