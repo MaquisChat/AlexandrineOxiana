@@ -1,5 +1,5 @@
 import { createHash, webcrypto } from "node:crypto";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClientError, createClient } from "./client";
 import { governanceApi } from "./governance";
 
@@ -80,21 +80,22 @@ it.each([enable, carry])("sends only the fields for explicit $action and accepts
   });
 });
 
-it.each([
-  ["an older service response", saved],
-  ["an off status", { ...saved, pictureCommentsApproved: false }],
-  ["a truthy non-boolean", { ...saved, pictureCommentsApproved: "private text" }],
-  ["a different rules version", { ...saved, pictureCommentsApproved: true, sha256: baseSha256 }],
-  ["no rules version", { ...saved, pictureCommentsApproved: true, sha256: undefined }],
-  ["unreadable rules", { ...saved, pictureCommentsApproved: true, readable: false }],
-  ["a null response", null],
-] as const)("rejects explicit enable and carry after receiving %s", async (_name, answer) => {
-  const { api } = setup(answer);
-  for (const action of [enable, carry]) {
+describe.each([enable, carry])("explicit $action", (action) => {
+  it.each([
+    ["an older service response", saved],
+    ["an off status", { ...saved, pictureCommentsApproved: false }],
+    ["a truthy non-boolean approval", { ...saved, pictureCommentsApproved: "private text" }],
+    ["a different rules version", { ...saved, pictureCommentsApproved: true, sha256: baseSha256 }],
+    ["no rules version", { ...saved, pictureCommentsApproved: true, sha256: undefined }],
+    ["unreadable rules", { ...saved, pictureCommentsApproved: true, readable: false }],
+    ["a truthy non-boolean readability status", { ...saved, pictureCommentsApproved: true, readable: "false" }],
+    ["a null response", null],
+  ] as const)("rejects %s", async (_name, answer) => {
+    const { api } = setup(answer);
     const denied = api.putGovernance(projectId, yaml, baseSha256, undefined, action);
     await expect(denied).rejects.toBeInstanceOf(ApiClientError);
     await expect(denied).rejects.toMatchObject(conflict);
-  }
+  });
 });
 
 it.each([enable, carry])("fails an explicit $action before dispatch if exact-byte hashing is unavailable", async (action) => {
