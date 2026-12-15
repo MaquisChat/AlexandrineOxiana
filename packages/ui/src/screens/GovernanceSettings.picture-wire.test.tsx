@@ -20,10 +20,10 @@ const saved = (yaml: string, pictureCommentsApproved: boolean) =>
 const enable = { action: "enable", reason: "Private review (A)", by: "Test reviewer" };
 const enableBody = { yaml: enabled, baseSha256: sha(base), pictureComments: enable };
 
-async function open(...answers: Response[]) {
+function renderSettings(initial: ReturnType<typeof file>, answers: Response[]) {
   const puts: unknown[] = [];
   server.use(
-    http.get(path, () => HttpResponse.json(file(base, false))),
+    http.get(path, () => HttpResponse.json(initial)),
     http.put(path, async ({ request }) => {
       puts.push(await request.json());
       return answers.shift() ?? HttpResponse.error();
@@ -32,6 +32,11 @@ async function open(...answers: Response[]) {
     http.get(url("/projects/p/retention"), () => HttpResponse.json({ destroyAfter: null, due: [] })),
   );
   render(<GovernanceSettings api={makeApi()} projectId="p" encrypted />);
+  return puts;
+}
+
+async function open(...answers: Response[]) {
+  const puts = renderSettings(file(base, false), answers);
   const card = await screen.findByRole("region", { name: "Consent and provenance" });
   const box = within(card).getByLabelText<HTMLInputElement>("Comments on Instagram picture posts, fetched with your browser's sign-in");
   return { puts, box, save: screen.getByText<HTMLButtonElement>("Save changes") };
@@ -49,6 +54,38 @@ function requestApproval(box: HTMLInputElement, save: HTMLButtonElement) {
   record("Turning on comments on Instagram picture posts for this project", enable.reason, enable.by);
   fireEvent.click(save);
 }
+
+it("does not offer rules for editing when GET approval names another revision", async () => {
+  const puts = renderSettings({ ...file(enabled, true), sha256: sha(base) }, []);
+  await screen.findByText("The rules could not be loaded.");
+  expect(screen.queryByLabelText("Comments on Instagram picture posts, fetched with your browser's sign-in")).toBeNull();
+  expect(screen.queryByText("Save changes")).toBeNull();
+  expect(puts).toStrictEqual([]);
+});
+
+it("refuses an ordinary save claiming approval for raw true without intent", async () => {
+  const { puts, box, save } = await open(saved(enabled, true));
+  fireEvent.click(screen.getByText("View governance.yaml"));
+  fireEvent.change(screen.getByLabelText("governance.yaml"), { target: { value: enabled } });
+  fireEvent.click(save);
+  await screen.findByText(/^(Saved\.|Reload)$/);
+  expect(puts).toStrictEqual([{ yaml: enabled, baseSha256: sha(base) }]);
+  expect(box.checked).toBe(false);
+  expect(screen.queryByText("Saved.")).toBeNull();
+  expect(screen.getByText("Reload")).toBeTruthy();
+});
+
+it.each([true, false])("never confirms a disable for the previously enabled revision (approval %s)", async (approved) => {
+  const { puts, box, save } = await open(saved(enabled, true), saved(enabled, approved));
+  requestApproval(box, save);
+  await screen.findByText("Saved.");
+  fireEvent.click(box);
+  fireEvent.click(save);
+  await screen.findByText(/^(Saved\.|Reload)$/);
+  expect(puts).toStrictEqual([enableBody, { yaml: base, baseSha256: sha(enabled) }]);
+  expect(screen.queryByText("Saved.")).toBeNull();
+  expect(screen.getByText("Reload")).toBeTruthy();
+});
 
 it.each([
   ["missing approval", { sha256: sha(enabled) }],
