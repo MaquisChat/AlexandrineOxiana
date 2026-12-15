@@ -4,11 +4,12 @@
  * a link names it. Links and the project picker use the shared pushState navigation (navigation.tsx).
  */
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
+import { flushSync } from "react-dom";
+import { ApiClientError, STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, readWithin } from "../api/firstRead";
 import { backgroundApi, type BackgroundApi } from "../api/background";
 import { governanceApi, type GovernanceApi, type ProjectSummary } from "../api/governance";
-import { errorText, type LibraryState } from "../api/library";
+import { errorText, libraryApi, type LibraryState } from "../api/library";
 import { libraryFolderOf } from "../api/sourceWait";
 import { PageReads, usePageHost } from "../components/PageReads";
 import { TryAgain } from "../components/TryAgain";
@@ -60,7 +61,11 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   const path = normalisePath(loc.pathname);
   const asked = new URLSearchParams(loc.search).get("project") ?? "";
   const id = useId();
-  const [projects, setProjects] = useState<ProjectSummary[] | undefined>();
+  // Undefined on the opening read (the URL may already name a project). Null after losing the
+  // library: no project, even one with the same id, inherits the previous form or its approvals.
+  const [projects, setProjects] = useState<ProjectSummary[] | null>();
+  // The last explicit identity, null while closed, undefined before the service identifies it.
+  const libraryId = useRef<string | null | undefined>(undefined);
   const [listError, setListError] = useState<string | undefined>();
   /** FR-756: the list's last read got no answer (or none in time): "Try again" is offered; `listTry` moves on with it. */
   const [listUnreachable, setListUnreachable] = useState(false);
@@ -93,18 +98,33 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
             // FR-795 (second fix round, point 1): `projectsLocked` is a lock (the keys kept while the library's folder was
             // gone are wiped). The projects cannot be read while it is gone, so the frame itself marks every encrypted
             // project locked; the screens then follow it as for any lock (Fieldwork forgets what identifies, R773 I3).
-            if ((e.type === "library.state" || e.type === "source.wait") && libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked) {
-              setProjects((list) => list?.map((p) => (p.encrypted && p.unlocked !== false ? { ...p, unlocked: false } : p)));
-            }
-            if (e.type !== "library.state") continue;
-            opened = true;
-            const mode = e.data && typeof e.data === "object" ? (e.data as LibraryState).mode : undefined;
-            if (typeof mode === "string") {
-              modeFromEvent.current = true;
-              setLibraryMode(mode);
-            }
-            if (first) first = false;
-            else setStateSeq((n) => n + 1);
+            if (e.type !== "library.state" && e.type !== "source.wait") continue;
+            const locked = libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked;
+            const state = e.type === "library.state" ? (e.data as LibraryState | null) : null;
+            const changed = typeof state?.libraryId === "string" && libraryId.current !== undefined && libraryId.current !== state.libraryId;
+            const reset = state?.open === false || changed;
+            const apply = () => {
+              if (reset) setProjects(null);
+              else if (locked) {
+                setProjects((list) => list && list.map((p) => (p.encrypted && p.unlocked !== false ? { ...p, unlocked: false } : p)));
+              }
+              if (e.type !== "library.state") return;
+              opened = true;
+              const wasClosed = libraryId.current === null;
+              if (state?.open === false) libraryId.current = null;
+              else if (typeof state?.libraryId === "string") libraryId.current = state.libraryId;
+              else if (wasClosed && state?.open === true) libraryId.current = undefined;
+              if (typeof state?.mode === "string") {
+                modeFromEvent.current = true;
+                setLibraryMode(state.mode);
+              }
+              if (!first || reset || wasClosed) setStateSeq((n) => n + 1);
+              first = false;
+            };
+            // Deliver loss of access to the form before a following frame can undo it in
+            // the same React batch. Its access effect keeps unrelated edits on mode changes.
+            if (reset || locked || state?.mode === "read-only") flushSync(apply);
+            else apply();
           }
         } catch {
           // Lost, or not opened in time: opened again below. Meanwhile the reason stays as last known; the service still
@@ -133,6 +153,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
       (r) => {
         if (!live) return;
         listOut.current = false;
+        if (libraryId.current === null) return;
         setProjects(r.projects);
         setListError(undefined);
         setListUnreachable(false);
@@ -141,7 +162,11 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         if (!live) return;
         listOut.current = false;
         setListUnreachable(isUnreachable(err));
-        // Given up at the limit or failed: nothing is known of the projects, so the one named in the address is still
+        if (err instanceof ApiClientError && err.code === "LIBRARY_CLOSED") {
+          libraryId.current = null;
+          setProjects(null);
+        }
+        // Other failures: nothing is known of the projects, so the one named in the address is still
         // shown, never "not in this library" (R605 M1, R601 b): the list stays as it was (unread, or as last read).
         // Given up: its sentence alone, not run together with "could not be reached" (R586 M5).
         setListError(isNoAnswerInTime(err) ? (err as Error).message : errorText(err, "The projects could not be read."));
@@ -163,27 +188,32 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
       setListTry((n) => n + 1);
     },
   });
-  // Whether the library may be changed here, read for the Governance form only: it then says why its
+  // Read the identity together with the opening mode in case the first event already names
+  // a different library. The Governance form says why its
   // rules cannot be changed instead of letting a change be refused on save. Unknown: not said (the
   // service refuses a change it may not make either way).
   useEffect(() => {
     if (!onGovernance) return;
     let live = true;
     modeFromEvent.current = false;
-    api.libraryMode().then(
-      (m) => live && !modeFromEvent.current && setLibraryMode(m),
+    libraryApi(client).libraries.list().then(
+      ({ current }) => {
+        if (!live) return;
+        if (libraryId.current === undefined) libraryId.current = current?.libraryId;
+        if (!modeFromEvent.current) setLibraryMode(current?.mode);
+      },
       () => live && !modeFromEvent.current && setLibraryMode(undefined),
     );
     return () => {
       live = false;
     };
-  }, [api, onGovernance]);
+  }, [client, onGovernance]);
 
   const list = projects ?? [];
   // The project named in the address when it is one of the library's. A name that is not selects
   // none (never another project's screen, 41b2 M1); no name selects the first.
   const unknown = !!asked && !!projects && !list.some((p) => p.id === asked);
-  const projectId = asked ? (unknown ? "" : asked) : (list[0]?.id ?? "");
+  const projectId = projects === null || unknown ? "" : asked || list[0]?.id || "";
   const route = governanceRoutes.find((r) => r.path === path);
   const project = list.find((p) => p.id === projectId);
   /** FR-163: an encrypted project not unlocked: marked in the picker, and each screen of it offers to unlock it in the library. */
