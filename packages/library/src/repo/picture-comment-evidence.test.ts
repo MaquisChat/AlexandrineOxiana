@@ -1,7 +1,7 @@
-import { copyFile, readFile, rename, writeFile } from "node:fs/promises";
+import { copyFile, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Project } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OPEN_GOV, PASS, auditEvents, makeKit, makeProject, type Kit } from "../export/test-kit.js";
 import { AUDIT_REASONS_FILE, readProjectReasons, reasonKey, reasonMac, sealedReasonLine } from "./audit-reasons.js";
 import { AnchorStore } from "./audit-store.js";
@@ -20,6 +20,7 @@ beforeEach(async () => {
   anchors = AnchorStore.forConfigDir(kit.lib.appConfigDir);
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   seams.failAuditAppendFor = undefined;
   await kit.close();
 });
@@ -40,6 +41,13 @@ async function grant(encrypted = false) {
   const edit = await enable(p);
   expect(await approved(p)).toBe(true);
   return { p, edit };
+}
+
+async function linkRules(p: Project) {
+  const path = file(p, "governance.yaml");
+  const saved = file(p, "saved-rules.yaml");
+  await rename(path, saved);
+  await symlink(saved, path);
 }
 
 describe("evidence for Instagram picture comments", () => {
@@ -87,6 +95,43 @@ describe("evidence for Instagram picture comments", () => {
       expect(await approved(p)).toBe(false);
     },
   );
+
+  it.each([false, true])("keeps linked rules off even when a public write restores approved bytes (encrypted: %s)", async (encrypted) => {
+    const { p, edit } = await grant(encrypted);
+    await linkRules(p);
+    const request = { action: "store", store: { identifiable: false, hasLocation: false } } as const;
+    const replaceTarget = (yaml: string) => kit.repo.mutate(p.id, request, (tx) => tx.writeFile(`${p.folder}/saved-rules.yaml`, yaml));
+    const linked = await approved(p);
+    await replaceTarget(OPEN_GOV);
+    expect(await kit.repo.getGovernanceText(p.id)).toBe(OPEN_GOV);
+    await replaceTarget(ON);
+    expect(await kit.repo.getGovernanceText(p.id)).toBe(ON);
+    expect([linked, await approved(p)]).toEqual([false, false]);
+    await expect(kit.repo.setGovernance(p.id, REVISED, {
+      baseSha256: edit.sha256, pictureComments: { action: "carry" },
+    })).rejects.toBeInstanceOf(GovernanceConflictError);
+  });
+
+  it("refuses to enable from a link to ordinary off rules", async () => {
+    const p = await makeProject(kit);
+    await linkRules(p);
+    await expect(enable(p)).rejects.toBeInstanceOf(GovernanceConflictError);
+    expect(await kit.repo.getGovernanceText(p.id)).toBe(OPEN_GOV);
+  });
+
+  it.each(["read", "carry"])("rejects a link substituted while checking approval (%s)", async (action) => {
+    const { p, edit } = await grant();
+    const read = AnchorStore.prototype.readAll;
+    vi.spyOn(AnchorStore.prototype, "readAll").mockImplementationOnce(async function (this: AnchorStore) {
+      await linkRules(p);
+      return read.call(this);
+    });
+    if (action === "read") expect(await approved(p)).toBe(false);
+    else await expect(kit.repo.setGovernance(p.id, REVISED, {
+      baseSha256: edit.sha256, pictureComments: { action: "carry" },
+    })).rejects.toBeInstanceOf(GovernanceConflictError);
+    expect(await readFile(file(p, "saved-rules.yaml"), "utf8")).toBe(ON);
+  });
 
   it("rejects a carry from a directly edited file even back to the formerly approved bytes", async () => {
     const { p } = await grant();
