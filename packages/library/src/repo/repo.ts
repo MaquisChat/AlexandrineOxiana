@@ -304,7 +304,7 @@ export class Repo {
   mutate<T>(projectId: string, req: MutateRequest | MutateRequest[], fn: (tx: Tx) => Promise<T>, opts?: MutateOptions): Promise<T> {
     // Only the public options pass: package-internal ones (a refuse hook) are dropped.
     const pub: MutateOptions = { ...(opts?.op !== undefined ? { op: opts.op } : {}), ...(opts?.entity ? { entity: opts.entity } : {}) };
-    return runMutation(this.core, projectId, req, fn, pub);
+    return runMutation(this.core, projectId, req, fn, { ...pub, publicMutation: true });
   }
 
   createSource(projectId: string, draft: SourceDraft, files: SourceInputFile[], opts: CreateSourceOptions): Promise<SourceFile> {

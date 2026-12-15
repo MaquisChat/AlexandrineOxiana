@@ -23,7 +23,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   LOCATION_NEEDS_ENCRYPTION,
   LOCATION_NEEDS_ENCRYPTION_UNREAD,
@@ -45,10 +45,10 @@ import { shredPath } from "../fs/shred.js";
 import { currentSourceStop, withSourceWaitReport } from "../fs/source-stop.js";
 
 const SMALL_FILE_BYTES = 256 * 1024;
-import type { AuditInput, PictureCommentUpdate } from "./audit-store.js";
+import type { AuditInput, Head, PictureCommentUpdate } from "./audit-store.js";
 import { appendChanges } from "./changelog-store.js";
 import { AuditStore } from "./audit-store.js";
-import { PolicyDeniedError, RecoveryPendingError } from "./errors.js";
+import { GovernanceViolationError, PolicyDeniedError, RecoveryPendingError } from "./errors.js";
 import { appendDurable, assertContained, encryptBytes, exists, readMaybe, sealLine, type AppendUndo, type ContainmentCache } from "./io.js";
 import { SimulatedCrash, maybeCrash, seams } from "./seams.js";
 import { AUDIT_REASONS_FILE, reasonMac, sealedReasonLine } from "./audit-reasons.js";
@@ -77,8 +77,18 @@ export interface MutateOptions {
  */
 export type RefuseHook = (d: Readonly<PolicyDecision>, req: Readonly<PolicyRequest>) => string | undefined;
 
+/** The prior anchor is populated by the verifier only for a successful carry check. */
+export interface GovernanceEditGuard {
+  baseSha256: string;
+  carry: boolean;
+  conflict: () => Error;
+  prior?: { head: Head; pin: Head };
+}
+
 /** Options of the package-internal write path; the public `Repo.mutate` takes only MutateOptions. */
 export interface InternalMutateOptions extends MutateOptions {
+  publicMutation?: true;
+  governanceEdit?: GovernanceEditGuard;
   /** A pasted page remains cancellable until the last allow entry is appended. */
   pageCaptureStop?: AbortSignal;
   refuse?: RefuseHook;
@@ -201,6 +211,8 @@ class TxImpl implements Tx {
     readonly conditions: Condition[],
     readonly now: Date,
     readonly log: TxnLog,
+    private readonly publicMutation: boolean,
+    private readonly governanceEdit?: GovernanceEditGuard,
   ) {}
 
   get projectId() {
@@ -226,8 +238,24 @@ class TxImpl implements Tx {
   }
   private readonly containment: ContainmentCache = { dirs: new Set() };
   /** PathEscapeError unless `abs` stays inside the project folder (no symlink escapes). */
-  guard(abs: string): Promise<void> {
-    return assertContained(this.core.abs(this.state.rel), abs, this.containment);
+  async guard(abs: string, inPlace = false): Promise<void> {
+    const base = this.core.abs(this.state.rel);
+    await assertContained(base, abs, this.containment);
+    // Public callers may choose their own op name. Only the internal rules editor may replace
+    // governance.yaml. Resolve aliases, including hard links for writes that affect the inode.
+    if (!this.publicMutation) return;
+    const name = basename(abs).toLowerCase();
+    const windowsAlias = process.platform === "win32" && (name.includes("~") || name.startsWith("governance.yaml"));
+    if (!inPlace && name !== "governance.yaml" && !windowsAlias) return;
+    const rules = join(base, "governance.yaml");
+    if (abs === rules) throw new GovernanceViolationError(REFUSED_GENERIC);
+    try {
+      const target = await fsp.stat(abs, { bigint: true });
+      const original = await fsp.stat(rules, { bigint: true });
+      if (target.dev === original.dev && target.ino === original.ino) throw new GovernanceViolationError(REFUSED_GENERIC);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
   }
   exists(rel: string) {
     return exists(this.core.abs(rel));
@@ -274,8 +302,15 @@ class TxImpl implements Tx {
     await this.guard(abs);
     const bytes = await this.payload(data, opts);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
-    if (await exists(abs)) await this.log.replaced(abs, (await fsp.stat(abs)).mode & 0o777, sha256);
-    else await this.log.created(abs, sha256);
+    const expected = this.governanceEdit && rel === `${this.state.rel}/governance.yaml` ? this.governanceEdit : undefined;
+    if (expected || await exists(abs)) {
+      try {
+        await this.log.replaced(abs, (await fsp.stat(abs)).mode & 0o777, sha256, expected);
+      } catch (err) {
+        if (expected && (err as NodeJS.ErrnoException).code === "ENOENT") throw expected.conflict();
+        throw err;
+      }
+    } else await this.log.created(abs, sha256);
     // Small files (source.json, project.json, batch records) are written synchronously: cheaper
     // than the thread-pool round trips of the asynchronous path, with the same guarantees.
     if (bytes.length <= SMALL_FILE_BYTES) await writeSmallFileAtomic(abs, bytes, { mode: opts.mode });
@@ -314,7 +349,7 @@ class TxImpl implements Tx {
     if (line.includes("\n")) throw new TypeError("appendLine: the line must not contain a newline");
     const abs = this.core.abs(rel);
     await this.mkdir(rel.slice(0, rel.lastIndexOf("/")));
-    await this.guard(abs);
+    await this.guard(abs, true);
     await appendDurable(abs, `${line}\n`, opts.mode, (u) => this.log.append(u));
   }
 
@@ -328,7 +363,7 @@ class TxImpl implements Tx {
 
   private async moveToTrash(rel: string, shred: boolean): Promise<void> {
     const from = this.core.abs(rel);
-    await this.guard(from);
+    await this.guard(from, shred);
     this.containment.dirs.clear(); // folders move away: check again from here on
     const dir = join(this.core.root, ".tmp");
     await fsp.mkdir(dir, { recursive: true });
@@ -500,7 +535,7 @@ export async function authorizeOnly(
 }
 
 /** Inspect only the sealed input to this commit. The rules editor decides whether to stamp it. */
-function stampedPictureComments(input: AuditInput, projectId: string): boolean {
+function stampedPictureComments(input: AuditInput, projectId: string, edit: GovernanceEditGuard): boolean {
   if (input.action !== "store" || input.projectId !== projectId || input.entity?.type !== "project" ||
       input.entity.id !== projectId || input.details?.op !== "project.governance" ||
       (input.decision?.result !== "allow" && input.decision?.result !== "allow_with_conditions")) return false;
@@ -509,7 +544,7 @@ function stampedPictureComments(input: AuditInput, projectId: string): boolean {
   const { v, action, beforeSha256, afterSha256 } = stamp as Record<string, unknown>;
   return v === 1 && typeof beforeSha256 === "string" && /^[0-9a-f]{64}$/.test(beforeSha256) &&
     typeof afterSha256 === "string" && /^[0-9a-f]{64}$/.test(afterSha256) &&
-    (action === "carry" || (action === "enable" && beforeSha256 !== afterSha256));
+    beforeSha256 === edit.baseSha256 && (edit.carry ? action === "carry" : action === "enable" && beforeSha256 !== afterSha256);
 }
 
 export async function runMutation<T>(
@@ -541,7 +576,7 @@ export async function runMutation<T>(
     // 2–4. Files, change log, audit (commit point); roll everything back on failure.
     const headBefore = st.audit.head;
     const log = new TxnLog(core.root, projectId, st.rel, allowed.length, st.audit.head?.seq ?? 0);
-    const tx = new TxImpl(core, st, conditions, now, log);
+    const tx = new TxImpl(core, st, conditions, now, log, opts.publicMutation === true, opts.governanceEdit);
     if (opts.entity) tx.entity(opts.entity.type, opts.entity.id);
     // appendDurable writes synchronously after recording the undo. Check even between the two
     // decisions, while throwing still undoes the source, changes and any first audit entry together.
@@ -587,7 +622,10 @@ export async function runMutation<T>(
           maybeCrash("after-sealed-reason");
         }
         const { event } = await st.audit.append(input, onPlan);
-        if (op === "project.governance" && allowed.length === 1 && stampedPictureComments(event, projectId)) pictureComments = "pin";
+        const edit = opts.governanceEdit;
+        if (edit && op === "project.governance" && allowed.length === 1 && stampedPictureComments(event, projectId, edit)) {
+          pictureComments = edit.carry ? edit.prior ?? "clear" : "enable";
+        }
       }
       maybeCrash("before-marker-delete");
     } catch (err) {
