@@ -281,7 +281,17 @@ export function checkAnchor(
 
 interface AnchorsJson {
   formatVersion: 1;
-  anchors: Record<string, Head & { at: string }>;
+  anchors: Record<string, Head & { at: string; pictureComments?: Head }>;
+}
+
+/** Only a local Governance commit can pin its event or clear the previous approval. */
+export type PictureCommentUpdate = "pin" | "clear";
+
+function validPin(pin: Head, head: Head): boolean {
+  return !!pin && typeof pin === "object" && Object.keys(pin).length === 2 &&
+    Number.isSafeInteger(pin.seq) && pin.seq > 0 && pin.seq <= head.seq &&
+    typeof pin.hash === "string" && /^[0-9a-f]{64}$/.test(pin.hash) &&
+    (pin.seq !== head.seq || pin.hash === head.hash);
 }
 
 /** The anchors file exists but cannot be parsed or has the wrong shape. */
@@ -320,6 +330,10 @@ export class AnchorStore {
       throw new AnchorsUnreadableError("audit-anchors.json is not valid JSON");
     }
     if (!validAnchors(j)) throw new AnchorsUnreadableError("audit-anchors.json has an unexpected shape");
+    // A damaged optional pin gives no approval. The ordinary heads still protect every project.
+    for (const head of Object.values(j.anchors)) {
+      if (head.pictureComments !== undefined && !validPin(head.pictureComments, head)) delete head.pictureComments;
+    }
     return j.anchors;
   }
 
@@ -331,9 +345,12 @@ export class AnchorStore {
   }
 
   /** Records a head. Refuses (throws) rather than overwrite an unreadable file. */
-  async set(key: string, head: Head, at: string): Promise<void> {
+  async set(key: string, head: Head, at: string, update?: PictureCommentUpdate): Promise<void> {
     const anchors = await this.readAll();
-    anchors[key] = { seq: head.seq, hash: head.hash, at };
+    // Re-anchoring on open may advance the head. Never promote a log entry to an approval here.
+    const current = { seq: head.seq, hash: head.hash };
+    const pin = update === "pin" ? current : update === "clear" ? undefined : anchors[key]?.pictureComments;
+    anchors[key] = { ...current, at, ...(pin && validPin(pin, current) ? { pictureComments: pin } : {}) };
     await fsp.mkdir(join(this.path, ".."), { recursive: true });
     const body: AnchorsJson = { formatVersion: 1, anchors };
     await writeSmallFileAtomic(this.path, JSON.stringify(body, null, 2), { mode: 0o600 });

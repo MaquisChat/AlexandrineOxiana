@@ -18,7 +18,7 @@ import {
 import type { KeyRing } from "../crypto/keys.js";
 import { SourceWaitStoppedError, sourceWaitTracker, type SilentRead, type SourceWaitReport, type SourceWaitTracker } from "../fs/source-stop.js";
 import { MOVED_MARKER, closingSignal, isClosed, onClose, projectMovedAway, type Library } from "../library.js";
-import { AnchorStore, AuditStore, type AuditInput, type IntegrityWarning } from "./audit-store.js";
+import { AnchorStore, AuditStore, type AuditInput, type IntegrityWarning, type PictureCommentUpdate } from "./audit-store.js";
 import { LibraryClosedError, NotFoundError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
 import { absPath, maySourceFolder, readEntryRecord, readMaybe, readSourceRecord } from "./io.js";
 import type { InternalOptions } from "./seams.js";
@@ -664,10 +664,10 @@ export class RepoCore {
   }
 
   /** Best effort: a failed anchor write must not undo a committed mutation; the next open re-checks. */
-  async updateAnchor(st: ProjectState, at: string): Promise<void> {
+  async updateAnchor(st: ProjectState, at: string, pictureComments?: PictureCommentUpdate): Promise<void> {
     if (!st.audit.head) return;
     try {
-      await this.anchors.set(this.anchorKey(st.project.id), st.audit.head, at);
+      await this.anchors.set(this.anchorKey(st.project.id), st.audit.head, at, pictureComments);
     } catch {
       // ignored: the anchor lives outside the library and is advisory
     }

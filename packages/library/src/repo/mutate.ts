@@ -45,7 +45,7 @@ import { shredPath } from "../fs/shred.js";
 import { currentSourceStop, withSourceWaitReport } from "../fs/source-stop.js";
 
 const SMALL_FILE_BYTES = 256 * 1024;
-import type { AuditInput } from "./audit-store.js";
+import type { AuditInput, PictureCommentUpdate } from "./audit-store.js";
 import { appendChanges } from "./changelog-store.js";
 import { AuditStore } from "./audit-store.js";
 import { PolicyDeniedError, RecoveryPendingError } from "./errors.js";
@@ -499,6 +499,19 @@ export async function authorizeOnly(
   });
 }
 
+/** Inspect only the sealed input to this commit. The rules editor decides whether to stamp it. */
+function stampedPictureComments(input: AuditInput, projectId: string): boolean {
+  if (input.action !== "store" || input.projectId !== projectId || input.entity?.type !== "project" ||
+      input.entity.id !== projectId || input.details?.op !== "project.governance" ||
+      (input.decision?.result !== "allow" && input.decision?.result !== "allow_with_conditions")) return false;
+  const stamp = input.details.pictureComments;
+  if (!stamp || typeof stamp !== "object" || Array.isArray(stamp) || Object.keys(stamp).length !== 4) return false;
+  const { v, action, beforeSha256, afterSha256 } = stamp as Record<string, unknown>;
+  return v === 1 && typeof beforeSha256 === "string" && /^[0-9a-f]{64}$/.test(beforeSha256) &&
+    typeof afterSha256 === "string" && /^[0-9a-f]{64}$/.test(afterSha256) &&
+    (action === "carry" || (action === "enable" && beforeSha256 !== afterSha256));
+}
+
 export async function runMutation<T>(
   core: RepoCore,
   projectId: string,
@@ -537,6 +550,7 @@ export async function runMutation<T>(
       opts.pageCaptureStop?.throwIfAborted();
     };
     let result: T;
+    let pictureComments: PictureCommentUpdate | undefined = op === "project.governance" ? "clear" : undefined;
     try {
       result = await fn(tx);
       const seal = core.encrypted(st)
@@ -572,7 +586,8 @@ export async function runMutation<T>(
           await tx.appendLine(`${st.rel}/${AUDIT_REASONS_FILE}`, sealedReasonLine(key, keyId, projectId, { seq: next.seq, hash: next.hash, reasonMac: mac, text: sealedReason }));
           maybeCrash("after-sealed-reason");
         }
-        await st.audit.append(input, onPlan);
+        const { event } = await st.audit.append(input, onPlan);
+        if (op === "project.governance" && allowed.length === 1 && stampedPictureComments(event, projectId)) pictureComments = "pin";
       }
       maybeCrash("before-marker-delete");
     } catch (err) {
@@ -617,7 +632,7 @@ export async function runMutation<T>(
     if (shredded) await log.finish().catch(() => {}); // a leftover marker is resolved as committed on next open
 
     // 5. Committed.
-    await core.updateAnchor(st, at);
+    await core.updateAnchor(st, at, pictureComments);
     for (const h of tx.commitHooks) h();
     for (const t of tx.trashed) if (shredded || !tx.shred.includes(t)) await fsp.rm(t, { recursive: true, force: true }).catch(() => {});
     for (const h of tx.indexHooks) {
