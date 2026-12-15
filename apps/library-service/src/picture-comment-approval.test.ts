@@ -23,10 +23,14 @@ function call(method: "GET" | "POST" | "PUT", url: string, payload?: Record<stri
   return svc.app.inject({ method, url, headers: { authorization: `Bearer ${token}` }, payload });
 }
 
+function start() {
+  return createService({ token, deps: { ...deviceDeps(join(tmp, "config")), settleMs: 0 }, worker: null, logLevel: "silent" });
+}
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-picture-approval-"));
   path = join(tmp, "Lib");
-  svc = await createService({ token, deps: { ...deviceDeps(join(tmp, "config")), settleMs: 0 }, worker: null, logLevel: "silent" });
+  svc = await start();
   expect((await call("POST", "/libraries", { path, name: "Lib" })).statusCode).toBe(200);
 });
 
@@ -112,6 +116,33 @@ it("refuses an enable after reopening the library read-only", async () => {
   expect(refused.json().error.code).toBe("READ_ONLY");
   noPrivateText(refused.body);
   expect((await get()).json()).toMatchObject({ yaml: off, sha256: base, pictureCommentsApproved: false });
+});
+
+it.each([enable, carry])("refuses an explicit $action if closing begins before its write turn", async (intent) => {
+  const { repo, base, get, put, approve } = await project();
+  const before = intent.action === "enable" ? base : await approve();
+  const save = repo.setGovernance.bind(repo);
+  let closing: Promise<void> | undefined;
+  vi.spyOn(repo, "setGovernance").mockImplementationOnce((...args) => {
+    const pending = save(...args);
+    // The repository is still reading the original rules, before entering its write turn.
+    closing = svc.close();
+    return pending;
+  });
+  const result = await put(revised, before, intent);
+  expect(closing).toBeDefined();
+  await closing;
+  expect(result.statusCode, result.body).toBe(409);
+  noPrivateText(result.body);
+
+  svc = await start();
+  expect((await call("POST", "/libraries/open", { path })).statusCode).toBe(200);
+  expect((await get()).json()).toMatchObject({
+    yaml: intent.action === "enable" ? off : on,
+    sha256: before,
+    pictureCommentsApproved: intent.action === "carry",
+  });
+  expect(result.json().error.code).toBe("LIBRARY_CLOSED");
 });
 
 it("keeps raw true unapproved after a generic acknowledgement and refuses a carry", async () => {
