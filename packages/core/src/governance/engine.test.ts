@@ -14,8 +14,26 @@ const denyReason = (d: ReturnType<typeof evaluate>) => (d.result === "deny" ? d.
 const conditions = (d: ReturnType<typeof evaluate>) => (d.result === "allow_with_conditions" ? d.conditions : []);
 
 describe("instagramPictureCommentsAllowed", () => {
+  const exception = "exceptions:\n  - { control: consent.instagramPictureComments, value: true, reason: approved, by: pi, at: 2026-01-01T09:30:00Z }\n";
+  describe.each([
+    ["bare project", ""],
+    ["exception only", exception],
+  ])("%s", (_, rules) => {
+    it.each([undefined, false, true])("requires verified approval and an explicit request (request %j)", (request) => {
+      const project = cfg(rules + (request === undefined ? "" : `consent: { instagramPictureComments: ${request} }`));
+      expect(instagramPictureCommentsAllowed(project, false)).toBe(false);
+      expect(instagramPictureCommentsAllowed(project, true)).toBe(request === true);
+    });
+  });
+  it.each(["gdpr", "irb", "hipaa", "dmp"])("needs no exception under %s and still requires both checks", (profile) => {
+    const rules = `profiles: [${profile}]\n`;
+    expect(instagramPictureCommentsAllowed(cfg(rules), true)).toBe(false);
+    const requested = cfg(rules + "consent: { instagramPictureComments: true }");
+    expect(instagramPictureCommentsAllowed(requested, false)).toBe(false);
+    expect(instagramPictureCommentsAllowed(requested, true)).toBe(true);
+  });
   it("requires an explicit request even with verified approval and a matching exception", () => {
-    const project = "profiles: [gdpr]\nexceptions:\n  - { control: consent.instagramPictureComments, value: true, reason: approved, by: pi, at: 2026-01-01T09:30:00Z }\n";
+    const project = "profiles: [gdpr]\n" + exception;
     expect(instagramPictureCommentsAllowed(cfg(), false)).toBe(false);
     expect(instagramPictureCommentsAllowed(cfg(project), true)).toBe(false);
     expect(instagramPictureCommentsAllowed(cfg(project + "consent: { instagramPictureComments: false }"), true)).toBe(false);
