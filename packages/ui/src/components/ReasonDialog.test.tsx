@@ -169,21 +169,46 @@ describe.each(variants)("ChoiceDialog opened from the keyboard (%s)", (_name, wr
 });
 
 describe("the reason dialog (R421 a)", () => {
-  it("a reason or an approver of only white space and invisible characters keeps the button off", () => {
+  function openDialog() {
     const onConfirm = vi.fn();
     render(<ReasonDialog message="Needs a reason." onConfirm={onConfirm} onCancel={() => {}} />);
     const reason = screen.getByRole("textbox", { name: "Reason" });
     const by = screen.getByRole("textbox", { name: "Approved by" });
     const button = screen.getByRole("button", { name: "Record reason" }) as HTMLButtonElement;
-    fireEvent.change(reason, { target: { value: " \u200B\u2060\uFEFF " } });
+    return { onConfirm, reason, by, button };
+  }
+
+  it.each([
+    ["white space and format characters", " \u200B\u2060\uFEFF\u00AD "],
+    ["control characters", "\u0001\u0085"],
+    ["default ignorables", "\u2065\uFE0F"],
+    ["braille blank", "\u2800"],
+    ["Hangul fillers", "\u115F\u1160\u3164\uFFA0"],
+    ["combining marks", "\u0301\u0308"],
+    ["controls mixed with blank text", "\u0001 \u2800\u0301"],
+    ["a lone high surrogate", "\uD800"],
+    ["visible text with a lone low surrogate", "Test\uDC00"],
+  ])("blocks %s in either field even on direct submission", (_description, value) => {
+    const { onConfirm, reason, by, button } = openDialog();
+    fireEvent.change(reason, { target: { value } });
     fireEvent.change(by, { target: { value: "Ana" } });
     expect(button.disabled).toBe(true);
-    fireEvent.change(reason, { target: { value: "Pilot" } });
-    fireEvent.change(by, { target: { value: "\u200B\u00AD" } });
-    expect(button.disabled).toBe(true);
-    fireEvent.submit(button.closest("form")!);
+    fireEvent.submit(button.form!);
     expect(onConfirm).not.toHaveBeenCalled();
-    fireEvent.change(by, { target: { value: "Ana" } });
+
+    fireEvent.change(reason, { target: { value: "Pilot" } });
+    fireEvent.change(by, { target: { value } });
+    expect(button.disabled).toBe(true);
+    fireEvent.submit(button.form!);
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("preserves visible multilingual text, line breaks and supplementary characters when trimming", () => {
+    const { onConfirm, reason, by, button } = openDialog();
+    fireEvent.change(reason, { target: { value: "  試行\nCafe\u0301 🌍  " } });
+    fireEvent.change(by, { target: { value: "  𠮷田  " } });
     expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+    expect(onConfirm).toHaveBeenCalledWith("試行\nCafe\u0301 🌍", "𠮷田");
   });
 });
