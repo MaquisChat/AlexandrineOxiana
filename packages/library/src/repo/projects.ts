@@ -29,6 +29,7 @@ import { AuditStore } from "./audit-store.js";
 import { appendLibraryRefusal } from "./library-audit.js";
 import { appendChanges } from "./changelog-store.js";
 import { GovernanceViolationError, InvalidInputError, KeyFileChangedError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
+import { GOVERNANCE_LOOSENING_REASON } from "./governance-edit.js";
 import { decryptBytes, foldName, namesIn, openLine, readMaybe, sealLine } from "./io.js";
 import { CHANGE_LOG_MODE, runMutation, type Tx } from "./mutate.js";
 import { SimulatedCrash, failLookIn, maybeCrash, seams } from "./seams.js";
@@ -112,6 +113,10 @@ export async function createProject(
       }
     } else if (typeof enc.passphrase !== "string" || enc.passphrase === "") {
       throw new TypeError("an encrypted project needs a passphrase");
+    }
+    // Only a governed edit can record the reason for turning this on.
+    if (cfg.consent.instagramPictureComments === true) {
+      await refuse(new GovernanceViolationError(`${GOVERNANCE_LOOSENING_REASON}.`));
     }
 
     const id = newId();

@@ -17,7 +17,7 @@
  */
 import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
-import { DEFAULT_GOVERNANCE, effectivePolicy, loosenedControls, parseGovernance, type GovernanceConfig, type Violation } from "@ao/core";
+import { DEFAULT_GOVERNANCE, blank, effectivePolicy, loosenedControls, parseGovernance, type GovernanceConfig, type Violation } from "@ao/core";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import { GovernanceViolationError, InvalidInputError } from "./errors.js";
 import { readMaybe } from "./io.js";
@@ -30,6 +30,9 @@ export const GOVERNANCE_MAX_BYTES = 64 * 1024;
 /** Why the current rules file is being replaced without rules to compare with (R397 a). */
 export type GovernanceRepair = "missing" | "unreadable";
 
+const PICTURE_COMMENTS = "consent.instagramPictureComments";
+export const GOVERNANCE_LOOSENING_REASON = "This change loosens the project's rules, so it needs a reason";
+
 export class GovernanceLooseningError extends Error {
   override name = "GovernanceLooseningError";
   constructor(
@@ -40,13 +43,15 @@ export class GovernanceLooseningError extends Error {
     /** Set when the current file is missing or cannot be read: the change is compared with the default rules (R397 a). */
     readonly repair?: GovernanceRepair,
   ) {
+    // Keep the control and its exception in the structured details only.
+    const display = (control: string) => control !== PICTURE_COMMENTS && control !== `exceptions.${PICTURE_COMMENTS}`;
     const parts = [
-      ...loosened.map((c) => `${c} is looser than ${repair ? "the strictest rules" : "before"}`),
-      ...violations.map((v) => `${v.control}: the ${v.profile} profile requires ${JSON.stringify(v.required)} (this asks for ${JSON.stringify(v.actual)})`),
+      ...loosened.filter(display).map((c) => `${c} is looser than ${repair ? "the strictest rules" : "before"}`),
+      ...violations.filter((v) => display(v.control)).map((v) => `${v.control}: the ${v.profile} profile requires ${JSON.stringify(v.required)} (this asks for ${JSON.stringify(v.actual)})`),
     ];
     const head = repair
       ? `The project's rules file ${repair === "missing" ? "is missing" : "cannot be read"}, so putting rules back needs a reason`
-      : "This change loosens the project's rules, so it needs a reason";
+      : GOVERNANCE_LOOSENING_REASON;
     super(parts.length ? `${head}: ${parts.join("; ")}` : `${head}.`);
   }
 }
@@ -191,7 +196,9 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
       const loosened = loosenedControls(from, next);
       const before = new Set(effectivePolicy(from).violations.map(key));
       const fresh = effective.violations.filter((v) => !before.has(key(v)));
-      if ((repair || loosened.length || fresh.length) && !reason) throw new GovernanceLooseningError(loosened, fresh, repair);
+      // For this opt-in the reason must have visible text and round-trip through UTF-8 intact.
+      const invalidReason = loosened.includes(PICTURE_COMMENTS) && (/\p{Cs}/u.test(reason) || blank(reason.replace(/\p{Cc}/gu, "")));
+      if ((repair || loosened.length || fresh.length) && (!reason || invalidReason)) throw new GovernanceLooseningError(loosened, fresh, repair);
       await tx.writeFile(`${st.rel}/governance.yaml`, yamlText);
       tx.record("project", projectId, { governanceYaml: raw.toString("utf8") }, { governanceYaml: yamlText });
       result = { loosened, fresh, repair };
