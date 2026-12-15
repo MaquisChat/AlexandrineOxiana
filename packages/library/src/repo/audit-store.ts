@@ -285,7 +285,9 @@ interface AnchorsJson {
 }
 
 /** Only a local Governance commit can pin its event or clear the previous approval. */
-export type PictureCommentUpdate = "pin" | "clear";
+export type PictureCommentUpdate = "enable" | "clear" | { head: Head; pin: Head };
+
+const matches = (expected: Head, value?: Head) => value?.seq === expected.seq && value.hash === expected.hash;
 
 function validPin(pin: Head, head: Head): boolean {
   return !!pin && typeof pin === "object" && Object.keys(pin).length === 2 &&
@@ -349,7 +351,14 @@ export class AnchorStore {
     const anchors = await this.readAll();
     // Re-anchoring on open may advance the head. Never promote a log entry to an approval here.
     const current = { seq: head.seq, hash: head.hash };
-    const pin = update === "pin" ? current : update === "clear" ? undefined : anchors[key]?.pictureComments;
+    const previous = anchors[key];
+    let pin = previous?.pictureComments;
+    if (update === "enable") pin = current;
+    else if (update === "clear") pin = undefined;
+    else if (update) {
+      // A carry can advance only the same head and pin checked by the verifier earlier in this turn.
+      pin = matches(update.head, previous) && matches(update.pin, pin) ? current : undefined;
+    }
     anchors[key] = { ...current, at, ...(pin && validPin(pin, current) ? { pictureComments: pin } : {}) };
     await fsp.mkdir(join(this.path, ".."), { recursive: true });
     const body: AnchorsJson = { formatVersion: 1, anchors };

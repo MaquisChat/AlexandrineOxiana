@@ -204,11 +204,16 @@ export class TxnLog {
   }
 
   /** Copies the current file aside (same mode, so 0600 stays 0600), then records it. */
-  async replaced(abs: string, mode: number, sha256?: string) {
+  async replaced(abs: string, mode: number, sha256?: string, expected?: { baseSha256: string; conflict: () => Error }) {
     this.refuseMixed(toRel(this.root, abs), "rewrite");
     await fsp.mkdir(this.dir, { recursive: true });
     const backup = join(this.dir, `txn-${this.id}.orig-${this.backups++}`);
-    await copyFileAtomic(abs, backup, { mode });
+    const original = await copyFileAtomic(abs, backup, { mode, noFollow: !!expected });
+    if (expected && original.sha256 !== expected.baseSha256) {
+      // No replacement has taken place. Discard only our scratch copy, before recording any undo.
+      await fsp.rm(backup, { force: true });
+      throw expected.conflict();
+    }
     await this.add({ kind: "replaced", path: toRel(this.root, abs), backup: toRel(this.root, backup), mode, ...(sha256 ? { sha256 } : {}) });
   }
 
