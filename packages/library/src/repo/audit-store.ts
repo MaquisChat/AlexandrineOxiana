@@ -126,11 +126,13 @@ export class AuditStore {
    * An incomplete last line of the last segment (no newline: cut off by a crash) is not an event
    * and is left out (R28); openRepo reports it and, when it may, trims it.
    */
-  static async read(dir: string): Promise<Array<AuditEvent | null>> {
+  static async read(dir: string, readSegment?: (path: string) => Promise<Buffer>): Promise<Array<AuditEvent | null>> {
     const names = await auditSegments(dir);
     const out: Array<AuditEvent | null> = [];
     for (const [i, n] of names.entries()) {
-      const lines = (await fsp.readFile(join(dir, n), "utf8")).split("\n");
+      const path = join(dir, n);
+      const text = readSegment ? (await readSegment(path)).toString("utf8") : await fsp.readFile(path, "utf8");
+      const lines = text.split("\n");
       // After a final newline the last piece is ""; anything else there is an incomplete line.
       if (i === names.length - 1) lines.pop();
       for (const line of lines) {

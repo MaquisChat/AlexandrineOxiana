@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { makeKit, makeProject, OPEN_GOV, type Kit } from "../export/test-kit.js";
@@ -9,9 +9,13 @@ import { loadProjectFolder, RepoCore } from "./state.js";
 
 const A = "a".repeat(64), B = "b".repeat(64), C = "c".repeat(64);
 const control = "consent.instagramPictureComments";
-const text = "Study amendment 𐐀 (Reviewer)";
+const why = "Study amendment 𐐀 (second stage)";
+const by = "Reviewer (PI)";
+const text = `${why} (${by})`;
+const fields = (reason: string, approver: string) => JSON.stringify(["pictureComments.v1", reason, approver]);
+const plain = reasonSha256(fields(why, by));
 const stamp = { v: 1, action: "enable", beforeSha256: A, afterSha256: B };
-const enable = { pictureComments: stamp, loosened: [control], reason: text };
+const enable = { pictureComments: stamp, pictureCommentFields: plain, loosened: [control], reason: text };
 const carry = (beforeSha256 = B, afterSha256 = C) => ({
   pictureComments: { v: 1, action: "carry", beforeSha256, afterSha256 },
   changes: beforeSha256 === afterSha256 ? 0 : 1,
@@ -42,7 +46,8 @@ async function fixture(encrypted = false) {
     await anchor(event, pin);
     return event;
   };
-  const check = (sha = B) => core.serial(() => verifyPictureCommentApproval(core, st, sha));
+  const check = (sha = B, onVerified?: (head: Head, pin: Head) => void) =>
+    core.serial(() => verifyPictureCommentApproval(core, st, sha, onVerified));
   return { core, st, record, check, anchor, segment: join(st.audit.dir, "0001.jsonl") };
 }
 
@@ -81,6 +86,8 @@ it.each([
   ["repair", { repairedUnreadable: true }],
   ["invisible text", { reason: "\u0301\u3164\0\u200b" }],
   ["non-text reason", { reason: [text] }],
+  ["missing field digest", { pictureCommentFields: undefined }],
+  ["wrong field digest", { pictureCommentFields: A }],
   ["mixed reason formats", { reasonGiven: true, reasonMac: A }],
   ["unknown version", { pictureComments: { ...stamp, v: 2 } }],
   ["unchanged rules", { pictureComments: { ...stamp, beforeSha256: B }, changes: 0 }],
@@ -183,12 +190,12 @@ it("requires the unlocked project's sealed text, sequence, hash and keyed digest
     { text, reasonMac: mac, reasonGiven: false },
   ]) {
     const { text: value, ...details } = reason;
-    const { seq, hash } = await record({ pictureComments: stamp, loosened: [control], reasonGiven: true, ...details });
+    const { seq, hash } = await record({ pictureComments: stamp, pictureCommentFields: reasonMac(key, fields(why, by)), loosened: [control], reasonGiven: true, ...details });
     const line = sealedReasonLine(key, keyId, st.project.id, { seq, hash, text: value, ...details });
     await writeFile(path, line + "\n");
     expect(await check()).toBe(false);
   }
-  const { seq, hash } = await record({ pictureComments: stamp, loosened: [control], reasonGiven: true, reasonMac: mac });
+  const { seq, hash } = await record({ pictureComments: stamp, pictureCommentFields: reasonMac(key, fields(why, by)), loosened: [control], reasonGiven: true, reasonMac: mac });
   await record(carry());
   expect(await check(C)).toBe(false);
   const seal = (overrides: Partial<SealedReason>) =>
@@ -209,7 +216,7 @@ it("requires exactly one sealed reason for the enable even when the last copy ma
   const { core, st, record, check } = await fixture(true);
   const { key, keyId } = core.key(st);
   const mac = reasonMac(key, text);
-  const { seq, hash } = await record({ pictureComments: stamp, loosened: [control], reasonGiven: true, reasonMac: mac });
+  const { seq, hash } = await record({ pictureComments: stamp, pictureCommentFields: reasonMac(key, fields(why, by)), loosened: [control], reasonGiven: true, reasonMac: mac });
   const path = core.abs(`${st.rel}/${AUDIT_REASONS_FILE}`);
   await mkdir(dirname(path), { recursive: true });
   const line = (overrides: Partial<SealedReason>) =>
@@ -223,4 +230,89 @@ it("requires exactly one sealed reason for the enable even when the last copy ma
   expect(await check()).toBe(false);
   await writeFile(path, good.repeat(3));
   expect(await check()).toBe(false);
+});
+
+it.each([false, true])("binds two visible trimmed fields even with nested punctuation (encrypted: %s)", async (encrypted) => {
+  const { core, st, record, check } = await fixture(encrypted);
+  const projectKey = encrypted ? core.key(st) : undefined;
+  const path = core.abs(`${st.rel}/${AUDIT_REASONS_FILE}`);
+  if (encrypted) await mkdir(dirname(path), { recursive: true });
+  for (const [reason, approver, combined, expected] of [
+    [why, by, text, true],
+    ["", "Reviewer", " (Reviewer)", false],
+    ["no approver", "", "no approver", false],
+    ["Reason", "\u200b", "Reason (\u200b)", false],
+    ["\0", "Reviewer", "\0 (Reviewer)", false],
+    [" Why", "Reviewer", " Why (Reviewer)", false],
+    ["Why", "Reviewer ", "Why (Reviewer )", false],
+    [why, "Other", text, false],
+  ] as const) {
+    const pair = fields(reason, approver);
+    const pictureCommentFields = projectKey ? reasonMac(projectKey.key, pair) : reasonSha256(pair);
+    if (projectKey) {
+      const { key, keyId } = projectKey;
+      const mac = reasonMac(key, combined);
+      const { seq, hash } = await record({ pictureComments: stamp, pictureCommentFields, loosened: [control], reasonGiven: true, reasonMac: mac });
+      await writeFile(path, sealedReasonLine(key, keyId, st.project.id, { seq, hash, text: combined, reasonMac: mac }) + "\n");
+    } else await record({ ...enable, pictureCommentFields, reason: combined });
+    expect.soft(await check()).toBe(expected);
+  }
+});
+
+it("rejects field evidence on a carry", async () => {
+  const { record, check } = await fixture();
+  await record(enable);
+  await record({ ...carry(), pictureCommentFields: plain });
+  expect(await check(C)).toBe(false);
+});
+
+it("checks the final newline of every segment, including one before an empty segment", async () => {
+  const { record, check, segment } = await fixture();
+  await record(enable);
+  const raw = await readFile(segment);
+  await writeFile(segment, raw.subarray(0, -1));
+  await writeFile(join(dirname(segment), "0002.jsonl"), "");
+  expect(await check()).toBe(false);
+});
+
+it.each(["audit", "reasons"])("rejects linked %s evidence and directories, including complete files", async (source) => {
+  const { core, st, record, check, segment } = await fixture(source === "reasons");
+  let path = segment;
+  if (source === "audit") await record(enable);
+  else {
+    const { key, keyId } = core.key(st);
+    const mac = reasonMac(key, text);
+    const { seq, hash } = await record({ pictureComments: stamp, pictureCommentFields: reasonMac(key, fields(why, by)), loosened: [control], reasonGiven: true, reasonMac: mac });
+    path = core.abs(`${st.rel}/${AUDIT_REASONS_FILE}`);
+    await mkdir(dirname(path), { recursive: true });
+    const line = sealedReasonLine(key, keyId, st.project.id, { seq, hash, text, reasonMac: mac });
+    await writeFile(path, line);
+    expect(await check()).toBe(false);
+    await writeFile(path, line + "\n");
+  }
+  expect(await check()).toBe(true);
+  const dir = dirname(path);
+  await rename(dir, dir + "-saved");
+  await symlink(dir + "-saved", dir, "dir");
+  expect.soft(await check()).toBe(false);
+  await rename(dir, dir + "-link");
+  await rename(dir + "-saved", dir);
+  await rename(path, path + "-saved");
+  await symlink(path + "-saved", path);
+  expect.soft(await check()).toBe(false);
+  await rename(path, path + "-link");
+  await link(path + "-saved", path);
+  expect.soft(await check()).toBe(false);
+});
+
+it("returns the exact verified head and proof pin only for a successful check", async () => {
+  const { record, check } = await fixture();
+  const { seq, hash } = await record(enable);
+  const last = await record({ op: "tag.create" });
+  const results: Head[][] = [];
+  const receive = (head: Head, pin: Head) => results.push([head, pin]);
+  expect(await check(C, receive)).toBe(false);
+  expect(results).toEqual([]);
+  expect(await check(B, receive)).toBe(true);
+  expect(results).toEqual([[{ seq: last.seq, hash: last.hash }, { seq, hash }]]);
 });

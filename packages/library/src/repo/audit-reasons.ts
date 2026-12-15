@@ -101,10 +101,13 @@ const at = (seq: number, hash: string) => `${seq}:${hash}`;
  * The project store's records that open with `key`, by `seq:hash` (lines that do not open are skipped).
  * If `requireUnique` names a key with multiple records, the result excludes that key. Other keys keep the last record.
  */
-export async function readProjectReasons(path: string, key: Uint8Array, projectId: string, requireUnique?: string): Promise<Map<string, SealedReason>> {
+export async function readProjectReasons(
+  path: string, key: Uint8Array, projectId: string, requireUnique?: string,
+  read: (path: string) => Promise<Buffer | null> = readMaybe,
+): Promise<Map<string, SealedReason>> {
   const out = new Map<string, SealedReason>();
   let duplicate: string | undefined;
-  const raw = await readMaybe(path);
+  const raw = await read(path);
   if (!raw) return out;
   for (const line of raw.toString("utf8").split("\n")) {
     if (!line.trim()) continue;
