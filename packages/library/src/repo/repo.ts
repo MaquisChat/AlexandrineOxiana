@@ -122,7 +122,7 @@ import { setProjectAutomation as setProjectAutomationIn } from "./automation.js"
 import * as schedules from "./schedules.js";
 import type { ProfileSchedule, ScheduleInput } from "./schedules.js";
 import type { ScheduledCheckOutcome } from "@ao/shared";
-import { readGovernance, readGovernanceFile, setGovernance as setGovernanceIn, type GovernanceEditResult, type GovernanceFileState } from "./governance-edit.js";
+import { hasPictureCommentApproval, readGovernance, readGovernanceFile, setGovernance as setGovernanceIn, type GovernanceEditOptions, type GovernanceEditResult, type GovernanceFileState } from "./governance-edit.js";
 import {
   AUDIT_WAITING_WARNING,
   attentionWarnings,
@@ -580,13 +580,17 @@ export class Repo {
   getGovernance(projectId: string): Promise<{ yaml: string; sha256: string; file: GovernanceFileState }> {
     return readGovernanceFile(this.core, projectId);
   }
+  /** True only for current, verified picture-comment approval. Never returns the recorded reason. */
+  hasPictureCommentApproval(projectId: string): Promise<boolean> {
+    return hasPictureCommentApproval(this.core, projectId);
+  }
   /**
    * Replaces the project's governance.yaml (governed and audited). A change that loosens a control
    * or goes below a profile's minimum needs `reason`, recorded on the audit event
    * (GovernanceLooseningError otherwise); invalid text throws GovernanceParseError; a file changed
    * since `baseSha256` throws GovernanceConflictError.
    */
-  setGovernance(projectId: string, yamlText: string, opts: { baseSha256: string; reason?: string }): Promise<GovernanceEditResult> {
+  setGovernance(projectId: string, yamlText: string, opts: GovernanceEditOptions): Promise<GovernanceEditResult> {
     return setGovernanceIn(this.core, projectId, yamlText, opts);
   }
 }

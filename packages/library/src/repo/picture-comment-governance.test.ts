@@ -1,9 +1,10 @@
-import { readdir } from "node:fs/promises";
+import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { OPEN_GOV, auditEvents, makeKit, makeProject, type Kit } from "../export/test-kit.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OPEN_GOV, PASS, auditEvents, makeKit, makeProject, type Kit } from "../export/test-kit.js";
 import { AUDIT_REASONS_FILE, readProjectReasons, reasonKey, reasonMac } from "./audit-reasons.js";
-import { GovernanceViolationError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
+import { AnchorStore } from "./audit-store.js";
+import { GovernanceViolationError, InvalidInputError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
 import { GovernanceConflictError, GovernanceLooseningError } from "./governance-edit.js";
 import { projectDataKey } from "./repo.js";
 import { openTestRepo } from "./testing.js";
@@ -19,6 +20,7 @@ beforeEach(async () => {
   kit = await makeKit("ao-picture-comment-governance-");
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   await kit.close();
 });
 
@@ -99,7 +101,7 @@ describe("Instagram picture comments in project rules", () => {
     });
   });
 
-  it.each([false, true])("records the reason for enabling and needs none to switch off (encrypted: %s)", async (encrypted) => {
+  it.each([false, true])("records a legacy reason without granting approval and needs none to switch off (encrypted: %s)", async (encrypted) => {
     const p = await makeProject(kit, OPEN_GOV, encrypted);
     const base = await kit.repo.getGovernance(p.id);
     const edit = await kit.repo.setGovernance(p.id, ON, { baseSha256: base.sha256, reason: REASON });
@@ -109,6 +111,8 @@ describe("Instagram picture comments in project rules", () => {
     const events = (await auditEvents(kit, p)).filter((e) => e.details?.op === "project.governance");
     expect(events).toMatchObject([{ projectId: p.id, action: "store", details: { loosened: [CONTROL] } }]);
     const e = events[0]!;
+    expect(e.details).not.toHaveProperty("pictureComments");
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
     if (encrypted) {
       expect(JSON.stringify(e)).not.toContain("Study amendment");
       const { key } = projectDataKey(kit.repo, p.id)!;
@@ -178,5 +182,150 @@ describe("Instagram picture comments in project rules", () => {
     await kit.repo.lockProject(p.id);
     await expect(kit.repo.setGovernance(p.id, ON, { baseSha256: sha256, reason: REASON })).rejects.toBeInstanceOf(ProjectLockedError);
     expect(await kit.repo.getGovernanceText(p.id)).toBe(OPEN_GOV);
+  });
+});
+
+describe("verified picture-comment approval", () => {
+  const enable = { action: "enable", reason: REASON, by: "Reviewer" } as const;
+  const carry = { action: "carry" } as const;
+  const adjusted = ON.replace(", downloader", "");
+
+  it.each([false, true])("binds explicit approval to both versions and preserves it only by verified carry (encrypted: %s)", async (encrypted) => {
+    const p = await makeProject(kit, encrypted ? OFF : OPEN_GOV, encrypted);
+    const { sha256 } = await kit.repo.getGovernance(p.id);
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+    const pictureComments = { ...enable, reason: ` ${REASON}  `, by: " Reviewer " };
+    const saving = kit.repo.setGovernance(p.id, ON, { baseSha256: sha256, pictureComments });
+    pictureComments.reason = "Replacement";
+    pictureComments.by = "Replacement";
+    const edit = await saving;
+    const event = (await auditEvents(kit, p)).at(-1)!;
+    expect(event.details?.pictureComments).toEqual({ v: 1, action: "enable", beforeSha256: sha256, afterSha256: edit.sha256 });
+    const reason = `${REASON} (Reviewer)`;
+    expect(await kit.repo.getGovernanceText(p.id)).toBe(ON);
+    const response = JSON.stringify([edit, await kit.repo.getGovernance(p.id)]);
+    expect(response).not.toContain("Study amendment");
+    expect(response).not.toContain("Reviewer");
+    if (encrypted) {
+      expect(JSON.stringify(event)).not.toContain("Study amendment");
+      expect(JSON.stringify(event)).not.toContain("Reviewer");
+      const { key } = projectDataKey(kit.repo, p.id)!;
+      const mac = reasonMac(key, reason);
+      expect(event.details).toMatchObject({ reasonGiven: true, reasonMac: mac });
+      const sealed = await readProjectReasons(join(kit.lib.root, p.folder, AUDIT_REASONS_FILE), key, p.id);
+      expect(sealed.get(reasonKey(event.seq, event.hash))).toMatchObject({ text: reason, reasonMac: mac });
+    } else {
+      expect(event.details?.reason).toBe(reason);
+    }
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(true);
+
+    const next = await kit.repo.setGovernance(p.id, adjusted, { baseSha256: edit.sha256, pictureComments: carry });
+    const carried = (await auditEvents(kit, p)).at(-1)!;
+    expect(carried.details?.pictureComments).toEqual({ v: 1, action: "carry", beforeSha256: edit.sha256, afterSha256: next.sha256 });
+    expect(carried.details).not.toHaveProperty("reason");
+    expect(carried.details).not.toHaveProperty("reasonMac");
+    await kit.reopen();
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(true);
+    if (encrypted) {
+      await kit.repo.lockProject(p.id);
+      expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+      await expect(kit.repo.setGovernance(p.id, adjusted, { baseSha256: next.sha256, pictureComments: carry })).rejects.toBeInstanceOf(ProjectLockedError);
+      await kit.repo.unlockProject(p.id, PASS);
+      expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(true);
+    }
+    await kit.repo.setGovernance(p.id, adjusted.replace("Comments: true", "Comments: false"), { baseSha256: next.sha256 });
+    expect((await auditEvents(kit, p)).at(-1)!.details).not.toHaveProperty("pictureComments");
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+    await writeFile(join(kit.lib.root, p.folder, "governance.yaml"), adjusted);
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+  });
+
+  it.each(["reason", "by"] as const)("checks %s independently before joining the fields", async (field) => {
+    const p = await makeProject(kit);
+    const base = await kit.repo.getGovernance(p.id);
+    const events = await auditEvents(kit, p);
+    for (const value of ["", " \0\u2800\u200b\u0301", "invalid\ud800", undefined, 123]) {
+      const pictureComments = { ...enable, [field]: value };
+      await expect(kit.repo.setGovernance(p.id, ON, { baseSha256: base.sha256, pictureComments })).rejects.toThrow(GovernanceLooseningError);
+    }
+    const tooLong = { ...enable, [field]: "x".repeat(2000) };
+    await expect(kit.repo.setGovernance(p.id, ON, { baseSha256: base.sha256, pictureComments: tooLong })).rejects.toThrow(InvalidInputError);
+    expect(await kit.repo.getGovernance(p.id)).toEqual(base);
+    expect(await auditEvents(kit, p)).toEqual(events);
+  });
+
+  it("refuses pooled reasons, other loosenings, repair and carrying a new request", async () => {
+    const p = await makeProject(kit);
+    const { sha256: baseSha256 } = await kit.repo.getGovernance(p.id);
+    const opts = { baseSha256, pictureComments: enable };
+    const mixed = ON.replace("downloader]", "downloader, browser_capture]");
+    await expect(kit.repo.setGovernance(p.id, ON, { ...opts, reason: REASON })).rejects.toThrow(GovernanceLooseningError);
+    await expect(kit.repo.setGovernance(p.id, mixed, opts)).rejects.toThrow(GovernanceLooseningError);
+    await expect(kit.repo.setGovernance(p.id, ON, { baseSha256, reason: REASON, pictureComments: carry })).rejects.toThrow(GovernanceConflictError);
+    await writeFile(join(kit.lib.root, p.folder, "governance.yaml"), "broken: [");
+    const broken = await kit.repo.getGovernance(p.id);
+    await expect(kit.repo.setGovernance(p.id, ON, { ...opts, baseSha256: broken.sha256 })).rejects.toThrow(GovernanceLooseningError);
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+    expect(await kit.repo.getGovernance(p.id)).toEqual(broken);
+  });
+
+  it("a generic save breaks continuity even at the same hash, and an unverified true cannot be carried or enabled in place", async () => {
+    const p = await makeProject(kit);
+    const base = await kit.repo.getGovernance(p.id);
+    const { sha256: baseSha256 } = await kit.repo.setGovernance(p.id, ON, { baseSha256: base.sha256, pictureComments: enable });
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(true);
+    await expect(kit.repo.setGovernance(p.id, adjusted, { baseSha256: base.sha256, pictureComments: carry })).rejects.toThrow(GovernanceConflictError);
+    await kit.repo.setGovernance(p.id, ON, { baseSha256 });
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+    for (const pictureComments of [carry, enable]) {
+      await expect(kit.repo.setGovernance(p.id, adjusted, { baseSha256, pictureComments })).rejects.toThrow(GovernanceConflictError);
+    }
+    expect(await kit.repo.getGovernanceText(p.id)).toBe(ON);
+  });
+
+  it("rechecks the version after verification on reads and carries", async () => {
+    const p = await makeProject(kit);
+    const { sha256 } = await kit.repo.getGovernance(p.id);
+    const edit = await kit.repo.setGovernance(p.id, ON, { baseSha256: sha256, pictureComments: enable });
+    const path = join(kit.lib.root, p.folder, "governance.yaml");
+    const read = AnchorStore.prototype.readAll;
+    const changeDuringRead = () => vi.spyOn(AnchorStore.prototype, "readAll").mockImplementationOnce(async function (this: AnchorStore) {
+      await writeFile(path, OFF);
+      return read.call(this);
+    });
+    changeDuringRead();
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+    expect(await kit.repo.getGovernanceText(p.id)).toBe(OFF);
+    await writeFile(path, ON);
+    changeDuringRead();
+    await expect(kit.repo.setGovernance(p.id, adjusted, { baseSha256: edit.sha256, pictureComments: carry })).rejects.toThrow(GovernanceConflictError);
+    expect(await kit.repo.getGovernanceText(p.id)).toBe(OFF);
+  });
+
+  it("refuses approval when a shared key is being locked but remains available to a running turn", async () => {
+    const p = await makeProject(kit, OFF, true);
+    const { sha256 } = await kit.repo.getGovernance(p.id);
+    // A different project's lock can restrict the key without a pending lock for this project.
+    kit.ring.markLocking(p.encryption.keyId!, () => true);
+    expect(kit.repo.isUnlocked(p.id)).toBe(true);
+    expect(kit.repo.lockPending(p.id)).toBe(false);
+    await expect(kit.repo.setGovernance(p.id, ON, { baseSha256: sha256, pictureComments: enable })).rejects.toThrow(ProjectLockedError);
+    expect(await kit.repo.getGovernanceText(p.id)).toBe(OFF);
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+  });
+
+  it("returns off when a lock is requested during verification", async () => {
+    const p = await makeProject(kit, OFF, true);
+    const { sha256 } = await kit.repo.getGovernance(p.id);
+    await kit.repo.setGovernance(p.id, ON, { baseSha256: sha256, pictureComments: enable });
+    const read = AnchorStore.prototype.readAll;
+    let locking: Promise<void> | undefined;
+    vi.spyOn(AnchorStore.prototype, "readAll").mockImplementationOnce(async function (this: AnchorStore) {
+      locking = kit.repo.lockProject(p.id);
+      return read.call(this);
+    });
+    expect(await kit.repo.hasPictureCommentApproval(p.id)).toBe(false);
+    expect(locking).toBeDefined();
+    await locking;
   });
 });

@@ -17,13 +17,14 @@
  */
 import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
-import { DEFAULT_GOVERNANCE, blank, effectivePolicy, loosenedControls, parseGovernance, type GovernanceConfig, type Violation } from "@ao/core";
+import { DEFAULT_GOVERNANCE, blank, effectivePolicy, instagramPictureCommentsAllowed, loosenedControls, parseGovernance, type GovernanceConfig, type Violation } from "@ao/core";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
-import { GovernanceViolationError, InvalidInputError } from "./errors.js";
+import { GovernanceViolationError, InvalidInputError, ProjectLockedError } from "./errors.js";
 import { readMaybe } from "./io.js";
 import { auditedReasonIn } from "./audit-reasons.js";
 import { runMutation } from "./mutate.js";
-import type { RepoCore } from "./state.js";
+import { verifyPictureCommentApproval } from "./picture-comment-approval.js";
+import type { ProjectState, RepoCore } from "./state.js";
 
 /** Longest governance.yaml accepted (bytes). */
 export const GOVERNANCE_MAX_BYTES = 64 * 1024;
@@ -62,6 +63,13 @@ export class GovernanceConflictError extends Error {
   constructor() {
     super("The project's rules were changed since you opened them. Reload them and make your change again.");
   }
+}
+
+export interface GovernanceEditOptions {
+  baseSha256: string;
+  /** For ordinary edits, including unrelated changes during a carry. Never approves picture comments. */
+  reason?: string;
+  pictureComments?: { action: "enable"; reason: string; by: string } | { action: "carry" };
 }
 
 export interface GovernanceEditResult {
@@ -141,7 +149,67 @@ async function readForEdit(path: string): Promise<Buffer | null> {
 
 const key = (v: Violation) => `${v.profile}\u0000${v.control}`;
 
-export async function setGovernance(core: RepoCore, projectId: string, yamlText: string, opts: { baseSha256: string; reason?: string }): Promise<GovernanceEditResult> {
+const validField = (text: unknown): text is string =>
+  typeof text === "string" && !/\p{Cs}/u.test(text) && !blank(text.replace(/\p{Cc}/gu, ""));
+
+// R421 a: preserve the existing test for ordinary reasons, including repairs.
+const ordinaryReason = (reason: unknown): string =>
+  typeof reason === "string" && reason.replace(/[\s\p{Cf}]/gu, "") !== "" ? reason.trim() : "";
+
+/** Read each field once before queuing. Never let the approver or an unrelated reason mask a blank. */
+function editReason({ reason, pictureComments }: GovernanceEditOptions): { action?: "enable" | "carry"; reason: string } {
+  if (pictureComments === undefined) return { reason: ordinaryReason(reason) };
+  if (!pictureComments || typeof pictureComments !== "object") throw new GovernanceConflictError();
+  const { action } = pictureComments;
+  if (action === "enable") {
+    const { reason: why, by } = pictureComments;
+    if (reason !== undefined || !validField(why) || !validField(by)) throw new GovernanceLooseningError([PICTURE_COMMENTS], []);
+    return { action, reason: `${why.trim()} (${by.trim()})` };
+  }
+  if (action !== "carry") throw new GovernanceConflictError();
+  return { action, reason: ordinaryReason(reason) };
+}
+
+/** A running turn can still see the key after a lock request. Do not report or grant approval then. */
+function checkApprovalState(core: RepoCore, st: ProjectState, locks: number | undefined): void {
+  const id = st.project.id;
+  if (st.recoveryPending || st.auditUnverified || core.state(id) !== st) throw new GovernanceConflictError();
+  if (!core.encrypted(st)) return;
+  if (core.pendingLocks.has(id) || core.lockAsks.get(id) !== locks || !core.keyRing.isPubliclyUnlocked(core.key(st).keyId)) {
+    throw new ProjectLockedError(id);
+  }
+}
+
+/** Caller holds the serial turn. Re-read the rules after checking the audit and sealed reasons. */
+async function approvedRules(core: RepoCore, st: ProjectState, rules: GovernanceConfig, sha256: string): Promise<boolean> {
+  if (rules.consent.instagramPictureComments !== true) return false;
+  const verified = await verifyPictureCommentApproval(core, st, sha256);
+  if (!instagramPictureCommentsAllowed(rules, verified)) return false;
+  const current = await readGovernanceFile(core, st.project.id);
+  return current.file === "present" && current.sha256 === sha256;
+}
+
+export async function hasPictureCommentApproval(core: RepoCore, projectId: string): Promise<boolean> {
+  try {
+    const st = core.state(projectId);
+    const locks = core.lockAsks.get(projectId);
+    checkApprovalState(core, st, locks);
+    const read = async () => {
+      checkApprovalState(core, st, locks);
+      const current = await readGovernance(core, projectId);
+      if (current.file !== "present") return false;
+      checkApprovalState(core, st, locks);
+      return approvedRules(core, st, parseGovernance(current.yaml), current.sha256);
+    };
+    const approved = await (core.inRunningTurn() ? read() : core.serial(read));
+    checkApprovalState(core, st, locks);
+    return approved;
+  } catch {
+    return false;
+  }
+}
+
+export async function setGovernance(core: RepoCore, projectId: string, yamlText: string, opts: GovernanceEditOptions): Promise<GovernanceEditResult> {
   core.assertWritable();
   if (typeof yamlText !== "string") throw new InvalidInputError("the governance text must be text");
   if (Buffer.byteLength(yamlText, "utf8") > GOVERNANCE_MAX_BYTES) throw new InvalidInputError(`governance.yaml must be at most ${GOVERNANCE_MAX_BYTES} bytes`);
@@ -149,14 +217,14 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
   if (typeof baseSha256 !== "string" || !/^[0-9a-f]{64}$/.test(baseSha256)) {
     throw new InvalidInputError("the version of the rules this change was made from (baseSha256) is required");
   }
-  // R421 a: a reason that holds nothing a person can see (white space and invisible format
-  // characters only) is no reason, for a repair and an ordinary loosening alike.
-  const rawReason = opts.reason;
-  const reason = typeof rawReason === "string" && rawReason.replace(/[\s\p{Cf}]/gu, "") !== "" ? rawReason.trim() : "";
+  const { action, reason } = editReason(opts);
+  const locks = core.lockAsks.get(projectId);
+  const afterSha256 = sha256Of(yamlText);
   if (reason.length > 2000) throw new InvalidInputError("the reason must be at most 2000 characters");
   const next = parseGovernance(yamlText); // GovernanceParseError for invalid text
   const effective = effectivePolicy(next);
   const st = core.state(projectId);
+  if (action) checkApprovalState(core, st, locks);
   // The project's own state must satisfy the new rules (as at creation).
   if (!st.project.encryption.enabled) {
     const p = effective.policy;
@@ -198,8 +266,24 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
       const loosened = loosenedControls(from, next);
       const before = new Set(effectivePolicy(from).violations.map(key));
       const fresh = effective.violations.filter((v) => !before.has(key(v)));
-      // For this opt-in the reason must have visible text and round-trip through UTF-8 intact.
-      const invalidReason = loosened.includes(PICTURE_COMMENTS) && (/\p{Cs}/u.test(reason) || blank(reason.replace(/\p{Cc}/gu, "")));
+      if (action) {
+        checkApprovalState(core, st, locks);
+        if (action === "enable") {
+          if (repair || fresh.length || loosened.some((control) => control !== PICTURE_COMMENTS)) {
+            throw new GovernanceLooseningError(loosened, fresh, repair);
+          }
+          if (from.consent.instagramPictureComments === true || next.consent.instagramPictureComments !== true || !loosened.includes(PICTURE_COMMENTS)) {
+            throw new GovernanceConflictError();
+          }
+        } else {
+          if (!cur || next.consent.instagramPictureComments !== true || !(await approvedRules(core, st, cur, baseSha256))) {
+            throw new GovernanceConflictError();
+          }
+          checkApprovalState(core, st, locks);
+        }
+      }
+      // Raw requests also need a visible UTF-8 reason, but never receive an approval marker.
+      const invalidReason = loosened.includes(PICTURE_COMMENTS) && !validField(reason);
       if ((repair || loosened.length || fresh.length) && (!reason || invalidReason)) throw new GovernanceLooseningError(loosened, fresh, repair);
       await tx.writeFile(`${st.rel}/governance.yaml`, yamlText);
       tx.record("project", projectId, { governanceYaml: raw.toString("utf8") }, { governanceYaml: yamlText });
@@ -217,7 +301,9 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
   );
   function details(): Record<string, unknown> {
     if (!result) return {};
+    if (action) checkApprovalState(core, st, locks);
     return {
+      ...(action ? { pictureComments: { v: 1, action, beforeSha256: baseSha256, afterSha256 } } : {}),
       ...(result.loosened.length ? { loosened: result.loosened } : {}),
       ...(result.fresh.length ? { violations: result.fresh.map((v) => ({ control: v.control, profile: v.profile })) } : {}),
       // R397 a: the file was replaced while the engine could not read it, and why (a word, never a path).
@@ -226,5 +312,5 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
       ...(reason ? auditedReasonIn(core, st, reason) : {}),
     };
   }
-  return { violations: effective.violations, loosened: result!.loosened, sha256: sha256Of(yamlText) };
+  return { violations: effective.violations, loosened: result!.loosened, sha256: afterSha256 };
 }
