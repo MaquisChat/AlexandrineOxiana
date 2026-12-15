@@ -29,12 +29,12 @@ export interface GovernanceRoute {
   render(
     api: GovernanceApi,
     projectId: string,
-    ctx: { readOnlyReason?: string | undefined; encrypted?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
+    ctx: { libraryIdentityPending?: boolean; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
   ): ReactNode;
 }
 
 export const governanceRoutes: GovernanceRoute[] = [
-  { path: PATHS.governance, label: "Governance", needsProject: true, render: (api, pid, ctx) => <GovernanceSettings key={pid} api={api} projectId={pid} readOnlyReason={ctx.readOnlyReason} encrypted={ctx.encrypted} background={ctx.background} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
+  { path: PATHS.governance, label: "Governance", needsProject: true, render: (api, pid, ctx) => <GovernanceSettings key={pid} libraryIdentityPending={ctx.libraryIdentityPending} api={api} projectId={pid} readOnlyReason={ctx.readOnlyReason} encrypted={ctx.encrypted} background={ctx.background} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.audit, label: "Audit log", needsProject: true, render: (api, pid, ctx) => <AuditLog key={pid} api={api} projectId={pid} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.fieldwork, label: "Fieldwork", needsProject: true, render: (api, pid, ctx) => <Fieldwork key={pid} api={api} projectId={pid} encrypted={ctx.encrypted} readOnly={ctx.readOnlyLibrary === true} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.moveLibrary, label: "Move library", needsProject: false, render: (api) => <MoveLibrary api={api} /> },
@@ -66,6 +66,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   const [projects, setProjects] = useState<ProjectSummary[] | null>();
   // The last explicit identity, null while closed, undefined before the service identifies it.
   const libraryId = useRef<string | null | undefined>(undefined);
+  const [libraryIdentityPending, setLibraryIdentityPending] = useState(true);
   const [listError, setListError] = useState<string | undefined>();
   /** FR-756: the list's last read got no answer (or none in time): "Try again" is offered; `listTry` moves on with it. */
   const [listUnreachable, setListUnreachable] = useState(false);
@@ -114,6 +115,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
               if (state?.open === false) libraryId.current = null;
               else if (typeof state?.libraryId === "string") libraryId.current = state.libraryId;
               else if (wasClosed && state?.open === true) libraryId.current = undefined;
+              setLibraryIdentityPending(!libraryId.current);
               if (typeof state?.mode === "string") {
                 modeFromEvent.current = true;
                 setLibraryMode(state.mode);
@@ -164,6 +166,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         setListUnreachable(isUnreachable(err));
         if (err instanceof ApiClientError && err.code === "LIBRARY_CLOSED") {
           libraryId.current = null;
+          setLibraryIdentityPending(true);
           setProjects(null);
         }
         // Other failures: nothing is known of the projects, so the one named in the address is still
@@ -193,13 +196,18 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   // rules cannot be changed instead of letting a change be refused on save. Unknown: not said (the
   // service refuses a change it may not make either way).
   useEffect(() => {
-    if (!onGovernance) return;
+    if (!onGovernance) {
+      libraryId.current = undefined;
+      setLibraryIdentityPending(true);
+      return;
+    }
     let live = true;
     modeFromEvent.current = false;
     libraryApi(client).libraries.list().then(
       ({ current }) => {
         if (!live) return;
         if (libraryId.current === undefined) libraryId.current = current?.libraryId;
+        setLibraryIdentityPending(!libraryId.current);
         if (!modeFromEvent.current) setLibraryMode(current?.mode);
       },
       () => live && !modeFromEvent.current && setLibraryMode(undefined),
@@ -271,7 +279,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         </p>
       )}
       <PageReads value={page}>
-        {route ? route.needsProject && !projectId ? <p className="ao-screen">Choose a project first.</p> : route.render(api, projectId, { readOnlyReason, encrypted: project?.encrypted, readOnlyLibrary: libraryMode === "read-only", firstReadMs, background, projectLocked: isLocked(project) }) : null}
+        {route ? route.needsProject && !projectId ? <p className="ao-screen">Choose a project first.</p> : route.render(api, projectId, { libraryIdentityPending, readOnlyReason, encrypted: project?.encrypted, readOnlyLibrary: libraryMode === "read-only", firstReadMs, background, projectLocked: isLocked(project) }) : null}
       </PageReads>
     </div>
   );

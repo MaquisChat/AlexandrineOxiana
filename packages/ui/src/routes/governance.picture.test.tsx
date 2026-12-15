@@ -28,22 +28,26 @@ const save = () => screen.getByRole("button", { name: "Save changes" }) as HTMLB
 
 const writable = { open: true, libraryId: "a", mode: "read-write" };
 
-async function openProject() {
+async function openProject(first?: Promise<void>, approved = false) {
   vi.stubGlobal("crypto", webcrypto);
   const writes: unknown[] = [];
   const saved = new Map<string, string>();
+  if (approved) saved.set("p1", rules("p1", true));
   const readable = { readable: true, issues: [], violations: [], warnings: [] };
   let unlocked = true;
   let push!: (state: Record<string, unknown>) => void;
   const events = new ReadableStream<Uint8Array>({
     start(controller) {
       push = (state) => controller.enqueue(new TextEncoder().encode(`event: library.state\ndata: ${JSON.stringify(state)}\n\n`));
-      push(writable);
+      if (!first) push(writable);
     },
   });
   server.use(
     http.get(url("/events"), () => new HttpResponse(events, { headers: { "content-type": "text/event-stream" } })),
-    http.get(url("/libraries"), () => HttpResponse.json({ libraries: [], current: writable })),
+    http.get(url("/libraries"), async () => {
+      if (first) await first;
+      return HttpResponse.json({ libraries: [], current: writable });
+    }),
     http.get(url("/projects"), () => HttpResponse.json({ projects: [
       { id: "p1", name: "First project", encrypted: true, unlocked },
       { id: "p2", name: "Second project", encrypted: true, unlocked: true },
@@ -71,9 +75,11 @@ async function openProject() {
   window.history.replaceState(null, "", "/governance?project=p1");
   render(<Host />);
   await screen.findByText("Nothing is due for destruction.");
-  expect(box().checked).toBe(false);
   expect(screen.getByText(notice)).toBeTruthy();
-  await waitFor(() => expect(box().disabled).toBe(false));
+  if (!first) {
+    await waitFor(() => expect(box().disabled).toBe(false));
+    expect(box().checked).toBe(false);
+  }
   return {
     writes,
     push,
@@ -269,5 +275,60 @@ it("drops an enable still computing its hash when a lock arrives before dispatch
   } finally {
     release();
     spy.mockRestore();
+  }
+});
+
+it.each(["event", "list"])("waits for the first library identity from the %s and fresh rules before asking for approval", async (source) => {
+  let identify!: () => void;
+  const initial = new Promise<void>((resolve) => { identify = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    const { push, writes } = await openProject(initial);
+    await screen.findByText(/First project/);
+    expect(box().disabled).toBe(true);
+    fireEvent.click(box());
+    expectDiscarded();
+
+    let reading = false;
+    server.use(http.get(url("/projects/p1/governance"), async () => {
+      reading = true;
+      await gate;
+      const yaml = rules("p1", false);
+      return HttpResponse.json({ yaml, sha256: sha256(yaml), readable: true, issues: [], violations: [], warnings: [], pictureCommentsApproved: false });
+    }));
+    if (source === "event") push({ open: true, libraryId: "b" });
+    else identify();
+    await waitFor(() => expect(reading).toBe(true));
+    expect(box().disabled).toBe(true);
+    release();
+    await waitFor(() => expect(box().disabled).toBe(false));
+    // An event can identify the library even if the opening list never answers.
+    await saveFreshDecision("p1", writes);
+  } finally {
+    identify();
+    release();
+  }
+});
+
+it("preserves an ordinary draft and waits to carry its approval until the first library is identified", async () => {
+  let identify!: () => void;
+  const initial = new Promise<void>((resolve) => { identify = resolve; });
+  try {
+    const { writes } = await openProject(initial, true);
+    fireEvent.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    const yaml = rules("p1", true) + "# ordinary edit\n";
+    fireEvent.change(screen.getByLabelText("governance.yaml"), { target: { value: yaml } });
+    expect(box().checked).toBe(false);
+    expect(save().disabled).toBe(true);
+    identify();
+    await waitFor(() => expect(box().checked).toBe(true));
+    expect((screen.getByLabelText("governance.yaml") as HTMLTextAreaElement).value).toBe(yaml);
+    expect(writes).toEqual([]);
+    fireEvent.click(save());
+    await screen.findByText("Saved.");
+    expect(writes).toEqual([{ id: "p1", body: { yaml, baseSha256: sha256(rules("p1", true)), pictureComments: { action: "carry" } } }]);
+  } finally {
+    identify();
   }
 });
