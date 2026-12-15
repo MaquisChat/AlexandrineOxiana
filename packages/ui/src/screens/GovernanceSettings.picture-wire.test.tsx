@@ -63,6 +63,20 @@ it("does not offer rules for editing when GET approval names another revision", 
   expect(puts).toStrictEqual([]);
 });
 
+it("cannot overwrite unseen changes by enabling from an off GET with another revision's digest", async () => {
+  const other = base + "# concurrent study protocol\n";
+  const puts = renderSettings({ ...file(base, false), sha256: sha(other) }, [saved(enabled, true)]);
+  await screen.findByText(/^(The rules could not be loaded\.|Save changes)$/);
+  const box = screen.queryByLabelText<HTMLInputElement>("Comments on Instagram picture posts, fetched with your browser's sign-in");
+  if (box && !box.disabled) {
+    requestApproval(box, screen.getByText<HTMLButtonElement>("Save changes"));
+    await screen.findByText(/^(Saved\.|Reload)$/);
+  }
+  expect(puts).toStrictEqual([]);
+  expect(screen.getByText("The rules could not be loaded.")).toBeTruthy();
+  expect(screen.queryByText("Save changes")).toBeNull();
+});
+
 it("refuses an ordinary save claiming approval for raw true without intent", async () => {
   const { puts, box, save } = await open(saved(enabled, true));
   fireEvent.click(screen.getByText("View governance.yaml"));

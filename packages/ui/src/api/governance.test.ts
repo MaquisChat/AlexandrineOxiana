@@ -31,6 +31,7 @@ afterEach(() => {
 });
 
 it("keeps the legacy GET response and forwards the caller's signal", async () => {
+  vi.stubGlobal("crypto", undefined);
   const { api, fetch } = setup(file);
   const signal = new AbortController().signal;
   await expect(api.getGovernance(projectId, { signal })).resolves.toEqual(file);
@@ -43,6 +44,17 @@ it.each([false, true])("returns the strict boolean GET status %s", async (pictur
   const answer = { ...file, pictureCommentsApproved };
   const { api } = setup(answer);
   await expect(api.getGovernance(projectId)).resolves.toEqual(answer);
+});
+
+it("rejects a readable GET with approval off when the digest names another revision", async () => {
+  const { api } = setup({ ...file, pictureCommentsApproved: false, sha256: baseSha256 });
+  await expect(api.getGovernance(projectId)).rejects.toMatchObject({ ...conflict, message: "The rules could not be loaded." });
+});
+
+it("keeps an unreadable file available for repair when the service returns placeholder text", async () => {
+  const rules = { ...file, yaml: "", readable: false, pictureCommentsApproved: false };
+  const { api } = setup(rules);
+  await expect(api.getGovernance(projectId)).resolves.toEqual(rules);
 });
 
 it("ignores a malformed GET status even with raw true in the rules", async () => {
