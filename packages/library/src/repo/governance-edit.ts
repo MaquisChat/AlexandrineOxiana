@@ -222,7 +222,7 @@ async function approvedRules(
   return sha256Of(await readApprovalRules(core, st)) === sha256;
 }
 
-export async function hasPictureCommentApproval(core: RepoCore, projectId: string): Promise<boolean> {
+export async function hasPictureCommentApproval(core: RepoCore, projectId: string, expectedSha256?: string): Promise<boolean> {
   try {
     const st = core.state(projectId);
     const locks = core.lockAsks.get(projectId);
@@ -231,7 +231,9 @@ export async function hasPictureCommentApproval(core: RepoCore, projectId: strin
       checkApprovalState(core, st, locks);
       const raw = await readApprovalRules(core, st);
       checkApprovalState(core, st, locks);
-      return approvedRules(core, st, parseGovernance(raw.toString("utf8")), sha256Of(raw));
+      const sha256 = sha256Of(raw);
+      if (expectedSha256 !== undefined && expectedSha256 !== sha256) return false;
+      return approvedRules(core, st, parseGovernance(raw.toString("utf8")), sha256);
     };
     const approved = await (core.inRunningTurn() ? read() : core.serial(read));
     checkApprovalState(core, st, locks);

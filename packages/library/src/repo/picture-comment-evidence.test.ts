@@ -51,6 +51,33 @@ async function linkRules(p: Project) {
 }
 
 describe("evidence for Instagram picture comments", () => {
+  it("checks the requested rules revision when a status read waits behind a carry", async () => {
+    const { p, edit } = await grant();
+    expect(await kit.repo.hasPictureCommentApproval(p.id, edit.sha256)).toBe(true);
+    // Queue the read from outside the carry's turn while it verifies the prior approval.
+    let checking!: () => void;
+    const started = new Promise<void>((resolve) => { checking = resolve; });
+    const read = AnchorStore.prototype.readAll;
+    vi.spyOn(AnchorStore.prototype, "readAll").mockImplementationOnce(async function (this: AnchorStore) {
+      checking();
+      return read.call(this);
+    });
+    const saving = kit.repo.setGovernance(p.id, REVISED, { baseSha256: edit.sha256, pictureComments: { action: "carry" } });
+    await started;
+    const queued = kit.repo.hasPictureCommentApproval(p.id, edit.sha256);
+    const next = await saving;
+    expect(await queued).toBe(false);
+    expect(await kit.repo.hasPictureCommentApproval(p.id, next.sha256)).toBe(true);
+    expect(await kit.repo.hasPictureCommentApproval(p.id, edit.sha256)).toBe(false);
+  });
+
+  it("refuses malformed revisions without normalizing or coercing them", async () => {
+    const { p, edit: { sha256 } } = await grant();
+    const malformed = ["", sha256.toUpperCase(), sha256 + "\n", null, [sha256]];
+    const results = await Promise.all(malformed.map((value) => kit.repo.hasPictureCommentApproval(p.id, value as string)));
+    expect(results).toEqual(malformed.map(() => false));
+  });
+
   it("keeps the reason sealed and makes approval unavailable while locked", async () => {
     const { p, edit } = await grant(true);
     const events = await auditEvents(kit, p);
@@ -67,6 +94,7 @@ describe("evidence for Instagram picture comments", () => {
 
     await kit.repo.lockProject(p.id);
     expect(await approved(p)).toBe(false);
+    expect(await kit.repo.hasPictureCommentApproval(p.id, edit.sha256)).toBe(false);
     await kit.repo.unlockProject(p.id, PASS);
     expect(await approved(p)).toBe(true);
   });
@@ -170,6 +198,7 @@ describe("evidence for Instagram picture comments", () => {
     const { p, edit } = await grant();
     await kit.repo.setGovernance(p.id, ON, { baseSha256: edit.sha256, reason: REASON });
     expect(await approved(p)).toBe(false);
+    expect(await kit.repo.hasPictureCommentApproval(p.id, edit.sha256)).toBe(false);
     await kit.reopen();
     expect(await approved(p)).toBe(false);
   });

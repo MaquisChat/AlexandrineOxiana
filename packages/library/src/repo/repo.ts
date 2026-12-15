@@ -580,9 +580,9 @@ export class Repo {
   getGovernance(projectId: string): Promise<{ yaml: string; sha256: string; file: GovernanceFileState }> {
     return readGovernanceFile(this.core, projectId);
   }
-  /** True only for current, verified picture-comment approval. Never returns the recorded reason. */
-  hasPictureCommentApproval(projectId: string): Promise<boolean> {
-    return hasPictureCommentApproval(this.core, projectId);
+  /** True only for verified approval of the current rules, matching the supplied SHA-256 if given. Never returns the recorded reason. */
+  hasPictureCommentApproval(projectId: string, expectedSha256?: string): Promise<boolean> {
+    return hasPictureCommentApproval(this.core, projectId, expectedSha256);
   }
   /**
    * Replaces the project's governance.yaml (governed and audited). A change that loosens a control
