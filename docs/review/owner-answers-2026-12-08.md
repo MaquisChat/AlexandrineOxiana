@@ -124,3 +124,23 @@ R1075 records the owner's decision on FR-906 and FR-907.
 **Chosen answer**
 
 > Fix both. Refresh the model list and show “The download folder is unavailable. Reconnect the drive or choose another folder.” when confirmed. (Recommended)
+
+## H. Supplement — 15 December 2026 UTC
+
+R1077 records the owner's approvals.
+
+**FR-908 — External drive confirmed inaccessible on the second check**
+
+> When the drive is confirmed unavailable, show “The download folder is unavailable. Reconnect the drive or choose another folder.” Keep the disk-space advice for low space. (Recommended)
+
+**R935 — Default project setting for Instagram picture-post comments and replies**
+
+> Off until someone turns it on and records a reason. (Recommended)
+
+**CM2 — Revised notice replacing the reference to two requests**
+
+> “Instaloader uses your signed-in account to request comments and replies. This can make many requests. Instagram may limit or suspend your account. Comments can include people's names and other personal information.” (Recommended)
+
+**Saved count known, total unconfirmed**
+
+> “Comments and replies saved: {count}. Some may be missing.” (Recommended)
