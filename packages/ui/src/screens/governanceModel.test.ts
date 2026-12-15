@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { PASTED_PAGE_NEED, captureNeeds, pageBasisBorrowed, readConfig, setManyIn } from "./governanceModel";
+import { DEFAULTS, PASTED_PAGE_NEED, captureNeeds, isLooser, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn } from "./governanceModel";
 
 describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () => {
   it("sets several controls in one edit, keeping comments", () => {
@@ -11,6 +11,58 @@ describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () =>
     ]);
     expect(out).toContain("# reviewed");
     expect(parse(out)).toEqual({ profiles: ["hipaa"], encryption: { atRest: "required" }, sharing: { locationMetadata: "strip" } });
+  });
+});
+
+describe("Instagram picture-post comments", () => {
+  const control = "consent.instagramPictureComments";
+
+  it.each([
+    [undefined, true, true],
+    [false, true, true],
+    [true, false, false],
+    [true, undefined, false],
+    [true, true, false],
+    [false, false, false],
+    [false, undefined, false],
+    [undefined, false, false],
+    [undefined, undefined, false],
+    [null, true, false],
+    [false, "true", false],
+  ])("classifies a change from %j to %j as loosening: %j", (previous, next, looser) => {
+    expect(isLooser(control, previous, next)).toBe(looser);
+  });
+
+  it.each(["consent.requireLegalBasis", "audit.enabled"])("keeps true stricter for %s", (otherControl) => {
+    expect(isLooser(otherControl, true, false)).toBe(true);
+    expect(isLooser(otherControl, false, true)).toBe(false);
+  });
+
+  it("preserves absence in the defaults and reads explicit booleans as written", () => {
+    expect(DEFAULTS.consent).not.toHaveProperty("instagramPictureComments");
+    expect(readConfig("# Project rules\n").consent).not.toHaveProperty("instagramPictureComments");
+    expect(readConfig("consent:\n  instagramPictureComments: true\n").consent).toHaveProperty("instagramPictureComments", true);
+    expect(readConfig("consent:\n  instagramPictureComments: false\n").consent).toHaveProperty("instagramPictureComments", false);
+  });
+
+  it("sets and removes the permission while preserving other rules and comments", () => {
+    const original = [
+      "# Project rules",
+      "consent:",
+      "  requireLegalBasis: true # Required for this project",
+      "encryption:",
+      "  atRest: required # Keep encrypted",
+      "",
+    ].join("\n");
+    const enabled = setIn(original, control, true);
+    expect(parse(enabled)).toEqual({
+      consent: { requireLegalBasis: true, instagramPictureComments: true },
+      encryption: { atRest: "required" },
+    });
+    expect(enabled).toContain("# Project rules");
+    expect(enabled).toContain("requireLegalBasis: true # Required for this project");
+    expect(enabled).toContain("atRest: required # Keep encrypted");
+    expect(removeIn(enabled, control)).toBe(original);
   });
 });
 
