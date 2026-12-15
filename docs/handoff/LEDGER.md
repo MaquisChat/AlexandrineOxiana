@@ -4875,3 +4875,42 @@ Desktop passed in #508, #509 and #511. CI #512 Desktop passed on `21674da4`, inc
 CI #509 on `5a442a74` failed the 10,000-record bulk import check twice on time. It recorded 129,016 ms and 367 MB, then 133,960 ms and 371 MB. R166 requires under 120,000 ms and under 500 MB. The commit added tests only to `comments-load.test.ts`. Its direct parent `7dbd3c70` passed CI #506 at 56,718 ms and 372 MB. The cause is unknown. The owner was informed. Keep the limits, end retries at the automatic second attempt and compare the next hosted runs. [CI #509 scale check](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49455711605/job/152240061665) · [CI #506 scale check](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49427856617/job/152144877871)
 
 R898 holds publication of the Stage 3 checks and R915 gates numbered builds. All existing owner holds, including the release and `main` approvals, apply. Trace FR-910 if it recurs. Next ruling R1083. Next list number FR-911.
+
+## R1083 — Picture-comment approval through the service (15 December 2026 UTC)
+
+Reviewed offline T1c is pushed and verified at `e9693f64` on `held/p2-picture-comment-service`, based on `c284535f`. Picture-post comment capture stays off. T1c contains no screen changes. CI #514 is in progress. [CI #514](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49465744358)
+
+Governance GET and PUT return only the boolean `pictureCommentsApproved` for this control, verified against the exact returned rules revision. PUT accepts optional `pictureComments` intent with a dedicated reason and approver for enablement, or explicit carry. Reject invalid intent, extra fields inside `pictureComments` and pooled generic reasons supplied with enable intent. Legacy fields supply no approval. Keep `If-Match`, base-version checks and ordinary Governance behavior. After commit, check effective approval before reporting a successful enable. An unverified raw `true` and generic reasons grant no permission.
+
+Review found an Important shutdown race. If closing began while an explicit enable or carry was queued, it could commit when its turn arrived even though the request reported a conflict. The existing `whileOpen` guard now applies to explicit edits at the start of their write turn. Writes already in progress can finish. Both regression checks showed the unexpected commit on reopen before the fix and passed after it. Extra coverage rejects `readable: "false"` for both actions. Four additional synthetic client-to-service checks passed on the final candidate. They used an injected service and exercised lifecycle, CRLF and Unicode, and simulated missing or mismatched evidence. The old service binary was outside these checks. A rejection after a commit can require a reread.
+
+Both fresh adversarial reviewers passed their second look. The tests caught nine distinct deliberate faults, including a weakened readable check after the coverage fix. Removing the shutdown guard triggered both new regression tests.
+
+The coordinator passed all nine package typechecks and 473 of 478 selected checks across 14 files using package timeouts. The server run filtered out 144 further cases. FR-910 did not recur.
+
+| Package | File | Passed / selected | Slowest time (ms) |
+|---|---|---|---|
+| Library | `repo/picture-comment-evidence` | 23/23 | 140 |
+| Library | `repo/picture-comment-governance` | 32/32 | 155 |
+| Library | `repo/picture-comment-approval` | 42/42 | 163 |
+| Library | `repo/picture-comment-anchor` | 17/17 | 118 |
+| Library | `service-support` | 31/31 | 495 |
+| Service | `picture-comment-approval` | 12/12 | 1,721 |
+| Service | `server` | 39/39 | 871 |
+| Service | `fieldwork-governance` | 31/32 | 1,110 |
+| Service | `close-during-attach` | 10/14 | 60,044 |
+| Service | `lock-during-change` | 3/3 | 2,749 |
+| UI | `api/governance` | 32/32 | 7 |
+| UI | `api/client` | 46/46 | 303 |
+| UI | `governanceModel` | 38/38 | 6 |
+| UI | `GovernanceSettings` | 117/117 | 808 |
+
+The app’s existing storage rule blocked all five remaining checks on the cloud overlay. The R147 fixture and both R560 I2 backup fixtures returned `403 POLICY_DENIED`. Both R551 I2 checks timed out after 60 seconds. An isolated synthetic check confirmed that manual and scheduled backups were rejected before `afterSnapshot` because the app could not rule out network storage. Backup closing behavior remains unverified. All five failures reproduced in isolation on the unchanged `c284535f` base, with the same three storage-policy errors and two timeouts.
+
+A false approval could allow future capture of personal information without project permission. A false refusal could block approved capture.
+
+Next is T1d, the dedicated Governance setting with approved CM1, revised CM2 and CM3. Give it its own reason. Handle old service responses, unverified raw `true` and YAML aliases, then run end-to-end checks. Older-version editing and its notice still await the owner. R898 holds Stage 3 publication and R915 gates numbered builds. Existing owner decisions and holds, including wording, release and `main` approvals, still apply. Trace FR-910 if it recurs. [Task 1 plan](../superpowers/plans/2026-12-15-picture-comment-governance.md)
+
+All jobs passed in CI #508. Its test log recorded one 10,000-record bulk import measurement of 57,035 ms and 367 MB peak. Desktop passed in #511–513 and their test jobs are still running. The #511 and #512 scale stages passed after #509 failed twice. Their attempt counts and durations are unknown. Keep the R166 limits of under 120 seconds and under 500 MB for 10,000 records, with one automatic retry. [CI #509 scale check](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49455711605/job/152240061665) · [CI #511](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49458981618) · [CI #513](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49462043469) · [CI #508 test log](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49455385942/job/152238996463) · [CI #512](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49461266344)
+
+Next ruling R1084. Next list number FR-911.
