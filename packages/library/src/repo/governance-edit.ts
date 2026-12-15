@@ -16,7 +16,8 @@
  * for encryption at rest). Every other change in the project stays refused until then.
  */
 import { createHash } from "node:crypto";
-import { lstat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { DEFAULT_GOVERNANCE, blank, effectivePolicy, instagramPictureCommentsAllowed, loosenedControls, parseGovernance, type GovernanceConfig, type Violation } from "@ao/core";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import { GovernanceViolationError, InvalidInputError, ProjectLockedError } from "./errors.js";
@@ -185,6 +186,26 @@ function checkApprovalState(core: RepoCore, st: ProjectState, locks: number | un
   }
 }
 
+/** A link can point to a file editable outside Governance, even when its bytes match the approval. */
+async function readApprovalRules(core: RepoCore, st: ProjectState): Promise<Buffer> {
+  const path = core.abs(`${st.rel}/governance.yaml`);
+  try {
+    const seen = await lstat(path, { bigint: true });
+    if (!seen.isFile()) throw new GovernanceConflictError();
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = await file.stat({ bigint: true });
+      if (!opened.isFile() || opened.dev !== seen.dev || opened.ino !== seen.ino) throw new GovernanceConflictError();
+      return await file.readFile();
+    } finally {
+      await file.close();
+    }
+  } catch (err) {
+    if (isFsError(err)) throw new GovernanceConflictError();
+    throw err;
+  }
+}
+
 /** Caller holds the serial turn. Re-read the rules after checking the audit and sealed reasons. */
 async function approvedRules(
   core: RepoCore,
@@ -196,8 +217,7 @@ async function approvedRules(
   if (rules.consent.instagramPictureComments !== true) return false;
   const verified = await verifyPictureCommentApproval(core, st, sha256, onVerified);
   if (!instagramPictureCommentsAllowed(rules, verified)) return false;
-  const current = await readGovernanceFile(core, st.project.id);
-  return current.file === "present" && current.sha256 === sha256;
+  return sha256Of(await readApprovalRules(core, st)) === sha256;
 }
 
 export async function hasPictureCommentApproval(core: RepoCore, projectId: string): Promise<boolean> {
@@ -207,10 +227,9 @@ export async function hasPictureCommentApproval(core: RepoCore, projectId: strin
     checkApprovalState(core, st, locks);
     const read = async () => {
       checkApprovalState(core, st, locks);
-      const current = await readGovernance(core, projectId);
-      if (current.file !== "present") return false;
+      const raw = await readApprovalRules(core, st);
       checkApprovalState(core, st, locks);
-      return approvedRules(core, st, parseGovernance(current.yaml), current.sha256);
+      return approvedRules(core, st, parseGovernance(raw.toString("utf8")), sha256Of(raw));
     };
     const approved = await (core.inRunningTurn() ? read() : core.serial(read));
     checkApprovalState(core, st, locks);
@@ -247,7 +266,9 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
     }
   }
   // Is the current file there and readable? (Decides the policy the write itself is evaluated under.)
-  const pre = await readGovernanceFile(core, projectId);
+  const pre = action
+    ? { file: "present", yaml: (await readApprovalRules(core, st)).toString("utf8") }
+    : await readGovernanceFile(core, projectId);
   if (pre.file === "unopenable") throw new InvalidInputError(GOVERNANCE_UNOPENABLE_SAVE);
   let repairing = pre.file === "missing";
   try {
@@ -262,7 +283,7 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
     { action: "store", store: { identifiable: false, hasLocation: false } },
     async (tx) => {
       // Under the serial lock: the file as it is now, and the decision made against it.
-      const buf = await readForEdit(core.abs(`${st.rel}/governance.yaml`));
+      const buf = action ? await readApprovalRules(core, st) : await readForEdit(core.abs(`${st.rel}/governance.yaml`));
       const raw = buf ?? Buffer.alloc(0);
       if (sha256Of(raw) !== baseSha256) throw new GovernanceConflictError();
       let cur: GovernanceConfig | undefined;
