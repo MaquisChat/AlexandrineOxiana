@@ -6,6 +6,31 @@
 - T1 covers parsing, the offline policy decision and the Governance setting. Use approved CM1, revised CM2 and CM3 in Governance. Reuse existing approved form, dialog and error wording. Any additional screen words need owner review before implementation under R1029. Leave Capture wording, counts, stories, saved comments and search outside this change. [Design, comments T1](../specs/2026-12-03-instagram-stories-comments-design.md#9-size-1) · [R1029](../../handoff/LEDGER.md#r1029--begin-the-approved-scheduled-check-screens-0627-utc-10-december-2026)
 - Base the implementation on `5a442a74`. R1078's synthetic `packages/library/src/index/comments-load.test.ts` tests downstream linking, encrypted storage, search privacy and lock behavior. T1 uses offline fixtures and leaves picture-post comment collection disabled. [R1078](../../handoff/LEDGER.md#r1078--phase-2-picture-comment-checks-and-browser-offer-rehearsals-15-december-2026-utc)
 
+## R1084 checkpoint — 15 December 2026 UTC
+
+Reviewed offline T1d is pushed and verified at `e8beedbf4e4d6d847b8591e545772b0f713b9820` on `held/p2-picture-comment-governance`, based on `e9693f64`. The Governance setting uses approved CM1, revised CM2 and CM3 and is available on the development branch. CI #515 passed its scope check and is in progress. Picture-post comment capture stays off. No live data was used and no build or release was made. [CI #515](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49568234806) · [R1084](../../handoff/LEDGER.md#r1084--owner-resumption-and-picture-comment-governance-verification-15-december-2026-utc)
+
+Offline verification exercised the dedicated reason, old service responses, unverified raw `true`, YAML aliases, and the end-to-end flow. Older-version editing and its notice, the UI recovery explanation, and the save-first hint await the owner. Owner approval is required for any new screen words.
+
+Independent review reproduced four Important issues before the T1d fixes.
+
+- A stale GET, a raw PUT claiming approval, and a stale disable response could show false approval or success. The UI rejects positive approval for an unverified rules revision and impossible PUT outcomes and requires a fresh read.
+- A validation error (HTTP 400) during carry could force a reload and discard the draft. Correctable drafts remain editable. Uncertain replies still require a fresh read.
+- Library switches, library closure and batched read-only changes could leave an old reason ready to submit. Access changes now clear staged approval intent and reasons and reset pending list edits.
+- A digest started before dispatch could outlive access. Access loss now cancels the pending dispatch, and late responses are ignored. A write already dispatched may finish.
+
+Both reviewers detected and restored seven deliberately planted faults in total.
+
+Follow-up synthetic checks reproduced two more cases after the first fixes. An off-state reply on readable rules still needs a matching digest. A mismatch is now rejected. Missing approval fields on older responses and the repair path for unreadable rules are preserved. A delayed first library identity could let a user stage a decision before the library was known. The decision and any carry now wait for confirmed library identity.
+
+Another synthetic probe showed that after switching from library A to library B, the picker could still display A while offering approval for B when both libraries used the same project ID. The picker now requires a successful project-list read for the identified library, followed by a fresh rules read, before accepting an approval decision. Focused tests cover both arrival orders and retry after a failed list read. R468’s older-service behavior is preserved.
+
+These controls cover observed library, mode and lock changes. A write already dispatched can finish. Inspection found that Governance GET and PUT carry no expected library ID precondition if a switch goes unobserved before request entry. No real cross-library write was verified. Verify this boundary with synthetic data before any live work.
+
+Both reviewers closed all findings. All 457 focused tests passed on the final commit, along with one Chromium end-to-end test, all nine package typechecks, both UI lints (`lint:css` and `lint:colours`), and the diff check. The isolated Chromium test used the running app and a synthetic project. It verified the setting starts off, cancelling preserves the off state, recording the dedicated reason requires an explicit save, and the saved rules and service response omit the reason and approver. Reopening retained approval, an explicitly carried approval survived a stricter rule change, and disabling succeeded. The Chromium test took 5.3 seconds, with 12.0 seconds total for its run. The certificate test now waits for remount with its original assertions retained. The legacy suite’s `/events` MSW warning reproduced before the change. [CI #515](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49568234806)
+
+Start T2 with offline tests for a normalizer using invented parent comments and replies with string IDs. Exercise the existing saved-comments reader and distinguish verified counts from uncertain counts. The owner chose Instaloader with replies, superseding the earlier yt-dlp plan. Use synthetic fixtures without a live connection or private data.
+
 ## R1083 checkpoint — 15 December 2026 UTC
 
 Reviewed offline T1c is pushed and verified at `e9693f64` on `held/p2-picture-comment-service`, based on `c284535f`. Picture-post comment capture stays off. T1c contains no screen changes. The coordinator passed 473 of 478 selected checks and all nine package typechecks. All five backup failures reproduced on the base. Both second looks passed. CI #514 is in progress. [CI #514](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49465744358) · [R1083](../../handoff/LEDGER.md#r1083--picture-comment-approval-through-the-service-15-december-2026-utc)
