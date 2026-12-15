@@ -81,15 +81,25 @@ const seen = (t: string): boolean => t.replace(/[\s\p{Cf}]/gu, "") !== "";
 // Match governance-edit before the caller joins the fields, when one could hide a blank in the other.
 const validGovernanceField = (text: string): boolean => !/\p{Cs}/u.test(text) && !blank(text.replace(/\p{Cc}/gu, ""));
 
-export function ReasonDialog({ message, fieldNote, onConfirm, onCancel }: { message: ReactNode; /** Said under the message and tied to both fields (R369 a). */ fieldNote?: string; onConfirm: (reason: string, by: string) => void; onCancel: () => void }) {
+export function ReasonDialog({ title = "Record a reason", message, fieldNote, maxJoinedLength, onConfirm, onCancel }: {
+  title?: string;
+  message: ReactNode;
+  /** Said under the message and tied to both fields (R369 a). */
+  fieldNote?: string;
+  /** Limit on the repository's formatted audit reason, in UTF-16 units. */
+  maxJoinedLength?: number;
+  onConfirm: (reason: string, by: string) => void;
+  onCancel: () => void;
+}) {
   const id = useId();
   const noteId = fieldNote ? `${id}-n` : undefined;
   const [reason, setReason] = useState("");
   const [by, setBy] = useState("");
-  const ok = validGovernanceField(reason) && validGovernanceField(by);
+  const ok = validGovernanceField(reason) && validGovernanceField(by)
+    && (maxJoinedLength === undefined || `${reason.trim()} (${by.trim()})`.length <= maxJoinedLength);
   return (
     <DialogShell labelledBy={`${id}-t`} describedBy={`${id}-d`} onCancel={onCancel}>
-      <h2 id={`${id}-t`}>Record a reason</h2>
+      <h2 id={`${id}-t`}>{title}</h2>
       <p id={`${id}-d`}>{message}</p>
       {fieldNote ? (
         <p id={noteId} className="ao-hint">

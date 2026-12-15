@@ -20,7 +20,7 @@
  */
 import { captureBasis } from "@ao/core/blank";
 import { dateRuleZone, dayIn } from "@ao/core/dates";
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import {
   AUTOMATION_TEXT,
@@ -53,7 +53,7 @@ import type { BackgroundApi } from "../api/background";
 import { ApiClientError } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { errorText } from "../api/library";
-import type { DestroyAnswer, GovernanceApi, Profile, ProtocolDocument, ProtocolDocumentResult, RetentionDue, Violation } from "../api/governance";
+import type { DestroyAnswer, GovernanceApi, GovernanceFile, PictureCommentsEdit, Profile, ProtocolDocument, ProtocolDocumentResult, RetentionDue, Violation } from "../api/governance";
 import { FileDrop } from "../components/FileDrop";
 import { SavedSwitch } from "../components/SavedSwitch";
 import { useLatestRead } from "../components/leaveSignals";
@@ -61,6 +61,7 @@ import { usePageRead } from "../components/PageReads";
 import { TryAgain } from "../components/TryAgain";
 import { ConfirmDialog, ReasonDialog } from "../components/ReasonDialog";
 import { UserText } from "../components/UserText";
+import { PictureCommentsReason, PictureCommentsSetting } from "./PictureCommentsSetting";
 import {
   ACQUIRE_LABEL,
   ACQUIRE_METHODS,
@@ -87,6 +88,7 @@ import {
   RESIDENCY_LABEL,
   addException,
   belowProfile,
+  editPictureComments,
   getPath,
   hasException,
   isLooser,
@@ -110,7 +112,11 @@ interface Pending {
   resave?: boolean;
 }
 
-type Status = { kind: "saved" } | { kind: "conflict"; message: string } | { kind: "error"; message: string } | null;
+type Status = { kind: "saved" } | { kind: "conflict" | "error" | "recheck"; message: string } | null;
+
+type Revision = Pick<GovernanceFile, "yaml" | "sha256" | "readable" | "pictureCommentsApproved">;
+type PictureDraft = { yaml: string; approval: Extract<PictureCommentsEdit, { action: "enable" }> | null };
+const recheck = { kind: "recheck", message: "The rules could not be saved." } as const;
 
 const describe = (v: unknown) => JSON.stringify(v);
 
@@ -145,8 +151,16 @@ export const EXCEPTION_READABLE_NOTE =
  */
 const protocolToday = (projectZone: string | null) => dayIn(new Date(), dateRuleZone({ timeZone: projectZone ?? undefined }, "protocol", undefined));
 
-export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
-  const [saved, setSaved] = useState<{ yaml: string; sha256: string } | null>(null);
+export function GovernanceSettings(props: GovernanceSettingsProps) {
+  // A different project must start without the previous project's drafts, dialogs or approval.
+  return <ProjectRules key={props.projectId} {...props} />;
+}
+
+function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
+  const [saved, setSaved] = useState<Revision | null>(null);
+  // Keep this edit apart from both the ordinary draft and its list of reasons. Unticking
+  // discards it without round-tripping the original bytes through the YAML writer.
+  const [picture, setPicture] = useState<PictureDraft | null>(null);
   const [text, setTextNow] = useState("");
   /**
    * FR-808: the project's time zone, as the rules' own read gave it (review I1: the card never has rules without the zone
@@ -156,15 +170,18 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
   // What the cards show is parsed from `parseText`: at once for form edits, 300 ms after the last
   // keystroke in the raw editor (R117 I7: no full parse per keystroke of a large file).
   const [parseText, setParseText] = useState("");
+  const rawTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const setText = useCallback((next: string | ((t: string) => string)) => {
+    clearTimeout(rawTimer.current);
     setTextNow((t) => {
       const v = typeof next === "function" ? next(t) : next;
       setParseText(v);
       return v;
     });
   }, []);
-  const rawTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const typeRaw = (v: string) => {
+    if (editingDisabled) return;
+    setStatus(null);
     setTextNow(v);
     clearTimeout(rawTimer.current);
     rawTimer.current = setTimeout(() => setParseText(v), 300);
@@ -182,6 +199,10 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const saving = useRef<symbol | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const access = projectLocked ? "locked" : readOnlyReason ? "readOnly" : "editable";
+  const blocked = access !== "editable";
   /** Counts the successful saves: the retention card reads what is due again after each (FR-843). */
   const [savedCount, setSavedCount] = useState(0);
   /** Counts cancelled reason dialogs: a field holding the cancelled value is reset from the rules. */
@@ -190,22 +211,38 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
 
   /** R605 M3: one read at a time (a newer one replaces it), cancelled when the screen is left. */
   const reads = useLatestRead();
-  const load = useCallback(async () => {
+  const load = useCallback(async (draftBase?: Revision) => {
     const outer = reads.begin();
+    setRefreshing(true);
     try {
       // FR-756: a read that never settles is given up after `firstReadMs` (its request cancelled).
       const g = await readWithin((signal) => api.getGovernance(projectId, { signal }), firstReadMs, outer);
       if (!reads.settled(outer)) return;
-      setSaved({ yaml: g.yaml, sha256: g.sha256 });
+      setRefreshing(false);
+      if (draftBase && (g.sha256 !== draftBase.sha256 || g.yaml !== draftBase.yaml)) {
+        // Never rebase the user's edits onto a revision they haven't seen.
+        setStatus(recheck);
+        return;
+      }
+      setSaved(g);
       setProjectZone(g.timeZone ?? null); // an answer without the field (an older service) counts as none set
-      setText(g.yaml);
+      if (!draftBase) {
+        setText(g.yaml);
+        setReasons([]);
+      }
       setViolations(g.violations);
       setReadability(readabilityOf(g));
-      setReasons([]);
+      setPicture(null);
+      setPending(null);
       setStatus(null);
       setLoadError(null);
     } catch (err) {
       if (!reads.settled(outer)) return;
+      setRefreshing(false);
+      if (draftBase) {
+        setStatus(recheck);
+        return;
+      }
       setLoadError(err instanceof Error ? err.message : "The rules could not be loaded.");
       setLoadUnreachable(isUnreachable(err));
     }
@@ -214,6 +251,25 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const lastAccess = useRef(access);
+  // Invalidate in-flight saves before a changed access mode is painted.
+  useLayoutEffect(() => {
+    const previous = lastAccess.current;
+    if (access === previous) return;
+    lastAccess.current = access;
+    if (access !== "editable") {
+      saving.current = null;
+      setBusy(false);
+      setPicture(null);
+      setPending(null);
+      setStatus((current) => current?.kind === "recheck" ? current : null);
+    }
+    if (access === "editable" || previous === "locked") {
+      // Approval can change without any change to the saved YAML (e.g. on unlock).
+      void load(saved && text !== saved.yaml ? saved : undefined);
+    }
+  }, [access, load, saved, text]);
   // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects).
   const { yields, retryAll } = usePageRead("rules", {
     sentence: loadError !== null && loadUnreachable ? loadError : undefined,
@@ -241,6 +297,9 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
   }, [saved]);
 
   const cfg = parsed.cfg;
+  const unavailable = blocked || refreshing || busy || status?.kind === "recheck";
+  const editingDisabled = unavailable || !!picture;
+  const verified = saved?.readable === true && saved.pictureCommentsApproved === true && savedCfg?.consent?.instagramPictureComments === true;
   // R1060: only a new opt-in needs the project list to tell us whether to show the copy notice.
   const waitForEncryption = typeof encrypted !== "boolean" && !savedCfg?.captureMethods?.includes("page_fetch");
   const pageOptInPending = waitForEncryption && cfg?.captureMethods?.includes("page_fetch");
@@ -251,7 +310,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
    * so that everything else in the file stays as it is); the reason is asked exactly as for any other control.
    */
   const change = (control: string, value: unknown, said?: ReactNode, write?: (text: string) => string) => {
-    if (!cfg || readOnlyReason) return;
+    if (!cfg || editingDisabled) return;
     setStatus(null);
     const profile = belowProfile(cfg, control, value);
     const needsException = profile !== null && !hasException(cfg, control, value);
@@ -280,7 +339,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
   };
 
   const toggleProfile = (profile: Profile, on: boolean) => {
-    if (!cfg) return;
+    if (!cfg || editingDisabled) return;
     // FR-156: the text as it is now, parsed once here (R119), not the rules parsed 300 ms after the last raw keystroke,
     // so that a profiles list or a control just typed in the editor is neither overwritten nor missed.
     let now: Config;
@@ -303,41 +362,66 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
   };
 
   /** A save in flight: one request per action, however fast the clicks or key repeats (R113). */
-  const saving = useRef(false);
   const save = async (extraReason?: string) => {
-    if (!saved || saving.current || pageOptInPending) return;
+    if (!saved || saving.current || unavailable || pageOptInPending || (picture && !picture.approval)) return;
+    const yaml = picture?.yaml ?? text;
     // As with profile changes, a save from the raw editor can precede its delayed parse.
-    if (waitForEncryption && text !== parseText) {
-      try {
-        if (readConfig(text).captureMethods.includes("page_fetch")) return;
-      } catch {
-        return;
-      }
+    let submitted: Config | null;
+    try {
+      submitted = yaml === parseText ? cfg : readConfig(yaml);
+    } catch {
+      return;
     }
-    saving.current = true;
+    if (!submitted || (waitForEncryption && submitted.captureMethods.includes("page_fetch"))) return;
+    const carry = verified && submitted.consent?.instagramPictureComments === true;
+    const intent: PictureCommentsEdit | undefined = picture?.approval ?? (carry ? { action: "carry" } : undefined);
     const all = extraReason ? [...reasons, extraReason] : reasons;
+    const reason = !picture && all.length ? all.join("; ") : undefined;
+    const request = Symbol();
+    saving.current = request;
     setBusy(true);
     try {
-      const r = await api.putGovernance(projectId, text, saved.sha256, all.length ? all.join("; ") : undefined);
-      setSaved({ yaml: text, sha256: r.sha256 });
+      const r = intent
+        ? await api.putGovernance(projectId, yaml, saved.sha256, reason, intent)
+        : await api.putGovernance(projectId, yaml, saved.sha256, reason);
+      if (saving.current !== request) return;
+      if (intent && (r.pictureCommentsApproved !== true || r.readable !== true)) {
+        setPicture(null);
+        setStatus(recheck);
+        return;
+      }
+      setSaved({ ...r, yaml });
+      setText(yaml);
+      setPicture(null);
       setViolations(r.violations);
       setReadability(readabilityOf(r));
       setReasons([]);
       setStatus({ kind: "saved" });
       setSavedCount((n) => n + 1);
     } catch (err) {
+      if (saving.current !== request) return;
+      const needsReason = err instanceof ApiClientError && err.code === "VALIDATION" && /needs a reason/i.test(err.message);
+      // A failed approval response may follow a commit. Never offer an ordinary retry
+      // for an enable, or echo service details that might include the dedicated reason.
+      if (picture || (carry && !needsReason)) {
+        setPicture(null);
+        setStatus(recheck);
+        return;
+      }
       // R555 3: a 409 is "changed elsewhere" only when it says so; the closed library's refusal says its own sentence.
       if (err instanceof ApiClientError && err.status === 409 && err.code !== "LIBRARY_CLOSED") {
         setStatus({ kind: "conflict", message: "These rules were changed elsewhere — reload to see them. Your edits are still here." });
-      } else if (err instanceof ApiClientError && err.code === "VALIDATION" && /needs a reason/i.test(err.message)) {
+      } else if (needsReason) {
         setReasons(all);
         setPending({ message: err.message, resave: true });
       } else {
         setStatus({ kind: "error", message: err instanceof Error ? err.message : "The rules could not be saved." });
       }
     } finally {
-      saving.current = false;
-      setBusy(false);
+      if (saving.current === request) {
+        saving.current = null;
+        setBusy(false);
+      }
     }
   };
 
@@ -379,7 +463,31 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
     );
   }
 
-  const off = !cfg || !!readOnlyReason;
+  const off = !cfg || editingDisabled;
+  const staged = !!picture?.approval;
+  // While typing, keep showing the last parsed value like the other cards, but do not
+  // allow toggling based on it. Save always decides carry from the submitted bytes.
+  const checked = !projectLocked && !refreshing && status?.kind !== "recheck" &&
+    (staged || (verified && cfg?.consent?.instagramPictureComments === true));
+  const requested = savedCfg?.consent?.instagramPictureComments;
+  const canEnable = saved.pictureCommentsApproved === false && savedCfg && (requested === undefined || requested === false) && text === saved.yaml;
+  const pictureDisabled = unavailable || !!pending || !cfg || text !== parseText || saved.readable !== true || (!checked && !canEnable);
+  const togglePicture = (on: boolean) => {
+    if (pictureDisabled) return;
+    setStatus(null);
+    if (staged) {
+      setPicture(null);
+      return;
+    }
+    const next = editPictureComments(text, on);
+    if (next === null) {
+      setStatus({ kind: "error", message: recheck.message });
+    } else if (on) {
+      setPicture({ yaml: next, approval: null });
+    } else {
+      setText(next);
+    }
+  };
 
   return (
     <main className="ao-screen">
@@ -446,6 +554,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
         <ControlCard violations={violations} title="Consent and provenance" controls={["consent"]}>
           <CheckControl cfg={cfg} disabled={off} onChange={change} control="consent.requireStatus" label="Every source records its consent status" />
           <CheckControl cfg={cfg} disabled={off} onChange={change} control="consent.requireLegalBasis" label="Every identifiable source records its legal basis" />
+          <PictureCommentsSetting checked={checked} disabled={pictureDisabled} onChange={togglePicture} whyId={readOnlyReason ? `${rawId}-why` : undefined} />
         </ControlCard>
 
         <ControlCard violations={violations} title="Capture methods" controls={["captureMethods", "consent.defaultLegalBasis"]}>
@@ -563,7 +672,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
       <BackUpNow api={api} projectId={projectId} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
 
       <div className="ao-actions">
-        <button type="button" onClick={() => void save()} disabled={busy || text === saved.yaml || off || pageOptInPending}>
+        <button type="button" onClick={() => void save()} disabled={unavailable || (!staged && (text === saved.yaml || off)) || pageOptInPending}>
           Save changes
         </button>
         <button type="button" aria-expanded={rawOpen} aria-controls={`${rawId}-raw`} onClick={() => setRawOpen((o) => !o)}>
@@ -574,8 +683,8 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
       {status && status.kind !== "saved" ? (
         <div role="alert" className="ao-warning">
           {status.message}{" "}
-          {status.kind === "conflict" ? (
-            <button type="button" onClick={() => void load()}>
+          {status.kind === "conflict" || status.kind === "recheck" ? (
+            <button type="button" disabled={refreshing || busy} onClick={() => void load()}>
               Reload
             </button>
           ) : null}
@@ -584,8 +693,14 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
       {rawOpen ? (
         <div id={`${rawId}-raw`} className="ao-raw">
           <label htmlFor={`${rawId}-text`}>governance.yaml</label>
-          <textarea id={`${rawId}-text`} className="ao-code" rows={18} spellCheck={false} readOnly={!!readOnlyReason} value={text} onChange={(e) => typeRaw(e.target.value)} />
+          <textarea id={`${rawId}-text`} className="ao-code" rows={18} spellCheck={false} readOnly={editingDisabled} value={staged ? picture.yaml : text} onChange={(e) => typeRaw(e.target.value)} />
         </div>
+      ) : null}
+      {picture && !picture.approval && !blocked ? (
+        <PictureCommentsReason
+          onCancel={() => setPicture(null)}
+          onConfirm={(reason, by) => setPicture({ ...picture, approval: { action: "enable", reason, by } })}
+        />
       ) : null}
       {pending ? (
         <ReasonDialog
