@@ -37,7 +37,9 @@ def test_large_v3_install_admission(setup, monkeypatch, fault):
     # Seed a superseded generation without changing the registry or fetching a model.
     old = ArtifactPin("0" * 40 + "-model.bin", 3, hashlib.sha256(b"old").hexdigest())
     with download_storage.open_storage(location, "models") as store:
-        ToolReceipts(private, role="models").install("model-large-v3", store, {old: io.BytesIO(b"old")})
+        model_receipts = ToolReceipts(private, role="models")
+        model_receipts.install("model-large-v3", store, {old: io.BytesIO(b"old")})
+        model_receipts.verify("model-large-v3", store, expected_pins=[old], check_cancelled=lambda: None)
 
     def files():
         return {p: p.read_bytes() for root in (models, private) for p in root.iterdir()}
