@@ -278,7 +278,7 @@ it("drops an enable still computing its hash when a lock arrives before dispatch
   }
 });
 
-it.each(["event", "list"])("waits for the first library identity from the %s and fresh rules before asking for approval", async (source) => {
+it.each(["event", "list"])("waits for the first library identity from the %s, fresh project names and fresh rules before asking for approval", async (source) => {
   let identify!: () => void;
   const initial = new Promise<void>((resolve) => { identify = resolve; });
   let release!: () => void;
@@ -290,6 +290,7 @@ it.each(["event", "list"])("waits for the first library identity from the %s and
     fireEvent.click(box());
     expectDiscarded();
 
+    nextProjectList();
     let reading = false;
     server.use(http.get(url("/projects/p1/governance"), async () => {
       reading = true;
@@ -303,11 +304,35 @@ it.each(["event", "list"])("waits for the first library identity from the %s and
     expect(box().disabled).toBe(true);
     release();
     await waitFor(() => expect(box().disabled).toBe(false));
+    const picker = screen.getByRole("combobox", { name: "Project" }) as HTMLSelectElement;
+    expect(picker.selectedOptions[0]?.textContent).toContain("Refreshed project");
     // An event can identify the library even if the opening list never answers.
     await saveFreshDecision("p1", writes);
   } finally {
     identify();
     release();
+  }
+});
+
+it("keeps approval disabled if the first identified library's project list fails until a fresh list succeeds", async () => {
+  let identify!: () => void;
+  const initial = new Promise<void>((resolve) => { identify = resolve; });
+  try {
+    const { push, writes } = await openProject(initial);
+    await screen.findByText(/First project/);
+    nextProjectList();
+    server.use(http.get(url("/projects"), () => HttpResponse.error(), { once: true }));
+    push({ ...writable, libraryId: "b" });
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(box().disabled).toBe(true);
+    fireEvent.click(box());
+    expectDiscarded();
+    expect(writes).toEqual([]);
+    fireEvent.click(retry);
+    await waitFor(() => expect(box().disabled).toBe(false));
+    expect(screen.getByText(/Refreshed project/)).toBeTruthy();
+  } finally {
+    identify();
   }
 });
 

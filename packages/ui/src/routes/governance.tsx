@@ -3,7 +3,7 @@
  * route table (R118) shows them on their paths; the project is in the query (`?project=<id>`), so
  * a link names it. Links and the project picker use the shared pushState navigation (navigation.tsx).
  */
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { ApiClientError, STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, readWithin } from "../api/firstRead";
@@ -29,12 +29,12 @@ export interface GovernanceRoute {
   render(
     api: GovernanceApi,
     projectId: string,
-    ctx: { libraryIdentityPending?: boolean; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
+    ctx: { libraryIdentityPending?: boolean; requireIdentifiedProjects?: () => void; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
   ): ReactNode;
 }
 
 export const governanceRoutes: GovernanceRoute[] = [
-  { path: PATHS.governance, label: "Governance", needsProject: true, render: (api, pid, ctx) => <GovernanceSettings key={pid} libraryIdentityPending={ctx.libraryIdentityPending} api={api} projectId={pid} readOnlyReason={ctx.readOnlyReason} encrypted={ctx.encrypted} background={ctx.background} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
+  { path: PATHS.governance, label: "Governance", needsProject: true, render: (api, pid, ctx) => <GovernanceSettings key={pid} libraryIdentityPending={ctx.libraryIdentityPending} requireIdentifiedProjects={ctx.requireIdentifiedProjects} api={api} projectId={pid} readOnlyReason={ctx.readOnlyReason} encrypted={ctx.encrypted} background={ctx.background} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.audit, label: "Audit log", needsProject: true, render: (api, pid, ctx) => <AuditLog key={pid} api={api} projectId={pid} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.fieldwork, label: "Fieldwork", needsProject: true, render: (api, pid, ctx) => <Fieldwork key={pid} api={api} projectId={pid} encrypted={ctx.encrypted} readOnly={ctx.readOnlyLibrary === true} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.moveLibrary, label: "Move library", needsProject: false, render: (api) => <MoveLibrary api={api} /> },
@@ -82,6 +82,14 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   // the opening reads already hold: it reads nothing more. Each later one reads the projects once
   // and takes the library's mode from the event itself (R468).
   const [stateSeq, setStateSeq] = useState(0);
+  // A picker read before the library identified itself can name a different project with
+  // the same id. Only services returning approval proof need this extra opening read.
+  const needsIdentifiedProjects = useRef(false);
+  const identifiedList = useRef(false);
+  const requireIdentifiedProjects = useCallback(() => {
+    needsIdentifiedProjects.current = true;
+    if (libraryId.current && !identifiedList.current) setStateSeq((n) => n + 1);
+  }, []);
   const [libraryMode, setLibraryMode] = useState<string | undefined>();
   /** Set once an event has said the mode: the opening read's answer, if later, is then older. */
   const modeFromEvent = useRef(false);
@@ -105,22 +113,24 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
             const changed = typeof state?.libraryId === "string" && libraryId.current !== undefined && libraryId.current !== state.libraryId;
             const reset = state?.open === false || changed;
             const apply = () => {
-              if (reset) setProjects(null);
-              else if (locked) {
+              if (reset) {
+                setLibraryIdentityPending(true);
+                setProjects(null);
+              } else if (locked) {
                 setProjects((list) => list && list.map((p) => (p.encrypted && p.unlocked !== false ? { ...p, unlocked: false } : p)));
               }
               if (e.type !== "library.state") return;
               opened = true;
               const wasClosed = libraryId.current === null;
+              const firstIdentity = libraryId.current === undefined && !!state?.libraryId;
               if (state?.open === false) libraryId.current = null;
               else if (typeof state?.libraryId === "string") libraryId.current = state.libraryId;
               else if (wasClosed && state?.open === true) libraryId.current = undefined;
-              setLibraryIdentityPending(!libraryId.current);
               if (typeof state?.mode === "string") {
                 modeFromEvent.current = true;
                 setLibraryMode(state.mode);
               }
-              if (!first || reset || wasClosed) setStateSeq((n) => n + 1);
+              if (!first || reset || wasClosed || (firstIdentity && needsIdentifiedProjects.current)) setStateSeq((n) => n + 1);
               first = false;
             };
             // Deliver loss of access to the form before a following frame can undo it in
@@ -149,6 +159,8 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   useEffect(() => {
     let live = true;
     const ac = new AbortController();
+    const listLibrary = libraryId.current;
+    identifiedList.current = !!listLibrary;
     listOut.current = true;
     // FR-756: a read that never settles is given up after `firstReadMs` (its request cancelled).
     readWithin((signal) => api.projects({ signal }), firstReadMs, ac.signal).then(
@@ -156,7 +168,9 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         if (!live) return;
         listOut.current = false;
         if (libraryId.current === null) return;
+        if (listLibrary && listLibrary !== libraryId.current) return;
         setProjects(r.projects);
+        setLibraryIdentityPending(!listLibrary);
         setListError(undefined);
         setListUnreachable(false);
       },
@@ -198,6 +212,8 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   useEffect(() => {
     if (!onGovernance) {
       libraryId.current = undefined;
+      identifiedList.current = false;
+      needsIdentifiedProjects.current = false;
       setLibraryIdentityPending(true);
       return;
     }
@@ -206,8 +222,10 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
     libraryApi(client).libraries.list().then(
       ({ current }) => {
         if (!live) return;
-        if (libraryId.current === undefined) libraryId.current = current?.libraryId;
-        setLibraryIdentityPending(!libraryId.current);
+        if (libraryId.current === undefined && current?.libraryId) {
+          libraryId.current = current.libraryId;
+          if (needsIdentifiedProjects.current) setStateSeq((n) => n + 1);
+        }
         if (!modeFromEvent.current) setLibraryMode(current?.mode);
       },
       () => live && !modeFromEvent.current && setLibraryMode(undefined),
@@ -279,7 +297,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         </p>
       )}
       <PageReads value={page}>
-        {route ? route.needsProject && !projectId ? <p className="ao-screen">Choose a project first.</p> : route.render(api, projectId, { libraryIdentityPending, readOnlyReason, encrypted: project?.encrypted, readOnlyLibrary: libraryMode === "read-only", firstReadMs, background, projectLocked: isLocked(project) }) : null}
+        {route ? route.needsProject && !projectId ? <p className="ao-screen">Choose a project first.</p> : route.render(api, projectId, { libraryIdentityPending, requireIdentifiedProjects, readOnlyReason, encrypted: project?.encrypted, readOnlyLibrary: libraryMode === "read-only", firstReadMs, background, projectLocked: isLocked(project) }) : null}
       </PageReads>
     </div>
   );

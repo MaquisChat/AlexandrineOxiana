@@ -123,8 +123,9 @@ const describe = (v: unknown) => JSON.stringify(v);
 export interface GovernanceSettingsProps {
   api: GovernanceApi;
   projectId: string;
-  /** The route is still waiting for the open library to identify itself. */
+  /** The route is waiting for a project list read after the open library identified itself. */
   libraryIdentityPending?: boolean | undefined;
+  requireIdentifiedProjects?: (() => void) | undefined;
   /**
    * Why these rules cannot be changed now (a locked project, a read-only library), in plain words;
    * the rules are then shown but every control is off, with this reason.
@@ -158,7 +159,7 @@ export function GovernanceSettings(props: GovernanceSettingsProps) {
   return <ProjectRules key={props.projectId} {...props} />;
 }
 
-function ProjectRules({ api, projectId, libraryIdentityPending = false, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
+function ProjectRules({ api, projectId, libraryIdentityPending = false, requireIdentifiedProjects, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
   const [saved, setSaved] = useState<Revision | null>(null);
   // Keep this edit apart from both the ordinary draft and its list of reasons. Unticking
   // discards it without round-tripping the original bytes through the YAML writer.
@@ -261,6 +262,9 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, readOnly
   // Rules read before the library identified itself may belong to another library with the
   // same project id and YAML. Recheck approval once, preserving any ordinary draft as on unlock.
   const [needsIdentityCheck, setNeedsIdentityCheck] = useState(libraryIdentityPending);
+  useEffect(() => {
+    if (libraryIdentityPending && saved?.pictureCommentsApproved !== undefined) requireIdentifiedProjects?.();
+  }, [libraryIdentityPending, saved?.pictureCommentsApproved, requireIdentifiedProjects]);
   useLayoutEffect(() => {
     if (!needsIdentityCheck || libraryIdentityPending || !saved || refreshing || busy || pending) return;
     setNeedsIdentityCheck(false);
