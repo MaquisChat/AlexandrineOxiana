@@ -145,12 +145,14 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
   core.assertWritable();
   if (typeof yamlText !== "string") throw new InvalidInputError("the governance text must be text");
   if (Buffer.byteLength(yamlText, "utf8") > GOVERNANCE_MAX_BYTES) throw new InvalidInputError(`governance.yaml must be at most ${GOVERNANCE_MAX_BYTES} bytes`);
-  if (typeof opts?.baseSha256 !== "string" || !/^[0-9a-f]{64}$/.test(opts.baseSha256)) {
+  const baseSha256 = opts?.baseSha256;
+  if (typeof baseSha256 !== "string" || !/^[0-9a-f]{64}$/.test(baseSha256)) {
     throw new InvalidInputError("the version of the rules this change was made from (baseSha256) is required");
   }
   // R421 a: a reason that holds nothing a person can see (white space and invisible format
   // characters only) is no reason, for a repair and an ordinary loosening alike.
-  const reason = typeof opts.reason === "string" && opts.reason.replace(/[\s\p{Cf}]/gu, "") !== "" ? opts.reason.trim() : "";
+  const rawReason = opts.reason;
+  const reason = typeof rawReason === "string" && rawReason.replace(/[\s\p{Cf}]/gu, "") !== "" ? rawReason.trim() : "";
   if (reason.length > 2000) throw new InvalidInputError("the reason must be at most 2000 characters");
   const next = parseGovernance(yamlText); // GovernanceParseError for invalid text
   const effective = effectivePolicy(next);
@@ -181,7 +183,7 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
       // Under the serial lock: the file as it is now, and the decision made against it.
       const buf = await readForEdit(core.abs(`${st.rel}/governance.yaml`));
       const raw = buf ?? Buffer.alloc(0);
-      if (sha256Of(raw) !== opts.baseSha256) throw new GovernanceConflictError();
+      if (sha256Of(raw) !== baseSha256) throw new GovernanceConflictError();
       let cur: GovernanceConfig | undefined;
       let repair: GovernanceRepair | undefined = buf ? undefined : "missing";
       if (buf) {
