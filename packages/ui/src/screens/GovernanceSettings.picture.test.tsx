@@ -60,7 +60,7 @@ describe("Governance approval for Instagram picture comments", () => {
     putGovernance.mockResolvedValueOnce(saved(true));
     fireEvent.click(save);
     expect(box.disabled).toBe(true);
-    expect(putGovernance.mock.calls).toEqual([["p", enabled, sha, undefined, { action: "enable", reason: "Private review", by: "Test approver" }]]);
+    expect(putGovernance.mock.calls).toEqual([["p", enabled, sha, undefined, { action: "enable", reason: "Private review", by: "Test approver" }, expect.any(AbortSignal)]]);
     await screen.findByText("Saved.");
     expect(box.checked).toBe(true);
     fireEvent.click(box);
@@ -113,6 +113,18 @@ describe("Governance approval for Instagram picture comments", () => {
     expect(box.checked).toBe(false);
   });
 
+  it("requires a reload when a save disabling verified approval omits the new status", async () => {
+    const { box, save, putGovernance } = await open(file(enabled, true));
+    const omitted = saved(false);
+    delete omitted.pictureCommentsApproved;
+    putGovernance.mockResolvedValueOnce(omitted);
+    fireEvent.click(box);
+    fireEvent.click(save);
+    await screen.findByText("Reload");
+    expect(screen.queryByText("Saved.")).toBeNull();
+    expect(save.disabled).toBe(true);
+  });
+
   it("never displays or carries approval from unreadable rules", async () => {
     const { box, raw, save, putGovernance } = await open({ ...file(enabled, true), readable: false });
     expect(box.disabled).toBe(true);
@@ -138,6 +150,40 @@ describe("Governance approval for Instagram picture comments", () => {
     expect(screen.queryByText("Saved.")).toBeNull();
   });
 
+  it("lets an approved project correct a raw validation error and carry approval on retry", async () => {
+    const { box, raw, save, putGovernance } = await open(file(enabled, true));
+    const corrected = enabled + "# keep this edit\n";
+    const draft = corrected + "protcol: {}\n";
+    const message = "governance.yaml is invalid:\nprotcol: unknown key (check spelling) in governance.yaml";
+    putGovernance.mockRejectedValueOnce(new ApiClientError(400, { code: "VALIDATION", message })).mockResolvedValueOnce(saved(true));
+    fireEvent.change(raw, { target: { value: draft } });
+    fireEvent.click(save);
+    expect((await screen.findByRole("alert")).textContent).toContain(message);
+    expect(screen.queryByText("Reload")).toBeNull();
+    expect(raw.value).toBe(draft);
+    expect(raw.readOnly).toBe(false);
+    expect(box.checked).toBe(true);
+    fireEvent.change(raw, { target: { value: corrected } });
+    fireEvent.click(save);
+    await screen.findByText("Saved.");
+    expect(putGovernance.mock.calls).toEqual([
+      ["p", draft, sha, undefined, { action: "carry" }, expect.any(AbortSignal)],
+      ["p", corrected, sha, undefined, { action: "carry" }, expect.any(AbortSignal)],
+    ]);
+    expect(box.checked).toBe(true);
+  });
+
+  it("rechecks a carry on a server failure even when its message asks for a reason", async () => {
+    const { raw, save, putGovernance } = await open(file(enabled, true));
+    putGovernance.mockRejectedValueOnce(new ApiClientError(500, { code: "VALIDATION", message: "This change needs a reason." }));
+    fireEvent.change(raw, { target: { value: enabled + "# another edit\n" } });
+    fireEvent.click(save);
+    await screen.findByText("Reload");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(raw.readOnly).toBe(true);
+    expect(save.disabled).toBe(true);
+  });
+
   it("keeps explicit carry on the raw reason retry, using the actual text ahead of the delayed parse", async () => {
     const { box, raw, save, putGovernance } = await open(file(enabled, true));
     expect(box.checked).toBe(true);
@@ -148,8 +194,8 @@ describe("Governance approval for Instagram picture comments", () => {
     confirm(await screen.findByRole("dialog", { name: "Record a reason" }), "Ordinary edit", "Reviewer");
     await screen.findByText("Saved.");
     expect(putGovernance.mock.calls).toEqual([
-      ["p", changed, sha, undefined, { action: "carry" }],
-      ["p", changed, sha, "Ordinary edit (Reviewer)", { action: "carry" }],
+      ["p", changed, sha, undefined, { action: "carry" }, expect.any(AbortSignal)],
+      ["p", changed, sha, "Ordinary edit (Reviewer)", { action: "carry" }, expect.any(AbortSignal)],
     ]);
     fireEvent.change(raw, { target: { value: base } });
     fireEvent.click(save);
@@ -177,7 +223,7 @@ describe("Governance approval for Instagram picture comments", () => {
     expect(box.disabled).toBe(true);
     fireEvent.click(save);
     await screen.findByText("Reload");
-    expect(putGovernance.mock.calls).toEqual([["p", draft, sha, undefined, { action: "carry" }]]);
+    expect(putGovernance.mock.calls).toEqual([["p", draft, sha, undefined, { action: "carry" }, expect.any(AbortSignal)]]);
     expect(screen.queryByText("Saved.")).toBeNull();
     expect(box.checked).toBe(false);
     expect(box.disabled).toBe(true);
@@ -239,6 +285,35 @@ describe("Governance approval for Instagram picture comments", () => {
     expect(putGovernance.mock.calls).toEqual([["p", draft, sha, undefined]]);
   });
 
+  it("resets a list awaiting a reason on lock while keeping the raw draft", async () => {
+    const yaml = enabled + "protocol:\n  platforms: [youtube]\n";
+    const { api, rerender, raw, save } = await open(file(yaml, true));
+    const draft = yaml + "# keep this edit\n";
+    fireEvent.change(raw, { target: { value: draft } });
+    const platforms = screen.getByLabelText<HTMLInputElement>("Platforms");
+    fireEvent.change(platforms, { target: { value: "youtube, vimeo" } });
+    fireEvent.keyDown(platforms, { key: "Enter" });
+    expect(screen.getByRole("dialog", { name: "Record a reason" })).toBeTruthy();
+    rerender(<GovernanceSettings api={api} projectId="p" encrypted projectLocked />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    rerender(<GovernanceSettings api={api} projectId="p" encrypted />);
+    await waitFor(() => expect(save.disabled).toBe(false));
+    expect(raw.value).toBe(draft);
+    expect(platforms.value).toBe("youtube");
+  });
+
+  it.each(["lock", "unmount"])("cancels a pending carry on %s", async (action) => {
+    const { api, rerender, unmount, raw, save, putGovernance } = await open(file(enabled, true));
+    putGovernance.mockReturnValueOnce(new Promise(() => {}));
+    fireEvent.change(raw, { target: { value: enabled + "# another edit\n" } });
+    fireEvent.click(save);
+    const signal = putGovernance.mock.calls[0]![5];
+    expect(signal?.aborted).toBe(false);
+    if (action === "lock") rerender(<GovernanceSettings api={api} projectId="p" encrypted projectLocked />);
+    else unmount();
+    expect(signal?.aborted).toBe(true);
+  });
+
   it("drops a late enable response after read-only mode, even after editing resumes", async () => {
     const { api, rerender, raw, save, box, putGovernance } = await open();
     let finish!: (result: GovernanceSaved) => void;
@@ -246,6 +321,7 @@ describe("Governance approval for Instagram picture comments", () => {
     stage(box);
     fireEvent.click(save);
     rerender(<GovernanceSettings api={api} projectId="p" encrypted readOnlyReason="Read only" />);
+    expect(putGovernance.mock.calls[0]![5]?.aborted).toBe(true);
     expect(box.checked).toBe(false);
     expect(raw.value).toBe(base);
     rerender(<GovernanceSettings api={api} projectId="p" encrypted />);

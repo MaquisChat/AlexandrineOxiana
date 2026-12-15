@@ -53,7 +53,7 @@ import type { BackgroundApi } from "../api/background";
 import { ApiClientError } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { errorText } from "../api/library";
-import type { DestroyAnswer, GovernanceApi, GovernanceFile, PictureCommentsEdit, Profile, ProtocolDocument, ProtocolDocumentResult, RetentionDue, Violation } from "../api/governance";
+import { PictureCommentsConflict, type DestroyAnswer, type GovernanceApi, type GovernanceFile, type PictureCommentsEdit, type Profile, type ProtocolDocument, type ProtocolDocumentResult, type RetentionDue, type Violation } from "../api/governance";
 import { FileDrop } from "../components/FileDrop";
 import { SavedSwitch } from "../components/SavedSwitch";
 import { useLatestRead } from "../components/leaveSignals";
@@ -199,7 +199,7 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const saving = useRef<symbol | null>(null);
+  const saving = useRef<AbortController | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const access = projectLocked ? "locked" : readOnlyReason ? "readOnly" : "editable";
   const blocked = access !== "editable";
@@ -207,6 +207,10 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
   const [savedCount, setSavedCount] = useState(0);
   /** Counts cancelled reason dialogs: a field holding the cancelled value is reset from the rules. */
   const [cancelled, setCancelled] = useState(0);
+  const cancelReason = useCallback(() => {
+    setPending(null);
+    setCancelled((n) => n + 1);
+  }, []);
   const rawId = useId();
 
   /** R605 M3: one read at a time (a newer one replaces it), cancelled when the screen is left. */
@@ -253,23 +257,27 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
   }, [load]);
 
   const lastAccess = useRef(access);
+  // Leave the editor or lose access while hashing: stop dispatch and ignore late answers.
+  useLayoutEffect(() => () => {
+    saving.current?.abort();
+    saving.current = null;
+  }, [access]);
   // Invalidate in-flight saves before a changed access mode is painted.
   useLayoutEffect(() => {
     const previous = lastAccess.current;
     if (access === previous) return;
     lastAccess.current = access;
     if (access !== "editable") {
-      saving.current = null;
       setBusy(false);
       setPicture(null);
-      setPending(null);
+      if (pending) cancelReason();
       setStatus((current) => current?.kind === "recheck" ? current : null);
     }
     if (access === "editable" || previous === "locked") {
       // Approval can change without any change to the saved YAML (e.g. on unlock).
       void load(saved && text !== saved.yaml ? saved : undefined);
     }
-  }, [access, load, saved, text]);
+  }, [access, load, saved, text, pending, cancelReason]);
   // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects).
   const { yields, retryAll } = usePageRead("rules", {
     sentence: loadError !== null && loadUnreachable ? loadError : undefined,
@@ -377,15 +385,15 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
     const intent: PictureCommentsEdit | undefined = picture?.approval ?? (carry ? { action: "carry" } : undefined);
     const all = extraReason ? [...reasons, extraReason] : reasons;
     const reason = !picture && all.length ? all.join("; ") : undefined;
-    const request = Symbol();
+    const request = new AbortController();
     saving.current = request;
     setBusy(true);
     try {
       const r = intent
-        ? await api.putGovernance(projectId, yaml, saved.sha256, reason, intent)
+        ? await api.putGovernance(projectId, yaml, saved.sha256, reason, intent, request.signal)
         : await api.putGovernance(projectId, yaml, saved.sha256, reason);
       if (saving.current !== request) return;
-      if (intent && (r.pictureCommentsApproved !== true || r.readable !== true)) {
+      if (intent ? r.pictureCommentsApproved !== true || r.readable !== true : verified && r.pictureCommentsApproved !== false) {
         setPicture(null);
         setStatus(recheck);
         return;
@@ -400,10 +408,10 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
       setSavedCount((n) => n + 1);
     } catch (err) {
       if (saving.current !== request) return;
-      const needsReason = err instanceof ApiClientError && err.code === "VALIDATION" && /needs a reason/i.test(err.message);
-      // A failed approval response may follow a commit. Never offer an ordinary retry
-      // for an enable, or echo service details that might include the dedicated reason.
-      if (picture || (carry && !needsReason)) {
+      const validation = err instanceof ApiClientError && err.code === "VALIDATION";
+      // A 400 validation refusal leaves a carry draft editable. Other approval failures may
+      // follow a commit. Never retry an enable as an ordinary edit or echo its private reason.
+      if (picture || err instanceof PictureCommentsConflict || (carry && !(validation && err.status === 400))) {
         setPicture(null);
         setStatus(recheck);
         return;
@@ -411,7 +419,7 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
       // R555 3: a 409 is "changed elsewhere" only when it says so; the closed library's refusal says its own sentence.
       if (err instanceof ApiClientError && err.status === 409 && err.code !== "LIBRARY_CLOSED") {
         setStatus({ kind: "conflict", message: "These rules were changed elsewhere — reload to see them. Your edits are still here." });
-      } else if (needsReason) {
+      } else if (validation && /needs a reason/i.test(err.message)) {
         setReasons(all);
         setPending({ message: err.message, resave: true });
       } else {
@@ -707,11 +715,7 @@ function ProjectRules({ api, projectId, readOnlyReason, encrypted, firstReadMs =
           message={pending.message}
           {...(encrypted && pending.exception ? { fieldNote: EXCEPTION_READABLE_NOTE } : {})}
           onConfirm={confirmReason}
-          onCancel={() => {
-            setPending(null);
-            // A field whose change was not recorded goes back to the rules as they are (review M2).
-            setCancelled((n) => n + 1);
-          }}
+          onCancel={cancelReason}
         />
       ) : null}
     </main>
