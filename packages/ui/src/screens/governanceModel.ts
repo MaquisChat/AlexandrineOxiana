@@ -79,7 +79,12 @@ export interface Config {
   residency: { allowed: string[] };
   processing: Record<string, string[]>;
   identifiability: { containsIdentifiable: boolean; pseudonymizeFileNames: boolean; deidentifiedExportsOnly: boolean };
-  consent: { requireStatus: boolean; requireLegalBasis: boolean; defaultLegalBasis?: Record<string, string> };
+  consent: {
+    requireStatus: boolean;
+    requireLegalBasis: boolean;
+    defaultLegalBasis?: Record<string, string>;
+    instagramPictureComments?: boolean;
+  };
   captureMethods: string[];
   acquireMethods: string[];
   retention: { rawDataDestroyAfter: string | null };
@@ -218,6 +223,7 @@ export function isLooser(control: string, prev: unknown, next: unknown): boolean
     const b = (next as string[]) ?? [];
     return (a.length > 0 && b.length === 0) || b.some((x) => !a.includes(x));
   }
+  if (control === "consent.instagramPictureComments") return (prev === undefined || prev === false) && next === true;
   // A new or changed default legal basis lets captures through without one being stated (core merge.ts).
   if (control.startsWith("consent.defaultLegalBasis.")) return typeof next === "string" && next.trim() !== "" && next !== prev;
   if (Array.isArray(prev) || Array.isArray(next)) {
