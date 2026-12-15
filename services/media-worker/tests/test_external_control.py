@@ -330,10 +330,15 @@ def test_readonly_volume_refuses_mutations_before_network(external, monkeypatch,
     from ao_worker.external_ytdlp import install_external_ytdlp
     import errno
     with download_storage.open_storage(location, "tools") as store:
-        with pytest.raises(OSError) as denied:
+        with pytest.raises(tools.JobError if volume == "external" else OSError) as denied:
             install_static(toolpins.COMPONENTS["ffmpeg"], store, receipts, receipts.directory,
                            tools.Progress(None, 1), lambda: False)
-        assert denied.value.errno == errno.EROFS
+        if volume == "external":
+            assert denied.value.code == "TOOL_UNAVAILABLE"
+            assert denied.value.message == "The download folder is unavailable. Reconnect the drive or choose another folder."
+            assert denied.value.__cause__.errno == errno.EROFS
+        else:
+            assert denied.value.errno == errno.EROFS
         with pytest.raises(OSError) as denied:
             install_external_ytdlp(store, receipts, receipts.directory, lambda _: None, lambda: False)
         assert denied.value.errno == errno.EROFS

@@ -23,10 +23,27 @@ def catalogue_entry():
     return next(t for t in tools.catalogue()["tools"] if t["id"] == "speech-large-v3")
 
 
-@pytest.mark.parametrize("fault", [
-    "wrong-volume", "external-full", "private-full", "shared-full", "early-stale", "late-stale",
+UNAVAILABLE = ("TOOL_UNAVAILABLE", "The download folder is unavailable. Reconnect the drive or choose another folder.")
+LOW_SPACE = ("TOOL_WRITE_FAILED", "there is not enough space on the disk to install this tool")
+WRITE_FAILED = ("TOOL_WRITE_FAILED", "the tool could not be written to the tools folder")
+
+
+@pytest.mark.parametrize("fault, error, expected", [
+    ("wrong-volume", None, UNAVAILABLE),
+    ("external-full", None, LOW_SPACE),
+    ("private-full", None, LOW_SPACE),
+    ("shared-full", None, LOW_SPACE),
+    ("early-stale", errno.ESTALE, UNAVAILABLE),
+    ("late-stale", errno.ESTALE, UNAVAILABLE),
+    ("no-device", errno.ENODEV, UNAVAILABLE),
+    ("detached", errno.ENXIO, UNAVAILABLE),
+    ("read-only", errno.EROFS, UNAVAILABLE),
+    ("disk-full", errno.ENOSPC, LOW_SPACE),
+    ("quota", errno.EDQUOT, LOW_SPACE),
+    ("generic-io", errno.EIO, WRITE_FAILED),
+    ("private-stale", errno.ESTALE, WRITE_FAILED),
 ])
-def test_large_v3_install_admission(setup, monkeypatch, fault):
+def test_large_v3_install_admission(setup, monkeypatch, fault, error, expected):
     location, _, _, receipts, _, requests = setup
     network = NoNetwork(monkeypatch)
     private = receipts.directory
@@ -55,19 +72,21 @@ def test_large_v3_install_admission(setup, monkeypatch, fault):
     device = private.stat().st_dev if shared else private.stat().st_dev + 1
     external_free = needed - 1 if fault in ("external-full", "shared-full") else needed
     private_free = needed - 1 if fault in ("private-full", "shared-full") else needed
-    stale_at = {"early-stale": 1, "late-stale": 2}.get(fault)
+    fail_at = 1 if fault == "early-stale" else 2
     checks = 0
 
     def space(store):
         nonlocal checks
         assert store.component == "models"
         checks += 1
-        if checks == stale_at:
-            raise OSError(errno.ESTALE, "stale model volume")
+        if error and fault != "private-stale" and checks == fail_at:
+            raise OSError(error, "external model volume")
         return device, external_free
 
     def local_space(path):
         assert path == private
+        if error and fault == "private-stale":
+            raise OSError(error, "private volume")
         return SimpleNamespace(free=private_free)
 
     monkeypatch.setattr(download_storage.ArtifactDirectory, "volume_space", space)
@@ -83,19 +102,13 @@ def test_large_v3_install_admission(setup, monkeypatch, fault):
             action("speech-large-v3", "install")
     assert failure.value.tool == "speech-large-v3"
     assert not requests and not network.attempts and files() == before
-    if stale_at:
-        assert checks == stale_at and failure.value.__cause__.errno == errno.ESTALE
-    if fault == "late-stale":
-        # Observed classification only. The same ESTALE at admission reports TOOL_UNAVAILABLE.
-        assert failure.value.code == "TOOL_WRITE_FAILED"
-    elif fault in ("wrong-volume", "early-stale"):
-        assert failure.value.code == "TOOL_UNAVAILABLE"
-    else:
-        assert failure.value.code == "TOOL_WRITE_FAILED"
+    if error:
+        assert checks == fail_at and failure.value.__cause__.errno == error
+    assert (failure.value.code, failure.value.message) == expected
 
     # Restore identity and exactly enough space on the same fixture.
     external_free = private_free = needed
-    stale_at = None
+    error = None
     assert catalogue_entry()["available"]
     with pytest.raises(ReachedFetch) as reached:
         action("speech-large-v3", "install")

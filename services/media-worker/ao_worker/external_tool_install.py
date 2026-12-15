@@ -1,6 +1,7 @@
 """Install pinned optional tool archives into an already verified external tools store."""
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -18,6 +19,8 @@ from .toolpins import Component, Download, Unavailable
 
 if TYPE_CHECKING:
     from .tools import Progress
+
+DOWNLOAD_FOLDER_UNAVAILABLE = "The download folder is unavailable. Reconnect the drive or choose another folder."
 
 
 class InstallStore(ArtifactStore, Protocol):
@@ -54,7 +57,12 @@ def download_inputs(
     from .tools import SPACE_MARGIN
 
     archive_bytes = sum(pin.size for _, pin in plan)
-    external_device, external_free = store.volume_space()
+    try:
+        external_device, external_free = store.volume_space()
+    except OSError as error:
+        if error.errno in (errno.ESTALE, errno.ENODEV, errno.ENXIO, errno.EROFS):
+            raise JobError("TOOL_UNAVAILABLE", DOWNLOAD_FOLDER_UNAVAILABLE) from error
+        raise
     # On one volume the anonymous source files and all new generations coexist.
     needed = archive_bytes * (2 if external_device == info.st_dev else 1) + SPACE_MARGIN
     if min(external_free, shutil.disk_usage(private_temp).free) < needed:

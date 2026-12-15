@@ -9,11 +9,10 @@ from . import fetch, toolpins, tools
 from .download_config import DownloadConfig
 from .download_storage import ArtifactDirectory, check_private_volume, open_storage
 from .external_model_receipts import ModelReceipts
+from .external_tool_install import DOWNLOAD_FOLDER_UNAVAILABLE as _UNAVAILABLE
 from .external_tool_install import download_inputs, install_static, static_plan
 from .external_tool_receipts import ArtifactPin, ReceiptError, ToolReceipts
 from .jobs import JobContext, JobError
-
-_UNAVAILABLE = "The download folder is unavailable. Reconnect the drive or choose another folder."
 
 
 @contextmanager
