@@ -181,7 +181,8 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
     const view = render(<GovernanceSettings api={api} projectId={PID} />);
     await waitFor(() => expect(within(list()).getByRole("status").textContent).toBe("Checking…"));
     view.rerender(<GovernanceSettings api={api} projectId={OTHER} />);
-    await within(list()).findByText("No destruction certificate has been written for this project.");
+    const otherList = await screen.findByRole("region", { name: "Destruction certificates" });
+    await within(otherList).findByText("No destruction certificate has been written for this project.");
     expect(other).toHaveLength(1);
     // The first project's read was cancelled: its answer, released now, has nowhere to go.
     expect(first).toHaveLength(1);
