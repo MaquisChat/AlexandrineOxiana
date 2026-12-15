@@ -97,21 +97,28 @@ export function libraryReasonLine(key: Uint8Array, keyId: string, projectId: str
 
 const at = (seq: number, hash: string) => `${seq}:${hash}`;
 
-/** The project store's records that open with `key`, by `seq:hash` (lines that do not open are skipped). */
-export async function readProjectReasons(path: string, key: Uint8Array, projectId: string): Promise<Map<string, SealedReason>> {
+/**
+ * The project store's records that open with `key`, by `seq:hash` (lines that do not open are skipped).
+ * If `requireUnique` names a key with multiple records, the result excludes that key. Other keys keep the last record.
+ */
+export async function readProjectReasons(path: string, key: Uint8Array, projectId: string, requireUnique?: string): Promise<Map<string, SealedReason>> {
   const out = new Map<string, SealedReason>();
+  let duplicate: string | undefined;
   const raw = await readMaybe(path);
   if (!raw) return out;
   for (const line of raw.toString("utf8").split("\n")) {
     if (!line.trim()) continue;
     try {
       const r = JSON.parse(openLine(key, projectId, line, PURPOSE_AUDIT_REASONS)) as SealedReason;
-      out.set(at(r.seq, r.hash), r);
+      const id = at(r.seq, r.hash);
+      if (id === requireUnique && out.has(id)) duplicate = id;
+      out.set(id, r);
     } catch (err) {
       if (err instanceof KeyNotAvailableError) throw err; // a wiped key: locked, not absent (R386 a)
       // damaged, or not this project's: as if absent
     }
   }
+  if (duplicate !== undefined) out.delete(duplicate);
   return out;
 }
 

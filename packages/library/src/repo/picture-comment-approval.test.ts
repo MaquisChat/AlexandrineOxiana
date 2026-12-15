@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { makeKit, makeProject, OPEN_GOV, type Kit } from "../export/test-kit.js";
-import { AUDIT_REASONS_FILE, reasonMac, reasonSha256, sealedReasonLine, type SealedReason } from "./audit-reasons.js";
+import { AUDIT_REASONS_FILE, readProjectReasons, reasonKey, reasonMac, reasonSha256, sealedReasonLine, type SealedReason } from "./audit-reasons.js";
 import type { AuditInput, Head } from "./audit-store.js";
 import { verifyPictureCommentApproval } from "./picture-comment-approval.js";
 import { loadProjectFolder, RepoCore } from "./state.js";
@@ -203,4 +203,24 @@ it("requires the unlocked project's sealed text, sequence, hash and keyed digest
   expect(await check(C)).toBe(false);
   kit.ring.clear();
   expect(await check(C)).toBe(false);
+});
+
+it("requires exactly one sealed reason for the enable even when the last copy matches", async () => {
+  const { core, st, record, check } = await fixture(true);
+  const { key, keyId } = core.key(st);
+  const mac = reasonMac(key, text);
+  const { seq, hash } = await record({ pictureComments: stamp, loosened: [control], reasonGiven: true, reasonMac: mac });
+  const path = core.abs(`${st.rel}/${AUDIT_REASONS_FILE}`);
+  await mkdir(dirname(path), { recursive: true });
+  const line = (overrides: Partial<SealedReason>) =>
+    sealedReasonLine(key, keyId, st.project.id, { seq, hash, text, reasonMac: mac, ...overrides }) + "\n";
+  const other = line({ seq: seq + 1 });
+  const good = line({});
+  await writeFile(path, other + good + other);
+  expect(await check()).toBe(true);
+  await writeFile(path, line({ text: "mismatch" }) + other + good);
+  expect((await readProjectReasons(path, key, st.project.id)).get(reasonKey(seq, hash))?.text).toBe(text);
+  expect(await check()).toBe(false);
+  await writeFile(path, good.repeat(3));
+  expect(await check()).toBe(false);
 });
