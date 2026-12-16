@@ -993,6 +993,84 @@ describe("Capture screen — nothing is sent while the library is closed (FR-917
     expect(m.bodies(PROFILE_START)).toEqual([]);
   });
 
+  // A Start sent before the closing and answered while the screen knows of it: the run the service started is listed, as
+  // today, but its "Check again" schedule is not set, silently, as after a replacement.
+  it("a profile Start answered while the screen knows the library is closed sets no schedule, even with a service that has already opened one again", async () => {
+    const { held, release } = gate();
+    const { m, user, later } = await setupWith(STRICT_RULES, STRICT_RULES, { profileHold: held });
+    await user.type(profileBox(), EARLIER_PROFILE);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await user.selectOptions(screen.getByLabelText(SCHEDULED_CHECK_TEXT.checkAgain), "weekly");
+    await user.click(await estimateShown(user));
+    await waitFor(() => expect(m.bodies(PROFILE_START)).toHaveLength(1));
+    await libraryState(m, { open: false });
+    // The service opens a library (the mock answers as an open one would) before the screen hears of it.
+    later();
+    release();
+    await waitFor(() => expect(m.settled(PROFILE_START)).toBe(1));
+    await settle();
+    expect(m.bodies(SCHEDULE)).toEqual([]);
+    expect(screen.queryByText(/^The capture has started\./)).toBeNull();
+    expect(screen.getByRole("region", { name: "Capture queue" })).toBeTruthy();
+  });
+
+  /**
+   * The screen on P1 of an open library with rules that need a legal basis, whose event stream lets a test press a button
+   * in the moment after the screen has handled a closing and before React has rendered it: `at.press` names the button,
+   * and `at.enabled` says whether it was still enabled when pressed.
+   */
+  async function setupPressAtClosing() {
+    const m = mockCapture({
+      governance: { [P1]: STRICT_RULES },
+      extra: [http.get(`${BASE}/projects`, () => HttpResponse.json({ projects: [{ id: P1, name: EARLIER_PROJECT, encrypted: false, unlocked: true }] }))],
+    });
+    const at: { press?: string; enabled?: boolean } = {};
+    const client: typeof m.client = {
+      ...m.client,
+      async *events(opts) {
+        for await (const ev of m.client.events(opts)) {
+          yield ev;
+          // The screen has asked for the next event, so it has handled this one; React has not rendered it yet.
+          if (at.press && ev.type === "library.state" && (ev.data as { open?: boolean } | null)?.open === false) {
+            const button = screen.getByRole<HTMLButtonElement>("button", { name: at.press });
+            at.press = undefined;
+            at.enabled = !button.disabled;
+            button.click();
+          }
+        }
+      },
+    };
+    const user = userEvent.setup();
+    render(<Capture client={client} projectId={P1} />);
+    await screen.findByText(EARLIER_PROJECT);
+    await waitFor(() => expect(m.streams()).toBe(1));
+    await waitFor(() => expect(m.queueReads()).toBe(1));
+    await waitFor(() => expect(captureLinks().disabled).toBe(false));
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    return { m, user, at };
+  }
+
+  it.each(["Capture links", "Capture profile", "Start"])(
+    "%s pressed after the screen has handled a closing, before the button is shown disabled, sends nothing and changes nothing",
+    async (press) => {
+      const { m, user, at } = await setupPressAtClosing();
+      await paste(user, EARLIER_LINK);
+      await user.type(legalBasis(), EARLIER_BASIS);
+      await user.type(profileBox(), EARLIER_PROFILE);
+      if (press === "Start") await estimateShown(user);
+      const sent = () => [POST, ESTIMATE, PROFILE_START].map((key) => m.bodies(key).length);
+      const before = sent();
+      at.press = press;
+      m.emit("library.state", { open: false });
+      await settle();
+      expect(at.enabled).toBe(true);
+      expect(sent()).toEqual(before);
+      expect(links()).toHaveProperty("value", EARLIER_LINK);
+      expect(profileBox().value).toBe(EARLIER_PROFILE);
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: press }).disabled).toBe(true);
+    },
+  );
+
   // Guards.
   it("a lost stream with no closing seen leaves Capture links offered", async () => {
     const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
