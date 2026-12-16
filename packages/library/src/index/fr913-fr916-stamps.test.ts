@@ -11,7 +11,8 @@
  * Helpers as in `fr897-outside-change.test.ts`.
  */
 import * as fs from "node:fs";
-import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Provenance, type SourceDraft } from "@ao/core";
@@ -270,6 +271,51 @@ describe("FR-913: the index file gone, one governed write does not make the near
     expect(listed(app.h)).toBe(0);
   });
 
+  /** An index file with no stamps holding one row of `kind` for a project no longer on disk; then the tool's next project; whether the index is stale. */
+  async function afterGhost(kind: "projects" | "review_items" | "jobs" | "jobs without a project"): Promise<boolean> {
+    await removeIndexFile();
+    const earlier = await openAsTheCommandLine();
+    const db = earlier.h.db;
+    if (kind === "projects") db.prepare("INSERT INTO projects (id, name, folder, encrypted, created_at) VALUES ('ghost', 'Ghost', 'Projects/Ghost', 0, ?)").run(NOW);
+    if (kind === "review_items") db.prepare("INSERT INTO review_items (id, project_id, kind, status, payload_json, created_at) VALUES ('r1', 'ghost', 'import', 'pending', '{}', ?)").run(NOW);
+    if (kind === "jobs") db.prepare("INSERT INTO jobs (id, project_id, kind, status, payload_json, created_at) VALUES ('j1', 'ghost', 'x', 'queued', '{}', ?)").run(NOW);
+    if (kind === "jobs without a project") db.prepare("INSERT INTO jobs (id, project_id, kind, status, payload_json, created_at) VALUES ('j1', NULL, 'x', 'queued', '{}', ?)").run(NOW);
+    expect(getMeta(db, "projectStamps")).toBeUndefined();
+    earlier.h.close();
+    await lib.close();
+    await rm(folder, { recursive: true, force: true }); // the library has no project folder
+    lib = await openLibrary(lib.root, deps());
+    const tool = await openAsTheCommandLine();
+    await tool.repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    expect(tool.repo.indexErrors).toEqual([]);
+    return isIndexStale(lib.root, tool.h.db, ring);
+  }
+
+  it("T18: a project row of a removed project in an index with no stamps: the tool's next project does not make it current", async () => {
+    expect(await afterGhost("projects")).toBe(true);
+  });
+
+  it("T19: a review item of a removed project in an index with no stamps: the tool's next project does not make it current", async () => {
+    expect(await afterGhost("review_items")).toBe(true);
+  });
+
+  it("T20: a job of a removed project in an index with no stamps: the tool's next project does not make it current", async () => {
+    expect(await afterGhost("jobs")).toBe(true);
+  });
+
+  it("T21: a job of no project does not stop a library's first stamp: the index stays current", async () => {
+    expect(await afterGhost("jobs without a project")).toBe(false);
+  });
+
+  it("T24: an index that may not keep a stamp does not read the project's change log for it", async () => {
+    await removeIndexFile();
+    const tool = await openAsTheCommandLine(); // an index with no stamps, in a library that had a project folder
+    changeLogReads.length = 0;
+    await tool.sink.indexProject({ ...tool.repo.getProject(pid) });
+    expect(getMeta(tool.h.db, "projectStamps")).toBeUndefined();
+    expect(changeLogReads).toEqual([]);
+  });
+
   it("T13: a restore by the command-line tool into a lost index leaves it stale, and the app's next open lists everything", async () => {
     const app = await openAsTheApp();
     const b = await backupProject(app.repo, pid, { locationEnv: onDisk() });
@@ -503,5 +549,42 @@ describe("FR-916: the line count reads only the new bytes of a file whose last l
     expect(await changeLogLines(root, "R")).toBe(2);
     await writeFile(log, line("a", 80) + line("b", 180) + line("c", 5) + line("d", 120)); // larger, 4 lines: the old last line's place now inside them
     expect(await changeLogLines(root, "R")).toBe(4);
+  });
+  it("T22: rewritten in place at the same size with another number of lines and its modification time put back: the change time shows it", async () => {
+    const { root, log } = await dirOf();
+    await writeFile(log, L(1) + L(2) + L(3));
+    await utimes(log, 1_700_000_000, 1_700_000_000);
+    expect(await changeLogLines(root, "R")).toBe(3);
+    const was = Buffer.byteLength(L(1) + L(2) + L(3));
+    // The same number of bytes in two lines: the second one swallows the third.
+    const same = L(1) + L(2, Buffer.byteLength(L(3)) + 1).slice(0, Buffer.byteLength(L(2) + L(3)) - 1) + "\n";
+    expect(Buffer.byteLength(same)).toBe(was);
+    await writeFile(log, same); // the same inode and size, now two lines
+    await utimes(log, 1_700_000_000, 1_700_000_000);
+    expect(await changeLogLines(root, "R")).toBe(2);
+  });
+
+  it("T23: its size and times are taken before it is read: a line appended right after the read, before the count is cached, is counted at the next call", async () => {
+    const { root, log } = await dirOf();
+    await writeFile(log, L(1) + L(2));
+    const real = fs.promises.readFile;
+    let once = true;
+    (fs.promises as { readFile: unknown }).readFile = async (...a: Parameters<typeof real>) => {
+      const data = await real(...a);
+      if (once && String(a[0]) === log) {
+        once = false;
+        fs.appendFileSync(log, L(3));
+      }
+      return data;
+    };
+    syncBuiltinESMExports();
+    try {
+      expect(await changeLogLines(root, "R")).toBe(2);
+    } finally {
+      (fs.promises as { readFile: unknown }).readFile = real;
+      syncBuiltinESMExports();
+    }
+    expect(once).toBe(false);
+    expect(await changeLogLines(root, "R")).toBe(3);
   });
 });

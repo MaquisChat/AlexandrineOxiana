@@ -18,6 +18,7 @@ import { createLibrary, type Library } from "../library.js";
 import type { ProjectJson, Repo } from "../repo/index.js";
 import { createSourcesRefusing } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
+import * as changesModule from "./changes.js";
 import { stampFor, type ChangeStamps, type Stamp } from "./changes.js";
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndex, rebuildIndexIfNeeded, search, type IndexDb } from "./index.js";
 
@@ -128,6 +129,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const h of handles.splice(0)) {
     try {
       h.close();
@@ -354,6 +356,19 @@ describe("FR-897: what a governed change vouches for", () => {
     }));
     await edit(app.repo);
     expect(after).toBeUndefined(); // read, and failed
+    expect((await app.repo.getSource(pid, first)).source.publisher).toBe("Port");
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(recorded(app.h)[pid]).toEqual(was);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  it("a stamp read that fails before the change neither fails nor undoes the change; the stamp stays where it was", async () => {
+    const app = await openAsTheApp();
+    const was = recorded(app.h)[pid];
+    // The change's own read of the stamp before its lines are written is the first one: it rejects once.
+    const read = vi.spyOn(changesModule, "stampFor").mockRejectedValueOnce(new Error("stamp read failed"));
+    await edit(app.repo);
+    expect(read).toHaveBeenCalledTimes(1); // the change's read before, which failed
     expect((await app.repo.getSource(pid, first)).source.publisher).toBe("Port");
     expect(app.repo.indexErrors).toEqual([]);
     expect(recorded(app.h)[pid]).toEqual(was);
