@@ -780,7 +780,12 @@ describe("limits, time-outs and the end", () => {
     expect(stalled.every((s) => s.destroyed)).toBe(true);
   });
 
-  it("a tunnel that carries nothing ends after the idle time-out (PROXY_IDLE_TIMEOUT_MS = 30 s, shortened here), and a busy one does not", async () => {
+  /**
+   * The idle time-out case below. With `upstreamFirst`, the client keeps its half of the quiet tunnel open until the
+   * quiet fixture's socket has closed, so that the fixture's "close" comes first, as it can on a busy runner (CI #533,
+   * #534). Without it, both sockets usually close in the same turn of the event loop and the client's "close" comes first.
+   */
+  async function idleTimeOut(upstreamFirst: boolean): Promise<void> {
     expect(PROXY_IDLE_TIMEOUT_MS).toBe(30_000);
     const quiet = await tcpFixture();
     const echo = await tcpFixture((s) => s.on("data", (d: Buffer) => s.write(d)));
@@ -790,6 +795,11 @@ describe("limits, time-outs and the end", () => {
     const started = Date.now();
     const t = await tunnel(p, `quiet.example:${quiet.port}`);
     expect(t.status).toBe(200);
+    if (upstreamFirst) {
+      await until(() => quiet.sockets.length === 1);
+      t.socket.allowHalfOpen = true;
+      quiet.sockets[0]!.once("close", () => t.socket.end());
+    }
     const ping = setInterval(() => busy.socket.write("."), 50);
     await closed(t.socket);
     expect(Date.now() - started).toBeGreaterThanOrEqual(250);
@@ -802,7 +812,11 @@ describe("limits, time-outs and the end", () => {
     const q = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: table({ "mute.example": ["127.0.0.1"] }).resolve, testOnlyPublicLoopbackPorts: [f.port], testOnlyTimeouts: { idleMs: 300 } });
     const answer = await get(q, `http://mute.example:${f.port}/`);
     expect([0, 502]).toContain(statusOf(answer));
-  });
+  }
+
+  it("a tunnel that carries nothing ends after the idle time-out (PROXY_IDLE_TIMEOUT_MS = 30 s, shortened here), and a busy one does not", () => idleTimeOut(false));
+
+  it("the same when the quiet fixture's socket closes before the client's (CI #533, #534)", () => idleTimeOut(true));
 
   it("close() stops listening and destroys every open socket, client and upstream side, before it returns; after it no byte moves", async () => {
     const chunk = Buffer.alloc(8 * 1024, 3);
