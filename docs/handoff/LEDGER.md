@@ -4971,3 +4971,39 @@ The documents branch this coordinator used until 9 December, `claude/amanuensis-
 No code changed at this checkpoint. Nine read-only agents are mapping the worker, the saved-comments reader, the binding decisions, the tool's output format, the library-switch boundary and the approved backlog before the T2 briefs are written. T2 and the synthetic library-switch check start next, on fresh branches from `e8beedbf`. Picture-post comment capture stays off. R1084 and R1085 record the remaining owner decisions and holds.
 
 Next ruling R1087. Next list number FR-911.
+
+## R1087 — The T2 contract, the tool's file format and parallel work (16 December 2026 UTC)
+
+A read-only study of Instaloader's source at tag `v4.16.1` established what the tool writes for a post's comments. The tool was not installed or run, nothing was signed in to and Instagram was not contacted. [Format study](../review/instaloader-comment-format-2026-12-16.md)
+
+- `--comments` writes one plain JSON file per post: a nested array in which each reply sits inside its parent and names no parent.
+- **The tool writes comment IDs as JSON numbers.** They exceed JavaScript's safe whole numbers. Read by JavaScript, two different IDs become one number, the app's reader gives both rows new IDs and the reply loses its link, without an error. The IDs must become strings in Python, before the library reads or rewrites the file.
+- The commenter's record holds more than the picture address. For posts with many comments it also holds the full name, a private-account flag and Instagram's whole record of the person.
+- The comments file names no total. The post's metadata holds Instagram's raw `comment_count` when Instagram sent one, and a field of the tool's own in which a missing count becomes 0. With a count of 0 or no count the tool asks for nothing and writes no file. The tool never compares what it fetched with the count. Its authors describe the count as including replies, and nothing in the source proves it.
+- A later run merges into a comments file it finds, keeping old texts and deleted comments. Each run needs a fresh, empty folder.
+- The browser's sign-in reaches the tool through `--load-cookies`, which needs the library browser_cookie3. The package index gives that library's licence only as "lgpl", and it needs two compiled packages. The tool's command line then writes the session cookies to a file after every signed-in run and prints the account name.
+- After a refusal for too many requests the tool sleeps inside its own process, for up to about 30 minutes, and tries again. No switch sets a fixed pause or a limit on the number of comments.
+
+**The T2 contract is decided.** It is the coordinator's technical choice within the owner's decisions of sections B and H. [T2 plan](../superpowers/plans/2026-12-16-picture-comment-normalizer.md)
+
+- A pure worker module, `ao_worker/instaloader_comments.py`, converts the tool's file to the app's saved-comment rows with every identifier as a string, and writes each parent followed by its replies. It reads no file, starts no program and logs nothing. A second function returns the exact text of a `.comments.json` file in ASCII. A third returns Instagram's raw count, or nothing. It never reads the tool's own field, so a missing count cannot pass for a zero.
+- Of the commenter, a row keeps the user name, the account number and the picture address, as the app's format does today. The full name, the private-account flag and Instagram's whole record of the person are not copied. The owner's answer on pictures concerned the address. Keeping more about commenters would be the owner's decision.
+- A comment without a usable ID keeps its text and loses only its links. A comment whose text cannot be read is left out and counted. The counts are numbers only.
+- A pure library function, `commentCompleteness`, answers `verified-none`, `complete`, `partial` or `uncertain` from explicit evidence. A reported total verifies a thread only when it is known to count comments and replies and no row was left out. A total of unknown scope, a top-level total and a missing total verify nothing, even at zero. Which scope Instaloader's count receives, and which approved sentence a person reads, are left to T3, T4 and the owner.
+- Three invented fixtures tie the two sides together: the tool's file in both of its shapes, and the exact rows both sides must agree on.
+
+T2 runs under the full process on two branches from `e8beedbf`. The fixtures are pushed and verified on the remote at `4d7dae20` on `held/p2-picture-comment-normalizer`. No product code has changed at this checkpoint. Picture-post comment capture stays off.
+
+**The library-switch check is being written first as failing tests.** A read-only study of the service predicts that both properties named in the handover fail at `e8beedbf`: a decision prepared for library A is accepted in library B when B holds the same project ID and rules, and B's status is returned with nothing naming the library. No such request has been run yet, and no cross-library write has been observed. The tests use two synthetic libraries and are kept if they fail. Any service change then follows the full process. A second read-only study is listing every other request that names a project and no library, starting with the request that destroys raw files, for an entry on the review list.
+
+**Parallel work started under R1029, R935 and R1086.** Each item is an owner decision of 8 December, a test-only probe or a paper. None changes a sentence on a screen. Nothing has been merged from these branches, and they are not on the remote until each is reviewed.
+
+- FR-842, owner decision 40 (a): a kept transcript can still be corrected after its recording is destroyed. Plan, critique, then a tests-first build on `held/transcript-edit-after-destroy`, under the full process.
+- Test-only branches that re-create the failing checks for FR-900 and FR-903 and probe FR-896 and FR-897. The repairs of FR-900 and FR-903 still wait for the owner.
+- Design papers for owner decision 38 (b), unsealed working copies of helper jobs; decision 39, the tick box that also destroys the texts; and decision 41 (a), the default legal basis for added files. Each paper lists the sentences that need the owner's approval before a build.
+- A plan for the engine and service part of the Stage 2 opt-in for comments saved earlier, without its screen. The button label still waits for the owner.
+- A paper of options and a task plan for T3, with the owner's decisions it needs, and a single card of every decision waiting for the owner.
+
+Six questions were put to the owner at about 12:50 am US Central on 16 December and are unanswered at this checkpoint: the repairs of FR-900 and FR-903, a standing permission for repairs that change no on-screen words, the Stage 2 button label, older versions of the app and projects with picture-post comments switched on, and the order of the private web view.
+
+Next ruling R1088. Next list number FR-911.
