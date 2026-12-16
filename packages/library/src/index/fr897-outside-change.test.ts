@@ -487,4 +487,14 @@ captureMethods: [manual_upload]
     expect(dh.logOwed).toBe(false);
     expect(await isIndexStale(kit.lib.root, dh.db, kit.ring)).toBe(true);
   });
+
+  it("while stamps are held (M6), a destruction still empties the log when it returns", async () => {
+    await kit.reopen({ index: createIndexSink(dh, { root: kit.lib.root, keyRing: kit.ring }, { holdStamps: () => true }) });
+    const { p, sf } = await setUp("fheldscrubqz");
+    await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+    expect(kit.repo.indexErrors).toEqual([]);
+    expect(found("fheldscrubqz")).toEqual([]);
+    expect((await rawIndexBytes()).includes("fheldscrubqz")).toBe(false);
+    expect(dh.logOwed).toBe(false);
+  });
 });
