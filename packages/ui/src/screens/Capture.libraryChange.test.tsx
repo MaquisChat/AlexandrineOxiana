@@ -1019,8 +1019,9 @@ describe("Capture screen — nothing is sent while the library is closed (FR-917
    * in the moment after the screen has handled a closing and before React has rendered it: `at.press` names the button,
    * and `at.enabled` says whether it was still enabled when pressed.
    */
-  async function setupPressAtClosing() {
+  async function setupPressAtClosing(more: CaptureSetup = {}) {
     const m = mockCapture({
+      ...more,
       governance: { [P1]: STRICT_RULES },
       extra: [http.get(`${BASE}/projects`, () => HttpResponse.json({ projects: [{ id: P1, name: EARLIER_PROJECT, encrypted: false, unlocked: true }] }))],
     });
@@ -1114,6 +1115,69 @@ describe("Capture screen — nothing is sent while the library is closed (FR-917
     expect(links()).toHaveProperty("value", "");
     expect(legalBasis()).toHaveProperty("value", "");
   });
+
+  // The closing is cleared at the next open state: what is typed then is sent.
+  it("after a closing and the library open again, a link typed then is sent, and so is a profile's estimate and its Start", async () => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await libraryState(m, { open: false });
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    await paste(user, LATER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([{ urls: [LATER_LINK], options: { transcribeModel: "medium", legalBasis: EARLIER_BASIS } }]);
+    await user.type(profileBox(), EARLIER_PROFILE);
+    await user.click(await estimateShown(user));
+    await waitFor(() => expect(m.bodies(PROFILE_START)).toHaveLength(1));
+    await act(() => new Promise<void>((resolve) => setImmediate(resolve)));
+  });
+
+  // A press handled in the closing window leaves no form held: neither busy flag stays set.
+  it.each(["Capture links", "Capture profile", "Start"])(
+    "%s pressed after the screen has handled a closing, then the library open again: a new links capture and a new estimate are both sent",
+    async (press) => {
+      const { m, user, at } = await setupPressAtClosing();
+      await paste(user, EARLIER_LINK);
+      await user.type(legalBasis(), EARLIER_BASIS);
+      await user.type(profileBox(), EARLIER_PROFILE);
+      if (press === "Start") await estimateShown(user);
+      at.press = press;
+      m.emit("library.state", { open: false });
+      await settle();
+      expect(at.enabled).toBe(true);
+      await libraryState(m, { open: true, libraryId: "lib-1" });
+      await paste(user, LATER_LINK);
+      await user.type(legalBasis(), EARLIER_BASIS);
+      await pressCaptureLinks(user);
+      expect(m.bodies(POST)).toEqual([{ urls: [LATER_LINK], options: { transcribeModel: "medium", legalBasis: EARLIER_BASIS } }]);
+      const estimates = m.bodies(ESTIMATE).length;
+      await user.type(profileBox(), EARLIER_PROFILE);
+      await estimateShown(user);
+      expect(m.bodies(ESTIMATE)).toHaveLength(estimates + 1);
+    },
+  );
+
+  // A refusal shown before the closing stays as it was: the press is not handled at all, not handled and then undone.
+  it.each(["Capture links", "Capture profile", "Start"])(
+    "%s pressed after the screen has handled a closing leaves a refusal shown before it in place and shows no busy wording",
+    async (press) => {
+      const { m, user, at } = await setupPressAtClosing({ captureAnswer: (n) => (n === 1 ? errorResponse(409, "CONFLICT", EARLIER_REFUSAL, "CAPTURE_STOPPING") : undefined) });
+      await user.type(legalBasis(), EARLIER_BASIS);
+      await user.type(profileBox(), EARLIER_PROFILE);
+      if (press === "Start") await estimateShown(user);
+      // The links capture is refused, and its refusal is shown (an estimate shown before it stays).
+      await paste(user, EARLIER_LINK);
+      await pressCaptureLinks(user);
+      expect(await screen.findByText(EARLIER_REFUSAL)).toBeTruthy();
+      await act(() => new Promise<void>((resolve) => setImmediate(resolve)));
+      at.press = press;
+      m.emit("library.state", { open: false });
+      await settle();
+      expect(at.enabled).toBe(true);
+      expect(screen.getByText(EARLIER_REFUSAL)).toBeTruthy();
+      expect(screen.queryByText("Starting…")).toBeNull();
+      expect(screen.getByRole("button", { name: press })).toBeTruthy();
+    },
+  );
 
   // Guards.
   it("a lost stream with no closing seen leaves Capture links offered", async () => {
