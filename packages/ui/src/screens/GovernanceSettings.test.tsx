@@ -805,6 +805,41 @@ consent:
     expect(parse(reloaded.puts[0]!.body.yaml).consent.defaultLegalBasis).toEqual({ "social-media": "Social", "reference-lookup": "Research" });
   });
 
+  describe("R1094 (CI #524, FR-910): a basis field edited at once after `loaded()` keeps the edit, whatever the machine's speed", () => {
+    // On a busy runner the 0 ms timer that ends a wait can come due before React runs the effects it queued with the render
+    // that drew the cards; the field's own effect (its draft taking the rules' value) then ran inside the next edit and
+    // undid it. Here every 0 ms timer comes due at once, so that order no longer depends on the machine.
+    const zeroMsTimersDueAtOnce = () => {
+      const real = globalThis.setTimeout;
+      const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+        ms ? real(fn, ms, ...args) : (queueMicrotask(() => fn(...args)), 0)) as typeof setTimeout);
+      onTestFinished(() => spy.mockRestore());
+    };
+
+    it("the cleared page basis stays empty and the warning shows (CI #524)", async () => {
+      zeroMsTimersDueAtOnce();
+      serve({ yaml: "captureMethods: [page_fetch]\nconsent: {defaultLegalBasis: {social-media: Public, web-page: Articles}}\n" });
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const user = userEvent.setup();
+      await user.clear(basis(pages));
+      await user.tab();
+      expect(basis(pages).value).toBe("");
+      expect(methods().getByText(needsPage)).toBeTruthy();
+    });
+
+    it("the social-media basis typed over holds only what is typed (FR-910)", async () => {
+      zeroMsTimersDueAtOnce();
+      serve({ yaml: "captureMethods: [browser_capture]\nconsent: {defaultLegalBasis: {social-media: Original}}\n" });
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const user = userEvent.setup();
+      await user.clear(basis(posts));
+      await user.type(basis(posts), "Social");
+      expect(basis(posts).value).toBe("Social");
+    });
+  });
+
   it.each(["\u200b", "\ud800"])("an invisible or malformed page basis %# does not stop borrowing or prompt for a loosening", async (value) => {
     serve({ yaml: "captureMethods: [browser_capture]\nconsent: {defaultLegalBasis: {social-media: Public, web-page: " + JSON.stringify(value) + "}}\n" });
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
