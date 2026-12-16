@@ -18,7 +18,7 @@ import { createLibrary, type Library } from "../library.js";
 import type { ProjectJson, Repo } from "../repo/index.js";
 import { createSourcesRefusing } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
-import { stampFor, type Stamp } from "./changes.js";
+import { stampFor, type ChangeStamps, type Stamp } from "./changes.js";
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search, type IndexDb } from "./index.js";
 
 const NOW = "2026-11-12T10:00:00.000Z";
@@ -211,8 +211,7 @@ describe("FR-897: a change made outside the app is not hidden by a later write t
   });
 });
 
-// Until the sink declares `forChange` (and `changes.ts` its `ChangeStamps`), the tests reach them through these shapes.
-type ChangeStamps = { before: Stamp; after: Stamp; own: ReadonlySet<string> };
+// The tests reach the per-change view through this shape, so that they also ran before the sink declared it.
 type Viewing = { forChange?: (p: string, s: () => ChangeStamps | undefined) => { finish(ok: boolean): Promise<void> } };
 
 /** The stamps the index recorded, by project. */

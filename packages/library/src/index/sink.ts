@@ -1,9 +1,10 @@
 /** The IndexSink over the index, and loading an unlocked encrypted project into memory (R30). */
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import type { KeyRing } from "../crypto/keys.js";
 import type { IndexSink, ProjectJson } from "../repo/state.js";
-import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampFor, type Stamps } from "./changes.js";
+import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampFor, type ChangeStamps, type Stamp, type Stamps } from "./changes.js";
 import {
   getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
 } from "./db.js";
@@ -130,6 +131,31 @@ async function recordProjectStamp(handle: IndexHandle, root: string, keyRing: Ke
   }
 }
 
+const sameStamp = (a: Stamp | undefined, b: Stamp | undefined) => JSON.stringify(a) === JSON.stringify(b); // as sameStamps in rebuild.ts
+
+/** FR-897: `after` when the change vouches for it (no line it did not write is newer than `before`). */
+function vouched(s: ChangeStamps): Stamp | undefined {
+  if (sameStamp(s.after, s.before)) return s.after;
+  return s.after.mode === "changes" && s.own.has(s.after.id) ? s.after : undefined;
+}
+
+/** Moves one project's recorded stamp from what the change read before it to what it read after, and never otherwise. */
+async function moveStamp(handle: IndexHandle, projectId: string, seen: ChangeStamps | undefined): Promise<void> {
+  const after = seen && vouched(seen);
+  if (!seen || !after) return;
+  await handle.withLiveDb((db) => {
+    const prev = getMeta(db, "projectStamps");
+    if (!prev) return; // never stamped: the index stays stale until a rebuild records every project
+    const stamps = JSON.parse(prev) as Stamps;
+    if (!sameStamp(stamps[projectId], seen.before)) return;
+    stamps[projectId] = after;
+    writeStamps(db, stamps);
+  });
+}
+
+/** The methods a governed change's view passes on (all but `forChange`). */
+const VIEWED = ["indexSource", "removeSource", "indexProject", "indexLockedProject", "purgeProject", "projectUnlocked", "checkpointLog", "indexReviewItem"] as const;
+
 async function readProjectJson(root: string, rel: string): Promise<ProjectJson | undefined> {
   const entries = await listProjectEntries(root);
   return entries.find((e) => e.rel === rel)?.data;
@@ -172,13 +198,15 @@ export function createIndexSink(
     if (!data) return { prot: true, rel, data, k: undefined };
     return { prot: data.project.encryption.enabled, rel, data, k: projectKey(data, ctx.keyRing) };
   }
+  /** FR-897: set while a governed change's index hooks run through its view (`forChange`). */
+  const inChange = new AsyncLocalStorage<{ projectId: string }>();
   async function stamp(i: { rel?: string | undefined; data?: ProjectJson | undefined }) {
     if (!ctx || opts.holdStamps?.()) return;
-    if (i.rel && i.data) await recordProjectStamp(handle, ctx.root, ctx.keyRing, i.rel, i.data);
-    else {
-      const stamps = await computeStamps(ctx.root, ctx.keyRing);
-      await handle.withLiveDb((db) => writeStamps(db, stamps));
-    }
+    // FR-897: inside a governed change the stamp moves once, at its end (`finish`), for no other project either.
+    if (inChange.getStore()) return;
+    // FR-897: a write the sink cannot place in a project vouches for no project's stamp.
+    if (!i.rel || !i.data) return;
+    await recordProjectStamp(handle, ctx.root, ctx.keyRing, i.rel, i.data);
   }
   async function counted(work: () => Promise<void>) {
     handle.beginWrite();
@@ -270,6 +298,38 @@ export function createIndexSink(
         if (!ctx) return;
         await handle.loadOnLiveDb((db) => indexUnlockedProject(db, ctx.root, ctx.keyRing, projectId));
         await stamp(await info(projectId));
+      });
+    },
+    forChange(projectId, seen) {
+      // Called as a method: the view calls the methods of the sink it was asked of (`this`: a wrapper's or a test's
+      // own), as they are at the call, with this sink's stamps held for the calls' whole run.
+      const self = this as unknown as Record<string, unknown>;
+      const view: Record<string, unknown> = {};
+      for (const m of VIEWED) {
+        const f = self[m];
+        if (typeof f === "function") view[m] = (...a: unknown[]) => inChange.run({ projectId }, () => (f as (...x: unknown[]) => unknown).apply(self, a));
+      }
+      // R868 1: the log is emptied after the change's last index write, the stamp's included, so the checkpoint a hook
+      // asks for waits for `finish`.
+      const checkpoint = self.checkpointLog;
+      let deferred = false;
+      if (typeof checkpoint === "function") view.checkpointLog = () => { deferred = true; };
+      return Object.assign(view as unknown as IndexSink, {
+        async finish(ok: boolean) {
+          try {
+            if (ok) {
+              await counted(async () => {
+                if (!ctx || opts.holdStamps?.()) return; // M6: held stamps stay held
+                await moveStamp(handle, projectId, await seen());
+              });
+            }
+          } finally {
+            if (deferred) {
+              deferred = false;
+              await (checkpoint as () => unknown).call(self);
+            }
+          }
+        },
       });
     },
   };

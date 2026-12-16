@@ -24,6 +24,7 @@ import { absPath, maySourceFolder, readEntryRecord, readMaybe, readSourceRecord 
 import type { InternalOptions } from "./seams.js";
 import type { UndoCause } from "./txn.js";
 import type { ReviewItemRow } from "./review.js";
+import type { ChangeStamps } from "../index/changes.js";
 
 /** Search-index port (Task 12). Called last in a mutation, after files, change log and audit. */
 export interface IndexSink {
@@ -52,6 +53,18 @@ export interface IndexSink {
   checkpointLog?(): void | Promise<void>;
   /** A review-queue entry was written to `review/pending.jsonl` (R31). Optional. */
   indexReviewItem?(row: ReviewItemRow): void | Promise<void>;
+  /**
+   * FR-897: the sink one governed change's index hooks write through; called as a method (the view calls the methods
+   * of the sink it was asked of). Its writes record no stamp, and its `checkpointLog` waits for the change's end.
+   * `finish(ok)`, called once after the hooks: when `ok` (every hook succeeded) it reads `seen` and moves the project's
+   * recorded stamp from `seen.before` to `seen.after` when the change vouches for it, and otherwise leaves it; then,
+   * whatever happened, it makes the checkpoint a hook asked for (R868 1: the log is emptied after the change's last
+   * index write). Optional; absent means the sink itself, no stamp move and no deferred checkpoint.
+   */
+  forChange?(
+    projectId: string,
+    seen: () => ChangeStamps | undefined | Promise<ChangeStamps | undefined>,
+  ): IndexSink & { finish(ok: boolean): Promise<void> };
 }
 
 export const NOOP_INDEX: IndexSink = { indexSource() {}, removeSource() {}, indexProject() {} };

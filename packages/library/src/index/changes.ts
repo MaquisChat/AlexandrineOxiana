@@ -11,6 +11,16 @@ import { KeyNotAvailableError } from "../crypto/format.js";
 export type Stamp = { mode: "changes"; id: string } | { mode: "manifest"; mtimeMs: number };
 export type Stamps = Record<string, Stamp>;
 
+/** FR-897: a governed change's own reading of its project's stamp, from the files. */
+export interface ChangeStamps {
+  /** Read just before the change appended its change-log lines. */
+  before: Stamp;
+  /** Read after the change committed and its index hooks ran. */
+  after: Stamp;
+  /** The ids of the change's own change-log lines. */
+  own: ReadonlySet<string>;
+}
+
 export interface ProjectEntry {
   /** Library-relative folder, `Projects/<name>`. */
   rel: string;
