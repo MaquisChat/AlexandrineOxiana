@@ -116,8 +116,8 @@ async function measure(fn: () => void): Promise<{ ms: number; cpuMs: number; pea
   cells[0] = base;
   const t = performance.now();
   // The calling thread's own CPU time: process.cpuUsage() also counts the sampling worker above, V8's parallel and
-  // concurrent garbage-collection threads and anything else in this process, which on a loaded runner made a write that
-  // took 595 ms elapsed count as 1,565 ms (CI #536).
+  // concurrent garbage-collection threads and anything else in this process, which on a loaded runner made a write whose
+  // elapsed time was under 700 ms count as 1,565 ms of CPU time (CI #536).
   const cpu0 = process.threadCpuUsage();
   fn();
   const cpu = process.threadCpuUsage(cpu0);
