@@ -80,6 +80,9 @@ afterEach(async () => {
   write.release = undefined;
   write.onCall = undefined;
   await svc?.close();
+  // R1093: the stop waits for a taking back only so long (R508 M2), so a late save released just now, and the taking
+  // back that starts once it lands, are waited for here: until no write is left running, whatever its end.
+  while (write.running.size > 0) await Promise.allSettled([...write.running]);
   // R1093: a write still running here would land in the folder while it is removed (ENOTEMPTY), or re-create it after.
   expect(write.running.size, "a pairings write is still running as the test's folder is removed").toBe(0);
   await rm(tmp, { recursive: true, force: true });
