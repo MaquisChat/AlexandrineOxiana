@@ -233,11 +233,6 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
    * was (the same one open, or the read failed), "Try again" (FR-919, the owner's decision, R1096).
    */
   const [loadAgain, setLoadAgain] = useState(false);
-  /** The error page is shown (as last rendered): a reread keeping a draft that is refused then still answers on it. */
-  const errorShown = useRef(false);
-  useLayoutEffect(() => {
-    errorShown.current = loadError !== null;
-  });
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -299,8 +294,11 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
         setLoadAgain(false);
         setLoadError((shown) => (shown === null ? null : loadFailed));
         // FR-919: the page's "Try again" again once the route's read leaves the library as it was, if this read is still
-        // the screen's latest (a newer read, or leaving the screen, aborts `outer`). Never while that read is out.
-        if (!draftBase || errorShown.current) void routeRead?.then((unchanged) => unchanged && !outer.aborted && setLoadAgain(true));
+        // the screen's latest (a newer read, or leaving the screen, aborts `outer`). Never while that read is out. Never
+        // after it found another library or none: the promise then says false, and the route also drops this screen (no
+        // projects until they are read again), which aborts `outer`. `loadAgain` shows only on the error page, and each
+        // read that puts that page up sets it: after a draft's reread refused with no error page, it changes nothing.
+        void routeRead?.then((unchanged) => unchanged && !outer.aborted && setLoadAgain(true));
       }
       if (draftBase) {
         setStatus(recheck);
