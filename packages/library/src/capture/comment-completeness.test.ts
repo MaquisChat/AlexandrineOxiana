@@ -37,7 +37,13 @@ const CASES: Array<[evidence: CommentCountEvidence, expected: CommentCompletenes
   [{ saved: 2, reported: { total: 5, scope: ALL } }, { kind: "partial", saved: 2, total: 5 }],
   [{ saved: 3, reported: { total: 2, scope: ALL } }, { kind: "uncertain", saved: 3 }],
   [{ saved: 0, leftOut: 1, reported: { total: 0, scope: ALL } }, { kind: "uncertain", saved: 0 }],
-  [{ saved: 2, leftOut: 4, reported: { total: 5, scope: ALL } }, { kind: "partial", saved: 2, total: 5 }],
+  // Rows saved and rows left out together above the total contradict it, so the total proves nothing.
+  [{ saved: 2, leftOut: 4, reported: { total: 5, scope: ALL } }, { kind: "uncertain", saved: 2 }],
+  [{ saved: 0, leftOut: 5, reported: { total: 4, scope: ALL } }, { kind: "uncertain", saved: 0 }],
+  [{ saved: 2, leftOut: Number.MAX_SAFE_INTEGER, reported: { total: Number.MAX_SAFE_INTEGER, scope: ALL } }, { kind: "uncertain", saved: 2 }],
+  // Up to the total, rows left out are consistent with it and the thread is partial.
+  [{ saved: 2, leftOut: 2, reported: { total: 5, scope: ALL } }, { kind: "partial", saved: 2, total: 5 }],
+  [{ saved: 0, leftOut: 4, reported: { total: 4, scope: ALL } }, { kind: "partial", saved: 0, total: 4 }],
   // One row more or fewer than the total, and the largest total that is still exact.
   [{ saved: 1, leftOut: 0, reported: { total: 1, scope: ALL } }, { kind: "complete", saved: 1 }],
   [{ saved: 2, leftOut: 0, reported: { total: 3, scope: ALL } }, { kind: "partial", saved: 2, total: 3 }],
@@ -113,6 +119,12 @@ it.each<[string, unknown]>([
   for (const saved of [0, 2]) {
     expect(commentCompleteness(loose({ saved, leftOut, reported: { total: saved, scope: ALL } }))).toEqual({ kind: "uncertain", saved });
   }
+});
+
+it.each<[string, unknown]>([
+  ["undefined", undefined], ["null", null], ["NaN", NaN], ["-1", -1], ["0.5", 0.5], ['the string "9"', "9"], ["Infinity", Infinity],
+])("a count of rows left out that is %s is no count, so a larger total still means partial", (_, leftOut) => {
+  expect(commentCompleteness(loose({ saved: 2, leftOut, reported: { total: 5, scope: ALL } }))).toEqual({ kind: "partial", saved: 2, total: 5 });
 });
 
 it("takes negative zero for zero, as the comparisons of the rule do", () => {
