@@ -5,7 +5,7 @@
  * (`rebuild-interrupted.test.ts`) covers the time before an open's staleness check; these tests cover the time after
  * it, and the command-line tool, which makes no such check.
  */
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { newId, type Project, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
@@ -19,7 +19,7 @@ import type { ProjectJson, Repo } from "../repo/index.js";
 import { createSourcesRefusing } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
 import { stampFor, type ChangeStamps, type Stamp } from "./changes.js";
-import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search, type IndexDb } from "./index.js";
+import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndex, rebuildIndexIfNeeded, search, type IndexDb } from "./index.js";
 
 const NOW = "2026-11-12T10:00:00.000Z";
 const OPEN_GOV = `identifiability:
@@ -301,6 +301,58 @@ describe("FR-897: what a governed change vouches for", () => {
     expect(made.name).toBe("Box");
     expect(app.repo.indexErrors).toHaveLength(1);
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  it("an outside change, then a governed deletion in the project: not hidden, and the next open finds the change", async () => {
+    const app = await openAsTheApp();
+    await madeElsewhere();
+    await app.repo.deleteSource(pid, first);
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(await seen(app.h)).not.toEqual(HIDDEN);
+    app.h.close();
+    const again = await openAsTheApp();
+    expect(search(again.h.db, { text: "elsewhere" }).total).toBe(1);
+  });
+
+  it("a project the index never stamped: a command-line edit in it leaves the index stale, and the app's next open finds its other source", async () => {
+    // Q is made by something that feeds no index: the index holds no stamp for it.
+    const plain = await repoOver();
+    const q = (await plain.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project.id;
+    const edited = (await plain.createSource(q, draft("Moorings register"), files(), { provenance: prov() })).source.id;
+    await plain.createSource(q, draft("Anchor rolls"), files(), { provenance: prov() });
+    const tool = await openAsTheCommandLine();
+    expect(recorded(tool.h)[q]).toBeUndefined();
+    expect(await isIndexStale(lib.root, tool.h.db, ring)).toBe(true);
+    await tool.repo.updateSource(q, edited, { publisher: "Dock" });
+    expect(tool.repo.indexErrors).toEqual([]);
+    expect(recorded(tool.h)[q]).toBeUndefined();
+    expect(await isIndexStale(lib.root, tool.h.db, ring)).toBe(true);
+    tool.h.close();
+    const app = await openAsTheApp();
+    expect(search(app.h.db, { text: "anchor" }).total).toBe(1);
+  });
+
+  it("an unreadable newest change-log entry neither fails nor undoes the change; the stamp stays where it was", async () => {
+    const app = await openAsTheApp();
+    const was = recorded(app.h)[pid];
+    // A folder where the newest month file would be: reading the project's stamp fails.
+    const blocker = join(folder, "changes", "2099-12.jsonl");
+    await mkdir(blocker);
+    await edit(app.repo);
+    expect((await app.repo.getSource(pid, first)).source.publisher).toBe("Port");
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(recorded(app.h)[pid]).toEqual(was);
+    await rmdir(blocker);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  it("while stamps are held, a change with no index write leaves a running rebuild pass unmarked", async () => {
+    const c = await openIndexChecked(lib.root);
+    const h = track(c.handle);
+    const repo = await repoOver(createIndexSink(h, { root: lib.root, keyRing: ring }, { holdStamps: () => true }));
+    const r = await rebuildIndex(h, ring, lib, undefined, { beforeComplete: async () => { await repo.createCollection(pid, "Box"); } });
+    expect(repo.indexErrors).toEqual([]);
+    expect(r.dirty).toBe(false);
   });
 
   // Guards: they pass on today's code; they fail on a repair that refuses too often.
