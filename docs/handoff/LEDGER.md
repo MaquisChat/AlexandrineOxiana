@@ -5246,3 +5246,27 @@ The #534 out-of-memory crash and #530's WebKit failure are read from the logs on
 **Listed:** FR-924 (a failed restore leaves the index current while sources are missing; both index reviewers; already so before), FR-925 to FR-927 (from the Capture reviews), FR-928 and FR-929.
 
 Next ruling R1098. Next list number FR-930.
+
+## R1098 — The test fixes and the Capture repair are finished; the index and "Try again" repairs pass review and get their last changes (16 December 2026 UTC)
+
+**Second test-fix round, finished (`wip/ci-test-fixes-2`, `224f0217`).** One reviewer approves the four fix pairs and the CI limit of 130 minutes (no Critical or Important finding; the optional Minor suggestions are not made). One more cause was found and repaired:
+- **CI #536** (`wip/index-stamps` at `0449ac33`) failed only `annotations-cap.test.ts`'s CJK write bound: 1,565 ms of CPU time against 1,000, for writes whose elapsed time was under 700 ms. `measure()` took `process.cpuUsage()`, which counts every thread of the process, garbage collection included. It now takes the calling thread's time (`process.threadCpuUsage()`). A check that fails first: a measured function that sleeps 300 ms while another thread burns CPU must report under 100 ms (307 ms on the old code, confirmed by the coordinator). Commits `b6337ddb`, `95170a21`, and the coordinator's comment correction `224f0217`. The coordinator read it and ran it (7 of 7).
+- **CI #537** (`wip/capture-late-answers` at `dc289ae0`) was cut off at the 100-minute limit in the end-to-end scenarios, as #532 was; its unit tests passed.
+- `docs/handoff/DECISIONS.md` now gives the new limit.
+
+**Capture (FR-914, FR-915, FR-917), finished (`wip/capture-late-answers`, `e60e0bfa`).** Both reviewers' second looks approve, after tests only. They pin that the closed flag is cleared at the next open state (with it left set, every later press would silently do nothing), that a press in the closing window leaves no form held, and that it changes nothing shown. The coordinator read the test commit, ran the file (73 of 73) and planted the missing clear: 4 tests failed.
+
+**Index (FR-913, FR-916).** The fixer made the rulings of R1097 (`2d74431a`–`2e89e423`).
+- **Cost:** a governed edit with 60 month files now costs 17–20 ms (14–21 before the repairs, 33–49 in the first round).
+- **Ruling amended:** the fr897 test that made the stamp read fail with a folder named like a month file now makes it fail by moving the change-log folder aside during the change. A new test pins that such a folder is skipped and the change vouches.
+- **Second looks:** both reviewers approve. They found no Critical or Important fault. Both found that the rewritten test no longer pins the failed read before the change (`repo/mutate.ts`, about line 606), and that the stat cache's guards and three arms of the other-project check are not pinned by the suite. A test-only round adds those tests from their probes; the coordinator checks it.
+- **Accepted limit:** on drives with coarse file times, a same-size outside rewrite with a different number of lines within one time tick is not seen until the file next changes. The app's own writes cannot cause it.
+
+**"Try again" (FR-919, FR-920).** Both adversarial reviewers approve (Minor findings only). A fresh fixer is making the coordinator's rulings:
+- the remaining variant of the dead end: a refusal after an identity change no longer joins the stale recovery; a new one waits for the read already out, so two reads are never in the air;
+- the `errorShown` guard is removed, because both reviewers showed it cannot change anything shown;
+- the focus test waits for a condition instead of a 200 ms pause.
+
+**Listed:** FR-930 (from Capture), FR-931 (two more timing tests count other threads' time), FR-932 to FR-935 (from the "Try again" reviews; all already so before it).
+
+Next ruling R1099. Next list number FR-936.

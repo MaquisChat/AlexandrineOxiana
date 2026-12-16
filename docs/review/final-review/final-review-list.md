@@ -1229,3 +1229,27 @@ Reported 16 December 2026 UTC (R1097). On CI #534 a Vitest process ended with "R
 ### FR-929 — A WebKit browser test waited past its limit for the Capture screen once (CI #530)
 
 Reported 16 December 2026 UTC (R1097). On CI #530 `e2e/capture.spec.ts:562` failed in its set-up: the "Capture methods" region did not appear within 15 seconds. The same set-up passed in the tests before and after it, and in Chromium. No cause was found in the code; a one-off stall of GitHub's machine is the likely reading. The page snapshot that would settle it is not in the uploaded test report. Listed so that a repeat is recognised.
+
+### FR-930 — A capture started just as the library closes quietly resets "Check again"
+
+Reported 16 December 2026 UTC (found in the second look at the FR-917 repair). When a profile's Start is answered after the library has closed, the run is listed but its "Check again" schedule is not set, and the choice goes back to "never", with nothing said. This follows the coordinator's ruling: nothing is sent while the library is closed, as after a replacement. Saying why on screen needs new words, so it is the owner's decision, together with FR-926.
+
+### FR-931 — Two more timing tests count other threads' CPU time
+
+Reported 16 December 2026 UTC (found in the repair of CI #536). `packages/library/src/capture/html-strip.test.ts` (~237) and `packages/library/src/import/refman.test.ts` (~821) bound a ratio of CPU times taken with `process.cpuUsage()`, which counts every thread of the process, garbage collection included, as the annotation cost test did before its repair. They have not failed on GitHub recently. Before changing them to the calling thread's time, check that the work they measure runs on that thread alone. Test only.
+
+### FR-932 — The rules page can offer an unanswered read's "Try again" while it checks which library is open
+
+Reported 16 December 2026 UTC (both reviewers of the FR-919 repair; already so before it). While the route's read of the libraries is out, a newer rules read that gets no answer offers its own "Try again" (FR-756). It is safe: a press makes one rules read, and a refusal joins the read already out. It is listed because R1096 says "Try again" is not offered while that read is out.
+
+### FR-933 — Two sentences on the rules page while it checks which library is open
+
+Reported 16 December 2026 UTC (both reviewers of the FR-919 repair; already so before it). When the project list got no answer while the route's read of the libraries is out, "The library service could not be reached." and "The rules could not be loaded." show together. Before FR-919 this lasted; now it ends when the read finds no library change.
+
+### FR-934 — Focus can fall to the page when the rules page withdraws a focused "Try again"
+
+Reported 16 December 2026 UTC (both reviewers of the FR-919 repair; already so before it, related to FR-923). When a refusal naming another library withdraws the screen's "Try again" while it has focus, and the page's sentence does not take over, focus falls to the page body. When "Try again" is offered again, focus is not given back to it.
+
+### FR-935 — An opening read of the libraries that never settles leaves the rules page with no way out
+
+Reported 16 December 2026 UTC (both reviewers of the FR-919 repair; already so before it). The Governance route's first read of the libraries has no time limit. If it never settles, a recovery waiting behind it never runs, so after a refusal naming another library no "Try again" appears. Nothing is updated wrongly meanwhile.
