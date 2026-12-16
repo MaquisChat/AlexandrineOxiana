@@ -113,15 +113,21 @@ function writeStamps(db: IndexDb, stamps: Stamps): void {
 }
 
 /**
- * Updates the stamp of one project (reads only that project's change log). FR-913: an index with no stamps recorded
- * vouches for no project unless its library had no project folder when the sink began (`beganEmpty`: a new library's
- * index then holds all there is); it then records this project's stamp alone.
+ * FR-913: whether the index may record a project's stamp. An index with no stamps recorded vouches for no project (it
+ * stays stale until a rebuild records every project) unless its library had no project folder when the sink began
+ * (`beganEmpty`: a new library's index then holds all there is); it then records this project's stamp alone.
  */
+function mayStamp(db: IndexDb, beganEmpty: boolean): boolean {
+  return !!getMeta(db, "projectStamps") || beganEmpty;
+}
+
+/** Updates the stamp of one project (reads only that project's change log, and nothing when it may not be kept). */
 async function recordProjectStamp(handle: IndexHandle, root: string, keyRing: KeyRing, rel: string, data: ProjectJson, beganEmpty: boolean): Promise<void> {
+  if (!(await handle.withLiveDb((db) => mayStamp(db, beganEmpty)))) return;
   const stamp = await stampFor(root, rel, data, keyRing);
   await handle.withLiveDb((db) => {
+    if (!mayStamp(db, beganEmpty)) return; // asked again: the index may have changed while the files were read
     const prev = getMeta(db, "projectStamps");
-    if (!prev && !beganEmpty) return; // never stamped: stale until a rebuild records every project
     writeStamps(db, { ...(prev ? (JSON.parse(prev) as Stamps) : {}), [data.project.id]: stamp });
   });
 }
