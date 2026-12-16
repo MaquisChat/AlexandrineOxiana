@@ -34,6 +34,8 @@ export interface CaptureEstimateProps {
   onStart(): void;
   onCancel(): void;
   busy: boolean;
+  /** Start only is not offered (FR-917: the library is closed); Cancel stays usable. */
+  startDisabled?: boolean;
 }
 
 /** The quality chosen when the estimate appears: the ready-made file without Video tools, else Up to 720p. */
@@ -41,7 +43,7 @@ export const initialQuality = (e: Estimate): DownloadQuality => (e.videoToolsIns
 
 const needsTools = (q: DownloadQuality) => QUALITIES_NEEDING_VIDEO_TOOLS.includes(q);
 
-export function CaptureEstimate({ estimate: e, transcribe, onTranscribe, transcribeNote, quality, onQuality, onStart, onCancel, busy }: CaptureEstimateProps) {
+export function CaptureEstimate({ estimate: e, transcribe, onTranscribe, transcribeNote, quality, onQuality, onStart, onCancel, busy, startDisabled = false }: CaptureEstimateProps) {
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus(), []);
@@ -120,7 +122,7 @@ export function CaptureEstimate({ estimate: e, transcribe, onTranscribe, transcr
         </dd>
       </dl>
       <div className="ao-capture__actions">
-        <button type="button" className="ao-capture__primary" onClick={onStart} disabled={busy}>
+        <button type="button" className="ao-capture__primary" onClick={onStart} disabled={busy || startDisabled}>
           {tooBig ? estimateText.startAnyway : estimateText.start}
         </button>
         <button type="button" onClick={onCancel} disabled={busy}>
