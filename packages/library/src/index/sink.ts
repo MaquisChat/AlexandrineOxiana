@@ -154,7 +154,10 @@ async function moveStamp(handle: IndexHandle, projectId: string, seen: ChangeSta
 }
 
 /** The methods a governed change's view passes on (all but `forChange`). */
-const VIEWED = ["indexSource", "removeSource", "indexProject", "indexLockedProject", "purgeProject", "projectUnlocked", "checkpointLog", "indexReviewItem"] as const;
+const VIEWED = ["indexSource", "removeSource", "indexProject", "indexLockedProject", "purgeProject", "projectUnlocked", "checkpointLog", "indexReviewItem"] as const satisfies readonly Exclude<keyof IndexSink, "forChange">[];
+/** Fails the typecheck when an `IndexSink` method other than `forChange` is missing from VIEWED (a hook would find it undefined). */
+type IsTrue<T extends true> = T;
+type ViewedCoversSink = IsTrue<[Exclude<keyof IndexSink, "forChange" | (typeof VIEWED)[number]>] extends [never] ? true : false>;
 
 async function readProjectJson(root: string, rel: string): Promise<ProjectJson | undefined> {
   const entries = await listProjectEntries(root);
@@ -317,9 +320,9 @@ export function createIndexSink(
       return Object.assign(view as unknown as IndexSink, {
         async finish(ok: boolean) {
           try {
-            if (ok) {
+            // M6: held stamps stay held, and a held stamp counts as no write for a running rebuild pass.
+            if (ok && ctx && !opts.holdStamps?.()) {
               await counted(async () => {
-                if (!ctx || opts.holdStamps?.()) return; // M6: held stamps stay held
                 await moveStamp(handle, projectId, await seen());
               });
             }
