@@ -35,14 +35,20 @@ function isCount(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
+/** An own field only: a value inherited from a prototype counts as absent. */
+function own(object: object, name: string): unknown {
+  return Object.hasOwn(object, name) ? (object as Record<string, unknown>)[name] : undefined;
+}
+
 export function commentCompleteness(evidence: CommentCountEvidence): CommentCompleteness {
   // Counts can arrive from outside the type checker, so no field is trusted to have its declared type.
-  const { saved, leftOut, reported }: { saved: unknown; leftOut?: unknown; reported?: unknown } = evidence;
-  if (!isCount(saved)) throw new RangeError("saved must be a safe integer of at least 0");
+  const counted = own(evidence, "saved"), leftOut = own(evidence, "leftOut"), reported = own(evidence, "reported");
+  if (!isCount(counted)) throw new RangeError("saved must be a safe integer of at least 0");
+  const saved = counted + 0; // negative zero becomes zero
   if (typeof reported !== "object" || reported === null) return { kind: "uncertain", saved };
-  const { total, scope } = reported as { total?: unknown; scope?: unknown };
+  const total = own(reported, "total"), scope = own(reported, "scope");
   if (!isCount(total) || scope !== "comments-and-replies") return { kind: "uncertain", saved };
-  // Compared as a difference, so that a sum beyond the safe range cannot round.
+  // A difference keeps every intermediate value within the safe range; the sum form gives the same answers.
   if (total > saved) return isCount(leftOut) && leftOut > total - saved ? { kind: "uncertain", saved } : { kind: "partial", saved, total };
   if (total < saved || leftOut !== 0) return { kind: "uncertain", saved };
   return saved === 0 ? { kind: "verified-none" } : { kind: "complete", saved };
