@@ -4,7 +4,7 @@
  * the banner area (or the page's main region when no banner is left), a refusal is said in an alert and the banner
  * stays, and no "Dismiss" at all in a library open read-only.
  */
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { onTestFinished } from "vitest";
@@ -55,6 +55,10 @@ describe("R528 M1: the library screen's \"Dismiss\" of a kept warning", () => {
     await user.click(dismiss);
     release();
     await waitFor(() => expect(banner(SAYS("Dissertation"))).toBeNull());
+    // CI #535: React runs the effect that puts the focus on the banner area in its next scheduler task (setImmediate
+    // here), which the 0 ms timer ending the wait above can overtake on a busy runner; one setImmediate turn (in act)
+    // lets it run first.
+    await act(() => new Promise<void>((resolve) => setImmediate(resolve)));
     expect(posted).toEqual([K1]);
     // The other kept warning stays, with its own "Dismiss".
     expect(banner(SAYS("Fieldwork"))).not.toBeNull();
