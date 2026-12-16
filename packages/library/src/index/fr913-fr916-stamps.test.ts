@@ -17,7 +17,7 @@ import { type Provenance, type SourceDraft } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
-import { createLibrary, type Library } from "../library.js";
+import { createLibrary, openLibrary, type Library } from "../library.js";
 import type { IndexSink, Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
 import { changeLogLines, newestProjectChangeId } from "./changes.js";
@@ -241,6 +241,24 @@ describe("FR-913: the index file gone, one governed write does not make the near
     } finally {
       await lib2.close();
     }
+  });
+
+  it("T9: an index holding rows but no stamps, every project folder then removed by hand: the tool's next project does not make it current", async () => {
+    await removeIndexFile();
+    const earlier = await openAsTheCommandLine();
+    await edit(earlier.repo); // the lost index now holds a row of P, and no stamps
+    expect(getMeta(earlier.h.db, "projectStamps")).toBeUndefined();
+    earlier.h.close();
+    await lib.close();
+    await rm(folder, { recursive: true, force: true }); // P removed outside the app: the library has no project folder
+    lib = await openLibrary(lib.root, deps());
+    const tool = await openAsTheCommandLine();
+    await tool.repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    expect(tool.repo.indexErrors).toEqual([]);
+    expect({ stale: await isIndexStale(lib.root, tool.h.db, ring), listed: listed(tool.h) }).toEqual({ stale: true, listed: 1 });
+    tool.h.close();
+    const app = await openAsTheApp();
+    expect(listed(app.h)).toBe(0);
   });
 
   // Guards: they passed before the repair and must still pass.
