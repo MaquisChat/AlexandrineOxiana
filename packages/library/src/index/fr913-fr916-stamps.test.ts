@@ -6,9 +6,11 @@
  * FR-916: a change-log line written outside the app whose id sorts before the newest one counted (a writer whose clock is
  * behind), or that is filed under an older month, is not absorbed: the index is marked behind, and a later governed
  * change in the project does not vouch for it.
+ * FR-916 also: an entry in a project's `changes/` folder that is not a regular file (a folder, a symbolic link) is not a
+ * change log, and a month file that cannot be read counts nothing until it can be.
  * Helpers as in `fr897-outside-change.test.ts`.
  */
-import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Provenance, type SourceDraft } from "@ao/core";
@@ -18,6 +20,7 @@ import type { Deps } from "../deps.js";
 import { createLibrary, type Library } from "../library.js";
 import type { IndexSink, Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
+import { changeLogLines, newestProjectChangeId } from "./changes.js";
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search } from "./index.js";
 
 const NOW = "2026-11-12T10:00:00.000Z";
@@ -38,6 +41,8 @@ let pdf: string;
 let pid: string;
 /** The project's folder, as a path. */
 let folder: string;
+/** The project's folder, library-relative (`Projects/<name>`). */
+let rel: string;
 /** A source the app made: the one an ordinary edit changes. */
 let first: string;
 const handles: IndexHandle[] = [];
@@ -145,6 +150,7 @@ beforeEach(async () => {
   const project = (await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project;
   pid = project.id;
   folder = join(lib.root, project.folder);
+  rel = project.folder;
   first = (await repo.createSource(pid, draft("Harbour ledger"), files(), { provenance: prov() })).source.id;
   for (const t of ["Salt marsh survey", "Tide tables"]) await repo.createSource(pid, draft(t), files(), { provenance: prov() });
   h.close();
@@ -319,5 +325,57 @@ describe("FR-916: an outside change-log line older than the last one counted is 
     await edit(app.repo);
     expect(app.repo.indexErrors).toEqual([]);
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+});
+
+describe("FR-916: an entry in changes/ that is not a regular file is not a change log; a month file that cannot be read counts nothing", () => {
+  /** Root reads every file whatever its permissions: the test of a month file that cannot be read runs as another user (`pnpm test:nonroot`). */
+  const asRoot = process.getuid?.() === 0;
+  /** What the stamp reads from P's change logs: the count of complete lines, and the newest id. */
+  const readFromLogs = async () => ({ lines: await changeLogLines(lib.root, rel), id: await newestProjectChangeId(lib.root, rel, pid, null) });
+  /** A change-log line of P whose id sorts after every id this test run makes. */
+  const FUTURE = "ffffffff-ffff-7fff-bfff-ffffffffffff";
+  const futureLine = () => `${JSON.stringify({ id: FUTURE, at: NOW, author: "x", device: "d", projectId: pid, entity: { type: "source", id: first }, op: "update", path: "/note", value: "x" })}\n`;
+
+  it.each([
+    ["older", "2020-01.jsonl"],
+    ["newer", "2099-12.jsonl"],
+  ])("T10: a folder named like a month file (%s, %s): the app opens, lists P and stays current; the stamp reads what it read before", async (_, name) => {
+    const before = await readFromLogs();
+    await mkdir(join(folder, "changes", name));
+    const app = await openAsTheApp();
+    expect(listed(app.h)).toBe(3);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    expect(await readFromLogs()).toEqual(before);
+  });
+
+  it.each([
+    ["older", "2019-01.jsonl"],
+    ["newer", "2099-01.jsonl"],
+  ])("T11: a symbolic link named like a month file (%s, %s) is not followed: the stamp reads what it read before", async (_, name) => {
+    const before = await readFromLogs();
+    const outside = join(tmp, "outside.jsonl");
+    await writeFile(outside, `${JSON.stringify({ id: olderId(1) })}\n${futureLine()}`);
+    await symlink(outside, join(folder, "changes", name));
+    expect(await readFromLogs()).toEqual(before);
+    const app = await openAsTheApp();
+    expect(listed(app.h)).toBe(3);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+
+  it.skipIf(asRoot)("T12: a month file that cannot be read counts nothing and does not make the stamp throw; once it can be read its lines count again", async () => {
+    const before = await readFromLogs();
+    const log = join(folder, "changes", "2026-12.jsonl");
+    await writeFile(log, futureLine());
+    const readable = await readFromLogs();
+    expect(readable).toEqual({ lines: before.lines + 1, id: FUTURE });
+    await chmod(log, 0o200); // its owner may write it, but not read it
+    expect(await readFromLogs()).toEqual(before);
+    const app = await openAsTheApp();
+    expect(listed(app.h)).toBe(3);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    await chmod(log, 0o600);
+    expect(await readFromLogs()).toEqual(readable);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true); // its line now read: the index reads behind
   });
 });
