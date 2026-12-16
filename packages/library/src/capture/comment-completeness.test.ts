@@ -37,6 +37,7 @@ const CASES: Array<[evidence: CommentCountEvidence, expected: CommentCompletenes
   [{ saved: 2, reported: { total: 5, scope: ALL } }, { kind: "partial", saved: 2, total: 5 }],
   [{ saved: 3, reported: { total: 2, scope: ALL } }, { kind: "uncertain", saved: 3 }],
   [{ saved: 0, leftOut: 1, reported: { total: 0, scope: ALL } }, { kind: "uncertain", saved: 0 }],
+  [{ saved: 2, leftOut: 4, reported: { total: 5, scope: ALL } }, { kind: "partial", saved: 2, total: 5 }],
   // One row more or fewer than the total, and the largest total that is still exact.
   [{ saved: 1, leftOut: 0, reported: { total: 1, scope: ALL } }, { kind: "complete", saved: 1 }],
   [{ saved: 2, leftOut: 0, reported: { total: 3, scope: ALL } }, { kind: "partial", saved: 2, total: 3 }],

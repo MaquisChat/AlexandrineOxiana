@@ -78,6 +78,24 @@ it("leaves the reply unlinked when two rows share the parent's id", () => {
   expect(new Set(ids).size).toBe(3);
 });
 
+it("keeps the reply unlinked when a third row shares the parent's id", () => {
+  const sharer = (text: string) => ({ id: "17900000000000003", parent: "root", text });
+  const rows = parseSavedComments([
+    ...JSON.parse(threadText()),
+    sharer("Invented second comment under the same id"),
+    sharer("Invented third comment under the same id"),
+  ]);
+  expect(rows).toEqual([
+    { id: expect.any(String), ...COMMENT },
+    { id: "17900000000000005", ...REPLY },
+    { id: expect.any(String), text: "Invented second comment under the same id" },
+    { id: expect.any(String), text: "Invented third comment under the same id" },
+  ]);
+  const ids = rows.map((row) => row.id);
+  expect(ids.filter((id) => id === "17900000000000003")).toEqual([]);
+  expect(new Set(ids).size).toBe(4);
+});
+
 it("loses the link, without an error, when the same ids are JSON numbers, which is why the worker writes ids as strings", () => {
   const text = threadText();
   const numbers = text.replaceAll('"17900000000000003"', "17900000000000003").replaceAll('"17900000000000005"', "17900000000000005");
