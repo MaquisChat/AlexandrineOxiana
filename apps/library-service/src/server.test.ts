@@ -355,8 +355,9 @@ describe("governance, audit, citations", () => {
     const raw = await call({ url });
     expect(raw.json).toMatchObject({ yaml: pictureCommentsOn, sha256: saved.json.sha256, pictureCommentsApproved: false });
     expect(raw.body).not.toContain(privateReason);
+    const libraryId = svc.state.requireSession().lib.id;
     for (const pictureComments of [enable, carry]) {
-      const retry = await call({ method: "PUT", url, body: { yaml: pictureCommentsOn, baseSha256: saved.json.sha256, pictureComments } });
+      const retry = await call({ method: "PUT", url, body: { yaml: pictureCommentsOn, baseSha256: saved.json.sha256, pictureComments, libraryId } });
       expect(retry.status, retry.body).toBe(409);
       privateSettings(retry);
     }
@@ -373,8 +374,9 @@ describe("governance, audit, citations", () => {
     const pid = await newProject();
     const url = `/projects/${pid}/governance`;
     const before = await call({ url });
+    const libraryId = svc.state.requireSession().lib.id;
     const put = async (yaml: string, sha256: string, pictureComments?: typeof enable | typeof carry, reason?: string) => {
-      const body = { yaml, pictureComments, reason };
+      const body = { yaml, pictureComments, reason, libraryId };
       const response = precondition === "If-Match"
         ? await call({ method: "PUT", url, body, headers: { "if-match": `W/"${sha256.toUpperCase()}"` } })
         : await call({ method: "PUT", url, body: { ...body, baseSha256: sha256 } });
@@ -419,16 +421,17 @@ describe("governance, audit, citations", () => {
     await openNewLibrary();
     const url = `/projects/${await newProject()}/governance`;
     const before = await call({ url });
-    const approved = await call({ method: "PUT", url, body: { yaml: pictureCommentsOn, baseSha256: before.json.sha256, pictureComments: enable } });
+    const libraryId = svc.state.requireSession().lib.id;
+    const approved = await call({ method: "PUT", url, body: { yaml: pictureCommentsOn, baseSha256: before.json.sha256, pictureComments: enable, libraryId } });
     expect(approved.status, approved.body).toBe(200);
     const body = { yaml: pictureCommentsOn, baseSha256: approved.json.sha256 };
-    const kept = await call({ method: "PUT", url, body: { ...body, pictureComments: carry } });
+    const kept = await call({ method: "PUT", url, body: { ...body, pictureComments: carry, libraryId } });
     expect(kept.json.pictureCommentsApproved).toBe(true);
     const ordinary = await call({ method: "PUT", url, body });
     expect(ordinary.status, ordinary.body).toBe(200);
     expect(ordinary.json).toMatchObject({ sha256: approved.json.sha256, pictureCommentsApproved: false });
     expect((await call({ url })).json).toMatchObject({ yaml: pictureCommentsOn, pictureCommentsApproved: false });
-    expect((await call({ method: "PUT", url, body: { ...body, pictureComments: carry } })).status).toBe(409);
+    expect((await call({ method: "PUT", url, body: { ...body, pictureComments: carry, libraryId } })).status).toBe(409);
   });
 
   it("picture comment reads while off and ordinary saves skip approval verification", async () => {
@@ -451,7 +454,7 @@ describe("governance, audit, citations", () => {
     const url = `/projects/${await newProject()}/governance`;
     const { sha256 } = (await call({ url })).json;
     const yaml = pictureCommentsOn.replace("  requireLegalBasis:", "  requireStatus: false\n  requireLegalBasis:");
-    const response = await call({ method: "PUT", url, body: { yaml, baseSha256: sha256, pictureComments: enable } });
+    const response = await call({ method: "PUT", url, body: { yaml, baseSha256: sha256, pictureComments: enable, libraryId: svc.state.requireSession().lib.id } });
     expect(response.status, response.body).toBe(400);
     expect(response.json.error.message).toBe("This change loosens the project's rules, so it needs a reason.");
     privateSettings(response);
@@ -462,7 +465,7 @@ describe("governance, audit, citations", () => {
     await openNewLibrary();
     const url = `/projects/${await newProject()}/governance`;
     const { sha256 } = (await call({ url })).json;
-    const body = { yaml: pictureCommentsOn, pictureComments: enable };
+    const body = { yaml: pictureCommentsOn, pictureComments: enable, libraryId: svc.state.requireSession().lib.id };
     const stale = `"${"0".repeat(64)}"`;
     expect((await call({ method: "PUT", url, body })).status).toBe(400);
     const mismatch = await call({ method: "PUT", url, body: { ...body, baseSha256: sha256 }, headers: { "if-match": stale } });
@@ -477,8 +480,9 @@ describe("governance, audit, citations", () => {
     await openNewLibrary();
     const url = `/projects/${await newProject()}/governance`;
     const { sha256 } = (await call({ url })).json;
+    const libraryId = svc.state.requireSession().lib.id;
     const refuse = async (yaml: string, pictureComments: unknown, reason?: unknown) => {
-      const r = await call({ method: "PUT", url, body: { yaml, baseSha256: sha256, pictureComments, reason } });
+      const r = await call({ method: "PUT", url, body: { yaml, baseSha256: sha256, pictureComments, reason, libraryId } });
       expect(r.status, r.body).toBe(400);
       expect(r.json.error.code).toBe("VALIDATION");
       privateSettings(r);

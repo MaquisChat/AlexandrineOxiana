@@ -1,6 +1,7 @@
 import { cp, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { deviceDeps } from "@ao/library";
 import { AUDIT_REASONS_FILE } from "../../../packages/library/src/repo/audit-reasons.js";
@@ -18,13 +19,22 @@ const revised = on + "# Edited rules\n";
 const enable = { action: "enable", reason: "Synthetic private amendment 3748", by: "Private reviewer 9753" } as const;
 const carry = { action: "carry" } as const;
 let tmp: string, path: string, svc: LibraryService;
+/** What the service logged since the last `start(true)`. */
+let logs = "";
 
 function call(method: "GET" | "POST" | "PUT", url: string, payload?: Record<string, unknown>) {
   return svc.app.inject({ method, url, headers: { authorization: `Bearer ${token}` }, payload });
 }
 
-function start() {
-  return createService({ token, deps: { ...deviceDeps(join(tmp, "config")), settleMs: 0 }, worker: null, logLevel: "silent" });
+function start(logged = false) {
+  logs = "";
+  const logStream = new Writable({
+    write(chunk, _enc, cb) {
+      logs += chunk.toString();
+      cb();
+    },
+  });
+  return createService({ token, deps: { ...deviceDeps(join(tmp, "config")), settleMs: 0 }, worker: null, ...(logged ? { logStream } : { logLevel: "silent" }) });
 }
 
 beforeEach(async () => {
@@ -46,18 +56,20 @@ async function project(encrypted = false) {
   });
   expect(result.statusCode, result.body).toBe(200);
   const id: string = result.json().project.id;
-  const { repo } = svc.state.requireWritable();
+  const { repo, lib } = svc.state.requireWritable();
+  const libraryId = lib.id;
   const base = (await repo.getGovernance(id)).sha256;
   const url = `/projects/${id}/governance`;
   const get = () => call("GET", url);
+  // A decision names the library it was made for.
   const put = (yaml: string, baseSha256: string, pictureComments: typeof enable | typeof carry) =>
-    call("PUT", url, { yaml, baseSha256, pictureComments });
+    call("PUT", url, { yaml, baseSha256, pictureComments, libraryId });
   const approve = async () => {
     const saved = await repo.setGovernance(id, on, { baseSha256: base, pictureComments: enable });
     expect(await repo.hasPictureCommentApproval(id)).toBe(true);
     return saved.sha256;
   };
-  return { id, repo, base, url, get, put, approve };
+  return { id, repo, base, url, libraryId, get, put, approve };
 }
 
 function noPrivateText(text: string) {
@@ -304,8 +316,8 @@ it.each([
   expect(await there.hasPictureCommentApproval(id)).toBe(false);
   expect(await there.getGovernance(id)).toMatchObject({ yaml: off, sha256 });
   expect(await readFile(log, "utf8")).toBe(before);
-  expect(result.statusCode).toBe(named ? 409 : 400);
-  expect(result.json().error.code).toBe(named ? "LIBRARY_CLOSED" : "VALIDATION");
+  expect(result.statusCode).toBe(409);
+  expect(result.json().error).toMatchObject(named ? { code: "LIBRARY_CLOSED", reason: "other-library" } : { code: "CONFLICT", reason: "library-unnamed" });
 });
 
 it.each([
@@ -326,8 +338,8 @@ it.each([
   const here = await open(path);
   expect(await here.getGovernance(id)).toMatchObject({ yaml: on, sha256 });
   expect(await here.hasPictureCommentApproval(id)).toBe(true);
-  expect(result.statusCode).toBe(named ? 409 : 400);
-  expect(result.json().error.code).toBe(named ? "LIBRARY_CLOSED" : "VALIDATION");
+  expect(result.statusCode).toBe(409);
+  expect(result.json().error).toMatchObject(named ? { code: "LIBRARY_CLOSED", reason: "other-library" } : { code: "CONFLICT", reason: "library-unnamed" });
 });
 
 it("does not turn approval off in another library when the library changed before the save arrived", async () => {
@@ -344,15 +356,16 @@ it("does not turn approval off in another library when the library changed befor
   expect(await here.getGovernance(id)).toMatchObject({ yaml: on, sha256 });
   expect(await here.hasPictureCommentApproval(id)).toBe(true);
   expect(result.statusCode).toBe(409);
-  expect(result.json().error.code).toBe("LIBRARY_CLOSED");
+  expect(result.json().error).toMatchObject({ code: "LIBRARY_CLOSED", reason: "other-library" });
 });
 
 it("keeps accepting an ordinary save that names no library (documented limit for older screens)", async () => {
-  const { id, url, otherPath, sha256, open } = await twoLibraries("approved", "approved");
+  const { id, url, otherId, otherPath, sha256, open } = await twoLibraries("approved", "approved");
   const there = await open(otherPath);
   const result = await call("PUT", url, { yaml: off, baseSha256: sha256 });
   expect(result.statusCode, result.body).toBe(200);
   expect(result.json().pictureCommentsApproved).toBe(false);
+  expect(result.json().libraryId).toBe(otherId);
   // Nothing in such a save says which library it was made for, so it lands in the open one.
   expect(await there.getGovernance(id)).toMatchObject({ yaml: off });
   expect(await there.hasPictureCommentApproval(id)).toBe(false);
@@ -380,7 +393,7 @@ it.each([
   expect(read.statusCode, read.body).toBe(200);
   expect(read.json()).toMatchObject({ libraryId: otherId, sha256, pictureCommentsApproved: other === "approved" });
   expect(refused.statusCode).toBe(409);
-  expect(refused.json().error.code).toBe("LIBRARY_CLOSED");
+  expect(refused.json().error).toMatchObject({ code: "LIBRARY_CLOSED", reason: "other-library" });
 });
 
 it("does not approve another library's encrypted project when the library changed before an enable arrived, locked or unlocked there", async () => {
@@ -409,6 +422,325 @@ it("does not approve another library's encrypted project when the library change
   expect(await there.hasPictureCommentApproval(id)).toBe(false);
   expect(await there.getGovernance(id)).toMatchObject({ yaml: off, sha256 });
   expect(await readFile(log, "utf8")).toBe(before);
-  expect(result.statusCode).toBe(400);
-  expect(result.json().error.code).toBe("VALIDATION");
+  expect(result.statusCode).toBe(409);
+  expect(result.json().error).toMatchObject({ code: "CONFLICT", reason: "library-unnamed" });
+});
+
+/** The library-level facts a refused request must leave as they were: the rules file and the project's log. */
+async function untouched(root: string, folder: string) {
+  const rules = join(root, folder, "governance.yaml");
+  const log = join(root, folder, "audit", "0001.jsonl");
+  const before = [await readFile(rules, "utf8"), await readFile(log, "utf8")];
+  return async () => expect([await readFile(rules, "utf8"), await readFile(log, "utf8")]).toEqual(before);
+}
+
+it("refuses a rules read that names its library in a malformed way, reading nothing", async () => {
+  const { repo, url, libraryId } = await project();
+  const read = vi.spyOn(repo, "getGovernance");
+  const verify = vi.spyOn(repo, "hasPictureCommentApproval");
+  // An empty value is not "absent", and a repeated value is not its first copy, even when both copies are right.
+  const queries = ["libraryId=", "libraryId", `libraryId=${libraryId}&libraryId=${libraryId}`, `libraryId=${"x".repeat(65)}`];
+  const responses = [];
+  for (const query of queries) responses.push(await call("GET", `${url}?${query}`));
+  expect(read).not.toHaveBeenCalled();
+  expect(verify).not.toHaveBeenCalled();
+  for (const response of responses) {
+    expect(response.headers.etag).toBeUndefined();
+    expect(response.body).not.toMatch(/"(?:yaml|sha256|pictureCommentsApproved)"/);
+  }
+  for (const response of responses) {
+    expect(response.statusCode, response.body).toBe(400);
+    expect(response.json().error.code).toBe("VALIDATION");
+  }
+});
+
+it("refuses a rules save that names its library in a malformed way, writing nothing", async () => {
+  const { id, repo, base, url, libraryId } = await project();
+  const unchanged = await untouched(path, repo.getProject(id).folder);
+  const write = vi.spyOn(repo, "setGovernance");
+  const read = vi.spyOn(repo, "getGovernance");
+  const verify = vi.spyOn(repo, "hasPictureCommentApproval");
+  const values = [null, "", 7, true, {}, [], [libraryId], { id: libraryId }, "x".repeat(65)];
+  const responses = [];
+  for (const value of values) {
+    responses.push(await call("PUT", url, { yaml: off + "# Edited rules\n", baseSha256: base, libraryId: value }));
+    responses.push(await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable, libraryId: value }));
+  }
+  expect(write).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+  expect(verify).not.toHaveBeenCalled();
+  await unchanged();
+  for (const response of responses) {
+    noPrivateText(response.body);
+    expect(response.statusCode, response.body).toBe(400);
+    expect(response.json().error.code).toBe("VALIDATION");
+  }
+});
+
+it("counts a library named only in the address of a save, or inside the decision, as naming none", async () => {
+  const { id, repo, base, url, libraryId } = await project();
+  const unchanged = await untouched(path, repo.getProject(id).folder);
+  // A save reads its body only: the address names the open library here, and the decision is still refused.
+  const decision = await call("PUT", `${url}?libraryId=${libraryId}`, { yaml: on, baseSha256: base, pictureComments: enable });
+  const inside = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: { ...enable, libraryId } });
+  for (const response of [decision, inside]) noPrivateText(response.body);
+  expect(await repo.hasPictureCommentApproval(id)).toBe(false);
+  await unchanged();
+  // An ordinary save is accepted, here even with another library in its address.
+  const ordinary = await call("PUT", `${url}?libraryId=synthetic-other-library`, { yaml: off + "# Edited rules\n", baseSha256: base });
+  expect(ordinary.json()).toMatchObject({ libraryId, pictureCommentsApproved: false });
+  expect(ordinary.statusCode, ordinary.body).toBe(200);
+  expect(inside.statusCode).toBe(400);
+  expect(inside.json().error.code).toBe("VALIDATION");
+  expect(decision.statusCode).toBe(409);
+  expect(decision.json().error).toMatchObject({ code: "CONFLICT", reason: "library-unnamed" });
+});
+
+const otherLibrary = { code: "LIBRARY_CLOSED", reason: "other-library" };
+
+it("answers a save for another library as such before the open library's read-only refusal", async () => {
+  const { folder, firstId, otherPath, sha256, url } = await twoLibraries("off", "off");
+  expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+  const file = join(otherPath, "library.json");
+  const meta = JSON.parse(await readFile(file, "utf8"));
+  await writeFile(file, JSON.stringify({ ...meta, formatVersion: 99 }));
+  expect((await call("POST", "/libraries/open", { path: otherPath })).json()).toMatchObject({ mode: "read-only" });
+  const unchanged = await untouched(otherPath, folder);
+  const ordinary = await call("PUT", url, { yaml: off + "# Edited rules\n", baseSha256: sha256, libraryId: firstId });
+  const decision = await call("PUT", url, { yaml: on, baseSha256: sha256, pictureComments: enable, libraryId: firstId });
+  for (const response of [ordinary, decision]) noDecisionText(response.body);
+  await unchanged();
+  for (const response of [ordinary, decision]) {
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toMatchObject(otherLibrary);
+  }
+});
+
+it("answers a read or save for another library as such when the open library lacks the project", async () => {
+  const { url, base, libraryId } = await project();
+  expect((await call("POST", "/libraries", { path: join(tmp, "Third"), name: "Third" })).statusCode).toBe(200);
+  const read = await call("GET", `${url}?libraryId=${libraryId}`);
+  const save = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable, libraryId });
+  noPrivateText(save.body);
+  expect(svc.state.requireSession().repo.listProjects()).toEqual([]);
+  for (const response of [read, save]) {
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toMatchObject(otherLibrary);
+  }
+});
+
+it("answers a decision for another library as such when the project is locked in the open one", async () => {
+  const { id, url, folder, firstId, otherPath, sha256, open } = await twoLibraries("off", "off", true);
+  const there = await open(otherPath);
+  const unchanged = await untouched(otherPath, folder);
+  const read = await call("GET", `${url}?libraryId=${firstId}`);
+  const decision = await call("PUT", url, { yaml: on, baseSha256: sha256, pictureComments: enable, libraryId: firstId });
+  const ordinary = await call("PUT", url, { yaml: off + "# Edited rules\n", baseSha256: sha256, libraryId: firstId });
+  for (const response of [read, decision, ordinary]) noDecisionText(response.body);
+  expect(await there.hasPictureCommentApproval(id)).toBe(false);
+  await unchanged();
+  for (const response of [read, decision, ordinary]) {
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toMatchObject(otherLibrary);
+  }
+});
+
+it("answers a save for another library as such before judging a malformed decision or a missing version", async () => {
+  const { id, url, folder, firstId, otherPath, sha256, open } = await twoLibraries("off", "off");
+  const there = await open(otherPath);
+  const unchanged = await untouched(otherPath, folder);
+  const malformed = await call("PUT", url, { yaml: on, baseSha256: sha256, pictureComments: { action: "approve" }, libraryId: firstId });
+  const unreasoned = await call("PUT", url, { yaml: on, baseSha256: sha256, pictureComments: { ...enable, reason: "" }, libraryId: firstId });
+  const versionless = await call("PUT", url, { yaml: on, pictureComments: enable, libraryId: firstId });
+  const ordinaryVersionless = await call("PUT", url, { yaml: off + "# Edited rules\n", libraryId: firstId });
+  const all = [malformed, unreasoned, versionless, ordinaryVersionless];
+  for (const response of all) noDecisionText(response.body);
+  expect(await there.hasPictureCommentApproval(id)).toBe(false);
+  await unchanged();
+  for (const response of all) {
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toMatchObject(otherLibrary);
+  }
+});
+
+it("reads nothing of the open library and lets nothing of it leave when a request names another library", async () => {
+  const { url, folder, firstId, otherPath, sha256, open } = await twoLibraries("approved", "approved");
+  const there = await open(otherPath);
+  const unchanged = await untouched(otherPath, folder);
+  const read = vi.spyOn(there, "getGovernance");
+  const verify = vi.spyOn(there, "hasPictureCommentApproval");
+  const write = vi.spyOn(there, "setGovernance");
+  const refusedRead = await call("GET", `${url}?libraryId=${firstId}`);
+  const body = { yaml: revised, pictureComments: carry, libraryId: firstId };
+  const single = await call("PUT", url, { ...body, baseSha256: sha256 });
+  // Several If-Match tags make the save read the current version before anything else today.
+  const listed = await svc.app.inject({
+    method: "PUT", url, payload: body,
+    headers: { authorization: `Bearer ${token}`, "if-match": `"${"0".repeat(64)}", "${sha256}"` },
+  });
+  const all = [refusedRead, single, listed];
+  expect(read).not.toHaveBeenCalled();
+  expect(verify).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+  await unchanged();
+  for (const response of all) {
+    expect(response.headers.etag).toBeUndefined();
+    expect(response.body).not.toContain(sha256);
+    expect(response.body).not.toMatch(/"(?:yaml|sha256|pictureCommentsApproved)"/);
+    noDecisionText(response.body);
+  }
+  for (const response of all) {
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toMatchObject(otherLibrary);
+  }
+});
+
+it("names the library in every answer of the rules read and save", async () => {
+  const { url, base, libraryId, put } = await project();
+  const unnamedRead = await call("GET", url);
+  const namedRead = await call("GET", `${url}?libraryId=${libraryId}`);
+  const ordinary = await call("PUT", url, { yaml: off + "# Edited rules\n", baseSha256: base, libraryId });
+  const approval = await put(on, ordinary.json().sha256, enable);
+  const carried = await put(revised, approval.json().sha256, carry);
+  const all = [unnamedRead, namedRead, ordinary, approval, carried];
+  for (const response of all) expect(response.json().libraryId, response.body).toBe(libraryId);
+  expect(carried.json().pictureCommentsApproved).toBe(true);
+  for (const response of all) expect(response.statusCode, response.body).toBe(200);
+});
+
+it("names the library that was read, not the one open when the answer leaves", async () => {
+  const { url, firstId, otherPath, sha256, open } = await twoLibraries("approved", "approved");
+  const here = svc.state.requireWritable().repo;
+  const verify = here.hasPictureCommentApproval.bind(here);
+  let switched = false;
+  vi.spyOn(here, "hasPictureCommentApproval").mockImplementationOnce(async (...args) => {
+    const approved = await verify(...args);
+    await open(otherPath);
+    switched = true;
+    return approved;
+  });
+  const read = await call("GET", url);
+  expect(switched).toBe(true);
+  expect(svc.state.requireSession().lib.id).not.toBe(firstId);
+  expect(read.json()).toMatchObject({ libraryId: firstId, sha256, pictureCommentsApproved: false });
+  expect(read.statusCode, read.body).toBe(200);
+});
+
+it("refuses a decision that names no library with a refusal of its own, after the input checks", async () => {
+  const { id, repo, base, url, libraryId, approve } = await project();
+  const unnamedEnable = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable });
+  expect(await repo.hasPictureCommentApproval(id)).toBe(false);
+  const sha256 = await approve();
+  const unnamedCarry = await call("PUT", url, { yaml: revised, baseSha256: sha256, pictureComments: carry });
+  expect((await repo.getGovernance(id)).yaml).toBe(on);
+  // The neighbouring refusals, each for a request that names the open library, keep their own answers.
+  const looser = revised.replace("consent: { instagramPictureComments: true }", "consent: { instagramPictureComments: true, requireStatus: false }");
+  const malformed = await call("PUT", url, { yaml: on, baseSha256: sha256, pictureComments: { action: "approve" }, libraryId });
+  const versionless = await call("PUT", url, { yaml: revised, pictureComments: carry, libraryId });
+  const unreasoned = await call("PUT", url, { yaml: looser, baseSha256: sha256, pictureComments: carry, libraryId });
+  // And unnamed, each input fault still answers what it answers today.
+  const malformedUnnamed = await call("PUT", url, { yaml: on, baseSha256: sha256, pictureComments: { action: "approve" } });
+  const versionlessUnnamed = await call("PUT", url, { yaml: revised, pictureComments: carry });
+  const neighbours = [malformed, versionless, unreasoned, malformedUnnamed, versionlessUnnamed];
+  for (const response of [unnamedEnable, unnamedCarry, ...neighbours]) noPrivateText(response.body);
+  expect((await repo.getGovernance(id)).yaml).toBe(on);
+  expect(await repo.hasPictureCommentApproval(id)).toBe(true);
+  for (const response of neighbours) {
+    expect(response.json().error.reason).toBeUndefined();
+    expect(response.statusCode, response.body).toBe(400);
+    expect(response.json().error.code).toBe("VALIDATION");
+  }
+  for (const response of [unnamedEnable, unnamedCarry]) {
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toMatchObject({ code: "CONFLICT", reason: "library-unnamed" });
+  }
+});
+
+it("places the refusal of an unnamed decision before the check that the session is still the open one", async () => {
+  const { id, url, libraryId, approve } = await project();
+  const sha256 = await approve();
+  let reopens = 0;
+  // Several If-Match tags make the save read the current version; the library is closed and opened again meanwhile.
+  const reopenDuringRead = () => {
+    const { repo } = svc.state.requireWritable();
+    const read = repo.getGovernance.bind(repo);
+    vi.spyOn(repo, "getGovernance").mockImplementationOnce(async (...args) => {
+      const current = await read(...args);
+      expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+      expect((await call("POST", "/libraries/open", { path })).statusCode).toBe(200);
+      reopens++;
+      return current;
+    });
+  };
+  const send = (named: boolean) => svc.app.inject({
+    method: "PUT", url, payload: { yaml: revised, pictureComments: carry, ...(named ? { libraryId } : {}) },
+    headers: { authorization: `Bearer ${token}`, "if-match": `"${"0".repeat(64)}", "${sha256}"` },
+  });
+  reopenDuringRead();
+  const named = await send(true);
+  reopenDuringRead();
+  const unnamed = await send(false);
+  expect(reopens).toBe(2);
+  const reopened = svc.state.requireWritable().repo;
+  expect((await reopened.getGovernance(id)).yaml).toBe(on);
+  expect(await reopened.hasPictureCommentApproval(id)).toBe(true);
+  expect(named.statusCode, named.body).toBe(409);
+  expect(named.json().error.code).toBe("CONFLICT");
+  expect(named.json().error.reason).toBeUndefined();
+  expect(unnamed.statusCode, unnamed.body).toBe(409);
+  expect(unnamed.json().error).toMatchObject({ code: "CONFLICT", reason: "library-unnamed" });
+});
+
+it("answers a named read or save between a close and the next open as no library open", async () => {
+  const { url, base, libraryId } = await project();
+  expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+  const read = await call("GET", `${url}?libraryId=${libraryId}`);
+  const save = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable, libraryId });
+  const other = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable, libraryId: "synthetic-other-library" });
+  for (const response of [save, other]) noPrivateText(response.body);
+  for (const response of [read, save, other]) {
+    expect(response.statusCode, response.body).toBe(503);
+    expect(response.json().error.code).toBe("LIBRARY_OFFLINE");
+  }
+});
+
+it("accepted limit: a decision for a library that was closed and opened again is accepted", async () => {
+  const { id, base, libraryId, put } = await project();
+  expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+  expect((await call("POST", "/libraries/open", { path })).statusCode).toBe(200);
+  const saved = await put(on, base, enable);
+  expect(await svc.state.requireWritable().repo.hasPictureCommentApproval(id)).toBe(true);
+  expect(saved.json()).toMatchObject({ libraryId, pictureCommentsApproved: true });
+  expect(saved.statusCode, saved.body).toBe(200);
+});
+
+it("accepted limit: a copy of a library that keeps its library id cannot be told apart from the original", async () => {
+  const { id, base, url, libraryId } = await project();
+  expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+  const copy = join(tmp, "Copy");
+  await cp(path, copy, { recursive: true });
+  const opened = await call("POST", "/libraries/open", { path: copy });
+  expect(opened.json()).toMatchObject({ libraryId });
+  await svc.state.idle();
+  // Prepared for the original; the copy answers to the same library id.
+  const saved = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable, libraryId });
+  expect(await svc.state.requireWritable().repo.hasPictureCommentApproval(id)).toBe(true);
+  expect(saved.json()).toMatchObject({ libraryId, pictureCommentsApproved: true });
+  expect(saved.statusCode, saved.body).toBe(200);
+});
+
+it("keeps a refused decision's reason and approver out of the answer and the log", async () => {
+  await svc.close();
+  svc = await start(true);
+  expect((await call("POST", "/libraries/open", { path })).statusCode).toBe(200);
+  const { url, base } = await project();
+  const other = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable, libraryId: "synthetic-other-library" });
+  const unnamed = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable });
+  for (const response of [other, unnamed]) noPrivateText(response.body);
+  expect(logs).not.toBe("");
+  noPrivateText(logs);
+  expect(other.statusCode, other.body).toBe(409);
+  expect(other.json().error).toMatchObject(otherLibrary);
+  expect(unnamed.statusCode, unnamed.body).toBe(409);
+  expect(unnamed.json().error).toMatchObject({ code: "CONFLICT", reason: "library-unnamed" });
 });
