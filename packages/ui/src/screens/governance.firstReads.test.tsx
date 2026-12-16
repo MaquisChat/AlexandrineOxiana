@@ -530,6 +530,22 @@ describe("FR-756, R605 I2: one sentence and one “Try again” for the page —
     expect(own.count).toBe(2);
     await waitFor(() => expect(alerts()).toEqual([]));
   });
+
+  it("on /governance: focus on the screen's “Try again” after the rules' read was refused by a closed library, then the list given up: focus goes to the page's “Try again”, never to the page's body (R1088, R641 C2, R647 iii)", async () => {
+    routeSide();
+    SCREENS[0]!.side();
+    asked(url("/projects"), LIST, () => "hold");
+    rulesRefused(() => false);
+    // The list is given up a little later than the limit elsewhere here, so the refusal is surely shown first.
+    render(<GovernanceRoutes client={createClient(BASE, TOKEN)} loc={{ pathname: "/governance", search: "?project=p1" }} firstReadMs={1500} />);
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([LOAD_FAILED]);
+    tryAgain()!.focus();
+    expect(document.activeElement).toBe(tryAgain());
+    await waitFor(() => expect(alerts()).toEqual([NO_ANSWER]), { timeout: 5000 });
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    expect(document.activeElement).toBe(tryAgain());
+  });
 });
 
 describe("FR-756, R605 M3: leaving a governance screen cancels its held read", () => {

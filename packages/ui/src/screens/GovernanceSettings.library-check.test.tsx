@@ -8,6 +8,7 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeApi, server, url, useMsw } from "../test/msw-governance";
+import { hang } from "../test/service";
 import { GovernanceSettings } from "./GovernanceSettings";
 
 useMsw();
@@ -32,26 +33,30 @@ interface Service {
   readable: boolean;
   /** An older service: no approval field and no library in its answers; it ignores a named library. */
   older: boolean;
-  /** Answers given once each, ahead of the model's own (GET). */
-  nextGets: Array<Record<string, unknown> | Response>;
+  /** Answers given once each, ahead of the model's own (GET); a promise holds the read until it settles, then the model answers. */
+  nextGets: Array<Record<string, unknown> | Response | Promise<void>>;
   /** Answers given once each, ahead of the model's own (PUT). */
   nextPuts: Response[];
   /** The library each read named (null: none). */
   reads: Array<string | null>;
+  /** Each read's request signal (aborted when the read is cancelled). */
+  signals: AbortSignal[];
   puts: Array<Record<string, unknown>>;
 }
 
 function serve(start: Partial<Service> = {}): Service {
-  const svc: Service = { open: "lib-a", yaml: base, approved: false, readable: true, older: false, nextGets: [], nextPuts: [], reads: [], puts: [], ...start };
+  const svc: Service = { open: "lib-a", yaml: base, approved: false, readable: true, older: false, nextGets: [], nextPuts: [], reads: [], signals: [], puts: [], ...start };
   const answer = (extra: Record<string, unknown>) =>
     HttpResponse.json(svc.older ? { ...readable, ...extra } : { ...readable, readable: svc.readable, ...extra, pictureCommentsApproved: svc.approved, libraryId: svc.open });
   server.use(
-    http.get(path, ({ request }) => {
+    http.get(path, async ({ request }) => {
       const named = new URL(request.url).searchParams.get("libraryId");
       svc.reads.push(named);
+      svc.signals.push(request.signal);
       const next = svc.nextGets.shift();
-      if (next instanceof Response) return next;
-      if (next) return HttpResponse.json(next);
+      if (next instanceof Promise) await next;
+      else if (next instanceof Response) return next;
+      else if (next) return HttpResponse.json(next);
       if (!svc.older && named !== null && named !== svc.open) return closed();
       return answer({ yaml: svc.yaml, sha256: sha(svc.yaml) });
     }),
@@ -490,6 +495,148 @@ describe("R1088: a refused read of the rules with the same library open offers �
     expect(alerts()).toEqual([loadFailed]);
     expect(tryAgain()).toHaveLength(0);
     expect(route.refused).toHaveBeenCalledOnce();
+  });
+
+  // The fix round's tests (both reviewers): a reread refused after the rules were shown, and what "Try again" then reads.
+  const pictureBox = () => within(screen.getByRole("region", { name: "Consent and provenance" })).getByLabelText<HTMLInputElement>(label);
+
+  it("approved rules, a reread refused, the approval withdrawn elsewhere: “Try again” shows the rules as they are now, unapproved", async () => {
+    const svc = serve({ yaml: enabled, approved: true });
+    route.library = "lib-a";
+    const { reread } = await open();
+    await waitFor(() => expect(pictureBox().checked).toBe(true));
+    svc.nextGets.push(closing());
+    reread();
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([loadFailed]);
+    svc.approved = false;
+    await userEvent.setup().click(tryAgain()[0]!);
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    await settle();
+    expect(svc.reads).toEqual(["lib-a", "lib-a", "lib-a"]);
+    expect(alerts()).toEqual([]);
+    expect(pictureBox().checked).toBe(false);
+  });
+
+  it("a reread refused with nothing unsaved, the rules changed elsewhere: “Try again” shows the new rules as the saved ones, with nothing to save", async () => {
+    const svc = serve();
+    route.library = "lib-a";
+    const { raw, reread } = await open();
+    svc.nextGets.push(closing());
+    reread();
+    await screen.findByRole("button", { name: "Try again" });
+    const other = base + "# changed elsewhere\n";
+    svc.yaml = other;
+    await userEvent.setup().click(tryAgain()[0]!);
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    await settle();
+    expect(svc.reads).toEqual(["lib-a", "lib-a", "lib-a"]);
+    expect(alerts()).toEqual([]);
+    expect(document.activeElement).toBe(heading());
+    expect(screen.getByText<HTMLButtonElement>("Save changes").disabled).toBe(true);
+    expect(raw().value).toBe(other);
+  });
+
+  it("a reread keeping a draft, refused by a closed library naming no other: the recheck, no “Try again”, the draft kept, the route told nothing", async () => {
+    const svc = serve();
+    route.library = "lib-a";
+    const { raw, reread } = await open();
+    const draft = base + "# synthetic draft\n";
+    fireEvent.change(raw(), { target: { value: draft } });
+    svc.nextGets.push(closing());
+    reread();
+    expect(await screen.findByText("The rules could not be saved.")).toBeTruthy();
+    await settle();
+    expect(screen.queryByText(loadFailed)).toBeNull();
+    expect(tryAgain()).toHaveLength(0);
+    expect(raw().value).toBe(draft);
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+
+  it("“Reload” refused by a closed library naming no other, then “Try again”: the service's rules are shown, with no alert and focus on the heading", async () => {
+    const svc = serve();
+    route.library = "lib-a";
+    const { raw, reread } = await open();
+    fireEvent.change(raw(), { target: { value: base + "# synthetic draft\n" } });
+    const other = base + "# changed elsewhere\n";
+    svc.yaml = other;
+    reread();
+    await screen.findByText("The rules could not be saved.");
+    svc.nextGets.push(closing());
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([loadFailed]);
+    await userEvent.setup().click(tryAgain()[0]!);
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    await settle();
+    expect(svc.reads).toEqual(["lib-a", "lib-a", "lib-a", "lib-a"]);
+    expect(alerts()).toEqual([]);
+    expect(raw().value).toBe(other);
+    expect(document.activeElement).toBe(heading());
+  });
+
+  it("while the read “Try again” made is out, nothing of the refused “Reload” comes back: no alert, no “Reload”, no discarded draft; the loading words, focus on the heading", async () => {
+    const svc = serve();
+    route.library = "lib-a";
+    const { raw, reread } = await open();
+    const draft = base + "# synthetic draft\n";
+    fireEvent.change(raw(), { target: { value: draft } });
+    svc.nextGets.push(closing());
+    reread();
+    await screen.findByText("The rules could not be saved.");
+    svc.nextGets.push(closing());
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await screen.findByRole("button", { name: "Try again" });
+    let answer!: () => void;
+    svc.nextGets.push(new Promise<void>((r) => (answer = r)));
+    await userEvent.setup().click(tryAgain()[0]!);
+    await waitFor(() => expect(svc.reads).toHaveLength(4));
+    await settle();
+    expect(alerts()).toEqual([]);
+    expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+    expect(screen.queryByDisplayValue(draft)).toBeNull();
+    expect(screen.getByText("Loading the project's rules…")).toBeTruthy();
+    expect(document.activeElement).toBe(heading());
+    answer();
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    await settle();
+    expect(alerts()).toEqual([]);
+    expect(raw().value).toBe(base);
+  });
+
+  it("leaving the screen cancels the read “Try again” made (R605 M3)", async () => {
+    const svc = serve();
+    route.library = "lib-a";
+    svc.nextGets.push(closing(), hang());
+    const view = render(settings());
+    await screen.findByRole("button", { name: "Try again" });
+    await userEvent.setup().click(tryAgain()[0]!);
+    await waitFor(() => expect(svc.signals).toHaveLength(2));
+    expect(svc.signals[1]!.aborted).toBe(false);
+    view.unmount();
+    await waitFor(() => expect(svc.signals[1]!.aborted).toBe(true));
+  });
+
+  it("a reread keeping a draft refused as another library's while “Try again” is offered: the route is told once and “Try again” goes", async () => {
+    const svc = serve();
+    route.library = "lib-a";
+    const { raw, reread } = await open();
+    fireEvent.change(raw(), { target: { value: base + "# synthetic draft\n" } });
+    svc.yaml = base + "# changed elsewhere\n";
+    reread();
+    await screen.findByText("The rules could not be saved.");
+    svc.nextGets.push(closing());
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await screen.findByRole("button", { name: "Try again" });
+    // The page shows the refusal; the draft is still held, so an unlock rereads keeping it, and another library answers.
+    svc.open = "lib-b";
+    reread();
+    await waitFor(() => expect(svc.reads).toHaveLength(4));
+    await settle();
+    expect(svc.reads).toEqual(["lib-a", "lib-a", "lib-a", "lib-a"]);
+    expect(route.refused).toHaveBeenCalledOnce();
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
   });
 });
 
