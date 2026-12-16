@@ -223,6 +223,32 @@ describe("N5: a search of several words in a project of 5,000 annotated sources 
 });
 
 describe("R161 (b): annotation indexing at the R74 cap has a bounded cost", () => {
+  it("measure() counts the calling thread's CPU time, not that of other threads in the process", async () => {
+    // Another worker thread burns CPU for the whole time while the calling thread sleeps (blocked, not computing) for
+    // 300 ms. A process-wide CPU count would report about 300 ms or more; the calling thread's own is near zero.
+    const stop = new Int32Array(new SharedArrayBuffer(4));
+    const burner = new Worker(
+      `const { workerData } = require("node:worker_threads");
+       const stop = new Int32Array(workerData);
+       const { parentPort } = require("node:worker_threads");
+       parentPort.postMessage("up");
+       while (Atomics.load(stop, 0) === 0) { /* burn */ }`,
+      { eval: true, workerData: stop.buffer },
+    );
+    await new Promise((r) => burner.once("message", r));
+    try {
+      const sleeper = new Int32Array(new SharedArrayBuffer(4));
+      const m = await measure(() => {
+        Atomics.wait(sleeper, 0, 0, 300);
+      });
+      expect(m.ms).toBeGreaterThanOrEqual(250);
+      expect(m.cpuMs).toBeLessThan(100);
+    } finally {
+      Atomics.store(stop, 0, 1);
+      await burner.terminate();
+    }
+  }, 30_000);
+
   for (const cjk of [true, false]) {
     for (const prot of [false, true]) {
       const label = `${cjk ? "CJK" : "Latin"}, ${prot ? "encrypted (in memory)" : "plain"}`;
