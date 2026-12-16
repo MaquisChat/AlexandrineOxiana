@@ -5060,3 +5060,19 @@ FR-903 (clear what a replaced library left behind, and send a legal basis only w
 **Every agent stopped at a usage limit.** All running agents ended with nothing lost on the remote. Work kept only in local checkouts: the worker conversion module of T2 (uncommitted), the library's completeness function (five local commits), and no change in the two library-switch repair checkouts. The owner changed the session's model and asked to resume. Scheduled development stays disabled.
 
 Next ruling R1090. Next list number FR-911.
+
+## R1090 — T2 and FR-842 are verified and pushed, the service half of the library check passes review, and the screen half is under review (16 December 2026 UTC)
+
+**T2 is joined and verified.** `held/p2-picture-comment-normalizer` at `d158c82e` holds the fixtures, the worker's conversion of the tool's comments file and the library's completeness function. Each half was reviewed by two adversarial reviewers with planted faults, repaired by a fresh fixer and approved on a second look by the same reviewers. Completeness is `uncertain` when the saved and left-out comments exceed the reported total. Capture stays off; no downloader ran.
+
+**FR-842 is built and verified (owner decision 40).** `held/transcript-edit-after-destroy` at `7b2c651f`: a kept transcript can be edited after its recording is destroyed; the new version then names the kept transcript as its parent. The store still refuses anything made from a destroyed file (R92 I4). It passed the same full process.
+
+**The full verification ran alone** on both branches joined from `e8beedbf`. Install, typecheck, scripts, the non-root tests, both style checks, the screen build and every Chromium browser test passed. Each failure had a cause in this container, not in the code: the container has no WebKit browser (123 browser tests, all WebKit), the speech model could not be downloaded (6 worker tests), the OCR tool is not installed (1 worker test), and one timing test passed when rerun alone. GitHub's run on the pushed branches is the check on those parts.
+
+**The service half of the library check (R1088) passes review.** `wip/switch-service` at `f2ef8148`: two adversarial reviewers planted 39 faults and caught 32; their two Important findings were fixed, and both approved on a second look. It stays local until the screen half joins it.
+
+**The screen half is built and under review.** `wip/switch-screen` at `87ab2732` adds no on-screen word. Two adversarial reviewers are checking it. The halves will be joined on a held branch from `135ddd94` and verified alone, including the browser tests.
+
+**Coordinator calls.** A false parent found in the FR-842 review is listed as FR-911 and not repaired. A source is reached through one project only, so the FR-842 parent rule needs no cross-project check. In the design paper of FR-845 (default legal basis for added files), the closing sentence goes to the owner for wording, and its task takes the full process. In the plan for earlier comments (decision 41 b), the coordinator's own open questions take the first option. The four design papers (decisions 38 b, 39 and 41 b, and FR-845) were reviewed and revised; their owner questions wait for the owner.
+
+Next ruling R1091. Next list number FR-912.

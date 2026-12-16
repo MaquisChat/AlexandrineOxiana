@@ -1153,3 +1153,7 @@ Reported 15 December 2026 UTC (R1080), on external-drive preview `02169e8d`. Lin
 ### FR-910 — An isolated Governance test displayed OriginalSocial instead of Social
 
 Reported 15 December 2026 UTC (R1080) at `01754958`. The `GovernanceSettings.test.tsx` case “edits the two defaults with separate reasons” expected “Social” in the social-media legal basis prompt and received “OriginalSocial”. The file passed 116 of 117 tests on the first run and all 117 on the immediate isolated rerun at the same revision. The cause remains unknown. Trace it if it recurs. [CI #511](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49458981618)
+
+### FR-911 — A transcript saved without naming a version takes the first live recording as its parent
+
+Reported 16 December 2026 UTC (R1090) during the review of FR-842 at `7b2c651f`. When a transcript is saved without naming the version it was made from, the library records the first recording of the source that is not destroyed as its parent, even if the transcript was not made from it. The history then shows a false origin. Test L17 on `held/transcript-edit-after-destroy` pins today's behaviour. Not repaired; listed by the coordinator's decision.
