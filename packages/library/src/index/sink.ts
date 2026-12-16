@@ -1,5 +1,6 @@
 /** The IndexSink over the index, and loading an unlocked encrypted project into memory (R30). */
 import { AsyncLocalStorage } from "node:async_hooks";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import type { KeyRing } from "../crypto/keys.js";
@@ -111,23 +112,26 @@ function writeStamps(db: IndexDb, stamps: Stamps): void {
   setMeta(db, "lastChangeId", newestChangeId(stamps) ?? "");
 }
 
-/** Updates the stamp of one project (reads only that project's change log). */
-async function recordProjectStamp(handle: IndexHandle, root: string, keyRing: KeyRing, rel: string, data: ProjectJson): Promise<void> {
+/**
+ * Updates the stamp of one project (reads only that project's change log). FR-913: an index with no stamps recorded
+ * vouches for no project unless its library had no project folder when the sink began (`beganEmpty`: a new library's
+ * index then holds all there is); it then records this project's stamp alone.
+ */
+async function recordProjectStamp(handle: IndexHandle, root: string, keyRing: KeyRing, rel: string, data: ProjectJson, beganEmpty: boolean): Promise<void> {
   const stamp = await stampFor(root, rel, data, keyRing);
-  const merged = await handle.withLiveDb((db) => {
+  await handle.withLiveDb((db) => {
     const prev = getMeta(db, "projectStamps");
-    if (!prev) return false;
-    const stamps = JSON.parse(prev) as Stamps;
-    stamps[data.project.id] = stamp;
-    writeStamps(db, stamps);
-    return true;
+    if (!prev && !beganEmpty) return; // never stamped: stale until a rebuild records every project
+    writeStamps(db, { ...(prev ? (JSON.parse(prev) as Stamps) : {}), [data.project.id]: stamp });
   });
-  if (!merged) {
-    const all = await computeStamps(root, keyRing);
-    await handle.withLiveDb((db) => {
-      const prev = getMeta(db, "projectStamps");
-      writeStamps(db, { ...all, ...(prev ? JSON.parse(prev) as Stamps : {}), [data.project.id]: stamp });
-    });
+}
+
+/** FR-913: no folder in `Projects/` that could be a project (dot names and plain files are not, R778 M5). */
+function noProjectFolder(root: string): boolean {
+  try {
+    return fs.readdirSync(join(root, "Projects"), { withFileTypes: true }).every((d) => d.name.startsWith(".") || d.isFile());
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
   }
 }
 
@@ -201,6 +205,8 @@ export function createIndexSink(
     if (!data) return { prot: true, rel, data, k: undefined };
     return { prot: data.project.encryption.enabled, rel, data, k: projectKey(data, ctx.keyRing) };
   }
+  /** FR-913: whether the library had no project folder when this sink began (read now, before any write can make one). */
+  const beganEmpty = ctx ? noProjectFolder(ctx.root) : false;
   /** FR-897: set while a governed change's index hooks run through its view (`forChange`). */
   const inChange = new AsyncLocalStorage<{ projectId: string }>();
   async function stamp(i: { rel?: string | undefined; data?: ProjectJson | undefined }) {
@@ -209,7 +215,7 @@ export function createIndexSink(
     if (inChange.getStore()) return;
     // FR-897: a write the sink cannot place in a project vouches for no project's stamp.
     if (!i.rel || !i.data) return;
-    await recordProjectStamp(handle, ctx.root, ctx.keyRing, i.rel, i.data);
+    await recordProjectStamp(handle, ctx.root, ctx.keyRing, i.rel, i.data, beganEmpty);
   }
   async function counted(work: () => Promise<void>) {
     handle.beginWrite();
