@@ -732,3 +732,89 @@ describe("FR-919: “Try again” after a refusal naming another library, once t
     expect(svc.mostLibrariesOut).toBe(1);
   });
 });
+
+/**
+ * The one red browser test of the full verification at `9aa85534` (scenario 9's set-up, `allowCapture` in
+ * `e2e/capture.spec.ts`). The page shows the rules, every control offered, before it has confirmed its library; a moment
+ * later it confirms it and reads the rules again naming it (R1088). A person's action on a control offered as the page
+ * opens is not lost or undone by that. In Chromium, a click that came as the controls were turned off for that read
+ * reached a box that was off: no reason was asked for, and the click still "succeeded". A focused field turned off is
+ * left the same way, and what was typed in it is dropped.
+ */
+describe("a person acting as the page opens, while it confirms its library", () => {
+  const reasonDialog = () => screen.queryByRole("dialog", { name: "Record a reason" });
+
+  /** The rules are shown before the library is confirmed (the opening read of the libraries waits); a later rules read is held. */
+  async function shownUnconfirmed() {
+    const opening = gate();
+    const reread = gate();
+    const page = openPage({ libraries: { 1: { wait: opening.promise } } });
+    await screen.findByRole("region", { name: "Capture methods" });
+    page.svc.gets_gate = reread.promise;
+    return { ...page, opening, reread };
+  }
+
+  /** The page confirms its library: the opening read of the libraries answers lib-a, and the projects are read again. */
+  async function confirm(o: { svc: { projectReads: number }; opening: { release: () => void } }) {
+    o.opening.release();
+    await waitFor(() => expect(o.svc.projectReads).toBe(2));
+    await settle();
+  }
+
+  /** Records a reason in the open dialog. */
+  function record() {
+    const dialog = within(screen.getByRole("dialog", { name: "Record a reason" }));
+    fireEvent.change(dialog.getByRole("textbox", { name: "Reason" }), { target: { value: "Synthetic reason" } });
+    fireEvent.change(dialog.getByRole("textbox", { name: "Approved by" }), { target: { value: "Synthetic approver" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Record reason" }));
+  }
+
+  it("a click on a loosening control offered as the page opens, made as the page confirms its library, asks for its reason; the ticked box and the reason are saved, naming the library", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      const browserCapture = () => within(screen.getByRole("region", { name: "Capture methods" })).getByRole<HTMLInputElement>("checkbox", { name: /^Browser capture/ });
+      expect(browserCapture().disabled).toBe(false);
+      await confirm(page);
+      fireEvent.click(browserCapture());
+      expect(reasonDialog(), "the click asked for a reason").not.toBeNull();
+      // The page's own read ends while the dialog is open: the dialog stays.
+      page.reread.release();
+      await settle();
+      expect(reasonDialog(), "the dialog is still open").not.toBeNull();
+      record();
+      expect(browserCapture().checked).toBe(true);
+      await waitFor(() => expect(save().disabled).toBe(false));
+      fireEvent.click(save());
+      await screen.findByText("Saved.");
+      expect(page.svc.puts).toHaveLength(1);
+      expect(page.svc.puts[0]).toMatchObject({ libraryId: "lib-a", reason: "Synthetic reason (Synthetic approver)" });
+      expect(String(page.svc.puts[0]!.yaml)).toContain("browser_capture");
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("a list typed as the page opens, its field left as the page confirms its library, asks for its reason; what was typed is saved", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      const formats = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Formats" });
+      fireEvent.change(formats(), { target: { value: "Synthetic format" } });
+      await confirm(page);
+      fireEvent.blur(formats());
+      expect(reasonDialog(), "leaving the field asked for a reason").not.toBeNull();
+      page.reread.release();
+      await settle();
+      record();
+      await waitFor(() => expect(save().disabled).toBe(false));
+      fireEvent.click(save());
+      await screen.findByText("Saved.");
+      expect(page.svc.puts).toHaveLength(1);
+      expect(page.svc.puts[0]).toMatchObject({ libraryId: "lib-a", reason: "Synthetic reason (Synthetic approver)" });
+      expect(String(page.svc.puts[0]!.yaml)).toContain("Synthetic format");
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+});
