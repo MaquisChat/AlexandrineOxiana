@@ -761,6 +761,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     if (replacement) {
       // Answers to requests sent for the library that went are dropped, as after a lock (projectGuard).
       lockGeneration.current++;
+      // FR-914: and a refusal of a capture started there no longer opens the legal-basis field, as after a lock.
+      startedHere.current.clear();
       clearDraft();
     }
     setLoadError(null);
