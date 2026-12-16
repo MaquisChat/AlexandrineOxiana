@@ -171,7 +171,7 @@ describe("FR-842: a kept transcript can be edited after its recording was destro
       const v = await edit(p, sf.source.id, M.id, format);
       expect(v.derivation, format).toMatchObject({ parents: [M.id], operation: "human-edit", provider: "researcher", params: { basedOn: M.id } });
       expect(v.derivation?.parents, format).toEqual([M.id]);
-      expect(JSON.stringify({ parents: v.derivation?.parents, params: v.derivation?.params }), format).not.toContain(rec[0]!.id);
+      expect(JSON.stringify(v), format).not.toContain(rec[0]!.id);
       const read = await readTranscript(kit.repo, p.id, sf.source.id, v.id);
       expect(read.origin, format).toBe("human-edit");
       expect(read.text, format).toContain(MARK);
