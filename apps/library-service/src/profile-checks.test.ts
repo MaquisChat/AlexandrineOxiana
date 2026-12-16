@@ -79,6 +79,8 @@ let state: ServiceState;
 let holder: ProfileChecks;
 let mode: string;
 let runCount: number;
+/** What the holder handed to the service's background work (`state.track`), kept until it settles, as the real one does. */
+let tracked: Set<Promise<unknown>>;
 
 const repo = {
   listProjects: () => projects.map((id) => ({ id })),
@@ -172,6 +174,7 @@ beforeEach(() => {
   transcribeSwitch = false;
   mode = "read-write";
   runCount = 0;
+  tracked = new Set();
   session = {
     get lib() {
       return { mode, root: "/x", id: "lib" };
@@ -199,6 +202,11 @@ beforeEach(() => {
     },
     captureStopping: () => undefined,
     publishState: vi.fn(),
+    track: (p: Promise<unknown>) => {
+      const t = p.catch(() => undefined);
+      tracked.add(t);
+      void t.finally(() => tracked.delete(t));
+    },
   } as unknown as ServiceState;
   holder = new ProfileChecks(deps);
 });
@@ -404,6 +412,43 @@ describe("a started check", () => {
     // Not again before its interval.
     await minutes(60);
     expect(doorCalls).toHaveLength(1);
+  });
+
+  it("CI #545: from its end told until its outcome is written and the guard freed, recording it is the service's background work", async () => {
+    let write!: () => void;
+    const writing = new Promise<void>((r) => (write = r));
+    holder = new ProfileChecks({ ...deps, recordScheduleOutcome: async (...a) => (await writing, deps.recordScheduleOutcome(...a)) });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    expect(tracked.size).toBe(0);
+    doorCalls[0]!.end({ state: "finished" });
+    await advance(0);
+    expect(outcomes()).toEqual([]);
+    expect(holder.running("p1", "s1")).toBe(true);
+    expect(tracked.size).toBe(1);
+    write();
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+    expect(holder.running("p1", "s1")).toBe(false);
+    expect(tracked.size).toBe(0);
+  });
+
+  it("CI #545: a run refused at its own start (its end told, then the door throws) leaves nothing tracked unsettled", async () => {
+    holder = new ProfileChecks({
+      ...deps,
+      startProfileRun: async (_st, _s, _pid, _url, _opts, how) => {
+        how?.beforeStart?.();
+        how?.onEnd?.({ runId: "run-1", state: undefined, cut: false, errorCode: "POLICY_DENIED", reason: "Protocol expired on 2026-12-01" });
+        throw new PolicyDeniedError("Protocol expired on 2026-12-01", { action: "capture" } as never);
+      },
+    });
+    begin();
+    await expect(holder.checkNow(state, session, "p1", "s1")).rejects.toBeInstanceOf(PolicyDeniedError);
+    await advance(0);
+    expect(outcomes()).toEqual([{ kind: "refused", at: expect.any(String), reason: "Protocol expired on 2026-12-01" }]);
+    expect(holder.memory().going).toBe(0);
+    expect(tracked.size).toBe(0);
   });
 
   it("how a run ends: paused, stopped, failed with a code, refused by the rules during the run", async () => {
