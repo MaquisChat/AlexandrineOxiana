@@ -4,9 +4,11 @@
 |---|---|---|
 | docs/PLAN.md | Working plan for finishing Phase 1: next tasks and their status | current |
 | docs/handoff/LEDGER-INDEX.md | One line per ruling; a lookup for LEDGER.md | current |
-| docs/handoff/HANDOVER-2026-12-09.md | The hand-over of 9 December 2026: entry point for the next coordinating agent | current |
-| docs/handoff/HANDOVER-PROMPT-2026-12-09.md | The first message the owner gives the next agent | current |
-| docs/handoff/HANDOFF.md | The long history before that hand-over | history |
+| [docs/handoff/HANDOVER-2026-12-15.md](HANDOVER-2026-12-15.md) | Current project state and next steps for the coordinating agent | current |
+| [docs/handoff/HANDOVER-PROMPT-2026-12-15.md](HANDOVER-PROMPT-2026-12-15.md) | First message for a new coordinating session | current |
+| [docs/handoff/HANDOVER-2026-12-09.md](HANDOVER-2026-12-09.md) | Historical handover from 9 December 2026 | history |
+| [docs/handoff/HANDOVER-PROMPT-2026-12-09.md](HANDOVER-PROMPT-2026-12-09.md) | Historical prompt from 9 December 2026 | history |
+| docs/handoff/HANDOFF.md | Earlier project checkpoints and development history | history |
 | docs/handoff/SPEC.md | Consolidated spec: approved design plus post-approval decisions | current |
 | docs/handoff/DECISIONS.md | Summary of key decisions | current |
 | docs/handoff/LEDGER.md | Full binding ruling log R1–R119 and per-task history | current |

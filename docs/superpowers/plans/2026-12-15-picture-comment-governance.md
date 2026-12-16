@@ -6,6 +6,10 @@
 - T1 covers parsing, the offline policy decision and the Governance setting. Use approved CM1, revised CM2 and CM3 in Governance. Reuse existing approved form, dialog and error wording. Any additional screen words need owner review before implementation under R1029. Leave Capture wording, counts, stories, saved comments and search outside this change. [Design, comments T1](../specs/2026-12-03-instagram-stories-comments-design.md#9-size-1) · [R1029](../../handoff/LEDGER.md#r1029--begin-the-approved-scheduled-check-screens-0627-utc-10-december-2026)
 - Base the implementation on `5a442a74`. R1078's synthetic `packages/library/src/index/comments-load.test.ts` tests downstream linking, encrypted storage, search privacy and lock behavior. T1 uses offline fixtures and leaves picture-post comment collection disabled. [R1078](../../handoff/LEDGER.md#r1078--phase-2-picture-comment-checks-and-browser-offer-rehearsals-15-december-2026-utc)
 
+## R1085 checkpoint — 16 December 2026 UTC
+
+CI #515 completed successfully on `e8beedbf4e4d6d847b8591e545772b0f713b9820`. The `desktop-scope`, `test (3.13)` and `desktop` jobs passed. The `worker-bundle` job was skipped. Start T2 offline and verify the unobserved library switch with synthetic data before any live work. Picture-post comment capture stays off. [CI #515](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49568234806) · [R1085](../../handoff/LEDGER.md#r1085--owner-requested-handover-and-picture-comment-ci-completion-16-december-2026-utc)
+
 ## R1084 checkpoint — 15 December 2026 UTC
 
 Reviewed offline T1d is pushed and verified at `e8beedbf4e4d6d847b8591e545772b0f713b9820` on `held/p2-picture-comment-governance`, based on `e9693f64`. The Governance setting uses approved CM1, revised CM2 and CM3 and is available on the development branch. CI #515 passed its scope check and is in progress. Picture-post comment capture stays off. No live data was used and no build or release was made. [CI #515](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49568234806) · [R1084](../../handoff/LEDGER.md#r1084--owner-resumption-and-picture-comment-governance-verification-15-december-2026-utc)

@@ -4943,3 +4943,13 @@ Both reviewers closed all findings. All 457 focused tests passed on the final co
 Start T2 with offline tests for a normalizer using invented parent comments and replies with string IDs. Exercise the existing saved-comments reader and distinguish verified counts from uncertain counts. The owner chose Instaloader with replies, superseding the earlier yt-dlp plan. Use synthetic fixtures without a live connection or private data.
 
 Build 30 Checks A and B, the 48-second transcript issue, the original FR-908 incident and physical Mac verification remain open. R898 holds publication of the Stage 3 checks and R915 gates numbered builds. FR-900, FR-903, private web priority and connected use, the Stage 2 D(b) label and revised N19 await owner decisions. Release and `main` still require owner approval. Next ruling R1085. Next list number FR-911.
+
+## R1085 — Owner-requested handover and picture-comment CI completion (16 December 2026 UTC)
+
+The owner requested the handover on 15 December 2026 at 11:40 pm US Central. Keep the scheduled development action disabled. The documentation checkpoint began at `d4d3cf7c` on `work` and involved no code change or new build. [Current handover](HANDOVER-2026-12-15.md) · [Current prompt](HANDOVER-PROMPT-2026-12-15.md)
+
+CI #515 completed successfully on `e8beedbf4e4d6d847b8591e545772b0f713b9820` on `held/p2-picture-comment-governance`. The `desktop-scope`, `test (3.13)` and `desktop` jobs passed. The `worker-bundle` job was skipped. Picture-post comment capture stays off. [CI #515](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49568234806)
+
+Start T2 offline. Test the normalizer with invented parent comments and replies with string IDs, exercise the existing saved-comments reader, and distinguish verified counts from uncertain counts. Synthetic verification of an unobserved library switch before Governance request entry can proceed alongside T2 and is due before any live work. R1084 records the remaining owner decisions and holds.
+
+Next ruling R1086. Next list number FR-911.

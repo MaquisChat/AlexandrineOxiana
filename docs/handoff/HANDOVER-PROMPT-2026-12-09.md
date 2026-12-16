@@ -1,5 +1,7 @@
 # The prompt for the next coordinating agent (9 December 2026)
 
+**Historical prompt.** Start a new session with [the 15 December prompt](HANDOVER-PROMPT-2026-12-15.md).
+
 Paste the text between the two lines as the first message of the new session. The session must be opened on the repository `MaquisChat/AlexandrineOxiana` (its current name on GitHub).
 
 ---

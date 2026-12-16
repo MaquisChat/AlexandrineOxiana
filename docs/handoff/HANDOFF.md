@@ -1,6 +1,6 @@
-# HANDOFF — read this first
+# HANDOFF — project history
 
-**NEWEST (9 December 2026): read `docs/handoff/HANDOVER-2026-12-09.md` FIRST.** It is the hand-over to the next coordinating agent (state, the owner's rules, the next steps in order) and stands in place of this file's "current state"; this file is the long history. The prompt the owner gives the next agent is `docs/handoff/HANDOVER-PROMPT-2026-12-09.md`.
+This file records earlier project checkpoints. The current handover covers the project state, the owner's rules and where to resume. Use the current prompt for a new coordinating session. [15 December handover](HANDOVER-2026-12-15.md) · [15 December prompt](HANDOVER-PROMPT-2026-12-15.md)
 
 *Updated 2026-11-11 by the next coordinator. The open-task list below is superseded by `docs/PLAN.md`. Corrections made to this file are listed in `docs/PLAN.md` section 12 and in the git history.*
 

@@ -10,7 +10,7 @@
   5. Dispatches a **reviewer** subagent (opus). Reviewers run adversarial probes in scratch files, delete them afterwards, and report findings as Critical, Important or Minor with file:line and a failing input.
   6. Turns the findings into a ruling, sends a fix round back to the same implementer (via SendMessage), then has the same reviewer re-review.
 - **Fix rounds.** Up to three rounds with the same implementer; rounds four and five go to a fresh implementer on a more capable tier. Then the controller adjudicates what is left and records it in the ledger. Small final rounds may be verified by the controller running the targeted tests itself.
-- **Parallel work.** Independent tasks run in isolated git worktrees (`.claude/worktrees/agent-*`, excluded locally via `.git/info/exclude`) on branches `claude/eager-sagan-ndp8ku-tNN`. The controller merges each branch after its review is clean, using `--no-ff`, regenerating `pnpm-lock.yaml` with `pnpm install --no-frozen-lockfile`.
+- **Parallel work.** Run independent tasks in isolated git worktrees from the [verified development base](HANDOVER-2026-12-15.md#where-to-resume) under R1062. The original `claude/eager-sagan-ndp8ku-tNN` branches are frozen. The controller merges each branch after its review is clean, using `--no-ff`, regenerating `pnpm-lock.yaml` with `pnpm install --no-frozen-lockfile`.
 - **Integration.** After a merge, an integration step adds the service-side gaps that the UI tasks found (R111, R118).
 
 ## Two weights of process (the owner's instruction of 3 December 2026; Ruling R825)
@@ -39,7 +39,7 @@
     ```
     That is, the trailers of the session making the commit; never copy a previous session's link.
   - Apart from those trailers, never put a model identifier in code, commit messages or docs.
-- **Branches.** Develop on the session's working branch (currently `claude/amanuensis-handoff-0x6u5m`). `main` is the approved state and changes only with the owner's approval; the `claude/eager-sagan-ndp8ku*` branches are frozen. Never open a PR unless asked.
+- **Branches.** Keep project records on `work`. Start code in isolated worktrees from the verified base the coordinator confirms for each task. `main` is the approved state and changes only with the owner's approval. The `claude/eager-sagan-ndp8ku*` branches are frozen. Never open a PR unless asked. [Current handover and development bases](HANDOVER-2026-12-15.md#where-to-resume)
 - **After each task.** Push the working branch after every completed task, and update the status table in `docs/PLAN.md` section 8 in the same commit or the next.
 - **UI.**
   - Theme tokens only (`lint:css`, `lint:colours`).

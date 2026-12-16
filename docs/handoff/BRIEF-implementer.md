@@ -11,7 +11,7 @@ Alexandrine Oxiana is a local-first research workbench for social scientists, a 
 The work is done task by task: an implementer (you) in an isolated git worktree, then an adversarial reviewer who probes, then fix rounds, then the coordinator merges.
 
 ## First
-1. You are in your own git worktree. Run `git merge --ff-only claude/amanuensis-handoff-0x6u5m` (the local working branch; your worktree starts from an older commit). If it cannot fast-forward, stop and report.
+1. Check the branch, `HEAD` and local changes in your assigned worktree. Start new work from the base commit your coordinator confirms for the task. Preserve any local edits and commits. If the checkout differs from your dispatch, report its state before changing branches or merging.
 2. `pnpm install --frozen-lockfile`. Only if your task needs them: `pnpm fetch-csl` (citation styles), `pnpm setup:py` (the worker's Python environment), `pnpm --filter @ao/ui run build` (before end-to-end runs).
 
 ## Read
