@@ -5050,3 +5050,13 @@ The failing checks and the three reports are kept as files under [`docs/review/p
 Papers for owner decisions 39 and 41 (a) are written and under a fresh review. T2, FR-842, the remaining probes and the other papers are still in progress. The owner's six questions of R1087 are unanswered.
 
 Next ruling R1089. Next list number FR-911.
+
+## R1089 — The owner allows repairs that change no on-screen word, and work resumed after a usage stop (16 December 2026 UTC)
+
+**The owner allows repairs of listed faults that change no on-screen word.** The owner answered the standing question with "Allow no-word repairs". The coordinator may now repair a listed fault without a further choice from the owner when the repair adds, removes and changes no word on any screen. Repairs that touch data loss, privacy, encryption, keys, the lock, the audit log or policy still take the full process with two adversarial reviewers. A repair that needs a new word, or that depends on a choice the owner has not made, still waits for the owner. This relaxes R1029 for such repairs only.
+
+FR-903 (clear what a replaced library left behind, and send a legal basis only while it is shown), FR-896 and FR-897 can be repaired under this permission once their designs are checked. FR-900 still waits: its kept checks assume a choice about showing the new version by itself.
+
+**Every agent stopped at a usage limit.** All running agents ended with nothing lost on the remote. Work kept only in local checkouts: the worker conversion module of T2 (uncommitted), the library's completeness function (five local commits), and no change in the two library-switch repair checkouts. The owner changed the session's model and asked to resume. Scheduled development stays disabled.
+
+Next ruling R1090. Next list number FR-911.
