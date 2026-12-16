@@ -640,6 +640,172 @@ describe("R1088: a refused read of the rules with the same library open offers �
   });
 });
 
+/**
+ * FR-919 (the owner's decision of 16 December 2026, R1096) with FR-920: after a read refused as another library's, the
+ * route reads once which library is open and tells the screen how that read ended. Ended with no library change (the
+ * same library found open, or the read failed), the page offers "Try again" beside "The rules could not be loaded.", as
+ * after a plain refusal with the same library open (R1094). While that read is out, or when it found another library or
+ * none, no "Try again". Here the route is a mock: its read is held until the test ends it.
+ */
+describe("FR-919: “Try again” once the route's read of the libraries ends with no library change", () => {
+  const loadFailed = "The rules could not be loaded.";
+  const unreachable = "The library service could not be reached.";
+  const tryAgain = () => screen.queryAllByRole("button", { name: "Try again" });
+  const alerts = () => screen.queryAllByRole("alert").map((a) => a.textContent);
+  const heading = () => screen.getByRole("heading", { level: 1, name: "Governance" });
+  /** The route's read of the libraries, held until `end` (true: it ended with no library change). One read answers every refusal made while it is out. */
+  function routeRead() {
+    const waiting: Array<(unchanged: boolean) => void> = [];
+    route.refused = vi.fn(() => new Promise<boolean>((resolve) => waiting.push(resolve)));
+    return { end: (unchanged: boolean) => waiting.splice(0).forEach((resolve) => resolve(unchanged)) };
+  }
+
+  it("a refused first read: the sentence alone while the route's read is out; ended with the same library open, one “Try again” beside it; pressed, one read naming the library, and the rules are shown", async () => {
+    const svc = serve({ open: "lib-b" });
+    route.library = "lib-a";
+    const read = routeRead();
+    render(settings());
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    await settle();
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
+    expect(route.refused).toHaveBeenCalledOnce();
+    svc.open = "lib-a";
+    read.end(true);
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(1);
+    // Nobody pressed: nothing is read again.
+    await settle();
+    expect(svc.reads).toEqual(["lib-a"]);
+    await userEvent.setup().click(tryAgain()[0]!);
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    await settle();
+    expect(svc.reads).toEqual(["lib-a", "lib-a"]);
+    expect(alerts()).toEqual([]);
+    expect(tryAgain()).toHaveLength(0);
+    expect(document.activeElement).toBe(heading());
+    expect(route.refused).toHaveBeenCalledOnce();
+  });
+
+  it("the route's read found another library, or none: no “Try again”, the sentence alone, nothing read again", async () => {
+    const svc = serve({ open: "lib-b" });
+    route.library = "lib-a";
+    const read = routeRead();
+    render(settings());
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    read.end(false);
+    await settle();
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
+    expect(svc.reads).toEqual(["lib-a"]);
+  });
+
+  it("the read “Try again” made is refused as another library's again: “Try again” is withdrawn until the route's next read ends with no change", async () => {
+    const svc = serve({ open: "lib-b" });
+    route.library = "lib-a";
+    const read = routeRead();
+    render(settings());
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    read.end(true);
+    await screen.findByRole("button", { name: "Try again" });
+    await userEvent.setup().click(tryAgain()[0]!);
+    await waitFor(() => expect(route.refused).toHaveBeenCalledTimes(2));
+    await settle();
+    expect(svc.reads).toEqual(["lib-a", "lib-a"]);
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
+    svc.open = "lib-a";
+    read.end(true);
+    await screen.findByRole("button", { name: "Try again" });
+    await userEvent.setup().click(tryAgain()[0]!);
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    await settle();
+    expect(svc.reads).toEqual(["lib-a", "lib-a", "lib-a"]);
+    expect(alerts()).toEqual([]);
+  });
+
+  it("a newer read of the rules out when the route's read ends: no “Try again” from the older refusal; the newer read's answer is shown", async () => {
+    const svc = serve({ open: "lib-b" });
+    route.library = "lib-a";
+    const read = routeRead();
+    const view = render(settings());
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    // The project is locked and unlocked: the rules are read again, and that read is held.
+    let answer!: () => void;
+    svc.nextGets.push(new Promise<void>((resolve) => (answer = resolve)));
+    svc.open = "lib-a";
+    view.rerender(settings({ locked: true }));
+    view.rerender(settings());
+    await waitFor(() => expect(svc.reads).toHaveLength(2));
+    read.end(true);
+    await settle();
+    expect(tryAgain()).toHaveLength(0);
+    answer();
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    await settle();
+    expect(tryAgain()).toHaveLength(0);
+    expect(alerts()).toEqual([]);
+    expect(svc.reads).toEqual(["lib-a", "lib-a"]);
+  });
+
+  it("FR-920: “Reload” got no answer, then the kept draft's reread is refused as another library's: the sentence becomes “The rules could not be loaded.”, and “Try again” comes back once the route's read ends with no change", async () => {
+    const svc = serve();
+    route.library = "lib-a";
+    const read = routeRead();
+    const { raw, reread } = await open();
+    fireEvent.change(raw(), { target: { value: base + "# synthetic draft\n" } });
+    const other = base + "# changed elsewhere\n";
+    svc.yaml = other;
+    reread();
+    await screen.findByText("The rules could not be saved.");
+    svc.nextGets.push(HttpResponse.error());
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([unreachable]);
+    // Another library opens; the draft is still held, so an unlock rereads keeping it, and that library answers.
+    svc.open = "lib-b";
+    reread();
+    await waitFor(() => expect(route.refused).toHaveBeenCalledOnce());
+    await settle();
+    expect(svc.reads).toEqual(["lib-a", "lib-a", "lib-a", "lib-a"]);
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
+    svc.open = "lib-a";
+    read.end(true);
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(1);
+    await userEvent.setup().click(tryAgain()[0]!);
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    await settle();
+    expect(svc.reads).toEqual(["lib-a", "lib-a", "lib-a", "lib-a", "lib-a"]);
+    expect(alerts()).toEqual([]);
+    expect(raw().value).toBe(other);
+    expect(document.activeElement).toBe(heading());
+  });
+
+  it("a reread keeping a draft refused as another library's with no error page shown: the recheck stays, with “Reload” and no “Try again”, when the route's read ends with no change", async () => {
+    const svc = serve();
+    route.library = "lib-a";
+    const read = routeRead();
+    const { raw, reread } = await open();
+    const draft = base + "# synthetic draft\n";
+    fireEvent.change(raw(), { target: { value: draft } });
+    svc.open = "lib-b";
+    reread();
+    expect(await screen.findByText("The rules could not be saved.")).toBeTruthy();
+    svc.open = "lib-a";
+    read.end(true);
+    await settle();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
+    expect(screen.queryByText(loadFailed)).toBeNull();
+    expect(tryAgain()).toHaveLength(0);
+    expect(raw().value).toBe(draft);
+    expect(svc.reads).toEqual(["lib-a", "lib-a"]);
+  });
+});
+
 describe("a decision refused for naming no library (case 7)", () => {
   it.each(["enable", "carry"])("never opens a reason dialog and is sent once, named (%s)", async (kind) => {
     const svc = serve(kind === "carry" ? { yaml: enabled, approved: true } : {});
