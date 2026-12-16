@@ -672,6 +672,34 @@ describe("FR-919: “Try again” after a refusal naming another library, once t
     expect(svc.mostLibrariesOut).toBe(1);
   });
 
+  it("the same, then the stream reports the third library and that new screen's read is refused as a fourth library's while the first read is still out: the recovery replaced while it waited makes no read; one read follows the fourth library; never two reads of the libraries out", async () => {
+    const third = gate();
+    const { svc, push, second, gets } = await switchedWhileOut({ wait: third.promise });
+    svc.open = "lib-d";
+    push({ open: true, libraryId: "lib-c", mode: "read-write" });
+    await waitFor(() => expect(svc.gets.slice(gets)).toEqual(["lib-b", "lib-c"]));
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    await settle();
+    expect(svc.libraryReads).toBe(2);
+    expect(tryAgain()).toHaveLength(0);
+    second.release();
+    await waitFor(() => expect(svc.libraryReads).toBe(3));
+    await settle();
+    // The recovery for the lib-c refusal, replaced while it waited, read nothing: one read out, the newest recovery's.
+    expect(svc.libraryReads).toBe(3);
+    expect(svc.mostLibrariesOut).toBe(1);
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
+    third.release();
+    await screen.findByRole("button", { name: "Save changes" });
+    await settle();
+    expect(svc.gets.slice(gets)).toEqual(["lib-b", "lib-c", "lib-d"]);
+    expect(alerts()).toEqual([]);
+    expect(tryAgain()).toHaveLength(0);
+    expect(svc.libraryReads).toBe(3);
+    expect(svc.mostLibrariesOut).toBe(1);
+  });
+
   it("the stream reports another library and then the first again while the read of the libraries is out, and the new screen's read naming the first is refused as a third library's: the page reads the libraries again and follows the third library", async () => {
     const second = gate();
     const { svc, push } = await confirmedOnA({ libraries: { 2: { wait: second.promise, id: "lib-a" } } });

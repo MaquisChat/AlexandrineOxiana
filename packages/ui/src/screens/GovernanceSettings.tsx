@@ -295,9 +295,9 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
         setLoadError((shown) => (shown === null ? null : loadFailed));
         // FR-919: the page's "Try again" again once the route's read leaves the library as it was, if this read is still
         // the screen's latest (a newer read, or leaving the screen, aborts `outer`). Never while that read is out. Never
-        // after it found another library or none: the promise then says false, and the route also drops this screen (no
-        // projects until they are read again), which aborts `outer`. `loadAgain` shows only on the error page, and each
-        // read that puts that page up sets it: after a draft's reread refused with no error page, it changes nothing.
+        // after it found another library or none: the promise then says false (and the route drops this screen until the
+        // projects are read again). `loadAgain` shows only on the error page, and each read that puts that page up sets
+        // it: after a draft's reread refused with no error page, it changes nothing.
         void routeRead?.then((unchanged) => unchanged && !outer.aborted && setLoadAgain(true));
       }
       if (draftBase) {
