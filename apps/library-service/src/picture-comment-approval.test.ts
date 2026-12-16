@@ -498,6 +498,21 @@ it("counts a library named only in the address of a save, or inside the decision
 
 const otherLibrary = { code: "LIBRARY_CLOSED", reason: "other-library" };
 
+it("takes a name of 64 characters as a well-formed name of another library", async () => {
+  const { id, repo, base, url } = await project();
+  const unchanged = await untouched(path, repo.getProject(id).folder);
+  const name = "y".repeat(64);
+  const read = await call("GET", `${url}?libraryId=${name}`);
+  const save = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable, libraryId: name });
+  noPrivateText(save.body);
+  expect(await repo.hasPictureCommentApproval(id)).toBe(false);
+  await unchanged();
+  for (const response of [read, save]) {
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toMatchObject(otherLibrary);
+  }
+});
+
 it("answers a save for another library as such before the open library's read-only refusal", async () => {
   const { folder, firstId, otherPath, sha256, url } = await twoLibraries("off", "off");
   expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
@@ -697,8 +712,11 @@ it("answers a named read or save between a close and the next open as no library
   const read = await call("GET", `${url}?libraryId=${libraryId}`);
   const save = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable, libraryId });
   const other = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable, libraryId: "synthetic-other-library" });
-  for (const response of [save, other]) noPrivateText(response.body);
-  for (const response of [read, save, other]) {
+  // Even a malformed name: with no library open there is nothing to compare it with.
+  const malformedRead = await call("GET", `${url}?libraryId=`);
+  const malformedSave = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable, libraryId: null });
+  for (const response of [save, other, malformedSave]) noPrivateText(response.body);
+  for (const response of [read, save, other, malformedRead, malformedSave]) {
     expect(response.statusCode, response.body).toBe(503);
     expect(response.json().error.code).toBe("LIBRARY_OFFLINE");
   }
