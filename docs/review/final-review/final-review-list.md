@@ -1157,3 +1157,23 @@ Reported 15 December 2026 UTC (R1080) at `01754958`. The `GovernanceSettings.tes
 ### FR-911 — A transcript saved without naming a version takes the first live recording as its parent
 
 Reported 16 December 2026 UTC (R1090) during the review of FR-842 at `7b2c651f`. When a transcript is saved without naming the version it was made from, the library records the first recording of the source that is not destroyed as its parent, even if the transcript was not made from it. The history then shows a false origin. Test L17 on `held/transcript-edit-after-destroy` pins today's behaviour. Not repaired; listed by the coordinator's decision.
+
+### FR-912 — A lock test runs for more than ten minutes
+
+Reported 16 December 2026 UTC (R1091). `repo/lock-mid-read.test.ts` runs for more than ten minutes and is stopped. This happens on today's code as well as on the repaired branches. Its cause is not yet known.
+
+### FR-913 — With the index file missing, one write can make a nearly empty index count as current
+
+Reported 16 December 2026 UTC (R1091). Found in the FR-897 review at `66f2d19d`. If the index file is gone, a single governed write records a stamp, and the nearly empty index then counts as current until the next rebuild.
+
+### FR-914 — A late refusal can reopen the legal-basis field in Capture
+
+Reported 16 December 2026 UTC (R1091). Found in the FR-903 review at `cf1ed7a1`. A refusal that arrives after the library is replaced can show the legal-basis field again for the new library.
+
+### FR-915 — A late Confirm can leave the acknowledgement dialog open
+
+Reported 16 December 2026 UTC (R1091). Found in the FR-903 review at `cf1ed7a1`. If the owner answers Confirm after the same project is locked, the acknowledgement dialog stays open. Accepted for now.
+
+### FR-916 — An outside change with an older id can be absorbed
+
+Reported 16 December 2026 UTC (R1091). Found in the FR-897 review at `66f2d19d`. An outside journal line whose id is older than the last one counted can be absorbed without the index being marked as behind.

@@ -5076,3 +5076,26 @@ Next ruling R1090. Next list number FR-911.
 **Coordinator calls.** A false parent found in the FR-842 review is listed as FR-911 and not repaired. A source is reached through one project only, so the FR-842 parent rule needs no cross-project check. In the design paper of FR-845 (default legal basis for added files), the closing sentence goes to the owner for wording, and its task takes the full process. In the plan for earlier comments (decision 41 b), the coordinator's own open questions take the first option. The four design papers (decisions 38 b, 39 and 41 b, and FR-845) were reviewed and revised; their owner questions wait for the owner.
 
 Next ruling R1091. Next list number FR-912.
+
+## R1091 — The library check is joined and verified, and FR-896, FR-903 and FR-897 are repaired and pushed (16 December 2026 UTC)
+
+**The library check of R1088 is joined and verified.** `held/library-switch-check` at `b7553cf6`, from `135ddd94`, joins the service half (`f2ef8148`) and the screen half (`453a5937`). The screen half adds no on-screen word. Two adversarial reviewers planted 38 faults in it and caught 32. A fresh fixer pinned their findings, and both approved on a second look. The screen now recovers by reading the library list only when a refusal says another library is open. A plain "library closed" refusal no longer triggers that read.
+
+**Three listed faults are repaired under R1089 and the full process.** Each had a plan, an adversarial critique, a build with tests first, two adversarial reviewers with planted faults, a fresh fixer and second looks by the same reviewers. All approve.
+- FR-896, `held/fr896-job-rows-after-swap` at `8137fce4`. After an index swap, the job rows of plain projects are rebuilt from their journals, and waiting jobs resume against the current index.
+- FR-903, `held/fr903-capture-draft-per-library` at `cf1ed7a1`. Capture clears its unsent draft when another library replaces the open one. The legal basis is sent only while its field is shown. Stale project rules are withdrawn when the same library is reopened.
+- FR-897, `held/fr897-outside-change-visible` at `66f2d19d`. The index stamp moves once per governed change and only from the value it expected. The deferred checkpoint always runs, so R868 1 still holds.
+
+**The full verification ran alone** on the four branches joined from `e8beedbf`. Install, typecheck, root tests, scripts, the non-root tests, both style checks, the screen build and all 144 Chromium browser tests passed. The failures came from the container, as in R1090:
+- 123 browser tests failed because there is no WebKit browser.
+- 6 worker tests failed because the speech model could not be downloaded.
+- 1 worker test failed because the OCR tool is not installed.
+
+The four branches are pushed and match the remote.
+
+**Coordinator calls.**
+- When the same library closes and comes back while Capture is open, the build keeps the unsent draft. This goes to the owner as a choice, with clearing it recommended.
+- Five findings are accepted for now and listed as FR-912 to FR-916.
+
+Next ruling R1092. Next list number FR-917.
+
