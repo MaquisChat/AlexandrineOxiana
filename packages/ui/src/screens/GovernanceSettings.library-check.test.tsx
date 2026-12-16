@@ -594,7 +594,7 @@ describe("R1088: a refused read of the rules with the same library open offers â
     await settle();
     expect(alerts()).toEqual([]);
     expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
-    expect(screen.queryByDisplayValue(draft)).toBeNull();
+    expect(screen.queryByLabelText<HTMLTextAreaElement>("governance.yaml")?.value).not.toBe(draft);
     expect(screen.getByText("Loading the project's rulesâ€¦")).toBeTruthy();
     expect(document.activeElement).toBe(heading());
     answer();
