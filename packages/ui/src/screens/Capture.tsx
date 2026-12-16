@@ -1182,15 +1182,25 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     setAckError(null);
     // FR-903: an answer that comes after another library (or a lock) is dropped: it ticks nothing for the later one.
     const current = projectGuard();
+    // FR-915: a dropped answer closes the dialog it was asked from (still open after a lock); a dialog opened since, for
+    // another library, stays.
+    const asked = ack;
+    const dropped = () => {
+      if (live.current) setAck((a) => (a === asked ? null : a));
+    };
     try {
       const list = await api.acknowledge(projectId);
-      if (!current()) return;
+      if (!current()) {
+        dropped();
+        return;
+      }
       setAcknowledged(list.includes("cookies"));
       if (ack?.from === "checkbox") setUseSession(true);
       else setNotice("Your acknowledgement is recorded. Capture again to start.");
       setAck(null);
     } catch (err) {
       if (current()) setAckError(plainError(err, "The acknowledgement could not be recorded."));
+      else dropped();
     } finally {
       ackRunning.current = false;
       if (live.current) setAckBusy(false);
