@@ -5,7 +5,7 @@
  * (`rebuild-interrupted.test.ts`) covers the time before an open's staleness check; these tests cover the time after
  * it, and the command-line tool, which makes no such check.
  */
-import { cp, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { newId, type Project, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
@@ -18,6 +18,7 @@ import { createLibrary, type Library } from "../library.js";
 import type { ProjectJson, Repo } from "../repo/index.js";
 import { createSourcesRefusing } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
+import * as changesModule from "./changes.js";
 import { stampFor, type ChangeStamps, type Stamp } from "./changes.js";
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndex, rebuildIndexIfNeeded, search, type IndexDb } from "./index.js";
 
@@ -128,6 +129,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const h of handles.splice(0)) {
     try {
       h.close();
@@ -332,18 +334,58 @@ describe("FR-897: what a governed change vouches for", () => {
     expect(search(app.h.db, { text: "anchor" }).total).toBe(1);
   });
 
-  it("an unreadable newest change-log entry neither fails nor undoes the change; the stamp stays where it was", async () => {
+  it("a stamp read that fails after the change neither fails nor undoes the change; the stamp stays where it was", async () => {
     const app = await openAsTheApp();
     const was = recorded(app.h)[pid];
-    // A folder where the newest month file would be: reading the project's stamp fails.
-    const blocker = join(folder, "changes", "2099-12.jsonl");
-    await mkdir(blocker);
+    // While the change reads its stamp after, the project's change-log folder is a file: reading the stamp fails. (An
+    // entry in that folder that is not a regular file, or cannot be read, no longer makes it fail (FR-916); and root
+    // lists every folder, so a folder's permissions would not make it fail here.)
+    const logs = join(folder, "changes");
+    const sink = app.sink as Sink & Required<Pick<Sink, "forChange">>;
+    const real = sink.forChange;
+    let after: ChangeStamps | undefined | "not read" = "not read";
+    vi.spyOn(sink, "forChange").mockImplementationOnce((p, s) => real.call(sink, p, async () => {
+      await rename(logs, `${logs}.aside`);
+      await writeFile(logs, "");
+      try {
+        return (after = await s());
+      } finally {
+        await rm(logs);
+        await rename(`${logs}.aside`, logs);
+      }
+    }));
     await edit(app.repo);
+    expect(after).toBeUndefined(); // read, and failed
     expect((await app.repo.getSource(pid, first)).source.publisher).toBe("Port");
     expect(app.repo.indexErrors).toEqual([]);
     expect(recorded(app.h)[pid]).toEqual(was);
-    await rmdir(blocker);
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  it("a stamp read that fails before the change neither fails nor undoes the change; the stamp stays where it was", async () => {
+    const app = await openAsTheApp();
+    const was = recorded(app.h)[pid];
+    // The change's own read of the stamp before its lines are written is the first one: it rejects once.
+    const read = vi.spyOn(changesModule, "stampFor").mockRejectedValueOnce(new Error("stamp read failed"));
+    await edit(app.repo);
+    expect(read).toHaveBeenCalledTimes(1); // the change's read before, which failed
+    expect((await app.repo.getSource(pid, first)).source.publisher).toBe("Port");
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(recorded(app.h)[pid]).toEqual(was);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  it("a folder named like the newest month file is not a change log: a governed edit vouches, the stamp moves to its own line and the index stays current", async () => {
+    const app = await openAsTheApp();
+    const was = recorded(app.h)[pid];
+    await mkdir(join(folder, "changes", "2099-12.jsonl"));
+    await edit(app.repo);
+    expect(app.repo.indexErrors).toEqual([]);
+    const lines = (await readFile(join(folder, "changes", "2026-11.jsonl"), "utf8")).split("\n").filter(Boolean);
+    const own = (JSON.parse(lines.at(-1)!) as { id: string }).id;
+    expect(recorded(app.h)[pid]).not.toEqual(was);
+    expect(recorded(app.h)[pid]).toEqual({ mode: "changes", id: own, lines: lines.length });
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
   });
 
   it("while stamps are held, a change with no index write leaves a running rebuild pass unmarked", async () => {

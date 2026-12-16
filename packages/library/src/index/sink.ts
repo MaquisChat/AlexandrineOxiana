@@ -1,5 +1,6 @@
 /** The IndexSink over the index, and loading an unlocked encrypted project into memory (R30). */
 import { AsyncLocalStorage } from "node:async_hooks";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import type { KeyRing } from "../crypto/keys.js";
@@ -111,32 +112,64 @@ function writeStamps(db: IndexDb, stamps: Stamps): void {
   setMeta(db, "lastChangeId", newestChangeId(stamps) ?? "");
 }
 
-/** Updates the stamp of one project (reads only that project's change log). */
-async function recordProjectStamp(handle: IndexHandle, root: string, keyRing: KeyRing, rel: string, data: ProjectJson): Promise<void> {
+/**
+ * FR-913: whether the index may record the stamp of `projectId`. An index with no stamps recorded vouches for no project
+ * (it stays stale until a rebuild records every project) unless its library had no project folder when the sink began
+ * (`beganEmpty`) and it holds no row of another project: a new library's index then holds all there is, and it records
+ * this project's stamp alone. A row of another project in an index with no stamps (one written before every project
+ * folder was removed by hand, say) is one no recorded stamp accounts for: only a rebuild may vouch for it.
+ */
+function mayStamp(db: IndexDb, projectId: string, beganEmpty: boolean): boolean {
+  return !!getMeta(db, "projectStamps") || (beganEmpty && !holdsAnotherProject(db, projectId));
+}
+
+/**
+ * FR-913: whether the index holds a row of a project other than `projectId`. Every row of a project in the index is in
+ * one of these tables or comes with a row in one of them: `projects` (every project the sink or a rebuild indexes, with
+ * its collections, tags and fieldwork rows), `sources` (every source, a locked or encrypted one as its manifest row, with
+ * its text, assets, hashes and memberships), and the two kinds of row written for a project alone, `review_items` (the
+ * sink's `indexReviewItem`) and `jobs` (the worker and the job journal; a job with no project belongs to none).
+ */
+function holdsAnotherProject(db: IndexDb, projectId: string): boolean {
+  return db.prepare(
+    `SELECT 1 FROM main.projects WHERE id <> @id
+     UNION ALL SELECT 1 FROM main.sources WHERE project_id <> @id
+     UNION ALL SELECT 1 FROM main.review_items WHERE project_id <> @id
+     UNION ALL SELECT 1 FROM main.jobs WHERE project_id <> @id
+     LIMIT 1`,
+  ).get({ id: projectId }) !== undefined;
+}
+
+/** Updates the stamp of one project (reads only that project's change log, and nothing when it may not be kept). */
+async function recordProjectStamp(handle: IndexHandle, root: string, keyRing: KeyRing, rel: string, data: ProjectJson, beganEmpty: boolean): Promise<void> {
+  const id = data.project.id;
+  if (!(await handle.withLiveDb((db) => mayStamp(db, id, beganEmpty)))) return;
   const stamp = await stampFor(root, rel, data, keyRing);
-  const merged = await handle.withLiveDb((db) => {
+  await handle.withLiveDb((db) => {
+    if (!mayStamp(db, id, beganEmpty)) return; // asked again: the index may have changed while the files were read
     const prev = getMeta(db, "projectStamps");
-    if (!prev) return false;
-    const stamps = JSON.parse(prev) as Stamps;
-    stamps[data.project.id] = stamp;
-    writeStamps(db, stamps);
-    return true;
+    writeStamps(db, { ...(prev ? (JSON.parse(prev) as Stamps) : {}), [id]: stamp });
   });
-  if (!merged) {
-    const all = await computeStamps(root, keyRing);
-    await handle.withLiveDb((db) => {
-      const prev = getMeta(db, "projectStamps");
-      writeStamps(db, { ...all, ...(prev ? JSON.parse(prev) as Stamps : {}), [data.project.id]: stamp });
-    });
+}
+
+/** FR-913: no folder in `Projects/` that could be a project (dot names and plain files are not, R778 M5). */
+function noProjectFolder(root: string): boolean {
+  try {
+    return fs.readdirSync(join(root, "Projects"), { withFileTypes: true }).every((d) => d.name.startsWith(".") || d.isFile());
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
   }
 }
 
 const sameStamp = (a: Stamp | undefined, b: Stamp | undefined) => JSON.stringify(a) === JSON.stringify(b); // as sameStamps in rebuild.ts
 
-/** FR-897: `after` when the change vouches for it (no line it did not write is newer than `before`). */
+/** FR-897, FR-916: `after` when the change vouches for it (every line the project's change logs gained is its own). */
 function vouched(s: ChangeStamps): Stamp | undefined {
-  if (sameStamp(s.after, s.before)) return s.after;
-  return s.after.mode === "changes" && s.own.has(s.after.id) ? s.after : undefined;
+  const { before, after } = s;
+  if (after.mode !== "changes" || before.mode !== "changes") return sameStamp(after, before) ? after : undefined;
+  // `own.size` is the count of the change's lines: `appendChanges` writes one line per change, and change ids are unique.
+  if (after.lines !== before.lines + s.own.size) return undefined;
+  return after.id === before.id || s.own.has(after.id) ? after : undefined;
 }
 
 /** Moves one project's recorded stamp from what the change read before it to what it read after, and never otherwise. */
@@ -201,6 +234,8 @@ export function createIndexSink(
     if (!data) return { prot: true, rel, data, k: undefined };
     return { prot: data.project.encryption.enabled, rel, data, k: projectKey(data, ctx.keyRing) };
   }
+  /** FR-913: whether the library had no project folder when this sink began (read now, before any write can make one). */
+  const beganEmpty = ctx ? noProjectFolder(ctx.root) : false;
   /** FR-897: set while a governed change's index hooks run through its view (`forChange`). */
   const inChange = new AsyncLocalStorage<{ projectId: string }>();
   async function stamp(i: { rel?: string | undefined; data?: ProjectJson | undefined }) {
@@ -209,7 +244,7 @@ export function createIndexSink(
     if (inChange.getStore()) return;
     // FR-897: a write the sink cannot place in a project vouches for no project's stamp.
     if (!i.rel || !i.data) return;
-    await recordProjectStamp(handle, ctx.root, ctx.keyRing, i.rel, i.data);
+    await recordProjectStamp(handle, ctx.root, ctx.keyRing, i.rel, i.data, beganEmpty);
   }
   async function counted(work: () => Promise<void>) {
     handle.beginWrite();
