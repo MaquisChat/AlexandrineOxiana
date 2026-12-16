@@ -16,7 +16,7 @@ import { projectDataKey } from "../repo/repo.js";
 import { cancelPendingJob, WorkerClient, WorkerUnavailableError, type WorkerJob } from "../worker-client.js";
 import { stubWorker, type StubWorker } from "../worker-testing.js";
 import { getMeta, IndexHandle } from "./db.js";
-import { isIndexStale, rebuildIndexIfNeeded } from "./rebuild.js";
+import { isIndexStale, rebuildIndex, rebuildIndexIfNeeded } from "./rebuild.js";
 import { createIndexSink } from "./sink.js";
 
 let kit: Kit;
@@ -289,5 +289,64 @@ describe("FR-896: the connection a resumption of pending jobs begins with", () =
     expect(openAtListing).toBe(true);
     expect(await resumed).toBe("resumed");
     expect(await inJournal(id)).toBe("done");
+  });
+});
+
+describe("FR-896: the refresh after the swap", () => {
+  it("a job run while the index is closed for a swap that then fails: the reopened index's row says what the journal says", async () => {
+    const c = client(await worker());
+    let id = "";
+    await expect(rebuildIndex(handle, kit.ring, kit.lib, undefined, {
+      afterClose: async () => {
+        id = (await c.submit(project.id, job("failed"))).id;
+        throw new Error("simulated rename failure");
+      },
+    })).rejects.toThrow("simulated rename failure");
+    expect(await inJournal(id)).toBe("done");
+    expect(inIndex(id)).toBe("done");
+  });
+
+  // Rules out counting the client's row writes as index writes: each job step during a pass would then cost a pass.
+  it("a job run between the walk and the swap costs no further pass", async () => {
+    const c = client(await worker());
+    let passes = 0;
+    let id = "";
+    await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: {
+        beforeRename: async () => {
+          passes++;
+          if (passes === 1) id = (await c.submit(project.id, job("counted"))).id;
+        },
+      },
+    });
+    expect(await inJournal(id)).toBe("done");
+    expect(passes).toBe(1);
+    expect(getMeta(handle.db, "needsRebuild")).toBeUndefined();
+    expect(await isIndexStale(kit.lib.root, handle.db, kit.ring)).toBe(false);
+  });
+
+  // A smoke test: the job races the refresh with no seam between them, so it does not pin their order.
+  it("a job run as the pass refreshes its rows after the swap: the row ends as the journal", async () => {
+    const c = client(await worker());
+    let running: Promise<{ id: string }> | undefined;
+    await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: { afterSwap: () => { running ??= c.submit(project.id, job("after")); } },
+    });
+    const { id } = await running!;
+    expect(await inJournal(id)).toBe("done");
+    expect(inIndex(id)).toBe("done");
+  });
+
+  it("a plain project whose job journal cannot be read: the pass still ends, its journal reported once", async () => {
+    const { id } = await client(await worker()).submit(project.id, job("kept"));
+    const other = await makeProject(kit);
+    const rel = kit.repo.getProject(other.id).folder;
+    await mkdir(join(kit.lib.root, rel, "jobs", "journal.jsonl"), { recursive: true });
+    const result = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: true });
+    expect(result?.errors.filter((e) => e.folder === `${rel}/jobs/journal.jsonl`)).toHaveLength(1);
+    expect(await inJournal(id)).toBe("done");
+    expect(inIndex(id)).toBe("done");
   });
 });
