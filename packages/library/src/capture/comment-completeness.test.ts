@@ -166,6 +166,57 @@ it("leaves the evidence as it was given", () => {
     if (given.reported) given.reported = Object.freeze({ ...given.reported });
     // Frozen in depth: a write would throw, because modules run in strict mode.
     expect(commentCompleteness(Object.freeze(given))).toEqual(expected);
-    expect(given).toEqual(evidence);
+    // An input that could be written to, compared with a copy taken before the call.
+    const open = structuredClone(evidence), before = structuredClone(evidence);
+    expect(commentCompleteness(open)).toEqual(expected);
+    expect(open).toStrictEqual(before);
+    expect(Object.getOwnPropertyNames(open)).toEqual(Object.getOwnPropertyNames(before));
+    if (open.reported) expect(Object.getOwnPropertyNames(open.reported)).toEqual(Object.getOwnPropertyNames(before.reported));
   }
+});
+
+it("gives every call an answer of its own, which a later call does not change", () => {
+  const first = commentCompleteness({ saved: 1 });
+  const second = commentCompleteness({ saved: 2 });
+  expect(first).toEqual({ kind: "uncertain", saved: 1 });
+  expect(second).toEqual({ kind: "uncertain", saved: 2 });
+  expect(first).not.toBe(second);
+  const evidence: CommentCountEvidence = { saved: 2, leftOut: 0, reported: { total: 5, scope: ALL } };
+  const again = commentCompleteness(evidence);
+  expect(commentCompleteness(evidence)).not.toBe(again);
+  expect(again).toEqual({ kind: "partial", saved: 2, total: 5 });
+});
+
+it("answers with zero, not negative zero, for a saved count of negative zero", () => {
+  for (const evidence of [{ saved: -0 }, { saved: -0, leftOut: 0, reported: { total: 3, scope: ALL } }] as CommentCountEvidence[]) {
+    const answer = commentCompleteness(evidence);
+    expect("saved" in answer && Object.is(answer.saved, 0)).toBe(true);
+  }
+});
+
+it("takes no count, total or scope from a prototype", () => {
+  const inherited = <T extends object>(fields: T): T => Object.create(fields) as T;
+  expect(commentCompleteness({ saved: 2, leftOut: 0, reported: inherited({ total: 2, scope: ALL }) })).toEqual({ kind: "uncertain", saved: 2 });
+  expect(commentCompleteness(loose({ saved: 2, leftOut: 0, reported: Object.assign(inherited({ scope: ALL }), { total: 2 }) }))).toEqual({ kind: "uncertain", saved: 2 });
+  expect(commentCompleteness(loose({ saved: 2, leftOut: 0, reported: Object.assign(inherited({ total: 2 }), { scope: ALL }) }))).toEqual({ kind: "uncertain", saved: 2 });
+  expect(commentCompleteness(Object.assign(inherited({ leftOut: 0 }), { saved: 2, reported: { total: 2, scope: ALL } }))).toEqual({ kind: "uncertain", saved: 2 });
+  expect(commentCompleteness(Object.assign(inherited({ reported: { total: 0, scope: ALL } }), { saved: 0, leftOut: 0 }))).toEqual({ kind: "uncertain", saved: 0 });
+  expect(() => commentCompleteness(inherited({ saved: 2 }))).toThrow(RangeError);
+});
+
+it("takes no count, total or scope from a polluted Object.prototype", () => {
+  const fields = { reported: { total: 2, scope: ALL }, total: 2, scope: ALL, leftOut: 0 };
+  const answers: unknown[] = [];
+  try {
+    for (const [name, value] of Object.entries(fields)) {
+      Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true });
+    }
+    answers.push(commentCompleteness({ saved: 2 }));
+    answers.push(commentCompleteness(loose({ saved: 2, leftOut: 0, reported: {} })));
+    answers.push(commentCompleteness(loose({ saved: 2, reported: { total: 2, scope: ALL } })));
+  } finally {
+    for (const name of Object.keys(fields)) delete (Object.prototype as Record<string, unknown>)[name];
+  }
+  expect(Object.keys(fields).filter((name) => name in {})).toEqual([]);
+  expect(answers).toEqual([{ kind: "uncertain", saved: 2 }, { kind: "uncertain", saved: 2 }, { kind: "uncertain", saved: 2 }]);
 });
