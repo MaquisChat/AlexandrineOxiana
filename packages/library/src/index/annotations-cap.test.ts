@@ -115,9 +115,12 @@ async function measure(fn: () => void): Promise<{ ms: number; cpuMs: number; pea
   const base = process.memoryUsage.rss();
   cells[0] = base;
   const t = performance.now();
-  const cpu0 = process.cpuUsage();
+  // The calling thread's own CPU time: process.cpuUsage() also counts the sampling worker above, V8's parallel and
+  // concurrent garbage-collection threads and anything else in this process, which on a loaded runner made a write that
+  // took 595 ms elapsed count as 1,565 ms (CI #536).
+  const cpu0 = process.threadCpuUsage();
   fn();
-  const cpu = process.cpuUsage(cpu0);
+  const cpu = process.threadCpuUsage(cpu0);
   const ms = performance.now() - t;
   await new Promise((r) => setTimeout(r, 20));
   cells[1] = 1;
@@ -269,7 +272,8 @@ describe("R161 (b): annotation indexing at the R74 cap has a bounded cost", () =
         console.log(`Task 58 cap (${label}): first ${Math.round(first.ms)} ms / +${first.peakMb.toFixed(1)} MB; unchanged ${Math.round(same.ms)} ms / +${same.peakMb.toFixed(1)} MB; one changed ${Math.round(edit.ms)} ms / +${edit.peakMb.toFixed(1)} MB`);
         for (const m of [first, same, edit]) {
           expect(m.peakMb).toBeLessThan(MEMORY_LIMIT_MB);
-          // R778 M3: the bound is on the CPU time of the synchronous call, not its elapsed time. On a machine shared with
+          // R778 M3: the bound is on the CPU time of the calling thread during the synchronous call, not its elapsed time and not the
+          // process's (other threads' time, such as garbage collection, is not the write's own work). On a machine shared with
           // other work the elapsed time grows with the load (the call waits for a core), so a bound on it fails by
           // construction; the CPU time is the work the write itself costs, whatever else runs.
           expect(m.cpuMs).toBeLessThan(TIME_LIMIT_MS);
