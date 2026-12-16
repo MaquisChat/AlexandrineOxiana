@@ -3,9 +3,12 @@
  * FR-913: an index with no stamps recorded (its file lost, or left unstamped by an earlier session) is not made to count
  * as current by one write through the sink: it stays stale until a rebuild records every project. Only a sink that began
  * on a library with no project folder records a stamp, and then only for the project it wrote.
+ * FR-916: a change-log line written outside the app whose id sorts before the newest one counted (a writer whose clock is
+ * behind), or that is filed under an older month, is not absorbed: the index is marked behind, and a later governed
+ * change in the project does not vouch for it.
  * Helpers as in `fr897-outside-change.test.ts`.
  */
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Provenance, type SourceDraft } from "@ao/core";
@@ -13,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, type Library } from "../library.js";
-import type { Repo } from "../repo/index.js";
+import type { IndexSink, Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search } from "./index.js";
 
@@ -33,6 +36,8 @@ let lib: Library;
 let ring: KeyRing;
 let pdf: string;
 let pid: string;
+/** The project's folder, as a path. */
+let folder: string;
 /** A source the app made: the one an ordinary edit changes. */
 let first: string;
 const handles: IndexHandle[] = [];
@@ -103,6 +108,30 @@ const removeIndexFile = async () => {
 const listed = (h: IndexHandle) => search(h.db, { projectId: pid }).total;
 /** One ordinary edit in the project. */
 const edit = (repo: Repo) => repo.updateSource(pid, first, { publisher: "Port" });
+/** What the index says of the outside change: whether it counts as needing a rebuild, and whether search finds the source. */
+const seen = async (h: IndexHandle) => ({ stale: await isIndexStale(lib.root, h.db, ring), found: search(h.db, { text: "elsewhere" }).total === 1 });
+/** The fault: the index counts as current and does not hold the change. */
+const HIDDEN = { stale: false, found: false };
+
+/** A change-log line id that sorts before every id this test run makes (a UUIDv7 of 2022): a device whose clock is behind. */
+const olderId = (i: number) => `01800000-0000-7000-8000-${i.toString(16).padStart(12, "0")}`;
+
+/**
+ * The change made outside the app by a writer whose clock is behind: a real source made by something that feeds no
+ * index, its change-log lines then carrying ids older than any the index counted (as that writer's UUIDv7s would).
+ */
+async function madeElsewhereByAnOlderClock(at = NOW): Promise<void> {
+  const month = `${at.slice(0, 7)}.jsonl`;
+  const log = join(folder, "changes", month);
+  const before = await readFile(log, "utf8").catch(() => "");
+  const kept = before.split("\n").filter(Boolean).length;
+  await (await repoOver(undefined, at)).createSource(pid, draft("Made elsewhere"), files(), { provenance: prov() });
+  const lines = (await readFile(log, "utf8")).split("\n").filter(Boolean);
+  let i = 0;
+  const out = lines.map((l, n) => (n < kept ? l : JSON.stringify({ ...(JSON.parse(l) as object), id: olderId(++i) })));
+  await writeFile(log, `${out.join("\n")}\n`);
+  expect(i).toBeGreaterThan(0);
+}
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr913-"));
@@ -115,6 +144,7 @@ beforeEach(async () => {
   const repo = await repoOver(createIndexSink(h, { root: lib.root, keyRing: ring }));
   const project = (await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project;
   pid = project.id;
+  folder = join(lib.root, project.folder);
   first = (await repo.createSource(pid, draft("Harbour ledger"), files(), { provenance: prov() })).source.id;
   for (const t of ["Salt marsh survey", "Tide tables"]) await repo.createSource(pid, draft(t), files(), { provenance: prov() });
   h.close();
@@ -235,5 +265,59 @@ describe("FR-913: the index file gone, one governed write does not make the near
     } finally {
       await lib2.close();
     }
+  });
+});
+
+describe("FR-916: an outside change-log line older than the last one counted is not absorbed", () => {
+  it("T4: the staleness check sees it, and the app's next open finds the change", async () => {
+    const app = await openAsTheApp();
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    await madeElsewhereByAnOlderClock();
+    expect(await seen(app.h)).not.toEqual(HIDDEN);
+    app.h.close();
+    const again = await openAsTheApp();
+    expect(search(again.h.db, { text: "elsewhere" }).total).toBe(1);
+  });
+
+  it("T5: a governed edit in the project afterwards does not absorb it", async () => {
+    const app = await openAsTheApp();
+    await madeElsewhereByAnOlderClock();
+    await edit(app.repo);
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(await seen(app.h)).not.toEqual(HIDDEN);
+  });
+
+  it("T6: filed under an older month (the writer's clock a month behind), it is seen too", async () => {
+    const app = await openAsTheApp();
+    await madeElsewhereByAnOlderClock("2026-10-12T10:00:00.000Z");
+    expect((await readdir(join(folder, "changes"))).sort()).toEqual(["2026-10.jsonl", "2026-11.jsonl"]);
+    expect(await seen(app.h)).not.toEqual(HIDDEN);
+  });
+
+  it("T7: a line with an older id appended while a governed change runs is not absorbed by the change's stamp move", async () => {
+    const app = await openAsTheApp();
+    const log = join(folder, "changes", "2026-11.jsonl");
+    const line = `${JSON.stringify({ id: olderId(1), at: NOW, author: "x", device: "d", projectId: pid, entity: { type: "source", id: first }, op: "update", path: "/publisher", value: "Elsewhere" })}\n`;
+    // The app's sink declares the per-change view (`forChange`); the line is appended before the change reads `after`.
+    const sink = app.sink as IndexSink & Required<Pick<IndexSink, "forChange">>;
+    const real = sink.forChange;
+    vi.spyOn(sink, "forChange").mockImplementationOnce((p, s) => real.call(sink, p, async () => {
+      await appendFile(log, line);
+      return s();
+    }));
+    await edit(app.repo);
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  // Guard: it passed before the repair and must still pass (the app's own lines may sort before the newest line on disk).
+  it("G3: an own change whose ids sort before the newest line keeps the index current", async () => {
+    const log = join(folder, "changes", "2026-11.jsonl");
+    await appendFile(log, `${JSON.stringify({ id: "ffffffff-ffff-7fff-bfff-ffffffffffff", at: NOW, author: "x", device: "d", projectId: pid, entity: { type: "source", id: first }, op: "update", path: "/note", value: "x" })}\n`);
+    const app = await openAsTheApp(); // stale at open: rebuilt, the far-future line counted
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    await edit(app.repo);
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
   });
 });
