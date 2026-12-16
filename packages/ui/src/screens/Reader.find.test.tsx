@@ -311,6 +311,10 @@ describe("the list handed over by the route, the researcher's focus, a failed do
     );
     reader({ findWords: "habitus" });
     const field = await screen.findByLabelText("Page");
+    // React runs the effect that first puts the focus on the page area in its next scheduler task (setImmediate here),
+    // which the 0 ms timer ending the wait above can overtake on a busy runner; one setImmediate turn (in act) lets it
+    // run before the field is focused.
+    await act(() => new Promise<void>((resolve) => setImmediate(resolve)));
     field.focus();
     release();
     await screen.findByRole("region", { name: "Annotations matching your search (1)" });
