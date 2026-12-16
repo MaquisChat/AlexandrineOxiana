@@ -10,17 +10,20 @@
  * change log, and a month file that cannot be read counts nothing until it can be.
  * Helpers as in `fr897-outside-change.test.ts`.
  */
-import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import * as fs from "node:fs";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Provenance, type SourceDraft } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
+import { backupProject, restoreBackup } from "../export/backup.js";
 import { createLibrary, openLibrary, type Library } from "../library.js";
+import type { LocationEnv } from "../location.js";
 import type { IndexSink, Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
-import { changeLogLines, newestProjectChangeId } from "./changes.js";
+import { changeLogLines, changeLogReads, newestProjectChangeId } from "./changes.js";
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search } from "./index.js";
 
 const NOW = "2026-11-12T10:00:00.000Z";
@@ -111,6 +114,10 @@ const removeIndexFile = async () => {
 };
 /** How many of P's sources the index lists. */
 const listed = (h: IndexHandle) => search(h.db, { projectId: pid }).total;
+/** How many of a project's sources the index lists. */
+const listedIn = (h: IndexHandle, projectId: string) => search(h.db, { projectId }).total;
+/** Where backups are written and read: a fixed, non-removable disk. */
+const onDisk = (): LocationEnv => ({ homeDir: tmp, platform: "linux", mounts: [{ path: "/", removable: false, network: false }] });
 /** One ordinary edit in the project. */
 const edit = (repo: Repo) => repo.updateSource(pid, first, { publisher: "Port" });
 /** What the index says of the outside change: whether it counts as needing a rebuild, and whether search finds the source. */
@@ -120,6 +127,8 @@ const HIDDEN = { stale: false, found: false };
 
 /** A change-log line id that sorts before every id this test run makes (a UUIDv7 of 2022): a device whose clock is behind. */
 const olderId = (i: number) => `01800000-0000-7000-8000-${i.toString(16).padStart(12, "0")}`;
+/** A change-log line of P with the given id. */
+const lineFor = (id: string) => `${JSON.stringify({ id, at: NOW, author: "x", device: "d", projectId: pid, entity: { type: "source", id: first }, op: "update", path: "/publisher", value: "Elsewhere" })}\n`;
 
 /**
  * The change made outside the app by a writer whose clock is behind: a real source made by something that feeds no
@@ -261,6 +270,38 @@ describe("FR-913: the index file gone, one governed write does not make the near
     expect(listed(app.h)).toBe(0);
   });
 
+  it("T13: a restore by the command-line tool into a lost index leaves it stale, and the app's next open lists everything", async () => {
+    const app = await openAsTheApp();
+    const b = await backupProject(app.repo, pid, { locationEnv: onDisk() });
+    app.h.close();
+    await removeIndexFile();
+    const tool = await openAsTheCommandLine();
+    const r = await restoreBackup(tool.repo, b.path, { locationEnv: onDisk() });
+    expect(tool.repo.indexErrors).toEqual([]);
+    expect(listedIn(tool.h, r.projectId)).toBe(3);
+    expect(await isIndexStale(lib.root, tool.h.db, ring)).toBe(true);
+    tool.h.close();
+    const again = await openAsTheApp();
+    expect(listedIn(again.h, pid)).toBe(3);
+    expect(listedIn(again.h, r.projectId)).toBe(3);
+  });
+
+  it("T14: a restore into a new library by the command-line tool (its sink began empty) leaves the index current and complete", async () => {
+    const maker = await openAsTheCommandLine();
+    const b = await backupProject(maker.repo, pid, { locationEnv: onDisk() });
+    maker.h.close();
+    const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
+    try {
+      const h = track(new IndexHandle(lib2.root));
+      const repo = await openTestRepo(lib2, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: createIndexSink(h, { root: lib2.root, keyRing: ring }) });
+      const r = await restoreBackup(repo, b.path, { locationEnv: onDisk() });
+      const out = { stale: await isIndexStale(lib2.root, h.db, ring), listedR: listedIn(h, r.projectId), errors: repo.indexErrors.length };
+      expect(out).toEqual({ stale: false, listedR: 3, errors: 0 });
+    } finally {
+      await lib2.close();
+    }
+  });
+
   // Guards: they passed before the repair and must still pass.
   it("G1: a new library opened by the command-line tool: its first project and sources keep the index current", async () => {
     const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
@@ -334,6 +375,30 @@ describe("FR-916: an outside change-log line older than the last one counted is 
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
   });
 
+  it("T15: read order: a line appended between the count and the id read of a write outside a change is not absorbed", async () => {
+    const app = await openAsTheApp();
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    // `changeLogReads` is pushed as the id read begins: the line goes into the new project's log there, after its count.
+    const push = changeLogReads.push.bind(changeLogReads);
+    let fired = false;
+    changeLogReads.push = (...rels: string[]) => {
+      for (const r of rels) {
+        if (!fired && r !== rel) {
+          fired = true;
+          fs.appendFileSync(join(lib.root, r, "changes", "2026-11.jsonl"), lineFor(olderId(1)));
+        }
+      }
+      return push(...rels);
+    };
+    try {
+      await app.repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    } finally {
+      changeLogReads.push = push;
+    }
+    expect(fired).toBe(true);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
   // Guard: it passed before the repair and must still pass (the app's own lines may sort before the newest line on disk).
   it("G3: an own change whose ids sort before the newest line keeps the index current", async () => {
     const log = join(folder, "changes", "2026-11.jsonl");
@@ -395,5 +460,48 @@ describe("FR-916: an entry in changes/ that is not a regular file is not a chang
     await chmod(log, 0o600);
     expect(await readFromLogs()).toEqual(readable);
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true); // its line now read: the index reads behind
+  });
+});
+
+describe("FR-916: the line count reads only the new bytes of a file whose last line is where it was, else the whole file", () => {
+  /** A change-log folder of its own (the counts are cached per path). */
+  const dirOf = async () => {
+    const root = join(tmp, "cache");
+    await mkdir(join(root, "R", "changes"), { recursive: true });
+    return { root, log: join(root, "R", "changes", "2026-11.jsonl") };
+  };
+  const L = (i: number, pad = 0) => `${JSON.stringify({ id: `id-${String(i).padStart(4, "0")}`, v: "x".repeat(pad) })}\n`;
+
+  it("T16: a rollback, then a longer different line appended before any read, is counted right", async () => {
+    const { root, log } = await dirOf();
+    await writeFile(log, L(1) + L(2));
+    expect(await changeLogLines(root, "R")).toBe(2);
+    await appendFile(log, L(3));
+    expect(await changeLogLines(root, "R")).toBe(3);
+    await truncate(log, Buffer.byteLength(L(1) + L(2))); // rolled back
+    await appendFile(log, L(9, 40)); // a different, longer line
+    expect(await changeLogLines(root, "R")).toBe(3);
+    await truncate(log, Buffer.byteLength(L(1) + L(2)));
+    await appendFile(log, L(8)); // as long as the line it replaces, no read in between
+    await appendFile(log, L(7, 30));
+    expect(await changeLogLines(root, "R")).toBe(4);
+  });
+
+  it("T17: replaced by rename, or rewritten in place (shorter, as long, longer with the old last line moved), it is counted afresh", async () => {
+    const { root, log } = await dirOf();
+    await writeFile(log, L(1) + L(2) + L(3));
+    expect(await changeLogLines(root, "R")).toBe(3);
+    await writeFile(`${log}.tmp`, L(1) + L(5) + L(6));
+    await rename(`${log}.tmp`, log);
+    expect(await changeLogLines(root, "R")).toBe(3);
+    await writeFile(log, L(1) + L(2, 10).slice(0, 5) + "\n"); // shorter, fewer complete lines (same inode)
+    expect(await changeLogLines(root, "R")).toBe(2);
+    await writeFile(log, L(1) + L(7) + L(8)); // in place, as long as the first version
+    expect(await changeLogLines(root, "R")).toBe(3);
+    const line = (id: string, n: number) => `${JSON.stringify({ id, pad: "x".repeat(n) })}\n`;
+    await writeFile(log, line("a", 80) + line("ghost", 280));
+    expect(await changeLogLines(root, "R")).toBe(2);
+    await writeFile(log, line("a", 80) + line("b", 180) + line("c", 5) + line("d", 120)); // larger, 4 lines: the old last line's place now inside them
+    expect(await changeLogLines(root, "R")).toBe(4);
   });
 });
