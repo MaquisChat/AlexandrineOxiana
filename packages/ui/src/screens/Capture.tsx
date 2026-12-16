@@ -469,8 +469,9 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const [checked, setChecked] = useState<Partial<Record<FirstRead, number>>>({});
   const library = useRef<string | null | undefined>(undefined);
   /**
-   * FR-903: the last library seen open, kept across a closing. Only another library replaces the draft; whether the same
-   * one coming back should clear it is the owner's question, so for now it keeps it, as before.
+   * FR-903: the last library seen open, kept across a closing, so that another library opening without a closing seen
+   * between them is known as a replacement. A closing seen at any time (`library` null) also makes the next open state a
+   * replacement, whichever library opens, the same one included (owner decision, 16 Dec 2026): the draft is cleared.
    */
   const lastOpen = useRef<string | undefined>(undefined);
   const readGeneration = useRef(0);
@@ -721,8 +722,9 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
 
   /**
    * FR-903: what was typed, chosen or shown for a library that has gone goes with it, as on a fresh screen: when another
-   * library replaces it, and when it closes (closed, folder gone, projects locked) and is opened again (owner decision,
-   * 16 Dec 2026). `dropEstimate` touches only a ref and setters, so the first render's copy is safe to keep.
+   * library replaces it, and when a closing is seen (closed, folder gone, projects locked) and a library is opened after
+   * it, the same one included (owner decision, 16 Dec 2026). `dropEstimate` touches only a ref and setters, so the first
+   * render's copy is safe to keep.
    */
   const clearDraft = useCallback(() => {
     setText(""); setLinkError(null);
@@ -743,9 +745,10 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
 
   /**
    * `withdraw`: the open library may hold another project under this id (a closing included), so neither the project nor
-   * its rules stay on offer while they are read again. `replacement`: a library was seen open before, and the one now open
-   * is another, or a closing was seen since (the same library opened again); the draft is cleared. Not a replacement: a
-   * plain state of the same library, a stream lost and reopened on it, or the first library seen open.
+   * its rules stay on offer while they are read again. `replacement`: a closing was seen since the last open state (or,
+   * before the first one, at all), whichever library is open now, or a library was seen open before and the one now open
+   * is another; the draft is cleared. Not a replacement: a plain state of the same library, a stream lost and reopened on
+   * it, or the first library seen open with no closing seen before it.
    */
   const refreshProject = useCallback((withdraw = false, replacement = false) => {
     retirePage();
@@ -817,8 +820,9 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
                 const next = state?.libraryId;
                 refreshProject(
                   library.current !== undefined && library.current !== next,
-                  // Owner decision (16 Dec 2026): a closing seen since the last open library counts, even for the same id.
-                  lastOpen.current !== undefined && (lastOpen.current !== next || library.current === null),
+                  // Owner decision (16 Dec 2026): a closing seen at any time counts, for the same id too, and before the
+                  // stream's first open state too (the screen cannot tell which library its first reads came from).
+                  library.current === null || (lastOpen.current !== undefined && lastOpen.current !== next),
                 );
                 lastOpen.current = next;
                 library.current = next;
