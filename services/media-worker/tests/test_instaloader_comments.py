@@ -67,7 +67,7 @@ def things_in(raw):
 def is_identifier(value):
     # U+FEFF counts as padding: the app's reader trims with JavaScript's trim(), which removes it.
     return (type(value) is str and value != "" and value == value.strip() and value != "root"
-            and not value.startswith("﻿") and not value.endswith("﻿"))
+            and not value.startswith("\ufeff") and not value.endswith("\ufeff"))
 
 
 def convert(raw, **options):

@@ -45,8 +45,8 @@ def _identifier(value: object) -> str | None:
     # U+FEFF counts as white space here: the reader's identifier() (comment-original.ts:24) uses JavaScript's
     # trim(), which removes it, while Python's strip() does not. A non-empty string without padding at either
     # end is never blank, so this one test serves for both.
-    if (isinstance(value, str) and value and value == value.strip() and value[0] != "﻿"
-            and value[-1] != "﻿" and value != "root"):
+    if (isinstance(value, str) and value and value == value.strip() and value[0] != "\ufeff"
+            and value[-1] != "\ufeff" and value != "root"):
         return value
     return None
 
