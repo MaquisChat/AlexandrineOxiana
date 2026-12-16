@@ -474,6 +474,62 @@ describe("FR-756, R605 I2: one sentence and one “Try again” for the page —
     expect(own.count).toBe(2);
     await waitFor(() => expect(alerts()).toEqual([]));
   });
+
+  // R1088: the rules' read refused by a closed library naming no other one offers "Try again" as an unanswered read does.
+  const LOAD_FAILED = "The rules could not be loaded.";
+  /** The rules' read: refused by a closed library (naming no other) until `answer()`, then answered. Counts its asks. */
+  function rulesRefused(answer: () => boolean) {
+    const h = { count: 0 };
+    server.use(
+      http.get(url("/projects/p1/governance"), () => {
+        h.count++;
+        return answer()
+          ? HttpResponse.json(RULES)
+          : HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: "That library has been closed, so nothing was changed." } }, { status: 409 });
+      }),
+    );
+    return h;
+  }
+
+  it("on /governance: the list given up at the limit and the rules' read refused by a closed library say the list's sentence alone, with one “Try again”, which reads both again (R1088)", async () => {
+    routeSide();
+    SCREENS[0]!.side();
+    let answer = false;
+    const list = asked(url("/projects"), LIST, () => (answer ? "answer" : "hold"));
+    const own = rulesRefused(() => answer);
+    window.history.replaceState(null, "", "/governance?project=p1");
+    render(<Host />);
+    await waitFor(() => expect(own.count).toBe(1));
+    await new Promise((r) => setTimeout(r, LIMIT + 300));
+    expect(alerts()).toEqual([NO_ANSWER]);
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    answer = true;
+    await userEvent.setup().click(tryAgain()!);
+    await SCREENS[0]!.shown();
+    await waitFor(() => expect(alerts()).toEqual([]));
+    expect(tryAgain()).toBeNull();
+    expect(list.count).toBe(2);
+    expect(own.count).toBe(2);
+  });
+
+  it("on /governance: the rules' read refused by a closed library while the list is still out: the screen's sentence alone, with one “Try again”, which reads the list still out again too (R1088)", async () => {
+    routeSide();
+    SCREENS[0]!.side();
+    let answer = false;
+    const list = asked(url("/projects"), LIST, () => (answer ? "answer" : "hold"));
+    const own = rulesRefused(() => answer);
+    // A long limit for the list: it is still out when "Try again" is pressed.
+    render(<GovernanceRoutes client={createClient(BASE, TOKEN)} loc={{ pathname: "/governance", search: "?project=p1" }} firstReadMs={10_000} />);
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([LOAD_FAILED]);
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    answer = true;
+    await userEvent.setup().click(tryAgain()!);
+    await SCREENS[0]!.shown();
+    await waitFor(() => expect(list.count).toBe(2));
+    expect(own.count).toBe(2);
+    await waitFor(() => expect(alerts()).toEqual([]));
+  });
 });
 
 describe("FR-756, R605 M3: leaving a governance screen cancels its held read", () => {

@@ -4,6 +4,7 @@
  */
 import { createHash, webcrypto } from "node:crypto";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeApi, server, url, useMsw } from "../test/msw-governance";
@@ -429,6 +430,66 @@ describe("a closed library's refusal that names no other library (an older servi
     expect(screen.queryByText(closedText)).toBeNull();
     await settle();
     expect(route.refused).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * R1088 (the owner's decision of 16 December 2026): a read of the rules refused by a closed library that names no other
+ * library (the same library still open) offers "Try again", as an unanswered read does (FR-756): one sentence and one
+ * "Try again"; pressed, the rules are read again. A refusal naming another library is the route's to recover from.
+ */
+describe("R1088: a refused read of the rules with the same library open offers “Try again”", () => {
+  const closing = () => HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: closedText } }, { status: 409 });
+  const loadFailed = "The rules could not be loaded.";
+  const tryAgain = () => screen.queryAllByRole("button", { name: "Try again" });
+  const alerts = () => screen.queryAllByRole("alert").map((a) => a.textContent);
+  const heading = () => screen.getByRole("heading", { level: 1, name: "Governance" });
+
+  it.each([true, false])("says that the rules could not be loaded, with one “Try again”; pressed, they are read again and shown, and focus goes to the heading (older service %s)", async (older) => {
+    const svc = serve({ older });
+    route.library = "lib-a";
+    svc.nextGets.push(closing());
+    render(settings());
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(1);
+    await userEvent.setup().click(tryAgain()[0]!);
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    expect(tryAgain()).toHaveLength(0);
+    expect(alerts()).toEqual([]);
+    expect(svc.reads).toEqual(["lib-a", "lib-a"]);
+    expect(document.activeElement).toBe(heading());
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+
+  it("refused again on “Try again”: one sentence and one “Try again” again, focus on the heading; pressed once more, the rules are shown", async () => {
+    const svc = serve();
+    route.library = "lib-a";
+    svc.nextGets.push(closing(), closing());
+    render(settings());
+    await screen.findByRole("button", { name: "Try again" });
+    await userEvent.setup().click(tryAgain()[0]!);
+    await waitFor(() => expect(svc.reads).toHaveLength(2));
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(1);
+    expect(document.activeElement).toBe(heading());
+    await userEvent.setup().click(tryAgain()[0]!);
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    expect(alerts()).toEqual([]);
+    expect(svc.reads).toEqual(["lib-a", "lib-a", "lib-a"]);
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+
+  it("a refusal naming another library is as before: the route is told once, and no “Try again” is offered", async () => {
+    serve({ open: "lib-b" });
+    route.library = "lib-a";
+    render(settings());
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    await settle();
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
+    expect(route.refused).toHaveBeenCalledOnce();
   });
 });
 
