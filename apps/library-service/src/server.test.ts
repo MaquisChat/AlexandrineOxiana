@@ -2459,6 +2459,11 @@ describe("review round 2: library move (R102 N1–N3)", () => {
     const attaches = await Promise.all(pdfs.map((p) => call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [p] } })));
     expect(attaches.map((a) => a.status)).toEqual([503, 503, 503, 503, 503]);
     expect(attaches.every((a) => a.json.error.code === "MOVE_IN_PROGRESS")).toBe(true);
+    // A rules save, whether or not it names a library, is answered as a move before its library is compared.
+    const rules = { yaml: "identifiability: { containsIdentifiable: false }\n", baseSha256: "0".repeat(64) };
+    const saves = await Promise.all([{}, { libraryId: svc.state.session!.lib.id }, { libraryId: "synthetic-other-library" }]
+      .map((named) => call({ method: "PUT", url: `/projects/${pid}/governance`, body: { ...rules, ...named } })));
+    for (const save of saves) expect([save.status, save.json.error.code]).toEqual([503, "MOVE_IN_PROGRESS"]);
     const second = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Other") } });
     expect(second.status).toBe(409);
     expect((await svc.state.runScheduledBackups())).toEqual([]); // schedulers wait too
