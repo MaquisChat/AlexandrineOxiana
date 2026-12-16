@@ -8,7 +8,9 @@
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { newId, type Provenance, type SourceDraft } from "@ao/core";
+import { newId, type Project, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { addSource, makeKit, makeProject, scratchFile, type Kit } from "../export/test-kit.js";
+import { destroyRaw } from "../retention.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -17,7 +19,7 @@ import type { ProjectJson, Repo } from "../repo/index.js";
 import { createSourcesRefusing } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
 import { stampFor, type Stamp } from "./changes.js";
-import { IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search, type IndexDb } from "./index.js";
+import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search, type IndexDb } from "./index.js";
 
 const NOW = "2026-11-12T10:00:00.000Z";
 const OPEN_GOV = `identifiability:
@@ -211,18 +213,18 @@ describe("FR-897: a change made outside the app is not hidden by a later write t
 
 // Until the sink declares `forChange` (and `changes.ts` its `ChangeStamps`), the tests reach them through these shapes.
 type ChangeStamps = { before: Stamp; after: Stamp; own: ReadonlySet<string> };
-type Viewing = { forChange?: (p: string, s: () => ChangeStamps | undefined) => { settle(): Promise<void> } };
+type Viewing = { forChange?: (p: string, s: () => ChangeStamps | undefined) => { finish(ok: boolean): Promise<void> } };
 
 /** The stamps the index recorded, by project. */
 const recorded = (h: IndexHandle): Record<string, Stamp> => JSON.parse(getMeta(h.db, "projectStamps") ?? "{}") as Record<string, Stamp>;
 /** P's stamp as its files now give it. */
 const filesStamp = async (): Promise<Stamp> =>
   stampFor(lib.root, relative(lib.root, folder), JSON.parse(await readFile(join(folder, "project.json"), "utf8")) as ProjectJson, ring);
-/** A settle of `seen` for P through the app's sink; with no per-change view, today's plain write of a source in P. */
+/** A change's end (`finish(true)`) with `seen` for P through the app's sink; with no per-change view, today's plain write of a source in P. */
 async function settleThrough(app: { sink: Sink; repo: Repo }, seen: () => ChangeStamps | undefined): Promise<void> {
   const sf = await app.repo.getSource(pid, first);
-  const view = (app.sink as Viewing).forChange?.(pid, seen) ?? { settle: () => Promise.resolve(app.sink.indexSource(sf)) };
-  await view.settle();
+  const view = (app.sink as Viewing).forChange?.(pid, seen) ?? { finish: () => Promise.resolve(app.sink.indexSource(sf)) };
+  await view.finish(true);
 }
 const title = (value: string) => ({ variants: [{ lang: "en", kind: "original" as const, value }] });
 
@@ -320,5 +322,90 @@ describe("FR-897: what a governed change vouches for", () => {
     expect(late.indexErrors).toEqual([]);
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
     expect(search(app.h.db, { text: "quayside" }).total).toBe(1);
+  });
+});
+
+// A destruction's index write that fails (R868 1, FR-833): the change's stamp stays where it was, and the log is still
+// emptied when the destruction returns. The helpers are those of `fr833-index-log.test.ts`.
+describe("FR-897: a destruction whose index write failed", () => {
+  let kit: Kit;
+  let dh: IndexHandle;
+
+  beforeEach(async () => {
+    kit = await makeKit("ao-fr897d-");
+    dh = new IndexHandle(kit.lib.root);
+    await kit.reopen({ index: createIndexSink(dh, { root: kit.lib.root, keyRing: kit.ring }) });
+  });
+  afterEach(async () => {
+    try {
+      dh.close();
+    } catch {
+      // closed
+    }
+    await kit.close();
+  });
+
+  const GOV = `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: false
+  deidentifiedExportsOnly: true
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+retention:
+  rawDataDestroyAfter: 2026-12-01
+captureMethods: [manual_upload]
+`;
+  const found = (text: string) => search(dh.db, { text }).items.map((i) => i.id);
+  async function setUp(word: string): Promise<{ p: Project; sf: SourceFile }> {
+    const p = await makeProject(kit, GOV);
+    const raw = await scratchFile(kit, "interview.mp3", "RAW audio bytes");
+    const sf = await addSource(kit, p, { type: "interview", title: "Harbour master interview", identifiable: true, files: [{ path: raw, role: "original", handling: "copy" }] });
+    const text = await scratchFile(kit, "d.txt", `${word} harbour ledger`);
+    await kit.repo.addDerivedAsset(p.id, sf.source.id, {
+      fromPath: text, kind: "ocr-text", tool: "test", ext: "txt",
+      derivation: { parents: [sf.assets[0]!.id], operation: "ocr-text", provider: "test", ranAt: "local", params: {}, at: kit.clock.now.toISOString(), triggeredBy: "tester" },
+    });
+    expect(found(word)).toEqual([sf.source.id]);
+    return { p, sf };
+  }
+  /** Every byte of library.sqlite, -wal, -shm and -journal, as latin1. */
+  async function rawIndexBytes(): Promise<string> {
+    let out = "";
+    for (const s of ["", "-wal", "-shm", "-journal"]) {
+      try {
+        out += (await readFile(join(kit.lib.root, INDEX_FILE) + s)).toString("latin1");
+      } catch {
+        // absent
+      }
+    }
+    return out;
+  }
+
+  it("still empties the log when the destruction returns, and leaves the index stale", async () => {
+    const { p, sf } = await setUp("fdestroyfailqz");
+    expect(await isIndexStale(kit.lib.root, dh.db, kit.ring)).toBe(false);
+    const pass = dh.withLiveDb.bind(dh);
+    let looked = false;
+    let failed = false;
+    // The re-index's row write (the call after the sink's project lookup) is made, then reported as failed.
+    const spy = vi.spyOn(dh, "withLiveDb").mockImplementation((async (step: (db: IndexDb) => unknown) => {
+      const out = await pass(step);
+      if (looked && !failed) {
+        failed = true;
+        throw new Error("disk");
+      }
+      if (out && typeof out === "object" && "folder" in out && "encrypted" in out) looked = true;
+      return out;
+    }) as IndexHandle["withLiveDb"]);
+    await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+    spy.mockRestore();
+    expect(failed).toBe(true);
+    expect(kit.repo.indexErrors).toHaveLength(1);
+    expect(found("fdestroyfailqz")).toEqual([]);
+    expect((await rawIndexBytes()).includes("fdestroyfailqz")).toBe(false);
+    expect(dh.logOwed).toBe(false);
+    expect(await isIndexStale(kit.lib.root, dh.db, kit.ring)).toBe(true);
   });
 });
