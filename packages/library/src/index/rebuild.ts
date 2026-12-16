@@ -16,7 +16,7 @@ import {
   type IndexDb,
 } from "./db.js";
 import { readIndexTexts, readSource } from "./load.js";
-import { JOBS_FILE, markLegacyJobs, readJobJournal, upgradeLegacyJobs, upsertJobRow, type JobRecord } from "../job-journal.js";
+import { JOBS_FILE, markLegacyJobs, readJobJournal, refreshJobRows, upgradeLegacyJobs, upsertJobRow, type JobRecord } from "../job-journal.js";
 import { indexUnlockedProject } from "./sink.js";
 
 export interface RebuildResult {
@@ -388,6 +388,8 @@ async function rebuildOnce(
   };
   /** The index being replaced, open for its overwrite once the rename has put the new file in its place (R874 2). */
   let oldFh: fsp.FileHandle | undefined;
+  /** This pass closed the live connection: a job row due meanwhile was skipped, or went into the file replaced. */
+  let closedByPass = false;
   let ended!: () => void;
   const running: RunningPass = { root: resolve(root), overtaken: false, destructions, stop: new AbortController(), ended: new Promise<void>((r) => (ended = r)) };
   // R880: the pass stops at its next check when the library closes (`opts.signal`) or a destruction overtakes it.
@@ -441,6 +443,7 @@ async function rebuildOnce(
     // FR-833 round 28: the live log emptied and zeroed (`IndexHandle.scrubLog`); busy aborts with the old DB intact.
     if (handle.isOpen && handle.scrubLog() === "busy") throw new Error("index checkpoint failed: the database is busy");
     handle.close();
+    closedByPass = true;
     await opts.afterClose?.();
     signal.throwIfAborted();
     await fsp.rm(`${dest}-wal`, { force: true });
@@ -465,6 +468,7 @@ async function rebuildOnce(
     settle();
     await opts.afterSwap?.();
     result.errors.push(...(await reloadUnlocked(handle, root, keyRing, opts.reloadProject)));
+    await refreshPlainJobRows(handle, root, opened, opts.signal);
     // A project locked during the reload holds manifest-level rows only, as a locked project does: reported as one.
     for (const e of await listProjectEntries(root).catch(() => [])) {
       const d = e.data;
@@ -503,6 +507,8 @@ async function rebuildOnce(
         if (err !== null && typeof err === "object") (err as { reloadErrors?: unknown }).reloadErrors = reloadErrors;
       }
     }
+    // Only after this pass's own close: a pass stopped before it leaves the live rows alone.
+    if (closedByPass && handle.isOpen) await refreshPlainJobRows(handle, root, opened, opts.signal);
     if (stoppedByDestruction) return { dirty: true, indexed: 0, lockedProjects: [], errors: [], overtaken: true };
     // A close while (or after) a destruction stopped the pass: the close's own reason, as before.
     if (err instanceof RebuildOvertaken && opts.signal?.aborted) throw opts.signal.reason;
@@ -542,6 +548,34 @@ async function reloadUnlocked(
     }
   }
   return errors;
+}
+
+/**
+ * FR-896: a job step's row written into the file just replaced, or skipped while the index was closed, is not in the
+ * file now in place. Each plain project's rows are made to match its journal again, in the journal's turn (so no newer
+ * row is overwritten by an older read). Unlocked encrypted projects are done by `reloadUnlocked`; locked ones have no
+ * readable journal. The rows are a cache: a read or SQLite failure of one project is not reported (the walk reported
+ * an unreadable journal already) and is put right by the next resumption or pass.
+ */
+async function refreshPlainJobRows(
+  handle: IndexHandle,
+  root: string,
+  opened: ProjectsAsOpened | undefined,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  let entries: Awaited<ReturnType<typeof listProjectEntries>>;
+  try {
+    entries = await listProjectEntries(root);
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (signal?.aborted || !handle.isOpen) return; // the library is closing
+    if (opened?.leftOut(e.rel)) continue; // as the walk (FR-803)
+    const d = e.data ?? opened?.held(e.rel);
+    if (!d || d.project.encryption.enabled) continue;
+    await refreshJobRows(() => (handle.isOpen ? handle.db : undefined), root, e.rel, d.project.id, null).catch(() => undefined);
+  }
 }
 
 function readCarried(old: IndexDb | undefined): Record<string, Array<Record<string, unknown>>> {
