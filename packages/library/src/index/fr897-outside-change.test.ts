@@ -5,17 +5,19 @@
  * (`rebuild-interrupted.test.ts`) covers the time before an open's staleness check; these tests cover the time after
  * it, and the command-line tool, which makes no such check.
  */
-import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { Provenance, SourceDraft } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { join, relative } from "node:path";
+import { newId, type Provenance, type SourceDraft } from "@ao/core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, type Library } from "../library.js";
-import type { Repo } from "../repo/index.js";
+import type { ProjectJson, Repo } from "../repo/index.js";
+import { createSourcesRefusing } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
-import { IndexHandle, createIndexSink, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search } from "./index.js";
+import { stampFor, type Stamp } from "./changes.js";
+import { IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search, type IndexDb } from "./index.js";
 
 const NOW = "2026-11-12T10:00:00.000Z";
 const OPEN_GOV = `identifiability:
@@ -204,5 +206,119 @@ describe("FR-897: a change made outside the app is not hidden by a later write t
     app.h.close();
     const again = await openAsTheApp();
     expect(search(again.h.db, { text: "elsewhere" }).total).toBe(1);
+  });
+});
+
+// Until the sink declares `forChange` (and `changes.ts` its `ChangeStamps`), the tests reach them through these shapes.
+type ChangeStamps = { before: Stamp; after: Stamp; own: ReadonlySet<string> };
+type Viewing = { forChange?: (p: string, s: () => ChangeStamps | undefined) => { settle(): Promise<void> } };
+
+/** The stamps the index recorded, by project. */
+const recorded = (h: IndexHandle): Record<string, Stamp> => JSON.parse(getMeta(h.db, "projectStamps") ?? "{}") as Record<string, Stamp>;
+/** P's stamp as its files now give it. */
+const filesStamp = async (): Promise<Stamp> =>
+  stampFor(lib.root, relative(lib.root, folder), JSON.parse(await readFile(join(folder, "project.json"), "utf8")) as ProjectJson, ring);
+/** A settle of `seen` for P through the app's sink; with no per-change view, today's plain write of a source in P. */
+async function settleThrough(app: { sink: Sink; repo: Repo }, seen: () => ChangeStamps | undefined): Promise<void> {
+  const sf = await app.repo.getSource(pid, first);
+  const view = (app.sink as Viewing).forChange?.(pid, seen) ?? { settle: () => Promise.resolve(app.sink.indexSource(sf)) };
+  await view.settle();
+}
+const title = (value: string) => ({ variants: [{ lang: "en", kind: "original" as const, value }] });
+
+describe("FR-897: what a governed change vouches for", () => {
+  it("an own change whose index write failed is not hidden by a later edit", async () => {
+    const app = await openAsTheApp();
+    const spy = vi.spyOn(app.h, "withLiveDb").mockRejectedValueOnce(new Error("disk"));
+    await app.repo.createSource(pid, draft("Written unseen"), files(), { provenance: prov() });
+    spy.mockRestore();
+    expect(app.repo.indexErrors).toHaveLength(1);
+    await edit(app.repo);
+    const state = { stale: await isIndexStale(lib.root, app.h.db, ring), found: search(app.h.db, { text: "unseen" }).total === 1 };
+    expect(state).not.toEqual(HIDDEN);
+    app.h.close();
+    const again = await openAsTheApp();
+    expect(search(again.h.db, { text: "unseen" }).total).toBe(1);
+  });
+
+  it("a settle whose stamp after names a line the change did not write moves nothing", async () => {
+    const app = await openAsTheApp();
+    await madeElsewhere();
+    const before = recorded(app.h)[pid]!;
+    const after = await filesStamp();
+    await settleThrough(app, () => ({ before, after, own: new Set([newId()]) }));
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  it("a settle with nothing seen moves nothing", async () => {
+    const app = await openAsTheApp();
+    await madeElsewhere();
+    await settleThrough(app, () => undefined);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  it("a change with two index writes whose second fails leaves the index stale", async () => {
+    const app = await openAsTheApp();
+    const pass = app.h.withLiveDb.bind(app.h);
+    let lookups = 0;
+    // The second source's project lookup (the sink's `info`, the only step that answers a project row) fails.
+    const spy = vi.spyOn(app.h, "withLiveDb").mockImplementation((async (step: (db: IndexDb) => unknown) => {
+      const out = await pass(step);
+      if (out && typeof out === "object" && "folder" in out && "encrypted" in out && ++lookups === 2) throw new Error("disk");
+      return out;
+    }) as IndexHandle["withLiveDb"]);
+    const item = (t: string) => ({ draft: draft(t), files: files(), opts: { provenance: prov() } });
+    await createSourcesRefusing(app.repo, pid, [item("North quay"), item("South quay")], () => undefined);
+    spy.mockRestore();
+    expect(app.repo.indexErrors).toHaveLength(1);
+    expect(search(app.h.db, { text: "north" }).total).toBe(1);
+    expect(search(app.h.db, { text: "south" }).total).toBe(0);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  it("a change with no index write vouches for itself", async () => {
+    const app = await openAsTheApp();
+    await app.repo.createCollection(pid, "Box");
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+
+  // Guards: they pass on today's code; they fail on a repair that refuses too often.
+  it("a change with no index write, then an ordinary edit, keeps the index current", async () => {
+    const app = await openAsTheApp();
+    await app.repo.createCollection(pid, "Box");
+    await edit(app.repo);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+
+  it("governed edits keep the index current", async () => {
+    const app = await openAsTheApp();
+    await edit(app.repo);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+
+  it("a project made by the app and written in at once keeps the index current", async () => {
+    const app = await openAsTheApp();
+    const other = (await app.repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project.id;
+    await app.repo.createSource(other, draft("Kept apart"), files(), { provenance: prov() });
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+
+  it("an unlocked encrypted project stays current across a governed write", async () => {
+    const app = await openAsTheApp();
+    const sealed = (await app.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    await app.repo.createSource(sealed, draft("Sealed notes"), files(), { provenance: prov() });
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(search(app.h.db, { text: "sealed" }).total).toBe(1);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+
+  it("a change dated into an older month keeps the index current", async () => {
+    const app = await openAsTheApp();
+    const late = await openTestRepo(lib, ring, { clock: () => new Date("2026-10-12T10:00:00.000Z"), tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: app.sink });
+    await late.updateSource(pid, first, { title: title("Quayside ledger") });
+    expect(late.indexErrors).toEqual([]);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    expect(search(app.h.db, { text: "quayside" }).total).toBe(1);
   });
 });
