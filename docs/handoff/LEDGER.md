@@ -5099,3 +5099,14 @@ The four branches are pushed and match the remote.
 
 Next ruling R1092. Next list number FR-917.
 
+## R1092 — Two pushed branches are red on GitHub, two owner decisions are in progress, and the session is handed over to read the logs (16 December 2026 UTC)
+
+**GitHub results.** The owner's photo shows four branches green: T2 #517, the library check #519, FR-903 #521 and FR-897 #522. Two are red, each stopping after about 32 minutes, before the browser tests: FR-842 (`7b2c651f`, #518) and FR-896 (`8137fce4`, #520). Those two pieces are not done. The local verification, run as root, did not show the cause. A partial check found that each branch's new test files pass as a non-root user. The logs are to be read before any fix.
+
+**Owner decisions.**
+- When the same library closes and is opened again, Capture clears the unsent draft. This is built with tests first on `wip/fr903-repair` at `07376f6e` and is not yet reviewed.
+- A refused rules read offers "Try again" beside "The rules could not be loaded.", with no other word. Its failing tests are on `wip/rules-try-again` at `6a36343c`; no fix is written yet.
+
+**Handover.** This session's checkout was attached under the repository's former name, and a second repository with the same name cannot be attached. So it cannot read GitHub's logs. At the owner's request the work moves to a new session started with `MaquisChat/AlexandrineOxiana`. All agents were stopped and all unfinished work is pushed.
+
+Next ruling R1093. Next list number FR-917.
