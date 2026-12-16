@@ -5007,3 +5007,46 @@ T2 runs under the full process on two branches from `e8beedbf`. The fixtures are
 Six questions were put to the owner at about 12:50 am US Central on 16 December and are unanswered at this checkpoint: the repairs of FR-900 and FR-903, a standing permission for repairs that change no on-screen words, the Stage 2 button label, older versions of the app and projects with picture-post comments switched on, and the order of the private web view.
 
 Next ruling R1088. Next list number FR-911.
+
+## R1088 — The library-switch gap is shown by a run, its repair is decided, and four failing checks are kept (16 December 2026 UTC)
+
+**The gap named in R1084 is real.** The two-library tests were written first and run against the unchanged code at `e8beedbf`. The coordinator repeated the run in a checkout of its own: 10 failed, 14 passed (24). The fixtures are two synthetic libraries that hold the same project ID with byte-identical rules. No live data was used and picture-post comment capture stays off.
+
+- An approval prepared for library A is carried out in library B when the service has switched before the request is handled. B is then approved with A's reason in B's log.
+- A carried approval and a switch-off prepared for A land in B in the same way.
+- A read returns B's approval status, and nothing in the answer names the library.
+- An encrypted project behaves the same once it is unlocked in B.
+- The fault needs a copy of the project in the other library and a window that did not see the switch. An ordinary save that names no library is accepted in B as well.
+
+**An independent review of the repair found it sound with changes.** It read the service and the screen and ran nothing. The comparison is sound where the service makes it: a write can never land in a library other than the one compared. Six changes were required, and all are taken into the contract. The gravest: a draft begun while A's rules were shown could still be saved into B by a screen that learns its first library identity late, because the reread compares only the rules' hash and text.
+
+**The repair contract is decided.** It is the coordinator's technical choice. It adds no word to any screen.
+
+- The rules read takes the library's ID as a query value and the rules save takes it in the body. A named library that is not the open one is refused with 409 `LIBRARY_CLOSED` and the machine word `other-library`, before anything of the open library is read or written and before every other refusal except "no library is open".
+- A malformed name never counts as no name. It is refused with 400.
+- A save that carries an approval decision and names no library is refused with 409 `CONFLICT` and the machine word `library-unnamed`, after the input checks. An ordinary save that names no library stays accepted, as a recorded limit for older screens.
+- Every successful answer names the library that was read or written.
+- The screen ties each rules revision to the library its answer named. A save names that library. A reread never moves a draft onto another library's rules. No approval and no carry is offered from a revision whose library is not the confirmed one. An answer that reports approval and names no library is not trusted.
+- After a refusal the Governance page asks once which library is open and follows the path of a switch it has seen. An older service is served as before, with no extra read (R468 M1).
+- The service half is being built on the failing tests. The screen half goes through a plan, an adversarial critique and then a build. Both follow the full process, on branches from `135ddd94`, the commit of failing tests.
+
+**Six questions from the review belong to the owner.** Until the owner answers, the build takes the choice that shows no new words and can be changed later. These choices are the coordinator's, not the owner's.
+
+1. After a refused read the page shows the other library's projects, as after a switch it has seen. If it cannot find out which library is open, it shows the existing sentence "The rules could not be loaded."
+2. The refusal of a decision that names no library reuses the existing conflict answer.
+3. Two copies of a library that share one library ID cannot be told apart. This is as it is today. A switch-off still fails closed.
+4. Ordinary saves that name no library stay accepted.
+5. The other requests that name a project and no library are not changed in this repair. They are being listed for the review list. The request that destroys raw files is on the same page as the rules.
+6. Whether a newer service is ever paired with an older screen in a distributed build is not yet determined.
+
+**Three listed faults were checked by tests only.** Each check states the wanted behaviour and fails where the fault is real. The coordinator repeated each final run.
+
+- FR-903: 3 failed (3). The Capture screen sends an earlier library's links and legal basis after the library is replaced under a mounted screen. By reading the code, an ordinary switch closes that screen, so no way was found for a person to reach this with a different library in the app as it stands. A separate fault needs no library change: a legal basis that was typed and then hidden is still sent with a link.
+- FR-896: 12 failed, 9 passed (21). Job rows written while the index is rebuilt are lost at the swap. No screen reads those rows. A related failure can leave interrupted jobs unresumed until the next start.
+- FR-897: 5 failed, 1 passed (6). A later write through the app hides a change made to a project's files outside the app, however the library is opened. Three neighbouring findings are recorded with the report.
+
+The failing checks and the three reports are kept as files under [`docs/review/probes-2026-12-16`](../review/probes-2026-12-16/README.md). Branches of failing tests are not pushed, because every push outside `docs/` starts a full run on GitHub that would fail. No repair of FR-896, FR-897, FR-900 or FR-903 has been started. The new findings will be numbered when the review list is next updated.
+
+Papers for owner decisions 39 and 41 (a) are written and under a fresh review. T2, FR-842, the remaining probes and the other papers are still in progress. The owner's six questions of R1087 are unanswered.
+
+Next ruling R1089. Next list number FR-911.
