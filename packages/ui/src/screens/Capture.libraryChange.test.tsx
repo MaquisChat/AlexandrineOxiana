@@ -283,14 +283,79 @@ describe("Capture screen — what a replaced library leaves behind (FR-903 repai
     expect(m.bodies(POST)).toEqual([{ urls: [EARLIER_LINK], options: { transcribeModel: "medium", legalBasis: EARLIER_BASIS } }]);
   });
 
-  it("the same library closed and opened again keeps the draft (owner question pending)", async () => {
+  // Owner decision (16 Dec 2026): a closing clears the draft, whichever library is opened after it.
+  it("the same library closed and opened again clears the draft", async () => {
     const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
     await paste(user, EARLIER_LINK);
     await user.type(legalBasis(), EARLIER_BASIS);
+    await user.type(profileBox(), EARLIER_PROFILE);
     await libraryState(m, { open: false });
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    expect(links()).toHaveProperty("value", "");
+    expect(legalBasis()).toHaveProperty("value", "");
+    expect(profileBox().value).toBe("");
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([]);
+  });
+
+  it.each([
+    ["its projects locked", { lockWaiting: false, projectsLocked: true }],
+    ["its folder gone", { lockWaiting: false, gone: true }],
+  ])("the same library reported with %s and then open again clears the draft", async (_, libraryFolder) => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-1", libraryFolder }));
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    expect(links()).toHaveProperty("value", "");
+    expect(legalBasis()).toHaveProperty("value", "");
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([]);
+  });
+
+  it("a closed state before any library was open, then the first open, keeps a draft typed meanwhile", async () => {
+    const m = mockCapture({
+      governance: { [P1]: STRICT_RULES },
+      extra: [http.get(`${BASE}/projects`, () => HttpResponse.json({ projects: [{ id: P1, name: EARLIER_PROJECT, encrypted: false, unlocked: true }] }))],
+    });
+    const user = userEvent.setup();
+    render(<Capture client={m.client} projectId={P1} />);
+    await screen.findByText(EARLIER_PROJECT);
+    await waitFor(() => expect(m.streams()).toBe(1));
+    await waitFor(() => expect(captureLinks().disabled).toBe(false));
+    await libraryState(m, { open: false });
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
     await libraryState(m, { open: true, libraryId: "lib-1" });
     await pressCaptureLinks(user);
     expect(m.bodies(POST)).toEqual([{ urls: [EARLIER_LINK], options: { transcribeModel: "medium", legalBasis: EARLIER_BASIS } }]);
+  });
+
+  it("an acknowledgement given before the same library closed is asked again after it opens again", async () => {
+    const { m, user } = await setupWith(ANON_RULES, ANON_RULES);
+    await user.click(sessionBox());
+    const dialog = await screen.findByRole("dialog", { name: "Use your browser session?" });
+    await user.click(within(dialog).getByRole("button", { name: "I understand, use my browser session" }));
+    await waitFor(() => expect(sessionBox().checked).toBe(true));
+    await libraryState(m, { open: false });
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    expect(sessionBox().checked).toBe(false);
+    await user.click(sessionBox());
+    expect(screen.queryByRole("dialog", { name: "Use your browser session?" })).not.toBeNull();
+    expect(sessionBox().checked).toBe(false);
+  });
+
+  it("an estimate shown before the same library closed is gone after it opens again, and nothing is started", async () => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await user.type(profileBox(), EARLIER_PROFILE);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await estimateShown(user);
+    await libraryState(m, { open: false });
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+    expect(screen.queryByText(estimateText.settingsChanged)).toBeNull();
+    expect(profileBox().value).toBe("");
+    expect(m.bodies(PROFILE_START)).toEqual([]);
   });
 
   it("an estimate opened with a legal basis closes when a rules reread on the same library hides the field; Start posts nothing", async () => {
@@ -451,9 +516,10 @@ describe("Capture screen — what the same library keeps, and what it still with
     expect(m.bodies(POST)).toEqual([]);
     release();
     await waitFor(() => expect(captureLinks().disabled).toBe(false));
-    // The draft is kept; the basis the later rules no longer show is not sent.
+    // The closing cleared the draft (owner decision, 16 Dec 2026): nothing typed earlier is sent.
+    expect(links()).toHaveProperty("value", "");
     await pressCaptureLinks(user);
-    expect(m.bodies(POST)).toEqual([{ urls: [EARLIER_LINK], options: { transcribeModel: "medium" } }]);
+    expect(m.bodies(POST)).toEqual([]);
   });
 
   it("a links capture answered after a plain state of the same library is listed and empties the box", async () => {
