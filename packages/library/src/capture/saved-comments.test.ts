@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { link, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { addSource, makeKit, makeProject, PASS, PSEUDO_GOV, scratchFile, type Kit } from "../export/test-kit.js";
 import { sourceTest } from "../fs/source-stop.js";
@@ -37,6 +39,70 @@ it("bounds text at a Unicode boundary and handles a deep forward chain beyond th
   expect(rows[0]!.text).toMatch(/^x{9999}(🎵)?$/u);
   expect(rows[0]!.parentId).toBe("1");
   expect(rows.at(-1)!.parentId).toBeUndefined();
+});
+
+// The worker's exact output for one invented picture-post comment and its reply (owned by the worker's
+// tests). Both ids lie beyond JavaScript's safe integers: as numbers, each reads as 17900000000000004.
+const THREAD_FILE = fileURLToPath(new URL("../../../../services/media-worker/tests/fixtures/instaloader-comments/thread.rows.json", import.meta.url));
+const threadText = () => readFileSync(THREAD_FILE, "utf8");
+const COMMENT = { author: "invented_commenter_one", authorId: "50000000001", text: "Invented comment for a test — café 🙂", at: "2025-12-11T05:48:20.000Z" };
+const REPLY = { author: "invented_commenter_two", authorId: "50000000002", text: "Invented reply for a test", at: "2025-12-11T05:50:00.000Z" };
+
+it("reads the worker's flattened picture-post thread", () => {
+  expect(parseSavedComments(JSON.parse(threadText()))).toEqual([
+    { id: "17900000000000003", ...COMMENT },
+    { id: "17900000000000005", parentId: "17900000000000003", ...REPLY },
+  ]);
+});
+
+it("leaves the reply unlinked when its parent row is missing", () => {
+  const withoutParent = JSON.parse(threadText()).slice(1);
+  // The row that is left still names the missing parent.
+  expect(withoutParent.map((row: { parent: unknown }) => row.parent)).toEqual(["17900000000000003"]);
+  expect(parseSavedComments(withoutParent)).toEqual([{ id: "17900000000000005", ...REPLY }]);
+});
+
+it("leaves the reply unlinked when two rows share the parent's id", () => {
+  const rows = parseSavedComments([
+    ...JSON.parse(threadText()),
+    { id: "17900000000000003", parent: "root", text: "Invented second comment under the same id" },
+  ]);
+  expect(rows).toEqual([
+    { id: expect.any(String), ...COMMENT },
+    { id: "17900000000000005", ...REPLY },
+    { id: expect.any(String), text: "Invented second comment under the same id" },
+  ]);
+  // Neither sharer keeps the shared id, and the three rows stay apart.
+  const ids = rows.map((row) => row.id);
+  expect(ids.filter((id) => id === "17900000000000003")).toEqual([]);
+  expect(new Set(ids).size).toBe(3);
+});
+
+it("loses the link, without an error, when the same ids are JSON numbers, which is why the worker writes ids as strings", () => {
+  const text = threadText();
+  const numbers = text.replaceAll('"17900000000000003"', "17900000000000003").replaceAll('"17900000000000005"', "17900000000000005");
+  // Three ids lost their two quotes: the comment's, the reply's, and the reply's parent.
+  expect(text.length - numbers.length).toBe(6);
+  const raw = JSON.parse(numbers);
+  // The two different ids are now one number, so nothing tells the comment from its reply.
+  expect([raw[0].id, raw[1].id, raw[1].parent]).toEqual([17900000000000004, 17900000000000004, 17900000000000004]);
+  const rows = parseSavedComments(raw);
+  expect(rows).toEqual([{ id: expect.any(String), ...COMMENT }, { id: expect.any(String), ...REPLY }]);
+  const ids = rows.map((row) => row.id);
+  expect(ids.filter((id) => id === "17900000000000003" || id === "17900000000000005")).toEqual([]);
+  expect(new Set(ids).size).toBe(2);
+});
+
+it("never takes a number beyond the safe range as an id, so a reply is not linked to a comment whose different id reads as the same number", () => {
+  const rows = parseSavedComments(JSON.parse(
+    '[{"id": 17900000000000003, "parent": "root", "text": "Invented comment"},' +
+    ' {"id": "invented-reply", "parent": 17900000000000005, "text": "Invented reply to another comment"}]',
+  ));
+  expect(rows).toEqual([
+    { id: expect.any(String), text: "Invented comment" },
+    { id: "invented-reply", text: "Invented reply to another comment" },
+  ]);
+  expect(rows[0]!.id).not.toBe("17900000000000004");
 });
 
 const at = "2026-07-01T12:00:00Z";
