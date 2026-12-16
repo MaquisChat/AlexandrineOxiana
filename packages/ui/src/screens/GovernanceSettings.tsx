@@ -118,6 +118,7 @@ type Status = { kind: "saved" } | { kind: "conflict" | "error" | "recheck"; mess
 type Revision = Pick<GovernanceFile, "yaml" | "sha256" | "readable" | "pictureCommentsApproved" | "libraryId">;
 type PictureDraft = { yaml: string; approval: Extract<PictureCommentsEdit, { action: "enable" }> | null };
 const recheck = { kind: "recheck", message: "The rules could not be saved." } as const;
+const loadFailed = "The rules could not be loaded.";
 
 const describe = (v: unknown) => JSON.stringify(v);
 /**
@@ -135,8 +136,12 @@ export interface GovernanceSettingsProps {
   requireIdentifiedProjects?: (() => void) | undefined;
   /** The library the route holds open now, read at the moment of each request (undefined: not known yet; null: none). */
   currentLibraryId?: (() => string | null | undefined) | undefined;
-  /** Told when a rules read or save was refused because another library is open, so the route can find out which. */
-  libraryRefused?: (() => void) | undefined;
+  /**
+   * Told when a rules read or save was refused because another library is open, so the route can find out which. Its
+   * promise says, once the route's read of the libraries has ended, whether that read left the library as it was (the
+   * same library open, or the read failed): FR-919.
+   */
+  libraryRefused?: (() => Promise<boolean>) | undefined;
   /**
    * Why these rules cannot be changed now (a locked project, a read-only library), in plain words;
    * the rules are then shown but every control is off, with this reason.
@@ -223,9 +228,16 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   /**
    * "Try again" is offered for the rules' last read: it got no answer, or none in time (FR-756); or a closed library
    * refused it without naming another library (R1088, the owner's decision of 16 December 2026), as when the same
-   * library is still open. A refusal naming another library is the route's to recover from: no "Try again".
+   * library is still open. A refusal naming another library is the route's to recover from: no "Try again" while the
+   * route reads which library is open, and none if it finds another or none; once that read ends with the library as it
+   * was (the same one open, or the read failed), "Try again" (FR-919, the owner's decision, R1096).
    */
   const [loadAgain, setLoadAgain] = useState(false);
+  /** The error page is shown (as last rendered): a reread keeping a draft that is refused then still answers on it. */
+  const errorShown = useRef(false);
+  useLayoutEffect(() => {
+    errorShown.current = loadError !== null;
+  });
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -281,15 +293,20 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       const closed = err instanceof ApiClientError && err.code === "LIBRARY_CLOSED";
       const elsewhere = otherLibraryOpen(err);
       if (elsewhere) {
-        refused.current?.();
-        // A refusal shown already offers no "Try again" once another library has answered (a reread keeping a draft).
+        const routeRead = refused.current?.();
+        // A refusal shown already offers no "Try again" once another library has answered (a reread keeping a draft), and
+        // says the screen's own sentence: a no-answer one is no longer the page's (FR-920).
         setLoadAgain(false);
+        setLoadError((shown) => (shown === null ? null : loadFailed));
+        // FR-919: the page's "Try again" again once the route's read leaves the library as it was, if this read is still
+        // the screen's latest (a newer read, or leaving the screen, aborts `outer`). Never while that read is out.
+        if (!draftBase || errorShown.current) void routeRead?.then((unchanged) => unchanged && !outer.aborted && setLoadAgain(true));
       }
       if (draftBase) {
         setStatus(recheck);
         return;
       }
-      setLoadError(closed ? "The rules could not be loaded." : err instanceof Error ? err.message : "The rules could not be loaded.");
+      setLoadError(closed ? loadFailed : err instanceof Error ? err.message : loadFailed);
       setLoadAgain(isUnreachable(err) || (closed && !elsewhere));
     }
   }, [api, projectId, setText, firstReadMs, reads, libraryNow]);
@@ -484,7 +501,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       setSavedCount((n) => n + 1);
     } catch (err) {
       if (saving.current !== request) return;
-      if (otherLibraryOpen(err)) refused.current?.();
+      if (otherLibraryOpen(err)) void refused.current?.();
       const validation = err instanceof ApiClientError && err.code === "VALIDATION";
       // A 400 validation refusal leaves a carry draft editable. Other approval failures may
       // follow a commit. Never retry an enable as an ordinary edit or echo its private reason.

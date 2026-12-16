@@ -29,7 +29,7 @@ export interface GovernanceRoute {
   render(
     api: GovernanceApi,
     projectId: string,
-    ctx: { libraryIdentityPending?: boolean; requireIdentifiedProjects?: () => void; currentLibraryId?: () => string | null | undefined; libraryRefused?: () => void; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
+    ctx: { libraryIdentityPending?: boolean; requireIdentifiedProjects?: () => void; currentLibraryId?: () => string | null | undefined; libraryRefused?: () => Promise<boolean>; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
   ): ReactNode;
 }
 
@@ -99,8 +99,8 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   const librariesOut = useRef<Promise<unknown> | null>(null);
   /** Moves whenever the stream, a recovery or leaving these pages changes the identity: an older recovery answer is dropped. */
   const identityEpoch = useRef(0);
-  /** The recovery waiting or in the air, with the identity held when the refusal came. */
-  const recovery = useRef<{ held: string | null | undefined; epoch: number } | null>(null);
+  /** The recovery waiting or in the air, with the identity held when the refusal came, and how it ended (FR-919). */
+  const recovery = useRef<{ held: string | null | undefined; epoch: number; unchanged: Promise<boolean> } | null>(null);
   /** Aborted when the page leaves these pages: a recovery read in the air is given up. */
   const leave = useRef<AbortController | null>(null);
   // R641 D1: a stream that is lost, or not opened within `streamOpenMs`, is opened again after a pause. On a reopened
@@ -263,12 +263,19 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
    * finds out which, and its answer is applied as a library.state event would be. Never two reads in the air, never a
    * retry: a refusal while one is waiting or out is answered by it. The screen tells the route only when the refusal names
    * another library (`reason: "other-library"`), which an older service never sends (R468 M1).
+   *
+   * FR-919 (the owner's decision, R1096): the promise, the same for every refusal the read answers, says once the read has
+   * ended whether it left the library as it was: true when it found the library held open again, or failed; false when
+   * it found another library or none, when the identity moved meanwhile (a change the stream reported) and when the page
+   * was left. On true the screen may offer "Try again" again.
    */
-  const libraryRefused = useCallback((): void => {
-    if (recovery.current) return;
-    const mine = { held: libraryId.current, epoch: identityEpoch.current };
+  const libraryRefused = useCallback((): Promise<boolean> => {
+    if (recovery.current) return recovery.current.unchanged;
+    let end!: (unchanged: boolean) => void;
+    const mine = { held: libraryId.current, epoch: identityEpoch.current, unchanged: new Promise<boolean>((resolve) => (end = resolve)) };
     recovery.current = mine;
-    const adopt = (current: CurrentLibrary | undefined) => {
+    /** Applies the read's answer; true when it leaves the library as it was. */
+    const adopt = (current: CurrentLibrary | undefined): boolean => {
       if (!current) {
         // No library open: as a closed library.
         identityEpoch.current++;
@@ -276,9 +283,9 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         setLibraryIdentityPending(true);
         setProjects(null);
         setStateSeq((n) => n + 1);
-        return;
+        return false;
       }
-      if (current.libraryId === mine.held && mine.held === libraryId.current) return;
+      if (current.libraryId === mine.held && mine.held === libraryId.current) return true;
       // Another library, or none was held: the path of a library change.
       identityEpoch.current++;
       libraryId.current = current.libraryId;
@@ -287,27 +294,29 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
       setLibraryIdentityPending(true);
       setProjects(null);
       setStateSeq((n) => n + 1);
+      return false;
     };
     const run = () => {
-      if (recovery.current !== mine) return;
+      if (recovery.current !== mine) return end(false);
       const signal = leave.current?.signal;
       const read = readWithin((s) => libraryApi(client).libraries.list({ signal: s }), firstReadMs, signal);
       librariesOut.current = read;
-      const done = () => {
+      /** Still this recovery's: the page was not left and the identity did not move while the read was out. */
+      const ours = () => recovery.current === mine && identityEpoch.current === mine.epoch;
+      const done = (unchanged: boolean) => {
         if (librariesOut.current === read) librariesOut.current = null;
         if (recovery.current === mine) recovery.current = null;
+        end(unchanged);
       };
       read.then(
-        ({ current }) => {
-          if (recovery.current === mine && identityEpoch.current === mine.epoch) adopt(current);
-          done();
-        },
-        done,
+        ({ current }) => done(ours() && adopt(current)),
+        () => done(ours()),
       );
     };
     const out = librariesOut.current;
     if (out) out.then(run, run);
     else run();
+    return mine.unchanged;
   }, [client, firstReadMs]);
 
   const list = projects ?? [];
