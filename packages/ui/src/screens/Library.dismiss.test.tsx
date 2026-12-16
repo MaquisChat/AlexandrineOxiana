@@ -8,7 +8,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { onTestFinished } from "vitest";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CURRENT_RW, libraryHandlers, server, testApi, url, useMockService } from "../test/service";
 import { Library } from "./Library";
 
@@ -23,7 +23,19 @@ const banner = (text: string) => screen.queryAllByRole("status").find((el) => el
 const withWarnings = (current: Record<string, unknown>, integrityWarnings: unknown[]) => ({ open: true, ...current, integrityWarnings, projectWarnings: {} });
 
 describe("R528 M1: the library screen's \"Dismiss\" of a kept warning", () => {
-  it("a double press sends one request; the banner leaves; the focus stays in the banner area", async () => {
+  /**
+   * The double-press case below. With `zeroMsTimersDueAtOnce`, every 0 ms timer comes due at once. The banner leaves
+   * with the service's answer, not with a person's action, so React runs the effect that puts the focus on the banner
+   * area in its next scheduler task (setImmediate here). On a busy runner the 0 ms timer that ends a wait can come due
+   * before that task (CI #535); here it always does, so that order no longer depends on the machine.
+   */
+  async function doublePress(zeroMsTimersDueAtOnce: boolean) {
+    if (zeroMsTimersDueAtOnce) {
+      const real = globalThis.setTimeout;
+      const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+        ms ? real(fn, ms, ...args) : (queueMicrotask(() => fn(...args)), 0)) as typeof setTimeout);
+      onTestFinished(() => spy.mockRestore());
+    }
     const posted: string[] = [];
     let release!: () => void;
     const held = new Promise<void>((res) => (release = res));
@@ -48,7 +60,11 @@ describe("R528 M1: the library screen's \"Dismiss\" of a kept warning", () => {
     expect(banner(SAYS("Fieldwork"))).not.toBeNull();
     expect(screen.getByRole("button", { name: "Dismiss this warning about Fieldwork" })).toBeTruthy();
     expect(document.activeElement).toBe(screen.getByRole("region", { name: "Library status" }));
-  });
+  }
+
+  it("a double press sends one request; the banner leaves; the focus stays in the banner area", () => doublePress(false));
+
+  it("the same, whatever the machine's speed: the focus read once React has put it on the banner area (CI #535)", () => doublePress(true));
 
   it("the last banner dismissed: the focus goes to the page's main region, never to the page itself", async () => {
     server.use(
