@@ -118,8 +118,10 @@ function lastLineOf(data: Buffer, end: number): Buffer {
  * fail at every start), a symbolic link is never followed (its target is outside the project, or a FIFO or a device
  * such as `/dev/zero` whose read would never end), and a FIFO or a device in the folder itself is skipped alike.
  */
-async function changeLogFile(path: string): Promise<fs.Stats | undefined> {
-  const st = await fsp.lstat(path).catch(() => null);
+function changeLogFile(path: string): Promise<fs.Stats | undefined>;
+function changeLogFile(path: string, opts: { bigint: true }): Promise<fs.BigIntStats | undefined>;
+async function changeLogFile(path: string, opts?: { bigint: true }): Promise<fs.Stats | fs.BigIntStats | undefined> {
+  const st = await (opts ? fsp.lstat(path, opts) : fsp.lstat(path)).catch(() => null);
   return st?.isFile() ? st : undefined;
 }
 
@@ -186,8 +188,16 @@ export async function newestProjectChangeId(
   return "";
 }
 
-/** FR-916: per change-log file, its complete lines as counted last time (inode, size up to the last complete line, that line). */
-const lineCounts = new Map<string, { ino: number; size: number; lines: number; lastLine: Buffer }>();
+/** A change-log file as it was when its lines were counted: its inode, its whole size, and both its times to the nanosecond. */
+type Seen = Pick<fs.BigIntStats, "ino" | "size" | "mtimeNs" | "ctimeNs">;
+
+const unchanged = (a: Seen, b: Seen) => a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+
+/**
+ * FR-916: per change-log file, its complete lines as counted last time: the inode, the size up to the last complete line
+ * and that line (to read only the new bytes), and the file as it was before it was read (`seen`).
+ */
+const lineCounts = new Map<string, { ino: bigint; size: number; lines: number; lastLine: Buffer; seen: Seen }>();
 
 function newlines(buf: Buffer): number {
   let n = 0;
@@ -197,9 +207,10 @@ function newlines(buf: Buffer): number {
 
 /**
  * FR-916: the number of complete lines in all of a project's change-log files (no key needed: a sealed line is one line).
- * Read as `newestProjectChangeId` reads a file: only the new bytes when the file only grew with the same last line at the
- * same place, else the whole file. An entry that is not a regular file is skipped (`changeLogFile`), and a file that cannot
- * be read counts nothing.
+ * A file whose inode, whole size (a torn last line included) and modification and change times are all as they were when
+ * it was counted is not opened: its count stands. Any other file is read as `newestProjectChangeId` reads one: only the
+ * new bytes when the file only grew with the same last line at the same place, else the whole file. An entry that is not
+ * a regular file is skipped (`changeLogFile`), and a file that cannot be read counts nothing.
  */
 export async function changeLogLines(root: string, rel: string): Promise<number> {
   const dir = join(root, rel, "changes");
@@ -212,26 +223,33 @@ export async function changeLogLines(root: string, rel: string): Promise<number>
   let total = 0;
   for (const f of files) {
     const path = join(dir, f);
-    const st = await changeLogFile(path);
+    const st = await changeLogFile(path, { bigint: true });
     if (!st) {
       lineCounts.delete(path);
       continue;
     }
     const prev = lineCounts.get(path);
+    if (prev && unchanged(prev.seen, st)) {
+      total += prev.lines;
+      continue;
+    }
+    // Taken before the read: a write during the read changes the file from this, so it is read again next time.
+    const seen: Seen = { ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+    const stSize = Number(st.size);
     let lines: number | undefined;
     try {
-      if (prev && prev.ino === st.ino && st.size >= prev.size) {
+      if (prev && prev.ino === st.ino && stSize >= prev.size) {
         const from = prev.size - prev.lastLine.length;
         const fh = await fsp.open(path, "r");
         try {
-          const buf = Buffer.alloc(st.size - from);
+          const buf = Buffer.alloc(stSize - from);
           await fh.read(buf, 0, buf.length, from);
           if (buf.subarray(0, prev.lastLine.length).equals(prev.lastLine)) {
             const rest = buf.subarray(prev.lastLine.length);
             const end = rest.lastIndexOf(0x0a) + 1;
             lines = prev.lines + newlines(rest.subarray(0, end));
             const size = prev.size + end;
-            lineCounts.set(path, { ino: st.ino, size, lines, lastLine: end > 0 ? lastLineOf(buf, size - from) : prev.lastLine });
+            lineCounts.set(path, { ino: st.ino, size, lines, lastLine: end > 0 ? lastLineOf(buf, size - from) : prev.lastLine, seen });
           }
         } finally {
           await fh.close();
@@ -241,7 +259,7 @@ export async function changeLogLines(root: string, rel: string): Promise<number>
         const data = await fsp.readFile(path);
         const end = data.lastIndexOf(0x0a) + 1;
         lines = newlines(data.subarray(0, end));
-        lineCounts.set(path, { ino: st.ino, size: end, lines, lastLine: lastLineOf(data, end) });
+        lineCounts.set(path, { ino: st.ino, size: end, lines, lastLine: lastLineOf(data, end), seen });
       }
     } catch {
       lineCounts.delete(path); // cannot be read: counts nothing until it can (why this is safe: `newestProjectChangeId`)
