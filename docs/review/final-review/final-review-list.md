@@ -1189,3 +1189,19 @@ Reported 16 December 2026 UTC (R1094). Found in the review of "Try again" at `76
 ### FR-919 — After a refusal naming another library, the rules page can be left with no way out
 
 Reported 16 December 2026 UTC (R1094). Found in the review of "Try again" at `7615e094`. When a rules read is refused as another library's and the route's single check then finds the same library open (or fails), the page shows "The rules could not be loaded." with no "Try again" and no form; only leaving the page gets out of it. It is rare: the library must switch away and back, or the refusal be stale. The owner's decision kept this path as before. Whether to offer "Try again" here too is a question for the owner.
+
+### FR-920 — A no-answer sentence can stay on the rules page without its "Try again"
+
+Reported 16 December 2026 UTC (R1095). Found in the second review of "Try again" at `80ec3fc1` (`GovernanceSettings.tsx`, the refusal path that names another library). The sequence: a draft is kept while the rules page shows "The rules could not be saved."; "Reload" gets no answer, so the page shows "The library service could not be reached." with "Try again"; another library then opens and the kept draft's re-read is refused as that library's. The sentence stays, but its "Try again" is withdrawn, and the page is no longer told of the sentence. On the route this lasts only while the recovery read is out, or in the dead end of FR-919. A repair with no new word would replace the sentence with the screen's own "The rules could not be loaded.". Rare; accepted for now.
+
+### FR-921 — A pairing test can be refused under heavy disk load
+
+Reported 16 December 2026 UTC (R1095; found in the review of R1093). In `apps/library-service/src/pairing-status.test.ts`, the test "past the limit the extension is told plainly that it is not paired…" pairs again with a real save while the save limit is still 50 ms. Here that save took 2–10 ms. A runner with very slow disk writes could get 503 where 200 is expected. Test only; not seen on GitHub.
+
+### FR-922 — On the Governance page, one keystroke can be undone just after the rules change without the person's action
+
+Reported 16 December 2026 UTC (R1095; found in the review of R1094). The basis and list fields (`CommitInput`, `ListInput` in `GovernanceSettings.tsx`) copy the rules' value into their draft through an effect. React can run that effect a moment after the screen is drawn. If the rules change without the person's action (a reload, an unlock, or the raw editor's parse) and the person types in that instant, at most one keystroke can be undone. This is what made CI #524 and FR-910 fail in tests. Copying the value during drawing would close the gap. One reviewer judges it harmless, because the draft is being replaced by the new rules in that case anyway. Listed so that the owner can see it.
+
+### FR-923 — Other screens' "Try again" may not hand focus to the page's
+
+Reported 16 December 2026 UTC (R1095; noted by the builder of "Try again", not shown by a test). When a screen's own "Try again" goes away because the page's sentence takes over, the rules screen now moves focus to the page's "Try again" (R1094). The `/import` route gives its "Try again" no button reference, so the paste screen's hand-over may have nowhere to go. On `/governance`, the audit log and fieldwork screens do not hand focus over at all. Focus could then fall to the page body. Unchecked.

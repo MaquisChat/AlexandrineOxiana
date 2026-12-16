@@ -5142,3 +5142,59 @@ Next ruling R1094. Next list number FR-917.
 **The pairing-test repair (R1093) is built.** `wip/fr718-test-cleanup` at `26ad0e39`: the cleanup waits until every pairings write the test started has settled. A check that fails on purpose failed 5 of 5 first; the file then passed 20 of 20, and 27 of 27 as an ordinary user. No other test file races this way. Two adversarial reviewers are checking it.
 
 Next ruling R1095. Next list number FR-920.
+
+## R1095 — Both red-run causes are repaired in test code, both owner decisions are approved, and the six held branches are verified and pushed with the repairs (16 December 2026 UTC)
+
+**The pairing-test repair (R1093) is approved.** `wip/fr718-test-cleanup` at `8ca9f73a`. On the old cleanup, reviewer 1 saw the `ENOTEMPTY` race in 9 of 200 runs and reviewer 2 in 2 of 25; after the repair, 200 of 200 passed. A hardening round (`8ca9f73a`) followed their first findings. The cleanup now first waits for the pairing's own takings back, with no time limit; every held write has been released by then, so this cannot hang. It then waits in rounds until no write the test started is still running. A write that has settled but is still listed fails the test instead of freezing the worker. Both reviewers approved on a second look, with no Critical or Important finding. Not repaired (Minor): when that new error is thrown, the failing test's folder stays behind (only a broken mock reaches it), and two comments sit back to back.
+
+**The cause of CI #524 is repaired in test code (R1094).** `wip/governance-test-wait` at `89f43cc3`. When the rules arrive as data rather than through a user's action, React leaves the cards' effects for its next scheduler turn. The testing library's wait ends on a 0 ms timer, and a busy runner can run that timer first. The test's next `user.clear` then runs the field's own effect, which sets its draft to the rules' value, after the edit, and so undoes it. FR-910 is the same mechanism. The repair: `loaded()` waits one `setImmediate` turn inside `act` after the cards appear. Two new checks make every 0 ms timer come due at once, so the order no longer depends on the machine's speed. On the old helper they fail every time (`'Articles'` where `''` was expected, as in CI #524; `'OriginalSocial'`, as in FR-910), and they pass with the repair. Under load the old helper failed 1 run in 10; with the repair 12 of 12 runs passed, and each affected test passed 160 repeats. Both reviewers searched every screen test for the same pattern: only the three tests already named in this file were exposed. Both approved, with no Critical or Important finding. Not repaired (Minor): the checks do not notice the wait being moved above the find (a real 40 ms answer delay would catch it); nothing guards against a timer patch being left in place; and the comment credits the `setImmediate` turn where `act` does most of the work.
+
+**Capture's same-library reopen (owner decision) is approved.** Both reviewers approved `wip/fr903-repair` at `40a05bf1` on a second look. Every fault they planted on the fix round was caught except one tied to FR-917's timing.
+
+**"Try again" after a refused rules read (owner decision) is approved.** Both reviewers approved `wip/rules-try-again` at `80ec3fc1` on a second look. Reviewer 1 planted 16 faults in the new code and the tests caught 14; the two that survived change nothing a person can see, or almost nothing. They confirmed four things:
+- The retry clears the shown revision, so an approval from before cannot be shown with fresh rules.
+- Approvals and carries still wait for the library to be confirmed.
+- One retry makes exactly one rules read.
+- No draft that should survive is lost: the error page is reached only from reads made without a draft.
+
+One new Minor is listed as FR-920. No new on-screen word was added.
+
+**Joined.** `held/ci-test-fixes` at `e939ed29`, from `e8beedbf`, joins both test repairs. `held/fr903-capture-draft-per-library` was moved forward to `40a05bf1` and `held/library-switch-check` to `80ec3fc1`; ancestry was checked first. The test repairs were then merged into all six held branches with no conflict.
+
+**The full verification ran alone:** `verify-reader.sh r1095 <six held branches> py`, base `e8beedbf`, integration head `752aab33`, 17:17–18:25 UTC. Passed:
+- install and typecheck;
+- unit tests: 584 files passed and 5 skipped; 16,244 tests passed and 89 skipped; nothing failed;
+- scripts, and the 75 tests run as an ordinary user;
+- both style checks and the screen build;
+- all 144 Chromium browser tests;
+- 1,083 worker tests.
+
+The failures came from the container, as in R1090 and R1091: 123 browser tests need WebKit, 6 worker tests need the speech model download, and 1 needs the OCR tool.
+
+**Pushed and checked against the remote:**
+
+| Branch | Head | CI |
+|---|---|---|
+| `held/ci-test-fixes` | `e939ed29` | no run started |
+| `held/p2-picture-comment-normalizer` | `bb340a04` | [#529](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49871732482) |
+| `held/transcript-edit-after-destroy` | `c60f0a12` | [#530](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49871734067) |
+| `held/library-switch-check` | `3b13a903` | [#531](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49871743080) |
+| `held/fr896-job-rows-after-swap` | `e1cb2d4d` | [#532](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49871747917) |
+| `held/fr903-capture-draft-per-library` | `85fdc908` | [#533](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49871754193) |
+| `held/fr897-outside-change-visible` | `c253400d` | [#534](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49871758525) |
+| `wip/fr903-repair` | `40a05bf1` | [#525](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49854883580) |
+| `wip/rules-try-again` | `80ec3fc1` | [#526](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49854890714) |
+| `wip/fr718-test-cleanup` | `8ca9f73a` | [#527](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49857060971) |
+| `wip/governance-test-wait` | `89f43cc3` | [#528](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/49857067159) |
+
+All eleven runs were in progress at this entry.
+
+**Coordinator calls.**
+- The reviewers' optional Minor suggestions on the two test repairs are not made. Each would need another review round for a gain only in how strictly the tests pin the repair.
+- Listed:
+  - FR-920: a no-answer sentence left on the rules page without its "Try again" (reviewer 1, N1).
+  - FR-921: the pairing test's re-pair with a 50 ms save limit could be refused under heavy disk load (test only).
+  - FR-922: the Governance fields' drafts follow the rules through an effect, so in rare timing one keystroke can be undone. The reviewers judge it harmless; it is listed so the owner can see it.
+  - FR-923: other screens' "Try again" may not hand focus to the page's when the page takes over (suspected, not shown).
+
+Next ruling R1096. Next list number FR-924.
