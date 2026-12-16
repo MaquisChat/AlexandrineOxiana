@@ -120,6 +120,12 @@ type PictureDraft = { yaml: string; approval: Extract<PictureCommentsEdit, { act
 const recheck = { kind: "recheck", message: "The rules could not be saved." } as const;
 
 const describe = (v: unknown) => JSON.stringify(v);
+/**
+ * The service refused because another library is open (its marker `reason: "other-library"`). A closed library's refusal
+ * without it (an older service, or a library closing during a save) starts no recovery: the library.state event tells the
+ * route, and a read of the libraries here would be a second one for one change (R468 M1).
+ */
+const otherLibraryOpen = (err: unknown) => err instanceof ApiClientError && err.code === "LIBRARY_CLOSED" && err.reason === "other-library";
 
 export interface GovernanceSettingsProps {
   api: GovernanceApi;
@@ -269,7 +275,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       setRefreshing(false);
       // Another library is open: the route finds out which. Its sentence speaks of a change nobody made, so a read says its own.
       const closed = err instanceof ApiClientError && err.code === "LIBRARY_CLOSED";
-      if (closed) refused.current?.();
+      if (otherLibraryOpen(err)) refused.current?.();
       if (draftBase) {
         setStatus(recheck);
         return;
@@ -461,7 +467,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       setSavedCount((n) => n + 1);
     } catch (err) {
       if (saving.current !== request) return;
-      if (err instanceof ApiClientError && err.code === "LIBRARY_CLOSED") refused.current?.();
+      if (otherLibraryOpen(err)) refused.current?.();
       const validation = err instanceof ApiClientError && err.code === "VALIDATION";
       // A 400 validation refusal leaves a carry draft editable. Other approval failures may
       // follow a commit. Never retry an enable as an ordinary edit or echo its private reason.

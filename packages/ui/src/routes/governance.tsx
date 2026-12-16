@@ -261,7 +261,8 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   /**
    * The service refused a rules read or save because another library is open (LIBRARY_CLOSED): one read of the libraries
    * finds out which, and its answer is applied as a library.state event would be. Never two reads in the air, never a
-   * retry: a refusal while one is waiting or out is answered by it. An older service never refuses this way (R468 M1).
+   * retry: a refusal while one is waiting or out is answered by it. The screen tells the route only when the refusal names
+   * another library (`reason: "other-library"`), which an older service never sends (R468 M1).
    */
   const libraryRefused = useCallback((): void => {
     if (recovery.current) return;
