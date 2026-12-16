@@ -59,6 +59,9 @@ function openPage(o: Options = {}) {
     libraryReads: 0,
     /** The signal of each read of the libraries, by its number (1: the opening read). */
     librarySignals: [] as AbortSignal[],
+    /** The reads of the libraries out now (from their asking until answered, failed or cancelled), and the most at once. */
+    librariesOut: 0,
+    mostLibrariesOut: 0,
     projectReads: 0,
     /** The library each rules read named (null: none). */
     gets: [] as Array<string | null>,
@@ -83,11 +86,22 @@ function openPage(o: Options = {}) {
     http.get(url("/libraries"), async ({ request }) => {
       const n = ++svc.libraryReads;
       svc.librarySignals[n] = request.signal;
-      const step = o.libraries?.[n];
-      if (step?.wait) await step.wait;
-      if (step?.fail) return HttpResponse.error();
-      const id = step && "id" in step ? step.id : svc.open;
-      return HttpResponse.json({ libraries: [], ...(id ? { current: { libraryId: id, name: "Synthetic library", mode: "read-write" } } : {}) });
+      svc.mostLibrariesOut = Math.max(svc.mostLibrariesOut, ++svc.librariesOut);
+      let out = true;
+      const end = () => {
+        if (out) svc.librariesOut--;
+        out = false;
+      };
+      request.signal.addEventListener("abort", end, { once: true });
+      try {
+        const step = o.libraries?.[n];
+        if (step?.wait) await step.wait;
+        if (step?.fail) return HttpResponse.error();
+        const id = step && "id" in step ? step.id : svc.open;
+        return HttpResponse.json({ libraries: [], ...(id ? { current: { libraryId: id, name: "Synthetic library", mode: "read-write" } } : {}) });
+      } finally {
+        end();
+      }
     }),
     http.get(url("/projects"), () => {
       svc.projectReads++;
@@ -585,5 +599,108 @@ describe("FR-919: “Try again” after a refusal naming another library, once t
     expect(alerts()).toEqual([]);
     expect(raw().value).toBe(other);
     expect(svc.libraryReads).toBe(2);
+  });
+
+  /**
+   * Review M1 of the FR-919 fix round: a rules read is refused as another library's (lib-b being open) and the page's read
+   * of the libraries made for it (the second) is held. Meanwhile the stream reports lib-b, so the page follows it, and the
+   * new screen's read, naming lib-b, is refused as another library's too: lib-c is open by then. The held read's answer
+   * is older than the change the stream reported, so it is dropped; the new refusal must not wait on it alone.
+   */
+  const readOnly = "This library is open read-only here, so its rules cannot be changed.";
+  async function switchedWhileOut(third: { wait?: Promise<void>; id?: string | null; fail?: boolean } = {}) {
+    const second = gate();
+    const page = await confirmedOnA({ libraries: { 2: { wait: second.promise, id: "lib-a" }, 3: third } });
+    page.svc.open = "lib-b";
+    // A mode change and back reads the rules again with nothing unsaved; that read is refused.
+    page.push({ open: true, libraryId: "lib-a", mode: "read-only" });
+    await screen.findByText(readOnly);
+    page.push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    await waitFor(() => expect(page.svc.libraryReads).toBe(2));
+    const gets = page.svc.gets.length;
+    page.svc.open = "lib-c";
+    page.push({ open: true, libraryId: "lib-b", mode: "read-write" });
+    await waitFor(() => expect(page.svc.gets.slice(gets)).toEqual(["lib-b"]));
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    return { ...page, second, gets };
+  }
+
+  it("the stream reports another library while the read of the libraries is out, and the new screen's read is refused as a third library's: that refusal waits for the read out, then the page reads the libraries again and follows the third library; never two reads of the libraries out", async () => {
+    const { svc, second, gets } = await switchedWhileOut();
+    await settle();
+    expect(svc.libraryReads).toBe(2);
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
+    second.release();
+    await waitFor(() => expect(svc.libraryReads).toBe(3));
+    await screen.findByRole("button", { name: "Save changes" });
+    await settle();
+    expect(svc.gets.slice(gets)).toEqual(["lib-b", "lib-c"]);
+    expect(alerts()).toEqual([]);
+    expect(tryAgain()).toHaveLength(0);
+    expect(svc.libraryReads).toBe(3);
+    expect(svc.mostLibrariesOut).toBe(1);
+  });
+
+  it.each([
+    ["finds the library the page now holds open", { id: "lib-b" }],
+    ["fails", { fail: true }],
+  ] as const)("the same, and the page's new read of the libraries %s: no “Try again” while it is out; then one beside the sentence; pressed, one rules read naming that library, and the rules are shown", async (_, step) => {
+    const third = gate();
+    const { svc, second, gets } = await switchedWhileOut({ wait: third.promise, ...step });
+    second.release();
+    await waitFor(() => expect(svc.libraryReads).toBe(3));
+    await settle();
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
+    svc.open = "lib-b";
+    third.release();
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(1);
+    // Nobody pressed: nothing is read again.
+    await settle();
+    expect(svc.gets.slice(gets)).toEqual(["lib-b"]);
+    fireEvent.click(tryAgain()[0]!);
+    await screen.findByRole("button", { name: "Save changes" });
+    await settle();
+    expect(svc.gets.slice(gets)).toEqual(["lib-b", "lib-b"]);
+    expect(alerts()).toEqual([]);
+    expect(tryAgain()).toHaveLength(0);
+    expect(svc.libraryReads).toBe(3);
+    expect(svc.mostLibrariesOut).toBe(1);
+  });
+
+  it("the stream reports another library and then the first again while the read of the libraries is out, and the new screen's read naming the first is refused as a third library's: the page reads the libraries again and follows the third library", async () => {
+    const second = gate();
+    const { svc, push } = await confirmedOnA({ libraries: { 2: { wait: second.promise, id: "lib-a" } } });
+    svc.open = "lib-b";
+    push({ open: true, libraryId: "lib-a", mode: "read-only" });
+    await screen.findByText(readOnly);
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    await waitFor(() => expect(svc.libraryReads).toBe(2));
+    const gets = svc.gets.length;
+    // The page follows lib-b, and lib-b's rules are shown.
+    push({ open: true, libraryId: "lib-b", mode: "read-write" });
+    await waitFor(() => expect(svc.gets.slice(gets)).toEqual(["lib-b"]));
+    await screen.findByRole("button", { name: "Save changes" });
+    // Back to lib-a, the library the held read was made for; lib-c is open by the time the rules are read.
+    svc.open = "lib-c";
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    await waitFor(() => expect(svc.gets.slice(gets)).toEqual(["lib-b", "lib-a"]));
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    await settle();
+    expect(svc.libraryReads).toBe(2);
+    expect(tryAgain()).toHaveLength(0);
+    second.release();
+    await waitFor(() => expect(svc.libraryReads).toBe(3));
+    await screen.findByRole("button", { name: "Save changes" });
+    await settle();
+    expect(svc.gets.slice(gets)).toEqual(["lib-b", "lib-a", "lib-c"]);
+    expect(alerts()).toEqual([]);
+    expect(svc.libraryReads).toBe(3);
+    expect(svc.mostLibrariesOut).toBe(1);
   });
 });
