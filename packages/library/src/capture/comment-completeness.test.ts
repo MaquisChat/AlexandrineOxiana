@@ -196,11 +196,11 @@ it("answers with zero, not negative zero, for a saved count of negative zero", (
 
 it("takes no count, total or scope from a prototype", () => {
   const inherited = <T extends object>(fields: T): T => Object.create(fields) as T;
-  expect(commentCompleteness({ saved: 2, leftOut: 0, reported: inherited({ total: 2, scope: ALL }) })).toEqual({ kind: "uncertain", saved: 2 });
+  expect(commentCompleteness(loose({ saved: 2, leftOut: 0, reported: inherited({ total: 2, scope: ALL }) }))).toEqual({ kind: "uncertain", saved: 2 });
   expect(commentCompleteness(loose({ saved: 2, leftOut: 0, reported: Object.assign(inherited({ scope: ALL }), { total: 2 }) }))).toEqual({ kind: "uncertain", saved: 2 });
   expect(commentCompleteness(loose({ saved: 2, leftOut: 0, reported: Object.assign(inherited({ total: 2 }), { scope: ALL }) }))).toEqual({ kind: "uncertain", saved: 2 });
-  expect(commentCompleteness(Object.assign(inherited({ leftOut: 0 }), { saved: 2, reported: { total: 2, scope: ALL } }))).toEqual({ kind: "uncertain", saved: 2 });
-  expect(commentCompleteness(Object.assign(inherited({ reported: { total: 0, scope: ALL } }), { saved: 0, leftOut: 0 }))).toEqual({ kind: "uncertain", saved: 0 });
+  expect(commentCompleteness(loose(Object.assign(inherited({ leftOut: 0 }), { saved: 2, reported: { total: 2, scope: ALL } })))).toEqual({ kind: "uncertain", saved: 2 });
+  expect(commentCompleteness(loose(Object.assign(inherited({ reported: { total: 0, scope: ALL } }), { saved: 0, leftOut: 0 })))).toEqual({ kind: "uncertain", saved: 0 });
   expect(() => commentCompleteness(inherited({ saved: 2 }))).toThrow(RangeError);
 });
 
