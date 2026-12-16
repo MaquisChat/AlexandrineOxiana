@@ -300,6 +300,14 @@ describe("FR-897: what a governed change vouches for", () => {
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
   });
 
+  it("while stamps are held (before the staleness check, M6) a governed change moves none", async () => {
+    const h = track(new IndexHandle(lib.root));
+    const repo = await repoOver(createIndexSink(h, { root: lib.root, keyRing: ring }, { holdStamps: () => true }));
+    expect(await isIndexStale(lib.root, h.db, ring)).toBe(false);
+    await edit(repo);
+    expect(await isIndexStale(lib.root, h.db, ring)).toBe(true);
+  });
+
   it("governed edits keep the index current", async () => {
     const app = await openAsTheApp();
     await edit(app.repo);
