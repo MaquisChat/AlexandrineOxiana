@@ -551,10 +551,16 @@ describe("FR-756, R605 I2: one sentence and one “Try again” for the page —
   // libraries then finding the same library open: "Try again" is offered as after a plain refusal (R1094).
   it("on /governance: the rules' read refused as another library's and the route's read finding the same library: the screen's sentence alone with one “Try again”; focused, then the list given up: the page's sentence alone, focus on the page's “Try again”, which reads both again (FR-919, R605 I2, R641 C2)", async () => {
     SCREENS[0]!.side();
+    // The stream says nothing until the test pushes a state.
+    let push: ((state: Record<string, unknown>) => void) | undefined;
     server.use(
-      http.get(url("/events"), async () => {
-        await hang();
-        return new HttpResponse(null);
+      http.get(url("/events"), () => {
+        const events = new ReadableStream<Uint8Array>({
+          start(controller) {
+            push = (state) => controller.enqueue(new TextEncoder().encode(`event: library.state\ndata: ${JSON.stringify(state)}\n\n`));
+          },
+        });
+        return new HttpResponse(events, { headers: { "content-type": "text/event-stream" } });
       }),
     );
     const libraries = { count: 0 };
@@ -568,33 +574,42 @@ describe("FR-756, R605 I2: one sentence and one “Try again” for the page —
     const list = asked(url("/projects"), LIST, () => (answer ? "answer" : "hold"));
     const named: Array<string | null> = [];
     server.use(
-      http.get(url("/projects/p1/governance"), async ({ request }) => {
-        named.push(new URL(request.url).searchParams.get("libraryId"));
-        if (named.length > 1) return HttpResponse.json(RULES);
-        // Refused once the route knows its library (its opening read of the libraries has been answered).
-        while (libraries.count < 1) await new Promise((r) => setTimeout(r, 10));
-        await new Promise((r) => setTimeout(r, 200));
-        return HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: "That library has been closed, so nothing was changed.", reason: "other-library" } }, { status: 409 });
+      http.get(url("/projects/p1/governance"), ({ request }) => {
+        const library = new URL(request.url).searchParams.get("libraryId");
+        named.push(library);
+        // Another library is open, unseen, until "Try again" is pressed: a read naming l1 is refused as that library's (R1088).
+        if (library === "l1" && !answer) return HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: "That library has been closed, so nothing was changed.", reason: "other-library" } }, { status: 409 });
+        return HttpResponse.json(RULES);
       }),
     );
     // The list is given up well after the refusal and the route's read, so the screen's "Try again" is surely shown first.
     render(<GovernanceRoutes client={createClient(BASE, TOKEN)} loc={{ pathname: "/governance", search: "?project=p1" }} firstReadMs={2500} />);
+    // The rules' first read names no library (the route knows none yet), and is answered.
+    await SCREENS[0]!.shown();
+    await waitFor(() => expect(push).toBeDefined());
+    // The stream names l1 with a mode change: once its words are shown, the route holds l1. The mode back reads the rules
+    // again, naming l1, and the list again.
+    push!({ open: true, libraryId: "l1", mode: "read-only" });
+    await screen.findByText("This library is open read-only here, so its rules cannot be changed.");
+    push!({ open: true, libraryId: "l1", mode: "read-write" });
     await screen.findByRole("button", { name: "Try again" }, { timeout: 2000 });
     expect(alerts()).toEqual([LOAD_FAILED]);
     expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    expect(named).toEqual([null, "l1"]);
     expect(libraries.count).toBe(2);
     tryAgain()!.focus();
     expect(document.activeElement).toBe(tryAgain());
     await waitFor(() => expect(alerts()).toEqual([NO_ANSWER]), { timeout: 5000 });
     expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
     expect(document.activeElement).toBe(tryAgain());
+    const listReads = list.count;
     answer = true;
     await userEvent.setup().click(tryAgain()!);
     await SCREENS[0]!.shown();
     await waitFor(() => expect(alerts()).toEqual([]));
     expect(tryAgain()).toBeNull();
-    expect(list.count).toBe(2);
-    expect(named).toEqual([null, "l1"]);
+    expect(list.count).toBe(listReads + 1);
+    expect(named).toEqual([null, "l1", "l1"]);
     expect(libraries.count).toBe(2);
   });
 });
