@@ -261,16 +261,19 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   /**
    * The service refused a rules read or save because another library is open (LIBRARY_CLOSED): one read of the libraries
    * finds out which, and its answer is applied as a library.state event would be. Never two reads in the air, never a
-   * retry: a refusal while one is waiting or out is answered by it. The screen tells the route only when the refusal names
-   * another library (`reason: "other-library"`), which an older service never sends (R468 M1).
+   * retry: a refusal while one is waiting or out is answered by it, unless the identity has moved since that one began (a
+   * change the stream reported): its answer would be dropped, so the refusal gets a recovery of its own, for the identity
+   * held now, which still waits for the read out (FR-919 review M1). The one replaced is no longer `recovery.current`: it
+   * makes no read if still waiting, its answer is dropped, and its promise says false. The screen tells the route only
+   * when the refusal names another library (`reason: "other-library"`), which an older service never sends (R468 M1).
    *
    * FR-919 (the owner's decision, R1096): the promise, the same for every refusal the read answers, says once the read has
    * ended whether it left the library as it was: true when it found the library held open again, or failed; false when
-   * it found another library or none, when the identity moved meanwhile (a change the stream reported) and when the page
-   * was left. On true the screen may offer "Try again" again.
+   * it found another library or none, when the identity moved meanwhile (a change the stream reported), when a newer
+   * recovery replaced it and when the page was left. On true the screen may offer "Try again" again.
    */
   const libraryRefused = useCallback((): Promise<boolean> => {
-    if (recovery.current) return recovery.current.unchanged;
+    if (recovery.current && recovery.current.epoch === identityEpoch.current) return recovery.current.unchanged;
     let end!: (unchanged: boolean) => void;
     const mine = { held: libraryId.current, epoch: identityEpoch.current, unchanged: new Promise<boolean>((resolve) => (end = resolve)) };
     recovery.current = mine;
@@ -301,7 +304,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
       const signal = leave.current?.signal;
       const read = readWithin((s) => libraryApi(client).libraries.list({ signal: s }), firstReadMs, signal);
       librariesOut.current = read;
-      /** Still this recovery's: the page was not left and the identity did not move while the read was out. */
+      /** Still this recovery's: the page was not left, no newer recovery replaced it and the identity did not move while the read was out. */
       const ours = () => recovery.current === mine && identityEpoch.current === mine.epoch;
       const done = (unchanged: boolean) => {
         if (librariesOut.current === read) librariesOut.current = null;
@@ -313,6 +316,8 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         () => done(ours()),
       );
     };
+    // The read out may be a replaced recovery's: its own handlers, attached to it first, end it (`librariesOut` cleared)
+    // before this one's read leaves.
     const out = librariesOut.current;
     if (out) out.then(run, run);
     else run();
