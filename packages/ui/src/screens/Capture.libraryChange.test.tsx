@@ -1071,6 +1071,50 @@ describe("Capture screen — nothing is sent while the library is closed (FR-917
     },
   );
 
+  // A stream lost and opened again keeps `closed` as it was: the new stream's first state decides.
+  it("a closing, then the stream lost and opened again with no state yet: nothing is offered or sent, and the next open state clears the draft", async () => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await libraryState(m, { open: false });
+    await act(async () => {});
+    expect(captureLinks().disabled).toBe(true);
+    const reads = m.queueReads();
+    act(() => m.closeStreams());
+    // While the stream is down.
+    await settle();
+    expect(captureLinks().disabled).toBe(true);
+    // The stream is open again, its first read of the queues made, before any state arrives.
+    await waitFor(() => expect(m.streams()).toBe(1), { timeout: 5000 });
+    await waitFor(() => expect(m.queueReads()).toBeGreaterThan(reads));
+    await settle();
+    expect(captureLinks().disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Capture profile" }).disabled).toBe(true);
+    await user.click(captureLinks());
+    await settle();
+    expect(m.bodies(POST)).toEqual([]);
+    // The new stream's first state opens the library: the draft is gone, and Capture links is offered again.
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    expect(links()).toHaveProperty("value", "");
+    expect(legalBasis()).toHaveProperty("value", "");
+  });
+
+  it("a closing as the stream's first state offers neither Capture links nor Capture profile until an open state, which clears the draft", async () => {
+    const { m, user } = await mountBeforeFirstState(STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await act(async () => m.emit("library.state", { open: false }));
+    await act(async () => {});
+    expect(captureLinks().disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Capture profile" }).disabled).toBe(true);
+    await user.click(captureLinks());
+    await settle();
+    expect(m.bodies(POST)).toEqual([]);
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    expect(links()).toHaveProperty("value", "");
+    expect(legalBasis()).toHaveProperty("value", "");
+  });
+
   // Guards.
   it("a lost stream with no closing seen leaves Capture links offered", async () => {
     const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
