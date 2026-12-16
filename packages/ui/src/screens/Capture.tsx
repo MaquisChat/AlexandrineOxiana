@@ -468,6 +468,11 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const [pageOnline, setPageOnline] = useState(false);
   const [checked, setChecked] = useState<Partial<Record<FirstRead, number>>>({});
   const library = useRef<string | null | undefined>(undefined);
+  /**
+   * FR-903: the last library seen open, kept across a closing. Only another library replaces the draft; whether the same
+   * one coming back should clear it is the owner's question, so for now it keeps it, as before.
+   */
+  const lastOpen = useRef<string | undefined>(undefined);
   const readGeneration = useRef(0);
   /** The work lines follow this screen's own event stream (R679 A2). */
   const feed = useEventFeed();
@@ -714,18 +719,42 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     setPageProgress(undefined);
   }, []);
 
+  /**
+   * FR-903: what was typed, chosen or shown for a library that another library has replaced goes with it, as on a fresh
+   * screen. `dropEstimate` touches only a ref and setters, so the first render's copy is safe to keep.
+   */
+  const clearDraft = useCallback(() => {
+    setText(""); setLinkError(null);
+    setUseSession(false); setBrowser("chrome"); setTranscribe("project"); setModel(DEFAULT_SPEECH_MODEL); setRefresh(false);
+    setLegalBasis(""); setLegalError(null); setLegalRefused(false);
+    setProfileUrl(""); setCheckAgain("never"); setSince(""); setUntil(""); setMaxItems(""); setTypes([]);
+    setMetadataOnly(false); setComments(false); setProfileError(null);
+    // Before the fields change, so the estimate closes without "settings changed".
+    dropEstimate();
+    setEstStatus("");
+    estTouched.current = false;
+    setSwitchNote(undefined);
+    // An acknowledgement asked for the earlier library is not given to the later one.
+    setAck(null); setAckError(null);
+    // The earlier library's outcomes are not shown under the later one's name (as at a lock).
+    setNotice(null); setFormError(null); setFormErrorFrom(undefined);
+  }, []);
+
   const refreshProject = useCallback((replacement = false) => {
     retirePage();
     // A previous answer can still arrive before the old effects have cleaned up.
     readGeneration.current++;
     if (replacement) {
+      // Answers to requests sent for the library that went are dropped, as after a lock (projectGuard).
+      lockGeneration.current++;
       setProject(undefined);
       setPolicy(undefined);
+      clearDraft();
     }
     setLoadError(null);
     setUnanswered({});
     setTries(t => ({ project: t.project + 1, policy: t.policy + 1 }));
-  }, [retirePage]);
+  }, [retirePage, clearDraft]);
 
   // capture.progress events of this project, for as long as the screen is shown.
   useEffect(() => {
@@ -777,7 +806,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
               } else if (ev.type === "library.state") {
                 // A lock or rules edit publishes plain library.state even when both ids are unchanged.
                 const next = state?.libraryId;
-                refreshProject(library.current !== undefined && library.current !== next);
+                refreshProject(lastOpen.current !== undefined && lastOpen.current !== next);
+                lastOpen.current = next;
                 library.current = next;
                 setPageOnline(true);
               }
@@ -844,6 +874,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const legalNeeded = (withComments: boolean) => !fallback && (!!policy?.legalBasisRequired || legalRefused || withComments);
   const showLegal = !!policy && (policy.legalBasisRequired || legalRefused || comments);
   const legalRequired = legalNeeded(comments);
+  // FR-903: a basis whose field is not shown (rules that ask for none, "Include comments" unticked) is never sent.
+  const sentBasis = showLegal ? legalBasis.trim() : "";
 
   const checkLegal = (withComments: boolean): boolean => {
     if (legalNeeded(withComments) && !legalBasis.trim()) {
@@ -864,7 +896,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     else if (transcribe === "no") o.transcribe = false;
     if (transcribe !== "no" && model) o.transcribeModel = model;
     if (refresh) o.refreshIfExists = true;
-    if (legalBasis.trim()) o.legalBasis = legalBasis.trim();
+    if (sentBasis) o.legalBasis = sentBasis;
     return o;
   };
 
@@ -950,7 +982,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const maxNumber = maxItems.trim() === "" ? undefined : Number(maxItems);
 
   /** The profile form as it is now: the address and every option that goes into the request (R683 B1). */
-  const profileForm = JSON.stringify([profileUrl.trim(), checkAgain, since, until, maxItems, types, metadataOnly, comments, legalBasis.trim(), useSession, browser, transcribe, model, refresh]);
+  const profileForm = JSON.stringify([profileUrl.trim(), checkAgain, since, until, maxItems, types, metadataOnly, comments, sentBasis, useSession, browser, transcribe, model, refresh]);
   const profileUrlNow = useRef(profileUrl);
   profileUrlNow.current = profileUrl;
 
@@ -1129,15 +1161,17 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     ackRunning.current = true;
     setAckBusy(true);
     setAckError(null);
+    // FR-903: an answer that comes after another library (or a lock) is dropped: it ticks nothing for the later one.
+    const current = projectGuard();
     try {
       const list = await api.acknowledge(projectId);
-      if (!live.current) return;
+      if (!current()) return;
       setAcknowledged(list.includes("cookies"));
       if (ack?.from === "checkbox") setUseSession(true);
       else setNotice("Your acknowledgement is recorded. Capture again to start.");
       setAck(null);
     } catch (err) {
-      if (live.current) setAckError(plainError(err, "The acknowledgement could not be recorded."));
+      if (current()) setAckError(plainError(err, "The acknowledgement could not be recorded."));
     } finally {
       ackRunning.current = false;
       if (live.current) setAckBusy(false);
