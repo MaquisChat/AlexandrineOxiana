@@ -65,6 +65,8 @@ function openPage(o: Options = {}) {
     projectReads: 0,
     /** The library each rules read named (null: none). */
     gets: [] as Array<string | null>,
+    /** Each rules read's request signal (aborted when the read is cancelled), by the order of `gets`. */
+    getSignals: [] as AbortSignal[],
     puts: [] as Array<Record<string, unknown>>,
     gets_gate: undefined as Promise<void> | undefined,
     /** Answers given once each to the rules reads, ahead of the model's own. */
@@ -114,6 +116,7 @@ function openPage(o: Options = {}) {
     http.get(url("/projects/p1/governance"), async ({ request }) => {
       const named = new URL(request.url).searchParams.get("libraryId");
       svc.gets.push(named);
+      svc.getSignals.push(request.signal);
       const n = svc.gets.length;
       if (svc.gets_gate) await svc.gets_gate;
       const reply = svc.nextGets.shift() ?? (!o.older && named !== null && named !== svc.open ? closed() : answer({ yaml: svc.yaml, sha256: sha(svc.yaml) }));
@@ -744,11 +747,20 @@ describe("FR-919: “Try again” after a refusal naming another library, once t
 describe("a person acting as the page opens, while it confirms its library", () => {
   const reasonDialog = () => screen.queryByRole("dialog", { name: "Record a reason" });
 
-  /** The rules are shown before the library is confirmed (the opening read of the libraries waits); a later rules read is held. */
-  async function shownUnconfirmed() {
+  const method = (name: RegExp) => within(screen.getByRole("region", { name: "Capture methods" })).getByRole<HTMLInputElement>("checkbox", { name });
+  const browserCapture = () => method(/^Browser capture/);
+  const downloader = () => method(/^Downloader/);
+  const recheckStatus = "The rules could not be saved.";
+
+  /**
+   * The rules are shown before the library is confirmed (the opening read of the libraries waits, then answers `first`'s
+   * library, else the one open); a later rules read is held until `reread` is released.
+   */
+  async function shownUnconfirmed(first: { id?: string } = {}, rules?: { yaml: string; approved: boolean }) {
     const opening = gate();
     const reread = gate();
-    const page = openPage({ libraries: { 1: { wait: opening.promise } } });
+    const page = openPage({ libraries: { 1: { wait: opening.promise, ...first } } });
+    if (rules) Object.assign(page.svc, rules);
     await screen.findByRole("region", { name: "Capture methods" });
     page.svc.gets_gate = reread.promise;
     return { ...page, opening, reread };
@@ -762,9 +774,9 @@ describe("a person acting as the page opens, while it confirms its library", () 
   }
 
   /** Records a reason in the open dialog. */
-  function record() {
+  function record(reason = "Synthetic reason") {
     const dialog = within(screen.getByRole("dialog", { name: "Record a reason" }));
-    fireEvent.change(dialog.getByRole("textbox", { name: "Reason" }), { target: { value: "Synthetic reason" } });
+    fireEvent.change(dialog.getByRole("textbox", { name: "Reason" }), { target: { value: reason } });
     fireEvent.change(dialog.getByRole("textbox", { name: "Approved by" }), { target: { value: "Synthetic approver" } });
     fireEvent.click(dialog.getByRole("button", { name: "Record reason" }));
   }
@@ -772,7 +784,6 @@ describe("a person acting as the page opens, while it confirms its library", () 
   it("a click on a loosening control offered as the page opens, made as the page confirms its library, asks for its reason; the ticked box and the reason are saved, naming the library", async () => {
     const page = await shownUnconfirmed();
     try {
-      const browserCapture = () => within(screen.getByRole("region", { name: "Capture methods" })).getByRole<HTMLInputElement>("checkbox", { name: /^Browser capture/ });
       expect(browserCapture().disabled).toBe(false);
       await confirm(page);
       fireEvent.click(browserCapture());
@@ -815,6 +826,249 @@ describe("a person acting as the page opens, while it confirms its library", () 
     } finally {
       page.opening.release();
       page.reread.release();
+    }
+  });
+
+  it("no control offered as the page opens is turned off while the page confirms its library: a checkbox, a select, a text field, a list field, the raw editor, and “Save changes” with a draft", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      const text = await draft();
+      const controls = () => ({
+        checkbox: browserCapture().disabled,
+        select: screen.getByRole<HTMLSelectElement>("combobox", { name: "Encryption at rest" }).disabled,
+        text: screen.getByRole<HTMLInputElement>("textbox", { name: "Protocol number" }).disabled,
+        list: screen.getByRole<HTMLInputElement>("textbox", { name: "Formats" }).disabled,
+        raw: raw().readOnly,
+        save: save().disabled,
+      });
+      const on = { checkbox: false, select: false, text: false, list: false, raw: false, save: false };
+      expect(controls()).toEqual(on);
+      await confirm(page);
+      expect(page.svc.gets).toEqual([null, "lib-a"]);
+      expect(controls(), "while the page's read naming its library is out").toEqual(on);
+      page.reread.release();
+      await settle();
+      expect(controls()).toEqual(on);
+      expect(raw().value).toBe(text);
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("the read naming the library answers the same rules: a dialog opened meanwhile stays open; the reasons recorded and the edits typed meanwhile are kept, and saved naming the library", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      await confirm(page);
+      fireEvent.click(browserCapture());
+      record("First synthetic reason");
+      fireEvent.change(screen.getByRole("textbox", { name: "Protocol number" }), { target: { value: "SYN-1" } });
+      fireEvent.click(downloader());
+      expect(reasonDialog()).not.toBeNull();
+      page.reread.release();
+      await settle();
+      expect(page.svc.gets).toEqual([null, "lib-a"]);
+      expect(reasonDialog(), "the dialog is still open").not.toBeNull();
+      expect(browserCapture().checked).toBe(true);
+      expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Protocol number" }).value).toBe("SYN-1");
+      record("Second synthetic reason");
+      expect(downloader().checked).toBe(true);
+      expect(screen.queryByText(recheckStatus)).toBeNull();
+      fireEvent.click(save());
+      await screen.findByText("Saved.");
+      expect(page.svc.puts).toHaveLength(1);
+      expect(page.svc.puts[0]).toMatchObject({ libraryId: "lib-a", reason: "First synthetic reason (Synthetic approver); Second synthetic reason (Synthetic approver)" });
+      expect(String(page.svc.puts[0]!.yaml)).toMatch(/browser_capture[\s\S]*downloader/);
+      expect(String(page.svc.puts[0]!.yaml)).toContain("SYN-1");
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("the read naming the library answers other rules after the person acted: “The rules could not be saved.” with “Reload”, the dialog closed, nothing saved; “Reload” shows the new rules", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      await confirm(page);
+      fireEvent.click(browserCapture());
+      record();
+      fireEvent.click(downloader());
+      expect(reasonDialog()).not.toBeNull();
+      const elsewhere = base + "# synthetic change made elsewhere\n";
+      page.svc.yaml = elsewhere;
+      page.reread.release();
+      expect(await screen.findByText(recheckStatus)).toBeTruthy();
+      expect(reasonDialog(), "the dialog is closed").toBeNull();
+      expect(save().disabled).toBe(true);
+      fireEvent.click(save());
+      await settle();
+      expect(page.svc.puts).toEqual([]);
+      fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+      await waitFor(() => expect(screen.queryByText(recheckStatus)).toBeNull());
+      fireEvent.click(screen.getByRole("button", { name: "View governance.yaml" }));
+      expect(raw().value).toBe(elsewhere);
+      expect(browserCapture().checked).toBe(false);
+      expect(save().disabled).toBe(true);
+      expect(page.svc.gets).toEqual([null, "lib-a", "lib-a"]);
+      expect(page.svc.puts).toEqual([]);
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("the page confirms another library holding the same bytes, and its read answers that library's rules after the person acted: the same; nothing of the first library's draft is saved into the other", async () => {
+    const page = await shownUnconfirmed({ id: "lib-b" });
+    try {
+      page.svc.open = "lib-b";
+      await confirm(page);
+      expect(page.svc.gets).toEqual([null, "lib-b"]);
+      fireEvent.click(browserCapture());
+      record();
+      fireEvent.click(downloader());
+      expect(reasonDialog()).not.toBeNull();
+      page.reread.release();
+      expect(await screen.findByText(recheckStatus)).toBeTruthy();
+      expect(reasonDialog(), "the dialog is closed").toBeNull();
+      expect(save().disabled).toBe(true);
+      fireEvent.click(save());
+      await settle();
+      expect(page.svc.puts).toEqual([]);
+      fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+      await waitFor(() => expect(screen.queryByText(recheckStatus)).toBeNull());
+      expect(browserCapture().checked).toBe(false);
+      expect(save().disabled).toBe(true);
+      expect(page.svc.gets).toEqual([null, "lib-b", "lib-b"]);
+      expect(page.svc.puts).toEqual([]);
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("the read naming the library fails with nothing done: the page as before (the read's failure, no form)", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      await confirm(page);
+      page.svc.nextGets.push(HttpResponse.json({ error: { code: "INTERNAL", message: "Synthetic failure." } }, { status: 500 }));
+      page.reread.release();
+      expect(await screen.findByText("Synthetic failure.")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+      expect(screen.queryByText(recheckStatus)).toBeNull();
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("the read naming the library fails after the person acted: “The rules could not be saved.” with “Reload”, the dialog closed, nothing saved", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      await confirm(page);
+      fireEvent.click(browserCapture());
+      record();
+      fireEvent.click(downloader());
+      expect(reasonDialog()).not.toBeNull();
+      page.svc.nextGets.push(HttpResponse.json({ error: { code: "INTERNAL", message: "Synthetic failure." } }, { status: 500 }));
+      page.reread.release();
+      expect(await screen.findByText(recheckStatus)).toBeTruthy();
+      expect(screen.queryByText("Synthetic failure.")).toBeNull();
+      expect(reasonDialog(), "the dialog is closed").toBeNull();
+      expect(browserCapture().checked).toBe(true);
+      expect(save().disabled).toBe(true);
+      fireEvent.click(save());
+      await settle();
+      expect(page.svc.puts).toEqual([]);
+      expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("“Save changes” pressed while the read naming the library is out: the save names the library, the read is cancelled and its late answer changes nothing; the library is checked again once the save has settled", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      await confirm(page);
+      const text = await draft();
+      fireEvent.click(save());
+      await screen.findByText("Saved.");
+      expect(page.svc.puts).toEqual([{ yaml: text, baseSha256: sha(base), libraryId: "lib-a" }]);
+      expect(page.svc.getSignals[1]!.aborted, "the read out when the save was pressed is cancelled").toBe(true);
+      await waitFor(() => expect(page.svc.gets).toEqual([null, "lib-a", "lib-a"]));
+      // Both reads are let go. The cancelled one was made for the rules from before the save, so its answer, if taken, would
+      // say they changed (the recheck); the new one answers the saved rules.
+      page.reread.release();
+      await settle();
+      expect(screen.queryByText(recheckStatus)).toBeNull();
+      expect(raw().value).toBe(text);
+      expect(save().disabled).toBe(true);
+      expect(page.svc.puts).toHaveLength(1);
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("the picture-comment box and the carry of an approval wait while the read naming the library is out, as they wait for the library (R1084, R1088)", async () => {
+    const approved = base + "  instagramPictureComments: true\n";
+    const page = await shownUnconfirmed({}, { yaml: approved, approved: true });
+    try {
+      const text = await draft(approved + "# synthetic draft\n");
+      expect(box().disabled).toBe(true);
+      expect(box().checked).toBe(false);
+      expect(save().disabled).toBe(true);
+      await confirm(page);
+      expect(page.svc.gets).toEqual([null, "lib-a"]);
+      expect(box().disabled, "the box waits while the read naming the library is out").toBe(true);
+      expect(box().checked).toBe(false);
+      expect(save().disabled, "the carry waits while the read naming the library is out").toBe(true);
+      fireEvent.click(save());
+      await settle();
+      expect(page.svc.puts).toEqual([]);
+      page.reread.release();
+      await waitFor(() => expect(box().disabled).toBe(false));
+      expect(box().checked).toBe(true);
+      expect(raw().value).toBe(text);
+      fireEvent.click(save());
+      await screen.findByText("Saved.");
+      expect(page.svc.puts).toHaveLength(1);
+      expect(page.svc.puts[0]).toMatchObject({ yaml: text, libraryId: "lib-a", pictureComments: { action: "carry" } });
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("a refusal of the read naming the library after the person acted goes to the route as before: the recheck while the libraries are read, then the page follows the library that is open; nothing is saved", async () => {
+    const opening = gate();
+    const second = gate();
+    const reread = gate();
+    const page = openPage({ libraries: { 1: { wait: opening.promise }, 2: { wait: second.promise } } });
+    try {
+      await screen.findByRole("region", { name: "Capture methods" });
+      page.svc.gets_gate = reread.promise;
+      await confirm({ svc: page.svc, opening });
+      fireEvent.click(browserCapture());
+      record();
+      fireEvent.click(downloader());
+      expect(reasonDialog()).not.toBeNull();
+      page.svc.open = "lib-b";
+      reread.release();
+      expect(await screen.findByText(recheckStatus)).toBeTruthy();
+      expect(reasonDialog(), "the dialog is closed").toBeNull();
+      await waitFor(() => expect(page.svc.libraryReads).toBe(2));
+      expect(save().disabled).toBe(true);
+      second.release();
+      await waitFor(() => expect(page.svc.gets.at(-1)).toBe("lib-b"));
+      await screen.findByRole("button", { name: "Save changes" });
+      expect(page.svc.gets).toEqual([null, "lib-a", "lib-b"]);
+      expect(page.svc.libraryReads).toBe(2);
+      expect(page.svc.puts).toEqual([]);
+    } finally {
+      opening.release();
+      second.release();
+      reread.release();
     }
   });
 });
