@@ -1,7 +1,7 @@
 /**
- * FR-903: what "Capture links" sends after the open library changes while the Capture screen stays mounted and the next
+ * FR-903: what "Capture links" sends after the open library changes while the Capture screen stays mounted and the later
  * library has a project with the same id. Each test states the behaviour wanted: nothing typed for the earlier library
- * is sent to the next one.
+ * is sent to the later one.
  */
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -13,7 +13,7 @@ import { Capture } from "./Capture";
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterAll(() => server.close());
 
-// Invented links: no such videos.
+// Invented for these tests.
 const EARLIER_LINK = "https://www.youtube.com/watch?v=earlier-library-video";
 const LATER_LINK = "https://www.youtube.com/watch?v=later-library-video";
 const EARLIER_BASIS = "Consent, recorded for the earlier library";
