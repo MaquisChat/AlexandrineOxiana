@@ -1,0 +1,46 @@
+[
+    {
+        "id": 17900000000000003,
+        "created_at": 1765432100,
+        "text": "Invented comment for a test \u2014 caf\u00e9 \ud83d\ude42",
+        "owner": {
+            "id": 50000000001,
+            "username": "invented_commenter_one",
+            "is_private": false,
+            "full_name": "Invented Commenter One",
+            "profile_pic_url_hd": "https://pictures.invalid/commenter-one.jpg?signature=invented",
+            "iphone_struct": {
+                "pk": 50000000001,
+                "username": "invented_commenter_one",
+                "full_name": "Invented Commenter One",
+                "is_private": false,
+                "profile_pic_url": "https://pictures.invalid/commenter-one.jpg?signature=invented",
+                "invented_extra_key": "invented"
+            }
+        },
+        "likes_count": 3,
+        "answers": [
+            {
+                "id": 17900000000000005,
+                "created_at": 1765432200,
+                "text": "Invented reply for a test",
+                "owner": {
+                    "id": 50000000002,
+                    "username": "invented_commenter_two",
+                    "is_private": false,
+                    "full_name": "Invented Commenter Two",
+                    "profile_pic_url_hd": "https://pictures.invalid/commenter-two.jpg?signature=invented",
+                    "iphone_struct": {
+                        "pk": 50000000002,
+                        "username": "invented_commenter_two",
+                        "full_name": "Invented Commenter Two",
+                        "is_private": false,
+                        "profile_pic_url": "https://pictures.invalid/commenter-two.jpg?signature=invented",
+                        "invented_extra_key": "invented"
+                    }
+                },
+                "likes_count": 0
+            }
+        ]
+    }
+]
