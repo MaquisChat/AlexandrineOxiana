@@ -7,8 +7,13 @@ import { readProjectRecord, type ProjectJson } from "../repo/state.js";
 import type { KeyRing } from "../crypto/keys.js";
 import { KeyNotAvailableError } from "../crypto/format.js";
 
-/** What the index recorded about a project's change state. */
-export type Stamp = { mode: "changes"; id: string } | { mode: "manifest"; mtimeMs: number };
+/**
+ * What the index recorded about a project's change state. FR-916: `lines` is the count of complete lines in all of the
+ * project's change-log files, so that a line whose id is not the newest, or that is filed under an older month, changes
+ * the stamp too. Stamps recorded before `lines` was added no longer match: every library with a plain project (or a
+ * project unlocked at the check) rebuilds its index once, at its first open after the update.
+ */
+export type Stamp = { mode: "changes"; id: string; lines: number } | { mode: "manifest"; mtimeMs: number };
 export type Stamps = Record<string, Stamp>;
 
 /** FR-897: a governed change's own reading of its project's stamp, from the files. */
@@ -158,9 +163,66 @@ export async function newestProjectChangeId(
   return "";
 }
 
+/** FR-916: per change-log file, its complete lines as counted last time (inode, size up to the last complete line, that line). */
+const lineCounts = new Map<string, { ino: number; size: number; lines: number; lastLine: Buffer }>();
+
+function newlines(buf: Buffer): number {
+  let n = 0;
+  for (let i = buf.indexOf(0x0a); i !== -1; i = buf.indexOf(0x0a, i + 1)) n++;
+  return n;
+}
+
 /**
- * Per-project stamps: the newest change id where the change log is readable (unencrypted, or the
- * key is in the ring), else the manifest's mtime (locked projects: their logs are sealed).
+ * FR-916: the number of complete lines in all of a project's change-log files (no key needed: a sealed line is one line).
+ * Read as `newestProjectChangeId` reads a file: only the new bytes when the file only grew with the same last line at the
+ * same place, else the whole file.
+ */
+export async function changeLogLines(root: string, rel: string): Promise<number> {
+  const dir = join(root, rel, "changes");
+  let files: string[] = [];
+  try {
+    files = (await fsp.readdir(dir)).filter((f) => f.endsWith(".jsonl"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  let total = 0;
+  for (const f of files) {
+    const path = join(dir, f);
+    const st = await fsp.stat(path).catch(() => null);
+    if (!st) continue;
+    const prev = lineCounts.get(path);
+    let lines: number | undefined;
+    if (prev && prev.ino === st.ino && st.size >= prev.size) {
+      const from = prev.size - prev.lastLine.length;
+      const fh = await fsp.open(path, "r");
+      try {
+        const buf = Buffer.alloc(st.size - from);
+        await fh.read(buf, 0, buf.length, from);
+        if (buf.subarray(0, prev.lastLine.length).equals(prev.lastLine)) {
+          const rest = buf.subarray(prev.lastLine.length);
+          const end = rest.lastIndexOf(0x0a) + 1;
+          lines = prev.lines + newlines(rest.subarray(0, end));
+          const size = prev.size + end;
+          lineCounts.set(path, { ino: st.ino, size, lines, lastLine: end > 0 ? lastLineOf(buf, size - from) : prev.lastLine });
+        }
+      } finally {
+        await fh.close();
+      }
+    }
+    if (lines === undefined) {
+      const data = await fsp.readFile(path);
+      const end = data.lastIndexOf(0x0a) + 1;
+      lines = newlines(data.subarray(0, end));
+      lineCounts.set(path, { ino: st.ino, size: end, lines, lastLine: lastLineOf(data, end) });
+    }
+    total += lines;
+  }
+  return total;
+}
+
+/**
+ * Per-project stamps: the newest change id and the count of change-log lines where the change log is readable
+ * (unencrypted, or the key is in the ring), else the manifest's mtime (locked projects: their logs are sealed).
  */
 export async function computeStamps(root: string, keyRing: KeyRing): Promise<Stamps> {
   const stamps: Stamps = {};
@@ -178,7 +240,9 @@ export async function stampFor(root: string, rel: string, data: ProjectJson, key
     const st = await fsp.stat(join(root, rel, "manifest.json")).catch(() => null);
     return { mode: "manifest", mtimeMs: st ? st.mtimeMs : -1 };
   }
-  return { mode: "changes", id: await newestProjectChangeId(root, rel, data.project.id, k ? k.key : null, k ? k.keyId : undefined) };
+  // FR-916: counted before the id is read, so a line appended between the two reads shows as a difference later.
+  const lines = await changeLogLines(root, rel);
+  return { mode: "changes", id: await newestProjectChangeId(root, rel, data.project.id, k ? k.key : null, k ? k.keyId : undefined), lines };
 }
 
 /** The newest change id across readable projects. */

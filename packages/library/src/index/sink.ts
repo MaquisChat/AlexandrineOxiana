@@ -137,10 +137,13 @@ function noProjectFolder(root: string): boolean {
 
 const sameStamp = (a: Stamp | undefined, b: Stamp | undefined) => JSON.stringify(a) === JSON.stringify(b); // as sameStamps in rebuild.ts
 
-/** FR-897: `after` when the change vouches for it (no line it did not write is newer than `before`). */
+/** FR-897, FR-916: `after` when the change vouches for it (every line the project's change logs gained is its own). */
 function vouched(s: ChangeStamps): Stamp | undefined {
-  if (sameStamp(s.after, s.before)) return s.after;
-  return s.after.mode === "changes" && s.own.has(s.after.id) ? s.after : undefined;
+  const { before, after } = s;
+  if (after.mode !== "changes" || before.mode !== "changes") return sameStamp(after, before) ? after : undefined;
+  // `own.size` is the count of the change's lines: `appendChanges` writes one line per change, and change ids are unique.
+  if (after.lines !== before.lines + s.own.size) return undefined;
+  return after.id === before.id || s.own.has(after.id) ? after : undefined;
 }
 
 /** Moves one project's recorded stamp from what the change read before it to what it read after, and never otherwise. */
