@@ -171,6 +171,7 @@ describe("FR-842: a kept transcript can be edited after its recording was destro
       const v = await edit(p, sf.source.id, M.id, format);
       expect(v.derivation, format).toMatchObject({ parents: [M.id], operation: "human-edit", provider: "researcher", params: { basedOn: M.id } });
       expect(v.derivation?.parents, format).toEqual([M.id]);
+      expect(JSON.stringify({ parents: v.derivation?.parents, params: v.derivation?.params }), format).not.toContain(rec[0]!.id);
       const read = await readTranscript(kit.repo, p.id, sf.source.id, v.id);
       expect(read.origin, format).toBe("human-edit");
       expect(read.text, format).toContain(MARK);
@@ -247,6 +248,24 @@ describe("FR-842: a kept transcript can be edited after its recording was destro
     const after = await assetsOf(p, sf.source.id);
     expect(pick(after, [B.id, E.id]).map((a) => a?.status)).toEqual(["destroyed", "destroyed"]);
     expect(certIds(r)).toEqual([rec[1]!.id, B.id, E.id].sort());
+  });
+
+  it("L6b. a kept version made from two files, the second of them destroyed: its edit names the kept version only", async () => {
+    const p = await plainProject();
+    const { sf, rec } = await kept(p, 2);
+    const B = await direct(p, sf.source.id, { kind: "transcript", ext: "vtt", parents: [rec[0]!.id, rec[1]!.id], operation: "transcribe" });
+    await destroy(p, [rec[1]!.id]);
+    const E = await edit(p, sf.source.id, B.id);
+    expect(E.derivation?.parents).toEqual([B.id]);
+  });
+
+  it("L18. a source with two recordings, one destroyed: an edit of a version made from the recording still there names that recording", async () => {
+    const p = await plainProject();
+    const { sf, rec } = await kept(p, 2);
+    const B2 = await direct(p, sf.source.id, { kind: "transcript", ext: "vtt", parents: [rec[1]!.id], operation: "transcribe" });
+    await destroy(p, [rec[0]!.id]);
+    const E = await edit(p, sf.source.id, B2.id);
+    expect(E.derivation?.parents).toEqual([rec[1]!.id]);
   });
 
   it("L7. while a destruction that takes the version edited is in progress, the edit is refused and nothing is written", async () => {
@@ -428,6 +447,7 @@ describe("FR-842: what does not change", () => {
 
   it("L17. a save without a version named, after the destruction, keeps today's parents: none when no recording is left, else the first live recording", async () => {
     // Today's behaviour, pinned until it is ruled on (critique correction 1, Q1): not changed by FR-842.
+    // This pins today's behaviour of a known fault (the false parent [R2]), to be listed as its own item.
     const p = await plainProject();
     const one = await kept(p);
     await destroy(p, [one.rec[0]!.id]);

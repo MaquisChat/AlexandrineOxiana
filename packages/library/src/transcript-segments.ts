@@ -391,7 +391,8 @@ export async function addTranscriptVersion(
     const base = transcriptVersions(sf).find((a) => a.id === input.basedOn);
     if (!base) throw new NotFoundError("Transcript", input.basedOn);
     // FR-842 (R92 I4 unchanged): nothing new names a destroyed file, so an edit made after a parent was destroyed names
-    // the kept version it was made from. A parent missing from the record is inherited, and the store refuses it.
+    // the kept version it was made from. A parent missing from the record is inherited, and the store refuses it, unless
+    // another parent of the same version is destroyed: then the edit names the version edited.
     const inherited = base.derivation?.parents ?? [];
     const gone = inherited.some((id) => sf.assets.some((a) => a.id === id && a.status === "destroyed"));
     parents = inherited.length > 0 && !gone ? [...inherited] : [base.id];
