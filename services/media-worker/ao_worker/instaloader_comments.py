@@ -14,7 +14,7 @@ one number as soon as JavaScript parses the file, and the reader then cannot lin
 side, before any JavaScript reads the file.
 
 Pure: this module reads no file, starts no program, uses no network, logs nothing and never changes its
-arguments.
+arguments. Its inputs are expected to come from `json.loads`, which builds plain dicts, lists, strings and numbers.
 """
 from __future__ import annotations
 
@@ -42,7 +42,11 @@ def _identifier(value: object) -> str | None:
         return None
     if isinstance(value, int):
         return str(value)
-    if isinstance(value, str) and value and value == value.strip() and value != "root":
+    # U+FEFF counts as white space here: the reader's identifier() (comment-original.ts:24) uses JavaScript's
+    # trim(), which removes it, while Python's strip() does not. A non-empty string without padding at either
+    # end is never blank, so this one test serves for both.
+    if (isinstance(value, str) and value and value == value.strip() and value[0] != "﻿"
+            and value[-1] != "﻿" and value != "root"):
         return value
     return None
 
@@ -116,8 +120,10 @@ def normalize_comments(raw: object, *, uploader_id: object = None) -> tuple[list
     written: set[str] = set()  # the ids of the rows in `rows`
 
     def add(entry: object, parent: str | None, *, reply: bool) -> None:
-        # The reader skips a row whose text is not a string (comment-original.ts:39).
-        if not isinstance(entry, dict) or not isinstance(entry.get("text"), str):
+        # The reader skips a row whose text is not a string (comment-original.ts:39). Read once, so the value
+        # checked is the value written.
+        text = entry.get("text") if isinstance(entry, dict) else None
+        if not isinstance(text, str):
             counts["dropped"] += 1
             return
         identifier = _identifier(entry.get("id"))
@@ -139,7 +145,7 @@ def normalize_comments(raw: object, *, uploader_id: object = None) -> tuple[list
                 row["parent"] = parent
             else:
                 counts["unlinked_replies"] += 1
-        row["text"] = entry["text"]
+        row["text"] = text
         row.update(_commenter(entry.get("owner"), uploader))
         likes = _whole_number(entry.get("likes_count"))
         if likes is not None and likes >= 0:
@@ -193,4 +199,4 @@ def reported_comment_count(post_metadata: object) -> int | None:
     if not isinstance(node, dict):
         return None
     count = _whole_number(node.get("comment_count"))
-    return count if count is not None and count >= 0 else None
+    return int(count) if count is not None and count >= 0 else None
