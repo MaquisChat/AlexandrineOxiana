@@ -720,8 +720,9 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   }, []);
 
   /**
-   * FR-903: what was typed, chosen or shown for a library that another library has replaced goes with it, as on a fresh
-   * screen. `dropEstimate` touches only a ref and setters, so the first render's copy is safe to keep.
+   * FR-903: what was typed, chosen or shown for a library that has gone goes with it, as on a fresh screen: when another
+   * library replaces it, and when it closes (closed, folder gone, projects locked) and is opened again (owner decision,
+   * 16 Dec 2026). `dropEstimate` touches only a ref and setters, so the first render's copy is safe to keep.
    */
   const clearDraft = useCallback(() => {
     setText(""); setLinkError(null);
@@ -742,7 +743,9 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
 
   /**
    * `withdraw`: the open library may hold another project under this id (a closing included), so neither the project nor
-   * its rules stay on offer while they are read again. `replacement`: another library than the last one seen open.
+   * its rules stay on offer while they are read again. `replacement`: a library was seen open before, and the one now open
+   * is another, or a closing was seen since (the same library opened again); the draft is cleared. Not a replacement: a
+   * plain state of the same library, a stream lost and reopened on it, or the first library seen open.
    */
   const refreshProject = useCallback((withdraw = false, replacement = false) => {
     retirePage();
@@ -814,7 +817,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
                 const next = state?.libraryId;
                 refreshProject(
                   library.current !== undefined && library.current !== next,
-                  lastOpen.current !== undefined && lastOpen.current !== next,
+                  // Owner decision (16 Dec 2026): a closing seen since the last open library counts, even for the same id.
+                  lastOpen.current !== undefined && (lastOpen.current !== next || library.current === null),
                 );
                 lastOpen.current = next;
                 library.current = next;
