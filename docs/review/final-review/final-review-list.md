@@ -1205,3 +1205,27 @@ Reported 16 December 2026 UTC (R1095; found in the review of R1094). The basis a
 ### FR-923 — Other screens' "Try again" may not hand focus to the page's
 
 Reported 16 December 2026 UTC (R1095; noted by the builder of "Try again", not shown by a test). When a screen's own "Try again" goes away because the page's sentence takes over, the rules screen now moves focus to the page's "Try again" (R1094). The `/import` route gives its "Try again" no button reference, so the paste screen's hand-over may have nowhere to go. On `/governance`, the audit log and fieldwork screens do not hand focus over at all. Focus could then fall to the page body. Unchecked.
+
+### FR-924 — A failed restore can leave the search index counting as current while sources are missing
+
+Reported 16 December 2026 UTC (found by both reviewers of the FR-913 and FR-916 repairs; already so before them). A restore records the copy's index stamp (`repo/restore.ts`, at `indexProject`) before its sources are written to the index. If one index write fails part-way, or the app stops there, the copy is partly listed while the index counts as current, so no rebuild comes. A probe listed 1 of 3 sources with the index current. Suggested repair: record the stamp only after the last write has succeeded. Not repaired yet.
+
+### FR-925 — Two Capture forms still send while the library is closed
+
+Reported 16 December 2026 UTC (found in the review of the FR-917 repair). FR-917 stops "Capture links", "Capture profile" and "Start" while the library is closed. The Scheduled checks form ("Add a profile", "Add") and the "Use my browser session" Confirm still send in that state. The service refuses a request for a closed library, so nothing is written to the wrong library, but the person gets the service's refusal instead of a quiet wait. Not repaired yet.
+
+### FR-926 — Capture gives no reason while its buttons are off because the library is closed
+
+Reported 16 December 2026 UTC (found in the review of the FR-917 repair). Since FR-917, the capture buttons are off while the library is closed or being replaced, with no sentence saying why. Showing a reason needs new words, so it is the owner's decision.
+
+### FR-927 — A held "use my browser session" answer is not cleared when the library is replaced
+
+Reported 16 December 2026 UTC (found in the review of the FR-914, FR-915 and FR-917 repairs; already so before them). In `Capture.tsx`, `ackBusy` and `ackRunning` are not reset when the screen clears its draft for a replaced library. If the confirmation's request never settles, its dialog could stay busy. Not seen in a test. Not repaired yet.
+
+### FR-928 — A unit-test process on GitHub ran out of memory as a whole (CI #534)
+
+Reported 16 December 2026 UTC (R1097). On CI #534 a Vitest process ended with "Reached heap limit" at about 250 MB, from a worker thread with a memory cap. The likely source is `packages/library/src/capture/browser-capture-text.test.ts`, its 5 MB page of no-break spaces, and a page-text or strip worker. Such a worker should end alone with its own out-of-memory error (R847 (2)), not end the whole process. Inferred from the log; the file passed 16 of 16 here. Not repaired yet.
+
+### FR-929 — A WebKit browser test waited past its limit for the Capture screen once (CI #530)
+
+Reported 16 December 2026 UTC (R1097). On CI #530 `e2e/capture.spec.ts:562` failed in its set-up: the "Capture methods" region did not appear within 15 seconds. The same set-up passed in the tests before and after it, and in Chromium. No cause was found in the code; a one-off stall of GitHub's machine is the likely reading. The page snapshot that would settle it is not in the uploaded test report. Listed so that a repeat is recognised.

@@ -5215,3 +5215,34 @@ The coordinator's reading of the first: the test attaches its `close` listener a
 - **FR-913 and FR-916** (the index counted current when it is not) are built on `wip/index-stamps` (`0449ac33`), and two adversarial reviewers are checking them. Accepted side effect: every library with a plain project rebuilds its index once at its first open after the update.
 
 Next ruling R1097. Next list number FR-924.
+
+## R1097 — GitHub's held-branch runs read; a second test-fix round and the three repairs move through review (16 December 2026 UTC)
+
+**GitHub, the six held branches of R1095.**
+- Green: #529 (`held/p2-picture-comment-normalizer`) and #531 (`held/library-switch-check`).
+- #530 (`held/transcript-edit-after-destroy`): every unit test passed. One WebKit browser test failed in its set-up (`e2e/capture.spec.ts:562`: the "Capture methods" region did not appear within 15 s). The set-up passed in the tests before and after it and in Chromium; no cause was found in the code (FR-929).
+- #532 (`held/fr896-job-rows-after-swap`): cancelled at the test job's 100-minute limit with no test failed. The unit tests took 38 minutes on a slow machine (about 28 normally), and the end-to-end scenarios were still passing (253 passed).
+- #533 and #534: red as R1096 says. #535 (`wip/capture-late-answers` at `794bce07`) failed one focus read in `Library.dismiss.test.tsx:50`, a file the branch does not change.
+
+**Second test-fix round (`wip/ci-test-fixes-2` from `e939ed29`, test code and the CI limit only).** Each fix is a check that fails on purpose without depending on timing, then the fix:
+- the page proxy's idle-tunnel test now waits with the file's own `closed()` helper, which also sees a socket already closed (#533, #534; `f2ea8bdd`, `872940c1`);
+- `SourceDetail.test.tsx` (#533), `Library.dismiss.test.tsx` (#535) and `Reader.find.test.tsx` (found by a survey of all 60 screen test files) let React run its effects before the focus is read or moved, as R1094 (`fc787d54`–`ff835947`);
+- the test job's time limit is 130 minutes, from 100 (`e5895114`, the coordinator's commit).
+
+The #534 out-of-memory crash and #530's WebKit failure are read from the logs only and are listed (FR-928, FR-929).
+
+**Coordinator call.** This round gets one reviewer, not two: it changes test code and the CI limit only, and the three focus fixes repeat the mechanism R1094's two reviewers checked.
+
+**The three repairs.**
+- **Index (FR-913, FR-916):** both adversarial reviewers approve after fixes; no Critical finding. A fresh fixer is making the coordinator's rulings:
+  - the line count skips a month file whose inode, size and times are unchanged (measured: a governed edit 33–49 ms against 14–21 before, with 60 month files);
+  - entries in `changes/` that are not plain files are skipped, and a file that cannot be read does not make the stamp fail (a folder named like a month file made every open fail);
+  - the stamp is read only when it will be kept;
+  - FR-913's exception holds only when the index has no rows of another project;
+  - tests that pin the read order, the last-line check and a restore through the tool.
+- **Capture (FR-914, FR-915, FR-917):** reviewer 1 approves the fix round, after adding two tests. With the closed flag left set after a reopen, every later press does nothing, and no test catches it; a press made just as the library closes must not leave a form stuck. Reviewer 2's second look is under way.
+- **"Try again" (FR-919, FR-920):** built on `wip/rules-try-again-2` (`8d13d7a7` tests, `915a40c7` fix). The route's single read of the libraries now returns a promise. The screen offers "Try again" again when that read finds the same library or fails, if its read is still the latest. Two adversarial reviewers are next.
+
+**Listed:** FR-924 (a failed restore leaves the index current while sources are missing; both index reviewers; already so before), FR-925 to FR-927 (from the Capture reviews), FR-928 and FR-929.
+
+Next ruling R1098. Next list number FR-930.
