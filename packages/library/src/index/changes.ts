@@ -1,4 +1,5 @@
 /** Reading project folders and change logs for index staleness. */
+import type * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { projectMovedAway } from "../library.js";
@@ -111,6 +112,17 @@ function lastLineOf(data: Buffer, end: number): Buffer {
   return Buffer.from(data.subarray(start, end));
 }
 
+/**
+ * FR-916: the stat of a change-log entry when it is a regular file, else undefined. Only a regular file is a change log
+ * (as in `incomplete-lines.ts`): a folder named like a month file would make every read throw (and the library's open
+ * fail at every start), a symbolic link is never followed (its target is outside the project, or a FIFO or a device
+ * such as `/dev/zero` whose read would never end), and a FIFO or a device in the folder itself is skipped alike.
+ */
+async function changeLogFile(path: string): Promise<fs.Stats | undefined> {
+  const st = await fsp.lstat(path).catch(() => null);
+  return st?.isFile() ? st : undefined;
+}
+
 /** Newest change id in a project's change logs (sealed lines are opened with `key` when given). */
 export async function newestProjectChangeId(
   root: string,
@@ -130,33 +142,44 @@ export async function newestProjectChangeId(
   for (const f of files) {
     const path = join(dir, f);
     const cacheKey = `${path}\u0000${key ? `key:${keyId ?? "?"}` : "-"}`;
-    const st = await fsp.stat(path).catch(() => null);
+    const st = await changeLogFile(path);
     if (!st) continue;
     const prev = scanned.get(cacheKey);
     let best: string | undefined;
-    if (prev && prev.ino === st.ino && st.size >= prev.size) {
-      const from = prev.size - prev.lastLine.length;
-      const fh = await fsp.open(path, "r");
-      try {
-        const buf = Buffer.alloc(st.size - from);
-        await fh.read(buf, 0, buf.length, from);
-        if (buf.subarray(0, prev.lastLine.length).equals(prev.lastLine)) {
-          const rest = buf.subarray(prev.lastLine.length);
-          const end = rest.lastIndexOf(0x0a) + 1;
-          const more = newestIn(rest.subarray(0, end).toString("utf8"), projectId, key);
-          best = more > prev.best ? more : prev.best;
-          const size = prev.size + end;
-          scanned.set(cacheKey, { ino: st.ino, size, best, lastLine: end > 0 ? lastLineOf(buf, size - from) : prev.lastLine });
+    try {
+      if (prev && prev.ino === st.ino && st.size >= prev.size) {
+        const from = prev.size - prev.lastLine.length;
+        const fh = await fsp.open(path, "r");
+        try {
+          const buf = Buffer.alloc(st.size - from);
+          await fh.read(buf, 0, buf.length, from);
+          if (buf.subarray(0, prev.lastLine.length).equals(prev.lastLine)) {
+            const rest = buf.subarray(prev.lastLine.length);
+            const end = rest.lastIndexOf(0x0a) + 1;
+            const more = newestIn(rest.subarray(0, end).toString("utf8"), projectId, key);
+            best = more > prev.best ? more : prev.best;
+            const size = prev.size + end;
+            scanned.set(cacheKey, { ino: st.ino, size, best, lastLine: end > 0 ? lastLineOf(buf, size - from) : prev.lastLine });
+          }
+        } finally {
+          await fh.close();
         }
-      } finally {
-        await fh.close();
       }
-    }
-    if (best === undefined) {
-      const data = await fsp.readFile(path);
-      const end = data.lastIndexOf(0x0a) + 1;
-      best = newestIn(data.subarray(0, end).toString("utf8"), projectId, key);
-      scanned.set(cacheKey, { ino: st.ino, size: end, best, lastLine: lastLineOf(data, end) });
+      if (best === undefined) {
+        const data = await fsp.readFile(path);
+        const end = data.lastIndexOf(0x0a) + 1;
+        best = newestIn(data.subarray(0, end).toString("utf8"), projectId, key);
+        scanned.set(cacheKey, { ino: st.ino, size: end, best, lastLine: lastLineOf(data, end) });
+      }
+    } catch (err) {
+      if (err instanceof KeyNotAvailableError) throw err; // a wiped key: locked, not an unreadable file (R386 a)
+      // FR-916: a regular file that cannot be read (EACCES, or removed meanwhile) holds no id and counts no line
+      // (`changeLogLines`), and never makes the stamp throw; its cache entry goes, so that once it can be read it is read
+      // in full and its lines count again. Safe: the app appends only to a file it can read and write (an append first
+      // reads the last byte of a file that is not empty), so no line of its own is left out while the index counts as
+      // current; an outside line in such a file changes the stamp once the file can be read, and the index reads behind.
+      scanned.delete(cacheKey);
+      continue;
     }
     if (best) return best;
   }
@@ -175,7 +198,8 @@ function newlines(buf: Buffer): number {
 /**
  * FR-916: the number of complete lines in all of a project's change-log files (no key needed: a sealed line is one line).
  * Read as `newestProjectChangeId` reads a file: only the new bytes when the file only grew with the same last line at the
- * same place, else the whole file.
+ * same place, else the whole file. An entry that is not a regular file is skipped (`changeLogFile`), and a file that cannot
+ * be read counts nothing.
  */
 export async function changeLogLines(root: string, rel: string): Promise<number> {
   const dir = join(root, rel, "changes");
@@ -188,32 +212,40 @@ export async function changeLogLines(root: string, rel: string): Promise<number>
   let total = 0;
   for (const f of files) {
     const path = join(dir, f);
-    const st = await fsp.stat(path).catch(() => null);
-    if (!st) continue;
+    const st = await changeLogFile(path);
+    if (!st) {
+      lineCounts.delete(path);
+      continue;
+    }
     const prev = lineCounts.get(path);
     let lines: number | undefined;
-    if (prev && prev.ino === st.ino && st.size >= prev.size) {
-      const from = prev.size - prev.lastLine.length;
-      const fh = await fsp.open(path, "r");
-      try {
-        const buf = Buffer.alloc(st.size - from);
-        await fh.read(buf, 0, buf.length, from);
-        if (buf.subarray(0, prev.lastLine.length).equals(prev.lastLine)) {
-          const rest = buf.subarray(prev.lastLine.length);
-          const end = rest.lastIndexOf(0x0a) + 1;
-          lines = prev.lines + newlines(rest.subarray(0, end));
-          const size = prev.size + end;
-          lineCounts.set(path, { ino: st.ino, size, lines, lastLine: end > 0 ? lastLineOf(buf, size - from) : prev.lastLine });
+    try {
+      if (prev && prev.ino === st.ino && st.size >= prev.size) {
+        const from = prev.size - prev.lastLine.length;
+        const fh = await fsp.open(path, "r");
+        try {
+          const buf = Buffer.alloc(st.size - from);
+          await fh.read(buf, 0, buf.length, from);
+          if (buf.subarray(0, prev.lastLine.length).equals(prev.lastLine)) {
+            const rest = buf.subarray(prev.lastLine.length);
+            const end = rest.lastIndexOf(0x0a) + 1;
+            lines = prev.lines + newlines(rest.subarray(0, end));
+            const size = prev.size + end;
+            lineCounts.set(path, { ino: st.ino, size, lines, lastLine: end > 0 ? lastLineOf(buf, size - from) : prev.lastLine });
+          }
+        } finally {
+          await fh.close();
         }
-      } finally {
-        await fh.close();
       }
-    }
-    if (lines === undefined) {
-      const data = await fsp.readFile(path);
-      const end = data.lastIndexOf(0x0a) + 1;
-      lines = newlines(data.subarray(0, end));
-      lineCounts.set(path, { ino: st.ino, size: end, lines, lastLine: lastLineOf(data, end) });
+      if (lines === undefined) {
+        const data = await fsp.readFile(path);
+        const end = data.lastIndexOf(0x0a) + 1;
+        lines = newlines(data.subarray(0, end));
+        lineCounts.set(path, { ino: st.ino, size: end, lines, lastLine: lastLineOf(data, end) });
+      }
+    } catch {
+      lineCounts.delete(path); // cannot be read: counts nothing until it can (why this is safe: `newestProjectChangeId`)
+      continue;
     }
     total += lines;
   }
