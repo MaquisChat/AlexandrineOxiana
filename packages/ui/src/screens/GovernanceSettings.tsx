@@ -280,7 +280,11 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       // Another library is open: the route finds out which. Its sentence speaks of a change nobody made, so a read says its own.
       const closed = err instanceof ApiClientError && err.code === "LIBRARY_CLOSED";
       const elsewhere = otherLibraryOpen(err);
-      if (elsewhere) refused.current?.();
+      if (elsewhere) {
+        refused.current?.();
+        // A refusal shown already offers no "Try again" once another library has answered (a reread keeping a draft).
+        setLoadAgain(false);
+      }
       if (draftBase) {
         setStatus(recheck);
         return;
@@ -333,15 +337,22 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   }, [access, load, saved, text, pending, cancelReason]);
   // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects). A refused read's sentence
   // (R1088) yields to the route's while the list is unanswered, as an unanswered read's does.
-  const { yields, retryAll } = usePageRead("rules", {
+  const { yields, retryAll, handFocus } = usePageRead("rules", {
     sentence: loadError !== null && loadAgain ? loadError : undefined,
     out: () => !saved && reads.out(),
     retry: () => {
+      // Read afresh, as a first read (the loading words meanwhile): nothing of the revision shown before the refusal comes
+      // back while the read is out (its recheck, its "Reload" or a draft that "Reload" discarded).
       setLoadError(null);
       setLoadAgain(false);
+      setStatus(null);
+      setSaved(null);
       void load();
     },
   });
+  /** R641 C2, R647 (iii): the screen's "Try again" gave way to the page's (the screen yields now): focus goes there. */
+  const yieldsRef = useRef(yields);
+  yieldsRef.current = yields;
 
   const parsed = useMemo((): { cfg: Config | null; error: string | null } => {
     try {
@@ -522,7 +533,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             {loadError}
           </p>
         )}
-        {loadAgain && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
+        {loadAgain && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} onGoneWithFocus={() => yieldsRef.current && handFocus?.()} />}
       </main>
     );
   }
