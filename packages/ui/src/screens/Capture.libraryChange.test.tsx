@@ -372,6 +372,43 @@ describe("Capture screen — what a replaced library leaves behind (FR-903 repai
     expect(screen.queryByRole("textbox", { name: "Legal basis" })).toBeNull();
   });
 
+  it("a legal basis typed for the earlier library is not offered or sent in the later one", async () => {
+    const { m, user, later } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    expect(legalBasis()).toHaveProperty("value", "");
+    await paste(user, LATER_LINK);
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([]);
+  });
+
+  it("the missing-basis error shown for the earlier library goes when another library takes its place", async () => {
+    const { m, user, later } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await pressCaptureLinks(user);
+    expect(await screen.findByText(/Enter the legal basis for this capture/)).toBeTruthy();
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    expect(legalBasis()).toBeTruthy();
+    expect(screen.queryByText(/Enter the legal basis for this capture/)).toBeNull();
+  });
+
+  it("a legal-basis field opened by a refusal in the earlier library is not shown in the later one", async () => {
+    const { m, user, later } = await setupWith(ANON_RULES, ANON_RULES);
+    await paste(user, EARLIER_LINK);
+    await pressCaptureLinks(user);
+    await screen.findByRole("region", { name: "Capture queue" });
+    await act(async () => m.emit("capture.progress", { queueId: "q1", projectId: P1, done: 1, total: 1, finished: true, outcome: { url: EARLIER_LINK, status: "failed", errorCode: "LEGAL_BASIS_REQUIRED" } }));
+    await screen.findByRole("textbox", { name: "Legal basis" });
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    expect(screen.queryByRole("textbox", { name: "Legal basis" })).toBeNull();
+  });
+
   it("a refusal shown for the earlier library goes when another library takes its place", async () => {
     const { m, user, later } = await setupWith(ANON_RULES, ANON_RULES, { captureAnswer: () => errorResponse(409, "CONFLICT", EARLIER_REFUSAL, "CAPTURE_STOPPING") });
     await paste(user, EARLIER_LINK);
