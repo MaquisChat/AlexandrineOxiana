@@ -4,7 +4,8 @@
  * 1. `saved` must be a safe integer of at least 0. Anything else is a programming error.
  * 2. A reported total is used only when it is a safe integer of at least 0 whose scope is known to be
  *    "comments-and-replies". Without such a total the answer is "uncertain", also for a total of 0.
- * 3. Such a total above `saved` means "partial". Below `saved` it means "uncertain", because the
+ * 3. Such a total above `saved` means "partial", unless `leftOut` is a count that brings the rows
+ *    accounted for above the total. That, and a total below `saved`, means "uncertain", because the
  *    evidence contradicts itself. Equal to `saved` it means "complete" ("verified-none" for 0) only
  *    when `leftOut` is exactly the number 0, and "uncertain" otherwise.
  *
@@ -41,7 +42,8 @@ export function commentCompleteness(evidence: CommentCountEvidence): CommentComp
   if (typeof reported !== "object" || reported === null) return { kind: "uncertain", saved };
   const { total, scope } = reported as { total?: unknown; scope?: unknown };
   if (!isCount(total) || scope !== "comments-and-replies") return { kind: "uncertain", saved };
-  if (total > saved) return { kind: "partial", saved, total };
+  // Compared as a difference, so that a sum beyond the safe range cannot round.
+  if (total > saved) return isCount(leftOut) && leftOut > total - saved ? { kind: "uncertain", saved } : { kind: "partial", saved, total };
   if (total < saved || leftOut !== 0) return { kind: "uncertain", saved };
   return saved === 0 ? { kind: "verified-none" } : { kind: "complete", saved };
 }
