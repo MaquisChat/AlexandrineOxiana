@@ -15,6 +15,7 @@ import { WorkerClient, WorkerJobError, deviceDeps, listSchedules, plainReason, s
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
 import type { RunEnd } from "./downloads.js";
+import type { ProfileCheckDeps } from "./profile-checks.js";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
@@ -654,6 +655,37 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect(holderGoing()).toBe(0);
     await afterPasses(2);
     expect(ends).toHaveLength(1);
+  });
+
+  it("CI #545: an outcome written after the core's next pass is still read once the service is idle", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // The outcome's write waits for two more passes of the core: later than the one pass `afterEnds` waits for, as a
+    // slow write on a busy machine lands. Nothing else is changed: the write itself goes as before.
+    const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+    const record = holder.deps.recordScheduleOutcome;
+    holder.deps = {
+      ...holder.deps,
+      recordScheduleOutcome: async (...a) => {
+        const at = passes + 2;
+        await new Promise<void>((go) => passWaiters.push({ at, go }));
+        return record(...a);
+      },
+    };
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "finished" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId: run!.runId });
+    expect(holderGoing()).toBe(0);
   });
 
   it("another project's due check does not start while the continuation runs; it starts after it ended", async () => {
