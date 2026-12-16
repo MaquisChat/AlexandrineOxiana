@@ -65,7 +65,9 @@ def things_in(raw):
 
 
 def is_identifier(value):
-    return type(value) is str and value != "" and value == value.strip() and value != "root"
+    # U+FEFF counts as padding: the app's reader trims with JavaScript's trim(), which removes it.
+    return (type(value) is str and value != "" and value == value.strip() and value != "root"
+            and not value.startswith("﻿") and not value.endswith("﻿"))
 
 
 def convert(raw, **options):
@@ -274,6 +276,11 @@ UNUSABLE = [
     pytest.param("\t5", id="string-after-tab"),
     pytest.param("5\n", id="string-before-line-break"),
     pytest.param("\u00a05", id="string-after-no-break-space"),
+    # The reader's trim() also removes U+FEFF (comment-original.ts:24), so these are blank or padded for it.
+    pytest.param("\ufeff", id="byte-order-mark-only"),
+    pytest.param("\ufeff5", id="string-after-byte-order-mark"),
+    pytest.param("5\ufeff", id="string-before-byte-order-mark"),
+    pytest.param(" \ufeff ", id="byte-order-mark-between-spaces"),
     pytest.param("root", id="root-word"),
     pytest.param([5], id="list"),
     pytest.param({"id": 5}, id="dict"),
@@ -592,6 +599,35 @@ def test_an_entry_whose_text_is_not_a_string_is_dropped(text):
     rows, counts = convert([obj(id=1, text=text, owner={"id": 7, "username": "invented_name"}, likes_count=3)])
     assert rows == []
     assert counts == tally(dropped=1)
+
+
+class TextOnceThenObject(dict):
+    """An entry whose `text` is a string on the first read and an object of private keys on every later read."""
+
+    def __init__(self, *args, **keys):
+        super().__init__(*args, **keys)
+        self.text_reads = 0
+
+    def _read(self, key, value):
+        if key != "text":
+            return value
+        self.text_reads += 1
+        return value if self.text_reads == 1 else {"full_name": "Invented Private Name", "secret": "invented-secret"}
+
+    def __getitem__(self, key):
+        return self._read(key, super().__getitem__(key))
+
+    def get(self, key, default=None):
+        return self._read(key, super().get(key, default))
+
+
+def test_the_text_is_read_once_and_the_value_checked_is_the_value_written():
+    entry = TextOnceThenObject(id=1, text="t")
+    rows, counts = normalize_comments([entry])
+    assert entry.text_reads == 1
+    assert_rows(rows, [{"id": "1", "parent": "root", "text": "t"}])
+    assert counts == tally(parents=1)
+    assert "invented-secret" not in comments_json(rows)
 
 
 @pytest.mark.parametrize("text", [
@@ -970,6 +1006,16 @@ def test_a_present_zero_is_zero_and_a_missing_count_is_unknown():
     missing = reported_comment_count({"node": {"edge_media_to_parent_comment": TOOLS_OWN_ZERO}})
     assert type(present) is int and present == 0
     assert missing is None
+
+
+class CountSubclass(int):
+    pass
+
+
+@pytest.mark.parametrize("value", [2, 0], ids=["two", "zero"])
+def test_the_reported_count_is_a_plain_int_even_when_the_input_holds_an_int_subclass(value):
+    reported = reported_comment_count({"node": {"comment_count": CountSubclass(value)}})
+    assert type(reported) is int and reported == value
 
 
 # ---------- I. purity ----------
