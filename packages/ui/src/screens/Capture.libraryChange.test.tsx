@@ -927,3 +927,91 @@ describe("Capture screen — a Confirm answered after the same project is locked
     expect(sessionBox().checked).toBe(false);
   });
 });
+
+describe("Capture screen — nothing is sent while the library is closed (FR-917)", () => {
+  /** Long enough for a press to reach the mock service, had it been sent. */
+  const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+
+  // Every form of closing the screen's closing branch takes (`client.events` loop in Capture.tsx).
+  it.each([
+    ["closed", "library.state", { open: false }],
+    ["its folder said gone only by source.wait", "source.wait", { libraryFolder: FOLDER_GONE }],
+    ["open with its folder gone", "library.state", { open: true, libraryId: "lib-1", libraryFolder: { lockWaiting: false, gone: true } }],
+    ["open with its projects locked", "library.state", { open: true, libraryId: "lib-1", libraryFolder: { lockWaiting: false, projectsLocked: true } }],
+    ["open with its folder holding another library", "library.state", { open: true, libraryId: "lib-1", libraryFolder: { lockWaiting: false, otherLibrary: true } }],
+  ])("Capture links is not offered while the library is reported %s", async (_, type, state) => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await act(async () => m.emit(type, state));
+    await act(async () => {});
+    expect(captureLinks().disabled).toBe(true);
+  });
+
+  it("a press while the screen knows the library is closed sends nothing, even to a service that has already opened one again", async () => {
+    const { m, user, later } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await libraryState(m, { open: false });
+    // The service opens a library (the mock answers as an open one would) before the screen hears of it.
+    later();
+    await user.click(captureLinks());
+    await settle();
+    expect(m.bodies(POST)).toEqual([]);
+  });
+
+  it("Capture profile is not offered while the library is closed, and a press asks for no estimate", async () => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await user.type(profileBox(), EARLIER_PROFILE);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await libraryState(m, { open: false });
+    await act(async () => {});
+    const captureProfile = screen.getByRole<HTMLButtonElement>("button", { name: "Capture profile" });
+    expect(captureProfile.disabled).toBe(true);
+    await user.click(captureProfile);
+    await settle();
+    expect(m.bodies(ESTIMATE)).toEqual([]);
+  });
+
+  it("an estimate's Start is not offered while the library is closed and a press starts nothing; its Cancel stays usable", async () => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await user.type(profileBox(), EARLIER_PROFILE);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    const start = (await estimateShown(user)) as HTMLButtonElement;
+    const estimate = within(start.closest("section")!);
+    await libraryState(m, { open: false });
+    await act(async () => {});
+    expect(start.disabled).toBe(true);
+    const cancel = estimate.getByRole<HTMLButtonElement>("button", { name: "Cancel" });
+    expect(cancel.disabled).toBe(false);
+    await user.click(start);
+    await settle();
+    expect(m.bodies(PROFILE_START)).toEqual([]);
+    await user.click(cancel);
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+    expect(m.bodies(ESTIMATE)).toHaveLength(1);
+    expect(m.bodies(PROFILE_START)).toEqual([]);
+  });
+
+  // Guards.
+  it("a lost stream with no closing seen leaves Capture links offered", async () => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    act(() => m.closeStreams());
+    await settle();
+    expect(captureLinks().disabled).toBe(false);
+  });
+
+  it("after the closing, the library open again clears the draft before Capture links is offered again", async () => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await libraryState(m, { open: false });
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    expect(links()).toHaveProperty("value", "");
+    expect(legalBasis()).toHaveProperty("value", "");
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([]);
+  });
+});
