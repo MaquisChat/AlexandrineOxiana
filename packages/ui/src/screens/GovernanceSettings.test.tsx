@@ -47,6 +47,10 @@ const card = (name: string) => screen.getByRole("region", { name });
 
 async function loaded() {
   await screen.findByRole("region", { name: "Encryption" });
+  // R1094: the cards are drawn, but React may still hold the effects of that render for its next task, which the 0 ms
+  // timer ending the wait above can overtake on a busy runner; a field's own effect would then undo the test's first edit.
+  // React's scheduler queues its tasks with setImmediate here, so one setImmediate turn (in act) lets it run them first.
+  await act(() => new Promise<void>((resolve) => setImmediate(resolve)));
 }
 
 describe("Governance settings", () => {
