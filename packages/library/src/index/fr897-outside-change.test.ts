@@ -140,6 +140,7 @@ describe("FR-897: a change made outside the app is not hidden by a later write t
   it("the app has made its staleness check: an edit in the same project does not make the index count as current while it does not hold the change", async () => {
     const app = await openAsTheApp();
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    // The app stays open across the change, as a running app does: its repository does not read the files again.
     await madeElsewhere();
     // Until the app writes, a staleness check sees the change.
     expect(await seen(app.h)).toEqual({ stale: true, found: false });
