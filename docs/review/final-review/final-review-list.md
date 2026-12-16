@@ -1188,7 +1188,7 @@ Reported 16 December 2026 UTC (R1094). Found in the review of "Try again" at `76
 
 ### FR-919 — After a refusal naming another library, the rules page can be left with no way out
 
-Reported 16 December 2026 UTC (R1094). Found in the review of "Try again" at `7615e094`. When a rules read is refused as another library's and the route's single check then finds the same library open (or fails), the page shows "The rules could not be loaded." with no "Try again" and no form; only leaving the page gets out of it. It is rare: the library must switch away and back, or the refusal be stale. The owner's decision kept this path as before. Whether to offer "Try again" here too is a question for the owner.
+Reported 16 December 2026 UTC (R1094). Found in the review of "Try again" at `7615e094`. When a rules read is refused as another library's and the route's single check then finds the same library open (or fails), the page shows "The rules could not be loaded." with no "Try again" and no form; only leaving the page gets out of it. It is rare: the library must switch away and back, or the refusal be stale. The owner's decision kept this path as before. Whether to offer "Try again" here too is a question for the owner. **Owner decision (16 December 2026, R1096): offer "Try again" here too.** Built with FR-920 on `wip/rules-try-again-2`.
 
 ### FR-920 — A no-answer sentence can stay on the rules page without its "Try again"
 

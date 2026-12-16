@@ -5198,3 +5198,20 @@ All eleven runs were in progress at this entry.
   - FR-923: other screens' "Try again" may not hand focus to the page's when the page takes over (suspected, not shown).
 
 Next ruling R1096. Next list number FR-924.
+
+## R1096 — The owner decides FR-919: offer "Try again" there too; more no-word repairs under way (16 December 2026 UTC)
+
+**Owner decision.** The owner was asked whether the rules page should also offer "Try again" when it is left with "The rules could not be loaded." after a refusal naming another library, and the route's check then finds the same library open or fails (FR-919). The answer, at about 1:35 pm US Central: **"Add Try again there."** Only the existing words "Try again" and "The rules could not be loaded." appear. When the route's check finds another library, or none, the recovery goes on as today. It is built with FR-920 (the stale no-answer sentence in the same branch of `load()`, repaired with no new word under R1089) on `wip/rules-try-again-2` from `3b13a903`, under the full process, because it touches the library check of R1088.
+
+**GitHub.** The four work branches of R1095 are green (#525–#528). Of the six held branches, #533 (`held/fr903-capture-draft-per-library`) and #534 (`held/fr897-outside-change-visible`) are red, in files neither branch changes:
+- both: the page proxy's idle time-out test (`packages/library/src/capture/page-fetch/proxy.test.ts:783`) timed out at 30 s;
+- #533: a focus read in `SourceDetail.test.tsx:1393`;
+- #534: a Vitest worker ran out of memory near the end.
+
+The coordinator's reading of the first: the test attaches its `close` listener after the socket may already have closed. Of the second: the R1094 mechanism, a read taken before React has run its effects. The causes are being found under the full process on `wip/ci-test-fixes-2` from `held/ci-test-fixes`. The other four held runs had passed their unit tests at this entry.
+
+**No-word repairs under R1089 (coordinator's choice).**
+- **FR-914, FR-915 and FR-917** (Capture late answers) are built on `wip/capture-late-answers`. Two adversarial reviewers approved after fixes, and a fresh fixer has made them (`dc289ae0`). Second looks are pending.
+- **FR-913 and FR-916** (the index counted current when it is not) are built on `wip/index-stamps` (`0449ac33`), and two adversarial reviewers are checking them. Accepted side effect: every library with a plain project rebuilds its index once at its first open after the update.
+
+Next ruling R1097. Next list number FR-924.
