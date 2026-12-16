@@ -194,6 +194,14 @@ it("answers with zero, not negative zero, for a saved count of negative zero", (
   }
 });
 
+it("reads evidence and a report that have no prototype", () => {
+  const reported = Object.assign(Object.create(null) as object, { total: 2, scope: ALL });
+  const evidence = Object.assign(Object.create(null) as object, { saved: 2, leftOut: 0, reported }) as CommentCountEvidence;
+  expect(commentCompleteness(evidence)).toEqual({ kind: "complete", saved: 2 });
+  const partial = Object.assign(Object.create(null) as object, { saved: 1, reported }) as CommentCountEvidence;
+  expect(commentCompleteness(partial)).toEqual({ kind: "partial", saved: 1, total: 2 });
+});
+
 it("takes no count, total or scope from a prototype", () => {
   const inherited = <T extends object>(fields: T): T => Object.create(fields) as T;
   expect(commentCompleteness(loose({ saved: 2, leftOut: 0, reported: inherited({ total: 2, scope: ALL }) }))).toEqual({ kind: "uncertain", saved: 2 });
