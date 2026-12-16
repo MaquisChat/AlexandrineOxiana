@@ -1010,6 +1010,32 @@ describe("a person acting as the page opens, while it confirms its library", () 
     }
   });
 
+  it("“Save changes” pressed while the read naming another library, confirmed meanwhile, is out: the save names the library its rules were read from, the open library refuses it and nothing is written; the check made again says the rules could not be saved", async () => {
+    const page = await shownUnconfirmed({ id: "lib-b" });
+    try {
+      page.svc.open = "lib-b";
+      await confirm(page);
+      expect(page.svc.gets).toEqual([null, "lib-b"]);
+      const text = await draft();
+      fireEvent.click(save());
+      await waitFor(() => expect(page.svc.puts).toHaveLength(1));
+      expect(page.svc.puts[0]).toEqual({ yaml: text, baseSha256: sha(base), libraryId: "lib-a" });
+      expect(page.svc.getSignals[1]!.aborted).toBe(true);
+      await waitFor(() => expect(page.svc.gets).toEqual([null, "lib-b", "lib-b"]));
+      page.reread.release();
+      expect(await screen.findByText(recheckStatus)).toBeTruthy();
+      expect(page.svc.yaml).toBe(base);
+      expect(raw().value).toBe(text);
+      expect(save().disabled).toBe(true);
+      fireEvent.click(save());
+      await settle();
+      expect(page.svc.puts).toHaveLength(1);
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
   it("the picture-comment box and the carry of an approval wait while the read naming the library is out, as they wait for the library (R1084, R1088)", async () => {
     const approved = base + "  instagramPictureComments: true\n";
     const page = await shownUnconfirmed({}, { yaml: approved, approved: true });
