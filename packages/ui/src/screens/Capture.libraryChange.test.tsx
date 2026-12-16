@@ -139,18 +139,19 @@ const includeComments = () => screen.getByRole<HTMLInputElement>("checkbox", { n
  * holds every later read of the project list or of the rules until it settles. As the service does
  * (`projectView` in apps/library-service/src/routes/projects.ts), the project list names the browser-session
  * acknowledgement once the mock's own POST has recorded it, in the library that recorded it: the later library's
- * project does not name it.
+ * project does not name it. `lock(on)` locks or unlocks the project as the service publishes it.
  */
 async function setupWith(earlierRules: string, laterRules: string, more: CaptureSetup = {}) {
   const governance = { [P1]: earlierRules };
   let name = EARLIER_PROJECT;
+  let unlocked = true;
   /** Acknowledgements recorded before the later library was put in place (none of them its own). */
   let acknowledgedBefore = 0;
   const holds: { projects?: Promise<void>; rules?: Promise<void> } = {};
   const projectsHandler = http.get(`${BASE}/projects`, async () => {
     if (holds.projects) await holds.projects;
     const acknowledged = m.bodies(ACKNOWLEDGE).length > acknowledgedBefore;
-    return HttpResponse.json({ projects: [{ id: P1, name, encrypted: false, unlocked: true, ...(acknowledged ? { acknowledgements: ["cookies"] } : {}) }] });
+    return HttpResponse.json({ projects: [{ id: P1, name, encrypted: false, unlocked, ...(acknowledged ? { acknowledgements: ["cookies"] } : {}) }] });
   });
   // Answers nothing itself, so the mock's own handler gives the rules once the hold is released.
   const rulesHandler = http.get(`${BASE}/projects/${P1}/governance`, async () => {
@@ -172,7 +173,16 @@ async function setupWith(earlierRules: string, laterRules: string, more: Capture
     governance[P1] = laterRules;
     acknowledgedBefore = m.bodies(ACKNOWLEDGE).length;
   };
-  return { m, user, later, holds };
+  /** The project locked or unlocked: the service publishes a plain state of the same library, and the project is read again. */
+  const lock = async (on: boolean) => {
+    unlocked = !on;
+    const projects = m.settled("GET /projects");
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-1" }));
+    await waitFor(() => expect(m.settled("GET /projects")).toBeGreaterThan(projects));
+    if (on) await screen.findByText(/This project is locked\./);
+    else await waitFor(() => expect(screen.queryByText(/This project is locked\./)).toBeNull());
+  };
+  return { m, user, later, holds, lock };
 }
 
 /** The screen on P1 with its project and rules read and its stream open, before the stream's first library state. */
@@ -840,5 +850,80 @@ describe("Capture screen — a late refusal of a capture started in a library th
     await screen.findByRole("region", { name: "Capture queue" });
     await act(async () => m.emit("capture.progress", legalRefusal("q1", LATER_LINK)));
     expect(await screen.findByRole("textbox", { name: "Legal basis" })).toBeTruthy();
+  });
+});
+
+describe("Capture screen — a Confirm answered after the same project is locked (FR-915)", () => {
+  const CONFIRM = "I understand, use my browser session";
+  /** The acknowledgement answered by `answer` once `held` settles (the mock's own handler then records nothing). */
+  const heldAck = (held: Promise<void>, answer: () => Response) =>
+    http.post(`${BASE}/projects/:id/acknowledge`, async () => {
+      await held;
+      return answer();
+    });
+  const recorded = () => HttpResponse.json({ acknowledgements: ["cookies"] });
+
+  it("an acknowledgement recorded and answered after the lock closes the dialog and ticks nothing", async () => {
+    const { held, release } = gate();
+    const { m, user, lock } = await setupWith(ANON_RULES, ANON_RULES, { extra: [heldAck(held, recorded)] });
+    await user.click(sessionBox());
+    const dialog = await screen.findByRole("dialog", { name: "Use your browser session?" });
+    await user.click(within(dialog).getByRole("button", { name: CONFIRM }));
+    await lock(true);
+    release();
+    await waitFor(() => expect(m.settled(ACKNOWLEDGE)).toBe(1));
+    await act(async () => {});
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(sessionBox().checked).toBe(false);
+  });
+
+  it("an acknowledgement refused as locked after the lock closes the dialog with no error", async () => {
+    const { held, release } = gate();
+    const { m, user, lock } = await setupWith(ANON_RULES, ANON_RULES, {
+      extra: [heldAck(held, () => errorResponse(423, "PROJECT_LOCKED", "Invented: the project is locked."))],
+    });
+    await user.click(sessionBox());
+    const dialog = await screen.findByRole("dialog", { name: "Use your browser session?" });
+    await user.click(within(dialog).getByRole("button", { name: CONFIRM }));
+    await lock(true);
+    release();
+    await waitFor(() => expect(m.settled(ACKNOWLEDGE)).toBe(1));
+    await act(async () => {});
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByText("Invented: the project is locked.")).toBeNull();
+  });
+
+  it("a lock and an unlock both before the answer: the dialog closes and Use my browser session stays unticked", async () => {
+    const { held, release } = gate();
+    const { m, user, lock } = await setupWith(ANON_RULES, ANON_RULES, { extra: [heldAck(held, recorded)] });
+    await user.click(sessionBox());
+    const dialog = await screen.findByRole("dialog", { name: "Use your browser session?" });
+    await user.click(within(dialog).getByRole("button", { name: CONFIRM }));
+    await lock(true);
+    await lock(false);
+    release();
+    await waitFor(() => expect(m.settled(ACKNOWLEDGE)).toBe(1));
+    await act(async () => {});
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(sessionBox().checked).toBe(false);
+  });
+
+  // Guard: only the dialog the Confirm came from closes; one opened since, for the later library, stays.
+  it("the earlier library's Confirm answered after the replacement leaves the later library's dialog open", async () => {
+    const { held, release } = gate();
+    const { m, user, later } = await setupWith(ANON_RULES, ANON_RULES, { extra: [heldAck(held, recorded)] });
+    await user.click(sessionBox());
+    const earlier = await screen.findByRole("dialog", { name: "Use your browser session?" });
+    await user.click(within(earlier).getByRole("button", { name: CONFIRM }));
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    await user.click(sessionBox());
+    const dialog = await screen.findByRole("dialog", { name: "Use your browser session?" });
+    release();
+    await waitFor(() => expect(m.settled(ACKNOWLEDGE)).toBe(1));
+    await act(async () => {});
+    expect(screen.getByRole("dialog", { name: "Use your browser session?" })).toBe(dialog);
+    expect(sessionBox().checked).toBe(false);
   });
 });
