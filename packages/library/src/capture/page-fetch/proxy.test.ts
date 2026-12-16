@@ -803,7 +803,8 @@ describe("limits, time-outs and the end", () => {
     const ping = setInterval(() => busy.socket.write("."), 50);
     await closed(t.socket);
     expect(Date.now() - started).toBeGreaterThanOrEqual(250);
-    await new Promise<void>((r2) => quiet.sockets[0]!.once("close", () => r2()));
+    // The fixture's socket may have closed before the client's (CI #533, #534); `closed` sees that too.
+    await closed(quiet.sockets[0]!);
     expect(busy.socket.destroyed).toBe(false);
     clearInterval(ping);
     await closed(busy.socket);
