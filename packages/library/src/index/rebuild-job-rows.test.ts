@@ -6,18 +6,33 @@
  * own seams and asserts what should hold afterwards: the row says what the job journal says; the resumption runs its job.
  */
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { Project } from "@ao/core";
-import { addSource, makeKit, makeProject, type Kit } from "../export/test-kit.js";
-import { readJobJournal, type JobStatus } from "../job-journal.js";
+import { KeyRing } from "../crypto/keys.js";
+import { OPEN_GOV, addSource, makeKit, makeProject, type Kit } from "../export/test-kit.js";
+import { appendJobRecords, readJobJournal, type JobStatus } from "../job-journal.js";
+import { openLibrary } from "../library.js";
 import { projectDataKey } from "../repo/repo.js";
+import { openTestRepo } from "../repo/testing.js";
 import { cancelPendingJob, WorkerClient, WorkerUnavailableError, type WorkerJob } from "../worker-client.js";
 import { stubWorker, type StubWorker } from "../worker-testing.js";
 import { getMeta, IndexHandle } from "./db.js";
 import { isIndexStale, rebuildIndex, rebuildIndexIfNeeded } from "./rebuild.js";
 import { createIndexSink } from "./sink.js";
+
+/** A step run once a file has been read and before its reader goes on (unset: reads as they are). */
+const afterRead = vi.hoisted(() => ({ step: undefined as undefined | ((path: string) => Promise<void>) }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const readFile = (async (path: unknown, o?: unknown) => {
+    const data = await (real.readFile as (p: unknown, o?: unknown) => Promise<unknown>)(path, o);
+    if (afterRead.step) await afterRead.step(String(path));
+    return data;
+  }) as typeof real.readFile;
+  return { ...real, default: { ...real, readFile }, readFile };
+});
 
 let kit: Kit;
 let handle: IndexHandle;
@@ -38,6 +53,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  afterRead.step = undefined;
   vi.restoreAllMocks();
   for (const c of closers.splice(0)) await c();
   handle.close();
@@ -348,5 +364,112 @@ describe("FR-896: the refresh after the swap", () => {
     expect(result?.errors.filter((e) => e.folder === `${rel}/jobs/journal.jsonl`)).toHaveLength(1);
     expect(await inJournal(id)).toBe("done");
     expect(inIndex(id)).toBe("done");
+  });
+});
+
+describe("FR-896: each plain project's rows, rebuilt in its journal's turn", () => {
+  it("a swap that fails once the index is reopened: the row of a job run while it was closed says what the journal says", async () => {
+    const c = client(await worker());
+    let id = "";
+    await expect(rebuildIndex(handle, kit.ring, kit.lib, undefined, {
+      afterClose: async () => { id = (await c.submit(project.id, job("reopened"))).id; },
+      afterSwap: () => { throw new Error("simulated failure after the reopen"); },
+    })).rejects.toThrow("simulated failure after the reopen");
+    expect(handle.isOpen).toBe(true);
+    expect(await inJournal(id)).toBe("done");
+    expect(inIndex(id)).toBe("done");
+  });
+
+  it("every plain project's row: an encrypted project and an unreadable journal listed before them end nothing", async () => {
+    const locked = await makeProject(kit, undefined, true, "Alocked");
+    const sealed = await makeProject(kit, undefined, true, "Bsealed");
+    const broken = await makeProject(kit, undefined, false, "Cbroken");
+    const first = await makeProject(kit, undefined, false, "Dplain");
+    const second = await makeProject(kit, undefined, false, "Eplain");
+    const folders = [locked, sealed, broken, first, second].map((p) => kit.repo.getProject(p.id).folder);
+    expect([...folders].sort()).toEqual(folders); // the order the refresh lists them in
+    await kit.repo.lockProject(locked.id);
+    await mkdir(join(kit.lib.root, folders[2]!, "jobs", "journal.jsonl"), { recursive: true });
+    const c = client(await worker());
+    const ran: Array<[Project, string]> = [];
+    await rebuildIndex(handle, kit.ring, kit.lib, undefined, {
+      afterClose: async () => {
+        for (const p of [sealed, first, second]) ran.push([p, (await c.submit(p.id, job(`each-${ran.length}`))).id]);
+      },
+    });
+    expect(ran).toHaveLength(3);
+    for (const [p, id] of ran) {
+      expect(await inJournal(id, p)).toBe("done");
+      expect(inIndex(id)).toBe("done");
+    }
+  });
+
+  it("a job step that comes while the refresh reads its journal waits for the refresh's turn: the row ends as the journal", async () => {
+    const c = client(await worker());
+    const journal = join(kit.lib.root, kit.repo.getProject(project.id).folder, "jobs", "journal.jsonl");
+    await c.submit(project.id, job("first")); // the journal exists
+    let armed = false;
+    let during: Promise<{ id: string }> | undefined;
+    afterRead.step = async (path) => {
+      if (!armed || path !== journal) return;
+      armed = false;
+      during = c.submit(project.id, job("during"));
+      // Held in the turn, the step cannot end; read outside it, the step ends and the refresh then writes an older read.
+      await Promise.race([during.catch(() => undefined), new Promise((r) => setTimeout(r, 1000))]);
+    };
+    await rebuildIndex(handle, kit.ring, kit.lib, undefined, { afterSwap: () => { armed = true; } });
+    afterRead.step = undefined;
+    expect(during).toBeDefined();
+    const { id } = await during!;
+    expect(await inJournal(id)).toBe("done");
+    expect(inIndex(id)).toBe("done");
+  });
+
+  it("a pass made dirty by a counted write: the row of a job run while the index was closed says what the journal says", async () => {
+    const c = client(await worker());
+    let id = "";
+    const result = await rebuildIndex(handle, kit.ring, kit.lib, undefined, {
+      afterClose: async () => {
+        handle.beginWrite();
+        handle.endWrite();
+        id = (await c.submit(project.id, job("dirty"))).id;
+      },
+    });
+    expect(result.dirty).toBe(true);
+    expect(await inJournal(id)).toBe("done");
+    expect(inIndex(id)).toBe("done");
+  });
+
+  it("a plain project whose record is damaged while the library is open: the row of a job run while the index was closed says what the journal says", async () => {
+    const c = client(await worker());
+    await writeFile(join(kit.lib.root, kit.repo.getProject(project.id).folder, "project.json"), "not a project record\n");
+    let id = "";
+    await rebuildIndex(handle, kit.ring, kit.lib, undefined, {
+      afterClose: async () => { id = (await c.submit(project.id, job("held"))).id; },
+    });
+    expect(await inJournal(id)).toBe("done");
+    expect(inIndex(id)).toBe("done");
+  });
+
+  it("a folder the opening left out and repaired while open (FR-803): no job row of it after a rebuild", async () => {
+    const left = await makeProject(kit, OPEN_GOV, false, "Damaged");
+    const rel = kit.repo.getProject(left.id).folder;
+    const now = new Date().toISOString();
+    await appendJobRecords(kit.lib.root, rel, null, [{ v: 1, id: "job-left-out", projectId: left.id, kind: "image.proxy", status: "done", createdAt: now, updatedAt: now }]);
+    const record = join(kit.lib.root, rel, "project.json");
+    const intact = await readFile(record);
+    await writeFile(record, "not a project record\n");
+    await kit.lib.close();
+    const lib = await openLibrary(kit.lib.root, {
+      clock: () => new Date(), deviceId: "dev-B", hostname: "host-B", pid: process.pid, isPidAlive: () => true,
+      appConfigDir: join(kit.tmp, "config"), settleMs: 0, setInterval: () => ({}), clearInterval: () => {},
+    });
+    onTestFinished(() => lib.close());
+    const ring = new KeyRing();
+    onTestFinished(() => ring.clear());
+    kit.repo = await openTestRepo(lib, ring, { tz: "UTC", scryptN: 2 ** 10 });
+    await writeFile(record, intact);
+    await rebuildIndex(handle, ring, lib);
+    expect(handle.db.prepare("SELECT id FROM jobs WHERE project_id = ?").all(left.id)).toEqual([]);
   });
 });
