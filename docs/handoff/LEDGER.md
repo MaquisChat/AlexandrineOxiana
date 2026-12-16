@@ -5124,3 +5124,21 @@ The coordinator's reading of the code: the test holds the pairings write open an
 **In parallel (R1062).** Two adversarial reviewers check `wip/fr903-repair` (`07376f6e`); a builder finishes "Try again" on `wip/rules-try-again` from `6a36343c`. A helper outside the repository holds checks to three at once. CI #523 and #524 were running on the two work-in-progress branches at the takeover.
 
 Next ruling R1094. Next list number FR-917.
+
+## R1094 — The two owner decisions pass review with fixes, and a third red run fails on a second older test (16 December 2026 UTC)
+
+**Capture clears its draft when the same library reopens (`wip/fr903-repair`, `07376f6e`).** Two adversarial reviewers approved with fixes. They planted 33 faults and the tests caught 26; their probes caught the rest that matter. No finding was Critical. The coordinator's calls:
+- **Fixed in this round.** A closing seen before the screen's first "open" state did not count, so a draft could still be sent into the next library (reviewer 1, I1; the fault of FR-903 in another order). Rule: a closing seen at any time clears the draft at the next open state, whichever library opens. The comment on the decision, a test whose name overstated what the mock allowed, and four missing checks (an estimate caught through Start, the two other ways a closing is reported, and a late answer across a same-library reopen) are also fixed.
+- **Recorded as limits.** A closing the screen never sees (a gap in the event stream) keeps the draft; nothing in the library's state marks an opening. A single project's lock and unlock is not a library closing.
+- **Listed.** While the library is closed the old draft can still be sent; the service refuses it unless it reopens within the same moments (FR-917, already so before).
+
+**"Try again" after a refused rules read (`wip/rules-try-again`, `7615e094`).** Two adversarial reviewers approved with fixes. They planted 28 faults and the tests caught 23. No finding was Critical. Neither found a path where a draft, an approval or a carry is tied to rules of a library other than the confirmed one, and no new word appears. The coordinator's calls:
+- **Fixed in this round.** Tests for a retry with a revision already shown (a stale approval or base must not survive), the draft path of a plain refusal, a refused "Reload" followed by "Try again", and the retried read cancelled when the screen is left. Three small repairs with no new words: the retry clears the old status; a refusal naming another library on the draft path withdraws "Try again"; and focus is handed to the page's "Try again" instead of falling to the page when the page's sentence takes over (R647 (iii), R641 C2).
+- **Kept.** The route's own "Try again" focuses the project picker, as for unanswered reads (FR-756).
+- **Listed.** Two sentences when the project list fails with an answer (FR-918, already so before). After a refusal that names another library, if the route then finds the same library open, the page says "The rules could not be loaded." with no way out but leaving it (FR-919, already so before; a question for the owner).
+
+**CI #524 is red on a second older test.** `wip/fr903-repair` changes only Capture files. `pnpm test` failed on one test of `packages/ui/src/screens/GovernanceSettings.test.tsx`, "capture methods (D11) > pasted addresses use the web default alone…", which reads the warning for pasted addresses at once after clearing a field and moving on (line 744). It passed in #517 to #522. FR-910 is an earlier intermittent failure in the same file. A worker is finding the cause on `wip/governance-test-wait` from `e8beedbf`, under the full process, and stops before any change to the screen's code. CI #523 on `wip/rules-try-again` ran on the unfinished tests, which fail on purpose.
+
+**The pairing-test repair (R1093) is built.** `wip/fr718-test-cleanup` at `26ad0e39`: the cleanup waits until every pairings write the test started has settled. A check that fails on purpose failed 5 of 5 first; the file then passed 20 of 20, and 27 of 27 as an ordinary user. No other test file races this way. Two adversarial reviewers are checking it.
+
+Next ruling R1095. Next list number FR-920.

@@ -1177,3 +1177,15 @@ Reported 16 December 2026 UTC (R1091). Found in the FR-903 review at `cf1ed7a1`.
 ### FR-916 — An outside change with an older id can be absorbed
 
 Reported 16 December 2026 UTC (R1091). Found in the FR-897 review at `66f2d19d`. An outside journal line whose id is older than the last one counted can be absorbed without the index being marked as behind.
+
+### FR-917 — Capture can still send an old draft while the library is closed
+
+Reported 16 December 2026 UTC (R1094). Found in the review of the same-library decision at `07376f6e`. After the library closes, "Capture links" stays available and sends the earlier link and legal basis. The service refuses with `LIBRARY_CLOSED`, so the draft lands only if the service reopens a library before the screen handles the reopening, within the same moments. This was already so before the change, also when another library opens.
+
+### FR-918 — The Governance page shows two sentences when the project list fails with an answer
+
+Reported 16 December 2026 UTC (R1094). Found in the review of "Try again" at `7615e094`. When the list of projects is refused with an answer (for example a server error) and the rules are refused too, the page shows "The projects could not be read." and "The rules could not be loaded.", with one "Try again" that reads only the rules again. R605 I2 covers unanswered reads only. This was already so before the change.
+
+### FR-919 — After a refusal naming another library, the rules page can be left with no way out
+
+Reported 16 December 2026 UTC (R1094). Found in the review of "Try again" at `7615e094`. When a rules read is refused as another library's and the route's single check then finds the same library open (or fails), the page shows "The rules could not be loaded." with no "Try again" and no form; only leaving the page gets out of it. It is rare: the library must switch away and back, or the refusal be stale. The owner's decision kept this path as before. Whether to offer "Try again" here too is a question for the owner.
