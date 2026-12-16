@@ -283,6 +283,15 @@ describe("FR-897: what a governed change vouches for", () => {
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
   });
 
+  it("a governed write into an index with no stamps recorded leaves it stale: it vouches for no project", async () => {
+    // The index file gone, as the command-line tool then makes one afresh (no rows, no stamps, no mark).
+    for (const s of ["", "-wal", "-shm"]) await rm(join(lib.root, INDEX_FILE) + s, { force: true });
+    const tool = await openAsTheCommandLine();
+    await edit(tool.repo);
+    expect(getMeta(tool.h.db, "projectStamps")).toBeUndefined();
+    expect(await isIndexStale(lib.root, tool.h.db, ring)).toBe(true);
+  });
+
   // Guards: they pass on today's code; they fail on a repair that refuses too often.
   it("a change with no index write, then an ordinary edit, keeps the index current", async () => {
     const app = await openAsTheApp();
