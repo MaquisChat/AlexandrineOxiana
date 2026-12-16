@@ -1,0 +1,362 @@
+diff --git a/packages/ui/src/screens/TranscriptViewer.firstStatusDone.test.tsx b/packages/ui/src/screens/TranscriptViewer.firstStatusDone.test.tsx
+new file mode 100644
+index 00000000..d1bc97a8
+--- /dev/null
++++ b/packages/ui/src/screens/TranscriptViewer.firstStatusDone.test.tsx
+@@ -0,0 +1,356 @@
++/**
++ * FR-900: the screen opened while a transcription was ending. Its version list was read before the run's version was
++ * stored, and the first state of the job it saw was already "done". The screen reads the list again, and tells of a
++ * run's end, only for a run it saw queued or running; so the older version stayed on show until the screen was opened
++ * again.
++ *
++ * The first three tests say what should happen instead and fail until that is repaired (the repair awaits the owner's
++ * choice); two controls follow them. The guards after those pass while the screen reads nothing more after such a
++ * state: they say what a second read of the list must leave alone. Two of them have a control on the refresh that
++ * exists today (for a run the screen saw going), where the list really is read again.
++ */
++import type { TranscriptSegment } from "@ao/shared";
++import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { http, HttpResponse } from "msw";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { transcriptApi } from "../api/transcripts";
++import { humanVersion, job, MACHINE_VERSIONS, machineTranscript, machineVersion, SEGMENTS, serviceErrorBody, storedHumanTranscript, transcriptService } from "../test/msw-transcripts";
++import { asksInTurn, hang, server, testClient, url, useMockService } from "../test/service";
++import { TranscriptViewer } from "./TranscriptViewer";
++
++useMockService();
++
++const FIRST = "Hello and welcome.";
++/** A cue past the end of version 1 (0:08): only the finished run's version has it. */
++const LATE: TranscriptSegment = { start: 70, end: 75, lang: "en", text: "The ovens are lit before dawn.", flags: [] };
++const LOCKED = /^This project is locked, so its transcript and recording are not shown\./;
++const EDIT_BOX = "Text of the segment at 0:00";
++/** The first segment as a person corrected it, in a version saved after the run. */
++const EDITED = "Good morning, and welcome.";
++
++const api = () => transcriptApi(testClient());
++const versionBox = () => screen.getByLabelText<HTMLSelectElement>("Version");
++/** The ids of the versions the Version box offers, in order. */
++const offered = () => [...versionBox().options].map((o) => o.value);
++const alerts = () => screen.queryAllByRole("alert").map((a) => a.textContent ?? "");
++
++beforeEach(() => {
++  window.history.replaceState(null, "", "/transcript?project=p1&source=s1");
++  // jsdom has no media playback.
++  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => Promise.resolve());
++  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
++  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
++});
++
++afterEach(async () => {
++  // Close the viewer while the mocked service still answers: closing revokes the ticket.
++  cleanup();
++  await new Promise((r) => setTimeout(r, 20));
++  vi.restoreAllMocks();
++});
++
++/**
++ * The mocked service, with the answers this fault turns on in the test's hands:
++ * - each read of the version list answers what the service held when it was ASKED (`lateList`: the first answer leaves
++ *   only at `sendList()`);
++ * - the job's state answers only from `sendStatus()` on, and the event stream opens only at `answer()`, which does both;
++ * - after `lock()` the version list and every version are refused as a locked project's (`refused()` counts them).
++ */
++function serve({ lateList = false } = {}) {
++  const svc = transcriptService();
++  /** The source of each read of a version list, in order. */
++  const listed: string[] = [];
++  let locked = false;
++  let refused = 0;
++  const refuse = () => {
++    refused++;
++    return serviceErrorBody(423, "PROJECT_LOCKED", "This project is locked.");
++  };
++  const end = hang();
++  let sendList!: () => void;
++  const listSent = new Promise<void>((r) => (sendList = r));
++  const status = asksInTurn(url("/projects/:id/sources/:sid/transcription"), ["late"]);
++  const stream = asksInTurn(url("/events"), ["late"]);
++  server.use(...svc.handlers);
++  server.use(
++    http.get(url("/projects/:id/sources/:sid/transcripts"), async ({ params }) => {
++      if (locked) return refuse();
++      const versions = [...svc.state.versions];
++      if (listed.push(String(params.sid)) === 1 && lateList) await Promise.race([end, listSent]);
++      return HttpResponse.json({ versions });
++    }),
++    http.get(url("/projects/:id/sources/:sid/transcripts/:aid"), () => (locked ? refuse() : undefined)),
++    status.handler,
++    stream.handler,
++  );
++  return {
++    svc,
++    listed,
++    sendList,
++    sendStatus: () => status.release(),
++    answer: () => {
++      status.release();
++      stream.release();
++    },
++    lock: () => {
++      locked = true;
++    },
++    refused: () => refused,
++  };
++}
++type Served = ReturnType<typeof serve>;
++
++/** The run ends: its version (the cues of version 1 and a later one) is stored, and the job is done with that version's files. */
++function finish(svc: Served["svc"]) {
++  const at = "2026-11-03T10:05:00.000Z";
++  const done = job({ status: "done", progress: 1, updatedAt: at });
++  const stored = [machineVersion("v2", "vtt", at, done.model), machineVersion("j2", "json", at, done.model)];
++  svc.state.versions.push(...stored);
++  svc.state.transcripts.v2 = machineTranscript("v2", [...SEGMENTS, LATE]);
++  svc.state.job = { ...done, result: { files: stored.map((v) => v.path), flaggedSegments: 2 } };
++}
++
++/** A person saved an edit after the run ended: the newest version, the one the screen opens on. */
++function laterEdit(svc: Served["svc"]) {
++  svc.state.versions.push(humanVersion("h1", "2026-11-04T09:00:00.000Z"));
++  svc.state.transcripts.h1 = storedHumanTranscript("h1", [{ start: 0, end: 2, lang: "en", text: EDITED, flags: null, edit: "edited" }]);
++}
++
++const show = (p: { onLocked?: () => void } = {}) => render(<TranscriptViewer api={api()} projectId="p1" sourceId="s1" {...p} />);
++
++/** Opens the screen while the run is still going: version 1 is on show; the job's state and the event stream have not answered. */
++async function openDuringRun(p: { onLocked?: () => void } = {}) {
++  const s = serve();
++  const view = show(p);
++  await screen.findByText(FIRST);
++  expect(s.listed).toEqual(["s1"]);
++  expect(s.svc.log.jobReads).toBe(0);
++  return { ...s, view };
++}
++
++/** The job's state and the event stream answer: both reads of the state (at opening, and when the stream opens) are answered. */
++async function answered(s: Served) {
++  s.answer();
++  await waitFor(() => expect(s.svc.log.jobReads).toBe(2));
++}
++
++/** The run ends, and only then do the job's state and the event stream answer: both reads say "done", with the new version's files. */
++async function endRun(s: Served) {
++  finish(s.svc);
++  await answered(s);
++}
++
++/** The controls' opening: the screen sees the run going (its state, running, is read and shown) with version 1 on show. */
++async function openOnRunSeen(p: { onLocked?: () => void } = {}) {
++  const s = serve();
++  s.svc.state.job = job({ status: "running", progress: 0.5 });
++  show(p);
++  await screen.findByText(FIRST);
++  await answered(s);
++  await screen.findByRole("progressbar", { name: "Transcription in progress" });
++  return s;
++}
++
++/** The run ends where that screen sees it: the job's event says "done", with the new version's files. */
++function endRunSeen(s: Served) {
++  finish(s.svc);
++  act(() => s.svc.update(s.svc.state.job!));
++}
++
++/** Time for the screen to take in an answer and for whatever it then reads (the list, a version) to be answered and shown. */
++const settle = () =>
++  act(async () => {
++    await new Promise((r) => setTimeout(r, 500));
++  });
++
++/** The person changes the first segment and leaves the edit unsaved. */
++async function edit() {
++  const user = userEvent.setup();
++  await user.click(screen.getByRole("button", { name: "Edit segment at 0:00" }));
++  await user.type(screen.getByLabelText(EDIT_BOX), " Again.");
++}
++
++/** That edit is still in its box, on version 1; nothing was saved, and the new version's text was not put in its place. */
++function expectEditKept(s: Served) {
++  expect(screen.getByLabelText<HTMLTextAreaElement>(EDIT_BOX).value).toBe(`${FIRST} Again.`);
++  expect(versionBox().value).toBe("v1");
++  expect(screen.queryByText(LATE.text)).toBeNull();
++  expect(screen.getByRole("button", { name: "Save edits as a new version" })).toBeTruthy();
++  expect(s.svc.log.saved).toEqual([]);
++}
++
++/**
++ * Every read refused for the lock is told as the lock (the sentence, and to the app: `told` calls of onLocked), and
++ * nothing else is said. With no read refused, the screen does not yet know of the lock and says nothing.
++ */
++function expectLockTold(s: Served, told: number) {
++  const refused = s.refused();
++  expect(alerts().filter((a) => !LOCKED.test(a))).toEqual([]);
++  expect(alerts()).toHaveLength(refused ? 1 : 0);
++  expect(told > 0).toBe(refused > 0);
++  expect(screen.queryByText(LATE.text)).toBeNull();
++}
++
++describe("FR-900: a transcription first seen as done, its version stored after the version list was read", () => {
++  it("the version list is read again", async () => {
++    const s = await openDuringRun();
++    await endRun(s);
++    await waitFor(() => expect(s.listed.length).toBeGreaterThanOrEqual(2));
++  });
++
++  it("the new version is listed, chosen and shown", async () => {
++    const s = await openDuringRun();
++    await endRun(s);
++    expect(await screen.findByText(LATE.text)).toBeTruthy();
++    expect(offered()).toEqual(["v1", "v2"]);
++    expect(versionBox().value).toBe("v2");
++  });
++
++  it("the new version is shown when the job's state arrives before the older list does", async () => {
++    const s = serve({ lateList: true });
++    show();
++    // The list was asked for before the run ended: its answer, still on its way, holds version 1 alone.
++    await waitFor(() => expect(s.listed).toEqual(["s1"]));
++    await endRun(s);
++    await settle();
++    s.sendList();
++    // The older list has arrived by now: it must not have put version 1 back.
++    await settle();
++    expect(await screen.findByText(LATE.text)).toBeTruthy();
++    expect(versionBox().value).toBe("v2");
++  });
++
++  it("control: the stored version is sound, and opening the screen again shows it", async () => {
++    const s = await openDuringRun();
++    await endRun(s);
++    s.view.unmount();
++    show();
++    expect(await screen.findByText(LATE.text)).toBeTruthy();
++    expect(versionBox().value).toBe("v2");
++  });
++
++  it("control: the same run, seen going before it ended, has its list read again and its version shown", async () => {
++    const s = await openOnRunSeen();
++    endRunSeen(s);
++    expect(await screen.findByText(LATE.text)).toBeTruthy();
++    expect(s.listed).toEqual(["s1", "s1"]);
++    expect(offered()).toEqual(["v1", "v2"]);
++    expect(versionBox().value).toBe("v2");
++  });
++});
++
++describe("FR-900 guards: what reading the version list again for such a job must leave alone", () => {
++  it("edits not saved stay, on the version they were made on", async () => {
++    const s = await openDuringRun();
++    await edit();
++    await endRun(s);
++    await settle();
++    expectEditKept(s);
++  });
++
++  it("control (the refresh that exists today): a run seen going ends while edits are not saved: its version is offered, the edits stay on theirs", async () => {
++    const s = await openOnRunSeen();
++    await edit();
++    endRunSeen(s);
++    await waitFor(() => expect(offered()).toEqual(["v1", "v2"]));
++    await settle();
++    expectEditKept(s);
++    expect(screen.getByText(/^The new transcript is ready.* It is listed under Version\.$/)).toBeTruthy();
++  });
++
++  it("a person's later edit stays on show when the job's version was already in the list", async () => {
++    const s = serve();
++    finish(s.svc);
++    laterEdit(s.svc);
++    show();
++    await screen.findByText(EDITED);
++    expect(versionBox().value).toBe("h1");
++    await answered(s);
++    await settle();
++    expect(versionBox().value).toBe("h1");
++    expect(screen.getByText(EDITED)).toBeTruthy();
++    expect(s.svc.log.reads).not.toContain("v2");
++  });
++
++  it("a person's later edit stays on show when the job's state arrives before a list that holds the job's version", async () => {
++    const s = serve({ lateList: true });
++    finish(s.svc);
++    laterEdit(s.svc);
++    show();
++    await waitFor(() => expect(s.listed).toEqual(["s1"]));
++    await answered(s);
++    await settle();
++    s.sendList();
++    await settle();
++    expect(await screen.findByText(EDITED)).toBeTruthy();
++    expect(versionBox().value).toBe("h1");
++    expect(s.svc.log.reads).not.toContain("v2");
++  });
++
++  it("a version chosen by hand stays chosen when the job's version was already in the list", async () => {
++    const s = serve();
++    finish(s.svc);
++    show();
++    // Opened on the newest, the run's version; the person then goes back to version 1.
++    await screen.findByText(LATE.text);
++    await userEvent.setup().selectOptions(versionBox(), "v1");
++    await waitFor(() => expect(s.svc.log.reads).toEqual(["v2", "v1"]));
++    await screen.findByText(FIRST);
++    expect(screen.queryByText(LATE.text)).toBeNull();
++    await answered(s);
++    await settle();
++    expect(versionBox().value).toBe("v1");
++    expect(screen.getByText(FIRST)).toBeTruthy();
++    expect(screen.queryByText(LATE.text)).toBeNull();
++  });
++
++  it("a screen that moved to another source reads nothing more for the source it left and shows nothing of it", async () => {
++    const s = serve();
++    // Another source of the project: one version with words of its own, and no transcription.
++    const other: TranscriptSegment = { start: 0, end: 3, lang: "en", text: "The second recording begins here.", flags: [] };
++    server.use(
++      http.get(url("/projects/:id/sources/s2/transcripts"), () => HttpResponse.json({ versions: MACHINE_VERSIONS })),
++      http.get(url("/projects/:id/sources/s2/transcripts/:aid"), () => HttpResponse.json(machineTranscript("v1", [other]))),
++      http.get(url("/projects/:id/sources/s2/transcription"), () => HttpResponse.json({ job: null })),
++    );
++    const view = show();
++    await screen.findByText(FIRST);
++    view.rerender(<TranscriptViewer api={api()} projectId="p1" sourceId="s2" />);
++    await screen.findByText(other.text);
++    finish(s.svc);
++    s.answer();
++    // The one read of the job's state the left screen made is answered: done. Its stream was given up before it opened.
++    await waitFor(() => expect(s.svc.log.jobReads).toBe(1));
++    await settle();
++    expect(s.listed).toEqual(["s1"]);
++    expect(s.svc.log.reads).toEqual(["v1"]);
++    expect(offered()).toEqual(["v1"]);
++    expect(screen.getByText(other.text)).toBeTruthy();
++    expect(screen.queryByText(LATE.text)).toBeNull();
++  });
++
++  it("a read refused because the project was locked meanwhile is told as the lock and as nothing else", async () => {
++    const onLocked = vi.fn();
++    const s = await openDuringRun({ onLocked });
++    finish(s.svc);
++    // The job's state was answered before the project was locked and arrives after. The stream stays unopened, so the
++    // screen has no other cause to read anything.
++    s.lock();
++    s.sendStatus();
++    await waitFor(() => expect(s.svc.log.jobReads).toBe(1));
++    await settle();
++    expectLockTold(s, onLocked.mock.calls.length);
++  });
++
++  it("control (the refresh that exists today): a run seen going ends as the project is locked: the second read of the list is refused and told as the lock", async () => {
++    const onLocked = vi.fn();
++    const s = await openOnRunSeen({ onLocked });
++    s.lock();
++    endRunSeen(s);
++    await waitFor(() => expect(s.refused()).toBe(1));
++    await settle();
++    expectLockTold(s, onLocked.mock.calls.length);
++    expect(alerts()).toHaveLength(1);
++  });
++});
