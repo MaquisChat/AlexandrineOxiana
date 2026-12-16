@@ -476,6 +476,11 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const lastOpen = useRef<string | undefined>(undefined);
   /** FR-917: a closing seen and no open state since; nothing typed for the library that went is offered for sending. */
   const [closed, setClosed] = useState(false);
+  /**
+   * `closed` from the moment the stream's event is handled, before React renders it: a press handled in between sends
+   * nothing either. Set beside every `setClosed`.
+   */
+  const closedNow = useRef(false);
   const readGeneration = useRef(0);
   /** The work lines follow this screen's own event stream (R679 A2). */
   const feed = useEventFeed();
@@ -817,6 +822,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
               if ((ev.type === "library.state" && state?.open !== true) || state?.open === false ||
                   folder?.gone || folder?.projectsLocked || folder?.otherLibrary) {
                 library.current = null;
+                closedNow.current = true;
                 setClosed(true);
                 retirePage();
                 setPageOnline(false);
@@ -831,6 +837,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
                 );
                 lastOpen.current = next;
                 library.current = next;
+                closedNow.current = false;
                 setClosed(false);
                 setPageOnline(true);
               }
@@ -942,8 +949,10 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     if (err instanceof ApiClientError && err.code === "CONFLICT" && err.reason === CAPTURE_RUNNING) void readQueues();
   };
 
+  // FR-917: "Capture links", "Capture profile" and "Start" begin here. While a closing has been seen and no open state
+  // since, they send nothing and change nothing, even when pressed before the screen has shown them disabled.
   const start = async (run: () => Promise<void>) => {
-    if (busy.current) return;
+    if (closedNow.current || busy.current) return;
     busy.current = true;
     setSubmitting(true);
     setFormError(null);
@@ -959,7 +968,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
 
   /** As `start`, for the profile form: its own synchronous guard and busy, so the links form is never held (R683 D2). */
   const startProfileWork = async (run: () => Promise<void>) => {
-    if (profileBusy.current) return;
+    if (closedNow.current || profileBusy.current) return;
     profileBusy.current = true;
     setProfileSubmitting(true);
     setFormError(null);
@@ -1133,7 +1142,9 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
           setShown(null);
         }
         profileRef.current?.focus();
-        if (checkAgain !== "never") {
+        // FR-917: answered while the library is closed, the run is listed but its schedule is not set, silently, as after
+        // a replacement: the library it was asked for has gone, and the one the service opens next may be another.
+        if (checkAgain !== "never" && !closedNow.current) {
           try {
             const { check } = await schedules.api.set(scheduleFromCapture(url, estimate.title, checkAgain, options));
             if (!current()) return;
