@@ -39,8 +39,8 @@ function gate() {
 interface Options {
   /** The library the service has open. */
   open?: string;
-  /** Each read of the libraries, by its number (1: the opening read): wait for a gate, and answer a library (null: none open). */
-  libraries?: Record<number, { wait?: Promise<void>; id?: string | null }>;
+  /** Each read of the libraries, by its number (1: the opening read): wait for a gate, and answer a library (null: none open), or fail with no answer. */
+  libraries?: Record<number, { wait?: Promise<void>; id?: string | null; fail?: boolean }>;
   /** A state the event stream opens with (none: the stream says nothing until a test pushes). */
   initial?: Record<string, unknown>;
   /** An older service: no approval field and no library in its rules answers. */
@@ -64,6 +64,8 @@ function openPage(o: Options = {}) {
     gets: [] as Array<string | null>,
     puts: [] as Array<Record<string, unknown>>,
     gets_gate: undefined as Promise<void> | undefined,
+    /** Answers given once each to the rules reads, ahead of the model's own. */
+    nextGets: [] as Response[],
     nextPuts: [] as Response[],
   };
   // Each opening of the stream gets its own; a push goes to the one opened last.
@@ -83,6 +85,7 @@ function openPage(o: Options = {}) {
       svc.librarySignals[n] = request.signal;
       const step = o.libraries?.[n];
       if (step?.wait) await step.wait;
+      if (step?.fail) return HttpResponse.error();
       const id = step && "id" in step ? step.id : svc.open;
       return HttpResponse.json({ libraries: [], ...(id ? { current: { libraryId: id, name: "Synthetic library", mode: "read-write" } } : {}) });
     }),
@@ -99,7 +102,7 @@ function openPage(o: Options = {}) {
       svc.gets.push(named);
       const n = svc.gets.length;
       if (svc.gets_gate) await svc.gets_gate;
-      const reply = !o.older && named !== null && named !== svc.open ? closed() : answer({ yaml: svc.yaml, sha256: sha(svc.yaml) });
+      const reply = svc.nextGets.shift() ?? (!o.older && named !== null && named !== svc.open ? closed() : answer({ yaml: svc.yaml, sha256: sha(svc.yaml) }));
       o.afterGet?.(n);
       return reply;
     }),
@@ -422,5 +425,165 @@ describe("the Governance page and the library it holds open", () => {
       opening.release();
       reread.release();
     }
+  });
+});
+
+/**
+ * FR-919 (the owner's decision of 16 December 2026, R1096) with FR-920: after a rules read refused as another library's,
+ * the page reads once which library is open. When that read ends with no library change (the same library found open, or
+ * the read failed), the page offers "Try again" beside "The rules could not be loaded.", as after a plain refusal with
+ * the same library open (R1094). Never while that read is out; when it finds another library, or none, the page follows
+ * it as before.
+ */
+describe("FR-919: “Try again” after a refusal naming another library, once the page's read of the libraries ends with no change", () => {
+  const loadFailed = "The rules could not be loaded.";
+  const tryAgain = () => screen.queryAllByRole("button", { name: "Try again" });
+  const alerts = () => screen.queryAllByRole("alert").map((a) => a.textContent);
+
+  /**
+   * The rules are first read before the page knows its library (naming none; lib-a answers). The page then confirms lib-a
+   * and reads them again naming it; that read is refused as another library's, lib-b being open by then. The page's
+   * read of the libraries that follows (the second) waits for `second`, then answers as `step` says.
+   */
+  async function refusedOnceConfirmed(step: { id?: string | null; fail?: boolean }) {
+    const first = gate();
+    const second = gate();
+    const page = openPage({
+      libraries: { 1: { wait: first.promise, id: "lib-a" }, 2: { wait: second.promise, ...step } },
+      afterGet: (n) => {
+        if (n === 1) {
+          page.svc.open = "lib-b";
+          first.release();
+        }
+      },
+    });
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    expect(page.svc.gets).toEqual([null, "lib-a"]);
+    await waitFor(() => expect(page.svc.libraryReads).toBe(2));
+    return { ...page, second };
+  }
+
+  it.each([
+    ["finds the same library open", { id: "lib-a" }],
+    ["fails", { fail: true }],
+  ] as const)("the read of the libraries %s: no “Try again” while it is out; then one beside the sentence; pressed, one rules read naming the library, and the rules are shown", async (_, step) => {
+    const { svc, second } = await refusedOnceConfirmed(step);
+    await settle();
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
+    svc.open = "lib-a";
+    second.release();
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(1);
+    // Nobody pressed: nothing is read again.
+    await settle();
+    expect(svc.gets).toEqual([null, "lib-a"]);
+    const projectReads = svc.projectReads;
+    fireEvent.click(tryAgain()[0]!);
+    await screen.findByRole("button", { name: "Save changes" });
+    await settle();
+    expect(svc.gets).toEqual([null, "lib-a", "lib-a"]);
+    expect(alerts()).toEqual([]);
+    expect(tryAgain()).toHaveLength(0);
+    expect(svc.libraryReads).toBe(2);
+    expect(svc.projectReads).toBe(projectReads);
+  });
+
+  it("the read of the libraries finds another library: no “Try again”; the page follows that library as before", async () => {
+    const { svc, second } = await refusedOnceConfirmed({ id: "lib-b" });
+    await settle();
+    expect(tryAgain()).toHaveLength(0);
+    second.release();
+    await screen.findByRole("button", { name: "Save changes" });
+    await settle();
+    expect(svc.gets.at(-1)).toBe("lib-b");
+    expect(alerts()).toEqual([]);
+    expect(tryAgain()).toHaveLength(0);
+    expect(svc.libraryReads).toBe(2);
+  });
+
+  it("the read of the libraries finds none open: no “Try again”; the form goes as for a closed library, as before", async () => {
+    const { svc, second } = await refusedOnceConfirmed({ id: null });
+    await settle();
+    expect(tryAgain()).toHaveLength(0);
+    second.release();
+    expect(await screen.findByText("Choose a project first.")).toBeTruthy();
+    await settle();
+    expect(tryAgain()).toHaveLength(0);
+    expect(screen.queryByText(loadFailed)).toBeNull();
+    expect(svc.gets).toEqual([null, "lib-a"]);
+    expect(svc.libraryReads).toBe(2);
+  });
+
+  it("a read refused while the read of the libraries made for an earlier refusal is out is answered by that read: “Try again” once it ends with no change, one read of the libraries in all", async () => {
+    const second = gate();
+    const { svc, push } = await confirmedOnA({ libraries: { 2: { wait: second.promise, id: "lib-a" } } });
+    svc.open = "lib-b";
+    await draft();
+    fireEvent.click(save());
+    expect((await screen.findByRole("alert")).textContent).toContain(closedText);
+    await waitFor(() => expect(svc.libraryReads).toBe(2));
+    // The draft is undone; a mode change and back reads the rules again with nothing unsaved, and that read is refused too.
+    fireEvent.change(raw(), { target: { value: base } });
+    push({ open: true, libraryId: "lib-a", mode: "read-only" });
+    await screen.findByText("This library is open read-only here, so its rules cannot be changed.");
+    const reads = svc.gets.length;
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    expect(svc.gets.slice(reads)).toEqual(["lib-a"]);
+    await settle();
+    expect(tryAgain()).toHaveLength(0);
+    svc.open = "lib-a";
+    second.release();
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([loadFailed]);
+    fireEvent.click(tryAgain()[0]!);
+    await screen.findByRole("button", { name: "Save changes" });
+    await settle();
+    expect(svc.gets.slice(reads)).toEqual(["lib-a", "lib-a"]);
+    expect(alerts()).toEqual([]);
+    expect(svc.libraryReads).toBe(2);
+  });
+
+  it("FR-920: “Reload” got no answer, then the kept draft's reread is refused as another library's: the sentence becomes “The rules could not be loaded.”, with no “Try again” while the read of the libraries is out; once it ends with no change, “Try again”; pressed, the rules are shown", async () => {
+    const second = gate();
+    const { svc, push } = await confirmedOnA({ libraries: { 2: { wait: second.promise, id: "lib-a" } } });
+    await draft();
+    const other = base + "# changed elsewhere\n";
+    svc.yaml = other;
+    // A mode change and back: the rules are read again keeping the draft; they changed, so the recheck.
+    push({ open: true, libraryId: "lib-a", mode: "read-only" });
+    await screen.findByText("This library is open read-only here, so its rules cannot be changed.");
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    expect(await screen.findByText("The rules could not be saved.")).toBeTruthy();
+    svc.nextGets.push(HttpResponse.error());
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual(["The library service could not be reached."]);
+    // Another library opens, unseen. The draft is still held, so the next mode change and back rereads keeping it.
+    svc.open = "lib-b";
+    const reads = svc.gets.length;
+    const projectReads = svc.projectReads;
+    push({ open: true, libraryId: "lib-a", mode: "read-only" });
+    await waitFor(() => expect(svc.projectReads).toBe(projectReads + 1));
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    await waitFor(() => expect(svc.libraryReads).toBe(2));
+    await settle();
+    expect(svc.gets.slice(reads)).toEqual(["lib-a"]);
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(0);
+    svc.open = "lib-a";
+    second.release();
+    await screen.findByRole("button", { name: "Try again" });
+    expect(alerts()).toEqual([loadFailed]);
+    expect(tryAgain()).toHaveLength(1);
+    fireEvent.click(tryAgain()[0]!);
+    await screen.findByRole("button", { name: "Save changes" });
+    await settle();
+    expect(svc.gets.slice(reads)).toEqual(["lib-a", "lib-a"]);
+    expect(alerts()).toEqual([]);
+    expect(raw().value).toBe(other);
+    expect(svc.libraryReads).toBe(2);
   });
 });

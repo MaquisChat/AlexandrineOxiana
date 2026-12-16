@@ -546,6 +546,57 @@ describe("FR-756, R605 I2: one sentence and one “Try again” for the page —
     expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
     expect(document.activeElement).toBe(tryAgain());
   });
+
+  // FR-919 (the owner's decision, R1096): the rules' read refused as another library's, and the route's one read of the
+  // libraries then finding the same library open: "Try again" is offered as after a plain refusal (R1094).
+  it("on /governance: the rules' read refused as another library's and the route's read finding the same library: the screen's sentence alone with one “Try again”; focused, then the list given up: the page's sentence alone, focus on the page's “Try again”, which reads both again (FR-919, R605 I2, R641 C2)", async () => {
+    SCREENS[0]!.side();
+    server.use(
+      http.get(url("/events"), async () => {
+        await hang();
+        return new HttpResponse(null);
+      }),
+    );
+    const libraries = { count: 0 };
+    server.use(
+      http.get(url("/libraries"), () => {
+        libraries.count++;
+        return HttpResponse.json({ libraries: [], current: { libraryId: "l1", name: "Lib", mode: "read-write" } });
+      }),
+    );
+    let answer = false;
+    const list = asked(url("/projects"), LIST, () => (answer ? "answer" : "hold"));
+    const named: Array<string | null> = [];
+    server.use(
+      http.get(url("/projects/p1/governance"), async ({ request }) => {
+        named.push(new URL(request.url).searchParams.get("libraryId"));
+        if (named.length > 1) return HttpResponse.json(RULES);
+        // Refused once the route knows its library (its opening read of the libraries has been answered).
+        while (libraries.count < 1) await new Promise((r) => setTimeout(r, 10));
+        await new Promise((r) => setTimeout(r, 200));
+        return HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: "That library has been closed, so nothing was changed.", reason: "other-library" } }, { status: 409 });
+      }),
+    );
+    // The list is given up well after the refusal and the route's read, so the screen's "Try again" is surely shown first.
+    render(<GovernanceRoutes client={createClient(BASE, TOKEN)} loc={{ pathname: "/governance", search: "?project=p1" }} firstReadMs={2500} />);
+    await screen.findByRole("button", { name: "Try again" }, { timeout: 2000 });
+    expect(alerts()).toEqual([LOAD_FAILED]);
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    expect(libraries.count).toBe(2);
+    tryAgain()!.focus();
+    expect(document.activeElement).toBe(tryAgain());
+    await waitFor(() => expect(alerts()).toEqual([NO_ANSWER]), { timeout: 5000 });
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    expect(document.activeElement).toBe(tryAgain());
+    answer = true;
+    await userEvent.setup().click(tryAgain()!);
+    await SCREENS[0]!.shown();
+    await waitFor(() => expect(alerts()).toEqual([]));
+    expect(tryAgain()).toBeNull();
+    expect(list.count).toBe(2);
+    expect(named).toEqual([null, "l1"]);
+    expect(libraries.count).toBe(2);
+  });
 });
 
 describe("FR-756, R605 M3: leaving a governance screen cancels its held read", () => {
