@@ -1357,7 +1357,19 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(asked.hides).toEqual([]);
   });
 
-  it("R29-H M1 to M4: the 'Try again' follow-up's reads: one that still draws the line leaves the menu open; one that shows it hidden closes it and gives the focus back; listed again, the line shows no menu and takes no focus", async () => {
+  /**
+   * The R29-H M1 to M4 case below. With `zeroMsTimersDueAtOnce`, every 0 ms timer comes due at once. The menu is closed
+   * by a read the person did not start, and React runs the effect that gives the focus back in its next scheduler task
+   * (setImmediate here). On a busy runner the 0 ms timer that ends a wait can come due before that task (CI #533); here
+   * it always does, so that order no longer depends on the machine.
+   */
+  async function tryAgainFollowUpReads(zeroMsTimersDueAtOnce: boolean) {
+    if (zeroMsTimersDueAtOnce) {
+      const real = globalThis.setTimeout;
+      const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+        ms ? real(fn, ms, ...args) : (queueMicrotask(() => fn(...args)), 0)) as typeof setTimeout);
+      onTestFinished(() => spy.mockRestore());
+    }
     const { recs } = serveMany({ s1: [...PROXY_FAILED_SOURCE.assets, gone("g1", "one.m4a")] }, {}, { base: PROXY_FAILED_SOURCE });
     server.use(http.post(url("/jobs/retry"), () => HttpResponse.json({ retrying: true })));
     const { api, settled } = countedApi();
@@ -1381,6 +1393,9 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     // M1: hidden elsewhere; the follow-up's next read shows it hidden, and the menu is closed with it.
     recs.s1!.assets = recs.s1!.assets.map((a) => (a.id === "g1" ? { ...a, hiddenFromListAt: HID } : a));
     await waitFor(() => expect(lineOf(region, "one.m4a")).toBeUndefined());
+    // CI #533: React runs the effect that gives the focus back in its next scheduler task (setImmediate here), which the
+    // 0 ms timer ending the wait above can overtake on a busy runner; one setImmediate turn (in act) lets it run first.
+    await act(() => new Promise<void>((resolve) => setImmediate(resolve)));
     const focusWhenClosed = document.activeElement;
     // M3: listed again (here), then more of the follow-up's reads: no menu, and none takes the focus.
     fireEvent.click(listAgainOf(region));
@@ -1391,7 +1406,12 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(document.activeElement?.closest('[role="menu"]') ?? null).toBeNull();
     // M4: when the read closed the menu, the focus went where Escape puts it (Recheck, where it was before the right click).
     expect(focusWhenClosed).toBe(recheck);
-  });
+  }
+
+  it("R29-H M1 to M4: the 'Try again' follow-up's reads: one that still draws the line leaves the menu open; one that shows it hidden closes it and gives the focus back; listed again, the line shows no menu and takes no focus", () =>
+    tryAgainFollowUpReads(false));
+
+  it("R29-H M1 to M4, whatever the machine's speed: the focus given back when a follow-up read closes the menu (CI #533)", () => tryAgainFollowUpReads(true));
 
   it("R29-H M4: a menu closed by a read while it holds the focus, opened when no element had the focus: the focus goes to the Files heading, not to the page's body", async () => {
     const { recs } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g2", "two.m4a")] });

@@ -22,9 +22,11 @@ jobs:
     # (the web view's packages, the WebDriver, the launch check). When GitHub moved "ubuntu-latest" to 26.04
     # (seen 2026-11-23) the desktop job could not install its packages: webkit2gtk-driver is renamed there.
     runs-on: ubuntu-24.04
-    # A healthy run takes about 70 minutes on GitHub's machines (measured on 2026-11-17: the unit tests 19 minutes, the
-    # steps before and after them about 11, the app's end-to-end scenarios about 40); a stuck one must not run for hours.
-    timeout-minutes: 100
+    # A healthy run takes about 82 minutes on GitHub's machines (measured on 2026-12-16, runs #529 to #531: the unit
+    # tests about 28 minutes, the steps before and after them about 12, the app's end-to-end scenarios about 42); on a
+    # slow machine run #532 needed 38 minutes for the unit tests and was cut off at 100 with no test failed. A stuck run
+    # must still not run for hours.
+    timeout-minutes: 130
     strategy:
       fail-fast: false
       matrix:
