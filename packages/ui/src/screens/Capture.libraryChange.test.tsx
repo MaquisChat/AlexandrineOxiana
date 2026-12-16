@@ -136,15 +136,21 @@ const includeComments = () => screen.getByRole<HTMLInputElement>("checkbox", { n
 
 /**
  * As `setup`, with more of the mock's options; the later library is put in place the same way. A promise put in `holds`
- * holds every later read of the project list or of the rules until it settles.
+ * holds every later read of the project list or of the rules until it settles. As the service does
+ * (`projectView` in apps/library-service/src/routes/projects.ts), the project list names the browser-session
+ * acknowledgement once the mock's own POST has recorded it, in the library that recorded it: the later library's
+ * project does not name it.
  */
 async function setupWith(earlierRules: string, laterRules: string, more: CaptureSetup = {}) {
   const governance = { [P1]: earlierRules };
   let name = EARLIER_PROJECT;
+  /** Acknowledgements recorded before the later library was put in place (none of them its own). */
+  let acknowledgedBefore = 0;
   const holds: { projects?: Promise<void>; rules?: Promise<void> } = {};
   const projectsHandler = http.get(`${BASE}/projects`, async () => {
     if (holds.projects) await holds.projects;
-    return HttpResponse.json({ projects: [{ id: P1, name, encrypted: false, unlocked: true }] });
+    const acknowledged = m.bodies(ACKNOWLEDGE).length > acknowledgedBefore;
+    return HttpResponse.json({ projects: [{ id: P1, name, encrypted: false, unlocked: true, ...(acknowledged ? { acknowledgements: ["cookies"] } : {}) }] });
   });
   // Answers nothing itself, so the mock's own handler gives the rules once the hold is released.
   const rulesHandler = http.get(`${BASE}/projects/${P1}/governance`, async () => {
@@ -164,9 +170,28 @@ async function setupWith(earlierRules: string, laterRules: string, more: Capture
   const later = () => {
     name = LATER_PROJECT;
     governance[P1] = laterRules;
+    acknowledgedBefore = m.bodies(ACKNOWLEDGE).length;
   };
   return { m, user, later, holds };
 }
+
+/** The screen on P1 with its project and rules read and its stream open, before the stream's first library state. */
+async function mountBeforeFirstState(rules: string) {
+  const m = mockCapture({
+    governance: { [P1]: rules },
+    extra: [http.get(`${BASE}/projects`, () => HttpResponse.json({ projects: [{ id: P1, name: EARLIER_PROJECT, encrypted: false, unlocked: true }] }))],
+  });
+  const user = userEvent.setup();
+  render(<Capture client={m.client} projectId={P1} />);
+  await screen.findByText(EARLIER_PROJECT);
+  await waitFor(() => expect(m.streams()).toBe(1));
+  await waitFor(() => expect(m.queueReads()).toBe(1));
+  await waitFor(() => expect(captureLinks().disabled).toBe(false));
+  return { m, user };
+}
+
+/** The library's own folder gone, as the service says it (`LibraryFolderView`, packages/shared/src/api/sources.ts). */
+const FOLDER_GONE = { lockWaiting: false, gone: true };
 
 /** A state of the open library, and its project and rules read again after it. */
 async function libraryState(m: ReturnType<typeof mockCapture>, state: { open: boolean; libraryId?: string }) {
@@ -301,6 +326,8 @@ describe("Capture screen — what a replaced library leaves behind (FR-903 repai
   it.each([
     ["its projects locked", { lockWaiting: false, projectsLocked: true }],
     ["its folder gone", { lockWaiting: false, gone: true }],
+    // Without the `gone` the service sends beside it, so that this key is seen to count by itself.
+    ["its folder holding another library", { lockWaiting: false, otherLibrary: true }],
   ])("the same library reported with %s and then open again clears the draft", async (_, libraryFolder) => {
     const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
     await paste(user, EARLIER_LINK);
@@ -313,42 +340,105 @@ describe("Capture screen — what a replaced library leaves behind (FR-903 repai
     expect(m.bodies(POST)).toEqual([]);
   });
 
-  it("a closed state before any library was open, then the first open, keeps a draft typed meanwhile", async () => {
-    const m = mockCapture({
-      governance: { [P1]: STRICT_RULES },
-      extra: [http.get(`${BASE}/projects`, () => HttpResponse.json({ projects: [{ id: P1, name: EARLIER_PROJECT, encrypted: false, unlocked: true }] }))],
-    });
-    const user = userEvent.setup();
-    render(<Capture client={m.client} projectId={P1} />);
-    await screen.findByText(EARLIER_PROJECT);
-    await waitFor(() => expect(m.streams()).toBe(1));
-    await waitFor(() => expect(captureLinks().disabled).toBe(false));
+  it("the same library's folder said gone only by source.wait, and the library then open again, clears the draft", async () => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    // The folder's own frame (`publishLibraryFolder` in apps/library-service/src/state.ts), with no library.state of its own.
+    await act(async () => m.emit("source.wait", { libraryFolder: FOLDER_GONE }));
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    expect(links()).toHaveProperty("value", "");
+    expect(legalBasis()).toHaveProperty("value", "");
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([]);
+  });
+
+  // Rewritten for the owner's decision (16 Dec 2026); it pinned the opposite before (the draft kept, because no library
+  // had been seen open). A closing seen first, then an open state, clears the draft, whichever library opens: the screen
+  // cannot tell whether the library that opens is the one its project and rules were read from.
+  it("a closed state before any library was open, then the first open, clears a draft typed meanwhile", async () => {
+    const { m, user } = await mountBeforeFirstState(STRICT_RULES);
     await libraryState(m, { open: false });
     await paste(user, EARLIER_LINK);
     await user.type(legalBasis(), EARLIER_BASIS);
     await libraryState(m, { open: true, libraryId: "lib-1" });
+    expect(links()).toHaveProperty("value", "");
+    expect(legalBasis()).toHaveProperty("value", "");
     await pressCaptureLinks(user);
-    expect(m.bodies(POST)).toEqual([{ urls: [EARLIER_LINK], options: { transcribeModel: "medium", legalBasis: EARLIER_BASIS } }]);
+    expect(m.bodies(POST)).toEqual([]);
   });
 
-  it("an acknowledgement given before the same library closed is asked again after it opens again", async () => {
-    const { m, user } = await setupWith(ANON_RULES, ANON_RULES);
+  // Owner decision (16 Dec 2026): a closing seen at any time clears the draft at the next open state, whichever library
+  // opens, the first state of the stream included.
+  it.each([
+    { closing: "closed", first: { open: false }, opened: "lib-2", which: "another library" },
+    { closing: "closed", first: { open: false }, opened: "lib-1", which: "the same library" },
+    { closing: "open with its folder gone", first: { open: true, libraryId: "lib-1", libraryFolder: FOLDER_GONE }, opened: "lib-2", which: "another library" },
+    { closing: "open with its folder gone", first: { open: true, libraryId: "lib-1", libraryFolder: FOLDER_GONE }, opened: "lib-1", which: "the same library" },
+  ])("a draft typed before the stream's first library state, which says the library is $closing, is cleared when $which opens", async ({ first, opened }) => {
+    const { m, user } = await mountBeforeFirstState(STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await act(async () => m.emit("library.state", first));
+    await libraryState(m, { open: true, libraryId: opened });
+    expect(links()).toHaveProperty("value", "");
+    expect(legalBasis()).toHaveProperty("value", "");
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([]);
+  });
+
+  // The service names a recorded acknowledgement with its project (`projectView` in
+  // apps/library-service/src/routes/projects.ts), and so does `setupWith`'s project list: once the reopened library's
+  // project is read, ticking the box needs no dialog, by design. What the reopen clears (`clearDraft`) is the tick and the
+  // acknowledgement held from before it, so until that read answers the box asks again.
+  it("Use my browser session ticked before the same library closed is unticked when it opens again, and asks again until the project is read", async () => {
+    const { held, release } = gate();
+    const { m, user, holds } = await setupWith(ANON_RULES, ANON_RULES);
     await user.click(sessionBox());
     const dialog = await screen.findByRole("dialog", { name: "Use your browser session?" });
     await user.click(within(dialog).getByRole("button", { name: "I understand, use my browser session" }));
     await waitFor(() => expect(sessionBox().checked).toBe(true));
     await libraryState(m, { open: false });
-    await libraryState(m, { open: true, libraryId: "lib-1" });
+    holds.projects = held;
+    const rules = m.settled(`GET /projects/${P1}/governance`);
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-1" }));
+    await waitFor(() => expect(m.settled(`GET /projects/${P1}/governance`)).toBeGreaterThan(rules));
     expect(sessionBox().checked).toBe(false);
+    // The project is still being read: the acknowledgement held from before the closing is not used.
     await user.click(sessionBox());
-    expect(screen.queryByRole("dialog", { name: "Use your browser session?" })).not.toBeNull();
+    const again = await screen.findByRole("dialog", { name: "Use your browser session?" });
     expect(sessionBox().checked).toBe(false);
+    await user.click(within(again).getByRole("button", { name: "Cancel" }));
+    const projects = m.settled("GET /projects");
+    release();
+    await waitFor(() => expect(m.settled("GET /projects")).toBeGreaterThan(projects));
+    await waitFor(() => expect(captureLinks().disabled).toBe(false));
+    // Read again, the project names the acknowledgement it recorded: the box is ticked with no dialog.
+    await user.click(sessionBox());
+    expect(screen.queryByRole("dialog", { name: "Use your browser session?" })).toBeNull();
+    expect(sessionBox().checked).toBe(true);
+    expect(m.bodies(ACKNOWLEDGE)).toHaveLength(1);
   });
 
   it("an estimate shown before the same library closed is gone after it opens again, and nothing is started", async () => {
     const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
     await user.type(profileBox(), EARLIER_PROFILE);
     await user.type(legalBasis(), EARLIER_BASIS);
+    await estimateShown(user);
+    await libraryState(m, { open: false });
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+    expect(screen.queryByText(estimateText.settingsChanged)).toBeNull();
+    expect(profileBox().value).toBe("");
+    expect(m.bodies(PROFILE_START)).toEqual([]);
+  });
+
+  // With the STRICT rules above, the reopen hides the legal-basis field until the rules are read again, so the estimate
+  // closes as "settings changed" even without the clearing. Here no field of the form changes at the reopen, so a
+  // missing clearing leaves Start on screen.
+  it("an estimate with no legal basis shown before the same library closed has no Start after it opens again", async () => {
+    const { m, user } = await setupWith(ANON_RULES, ANON_RULES);
+    await user.type(profileBox(), EARLIER_PROFILE);
     await estimateShown(user);
     await libraryState(m, { open: false });
     await libraryState(m, { open: true, libraryId: "lib-1" });
@@ -540,6 +630,31 @@ describe("Capture screen — what the same library keeps, and what it still with
     await screen.findByRole("region", { name: "Capture queue" });
     expect(links()).toHaveProperty("value", "");
     expect(m.bodies(POST)).toEqual([{ urls: [EARLIER_LINK], options: { transcribeModel: "medium" } }]);
+  });
+
+  it("a links capture sent before the same library closed and answered after it opened again leaves a link typed since", async () => {
+    const { held, release } = gate();
+    // Holds the answer; the mock's own handler then records and answers it.
+    const heldCapture = http.post(`${BASE}/projects/:id/capture`, async () => {
+      await held;
+    });
+    const { m, user } = await setupWith(ANON_RULES, ANON_RULES, { extra: [heldCapture] });
+    await paste(user, EARLIER_LINK);
+    await user.click(captureLinks());
+    await screen.findByText("Starting…");
+    await libraryState(m, { open: false });
+    const projects = m.settled("GET /projects");
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-1" }));
+    await waitFor(() => expect(m.settled("GET /projects")).toBeGreaterThan(projects));
+    await act(async () => {});
+    expect(links()).toHaveProperty("value", "");
+    await paste(user, LATER_LINK);
+    release();
+    await waitFor(() => expect(m.settled(POST)).toBe(1));
+    await act(async () => {});
+    // The answer belongs to the library as it was before the closing: it is dropped, as after a lock.
+    expect(links()).toHaveProperty("value", LATER_LINK);
+    expect(screen.queryByRole("region", { name: "Capture queue" })).toBeNull();
   });
 
   it("an acknowledgement given in the earlier library is asked again before Use my browser session is ticked in the later one", async () => {
