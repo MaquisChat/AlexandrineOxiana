@@ -220,8 +220,12 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   const [pending, setPending] = useState<Pending | null>(null);
   const [status, setStatus] = useState<Status>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  /** FR-756: the rules' last read got no answer (or none in time): "Try again" is offered. */
-  const [loadUnreachable, setLoadUnreachable] = useState(false);
+  /**
+   * "Try again" is offered for the rules' last read: it got no answer, or none in time (FR-756); or a closed library
+   * refused it without naming another library (R1088, the owner's decision of 16 December 2026), as when the same
+   * library is still open. A refusal naming another library is the route's to recover from: no "Try again".
+   */
+  const [loadAgain, setLoadAgain] = useState(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -275,13 +279,14 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       setRefreshing(false);
       // Another library is open: the route finds out which. Its sentence speaks of a change nobody made, so a read says its own.
       const closed = err instanceof ApiClientError && err.code === "LIBRARY_CLOSED";
-      if (otherLibraryOpen(err)) refused.current?.();
+      const elsewhere = otherLibraryOpen(err);
+      if (elsewhere) refused.current?.();
       if (draftBase) {
         setStatus(recheck);
         return;
       }
       setLoadError(closed ? "The rules could not be loaded." : err instanceof Error ? err.message : "The rules could not be loaded.");
-      setLoadUnreachable(isUnreachable(err));
+      setLoadAgain(isUnreachable(err) || (closed && !elsewhere));
     }
   }, [api, projectId, setText, firstReadMs, reads, libraryNow]);
 
@@ -326,13 +331,14 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       void load(saved && text !== saved.yaml ? saved : undefined);
     }
   }, [access, load, saved, text, pending, cancelReason]);
-  // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects).
+  // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects). A refused read's sentence
+  // (R1088) yields to the route's while the list is unanswered, as an unanswered read's does.
   const { yields, retryAll } = usePageRead("rules", {
-    sentence: loadError !== null && loadUnreachable ? loadError : undefined,
+    sentence: loadError !== null && loadAgain ? loadError : undefined,
     out: () => !saved && reads.out(),
     retry: () => {
       setLoadError(null);
-      setLoadUnreachable(false);
+      setLoadAgain(false);
       void load();
     },
   });
@@ -511,12 +517,12 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
         <h1 ref={headingRef} tabIndex={-1}>
           Governance
         </h1>
-        {!(loadUnreachable && yields) && (
+        {!(loadAgain && yields) && (
           <p role="alert" className="ao-warning">
             {loadError}
           </p>
         )}
-        {loadUnreachable && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
+        {loadAgain && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
       </main>
     );
   }
