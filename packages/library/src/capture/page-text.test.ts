@@ -7,13 +7,14 @@
  * page's text under its own budget; when that fails too, or the queue is full, the page gets no text now. Ruling R847 (4):
  * a time-out, or the job's stop, really ends its worker.
  */
+import { spawn } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { BroadcastChannel } from "node:worker_threads";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Asset, SourceFile } from "@ao/core";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { sourceResolver, useResolverForTests } from "../resources.js";
@@ -559,4 +560,62 @@ describe("pageTextNeeded for captured web pages", () => {
     expect(pageTextApplies(sf("social-post", "browser_capture", []))).toBe(false);
     expect(pageTextApplies(sf("webpage", "manual_upload", []))).toBe(false);
   });
+});
+
+describe("FR-928: a run that runs out of memory ends only its worker, never the process (under the app's own heap setting, the service's 512 MB ceiling)", () => {
+  /** NODE_OPTIONS without its process-wide heap setting, which would override the one under test; every other option kept. */
+  const withoutHeapSetting = (o: string | undefined) => (o ?? "").replace(/(^|\s)--max[-_]old[-_]space[-_]size(=|\s+)\S+/g, "").trim();
+
+  it("a first run whose memory grows 48 MB at a time: the process goes on, the caller gets the run's own failure, and the second run's whole page comes back", async () => {
+    // At its cap the real worker is inside one large allocation (on a page of 5 MB of U+00A0: a long text flattened at
+    // once, or the list of a regular expression's matches over it), and on GitHub that ended the whole test process (CI
+    // #534, #542: "Reached heap limit" at 256 + 16 MB). Node gives a worker at its cap 16 MB more while it stops it; the
+    // "out of memory" test above grows 8 MB at a time, within that, so it never meets this.
+    const seam = await seamWorker(`import { markupToText } from ${JSON.stringify(MARKUP_URL)};
+parentPort.once("message", (m) => {
+  if (m.mode === "whole") { const t = markupToText(String(m.html), m.maxChars); parentPort.postMessage({ ok: true, text: t || null, method: "whole-page" }); return; }
+  const kept = [];
+  for (let i = 0; ; i++) kept.push(String(i % 10).repeat(48 << 20).toUpperCase());
+});`);
+    const page = `<html><body><article>${para("Largestepqz")}</article></body></html>`;
+    const dir = await mkdtemp(join(tmpdir(), "ao-page-text-child-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const script = join(dir, "child.mjs");
+    await writeFile(
+      script,
+      `import { pageTextOf, pageTextTuning } from ${JSON.stringify(new URL("./page-text.ts", import.meta.url).href)};
+import { sourceResolver, useResolverForTests } from ${JSON.stringify(new URL("../resources.ts", import.meta.url).href)};
+useResolverForTests({ ...sourceResolver(), pageTextWorkerUrl: () => new URL(${JSON.stringify(seam.href)}) });
+// A generous time limit, so that the memory cap, not the clock, ends the first run.
+pageTextTuning.timeoutMs = 90_000;
+const t = Date.now();
+const text = await pageTextOf(${JSON.stringify(page)});
+console.log("AO_CHILD " + JSON.stringify({ text, ms: Date.now() - t, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" }));
+`,
+    );
+    // As the desktop shell starts the service (src-tauri/src/service.rs).
+    const child = spawn(process.execPath, ["--max-old-space-size=512", "--import", "tsx", script], {
+      cwd: fileURLToPath(new URL("../..", import.meta.url)),
+      env: { ...process.env, NODE_OPTIONS: withoutHeapSetting(process.env.NODE_OPTIONS) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    onTestFinished(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d: Buffer) => (stdout += d.toString()));
+    child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+    const [code, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) => child.once("exit", (c, s) => resolve([c, s])));
+    // The process went on: no fatal error of V8 ended it with its worker.
+    expect({ code, signal, fatal: /FATAL ERROR[^\n]*/.exec(stderr)?.[0] ?? null }).toEqual({ code: 0, signal: null, fatal: null });
+    const line = stdout.split("\n").find((l) => l.startsWith("AO_CHILD "));
+    expect(line).toBeDefined();
+    const r = JSON.parse(line!.slice("AO_CHILD ".length)) as { text: unknown; ms: number; execArgv: string[]; nodeOptions: string };
+    expect(r.execArgv).toContain("--max-old-space-size=512");
+    expect(r.nodeOptions).not.toMatch(/max[-_]old[-_]space[-_]size/);
+    // The caller got the first run's own failure, well before its time limit, and went on to the second run (R847 (2)).
+    expect(r.text).toEqual({ text: wholeOf(page), method: "whole-page" });
+    expect(r.ms).toBeLessThan(60_000);
+  }, 150_000);
 });
