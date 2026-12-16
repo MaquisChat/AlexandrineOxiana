@@ -82,7 +82,22 @@ afterEach(async () => {
   await svc?.close();
   // R1093: the stop waits for a taking back only so long (R508 M2), so a late save released just now, and the taking
   // back that starts once it lands, are waited for here: until no write is left running, whatever its end.
-  while (write.running.size > 0) await Promise.allSettled([...write.running]);
+  // R1093: the pairing's own takings back first, with no bound, so that one the mock does not see is waited for too
+  // (every held write was released above, so this cannot hang).
+  await svc?.pairing.idle();
+  // R1093: each round waits for the writes running as it starts; a write started meanwhile (the taking back, once a late
+  // save lands) is waited for by the next round. The mock's own `settled` runs first on every write, so one still listed
+  // after its round has settled and will never leave: waiting again would spin on microtasks for ever, where no timer
+  // runs, not even the hook's time-out. The test fails instead of hanging.
+  while (write.running.size > 0) {
+    const round = [...write.running];
+    await Promise.allSettled(round);
+    const stuck = round.filter((w) => write.running.has(w));
+    if (stuck.length > 0) {
+      for (const w of stuck) write.running.delete(w); // settled: the next tests' cleanups do not fail on them
+      throw new Error(`R1093: ${stuck.length} pairings write(s) settled but still listed as running (the mock never removed them); waiting again would hang the cleanup`);
+    }
+  }
   // R1093: a write still running here would land in the folder while it is removed (ENOTEMPTY), or re-create it after.
   expect(write.running.size, "a pairings write is still running as the test's folder is removed").toBe(0);
   await rm(tmp, { recursive: true, force: true });
