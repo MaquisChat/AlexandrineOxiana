@@ -5110,3 +5110,17 @@ Next ruling R1092. Next list number FR-917.
 **Handover.** This session's checkout was attached under the repository's former name, and a second repository with the same name cannot be attached. So it cannot read GitHub's logs. At the owner's request the work moves to a new session started with `MaquisChat/AlexandrineOxiana`. All agents were stopped and all unfinished work is pushed.
 
 Next ruling R1093. Next list number FR-917.
+
+## R1093 — A new coordinator reads GitHub's logs: both red runs failed on one test's cleanup, outside the branches' changes (16 December 2026 UTC)
+
+**Takeover.** The owner started a new session on `MaquisChat/AlexandrineOxiana` at about 9:40 am US Central with the 15 December prompt. The account's list of sessions showed no other coordinator running; the session of R1086 to R1092 is archived. No scheduled task develops this project; scheduled development stays off. The remote heads matched the R1092 table, and `work` was at `f924028c`. This session reads GitHub's run logs with `gh api`.
+
+**Why #518 and #520 are red.** Both failed in `pnpm test` on the same single test, out of about 16,000, in a file neither branch changes: `apps/library-service/src/pairing-status.test.ts`, "FR-718 (R508 M2) … a save that never lands does not hold the stop for ever; the pairing stays unusable", with `ENOTEMPTY: directory not empty, rmdir '/tmp/ao-pair-status-…/config'`. The scale test, the scripts, the Python tests and the browser tests did not run. Every other test passed (#518: 577 files passed; #520: 576). Being root or not plays no part.
+
+The coordinator's reading of the code: the test holds the pairings write open and stops the service, which by design waits only 200 ms for a pairing's taking back (R508 M2). The held write is released only when the test ends. It then writes into the test's temporary folder, and the taking back writes once more, while the cleanup is already deleting that folder. Nothing waits for those writes, so the result depends on timing: four other branches carrying the same test passed. The fault is in the test's cleanup, not in FR-842, FR-896 or the product.
+
+**Decided.** The repair is made in test code only, on `wip/fr718-test-cleanup` from `e8beedbf`, so every held branch can take it. The owner asked for the full process: a check that shows the race without depending on timing comes first, then the repair, two adversarial reviewers with planted faults, a fresh fixer if needed and second looks. A search for the same pattern in other test files is part of the task. The repair is then joined into the two red branches, which are pushed and checked on GitHub again. Cost if wrong: a red branch stays red for another hour-long run, or a real fault hides behind a cleanup error.
+
+**In parallel (R1062).** Two adversarial reviewers check `wip/fr903-repair` (`07376f6e`); a builder finishes "Try again" on `wip/rules-try-again` from `6a36343c`. A helper outside the repository holds checks to three at once. CI #523 and #524 were running on the two work-in-progress branches at the takeover.
+
+Next ruling R1094. Next list number FR-917.
