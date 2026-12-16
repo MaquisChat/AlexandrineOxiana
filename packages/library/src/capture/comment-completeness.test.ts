@@ -68,6 +68,8 @@ it("distinguishes a verified total of two from an unknown or parent-only total",
   expect(commentCompleteness({ saved, leftOut: 0 })).toEqual({ kind: "uncertain", saved: 2 });
   expect(commentCompleteness({ saved, leftOut: 0, reported: { total: 2, scope: UNKNOWN } })).toEqual({ kind: "uncertain", saved: 2 });
   expect(commentCompleteness({ saved, leftOut: 0, reported: { total: topLevel, scope: TOP } })).toEqual({ kind: "uncertain", saved: 2 });
+  // Nor does a parent-only total verify the thread when it happens to equal the rows saved.
+  expect(commentCompleteness({ saved, leftOut: 0, reported: { total: 2, scope: TOP } })).toEqual({ kind: "uncertain", saved: 2 });
 });
 
 /** Evidence of the wrong types, as it can reach the function from outside the type checker. */
@@ -96,6 +98,7 @@ it.each<[string, unknown]>([
   ["null", null], ["undefined", undefined], ["a bare number", 2], ["a bare scope", "comments-and-replies"], ["true", true],
   ["an array of a total and a scope", [2, "comments-and-replies"]], ["an object without a scope", { total: 2 }],
   ["an object without a total", { scope: "comments-and-replies" }], ["an empty object", {}],
+  ["a function that carries a total and a scope", Object.assign(() => 0, { total: 2, scope: "comments-and-replies" })],
 ])("a reported total that is %s is no evidence", (_, reported) => {
   for (const saved of [0, 2]) {
     expect(commentCompleteness(loose({ saved, leftOut: 0, reported }))).toEqual({ kind: "uncertain", saved });
@@ -109,6 +112,11 @@ it.each<[string, unknown]>([
   for (const saved of [0, 2]) {
     expect(commentCompleteness(loose({ saved, leftOut, reported: { total: saved, scope: ALL } }))).toEqual({ kind: "uncertain", saved });
   }
+});
+
+it("takes negative zero for zero, as the comparisons of the rule do", () => {
+  expect(commentCompleteness({ saved: 2, leftOut: -0, reported: { total: 2, scope: ALL } })).toEqual({ kind: "complete", saved: 2 });
+  expect(commentCompleteness({ saved: -0, leftOut: -0, reported: { total: -0, scope: ALL } })).toEqual({ kind: "verified-none" });
 });
 
 const BAD_SAVED: Array<[string, unknown]> = [
