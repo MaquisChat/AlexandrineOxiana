@@ -734,21 +734,27 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     setEstStatus("");
     estTouched.current = false;
     setSwitchNote(undefined);
-    // An acknowledgement asked for the earlier library is not given to the later one.
-    setAck(null); setAckError(null);
+    // An acknowledgement asked for or given in the earlier library is not given to the later one; its project read sets it.
+    setAck(null); setAckError(null); setAcknowledged(false);
     // The earlier library's outcomes are not shown under the later one's name (as at a lock).
     setNotice(null); setFormError(null); setFormErrorFrom(undefined);
   }, []);
 
-  const refreshProject = useCallback((replacement = false) => {
+  /**
+   * `withdraw`: the open library may hold another project under this id (a closing included), so neither the project nor
+   * its rules stay on offer while they are read again. `replacement`: another library than the last one seen open.
+   */
+  const refreshProject = useCallback((withdraw = false, replacement = false) => {
     retirePage();
     // A previous answer can still arrive before the old effects have cleaned up.
     readGeneration.current++;
+    if (withdraw) {
+      setProject(undefined);
+      setPolicy(undefined);
+    }
     if (replacement) {
       // Answers to requests sent for the library that went are dropped, as after a lock (projectGuard).
       lockGeneration.current++;
-      setProject(undefined);
-      setPolicy(undefined);
       clearDraft();
     }
     setLoadError(null);
@@ -806,7 +812,10 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
               } else if (ev.type === "library.state") {
                 // A lock or rules edit publishes plain library.state even when both ids are unchanged.
                 const next = state?.libraryId;
-                refreshProject(lastOpen.current !== undefined && lastOpen.current !== next);
+                refreshProject(
+                  library.current !== undefined && library.current !== next,
+                  lastOpen.current !== undefined && lastOpen.current !== next,
+                );
                 lastOpen.current = next;
                 library.current = next;
                 setPageOnline(true);
