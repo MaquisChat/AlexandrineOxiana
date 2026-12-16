@@ -474,6 +474,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
    * replacement, whichever library opens, the same one included (owner decision, 16 Dec 2026): the draft is cleared.
    */
   const lastOpen = useRef<string | undefined>(undefined);
+  /** FR-917: a closing seen and no open state since; nothing typed for the library that went is offered for sending. */
+  const [closed, setClosed] = useState(false);
   const readGeneration = useRef(0);
   /** The work lines follow this screen's own event stream (R679 A2). */
   const feed = useEventFeed();
@@ -815,6 +817,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
               if ((ev.type === "library.state" && state?.open !== true) || state?.open === false ||
                   folder?.gone || folder?.projectsLocked || folder?.otherLibrary) {
                 library.current = null;
+                setClosed(true);
                 retirePage();
                 setPageOnline(false);
               } else if (ev.type === "library.state") {
@@ -828,6 +831,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
                 );
                 lastOpen.current = next;
                 library.current = next;
+                setClosed(false);
                 setPageOnline(true);
               }
             }
@@ -1390,7 +1394,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
           </>
         )}
         <div className="ao-capture__actions">
-          <button type="submit" className="ao-capture__primary" disabled={submitting || !ready}>
+          <button type="submit" className="ao-capture__primary" disabled={submitting || !ready || closed}>
             Capture links
           </button>
           {submitting && <span role="status">Starting…</span>}
@@ -1558,11 +1562,12 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
             onStart={() => void startProfile()}
             onCancel={cancelEstimate}
             busy={profileSubmitting}
+            startDisabled={closed}
           />
         )}
         <div className="ao-capture__actions">
           {!shown && (
-            <button type="submit" className="ao-capture__primary" disabled={profileSubmitting || !ready}>
+            <button type="submit" className="ao-capture__primary" disabled={profileSubmitting || !ready || closed}>
               Capture profile
             </button>
           )}
