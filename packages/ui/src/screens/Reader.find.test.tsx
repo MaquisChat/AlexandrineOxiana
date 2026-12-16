@@ -12,7 +12,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import type { ReactNode } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { readerApi, type AnnotationRecord } from "../api/reader";
 import { PdfOpenError, type PdfHandle } from "../reader/pdfjs";
 import { server, testClient, url, useMockService } from "../test/service";
@@ -287,7 +287,20 @@ describe("the list handed over by the route, the researcher's focus, a failed do
     expect(asked).toBe(0);
   });
 
-  it("a late list does not take the focus from where the researcher put it", async () => {
+  /**
+   * The late-list case below. With `zeroMsTimersDueAtOnce`, every 0 ms timer comes due at once. The document opens with
+   * a read, not with a person's action, so React runs the effect that first puts the focus on the page area in its next
+   * scheduler task (setImmediate here). On a busy runner the 0 ms timer that ends the wait for the "Page" field can come
+   * due before that task, and the effect then takes the focus the test has just put on the field; here it always does,
+   * so that order no longer depends on the machine.
+   */
+  async function lateList(zeroMsTimersDueAtOnce: boolean) {
+    if (zeroMsTimersDueAtOnce) {
+      const real = globalThis.setTimeout;
+      const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+        ms ? real(fn, ms, ...args) : (queueMicrotask(() => fn(...args)), 0)) as typeof setTimeout);
+      onTestFinished(() => spy.mockRestore());
+    }
     let release: () => void = () => {};
     const gate = new Promise<void>((r) => (release = r));
     server.use(
@@ -306,7 +319,11 @@ describe("the list handed over by the route, the researcher's focus, a failed do
     });
     expect(document.activeElement).toBe(field);
     expect(pageField()).toBe("2");
-  });
+  }
+
+  it("a late list does not take the focus from where the researcher put it", () => lateList(false));
+
+  it("the same, whatever the machine's speed: the field focused once React has placed the first focus", () => lateList(true));
 
   it("a document that cannot be opened lets go of the words at once", async () => {
     openPdf.mockReset();
