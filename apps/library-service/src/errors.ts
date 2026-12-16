@@ -135,7 +135,8 @@ export function toApiError(err: unknown): ApiError {
   if (err instanceof ReadOnlyLibraryError) return new ApiError(409, "READ_ONLY", "This library is open read-only, so nothing can be changed.");
   // FR-749 (R546; R551 M5): the change reached the engine after its library was closed; nothing was written. A code of
   // its own (not the offline one, whose words speak of a drive coming back), true whether or not another library is
-  // open by now. A request that finds no library open at all keeps 503 LIBRARY_OFFLINE (requireSession).
+  // open by now. A request that finds no library open at all keeps 503 LIBRARY_OFFLINE (requireSession). The rules'
+  // read and save answer it too, with reason `other-library`, for a request naming another library (R1084).
   if (err instanceof LibraryClosedError) return new ApiError(409, "LIBRARY_CLOSED", LIBRARY_CLOSED_TEXT);
   // R551 I2: a backup the close cancelled: nothing kept, nothing recorded; its own sentence names the project.
   if (err instanceof BackupCancelledError) return new ApiError(409, "LIBRARY_CLOSED", err.message);
