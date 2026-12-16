@@ -1393,6 +1393,9 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     // M1: hidden elsewhere; the follow-up's next read shows it hidden, and the menu is closed with it.
     recs.s1!.assets = recs.s1!.assets.map((a) => (a.id === "g1" ? { ...a, hiddenFromListAt: HID } : a));
     await waitFor(() => expect(lineOf(region, "one.m4a")).toBeUndefined());
+    // CI #533: React runs the effect that gives the focus back in its next scheduler task (setImmediate here), which the
+    // 0 ms timer ending the wait above can overtake on a busy runner; one setImmediate turn (in act) lets it run first.
+    await act(() => new Promise<void>((resolve) => setImmediate(resolve)));
     const focusWhenClosed = document.activeElement;
     // M3: listed again (here), then more of the follow-up's reads: no menu, and none takes the focus.
     fireEvent.click(listAgainOf(region));
