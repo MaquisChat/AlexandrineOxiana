@@ -252,6 +252,22 @@ async function afterEnds(n: number): Promise<void> {
   await afterPasses(1);
 }
 const core = () => (svc.state.profileChecks as unknown as { core?: Core }).core;
+/**
+ * From now on each outcome the holder writes waits for `k` more passes of the core first, as a slow write on a busy
+ * machine lands (CI #545): later than the one pass `afterEnds` waits for. The write itself goes as before.
+ */
+function delayOutcomeWrites(k: number): void {
+  const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+  const record = holder.deps.recordScheduleOutcome;
+  holder.deps = {
+    ...holder.deps,
+    recordScheduleOutcome: async (...a) => {
+      const at = passes + k;
+      await new Promise<void>((go) => passWaiters.push({ at, go }));
+      return record(...a);
+    },
+  };
+}
 
 async function auditLines(pid: string): Promise<number> {
   const s = svc.state.session!;
@@ -426,6 +442,24 @@ describe("scheduled checks in the service", () => {
     await new Promise<void>((go) => (ends.length >= 1 ? go() : endWaiters.push({ at: 1, go })));
     const q = await call({ url: `/projects/${pid}/captures` });
     expect(q.json.queues.map((x: { startedBy: string }) => x.startedBy)).toEqual(["desktop"]);
+  });
+
+  it("CI #545: a Check now outcome written after the core's next pass is still read once the service is idle", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const sch0 = await schedule(pid, HANDLES[0]);
+    delayOutcomeWrites(2);
+    const r = await call({ method: "POST", url: `/projects/${pid}/scheduled-checks/${sch0.id}/check-now` });
+    expect(r.status, r.body).toBe(200);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "finished" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId: run!.runId });
+    expect(svc.state.profileChecks.memory().going).toBe(0);
   });
 });
 
@@ -662,18 +696,7 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     await openLibrary();
     const pid = await project();
     await schedule(pid, HANDLES[0]);
-    // The outcome's write waits for two more passes of the core: later than the one pass `afterEnds` waits for, as a
-    // slow write on a busy machine lands. Nothing else is changed: the write itself goes as before.
-    const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
-    const record = holder.deps.recordScheduleOutcome;
-    holder.deps = {
-      ...holder.deps,
-      recordScheduleOutcome: async (...a) => {
-        const at = passes + 2;
-        await new Promise<void>((go) => passWaiters.push({ at, go }));
-        return record(...a);
-      },
-    };
+    delayOutcomeWrites(2);
     const held = hold(video(1, 2));
     shift += 2 * DAY;
     await held.reached;
