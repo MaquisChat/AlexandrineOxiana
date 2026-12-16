@@ -134,12 +134,23 @@ const profileBox = () => screen.getByRole<HTMLInputElement>("textbox", { name: "
 const sessionBox = () => screen.getByRole<HTMLInputElement>("checkbox", { name: "Use my browser session" });
 const includeComments = () => screen.getByRole<HTMLInputElement>("checkbox", { name: "Include comments" });
 
-/** As `setup`, with more of the mock's options; the later library is put in place the same way. */
+/**
+ * As `setup`, with more of the mock's options; the later library is put in place the same way. A promise put in `holds`
+ * holds every later read of the project list or of the rules until it settles.
+ */
 async function setupWith(earlierRules: string, laterRules: string, more: CaptureSetup = {}) {
   const governance = { [P1]: earlierRules };
   let name = EARLIER_PROJECT;
-  const projectsHandler = http.get(`${BASE}/projects`, () => HttpResponse.json({ projects: [{ id: P1, name, encrypted: false, unlocked: true }] }));
-  const m = mockCapture({ ...more, governance, extra: [projectsHandler, ...(more.extra ?? [])] });
+  const holds: { projects?: Promise<void>; rules?: Promise<void> } = {};
+  const projectsHandler = http.get(`${BASE}/projects`, async () => {
+    if (holds.projects) await holds.projects;
+    return HttpResponse.json({ projects: [{ id: P1, name, encrypted: false, unlocked: true }] });
+  });
+  // Answers nothing itself, so the mock's own handler gives the rules once the hold is released.
+  const rulesHandler = http.get(`${BASE}/projects/${P1}/governance`, async () => {
+    if (holds.rules) await holds.rules;
+  });
+  const m = mockCapture({ ...more, governance, extra: [projectsHandler, rulesHandler, ...(more.extra ?? [])] });
   const user = userEvent.setup();
   render(<Capture client={m.client} projectId={P1} />);
   await screen.findByText(EARLIER_PROJECT);
@@ -154,7 +165,7 @@ async function setupWith(earlierRules: string, laterRules: string, more: Capture
     name = LATER_PROJECT;
     governance[P1] = laterRules;
   };
-  return { m, user, later };
+  return { m, user, later, holds };
 }
 
 /** A state of the open library, and its project and rules read again after it. */
@@ -418,5 +429,146 @@ describe("Capture screen — what a replaced library leaves behind (FR-903 repai
     await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
     await readyInLaterLibrary();
     expect(screen.queryByText(EARLIER_REFUSAL)).toBeNull();
+  });
+});
+
+describe("Capture screen — what the same library keeps, and what it still withdraws (FR-903 repair)", () => {
+  it("the same library closed and opened again with other rules offers no capture until they are read, and sends nothing under the earlier ones", async () => {
+    const { held, release } = gate();
+    const { m, user, later, holds } = await setupWith(STRICT_RULES, ANON_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await libraryState(m, { open: false });
+    later();
+    holds.rules = held;
+    const projects = m.settled("GET /projects");
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-1" }));
+    await waitFor(() => expect(m.settled("GET /projects")).toBeGreaterThan(projects));
+    await act(async () => {});
+    // The project is read again; the rules are not yet, so the earlier ones are not offered.
+    expect(captureLinks().disabled).toBe(true);
+    await user.click(captureLinks());
+    expect(m.bodies(POST)).toEqual([]);
+    release();
+    await waitFor(() => expect(captureLinks().disabled).toBe(false));
+    // The draft is kept; the basis the later rules no longer show is not sent.
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([{ urls: [EARLIER_LINK], options: { transcribeModel: "medium" } }]);
+  });
+
+  it("a links capture answered after a plain state of the same library is listed and empties the box", async () => {
+    const { held, release } = gate();
+    // Holds the answer; the mock's own handler then records and answers it.
+    const heldCapture = http.post(`${BASE}/projects/:id/capture`, async () => {
+      await held;
+    });
+    const { m, user } = await setupWith(ANON_RULES, ANON_RULES, { extra: [heldCapture] });
+    await paste(user, EARLIER_LINK);
+    await user.click(captureLinks());
+    await screen.findByText("Starting…");
+    const projects = m.settled("GET /projects");
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-1" }));
+    await waitFor(() => expect(m.settled("GET /projects")).toBeGreaterThan(projects));
+    release();
+    await waitFor(() => expect(m.settled(POST)).toBe(1));
+    await screen.findByRole("region", { name: "Capture queue" });
+    expect(links()).toHaveProperty("value", "");
+    expect(m.bodies(POST)).toEqual([{ urls: [EARLIER_LINK], options: { transcribeModel: "medium" } }]);
+  });
+
+  it("an acknowledgement given in the earlier library is asked again before Use my browser session is ticked in the later one", async () => {
+    const { held, release } = gate();
+    const { m, user, later, holds } = await setupWith(ANON_RULES, ANON_RULES);
+    await user.click(sessionBox());
+    const dialog = await screen.findByRole("dialog", { name: "Use your browser session?" });
+    await user.click(within(dialog).getByRole("button", { name: "I understand, use my browser session" }));
+    await waitFor(() => expect(sessionBox().checked).toBe(true));
+    later();
+    holds.projects = held;
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    expect(sessionBox().checked).toBe(false);
+    // The later library's project is still being read when the box is ticked.
+    await user.click(sessionBox());
+    expect(screen.queryByRole("dialog", { name: "Use your browser session?" })).not.toBeNull();
+    expect(sessionBox().checked).toBe(false);
+    release();
+    await readyInLaterLibrary();
+    expect(sessionBox().checked).toBe(false);
+  });
+
+  it("a draft typed before the stream's first library state is kept by that state", async () => {
+    const m = mockCapture({
+      governance: { [P1]: STRICT_RULES },
+      extra: [http.get(`${BASE}/projects`, () => HttpResponse.json({ projects: [{ id: P1, name: EARLIER_PROJECT, encrypted: false, unlocked: true }] }))],
+    });
+    const user = userEvent.setup();
+    render(<Capture client={m.client} projectId={P1} />);
+    await screen.findByText(EARLIER_PROJECT);
+    await waitFor(() => expect(m.streams()).toBe(1));
+    await waitFor(() => expect(captureLinks().disabled).toBe(false));
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([{ urls: [EARLIER_LINK], options: { transcribeModel: "medium", legalBasis: EARLIER_BASIS } }]);
+  });
+
+  it("after another library takes its place, a plain state of that library keeps what was typed for it", async () => {
+    const { m, user, later } = await setupWith(STRICT_RULES, STRICT_RULES);
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    await paste(user, LATER_LINK);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await libraryState(m, { open: true, libraryId: "lib-2" });
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([{ urls: [LATER_LINK], options: { transcribeModel: "medium", legalBasis: EARLIER_BASIS } }]);
+  });
+
+  it("an acknowledgement refused after another library takes its place shows no error in the later library's dialog", async () => {
+    const { held, release } = gate();
+    const heldAck = http.post(`${BASE}/projects/:id/acknowledge`, async () => {
+      await held;
+      return errorResponse(500, "INTERNAL", "Invented failure.");
+    });
+    const { m, user, later } = await setupWith(ANON_RULES, ANON_RULES, { extra: [heldAck] });
+    await user.click(sessionBox());
+    const earlier = await screen.findByRole("dialog", { name: "Use your browser session?" });
+    await user.click(within(earlier).getByRole("button", { name: "I understand, use my browser session" }));
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    await user.click(sessionBox());
+    const dialog = await screen.findByRole("dialog", { name: "Use your browser session?" });
+    release();
+    await waitFor(() => expect(m.settled(ACKNOWLEDGE)).toBe(1));
+    await act(async () => {});
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+  });
+
+  it("a legal basis is sent without the spaces around it", async () => {
+    const { m, user } = await setupWith(STRICT_RULES, STRICT_RULES);
+    await paste(user, EARLIER_LINK);
+    await user.type(legalBasis(), `  ${EARLIER_BASIS}  `);
+    await pressCaptureLinks(user);
+    expect(m.bodies(POST)).toEqual([{ urls: [EARLIER_LINK], options: { transcribeModel: "medium", legalBasis: EARLIER_BASIS } }]);
+  });
+
+  it("an estimate still being read when another library takes its place is cancelled and leaves nothing on screen", async () => {
+    const { held, release } = gate();
+    const { m, user, later } = await setupWith(STRICT_RULES, STRICT_RULES, { estimateHold: held });
+    await user.type(profileBox(), EARLIER_PROFILE);
+    await user.type(legalBasis(), EARLIER_BASIS);
+    await user.click(screen.getByRole("button", { name: "Capture profile" }));
+    await waitFor(() => expect(m.estimateRequests()).toHaveLength(1));
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    expect(m.estimateRequests()[0]!.signal.aborted).toBe(true);
+    release();
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+    expect(screen.queryByText(estimateText.settingsChanged)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
 });
