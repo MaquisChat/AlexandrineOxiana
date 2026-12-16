@@ -753,3 +753,92 @@ describe("Capture screen — what the same library keeps, and what it still with
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
 });
+
+/** A capture of this project refused for want of a legal basis, as the service reports it on the event stream. */
+const legalRefusal = (queueId: string, url: string) => ({
+  queueId, projectId: P1, done: 1, total: 1, finished: true, outcome: { url, status: "failed", errorCode: "LEGAL_BASIS_REQUIRED" },
+});
+/** The queue row's own account of that refusal (the queue view's words), seen once the event is applied. */
+const ROW_REFUSAL = /need a legal basis for social-media data that can identify people, and none was given/;
+async function refusalShownInQueue() {
+  const queue = within(screen.getByRole("region", { name: "Capture queue" }));
+  expect((await queue.findAllByText(ROW_REFUSAL)).length).toBeGreaterThan(0);
+}
+
+describe("Capture screen — a late refusal of a capture started in a library that has gone (FR-914)", () => {
+  it("a refusal of the earlier library's links capture that arrives after another library takes its place does not show the legal-basis field", async () => {
+    const { m, user, later } = await setupWith(ANON_RULES, ANON_RULES);
+    await paste(user, EARLIER_LINK);
+    await pressCaptureLinks(user);
+    await screen.findByRole("region", { name: "Capture queue" });
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    await act(async () => m.emit("capture.progress", legalRefusal("q1", EARLIER_LINK)));
+    await refusalShownInQueue();
+    expect(screen.queryByRole("textbox", { name: "Legal basis" })).toBeNull();
+  });
+
+  it("a refusal of a links capture started before the same library closed, arriving after it opens again, does not show the field", async () => {
+    const { m, user } = await setupWith(ANON_RULES, ANON_RULES);
+    await paste(user, EARLIER_LINK);
+    await pressCaptureLinks(user);
+    await screen.findByRole("region", { name: "Capture queue" });
+    await libraryState(m, { open: false });
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    await act(async () => m.emit("capture.progress", legalRefusal("q1", EARLIER_LINK)));
+    await refusalShownInQueue();
+    expect(screen.queryByRole("textbox", { name: "Legal basis" })).toBeNull();
+  });
+
+  it("a refused profile run of the earlier library, reported after another library takes its place, does not show the field", async () => {
+    const { m, user, later } = await setupWith(ANON_RULES, ANON_RULES);
+    await user.type(profileBox(), EARLIER_PROFILE);
+    await user.click(await estimateShown(user));
+    await waitFor(() => expect(m.settled(PROFILE_START)).toBe(1));
+    await screen.findByRole("region", { name: "Capture queue" });
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    await act(async () => m.emit("capture.progress", { queueId: "qp1", projectId: P1, finished: true, report: { status: "failed", errorCode: "LEGAL_BASIS_REQUIRED" } }));
+    await refusalShownInQueue();
+    expect(screen.queryByRole("textbox", { name: "Legal basis" })).toBeNull();
+  });
+
+  // Guards: the field is still opened by the refusal of a capture started here when no library has gone since.
+  it("a refusal arriving after a plain state of the same library still shows the field", async () => {
+    const { m, user } = await setupWith(ANON_RULES, ANON_RULES);
+    await paste(user, EARLIER_LINK);
+    await pressCaptureLinks(user);
+    await screen.findByRole("region", { name: "Capture queue" });
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    await act(async () => m.emit("capture.progress", legalRefusal("q1", EARLIER_LINK)));
+    expect(await screen.findByRole("textbox", { name: "Legal basis" })).toBeTruthy();
+  });
+
+  it("a refusal arriving after the stream is lost and reopened on the same library still shows the field", async () => {
+    const { m, user } = await setupWith(ANON_RULES, ANON_RULES);
+    await paste(user, EARLIER_LINK);
+    await pressCaptureLinks(user);
+    await screen.findByRole("region", { name: "Capture queue" });
+    const reads = m.queueReads();
+    act(() => m.closeStreams());
+    await waitFor(() => expect(m.streams()).toBe(1), { timeout: 5000 });
+    await waitFor(() => expect(m.queueReads()).toBeGreaterThan(reads));
+    await libraryState(m, { open: true, libraryId: "lib-1" });
+    await act(async () => m.emit("capture.progress", legalRefusal("q1", EARLIER_LINK)));
+    expect(await screen.findByRole("textbox", { name: "Legal basis" })).toBeTruthy();
+  });
+
+  it("a refusal of a links capture started in the later library shows the field", async () => {
+    const { m, user, later } = await setupWith(ANON_RULES, ANON_RULES);
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    await paste(user, LATER_LINK);
+    await pressCaptureLinks(user);
+    await screen.findByRole("region", { name: "Capture queue" });
+    await act(async () => m.emit("capture.progress", legalRefusal("q1", LATER_LINK)));
+    expect(await screen.findByRole("textbox", { name: "Legal basis" })).toBeTruthy();
+  });
+});
