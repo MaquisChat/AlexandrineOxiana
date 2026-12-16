@@ -191,9 +191,10 @@ describe("the library a rules request names", () => {
     ["", url],
     [null, url],
     [undefined, url],
+    [5, url],
   ] as const)("names the library %j on a read only when it is a non-empty text", async (libraryId, expected) => {
     const { api, fetch } = setup({ ...file, pictureCommentsApproved: false, libraryId: "lib-a" });
-    await api.getGovernance(projectId, { libraryId });
+    await api.getGovernance(projectId, { libraryId: libraryId as string | null | undefined });
     expect(fetch).toHaveBeenCalledOnce();
     expect(fetch.mock.calls[0]?.[0]).toBe(expected);
   });
@@ -202,16 +203,19 @@ describe("the library a rules request names", () => {
     ["lib-a", { yaml, baseSha256, libraryId: "lib-a" }],
     ["", { yaml, baseSha256 }],
     [undefined, { yaml, baseSha256 }],
+    [null, { yaml, baseSha256 }],
+    [5, { yaml, baseSha256 }],
   ] as const)("names the library %j on an ordinary save only when it is a non-empty text", async (libraryId, body) => {
     const { api, fetch } = setup({ ...saved, pictureCommentsApproved: false, libraryId: "lib-a" });
-    await api.putGovernance(projectId, yaml, baseSha256, undefined, undefined, undefined, libraryId);
+    // A caller outside the types (null, a number) is treated as naming none.
+    await api.putGovernance(projectId, yaml, baseSha256, undefined, undefined, undefined, libraryId as string | undefined);
     expect(fetch).toHaveBeenCalledExactlyOnceWith(url, { method: "PUT", headers: putHeaders, body: JSON.stringify(body) });
   });
 
   describe.each([enable, carry])("an explicit $action", (action) => {
-    it.each([undefined, ""])("is never sent without a library (%j)", async (libraryId) => {
+    it.each([undefined, "", null, 5])("is never sent without a library (%j)", async (libraryId) => {
       const { api, fetch } = setup({ ...saved, pictureCommentsApproved: true, libraryId: "lib-a" });
-      const denied = api.putGovernance(projectId, yaml, baseSha256, undefined, action, undefined, libraryId);
+      const denied = api.putGovernance(projectId, yaml, baseSha256, undefined, action, undefined, libraryId as string | undefined);
       await expect(denied).rejects.toBeInstanceOf(PictureCommentsConflict);
       await expect(denied).rejects.toMatchObject(conflict);
       expect(fetch).not.toHaveBeenCalled();

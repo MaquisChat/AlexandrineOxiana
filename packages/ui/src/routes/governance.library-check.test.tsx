@@ -57,6 +57,8 @@ function openPage(o: Options = {}) {
     yaml: base,
     approved: false,
     libraryReads: 0,
+    /** The signal of each read of the libraries, by its number (1: the opening read). */
+    librarySignals: [] as AbortSignal[],
     projectReads: 0,
     /** The library each rules read named (null: none). */
     gets: [] as Array<string | null>,
@@ -76,8 +78,9 @@ function openPage(o: Options = {}) {
     HttpResponse.json(o.older ? { ...readable, ...extra } : { ...readable, ...extra, pictureCommentsApproved: svc.approved, libraryId: svc.open });
   server.use(
     http.get(url("/events"), () => new HttpResponse(events(), { headers: { "content-type": "text/event-stream" } })),
-    http.get(url("/libraries"), async () => {
+    http.get(url("/libraries"), async ({ request }) => {
       const n = ++svc.libraryReads;
+      svc.librarySignals[n] = request.signal;
       const step = o.libraries?.[n];
       if (step?.wait) await step.wait;
       const id = step && "id" in step ? step.id : svc.open;
@@ -285,13 +288,44 @@ describe("the Governance page and the library it holds open", () => {
     expect((await screen.findByRole("alert")).textContent).toContain(closedText);
     await waitFor(() => expect(svc.libraryReads).toBe(2));
     const projectReads = svc.projectReads;
+    expect(svc.librarySignals[2]?.aborted).toBe(false);
     fireEvent.click(screen.getByRole("link", { name: "Audit log" }));
     expect(await screen.findByRole("heading", { name: "Audit log", level: 1 })).toBeTruthy();
+    // The recovery read itself is cancelled, not only its answer thrown away.
+    await waitFor(() => expect(svc.librarySignals[2]?.aborted).toBe(true));
     second.release();
     await settle();
     expect(svc.projectReads).toBe(projectReads);
     fireEvent.click(screen.getByRole("link", { name: "Governance" }));
     await waitFor(() => expect(svc.libraryReads).toBe(3));
+  });
+
+  it("a recovery waiting for the opening read is given up when the person leaves: coming back makes no stray read (C7)", async () => {
+    const opening = gate();
+    try {
+      const { svc } = openPage({ libraries: { 1: { wait: opening.promise, id: "lib-b" } } });
+      await draft();
+      svc.open = "lib-b";
+      fireEvent.click(save());
+      expect((await screen.findByRole("alert")).textContent).toContain(closedText);
+      await settle();
+      expect(svc.libraryReads).toBe(1);
+      fireEvent.click(screen.getByRole("link", { name: "Audit log" }));
+      expect(await screen.findByRole("heading", { name: "Audit log", level: 1 })).toBeTruthy();
+      fireEvent.click(screen.getByRole("link", { name: "Governance" }));
+      await waitFor(() => expect(svc.libraryReads).toBe(2));
+      await screen.findByRole("button", { name: "Save changes" });
+      await settle();
+      await settle();
+      const projectReads = svc.projectReads;
+      opening.release();
+      await settle();
+      await settle();
+      expect(svc.libraryReads).toBe(2);
+      expect(svc.projectReads).toBe(projectReads);
+    } finally {
+      opening.release();
+    }
   });
 
   it("a recovery read of the libraries that is given up lets a later refusal read them again (C7, critique 2)", async () => {
@@ -328,6 +362,20 @@ describe("the Governance page and the library it holds open", () => {
     expect(svc.projectReads).toBe(projectReads + 1);
     expect(svc.gets.at(-1)).toBe("lib-c");
     expect(svc.gets).not.toContain("lib-b");
+  });
+
+  it("an older service closing its library during a save: one read of the libraries in all, and the refusal shown as R555 point 3 rules (C6, R468 M1)", async () => {
+    const { svc } = openPage({ older: true, initial: { open: true, mode: "read-write" } });
+    svc.nextPuts.push(HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: closedText } }, { status: 409 }));
+    const text = await draft();
+    fireEvent.click(save());
+    expect((await screen.findByRole("alert")).textContent).toContain(closedText);
+    expect(screen.queryByText(/changed elsewhere/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+    expect(raw().value).toBe(text);
+    await settle();
+    await settle();
+    expect(svc.libraryReads).toBe(1);
   });
 
   it("an older service: no library demanded, no extra read, saves name none (C6; case 6)", async () => {

@@ -126,6 +126,12 @@ function stage(box: HTMLInputElement) {
 /** Lets the screen settle: every answer in the air has arrived and been applied. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
 describe("the library a rules request names", () => {
   it("a read names the route's library as it is when the read leaves, and none when it has none (C3)", async () => {
     const svc = serve();
@@ -140,6 +146,59 @@ describe("the library a rules request names", () => {
     reread();
     await waitFor(() => expect(svc.reads).toHaveLength(4));
     expect(svc.reads).toEqual([null, "lib-a", null, null]);
+  });
+
+  it("a read names the route's library as it is at the moment it is sent, with no render in between (C3)", async () => {
+    const svc = serve();
+    route.library = "lib-a";
+    const { raw, reread } = await open();
+    fireEvent.change(raw(), { target: { value: base + "# synthetic draft\n" } });
+    svc.yaml = base + "# changed elsewhere\n";
+    reread();
+    await screen.findByText("The rules could not be saved.");
+    // The route's ref moves to lib-b; the screen is not rendered again before Reload sends the read.
+    route.library = "lib-b";
+    svc.open = "lib-b";
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(svc.reads).toHaveLength(3));
+    expect(svc.reads.at(-1)).toBe("lib-b");
+  });
+
+  it("drops the late answer of a superseded read: the next save names the library of the read that replaced it", async () => {
+    const svc = serve({ yaml: enabled, approved: true });
+    route.library = "lib-a";
+    // The first read's answer is held while the client hashes it, so it arrives after the read that replaced it.
+    const digestGate = gate();
+    let digests = 0;
+    vi.stubGlobal("crypto", {
+      ...webcrypto,
+      getRandomValues: webcrypto.getRandomValues.bind(webcrypto),
+      subtle: {
+        digest: async (alg: string, data: BufferSource) => {
+          digests++;
+          if (digests === 1) await digestGate.promise;
+          return webcrypto.subtle.digest(alg, data);
+        },
+      },
+    });
+    const view = render(settings());
+    await waitFor(() => expect(svc.reads).toEqual(["lib-a"]));
+    await waitFor(() => expect(digests).toBe(1));
+    svc.open = "lib-b";
+    svc.approved = false;
+    route.library = "lib-b";
+    view.rerender(settings({ locked: true }));
+    view.rerender(settings());
+    await waitFor(() => expect(svc.reads).toEqual(["lib-a", "lib-b"]));
+    await screen.findByRole("region", { name: "Consent and provenance" });
+    digestGate.release();
+    await settle();
+    fireEvent.click(screen.getByText("View governance.yaml"));
+    const raw = screen.getByLabelText<HTMLTextAreaElement>("governance.yaml");
+    fireEvent.change(raw, { target: { value: base + "# synthetic edit\n" } });
+    fireEvent.click(screen.getByText<HTMLButtonElement>("Save changes"));
+    await waitFor(() => expect(svc.puts).toHaveLength(1));
+    expect(svc.puts[0]).toMatchObject({ libraryId: "lib-b" });
   });
 
   it("a save names the library of the rules it was made from, not the route's, also while identity is pending (C2, C3; case 2)", async () => {
@@ -313,13 +372,14 @@ describe("a refusal because another library is open (C7; case 4)", () => {
   it("a refused enable drops the decision, shows the recheck and tells the route", async () => {
     const svc = serve();
     route.library = "lib-a";
-    const { box, save } = await open();
+    const { box, save, raw } = await open();
     stage(box);
     svc.open = "lib-b";
     fireEvent.click(save());
     expect(await screen.findByText("The rules could not be saved.")).toBeTruthy();
     expect(screen.getByText("Reload")).toBeTruthy();
     expect(box.checked).toBe(false);
+    expect(raw().value).toBe(base);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.body.textContent).not.toMatch(/Synthetic review|Synthetic approver/);
     expect(svc.puts).toHaveLength(1);
@@ -338,6 +398,37 @@ describe("a refusal because another library is open (C7; case 4)", () => {
     expect(svc.puts).toHaveLength(1);
     expect(svc.puts[0]).toMatchObject({ libraryId: "lib-a", pictureComments: { action: "carry" } });
     expect(route.refused).toHaveBeenCalledOnce();
+  });
+});
+
+describe("a closed library's refusal that names no other library (an older service, or a library closing during a save)", () => {
+  const closing = () => HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: closedText } }, { status: 409 });
+
+  it.each([true, false])("a refused save says the answer's sentence, keeps the edits and tells the route nothing (older service %s; R555 point 3)", async (older) => {
+    const svc = serve({ older });
+    route.library = "lib-a";
+    const { raw, save } = await open();
+    const draft = base + "# synthetic draft\n";
+    fireEvent.change(raw(), { target: { value: draft } });
+    svc.nextPuts.push(closing());
+    fireEvent.click(save());
+    expect((await screen.findByRole("alert")).textContent).toContain(closedText);
+    expect(screen.queryByText(/changed elsewhere/)).toBeNull();
+    expect(screen.queryByText("Reload")).toBeNull();
+    expect(raw().value).toBe(draft);
+    await settle();
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("a refused first read says the screen's own sentence and tells the route nothing (older service %s)", async (older) => {
+    const svc = serve({ older });
+    route.library = "lib-a";
+    svc.nextGets.push(closing());
+    render(settings());
+    expect(await screen.findByText("The rules could not be loaded.")).toBeTruthy();
+    expect(screen.queryByText(closedText)).toBeNull();
+    await settle();
+    expect(route.refused).not.toHaveBeenCalled();
   });
 });
 
