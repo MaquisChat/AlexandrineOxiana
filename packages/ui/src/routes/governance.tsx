@@ -208,7 +208,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
     };
   }, [api, stateSeq, firstReadMs, listTry]);
   // R605 I2: the list and the screen's own first reads are one page: one sentence and one "Try again" for them all.
-  const { page, sentence: pageSentence, screenSays, retryAll } = usePageHost({
+  const { page, sentence: pageSentence, screenSays, retryAll, tryAgainRef } = usePageHost({
     sentence: listError && listUnreachable ? listError : undefined,
     out: () => listOut.current,
     retry: () => {
@@ -354,7 +354,8 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
       )}
       {pageSentence !== undefined && (
         <div className="ao-screen">
-          <TryAgain focusTo={pickerRef} onPress={retryAll} />
+          {/* R641 C2: focus on the screen's "Try again" when this sentence took over comes here (`tryAgainRef`). */}
+          <TryAgain focusTo={pickerRef} onPress={retryAll} buttonRef={tryAgainRef} />
         </div>
       )}
       {unknown && (
