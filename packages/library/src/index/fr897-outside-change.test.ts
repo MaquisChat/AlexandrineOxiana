@@ -292,6 +292,17 @@ describe("FR-897: what a governed change vouches for", () => {
     expect(await isIndexStale(lib.root, tool.h.db, ring)).toBe(true);
   });
 
+  it("a change whose stamp write fails still returns; the failure is an index error and the index stays stale", async () => {
+    const app = await openAsTheApp();
+    // A change with no index write: the index's one call in it is the stamp's move.
+    const spy = vi.spyOn(app.h, "withLiveDb").mockRejectedValueOnce(new Error("disk"));
+    const made = await app.repo.createCollection(pid, "Box");
+    spy.mockRestore();
+    expect(made.name).toBe("Box");
+    expect(app.repo.indexErrors).toHaveLength(1);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
   // Guards: they pass on today's code; they fail on a repair that refuses too often.
   it("a change with no index write, then an ordinary edit, keeps the index current", async () => {
     const app = await openAsTheApp();
