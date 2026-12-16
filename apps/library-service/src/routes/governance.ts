@@ -166,7 +166,7 @@ function pictureCommentIntent(body: Obj) {
 }
 
 /**
- * The library a rules request was made for (R1084): the open one may since have become another library holding a copy
+ * The library a rules request was made for (R1088): the open one may since have become another library holding a copy
  * of the same project. Absent only when the key is not there at all; given, it must be one non-empty text, so that a
  * `null`, an empty or a repeated query value never passes as "no library named". Compared with the session the handler
  * goes on to use, taken in the same step, before anything of that library is read.
@@ -219,12 +219,14 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
   app.put("/projects/:id/governance", async (req) => {
     // No library (or a move): 503 as before. A save meant for another library is answered as such before this one's
     // own refusals (read-only, no such project, locked, input), which would describe a library it was not made for.
+    // A body that is not an object names no library, so it keeps today's order (read-only, no such project, body).
     state.assertNotMoving();
     const s = state.requireSession();
-    const b = bodyOf(req);
-    refuseOtherLibrary(s, b);
+    const raw: unknown = req.body;
+    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) refuseOtherLibrary(s, raw as Obj);
     state.requireWritable();
     const projectId = projectParam(ctx, req);
+    const b = bodyOf(req);
     const yaml = str(b, "yaml", 2 * GOVERNANCE_MAX_BYTES);
     const pictureComments = pictureCommentIntent(b);
     const lock = s.repo.lockStopOf(projectId);

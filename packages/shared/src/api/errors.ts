@@ -10,7 +10,7 @@
  * PAYLOAD_TOO_LARGE, 503 UNAVAILABLE while the service shuts down, and 500 INTERNAL; a route that
  * reads the open library also 503 LIBRARY_OFFLINE; a request that changes the library (and some reads) also 409
  * LIBRARY_CLOSED when the library it began with was closed before its change was made (R551 M5), as does a read or save
- * of a project's rules that names a library other than the open one (reason `other-library`, R1084); and a request
+ * of a project's rules that names a library other than the open one (reason `other-library`, R1088); and a request
  * other than GET, HEAD or OPTIONS also 503 MOVE_IN_PROGRESS while the library is being moved.
  */
 
@@ -57,7 +57,7 @@ export interface ServiceErrorBody {
 /**
  * R551 M5 (word for word): a change that reached the library after that library was closed (409 LIBRARY_CLOSED).
  * True whether or not another library is open by then. Also the answer to a read or save of a project's rules made for
- * a library other than the open one (reason `other-library`, R1084), and to some reads whose library closed under
+ * a library other than the open one (reason `other-library`, R1088), and to some reads whose library closed under
  * them. A request that finds no library open at all keeps 503 LIBRARY_OFFLINE "No library is open.".
  */
 export const LIBRARY_CLOSED_TEXT = "That library has been closed, so nothing was changed.";
