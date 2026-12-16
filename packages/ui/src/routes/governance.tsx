@@ -9,7 +9,7 @@ import { ApiClientError, STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, readWithin } from "../api/firstRead";
 import { backgroundApi, type BackgroundApi } from "../api/background";
 import { governanceApi, type GovernanceApi, type ProjectSummary } from "../api/governance";
-import { errorText, libraryApi, type LibraryState } from "../api/library";
+import { errorText, libraryApi, type CurrentLibrary, type LibraryState } from "../api/library";
 import { libraryFolderOf } from "../api/sourceWait";
 import { PageReads, usePageHost } from "../components/PageReads";
 import { TryAgain } from "../components/TryAgain";
@@ -29,12 +29,12 @@ export interface GovernanceRoute {
   render(
     api: GovernanceApi,
     projectId: string,
-    ctx: { libraryIdentityPending?: boolean; requireIdentifiedProjects?: () => void; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
+    ctx: { libraryIdentityPending?: boolean; requireIdentifiedProjects?: () => void; currentLibraryId?: () => string | null | undefined; libraryRefused?: () => void; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
   ): ReactNode;
 }
 
 export const governanceRoutes: GovernanceRoute[] = [
-  { path: PATHS.governance, label: "Governance", needsProject: true, render: (api, pid, ctx) => <GovernanceSettings key={pid} libraryIdentityPending={ctx.libraryIdentityPending} requireIdentifiedProjects={ctx.requireIdentifiedProjects} api={api} projectId={pid} readOnlyReason={ctx.readOnlyReason} encrypted={ctx.encrypted} background={ctx.background} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
+  { path: PATHS.governance, label: "Governance", needsProject: true, render: (api, pid, ctx) => <GovernanceSettings key={pid} libraryIdentityPending={ctx.libraryIdentityPending} requireIdentifiedProjects={ctx.requireIdentifiedProjects} currentLibraryId={ctx.currentLibraryId} libraryRefused={ctx.libraryRefused} api={api} projectId={pid} readOnlyReason={ctx.readOnlyReason} encrypted={ctx.encrypted} background={ctx.background} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.audit, label: "Audit log", needsProject: true, render: (api, pid, ctx) => <AuditLog key={pid} api={api} projectId={pid} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.fieldwork, label: "Fieldwork", needsProject: true, render: (api, pid, ctx) => <Fieldwork key={pid} api={api} projectId={pid} encrypted={ctx.encrypted} readOnly={ctx.readOnlyLibrary === true} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.moveLibrary, label: "Move library", needsProject: false, render: (api) => <MoveLibrary api={api} /> },
@@ -93,6 +93,16 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   const [libraryMode, setLibraryMode] = useState<string | undefined>();
   /** Set once an event has said the mode: the opening read's answer, if later, is then older. */
   const modeFromEvent = useRef(false);
+  /** The Governance form names the library of its rules reads through this, at the moment of each read. */
+  const currentLibraryId = useCallback(() => libraryId.current, []);
+  /** The read of the libraries in the air (the opening one or a recovery): a recovery never overlaps another. */
+  const librariesOut = useRef<Promise<unknown> | null>(null);
+  /** Moves whenever the stream, a recovery or leaving these pages changes the identity: an older recovery answer is dropped. */
+  const identityEpoch = useRef(0);
+  /** The recovery waiting or in the air, with the identity held when the refusal came. */
+  const recovery = useRef<{ held: string | null | undefined; epoch: number } | null>(null);
+  /** Aborted when the page leaves these pages: a recovery read in the air is given up. */
+  const leave = useRef<AbortController | null>(null);
   // R641 D1: a stream that is lost, or not opened within `streamOpenMs`, is opened again after a pause. On a reopened
   // stream the state it opens with counts as a change (one may have been missed meanwhile): the projects are read again.
   useEffect(() => {
@@ -123,9 +133,11 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
               opened = true;
               const wasClosed = libraryId.current === null;
               const firstIdentity = libraryId.current === undefined && !!state?.libraryId;
+              const before = libraryId.current;
               if (state?.open === false) libraryId.current = null;
               else if (typeof state?.libraryId === "string") libraryId.current = state.libraryId;
               else if (wasClosed && state?.open === true) libraryId.current = undefined;
+              if (libraryId.current !== before) identityEpoch.current++;
               if (typeof state?.mode === "string") {
                 modeFromEvent.current = true;
                 setLibraryMode(state.mode);
@@ -218,8 +230,16 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
       return;
     }
     let live = true;
+    const ac = new AbortController();
+    leave.current = ac;
     modeFromEvent.current = false;
-    libraryApi(client).libraries.list().then(
+    const read = libraryApi(client).libraries.list();
+    librariesOut.current = read;
+    const done = () => {
+      if (librariesOut.current === read) librariesOut.current = null;
+    };
+    read.then(done, done);
+    read.then(
       ({ current }) => {
         if (!live) return;
         if (libraryId.current === undefined && current?.libraryId) {
@@ -232,8 +252,62 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
     );
     return () => {
       live = false;
+      ac.abort();
+      recovery.current = null;
+      identityEpoch.current++;
     };
   }, [client, onGovernance]);
+
+  /**
+   * The service refused a rules read or save because another library is open (LIBRARY_CLOSED): one read of the libraries
+   * finds out which, and its answer is applied as a library.state event would be. Never two reads in the air, never a
+   * retry: a refusal while one is waiting or out is answered by it. An older service never refuses this way (R468 M1).
+   */
+  const libraryRefused = useCallback((): void => {
+    if (recovery.current) return;
+    const mine = { held: libraryId.current, epoch: identityEpoch.current };
+    recovery.current = mine;
+    const adopt = (current: CurrentLibrary | undefined) => {
+      if (!current) {
+        // No library open: as a closed library.
+        identityEpoch.current++;
+        libraryId.current = null;
+        setLibraryIdentityPending(true);
+        setProjects(null);
+        setStateSeq((n) => n + 1);
+        return;
+      }
+      if (current.libraryId === mine.held && mine.held === libraryId.current) return;
+      // Another library, or none was held: the path of a library change.
+      identityEpoch.current++;
+      libraryId.current = current.libraryId;
+      modeFromEvent.current = true;
+      setLibraryMode(current.mode);
+      setLibraryIdentityPending(true);
+      setProjects(null);
+      setStateSeq((n) => n + 1);
+    };
+    const run = () => {
+      if (recovery.current !== mine) return;
+      const signal = leave.current?.signal;
+      const read = readWithin((s) => libraryApi(client).libraries.list({ signal: s }), firstReadMs, signal);
+      librariesOut.current = read;
+      const done = () => {
+        if (librariesOut.current === read) librariesOut.current = null;
+        if (recovery.current === mine) recovery.current = null;
+      };
+      read.then(
+        ({ current }) => {
+          if (recovery.current === mine && identityEpoch.current === mine.epoch) adopt(current);
+          done();
+        },
+        done,
+      );
+    };
+    const out = librariesOut.current;
+    if (out) out.then(run, run);
+    else run();
+  }, [client, firstReadMs]);
 
   const list = projects ?? [];
   // The project named in the address when it is one of the library's. A name that is not selects
@@ -297,7 +371,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         </p>
       )}
       <PageReads value={page}>
-        {route ? route.needsProject && !projectId ? <p className="ao-screen">Choose a project first.</p> : route.render(api, projectId, { libraryIdentityPending, requireIdentifiedProjects, readOnlyReason, encrypted: project?.encrypted, readOnlyLibrary: libraryMode === "read-only", firstReadMs, background, projectLocked: isLocked(project) }) : null}
+        {route ? route.needsProject && !projectId ? <p className="ao-screen">Choose a project first.</p> : route.render(api, projectId, { libraryIdentityPending, requireIdentifiedProjects, currentLibraryId, libraryRefused, readOnlyReason, encrypted: project?.encrypted, readOnlyLibrary: libraryMode === "read-only", firstReadMs, background, projectLocked: isLocked(project) }) : null}
       </PageReads>
     </div>
   );
