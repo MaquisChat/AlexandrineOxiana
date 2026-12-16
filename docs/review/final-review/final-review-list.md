@@ -1224,7 +1224,7 @@ Reported 16 December 2026 UTC (found in the review of the FR-914, FR-915 and FR-
 
 ### FR-928 — A unit-test process on GitHub ran out of memory as a whole (CI #534)
 
-Reported 16 December 2026 UTC (R1097). On CI #534 a Vitest process ended with "Reached heap limit" at about 250 MB, from a worker thread with a memory cap. The likely source is `packages/library/src/capture/browser-capture-text.test.ts`, its 5 MB page of no-break spaces, and a page-text or strip worker. Such a worker should end alone with its own out-of-memory error (R847 (2)), not end the whole process. Inferred from the log; the file passed 16 of 16 here. Not repaired yet.
+Reported 16 December 2026 UTC (R1097). On CI #534 a Vitest process ended with "Reached heap limit" at about 250 MB, from a worker thread with a memory cap. The likely source is `packages/library/src/capture/browser-capture-text.test.ts`, its 5 MB page of no-break spaces, and a page-text or strip worker. Such a worker should end alone with its own out-of-memory error (R847 (2)), not end the whole process. Inferred from the log; the file passed 16 of 16 here. Not repaired yet. Seen again on CI #542 (R1099): a heap limit at about 271 MB, 5.4 s after the isolate started; being diagnosed.
 
 ### FR-929 — A WebKit browser test waited past its limit for the Capture screen once (CI #530)
 
@@ -1253,3 +1253,15 @@ Reported 16 December 2026 UTC (both reviewers of the FR-919 repair; already so b
 ### FR-935 — An opening read of the libraries that never settles leaves the rules page with no way out
 
 Reported 16 December 2026 UTC (both reviewers of the FR-919 repair; already so before it). The Governance route's first read of the libraries has no time limit. If it never settles, a recovery waiting behind it never runs, so after a refusal naming another library no "Try again" appears. Nothing is updated wrongly meanwhile.
+
+### FR-936 — After the package step falls back to another mirror, the browser installs in CI still use that mirror
+
+Reported 16 December 2026 UTC (CI #540, `wip/index-stamps` 2e89e423; every test file had passed). When `scripts/ci-apt-install.sh` switches the runner's apt sources to mirrors.edge.kernel.org, the switch stays for the rest of the job. The later `playwright install --with-deps` steps then install their system packages from that mirror with no fallback and no time limit. In #540 the mirror's index named three pango packages (1.52.1+ds-1ubuntu0.24.04.1, noble-security) that its pool did not hold: `404 Not Found`, and the job failed before the end-to-end tests. CI only; nothing in the app.
+
+### FR-937 — A click on the rules page made as the page opens can be lost
+
+Reported 16 December 2026 UTC (full verification r1099, `e2e/capture.spec.ts:203`, Chromium, under load; it passed 6 of 6 run alone). The test opened "Governance and records" and, as soon as "Capture methods" showed, ticked "Browser capture"; the "Record a reason" dialog never appeared, and the page sent nothing more. Once the route confirms which library is open, the page reads its project list and its rules a second time (the library check, R1088), and a person's action in that moment seems to be dropped. The mechanism is being diagnosed; whether a typed edit or a recorded reason can be lost the same way is part of it. Not repaired yet.
+
+### FR-938 — After a library move during a scheduled check, the check's outcome was missing once
+
+Reported 16 December 2026 UTC (CI #545, on a branch that changes only UI files). `apps/library-service/src/profile-checks-service.test.ts` ("a library move during a scheduled check (Ruling R837 (3))"): after the run had ended and the service was idle, the run was finished but the schedule's last outcome was not set. Either the test reads before a later write, or the outcome is sometimes not written after the move. Being diagnosed. Not repaired yet.

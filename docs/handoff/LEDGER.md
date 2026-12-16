@@ -5270,3 +5270,27 @@ Next ruling R1098. Next list number FR-930.
 **Listed:** FR-930 (from Capture), FR-931 (two more timing tests count other threads' time), FR-932 to FR-935 (from the "Try again" reviews; all already so before it).
 
 Next ruling R1099. Next list number FR-936.
+
+## R1099 — The four finished pieces are joined, verified alone and pushed; the verification and GitHub show three new faults, each being diagnosed (16 December 2026 UTC)
+
+**"Try again" (FR-919, FR-920), finished (`wip/rules-try-again-2`, `2c73bee3`).** Both reviewers' second looks approve the fix round (`915a40c7..8bc605ee`); no Critical or Important finding. Both found the same gap: no test covered a recovery that is replaced while it still waits for the read out (reviewer 1 planted 12 faults and caught 11; reviewer 2 planted 13 and caught 10; the survivors other than this one cannot be seen). The coordinator added that test (`2c73bee3`: two library changes reported while the first read of the libraries is out; one read follows the last library, never two out). With the replaced recovery made to read anyway it fails (4 reads, not 3); the file passes 26 of 26. A comment that said the route's dropping of the screen aborts its read was corrected.
+
+**Joined.** `held/ci-test-fixes` was fast-forwarded to `224f0217` and merged into all six held branches; `wip/capture-late-answers` into `held/fr903-capture-draft-per-library`, `wip/index-stamps` (`d67c072e`) into `held/fr897-outside-change-visible`, and `wip/rules-try-again-2` into `held/library-switch-check`. No conflicts.
+
+**Full verification r1099, alone** (base `e8beedbf`, the six held branches, integration head `9aa85534`):
+- passed: install, typecheck, the root unit run (585 files; 16,333 tests passed, 89 skipped), scripts, the non-root run (105), both UI lints and the UI build;
+- failed for the container only, as in r1095: WebKit is not installed (123 tests), and 7 Python tests need a model download or the OCR tool;
+- failed ONE Chromium test: `e2e/capture.spec.ts:203` (scenario 9's set-up). It clicks "Browser capture" on the rules page as soon as the form shows, and the "Record a reason" dialog never appeared. The service answered every request within milliseconds and then received nothing for two minutes. Run alone, the test passed 6 of 6. The fault came with the library check already on `held/library-switch-check` (the page reads its project list and rules a second time once the library is confirmed), not with today's changes. Listed as FR-937 and being diagnosed.
+
+**Pushed** without force and checked on the remote: `held/ci-test-fixes` `224f0217`, `held/p2-picture-comment-normalizer` `ec3b55c2`, `held/transcript-edit-after-destroy` `164f56ca`, `held/library-switch-check` `d929db29`, `held/fr896-job-rows-after-swap` `5a42ac33`, `held/fr903-capture-draft-per-library` `885d9ee1`, `held/fr897-outside-change-visible` `2ea0a0fc`. GitHub runs #546–#552 started.
+
+**GitHub, read:**
+- #538 (test fixes at `e5895114`) and #541 (Capture at `e60e0bfa`) passed.
+- #540 (index at `2e89e423`) passed every unit test, then failed installing the browser's system packages: the fallback package mirror lacked three files its index named (FR-936).
+- #542 (test fixes at `224f0217`) failed when a unit-test process ran out of memory, as #534 did (FR-928, now seen twice).
+- #545 (rules at `2c73bee3`, UI files only) failed one library-service test: after a library move during a scheduled check, the run was finished but the schedule had no last outcome (FR-938).
+- #539 and #543 were cancelled by later pushes.
+
+**Three diagnoses run in parallel,** each in its own worktree. Each finds the cause with evidence and writes one failing test, then stops before any product change for the coordinator's ruling: FR-937 (`wip/rules-recheck-keeps-edits` from `d929db29`), FR-938 (`wip/scheduled-outcome-race` from `224f0217`), FR-928 (`wip/worker-oom` from `224f0217`; whether a capped worker's out-of-memory can end the whole process, which in the app would be the library service).
+
+Next ruling R1100. Next list number FR-939.
