@@ -125,6 +125,12 @@ async function put(name: string, data: Buffer): Promise<string> {
 }
 const notesPdf = (title = TITLE) => buildPdf({ title, author: "Ana Souza", lines: [`${title}.`] });
 const reviewPath = (p: { folder: string }) => join(lib.root, p.folder, ...REVIEW_FILE.split("/"));
+/**
+ * `text` with every JSON string that is base64 of 16 characters or more (a sealed line's nonce and ciphertext) emptied.
+ * A word of a few letters turns up by chance in random base64 now and then (CI #560 found "Ana" in a ciphertext), so a
+ * short word is looked for here; a long one, which cannot turn up by chance, in the whole text.
+ */
+const withoutBase64 = (text: string) => text.replace(/"[A-Za-z0-9+/]{16,}={0,2}"/gu, '""');
 async function entries(p: { id: string; folder: string }): Promise<ReviewEntry[]> {
   const text = await readFile(reviewPath(p), "utf8").catch(() => "");
   const k = projectDataKey(repo, p.id);
@@ -608,7 +614,9 @@ describe("closing, audit and sealing (R247 c, R546, R566 6, R55)", () => {
     const r = await lookUpAgain(repo, http, p.id, e!.id, { by: "researcher", now: new Date(now) });
     expect(r).toMatchObject({ done: true, state: { state: "found" } });
     const raw = await readFile(reviewPath(p), "utf8");
-    for (const word of [TITLE, "Rivers and Memory", "lastTriedAt", "outcome", "openalex", "found", LOOK_UP_AGAIN_TEXT.found]) expect(raw).not.toContain(word);
+    for (const line of raw.trim().split("\n")) expect(Object.keys(JSON.parse(line) as object).sort()).toEqual(["alg", "ct", "keyId", "nonce", "v"]);
+    for (const word of [TITLE, "Rivers and Memory", "lastTriedAt", "outcome", "openalex", LOOK_UP_AGAIN_TEXT.found]) expect(raw).not.toContain(word);
+    expect(withoutBase64(raw)).not.toContain("found");
     const after = await entry(p, e!.id); // opened with the project's key
     expect(after.leftOut![0]).toMatchObject({ lastTriedAt: new Date(now).toISOString(), outcome: "found" });
     expect(after.candidates).toHaveLength(2);

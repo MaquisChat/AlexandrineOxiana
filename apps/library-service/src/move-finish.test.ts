@@ -5,12 +5,13 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { acquireLock, deviceDeps, openLibrary, type Deps } from "@ao/library";
 import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT, MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, MOVE_STOPPED_BEFORE_SWITCH_REASON, moveNotFinishedSplitText, moveNotFinishedText, moveStoppedBeforeSwitchText } from "@ao/shared";
+import { backupSeams } from "../../../packages/library/src/export/backup.js";
 import { moveSeams } from "../../../packages/library/src/move.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
 import { createService, type LibraryService, type ServiceOptions } from "./server.js";
@@ -77,6 +78,26 @@ async function hashes(root: string, skip: (rel: string) => boolean = () => false
 }
 const changedFiles = (a: Record<string, string>, b: Record<string, string>) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => a[k] !== b[k]).sort();
 
+/**
+ * What the move's plan counts of the library at `root` as it is now: its files, less those a move never copies (the
+ * lock, `.tmp`, the index's side files, the move's own marks); in Backups/, only the names in `backupsListed`.
+ */
+async function plannedNow(root: string, backupsListed: readonly string[]): Promise<{ fileCount: number; totalBytes: number }> {
+  const never = new Set([".lock", ".tmp", "library.sqlite-wal", "library.sqlite-shm", "library.sqlite-journal", ".move-journal.json", "MOVED.json"]);
+  let fileCount = 0;
+  let totalBytes = 0;
+  for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile()) continue;
+    const rel = relative(root, join(e.parentPath, e.name)).split(sep).join("/");
+    const top = rel.split("/")[0]!;
+    if (never.has(top) || /^Projects\/[^/]+\/MOVED\.json$/u.test(rel)) continue;
+    if (top === "Backups" && !backupsListed.includes(rel.slice("Backups/".length))) continue;
+    fileCount++;
+    totalBytes += (await stat(join(root, rel))).size;
+  }
+  return { fileCount, totalBytes };
+}
+
 /** A library with a plain project holding two sources (through the service); `dest` is where it is to go. */
 async function libraryWithSources(): Promise<{ path: string; pid: string; dest: string }> {
   const path = join(tmp, "Lib");
@@ -133,6 +154,9 @@ beforeEach(async () => {
 afterEach(async () => {
   moveSeams.crashAfter = undefined;
   moveSeams.fail = undefined;
+  moveSeams.beforeReaddir = undefined;
+  moveSeams.afterReaddir = undefined;
+  backupSeams.beforeCommit = undefined;
   await svc?.close();
   svc = undefined;
   await rm(tmp, { recursive: true, force: true });
@@ -674,6 +698,54 @@ describe("FR-068 (R607 a): a folder holding the copy of a move that stopped befo
     expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
     expect(svc!.state.session!.lib.root).toBe(c);
     expect(await total(pid)).toBe(3);
+  });
+
+  // FR-823 (1): C-1's first plan failed twice (404) on busy machines. The failed move hands the library back (activate),
+  // which starts the project's first backup; it is still writing in Backups/ when the plan walks the library. Here the
+  // backup's own temporary file goes between the walk's listing of Backups/ and its look at that file, every time.
+  it("FR-823 (1): C-1's plan, asked while the backup the failed move's end started is still writing, is answered: a temporary file of that backup removed between the walk's listing and its look is not 'could not be found'", async () => {
+    await start();
+    const { path, dest: b } = await libraryWithSources();
+    let reached!: () => void;
+    const atCommit = new Promise<void>((r) => (reached = r));
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    // The backup is held once its archive is complete under its temporary name (before it is named and committed).
+    backupSeams.beforeCommit = async () => {
+      reached();
+      await released;
+    };
+    try {
+      await failedBeforeMark(path, b);
+      await atCommit;
+      expect(svc!.state.workKinds()).toContain("backup");
+      const root = svc!.state.session!.lib.root;
+      const backups = join(root, "Backups");
+      const seen: Array<{ temp: string; goneBeforeLook: boolean }> = [];
+      let listed: readonly string[] = [];
+      moveSeams.afterReaddir = async (dir, names) => {
+        const temp = dir === backups ? names.find((n) => /\.zip\.tmp-[0-9a-f]+$/u.test(n)) : undefined;
+        if (!temp) return;
+        moveSeams.afterReaddir = undefined;
+        listed = [...names];
+        // The backup goes on to its end: it names its archive and removes the temporary name.
+        release();
+        await svc!.state.idle();
+        seen.push({ temp, goneBeforeLook: !existsSync(join(backups, temp)) });
+      };
+      const c = join(tmp, "Moved", "C");
+      const plan = await call({ method: "POST", url: "/libraries/move/plan", body: { dest: c } });
+      expect(seen.map((s) => s.goneBeforeLook)).toEqual([true]);
+      expect(plan.status, plan.body).toBe(200);
+      // Its counts: the files its walk saw that are still there (in Backups/, what its listing held, less the temporary file).
+      expect({ fileCount: plan.json.fileCount, totalBytes: plan.json.totalBytes }).toEqual(await plannedNow(root, listed));
+      // The move itself, after its stop, copies the library with the backup made meanwhile.
+      expect(lastLine(await move(c)).done).toBe(true);
+      expect(svc!.state.session!.lib.root).toBe(c);
+      expect((await readdir(join(c, "Backups"))).filter((n) => n.endsWith(".zip"))).toHaveLength(1);
+    } finally {
+      release();
+    }
   });
 
   it("R612 I-A: this computer's record of that move missing: the plan and the move are refused in the words that never advise deleting the folder", async () => {

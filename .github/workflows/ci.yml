@@ -90,16 +90,29 @@ jobs:
           grep -h "bulk import 10k" "$RUNNER_TEMP/scale.log" >> "$GITHUB_STEP_SUMMARY" || true
       - run: pnpm test:scripts
       - run: pnpm test:py
+      # The browsers' system packages come through scripts/ci-apt-install.sh (three tries, mirror fallback,
+      # time limit), not from `playwright install --with-deps`, whose own apt-get has neither (CI #540).
+      # The package list is Playwright's own for this runner; the script stops the step if it finds none.
       - name: Install the browser for the extension end-to-end tests
         if: matrix.python == '3.13'
-        run: pnpm --filter @ao/browser-extension exec playwright install --with-deps chromium
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          packages="$(node scripts/ci-browser-deps.mjs chromium apps/browser-extension)"
+          bash scripts/ci-apt-install.sh --no-install-recommends $packages
+          pnpm --filter @ao/browser-extension exec playwright install chromium
       - name: Browser extension end-to-end tests
         if: matrix.python == '3.13'
         run: pnpm e2e -- --extension-only --trace off
       # The app end to end (e2e/): the built UI, the real service and media worker, in Chromium and WebKit.
       - name: Install WebKit for the app end-to-end tests
         if: matrix.python == '3.13'
-        run: pnpm --filter @ao/e2e exec playwright install --with-deps webkit
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          packages="$(node scripts/ci-browser-deps.mjs webkit e2e)"
+          bash scripts/ci-apt-install.sh --no-install-recommends $packages
+          pnpm --filter @ao/e2e exec playwright install webkit
       - name: App end-to-end tests
         if: matrix.python == '3.13'
         run: pnpm e2e -- --app-only --trace off
