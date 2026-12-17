@@ -21,6 +21,7 @@
 import { captureBasis } from "@ao/core/blank";
 import { dateRuleZone, dayIn } from "@ao/core/dates";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import {
   AUTOMATION_TEXT,
@@ -259,6 +260,10 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     setCancelled((n) => n + 1);
   }, []);
   const rawId = useId();
+  /** "Reload", offered with the recheck: focus goes there when the recheck closes the person's dialog (R641 C2, R647). */
+  const reloadRef = useRef<HTMLButtonElement>(null);
+  /** Text typed in a list or legal-basis field and not yet committed goes back to the rules (it never moves to others). */
+  const resetFields = useCallback(() => setCancelled((n) => n + 1), []);
 
   /** R605 M3: one read at a time (a newer one replaces it), cancelled when the screen is left. */
   const reads = useLatestRead();
@@ -267,7 +272,14 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
    * It turns nothing off. When it ends, what the person has done since it left decides: nothing (no edit, reason, open
    * dialog or picture draft), and it is taken as a fresh read; something, and it keeps all of it when it answers the same
    * revision of the same library, else (other rules, another library's, or no answer) the recheck stands, with the dialog
-   * closed and the picture draft dropped, so nothing done on these rules is applied to or saved into others.
+   * closed and the picture draft dropped, so nothing done on these rules is applied to or saved into others. Either way,
+   * text typed in a list or legal-basis field and not yet left goes when it answers other rules. It changes the status
+   * only to set the recheck: "Saved." or the error of a save made while it was out stays.
+   *
+   * Its answer is judged and rendered in one step (`flushSync`): its controls stay on while it is out, so an input handled
+   * between the judgement and React's render of it would run on the handlers of the render before (the rules shown before,
+   * with the controls on), and its changes would be applied after the judgement's. Every other read turns the controls off
+   * while it is out, so an input handled before its answer is rendered reaches handlers that do nothing.
    */
   const load = useCallback(async (draftBase?: Revision, confirming = false) => {
     const outer = reads.begin();
@@ -275,10 +287,19 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     if (!confirming) setRefreshing(true);
     const acted = () =>
       !!draftBase && (person.current.text !== draftBase.yaml || person.current.reasons.length > 0 || person.current.pending !== null || person.current.picture !== null);
+    /** A dialog of the person's was closed by the recheck. */
+    let dialogClosed = false;
     /** A confirming read's end after the person acted: their dialog and picture draft go with the revision they were made on. */
     const dropDecisions = () => {
+      dialogClosed = person.current.pending !== null || (person.current.picture !== null && !person.current.picture.approval);
       if (person.current.pending) cancelReason();
       setPicture(null);
+    };
+    /** Judges the read's end and makes its changes; a confirming read's are rendered before anything else is handled. */
+    const end = (judge: () => void) => {
+      if (!confirming) return judge();
+      flushSync(judge);
+      if (dialogClosed) reloadRef.current?.focus();
     };
     try {
       // FR-756: a read that never settles is given up after `firstReadMs` (its request cancelled).
@@ -288,61 +309,68 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
         return api.getGovernance(projectId, libraryId ? { signal, libraryId } : { signal });
       }, firstReadMs, outer);
       if (!reads.settled(outer)) return;
-      setRefreshing(false);
-      setConfirmingRead(false);
-      const kept = confirming && acted();
-      if (confirming && !kept) draftBase = undefined;
-      if (draftBase && (g.sha256 !== draftBase.sha256 || g.yaml !== draftBase.yaml || g.libraryId !== draftBase.libraryId)) {
-        // Never rebase the user's edits onto a revision they haven't seen, or onto another library's rules with the same bytes.
-        if (kept) dropDecisions();
-        setStatus(recheck);
-        return;
-      }
-      setSaved(g);
-      setProjectZone(g.timeZone ?? null); // an answer without the field (an older service) counts as none set
-      if (!draftBase) {
-        setText(g.yaml);
-        setReasons([]);
-      }
-      setViolations(g.violations);
-      setReadability(readabilityOf(g));
-      if (!kept) {
-        setPicture(null);
-        setPending(null);
-      }
-      setStatus(null);
-      setLoadError(null);
+      end(() => {
+        setRefreshing(false);
+        setConfirmingRead(false);
+        const kept = confirming && acted();
+        // Not the revision the read was made for: other rules, or another library's with the same bytes.
+        const other = !!draftBase && (g.sha256 !== draftBase.sha256 || g.yaml !== draftBase.yaml || g.libraryId !== draftBase.libraryId);
+        if (confirming && other) resetFields();
+        const base = confirming && !kept ? undefined : draftBase;
+        if (base && other) {
+          // Never rebase the user's edits onto a revision they haven't seen, or onto another library's rules with the same bytes.
+          if (kept) dropDecisions();
+          setStatus(recheck);
+          return;
+        }
+        setSaved(g);
+        setProjectZone(g.timeZone ?? null); // an answer without the field (an older service) counts as none set
+        if (!base) {
+          setText(g.yaml);
+          setReasons([]);
+        }
+        setViolations(g.violations);
+        setReadability(readabilityOf(g));
+        if (!kept) {
+          setPicture(null);
+          setPending(null);
+        }
+        if (!confirming) setStatus(null);
+        setLoadError(null);
+      });
     } catch (err) {
       if (!reads.settled(outer)) return;
-      setRefreshing(false);
-      setConfirmingRead(false);
-      const kept = confirming && acted();
-      if (confirming && !kept) draftBase = undefined;
-      // Another library is open: the route finds out which. Its sentence speaks of a change nobody made, so a read says its own.
-      const closed = err instanceof ApiClientError && err.code === "LIBRARY_CLOSED";
-      const elsewhere = otherLibraryOpen(err);
-      if (elsewhere) {
-        const routeRead = refused.current?.();
-        // A refusal shown already offers no "Try again" once another library has answered (a reread keeping a draft), and
-        // says the screen's own sentence: a no-answer one is no longer the page's (FR-920).
-        setLoadAgain(false);
-        setLoadError((shown) => (shown === null ? null : loadFailed));
-        // FR-919: the page's "Try again" again once the route's read leaves the library as it was, if this read is still
-        // the screen's latest (a newer read, or leaving the screen, aborts `outer`). Never while that read is out. Never
-        // after it found another library or none: the promise then says false (and the route drops this screen until the
-        // projects are read again). `loadAgain` shows only on the error page, and each read that puts that page up sets
-        // it: after a draft's reread refused with no error page, it changes nothing.
-        void routeRead?.then((unchanged) => unchanged && !outer.aborted && setLoadAgain(true));
-      }
-      if (draftBase) {
-        if (kept) dropDecisions();
-        setStatus(recheck);
-        return;
-      }
-      setLoadError(closed ? loadFailed : err instanceof Error ? err.message : loadFailed);
-      setLoadAgain(isUnreachable(err) || (closed && !elsewhere));
+      end(() => {
+        setRefreshing(false);
+        setConfirmingRead(false);
+        const kept = confirming && acted();
+        const base = confirming && !kept ? undefined : draftBase;
+        // Another library is open: the route finds out which. Its sentence speaks of a change nobody made, so a read says its own.
+        const closed = err instanceof ApiClientError && err.code === "LIBRARY_CLOSED";
+        const elsewhere = otherLibraryOpen(err);
+        if (elsewhere) {
+          const routeRead = refused.current?.();
+          // A refusal shown already offers no "Try again" once another library has answered (a reread keeping a draft), and
+          // says the screen's own sentence: a no-answer one is no longer the page's (FR-920).
+          setLoadAgain(false);
+          setLoadError((shown) => (shown === null ? null : loadFailed));
+          // FR-919: the page's "Try again" again once the route's read leaves the library as it was, if this read is still
+          // the screen's latest (a newer read, or leaving the screen, aborts `outer`). Never while that read is out. Never
+          // after it found another library or none: the promise then says false (and the route drops this screen until the
+          // projects are read again). `loadAgain` shows only on the error page, and each read that puts that page up sets
+          // it: after a draft's reread refused with no error page, it changes nothing.
+          void routeRead?.then((unchanged) => unchanged && !outer.aborted && setLoadAgain(true));
+        }
+        if (base) {
+          if (kept) dropDecisions();
+          setStatus(recheck);
+          return;
+        }
+        setLoadError(closed ? loadFailed : err instanceof Error ? err.message : loadFailed);
+        setLoadAgain(isUnreachable(err) || (closed && !elsewhere));
+      });
     }
-  }, [api, projectId, setText, firstReadMs, reads, libraryNow, cancelReason]);
+  }, [api, projectId, setText, firstReadMs, reads, libraryNow, cancelReason, resetFields]);
 
   useEffect(() => {
     void load();
@@ -828,7 +856,16 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
         <div role="alert" className="ao-warning">
           {status.message}{" "}
           {status.kind === "conflict" || status.kind === "recheck" ? (
-            <button type="button" disabled={refreshing || busy} onClick={() => void load()}>
+            <button
+              ref={reloadRef}
+              type="button"
+              disabled={refreshing || busy}
+              onClick={() => {
+                // Nothing typed and not yet committed on the rules before stays for the rules read again.
+                resetFields();
+                void load();
+              }}
+            >
               Reload
             </button>
           ) : null}
@@ -1434,9 +1471,10 @@ function FindAcquireWays({
 function CommitInput({ label, hint, value, onCommit, disabled, reset }: { label: string; hint: string; value: string; onCommit: (v: string) => void; disabled?: boolean; reset: number }) {
   const id = useId();
   const [draft, setDraft] = useState(value);
-  // `reset` (the count of cancelled reason dialogs): the draft goes back to the rules in place, not
-  // by a remount, so focus stays on the field (R468).
-  useEffect(() => setDraft(value), [value, reset]);
+  // `reset` (the count of cancelled reason dialogs, and of resets when other rules are shown): the draft goes back to the
+  // rules in place, not by a remount, so focus stays on the field (R468). In the commit that changed them (a layout
+  // effect), so a field left just after it never commits the text typed on the rules before (FR-937).
+  useLayoutEffect(() => setDraft(value), [value, reset]);
   const commit = () => {
     const next = draft.trim();
     if (next !== value.trim()) onCommit(next);
@@ -1489,15 +1527,16 @@ function TextField({ label, value, onChange, disabled, type = "text" }: { label:
 
 /**
  * A comma-separated list, committed when the field loses focus or on Enter. `reset` is the count of
- * cancelled reason dialogs: when it changes the draft goes back to the rules as they are, so a list
- * whose loosening was not recorded is not left showing it (FR-390). The field is not remounted for
- * this, so focus stays where it was (R468).
+ * cancelled reason dialogs (and of resets when other rules are shown, FR-937): when it changes the draft goes back to the
+ * rules as they are, so a list whose loosening was not recorded is not left showing it (FR-390). The field is not
+ * remounted for this, so focus stays where it was (R468); the draft goes back in the commit that changed it (a layout
+ * effect), as in `CommitInput`.
  */
 function ListInput({ label, value, onCommit, disabled, reset }: { label: string; value: string[]; onCommit: (v: string[]) => void; disabled?: boolean; reset: number }) {
   const id = useId();
   const joined = value.join(", ");
   const [draft, setDraft] = useState(joined);
-  useEffect(() => setDraft(joined), [joined, reset]);
+  useLayoutEffect(() => setDraft(joined), [joined, reset]);
   const commit = () => {
     const next = draft
       .split(",")
