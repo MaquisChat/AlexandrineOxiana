@@ -4,11 +4,12 @@
  * executable script and no secret.
  */
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { parse } from "parse5";
+import { parse, serialize } from "parse5";
 import { describe, expect, it, onTestFinished } from "vitest";
 import {
   KEY_PREFIXES as CORE_KEY_PREFIXES,
@@ -19,7 +20,7 @@ import {
   secretName as coreSecretName,
 } from "@ao/core";
 import { BROWSER_CAPTURE_LIMITS, stripHtmlSnapshot } from "./browser-capture.js";
-import { KEY_PREFIXES, ORDINARY_WORDS, SECRET_WORDS, SIGNED_LINK_NAMES, TOKEN_PREFIXES, cleanUrl, secretName, stripHtml } from "./html-strip.mjs";
+import { KEY_PREFIXES, ORDINARY_WORDS, SECRET_WORDS, SIGNED_LINK_NAMES, SnapshotRefused, TOKEN_PREFIXES, cleanUrl, secretName, stripHtml } from "./html-strip.mjs";
 
 const S = "SECRETX";
 const BYPASSES: Array<[string, string]> = [
@@ -595,4 +596,349 @@ describe("FR-836: lone surrogates in a page are replaced by U+FFFD before it is 
       `<!DOCTYPE html><html><head>${CSP_META}<title>Smile \u{1F600}</title></head><body><p title="\u{1F44D} ok">Hello \u{1F600} world \u{1F30D}</p></body></html>`,
     );
   });
+});
+
+// ------------------------------------------------------------------------------------------
+// FR-948: a short page must never make the HTML strip end the whole library service (R847 (2), R104 I2). Node gives a
+// worker at its heap cap only about 16 MB more while it stops it; one allocation that does not fit ends the whole
+// process (SIGABRT). The reviewer's page (about 65,000 characters): 20 <b> with a 1,440-character title each, which the
+// parser reopens, titles and all, in each of 9,000 paragraphs; the pre-scan counted the copies as elements but not
+// their attributes, so the page passed it, the first round wrote about 263 million characters and the second round's
+// parse of them ended the process, at 256 MB and at 512 MB. (1) The pre-scan counts the attributes and attribute bytes
+// of every copy the parser makes of a formatting element (reconstruction, the adoption agency's clones, and the clone
+// eight rounds of the adoption agency leave open). (2) Before each round's serialize, the size the round's output would
+// have is measured from the tree; a round over the bound is not written, and the strip fails as one that ran out of
+// memory does (its screenshot kept, today's sentence).
+
+/** 20 different titles of 1,440 CJK characters each (the reviewer's page). */
+const TITLES = Array.from({ length: 20 }, (_, k) => String.fromCharCode(0x4e00 + k).repeat(1_440));
+/** The reviewer's page: the 20 titled <b> in a first paragraph, then 9,000 paragraphs whose text reopens all 20. */
+const reviewerPage = () => `<p>${TITLES.map((t) => `<b title="${t}">`).join("")}${"<p>x".repeat(9_000)}`;
+/**
+ * The same 20 titles made active another way: each <b> ended by its own end tag over nine <div>, so that the adoption
+ * agency's eight rounds leave its last clone open above the eighth; all inside a <div> whose end closes them; then the
+ * 9,000 paragraphs reopen all 20 in each.
+ */
+const adoptionPage = () =>
+  `<div>${TITLES.map((t) => `<b title="${t}">${"<div>".repeat(9)}</b>${"</div>".repeat(9)}`).join("")}</div>${"<p>x".repeat(9_000)}`;
+/**
+ * The 5 MB page of U+00A0 of browser-capture-text.test.ts (stored as about 31.5 million characters, each U+00A0 written
+ * as "&nbsp;") with one CJK character: within every pre-scan count, and as stored it needs two bytes a character.
+ */
+const wideNbspPage = () => `<html><body><p>Nbspwordqn \u6f22</p><p>${"\u00a0".repeat(5 * 1024 * 1024 - 100)}</p></body></html>`;
+
+/** What parse5 builds for `html`: elements (html, head and body included), the deepest one, attributes and their bytes. */
+const builtCounts = (html: string) => {
+  let depth = 0;
+  let elements = 0;
+  let attributes = 0;
+  let attributeBytes = 0;
+  const stack: Array<[any, number]> = [[parse(html), 0]];
+  while (stack.length) {
+    const [n, d] = stack.pop()!;
+    if (n.tagName) {
+      elements++;
+      depth = Math.max(depth, d + 1);
+      attributes += n.attrs.length;
+      for (const a of n.attrs) attributeBytes += a.name.length + a.value.length;
+    }
+    for (const c of n.childNodes ?? []) stack.push([c, n.tagName ? d + 1 : d]);
+  }
+  return { depth, elements, attributes, attributeBytes };
+};
+
+describe("FR-948 (1): the pre-scan counts every copy the parser makes of a formatting element, with its attributes", () => {
+  it("reconstruction: a <b> and an <i> closed by the next paragraph are reopened, attributes and all, in each paragraph after", async () => {
+    const { prescanCounts } = await import("./html-strip.mjs");
+    const page = `<p><b title="T1"><i class="c">x<p>y<p>z`;
+    // Three copies of each: title (5) + "T1" (2), class (5) + "c" (1).
+    expect(builtCounts(page)).toMatchObject({ elements: 12, attributes: 6, attributeBytes: 39 });
+    expect(prescanCounts(page)).toMatchObject({ attributes: 6, attributeBytes: 39 });
+  });
+
+  it("the adoption agency: the formatting element's clone carries its attributes", async () => {
+    const { prescanCounts } = await import("./html-strip.mjs");
+    const page = `<b title="T"><div>x</b>y`;
+    expect(builtCounts(page)).toMatchObject({ elements: 6, attributes: 2, attributeBytes: 12 });
+    expect(prescanCounts(page)).toMatchObject({ attributes: 2, attributeBytes: 12 });
+  });
+
+  it("a <nobr> while another is open: the parser reopens the closed <b> before its adoption agency, and again after", async () => {
+    const { prescanCounts } = await import("./html-strip.mjs");
+    const page = `<nobr><div><b title="T"></div><nobr>`;
+    // The first <nobr>, the <div>, the <b> and its two copies, the second <nobr>.
+    expect(builtCounts(page)).toMatchObject({ elements: 9, attributes: 3, attributeBytes: 18 });
+    const c = prescanCounts(page);
+    expect(c).toMatchObject({ attributes: 3, attributeBytes: 18 });
+    expect(c.elements).toBeGreaterThanOrEqual(9);
+  });
+
+  it("eight rounds of the adoption agency leave the formatting element's last clone open; closed with its block, it is reopened in each paragraph after", async () => {
+    const { prescanCounts } = await import("./html-strip.mjs");
+    const page = `<b title="T">${"<div>".repeat(9)}</b>${"</div>".repeat(9)}${"<p>x".repeat(10)}`;
+    const built = builtCounts(page);
+    // The <b>, its 8 clones and 10 copies; 9 <div>, 10 <p>.
+    expect(built).toMatchObject({ elements: 41, attributes: 19, attributeBytes: 114 });
+    const c = prescanCounts(page);
+    expect(c).toMatchObject({ attributes: 19, attributeBytes: 114 });
+    expect(c.elements).toBeGreaterThanOrEqual(built.elements);
+    expect(c.maxDepth).toBeGreaterThanOrEqual(built.depth);
+  });
+
+  it("the reviewer's page, and the same titles made active by the adoption agency, are refused for their attribute bytes", async () => {
+    const { prescan } = await import("./html-strip.mjs");
+    expect(reviewerPage().length).toBeGreaterThan(64_000);
+    expect(reviewerPage().length).toBeLessThan(66_000);
+    expect(prescan(reviewerPage())).toBe("too many attribute bytes");
+    expect(prescan(adoptionPage())).toBe("too many attribute bytes");
+  });
+
+  it("never below what parse5 builds, attributes and their bytes included: 400 random units with attributes on formatting elements, repeated 40 times", async () => {
+    const { prescanCounts } = await import("./html-strip.mjs");
+    const FMT = "a b big code em font i nobr s small strike strong tt u".split(" ");
+    const REST = "div p span table tbody tr td th li ul ol dd dt form button select option caption object marquee applet h1 h2 pre br img input col colgroup x".split(" ");
+    let seed = 20261217;
+    const rnd = (n: number) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return seed % n;
+    };
+    // Values often alike, so that the list's limit of three alike (Noah's Ark) is met too.
+    const attrs = () => (rnd(2) ? "" : ` t="${"v".repeat(rnd(30))}${rnd(4)}"`) + (rnd(4) ? "" : ` u=${rnd(3)}`);
+    const unit = () => {
+      let s = "";
+      for (let k = 3 + rnd(25); k > 0; k--) {
+        const r = rnd(100);
+        if (r < 30) s += `<${FMT[rnd(FMT.length)]}${attrs()}>`;
+        else if (r < 50) s += `</${FMT[rnd(FMT.length)]}>`;
+        else if (r < 68) s += `<${REST[rnd(REST.length)]}>`;
+        else if (r < 80) s += `</${REST[rnd(REST.length)]}>`;
+        else if (r < 83) s += "<div>".repeat(9); // enough furthest blocks for all eight rounds of the adoption agency
+        else s += "x";
+      }
+      return s;
+    };
+    let compared = 0;
+    for (let k = 0; k < 400; k++) {
+      const page = unit().repeat(40);
+      let c: { maxDepth: number; elements: number; attributes: number; attributeBytes: number };
+      try {
+        c = prescanCounts(page);
+      } catch (err) {
+        if ((err as Error).constructor.name === "PrescanRefused") continue;
+        throw err;
+      }
+      compared++;
+      const real = builtCounts(page);
+      const at = page.slice(0, 300);
+      expect(c.attributes, at).toBeGreaterThanOrEqual(real.attributes);
+      expect(c.attributeBytes, at).toBeGreaterThanOrEqual(real.attributeBytes);
+      expect(c.elements, at).toBeGreaterThanOrEqual(real.elements);
+      expect(c.maxDepth, at).toBeGreaterThanOrEqual(real.depth);
+    }
+    expect(compared).toBeGreaterThan(300);
+  }, 60_000);
+
+  it("pin: the saved-page fixtures are accepted by the pre-scan and stored", async () => {
+    const { prescan } = await import("./html-strip.mjs");
+    const root = fileURLToPath(new URL("../../../../tests/fixtures/pages/", import.meta.url));
+    const files = (await readdir(root, { recursive: true })).filter((f) => f.endsWith(".html"));
+    expect(files.length).toBeGreaterThanOrEqual(9);
+    for (const f of files) {
+      const page = await readFile(join(root, f), "utf8");
+      expect(prescan(page), f).toBeNull();
+      expect(stripHtml(page).startsWith("<"), f).toBe(true);
+    }
+  });
+});
+
+describe("FR-948 (2): the size of a round's output is measured from the tree before it is written", () => {
+  /** Pages whose serialisation exercises every rule of parse5's serializer: escapes in text and attributes, raw text, void and foreign elements, namespaced attributes, a template, a comment, a doctype. */
+  const SIZE_PAGES = [
+    `<!DOCTYPE html><html lang="en"><head><title>a &amp; b &lt;c&gt;</title><style>p>a{content:"&amp;\u00a0"}</style></head>` +
+      `<body><p title='say "hi" &amp; &nbsp;x' data-v="&lt;&gt;">1 &lt; 2 &gt; 0 &amp; \u00a0 caf\u00e9</p>` +
+      `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><a xlink:href="#x" xml:lang="en"><text>t &amp; u</text></a></svg>` +
+      `<br><img alt="&quot;x&quot;"><input value="\u00a0"><textarea>&lt;b&gt; &amp;</textarea><xmp><b>&amp;</xmp><math><mi>x&lt;</mi></math>` +
+      `<template><b title="&amp;">x</b></template><noscript><b>n&amp;</b></noscript><!-- c &amp; --><table><td>t</table></body></html>`,
+    `<!doctype><p>\u6f22\u5b57 &amp; \u00a0</p><plaintext><b>&amp; \u00a0`,
+    `<p title="\u{1F600}">${"x".repeat(100)}</p>`,
+  ];
+
+  it("the measure is parse5's serialisation's length, and tells when a character needs two bytes (one above U+00FF)", async () => {
+    const { serializedSize } = await import("./html-strip.mjs");
+    const root = fileURLToPath(new URL("../../../../tests/fixtures/pages/", import.meta.url));
+    const fixtures = (await readdir(root, { recursive: true })).filter((f) => f.endsWith(".html"));
+    const pages = [...SIZE_PAGES, ...(await Promise.all(fixtures.map((f) => readFile(join(root, f), "utf8"))))];
+    for (const page of pages) {
+      const doc = parse(page);
+      const out = serialize(doc);
+      const wide = /[^\u0000-\u00ff]/u.test(out);
+      expect(serializedSize(doc), page.slice(0, 80)).toEqual({ chars: out.length, wide, bytes: out.length * (wide ? 2 : 1) });
+    }
+  });
+
+  it("the measure stops once past its limit: the reviewer's page's tree (about 263 million characters as written) is measured past 64 MB without being walked to its end", async () => {
+    const { serializedSize } = await import("./html-strip.mjs");
+    const doc = parse(reviewerPage());
+    const stop = 64 * 1024 * 1024;
+    const r = serializedSize(doc, stop);
+    expect(r.wide).toBe(true);
+    expect(r.bytes).toBeGreaterThan(stop);
+    expect(r.chars).toBeLessThan(40_000_000);
+  });
+
+  it("a page within every pre-scan count whose stored form would need about 63 MB (the 5 MB page of U+00A0 with one CJK character) is not written: the strip fails plainly, not as a refusal with a reason; without the CJK character (about 31.5 MB) it is stored as before", async () => {
+    const { prescan, ROUND_OUTPUT_MAX_BYTES } = await import("./html-strip.mjs");
+    const wide = wideNbspPage();
+    expect(prescan(wide)).toBeNull();
+    let caught: unknown = "stored";
+    try {
+      stripHtml(wide);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(SnapshotRefused);
+    // The page of browser-capture-text.test.ts as it is: one byte a character.
+    const narrow = wide.replace(" \u6f22", "");
+    expect(/[^\u0000-\u00ff]/u.test(narrow)).toBe(false);
+    const out = stripHtml(narrow);
+    expect(out).toContain("Nbspwordqn");
+    expect(out.length).toBeGreaterThan(31_000_000);
+    // The bound lies between the two: the stored page in one byte a character, under it; in two, over it.
+    expect(out.length).toBeLessThan(ROUND_OUTPUT_MAX_BYTES);
+    expect(2 * out.length).toBeGreaterThan(ROUND_OUTPUT_MAX_BYTES);
+  }, 180_000);
+});
+
+/** NODE_OPTIONS without its process-wide heap setting, which would override the worker caps under test; every other option kept. */
+const withoutHeapOption = (o: string | undefined) => (o ?? "").replace(/(^|\s)--max[-_]old[-_]space[-_]size(=|\s+)\S+/g, "").trim();
+const BROWSER_CAPTURE_TS = new URL("./browser-capture.ts", import.meta.url).href;
+const RESOURCES_TS = new URL("../resources.ts", import.meta.url).href;
+/** tsx's API (its "./esm/api" export), which registers tsx for the thread that calls it only. */
+const TSX_API = pathToFileURL(join(dirname(createRequire(import.meta.url).resolve("tsx/package.json")), "dist", "esm", "api", "index.mjs")).href;
+
+interface ChildRun<T> {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  /** The first line of a fatal error of V8, when the child printed one. */
+  fatal: string | null;
+  /** What the child printed on its line "AO_CHILD <json>". */
+  result: T | undefined;
+}
+
+/**
+ * Runs `source` (an ES module) in a child process, as page-text.test.ts does for FR-928: with
+ * `--max-old-space-size=<heapMb>`, as the desktop shell starts the service (src-tauri/src/service.rs), or with no heap
+ * setting at all (each worker then has its own cap, 256 MB for the strip). A fatal error of V8 then fails the test
+ * instead of ending the test runner. tsx loads the child's TypeScript on its main thread only; the strip's worker is
+ * plain JavaScript, loaded as the service loads it.
+ */
+async function inChild<T>(source: string, heapMb?: number): Promise<ChildRun<T>> {
+  const dir = await mkdtemp(join(tmpdir(), "ao-strip-guard-child-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const script = join(dir, "child.mjs");
+  await writeFile(script, source);
+  const boot = join(dir, "boot.mjs");
+  await writeFile(boot, `import { register } from ${JSON.stringify(TSX_API)};\nregister();\nawait import(${JSON.stringify(pathToFileURL(script).href)});\n`);
+  const child = spawn(process.execPath, [...(heapMb ? [`--max-old-space-size=${heapMb}`] : []), boot], {
+    cwd: fileURLToPath(new URL("../..", import.meta.url)),
+    env: { ...process.env, NODE_OPTIONS: withoutHeapOption(process.env.NODE_OPTIONS) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  onTestFinished(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (d: Buffer) => (stdout += d.toString()));
+  child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+  const [code, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) => child.once("close", (c, s) => resolve([c, s])));
+  const line = stdout.split("\n").find((l) => l.startsWith("AO_CHILD "));
+  return { code, signal, fatal: /FATAL ERROR[^\n]*/.exec(stderr)?.[0] ?? null, result: line ? (JSON.parse(line.slice("AO_CHILD ".length)) as T) : undefined };
+}
+
+const HEAPS = [
+  ["the app's 512 MB setting", 512],
+  ["the worker's own 256 MB cap (no process-wide heap setting)", undefined],
+] as const;
+const REFUSED_FOR_ATTRIBUTE_BYTES = "The page's HTML was not kept (too many attribute bytes); its screenshot was.";
+const NOT_PROCESSED = "The page's HTML could not be processed, so only its screenshot was kept.";
+const CHILD_PAGES = [
+  ["the reviewer's page", reviewerPage, REFUSED_FOR_ATTRIBUTE_BYTES],
+  ["the reviewer's titles made active by the adoption agency", adoptionPage, REFUSED_FOR_ATTRIBUTE_BYTES],
+  ["the 5 MB page of U+00A0 with one CJK character", wideNbspPage, NOT_PROCESSED],
+] as const;
+
+describe("FR-948: through the real worker, in a child process, under the app's heap setting and the worker's own cap", () => {
+  type Run = { first: unknown; again: string; started: number; execArgv: string[]; nodeOptions: string };
+
+  it.each(CHILD_PAGES.flatMap(([name, page, sentence]) => HEAPS.map(([heap, mb]) => [name, heap, page, sentence, mb] as const)))(
+    "%s, under %s: the process goes on, the capture gets its sentence (screenshot kept), and the next page is stripped",
+    async (_name, _heap, page, sentence, heapMb) => {
+      const dir = await mkdtemp(join(tmpdir(), "ao-strip-guard-page-"));
+      onTestFinished(() => rm(dir, { recursive: true, force: true }));
+      const file = join(dir, "page.html");
+      await writeFile(file, page());
+      const { code, signal, fatal, result } = await inChild<Run>(
+        `import { readFile } from "node:fs/promises";
+import { htmlStripStats, htmlStripTuning, stripHtmlSnapshot } from ${JSON.stringify(BROWSER_CAPTURE_TS)};
+const page = await readFile(${JSON.stringify(file)}, "utf8");
+// A generous time limit, so that only memory could end the strip.
+htmlStripTuning.timeoutMs = 120_000;
+let first;
+try {
+  await stripHtmlSnapshot(page);
+  first = "stored";
+} catch (e) {
+  first = { name: e.name, message: e.message };
+}
+const again = await stripHtmlSnapshot("<html><body><p>Hello again</p></body></html>");
+console.log("AO_CHILD " + JSON.stringify({ first, again, started: htmlStripStats().started, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" }));
+`,
+        heapMb,
+      );
+      // The process went on: no fatal error of V8 ended it with its worker.
+      expect({ code, signal, fatal }).toEqual({ code: 0, signal: null, fatal: null });
+      const r = result!;
+      expect(r.nodeOptions).not.toMatch(/max[-_]old[-_]space[-_]size/);
+      expect(r.execArgv.filter((a) => /max[-_]old[-_]space[-_]size/.test(a))).toEqual(heapMb ? [`--max-old-space-size=${heapMb}`] : []);
+      expect(r.first).toEqual({ name: "HtmlSnapshotRefusedError", message: sentence });
+      expect(r.again).toContain("Hello again");
+      expect(r.started).toBe(2);
+    },
+    240_000,
+  );
+
+  it.each(HEAPS)("pin: a strip that grows 8 MB at a time ends only its worker under %s, with the capture's existing sentence; the process strips again", async (_heap, heapMb) => {
+    const dir = await mkdtemp(join(tmpdir(), "ao-strip-guard-steps-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    // A worker that allocates 8 MB at a time without end, in place of the real one: only its memory cap can end it.
+    const runaway = join(dir, "runaway-worker.mjs");
+    await writeFile(runaway, "const kept = [];\nfor (;;) kept.push(new Array(1 << 20).fill(1.5));\n");
+    const { code, signal, fatal, result } = await inChild<Run>(
+      `import { htmlStripStats, htmlStripTuning, stripHtmlSnapshot } from ${JSON.stringify(BROWSER_CAPTURE_TS)};
+import { sourceResolver, useResolverForTests } from ${JSON.stringify(RESOURCES_TS)};
+// A generous time limit, so that the memory cap, not the clock, ends the strip.
+htmlStripTuning.timeoutMs = 90_000;
+useResolverForTests({ ...sourceResolver(), htmlStripWorkerUrl: () => new URL(${JSON.stringify(pathToFileURL(runaway).href)}) });
+let first;
+try {
+  await stripHtmlSnapshot("<p>grows</p>");
+  first = "stored";
+} catch (e) {
+  first = { name: e.name, message: e.message };
+}
+useResolverForTests(undefined);
+const again = await stripHtmlSnapshot("<html><body><p>Hello again</p></body></html>");
+console.log("AO_CHILD " + JSON.stringify({ first, again, started: htmlStripStats().started, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" }));
+`,
+      heapMb,
+    );
+    expect({ code, signal, fatal }).toEqual({ code: 0, signal: null, fatal: null });
+    const r = result!;
+    expect(r.execArgv.filter((a) => /max[-_]old[-_]space[-_]size/.test(a))).toEqual(heapMb ? [`--max-old-space-size=${heapMb}`] : []);
+    expect(r.first).toEqual({ name: "HtmlSnapshotRefusedError", message: NOT_PROCESSED });
+    expect(r.again).toContain("Hello again");
+    expect(r.started).toBe(2);
+  }, 150_000);
 });
