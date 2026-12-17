@@ -121,6 +121,12 @@ async function walk(dir: string, base = ""): Promise<string[]> {
   }
   return out;
 }
+/**
+ * `text` with every JSON string that is base64 of 16 characters or more (a sealed line's nonce and ciphertext, a key
+ * file's salt, nonce and wrapped key) emptied. A word of a few letters turns up by chance in random base64 now and then
+ * (CI #560 found "Ana" in a ciphertext), so a short word is looked for here.
+ */
+const withoutBase64 = (text: string) => text.replace(/"[A-Za-z0-9+/]{16,}={0,2}"/gu, '""');
 
 async function auditEvents(projectDir: string): Promise<AuditEvent[]> {
   const dir = join(projectDir, "audit");
@@ -385,7 +391,7 @@ describe("encrypted project", () => {
     for (const n of names) {
       const p = join(lib.root, "Projects", n);
       if ((await stat(p)).isDirectory() || n.endsWith(".enc")) continue;
-      expect((await readFile(p, "utf8")).toLowerCase(), n).not.toContain("maria");
+      expect(withoutBase64(await readFile(p, "utf8")).toLowerCase(), n).not.toContain("maria");
     }
     // The pseudonym map is encrypted and maps the handle to the participant code.
     const map = JSON.parse((await decrypt(join(dir, "keys/pseudonyms.json.enc"))).toString("utf8"));
