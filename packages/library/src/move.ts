@@ -249,6 +249,10 @@ export const moveSeams: {
   fail?: { at: "journal"; after: SwitchStep } | { at: "mark-complete" } | { at: "unlink" } | { at: "split-mark"; afterFolders: number } | { at: "mark-old"; code: string } | { at: "moved-away-record" };
   /** deleteOldCopy of a split (FR-799): the process dies (once) before removing a moved backup, when `afterBackups` are removed. */
   crashInDelete?: { afterBackups: number };
+  /** The walk of a library (FR-823): runs before each folder is listed, the walk's top included. */
+  beforeReaddir?: (dir: string) => Promise<void>;
+  /** The walk of a library (FR-823): runs after each folder is listed, before any of its entries is looked at. */
+  afterReaddir?: (dir: string, names: readonly string[]) => Promise<void>;
 } = {};
 /** Throws the seam's simulated "no space left" once, when it names `at` (and `after`: the step, or how many moved folders a split has marked). */
 function failSeam(at: "journal" | "mark-complete" | "unlink" | "split-mark" | "moved-away-record", after?: SwitchStep | number): void {
@@ -271,7 +275,9 @@ const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 async function walk(root: string, skip: (rel: string) => boolean): Promise<Walked> {
   const out: Walked = { files: [], dirs: [], odd: [] };
   const visit = async (dir: string, base: string): Promise<void> => {
+    if (moveSeams.beforeReaddir) await moveSeams.beforeReaddir(dir);
     const names = (await fsp.readdir(dir)).sort();
+    if (moveSeams.afterReaddir) await moveSeams.afterReaddir(dir, names);
     for (const name of names) {
       const rel = base ? `${base}/${name}` : name;
       if (skip(rel)) continue;

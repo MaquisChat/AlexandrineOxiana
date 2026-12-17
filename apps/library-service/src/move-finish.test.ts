@@ -11,6 +11,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { acquireLock, deviceDeps, openLibrary, type Deps } from "@ao/library";
 import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT, MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, MOVE_STOPPED_BEFORE_SWITCH_REASON, moveNotFinishedSplitText, moveNotFinishedText, moveStoppedBeforeSwitchText } from "@ao/shared";
+import { backupSeams } from "../../../packages/library/src/export/backup.js";
 import { moveSeams } from "../../../packages/library/src/move.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
 import { createService, type LibraryService, type ServiceOptions } from "./server.js";
@@ -133,6 +134,9 @@ beforeEach(async () => {
 afterEach(async () => {
   moveSeams.crashAfter = undefined;
   moveSeams.fail = undefined;
+  moveSeams.beforeReaddir = undefined;
+  moveSeams.afterReaddir = undefined;
+  backupSeams.beforeCommit = undefined;
   await svc?.close();
   svc = undefined;
   await rm(tmp, { recursive: true, force: true });
@@ -674,6 +678,50 @@ describe("FR-068 (R607 a): a folder holding the copy of a move that stopped befo
     expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
     expect(svc!.state.session!.lib.root).toBe(c);
     expect(await total(pid)).toBe(3);
+  });
+
+  // FR-823 (1): C-1's first plan failed twice (404) on busy machines. The failed move hands the library back (activate),
+  // which starts the project's first backup; it is still writing in Backups/ when the plan walks the library. Here the
+  // backup's own temporary file goes between the walk's listing of Backups/ and its look at that file, every time.
+  it("FR-823 (1): C-1's plan, asked while the backup the failed move's end started is still writing, is answered: a temporary file of that backup removed between the walk's listing and its look is not 'could not be found'", async () => {
+    await start();
+    const { path, dest: b } = await libraryWithSources();
+    let reached!: () => void;
+    const atCommit = new Promise<void>((r) => (reached = r));
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    // The backup is held once its archive is complete under its temporary name (before it is named and committed).
+    backupSeams.beforeCommit = async () => {
+      reached();
+      await released;
+    };
+    try {
+      await failedBeforeMark(path, b);
+      await atCommit;
+      expect(svc!.state.workKinds()).toContain("backup");
+      const backups = join(svc!.state.session!.lib.root, "Backups");
+      const seen: Array<{ temp: string; goneBeforeLook: boolean }> = [];
+      moveSeams.afterReaddir = async (dir, names) => {
+        const temp = dir === backups ? names.find((n) => /\.zip\.tmp-[0-9a-f]+$/u.test(n)) : undefined;
+        if (!temp) return;
+        moveSeams.afterReaddir = undefined;
+        // The backup goes on to its end: it names its archive and removes the temporary name.
+        release();
+        await svc!.state.idle();
+        seen.push({ temp, goneBeforeLook: !existsSync(join(backups, temp)) });
+      };
+      const c = join(tmp, "Moved", "C");
+      const plan = await call({ method: "POST", url: "/libraries/move/plan", body: { dest: c } });
+      expect(seen.map((s) => s.goneBeforeLook)).toEqual([true]);
+      expect(plan.status, plan.body).toBe(200);
+      expect(plan.json.fileCount).toEqual(expect.any(Number));
+      // The move itself, after its stop, copies the library with the backup made meanwhile.
+      expect(lastLine(await move(c)).done).toBe(true);
+      expect(svc!.state.session!.lib.root).toBe(c);
+      expect((await readdir(join(c, "Backups"))).filter((n) => n.endsWith(".zip"))).toHaveLength(1);
+    } finally {
+      release();
+    }
   });
 
   it("R612 I-A: this computer's record of that move missing: the plan and the move are refused in the words that never advise deleting the folder", async () => {

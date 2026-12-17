@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { IndexHandle } from "./index/db.js";
-import { createLibrary, openLibrary, type Library } from "./library.js";
+import { createLibrary, isClosed, openLibrary, type Library } from "./library.js";
 import { classifyLocation, defaultLocationEnv, parseMacMount, parseProcMounts, parseWindowsDrives, type LocationEnv } from "./location.js";
 import {
   InvalidConfirmTokenError,
@@ -716,6 +716,142 @@ describe("acceptMovePlan (R503 l, FR-733)", () => {
     // planMove would call the destination not empty; the move itself finishes the switch.
     await expect(planMove(lib, dest, env)).rejects.toMatchObject({ code: "destination-not-empty" });
     await expect(acceptMovePlan(lib, dest, { deps: mkDeps(), env })).resolves.toBeUndefined();
+  });
+});
+
+// FR-823 (1): the dialog's plan is taken while the library is in use, and the library's work removes and renames its own
+// temporary files (a backup's, an atomic write's). An entry gone by the time the plan's walk looks at it is left out of
+// the plan's counts. The move's own walks, after its stop, stay strict: nothing may change then.
+describe("FR-823: an entry that goes while the library is walked", () => {
+  afterEach(() => {
+    moveSeams.beforeReaddir = undefined;
+    moveSeams.afterReaddir = undefined;
+  });
+
+  const passing = (lib: Library) => join(lib.root, "Exports", "passing.txt");
+  const batch = (lib: Library) => join(lib.root, "Exports", "batch");
+  /** Beside the fixture's files: a file and a folder of two files that work in the library may remove meanwhile. */
+  async function withPassing(lib: Library): Promise<void> {
+    await writeFile(passing(lib), "a temporary file");
+    await mkdir(batch(lib));
+    for (const n of ["one.txt", "two.txt"]) await writeFile(join(batch(lib), n), `part ${n}`);
+  }
+  /** What planMove counts of the library as it is now (as the plan's own test counts it). */
+  async function counted(root: string): Promise<{ fileCount: number; totalBytes: number }> {
+    const files = (await walkFiles(root)).filter((r) => r !== ".lock" && !r.startsWith(".tmp/"));
+    let totalBytes = 0;
+    for (const r of files) totalBytes += (await stat(join(root, r))).size;
+    return { fileCount: files.length, totalBytes };
+  }
+  /**
+   * In the `walkNo`-th walk of the library's top (1: the first): the file goes after Exports/ is listed and before it is
+   * looked at; or the folder goes after it is looked at and before it is listed itself.
+   */
+  function goes(lib: Library, what: "file" | "folder", walkNo = 1): void {
+    let walks = 0;
+    moveSeams.beforeReaddir = async (dir) => {
+      if (dir === lib.root) walks++;
+      if (what === "folder" && walks === walkNo && dir === batch(lib)) await rm(dir, { recursive: true });
+    };
+    moveSeams.afterReaddir = async (dir, names) => {
+      if (what === "file" && walks === walkNo && dir === join(lib.root, "Exports") && names.includes("passing.txt")) await rm(passing(lib));
+    };
+  }
+
+  it("the plan: a file gone between its folder's listing and its look is left out; the plan answers with the counts of what is there", async () => {
+    const { lib } = await fixture();
+    await withPassing(lib);
+    goes(lib, "file");
+    const plan = await planMove(lib, join(tmp, "Dest"), env);
+    await expect(stat(passing(lib))).rejects.toMatchObject({ code: "ENOENT" });
+    expect({ fileCount: plan.fileCount, totalBytes: plan.totalBytes }).toEqual(await counted(lib.root));
+  });
+
+  it("the plan: a folder below the top gone before its own listing is left out with its files; the plan answers with the counts of what is there", async () => {
+    const { lib } = await fixture();
+    await withPassing(lib);
+    goes(lib, "folder");
+    const plan = await planMove(lib, join(tmp, "Dest"), env);
+    await expect(stat(batch(lib))).rejects.toMatchObject({ code: "ENOENT" });
+    expect({ fileCount: plan.fileCount, totalBytes: plan.totalBytes }).toEqual(await counted(lib.root));
+  });
+
+  it("the plan: the library's own folder gone when the walk lists it still fails (ENOENT)", async () => {
+    const { lib } = await fixture();
+    const away = `${lib.root}-away`;
+    moveSeams.beforeReaddir = async (dir) => {
+      if (dir === lib.root) await rename(lib.root, away);
+    };
+    try {
+      await expect(planMove(lib, join(tmp, "Dest"), env)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      moveSeams.beforeReaddir = undefined;
+      await rename(away, lib.root);
+    }
+  });
+
+  describe.each([1, 2, 3])("the move (strict): in its walk %i of the library (1 its plan, 2 its copy list, 3 its verification)", (walkNo) => {
+    it.each(["file", "folder"] as const)("a %s that goes fails it (ENOENT) before the switch; the old library carries on", async (what) => {
+      const { lib, repo, a } = await fixture();
+      await withPassing(lib);
+      const dest = join(tmp, "Moved", "Lib");
+      goes(lib, what, walkNo);
+      await expect(executeMove(lib, dest, { deps: mkDeps(), env, sourceRepo: repo })).rejects.toMatchObject({ code: "ENOENT" });
+      moveSeams.beforeReaddir = undefined;
+      moveSeams.afterReaddir = undefined;
+      // Nothing switched: no mark, no record of an old copy, the registry still at the old place, the library open there.
+      await expect(stat(join(lib.root, "MOVED.json"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await listPendingOldCopies(mkDeps())).toEqual([]);
+      expect((await listLibraries(mkDeps())).find((e) => e.libraryId === lib.id)!.lastKnownPaths[0]).toBe(lib.root);
+      expect([isClosed(lib), lib.mode]).toEqual([false, "read-write"]);
+      // At the destination, what a failed move writes today: nothing before the copy; after it, the copy and its journal (copying).
+      if (walkNo < 3) await expect(stat(dest)).rejects.toMatchObject({ code: "ENOENT" });
+      else expect(JSON.parse(await readFile(join(dest, ".move-journal.json"), "utf8")).phase).toBe("copying");
+      await repo.createSource(a.id, draft("After"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+    });
+  });
+
+  /** In walk 1: the folder Exports/batch becomes a file of that name, before its own listing or under the look at its entries. */
+  function turnsIntoFile(lib: Library, at: "listing" | "look"): void {
+    const swap = async () => {
+      await rm(batch(lib), { recursive: true });
+      await writeFile(batch(lib), "now a file");
+    };
+    let walks = 0;
+    moveSeams.beforeReaddir = async (dir) => {
+      if (dir === lib.root) walks++;
+      if (at === "listing" && walks === 1 && dir === batch(lib)) await swap();
+    };
+    moveSeams.afterReaddir = async (dir) => {
+      if (at === "look" && walks === 1 && dir === batch(lib)) await swap();
+    };
+  }
+
+  it.each(["listing", "look"] as const)("any other failure stays: a folder turned into a file at its %s (ENOTDIR) fails the plan, and the move before the switch", async (at) => {
+    const { lib } = await fixture();
+    await withPassing(lib);
+    turnsIntoFile(lib, at);
+    await expect(planMove(lib, join(tmp, "Dest"), env)).rejects.toMatchObject({ code: "ENOTDIR" });
+    await rm(batch(lib));
+    await withPassing(lib);
+    turnsIntoFile(lib, at);
+    const dest = join(tmp, "Moved", "Lib");
+    await expect(executeMove(lib, dest, { deps: mkDeps(), env })).rejects.toMatchObject({ code: "ENOTDIR" });
+    await expect(stat(join(lib.root, "MOVED.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect([isClosed(lib), lib.mode]).toEqual([false, "read-write"]);
+  });
+
+  it("acceptMovePlan as before: a file gone under its walk ends it with nothing judged (a failure that is not a refusal), so a project whose rules forbid the place is neither refused nor audited there; executeMove judges it", async () => {
+    const { lib, repo, b } = await fixture(HIPAA_GOV, true);
+    await withPassing(lib);
+    const macEnv: LocationEnv = { ...env, platform: "darwin" };
+    const dest = join(env.homeDir, "Library/CloudStorage/OneDrive-Contoso/Lib");
+    const before = (await auditOf(lib.root, b.folder)).length;
+    goes(lib, "file");
+    await expect(acceptMovePlan(lib, dest, { deps: mkDeps(), env: macEnv, sourceRepo: repo })).resolves.toBeUndefined();
+    expect((await auditOf(lib.root, b.folder)).length).toBe(before);
+    await expect(executeMove(lib, dest, { deps: mkDeps(), env: macEnv, sourceRepo: repo })).rejects.toMatchObject({ code: "policy-denied" });
+    await expect(stat(dest)).rejects.toThrow();
   });
 });
 
