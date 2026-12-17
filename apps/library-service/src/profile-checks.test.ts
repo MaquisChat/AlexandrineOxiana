@@ -451,6 +451,32 @@ describe("a started check", () => {
     expect(tracked.size).toBe(0);
   });
 
+  it("CI #545: a run refused at its own start stays tracked until the refused outcome is written", async () => {
+    let write!: () => void;
+    const writing = new Promise<void>((r) => (write = r));
+    holder = new ProfileChecks({
+      ...deps,
+      recordScheduleOutcome: async (...a) => (await writing, deps.recordScheduleOutcome(...a)),
+      startProfileRun: async (_st, _s, _pid, _url, _opts, how) => {
+        how?.beforeStart?.();
+        how?.onEnd?.({ runId: "run-1", state: undefined, cut: false, errorCode: "POLICY_DENIED", reason: "Protocol expired on 2026-12-01" });
+        throw new PolicyDeniedError("Protocol expired on 2026-12-01", { action: "capture" } as never);
+      },
+    });
+    begin();
+    const refused = holder.checkNow(state, session, "p1", "s1").catch((e: unknown) => e);
+    await advance(0);
+    // The guard is free, but the refused outcome is still being written: still the service's background work.
+    expect(outcomes()).toEqual([]);
+    expect(holder.memory().going).toBe(0);
+    expect(tracked.size).toBe(1);
+    write();
+    expect(await refused).toBeInstanceOf(PolicyDeniedError);
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+    expect(tracked.size).toBe(0);
+  });
+
   it("how a run ends: paused, stopped, failed with a code, refused by the rules during the run", async () => {
     const cases: Array<[Partial<RunEnd>, ScheduledCheckOutcome]> = [
       [{ state: "paused" }, { kind: "paused", at: "", runId: "run-1" }],

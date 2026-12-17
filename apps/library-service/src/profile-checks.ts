@@ -433,7 +433,8 @@ export class ProfileChecks {
     };
     // Counted as going before anything is awaited: a second check cannot pass beside it.
     this.going.add(g);
-    // Settled by `done`, called once on each way out: the run never started (the catch below), or its end handled.
+    // Settled once on each way out, after the guard is freed and the outcome written: the run never started (the catch
+    // below, after its refused outcome), or its end handled.
     let settle!: () => void;
     const settled = new Promise<void>((r) => (settle = r));
     const done = () => {
@@ -461,15 +462,21 @@ export class ProfileChecks {
       });
       runId = run.runId;
     } catch (err) {
-      done();
-      // A preflight can fail after a lock, close or edit too. The obsolete failure is never recorded.
-      const stale = g.preflight && guard();
-      if (stale) return { held: stale };
-      if (err instanceof ApiError && err.code === "CHECK_HELD") return { held: err };
-      const v = verdictOf(err);
-      if (v.held || lifetime.signal.aborted) return { held: err instanceof ApiError && err.status === 423 ? err : checkHeld("busy") };
-      await this.saveOutcome(state, s, projectId, sch.id, { ...v.outcome, at: at() }, { trigger });
-      return { refused: err };
+      // The guard is freed first; `settled` only after the refused outcome is written (or an early return), so a
+      // tracked end covers that write too.
+      this.going.delete(g);
+      try {
+        // A preflight can fail after a lock, close or edit too. The obsolete failure is never recorded.
+        const stale = g.preflight && guard();
+        if (stale) return { held: stale };
+        if (err instanceof ApiError && err.code === "CHECK_HELD") return { held: err };
+        const v = verdictOf(err);
+        if (v.held || lifetime.signal.aborted) return { held: err instanceof ApiError && err.status === 423 ? err : checkHeld("busy") };
+        await this.saveOutcome(state, s, projectId, sch.id, { ...v.outcome, at: at() }, { trigger });
+        return { refused: err };
+      } finally {
+        settle();
+      }
     }
     g.runId = runId;
     const ended = (async (): Promise<DueRunEnd> => {
