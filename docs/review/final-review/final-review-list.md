@@ -1301,3 +1301,11 @@ Reported 17 December 2026 UTC (the FR-942 fixer, confirmed by reading by both FR
 ### FR-947 — The move dialog's plan can answer "pending writes" for a moment while a change is being written
 
 Reported 17 December 2026 UTC (both reviewers of the FR-823 (1) repair, by reading; not tested). The plan's preflight (`packages/library/src/move.ts` ~:397) refuses while a change's transaction marker is in `.tmp/`, which is so for the moment any governed change (an import's, for example) is being written. A press of the plan at that moment is refused; the next press goes through. Not repaired.
+
+### FR-948 — A short web page can make the HTML strip helper end the whole library service
+
+Reported 17 December 2026 UTC (reviewer 2 of the FR-928 guards, by probe; older than FR-928). The HTML strip worker (`packages/library/src/capture/html-strip.mjs`, capped at 256 MB) serialises its page once per round. Its pre-scan does not count the attribute bytes of copied elements again (~:363; `stripHtml` ~:983-995), so a page of about 65,000 characters (20 `<b>` elements with a 1,440-character title, then 9,000 `<p>`) makes a first round of about 263 million characters, and the second round's parse of that ends the whole process (SIGABRT at 256 MB and at 512 MB) instead of only the worker (R847 (2)). Planned as a guard with no new words (each round's serialised size bounded, the page then treated as a strip that failed today); full process. Not repaired.
+
+### FR-949 — An imported citation style can make the citation sandbox end the whole library service
+
+Reported 17 December 2026 UTC (both reviewers of the FR-928 guards, by probe; older than FR-928). The citation sandbox worker (`packages/library/src/citation/sandbox.ts`) can end the whole process instead of only itself: a 991 KB style whose macros fan out reached SIGABRT at 512 MB, and the import's probe render can end in a fatal error in `MessagePort::PostMessage`. A guard on the reply's size, or FR-928 step 2 (each helper in its own process), would contain it. Not repaired.
