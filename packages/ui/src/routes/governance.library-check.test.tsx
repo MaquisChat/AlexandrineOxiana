@@ -1273,4 +1273,174 @@ describe("a person acting as the page opens, while it confirms its library", () 
       page.reread.release();
     }
   });
+
+  /** M-a: the confirming read changes the status only to set the recheck. */
+  const violation = { control: "audit.enabled", profile: "irb", required: true, actual: false };
+  const violationLine = /audit\.enabled: IRB requires true/;
+
+  it("“Saved.” from a save made while the read naming the library is out stays when the check made again answers", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      await confirm(page);
+      await draft();
+      fireEvent.click(save());
+      await screen.findByText("Saved.");
+      await waitFor(() => expect(page.svc.gets).toEqual([null, "lib-a", "lib-a"]));
+      // The check made again answers with a violation, shown once its answer has been taken.
+      page.svc.violations = [violation];
+      page.reread.release();
+      await screen.findByText(violationLine);
+      expect(screen.queryByText("Saved."), "“Saved.” stays").not.toBeNull();
+      expect(screen.queryByText(recheckStatus)).toBeNull();
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("the error of a save made while the read naming the library is out stays when the check made again answers", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      await confirm(page);
+      const text = await draft();
+      page.svc.nextPuts.push(HttpResponse.json({ error: { code: "INTERNAL", message: "Synthetic save failure." } }, { status: 500 }));
+      fireEvent.click(save());
+      await screen.findByText(/Synthetic save failure/);
+      await waitFor(() => expect(page.svc.gets).toEqual([null, "lib-a", "lib-a"]));
+      page.svc.violations = [violation];
+      page.reread.release();
+      await screen.findByText(violationLine);
+      expect(screen.queryByText(/Synthetic save failure/), "the save's error stays").not.toBeNull();
+      expect(raw().value).toBe(text);
+      expect(save().disabled).toBe(false);
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("the recheck closes the reason dialog the person is typing in: focus goes to “Reload” (R641 C2, R647)", async () => {
+    const page = await shownUnconfirmed({ id: "lib-b" });
+    try {
+      page.svc.open = "lib-b";
+      await confirm(page);
+      fireEvent.click(downloader());
+      const reason = within(screen.getByRole("dialog", { name: "Record a reason" })).getByRole("textbox", { name: "Reason" });
+      fireEvent.change(reason, { target: { value: "Synthetic reason" } });
+      expect(document.activeElement).toBe(reason);
+      page.reread.release();
+      expect(await screen.findByText(recheckStatus)).toBeTruthy();
+      expect(reasonDialog()).toBeNull();
+      expect(document.activeElement, "focus is on “Reload”").toBe(screen.getByRole("button", { name: "Reload" }));
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  /**
+   * M-c: text typed in a list or legal-basis field is committed when the field is left. Typed on one revision and not yet
+   * left, it never carries over to other rules: it goes when the read naming the library answers other rules, and when
+   * "Reload" reads the rules again after a recheck.
+   */
+  const elsewhere = base + "# synthetic change made elsewhere\n";
+  const others = [
+    { case: "another library holding the same bytes", library: "lib-b", yaml: base },
+    { case: "the same library, its rules changed elsewhere", library: "lib-a", yaml: elsewhere },
+  ];
+
+  it.each(others)("nothing else done, the read naming the library answers other rules ($case): a list and a legal basis typed and not left are reset; leaving them asks nothing and saves nothing", async ({ library, yaml }) => {
+    const page = await shownUnconfirmed({ id: library });
+    try {
+      page.svc.open = library;
+      page.svc.yaml = yaml;
+      await confirm(page);
+      fireEvent.change(formats(), { target: { value: "Synthetic format" } });
+      fireEvent.change(socialBasis(), { target: { value: "Synthetic basis" } });
+      expect(box().disabled, "the picture box waits for the read").toBe(true);
+      page.reread.release();
+      await waitFor(() => expect(box().disabled).toBe(false));
+      expect(screen.queryByText(recheckStatus)).toBeNull();
+      expect(formats().value, "the list typed on the rules before").toBe("");
+      expect(socialBasis().value, "the legal basis typed on the rules before").toBe("");
+      fireEvent.blur(formats());
+      fireEvent.blur(socialBasis());
+      expect(reasonDialog()).toBeNull();
+      expect(save().disabled).toBe(true);
+      fireEvent.click(save());
+      await settle();
+      expect(page.svc.puts).toEqual([]);
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("nothing else done, the read naming the library answers another library's rules: a list typed and not left, left as the answer is handled, asks nothing and saves nothing", async () => {
+    const page = await shownUnconfirmed({ id: "lib-b" });
+    try {
+      page.svc.open = "lib-b";
+      await confirm(page);
+      fireEvent.change(formats(), { target: { value: "Synthetic format" } });
+      inTheWindow("timeZone", 1, () => fireEvent.blur(formats()));
+      page.reread.release();
+      await waitFor(() => expect(between.ran).toBe(true));
+      await settle();
+      expect(reasonDialog(), "leaving the field asked nothing").toBeNull();
+      expect(formats().value).toBe("");
+      expect(box().disabled).toBe(false);
+      expect(save().disabled).toBe(true);
+      fireEvent.click(save());
+      await settle();
+      expect(page.svc.puts).toEqual([]);
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it.each(others)("the person acted, and the read naming the library answers other rules ($case): after “Reload” a list typed and not left shows the rules; leaving it asks nothing and saves nothing", async ({ library, yaml }) => {
+    const page = await shownUnconfirmed({ id: library });
+    try {
+      page.svc.open = library;
+      page.svc.yaml = yaml;
+      await confirm(page);
+      fireEvent.change(screen.getByRole("textbox", { name: "Protocol number" }), { target: { value: "SYN-1" } });
+      fireEvent.change(formats(), { target: { value: "Synthetic format" } });
+      page.reread.release();
+      expect(await screen.findByText(recheckStatus)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+      await waitFor(() => expect(screen.queryByText(recheckStatus)).toBeNull());
+      await waitFor(() => expect(formats().disabled).toBe(false));
+      expect(formats().value).toBe("");
+      fireEvent.blur(formats());
+      expect(reasonDialog()).toBeNull();
+      expect(save().disabled).toBe(true);
+      fireEvent.click(save());
+      await settle();
+      expect(page.svc.puts).toEqual([]);
+      expect(page.svc.gets).toEqual([null, library, library]);
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("“Reload” after a recheck made by a reread with a draft: a list typed and not left shows the rules; leaving it asks nothing", async () => {
+    const { svc, push } = await confirmedOnA();
+    await draft();
+    fireEvent.change(formats(), { target: { value: "Synthetic format" } });
+    svc.yaml = elsewhere;
+    push({ open: true, libraryId: "lib-a", mode: "read-only" });
+    await screen.findByText("This library is open read-only here, so its rules cannot be changed.");
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    expect(await screen.findByText(recheckStatus)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(raw().value).toBe(elsewhere));
+    await waitFor(() => expect(formats().disabled).toBe(false));
+    expect(formats().value).toBe("");
+    fireEvent.blur(formats());
+    expect(reasonDialog()).toBeNull();
+    expect(save().disabled).toBe(true);
+  });
 });
