@@ -321,10 +321,11 @@ class PushClock {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-async function until(cond: () => boolean, ms = 15_000): Promise<void> {
+/** Waits for `cond`; on a time-out, `about` (if given) says what was waited on (FR-945). */
+async function until(cond: () => boolean, ms = 15_000, about?: () => string): Promise<void> {
   const end = Date.now() + ms;
   while (!cond()) {
-    if (Date.now() > end) throw new Error("timed out");
+    if (Date.now() > end) throw new Error(about ? `timed out: ${about()}` : "timed out");
     await sleep(50);
   }
 }
@@ -2354,6 +2355,33 @@ describe("the register: where a source came from, and what happened to its file 
       };
     }
     const imported = (events: WatchEvent[]) => events.filter((e) => e.kind === "imported").length;
+    /** For a wait's time-out (FR-945): the imports, the counts, the files listed, the listing, the kinds of events seen. */
+    const seen = (w: FolderWatch, events: WatchEvent[]) => (): string => {
+      const st = w.status();
+      const kinds: Record<string, number> = {};
+      for (const e of events) kinds[e.kind] = (kinds[e.kind] ?? 0) + 1;
+      return JSON.stringify({ imported: imported(events), scanning: st.scanning, counts: st.counts, problems: w.problems({ offset: 0, limit: 10 }).items, events: kinds });
+    };
+
+    it("a wait that runs out says what it waited on (FR-945)", async () => {
+      const p = await project();
+      await writeFile(join(inbox, "one.pdf"), await buildPdf({ title: "One", extra: "fr945-h" }));
+      const { w, events } = start(p, { ...W3, watchEvents: false });
+      await w.ready;
+      await until(() => imported(events) === 1 && !w.status().scanning, 30_000, seen(w, events));
+      const err = await until(() => imported(events) === 2, 100, seen(w, events)).then(
+        () => null,
+        (e: Error) => e,
+      );
+      expect(err?.message).toMatch(/^timed out: \{/u);
+      expect(JSON.parse(err!.message.slice("timed out: ".length))).toEqual({
+        imported: 1,
+        scanning: false,
+        counts: expect.objectContaining({ cameIn: 1, notDownloaded: 0, didNotComeIn: 0 }),
+        problems: [],
+        events: expect.objectContaining({ imported: 1 }),
+      });
+    });
 
     it("one file comes in during a slow listing: in the library and counted when the listing ends", async () => {
       const p = await project();
@@ -2371,8 +2399,8 @@ describe("the register: where a source came from, and what happened to its file 
       events = s.events;
       await s.w.ready;
       await written;
-      await until(() => imported(events) === 1, 30_000);
-      await until(() => !s.w.status().scanning, 60_000);
+      await until(() => imported(events) === 1, 30_000, seen(s.w, events));
+      await until(() => !s.w.status().scanning, 60_000, seen(s.w, events));
       expect(s.w.status().counts).toMatchObject({ cameIn: 1, gone: 0 });
       expect(s.w.status().reason).toBeUndefined();
       await s.w.stop();
@@ -2393,8 +2421,8 @@ describe("the register: where a source came from, and what happened to its file 
       const s = start(p, { ...W3, watchId: wid, recursive: true, fs: { readdir: readdirS } });
       events = s.events;
       await s.w.ready;
-      await until(() => imported(events) === 40, 60_000);
-      await until(() => !s.w.status().scanning, 60_000);
+      await until(() => imported(events) === 40, 60_000, seen(s.w, events));
+      await until(() => !s.w.status().scanning, 60_000, seen(s.w, events));
       expect(s.w.status().reason).toBeUndefined();
       expect(s.w.status().counts).toMatchObject({ cameIn: 40, gone: 0 });
       await s.w.stop();
@@ -2416,7 +2444,7 @@ describe("the register: where a source came from, and what happened to its file 
       const s = start(p, { ...W3, watchId: wid, recursive: true, rescanMs: 1_000, fs: { readdir: readdirS } });
       events = s.events;
       await s.w.ready;
-      await until(() => imported(events) === 1, 30_000);
+      await until(() => imported(events) === 1, 30_000, seen(s.w, events));
       await unlink(join(inbox, "brief.pdf"));
       deleted = true;
       // The listing under way counted it as found; a later listing finds it gone and notes it so.
@@ -2432,7 +2460,7 @@ describe("the register: where a source came from, and what happened to its file 
       for (const n of ["a.pdf", "b.pdf", "c.pdf"]) await writeFile(join(inbox, n), await buildPdf({ title: `File ${n}`, extra: `fr805-${n}` }));
       const { w, events } = start(p, { ...W3, watchId: wid, rescanMs: 500, watchEvents: false });
       await w.ready;
-      await until(() => imported(events) === 3 && !w.status().scanning, 30_000);
+      await until(() => imported(events) === 3 && !w.status().scanning, 30_000, seen(w, events));
       await untilAsync(async () => (await stateOf(p, wid, "c.pdf")) === "in-library");
       await unlink(join(inbox, "b.pdf"));
       await untilAsync(async () => (await stateOf(p, wid, "b.pdf")) === "gone", 30_000);
@@ -2448,10 +2476,10 @@ describe("the register: where a source came from, and what happened to its file 
       for (const n of names) await writeFile(join(inbox, n), await buildPdf({ title: `Paper ${n}`, extra: `fr805-${n}` }));
       const { w, events } = start(p, { ...W3, watchId: wid, rescanMs: 500, watchEvents: false });
       await w.ready;
-      await until(() => imported(events) === 25 && !w.status().scanning, 30_000);
+      await until(() => imported(events) === 25 && !w.status().scanning, 30_000, seen(w, events));
       await untilAsync(async () => [...(await regOf(p, wid)).values()].filter((e) => e.state === "in-library").length === 25);
       for (const n of names.slice(0, 20)) await unlink(join(inbox, n));
-      await until(() => w.status().reason === withProvider(WATCH_REASONS.massGone, null), 30_000);
+      await until(() => w.status().reason === withProvider(WATCH_REASONS.massGone, null), 30_000, seen(w, events));
       expect(w.status().counts.gone).toBe(0);
       await w.stop();
       expect([...(await regOf(p, wid)).values()].every((e) => e.state === "in-library")).toBe(true);
