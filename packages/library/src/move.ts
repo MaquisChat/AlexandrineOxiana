@@ -286,16 +286,28 @@ const isGone = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT
 async function walk(root: string, skip: (rel: string) => boolean, vanished: Vanished = "fail"): Promise<Walked> {
   const out: Walked = { files: [], dirs: [], odd: [] };
   let leftOut = false;
-  /** "skip": `err`, met looking at `name` in `dir`, leaves it out only if `dir`, read again, lists it no more (or is gone itself). */
+  /** "skip": each folder's names as it was last read again (none when it was gone itself). */
+  const reread = new Map<string, Set<string>>();
+  /**
+   * "skip": `err`, met looking at `name` in `dir`, leaves it out only if `dir`, read again, lists it no more (or is gone
+   * itself). A name the folder's last reading again already did not list is gone without reading it once more (many
+   * entries gone from one folder read it again once, not once each); a name it still listed, or a folder not read again
+   * yet, reads it again. A reading again that fails otherwise throws `err`, the entry's own failure (as before FR-823).
+   */
   const gone = async (err: unknown, dir: string, name: string): Promise<boolean> => {
     if (vanished !== "skip" || !isGone(err)) return false;
-    let names: string[] = [];
-    try {
-      names = await fsp.readdir(dir);
-    } catch (again) {
-      if (!isGone(again)) throw again;
+    let listed = reread.get(dir);
+    if (!listed || listed.has(name)) {
+      let names: string[] = [];
+      try {
+        names = await fsp.readdir(dir);
+      } catch (again) {
+        if (!isGone(again)) throw err;
+      }
+      listed = new Set(names);
+      reread.set(dir, listed);
+      if (listed.has(name)) return false;
     }
-    if (names.includes(name)) return false;
     leftOut = true;
     return true;
   };
@@ -334,8 +346,9 @@ async function walk(root: string, skip: (rel: string) => boolean, vanished: Vani
   };
   await visit(root, "");
   // The top itself gone after its own listing (renamed, its drive taken away): its entries only seemed gone one by one;
-  // the walk fails as when the top cannot be listed.
-  if (leftOut) await fsp.lstat(root);
+  // the walk fails as when the top cannot be listed. Through a link, as the walk reached it: a library opened at a link
+  // whose folder went is gone too.
+  if (leftOut) await fsp.stat(root);
   return out;
 }
 
