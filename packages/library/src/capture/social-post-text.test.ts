@@ -21,6 +21,15 @@ afterEach(() => {
   pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
 });
 
+/** Resolves once `ok()` holds (checked every 10 ms); throws after 20 s. */
+async function until(ok: () => boolean): Promise<void> {
+  const end = Date.now() + 20_000;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error("the condition did not come true in time");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 describe("socialPostTextOf", () => {
   it("returns just the caption of the stripped Instagram fixture, without author, reply, likes or navigation", async () => {
     const raw = await readFile(new URL("../../../../tests/fixtures/pages/instagram-post.html", import.meta.url), "utf8");
@@ -45,7 +54,12 @@ describe("socialPostTextOf", () => {
     const before = pageTextStats().started;
     pageTextTuning.timeoutMs = 1;
     expect(await socialPostTextOf(page, id, new AbortController().signal)).toBeUndefined();
-    expect(pageTextStats()).toMatchObject({ started: before + 1, active: 0 });
+    const s = pageTextStats();
+    expect(s.started).toBe(before + 1);
+    // A worker still loading at its time-out keeps the job's slot until it has ended (FR-928, R1101).
+    expect(s.active).toBe(s.held);
+    await until(() => pageTextStats().active === 0);
+    expect(pageTextStats().started).toBe(before + 1);
   });
 
   it.each(["throw new Error('failed')", "parentPort.postMessage({ok:true,method:'whole-page',text:'reply'})"])(
@@ -58,14 +72,17 @@ describe("socialPostTextOf", () => {
     },
   );
 
-  it("aborts running and waiting jobs together and releases their slots", async () => {
+  it("aborts running and waiting jobs together and releases their slots once their workers, still loading, have ended", async () => {
     const stop = new AbortController();
     const jobs = Array.from({ length: 3 }, () => socialPostTextOf(page, id, stop.signal));
     await Promise.resolve();
     expect(pageTextStats()).toMatchObject({ active: 2, queued: 1 });
     stop.abort();
-    expect(pageTextStats()).toMatchObject({ active: 0, queued: 0 });
     expect(await Promise.all(jobs)).toEqual([undefined, undefined, undefined]);
+    // The two workers had only just started: each keeps its slot until it has reported loaded and ended (FR-928, R1101).
+    expect(pageTextStats()).toMatchObject({ active: 2, queued: 0, held: 2 });
+    await until(() => pageTextStats().active === 0);
+    expect(pageTextStats()).toMatchObject({ queued: 0, held: 0 });
   });
 });
 

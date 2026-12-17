@@ -483,7 +483,7 @@ describe("Ruling R847 (3): at an encrypted project's lock its text work ends at 
   });
 });
 
-describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its modules ends the job as today; the page is never posted to it; the worker is ended once it reports loaded", () => {
+describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its modules ends the job as today; the page is never posted to it; the worker is ended once it reports loaded, and keeps its slot until it has ended", () => {
   const page = (tag: string) => HTML.replace("Heading", `Heading Tag${tag}`);
   /** Resolves once `ok()` holds (checked every 10 ms); throws after 20 s. */
   const until = async (ok: () => boolean) => {
@@ -509,14 +509,13 @@ describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its
       const t = Date.now();
       await kit.lib.close();
       expect(Date.now() - t).toBeLessThan(5_000);
-      expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
       await pageTextIdle(kit.repo);
-      // Not ended while it loads …
+      // Not ended while it loads, and its slot is not free while it lives (a held worker counts against the pool) …
       expect(await held.quietAfter(`loading:${id}`)).toBeGreaterThan(10);
-      expect(pageTextStats().held).toBe(1);
-      // … but as soon as it reports loaded.
+      expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 1 });
+      // … but as soon as it reports loaded; then its slot is free.
       await held.releaseLoading();
-      await until(() => pageTextStats().held === 0);
+      await until(() => pageTextStats().held === 0 && pageTextStats().active === 0);
       expect(await held.quietAfter()).toBeLessThanOrEqual(1);
       expect(held.posted(id!)).toEqual([]); // nothing of the page ever reached that worker
       expect(held.count("loadcloseq:article")).toBe(0);
@@ -538,13 +537,12 @@ describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its
     const [id] = await held.loading(1);
     const t = Date.now();
     kit.repo.lockProject(a.id);
-    // Inside the lock: the job's slot is free.
-    expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
     expect(Date.now() - t).toBeLessThan(5_000);
+    // The job ended inside the lock; its worker, still loading, keeps the slot until it has ended.
     expect(await held.quietAfter(`loading:${id}`)).toBeGreaterThan(10);
-    expect(pageTextStats().held).toBe(1);
+    expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 1 });
     await held.releaseLoading();
-    await until(() => pageTextStats().held === 0);
+    await until(() => pageTextStats().held === 0 && pageTextStats().active === 0);
     expect(await held.quietAfter()).toBeLessThanOrEqual(1);
     expect(held.posted(id!)).toEqual([]); // nothing of the page ever reached that worker
     expect(held.count("loadlockq:article")).toBe(0);
@@ -566,11 +564,10 @@ describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its
     const t = Date.now();
     await disposePageText(kit.repo);
     expect(Date.now() - t).toBeLessThan(5_000);
-    expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
     expect(await held.quietAfter(`loading:${id}`)).toBeGreaterThan(10);
-    expect(pageTextStats().held).toBe(1);
+    expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 1 });
     await held.releaseLoading();
-    await until(() => pageTextStats().held === 0);
+    await until(() => pageTextStats().held === 0 && pageTextStats().active === 0);
     expect(await held.quietAfter()).toBeLessThanOrEqual(1);
     expect(held.posted(id!)).toEqual([]); // nothing of the page ever reached that worker
     expect(held.count("loadmoveq:article")).toBe(0);

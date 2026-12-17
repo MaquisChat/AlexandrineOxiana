@@ -9,13 +9,15 @@
  * modules load: a synchronous wait at the top of the module, beating "loading:<threadId>", until `releaseLoading()`;
  * then it reports that it has loaded ({ loaded: true }, as the real worker does after its imports) and goes on as above.
  * `posted(threadId)` is what the parent posted to that worker (every Worker's postMessage is recorded while the seam is
- * installed): nothing of a page may reach a worker before it has reported loaded.
+ * installed): nothing of a page may reach a worker before it has reported loaded. The posts are kept by the worker
+ * itself, whose thread id is noted while it lives (a worker's `threadId` reads -1 once it has exited): a post to a
+ * worker that has already exited is kept too.
  */
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { BroadcastChannel, Worker, type TransferListItem } from "node:worker_threads";
+import { BroadcastChannel, Worker } from "node:worker_threads";
 import { sourceResolver, useResolverForTests } from "../resources.js";
 
 export interface HeldPageTextWorker {
@@ -25,6 +27,8 @@ export interface HeldPageTextWorker {
   releaseLoading(): Promise<void>;
   /** `{ loading: true }`: resolves once `n` workers have been seen loading, with their thread ids in that order. */
   loading(n?: number): Promise<number[]>;
+  /** `{ loading: true }`: the thread ids of the workers still loading (beating) in a 400 ms window after a 200 ms grace. */
+  loadingNow(): Promise<number[]>;
   /** Beats of `tag` (with ":article" or ":whole", or "loading:<threadId>"), or of every tag, so far. */
   count(tag?: string): number;
   /** What the parent posted to the worker of `threadId` so far (its posts are recorded while the seam is installed). */
@@ -73,11 +77,24 @@ ${loading}parentPort.once("message", (m) => {
   );
   const url = pathToFileURL(file);
   useResolverForTests({ ...sourceResolver(), pageTextWorkerUrl: () => url });
-  const posts = new Map<number, unknown[]>();
-  const post = Worker.prototype.postMessage;
-  Worker.prototype.postMessage = function (this: Worker, value: unknown, transferList?: readonly TransferListItem[]) {
-    posts.set(this.threadId, [...(posts.get(this.threadId) ?? []), value]);
-    post.call(this, value, transferList);
+  // What is posted to each worker, kept by the worker object; each worker's thread id, noted while it lives (at its first
+  // listener, which page-text.ts adds as it starts it, or at its first post).
+  const posts = new Map<Worker, unknown[]>();
+  const ids = new Map<Worker, number>();
+  const note = (w: Worker) => {
+    if (!ids.has(w) && w.threadId >= 0) ids.set(w, w.threadId);
+  };
+  const proto = Worker.prototype as unknown as Record<"on" | "postMessage", (...a: unknown[]) => unknown>;
+  const own = { on: Object.hasOwn(proto, "on"), postMessage: Object.hasOwn(proto, "postMessage") };
+  const orig = { on: proto.on, postMessage: proto.postMessage };
+  proto.on = function (this: Worker, ...a: unknown[]) {
+    note(this);
+    return orig.on.apply(this, a);
+  };
+  proto.postMessage = function (this: Worker, ...a: unknown[]) {
+    note(this);
+    posts.set(this, [...(posts.get(this) ?? []), a[0]]);
+    return orig.postMessage.apply(this, a);
   };
   const chan = new BroadcastChannel(name);
   const counts = new Map<string, number>();
@@ -102,8 +119,14 @@ ${loading}parentPort.once("message", (m) => {
       while (loaders.length < n) await new Promise<void>((r) => loadersWaiting.push(r));
       return loaders.slice(0, n);
     },
+    async loadingNow() {
+      await sleep(200);
+      const c0 = new Map(loaders.map((id) => [id, count(`loading:${id}`)]));
+      await sleep(400);
+      return loaders.filter((id) => count(`loading:${id}`) > (c0.get(id) ?? 0));
+    },
     count,
-    posted: (threadId) => [...(posts.get(threadId) ?? [])],
+    posted: (threadId) => [...ids].filter(([, id]) => id === threadId).flatMap(([w]) => posts.get(w) ?? []),
     beating: (tag) =>
       counts.get(tag)
         ? Promise.resolve()
@@ -120,7 +143,10 @@ ${loading}parentPort.once("message", (m) => {
     },
     async dispose() {
       useResolverForTests(undefined);
-      Worker.prototype.postMessage = post;
+      for (const k of ["on", "postMessage"] as const) {
+        if (own[k]) proto[k] = orig[k];
+        else delete (proto as Partial<typeof proto>)[k];
+      }
       chan.close();
       await rm(dir, { recursive: true, force: true });
     },
