@@ -1097,3 +1097,151 @@ describe("a run that went on after a library move (Ruling R837 (3))", () => {
     expect(holder.memory().going).toBe(0);
   });
 });
+
+describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
+  /** What the promise has settled to so far (undefined while it is pending). */
+  function resultOf<T>(p: Promise<T>): () => T | undefined {
+    let r: T | undefined;
+    void p.then((v) => (r = v));
+    return () => r;
+  }
+  /** A write of the holder's that waits for `go()` before it is made (by the stand-in library above). */
+  function heldWrite(kind: "recordScheduleAttempt" | "recordScheduleOutcome") {
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    const write = deps[kind] as (...a: unknown[]) => Promise<unknown>;
+    const held = async (...a: unknown[]) => {
+      await gate;
+      return write(...a);
+    };
+    return { [kind]: held, go } as unknown as Partial<ProfileCheckDeps> & { go(): void };
+  }
+  const moving = (on: boolean) => void ((state as unknown as { moving: boolean }).moving = on);
+
+  it("the attempt's write, from the door's answer until it is written: a move waits for it, and it is the service's background work (state.idle() waits for it)", async () => {
+    const { go, ...attempt } = heldWrite("recordScheduleAttempt");
+    holder = new ProfileChecks({ ...deps, ...attempt });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    expect(attempts()).toEqual([]);
+    expect(tracked.size).toBe(1);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000));
+    await advance(5_000);
+    expect(waited()).toBeUndefined();
+    go();
+    await advance(0);
+    expect(attempts()).toHaveLength(1);
+    expect(waited()).toBe(true);
+    expect(tracked.size).toBe(0);
+  });
+
+  it("the end, from its end told until its outcome is written and the guard freed", async () => {
+    const { go, ...outcome } = heldWrite("recordScheduleOutcome");
+    holder = new ProfileChecks({ ...deps, ...outcome });
+    begin();
+    await minutes(2);
+    expect(attempts()).toHaveLength(1);
+    doorCalls[0]!.end({ state: "finished" });
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000));
+    await advance(5_000);
+    expect(waited()).toBeUndefined();
+    expect(holder.running("p1", "s1")).toBe(true);
+    go();
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+    expect(holder.running("p1", "s1")).toBe(false);
+    expect(waited()).toBe(true);
+  });
+
+  it("a check refused at the door: its outcome's write", async () => {
+    doorError = new PolicyDeniedError("Protocol expired on 2026-12-01", { action: "capture" } as never);
+    const { go, ...outcome } = heldWrite("recordScheduleOutcome");
+    holder = new ProfileChecks({ ...deps, ...outcome });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    expect(outcomes()).toEqual([]);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000));
+    await advance(5_000);
+    expect(waited()).toBeUndefined();
+    go();
+    await advance(0);
+    expect(outcomes()).toEqual([{ kind: "refused", at: expect.any(String), reason: "Protocol expired on 2026-12-01" }]);
+    expect(waited()).toBe(true);
+  });
+
+  it("the writes are read again until there are none: an end told while the move waits for the attempt is waited for too", async () => {
+    const { go: attemptGo, ...attempt } = heldWrite("recordScheduleAttempt");
+    const { go: outcomeGo, ...outcome } = heldWrite("recordScheduleOutcome");
+    holder = new ProfileChecks({ ...deps, ...attempt, ...outcome });
+    begin();
+    await minutes(2);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000));
+    await advance(1_000);
+    // Told after the wait began (as a run the drain let finish its last video); its outcome is written after the attempt.
+    doorCalls[0]!.end({ state: "finished" });
+    attemptGo();
+    await advance(1_000);
+    expect(attempts()).toHaveLength(1);
+    expect(outcomes()).toEqual([]);
+    expect(waited()).toBeUndefined();
+    outcomeGo();
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+    expect(waited()).toBe(true);
+  });
+
+  it("a write that does not end in its time: the wait answers false and closes nothing (a write begun later is made)", async () => {
+    const { go, ...attempt } = heldWrite("recordScheduleAttempt");
+    holder = new ProfileChecks({ ...deps, ...attempt });
+    begin();
+    await minutes(2);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000));
+    await advance(9_999);
+    expect(waited()).toBeUndefined();
+    await advance(1);
+    expect(waited()).toBe(false);
+    go();
+    doorCalls[0]!.end({ state: "finished" });
+    await advance(0);
+    expect(attempts()).toHaveLength(1);
+    expect(outcomes()).toHaveLength(1);
+  });
+
+  it("once a move has waited, no write of a check begins while it is under way, until the checks are started again", async () => {
+    begin();
+    await minutes(2);
+    expect(attempts()).toHaveLength(1);
+    moving(true);
+    await holder.stopScheduler();
+    expect(await holder.settleWrites(10_000)).toBe(true);
+    // None can begin then in the service (the scheduler is stopped, the runs halted); one that did is refused, with a note.
+    doorCalls[0]!.end({ state: "finished" });
+    await advance(0);
+    expect(outcomes()).toEqual([]);
+    expect(notes).toContain("profile checks: a check could not be recorded");
+    expect(holder.memory().going).toBe(0);
+    // The move refused, or the library opened at its new place: the checks start again, and their writes are made.
+    holder.startScheduler(state, session);
+    await holder.checkNow(state, session, "p1", "s1");
+    expect(attempts()).toHaveLength(2);
+    // Only while the move is under way: one that ended without starting the checks again stops nothing.
+    await holder.stopScheduler();
+    expect(await holder.settleWrites(10_000)).toBe(true);
+    moving(false);
+    doorCalls[1]!.end({ state: "finished" });
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+  });
+});
