@@ -1376,18 +1376,21 @@ describe("a person acting as the page opens, while it confirms its library", () 
     }
   });
 
-  it("nothing else done, the read naming the library answers another library's rules: a list typed and not left, left as the answer is handled, asks nothing and saves nothing", async () => {
+  it.each([
+    { field: "a list", typed: "Synthetic format", input: formats },
+    { field: "a legal basis", typed: "Synthetic basis", input: socialBasis },
+  ])("nothing else done, the read naming the library answers another library's rules: $field typed and not left, left as the answer is handled, asks nothing and saves nothing", async ({ typed, input }) => {
     const page = await shownUnconfirmed({ id: "lib-b" });
     try {
       page.svc.open = "lib-b";
       await confirm(page);
-      fireEvent.change(formats(), { target: { value: "Synthetic format" } });
-      inTheWindow("timeZone", 1, () => fireEvent.blur(formats()));
+      fireEvent.change(input(), { target: { value: typed } });
+      inTheWindow("timeZone", 1, () => fireEvent.blur(input()));
       page.reread.release();
       await waitFor(() => expect(between.ran).toBe(true));
       await settle();
       expect(reasonDialog(), "leaving the field asked nothing").toBeNull();
-      expect(formats().value).toBe("");
+      expect(input().value).toBe("");
       expect(box().disabled).toBe(false);
       expect(save().disabled).toBe(true);
       fireEvent.click(save());
