@@ -998,6 +998,96 @@ console.log("AO_CHILD " + JSON.stringify({ first, stops, settleMs: performance.n
     expect(alive.most()).toBe(1);
   }, 30_000);
 
+  it("a stop while the second run waits for a first worker that timed out while it loaded: the job ends at once with no text, no second worker starts, and the first worker keeps the job's slot until it has ended", async () => {
+    await idlePool();
+    const held = await holdPageTextWorkers({ loading: true });
+    onTestFinished(() => held.dispose());
+    const alive = aliveWatch();
+    pageTextTuning.timeoutMs = 300;
+    pageTextTuning.wholeTimeoutMs = 60_000;
+    const before = pageTextStats().started;
+    const stop = new AbortController();
+    let settled = false;
+    const job = pageTextOf("<p>Tagwaitstopqw</p>", stop.signal);
+    void job.then(() => (settled = true));
+    const [first] = await held.loading(1);
+    // The first run times out while its worker loads (that worker is held), and the job waits for that worker's end.
+    await until(() => pageTextStats().held === 1);
+    await sleep(200);
+    expect(settled).toBe(false);
+    expect(pageTextStats()).toMatchObject({ started: before + 1, active: 1, queued: 0, held: 1, alive: 1 });
+    const t = Date.now();
+    stop.abort();
+    // At once: with the wait made to ignore the stop, the job settled only at the first worker's end (here not until its
+    // loading is let go; in the app up to PAGE_TEXT_LOAD_HOLD_MS later).
+    expect(await Promise.race([job, sleep(5_000).then(() => "still waiting")])).toBeUndefined();
+    expect(Date.now() - t).toBeLessThan(1_000);
+    // The first worker still loads, is not ended, and keeps the job's slot; no second worker started.
+    expect(await held.quietAfter(`loading:${first}`)).toBeGreaterThan(10);
+    expect(pageTextStats()).toMatchObject({ started: before + 1, active: 1, queued: 0, held: 1, alive: 1 });
+    await held.releaseLoading();
+    await until(() => pageTextStats().active === 0 && pageTextStats().held === 0 && pageTextStats().alive === 0);
+    expect(await held.quietAfter(`loading:${first}`)).toBeLessThanOrEqual(1);
+    expect(held.posted(first!)).toEqual([]); // ended at its report, never handed the page
+    expect(held.count("waitstopqw:article")).toBe(0);
+    expect(held.count("waitstopqw:whole")).toBe(0);
+    expect(pageTextStats()).toMatchObject({ started: before + 1, queued: 0 });
+    expect(alive.most()).toBe(1);
+  }, 30_000);
+
+  it.each([
+    ["runs out of time", 2_000, ""],
+    ["answers nonsense", 60_000, "parentPort.postMessage({ ok: false });"],
+  ])("a first run that %s after its worker loaded, then a stop while the second run's worker loads: the first worker's exit leaves the second run's loading alone, so the job's slot is kept until the second worker has ended", async (_name, timeoutMs, article) => {
+    await idlePool();
+    const beats = heartbeats();
+    const dir = await mkdtemp(join(tmpdir(), "ao-page-text-second-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const firstMark = join(dir, "first");
+    const flag = join(dir, "loaded");
+    // The job's first worker loads at once, is handed the page and beats "page:<mode>" until it is ended; every later
+    // worker beats "loading" until the flag (or the folder's removal), then reports loaded.
+    await seamFile(`import { existsSync, writeFileSync } from "node:fs";
+import { BroadcastChannel, parentPort } from "node:worker_threads";
+const beats = new BroadcastChannel(${JSON.stringify(beats.name)});
+let first = true;
+try { writeFileSync(${JSON.stringify(firstMark)}, "1", { flag: "wx" }); } catch { first = false; }
+const pause = new Int32Array(new SharedArrayBuffer(4));
+while (!first && !existsSync(${JSON.stringify(flag)}) && existsSync(${JSON.stringify(dir)})) { beats.postMessage("loading"); Atomics.wait(pause, 0, 0, 10); }
+parentPort.once("message", (m) => {
+  const beat = () => beats.postMessage("page:" + m.mode);
+  beat();
+  setInterval(beat, 10);
+  if (m.mode === "article") { ${article} }
+});
+parentPort.postMessage({ loaded: true });
+`);
+    pageTextTuning.timeoutMs = timeoutMs;
+    pageTextTuning.wholeTimeoutMs = 60_000;
+    const before = pageTextStats().started;
+    const stop = new AbortController();
+    const job = pageTextOf("<p>Tagsecondqs</p>", stop.signal);
+    await beats.beating("page:article"); // the first worker loaded and was handed the page
+    await beats.beating("loading"); // its run failed and it is being ended: the second run's worker loads
+    // The first worker has ended (its exit came after the second run had started); the second still loads.
+    await until(() => pageTextStats().started === before + 2 && pageTextStats().alive === 1);
+    expect(await beats.quietAfter("page:article")).toBeLessThanOrEqual(1);
+    expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 0, alive: 1 });
+    const t = Date.now();
+    stop.abort();
+    expect(await job).toBeUndefined();
+    expect(Date.now() - t).toBeLessThan(1_000);
+    // The second worker is not ended while it loads, and keeps the job's slot. Had the first worker's exit cleared the
+    // second run's loading, the slot would have been freed at the stop, with the second worker still alive.
+    expect(await beats.quietAfter("loading")).toBeGreaterThan(10);
+    expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 1, alive: 1 });
+    await writeFile(flag, "1");
+    await until(() => pageTextStats().active === 0 && pageTextStats().held === 0 && pageTextStats().alive === 0);
+    expect(await beats.quietAfter()).toBe(0);
+    expect(beats.count("page:whole")).toBe(0); // ended at its report, never handed the page
+    expect(pageTextStats()).toMatchObject({ started: before + 2, queued: 0 });
+  }, 30_000);
+
   it("a worker that never reports loaded is ended anyway once the hold's limit has passed", async () => {
     const held = await holdPageTextWorkers({ loading: true }); // its loading is never let go
     onTestFinished(() => held.dispose());
