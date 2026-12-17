@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import fsp, { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { newId, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { IndexHandle } from "./index/db.js";
@@ -1010,6 +1011,124 @@ describe("FR-823: an entry that goes while the library is walked", () => {
       await beforeTheSwitch(f, dest);
     },
   );
+
+  // After the second look: the top's check follows a link; the re-read tolerates a folder gone itself, reads a folder
+  // again only for a name its last re-read still listed (or before any), and a re-read that fails otherwise leaves the
+  // entry's own failure, as before FR-823.
+
+  /**
+   * Runs `run` with each listing of a folder counted by its path (the walk's own and its readings again), through
+   * `readdir`; `fails(dir, n)` may answer the `n`-th listing of `dir` (1: the first) with a failure instead.
+   */
+  async function withListings<T>(run: () => Promise<T>, fails: (dir: string, n: number) => Error | undefined = () => undefined): Promise<{ result: Promise<T>; listings: Map<string, number> }> {
+    const listings = new Map<string, number>();
+    const real = fsp.readdir as (...args: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(fsp, "readdir").mockImplementation((async (path: unknown, ...rest: unknown[]) => {
+      const dir = String(path);
+      const n = (listings.get(dir) ?? 0) + 1;
+      listings.set(dir, n);
+      const failure = fails(dir, n);
+      if (failure) throw failure;
+      return real(path, ...rest);
+    }) as unknown as typeof fsp.readdir);
+    syncBuiltinESMExports();
+    try {
+      const result = run();
+      await result.catch(() => undefined);
+      return { result, listings };
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  }
+
+  it("the plan (the review's probe L2): a library opened through a link to its folder, the folder gone (its drive taken away) after the top's listing, still fails (ENOENT) as before FR-823, not with 0 files", async () => {
+    const real = join(tmp, "Real");
+    await mkdir(real);
+    const link = join(tmp, "Linked");
+    await symlink(real, link);
+    const lib = await createLibrary(link, "Lib", mkDeps());
+    open.push(lib);
+    expect(lib.root).toBe(link);
+    await writeFile(join(lib.root, "Exports", "a.txt"), "aaaa");
+    expect((await planMove(lib, join(tmp, "Dest"), env)).fileCount).toBeGreaterThan(0);
+    const away = `${real}-away`;
+    let moved = false;
+    moveSeams.afterReaddir = async (dir) => {
+      if (dir !== lib.root || moved) return;
+      moved = true;
+      await rename(real, away);
+    };
+    try {
+      await expect(planMove(lib, join(tmp, "Dest"), env)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(moved).toBe(true);
+    } finally {
+      moveSeams.afterReaddir = undefined;
+      if (moved) await rename(away, real);
+    }
+  });
+
+  it("the plan: a folder emptied and removed after its own listing (its files gone with it, the folder gone itself when read again) is left out; the plan answers with the counts of what is there", async () => {
+    const { lib } = await fixture();
+    await withPassing(lib);
+    moveSeams.afterReaddir = async (dir) => {
+      if (dir === batch(lib)) await rm(dir, { recursive: true });
+    };
+    const plan = await planMove(lib, join(tmp, "Dest"), env);
+    await expect(stat(batch(lib))).rejects.toMatchObject({ code: "ENOENT" });
+    expect({ fileCount: plan.fileCount, totalBytes: plan.totalBytes }).toEqual(await counted(lib.root));
+  });
+
+  it.each(["every other one", "every one"] as const)(
+    "the plan: %s of 200 files gone from one folder after its listing: the folder is read again once, not once for each; the plan answers with the counts of what is there",
+    async (which) => {
+      const { lib } = await fixture();
+      const many = join(lib.root, "Exports", "many");
+      await mkdir(many);
+      for (let i = 0; i < 200; i++) await writeFile(join(many, `f${String(i).padStart(3, "0")}.txt`), "x");
+      moveSeams.afterReaddir = async (dir, names) => {
+        if (dir !== many) return;
+        for (const [i, name] of names.entries()) if (which === "every one" || i % 2 === 0) await rm(join(many, name));
+      };
+      const { result, listings } = await withListings(() => planMove(lib, join(tmp, "Dest"), env));
+      const plan = await result;
+      expect(listings.get(many)).toBe(2);
+      expect({ fileCount: plan.fileCount, totalBytes: plan.totalBytes }).toEqual(await counted(lib.root));
+    },
+  );
+
+  it.runIf(process.platform === "linux")(
+    "the plan: a folder gone before its own listing beside a file whose name can never be looked at (Linux): that name, still listed when the folder above was read again, is read again at its own look and still refuses the plan (ENOENT)",
+    async () => {
+      const { lib } = await fixture();
+      await withPassing(lib);
+      const exportsDir = join(lib.root, "Exports");
+      const named = Buffer.concat([Buffer.from(`${exportsDir}/`), Buffer.from([0x66, 0xff, 0x2e, 0x74, 0x78, 0x74])]);
+      await writeFile(named, "bytes");
+      try {
+        // Exports/batch (listed before the name) goes before its own listing: Exports is read again, and still lists the name.
+        goes(lib, "folder");
+        const { result, listings } = await withListings(() => planMove(lib, join(tmp, "Dest"), env));
+        await expect(result).rejects.toMatchObject({ code: "ENOENT", path: join(exportsDir, "f\uFFFD.txt") });
+        expect(listings.get(exportsDir)).toBe(3);
+      } finally {
+        await rm(named);
+      }
+    },
+  );
+
+  it("the plan: a file gone whose folder, read again, fails otherwise (EIO) still fails with the file's own ENOENT, the answer before FR-823 (the service's 404), not with the reading's failure", async () => {
+    const { lib } = await fixture();
+    await withPassing(lib);
+    goes(lib, "file");
+    const exportsDir = join(lib.root, "Exports");
+    const { result, listings } = await withListings(
+      () => planMove(lib, join(tmp, "Dest"), env),
+      (dir, n) => (dir === exportsDir && n === 2 ? Object.assign(new Error("i/o error (simulated)"), { code: "EIO" }) : undefined),
+    );
+    expect(listings.get(exportsDir)).toBe(2);
+    await expect(result).rejects.toMatchObject({ code: "ENOENT", path: passing(lib) });
+  });
 });
 
 describe("deleteOldCopy", () => {
