@@ -5,7 +5,7 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -77,6 +77,26 @@ async function hashes(root: string, skip: (rel: string) => boolean = () => false
   return out;
 }
 const changedFiles = (a: Record<string, string>, b: Record<string, string>) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => a[k] !== b[k]).sort();
+
+/**
+ * What the move's plan counts of the library at `root` as it is now: its files, less those a move never copies (the
+ * lock, `.tmp`, the index's side files, the move's own marks); in Backups/, only the names in `backupsListed`.
+ */
+async function plannedNow(root: string, backupsListed: readonly string[]): Promise<{ fileCount: number; totalBytes: number }> {
+  const never = new Set([".lock", ".tmp", "library.sqlite-wal", "library.sqlite-shm", "library.sqlite-journal", ".move-journal.json", "MOVED.json"]);
+  let fileCount = 0;
+  let totalBytes = 0;
+  for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile()) continue;
+    const rel = relative(root, join(e.parentPath, e.name)).split(sep).join("/");
+    const top = rel.split("/")[0]!;
+    if (never.has(top) || /^Projects\/[^/]+\/MOVED\.json$/u.test(rel)) continue;
+    if (top === "Backups" && !backupsListed.includes(rel.slice("Backups/".length))) continue;
+    fileCount++;
+    totalBytes += (await stat(join(root, rel))).size;
+  }
+  return { fileCount, totalBytes };
+}
 
 /** A library with a plain project holding two sources (through the service); `dest` is where it is to go. */
 async function libraryWithSources(): Promise<{ path: string; pid: string; dest: string }> {
@@ -699,12 +719,15 @@ describe("FR-068 (R607 a): a folder holding the copy of a move that stopped befo
       await failedBeforeMark(path, b);
       await atCommit;
       expect(svc!.state.workKinds()).toContain("backup");
-      const backups = join(svc!.state.session!.lib.root, "Backups");
+      const root = svc!.state.session!.lib.root;
+      const backups = join(root, "Backups");
       const seen: Array<{ temp: string; goneBeforeLook: boolean }> = [];
+      let listed: readonly string[] = [];
       moveSeams.afterReaddir = async (dir, names) => {
         const temp = dir === backups ? names.find((n) => /\.zip\.tmp-[0-9a-f]+$/u.test(n)) : undefined;
         if (!temp) return;
         moveSeams.afterReaddir = undefined;
+        listed = [...names];
         // The backup goes on to its end: it names its archive and removes the temporary name.
         release();
         await svc!.state.idle();
@@ -714,7 +737,8 @@ describe("FR-068 (R607 a): a folder holding the copy of a move that stopped befo
       const plan = await call({ method: "POST", url: "/libraries/move/plan", body: { dest: c } });
       expect(seen.map((s) => s.goneBeforeLook)).toEqual([true]);
       expect(plan.status, plan.body).toBe(200);
-      expect(plan.json.fileCount).toEqual(expect.any(Number));
+      // Its counts: the files its walk saw that are still there (in Backups/, what its listing held, less the temporary file).
+      expect({ fileCount: plan.json.fileCount, totalBytes: plan.json.totalBytes }).toEqual(await plannedNow(root, listed));
       // The move itself, after its stop, copies the library with the backup made meanwhile.
       expect(lastLine(await move(c)).done).toBe(true);
       expect(svc!.state.session!.lib.root).toBe(c);

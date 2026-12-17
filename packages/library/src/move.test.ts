@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { newId, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
@@ -853,6 +853,163 @@ describe("FR-823: an entry that goes while the library is walked", () => {
     await expect(executeMove(lib, dest, { deps: mkDeps(), env: macEnv, sourceRepo: repo })).rejects.toMatchObject({ code: "policy-denied" });
     await expect(stat(dest)).rejects.toThrow();
   });
+
+  // After the review of the repair: "skip" leaves out only what is really gone (its folder, read again, lists it no more);
+  // the library's own folder gone fails the plan whenever it goes; the walks of the new place stay strict.
+
+  it.runIf(process.platform === "linux")(
+    "the plan: a file whose name can never be looked at (on Linux, a name that is not valid UTF-8: listed, never found) still refuses the plan (ENOENT) as before FR-823: its folder, read again, still lists it",
+    async () => {
+      const { lib } = await fixture();
+      const exportsDir = join(lib.root, "Exports");
+      const named = Buffer.concat([Buffer.from(`${exportsDir}/`), Buffer.from([0x66, 0xff, 0x2e, 0x74, 0x78, 0x74])]);
+      await writeFile(named, "bytes");
+      try {
+        // As the walk reads it: listed, under a name that finds nothing.
+        expect(await readdir(exportsDir)).toContain("f\uFFFD.txt");
+        await expect(stat(join(exportsDir, "f\uFFFD.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+        await expect(planMove(lib, join(tmp, "Dest"), env)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        await rm(named);
+      }
+    },
+  );
+
+  it("the plan: a folder below the top turned into a link to nowhere before its own listing (ENOENT, yet still listed) still refuses the plan (ENOENT) as before FR-823", async () => {
+    const { lib } = await fixture();
+    await withPassing(lib);
+    moveSeams.beforeReaddir = async (dir) => {
+      if (dir !== batch(lib)) return;
+      await rm(dir, { recursive: true });
+      await symlink(join(tmp, "nowhere"), dir);
+    };
+    await expect(planMove(lib, join(tmp, "Dest"), env)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["after its own listing", "before one of its folders is listed"] as const)(
+    "the plan: the library's own folder gone %s still fails (ENOENT) as before FR-823, not with the counts of what was seen",
+    async (when) => {
+      const { lib } = await fixture();
+      const away = `${lib.root}-away`;
+      let moved = false;
+      const goAway = async () => {
+        if (moved) return;
+        moved = true;
+        await rename(lib.root, away);
+      };
+      if (when === "after its own listing") {
+        moveSeams.afterReaddir = async (dir) => {
+          if (dir === lib.root) await goAway();
+        };
+      } else {
+        moveSeams.beforeReaddir = async (dir) => {
+          if (dir === join(lib.root, "Exports")) await goAway();
+        };
+      }
+      try {
+        await expect(planMove(lib, join(tmp, "Dest"), env)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(moved).toBe(true);
+      } finally {
+        moveSeams.beforeReaddir = undefined;
+        moveSeams.afterReaddir = undefined;
+        if (moved) await rename(away, lib.root);
+      }
+    },
+  );
+
+  it("the plan (the review's probe S): a folder gone before its own listing is taken out of the plan's folders: beside a file whose name differs from it only in letter case, the plan answers, with no name-collision", async () => {
+    const { lib } = await fixture();
+    const folder = join(lib.root, "Exports", "Batch");
+    await mkdir(folder);
+    await writeFile(join(folder, "one.txt"), "1");
+    await writeFile(join(lib.root, "Exports", "batch"), "a file");
+    await expect(planMove(lib, join(tmp, "Dest"), env)).rejects.toMatchObject({ code: "name-collision" });
+    moveSeams.beforeReaddir = async (dir) => {
+      if (dir === folder) await rm(dir, { recursive: true });
+    };
+    const plan = await planMove(lib, join(tmp, "Dest"), env);
+    await expect(stat(folder)).rejects.toMatchObject({ code: "ENOENT" });
+    expect({ fileCount: plan.fileCount, totalBytes: plan.totalBytes }).toEqual(await counted(lib.root));
+  });
+
+  it.each(["listing", "look"] as const)("any other failure stays (the review's probe E): a folder turned into a link to itself at its %s (ELOOP) fails the plan", async (at) => {
+    const { lib } = await fixture();
+    await withPassing(lib);
+    const loop = async () => {
+      await rm(batch(lib), { recursive: true });
+      await symlink(batch(lib), batch(lib));
+    };
+    moveSeams.beforeReaddir = async (dir) => {
+      if (at === "listing" && dir === batch(lib)) await loop();
+    };
+    moveSeams.afterReaddir = async (dir) => {
+      if (at === "look" && dir === batch(lib)) await loop();
+    };
+    await expect(planMove(lib, join(tmp, "Dest"), env)).rejects.toMatchObject({ code: "ELOOP" });
+  });
+
+  /**
+   * In the `walkNo`-th walk of the new place `dest` (counted from now): its file `rel` is removed between its folder's
+   * listing and its look. Returns how many times it was removed.
+   */
+  function goesAtDest(dest: string, rel: string, walkNo: number): () => number {
+    const file = join(dest, ...rel.split("/"));
+    let walks = 0;
+    let removed = 0;
+    moveSeams.beforeReaddir = async (dir) => {
+      if (dir === dest) walks++;
+    };
+    moveSeams.afterReaddir = async (dir, names) => {
+      if (walks === walkNo && dir === dirname(file) && names.includes(basename(file))) {
+        await rm(file);
+        removed++;
+      }
+    };
+    return () => removed;
+  }
+  /** What a move that failed before its switch leaves: nothing marked or recorded; the library open read-write at its place, taking changes; at the new place, the copy's journal (copying). */
+  async function beforeTheSwitch({ lib, repo, a }: Fixture, dest: string): Promise<void> {
+    moveSeams.beforeReaddir = undefined;
+    moveSeams.afterReaddir = undefined;
+    await expect(stat(join(lib.root, "MOVED.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await listPendingOldCopies(mkDeps())).toEqual([]);
+    expect((await listLibraries(mkDeps())).find((e) => e.libraryId === lib.id)!.lastKnownPaths[0]).toBe(lib.root);
+    expect([isClosed(lib), lib.mode]).toEqual([false, "read-write"]);
+    expect(JSON.parse(await readFile(join(dest, ".move-journal.json"), "utf8")).phase).toBe("copying");
+    await repo.createSource(a.id, draft("After"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+  }
+
+  it("the move (strict) at the new place (the review's probe D): a copied file removed there between the verification walk's listing of its folder and its look, after its own check, fails the move (ENOENT) before the switch; nothing is marked; the old library carries on", async () => {
+    const f = await fixture();
+    const dest = join(tmp, "Moved", "Lib");
+    // The new place's walks in a fresh move: 1 its leftovers, 2 the verification's.
+    const removed = goesAtDest(dest, "Exports/private.txt", 2);
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env, sourceRepo: f.repo })).rejects.toMatchObject({ code: "ENOENT" });
+    expect(removed()).toBe(1);
+    await beforeTheSwitch(f, dest);
+  });
+
+  it.each([1, 2])(
+    "the move (strict) at the new place, a stopped copy resumed: a file that copy wrote, removed there in the new place's walk %i (1 the look for links, 2 the leftovers) between its folder's listing and its look, fails the move (ENOENT) before the switch; the old library carries on",
+    async (walkNo) => {
+      const f = await fixture();
+      const dest = join(tmp, "Moved", "Lib");
+      const stopped = executeMove(f.lib, dest, {
+        deps: mkDeps(),
+        env,
+        sourceRepo: f.repo,
+        onProgress: (p) => {
+          if (p.phase === "copy" && p.filesDone >= 3) throw new Error("stop");
+        },
+      });
+      await expect(stopped).rejects.toThrow("stop");
+      const written = (JSON.parse(await readFile(join(dest, ".move-journal.json"), "utf8")) as { filesDone: string[] }).filesDone[0]!;
+      const removed = goesAtDest(dest, written, walkNo);
+      await expect(executeMove(f.lib, dest, { deps: mkDeps(), env, sourceRepo: f.repo })).rejects.toMatchObject({ code: "ENOENT" });
+      expect(removed()).toBe(1);
+      await beforeTheSwitch(f, dest);
+    },
+  );
 });
 
 describe("deleteOldCopy", () => {
