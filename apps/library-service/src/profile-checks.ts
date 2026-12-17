@@ -18,7 +18,9 @@
  *   last also when the run's own start or a store is refused after the door: `RunEnd.reason`, Ruling R837).
  * - **Failed** (an attempt; outcome `failed` with the code): the media helper, a tool not installed, any other failure.
  * - **Started**: the attempt is recorded right after the door answered (it counts even if the app quits during the run);
- *   the outcome when the runner tells the run's end (`onEnd`, from its registered work's `finally`). A run cut by a lock
+ *   the outcome when the runner tells the run's end (`onEnd`, from its registered work's `finally`); from then until the
+ *   guard is freed, recording it is the service's background work (`state.track`), as no core follows a Check now or a
+ *   check whose core was stopped (a library move) (CI #545). A run cut by a lock
  *   or a close records nothing more. A run halted by a library move has not ended: the check stays going (no other
  *   unattended start in any project) until its continuation's end is told, which is recorded in the same library open
  *   where it was moved; one left interrupted waits for "Resume downloads" and records nothing (Ruling R837 (3)).
@@ -431,7 +433,14 @@ export class ProfileChecks {
     };
     // Counted as going before anything is awaited: a second check cannot pass beside it.
     this.going.add(g);
-    const done = () => this.going.delete(g);
+    // Settled once on each way out, after the guard is freed and the outcome written: the run never started (the catch
+    // below, after its refused outcome), or its end handled.
+    let settle!: () => void;
+    const settled = new Promise<void>((r) => (settle = r));
+    const done = () => {
+      this.going.delete(g);
+      settle();
+    };
     const at = () => state.opts.now().toISOString();
     let runId: string;
     try {
@@ -446,19 +455,28 @@ export class ProfileChecks {
         onEnd: (end) => {
           endedIn = state.session;
           told(end);
+          // From its end on, recording it is the service's background work (CI #545): no core follows it after a move,
+          // and none follows a Check now.
+          state.track(settled, "recording a scheduled check's end");
         },
       });
       runId = run.runId;
     } catch (err) {
-      done();
-      // A preflight can fail after a lock, close or edit too. The obsolete failure is never recorded.
-      const stale = g.preflight && guard();
-      if (stale) return { held: stale };
-      if (err instanceof ApiError && err.code === "CHECK_HELD") return { held: err };
-      const v = verdictOf(err);
-      if (v.held || lifetime.signal.aborted) return { held: err instanceof ApiError && err.status === 423 ? err : checkHeld("busy") };
-      await this.saveOutcome(state, s, projectId, sch.id, { ...v.outcome, at: at() }, { trigger });
-      return { refused: err };
+      // The guard is freed first; `settled` only after the refused outcome is written (or an early return), so a
+      // tracked end covers that write too.
+      this.going.delete(g);
+      try {
+        // A preflight can fail after a lock, close or edit too. The obsolete failure is never recorded.
+        const stale = g.preflight && guard();
+        if (stale) return { held: stale };
+        if (err instanceof ApiError && err.code === "CHECK_HELD") return { held: err };
+        const v = verdictOf(err);
+        if (v.held || lifetime.signal.aborted) return { held: err instanceof ApiError && err.status === 423 ? err : checkHeld("busy") };
+        await this.saveOutcome(state, s, projectId, sch.id, { ...v.outcome, at: at() }, { trigger });
+        return { refused: err };
+      } finally {
+        settle();
+      }
     }
     g.runId = runId;
     const ended = (async (): Promise<DueRunEnd> => {
