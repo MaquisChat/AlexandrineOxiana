@@ -260,8 +260,13 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     setCancelled((n) => n + 1);
   }, []);
   const rawId = useId();
-  /** "Reload", offered with the recheck: focus goes there when the recheck closes the person's dialog (R641 C2, R647). */
+  /**
+   * "Reload", offered with the recheck: focus goes there when the recheck closes the person's dialog or turns off the
+   * control of this screen they are in (R641 C2, R647 (iii)).
+   */
   const reloadRef = useRef<HTMLButtonElement>(null);
+  /** The form (focus in it may be handed to "Reload"; focus elsewhere never is). */
+  const formRef = useRef<HTMLElement>(null);
   /** Text typed in a list or legal-basis field and not yet committed goes back to the rules (it never moves to others). */
   const resetFields = useCallback(() => setCancelled((n) => n + 1), []);
 
@@ -287,19 +292,32 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     if (!confirming) setRefreshing(true);
     const acted = () =>
       !!draftBase && (person.current.text !== draftBase.yaml || person.current.reasons.length > 0 || person.current.pending !== null || person.current.picture !== null);
-    /** A dialog of the person's was closed by the recheck. */
+    /** The confirming read set the recheck, and closed a dialog of the person's in doing so. */
+    let rechecked = false;
     let dialogClosed = false;
-    /** A confirming read's end after the person acted: their dialog and picture draft go with the revision they were made on. */
+    /**
+     * A confirming read's end after the person acted, with the recheck: their dialog and picture draft go with the
+     * revision they were made on.
+     */
     const dropDecisions = () => {
+      rechecked = true;
       dialogClosed = person.current.pending !== null || (person.current.picture !== null && !person.current.picture.approval);
       if (person.current.pending) cancelReason();
       setPicture(null);
     };
-    /** Judges the read's end and makes its changes; a confirming read's are rendered before anything else is handled. */
+    /**
+     * Judges the read's end and makes its changes; a confirming read's are rendered before anything else is handled. When
+     * that sets the recheck, focus goes to "Reload" if the person's dialog was closed or the control of this screen they
+     * were in is turned off (a browser drops focus from it to the page). Focus anywhere else stays.
+     */
     const end = (judge: () => void) => {
       if (!confirming) return judge();
+      const focused = document.activeElement;
+      const inForm = focused instanceof HTMLElement && !!formRef.current?.contains(focused) ? focused : null;
       flushSync(judge);
-      if (dialogClosed) reloadRef.current?.focus();
+      const now = document.activeElement;
+      const turnedOff = !!inForm && inForm.matches(":disabled") && (now === inForm || now === document.body || now === null);
+      if (rechecked && (dialogClosed || turnedOff)) reloadRef.current?.focus();
     };
     try {
       // FR-756: a read that never settles is given up after `firstReadMs` (its request cancelled).
@@ -662,7 +680,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   };
 
   return (
-    <main className="ao-screen">
+    <main ref={formRef} className="ao-screen">
       <h1 ref={headingRef} tabIndex={-1}>
         Governance
       </h1>
