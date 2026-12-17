@@ -1307,6 +1307,25 @@ describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
     expect(waited()).toBe(true);
   });
 
+  it("a run refused at its own start, after the door's last check: no attempt is written, and none is left under way", async () => {
+    holder = new ProfileChecks({
+      ...deps,
+      startProfileRun: async (_st, _s, _projectId, _url, _opts, how) => {
+        how?.beforeStart?.();
+        throw new PolicyDeniedError("Protocol expired on 2026-12-01", { action: "capture" } as never);
+      },
+    });
+    begin();
+    await minutes(2);
+    expect(outcomes()).toEqual([{ kind: "refused", at: expect.any(String), reason: "Protocol expired on 2026-12-01" }]);
+    expect(attempts()).toEqual([]);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(0);
+    expect(waited()).toBe(true);
+  });
+
   it("the attempt is a write under way from the door's answer, in the same step: a move whose wait begins as the door answers waits for it, and it is written", async () => {
     let answer!: () => void;
     const answered = new Promise<void>((r) => (answer = r));
