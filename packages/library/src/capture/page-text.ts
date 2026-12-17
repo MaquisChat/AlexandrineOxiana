@@ -22,10 +22,11 @@
  * dropped and every running worker ended at once, and the close does not wait for a worker; at an encrypted project's
  * lock (its `lockStopOf`) its jobs end the same way. `pageTextIdle` resolves when no job of the library waits or runs.
  *
- * FR-928 (R1101): a worker can never end the whole process. Guard A: a page longer than PAGE_TEXT_MAX_HTML_CHARS never
- * reaches a worker (it gets no text now, as when both runs run out of memory). Guard B: a worker is handed its page only
- * once it reports that it has loaded its modules, and a stop asked before that is carried out at that report (or after
- * PAGE_TEXT_LOAD_HOLD_MS); the job itself ends at once, as any stop.
+ * FR-928 (R1101), two guards against the ways a worker was seen to end the whole process. Guard A: a page longer than
+ * PAGE_TEXT_MAX_HTML_CHARS never reaches a worker; it gets no text, as when both runs run out of memory, and a later press
+ * gets none either while that limit stands. Guard B: a worker is handed its page only after it reports that it has
+ * loaded its modules; a run that ends before that report (a stop, a time-out) settles at once, but its worker is ended
+ * only at the report (or at its exit, or after PAGE_TEXT_LOAD_HOLD_MS) and keeps its job's slot until it has ended.
  */
 import { Worker } from "node:worker_threads";
 import { closingSignal, isClosed, onClose, type Library } from "../library.js";
@@ -48,19 +49,20 @@ export const PAGE_TEXT_MAX_WAITING = 8;
 /** Each worker's heap cap (MB). */
 export const PAGE_TEXT_HEAP_MB = 256;
 /**
- * FR-928 (R1101) Guard A: the longest (stripped) HTML handed to a worker, in characters. Node gives a worker at its heap
- * cap about 16 MB more while it stops it; a run still adding more than that at the cap (markupToText decoding a page
- * dense with character references, as the 5 MB page of U+00A0, stored as 31 million characters) ends the whole process
- * instead. Measured on the real worker (Node 22): at this length a page made of references needs at most about 150 MB
- * in either run, and the caps at which such a run can end the process lie at or below about 130 MB, against the worker's
- * 256 MB (512 MB under the app's heap setting); a page of U+00A0 reaches the 256 MB cap at about 7 million characters.
- * (Pages of other shapes may still reach the cap at this length: their runs end alone, R847 (2).)
+ * FR-928 (R1101) Guard A: the longest stripped HTML handed to a worker, in characters (its string length). Node gives a
+ * worker at its heap cap about 16 MB more while it stops it; a run that then makes one larger allocation ends the whole
+ * process (CI #534, #542: the 5 MB page of U+00A0, stored as 31 million characters of "&nbsp;"). Measured at this
+ * length, under the worker's 256 MB cap: a page of "&lt;" references peaked at about 164 MB, CJK text at about 226 MB;
+ * pages of about 60,000 elements or more reached the cap (from about 64,000 they ran out of memory, and those runs ended
+ * alone, R847 (2)); a page of "&nbsp;" reaches the cap at about 7 million characters. Method: synthetic pages through
+ * the real worker (Node 22.23), its used heap sampled from the parent (Worker.getHeapStatistics).
  */
 export const PAGE_TEXT_MAX_HTML_CHARS = 3 * 1024 * 1024;
 /**
- * FR-928 (R1101) Guard B: the longest a stop waits for a still-loading worker's report before it ends the worker anyway.
- * The worker loads in about 0.4 s; a worker that has not reported 30 s after its stop is stuck, not loading, and an
- * unended worker would keep its memory for good.
+ * FR-928 (R1101) Guard B: the longest a run that ended while its worker loaded waits for that worker's report before it
+ * ends the worker anyway (a worker never ended would keep its memory and its slot for good). The worker loads in 0.35 to
+ * 0.57 s (measured here, Node 22.23); one still loading after this limit (a machine starved that long) is ended mid-load
+ * all the same, which can still end the process.
  */
 export const PAGE_TEXT_LOAD_HOLD_MS = 30_000;
 /** Test seam: the time budgets in force (PAGE_TEXT_TIMEOUT_MS, PAGE_TEXT_WHOLE_TIMEOUT_MS, PAGE_TEXT_LOAD_HOLD_MS). */
@@ -71,10 +73,13 @@ export interface PageText {
   method: "readability" | "whole-page" | "social-post";
 }
 
+/** Slots in use: by a job, or by a worker its job left while it loaded (Guard B: until that worker has ended). */
 let active = 0;
 let peak = 0;
 let started = 0;
-/** Stops asked while their worker was still loading, not yet carried out (Guard B). */
+/** Workers started and not yet ended (their exit). */
+let alive = 0;
+/** Workers whose run ended while they loaded, not yet ended (Guard B). */
 let held = 0;
 /** A job waiting for a worker: `take` hands it a slot, false when its stop came first (the slot goes to the next). */
 interface Waiter {
@@ -83,11 +88,11 @@ interface Waiter {
 const waiting: Waiter[] = [];
 
 /**
- * Workers running now, the most seen at once, those waiting, workers started so far, and stops held until their worker
- * reports loaded (tests, diagnostics).
+ * Slots in use, the most seen at once, jobs waiting, workers started so far, workers alive, and workers held while they
+ * load (tests, diagnostics).
  */
-export function pageTextStats(): { active: number; peak: number; queued: number; started: number; held: number } {
-  return { active, peak, queued: waiting.length, started, held };
+export function pageTextStats(): { active: number; peak: number; queued: number; started: number; alive: number; held: number } {
+  return { active, peak, queued: waiting.length, started, alive, held };
 }
 
 class Busy extends Error {}
@@ -150,17 +155,39 @@ function slot(signal: AbortSignal): Promise<() => void> {
 type Answer = { text: string | null; method: PageText["method"] };
 
 /**
+ * Guard B (FR-928, R1101): the worker of a job's current run while it loads, or the worker the job left while it
+ * loaded: the exit of that worker, which the job's slot waits for.
+ */
+interface JobWorker {
+  loading?: Promise<void>;
+}
+
+/** Resolves true once `ended` has resolved; false at once if `signal` is aborted first. */
+function endedUnlessStopped(ended: Promise<void>, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => resolve(false);
+    signal.addEventListener("abort", onAbort, { once: true });
+    void ended.then(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    });
+  });
+}
+
+/**
  * One worker run: `mode` "article" (Readability, else the whole page's text in the same run) or "whole" (only the whole
  * page's text) or "social-post" (only the isolated caption). Rejects when the worker fails, runs out of time or memory,
  * answers nonsense, or `signal` is aborted.
  *
  * Guard B (FR-928, R1101): terminate() while a worker still instantiates the ES modules jsdom loads with require() ends
  * the whole process (CI #547). So the worker first reports that it has loaded ({ loaded: true }, posted after its
- * imports), and only then is it handed the page. A run that ends before that report (a time-out or a stop) settles at
- * once, as any; its worker, which has nothing of the page, is ended at the report, at its own exit, or after
- * `pageTextTuning.loadHoldMs`, whichever comes first. Once it has reported, a worker is ended at once.
+ * imports; no other message counts as that report), and only then is it handed the page. A run that ends before that
+ * report (a time-out, a stop, a message before the report) settles at once, as any; its worker, which has nothing of the
+ * page, is ended at the report, at its own exit, or after `pageTextTuning.loadHoldMs`, whichever comes first, and until
+ * it has ended it keeps the job's slot (`job.loading`). Once it has reported, a worker is ended at once.
  */
-function inWorker(html: string, mode: "article" | "whole" | "social-post", timeoutMs: number, signal: AbortSignal, postId?: string): Promise<Answer> {
+function inWorker(html: string, mode: "article" | "whole" | "social-post", timeoutMs: number, signal: AbortSignal, job: JobWorker, postId?: string): Promise<Answer> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new Stopped());
     const worker = new Worker(pageTextWorkerUrl(), {
@@ -170,22 +197,28 @@ function inWorker(html: string, mode: "article" | "whole" | "social-post", timeo
       stderr: true,
     });
     started++;
+    alive++;
     worker.stdout.resume();
     worker.stderr.resume();
     let state: "loading" | "loaded" | "exited" = "loading";
-    /** The worker's end, held until its report (or exit, or the hold's limit) when the run ended while it loaded. */
-    let heldEnd: (() => void) | undefined;
+    let isHeld = false;
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    let exited!: () => void;
+    const gone = new Promise<void>((r) => (exited = r));
+    // While it loads, the job's slot is this worker's: given back only once it has ended.
+    job.loading = gone;
+    const terminate = () => {
+      clearTimeout(limit);
+      void worker.terminate().catch(() => {});
+    };
+    /** At the run's end: a loaded worker is ended at once; one still loading is held until its report, exit or limit. */
     const end = () => {
-      if (state === "loaded") void worker.terminate().catch(() => {});
+      if (state === "loaded") return terminate();
       if (state !== "loading") return;
+      isHeld = true;
       held++;
-      const limit = setTimeout(() => heldEnd?.(), pageTextTuning.loadHoldMs);
-      heldEnd = () => {
-        heldEnd = undefined;
-        clearTimeout(limit);
-        held--;
-        void worker.terminate().catch(() => {});
-      };
+      limit = setTimeout(terminate, pageTextTuning.loadHoldMs);
+      limit.unref();
     };
     let settled = false;
     const finish = (fn: () => void) => {
@@ -201,9 +234,11 @@ function inWorker(html: string, mode: "article" | "whole" | "social-post", timeo
     signal.addEventListener("abort", onAbort, { once: true });
     worker.on("message", (m: { loaded?: unknown; ok?: unknown; text?: unknown; method?: unknown }) => {
       if (state === "loading") {
+        // Only its report ends its loading: anything before it is nonsense (the run fails), and the worker still loads.
+        if (m?.loaded !== true) return finish(() => reject(new Error("failed")));
         state = "loaded";
-        if (settled) return heldEnd?.(); // the run ended while it loaded: ended now (if not yet), never handed the page
-        if (m?.loaded !== true) return finish(() => reject(new Error("failed"))); // anything before its report is nonsense
+        if (settled) return terminate(); // the run ended while it loaded: ended now, never handed the page
+        job.loading = undefined;
         worker.postMessage({ html, mode, postId, minChars: PAGE_TEXT_MIN_ARTICLE_CHARS, maxChars: PAGE_TEXT_MAX_CHARS });
         return;
       }
@@ -221,7 +256,11 @@ function inWorker(html: string, mode: "article" | "whole" | "social-post", timeo
     worker.once("error", () => finish(() => reject(new Error("failed"))));
     worker.once("exit", () => {
       state = "exited";
-      heldEnd?.();
+      alive--;
+      if (isHeld) held--;
+      clearTimeout(limit);
+      if (job.loading === gone) job.loading = undefined;
+      exited();
       finish(() => reject(new Error("ended")));
     });
   });
@@ -246,7 +285,8 @@ async function runExtraction(
   signal: AbortSignal,
   request: { mode: "article" } | { mode: "social-post"; postId: string },
 ): Promise<PageText | undefined> {
-  // Guard A (FR-928, R1101): never handed to a worker; no text now, as when both runs run out of memory (R847 (2)).
+  // Guard A (FR-928, R1101): never handed to a worker. No text, as when both runs run out of memory (R847 (2));
+  // pageTextNeeded still names the page, and a later press gets no text for it either while this limit stands.
   if (strippedHtml.length > PAGE_TEXT_MAX_HTML_CHARS) return undefined;
   let release: () => void;
   try {
@@ -254,25 +294,31 @@ async function runExtraction(
   } catch {
     return undefined; // the queue is full, or the job was stopped while it waited
   }
-  // The slot is given back the moment the job is stopped (inside the lock or close; the next job takes it just after).
-  signal.addEventListener("abort", release, { once: true });
+  const job: JobWorker = {};
+  // The slot is given back the moment the job is stopped (inside the lock or close; the next job takes it just after),
+  // or, when the job's worker is still loading then, once that worker has ended (Guard B: it counts against the pool).
+  const free = () => (job.loading ? void job.loading.then(release) : release());
+  signal.addEventListener("abort", free, { once: true });
   try {
     let answer: Answer;
     try {
-      answer = await inWorker(strippedHtml, request.mode, pageTextTuning.timeoutMs, signal,
+      answer = await inWorker(strippedHtml, request.mode, pageTextTuning.timeoutMs, signal, job,
         request.mode === "social-post" ? request.postId : undefined);
     } catch {
       if (signal.aborted || request.mode === "social-post") return undefined;
+      // Guard B: a first run that ended while its worker loaded: that worker keeps the slot, and the second run waits for
+      // its end (never two workers for one job).
+      if (job.loading && !(await endedUnlessStopped(job.loading, signal))) return undefined;
       try {
-        answer = await inWorker(strippedHtml, "whole", pageTextTuning.wholeTimeoutMs, signal);
+        answer = await inWorker(strippedHtml, "whole", pageTextTuning.wholeTimeoutMs, signal, job);
       } catch {
         return undefined;
       }
     }
     return answer.text === null ? undefined : { text: answer.text, method: answer.method };
   } finally {
-    signal.removeEventListener("abort", release);
-    release();
+    signal.removeEventListener("abort", free);
+    free();
   }
 }
 

@@ -5,7 +5,8 @@
 // The whole page's text is the ONE markupToText (extract/markup-text.mjs), cut at maxChars never inside a character.
 // FR-928 (R1101) Guard B: once its imports are loaded, it reports so ({ loaded: true }); the parent hands it the page only
 // then, and does not end it before that report unless it never comes (terminate() while jsdom's ES modules are being
-// instantiated ends the whole process).
+// instantiated ends the whole process). So every module it needs is imported here, statically, never lazily, and the
+// report stays the last thing it does at load, its first message (page-text.test.ts checks that it loads no module after).
 import { parentPort } from "node:worker_threads";
 import { markupToText } from "../extract/markup-text.mjs";
 import { articleText, cut, socialPostText } from "./page-text-dom.mjs";
