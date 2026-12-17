@@ -1128,7 +1128,7 @@ describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
     expect(tracked.size).toBe(1);
     moving(true);
     await holder.stopScheduler();
-    const waited = resultOf(holder.settleWrites(10_000));
+    const waited = resultOf(holder.settleWrites(10_000, session));
     await advance(5_000);
     expect(waited()).toBeUndefined();
     go();
@@ -1147,7 +1147,7 @@ describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
     doorCalls[0]!.end({ state: "finished" });
     moving(true);
     await holder.stopScheduler();
-    const waited = resultOf(holder.settleWrites(10_000));
+    const waited = resultOf(holder.settleWrites(10_000, session));
     await advance(5_000);
     expect(waited()).toBeUndefined();
     expect(holder.running("p1", "s1")).toBe(true);
@@ -1168,7 +1168,7 @@ describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
     expect(outcomes()).toEqual([]);
     moving(true);
     await holder.stopScheduler();
-    const waited = resultOf(holder.settleWrites(10_000));
+    const waited = resultOf(holder.settleWrites(10_000, session));
     await advance(5_000);
     expect(waited()).toBeUndefined();
     go();
@@ -1185,7 +1185,7 @@ describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
     await minutes(2);
     moving(true);
     await holder.stopScheduler();
-    const waited = resultOf(holder.settleWrites(10_000));
+    const waited = resultOf(holder.settleWrites(10_000, session));
     await advance(1_000);
     // Told after the wait began (as a run the drain let finish its last video); its outcome is written after the attempt.
     doorCalls[0]!.end({ state: "finished" });
@@ -1207,7 +1207,7 @@ describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
     await minutes(2);
     moving(true);
     await holder.stopScheduler();
-    const waited = resultOf(holder.settleWrites(10_000));
+    const waited = resultOf(holder.settleWrites(10_000, session));
     await advance(9_999);
     expect(waited()).toBeUndefined();
     await advance(1);
@@ -1225,7 +1225,7 @@ describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
     expect(attempts()).toHaveLength(1);
     moving(true);
     await holder.stopScheduler();
-    expect(await holder.settleWrites(10_000)).toBe(true);
+    expect(await holder.settleWrites(10_000, session)).toBe(true);
     // None can begin then in the service (the scheduler is stopped, the runs halted); one that did is refused, with a note.
     doorCalls[0]!.end({ state: "finished" });
     await advance(0);
@@ -1238,10 +1238,97 @@ describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
     expect(attempts()).toHaveLength(2);
     // Only while the move is under way: one that ended without starting the checks again stops nothing.
     await holder.stopScheduler();
-    expect(await holder.settleWrites(10_000)).toBe(true);
+    expect(await holder.settleWrites(10_000, session)).toBe(true);
     moving(false);
     doorCalls[1]!.end({ state: "finished" });
     await advance(0);
     expect(outcomes()).toHaveLength(1);
+  });
+
+  /** The library `session` is closed (its folder gone: a write there never returns) and the library `next` is opened. */
+  async function switchTo(next: { root: string; id: string }): Promise<Session> {
+    await holder.stopScheduler();
+    (session as unknown as { closing: AbortController }).closing.abort();
+    const s = { lib: { mode: "read-write", ...next }, repo, closing: new AbortController() } as unknown as Session;
+    (state as unknown as { session: Session }).session = s;
+    holder.startScheduler(state, s);
+    return s;
+  }
+
+  it("only the moved library's writes: a write hung in another library, closed since, does not hold a move of the library open now", async () => {
+    holder = new ProfileChecks({ ...deps, recordScheduleAttempt: () => new Promise<never>(() => {}) });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    const other = await switchTo({ root: "/y", id: "other" });
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, other));
+    await advance(0);
+    expect(waited()).toBe(true);
+  });
+
+  it("a write of an earlier opening of the same folder is waited for: it would land in the folder being copied", async () => {
+    holder = new ProfileChecks({ ...deps, recordScheduleAttempt: () => new Promise<never>(() => {}) });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    const again = await switchTo({ root: "/x", id: "lib" });
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, again));
+    await advance(9_999);
+    expect(waited()).toBeUndefined();
+    await advance(1);
+    expect(waited()).toBe(false);
+  });
+
+  it("the end of a run continued after a move is a write into the moved library: a move of it waits for it", async () => {
+    const { go, ...outcome } = heldWrite("recordScheduleOutcome");
+    holder = new ProfileChecks({ ...deps, ...outcome });
+    begin();
+    await minutes(2);
+    expect(attempts()).toHaveLength(1);
+    // The library was moved while the run was halted (not ended): it is open at its new place, and the run went on there.
+    await holder.stopScheduler();
+    const moved = { lib: { mode: "read-write", root: "/y", id: "lib" }, repo, closing: new AbortController() } as unknown as Session;
+    (state as unknown as { session: Session }).session = moved;
+    holder.startScheduler(state, moved);
+    doorCalls[0]!.end({ state: "finished" });
+    // A move of the library at its new place.
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, moved));
+    await advance(5_000);
+    expect(waited()).toBeUndefined();
+    go();
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+    expect(waited()).toBe(true);
+  });
+
+  it("the attempt is a write under way from the door's answer, in the same step: a move whose wait begins as the door answers waits for it, and it is written", async () => {
+    let answer!: () => void;
+    const answered = new Promise<void>((r) => (answer = r));
+    holder = new ProfileChecks({
+      ...deps,
+      // The run starts (the door's last check, `beforeStart`, passed), and the door's answer reaches the holder only later.
+      startProfileRun: async (...a: Parameters<ProfileCheckDeps["startProfileRun"]>) => {
+        const run = await deps.startProfileRun(...a);
+        await answered;
+        return run;
+      },
+    });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    moving(true);
+    await holder.stopScheduler();
+    answer();
+    // In the same step as the door's answer: the holder's continuation (the attempt's write) has not run yet.
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(0);
+    expect(waited()).toBe(true);
+    expect({ attempts: attempts().length, notes: notes.filter((n) => n.includes("could not be recorded")) }).toEqual({ attempts: 1, notes: [] });
   });
 });
