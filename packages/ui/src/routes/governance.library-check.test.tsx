@@ -69,6 +69,10 @@ function openPage(o: Options = {}) {
     getSignals: [] as AbortSignal[],
     puts: [] as Array<Record<string, unknown>>,
     gets_gate: undefined as Promise<void> | undefined,
+    /** Holds each rules save, once received, until it settles. */
+    puts_gate: undefined as Promise<void> | undefined,
+    /** The violations each rules read reports (none unless a test says otherwise). */
+    violations: [] as Array<Record<string, unknown>>,
     /** Answers given once each to the rules reads, ahead of the model's own. */
     nextGets: [] as Response[],
     nextPuts: [] as Response[],
@@ -119,13 +123,14 @@ function openPage(o: Options = {}) {
       svc.getSignals.push(request.signal);
       const n = svc.gets.length;
       if (svc.gets_gate) await svc.gets_gate;
-      const reply = svc.nextGets.shift() ?? (!o.older && named !== null && named !== svc.open ? closed() : answer({ yaml: svc.yaml, sha256: sha(svc.yaml) }));
+      const reply = svc.nextGets.shift() ?? (!o.older && named !== null && named !== svc.open ? closed() : answer({ yaml: svc.yaml, sha256: sha(svc.yaml), violations: svc.violations }));
       o.afterGet?.(n);
       return reply;
     }),
     http.put(url("/projects/p1/governance"), async ({ request }) => {
       const body = (await request.json()) as Record<string, unknown>;
       svc.puts.push(body);
+      if (svc.puts_gate) await svc.puts_gate;
       const next = svc.nextPuts.shift();
       if (next) return next;
       if (!o.older && typeof body.libraryId === "string" && body.libraryId !== svc.open) return closed();
@@ -750,6 +755,11 @@ describe("a person acting as the page opens, while it confirms its library", () 
   const method = (name: RegExp) => within(screen.getByRole("region", { name: "Capture methods" })).getByRole<HTMLInputElement>("checkbox", { name });
   const browserCapture = () => method(/^Browser capture/);
   const downloader = () => method(/^Downloader/);
+  const profileBox = (name: string) => within(screen.getByRole("group", { name: "Compliance profiles" })).getByRole<HTMLInputElement>("checkbox", { name });
+  const profileNames = ["University IRB", "GDPR", "HIPAA", "Funder DMP"];
+  const formats = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Formats" });
+  /** A legal-basis field: committed when it is left, as a list field is. */
+  const socialBasis = () => screen.getByRole<HTMLInputElement>("textbox", { name: /^Default legal basis for social-media captures/ });
   const recheckStatus = "The rules could not be saved.";
 
   /**
@@ -766,11 +776,14 @@ describe("a person acting as the page opens, while it confirms its library", () 
     return { ...page, opening, reread };
   }
 
-  /** The page confirms its library: the opening read of the libraries answers lib-a, and the projects are read again. */
-  async function confirm(o: { svc: { projectReads: number }; opening: { release: () => void } }) {
+  /**
+   * The page confirms its library: the opening read of the libraries answers lib-a, the projects are read again, and the
+   * page's read naming the library is out (held by the service until `reread` is released).
+   */
+  async function confirm(o: { svc: { projectReads: number; gets: unknown[] }; opening: { release: () => void } }) {
     o.opening.release();
     await waitFor(() => expect(o.svc.projectReads).toBe(2));
-    await settle();
+    await waitFor(() => expect(o.svc.gets).toHaveLength(2));
   }
 
   /** Records a reason in the open dialog. */
@@ -829,19 +842,23 @@ describe("a person acting as the page opens, while it confirms its library", () 
     }
   });
 
-  it("no control offered as the page opens is turned off while the page confirms its library: a checkbox, a select, a text field, a list field, the raw editor, and “Save changes” with a draft", async () => {
+  it("no control offered as the page opens is turned off while the page confirms its library: a checkbox, the profile boxes, a select, a text field, the date fields, a list field, a legal-basis field, the raw editor, and “Save changes” with a draft", async () => {
     const page = await shownUnconfirmed();
     try {
       const text = await draft();
       const controls = () => ({
         checkbox: browserCapture().disabled,
+        profiles: profileNames.map((name) => profileBox(name).disabled),
         select: screen.getByRole<HTMLSelectElement>("combobox", { name: "Encryption at rest" }).disabled,
         text: screen.getByRole<HTMLInputElement>("textbox", { name: "Protocol number" }).disabled,
-        list: screen.getByRole<HTMLInputElement>("textbox", { name: "Formats" }).disabled,
+        destroyAfter: screen.getByLabelText<HTMLInputElement>("Destroy raw data after").disabled,
+        approvedFrom: screen.getByLabelText<HTMLInputElement>("Approved from").disabled,
+        list: formats().disabled,
+        basis: socialBasis().disabled,
         raw: raw().readOnly,
         save: save().disabled,
       });
-      const on = { checkbox: false, select: false, text: false, list: false, raw: false, save: false };
+      const on = { checkbox: false, profiles: profileNames.map(() => false), select: false, text: false, destroyAfter: false, approvedFrom: false, list: false, basis: false, raw: false, save: false };
       expect(controls()).toEqual(on);
       await confirm(page);
       expect(page.svc.gets).toEqual([null, "lib-a"]);
@@ -986,15 +1003,20 @@ describe("a person acting as the page opens, while it confirms its library", () 
     }
   });
 
-  it("“Save changes” pressed while the read naming the library is out: the save names the library, the read is cancelled and its late answer changes nothing; the library is checked again once the save has settled", async () => {
+  it("“Save changes” pressed while the read naming the library is out: the save names the library, the read is cancelled at once and its late answer changes nothing; the library is checked again once the save has settled", async () => {
     const page = await shownUnconfirmed();
+    const held = gate();
     try {
       await confirm(page);
       const text = await draft();
+      page.svc.puts_gate = held.promise;
       fireEvent.click(save());
+      await waitFor(() => expect(page.svc.puts).toHaveLength(1));
+      expect(page.svc.getSignals[1]!.aborted, "the read out when the save was pressed is cancelled while the save is held").toBe(true);
+      expect(page.svc.gets, "no read is made while the save is held").toEqual([null, "lib-a"]);
+      held.release();
       await screen.findByText("Saved.");
       expect(page.svc.puts).toEqual([{ yaml: text, baseSha256: sha(base), libraryId: "lib-a" }]);
-      expect(page.svc.getSignals[1]!.aborted, "the read out when the save was pressed is cancelled").toBe(true);
       await waitFor(() => expect(page.svc.gets).toEqual([null, "lib-a", "lib-a"]));
       // Both reads are let go. The cancelled one was made for the rules from before the save, so its answer, if taken, would
       // say they changed (the recheck); the new one answers the saved rules.
@@ -1005,6 +1027,7 @@ describe("a person acting as the page opens, while it confirms its library", () 
       expect(save().disabled).toBe(true);
       expect(page.svc.puts).toHaveLength(1);
     } finally {
+      held.release();
       page.opening.release();
       page.reread.release();
     }
