@@ -4609,8 +4609,8 @@ describe("R251 (Task W11): whether a changed file's new version is on this compu
         const { w, events } = start(p, { ...W, presence: j.fn, attach, fs: { lstat }, recheckMs: RECHECK_OFF, watchEvents: false });
         await w.ready;
         await until(() => events.some((e) => e.kind === "imported" && e.file === "slow.pdf"), LONG);
-        expect(chunks).toBe(4);
         expect(sizes).toEqual([1400]); // read whole, never while the writer was at work
+        expect(chunks).toBe(4);
         expect(judgedAt).toBeGreaterThan(0);
         expect(looks[next]! - judgedAt).toBeGreaterThanOrEqual(W.stabilityMs); // looked at again a full stability wait later
         expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0 });
@@ -4623,7 +4623,7 @@ describe("R251 (Task W11): whether a changed file's new version is on this compu
       await onDisk(join(inbox, "late.pdf"));
       const f = join(await realpath(inbox), "late.pdf");
       const j = judging("darwin");
-      j.dataless.set(f, (n) => n === 2); // local once it has settled; just before its read, the flag of a file not downloaded
+      j.dataless.set(f, (n) => n >= 2); // local once it has settled; from just before its read on, the flag of a file not downloaded
       const opened = readSpies();
       const { w } = start(p, { ...W, presence: j.fn, recheckMs: RECHECK_OFF, watchEvents: false });
       await w.ready;
