@@ -1595,7 +1595,8 @@ export class ServiceState {
   /**
    * Before a library move (R99 I5): running batches paused (refused if one cannot be), watches
    * stopped, viewing-proxy and OCR queues disposed of and the backup scheduler stopped, so nothing
-   * writes to the library while it is copied. Returns the batches to resume afterwards.
+   * writes to the library while it is copied; a scheduled check's last writes waited for (FR-942).
+   * Returns the batches to resume afterwards.
    */
   async quiesce(s: Session): Promise<Array<{ projectId: string; batchId: string }>> {
     if (this.session === s) this.pageCaptures.endAll("close");
@@ -1610,6 +1611,16 @@ export class ServiceState {
     // Background work first: captures and rechecks stop between items, the rest finishes (R106 C1).
     // A running transcription is not waited for here: it is stopped below, once nothing else refuses the move.
     if (!(await this.drainWork(ms, (w) => !isTranscribing(w)))) {
+      this.zoteroSync.startScheduler(this, s);
+      this.profileChecks.startScheduler(this, s);
+      this.restartStoppedWork();
+      throw new ApiError(409, "CONFLICT", "Some background work could not be paused in time, so the library was not moved; try again in a moment.");
+    }
+    // FR-942 (Ruling R1101): a scheduled check's last writes (its attempt, its end until the outcome is written, a refusal
+    // at the door) are not registered work: waited for here, the set read again until it is empty (an end told while the
+    // drain stopped its run joined it after the move began). Then none begins until the move ends or is refused. Not all
+    // tracked work: an import's progress runs for the whole import, before imports are paused below.
+    if (!(await this.profileChecks.settleWrites(ms))) {
       this.zoteroSync.startScheduler(this, s);
       this.profileChecks.startScheduler(this, s);
       this.restartStoppedWork();

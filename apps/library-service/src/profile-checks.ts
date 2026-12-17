@@ -20,10 +20,18 @@
  * - **Started**: the attempt is recorded right after the door answered (it counts even if the app quits during the run);
  *   the outcome when the runner tells the run's end (`onEnd`, from its registered work's `finally`); from then until the
  *   guard is freed, recording it is the service's background work (`state.track`), as no core follows a Check now or a
- *   check whose core was stopped (a library move) (CI #545). A run cut by a lock
+ *   check whose core was stopped (a library move) (CI #545). The attempt's write is tracked too, until it is written
+ *   (FR-942). A run cut by a lock
  *   or a close records nothing more. A run halted by a library move has not ended: the check stays going (no other
  *   unattended start in any project) until its continuation's end is told, which is recorded in the same library open
  *   where it was moved; one left interrupted waits for "Resume downloads" and records nothing (Ruling R837 (3)).
+ * - **A library move** (FR-942, Ruling R1101): a check's last writes are not registered work, so the move's drain does
+ *   not wait for them. The holder keeps them in its own set (`writing`): the attempt's write, from the door's answer
+ *   until it is written; the end, from `onEnd` until its outcome is written and the guard freed; a refusal at the door,
+ *   until its outcome is written. The move, once its work is drained, waits until the set is empty (`settleWrites`),
+ *   within its limit, or is refused. From then until the move ends or is refused (the scheduler started again), no write
+ *   of a check begins (`record`): none can, as the scheduler is stopped and the runs halted, and one that did would land
+ *   in the library being copied.
  * - Recording can be refused: `PolicyDeniedError` (the rules became unreadable meanwhile) is swallowed with one fixed
  *   note, and the core's own count of the attempt stands; `NotFoundError` (the schedule was removed meanwhile) and a lock
  *   are swallowed silently.
@@ -193,6 +201,14 @@ export class ProfileChecks {
   private readonly going = new Set<Going>();
   /** Projects whose schedules file could not be read (one note each, until it reads again). */
   private readonly unreadable = new Set<string>();
+  /**
+   * FR-942 (Ruling R1101): the checks' writes under way, which a library move waits for before its copy: the attempt's
+   * write (from the door's answer until it is written), the end (from `onEnd` until its outcome is written and the guard
+   * freed: `settled`), a refusal at the door (until its outcome is written). Each leaves the set when it has settled.
+   */
+  private readonly writing = new Set<Promise<unknown>>();
+  /** A library move has waited for `writing`: no write of a check begins while it is under way (see `record`). */
+  private writesClosed = false;
 
   constructor(private readonly deps: ProfileCheckDeps = LIBRARY_DEPS) {}
 
@@ -208,6 +224,8 @@ export class ProfileChecks {
   startScheduler(state: ServiceState, s: Session): void {
     this.edits.clear();
     this.stateOf = state;
+    // The move that closed the checks' writes was refused, or the library is open again (at its new place, or another).
+    this.writesClosed = false;
     if (s.lib.mode !== "read-write") return;
     const old = this.core;
     if (old) void old.stop();
@@ -233,6 +251,39 @@ export class ProfileChecks {
     this.edits.clear();
     for (const g of this.going) if (g.preflight) g.forget();
     await core?.stop();
+  }
+
+  /**
+   * A library move, once its work is drained and the scheduler stopped (FR-942, Ruling R1101): waits until no check's
+   * write is under way, reading the set again each time (an end told while the drain stopped its run joined it after the
+   * move began). True when there are none: then no write of a check begins until the scheduler is started again (the move
+   * refused, or the library opened) or the move has ended. False when one is still under way after `ms`: nothing is
+   * closed, and the move is refused (the write lands where it was begun, in the library still open).
+   */
+  async settleWrites(ms: number): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<false>((r) => {
+      timer = setTimeout(() => r(false), ms);
+      timer.unref?.();
+    });
+    try {
+      while (this.writing.size > 0) {
+        const all = Promise.allSettled([...this.writing]).then(() => true as const);
+        if (!(await Promise.race([all, late]))) return false;
+      }
+      // Read empty in this same step: nothing can join between the read and the closing.
+      this.writesClosed = true;
+      return true;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** A write of a check under way (see `writing`), until it settles; it never rejects (`record` and `settled` do not). */
+  private underWay(p: Promise<unknown>): void {
+    this.writing.add(p);
+    const gone = () => void this.writing.delete(p);
+    void p.then(gone, gone);
   }
 
   /** A lock: nothing of the project stays here or in the core; its check's wait settles now and records nothing more. */
@@ -456,14 +507,17 @@ export class ProfileChecks {
           endedIn = state.session;
           told(end);
           // From its end on, recording it is the service's background work (CI #545): no core follows it after a move,
-          // and none follows a Check now.
+          // and none follows a Check now. A library move waits for it before its copy (FR-942).
           state.track(settled, "recording a scheduled check's end");
+          this.underWay(settled);
         },
       });
       runId = run.runId;
     } catch (err) {
       // The guard is freed first; `settled` only after the refused outcome is written (or an early return), so a
-      // tracked end covers that write too.
+      // tracked end covers that write too. A library move waits for it before its copy (FR-942): added before the guard
+      // is asked, in the same step, so that either the move waits for the write or the write is not begun.
+      this.underWay(settled);
       this.going.delete(g);
       try {
         // A preflight can fail after a lock, close or edit too. The obsolete failure is never recorded.
@@ -481,8 +535,15 @@ export class ProfileChecks {
     g.runId = runId;
     const ended = (async (): Promise<DueRunEnd> => {
       try {
-        // Right after the start: the attempt counts even if the app quits during the run.
-        const kept = lifetime.signal.aborted ? false : await this.record(state, s, projectId, () => this.deps.recordScheduleAttempt(s.repo, projectId, sch.id, { trigger, runId }));
+        // Right after the start: the attempt counts even if the app quits during the run. Until it is written, it is the
+        // service's background work (state.idle() waits for it), and a library move waits for it before its copy (FR-942).
+        let kept: "kept" | "gone" | false = false;
+        if (!lifetime.signal.aborted) {
+          const attempt = this.record(state, s, projectId, () => this.deps.recordScheduleAttempt(s.repo, projectId, sch.id, { trigger, runId }));
+          state.track(attempt, "recording a scheduled check's attempt");
+          this.underWay(attempt);
+          kept = await attempt;
+        }
         const end = await told$;
         if (end === "forgotten" || lifetime.signal.aborted || end.cut) return { attempted: true, endedByLock: true };
         // A schedule removed before its attempt could be recorded: nothing else is written.
@@ -522,9 +583,15 @@ export class ProfileChecks {
   /**
    * One record: nothing once the project is locked or the library closed. A refusal by the rules (they became unreadable)
    * is swallowed with a fixed note; a schedule removed meanwhile and a lock are swallowed silently ("gone" for the first).
+   * Nothing either once a library move has waited for the checks' writes, while it is under way (FR-942): it is copying
+   * the library. None begins then (the scheduler is stopped and the runs halted); one that did is said in a note.
    */
   private async record(state: ServiceState, s: Session, projectId: string, write: () => Promise<unknown>): Promise<"kept" | "gone" | false> {
     if (state.session !== s || s.closing.signal.aborted || this.lockedNow(s, projectId)) return false;
+    if (this.writesClosed && state.moving) {
+      this.note(state, NOTE_RECORD);
+      return false;
+    }
     try {
       await write();
       return "kept";
