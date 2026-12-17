@@ -15,6 +15,7 @@ import { WorkerClient, WorkerJobError, deviceDeps, listSchedules, plainReason, s
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
 import type { RunEnd } from "./downloads.js";
+import type { ProfileCheckDeps } from "./profile-checks.js";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
@@ -245,12 +246,31 @@ async function afterPasses(k: number): Promise<void> {
   await new Promise<void>((go) => (passes >= at ? go() : passWaiters.push({ at, go })));
   await core()?.idle();
 }
-/** Settles once `n` runs have ended in all, and the pass that followed has ended (the outcome recorded). */
+/**
+ * Settles once `n` runs have ended in all, and a pass of the core has ended after that. The outcome may still be being
+ * written (Check now and a library move have no pass that follows it): `idle()` waits for it.
+ */
 async function afterEnds(n: number): Promise<void> {
   await new Promise<void>((go) => (ends.length >= n ? go() : endWaiters.push({ at: n, go })));
   await afterPasses(1);
 }
 const core = () => (svc.state.profileChecks as unknown as { core?: Core }).core;
+/**
+ * From now on each outcome the holder writes waits for `k` more passes of the core first, as a slow write on a busy
+ * machine lands (CI #545): later than the one pass `afterEnds` waits for. The write itself goes as before.
+ */
+function delayOutcomeWrites(k: number): void {
+  const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+  const record = holder.deps.recordScheduleOutcome;
+  holder.deps = {
+    ...holder.deps,
+    recordScheduleOutcome: async (...a) => {
+      const at = passes + k;
+      await new Promise<void>((go) => passWaiters.push({ at, go }));
+      return record(...a);
+    },
+  };
+}
 
 async function auditLines(pid: string): Promise<number> {
   const s = svc.state.session!;
@@ -425,6 +445,52 @@ describe("scheduled checks in the service", () => {
     await new Promise<void>((go) => (ends.length >= 1 ? go() : endWaiters.push({ at: 1, go })));
     const q = await call({ url: `/projects/${pid}/captures` });
     expect(q.json.queues.map((x: { startedBy: string }) => x.startedBy)).toEqual(["desktop"]);
+  });
+
+  it("CI #545: a Check now outcome written after the core's next pass is still read once the service is idle", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const sch0 = await schedule(pid, HANDLES[0]);
+    delayOutcomeWrites(2);
+    const r = await call({ method: "POST", url: `/projects/${pid}/scheduled-checks/${sch0.id}/check-now` });
+    expect(r.status, r.body).toBe(200);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "finished" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId: run!.runId });
+    expect(svc.state.profileChecks.memory().going).toBe(0);
+  });
+
+  it("CI #545: a check's end is tracked only from its end told, not from its start (a close or a move would wait for the whole check)", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // What the holder hands to the service's background work. A close or a move waits for that work (the close for up to
+    // the grace, 2 s here), so a check's end tracked from the start of the check would hold them for the whole check.
+    const labels: string[] = [];
+    const track = svc.state.track.bind(svc.state);
+    vi.spyOn(svc.state, "track").mockImplementation((p, what = "") => {
+      labels.push(what);
+      return track(p, what);
+    });
+    const held = hold((j) => j.input.includes(`/video/${idOf(1)(2)}`));
+    shift += 2 * DAY;
+    await held.reached;
+    expect(starts).toHaveLength(1);
+    expect(ends).toHaveLength(0);
+    expect(svc.state.profileChecks.memory().going).toBe(1);
+    expect(labels.filter((l) => l.includes("scheduled check"))).toEqual([]);
+    // Let go: its end is told, and only then is recording it tracked, once.
+    held.release();
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(labels.filter((l) => l.includes("scheduled check"))).toEqual(["recording a scheduled check's end"]);
+    expect(svc.state.profileChecks.memory().going).toBe(0);
   });
 });
 
@@ -654,6 +720,26 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect(holderGoing()).toBe(0);
     await afterPasses(2);
     expect(ends).toHaveLength(1);
+  });
+
+  it("CI #545: an outcome written after the core's next pass is still read once the service is idle", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    delayOutcomeWrites(2);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "finished" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId: run!.runId });
+    expect(holderGoing()).toBe(0);
   });
 
   it("another project's due check does not start while the continuation runs; it starts after it ended", async () => {
