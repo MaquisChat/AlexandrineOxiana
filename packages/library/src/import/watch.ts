@@ -15,8 +15,12 @@
  *      (ns); a file still changing waits for the next round;
  *   3. `contentState` says "local" (anything else is counted and listed, never read: not hashed, not sniffed,
  *      not copied, not used as a sidecar, not given to metadata extraction). A verdict counts only for the state it
- *      was judged in: one judged in another state than the stability reading, whatever it says, is not acted on —
- *      the file goes back to step 2 from the judged state (FR-945);
+ *      was judged in: one judged in another state than the stability reading, whatever it says, is not noted,
+ *      counted or fetched on — the file goes back to step 2 from the judged state, a full stability wait from then
+ *      (FR-945). Deliberate exceptions: "unknown" carries no state, so it is acted on as before; the researcher's
+ *      "Bring in" press refuses on such a verdict instead (nothing read, and the verdict not kept: R264 b keeps only
+ *      one made on the press's own reading); and the judgement just after a download is not compared — not "local"
+ *      in any state, the file is "could-not-download" and tried again later (nothing fetched or counted twice);
  *   4. immediately before the first byte is read, `contentState` is asked again for that one file and the
  *      state it judged must equal the stability reading exactly; then the hash (opened with O_NOFOLLOW), then
  *      attach, which asks `readable` again immediately before EACH of its opens — the type sniff, its hash, the
@@ -1213,6 +1217,7 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
   }
   /** A registered file whose size or time changed and which is not on this computer (`p`, as just judged): noted, never read. */
   function registeredNotLocal(rel: string, e: WatchRegisterEntry, b: Reading, p: ContentPresence) {
+    sidecarOk.delete(rel); // judged not local: never read as a sidecar either, whatever it passed before (A6)
     if (sourceRemoved(e)) return removedHere(rel, b);
     setRec(rel, b, registeredKind(e));
     dropProblem(rel);
@@ -1330,8 +1335,13 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     setProblem(rel, { file: rel, kind, reason });
     emit({ kind: "failed", file: rel, reason });
   }
-  /** A file whose content is not on this computer (or cannot be told): counted and listed, never read. */
+  /**
+   * A file whose content is not on this computer (or cannot be told): counted and listed, never read — not as a sidecar
+   * either, whatever it passed before (A6: a sidecar judged local when it settled and not local just before its own read
+   * is not read for the file beside it).
+   */
   function notLocal(rel: string, b: Reading, p: "not-downloaded" | "unknown" | "local") {
+    sidecarOk.delete(rel);
     const kind: Kind = p === "not-downloaded" ? "nd" : "unknown";
     const old = records.get(rel);
     const changed = !old || old.kind !== kind || !sameRec(old, b);
@@ -1771,6 +1781,17 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     if (st.isFile() && relName(target) !== rel) addPending(relName(target), flags);
   }
 
+  /**
+   * A file judged in another state than its stability reading (FR-945): back to `settling` from the judged state `a`,
+   * looked at again a full stability wait from now (it may still be being written: R213, R78). An entry an event put
+   * there meanwhile gives way, its flags kept, and the file goes last, as its later time says (`firstDue` and the settle
+   * step take the entries in order).
+   */
+  function lookAgain(rel: string, a: Reading, flags: number) {
+    const old = settling.get(rel);
+    settling.delete(rel);
+    settling.set(rel, { a, at: Date.now(), flags: old ? mergeFlags(old.flags, flags) : flags });
+  }
   function firstDue(): number | null {
     for (const s of settling.values()) return s.at + stability;
     return null;
@@ -1843,12 +1864,10 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
         // A verdict counts only for the reading it was made on (FR-945): judged in another state than the stability
         // reading — changed meanwhile, or its blocks read otherwise (ext4 shows a fresh file with none for an instant
         // while it is written back) — the file is looked at again from the judged state, whatever the verdict said.
-        if (c && "ino" in c && !sameReading(s.b, c)) settling.set(s.rel, { a: c, at: Date.now(), flags: s.flags });
+        if (c && "ino" in c && !sameReading(s.b, c)) lookAgain(s.rel, c, s.flags);
         else if (e && (!c || c.presence !== "local")) registeredNotLocal(s.rel, e, s.b, c?.presence ?? "unknown");
-        else if (!c || c.presence !== "local") {
-          notLocal(s.rel, s.b, c?.presence ?? "unknown");
-          sidecarOk.delete(s.rel);
-        } else {
+        else if (!c || c.presence !== "local") notLocal(s.rel, s.b, c?.presence ?? "unknown");
+        else {
           if (isSidecarName(s.rel)) sidecarOk.set(s.rel, s.b); // passed the whole order by itself (A6)
           imports.push({ rel: s.rel, b: s.b, flags: s.flags, ...(s.waits ? { waits: s.waits } : {}) });
         }
@@ -1974,13 +1993,14 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     // Judged in another state than the stability reading: looked at again from that state, whatever the verdict said
     // (FR-945). A file evicted since its settling (its blocks gone) is noted at that next look, never read.
     if (c && "ino" in c && !sameReading(b, c)) {
-      settling.set(rel, { a: c, at: Date.now(), flags });
+      lookAgain(rel, c, flags);
       return;
     }
     if (!c || c.presence !== "local") {
       const registered = reg?.get(fileKey(rel));
-      // A registered file that left this computer between its judgement and now with its reading unchanged (the flag
-      // alone tells it on macOS): noted as such, never read (R251).
+      // A file that left this computer between its judgement and now with its reading unchanged (the flag alone tells it
+      // on macOS), or that cannot be told now: noted as such at once, never read — a sidecar not for the file beside it
+      // either (R251, A6).
       return registered ? registeredNotLocal(rel, registered, b, c?.presence ?? "unknown") : notLocal(rel, b, c?.presence ?? "unknown");
     }
     // A sidecar beside it still undecided (seen, not yet stable and judged): the file waits a few rounds for it,
@@ -2301,7 +2321,11 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     try {
       const st = await g.lstat(abs);
       if (!st.isFile()) {
-        addPending(rel, QUIET); // a link or a folder now: decided again by the ordinary steps, never fetched
+        // A link or a folder now: no longer a file not downloaded, so no longer counted as one; the ordinary steps decide
+        // the name again, once. (They decide a link or a folder without touching the record of the file that was there:
+        // kept, it would bring the download step straight back to the name, again and again.) Never fetched.
+        removeRec(rel);
+        addPending(rel, QUIET);
         return;
       }
       a = readingOf(st);
@@ -2916,8 +2940,10 @@ export async function bringInNewVersion(deps: WatchDeps, projectId: string, watc
     const b = await read();
     if (!b || !sameReading(a, b)) throw new WatchFileNotLocalError();
     const c = (await f.judge([abs])).get(abs);
-    // The press's own judgement is kept by the running watch (R264 b); the guard below decides as before.
-    if (!c || c.presence !== "local" || sameReading(b, c)) judged(e.key, c?.presence ?? "unknown");
+    // The press's own judgement is kept by the running watch (R264 b) — one made on the press's own reading (or "unknown",
+    // which carries none). One made on another reading says the file changed, not where it is: it refuses the press below
+    // and is not kept (FR-945). The guard below decides as before.
+    if (!c || !("ino" in c) || sameReading(b, c)) judged(e.key, c?.presence ?? "unknown");
     if (!c || c.presence !== "local" || !sameReading(b, c)) throw new WatchFileNotLocalError();
     if (!(await inside())) throw new InvalidInputError(WATCH_REASONS.outside);
     // Checked: "local", exactly as the stability rule saw it; read at once (the window W2 describes, one file).
