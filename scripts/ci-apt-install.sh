@@ -19,6 +19,13 @@
 # every index named: `404 Not Found` on both tries, and every run on such a runner failed. So a third
 # try, from archive.ubuntu.com, was added.
 #
+# What was seen (CI #540): the browser installs (`playwright install --with-deps`) ran later in the same job,
+# after this script had switched the sources to the fallback mirror. Playwright's own apt-get has no time limit
+# and no further fallback, and that mirror's index named three pango packages (1.52.1+ds-1ubuntu0.24.04.1,
+# noble-security) that its pool did not hold: `404 Not Found`, and the job failed before the e2e tests although
+# every unit test had passed. Now the browser installs get their system packages through this script
+# (the list comes from scripts/ci-browser-deps.mjs) and then install the browser alone.
+#
 # Packages are still verified against Ubuntu's signing keys, so another mirror cannot substitute anything.
 set -euo pipefail
 
