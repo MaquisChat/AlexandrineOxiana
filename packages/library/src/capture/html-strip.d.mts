@@ -9,7 +9,8 @@ export declare const SNAPSHOT_CSP_POLICY: string;
 export declare const PRESCAN_LIMITS: { depth: number; attributes: number; elements: number; attributeBytes: number };
 export declare class SnapshotRefused extends Error {}
 export declare const ROUND_OUTPUT_MAX_BYTES: number;
-export declare function serializedSize(node: object, stop?: number): { chars: number; wide: boolean; bytes: number };
+export declare function serializedSize(node: object, stop?: number, wide?: boolean): { chars: number; wide: boolean; bytes: number };
+export declare function mayWiden(html: string): boolean;
 export declare const SECRET_WORDS: ReadonlySet<string>;
 export declare const KEY_PREFIXES: ReadonlySet<string>;
 export declare const TOKEN_PREFIXES: ReadonlySet<string>;
