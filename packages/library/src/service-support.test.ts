@@ -417,13 +417,15 @@ describe("Task 30 review round 1 (R98, R99)", () => {
 
   it("browser capture stores the page's address without user name, password or secret parameters (R379, WB3 I1)", async () => {
     const open = await makeProject(kit, OPEN_GOV.replace("downloader]", "downloader, browser_capture]"));
-    const url = "https://ana:hunter2@portal.example.org/case/7?id=7&access_token=SECRETTOKEN&page=2&sessionid=SESS&lang=en#frag";
+    const url = "https://luisa:hunter2@portal.example.org/case/7?id=7&access_token=SECRETTOKEN&page=2&sessionid=SESS&lang=en#quill";
     const r = await captureBrowserPage(kit.repo, open.id, { url, screenshotPng: tinyPng().toString("base64") });
     const sf = await kit.repo.getSource(open.id, r.sourceId);
     expect(sf.source.identifiers.url).toBe("https://portal.example.org/case/7?id=7&page=2&lang=en");
     expect(sf.source.provenance.originalUrl).toBe("https://portal.example.org/case/7?id=7&page=2&lang=en");
     const all = JSON.stringify(sf) + JSON.stringify(await auditEvents(kit, open));
-    for (const bad of ["ana", "hunter2", "SECRETTOKEN", "SESS", "frag"]) expect(all, bad).not.toContain(bad);
+    // Each word looked for has a letter (i, l, o or u) that a folder's short id never holds (`shortId` in packages/core):
+    // CI #546 found "ana" in the folder tag "[jana]".
+    for (const bad of ["luisa", "hunter2", "SECRETTOKEN", "SESS", "quill"]) expect(all, bad).not.toContain(bad);
     // The token in `url` itself, the extension's own canonical address holding one too.
     const r2 = await captureBrowserPage(kit.repo, open.id, { url: "https://example.org/a?token=SECRETTOKEN2aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY&x=1", screenshotPng: tinyPng().toString("base64"), extracted: { canonicalUrl: "https://example.org/a?token=SECRETTOKEN3aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY" } });
     const sf2 = await kit.repo.getSource(open.id, r2.sourceId);
