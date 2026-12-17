@@ -3411,6 +3411,41 @@ describe('pause, resume, and "Download and import them" only when asked (Task W4
     expect(dl.calls).toEqual([]);
     expect(w.status().reason).toBe("Nothing is downloaded until you agree to a size. 1 file (10 bytes) are waiting for your word.");
   });
+
+  it("FR-945: a file judged just before its download on another reading than the engine's is neither counted nor fetched on that judgement", async () => {
+    fetchAllowed = true;
+    const p = await project();
+    const wid = await watched(p);
+    await sparse(join(inbox, "x.pdf"), 1000);
+    const f = join(await realpath(inbox), "x.pdf");
+    let shifted = false;
+    let judged = 0;
+    const presence: typeof contentState = async (paths, o) => {
+      const m = await contentState(paths, { ...o, platform: "linux" });
+      const s = m.get(f);
+      if (paths.includes(f) && s && "ino" in s) {
+        judged++;
+        if (shifted) m.set(f, { ...s, mtimeNs: s.mtimeNs + 1n }); // its time judged other than the engine's own reading
+      }
+      return m;
+    };
+    const dl = downloader();
+    const { w, events } = start(p, { ...FASTW, watchId: wid, fetchContent: dl.fn, attach: realishAttach(), presence });
+    await w.ready;
+    await until(() => w.status().counts.notDownloadedBytes === 1000);
+    shifted = true;
+    const k = judged;
+    await choose(p, wid, { notDownloaded: "download", confirmedBytes: 1000 });
+    await w.refreshChoices();
+    await until(() => judged >= k + 4); // judged again and again, on another reading each time: the engine's own rounds
+    expect(dl.calls).toEqual([]);
+    expect(await getWatchDownloadCount({ repo, lib }, p.id, wid)).toEqual({ confirmation: 1, fetchedBytes: 0 });
+    // Its judgements agree with its reading again: fetched once, then in.
+    shifted = false;
+    await until(() => events.some((e) => e.kind === "imported" && e.file === "x.pdf"));
+    expect(dl.calls).toEqual([f]);
+    expect(await getWatchDownloadCount({ repo, lib }, p.id, wid)).toEqual({ confirmation: 1, fetchedBytes: 1000 });
+  }, 30_000);
 });
 
 describe("W7 fix round (R233): stopping during a start, a collection learnt while running, containment", () => {
@@ -4181,6 +4216,194 @@ describe("R251 (Task W11): whether a changed file's new version is on this compu
     expect(w.problems({ offset: 0, limit: 10 }).total).toBe(0);
     expect(repo.listSourceIds(p.id)).toEqual([sid]);
   }, 60_000);
+
+  // FR-945: a presence verdict counts only for the reading it was made on. ext4 shows a fresh file with no blocks for an
+  // instant while it is written back; a judgement made in that instant says "not downloaded" for a file that is here.
+  // Kept under the stability reading, that verdict made later listings find "the same reading" and pass the file by until
+  // the once-a-minute re-check. Here the re-check is out of reach (RECHECK_OFF): only the engine's own next look can
+  // bring a file in.
+  describe("FR-945: a presence verdict counts only for the reading it was made on", () => {
+    const RECHECK_OFF = 600_000;
+    /**
+     * The engine's own presence check (`contentState`, as on `platform`), whose `lstat` reads no blocks for a path at the
+     * judgements `zero` names (the n-th judgement of that path, from 1): what ext4 shows while a fresh file is written
+     * back. On macOS `dataless` answers the flag. `after` runs once the n-th judgement is made (an act between two of the
+     * engine's judgements). Judgements are counted per path: the engine's own rounds, which the tests wait on.
+     */
+    function judging(platform: NodeJS.Platform = "linux") {
+      const counts = new Map<string, number>();
+      const zero = new Map<string, (n: number) => boolean>();
+      const dataless = new Map<string, (n: number) => boolean>();
+      const after = new Map<string, (n: number) => Promise<void>>();
+      const fn: typeof contentState = async (paths, o) => {
+        const m = await contentState(paths, {
+          ...o,
+          platform,
+          lstat: async (q: string) => {
+            const s = await o!.lstat!(q);
+            const n = (counts.get(q) ?? 0) + 1;
+            counts.set(q, n);
+            return zero.get(q)?.(n) ? { ...s, blocks: 0 } : s;
+          },
+          datalessFlags: async (ps) => new Map(ps.map((q): [string, boolean] => [q, dataless.get(q)?.(counts.get(q) ?? 0) ?? false])),
+        });
+        for (const q of paths) await after.get(q)?.(counts.get(q) ?? 0);
+        return m;
+      };
+      return { fn, count: (abs: string) => counts.get(abs) ?? 0, zero, dataless, after };
+    }
+    /** Whether the watch ever counted a file as not downloaded, looked at every 10 ms from now to the test's end. */
+    function everNotDownloaded(w: FolderWatch): () => boolean {
+      let seen = false;
+      const t = setInterval(() => {
+        if (w.status().counts.notDownloaded > 0) seen = true;
+      }, 10);
+      onTestFinished(() => clearInterval(t));
+      return () => seen;
+    }
+
+    it("a local file whose first judgement reads no blocks comes in at the engine's next look, never counted or listed as not downloaded", async () => {
+      const p = await project();
+      await writeFile(join(inbox, "fresh.pdf"), await buildPdf({ title: "Fresh", extra: "fr945-a" }));
+      const f = join(await realpath(inbox), "fresh.pdf");
+      const j = judging();
+      j.zero.set(f, (n) => n === 1); // its first judgement falls in the instant ext4 shows no blocks
+      const { w, events } = start(p, { ...W, presence: j.fn, recheckMs: RECHECK_OFF, watchEvents: false });
+      const nd = everNotDownloaded(w);
+      await w.ready;
+      await until(() => events.some((e) => e.kind === "imported" && e.file === "fresh.pdf"), LONG);
+      expect(j.count(f)).toBeGreaterThanOrEqual(2); // judged again, on its own reading, before it was read
+      expect(nd()).toBe(false);
+      expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0, notDownloadedBytes: 0 });
+      expect(w.problems({ offset: 0, limit: 10 }).total).toBe(0);
+    }, 60_000);
+
+    it("a registered file's new version whose first judgement reads no blocks is noted changed at the next look, never not downloaded", async () => {
+      const p = await project();
+      const wid = newId();
+      const fake = fakeWatch();
+      const j = judging();
+      const { w, events } = start(p, { ...W, watchId: wid, fsWatch: fake.fn, watcherForm: "per-folder", presence: j.fn, recheckMs: RECHECK_OFF });
+      await w.ready;
+      const sid = await cameIn(p, wid, fake.tell, "notes.pdf", await buildPdf({ title: "Notes one", extra: "fr945-b1" }), events);
+      const f = join(await realpath(inbox), "notes.pdf");
+      const v2 = await buildPdf({ title: "Notes two", extra: "fr945-b2" });
+      const k = j.count(f);
+      j.zero.set(f, (n) => n === k + 1); // the new version's first judgement
+      const presences = new Set<string>();
+      const t = setInterval(() => presences.add(w.presence("notes.pdf")), 10);
+      onTestFinished(() => clearInterval(t));
+      await put("notes.pdf", v2, T2);
+      fake.tell("notes.pdf");
+      await untilAsync(async () => (await stateOf(p, wid, "notes.pdf")) === "changed");
+      clearInterval(t);
+      expect((await regOf(p, wid)).get("notes.pdf")).toMatchObject({ sourceId: sid, newSha256: sha256(v2), newSize: v2.length });
+      expect(j.count(f)).toBeGreaterThanOrEqual(k + 2);
+      expect(w.presence("notes.pdf")).toBe("local");
+      expect([...presences].filter((x) => x !== "unknown" && x !== "local")).toEqual([]);
+      expect(w.status().counts).toMatchObject({ notDownloaded: 0, changed: 1 });
+    }, 60_000);
+
+    it("a file that is not on this computer (no blocks at every reading) is still noted not downloaded at its first judgement, and never read", async () => {
+      const p = await project();
+      await sparse(join(inbox, "online.pdf"), 4096);
+      const f = join(await realpath(inbox), "online.pdf");
+      const j = judging();
+      const opened = readSpies();
+      const { w, events } = start(p, { ...W, presence: j.fn, recheckMs: RECHECK_OFF, rescanMs: 300, watchEvents: false });
+      await w.ready;
+      await until(() => w.status().counts.notDownloaded === 1, LONG);
+      expect(j.count(f)).toBe(1); // one stability wait and one judgement, as before
+      expect(w.problems({ offset: 0, limit: 10 }).items).toEqual([{ file: "online.pdf", kind: "not-downloaded", reason: WATCH_REASONS.notDownloaded, bytes: 4096 }]);
+      // Not looked at again and again: a file put in afterwards is found by a later listing and comes in; this one is left.
+      await writeFile(join(inbox, "here.pdf"), await buildPdf({ title: "Here", extra: "fr945-c" }));
+      await until(() => events.some((e) => e.kind === "imported" && e.file === "here.pdf"), LONG);
+      expect(j.count(f)).toBe(1);
+      expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 1, notDownloadedBytes: 4096 });
+      expect(opened(f)).toEqual([]);
+    }, 60_000);
+
+    it("a file whose every judgement reads no blocks is never read nor noted: it waits as a file still changing does, while others come in", async () => {
+      const p = await project();
+      await writeFile(join(inbox, "flicker.pdf"), await buildPdf({ title: "Flicker", extra: "fr945-d1" }));
+      await writeFile(join(inbox, "steady.pdf"), await buildPdf({ title: "Steady", extra: "fr945-d2" }));
+      const f = join(await realpath(inbox), "flicker.pdf");
+      const j = judging();
+      j.zero.set(f, () => true);
+      const opened = readSpies();
+      const { w, events } = start(p, { ...W, presence: j.fn, recheckMs: RECHECK_OFF, watchEvents: false });
+      const nd = everNotDownloaded(w);
+      await w.ready;
+      await until(() => events.some((e) => e.kind === "imported" && e.file === "steady.pdf"), LONG);
+      await until(() => j.count(f) >= 4, LONG); // judged again and again: the engine's own rounds
+      await until(() => w.status().counts.waiting === 1, LONG);
+      expect(nd()).toBe(false);
+      expect(opened(f)).toEqual([]);
+      expect(events.filter((e) => e.file === "flicker.pdf")).toEqual([]);
+      expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0 });
+      expect(w.problems({ offset: 0, limit: 10 }).total).toBe(0);
+      // Once its judgements agree with its reading, it comes in.
+      j.zero.set(f, () => false);
+      await until(() => events.some((e) => e.kind === "imported" && e.file === "flicker.pdf"), LONG);
+    }, 60_000);
+
+    it("a registered file that leaves this computer between its judgement and its read is still noted may-have-changed (R251), never read", async () => {
+      const p = await project();
+      const wid = newId();
+      const fake = fakeWatch();
+      const j = judging();
+      const { w, events } = start(p, { ...W, watchId: wid, fsWatch: fake.fn, watcherForm: "per-folder", presence: j.fn, recheckMs: RECHECK_OFF });
+      await w.ready;
+      const sid = await cameIn(p, wid, fake.tell, "away.pdf", await buildPdf({ title: "Away one", extra: "fr945-e1" }), events);
+      const f = join(await realpath(inbox), "away.pdf");
+      const v2 = await buildPdf({ title: "Away two", extra: "fr945-e2" });
+      const k = j.count(f);
+      // Judged local once it has settled; evicted right after, before the judgement that precedes its read.
+      j.after.set(f, async (n) => {
+        if (n === k + 1) await evict("away.pdf");
+      });
+      const opened = readSpies();
+      await put("away.pdf", v2, T2);
+      fake.tell("away.pdf");
+      await untilAsync(async () => (await stateOf(p, wid, "away.pdf")) === "may-have-changed");
+      const e = (await regOf(p, wid)).get("away.pdf")!;
+      expect(e).toMatchObject({ sourceId: sid, newSize: v2.length });
+      expect(e.newSha256).toBeUndefined();
+      expect(j.count(f)).toBeGreaterThanOrEqual(k + 2);
+      expect(w.presence("away.pdf")).toBe("not-downloaded");
+      expect(opened(f)).toEqual([]);
+      expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0, changed: 1 });
+      expect(repo.listSourceIds(p.id)).toEqual([sid]);
+    }, 60_000);
+
+    for (const platform of ["darwin", "win32"] as const)
+      it(`${platform}: a verdict made on another reading is not acted on there either; one made on the reading itself is as before`, async () => {
+        const p = await project();
+        await writeFile(join(inbox, "back.pdf"), await buildPdf({ title: "Back", extra: `fr945-f1-${platform}` }));
+        const real = await realpath(inbox);
+        const back = join(real, "back.pdf");
+        const j = judging(platform);
+        // Its first judgement reads no blocks (and, on macOS, the flag of a file not downloaded): not its stability reading.
+        j.zero.set(back, (n) => n === 1);
+        j.dataless.set(back, (n) => n === 1);
+        const away = join(real, "away.pdf");
+        if (platform === "darwin") {
+          await writeFile(away, await buildPdf({ title: "Away", extra: "fr945-f2" }));
+          j.dataless.set(away, () => true); // not on this Mac, at every reading
+        }
+        const opened = readSpies();
+        const { w, events } = start(p, { ...W, presence: j.fn, recheckMs: RECHECK_OFF, watchEvents: false });
+        await w.ready;
+        await until(() => events.some((e) => e.kind === "imported" && e.file === "back.pdf"), LONG);
+        expect(j.count(back)).toBeGreaterThanOrEqual(2);
+        if (platform === "darwin") {
+          await until(() => w.status().counts.notDownloaded === 1, LONG);
+          expect(j.count(away)).toBe(1); // noted at its first judgement, as before
+          expect(w.problems({ offset: 0, limit: 10 }).items).toEqual([{ file: "away.pdf", kind: "not-downloaded", reason: WATCH_REASONS.notDownloaded, bytes: (await stat(away)).size }]);
+          expect(opened(away)).toEqual([]);
+        } else expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0 });
+      }, 60_000);
+  });
 });
 
 describe("R379 (FR-A12): a watched folder never sends a recording's name for a title search", () => {
