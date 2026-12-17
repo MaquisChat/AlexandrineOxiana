@@ -963,3 +963,120 @@ describe("FR-939: a stop just after a check's run finished, before its outcome i
     await expectRecorded(pid, runId);
   });
 });
+
+describe("FR-942: a library move and a scheduled check's last writes", () => {
+  const video = (h: number, n: number) => (j: SubmittedJob) => j.input.includes(`/video/${idOf(h)(n)}`);
+  /** How long after the move first drained its work a held write is let go by itself (see `holdWrites`). */
+  const FALLBACK_MS = 5_000;
+  /** Set as the move's copy begins (the route's `beforeExecuteMove`); `atCopy` runs then. */
+  let copyBegan = false;
+  let atCopy: (() => void) | undefined;
+  async function startMovable(): Promise<void> {
+    copyBegan = false;
+    atCopy = undefined;
+    await start({
+      beforeExecuteMove: async () => {
+        copyBegan = true;
+        atCopy?.();
+      },
+    });
+  }
+
+  /**
+   * Holds the holder's schedule writes of one kind at the library's own write (after the holder's checks: a write under
+   * way), until the test lets them go: when the move's copy begins, or FALLBACK_MS after the move first drained its work,
+   * so that a move that waits for the write is not held until its own limit. Records, for each write, whether it went to
+   * the library open when the hold was set (the old one) and whether the move's copy had begun. `done` settles once the
+   * first held write has ended, either way.
+   */
+  function holdWrites(kind: "recordScheduleAttempt" | "recordScheduleOutcome") {
+    const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+    const write = holder.deps[kind] as (repo: unknown, ...rest: unknown[]) => Promise<unknown>;
+    const old = svc.state.session!.repo;
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    releases.push(open);
+    let ended!: () => void;
+    const done = new Promise<void>((r) => (ended = r));
+    const went: Array<{ old: boolean; afterCopyBegan: boolean }> = [];
+    const held = async (repo: unknown, ...rest: unknown[]) => {
+      reach();
+      await gate;
+      went.push({ old: repo === old, afterCopyBegan: copyBegan });
+      try {
+        return await write(repo, ...rest);
+      } finally {
+        ended();
+      }
+    };
+    holder.deps = { ...holder.deps, [kind]: held } as ProfileCheckDeps;
+    return { reached, release: open, went, done };
+  }
+
+  /** Moves the library; `atFirstDrain` runs once the move has asked its work to drain the first time. */
+  async function move(atFirstDrain: () => void): Promise<{ status: number; body: string }> {
+    const drain = svc.state.drainWork.bind(svc.state);
+    let first = true;
+    vi.spyOn(svc.state, "drainWork").mockImplementation((ms, which) => {
+      const drained = drain(ms, which);
+      if (first) {
+        first = false;
+        atFirstDrain();
+      }
+      return drained;
+    });
+    return call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+  }
+
+  it("an outcome write under way as the move begins never lands in the old library once its copy has begun; the moved library has the outcome", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const outcome = holdWrites("recordScheduleOutcome");
+    atCopy = outcome.release;
+    shift += 2 * DAY;
+    await outcome.reached;
+    // The check's run finished and its end was told just before the move; its outcome is being written.
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const runId = ends[0]!.runId;
+    const moved = await move(() => void setTimeout(outcome.release, FALLBACK_MS).unref());
+    await outcome.done;
+    expect(outcome.went.filter((w) => w.old && w.afterCopyBegan)).toEqual([]);
+    await svc.state.idle();
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId });
+  });
+
+  it("an attempt write under way as the move begins never lands in the old library once its copy has begun; the moved library has the attempt and the continuation's outcome", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const attempt = holdWrites("recordScheduleAttempt");
+    atCopy = attempt.release;
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await attempt.reached;
+    await held.reached;
+    const runId = (await runs(pid))[0]!.runId;
+    // The download held at the move's drain is let go once the drain has asked the run to stop (as moveWhileHeld).
+    const moved = await move(() => {
+      held.release();
+      setTimeout(attempt.release, FALLBACK_MS).unref();
+    });
+    await attempt.done;
+    expect(attempt.went.filter((w) => w.old && w.afterCopyBegan)).toEqual([]);
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    await afterEnds(1);
+    await svc.state.idle();
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId });
+  });
+});
