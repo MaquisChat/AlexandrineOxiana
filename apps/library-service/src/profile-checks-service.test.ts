@@ -474,7 +474,7 @@ describe("scheduled checks in the service", () => {
     // the grace, 2 s here), so a check's end tracked from the start of the check would hold them for the whole check.
     const labels: string[] = [];
     const track = svc.state.track.bind(svc.state);
-    vi.spyOn(svc.state, "track").mockImplementation((p, what) => {
+    vi.spyOn(svc.state, "track").mockImplementation((p, what = "") => {
       labels.push(what);
       return track(p, what);
     });
