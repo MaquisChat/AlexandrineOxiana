@@ -777,8 +777,11 @@ interface LiveWatch {
   flush(): Promise<void>;
   /** A line written by the researcher's act: the watch's own view follows it. */
   apply(e: WatchRegisterEntry): void;
-  /** The judgement the researcher's act just made of a registered file (R264 b): the watch's memory follows it. */
-  judged(key: string, p: ContentPresence): void;
+  /**
+   * The judgement the researcher's act just made of a registered file, `file` by its name in the folder (R264 b): the
+   * watch's memory follows it.
+   */
+  judged(key: string, p: ContentPresence, file: string): void;
 }
 const liveWatches = new WeakMap<Repo, Map<string, LiveWatch>>();
 const liveKey = (projectId: string, watchId: string) => `${projectId}\u0000${watchId}`;
@@ -1312,6 +1315,7 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
       records.delete(rel);
       ndOrder.delete(rel);
     }
+    dlRetry.delete(rel); // a new file under the name is not held to the old one's time to be tried again
     settling.delete(rel);
     sidecarOk.delete(rel);
     forgetPresence(fileKey(rel)); // no longer there: nothing is known of it (R251)
@@ -1726,11 +1730,13 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     } catch (err) {
       if (err instanceof FolderNotAnsweringError) throw err;
       if (isRefusal(err)) return report(rel, NO_READING, "not-permitted", WATCH_REASONS.fileNotPermitted);
-      // Gone — unless the whole folder is gone (then nothing is decided until it is back).
-      if (!(await folderGone())) {
-        removeRec(rel);
-        closeDirsUnder(abs); // a folder that went: its watcher is closed, no handle left
-      }
+      // Gone — unless the whole folder is gone: then nothing is decided until it is back, and the folder is said to be
+      // gone at once, as the next poll would say it (FR-945: nothing waits for that poll looking at its files again and
+      // again — the download step hands such a name straight back here).
+      const why = await folderGone();
+      if (why) return goUnreachable(why);
+      removeRec(rel);
+      closeDirsUnder(abs); // a folder that went: its watcher is closed, no handle left
       return;
     }
     const r = readingOf(st);
@@ -1738,6 +1744,12 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     if (rule?.skip === "report") {
       report(rel, r, rule.kind, rule.reason);
       return;
+    }
+    // No longer a regular file (a link, a folder, anything else): no longer counted or listed as a file not downloaded,
+    // whatever the choice (FR-945); the name is decided below as what it is now.
+    if (!st.isFile()) {
+      const kind = records.get(rel)?.kind;
+      if (kind === "nd" || kind === "unknown") removeRec(rel);
     }
     if (st.isSymbolicLink()) {
       await linkOne(rel, abs, r, flags);
@@ -1855,6 +1867,9 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
           continue;
         }
         if (!e) continue;
+        // Judged not local on its own reading (on macOS the flag alone may tell an eviction): never read as a sidecar
+        // either, whatever it passed before (A6).
+        if (c?.presence !== "local") sidecarOk.delete(s.rel);
         await registeredUnchanged(s.rel, e, s.b);
         keepPresence(e.key, c?.presence ?? "unknown");
       }
@@ -2321,9 +2336,9 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     try {
       const st = await g.lstat(abs);
       if (!st.isFile()) {
-        // A link or a folder now: no longer a file not downloaded, so no longer counted as one; the ordinary steps decide
-        // the name again, once. (They decide a link or a folder without touching the record of the file that was there:
-        // kept, it would bring the download step straight back to the name, again and again.) Never fetched.
+        // A link or a folder now: no longer a file not downloaded, so no longer counted as one from this moment (not only
+        // once the ordinary steps have looked: their look may wait on the folder); they decide the name again, at once and
+        // once. Never fetched.
         removeRec(rel);
         addPending(rel, QUIET);
         return;
@@ -2695,7 +2710,8 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     apply: (e) => {
       if (regReady) putEntry(e);
     },
-    judged: (key, p) => {
+    judged: (key, p, file) => {
+      if (p !== "local") sidecarOk.delete(file); // judged not local on its own reading: never read as a sidecar either (A6)
       if (regReady) keepPresence(key, p);
     },
   };
@@ -2870,7 +2886,7 @@ async function act<T>(
   projectId: string,
   watchId: string,
   needsFolder: boolean,
-  fn: (io: FileIo | null, apply: (e: WatchRegisterEntry) => void, judged: (key: string, p: ContentPresence) => void) => Promise<T>,
+  fn: (io: FileIo | null, apply: (e: WatchRegisterEntry) => void, judged: (key: string, p: ContentPresence, file: string) => void) => Promise<T>,
 ): Promise<T> {
   const live = liveWatches.get(deps.repo)?.get(liveKey(projectId, watchId));
   if (live) return live.exclusive((io) => fn(io, live.apply, live.judged));
@@ -2941,9 +2957,9 @@ export async function bringInNewVersion(deps: WatchDeps, projectId: string, watc
     if (!b || !sameReading(a, b)) throw new WatchFileNotLocalError();
     const c = (await f.judge([abs])).get(abs);
     // The press's own judgement is kept by the running watch (R264 b) — one made on the press's own reading (or "unknown",
-    // which carries none). One made on another reading says the file changed, not where it is: it refuses the press below
-    // and is not kept (FR-945). The guard below decides as before.
-    if (!c || !("ino" in c) || sameReading(b, c)) judged(e.key, c?.presence ?? "unknown");
+    // which carries none); one not "local" also ends the file's use as a sidecar (A6). One made on another reading says the
+    // file changed, not where it is: it refuses the press below and is not kept (FR-945). The guard below decides as before.
+    if (!c || !("ino" in c) || sameReading(b, c)) judged(e.key, c?.presence ?? "unknown", e.file);
     if (!c || c.presence !== "local" || !sameReading(b, c)) throw new WatchFileNotLocalError();
     if (!(await inside())) throw new InvalidInputError(WATCH_REASONS.outside);
     // Checked: "local", exactly as the stability rule saw it; read at once (the window W2 describes, one file).
