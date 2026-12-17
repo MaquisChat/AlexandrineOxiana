@@ -2368,6 +2368,35 @@ describe("the register: where a source came from, and what happened to its file 
         return fsp.readdir(d, { withFileTypes: true });
       };
     }
+    /**
+     * The engine's `readdir`, which the test can hold: a listing that asks while it is held waits until it is let go, and
+     * `hold()` returns once no listing is reading the folder. So a change the test makes while holding falls wholly between
+     * two listings (a rescan inside it would see part of it).
+     */
+    function holdable() {
+      let held: Promise<void> | null = null;
+      let reading = 0;
+      return {
+        readdir: async (d: string) => {
+          while (held) await held;
+          reading++;
+          try {
+            return await fsp.readdir(d, { withFileTypes: true });
+          } finally {
+            reading--;
+          }
+        },
+        async hold(): Promise<() => void> {
+          let letGo!: () => void;
+          held = new Promise<void>((r) => (letGo = r));
+          await until(() => reading === 0);
+          return () => {
+            held = null;
+            letGo();
+          };
+        },
+      };
+    }
     const imported = (events: WatchEvent[]) => events.filter((e) => e.kind === "imported").length;
     /** For a wait's time-out (FR-945): the imports, the counts, the files listed, the listing, the kinds of events seen. */
     const seen = (w: FolderWatch, events: WatchEvent[]) => (): string => {
@@ -2488,11 +2517,19 @@ describe("the register: where a source came from, and what happened to its file 
       const wid = newId();
       const names = Array.from({ length: 25 }, (_, i) => `paper-${String(i).padStart(2, "0")}.pdf`);
       for (const n of names) await writeFile(join(inbox, n), await buildPdf({ title: `Paper ${n}`, extra: `fr805-${n}` }));
-      const { w, events } = start(p, { ...W3, watchId: wid, rescanMs: 500, watchEvents: false });
+      const listing = holdable();
+      const { w, events } = start(p, { ...W3, watchId: wid, rescanMs: 500, watchEvents: false, fs: { readdir: listing.readdir } });
       await w.ready;
       await until(() => imported(events) === 25 && !w.status().scanning, 30_000, seen(w, events));
       await untilAsync(async () => [...(await regOf(p, wid)).values()].filter((e) => e.state === "in-library").length === 25);
-      for (const n of names.slice(0, 20)) await unlink(join(inbox, n));
+      // The 20 go between two listings, as when a provider signs out (a listing inside the deletions would split them
+      // into two parts, each below the limit: that case is a product limit listed apart).
+      const letGo = await listing.hold();
+      try {
+        for (const n of names.slice(0, 20)) await unlink(join(inbox, n));
+      } finally {
+        letGo();
+      }
       await until(() => w.status().reason === withProvider(WATCH_REASONS.massGone, null), 30_000, seen(w, events));
       expect(w.status().counts.gone).toBe(0);
       await w.stop();
