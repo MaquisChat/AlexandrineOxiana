@@ -1309,3 +1309,7 @@ Reported 17 December 2026 UTC (reviewer 2 of the FR-928 guards, by probe; older 
 ### FR-949 — An imported citation style can make the citation sandbox end the whole library service
 
 Reported 17 December 2026 UTC (both reviewers of the FR-928 guards, by probe; older than FR-928). The citation sandbox worker (`packages/library/src/citation/sandbox.ts`) can end the whole process instead of only itself: a 991 KB style whose macros fan out reached SIGABRT at 512 MB, and the import's probe render can end in a fatal error in `MessagePort::PostMessage`. A guard on the reply's size, or FR-928 step 2 (each helper in its own process), would contain it. Not repaired.
+
+### FR-950 — A folder emptied across two listings is not seen as "most files disappeared"
+
+Reported 17 December 2026 UTC (reviewer 2 of the FR-945 repair, by probe; older than FR-945). The watch treats many files gone at once (at least `WATCH_MASS_GONE_MIN`, 20) as the folder going away (for example a sign-out of a cloud drive) and stops. It counts per listing, so when the files go across two listings (a listing lands while they are being removed), neither listing reaches the threshold: every file is noted gone one by one and the watch carries on. The FR-805 test met this once in two runs (deleting exactly 20 files while rescans run every 500 ms); the test is being held still during the deletes (FR-945 fix round). The product limit is not repaired.
