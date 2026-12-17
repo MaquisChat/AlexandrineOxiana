@@ -11,7 +11,8 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Writable } from "node:stream";
-import { WorkerClient, WorkerJobError, deviceDeps, listSchedules, plainReason, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
+import { WorkerClient, WorkerJobError, deviceDeps, listSchedules, plainReason, recordScheduleOutcome, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
+import { SCHEDULED_CHECK_FAILED_WARNING } from "@ao/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
 import type { RunEnd } from "./downloads.js";
@@ -120,7 +121,7 @@ async function createWithTick(): Promise<void> {
   watch();
 }
 
-async function start(): Promise<void> {
+async function start(more: Partial<ServiceOptions> = {}): Promise<void> {
   serviceOpts = {
     token: TOKEN,
     deps,
@@ -132,6 +133,7 @@ async function start(): Promise<void> {
     pairing: { confirmPerMinute: 100 },
     downloadSleep: async () => {},
     downloadFreeBytes: async () => null,
+    ...more,
   } as ServiceOptions;
   await createWithTick();
 }
@@ -270,6 +272,29 @@ function delayOutcomeWrites(k: number): void {
       return record(...a);
     },
   };
+}
+
+/**
+ * FR-939: holds the holder's profile comparison, which runs after a check's end was told and before its outcome is
+ * written (the window a stop may land in). Settles `reached` when the comparison is asked for.
+ */
+function holdComparison(): { reached: Promise<void>; release(): void } {
+  const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+  const compare = holder.deps.profileFieldsChanged;
+  let reach!: () => void;
+  const reached = new Promise<void>((r) => (reach = r));
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  releases.push(open);
+  holder.deps = {
+    ...holder.deps,
+    profileFieldsChanged: async (...a) => {
+      reach();
+      await gate;
+      return compare(...a);
+    },
+  };
+  return { reached, release: open };
 }
 
 async function auditLines(pid: string): Promise<number> {
@@ -872,5 +897,69 @@ describe("a Stop asked during a scheduled check's listing (Ruling R837 (4))", ()
     shift += 2 * DAY;
     await afterEnds(2);
     expect(starts.map((x) => x.projectId)).toEqual([a, b]);
+  });
+});
+
+describe("FR-939: a stop just after a check's run finished, before its outcome is written", () => {
+  /**
+   * A schedule whose last check failed (the project's warning stands) is due; its check runs to its end and is held at
+   * the profile comparison: the run's journal reads finished, the end was told, the outcome is not written yet.
+   */
+  async function checkEndedNotRecorded(encrypted = false) {
+    await start();
+    await openLibrary();
+    const pid = await project({ encrypted });
+    const sch = await schedule(pid, HANDLES[0]);
+    await recordScheduleOutcome(repo(), pid, sch.id, { kind: "failed", at: now().toISOString(), code: "CAPTURE_FAILED" });
+    expect((await svc.state.projectWarnings(svc.state.session!))[pid]).toContain(SCHEDULED_CHECK_FAILED_WARNING);
+    const compared = holdComparison();
+    shift += 2 * DAY;
+    await compared.reached;
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const runId = ends[0]!.runId;
+    expect((await runs(pid)).find((r) => r.runId === runId)).toMatchObject({ state: "finished" });
+    const [held] = await listSchedules(repo(), pid);
+    expect(held!.lastAttempt).toMatchObject({ trigger: "scheduled", runId });
+    expect(held!.lastOutcome).toMatchObject({ kind: "failed" });
+    return { pid, runId, compared };
+  }
+
+  /** Once the library is open (again) and the project unlocked: the check's outcome is that run's, and the warning goes. */
+  async function expectRecorded(pid: string, runId: string): Promise<void> {
+    await svc.state.idle();
+    expect((await runs(pid)).find((r) => r.runId === runId)).toMatchObject({ state: "finished" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ runId });
+    // Not "did not finish. Press “Resume downloads”…" for a run Downloads shows finished (no Resume is offered for it).
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId, created: 3 });
+    const view = (await call({ url: `/projects/${pid}/scheduled-checks` })).json.checks[0];
+    expect(Date.parse(view.lastOutcome.at)).toBeGreaterThanOrEqual(Date.parse(view.lastAttemptAt));
+    expect((await svc.state.projectWarnings(svc.state.session!))[pid] ?? []).not.toContain(SCHEDULED_CHECK_FAILED_WARNING);
+  }
+
+  it("a quit: after the restart the check's outcome is recorded and the earlier failure's warning is gone", async () => {
+    const { pid, runId, compared } = await checkEndedNotRecorded();
+    await restart(compared.release);
+    await expectRecorded(pid, runId);
+  });
+
+  it("a library switch: after the library is opened again the check's outcome is recorded", async () => {
+    const { pid, runId } = await checkEndedNotRecorded();
+    expect((await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Other"), name: "Other" } })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+    await expectRecorded(pid, runId);
+  });
+
+  it("a lock of the project: after the unlock the check's outcome is recorded (nothing is written while it is locked)", async () => {
+    const { pid, runId, compared } = await checkEndedNotRecorded(true);
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    await svc.state.idle();
+    // While it is locked, nothing of the check is written.
+    const lines = await auditLines(pid);
+    compared.release();
+    await svc.state.idle();
+    expect(await auditLines(pid)).toBe(lines);
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    await expectRecorded(pid, runId);
   });
 });
