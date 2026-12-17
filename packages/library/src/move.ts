@@ -274,14 +274,31 @@ const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /**
  * What a walk does with an entry that is gone by the time it is looked at (ENOENT): "fail" throws it; "skip" leaves it
  * out — a file, or a folder below the top with what it held — as the work of a library in use removes and renames its
- * own temporary files meanwhile (FR-823). The top itself gone, and every other failure, throw in both.
+ * own temporary files meanwhile (FR-823). In "skip" an entry is gone only when its folder, read once more, no longer
+ * lists it (a name that is listed but can never be looked at still fails), and the top itself gone fails, before or
+ * after its own listing. Every other failure throws in both.
  */
 type Vanished = "fail" | "skip";
+/** The one failure that can say an entry is gone (FR-823), of the entry or of the folder read again. */
+const isGone = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT";
 
 /** Walks `root` without following links; `skip(rel)` prunes files and whole folders. */
 async function walk(root: string, skip: (rel: string) => boolean, vanished: Vanished = "fail"): Promise<Walked> {
   const out: Walked = { files: [], dirs: [], odd: [] };
-  const gone = (err: unknown) => vanished === "skip" && (err as NodeJS.ErrnoException).code === "ENOENT";
+  let leftOut = false;
+  /** "skip": `err`, met looking at `name` in `dir`, leaves it out only if `dir`, read again, lists it no more (or is gone itself). */
+  const gone = async (err: unknown, dir: string, name: string): Promise<boolean> => {
+    if (vanished !== "skip" || !isGone(err)) return false;
+    let names: string[] = [];
+    try {
+      names = await fsp.readdir(dir);
+    } catch (again) {
+      if (!isGone(again)) throw again;
+    }
+    if (names.includes(name)) return false;
+    leftOut = true;
+    return true;
+  };
   /** False when the folder (below the top) was gone before it could be listed. */
   const visit = async (dir: string, base: string): Promise<boolean> => {
     if (moveSeams.beforeReaddir) await moveSeams.beforeReaddir(dir);
@@ -289,7 +306,7 @@ async function walk(root: string, skip: (rel: string) => boolean, vanished: Vani
     try {
       names = (await fsp.readdir(dir)).sort();
     } catch (err) {
-      if (base && gone(err)) return false;
+      if (base && (await gone(err, dirname(dir), basename(dir)))) return false;
       throw err;
     }
     if (moveSeams.afterReaddir) await moveSeams.afterReaddir(dir, names);
@@ -301,7 +318,7 @@ async function walk(root: string, skip: (rel: string) => boolean, vanished: Vani
       try {
         st = await fsp.lstat(p);
       } catch (err) {
-        if (gone(err)) continue;
+        if (await gone(err, dir, name)) continue;
         throw err;
       }
       if (st.isDirectory()) {
@@ -316,6 +333,9 @@ async function walk(root: string, skip: (rel: string) => boolean, vanished: Vani
     return true;
   };
   await visit(root, "");
+  // The top itself gone after its own listing (renamed, its drive taken away): its entries only seemed gone one by one;
+  // the walk fails as when the top cannot be listed.
+  if (leftOut) await fsp.lstat(root);
   return out;
 }
 
@@ -746,8 +766,9 @@ export function candidates(destinations: Location[]): Array<{ loc: Location; gue
  * non-empty destination, unreadable project folders or colliding names, and
  * MoveVerificationError for symbolic links in the library.
  *
- * The plan the move's dialog shows, taken while the library is in use: an entry gone while it is counted is left out
- * of the counts (FR-823). executeMove takes its own plan, strict, once the work is stopped.
+ * The plan the move's dialog shows, taken while the library is in use: an entry gone while it is counted (its folder
+ * no longer lists it) is left out of the counts (FR-823). executeMove takes its own plan, strict, once the work is
+ * stopped.
  */
 export async function planMove(lib: Library, destRoot: string, env: LocationEnv, opts: PlanOptions = {}): Promise<MovePlan> {
   return planWith(lib, destRoot, env, opts, true, "skip");
