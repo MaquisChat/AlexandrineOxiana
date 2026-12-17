@@ -4424,7 +4424,7 @@ describe("R251 (Task W11): whether a changed file's new version is on this compu
         j.dataless.set(back, (n) => n === 1);
         const away = join(real, "away.pdf");
         if (platform === "darwin") {
-          await writeFile(away, await buildPdf({ title: "Away", extra: "fr945-f2" }));
+          await sparse(away, 2048); // written without data: no write-back can change its blocks under the test
           j.dataless.set(away, () => true); // not on this Mac, at every reading
         }
         const opened = readSpies();
@@ -4435,7 +4435,7 @@ describe("R251 (Task W11): whether a changed file's new version is on this compu
         if (platform === "darwin") {
           await until(() => w.status().counts.notDownloaded === 1, LONG);
           expect(j.count(away)).toBe(1); // noted at its first judgement, as before
-          expect(w.problems({ offset: 0, limit: 10 }).items).toEqual([{ file: "away.pdf", kind: "not-downloaded", reason: WATCH_REASONS.notDownloaded, bytes: (await stat(away)).size }]);
+          expect(w.problems({ offset: 0, limit: 10 }).items).toEqual([{ file: "away.pdf", kind: "not-downloaded", reason: WATCH_REASONS.notDownloaded, bytes: 2048 }]);
           expect(opened(away)).toEqual([]);
         } else expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0 });
       }, 60_000);
