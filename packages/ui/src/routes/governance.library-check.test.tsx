@@ -16,6 +16,7 @@ useMsw();
 afterEach(() => {
   vi.unstubAllGlobals();
   window.history.replaceState(null, "", "/");
+  between.act = undefined;
 });
 
 const label = "Comments on Instagram picture posts, fetched with your browser's sign-in";
@@ -29,6 +30,43 @@ const box = () => screen.getByRole("checkbox", { name: label }) as HTMLInputElem
 const save = () => screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement;
 const raw = () => screen.getByLabelText("governance.yaml") as HTMLTextAreaElement;
 const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+
+/**
+ * FR-937: the moment after the screen has handled a rules read's answer and before React renders what it decided, when a
+ * browser can still handle a person's input on the handlers of the render before. Armed by `inTheWindow`, the next rules
+ * read's answer runs `act` in a microtask queued as the screen reads the answer's `field` for the `nth` time (the client
+ * reads some fields first itself): it runs once the screen's handling is over, and before React's render, which comes in a
+ * later task.
+ */
+const between = { act: undefined as (() => void) | undefined, field: "timeZone", nth: 1, ran: false };
+function inTheWindow(field: string, nth: number, act: () => void) {
+  Object.assign(between, { act, field, nth, ran: false });
+}
+const windowFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const res = await fetch(input, init);
+  const act = between.act;
+  const href = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (!act || (init?.method ?? "GET") !== "GET" || new URL(href).pathname !== "/projects/p1/governance" || !res.ok) return res;
+  between.act = undefined;
+  const body = (await res.json()) as Record<string, unknown>;
+  const { field, nth } = between;
+  const value = body[field];
+  let reads = 0;
+  Object.defineProperty(body, field, {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (++reads === nth) {
+        queueMicrotask(() => {
+          between.ran = true;
+          act();
+        });
+      }
+      return value;
+    },
+  });
+  return { ok: true, status: res.status, headers: res.headers, json: async () => body } as unknown as Response;
+}) as typeof fetch;
 
 function gate() {
   let release!: () => void;
@@ -139,7 +177,7 @@ function openPage(o: Options = {}) {
       return answer({ sha256: sha(svc.yaml), loosened: [] });
     }),
   );
-  const client = createClient(BASE, TOKEN);
+  const client = createClient(BASE, TOKEN, { fetch: windowFetch });
   function Host() {
     return <GovernanceRoutes client={client} loc={useLocation()} {...(o.firstReadMs !== undefined ? { firstReadMs: o.firstReadMs } : {})} />;
   }
@@ -1118,6 +1156,121 @@ describe("a person acting as the page opens, while it confirms its library", () 
       opening.release();
       second.release();
       reread.release();
+    }
+  });
+
+  /**
+   * FR-937 (both reviews): the confirming read turns nothing off, so an input handled after the screen has judged its answer
+   * and before React has rendered that judgement would run on the handlers of the render before: the rules shown before,
+   * with the controls on. What an input does is computed from the rules on the page at its moment, and no save carries rules
+   * read from one revision or library on the base of another.
+   */
+  const libB = "# Synthetic rules of the second library\nconsent:\n  requireStatus: true\naudit:\n  enabled: true\n";
+
+  it("W1: the read naming the library answers another library's rules, nothing done; a profile ticked as the answer is handled is ticked on that library's rules, and what is saved keeps them", async () => {
+    const page = await shownUnconfirmed({ id: "lib-b" });
+    try {
+      page.svc.open = "lib-b";
+      page.svc.yaml = libB;
+      await confirm(page);
+      expect(page.svc.gets).toEqual([null, "lib-b"]);
+      inTheWindow("timeZone", 1, () => fireEvent.click(profileBox("University IRB")));
+      page.reread.release();
+      await waitFor(() => expect(between.ran).toBe(true));
+      await settle();
+      expect(profileBox("University IRB").checked).toBe(true);
+      expect(save().disabled).toBe(false);
+      fireEvent.click(save());
+      await screen.findByText("Saved.");
+      expect(page.svc.puts.filter((p) => p.baseSha256 === sha(libB) && !String(p.yaml).startsWith(libB)), "no save carries other rules on lib-b's base").toEqual([]);
+      fireEvent.click(screen.getByRole("button", { name: "View governance.yaml" }));
+      expect(raw().value.startsWith(libB), "the tick was made on the rules shown at its moment").toBe(true);
+      expect(page.svc.puts).toHaveLength(1);
+      expect(page.svc.puts[0]).toMatchObject({ baseSha256: sha(libB), libraryId: "lib-b" });
+      expect(page.svc.yaml).toContain("audit:\n  enabled: true");
+      expect(page.svc.yaml).toContain("- irb");
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("W2: the read naming the library answers another library's rules, nothing done; a loosening clicked as the answer is handled asks its reason on that library's rules, and the reason is saved with them only", async () => {
+    const page = await shownUnconfirmed({ id: "lib-b" });
+    try {
+      page.svc.open = "lib-b";
+      page.svc.yaml = libB;
+      await confirm(page);
+      inTheWindow("timeZone", 1, () => fireEvent.click(browserCapture()));
+      page.reread.release();
+      await waitFor(() => expect(between.ran).toBe(true));
+      await settle();
+      expect(reasonDialog(), "the loosening asks for its reason").not.toBeNull();
+      record();
+      await waitFor(() => expect(save().disabled).toBe(false));
+      fireEvent.click(save());
+      await screen.findByText("Saved.");
+      expect(page.svc.puts.filter((p) => p.baseSha256 === sha(libB) && !String(p.yaml).startsWith(libB)), "no save carries other rules on lib-b's base").toEqual([]);
+      fireEvent.click(screen.getByRole("button", { name: "View governance.yaml" }));
+      expect(raw().value.startsWith(libB), "the loosening was made on the rules shown at its moment").toBe(true);
+      expect(page.svc.puts).toHaveLength(1);
+      expect(page.svc.puts[0]).toMatchObject({ baseSha256: sha(libB), libraryId: "lib-b", reason: "Synthetic reason (Synthetic approver)" });
+      expect(page.svc.yaml).toContain("audit:\n  enabled: true");
+      expect(page.svc.yaml).toContain("browser_capture");
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("W3: the read naming the library answers the same library's rules, changed elsewhere, nothing done; a keystroke in the editor as the answer is handled adds to those rules, and a save never undoes the change made elsewhere", async () => {
+    const page = await shownUnconfirmed();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "View governance.yaml" }));
+      await confirm(page);
+      const elsewhere = base + "# synthetic change made elsewhere\n";
+      page.svc.yaml = elsewhere;
+      // A keystroke adds to what the editor holds at its moment.
+      inTheWindow("timeZone", 1, () => fireEvent.change(raw(), { target: { value: raw().value + "# synthetic keystroke\n" } }));
+      page.reread.release();
+      await waitFor(() => expect(between.ran).toBe(true));
+      await settle();
+      expect(raw().value, "the keystroke was made on the rules shown at its moment").toBe(elsewhere + "# synthetic keystroke\n");
+      if (!save().disabled) {
+        fireEvent.click(save());
+        await screen.findByText("Saved.");
+      }
+      expect(page.svc.puts.filter((p) => !String(p.yaml).includes("# synthetic change made elsewhere")), "no save undoes the change made elsewhere").toEqual([]);
+      expect(page.svc.yaml).toContain("# synthetic change made elsewhere");
+      expect(page.svc.puts).toEqual([{ yaml: elsewhere + "# synthetic keystroke\n", baseSha256: sha(elsewhere), libraryId: "lib-a" }]);
+    } finally {
+      page.opening.release();
+      page.reread.release();
+    }
+  });
+
+  it("W4: the person acted, and the read naming the library answers another library's rules; a click as the answer is handled leaves “The rules could not be saved.” standing, with “Save changes” off", async () => {
+    const page = await shownUnconfirmed({ id: "lib-b" });
+    try {
+      page.svc.open = "lib-b";
+      await confirm(page);
+      fireEvent.change(screen.getByRole("textbox", { name: "Protocol number" }), { target: { value: "SYN-1" } });
+      // The client reads the answer's library once itself; the screen's own read is the second.
+      inTheWindow("libraryId", 2, () => fireEvent.click(downloader()));
+      page.reread.release();
+      await waitFor(() => expect(between.ran).toBe(true));
+      await settle();
+      expect(screen.queryByText(recheckStatus), "the recheck stands").not.toBeNull();
+      expect(reasonDialog()).toBeNull();
+      expect(downloader().checked).toBe(false);
+      expect(save().disabled).toBe(true);
+      fireEvent.click(save());
+      await settle();
+      expect(page.svc.puts).toEqual([]);
+      expect(page.svc.gets).toEqual([null, "lib-b"]);
+    } finally {
+      page.opening.release();
+      page.reread.release();
     }
   });
 });
