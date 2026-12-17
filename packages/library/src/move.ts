@@ -16,7 +16,7 @@
  * old copy is marked with MOVED.json and opens read-only (`moved`).
  */
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, type Stats } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { dateRuleZone, evaluate, newId, parseGovernance, type PolicyDecision, type ResidencyKind } from "@ao/core";
@@ -249,6 +249,10 @@ export const moveSeams: {
   fail?: { at: "journal"; after: SwitchStep } | { at: "mark-complete" } | { at: "unlink" } | { at: "split-mark"; afterFolders: number } | { at: "mark-old"; code: string } | { at: "moved-away-record" };
   /** deleteOldCopy of a split (FR-799): the process dies (once) before removing a moved backup, when `afterBackups` are removed. */
   crashInDelete?: { afterBackups: number };
+  /** The walk of a library (FR-823): runs before each folder is listed, the walk's top included. */
+  beforeReaddir?: (dir: string) => Promise<void>;
+  /** The walk of a library (FR-823): runs after each folder is listed, before any of its entries is looked at. */
+  afterReaddir?: (dir: string, names: readonly string[]) => Promise<void>;
 } = {};
 /** Throws the seam's simulated "no space left" once, when it names `at` (and `after`: the step, or how many moved folders a split has marked). */
 function failSeam(at: "journal" | "mark-complete" | "unlink" | "split-mark" | "moved-away-record", after?: SwitchStep | number): void {
@@ -267,27 +271,84 @@ const isWin = process.platform === "win32";
 const permBits = (mode: number) => mode & 0o777;
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/**
+ * What a walk does with an entry that is gone by the time it is looked at (ENOENT): "fail" throws it; "skip" leaves it
+ * out — a file, or a folder below the top with what it held — as the work of a library in use removes and renames its
+ * own temporary files meanwhile (FR-823). In "skip" an entry is gone only when its folder, read once more, no longer
+ * lists it (a name that is listed but can never be looked at still fails), and the top itself gone fails, before or
+ * after its own listing. Every other failure throws in both.
+ */
+type Vanished = "fail" | "skip";
+/** The one failure that can say an entry is gone (FR-823), of the entry or of the folder read again. */
+const isGone = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT";
+
 /** Walks `root` without following links; `skip(rel)` prunes files and whole folders. */
-async function walk(root: string, skip: (rel: string) => boolean): Promise<Walked> {
+async function walk(root: string, skip: (rel: string) => boolean, vanished: Vanished = "fail"): Promise<Walked> {
   const out: Walked = { files: [], dirs: [], odd: [] };
-  const visit = async (dir: string, base: string): Promise<void> => {
-    const names = (await fsp.readdir(dir)).sort();
+  let leftOut = false;
+  /** "skip": each folder's names as it was last read again (none when it was gone itself). */
+  const reread = new Map<string, Set<string>>();
+  /**
+   * "skip": `err`, met looking at `name` in `dir`, leaves it out only if `dir`, read again, lists it no more (or is gone
+   * itself). A name the folder's last reading again already did not list is gone without reading it once more (many
+   * entries gone from one folder read it again once, not once each); a name it still listed, or a folder not read again
+   * yet, reads it again. A reading again that fails otherwise throws `err`, the entry's own failure (as before FR-823).
+   */
+  const gone = async (err: unknown, dir: string, name: string): Promise<boolean> => {
+    if (vanished !== "skip" || !isGone(err)) return false;
+    let listed = reread.get(dir);
+    if (!listed || listed.has(name)) {
+      let names: string[] = [];
+      try {
+        names = await fsp.readdir(dir);
+      } catch (again) {
+        if (!isGone(again)) throw err;
+      }
+      listed = new Set(names);
+      reread.set(dir, listed);
+      if (listed.has(name)) return false;
+    }
+    leftOut = true;
+    return true;
+  };
+  /** False when the folder (below the top) was gone before it could be listed. */
+  const visit = async (dir: string, base: string): Promise<boolean> => {
+    if (moveSeams.beforeReaddir) await moveSeams.beforeReaddir(dir);
+    let names: string[];
+    try {
+      names = (await fsp.readdir(dir)).sort();
+    } catch (err) {
+      if (base && (await gone(err, dirname(dir), basename(dir)))) return false;
+      throw err;
+    }
+    if (moveSeams.afterReaddir) await moveSeams.afterReaddir(dir, names);
     for (const name of names) {
       const rel = base ? `${base}/${name}` : name;
       if (skip(rel)) continue;
       const p = join(dir, name);
-      const st = await fsp.lstat(p);
+      let st: Stats;
+      try {
+        st = await fsp.lstat(p);
+      } catch (err) {
+        if (await gone(err, dir, name)) continue;
+        throw err;
+      }
       if (st.isDirectory()) {
-        out.dirs.push({ rel, mode: st.mode });
-        await visit(p, rel);
+        const at = out.dirs.push({ rel, mode: st.mode }) - 1;
+        if (!(await visit(p, rel))) out.dirs.splice(at, 1);
       } else if (st.isFile()) {
         out.files.push({ rel, size: st.size, mode: st.mode });
       } else {
         out.odd.push(rel);
       }
     }
+    return true;
   };
   await visit(root, "");
+  // The top itself gone after its own listing (renamed, its drive taken away): its entries only seemed gone one by one;
+  // the walk fails as when the top cannot be listed. Through a link, as the walk reached it: a library opened at a link
+  // whose folder went is gone too.
+  if (leftOut) await fsp.stat(root);
   return out;
 }
 
@@ -717,13 +778,17 @@ export function candidates(destinations: Location[]): Array<{ loc: Location; gue
  * read-only library, unresolved interrupted writes, an overlapping or
  * non-empty destination, unreadable project folders or colliding names, and
  * MoveVerificationError for symbolic links in the library.
+ *
+ * The plan the move's dialog shows, taken while the library is in use: an entry gone while it is counted (its folder
+ * no longer lists it) is left out of the counts (FR-823). executeMove takes its own plan, strict, once the work is
+ * stopped.
  */
 export async function planMove(lib: Library, destRoot: string, env: LocationEnv, opts: PlanOptions = {}): Promise<MovePlan> {
-  return planWith(lib, destRoot, env, opts, true);
+  return planWith(lib, destRoot, env, opts, true, "skip");
 }
 
-/** planMove, with or without its check for interrupted changes (see preflight). */
-async function planWith(lib: Library, destRoot: string, env: LocationEnv, opts: PlanOptions, checkPending: boolean): Promise<MovePlan> {
+/** planMove, with or without its check for interrupted changes (see preflight), its walk failing or not on an entry gone meanwhile. */
+async function planWith(lib: Library, destRoot: string, env: LocationEnv, opts: PlanOptions, checkPending: boolean, vanished: Vanished): Promise<MovePlan> {
   await preflight(lib, destRoot, opts.sourceRepo, checkPending);
   const { destination, destinations } = await locate(destRoot, env);
   const now = (opts.now ?? new Date()).toISOString();
@@ -756,7 +821,7 @@ async function planWith(lib: Library, destRoot: string, env: LocationEnv, opts: 
     }
     perProject.push({ projectId: p.id, name: p.name, folder: p.folder, decision: decision ?? denyOf("Policy could not be evaluated") });
   }
-  const w = await walk(lib.root, skipper(movedAway, false));
+  const w = await walk(lib.root, skipper(movedAway, false), vanished);
   abortOnOdd(w);
   assertNoCollisions(w);
   return { destination, destinations, perProject, projectsMovedAway: movedAway, fileCount: w.files.length, totalBytes: w.files.reduce((s, f) => s + f.size, 0) };
@@ -827,7 +892,7 @@ export async function acceptMovePlan(lib: Library, destRoot: string, opts: MoveO
   try {
     if (await finishesSwitch(lib, dest)) return;
     const exclude = [...new Set(opts.excludeProjectIds ?? [])].sort();
-    const plan = await planWith(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor }, false);
+    const plan = await planWith(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor }, false, "fail");
     await refuseUnaccepted(lib, dest, plan, exclude, opts);
   } catch (err) {
     // PlanAfterStop: an interrupted change may be there; the plan after the stop judges it first, as before (R513 M2).
@@ -855,7 +920,8 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   }
 
   const exclude = [...new Set(opts.excludeProjectIds ?? [])].sort();
-  const plan = await planMove(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor });
+  // The move's own plan, after the stop: strict, as each of its walks (an entry gone now is a change during the move).
+  const plan = await planWith(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor }, true, "fail");
   await progress({ phase: "plan", filesDone: 0, fileCount: plan.fileCount, bytesDone: 0, totalBytes: plan.totalBytes });
   const moved = await refuseUnaccepted(lib, dest, plan, exclude, opts);
   const excludedFolders = plan.perProject.filter((p) => exclude.includes(p.projectId)).map((p) => p.folder);
