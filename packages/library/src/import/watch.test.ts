@@ -286,6 +286,20 @@ async function sparse(path: string, size: number): Promise<void> {
   await truncate(path, size);
 }
 
+/**
+ * A file's data put on its disk now (fsync, through a handle the spies do not see; nothing in it changes). ext4 shows a
+ * fresh file with no blocks for an instant while it is written back (FR-945); after this its blocks no longer move, so a
+ * test that decides a file's blocks itself is not exposed to that instant.
+ */
+async function onDisk(path: string): Promise<void> {
+  const fh = await realFspOpen(path, "r");
+  try {
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+}
+
 /** An attach that stores nothing and reads nothing: every file "comes in" at once (tests of the engine alone). */
 const quickAttach = (): Attach & { paths: string[] } => {
   const paths: string[] = [];
@@ -3445,7 +3459,8 @@ describe('pause, resume, and "Download and import them" only when asked (Task W4
     const p = await project();
     const wid = await watched(p);
     await sparse(join(inbox, "x.pdf"), 1000);
-    const f = join(await realpath(inbox), "x.pdf");
+    const real = await realpath(inbox);
+    const f = join(real, "x.pdf");
     let shifted = false;
     let judged = 0;
     const presence: typeof contentState = async (paths, o) => {
@@ -3457,15 +3472,26 @@ describe('pause, resume, and "Download and import them" only when asked (Task W4
       }
       return m;
     };
+    // The engine's rounds: the check of the folder each poll makes (one `stat` of the folder).
+    let rounds = 0;
+    const stat = (q: string) => {
+      if (q === inbox || q === real) rounds++;
+      return fsp.stat(q);
+    };
     const dl = downloader();
-    const { w, events } = start(p, { ...FASTW, watchId: wid, fetchContent: dl.fn, attach: realishAttach(), presence });
+    const { w, events } = start(p, { ...FASTW, watchId: wid, fetchContent: dl.fn, attach: realishAttach(), presence, fs: { stat } });
     await w.ready;
     await until(() => w.status().counts.notDownloadedBytes === 1000);
     shifted = true;
     const k = judged;
+    const r = rounds;
     await choose(p, wid, { notDownloaded: "download", confirmedBytes: 1000 });
     await w.refreshChoices();
-    await until(() => judged >= k + 4); // judged again and again, on another reading each time: the engine's own rounds
+    // Judged again and again, on another reading each time, but at most once per round of the engine: the download step
+    // hands the file to the ordinary steps, which look at it again only after a full stability wait (FORCE: its reading is
+    // as the engine last saw it, so without it they would pass it by and the download step would take it straight back).
+    await until(() => judged >= k + 4 && rounds >= r + 20);
+    expect(judged - k).toBeLessThanOrEqual(rounds - r);
     expect(dl.calls).toEqual([]);
     expect(await getWatchDownloadCount({ repo, lib }, p.id, wid)).toEqual({ confirmation: 1, fetchedBytes: 0 });
     // Its judgements agree with its reading again: fetched once, then in.
@@ -3474,6 +3500,50 @@ describe('pause, resume, and "Download and import them" only when asked (Task W4
     expect(dl.calls).toEqual([f]);
     expect(await getWatchDownloadCount({ repo, lib }, p.id, wid)).toEqual({ confirmation: 1, fetchedBytes: 1000 });
   }, 30_000);
+
+  // A file counted as not downloaded whose name the download step then finds to be a link or a folder: no longer a file
+  // not downloaded, it is decided once by the ordinary steps (a link to nothing is passed by, a link to a file of the folder
+  // brings in that file, a folder in a watch that is not recursive is passed by), and never looked at again and again.
+  for (const [what, replace] of [
+    ["a link to nothing", (x: string) => symlink(join(tmp, "nowhere.pdf"), x)],
+    ["a link to a file of the folder", (x: string) => symlink(join(inbox, "here.pdf"), x)],
+    ["a folder", (x: string) => mkdir(x)],
+  ] as const)
+    it(`FR-945: a counted file not downloaded that is now ${what} is decided once by the ordinary steps, never fetched`, async () => {
+      const p = await project();
+      const wid = await watched(p);
+      await writeFile(join(inbox, "here.pdf"), await buildPdf({ title: "Here", extra: `fr945-m4-${what}` }));
+      await sparse(join(inbox, "x.pdf"), 1000);
+      const real = await realpath(inbox);
+      const x = join(real, "x.pdf");
+      let rounds = 0;
+      let looks = 0;
+      const counted: Partial<WatchFs> = {
+        lstat: (q) => {
+          if (q === x) looks++;
+          return fsp.lstat(q, { bigint: true });
+        },
+        stat: (q) => {
+          if (q === inbox || q === real) rounds++; // the engine's rounds: each poll's check of the folder
+          return fsp.stat(q);
+        },
+      };
+      const { w, events } = start(p, { ...FASTW, watchId: wid, attach: realishAttach(), fs: counted, watchEvents: false, rescanMs: 600_000, recheckMs: 600_000 });
+      await w.ready;
+      await until(() => events.some((e) => e.kind === "imported" && e.file === "here.pdf") && w.status().counts.notDownloaded === 1 && !w.status().scanning);
+      await unlink(x);
+      await replace(x);
+      const l = looks;
+      const r = rounds;
+      await choose(p, wid, { notDownloaded: "download", confirmedBytes: 1000 });
+      await w.refreshChoices();
+      await until(() => looks > l && rounds >= r + 20);
+      expect(looks - l).toBeLessThanOrEqual(2); // the download step's look, then the ordinary steps' one look
+      expect(fetchCalls).toEqual([]);
+      expect(await getWatchDownloadCount({ repo, lib }, p.id, wid)).toEqual({ confirmation: 1, fetchedBytes: 0 });
+      expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0, notDownloadedBytes: 0, didNotComeIn: 0 });
+      expect(w.problems(page(10)).total).toBe(0);
+    }, 30_000);
 });
 
 describe("W7 fix round (R233): stopping during a start, a collection learnt while running, containment", () => {
@@ -4255,30 +4325,39 @@ describe("R251 (Task W11): whether a changed file's new version is on this compu
     /**
      * The engine's own presence check (`contentState`, as on `platform`), whose `lstat` reads no blocks for a path at the
      * judgements `zero` names (the n-th judgement of that path, from 1): what ext4 shows while a fresh file is written
-     * back. On macOS `dataless` answers the flag. `after` runs once the n-th judgement is made (an act between two of the
-     * engine's judgements). Judgements are counted per path: the engine's own rounds, which the tests wait on.
+     * back. On macOS `dataless` answers the flag (null: the tool gave no answer). `before` runs just before the n-th
+     * judgement reads the file, `after` once it is made (an act between two of the engine's looks). Judgements are
+     * counted per path: the engine's own rounds, which the tests wait on.
      */
     function judging(platform: NodeJS.Platform = "linux") {
       const counts = new Map<string, number>();
       const zero = new Map<string, (n: number) => boolean>();
-      const dataless = new Map<string, (n: number) => boolean>();
+      const dataless = new Map<string, (n: number) => boolean | null>();
+      const before = new Map<string, (n: number) => Promise<void>>();
       const after = new Map<string, (n: number) => Promise<void>>();
       const fn: typeof contentState = async (paths, o) => {
         const m = await contentState(paths, {
           ...o,
           platform,
           lstat: async (q: string) => {
-            const s = await o!.lstat!(q);
             const n = (counts.get(q) ?? 0) + 1;
+            await before.get(q)?.(n);
+            const s = await o!.lstat!(q);
             counts.set(q, n);
             return zero.get(q)?.(n) ? { ...s, blocks: 0 } : s;
           },
-          datalessFlags: async (ps) => new Map(ps.map((q): [string, boolean] => [q, dataless.get(q)?.(counts.get(q) ?? 0) ?? false])),
+          datalessFlags: async (ps) =>
+            new Map(
+              ps.map((q): [string, boolean | null] => {
+                const d = dataless.get(q);
+                return [q, d ? d(counts.get(q) ?? 0) : false];
+              }),
+            ),
         });
         for (const q of paths) await after.get(q)?.(counts.get(q) ?? 0);
         return m;
       };
-      return { fn, count: (abs: string) => counts.get(abs) ?? 0, zero, dataless, after };
+      return { fn, count: (abs: string) => counts.get(abs) ?? 0, zero, dataless, before, after };
     }
     /** Whether the watch ever counted a file as not downloaded, looked at every 10 ms from now to the test's end. */
     function everNotDownloaded(w: FolderWatch): () => boolean {
@@ -4416,6 +4495,9 @@ describe("R251 (Task W11): whether a changed file's new version is on this compu
       it(`${platform}: a verdict made on another reading is not acted on there either; one made on the reading itself is as before`, async () => {
         const p = await project();
         await writeFile(join(inbox, "back.pdf"), await buildPdf({ title: "Back", extra: `fr945-f1-${platform}` }));
+        // On disk at once: a write-back instant of its own (no blocks, the flag clear) would read as "unknown" on macOS,
+        // which carries no reading, and the file would be left alone.
+        await onDisk(join(inbox, "back.pdf"));
         const real = await realpath(inbox);
         const back = join(real, "back.pdf");
         const j = judging(platform);
@@ -4438,6 +4520,143 @@ describe("R251 (Task W11): whether a changed file's new version is on this compu
           expect(w.problems({ offset: 0, limit: 10 }).items).toEqual([{ file: "away.pdf", kind: "not-downloaded", reason: WATCH_REASONS.notDownloaded, bytes: 2048 }]);
           expect(opened(away)).toEqual([]);
         } else expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0 });
+      }, 60_000);
+
+    // R213, R78: a file judged in another state than its stability reading is changing, or may be: it is looked at again
+    // only a full stability wait after that judgement, and read only once it has settled.
+    for (const [at, when] of WHEN)
+      it(`a file still being written when its ${when} is made is looked at again a full stability wait later, and read only whole`, async () => {
+        const p = await project();
+        await writeFile(join(inbox, "slow.pdf"), Buffer.alloc(1000, 0x61));
+        await onDisk(join(inbox, "slow.pdf")); // its one block on disk: the chunks below stay inside it, its blocks never move
+        const f = join(await realpath(inbox), "slow.pdf");
+        // The writer stopped at 1,000 bytes. It resumes just before the file's at-th judgement reads it (a chunk of 100
+        // bytes), and goes on with a chunk every 100 ms (half the stability wait) up to 1,400 bytes. Its chunks are put in as
+        // the engine looks: at each look the file holds what such a writer has written by then, so no timer of the test
+        // decides what the engine sees.
+        let resumed = 0;
+        let chunks = 0;
+        const writeDue = async () => {
+          if (resumed === 0) return;
+          const due = Math.min(4, 1 + Math.floor((Date.now() - resumed) / 100));
+          for (; chunks < due; chunks++) await appendFile(f, Buffer.alloc(100, 0x62));
+        };
+        const looks: number[] = [];
+        const lstat = async (q: string) => {
+          if (q === f) await writeDue();
+          const s = await fsp.lstat(q, { bigint: true });
+          if (q === f) looks.push(Date.now());
+          return s;
+        };
+        const j = judging();
+        let judgedAt = 0;
+        let next = 0;
+        j.before.set(f, async (n) => {
+          if (n === at) resumed = Date.now();
+        });
+        j.after.set(f, async (n) => {
+          if (n !== at) return;
+          judgedAt = Date.now();
+          next = looks.length; // the engine's next look at the file is looks[next]
+        });
+        const sizes: number[] = [];
+        const attach: Attach = {
+          attachFiles: async (_p, ps) =>
+            Promise.all(
+              ps.map(async (path) => {
+                sizes.push(Number((await fsp.lstat(path)).size)); // what the engine has just hashed
+                return { path, outcome: "created" as const, sourceId: newId() };
+              }),
+            ),
+        };
+        const { w, events } = start(p, { ...W, presence: j.fn, attach, fs: { lstat }, recheckMs: RECHECK_OFF, watchEvents: false });
+        await w.ready;
+        await until(() => events.some((e) => e.kind === "imported" && e.file === "slow.pdf"), LONG);
+        expect(chunks).toBe(4);
+        expect(sizes).toEqual([1400]); // read whole, never while the writer was at work
+        expect(judgedAt).toBeGreaterThan(0);
+        expect(looks[next]! - judgedAt).toBeGreaterThanOrEqual(W.stabilityMs); // looked at again a full stability wait later
+        expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0 });
+      }, 60_000);
+
+    it("darwin: a not-downloaded verdict made on the reading itself just before the read is acted on at once: noted, never read", async () => {
+      const p = await project();
+      const pdf = await buildPdf({ title: "Late", extra: "fr945-g5" });
+      await writeFile(join(inbox, "late.pdf"), pdf);
+      await onDisk(join(inbox, "late.pdf"));
+      const f = join(await realpath(inbox), "late.pdf");
+      const j = judging("darwin");
+      j.dataless.set(f, (n) => n === 2); // local once it has settled; just before its read, the flag of a file not downloaded
+      const opened = readSpies();
+      const { w } = start(p, { ...W, presence: j.fn, recheckMs: RECHECK_OFF, watchEvents: false });
+      await w.ready;
+      await until(() => w.status().counts.notDownloaded === 1, LONG);
+      expect(j.count(f)).toBe(2); // noted on that judgement itself: no further wait, no further judgement
+      expect(w.problems({ offset: 0, limit: 10 }).items).toEqual([{ file: "late.pdf", kind: "not-downloaded", reason: WATCH_REASONS.notDownloaded, bytes: pdf.length }]);
+      expect(opened(f)).toEqual([]);
+      expect(w.status().counts).toMatchObject({ cameIn: 0, waiting: 0 });
+    }, 60_000);
+
+    // R264 b: the press keeps its own judgement, made on its own reading. One made on another reading refuses the press as
+    // any other does (nothing read) and is not kept: the file changed, it was not found away.
+    for (const [what, how] of [
+      ['reads no blocks ("not downloaded" on another reading)', "zero"],
+      ['finds the file written to ("local" on another reading)', "write"],
+    ] as const)
+      it(`a press whose judgement ${what} is refused, reads nothing, and leaves the engine's memory as it was`, async () => {
+        const p = await project();
+        const wid = newId();
+        const fake = fakeWatch();
+        const j = judging();
+        const { w, events } = start(p, { ...W, watchId: wid, fsWatch: fake.fn, watcherForm: "per-folder", presence: j.fn, recheckMs: RECHECK_OFF });
+        await w.ready;
+        const sid = await cameIn(p, wid, fake.tell, "press.pdf", await buildPdf({ title: "Press one", extra: `fr945-p1-${how}` }), events);
+        await put("press.pdf", await buildPdf({ title: "Press two", extra: `fr945-p2-${how}` }), T2);
+        await onDisk(join(inbox, "press.pdf"));
+        fake.tell("press.pdf");
+        await untilAsync(async () => (await stateOf(p, wid, "press.pdf")) === "changed");
+        expect(w.presence("press.pdf")).toBe("local");
+        const f = join(await realpath(inbox), "press.pdf");
+        const k = j.count(f);
+        if (how === "zero") j.zero.set(f, (n) => n === k + 1); // ext4's instant, at the press's own judgement
+        else
+          j.before.set(f, async (n) => {
+            if (n === k + 1) await appendFile(f, "\n% one more line\n"); // between the press's stability reading and its judgement
+          });
+        const opened = readSpies();
+        const assets = (await repo.getSource(p.id, sid)).assets.length;
+        await expect(bringInNewVersion({ repo, http, lib }, p.id, wid, "press.pdf")).rejects.toBeInstanceOf(WatchFileNotLocalError);
+        expect(j.count(f)).toBe(k + 1); // refused on that judgement
+        expect(w.presence("press.pdf")).toBe("local"); // a verdict made on another reading is not kept
+        expect(opened(f)).toEqual([]);
+        expect((await repo.getSource(p.id, sid)).assets.length).toBe(assets);
+        expect(await stateOf(p, wid, "press.pdf")).toBe("changed");
+      }, 60_000);
+
+    // A6, C1: a sidecar is read only while it has passed the whole order by itself. One judged not on this computer (or
+    // "cannot tell") just before its own read is noted, and from then on is not read for the file beside it either.
+    const BIB = "@article{k, title = {Weaving and Kinship in Highland Markets}}\n";
+    for (const verdict of ["not-downloaded", "unknown"] as const)
+      it(`darwin: a sidecar judged ${verdict} just before its own read is not read for the file beside it`, async () => {
+        const p = await project();
+        await writeFile(join(inbox, "x.pdf"), await buildPdf({ lines: ["Some page text without a title that we could use."], extra: `fr945-m3-${verdict}` }));
+        await writeFile(join(inbox, "x.bib"), BIB);
+        for (const n of ["x.pdf", "x.bib"]) await onDisk(join(inbox, n));
+        const bib = join(await realpath(inbox), "x.bib");
+        const j = judging("darwin");
+        // Local once it has settled (with x.pdf, which comes after it by name); at the judgement just before its own read,
+        // on the same reading, the flag of a file not downloaded, or no answer from the tool.
+        j.dataless.set(bib, (n) => (n === 2 ? (verdict === "unknown" ? null : true) : false));
+        const opened = readSpies();
+        const { w, events } = start(p, { ...W, presence: j.fn, recheckMs: RECHECK_OFF, watchEvents: false });
+        await w.ready;
+        await until(() => events.some((e) => e.kind === "imported" && e.file === "x.pdf"), LONG);
+        expect(j.count(bib)).toBe(2);
+        const reason = verdict === "unknown" ? WATCH_REASONS.unknownPresence : WATCH_REASONS.notDownloaded;
+        expect(w.problems({ offset: 0, limit: 10 }).items).toEqual([{ file: "x.bib", kind: "not-downloaded", reason, bytes: BIB.length }]);
+        expect(opened(bib)).toEqual([]);
+        const sf = await repo.getSource(p.id, events.find((e) => e.kind === "imported" && e.file === "x.pdf")!.sourceId!);
+        expect(sf.source.title.variants[0]?.value ?? "").not.toBe("Weaving and Kinship in Highland Markets");
       }, 60_000);
   });
 });
