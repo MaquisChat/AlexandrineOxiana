@@ -1540,7 +1540,7 @@ describe("FR-942: a library move and a scheduled check's last writes", () => {
     const [sch] = await listSchedules(repo(), pid);
     expect(sch!.lastAttempt).toBeDefined();
     expect(sch!.lastAttempt).not.toHaveProperty("runId");
-    expect(sch!.lastOutcome).toMatchObject({ kind: "failed" });
+    expect(sch!.lastOutcome).toMatchObject({ kind: "failed", code: "WORKER_UNAVAILABLE" });
     const moved = await move(() => {});
     expect(moved.status, moved.body).toBe(200);
     expect(moved.body).toContain('"done":true');
