@@ -50,7 +50,7 @@ describe("socialPostTextOf", () => {
 
   it.each(["throw new Error('failed')", "parentPort.postMessage({ok:true,method:'whole-page',text:'reply'})"])(
     "rejects a broken worker without a second run (%s)", async (body) => {
-      const code = `import { parentPort } from 'node:worker_threads'; parentPort.once('message', () => { ${body} });`;
+      const code = `import { parentPort } from 'node:worker_threads'; parentPort.once('message', () => { ${body} }); parentPort.postMessage({ loaded: true });`;
       useResolverForTests({ ...sourceResolver(), pageTextWorkerUrl: () => new URL("data:text/javascript," + encodeURIComponent(code)) });
       const before = pageTextStats().started;
       expect(await socialPostTextOf(page, id, new AbortController().signal)).toBeUndefined();

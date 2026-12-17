@@ -21,6 +21,11 @@
  * (`pageTextJob`, as the OCR queue, R562): none starts once the library is closed; at its close every waiting job is
  * dropped and every running worker ended at once, and the close does not wait for a worker; at an encrypted project's
  * lock (its `lockStopOf`) its jobs end the same way. `pageTextIdle` resolves when no job of the library waits or runs.
+ *
+ * FR-928 (R1101): a worker can never end the whole process. Guard A: a page longer than PAGE_TEXT_MAX_HTML_CHARS never
+ * reaches a worker (it gets no text now, as when both runs run out of memory). Guard B: a worker is handed its page only
+ * once it reports that it has loaded its modules, and a stop asked before that is carried out at that report (or after
+ * PAGE_TEXT_LOAD_HOLD_MS); the job itself ends at once, as any stop.
  */
 import { Worker } from "node:worker_threads";
 import { closingSignal, isClosed, onClose, type Library } from "../library.js";
@@ -42,8 +47,24 @@ export const PAGE_TEXT_MAX_WORKERS = 2;
 export const PAGE_TEXT_MAX_WAITING = 8;
 /** Each worker's heap cap (MB). */
 export const PAGE_TEXT_HEAP_MB = 256;
-/** Test seam: the time budgets in force (PAGE_TEXT_TIMEOUT_MS, PAGE_TEXT_WHOLE_TIMEOUT_MS). */
-export const pageTextTuning = { timeoutMs: PAGE_TEXT_TIMEOUT_MS, wholeTimeoutMs: PAGE_TEXT_WHOLE_TIMEOUT_MS };
+/**
+ * FR-928 (R1101) Guard A: the longest (stripped) HTML handed to a worker, in characters. Node gives a worker at its heap
+ * cap about 16 MB more while it stops it; a run still adding more than that at the cap (markupToText decoding a page
+ * dense with character references, as the 5 MB page of U+00A0, stored as 31 million characters) ends the whole process
+ * instead. Measured on the real worker (Node 22): at this length a page made of references needs at most about 150 MB
+ * in either run, and the caps at which such a run can end the process lie at or below about 130 MB, against the worker's
+ * 256 MB (512 MB under the app's heap setting); a page of U+00A0 reaches the 256 MB cap at about 7 million characters.
+ * (Pages of other shapes may still reach the cap at this length: their runs end alone, R847 (2).)
+ */
+export const PAGE_TEXT_MAX_HTML_CHARS = 3 * 1024 * 1024;
+/**
+ * FR-928 (R1101) Guard B: the longest a stop waits for a still-loading worker's report before it ends the worker anyway.
+ * The worker loads in about 0.4 s; a worker that has not reported 30 s after its stop is stuck, not loading, and an
+ * unended worker would keep its memory for good.
+ */
+export const PAGE_TEXT_LOAD_HOLD_MS = 30_000;
+/** Test seam: the time budgets in force (PAGE_TEXT_TIMEOUT_MS, PAGE_TEXT_WHOLE_TIMEOUT_MS, PAGE_TEXT_LOAD_HOLD_MS). */
+export const pageTextTuning = { timeoutMs: PAGE_TEXT_TIMEOUT_MS, wholeTimeoutMs: PAGE_TEXT_WHOLE_TIMEOUT_MS, loadHoldMs: PAGE_TEXT_LOAD_HOLD_MS };
 
 export interface PageText {
   text: string;
@@ -53,15 +74,20 @@ export interface PageText {
 let active = 0;
 let peak = 0;
 let started = 0;
+/** Stops asked while their worker was still loading, not yet carried out (Guard B). */
+let held = 0;
 /** A job waiting for a worker: `take` hands it a slot, false when its stop came first (the slot goes to the next). */
 interface Waiter {
   take: (release: () => void) => boolean;
 }
 const waiting: Waiter[] = [];
 
-/** Workers running now, the most seen at once, those waiting, and workers started so far (tests, diagnostics). */
-export function pageTextStats(): { active: number; peak: number; queued: number; started: number } {
-  return { active, peak, queued: waiting.length, started };
+/**
+ * Workers running now, the most seen at once, those waiting, workers started so far, and stops held until their worker
+ * reports loaded (tests, diagnostics).
+ */
+export function pageTextStats(): { active: number; peak: number; queued: number; started: number; held: number } {
+  return { active, peak, queued: waiting.length, started, held };
 }
 
 class Busy extends Error {}
@@ -126,7 +152,13 @@ type Answer = { text: string | null; method: PageText["method"] };
 /**
  * One worker run: `mode` "article" (Readability, else the whole page's text in the same run) or "whole" (only the whole
  * page's text) or "social-post" (only the isolated caption). Rejects when the worker fails, runs out of time or memory,
- * answers nonsense, or `signal` is aborted: the worker is then terminated at once.
+ * answers nonsense, or `signal` is aborted.
+ *
+ * Guard B (FR-928, R1101): terminate() while a worker still instantiates the ES modules jsdom loads with require() ends
+ * the whole process (CI #547). So the worker first reports that it has loaded ({ loaded: true }, posted after its
+ * imports), and only then is it handed the page. A run that ends before that report (a time-out or a stop) settles at
+ * once, as any; its worker, which has nothing of the page, is ended at the report, at its own exit, or after
+ * `pageTextTuning.loadHoldMs`, whichever comes first. Once it has reported, a worker is ended at once.
  */
 function inWorker(html: string, mode: "article" | "whole" | "social-post", timeoutMs: number, signal: AbortSignal, postId?: string): Promise<Answer> {
   return new Promise((resolve, reject) => {
@@ -140,19 +172,41 @@ function inWorker(html: string, mode: "article" | "whole" | "social-post", timeo
     started++;
     worker.stdout.resume();
     worker.stderr.resume();
+    let state: "loading" | "loaded" | "exited" = "loading";
+    /** The worker's end, held until its report (or exit, or the hold's limit) when the run ended while it loaded. */
+    let heldEnd: (() => void) | undefined;
+    const end = () => {
+      if (state === "loaded") void worker.terminate().catch(() => {});
+      if (state !== "loading") return;
+      held++;
+      const limit = setTimeout(() => heldEnd?.(), pageTextTuning.loadHoldMs);
+      heldEnd = () => {
+        heldEnd = undefined;
+        clearTimeout(limit);
+        held--;
+        void worker.terminate().catch(() => {});
+      };
+    };
     let settled = false;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
-      void worker.terminate().catch(() => {});
+      end();
       fn();
     };
     const onAbort = () => finish(() => reject(new Stopped()));
     const timer = setTimeout(() => finish(() => reject(new Error("timed out"))), timeoutMs);
     signal.addEventListener("abort", onAbort, { once: true });
-    worker.once("message", (m: { ok?: unknown; text?: unknown; method?: unknown }) =>
+    worker.on("message", (m: { loaded?: unknown; ok?: unknown; text?: unknown; method?: unknown }) => {
+      if (state === "loading") {
+        state = "loaded";
+        if (settled) return heldEnd?.(); // the run ended while it loaded: ended now (if not yet), never handed the page
+        if (m?.loaded !== true) return finish(() => reject(new Error("failed"))); // anything before its report is nonsense
+        worker.postMessage({ html, mode, postId, minChars: PAGE_TEXT_MIN_ARTICLE_CHARS, maxChars: PAGE_TEXT_MAX_CHARS });
+        return;
+      }
       finish(() => {
         const method = m?.method;
         const text = m?.text;
@@ -162,11 +216,14 @@ function inWorker(html: string, mode: "article" | "whole" | "social-post", timeo
         const textOk = text === null ? method !== "readability" : typeof text === "string" && text.length > 0 && text.length <= PAGE_TEXT_MAX_CHARS;
         if (m?.ok === true && methodOk && textOk) resolve({ text: text as string | null, method: method as PageText["method"] });
         else reject(new Error("failed"));
-      }),
-    );
+      });
+    });
     worker.once("error", () => finish(() => reject(new Error("failed"))));
-    worker.once("exit", () => finish(() => reject(new Error("ended"))));
-    worker.postMessage({ html, mode, postId, minChars: PAGE_TEXT_MIN_ARTICLE_CHARS, maxChars: PAGE_TEXT_MAX_CHARS });
+    worker.once("exit", () => {
+      state = "exited";
+      heldEnd?.();
+      finish(() => reject(new Error("ended")));
+    });
   });
 }
 
@@ -189,6 +246,8 @@ async function runExtraction(
   signal: AbortSignal,
   request: { mode: "article" } | { mode: "social-post"; postId: string },
 ): Promise<PageText | undefined> {
+  // Guard A (FR-928, R1101): never handed to a worker; no text now, as when both runs run out of memory (R847 (2)).
+  if (strippedHtml.length > PAGE_TEXT_MAX_HTML_CHARS) return undefined;
   let release: () => void;
   try {
     release = await slot(signal);

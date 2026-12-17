@@ -140,8 +140,9 @@ async function seamFile(source: string): Promise<URL> {
   return url;
 }
 
-/** A seam worker: `body` after the import of parentPort. */
-const seamWorker = (body: string): Promise<URL> => seamFile(`import { parentPort } from "node:worker_threads";\n${body}\n`);
+/** A seam worker: `body` after the import of parentPort; then it reports loaded, as the real worker does (FR-928, R1101). */
+const seamWorker = (body: string): Promise<URL> =>
+  seamFile(`import { parentPort } from "node:worker_threads";\n${body}\nparentPort.postMessage({ loaded: true });\n`);
 
 /** Resolves once `ok()` holds (checked every 10 ms); throws after `ms`. */
 async function until(ok: () => boolean, ms = 20_000): Promise<void> {
@@ -910,7 +911,7 @@ console.log("AO_CHILD " + JSON.stringify({ first, stops, settleMs: performance.n
     await until(() => pageTextStats().held === 0);
     expect(await held.quietAfter()).toBeLessThanOrEqual(1);
     // The page is handed to a worker only once it has reported loaded: this one never had it.
-    expect(held.posted(id)).toEqual([]);
+    expect(held.posted(id!)).toEqual([]);
     expect(held.count("loadstopql:article")).toBe(0);
     expect(held.count("loadstopql:whole")).toBe(0); // a stopped job has no second run
     expect(pageTextStats()).toMatchObject({ active: 0, queued: 0, started: before + 1 });
@@ -926,7 +927,7 @@ console.log("AO_CHILD " + JSON.stringify({ first, stops, settleMs: performance.n
     const [a, b] = await held.loading(2);
     await sleep(200);
     // Both still load: neither has been handed its page.
-    expect([held.posted(a), held.posted(b)]).toEqual([[], []]);
+    expect([held.posted(a!), held.posted(b!)]).toEqual([[], []]);
     stop.abort();
     expect(await stopped).toBeUndefined();
     await held.releaseLoading();
@@ -935,7 +936,7 @@ console.log("AO_CHILD " + JSON.stringify({ first, stops, settleMs: performance.n
     expect(await job).toEqual({ text: `Heldtextqh postqp ${"pad ".repeat(150)}`, method: "readability" });
     await until(() => pageTextStats().held === 0);
     // The running job's worker got its page once, after its report; the stopped job's worker never got anything.
-    const posts = [held.posted(a), held.posted(b)].map((p) => p.map((m) => (m as { html?: unknown; mode?: unknown }).html + " " + (m as { mode?: unknown }).mode));
+    const posts = [held.posted(a!), held.posted(b!)].map((p) => p.map((m) => { const { html, mode } = m as { html?: unknown; mode?: unknown }; return `${String(html)} ${String(mode)}`; }));
     expect(posts.sort()).toEqual([[], ["<p>Tagpostqp</p> article"]]);
     expect(held.count("poststopqp:article")).toBe(0);
   }, 30_000);
@@ -958,8 +959,8 @@ console.log("AO_CHILD " + JSON.stringify({ first, stops, settleMs: performance.n
     await held.release();
     expect(await job).toEqual({ text: `Heldtextqh loadtimeql ${"pad ".repeat(150)}`, method: "whole-page" });
     // The first never had the page (it was ended at its report); the second had it once loaded, for its run.
-    expect(held.posted(first)).toEqual([]);
-    expect(held.posted(second).map((m) => (m as { mode?: unknown }).mode)).toEqual(["whole"]);
+    expect(held.posted(first!)).toEqual([]);
+    expect(held.posted(second!).map((m) => (m as { mode?: unknown }).mode)).toEqual(["whole"]);
     expect(held.count("loadtimeql:article")).toBe(0);
     expect(pageTextStats()).toMatchObject({ started: before + 2, active: 0, queued: 0, held: 0 });
   }, 30_000);
@@ -982,7 +983,7 @@ console.log("AO_CHILD " + JSON.stringify({ first, stops, settleMs: performance.n
     await until(() => pageTextStats().held === 0);
     expect(Date.now() - t).toBeGreaterThanOrEqual(950);
     expect(await held.quietAfter(`loading:${id}`)).toBeLessThanOrEqual(1); // ended at the limit, though it never loaded
-    expect(held.posted(id)).toEqual([]);
+    expect(held.posted(id!)).toEqual([]);
   }, 30_000);
 
   it("a worker whose loading fails while its stop is held: the hold ends with the worker", async () => {

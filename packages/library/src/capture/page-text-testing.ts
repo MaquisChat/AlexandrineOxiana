@@ -1,8 +1,9 @@
 /**
  * Test-only helpers for a saved page's text (Ruling R847; not exported from the package): a seam worker in place of the
- * real page-text worker that is HELD — it beats on a BroadcastChannel every 10 ms, each beat carrying the page's tag
- * (`Tag<word>` in the page) and the run's mode, and answers only once `release()` was called (a flag file) — and a
- * listener that counts the beats, so a test can tell that a worker really ended (its beats stop).
+ * real page-text worker that is HELD — it reports loaded at once (as the real worker does after its imports, FR-928),
+ * beats on a BroadcastChannel every 10 ms, each beat carrying the page's tag (`Tag<word>` in the page) and the run's mode,
+ * and answers only once `release()` was called (a flag file) — and a listener that counts the beats, so a test can tell
+ * that a worker really ended (its beats stop).
  *
  * FR-928 (R1101): with `{ loading: true }` each worker is also held in its LOADING, as the real worker is while its
  * modules load: a synchronous wait at the top of the module, beating "loading:<threadId>", until `releaseLoading()`;
@@ -53,7 +54,8 @@ while (!existsSync(${JSON.stringify(loadedFlag)}) && existsSync(${JSON.stringify
 }
 parentPort.postMessage({ loaded: true });
 `
-    : "";
+    : `parentPort.postMessage({ loaded: true });
+`;
   const method = o.loading ? `m.mode === "whole" ? "whole-page" : "readability"` : `"readability"`;
   await writeFile(
     file,

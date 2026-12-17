@@ -518,7 +518,7 @@ describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its
       await held.releaseLoading();
       await until(() => pageTextStats().held === 0);
       expect(await held.quietAfter()).toBeLessThanOrEqual(1);
-      expect(held.posted(id)).toEqual([]); // nothing of the page ever reached that worker
+      expect(held.posted(id!)).toEqual([]); // nothing of the page ever reached that worker
       expect(held.count("loadcloseq:article")).toBe(0);
       expect(stored).not.toHaveBeenCalled();
       expect((await walk(kit.lib.root)).filter((f) => f.includes("page-text"))).toEqual([]);
@@ -546,7 +546,7 @@ describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its
     await held.releaseLoading();
     await until(() => pageTextStats().held === 0);
     expect(await held.quietAfter()).toBeLessThanOrEqual(1);
-    expect(held.posted(id)).toEqual([]); // nothing of the page ever reached that worker
+    expect(held.posted(id!)).toEqual([]); // nothing of the page ever reached that worker
     expect(held.count("loadlockq:article")).toBe(0);
     await pageTextIdle(kit.repo);
     expect(stored).not.toHaveBeenCalled();
@@ -572,7 +572,7 @@ describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its
     await held.releaseLoading();
     await until(() => pageTextStats().held === 0);
     expect(await held.quietAfter()).toBeLessThanOrEqual(1);
-    expect(held.posted(id)).toEqual([]); // nothing of the page ever reached that worker
+    expect(held.posted(id!)).toEqual([]); // nothing of the page ever reached that worker
     expect(held.count("loadmoveq:article")).toBe(0);
     expect(stored).not.toHaveBeenCalled();
     expect(pageTextNeeded(await kit.repo.getSource(p.id, r.sourceId))?.kind).toBe("html-snapshot");
