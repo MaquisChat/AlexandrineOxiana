@@ -4262,47 +4262,55 @@ describe("R251 (Task W11): whether a changed file's new version is on this compu
       return () => seen;
     }
 
-    it("a local file whose first judgement reads no blocks comes in at the engine's next look, never counted or listed as not downloaded", async () => {
-      const p = await project();
-      await writeFile(join(inbox, "fresh.pdf"), await buildPdf({ title: "Fresh", extra: "fr945-a" }));
-      const f = join(await realpath(inbox), "fresh.pdf");
-      const j = judging();
-      j.zero.set(f, (n) => n === 1); // its first judgement falls in the instant ext4 shows no blocks
-      const { w, events } = start(p, { ...W, presence: j.fn, recheckMs: RECHECK_OFF, watchEvents: false });
-      const nd = everNotDownloaded(w);
-      await w.ready;
-      await until(() => events.some((e) => e.kind === "imported" && e.file === "fresh.pdf"), LONG);
-      expect(j.count(f)).toBeGreaterThanOrEqual(2); // judged again, on its own reading, before it was read
-      expect(nd()).toBe(false);
-      expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0, notDownloadedBytes: 0 });
-      expect(w.problems({ offset: 0, limit: 10 }).total).toBe(0);
-    }, 60_000);
+    /** The judgement that falls in the instant ext4 shows no blocks: the settle step's, or the one just before the read. */
+    const WHEN = [
+      [1, "first judgement"],
+      [2, "judgement just before its read"],
+    ] as const;
 
-    it("a registered file's new version whose first judgement reads no blocks is noted changed at the next look, never not downloaded", async () => {
-      const p = await project();
-      const wid = newId();
-      const fake = fakeWatch();
-      const j = judging();
-      const { w, events } = start(p, { ...W, watchId: wid, fsWatch: fake.fn, watcherForm: "per-folder", presence: j.fn, recheckMs: RECHECK_OFF });
-      await w.ready;
-      const sid = await cameIn(p, wid, fake.tell, "notes.pdf", await buildPdf({ title: "Notes one", extra: "fr945-b1" }), events);
-      const f = join(await realpath(inbox), "notes.pdf");
-      const v2 = await buildPdf({ title: "Notes two", extra: "fr945-b2" });
-      const k = j.count(f);
-      j.zero.set(f, (n) => n === k + 1); // the new version's first judgement
-      const presences = new Set<string>();
-      const t = setInterval(() => presences.add(w.presence("notes.pdf")), 10);
-      onTestFinished(() => clearInterval(t));
-      await put("notes.pdf", v2, T2);
-      fake.tell("notes.pdf");
-      await untilAsync(async () => (await stateOf(p, wid, "notes.pdf")) === "changed");
-      clearInterval(t);
-      expect((await regOf(p, wid)).get("notes.pdf")).toMatchObject({ sourceId: sid, newSha256: sha256(v2), newSize: v2.length });
-      expect(j.count(f)).toBeGreaterThanOrEqual(k + 2);
-      expect(w.presence("notes.pdf")).toBe("local");
-      expect([...presences].filter((x) => x !== "unknown" && x !== "local")).toEqual([]);
-      expect(w.status().counts).toMatchObject({ notDownloaded: 0, changed: 1 });
-    }, 60_000);
+    for (const [at, when] of WHEN)
+      it(`a local file whose ${when} reads no blocks comes in at the engine's next look, never counted or listed as not downloaded`, async () => {
+        const p = await project();
+        await writeFile(join(inbox, "fresh.pdf"), await buildPdf({ title: "Fresh", extra: `fr945-a${at}` }));
+        const f = join(await realpath(inbox), "fresh.pdf");
+        const j = judging();
+        j.zero.set(f, (n) => n === at);
+        const { w, events } = start(p, { ...W, presence: j.fn, recheckMs: RECHECK_OFF, watchEvents: false });
+        const nd = everNotDownloaded(w);
+        await w.ready;
+        await until(() => events.some((e) => e.kind === "imported" && e.file === "fresh.pdf"), LONG);
+        expect(j.count(f)).toBeGreaterThanOrEqual(at + 2); // judged again, on its own reading, before it was read
+        expect(nd()).toBe(false);
+        expect(w.status().counts).toMatchObject({ cameIn: 1, notDownloaded: 0, notDownloadedBytes: 0 });
+        expect(w.problems({ offset: 0, limit: 10 }).total).toBe(0);
+      }, 60_000);
+
+    for (const [at, when] of WHEN)
+      it(`a registered file's new version whose ${when} reads no blocks is noted changed at the next look, never not downloaded`, async () => {
+        const p = await project();
+        const wid = newId();
+        const fake = fakeWatch();
+        const j = judging();
+        const { w, events } = start(p, { ...W, watchId: wid, fsWatch: fake.fn, watcherForm: "per-folder", presence: j.fn, recheckMs: RECHECK_OFF });
+        await w.ready;
+        const sid = await cameIn(p, wid, fake.tell, "notes.pdf", await buildPdf({ title: "Notes one", extra: `fr945-b1-${at}` }), events);
+        const f = join(await realpath(inbox), "notes.pdf");
+        const v2 = await buildPdf({ title: "Notes two", extra: `fr945-b2-${at}` });
+        const k = j.count(f);
+        j.zero.set(f, (n) => n === k + at); // counted from the new version's first judgement
+        const presences = new Set<string>();
+        const t = setInterval(() => presences.add(w.presence("notes.pdf")), 10);
+        onTestFinished(() => clearInterval(t));
+        await put("notes.pdf", v2, T2);
+        fake.tell("notes.pdf");
+        await untilAsync(async () => (await stateOf(p, wid, "notes.pdf")) === "changed");
+        clearInterval(t);
+        expect((await regOf(p, wid)).get("notes.pdf")).toMatchObject({ sourceId: sid, newSha256: sha256(v2), newSize: v2.length });
+        expect(j.count(f)).toBeGreaterThanOrEqual(k + at + 2);
+        expect(w.presence("notes.pdf")).toBe("local");
+        expect([...presences].filter((x) => x !== "unknown" && x !== "local")).toEqual([]);
+        expect(w.status().counts).toMatchObject({ notDownloaded: 0, changed: 1 });
+      }, 60_000);
 
     it("a file that is not on this computer (no blocks at every reading) is still noted not downloaded at its first judgement, and never read", async () => {
       const p = await project();
