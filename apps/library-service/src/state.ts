@@ -1616,11 +1616,15 @@ export class ServiceState {
       this.restartStoppedWork();
       throw new ApiError(409, "CONFLICT", "Some background work could not be paused in time, so the library was not moved; try again in a moment.");
     }
-    // FR-942 (Ruling R1101): a scheduled check's last writes (its attempt, its end until the outcome is written, a refusal
-    // at the door) are not registered work: waited for here, the set read again until it is empty (an end told while the
-    // drain stopped its run joined it after the move began). Then none begins until the move ends or is refused. Not all
-    // tracked work: an import's progress runs for the whole import, before imports are paused below.
-    if (!(await this.profileChecks.settleWrites(ms))) {
+    // FR-942 (Ruling R1101): a scheduled check's last writes into this library (its attempt, its end until the outcome is
+    // written, a refusal at the door) are not registered work: waited for here, the set read again until none is left (an
+    // end told while the drain stopped its run joined it after the move began). Not all tracked work: an import's progress
+    // runs for the whole import, before imports are paused below. Then one turn of the library's write queue: a check's
+    // door asked before the checks were stopped has queued its rules' decision there in the step it was asked (and with a
+    // refusal, its audit entry), so every such decision is written once the turn comes; no door is asked after (the
+    // scheduler stopped, Check now held). From then on a check's write that begins is refused until the move ends or is
+    // refused (profile-checks.ts, `record`).
+    if (!(await this.profileChecks.settleWrites(ms, s)) || !(await this.writeTurnWithin(s, ms))) {
       this.zoteroSync.startScheduler(this, s);
       this.profileChecks.startScheduler(this, s);
       this.restartStoppedWork();
@@ -3096,6 +3100,19 @@ export class ServiceState {
   /** The open library's way into its write queue, for a check that confirms a finding there (FR-420, R469 b). */
   writeQueueTurn(s: Session): <T>(fn: () => Promise<T>) => Promise<T> {
     return writeQueueTurn(s.repo);
+  }
+
+  /**
+   * FR-942: whether a turn of the library's write queue comes within `ms`, every change queued before it having ended
+   * (a turn refused because the library was closed comes too: those before it have ended as well).
+   */
+  private async writeTurnWithin(s: Session, ms: number): Promise<boolean> {
+    try {
+      const turn = this.writeQueueTurn(s)(async () => true).catch(() => true);
+      return (await withTimeout(turn, ms)) === true;
+    } catch {
+      return false;
+    }
   }
 
   integrityWarnings(
