@@ -100,6 +100,14 @@ const auditEvents = async (p: Project) =>
     .filter((l) => l.trim())
     .map((l) => JSON.parse(l) as AuditEvent);
 const txnMarkers = async () => (await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => /^txn-.*\.json$/u.test(n));
+/** The keys of a sealed line, and nothing else. */
+const SEALED_KEYS = ["alg", "ct", "keyId", "nonce", "v"];
+/**
+ * `text` with every JSON string that is base64 of 16 characters or more (a sealed line's nonce and ciphertext) emptied.
+ * A word of a few letters turns up by chance in random base64 now and then (CI #560 found "Ana" in a ciphertext), so a
+ * short word is looked for here; a long one, which cannot turn up by chance, in the whole text.
+ */
+const withoutBase64 = (text: string) => text.replace(/"[A-Za-z0-9+/]{16,}={0,2}"/gu, '""');
 
 describe("the register of a watched folder (Task W3)", () => {
   it("entries are sealed in an encrypted project and the audit holds counts only", async () => {
@@ -111,7 +119,9 @@ describe("the register of a watched folder (Task W3)", () => {
     await repo.recordWatchedFiles(p.id, watchId, [a, b]);
     const raw = await readFile(registerFile(p, watchId), "utf8");
     expect(raw.trim().split("\n")).toHaveLength(2);
-    for (const n of [...names, "Ana", "Lumière", SHA_A, SHA_B, a.sourceId]) expect(raw).not.toContain(n);
+    for (const line of raw.trim().split("\n")) expect(Object.keys(JSON.parse(line) as object).sort()).toEqual(SEALED_KEYS);
+    for (const n of [...names, "Lumière", SHA_A, SHA_B, a.sourceId]) expect(raw).not.toContain(n);
+    expect(withoutBase64(raw)).not.toContain("Ana");
     const reg = await repo.watchRegister(p.id, watchId);
     expect([...reg.values()]).toEqual([a, b]);
     // The audit: the watch's id and counts, never a key, a name or a hash.
@@ -238,12 +248,14 @@ describe("the register of a watched folder (Task W3)", () => {
       const watchId = newId();
       const a = entry("a.pdf");
       await repo.recordWatchedFiles(p.id, watchId, [a]);
-      await appendFile(registerFile(p, watchId), '{"key":"half'); // an unclean stop by something else (no newline)
+      const torn = '{"key":"half'; // an unclean stop by something else (no newline)
+      await appendFile(registerFile(p, watchId), torn);
       expect([...(await repo.watchRegister(p.id, watchId)).values()]).toEqual([a]);
       const b = entry("b.pdf");
       await repo.recordWatchedFiles(p.id, watchId, [b]);
       const raw = await readFile(registerFile(p, watchId), "utf8");
-      expect(raw).not.toContain("half");
+      // The torn text itself: "half" alone can turn up by chance in a sealed line's base64 (as "Ana" did in CI #560).
+      expect(raw).not.toContain(torn);
       expect(raw.endsWith("\n")).toBe(true);
       expect(raw.trim().split("\n")).toHaveLength(2);
       expect([...(await repo.watchRegister(p.id, watchId)).values()]).toEqual([a, b]);
