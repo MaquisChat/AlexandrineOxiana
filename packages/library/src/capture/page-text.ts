@@ -23,10 +23,12 @@
  * lock (its `lockStopOf`) its jobs end the same way. `pageTextIdle` resolves when no job of the library waits or runs.
  *
  * FR-928 (R1101), two guards against the ways a worker was seen to end the whole process. Guard A: a page longer than
- * PAGE_TEXT_MAX_HTML_CHARS never reaches a worker; it gets no text, as when both runs run out of memory, and a later press
- * gets none either while that limit stands. Guard B: a worker is handed its page only after it reports that it has
- * loaded its modules; a run that ends before that report (a stop, a time-out) settles at once, but its worker is ended
- * only at the report (or at its exit, or after PAGE_TEXT_LOAD_HOLD_MS) and keeps its job's slot until it has ended.
+ * PAGE_TEXT_MAX_HTML_CHARS never reaches a worker; it gets no text now, and a later press gets none either while that
+ * limit stands. Its cost: under the app's process-wide 512 MB heap setting, ordinary pages of about 3.7 to 5.2 million
+ * characters got their text before this guard and get none now (they did not run out of memory). Guard B: a worker is
+ * handed its page only after it reports that it has loaded its modules; a run that ends before that report (a stop, a
+ * time-out) settles at once, but its worker is ended only at the report (or at its exit, or after
+ * PAGE_TEXT_LOAD_HOLD_MS) and keeps its job's slot until it has ended.
  */
 import { Worker } from "node:worker_threads";
 import { closingSignal, isClosed, onClose, type Library } from "../library.js";
@@ -53,9 +55,13 @@ export const PAGE_TEXT_HEAP_MB = 256;
  * worker at its heap cap about 16 MB more while it stops it; a run that then makes one larger allocation ends the whole
  * process (CI #534, #542: the 5 MB page of U+00A0, stored as 31 million characters of "&nbsp;"). Measured at this
  * length, under the worker's 256 MB cap: a page of "&lt;" references peaked at about 164 MB, CJK text at about 226 MB;
- * pages of about 60,000 elements or more reached the cap (from about 64,000 they ran out of memory, and those runs ended
- * alone, R847 (2)); a page of "&nbsp;" reaches the cap at about 7 million characters. Method: synthetic pages through
- * the real worker (Node 22.23), its used heap sampled from the parent (Worker.getHeapStatistics).
+ * pages of the shape measured reached the cap from about 60,000 elements (from about 64,000 they ran out of memory, and
+ * those runs ended alone, R847 (2)), a count that holds for that shape only: the DOM's elements after Readability's
+ * restore can be many more than the stored page's; a page of "&nbsp;" reaches the cap at about 7 million characters.
+ * Method: synthetic pages through the real worker (Node 22.23), its used heap sampled from the parent
+ * (Worker.getHeapStatistics). The cost: the app runs the service with a process-wide 512 MB heap setting (each
+ * worker's cap there), under which ordinary pages of about 3.7 to 5.2 million characters got their text before this
+ * guard and get none now; they did not run out of memory.
  */
 export const PAGE_TEXT_MAX_HTML_CHARS = 3 * 1024 * 1024;
 /**
@@ -285,7 +291,7 @@ async function runExtraction(
   signal: AbortSignal,
   request: { mode: "article" } | { mode: "social-post"; postId: string },
 ): Promise<PageText | undefined> {
-  // Guard A (FR-928, R1101): never handed to a worker. No text, as when both runs run out of memory (R847 (2));
+  // Guard A (FR-928, R1101): never handed to a worker, so no text now (its cost: PAGE_TEXT_MAX_HTML_CHARS);
   // pageTextNeeded still names the page, and a later press gets no text for it either while this limit stands.
   if (strippedHtml.length > PAGE_TEXT_MAX_HTML_CHARS) return undefined;
   let release: () => void;
@@ -307,7 +313,8 @@ async function runExtraction(
     } catch {
       if (signal.aborted || request.mode === "social-post") return undefined;
       // Guard B: a first run that ended while its worker loaded: that worker keeps the slot, and the second run waits for
-      // its end (never two workers for one job).
+      // its end (never two workers for one job while the first loads). A first worker that had loaded is being ended as
+      // the second run starts, and the two can overlap briefly (measured: at most 290 ms).
       if (job.loading && !(await endedUnlessStopped(job.loading, signal))) return undefined;
       try {
         answer = await inWorker(strippedHtml, "whole", pageTextTuning.wholeTimeoutMs, signal, job);
