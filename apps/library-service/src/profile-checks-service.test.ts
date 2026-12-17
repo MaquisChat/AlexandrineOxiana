@@ -1052,6 +1052,33 @@ describe("FR-942: a library move and a scheduled check's last writes", () => {
     expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId });
   });
 
+  it("an outcome write under way as the move begins that ends only after the copy is not lost: the moved library has the outcome", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const outcome = holdWrites("recordScheduleOutcome");
+    // Let go once the copy has ended and the move opens the library at its new place (the old one is closed by then).
+    const openLib = svc.state.openLibrary.bind(svc.state);
+    vi.spyOn(svc.state, "openLibrary").mockImplementation(async (root) => {
+      outcome.release();
+      await outcome.done;
+      return openLib(root);
+    });
+    shift += 2 * DAY;
+    await outcome.reached;
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const runId = ends[0]!.runId;
+    const moved = await move(() => void setTimeout(outcome.release, FALLBACK_MS).unref());
+    await outcome.done;
+    await svc.state.idle();
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId });
+  });
+
   it("an attempt write under way as the move begins never lands in the old library once its copy has begun; the moved library has the attempt and the continuation's outcome", async () => {
     await startMovable();
     await openLibrary();
