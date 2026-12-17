@@ -1326,6 +1326,33 @@ describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
     expect(waited()).toBe(true);
   });
 
+  it("a project locked between the door's last check and its answer: no attempt is written, and none is left under way", async () => {
+    let answer!: () => void;
+    const answered = new Promise<void>((r) => (answer = r));
+    holder = new ProfileChecks({
+      ...deps,
+      // The run starts (the door's last check, `beforeStart`, passed); the door's answer reaches the holder only later.
+      startProfileRun: async (...a: Parameters<ProfileCheckDeps["startProfileRun"]>) => {
+        const run = await deps.startProfileRun(...a);
+        await answered;
+        return run;
+      },
+    });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    locked.add("p1");
+    holder.forgetProject("p1");
+    answer();
+    await advance(0);
+    expect(attempts()).toEqual([]);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(0);
+    expect(waited()).toBe(true);
+  });
+
   it("the attempt is a write under way from the door's answer, in the same step: a move whose wait begins as the door answers waits for it, and it is written", async () => {
     let answer!: () => void;
     const answered = new Promise<void>((r) => (answer = r));

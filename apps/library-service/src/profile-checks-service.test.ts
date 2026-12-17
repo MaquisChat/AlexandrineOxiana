@@ -1515,4 +1515,89 @@ describe("FR-942: a library move and a scheduled check's last writes", () => {
       expect(sch!.lastOutcome).toMatchObject({ kind: "refused" });
     });
   }
+
+  it("a check whose run fails at its own start (its media helper cannot start, after the door's last check) leaves nothing under way: the next move of the library goes ahead", async () => {
+    await startMovable({ suspendTimeoutMs: 2_000 });
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // The door's own media-helper check passes; the run's first call for it, after the door's last check, throws.
+    let armed = false;
+    beforeStart = () => void (armed = true);
+    const workerClient = svc.state.workerClient.bind(svc.state);
+    vi.spyOn(svc.state, "workerClient").mockImplementation(async (...a: unknown[]) => {
+      if (armed) {
+        armed = false;
+        throw new WorkerUnavailableError("the media helper cannot start");
+      }
+      return (workerClient as (...x: unknown[]) => ReturnType<typeof workerClient>)(...a);
+    });
+    shift += 2 * DAY;
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(starts).toHaveLength(1);
+    // Recorded as an attempt that started no run, with its outcome; no attempt of a run is written.
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toBeDefined();
+    expect(sch!.lastAttempt).not.toHaveProperty("runId");
+    expect(sch!.lastOutcome).toMatchObject({ kind: "failed" });
+    const moved = await move(() => {});
+    expect(moved.status, moved.body).toBe(200);
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+  });
+
+  it("the end of a check continued after a move, its outcome write under way in the moved library: a second move, of the moved library, waits for it; it is written before that copy begins", async () => {
+    await startMovable({ suspendTimeoutMs: 4_000 });
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    // The outcome write is held at the library's own write until let go; each write says where it went and when.
+    const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+    const write = holder.deps.recordScheduleOutcome;
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    releases.push(open);
+    let movedRepo: unknown;
+    const went: Array<{ moved: boolean; afterCopyBegan: boolean }> = [];
+    holder.deps = {
+      ...holder.deps,
+      recordScheduleOutcome: (async (...a: Parameters<typeof write>) => {
+        reach();
+        await gate;
+        went.push({ moved: a[0] === movedRepo, afterCopyBegan: copyBegan });
+        return write(...a);
+      }) as typeof write,
+    };
+    shift += 2 * DAY;
+    await held.reached;
+    // Each move's first drain runs `atDrain` once (the first lets the held download go, so the run stops between videos).
+    const drain = svc.state.drainWork.bind(svc.state);
+    let atDrain: (() => void) | undefined = held.release;
+    vi.spyOn(svc.state, "drainWork").mockImplementation((ms, which) => {
+      const drained = drain(ms, which);
+      const f = atDrain;
+      atDrain = undefined;
+      f?.();
+      return drained;
+    });
+    const first = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    expect(first.body).toContain('"done":true');
+    movedRepo = svc.state.session!.repo;
+    // The run went on in the moved library and ended there; its outcome write is under way there.
+    await reached;
+    copyBegan = false;
+    atCopy = open;
+    atDrain = () => void setTimeout(open, 1_500).unref();
+    const second = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved2") } });
+    await svc.state.idle();
+    expect(second.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved2"));
+    expect(went).toEqual([{ moved: true, afterCopyBegan: false }]);
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed" });
+  });
 });
