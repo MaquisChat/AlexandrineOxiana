@@ -1206,7 +1206,7 @@ describe("FR-942: a library move and a scheduled check's last writes", () => {
     await held.reached;
     const moved = await move(held.release);
     expect(moved.status, moved.body).toBe(409);
-    expect(moved.json.error).toMatchObject({ code: "CONFLICT", message: NOT_PAUSED });
+    expect(JSON.parse(moved.body).error).toMatchObject({ code: "CONFLICT", message: NOT_PAUSED });
     expect(copyBegan).toBe(false);
     expect(svc.state.moving).toBe(false);
     expect(svc.state.session!.lib.root).toBe(join(tmp, "Lib"));
@@ -1255,24 +1255,32 @@ describe("FR-942: a library move and a scheduled check's last writes", () => {
     expect((await listSchedules(repo(), pid))[0]!.lastOutcome).toMatchObject({ kind: "completed", runId });
   });
 
-  it("once the move has waited, no write of a check begins during its copy: a check stopped between videos records nothing then; its continuation's end is recorded in the moved library", async () => {
+  it("once the move has waited, no write of a check begins until it ends: a check stopped between videos records nothing during the copy; its continuation's end is recorded in the moved library", async () => {
     await startMovable();
     await openLibrary();
     const pid = await project();
     await schedule(pid, HANDLES[0]);
-    // Each record the holder begins, and whether the copy was under way then (from its start to the moved library's opening).
-    let copying = false;
+    // Each record the holder begins, and whether the move had waited for the checks' writes then (from its wait, through
+    // its copy, to the moved library's opening: while the holder's own guard would refuse it).
+    let closed = false;
     const begun: boolean[] = [];
     const holder = svc.state.profileChecks as unknown as { record(...a: unknown[]): Promise<unknown> };
     const record = holder.record.bind(holder);
     vi.spyOn(holder, "record").mockImplementation((...a: unknown[]) => {
-      begun.push(copying);
+      begun.push(closed);
       return record(...a);
     });
-    atCopy = () => (copying = true);
+    const settle = svc.state.profileChecks.settleWrites.bind(svc.state.profileChecks);
+    vi.spyOn(svc.state.profileChecks, "settleWrites").mockImplementation(async (ms) => {
+      const ok = await settle(ms);
+      closed = ok;
+      return ok;
+    });
+    let copied = false;
+    atCopy = () => (copied = closed);
     const openLib = svc.state.openLibrary.bind(svc.state);
     vi.spyOn(svc.state, "openLibrary").mockImplementation(async (root) => {
-      copying = false;
+      closed = false;
       return openLib(root);
     });
     const held = hold(video(1, 2));
@@ -1286,7 +1294,9 @@ describe("FR-942: a library move and a scheduled check's last writes", () => {
     expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
     await afterEnds(1);
     await svc.state.idle();
-    // The attempt before the move, the continuation's outcome after it: none during the copy.
+    // The move waited, then copied; the attempt was begun before the move, the continuation's outcome after it: none
+    // while the move was past its wait.
+    expect(copied).toBe(true);
     expect(begun).toEqual([false, false]);
     const [sch] = await listSchedules(repo(), pid);
     expect(sch!.lastAttempt).toMatchObject({ runId });
