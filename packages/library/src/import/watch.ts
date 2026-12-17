@@ -14,7 +14,9 @@
  *   2. stable: two `lstat`s (bigint) at least `stabilityMs` apart with equal inode, size, blocks and time
  *      (ns); a file still changing waits for the next round;
  *   3. `contentState` says "local" (anything else is counted and listed, never read: not hashed, not sniffed,
- *      not copied, not used as a sidecar, not given to metadata extraction);
+ *      not copied, not used as a sidecar, not given to metadata extraction). A verdict counts only for the state it
+ *      was judged in: one judged in another state than the stability reading, whatever it says, is not acted on —
+ *      the file goes back to step 2 from the judged state (FR-945);
  *   4. immediately before the first byte is read, `contentState` is asked again for that one file and the
  *      state it judged must equal the stability reading exactly; then the hash (opened with O_NOFOLLOW), then
  *      attach, which asks `readable` again immediately before EACH of its opens — the type sniff, its hash, the
@@ -1838,12 +1840,15 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
       for (const s of stable) {
         const c = judged.get(s.abs);
         const e = reg?.get(fileKey(s.rel));
-        if (e && (!c || c.presence !== "local")) registeredNotLocal(s.rel, e, s.b, c?.presence ?? "unknown");
+        // A verdict counts only for the reading it was made on (FR-945): judged in another state than the stability
+        // reading — changed meanwhile, or its blocks read otherwise (ext4 shows a fresh file with none for an instant
+        // while it is written back) — the file is looked at again from the judged state, whatever the verdict said.
+        if (c && "ino" in c && !sameReading(s.b, c)) settling.set(s.rel, { a: c, at: Date.now(), flags: s.flags });
+        else if (e && (!c || c.presence !== "local")) registeredNotLocal(s.rel, e, s.b, c?.presence ?? "unknown");
         else if (!c || c.presence !== "local") {
           notLocal(s.rel, s.b, c?.presence ?? "unknown");
           sidecarOk.delete(s.rel);
-        } else if (!sameReading(s.b, c)) settling.set(s.rel, { a: c, at: Date.now(), flags: s.flags });
-        else {
+        } else {
           if (isSidecarName(s.rel)) sidecarOk.set(s.rel, s.b); // passed the whole order by itself (A6)
           imports.push({ rel: s.rel, b: s.b, flags: s.flags, ...(s.waits ? { waits: s.waits } : {}) });
         }
@@ -1966,14 +1971,17 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
       if (err instanceof FolderNotAnsweringError) imports.unshift(job);
       throw err;
     }
-    if (!c || c.presence !== "local") {
-      const registered = reg?.get(fileKey(rel));
-      // A registered file that left this computer between its judgement and now: noted as such, never read (R251).
-      return registered ? registeredNotLocal(rel, registered, b, c?.presence ?? "unknown") : notLocal(rel, b, c?.presence ?? "unknown");
-    }
-    if (!sameReading(b, c)) {
+    // Judged in another state than the stability reading: looked at again from that state, whatever the verdict said
+    // (FR-945). A file evicted since its settling (its blocks gone) is noted at that next look, never read.
+    if (c && "ino" in c && !sameReading(b, c)) {
       settling.set(rel, { a: c, at: Date.now(), flags });
       return;
+    }
+    if (!c || c.presence !== "local") {
+      const registered = reg?.get(fileKey(rel));
+      // A registered file that left this computer between its judgement and now with its reading unchanged (the flag
+      // alone tells it on macOS): noted as such, never read (R251).
+      return registered ? registeredNotLocal(rel, registered, b, c?.presence ?? "unknown") : notLocal(rel, b, c?.presence ?? "unknown");
     }
     // A sidecar beside it still undecided (seen, not yet stable and judged): the file waits a few rounds for it,
     // then comes in without it.
@@ -2309,8 +2317,10 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
       return;
     }
     const c = (await judge([abs])).get(abs);
-    if (c?.presence === "local") {
-      addPending(rel, QUIET | FORCE); // downloaded meanwhile: the ordinary steps take it
+    // Downloaded meanwhile, or judged in another state than the one just read (FR-945: nothing is counted or fetched on
+    // a verdict made on another reading): the ordinary steps take it, and judge it again on its own reading.
+    if (c?.presence === "local" || (c && "ino" in c && !sameReading(a, c))) {
+      addPending(rel, QUIET | FORCE);
       return;
     }
     // The allowance, exactly: files the researcher saw up to `confirmedBytes`; later arrivals up to
