@@ -86,6 +86,8 @@ const HTML =
   `<article><h1>Heading</h1>${para(RARE)}${para("Secondqxz")}</article><script>var s = 1;</script></body></html>`;
 const PNG = tinyPng().toString("base64");
 const input = { url: "https://example.org/a-page", screenshotPng: PNG, html: HTML };
+/** FR-928 (R1101) Guard A: PAGE_TEXT_MAX_HTML_CHARS (page-text.test.ts checks the constant). */
+const HTML_LIMIT = 3 * 1024 * 1024;
 
 let kit: Kit;
 let handle: IndexHandle;
@@ -338,9 +340,12 @@ describe("Ruling R847 (1): the text is made after the capture's answer, by a job
     expect(await readFile(join(kit.lib.root, ...texts[0]!.path.split("/")), "utf8")).toContain(RARE);
   }, 60_000);
 
-  it("the service keeps answering while a 5 MB page of U+00A0 is in work: the longest event-loop block of the job stays under 250 ms", async () => {
+  it("the service keeps answering while a page of U+00A0 just under the text worker's input limit (FR-928, R1101) is in work: the longest event-loop block of the job stays under 250 ms", async () => {
     const p = await makeProject(kit, GOV);
-    const nbsp = `<html><body><p>Nbspwordqn</p><p>${"\u00a0".repeat(5 * 1024 * 1024 - 100)}</p></body></html>`;
+    const nbspPage = (n: number) => `<html><body><p>Nbspwordqn</p><p>${"\u00a0".repeat(n)}</p></body></html>`;
+    // Stored, each U+00A0 is written as "&nbsp;": as many as keep the stored page within the limit.
+    const base = (await stripHtmlSnapshot(nbspPage(0))).length;
+    const nbsp = nbspPage(Math.floor((HTML_LIMIT - base) / 6));
     const r = await captureBrowserPage(kit.repo, p.id, { ...input, html: nbsp });
     expect(r.status).toBe("created");
     expect(pageTextStats().active).toBe(1); // the job is in work after the answer: the window below covers it whole
@@ -364,6 +369,27 @@ describe("Ruling R847 (1): the text is made after the capture's answer, by a job
     // The page's text, or (out of both budgets) none; never anything made on the main thread.
     const texts = await pageTexts(p, r.sourceId);
     expect(texts.length).toBeLessThanOrEqual(1);
+    const stored = (await kit.repo.getSource(p.id, r.sourceId)).assets.find((a) => a.kind === "html-snapshot")!;
+    expect(stored.bytes).toBeLessThanOrEqual(HTML_LIMIT);
+    expect(stored.bytes).toBeGreaterThan(HTML_LIMIT - 6);
+  }, 120_000);
+
+  it("FR-928 (R1101) Guard A: the 5 MB page of U+00A0 is stored far over the text worker's input limit (each U+00A0 written as \"&nbsp;\"): the capture answers as today, its text job starts no worker, no page-text is added, and pageTextNeeded still names its HTML for the later press", async () => {
+    held = await holdPageTextWorkers();
+    pageTextTuning.timeoutMs = 300;
+    pageTextTuning.wholeTimeoutMs = 300;
+    const p = await makeProject(kit, GOV);
+    const nbsp = `<html><body><p>Nbspwordqn</p><p>${"\u00a0".repeat(5 * 1024 * 1024 - 100)}</p></body></html>`;
+    const before = pageTextStats().started;
+    const r = await captureBrowserPage(kit.repo, p.id, { ...input, html: nbsp });
+    expect(r.status).toBe("created");
+    await pageTextIdle(kit.repo);
+    expect(pageTextStats()).toMatchObject({ started: before, active: 0, queued: 0 });
+    expect(held.count()).toBe(0);
+    const sf = await kit.repo.getSource(p.id, r.sourceId);
+    expect(sf.assets.map((a) => a.kind).sort()).toEqual(["html-snapshot", "screenshot"]);
+    expect(sf.assets.find((a) => a.kind === "html-snapshot")!.bytes).toBeGreaterThan(HTML_LIMIT);
+    expect(pageTextNeeded(sf)?.kind).toBe("html-snapshot");
   }, 120_000);
 
   it("the library's close drops a waiting job and ends the running ones at once: the close does not wait, nothing is stored afterwards, nothing rejects unhandled", async () => {
@@ -455,4 +481,100 @@ describe("Ruling R847 (3): at an encrypted project's lock its text work ends at 
     await pageTextIdle(kit.repo);
     expect(await pageTexts(b, r.sourceId)).toHaveLength(1);
   });
+});
+
+describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its modules ends the job as today; the page is never posted to it; the worker is ended once it reports loaded", () => {
+  const page = (tag: string) => HTML.replace("Heading", `Heading Tag${tag}`);
+  /** Resolves once `ok()` holds (checked every 10 ms); throws after 20 s. */
+  const until = async (ok: () => boolean) => {
+    const end = Date.now() + 20_000;
+    while (!ok()) {
+      if (Date.now() > end) throw new Error("the condition did not come true in time");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  it("the library's close: the close does not wait, the job ends, nothing is stored, nothing rejects unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      held = await holdPageTextWorkers({ loading: true });
+      pageTextTuning.timeoutMs = 60_000;
+      const p = await makeProject(kit, GOV);
+      const stored = vi.spyOn(kit.repo, "addDerivedText");
+      const r = await captureBrowserPage(kit.repo, p.id, { ...input, url: "https://example.org/loadclose", html: page("loadcloseq") });
+      expect(r.status).toBe("created");
+      const [id] = await held.loading(1);
+      const t = Date.now();
+      await kit.lib.close();
+      expect(Date.now() - t).toBeLessThan(5_000);
+      expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
+      await pageTextIdle(kit.repo);
+      // Not ended while it loads …
+      expect(await held.quietAfter(`loading:${id}`)).toBeGreaterThan(10);
+      expect(pageTextStats().held).toBe(1);
+      // … but as soon as it reports loaded.
+      await held.releaseLoading();
+      await until(() => pageTextStats().held === 0);
+      expect(await held.quietAfter()).toBeLessThanOrEqual(1);
+      expect(held.posted(id)).toEqual([]); // nothing of the page ever reached that worker
+      expect(held.count("loadcloseq:article")).toBe(0);
+      expect(stored).not.toHaveBeenCalled();
+      expect((await walk(kit.lib.root)).filter((f) => f.includes("page-text"))).toEqual([]);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  }, 60_000);
+
+  it("an encrypted project's lock: the job ends inside the lock and nothing is stored; after the unlock pageTextNeeded still names the page", async () => {
+    held = await holdPageTextWorkers({ loading: true });
+    pageTextTuning.timeoutMs = 60_000;
+    const a = await makeProject(kit, GOV, true);
+    const stored = vi.spyOn(kit.repo, "addDerivedText");
+    const r = await captureBrowserPage(kit.repo, a.id, { ...input, url: "https://example.org/loadlock", html: page("loadlockq") });
+    const [id] = await held.loading(1);
+    const t = Date.now();
+    kit.repo.lockProject(a.id);
+    // Inside the lock: the job's slot is free.
+    expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
+    expect(Date.now() - t).toBeLessThan(5_000);
+    expect(await held.quietAfter(`loading:${id}`)).toBeGreaterThan(10);
+    expect(pageTextStats().held).toBe(1);
+    await held.releaseLoading();
+    await until(() => pageTextStats().held === 0);
+    expect(await held.quietAfter()).toBeLessThanOrEqual(1);
+    expect(held.posted(id)).toEqual([]); // nothing of the page ever reached that worker
+    expect(held.count("loadlockq:article")).toBe(0);
+    await pageTextIdle(kit.repo);
+    expect(stored).not.toHaveBeenCalled();
+    await kit.repo.unlockProject(a.id, PASS);
+    const sf = await kit.repo.getSource(a.id, r.sourceId);
+    expect(sf.assets.map((x) => x.kind).sort()).toEqual(["html-snapshot", "screenshot"]);
+    expect(pageTextNeeded(sf)?.kind).toBe("html-snapshot");
+  }, 60_000);
+
+  it("a move's quiesce (disposePageText): it resolves at once and nothing is stored", async () => {
+    held = await holdPageTextWorkers({ loading: true });
+    pageTextTuning.timeoutMs = 60_000;
+    const p = await makeProject(kit, GOV);
+    const stored = vi.spyOn(kit.repo, "addDerivedText");
+    const r = await captureBrowserPage(kit.repo, p.id, { ...input, url: "https://example.org/loadmove", html: page("loadmoveq") });
+    const [id] = await held.loading(1);
+    const t = Date.now();
+    await disposePageText(kit.repo);
+    expect(Date.now() - t).toBeLessThan(5_000);
+    expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
+    expect(await held.quietAfter(`loading:${id}`)).toBeGreaterThan(10);
+    expect(pageTextStats().held).toBe(1);
+    await held.releaseLoading();
+    await until(() => pageTextStats().held === 0);
+    expect(await held.quietAfter()).toBeLessThanOrEqual(1);
+    expect(held.posted(id)).toEqual([]); // nothing of the page ever reached that worker
+    expect(held.count("loadmoveq:article")).toBe(0);
+    expect(stored).not.toHaveBeenCalled();
+    expect(pageTextNeeded(await kit.repo.getSource(p.id, r.sourceId))?.kind).toBe("html-snapshot");
+  }, 60_000);
 });
