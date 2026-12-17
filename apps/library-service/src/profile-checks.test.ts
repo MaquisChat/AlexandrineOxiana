@@ -11,7 +11,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { NotFoundError, PolicyDeniedError, SchedulesNewerError, WorkerUnavailableError, plainReason, type ProfileSchedule, type Repo } from "@ao/library";
+import { CaptureCancelledError, NotFoundError, PolicyDeniedError, SchedulesNewerError, WorkerUnavailableError, plainReason, type ProfileSchedule, type Repo } from "@ao/library";
 import { CAPTURE_RUNNING, CAPTURE_STOPPING, RUN_ALREADY_RUNNING, SCHEDULED_CHECK_TEXT, type DownloadRunState, type DownloadRunSummary, type ScheduledCheckOutcome } from "@ao/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunEnd } from "./downloads.js";
@@ -447,6 +447,26 @@ describe("a started check", () => {
     await expect(holder.checkNow(state, session, "p1", "s1")).rejects.toBeInstanceOf(PolicyDeniedError);
     await advance(0);
     expect(outcomes()).toEqual([{ kind: "refused", at: expect.any(String), reason: "Protocol expired on 2026-12-01" }]);
+    expect(holder.memory().going).toBe(0);
+    expect(tracked.size).toBe(0);
+  });
+
+  it("CI #545: a run cut at its own start (its end told as cut, then the door throws) leaves nothing tracked unsettled", async () => {
+    // A lock or a close as the run starts: the end is told cut and the door throws CaptureCancelledError, which counts as
+    // held. Nothing is written, and the end's tracked promise must still settle, or the service never reads idle and
+    // every later close, switch, quit or move waits its whole grace.
+    holder = new ProfileChecks({
+      ...deps,
+      startProfileRun: async (_st, _s, _pid, _url, _opts, how) => {
+        how?.beforeStart?.();
+        how?.onEnd?.({ runId: "run-1", state: undefined, cut: true });
+        throw new CaptureCancelledError();
+      },
+    });
+    begin();
+    await holder.checkNow(state, session, "p1", "s1").catch(() => undefined);
+    await advance(0);
+    expect(outcomes()).toEqual([]);
     expect(holder.memory().going).toBe(0);
     expect(tracked.size).toBe(0);
   });
