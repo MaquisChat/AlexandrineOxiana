@@ -16,7 +16,7 @@
  * old copy is marked with MOVED.json and opens read-only (`moved`).
  */
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, type Stats } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { dateRuleZone, evaluate, newId, parseGovernance, type PolicyDecision, type ResidencyKind } from "@ao/core";
@@ -271,27 +271,49 @@ const isWin = process.platform === "win32";
 const permBits = (mode: number) => mode & 0o777;
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/**
+ * What a walk does with an entry that is gone by the time it is looked at (ENOENT): "fail" throws it; "skip" leaves it
+ * out — a file, or a folder below the top with what it held — as the work of a library in use removes and renames its
+ * own temporary files meanwhile (FR-823). The top itself gone, and every other failure, throw in both.
+ */
+type Vanished = "fail" | "skip";
+
 /** Walks `root` without following links; `skip(rel)` prunes files and whole folders. */
-async function walk(root: string, skip: (rel: string) => boolean): Promise<Walked> {
+async function walk(root: string, skip: (rel: string) => boolean, vanished: Vanished = "fail"): Promise<Walked> {
   const out: Walked = { files: [], dirs: [], odd: [] };
-  const visit = async (dir: string, base: string): Promise<void> => {
+  const gone = (err: unknown) => vanished === "skip" && (err as NodeJS.ErrnoException).code === "ENOENT";
+  /** False when the folder (below the top) was gone before it could be listed. */
+  const visit = async (dir: string, base: string): Promise<boolean> => {
     if (moveSeams.beforeReaddir) await moveSeams.beforeReaddir(dir);
-    const names = (await fsp.readdir(dir)).sort();
+    let names: string[];
+    try {
+      names = (await fsp.readdir(dir)).sort();
+    } catch (err) {
+      if (base && gone(err)) return false;
+      throw err;
+    }
     if (moveSeams.afterReaddir) await moveSeams.afterReaddir(dir, names);
     for (const name of names) {
       const rel = base ? `${base}/${name}` : name;
       if (skip(rel)) continue;
       const p = join(dir, name);
-      const st = await fsp.lstat(p);
+      let st: Stats;
+      try {
+        st = await fsp.lstat(p);
+      } catch (err) {
+        if (gone(err)) continue;
+        throw err;
+      }
       if (st.isDirectory()) {
-        out.dirs.push({ rel, mode: st.mode });
-        await visit(p, rel);
+        const at = out.dirs.push({ rel, mode: st.mode }) - 1;
+        if (!(await visit(p, rel))) out.dirs.splice(at, 1);
       } else if (st.isFile()) {
         out.files.push({ rel, size: st.size, mode: st.mode });
       } else {
         out.odd.push(rel);
       }
     }
+    return true;
   };
   await visit(root, "");
   return out;
@@ -723,13 +745,16 @@ export function candidates(destinations: Location[]): Array<{ loc: Location; gue
  * read-only library, unresolved interrupted writes, an overlapping or
  * non-empty destination, unreadable project folders or colliding names, and
  * MoveVerificationError for symbolic links in the library.
+ *
+ * The plan the move's dialog shows, taken while the library is in use: an entry gone while it is counted is left out
+ * of the counts (FR-823). executeMove takes its own plan, strict, once the work is stopped.
  */
 export async function planMove(lib: Library, destRoot: string, env: LocationEnv, opts: PlanOptions = {}): Promise<MovePlan> {
-  return planWith(lib, destRoot, env, opts, true);
+  return planWith(lib, destRoot, env, opts, true, "skip");
 }
 
-/** planMove, with or without its check for interrupted changes (see preflight). */
-async function planWith(lib: Library, destRoot: string, env: LocationEnv, opts: PlanOptions, checkPending: boolean): Promise<MovePlan> {
+/** planMove, with or without its check for interrupted changes (see preflight), its walk failing or not on an entry gone meanwhile. */
+async function planWith(lib: Library, destRoot: string, env: LocationEnv, opts: PlanOptions, checkPending: boolean, vanished: Vanished): Promise<MovePlan> {
   await preflight(lib, destRoot, opts.sourceRepo, checkPending);
   const { destination, destinations } = await locate(destRoot, env);
   const now = (opts.now ?? new Date()).toISOString();
@@ -762,7 +787,7 @@ async function planWith(lib: Library, destRoot: string, env: LocationEnv, opts: 
     }
     perProject.push({ projectId: p.id, name: p.name, folder: p.folder, decision: decision ?? denyOf("Policy could not be evaluated") });
   }
-  const w = await walk(lib.root, skipper(movedAway, false));
+  const w = await walk(lib.root, skipper(movedAway, false), vanished);
   abortOnOdd(w);
   assertNoCollisions(w);
   return { destination, destinations, perProject, projectsMovedAway: movedAway, fileCount: w.files.length, totalBytes: w.files.reduce((s, f) => s + f.size, 0) };
@@ -833,7 +858,7 @@ export async function acceptMovePlan(lib: Library, destRoot: string, opts: MoveO
   try {
     if (await finishesSwitch(lib, dest)) return;
     const exclude = [...new Set(opts.excludeProjectIds ?? [])].sort();
-    const plan = await planWith(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor }, false);
+    const plan = await planWith(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor }, false, "fail");
     await refuseUnaccepted(lib, dest, plan, exclude, opts);
   } catch (err) {
     // PlanAfterStop: an interrupted change may be there; the plan after the stop judges it first, as before (R513 M2).
@@ -861,7 +886,8 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   }
 
   const exclude = [...new Set(opts.excludeProjectIds ?? [])].sort();
-  const plan = await planMove(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor });
+  // The move's own plan, after the stop: strict, as each of its walks (an entry gone now is a change during the move).
+  const plan = await planWith(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor }, true, "fail");
   await progress({ phase: "plan", filesDone: 0, fileCount: plan.fileCount, bytesDone: 0, totalBytes: plan.totalBytes });
   const moved = await refuseUnaccepted(lib, dest, plan, exclude, opts);
   const excludedFolders = plan.perProject.filter((p) => exclude.includes(p.projectId)).map((p) => p.folder);
