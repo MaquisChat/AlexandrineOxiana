@@ -6,7 +6,7 @@ Check for another coordinator and preserve ongoing edits. If someone is coordina
 2. docs/handoff/HANDOVER-2026-12-15.md, starting with its section "Start here at R1104"
 3. docs/handoff/PROCESS.md
 4. The newest entries in docs/PLAN.md
-5. R1062, R1084, R1089 and all rulings from R1100 on in docs/handoff/LEDGER.md
+5. R1062, R1084, R1089 and all rulings from R1100 on (the newest is R1105) in docs/handoff/LEDGER.md
 6. docs/review/owner-answers-2026-12-08.md including my latest answers
 
 Check the worktrees, remote branch heads and their GitHub test results; read the run logs yourself with gh api. At R1104 nothing is running. GitHub is green on all seven held branches (#582–#588). One work-branch run (#589) failed on a browser test it does not touch (FR-956). If this is a new machine, set up the test helper from docs/handoff/tools/ and use the briefs in docs/handoff/briefs/.
@@ -17,7 +17,7 @@ Follow the newest verified checkpoint. Briefly tell me where things stand, then 
 - Diagnose FR-956 from its run log before changing anything.
 - Review the draft design for running each helper in its own process (FR-928 step 2), bring me its questions with your recommendation first, then build it one helper at a time.
 
-I still owe an answer on Guard A, the limit for very long pages. Ask me again, with the options and your recommendation first.
+I chose to keep Guard A's simple limit for very long pages until each helper runs in its own process (R1105). Ask me about its form after that once the design is reviewed.
 
 Keep live picture-post comment capture off. Use synthetic data only.
 

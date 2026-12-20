@@ -5400,3 +5400,9 @@ It measures Guard A after step 2 and recommends raising it to 8 Mi characters (o
 **Listed:** FR-956, FR-957.
 
 Next ruling R1105. Next list number FR-958.
+
+## R1105 — The owner keeps Guard A's simple limit until each helper runs in its own process (20 December 2026 UTC)
+
+Asked how a very long page should be handled until FR-928 step 2 is in (keep the simple limit, recommended; make it smarter now; raise it now), the owner answered "Keep simple limit". Guard A stays as joined at R1103: stored page HTML over 3 Mi characters never reaches the page-text worker, and the page gets no text, as when both runs run out of memory. Nothing is built for it now. Its form after step 2 is a separate question: the step 2 design draft recommends raising it to 8 Mi characters once page-text runs in its own process (or removing it, or keeping 3 Mi). Ask the owner when the design has been reviewed.
+
+Next ruling R1106. Next list number FR-958.
