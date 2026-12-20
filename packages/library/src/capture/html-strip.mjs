@@ -469,10 +469,9 @@ export const SNAPSHOT_CSP_POLICY =
 export const SNAPSHOT_CSP = `<meta http-equiv="Content-Security-Policy" content="${SNAPSHOT_CSP_POLICY}">`;
 
 /**
- * `html` (a fixpoint of stripOnce) with SNAPSHOT_CSP inserted as the first child of its head. Its bound
- * is redundant by design: `html` is the output of the round before, bounded by the same rule from
- * the same input, and the meta adds about 250 characters; it is kept so that nothing is written
- * unbounded.
+ * `html` (a fixpoint of stripOnce) with SNAPSHOT_CSP inserted as the first child of its head.
+ * The final size check includes the added meta element, so it can reject output near the cap
+ * even if the previous round's output fit.
  */
 function withCsp(html) {
   const doc = parse(html);
