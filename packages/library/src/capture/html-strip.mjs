@@ -857,7 +857,8 @@ export function prescanCounts(html) {
    * furthest block leave the stack (formatting ones stay, as their clones do); clones are counted.
    * Each round clones the formatting element with its attributes, and the inner loop clones, with
    * theirs, the formatting elements between it and the round's furthest block (each at most once, at
-   * most three a round): all counted, as elements and attributes (FR-948). When the rounds run out
+   * most three a round). We count these on the model's stack (FR-948). A different reopening order
+   * can put an inner element below the formatting element and hide its clone (FR-953). When the rounds run out
    * (8 of them), the last clone stays open just above the 8th furthest block and active: it is put
    * there (closed later, it is reopened; ended again, it runs the adoption agency from there).
    */
