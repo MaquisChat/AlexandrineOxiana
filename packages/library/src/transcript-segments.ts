@@ -370,7 +370,8 @@ export async function readTranscript(repo: Repo, projectId: string, sourceId: st
 /**
  * Stores a human-edited transcript as a new version (derived asset, tool `human-edit`) next to the
  * versions it was edited from; `basedOn` is the version edited (its parents are inherited, so the
- * new version derives from the same media). A WebVTT edit is stored with its marks (see the module
+ * new version derives from the same media; once one of them is destroyed, the new version derives
+ * from the version edited instead, FR-842). A WebVTT edit is stored with its marks (see the module
  * comment): computed here against `basedOn` and written in the same governed, audited change as
  * the version itself (R26). The stored text, marks included, is held to ASSET_TEXT_MAX_BYTES.
  */
@@ -389,7 +390,12 @@ export async function addTranscriptVersion(
   if (input.basedOn) {
     const base = transcriptVersions(sf).find((a) => a.id === input.basedOn);
     if (!base) throw new NotFoundError("Transcript", input.basedOn);
-    parents = base.derivation?.parents?.length ? [...base.derivation.parents] : [base.id];
+    // FR-842 (R92 I4 unchanged): nothing new names a destroyed file, so an edit made after a parent was destroyed names
+    // the kept version it was made from. A parent missing from the record is inherited, and the store refuses it, unless
+    // another parent of the same version is destroyed: then the edit names the version edited.
+    const inherited = base.derivation?.parents ?? [];
+    const gone = inherited.some((id) => sf.assets.some((a) => a.id === id && a.status === "destroyed"));
+    parents = inherited.length > 0 && !gone ? [...inherited] : [base.id];
   } else {
     const media = sf.assets.find((a) => a.role === "original" && a.status !== "destroyed" && (a.mime.startsWith("audio/") || a.mime.startsWith("video/")));
     parents = media ? [media.id] : [];
@@ -415,7 +421,8 @@ export async function addTranscriptVersion(
   const name = `worker-edit-${randomUUID()}`;
   const work = join(root, ".tmp", name);
   // FR-837 (R896 2): the edit and its folder are covered by a destruction of the recording it derives from, as an OCR
-  // queue item is (FR-834): refused while one runs; cut by one, it does not store and leaves its folder to it.
+  // queue item is (FR-834): refused while one runs; cut by one, it does not store and leaves its folder to it. After the
+  // recording was destroyed (FR-842) its first parent is the kept version, so a destruction that takes that version does.
   const held = enterJob({ root, projectId, ...(parents[0] !== undefined ? { inputAsset: { sourceId, assetId: parents[0] } } : {}), folder: work });
   if (!held) throw new DestructionInProgressError();
   activeTemp.add(name);
