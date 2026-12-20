@@ -692,6 +692,14 @@ describe("FR-948 (1): the pre-scan counts every copy the parser makes of a forma
     expect(prescanCounts(page)).toMatchObject({ attributes: 2, attributeBytes: 12 });
   });
 
+  it("the adoption agency's inner loop charges the attributes and bytes of the <i> cloned inside a plain <b>", async () => {
+    const { prescanCounts } = await import("./html-strip.mjs");
+    const page = `<b><i title="T"><div>x</b>`;
+    const built = builtCounts(page);
+    expect(built).toMatchObject({ elements: 8, attributes: 2, attributeBytes: 12 });
+    expect(prescanCounts(page)).toMatchObject({ attributes: built.attributes, attributeBytes: built.attributeBytes });
+  });
+
   it("a <nobr> while another is open: the parser reopens the closed <b> before its adoption agency, and again after", async () => {
     const { prescanCounts } = await import("./html-strip.mjs");
     const page = `<nobr><div><b title="T"></div><nobr>`;
@@ -726,7 +734,21 @@ describe("FR-948 (1): the pre-scan counts every copy the parser makes of a forma
     expect(prescanCounts(crowded)).toMatchObject({ elements: 14, attributes: 2, attributeBytes: 12 });
   });
 
-  it("a 2 MB page that parse5 builds with about 196,000 elements is accepted: each of its end tags over a deep stack counts the eight clones it makes", async () => {
+  it("counts the inner clones even when the model reopens the formatting elements in a different order from parse5", async () => {
+    const { prescanCounts } = await import("./html-strip.mjs");
+    // The two </strong> close the inner elements first and the <b> second. On x, parse5 reopens
+    // the <b> first and the model reopens it last. The inner loop of </b> can still make clones.
+    for (const inner of ["<i>", "<i><u>", "<i><u><s>", "<i><u><s><tt>"]) {
+      for (const blocks of [1, 2, 8, 9]) {
+        const unit = `<strong><b><strong>${inner}</strong></strong>x${"<div>".repeat(blocks)}</b>`;
+        for (const page of [unit, `<object>${unit}</object>`.repeat(40)]) {
+          expect(prescanCounts(page).elements, unit).toBeGreaterThanOrEqual(builtCounts(page).elements);
+        }
+      }
+    }
+  });
+
+  it("a 2 MB page that parse5 builds with about 196,000 elements is stored: each of its end tags over a deep stack counts the eight clones it makes", async () => {
     const { prescan, prescanCounts, PRESCAN_LIMITS } = await import("./html-strip.mjs");
     const page = `<b class="c">${"<div>".repeat(1_800)}${"</b>".repeat(20)}${"</div>".repeat(1_800)}`.repeat(100);
     expect(page.length).toBeGreaterThan(1_900_000);
@@ -739,6 +761,7 @@ describe("FR-948 (1): the pre-scan counts every copy the parser makes of a forma
     expect(c.maxDepth).toBeGreaterThanOrEqual(built.depth);
     expect(c.attributes).toBeGreaterThanOrEqual(built.attributes);
     expect(c.attributeBytes).toBeGreaterThanOrEqual(built.attributeBytes);
+    await expect(stripHtmlSnapshot(page)).resolves.toContain('<b class="c">');
   }, 60_000);
 
   it("pin: reviewer 1's unit is counted one copy of its <i> short per repetition after the first (an older gap of the model, FR-953)", async () => {
