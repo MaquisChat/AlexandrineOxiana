@@ -314,9 +314,140 @@ function keptChildren(node) {
   return out;
 }
 
-/** One parse → clean → serialise round. */
+// ---- the size of a round's output (FR-948) -----------------------------------------------------
+
+/**
+ * The most bytes one round's output may need (V8 keeps a string in one byte a character, or in two:
+ * see mayWiden for when a round counts two). This bound, not the pre-scan, is the guard that holds
+ * for every page: the pre-scan's model has gaps that multiply (see prescanCounts), and rounds 2 and 3
+ * are not pre-scanned at all. The serialiser writes a round's output as many pieces, and the next
+ * step joins them into one string: one allocation of that size. In a worker at its heap cap Node
+ * allows about 16 MB more and ends only the worker; one allocation that cannot fit even then ends the
+ * whole process (V8's fatal "Reached heap limit"). Measured on Node 22 through the worker with its
+ * 256 MB cap (and no process-wide heap setting): outputs of up to 255.6 MiB in two bytes a character
+ * (250 MiB in one) ended only the worker; 266.7 MiB in two bytes, written from a small tree, ended
+ * the process. These margins are in output bytes: 48 MiB is under a fifth of that output, and 1.6
+ * times the largest stored page the tests know (5 MB of U+00A0, written as &nbsp;: about 31.5
+ * million characters, 30 MiB in one byte each). They do not measure the heap: whether the join fits
+ * near the cap also depends on what else the heap holds then (the output's own pieces, which can take
+ * several times its bytes; the input; the round before's output; garbage). A probe of that mechanism
+ * alone (no strip) once ended the process at 256 MB with a 48 MiB output joined from a large chain of
+ * pieces, left as garbage after the result was posted; no page through the real worker has (144 runs
+ * by a reviewer; outputs up to 48 MiB written; a tree of a million elements with the pre-scan left
+ * out), but that is a measure, not a proof.
+ */
+export const ROUND_OUTPUT_MAX_BYTES = 48 * 1024 * 1024;
+
+/**
+ * Whether a round whose input is `html` counts two bytes a character, whatever characters its output
+ * holds (FR-948 review). V8 keeps a string cut from a two-byte string (a slice, a replace's result) in
+ * two bytes, whatever is left of it, and a round's output joined from such a piece is two bytes a
+ * character throughout (cleanUrl keeps "/abcdefghijklmnop" so when it drops a query "?q=" with a CJK
+ * character after it, and the stored page is then twice the size its characters say). The strip
+ * cuts such strings only from strings that held a character above U+00FF, and parse5 builds every
+ * string one character at a time (in one byte when they all fit); so a round's strings can hold such
+ * a character only when its input has one, or a NUL (parse5 makes it U+FFFD), or a character
+ * reference other than the five the serializer writes (&#…; or a named one), or a backslash (cleanCss
+ * decodes CSS escapes). Counting two bytes where one would do only lowers the bound for that page.
+ */
+const MAY_WIDEN = /[^\u0001-\u005b\u005d-\u00ff]|&(?!(?:amp|lt|gt|quot|nbsp);)[#A-Za-z]/;
+export function mayWiden(html) {
+  return MAY_WIDEN.test(String(html));
+}
+
+/** parse5's serializer (pinned 8.0.1): its void elements, and the elements whose text it writes unescaped (scripting on). */
+const SERIALIZED_VOID = new Set("area base basefont bgsound br col embed frame hr img input keygen link meta param source track wbr".split(" "));
+const UNESCAPED_TEXT = new Set("style script xmp iframe noembed noframes plaintext noscript".split(" "));
+const XML_NS = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NS = "http://www.w3.org/2000/xmlns/";
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+const isElementNode = (n) => Object.prototype.hasOwnProperty.call(n, "tagName");
+
+/**
+ * The size of `serialize(node)` (parse5's serializer, pinned 8.0.1), measured from the tree without
+ * writing it: its length in characters (escapes included), whether a character needs two bytes
+ * (one above U+00FF; or `wide` was given: two bytes a character are counted from the start), and its
+ * bytes (characters × 1 or 2). Stops walking once the bytes pass `stop` (the result then says only
+ * that they do).
+ */
+export function serializedSize(node, stop = Infinity, wide = false) {
+  let chars = 0;
+  /** Adds `value` as `${value}` is written: as is (0), escaped as text (1: & < > U+00A0), or as an attribute value (2: & " U+00A0). */
+  const add = (value, escape = 0) => {
+    const s = `${value}`;
+    chars += s.length;
+    if (!escape && wide) return;
+    for (let k = 0; k < s.length; k++) {
+      const c = s.charCodeAt(k);
+      if (c > 0xff) wide = true;
+      else if (!escape) continue;
+      else if (c === 0x26) chars += 4; // &amp;
+      else if (c === 0xa0) chars += 5; // &nbsp;
+      else if (escape === 1 && (c === 0x3c || c === 0x3e)) chars += 3; // &lt; &gt;
+      else if (escape === 2 && c === 0x22) chars += 5; // &quot;
+    }
+  };
+  const isVoid = (n) => isElementNode(n) && n.namespaceURI === HTML_NS && SERIALIZED_VOID.has(n.tagName);
+  const childrenOf = (n) => (isElementNode(n) && n.tagName === "template" && n.namespaceURI === HTML_NS ? n.content : n)?.childNodes ?? [];
+  const result = () => ({ chars, wide, bytes: chars * (wide ? 2 : 1) });
+  if (isVoid(node)) return result();
+  /** Each entry: the child nodes left to write, and the next one. */
+  const stack = [[childrenOf(node), 0]];
+  while (stack.length) {
+    const top = stack[stack.length - 1];
+    if (top[1] >= top[0].length) {
+      stack.pop();
+      continue;
+    }
+    const n = top[0][top[1]++];
+    if (isElementNode(n)) {
+      const tn = n.tagName;
+      add(tn);
+      chars += 2; // < >
+      for (const a of n.attrs ?? []) {
+        chars += 4; // the space, =" and "
+        if (!a.namespace) add(a.name);
+        else if (a.namespace === XML_NS) add(`xml:${a.name}`);
+        else if (a.namespace === XMLNS_NS) add(a.name === "xmlns" ? a.name : `xmlns:${a.name}`);
+        else if (a.namespace === XLINK_NS) add(`xlink:${a.name}`);
+        else add(`${a.prefix}:${a.name}`);
+        add(a.value, 2);
+      }
+      if (!isVoid(n)) {
+        add(tn);
+        chars += 3; // </ >
+        stack.push([childrenOf(n), 0]);
+      }
+    } else if (n.nodeName === "#text") {
+      const parent = n.parentNode;
+      const raw = parent && isElementNode(parent) && parent.namespaceURI === HTML_NS && UNESCAPED_TEXT.has(parent.tagName);
+      add(n.value, raw ? 0 : 1);
+    } else if (n.nodeName === "#comment") {
+      add(n.data);
+      chars += 7; // <!-- -->
+    } else if (n.nodeName === "#documentType") {
+      add(n.name);
+      chars += 11; // <!DOCTYPE and >
+    }
+    if (chars * (wide ? 2 : 1) > stop) return result();
+  }
+  return result();
+}
+
+/**
+ * parse5's serialisation of `doc` (parsed from `input`), unless it would need more than
+ * ROUND_OUTPUT_MAX_BYTES (two bytes a character when the input may widen it): then a plain Error (not
+ * a SnapshotRefused), before anything is written (FR-948).
+ */
+function serializeBounded(doc, input) {
+  if (serializedSize(doc, ROUND_OUTPUT_MAX_BYTES, mayWiden(input)).bytes > ROUND_OUTPUT_MAX_BYTES) throw new Error("the stored HTML would be too large to write");
+  return serialize(doc);
+}
+
+/** One parse → clean → serialise round; its output bounded (FR-948: the guard every round needs). */
 export function stripOnce(html) {
-  const doc = parse(String(html));
+  const input = String(html);
+  const doc = parse(input);
   const stack = [doc];
   while (stack.length) {
     const node = stack.pop();
@@ -329,7 +460,7 @@ export function stripOnce(html) {
       stack.push(k);
     }
   }
-  return serialize(doc);
+  return serializeBounded(doc, input);
 }
 
 /** Put first in every stored snapshot's head (R104, R107): defence in depth for a copy opened directly. */
@@ -337,7 +468,11 @@ export const SNAPSHOT_CSP_POLICY =
   "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 export const SNAPSHOT_CSP = `<meta http-equiv="Content-Security-Policy" content="${SNAPSHOT_CSP_POLICY}">`;
 
-/** `html` (a fixpoint of stripOnce) with SNAPSHOT_CSP inserted as the first child of its head. */
+/**
+ * `html` (a fixpoint of stripOnce) with SNAPSHOT_CSP inserted as the first child of its head.
+ * The final size check includes the added meta element, so it can reject output near the cap
+ * even if the previous round's output fit.
+ */
 function withCsp(html) {
   const doc = parse(html);
   const root = doc.childNodes.find((n) => n.tagName === "html");
@@ -355,7 +490,7 @@ function withCsp(html) {
     parentNode: head,
   };
   head.childNodes.unshift(meta);
-  return serialize(doc);
+  return serializeBounded(doc, html);
 }
 
 // ---- the pre-scan (R104 I2, R107 I1) ----------------------------------------------------------
@@ -399,8 +534,6 @@ const CLOSES_P = tagSet(
   "address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr " +
     "listing main menu nav ol pre search section summary ul xmp plaintext",
 );
-/** Clones the adoption agency may make in one run (outer loop 8 × (the element + 3 inner)), at most. */
-const ADOPTION_CLONES = 32;
 /** Special elements whose start tag still reopens active formatting elements first. */
 const RECONSTRUCTS = tagSet("applet marquee object area br embed img image keygen wbr input select button xmp");
 const HEADINGS = ["h1", "h2", "h3", "h4", "h5", "h6"];
@@ -417,6 +550,14 @@ const SELECT_TABLE_END = tagSet("caption table tbody tfoot thead tr td th");
 
 class PrescanRefused extends Error {}
 
+/** What one copy of an element costs: its attributes (as parse5 keeps them, once each) and their bytes. */
+const NO_WEIGHT = { n: 0, bytes: 0 };
+const weigh = (attrs) => {
+  let bytes = 0;
+  for (const a of attrs) bytes += a.name.length + a.size;
+  return attrs.length ? { n: attrs.length, bytes } : NO_WEIGHT;
+};
+
 /**
  * An attribute whose value is only measured, never built: `value += ch` adds to the byte count and
  * to a hash of the value (to tell identical formatting elements apart). Only `encoding`
@@ -428,13 +569,16 @@ class MeasuredAttr {
     this.counts = counts;
     this.kept = "";
     this.hash = 0;
+    this.size = 0; // the value's length (its bytes as counted)
   }
   get value() {
     return this.kept;
   }
   set value(v) {
     const c = this.counts;
-    c.attributeBytes += v.length - this.kept.length;
+    const added = v.length - this.kept.length;
+    this.size += added;
+    c.attributeBytes += added;
     if (c.attributeBytes > PRESCAN_LIMITS.attributeBytes) throw new PrescanRefused("too many attribute bytes");
     let h = this.hash;
     for (let k = this.kept.length; k < v.length; k++) h = (Math.imul(h, 31) + v.charCodeAt(k)) | 0;
@@ -497,10 +641,19 @@ class CountingTokenizer extends Tokenizer {
  * - implied closes are made only where the parser makes them (p in scope, li/dd/dt, cells and rows,
  *   options), and implied elements count (tbody, tr, colgroup);
  * - formatting elements closed by something else are reopened (counted again) on the next content,
- *   up to their cell's marker; foreign content ends at a breakout tag; inside <select> the tags the
- *   parser ignores are ignored (no raw text).
+ *   up to their cell's marker; every copy the parser makes of an element (reopened, or cloned by
+ *   the adoption agency) counts its attributes and their bytes again (FR-948);
+ * - foreign content ends at a breakout tag; inside <select> the tags the parser ignores are
+ *   ignored (no raw text).
  * Each token is handled in constant time (amortised), so the scan is linear. Returns why the page
  * is refused, or null.
+ * "Never below" is the aim, not a guarantee (FR-948 review; an exact model is FR-953): the model
+ * reopens closed formatting elements in the order they were closed, where the parser reopens them in
+ * its list's order, and that gap multiplies (k elements left active and N paragraphs after them: the
+ * parser builds about k × N copies, the model counts about N, past every limit here); template,
+ * select and table shapes make R²/2 copies it does not see; and only round 1's input is pre-scanned
+ * (markup hidden in a style is parsed first in round 2). The bound on each round's output
+ * (ROUND_OUTPUT_MAX_BYTES) is the guard that holds for all of them.
  */
 export function prescan(html) {
   try {
@@ -555,15 +708,29 @@ export function prescanCounts(html) {
     countElement();
     depth(depthNow + 1);
   };
-  /** Opens an element; `extra` levels implied above it are counted with it (inside a template). */
-  const push = (name, ns, attrs = [], extra = 0, sig = name, seq = ++seqN) => {
+  /**
+   * The parser makes a formatting element again (reopened, or cloned by the adoption agency) with
+   * the attributes of its start tag (FR-948): each copy counts them, and their bytes, again.
+   */
+  const charge = (w) => {
+    if (!w.n) return;
+    counts.attributes += w.n;
+    counts.attributeBytes += w.bytes;
+    if (counts.attributes > PRESCAN_LIMITS.attributes) throw new PrescanRefused("too many attributes");
+    if (counts.attributeBytes > PRESCAN_LIMITS.attributeBytes) throw new PrescanRefused("too many attribute bytes");
+  };
+  /**
+   * Opens an element; `extra` levels implied above it are counted with it (inside a template). `w`
+   * is what a copy of it costs: its attributes and their bytes (HTML formatting elements only).
+   */
+  const push = (name, ns, attrs = [], extra = 0, sig = name, seq = ++seqN, w = ns === "html" && FORMATTING.has(name) ? weigh(attrs) : NO_WEIGHT) => {
     countElement();
     for (let k = 0; k < extra; k++) countElement();
     const html = ns === "html";
     const integration =
       !html && (HTML_INSIDE[ns].has(name) || (name === "annotation-xml" && attrs.some((a) => a.name === "encoding" && /^(text\/html|application\/xhtml\+xml)$/i.test(a.value))));
     const i = stack.length;
-    stack.push({ name, ns, inner: html || integration ? "html" : ns, fmt: html && FORMATTING.has(name), marker: html && MARKER.has(name), levels: 1 + extra, sig, seq, special: html ? SPECIAL.has(name) : FOREIGN_SPECIAL.has(name) });
+    stack.push({ name, ns, inner: html || integration ? "html" : ns, fmt: html && FORMATTING.has(name), marker: html && MARKER.has(name), levels: 1 + extra, sig, seq, special: html ? SPECIAL.has(name) : FOREIGN_SPECIAL.has(name), w });
     let at = lastIndex.get(name);
     if (!at) lastIndex.set(name, (at = []));
     at.push(i);
@@ -610,7 +777,7 @@ export function prescanCounts(html) {
       const byName = closedByName.get(gone.name);
       byName.splice(byName.lastIndexOf(gone), 1);
     }
-    const entry = { name: e.name, sig: e.sig, seq: e.seq, dead: false, at: closedFormatting.length };
+    const entry = { name: e.name, sig: e.sig, seq: e.seq, w: e.w, dead: false, at: closedFormatting.length };
     closedFormatting.push(entry);
     listOf(closedByName, e.name).push(entry);
     bySig.push(entry);
@@ -660,9 +827,25 @@ export function prescanCounts(html) {
     const i = lastOf(name);
     if (i >= 0 && stack[i].ns === "html" && inScope(i, name)) popTo(i, name);
   };
-  /** The adoption agency clones elements (counted, never fewer than it can make). */
-  const adoption = (i) => {
-    for (let k = Math.min(ADOPTION_CLONES, stack.length - i); k > 0; k--) countElement();
+  /** Whether the open formatting element at `i` is on the list after its last marker (the adoption agency's reach). */
+  const active = (i) => stack[i].fmt && stack[i].seq > (floorSeqs.length ? last(floorSeqs) : 0);
+  /** Puts `e` into the stack at `pos`: what was at `pos` and above moves up one (its indices with it). */
+  const insertAt = (pos, e) => {
+    const shift = (a) => {
+      for (let k = a.length - 1; k >= 0 && a[k] >= pos; k--) a[k]++;
+    };
+    const names = new Set();
+    for (let k = pos; k < stack.length; k++) if (!stack[k].ghost) names.add(stack[k].name);
+    for (const n of names) shift(lastIndex.get(n));
+    for (const a of [specials, htmlElements, boundaries, listStops, tableStops]) shift(a);
+    stack.splice(pos, 0, e);
+    const into = (a) => {
+      let k = a.length;
+      while (k > 0 && a[k - 1] > pos) k--;
+      a.splice(k, 0, pos);
+    };
+    into(listOf(lastIndex, e.name));
+    into(htmlElements);
   };
   /**
    * The adoption agency for the formatting element at `i` (its end tag, or a new <a>/<nobr>): with
@@ -671,9 +854,13 @@ export function prescanCounts(html) {
    * node (what was above it closes; formatting elements there stay active) unless the rounds run
    * out first; the formatting element and the non-formatting, non-special elements up to the last
    * furthest block leave the stack (formatting ones stay, as their clones do); clones are counted.
+   * Each round clones the formatting element with its attributes, and the inner loop clones, with
+   * theirs, the formatting elements between it and the round's furthest block (each at most once, at
+   * most three a round). We count these on the model's stack (FR-948). A different reopening order
+   * can put an inner element below the formatting element and hide its clone (FR-953). When the rounds run out
+   * (8 of them), the last clone stays open just above the 8th furthest block and active: it is put
+   * there (closed later, it is reopened; ended again, it runs the adoption agency from there).
    */
-  /** Whether the open formatting element at `i` is on the list after its last marker (the adoption agency's reach). */
-  const active = (i) => stack[i].fmt && stack[i].seq > (floorSeqs.length ? last(floorSeqs) : 0);
   const adopt = (i, name) => {
     let lo = 0;
     let hi = specials.length;
@@ -685,13 +872,29 @@ export function prescanCounts(html) {
     if (lo === specials.length) return popTo(i, name);
     const rounds = specials.length - lo; // furthest blocks, one per outer round
     const f = specials[Math.min(lo + 7, specials.length - 1)];
-    adoption(i);
+    const fe = stack[i];
+    const outer = Math.min(8, rounds);
+    for (let r = outer; r > 0; r--) {
+      countElement(); // one clone of it a round
+      charge(fe.w);
+    }
     if (rounds <= 7) popAbove(f);
     // Off the stack (kept in the depth of what is above them): the formatting element and the
     // non-formatting elements between it and the furthest block (none of them special).
+    let inner = 0;
     for (let k = f - 1; k >= i; k--) {
       const e = stack[k];
-      if (e.ghost || (k > i && (e.fmt || e.special))) continue;
+      if (e.ghost) continue;
+      if (k > i && e.fmt) {
+        // The inner loop's clone of it: each one at most once, at most three a round (its attributes are
+        // charged for each, the safe side of which ones those three are).
+        if (inner < 3 * outer) {
+          inner++;
+          countElement();
+        }
+        charge(e.w);
+      }
+      if (k > i && (e.fmt || e.special)) continue;
       e.ghost = true;
       const at = lastIndex.get(e.name);
       at.splice(at.lastIndexOf(k), 1);
@@ -700,6 +903,8 @@ export function prescanCounts(html) {
     while (p > 0 && htmlElements[p - 1] >= i) p--;
     const keep = htmlElements.splice(p).filter((k) => !stack[k].ghost);
     htmlElements.push(...keep);
+    // The 8th round's clone (its depth is held by the formatting element's place, kept in the depth).
+    if (rounds > 7) insertAt(f + 1, { name: fe.name, ns: "html", inner: "html", fmt: true, marker: false, levels: 0, sig: fe.sig, seq: fe.seq, special: false, w: fe.w });
   };
   /** The parser reopens active formatting elements before content (each one a new element). */
   const reconstruct = () => {
@@ -707,7 +912,10 @@ export function prescanCounts(html) {
     if (closedFormatting.length <= floor) return;
     const reopen = closedFormatting.slice(floor).filter((e) => !e.dead);
     truncateClosed(floor);
-    for (const e of reopen) push(e.name, "html", [], 0, e.sig, e.seq);
+    for (const e of reopen) {
+      charge(e.w);
+      push(e.name, "html", [], 0, e.sig, e.seq, e.w);
+    }
   };
   /** The open <select> whose "in select" rules apply now (only options above it), or -1. */
   const inSelect = () => {
@@ -873,6 +1081,8 @@ export function prescanCounts(html) {
             if (TABLE_PART.has(name)) tablePart(name);
             // <table> in a table (not in a cell) closes that table first.
             else if (name === "table" && t >= 0 && stack[t].name === "table" && !inCell) popTo(t, "table");
+            // <nobr> reopens active formatting elements before its adoption agency, and again after it.
+            if (name === "nobr") reconstruct();
             if ((name === "a" || name === "nobr") && lastOf(name) >= 0 && active(lastOf(name)) && last(boundaries) <= lastOf(name)) adopt(lastOf(name), name);
             // Implied closes, as the parser makes them (never more: our boundaries are wider than its scopes).
             if (name === "li" || name === "dd" || name === "dt") {
