@@ -58,6 +58,8 @@ export interface GovernanceFile extends GovernanceReadability {
   timeZone?: string | null;
   /** Effective repository approval. An older service omits this field, so approval is off. */
   pictureCommentsApproved?: boolean;
+  /** The library that was read. An older service omits it. */
+  libraryId?: string;
 }
 
 /** The answer to a save; its readability is that of the text just saved (R379 FR-A18). */
@@ -67,6 +69,8 @@ export interface GovernanceSaved extends GovernanceReadability {
   sha256: string;
   /** Effective repository approval of the saved rules. An older service omits this field. */
   pictureCommentsApproved?: boolean;
+  /** The library that was written. An older service omits it. */
+  libraryId?: string;
 }
 
 export type PictureCommentsEdit = { action: "enable"; reason: string; by: string } | { action: "carry" };
@@ -279,6 +283,26 @@ function withPictureCommentsStatus<T extends GovernanceFile | GovernanceSaved>(r
   return safe;
 }
 
+/** A library ID worth sending: a non-empty text. Anything else means none, and the key is left out. */
+const libraryOf = (id: unknown): string | undefined => (typeof id === "string" && id !== "" ? id : undefined);
+
+/**
+ * An answer that reports approval (true or false) must name its library, and no answer may name another library than the
+ * one the request named: the service holds one library open at a time, and two libraries can hold the same project with
+ * the same rules. An answer without the approval field (an older service) is used as before; a malformed library on it
+ * is dropped.
+ */
+function checkLibrary<T extends GovernanceFile | GovernanceSaved>(answer: T, named: string | undefined, method: "GET" | "PUT"): T {
+  const id = libraryOf(answer?.libraryId);
+  if ((typeof answer?.pictureCommentsApproved === "boolean" && id === undefined) || (named !== undefined && id !== undefined && id !== named)) {
+    throw new PictureCommentsConflict(method);
+  }
+  if (id !== undefined || typeof answer !== "object" || answer === null || !("libraryId" in answer)) return answer;
+  const safe = { ...answer };
+  delete safe.libraryId;
+  return safe;
+}
+
 /** An unverifiable reply may follow a commit. The screen must reread before another edit. */
 export class PictureCommentsConflict extends ApiClientError {
   constructor(method: "GET" | "PUT" = "PUT") {
@@ -302,8 +326,11 @@ export function governanceApi(client: ApiClient) {
     /** Whether the open library may be changed here (its mode), for screens that say so before a change is refused. */
     libraryMode: async () => (await r<{ current?: { mode?: string } }>("GET", "/libraries")).current?.mode,
 
-    getGovernance: async (projectId: string, o: { signal?: AbortSignal } = {}) => {
-      const file = await r<GovernanceFile>("GET", `${p(projectId)}/governance`, o);
+    /** `libraryId`: the library the read is for; sent only when it is a non-empty text. */
+    getGovernance: async (projectId: string, o: { signal?: AbortSignal; libraryId?: string | null | undefined } = {}) => {
+      const { libraryId, ...opts } = o;
+      const named = libraryOf(libraryId);
+      const file = checkLibrary(await r<GovernanceFile>("GET", `${p(projectId)}/governance`, named ? { ...opts, query: { libraryId: named } } : opts), named, "GET");
       // An enable also needs the exact base. Unreadable rules may have placeholder text for repair.
       const verifyRevision = file?.pictureCommentsApproved === true || (file?.pictureCommentsApproved === false && file.readable === true);
       if (verifyRevision && (typeof file.yaml !== "string" || file.sha256 !== await rulesSha256(file.yaml, "GET"))) {
@@ -311,12 +338,16 @@ export function governanceApi(client: ApiClient) {
       }
       return withPictureCommentsStatus(file);
     },
-    /** Always sends the version the edit was made from (R99). */
-    putGovernance: async (projectId: string, yaml: string, baseSha256: string, reason?: string, pictureComments?: PictureCommentsEdit, signal?: AbortSignal) => {
+    /**
+     * Always sends the version the edit was made from (R99), and the library it was read from (`libraryId`) when it is a
+     * non-empty text. An approval decision is never sent without a library.
+     */
+    putGovernance: async (projectId: string, yaml: string, baseSha256: string, reason?: string, pictureComments?: PictureCommentsEdit, signal?: AbortSignal, libraryId?: string) => {
       const path = `${p(projectId)}/governance`;
-      const body = { yaml, baseSha256, ...(reason ? { reason } : {}) };
+      const named = libraryOf(libraryId);
+      const body = { yaml, baseSha256, ...(reason ? { reason } : {}), ...(named ? { libraryId: named } : {}) };
       if (pictureComments === undefined) {
-        const saved = await r<GovernanceSaved>("PUT", path, { body });
+        const saved = checkLibrary(await r<GovernanceSaved>("PUT", path, { body }), named, "PUT");
         // Ordinary writes clear approval. Older services omit the field and don't require Web Crypto.
         if (saved?.pictureCommentsApproved === true ||
           (saved?.pictureCommentsApproved !== undefined && saved.sha256 !== await rulesSha256(yaml, "PUT"))) {
@@ -337,11 +368,12 @@ export function governanceApi(client: ApiClient) {
         default:
           throw new PictureCommentsConflict();
       }
+      if (!named) throw new PictureCommentsConflict();
       const sha256 = await rulesSha256(yaml, "PUT");
       // The project may have locked or the editor closed while hashing.
       signal?.throwIfAborted();
       const saved = await r<GovernanceSaved>("PUT", path, { body: { ...body, pictureComments: approval } });
-      if (saved?.pictureCommentsApproved !== true || saved.sha256 !== sha256 || saved.readable !== true) throw new PictureCommentsConflict();
+      if (saved?.pictureCommentsApproved !== true || saved.sha256 !== sha256 || saved.readable !== true || libraryOf(saved.libraryId) !== named) throw new PictureCommentsConflict();
       return saved;
     },
 

@@ -14,11 +14,11 @@ const base = "# Règles 📷\nconsent:\n  requireStatus: true\n";
 const enabled = base + "  instagramPictureComments: true\n";
 const sha = (yaml: string) => createHash("sha256").update(yaml).digest("hex");
 const readable = { readable: true, issues: [], warnings: [], violations: [] };
-const file = (yaml: string, pictureCommentsApproved: boolean) => ({ ...readable, yaml, sha256: sha(yaml), pictureCommentsApproved });
+const file = (yaml: string, pictureCommentsApproved: boolean) => ({ ...readable, yaml, sha256: sha(yaml), pictureCommentsApproved, libraryId: "l1" });
 const saved = (yaml: string, pictureCommentsApproved: boolean) =>
-  HttpResponse.json({ ...readable, sha256: sha(yaml), loosened: [], pictureCommentsApproved });
+  HttpResponse.json({ ...readable, sha256: sha(yaml), loosened: [], pictureCommentsApproved, libraryId: "l1" });
 const enable = { action: "enable", reason: "Private review (A)", by: "Test reviewer" };
-const enableBody = { yaml: enabled, baseSha256: sha(base), pictureComments: enable };
+const enableBody = { yaml: enabled, baseSha256: sha(base), libraryId: "l1", pictureComments: enable };
 
 function renderSettings(initial: ReturnType<typeof file>, answers: Response[]) {
   const puts: unknown[] = [];
@@ -31,7 +31,7 @@ function renderSettings(initial: ReturnType<typeof file>, answers: Response[]) {
     http.get(url("/projects/p/protocol/documents"), () => HttpResponse.json({ documents: [] })),
     http.get(url("/projects/p/retention"), () => HttpResponse.json({ destroyAfter: null, due: [] })),
   );
-  render(<GovernanceSettings api={makeApi()} projectId="p" encrypted />);
+  render(<GovernanceSettings api={makeApi()} projectId="p" currentLibraryId={() => "l1"} encrypted />);
   return puts;
 }
 
@@ -83,7 +83,7 @@ it("refuses an ordinary save claiming approval for raw true without intent", asy
   fireEvent.change(screen.getByLabelText("governance.yaml"), { target: { value: enabled } });
   fireEvent.click(save);
   await screen.findByText(/^(Saved\.|Reload)$/);
-  expect(puts).toStrictEqual([{ yaml: enabled, baseSha256: sha(base) }]);
+  expect(puts).toStrictEqual([{ yaml: enabled, baseSha256: sha(base), libraryId: "l1" }]);
   expect(box.checked).toBe(false);
   expect(screen.queryByText("Saved.")).toBeNull();
   expect(screen.getByText("Reload")).toBeTruthy();
@@ -96,14 +96,14 @@ it.each([true, false])("never confirms a disable for the previously enabled revi
   fireEvent.click(box);
   fireEvent.click(save);
   await screen.findByText(/^(Saved\.|Reload)$/);
-  expect(puts).toStrictEqual([enableBody, { yaml: base, baseSha256: sha(enabled) }]);
+  expect(puts).toStrictEqual([enableBody, { yaml: base, baseSha256: sha(enabled), libraryId: "l1" }]);
   expect(screen.queryByText("Saved.")).toBeNull();
   expect(screen.getByText("Reload")).toBeTruthy();
 });
 
 it.each([
-  ["missing approval", { sha256: sha(enabled) }],
-  ["approval for the previous revision", { sha256: sha(base), pictureCommentsApproved: true }],
+  ["missing approval", { sha256: sha(enabled), libraryId: "l1" }],
+  ["approval for the previous revision", { sha256: sha(base), pictureCommentsApproved: true, libraryId: "l1" }],
 ] as const)("requires a reload after an enable returns %s, without retrying as an ordinary edit", async (_, answer) => {
   const { puts, box, save } = await open(HttpResponse.json({ ...readable, loosened: [], ...answer }));
   requestApproval(box, save);
@@ -136,8 +136,8 @@ it("sends the private fields only on enable, carries with a separate ordinary re
   expect(box.checked).toBe(false);
   expect(puts).toStrictEqual([
     enableBody,
-    { yaml: changed, baseSha256: sha(enabled), reason: "Status review (Second reviewer)", pictureComments: { action: "carry" } },
-    { yaml: removed, baseSha256: sha(changed) },
+    { yaml: changed, baseSha256: sha(enabled), reason: "Status review (Second reviewer)", libraryId: "l1", pictureComments: { action: "carry" } },
+    { yaml: removed, baseSha256: sha(changed), libraryId: "l1" },
   ]);
 });
 
@@ -157,9 +157,9 @@ it("keeps raw true off through a generic reason retry and never carries it on th
   fireEvent.click(save);
   await screen.findByText("Saved.");
   expect(puts).toStrictEqual([
-    { yaml: enabled, baseSha256: sha(base) },
-    { yaml: enabled, baseSha256: sha(base), reason: "Ordinary change (Editor)" },
-    { yaml: next, baseSha256: sha(enabled) },
+    { yaml: enabled, baseSha256: sha(base), libraryId: "l1" },
+    { yaml: enabled, baseSha256: sha(base), reason: "Ordinary change (Editor)", libraryId: "l1" },
+    { yaml: next, baseSha256: sha(enabled), libraryId: "l1" },
   ]);
   expect(box.checked).toBe(false);
 });

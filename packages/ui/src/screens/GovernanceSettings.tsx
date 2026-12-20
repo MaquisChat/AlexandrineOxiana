@@ -21,6 +21,7 @@
 import { captureBasis } from "@ao/core/blank";
 import { dateRuleZone, dayIn } from "@ao/core/dates";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import {
   AUTOMATION_TEXT,
@@ -114,11 +115,19 @@ interface Pending {
 
 type Status = { kind: "saved" } | { kind: "conflict" | "error" | "recheck"; message: string } | null;
 
-type Revision = Pick<GovernanceFile, "yaml" | "sha256" | "readable" | "pictureCommentsApproved">;
+/** A revision of the rules, with the library its answer named (an older service names none). */
+type Revision = Pick<GovernanceFile, "yaml" | "sha256" | "readable" | "pictureCommentsApproved" | "libraryId">;
 type PictureDraft = { yaml: string; approval: Extract<PictureCommentsEdit, { action: "enable" }> | null };
 const recheck = { kind: "recheck", message: "The rules could not be saved." } as const;
+const loadFailed = "The rules could not be loaded.";
 
 const describe = (v: unknown) => JSON.stringify(v);
+/**
+ * The service refused because another library is open (its marker `reason: "other-library"`). A closed library's refusal
+ * without it (an older service, or a library closing during a save) starts no recovery: the library.state event tells the
+ * route, and a read of the libraries here would be a second one for one change (R468 M1).
+ */
+const otherLibraryOpen = (err: unknown) => err instanceof ApiClientError && err.code === "LIBRARY_CLOSED" && err.reason === "other-library";
 
 export interface GovernanceSettingsProps {
   api: GovernanceApi;
@@ -126,6 +135,14 @@ export interface GovernanceSettingsProps {
   /** The route is waiting for a project list read after the open library identified itself. */
   libraryIdentityPending?: boolean | undefined;
   requireIdentifiedProjects?: (() => void) | undefined;
+  /** The library the route holds open now, read at the moment of each request (undefined: not known yet; null: none). */
+  currentLibraryId?: (() => string | null | undefined) | undefined;
+  /**
+   * Told when a rules read or save was refused because another library is open, so the route can find out which. Its
+   * promise says, once the route's read of the libraries has ended, whether that read left the library as it was (the
+   * same library open, or the read failed): FR-919.
+   */
+  libraryRefused?: (() => Promise<boolean>) | undefined;
   /**
    * Why these rules cannot be changed now (a locked project, a read-only library), in plain words;
    * the rules are then shown but every control is off, with this reason.
@@ -159,8 +176,20 @@ export function GovernanceSettings(props: GovernanceSettingsProps) {
   return <ProjectRules key={props.projectId} {...props} />;
 }
 
-function ProjectRules({ api, projectId, libraryIdentityPending = false, requireIdentifiedProjects, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
+function ProjectRules({ api, projectId, libraryIdentityPending = false, requireIdentifiedProjects, currentLibraryId, libraryRefused, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
   const [saved, setSaved] = useState<Revision | null>(null);
+  // Kept in refs: a new function on each render must not read the rules again (`load` keeps its identity).
+  const routeLibrary = useRef(currentLibraryId);
+  const refused = useRef(libraryRefused);
+  useLayoutEffect(() => {
+    routeLibrary.current = currentLibraryId;
+    refused.current = libraryRefused;
+  });
+  /** The route's library now, as a text, or undefined. */
+  const libraryNow = useCallback((): string | undefined => {
+    const id = routeLibrary.current?.();
+    return typeof id === "string" && id !== "" ? id : undefined;
+  }, []);
   // Keep this edit apart from both the ordinary draft and its list of reasons. Unticking
   // discards it without round-tripping the original bytes through the YAML writer.
   const [picture, setPicture] = useState<PictureDraft | null>(null);
@@ -197,13 +226,29 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   const [pending, setPending] = useState<Pending | null>(null);
   const [status, setStatus] = useState<Status>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  /** FR-756: the rules' last read got no answer (or none in time): "Try again" is offered. */
-  const [loadUnreachable, setLoadUnreachable] = useState(false);
+  /**
+   * "Try again" is offered for the rules' last read: it got no answer, or none in time (FR-756); or a closed library
+   * refused it without naming another library (R1088, the owner's decision of 16 December 2026), as when the same
+   * library is still open. A refusal naming another library is the route's to recover from: no "Try again" while the
+   * route reads which library is open, and none if it finds another or none; once that read ends with the library as it
+   * was (the same one open, or the read failed), "Try again" (FR-919, the owner's decision, R1096).
+   */
+  const [loadAgain, setLoadAgain] = useState(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const saving = useRef<AbortController | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  /**
+   * FR-937: the read that confirms the rules once the route has confirmed its library is out. Unlike other reads it turns
+   * no control off (a click or a keystroke made then would be lost); only the decisions on picture comments wait for it.
+   */
+  const [confirmingRead, setConfirmingRead] = useState(false);
+  /** What the person has done, as of the last commit: the confirming read's answer is judged by it, not by the state it left in. */
+  const person = useRef<{ text: string; reasons: string[]; pending: Pending | null; picture: PictureDraft | null }>({ text: "", reasons: [], pending: null, picture: null });
+  useLayoutEffect(() => {
+    person.current = { text, reasons, pending, picture };
+  });
   const access = projectLocked ? "locked" : readOnlyReason ? "readOnly" : "editable";
   const blocked = access !== "editable";
   /** Counts the successful saves: the retention card reads what is due again after each (FR-843). */
@@ -215,61 +260,155 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     setCancelled((n) => n + 1);
   }, []);
   const rawId = useId();
+  /**
+   * "Reload", offered with the recheck: focus goes there when the recheck closes the person's dialog or turns off the
+   * control of this screen they are in (R641 C2, R647 (iii)).
+   */
+  const reloadRef = useRef<HTMLButtonElement>(null);
+  /** The form (focus in it may be handed to "Reload"; focus elsewhere never is). */
+  const formRef = useRef<HTMLElement>(null);
+  /** Text typed in a list or legal-basis field and not yet committed goes back to the rules (it never moves to others). */
+  const resetFields = useCallback(() => setCancelled((n) => n + 1), []);
 
   /** R605 M3: one read at a time (a newer one replaces it), cancelled when the screen is left. */
   const reads = useLatestRead();
-  const load = useCallback(async (draftBase?: Revision) => {
+  /**
+   * `confirming` (FR-937): the read confirming `draftBase`, the revision shown, once the route has confirmed its library.
+   * It turns nothing off. When it ends, what the person has done since it left decides: nothing (no edit, reason, open
+   * dialog or picture draft), and it is taken as a fresh read; something, and it keeps all of it when it answers the same
+   * revision of the same library, else (other rules, another library's, or no answer) the recheck stands, with the dialog
+   * closed and the picture draft dropped, so nothing done on these rules is applied to or saved into others. Either way,
+   * text typed in a list or legal-basis field and not yet left goes when it answers other rules. It changes the status
+   * only to set the recheck: "Saved." or the error of a save made while it was out stays.
+   *
+   * Its answer is judged and rendered in one step (`flushSync`): its controls stay on while it is out, so an input handled
+   * between the judgement and React's render of it would run on the handlers of the render before (the rules shown before,
+   * with the controls on), and its changes would be applied after the judgement's. Every other read turns the controls off
+   * while it is out, so an input handled before its answer is rendered reaches handlers that do nothing.
+   */
+  const load = useCallback(async (draftBase?: Revision, confirming = false) => {
     const outer = reads.begin();
-    setRefreshing(true);
+    setConfirmingRead(confirming);
+    if (!confirming) setRefreshing(true);
+    const acted = () =>
+      !!draftBase && (person.current.text !== draftBase.yaml || person.current.reasons.length > 0 || person.current.pending !== null || person.current.picture !== null);
+    /** The confirming read set the recheck, and closed a dialog of the person's in doing so. */
+    let rechecked = false;
+    let dialogClosed = false;
+    /**
+     * A confirming read's end after the person acted, with the recheck: their dialog and picture draft go with the
+     * revision they were made on.
+     */
+    const dropDecisions = () => {
+      rechecked = true;
+      dialogClosed = person.current.pending !== null || (person.current.picture !== null && !person.current.picture.approval);
+      if (person.current.pending) cancelReason();
+      setPicture(null);
+    };
+    /**
+     * Judges the read's end and makes its changes; a confirming read's are rendered before anything else is handled. When
+     * that sets the recheck, focus goes to "Reload" if the person's dialog was closed or the control of this screen they
+     * were in is turned off (a browser drops focus from it to the page). Focus anywhere else stays.
+     */
+    const end = (judge: () => void) => {
+      if (!confirming) return judge();
+      const focused = document.activeElement;
+      const inForm = focused instanceof HTMLElement && !!formRef.current?.contains(focused) ? focused : null;
+      flushSync(judge);
+      const now = document.activeElement;
+      const turnedOff = !!inForm && inForm.matches(":disabled") && (now === inForm || now === document.body || now === null);
+      if (rechecked && (dialogClosed || turnedOff)) reloadRef.current?.focus();
+    };
     try {
       // FR-756: a read that never settles is given up after `firstReadMs` (its request cancelled).
-      const g = await readWithin((signal) => api.getGovernance(projectId, { signal }), firstReadMs, outer);
+      // The route's library as it is when the read leaves (none before it is known).
+      const g = await readWithin((signal) => {
+        const libraryId = libraryNow();
+        return api.getGovernance(projectId, libraryId ? { signal, libraryId } : { signal });
+      }, firstReadMs, outer);
       if (!reads.settled(outer)) return;
-      setRefreshing(false);
-      if (draftBase && (g.sha256 !== draftBase.sha256 || g.yaml !== draftBase.yaml)) {
-        // Never rebase the user's edits onto a revision they haven't seen.
-        setStatus(recheck);
-        return;
-      }
-      setSaved(g);
-      setProjectZone(g.timeZone ?? null); // an answer without the field (an older service) counts as none set
-      if (!draftBase) {
-        setText(g.yaml);
-        setReasons([]);
-      }
-      setViolations(g.violations);
-      setReadability(readabilityOf(g));
-      setPicture(null);
-      setPending(null);
-      setStatus(null);
-      setLoadError(null);
+      end(() => {
+        setRefreshing(false);
+        setConfirmingRead(false);
+        const kept = confirming && acted();
+        // Not the revision the read was made for: other rules, or another library's with the same bytes.
+        const other = !!draftBase && (g.sha256 !== draftBase.sha256 || g.yaml !== draftBase.yaml || g.libraryId !== draftBase.libraryId);
+        if (confirming && other) resetFields();
+        const base = confirming && !kept ? undefined : draftBase;
+        if (base && other) {
+          // Never rebase the user's edits onto a revision they haven't seen, or onto another library's rules with the same bytes.
+          if (kept) dropDecisions();
+          setStatus(recheck);
+          return;
+        }
+        setSaved(g);
+        setProjectZone(g.timeZone ?? null); // an answer without the field (an older service) counts as none set
+        if (!base) {
+          setText(g.yaml);
+          setReasons([]);
+        }
+        setViolations(g.violations);
+        setReadability(readabilityOf(g));
+        if (!kept) {
+          setPicture(null);
+          setPending(null);
+        }
+        if (!confirming) setStatus(null);
+        setLoadError(null);
+      });
     } catch (err) {
       if (!reads.settled(outer)) return;
-      setRefreshing(false);
-      if (draftBase) {
-        setStatus(recheck);
-        return;
-      }
-      setLoadError(err instanceof Error ? err.message : "The rules could not be loaded.");
-      setLoadUnreachable(isUnreachable(err));
+      end(() => {
+        setRefreshing(false);
+        setConfirmingRead(false);
+        const kept = confirming && acted();
+        const base = confirming && !kept ? undefined : draftBase;
+        // Another library is open: the route finds out which. Its sentence speaks of a change nobody made, so a read says its own.
+        const closed = err instanceof ApiClientError && err.code === "LIBRARY_CLOSED";
+        const elsewhere = otherLibraryOpen(err);
+        if (elsewhere) {
+          const routeRead = refused.current?.();
+          // A refusal shown already offers no "Try again" once another library has answered (a reread keeping a draft), and
+          // says the screen's own sentence: a no-answer one is no longer the page's (FR-920).
+          setLoadAgain(false);
+          setLoadError((shown) => (shown === null ? null : loadFailed));
+          // FR-919: the page's "Try again" again once the route's read leaves the library as it was, if this read is still
+          // the screen's latest (a newer read, or leaving the screen, aborts `outer`). Never while that read is out. Never
+          // after it found another library or none: the promise then says false (and the route drops this screen until the
+          // projects are read again). `loadAgain` shows only on the error page, and each read that puts that page up sets
+          // it: after a draft's reread refused with no error page, it changes nothing.
+          void routeRead?.then((unchanged) => unchanged && !outer.aborted && setLoadAgain(true));
+        }
+        if (base) {
+          if (kept) dropDecisions();
+          setStatus(recheck);
+          return;
+        }
+        setLoadError(closed ? loadFailed : err instanceof Error ? err.message : loadFailed);
+        setLoadAgain(isUnreachable(err) || (closed && !elsewhere));
+      });
     }
-  }, [api, projectId, setText, firstReadMs, reads]);
+  }, [api, projectId, setText, firstReadMs, reads, libraryNow, cancelReason, resetFields]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   // Rules read before the library identified itself may belong to another library with the
-  // same project id and YAML. Recheck approval once, preserving any ordinary draft as on unlock.
+  // same project id and YAML. Recheck approval once, by a confirming read (FR-937) that turns nothing off and keeps what
+  // the person does while it is out when it answers the same revision of the same library.
+  // A service that names its library (even when the client set aside its approval on unreadable rules) is checked the
+  // same way; an older service names none and is never waited for.
+  const newService = saved?.libraryId !== undefined || saved?.pictureCommentsApproved !== undefined;
   const [needsIdentityCheck, setNeedsIdentityCheck] = useState(libraryIdentityPending);
   useEffect(() => {
-    if (libraryIdentityPending && saved?.pictureCommentsApproved !== undefined) requireIdentifiedProjects?.();
-  }, [libraryIdentityPending, saved?.pictureCommentsApproved, requireIdentifiedProjects]);
+    if (libraryIdentityPending && newService) requireIdentifiedProjects?.();
+  }, [libraryIdentityPending, newService, requireIdentifiedProjects]);
   useLayoutEffect(() => {
     if (!needsIdentityCheck || libraryIdentityPending || !saved || refreshing || busy || pending) return;
     setNeedsIdentityCheck(false);
-    if (saved.pictureCommentsApproved !== undefined) void load(text !== saved.yaml ? saved : undefined);
-  }, [needsIdentityCheck, libraryIdentityPending, saved, refreshing, busy, pending, load, text]);
+    if (newService) void load(saved, true);
+  }, [needsIdentityCheck, libraryIdentityPending, saved, newService, refreshing, busy, pending, load]);
 
   const lastAccess = useRef(access);
   // Leave the editor or lose access while hashing: stop dispatch and ignore late answers.
@@ -293,16 +432,24 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       void load(saved && text !== saved.yaml ? saved : undefined);
     }
   }, [access, load, saved, text, pending, cancelReason]);
-  // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects).
-  const { yields, retryAll } = usePageRead("rules", {
-    sentence: loadError !== null && loadUnreachable ? loadError : undefined,
+  // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects). A refused read's sentence
+  // (R1088) yields to the route's while the list is unanswered, as an unanswered read's does.
+  const { yields, retryAll, handFocus } = usePageRead("rules", {
+    sentence: loadError !== null && loadAgain ? loadError : undefined,
     out: () => !saved && reads.out(),
     retry: () => {
+      // Read afresh, as a first read (the loading words meanwhile): nothing of the revision shown before the refusal comes
+      // back while the read is out (its recheck, its "Reload" or a draft that "Reload" discarded).
       setLoadError(null);
-      setLoadUnreachable(false);
+      setLoadAgain(false);
+      setStatus(null);
+      setSaved(null);
       void load();
     },
   });
+  /** R641 C2, R647 (iii): the screen's "Try again" gave way to the page's (the screen yields now): focus goes there. */
+  const yieldsRef = useRef(yields);
+  yieldsRef.current = yields;
 
   const parsed = useMemo((): { cfg: Config | null; error: string | null } => {
     try {
@@ -323,8 +470,12 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   const unavailable = blocked || refreshing || busy || status?.kind === "recheck";
   const editingDisabled = unavailable || !!picture;
   const verified = saved?.readable === true && saved.pictureCommentsApproved === true && savedCfg?.consent?.instagramPictureComments === true;
-  // Never turn a carry into an ordinary save while waiting for proof.
-  const waitForApproval = needsIdentityCheck && saved?.pictureCommentsApproved !== undefined && savedCfg?.consent?.instagramPictureComments === true;
+  const revisionLibrary = typeof saved?.libraryId === "string" && saved.libraryId !== "" ? saved.libraryId : undefined;
+  /** The rules were read from the library the route has confirmed, as it is now (R1084: a decision waits for that). */
+  const confirmedHere = () => revisionLibrary !== undefined && revisionLibrary === libraryNow() && !libraryIdentityPending;
+  const unconfirmed = newService && !confirmedHere();
+  // Never turn a carry into an ordinary save while waiting for proof (the confirming read included).
+  const waitForApproval = (needsIdentityCheck || unconfirmed || confirmingRead) && saved?.pictureCommentsApproved !== undefined && savedCfg?.consent?.instagramPictureComments === true;
   // R1060: only a new opt-in needs the project list to tell us whether to show the copy notice.
   const waitForEncryption = typeof encrypted !== "boolean" && !savedCfg?.captureMethods?.includes("page_fetch");
   const pageOptInPending = waitForEncryption && cfg?.captureMethods?.includes("page_fetch");
@@ -400,15 +551,28 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     if (!submitted || (waitForEncryption && submitted.captureMethods.includes("page_fetch"))) return;
     const carry = verified && submitted.consent?.instagramPictureComments === true;
     const intent: PictureCommentsEdit | undefined = picture?.approval ?? (carry ? { action: "carry" } : undefined);
+    // The route's library can change without a render: checked again now. Nothing is sent, and never as an ordinary save.
+    if (intent && !confirmedHere()) return;
     const all = extraReason ? [...reasons, extraReason] : reasons;
     const reason = !picture && all.length ? all.join("; ") : undefined;
+    if (confirmingRead) {
+      // FR-937: the save goes now, naming the library its rules were read from; the confirming read is cancelled (a newer
+      // read replaces it, and none is made), so its answer, made for the rules before the save, changes nothing. The check
+      // is made again once the save has settled.
+      reads.settled(reads.begin());
+      setConfirmingRead(false);
+      setNeedsIdentityCheck(true);
+    }
     const request = new AbortController();
     saving.current = request;
     setBusy(true);
     try {
+      // The library the rules were read from, never the one the route believes is open; an older service's: none.
       const r = intent
-        ? await api.putGovernance(projectId, yaml, saved.sha256, reason, intent, request.signal)
-        : await api.putGovernance(projectId, yaml, saved.sha256, reason);
+        ? await api.putGovernance(projectId, yaml, saved.sha256, reason, intent, request.signal, revisionLibrary)
+        : revisionLibrary
+          ? await api.putGovernance(projectId, yaml, saved.sha256, reason, undefined, undefined, revisionLibrary)
+          : await api.putGovernance(projectId, yaml, saved.sha256, reason);
       if (saving.current !== request) return;
       if (intent ? r.pictureCommentsApproved !== true || r.readable !== true : verified && r.pictureCommentsApproved !== false) {
         setPicture(null);
@@ -425,6 +589,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       setSavedCount((n) => n + 1);
     } catch (err) {
       if (saving.current !== request) return;
+      if (otherLibraryOpen(err)) void refused.current?.();
       const validation = err instanceof ApiClientError && err.code === "VALIDATION";
       // A 400 validation refusal leaves a carry draft editable. Other approval failures may
       // follow a commit. Never retry an enable as an ordinary edit or echo its private reason.
@@ -468,12 +633,12 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
         <h1 ref={headingRef} tabIndex={-1}>
           Governance
         </h1>
-        {!(loadUnreachable && yields) && (
+        {!(loadAgain && yields) && (
           <p role="alert" className="ao-warning">
             {loadError}
           </p>
         )}
-        {loadUnreachable && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
+        {loadAgain && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} onGoneWithFocus={() => yieldsRef.current && handFocus?.()} />}
       </main>
     );
   }
@@ -492,11 +657,11 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   const staged = !!picture?.approval;
   // While typing, keep showing the last parsed value like the other cards, but do not
   // allow toggling based on it. Save always decides carry from the submitted bytes.
-  const checked = !needsIdentityCheck && !projectLocked && !refreshing && status?.kind !== "recheck" &&
+  const checked = !needsIdentityCheck && !unconfirmed && !confirmingRead && !projectLocked && !refreshing && status?.kind !== "recheck" &&
     (staged || (verified && cfg?.consent?.instagramPictureComments === true));
   const requested = savedCfg?.consent?.instagramPictureComments;
   const canEnable = saved.pictureCommentsApproved === false && savedCfg && (requested === undefined || requested === false) && text === saved.yaml;
-  const pictureDisabled = needsIdentityCheck || unavailable || !!pending || !cfg || text !== parseText || saved.readable !== true || (!checked && !canEnable);
+  const pictureDisabled = needsIdentityCheck || unconfirmed || confirmingRead || unavailable || !!pending || !cfg || text !== parseText || saved.readable !== true || (!checked && !canEnable);
   const togglePicture = (on: boolean) => {
     if (pictureDisabled) return;
     setStatus(null);
@@ -515,7 +680,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   };
 
   return (
-    <main className="ao-screen">
+    <main ref={formRef} className="ao-screen">
       <h1 ref={headingRef} tabIndex={-1}>
         Governance
       </h1>
@@ -709,7 +874,16 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
         <div role="alert" className="ao-warning">
           {status.message}{" "}
           {status.kind === "conflict" || status.kind === "recheck" ? (
-            <button type="button" disabled={refreshing || busy} onClick={() => void load()}>
+            <button
+              ref={reloadRef}
+              type="button"
+              disabled={refreshing || busy}
+              onClick={() => {
+                // Nothing typed and not yet committed on the rules before stays for the rules read again.
+                resetFields();
+                void load();
+              }}
+            >
               Reload
             </button>
           ) : null}
@@ -1315,9 +1489,10 @@ function FindAcquireWays({
 function CommitInput({ label, hint, value, onCommit, disabled, reset }: { label: string; hint: string; value: string; onCommit: (v: string) => void; disabled?: boolean; reset: number }) {
   const id = useId();
   const [draft, setDraft] = useState(value);
-  // `reset` (the count of cancelled reason dialogs): the draft goes back to the rules in place, not
-  // by a remount, so focus stays on the field (R468).
-  useEffect(() => setDraft(value), [value, reset]);
+  // `reset` (the count of cancelled reason dialogs, and of resets when other rules are shown): the draft goes back to the
+  // rules in place, not by a remount, so focus stays on the field (R468). In the commit that changed them (a layout
+  // effect), so a field left just after it never commits the text typed on the rules before (FR-937).
+  useLayoutEffect(() => setDraft(value), [value, reset]);
   const commit = () => {
     const next = draft.trim();
     if (next !== value.trim()) onCommit(next);
@@ -1370,15 +1545,16 @@ function TextField({ label, value, onChange, disabled, type = "text" }: { label:
 
 /**
  * A comma-separated list, committed when the field loses focus or on Enter. `reset` is the count of
- * cancelled reason dialogs: when it changes the draft goes back to the rules as they are, so a list
- * whose loosening was not recorded is not left showing it (FR-390). The field is not remounted for
- * this, so focus stays where it was (R468).
+ * cancelled reason dialogs (and of resets when other rules are shown, FR-937): when it changes the draft goes back to the
+ * rules as they are, so a list whose loosening was not recorded is not left showing it (FR-390). The field is not
+ * remounted for this, so focus stays where it was (R468); the draft goes back in the commit that changed it (a layout
+ * effect), as in `CommitInput`.
  */
 function ListInput({ label, value, onCommit, disabled, reset }: { label: string; value: string[]; onCommit: (v: string[]) => void; disabled?: boolean; reset: number }) {
   const id = useId();
   const joined = value.join(", ");
   const [draft, setDraft] = useState(joined);
-  useEffect(() => setDraft(joined), [joined, reset]);
+  useLayoutEffect(() => setDraft(joined), [joined, reset]);
   const commit = () => {
     const next = draft
       .split(",")
