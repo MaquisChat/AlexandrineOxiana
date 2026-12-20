@@ -56,6 +56,7 @@ import { TxnLog, copyKeptOf, identityOf, markerPaths } from "./txn.js";
 import { incompleteDetail, stateOf } from "./pending-writes.js";
 import { pendingReason, type IndexSink, type ProjectState, type RepoCore } from "./state.js";
 import type { LegalChoice } from "../capture/legal-basis.js";
+import { stampFor, type ChangeStamps, type Stamp } from "../index/changes.js";
 
 /** A policy request without the fields the repository fills in (projectId; actor, now and tz by default). */
 export type MutateRequest = Omit<PolicyRequest, "projectId" | "actor" | "now" | "tz"> &
@@ -585,6 +586,8 @@ export async function runMutation<T>(
       opts.pageCaptureStop?.throwIfAborted();
     };
     let result: T;
+    // FR-897: the project's stamp before this change's own lines, read from the files (not from memory).
+    let stampBefore: Stamp | undefined;
     let pictureComments: PictureCommentUpdate | undefined = op === "project.governance" ? "clear" : undefined;
     try {
       result = await fn(tx);
@@ -599,6 +602,9 @@ export async function runMutation<T>(
       // The change log and audit folders must be real folders inside the project too.
       await tx.guard(core.abs(`${st.rel}/changes/x`));
       await tx.guard(join(st.audit.dir, "x"));
+      if (core.index.forChange && (tx.changes.length || tx.indexHooks.length)) {
+        stampBefore = await stampFor(core.root, st.rel, st.data, core.keyRing).catch(() => undefined);
+      }
       await appendChanges(core.abs(`${st.rel}/changes`), tx.changes, seal, seal ? undefined : CHANGE_LOG_MODE, onPlan);
       maybeCrash("before-audit");
       const sealedReason = seal && opts.sealedReason ? opts.sealedReason : undefined;
@@ -673,13 +679,34 @@ export async function runMutation<T>(
     await core.updateAnchor(st, at, pictureComments);
     for (const h of tx.commitHooks) h();
     for (const t of tx.trashed) if (shredded || !tx.shred.includes(t)) await fsp.rm(t, { recursive: true, force: true }).catch(() => {});
+    const wants = core.index.forChange !== undefined && (tx.changes.length > 0 || tx.indexHooks.length > 0);
+    // Called as a method: the view passes calls on to `core.index` itself. `after` is read at the change's end.
+    const view = wants ? core.index.forChange!(projectId, () => changeStamps(core, st, stampBefore, tx.changes)) : undefined;
+    let hookFailed = false;
     for (const h of tx.indexHooks) {
       try {
-        await h(core.index);
+        await h(view ?? core.index);
+      } catch (error) {
+        hookFailed = true;
+        core.indexErrors.push({ op, error });
+      }
+    }
+    // FR-897: one stamp move per change, after every row it owes the index is written, never after a failed one; then
+    // the checkpoint a hook asked for, whatever happened (R868 1).
+    if (view) {
+      try {
+        await view.finish(!hookFailed);
       } catch (error) {
         core.indexErrors.push({ op, error });
       }
     }
     return result;
   }));
+}
+
+/** FR-897: what a committed change read of its project's stamp; `after` is read from the files, as the staleness check reads it. */
+async function changeStamps(core: RepoCore, st: ProjectState, before: Stamp | undefined, changes: readonly Change[]): Promise<ChangeStamps | undefined> {
+  if (!before) return undefined;
+  const after = await stampFor(core.root, st.rel, st.data, core.keyRing).catch(() => undefined);
+  return after ? { before, after, own: new Set(changes.map((c) => c.id)) } : undefined;
 }
