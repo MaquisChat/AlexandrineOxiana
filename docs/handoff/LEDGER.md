@@ -5406,3 +5406,17 @@ Next ruling R1105. Next list number FR-958.
 Asked how a very long page should be handled until FR-928 step 2 is in (keep the simple limit, recommended; make it smarter now; raise it now), the owner answered "Keep simple limit". Guard A stays as joined at R1103: stored page HTML over 3 Mi characters never reaches the page-text worker, and the page gets no text, as when both runs run out of memory. Nothing is built for it now. Its form after step 2 is a separate question: the step 2 design draft recommends raising it to 8 Mi characters once page-text runs in its own process (or removing it, or keeping 3 Mi). Ask the owner when the design has been reviewed.
 
 Next ruling R1106. Next list number FR-958.
+
+## R1106 — HTML strip review and regression tests finished before integration (20 December 2026 UTC)
+
+**HTML strip (FR-948).** The proposed count of all other active formatting elements, capped at three per round, corrected 32 examples. It counted 238,202 elements on a page that previously counted 196,202 and was saved. That exceeds the 200,000 limit. Under R1104 we kept the existing count and added two examples to FR-953 (`69be2c6e`, `d96b684d`). The short example counts 11 where the parser builds 12. Repeating it in 40 separate objects gives 363 against 403. The bound on each round remains essential. A new test checks the attributes of an inner clone. The 2 MB example must also survive the strip.
+
+The final check includes the policy meta element. A synthetic page at exactly 48 MiB passed. One additional two-byte character passed the earlier check and failed the final one. Corrected the comment at `5be6d2d8`. No behavior or screen words changed in this last round. An overcount would discard useful HTML. Missing the output limit could stop the whole service.
+
+**Other inputs.** The five FR-945 mistakes planted separately each failed their tests. My clean runs passed 188 watched-folder tests, 51 local watch tests and 19 destruction retry tests. For FR-955, a 60 ms delay failed the old check and passed the new one. Withholding release failed the new check. Automatic approval review stopped a further optional forced-retry probe after counting the two expected failures as failed attempts. It was left stopped.
+
+**Remote checks.** GitHub job records matched the seven held heads (#582–588), the pins (#590) and the strip before this round (#591). All passed. #589 failed at the app end-to-end step. The job log downloads returned HTTP 403. The owner chose to leave FR-956 pending. No diagnosis or change. Automatic development remains paused. Live comment capture stays off.
+
+**Second look.** The replacement reviewer approved with the two existing Minors, FR-953 and FR-957. The earlier second look left logs of two full runs of the strip file that passed 181/181 and all nine deliberate faults were caught. After the interruption a fresh reviewer checked that evidence, repeated the size boundary check and independently caught a wrong attribute charge. My own planted omission failed the inner-clone assertion. Clean, 181/181 passed. The six related capture files passed (147 tests) as did the library typecheck. Pushed and verified `wip/strip-round-limit` at `5be6d2d8`. The 48 MiB margin rests on measurements. Larger or different inputs may behave differently.
+
+Next ruling R1107. Next list number FR-958.
