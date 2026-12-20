@@ -10,17 +10,33 @@ import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { deviceDeps, type Deps } from "@ao/library";
 
-/** The pairings file write, held open or failed by a test (fix round 1, I1). */
-const write = vi.hoisted(() => ({ before: undefined as undefined | (() => Promise<void>), release: undefined as undefined | (() => void), onCall: undefined as undefined | (() => void) }));
+/**
+ * The pairings file write, held open or failed by a test (fix round 1, I1). `running`: every such write a test started
+ * that has not settled yet (R1093).
+ */
+const write = vi.hoisted(() => ({
+  before: undefined as undefined | (() => Promise<void>),
+  release: undefined as undefined | (() => void),
+  onCall: undefined as undefined | (() => void),
+  running: new Set<Promise<unknown>>(),
+}));
 vi.mock("@ao/library", async (importOriginal) => {
   const real = await importOriginal<typeof import("@ao/library")>();
+  const update = async (...args: Parameters<typeof real.updateAppSettingStrict>) => {
+    if (write.before) await write.before();
+    const run = real.updateAppSettingStrict(...args);
+    // FR-718: called once the write has taken its turn on the file (a write asked for now is queued after it).
+    write.onCall?.();
+    return run;
+  };
   return {
     ...real,
-    updateAppSettingStrict: async (...args: Parameters<typeof real.updateAppSettingStrict>) => {
-      if (write.before) await write.before();
-      const run = real.updateAppSettingStrict(...args);
-      // FR-718: called once the write has taken its turn on the file (a write asked for now is queued after it).
-      write.onCall?.();
+    updateAppSettingStrict: (...args: Parameters<typeof real.updateAppSettingStrict>) => {
+      const run = update(...args);
+      // R1093: known to be running until it settles, whatever its end (the caller sees the same promise).
+      write.running.add(run);
+      const settled = () => void write.running.delete(run);
+      run.then(settled, settled);
       return run;
     },
   };
@@ -64,6 +80,26 @@ afterEach(async () => {
   write.release = undefined;
   write.onCall = undefined;
   await svc?.close();
+  // R1093: the stop waits for a taking back only so long (R508 M2), so a late save released just now, and the taking
+  // back that starts once it lands, are waited for here: until no write is left running, whatever its end.
+  // R1093: the pairing's own takings back first, with no bound, so that one the mock does not see is waited for too
+  // (every held write was released above, so this cannot hang).
+  await svc?.pairing.idle();
+  // R1093: each round waits for the writes running as it starts; a write started meanwhile (the taking back, once a late
+  // save lands) is waited for by the next round. The mock's own `settled` runs first on every write, so one still listed
+  // after its round has settled and will never leave: waiting again would spin on microtasks for ever, where no timer
+  // runs, not even the hook's time-out. The test fails instead of hanging.
+  while (write.running.size > 0) {
+    const round = [...write.running];
+    await Promise.allSettled(round);
+    const stuck = round.filter((w) => write.running.has(w));
+    if (stuck.length > 0) {
+      for (const w of stuck) write.running.delete(w); // settled: the next tests' cleanups do not fail on them
+      throw new Error(`R1093: ${stuck.length} pairings write(s) settled but still listed as running (the mock never removed them); waiting again would hang the cleanup`);
+    }
+  }
+  // R1093: a write still running here would land in the folder while it is removed (ENOTEMPTY), or re-create it after.
+  expect(write.running.size, "a pairings write is still running as the test's folder is removed").toBe(0);
   await rm(tmp, { recursive: true, force: true });
 });
 

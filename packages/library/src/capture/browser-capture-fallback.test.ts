@@ -24,12 +24,14 @@ afterEach(async () => {
 describe("browser capture's fallback address is the cleaned one (R391 f)", () => {
   it("no user name, password, path session id or token is stored", async () => {
     const open = await makeProject(kit, OPEN_GOV.replace("downloader]", "downloader, browser_capture]"));
-    const url = "https://ana:hunter2@portal.example.org/case/7;jsessionid=JSESS?id=7&access_token=SECRETTOKEN#frag";
+    const url = "https://luisa:hunter2@portal.example.org/case/7;jsessionid=JSESS?id=7&access_token=SECRETTOKEN#quill";
     const r = await captureBrowserPage(kit.repo, open.id, { url, screenshotPng: tinyPng().toString("base64") });
     const sf = await kit.repo.getSource(open.id, r.sourceId);
     expect(sf.source.identifiers.url).toBe("https://portal.example.org/case/7?id=7");
     expect(sf.source.provenance.originalUrl).toBe("https://portal.example.org/case/7?id=7");
     const all = JSON.stringify(sf) + JSON.stringify(await auditEvents(kit, open));
-    for (const bad of ["ana", "hunter2", "JSESS", "SECRETTOKEN", "frag"]) expect(all, bad).not.toContain(bad);
+    // Each word looked for has a letter (i, l, o or u) that a folder's short id never holds (`shortId` in packages/core):
+    // CI #546 found "ana" in the folder tag "[jana]".
+    for (const bad of ["luisa", "hunter2", "JSESS", "SECRETTOKEN", "quill"]) expect(all, bad).not.toContain(bad);
   });
 });

@@ -11,7 +11,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { NotFoundError, PolicyDeniedError, SchedulesNewerError, WorkerUnavailableError, plainReason, type ProfileSchedule, type Repo } from "@ao/library";
+import { CaptureCancelledError, NotFoundError, PolicyDeniedError, SchedulesNewerError, WorkerUnavailableError, plainReason, type ProfileSchedule, type Repo } from "@ao/library";
 import { CAPTURE_RUNNING, CAPTURE_STOPPING, RUN_ALREADY_RUNNING, SCHEDULED_CHECK_TEXT, type DownloadRunState, type DownloadRunSummary, type ScheduledCheckOutcome } from "@ao/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunEnd } from "./downloads.js";
@@ -79,6 +79,8 @@ let state: ServiceState;
 let holder: ProfileChecks;
 let mode: string;
 let runCount: number;
+/** What the holder handed to the service's background work (`state.track`), kept until it settles, as the real one does. */
+let tracked: Set<Promise<unknown>>;
 
 const repo = {
   listProjects: () => projects.map((id) => ({ id })),
@@ -172,6 +174,7 @@ beforeEach(() => {
   transcribeSwitch = false;
   mode = "read-write";
   runCount = 0;
+  tracked = new Set();
   session = {
     get lib() {
       return { mode, root: "/x", id: "lib" };
@@ -199,6 +202,11 @@ beforeEach(() => {
     },
     captureStopping: () => undefined,
     publishState: vi.fn(),
+    track: (p: Promise<unknown>) => {
+      const t = p.catch(() => undefined);
+      tracked.add(t);
+      void t.finally(() => tracked.delete(t));
+    },
   } as unknown as ServiceState;
   holder = new ProfileChecks(deps);
 });
@@ -404,6 +412,89 @@ describe("a started check", () => {
     // Not again before its interval.
     await minutes(60);
     expect(doorCalls).toHaveLength(1);
+  });
+
+  it("CI #545: from its end told until its outcome is written and the guard freed, recording it is the service's background work", async () => {
+    let write!: () => void;
+    const writing = new Promise<void>((r) => (write = r));
+    holder = new ProfileChecks({ ...deps, recordScheduleOutcome: async (...a) => (await writing, deps.recordScheduleOutcome(...a)) });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    expect(tracked.size).toBe(0);
+    doorCalls[0]!.end({ state: "finished" });
+    await advance(0);
+    expect(outcomes()).toEqual([]);
+    expect(holder.running("p1", "s1")).toBe(true);
+    expect(tracked.size).toBe(1);
+    write();
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+    expect(holder.running("p1", "s1")).toBe(false);
+    expect(tracked.size).toBe(0);
+  });
+
+  it("CI #545: a run refused at its own start (its end told, then the door throws) leaves nothing tracked unsettled", async () => {
+    holder = new ProfileChecks({
+      ...deps,
+      startProfileRun: async (_st, _s, _pid, _url, _opts, how) => {
+        how?.beforeStart?.();
+        how?.onEnd?.({ runId: "run-1", state: undefined, cut: false, errorCode: "POLICY_DENIED", reason: "Protocol expired on 2026-12-01" });
+        throw new PolicyDeniedError("Protocol expired on 2026-12-01", { action: "capture" } as never);
+      },
+    });
+    begin();
+    await expect(holder.checkNow(state, session, "p1", "s1")).rejects.toBeInstanceOf(PolicyDeniedError);
+    await advance(0);
+    expect(outcomes()).toEqual([{ kind: "refused", at: expect.any(String), reason: "Protocol expired on 2026-12-01" }]);
+    expect(holder.memory().going).toBe(0);
+    expect(tracked.size).toBe(0);
+  });
+
+  it("CI #545: a run cut at its own start (its end told as cut, then the door throws) leaves nothing tracked unsettled", async () => {
+    // A lock or a close as the run starts: the end is told cut and the door throws CaptureCancelledError, which counts as
+    // held. Nothing is written, and the end's tracked promise must still settle, or the service never reads idle and
+    // every later close, switch, quit or move waits its whole grace.
+    holder = new ProfileChecks({
+      ...deps,
+      startProfileRun: async (_st, _s, _pid, _url, _opts, how) => {
+        how?.beforeStart?.();
+        how?.onEnd?.({ runId: "run-1", state: undefined, cut: true });
+        throw new CaptureCancelledError();
+      },
+    });
+    begin();
+    await holder.checkNow(state, session, "p1", "s1").catch(() => undefined);
+    await advance(0);
+    expect(outcomes()).toEqual([]);
+    expect(holder.memory().going).toBe(0);
+    expect(tracked.size).toBe(0);
+  });
+
+  it("CI #545: a run refused at its own start stays tracked until the refused outcome is written", async () => {
+    let write!: () => void;
+    const writing = new Promise<void>((r) => (write = r));
+    holder = new ProfileChecks({
+      ...deps,
+      recordScheduleOutcome: async (...a) => (await writing, deps.recordScheduleOutcome(...a)),
+      startProfileRun: async (_st, _s, _pid, _url, _opts, how) => {
+        how?.beforeStart?.();
+        how?.onEnd?.({ runId: "run-1", state: undefined, cut: false, errorCode: "POLICY_DENIED", reason: "Protocol expired on 2026-12-01" });
+        throw new PolicyDeniedError("Protocol expired on 2026-12-01", { action: "capture" } as never);
+      },
+    });
+    begin();
+    const refused = holder.checkNow(state, session, "p1", "s1").catch((e: unknown) => e);
+    await advance(0);
+    // The guard is free, but the refused outcome is still being written: still the service's background work.
+    expect(outcomes()).toEqual([]);
+    expect(holder.memory().going).toBe(0);
+    expect(tracked.size).toBe(1);
+    write();
+    expect(await refused).toBeInstanceOf(PolicyDeniedError);
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+    expect(tracked.size).toBe(0);
   });
 
   it("how a run ends: paused, stopped, failed with a code, refused by the rules during the run", async () => {
@@ -1004,5 +1095,286 @@ describe("a run that went on after a library move (Ruling R837 (3))", () => {
     await advance(0);
     expect(outcomes()).toEqual([]);
     expect(holder.memory().going).toBe(0);
+  });
+});
+
+describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
+  /** What the promise has settled to so far (undefined while it is pending). */
+  function resultOf<T>(p: Promise<T>): () => T | undefined {
+    let r: T | undefined;
+    void p.then((v) => (r = v));
+    return () => r;
+  }
+  /** A write of the holder's that waits for `go()` before it is made (by the stand-in library above). */
+  function heldWrite(kind: "recordScheduleAttempt" | "recordScheduleOutcome") {
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    const write = deps[kind] as (...a: unknown[]) => Promise<unknown>;
+    const held = async (...a: unknown[]) => {
+      await gate;
+      return write(...a);
+    };
+    return { [kind]: held, go } as unknown as Partial<ProfileCheckDeps> & { go(): void };
+  }
+  const moving = (on: boolean) => void ((state as unknown as { moving: boolean }).moving = on);
+
+  it("the attempt's write, from the door's answer until it is written: a move waits for it, and it is the service's background work (state.idle() waits for it)", async () => {
+    const { go, ...attempt } = heldWrite("recordScheduleAttempt");
+    holder = new ProfileChecks({ ...deps, ...attempt });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    expect(attempts()).toEqual([]);
+    expect(tracked.size).toBe(1);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(5_000);
+    expect(waited()).toBeUndefined();
+    go();
+    await advance(0);
+    expect(attempts()).toHaveLength(1);
+    expect(waited()).toBe(true);
+    expect(tracked.size).toBe(0);
+  });
+
+  it("the end, from its end told until its outcome is written and the guard freed", async () => {
+    const { go, ...outcome } = heldWrite("recordScheduleOutcome");
+    holder = new ProfileChecks({ ...deps, ...outcome });
+    begin();
+    await minutes(2);
+    expect(attempts()).toHaveLength(1);
+    doorCalls[0]!.end({ state: "finished" });
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(5_000);
+    expect(waited()).toBeUndefined();
+    expect(holder.running("p1", "s1")).toBe(true);
+    go();
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+    expect(holder.running("p1", "s1")).toBe(false);
+    expect(waited()).toBe(true);
+  });
+
+  it("a check refused at the door: its outcome's write", async () => {
+    doorError = new PolicyDeniedError("Protocol expired on 2026-12-01", { action: "capture" } as never);
+    const { go, ...outcome } = heldWrite("recordScheduleOutcome");
+    holder = new ProfileChecks({ ...deps, ...outcome });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    expect(outcomes()).toEqual([]);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(5_000);
+    expect(waited()).toBeUndefined();
+    go();
+    await advance(0);
+    expect(outcomes()).toEqual([{ kind: "refused", at: expect.any(String), reason: "Protocol expired on 2026-12-01" }]);
+    expect(waited()).toBe(true);
+  });
+
+  it("the writes are read again until there are none: an end told while the move waits for the attempt is waited for too", async () => {
+    const { go: attemptGo, ...attempt } = heldWrite("recordScheduleAttempt");
+    const { go: outcomeGo, ...outcome } = heldWrite("recordScheduleOutcome");
+    holder = new ProfileChecks({ ...deps, ...attempt, ...outcome });
+    begin();
+    await minutes(2);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(1_000);
+    // Told after the wait began (as a run the drain let finish its last video); its outcome is written after the attempt.
+    doorCalls[0]!.end({ state: "finished" });
+    attemptGo();
+    await advance(1_000);
+    expect(attempts()).toHaveLength(1);
+    expect(outcomes()).toEqual([]);
+    expect(waited()).toBeUndefined();
+    outcomeGo();
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+    expect(waited()).toBe(true);
+  });
+
+  it("a write that does not end in its time: the wait answers false and closes nothing (a write begun later is made)", async () => {
+    const { go, ...attempt } = heldWrite("recordScheduleAttempt");
+    holder = new ProfileChecks({ ...deps, ...attempt });
+    begin();
+    await minutes(2);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(9_999);
+    expect(waited()).toBeUndefined();
+    await advance(1);
+    expect(waited()).toBe(false);
+    go();
+    doorCalls[0]!.end({ state: "finished" });
+    await advance(0);
+    expect(attempts()).toHaveLength(1);
+    expect(outcomes()).toHaveLength(1);
+  });
+
+  it("once a move has waited, no write of a check begins while it is under way, until the checks are started again", async () => {
+    begin();
+    await minutes(2);
+    expect(attempts()).toHaveLength(1);
+    moving(true);
+    await holder.stopScheduler();
+    expect(await holder.settleWrites(10_000, session)).toBe(true);
+    // None can begin then in the service (the scheduler is stopped, the runs halted); one that did is refused, with a note.
+    doorCalls[0]!.end({ state: "finished" });
+    await advance(0);
+    expect(outcomes()).toEqual([]);
+    expect(notes).toContain("profile checks: a check could not be recorded");
+    expect(holder.memory().going).toBe(0);
+    // The move refused, or the library opened at its new place: the checks start again, and their writes are made.
+    holder.startScheduler(state, session);
+    await holder.checkNow(state, session, "p1", "s1");
+    expect(attempts()).toHaveLength(2);
+    // Only while the move is under way: one that ended without starting the checks again stops nothing.
+    await holder.stopScheduler();
+    expect(await holder.settleWrites(10_000, session)).toBe(true);
+    moving(false);
+    doorCalls[1]!.end({ state: "finished" });
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+  });
+
+  /** The library `session` is closed (its folder gone: a write there never returns) and the library `next` is opened. */
+  async function switchTo(next: { root: string; id: string }): Promise<Session> {
+    await holder.stopScheduler();
+    (session as unknown as { closing: AbortController }).closing.abort();
+    const s = { lib: { mode: "read-write", ...next }, repo, closing: new AbortController() } as unknown as Session;
+    (state as unknown as { session: Session }).session = s;
+    holder.startScheduler(state, s);
+    return s;
+  }
+
+  it("only the moved library's writes: a write hung in another library, closed since, does not hold a move of the library open now", async () => {
+    holder = new ProfileChecks({ ...deps, recordScheduleAttempt: () => new Promise<never>(() => {}) });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    const other = await switchTo({ root: "/y", id: "other" });
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, other));
+    await advance(0);
+    expect(waited()).toBe(true);
+  });
+
+  it("a write of an earlier opening of the same folder is waited for: it would land in the folder being copied", async () => {
+    holder = new ProfileChecks({ ...deps, recordScheduleAttempt: () => new Promise<never>(() => {}) });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    const again = await switchTo({ root: "/x", id: "lib" });
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, again));
+    await advance(9_999);
+    expect(waited()).toBeUndefined();
+    await advance(1);
+    expect(waited()).toBe(false);
+  });
+
+  it("the end of a run continued after a move is a write into the moved library: a move of it waits for it", async () => {
+    const { go, ...outcome } = heldWrite("recordScheduleOutcome");
+    holder = new ProfileChecks({ ...deps, ...outcome });
+    begin();
+    await minutes(2);
+    expect(attempts()).toHaveLength(1);
+    // The library was moved while the run was halted (not ended): it is open at its new place, and the run went on there.
+    await holder.stopScheduler();
+    const moved = { lib: { mode: "read-write", root: "/y", id: "lib" }, repo, closing: new AbortController() } as unknown as Session;
+    (state as unknown as { session: Session }).session = moved;
+    holder.startScheduler(state, moved);
+    doorCalls[0]!.end({ state: "finished" });
+    // A move of the library at its new place.
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, moved));
+    await advance(5_000);
+    expect(waited()).toBeUndefined();
+    go();
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
+    expect(waited()).toBe(true);
+  });
+
+  it("a run refused at its own start, after the door's last check: no attempt is written, and none is left under way", async () => {
+    holder = new ProfileChecks({
+      ...deps,
+      startProfileRun: async (_st, _s, _projectId, _url, _opts, how) => {
+        how?.beforeStart?.();
+        throw new PolicyDeniedError("Protocol expired on 2026-12-01", { action: "capture" } as never);
+      },
+    });
+    begin();
+    await minutes(2);
+    expect(outcomes()).toEqual([{ kind: "refused", at: expect.any(String), reason: "Protocol expired on 2026-12-01" }]);
+    expect(attempts()).toEqual([]);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(0);
+    expect(waited()).toBe(true);
+  });
+
+  it("a project locked between the door's last check and its answer: no attempt is written, and none is left under way", async () => {
+    let answer!: () => void;
+    const answered = new Promise<void>((r) => (answer = r));
+    holder = new ProfileChecks({
+      ...deps,
+      // The run starts (the door's last check, `beforeStart`, passed); the door's answer reaches the holder only later.
+      startProfileRun: async (...a: Parameters<ProfileCheckDeps["startProfileRun"]>) => {
+        const run = await deps.startProfileRun(...a);
+        await answered;
+        return run;
+      },
+    });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    locked.add("p1");
+    holder.forgetProject("p1");
+    answer();
+    await advance(0);
+    expect(attempts()).toEqual([]);
+    moving(true);
+    await holder.stopScheduler();
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(0);
+    expect(waited()).toBe(true);
+  });
+
+  it("the attempt is a write under way from the door's answer, in the same step: a move whose wait begins as the door answers waits for it, and it is written", async () => {
+    let answer!: () => void;
+    const answered = new Promise<void>((r) => (answer = r));
+    holder = new ProfileChecks({
+      ...deps,
+      // The run starts (the door's last check, `beforeStart`, passed), and the door's answer reaches the holder only later.
+      startProfileRun: async (...a: Parameters<ProfileCheckDeps["startProfileRun"]>) => {
+        const run = await deps.startProfileRun(...a);
+        await answered;
+        return run;
+      },
+    });
+    begin();
+    await minutes(2);
+    expect(doorCalls).toHaveLength(1);
+    moving(true);
+    await holder.stopScheduler();
+    answer();
+    // In the same step as the door's answer: the holder's continuation (the attempt's write) has not run yet.
+    const waited = resultOf(holder.settleWrites(10_000, session));
+    await advance(0);
+    expect(waited()).toBe(true);
+    expect({ attempts: attempts().length, notes: notes.filter((n) => n.includes("could not be recorded")) }).toEqual({ attempts: 1, notes: [] });
   });
 });

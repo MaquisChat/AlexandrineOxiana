@@ -6,15 +6,17 @@
  * clock left still lets only real seconds pass, far from the 2 minutes. A test waits for passes of the core (its read
  * of the schedules) and for a run's end, never for a time.
  */
-import { writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Writable } from "node:stream";
-import { WorkerClient, WorkerJobError, deviceDeps, listSchedules, plainReason, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
+import { WorkerClient, WorkerJobError, WorkerUnavailableError, deviceDeps, listSchedules, plainReason, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
 import type { RunEnd } from "./downloads.js";
+import { ApiError } from "./errors.js";
+import type { ProfileCheckDeps } from "./profile-checks.js";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
@@ -119,7 +121,7 @@ async function createWithTick(): Promise<void> {
   watch();
 }
 
-async function start(): Promise<void> {
+async function start(more: Partial<ServiceOptions> = {}): Promise<void> {
   serviceOpts = {
     token: TOKEN,
     deps,
@@ -131,6 +133,7 @@ async function start(): Promise<void> {
     pairing: { confirmPerMinute: 100 },
     downloadSleep: async () => {},
     downloadFreeBytes: async () => null,
+    ...more,
   } as ServiceOptions;
   await createWithTick();
 }
@@ -245,12 +248,54 @@ async function afterPasses(k: number): Promise<void> {
   await new Promise<void>((go) => (passes >= at ? go() : passWaiters.push({ at, go })));
   await core()?.idle();
 }
-/** Settles once `n` runs have ended in all, and the pass that followed has ended (the outcome recorded). */
+/**
+ * Settles once `n` runs have ended in all, and a pass of the core has ended after that. The outcome may still be being
+ * written (Check now and a library move have no pass that follows it): `idle()` waits for it.
+ */
 async function afterEnds(n: number): Promise<void> {
   await new Promise<void>((go) => (ends.length >= n ? go() : endWaiters.push({ at: n, go })));
   await afterPasses(1);
 }
 const core = () => (svc.state.profileChecks as unknown as { core?: Core }).core;
+/**
+ * From now on each outcome the holder writes waits for `k` more passes of the core first, as a slow write on a busy
+ * machine lands (CI #545): later than the one pass `afterEnds` waits for. The write itself goes as before.
+ */
+function delayOutcomeWrites(k: number): void {
+  const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+  const record = holder.deps.recordScheduleOutcome;
+  holder.deps = {
+    ...holder.deps,
+    recordScheduleOutcome: async (...a) => {
+      const at = passes + k;
+      await new Promise<void>((go) => passWaiters.push({ at, go }));
+      return record(...a);
+    },
+  };
+}
+
+/**
+ * FR-939: holds the holder's profile comparison, which runs after a check's end was told and before its outcome is
+ * written (the window a stop may land in). Settles `reached` when the comparison is asked for.
+ */
+function holdComparison(): { reached: Promise<void>; release(): void } {
+  const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+  const compare = holder.deps.profileFieldsChanged;
+  let reach!: () => void;
+  const reached = new Promise<void>((r) => (reach = r));
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  releases.push(open);
+  holder.deps = {
+    ...holder.deps,
+    profileFieldsChanged: async (...a) => {
+      reach();
+      await gate;
+      return compare(...a);
+    },
+  };
+  return { reached, release: open };
+}
 
 async function auditLines(pid: string): Promise<number> {
   const s = svc.state.session!;
@@ -425,6 +470,58 @@ describe("scheduled checks in the service", () => {
     await new Promise<void>((go) => (ends.length >= 1 ? go() : endWaiters.push({ at: 1, go })));
     const q = await call({ url: `/projects/${pid}/captures` });
     expect(q.json.queues.map((x: { startedBy: string }) => x.startedBy)).toEqual(["desktop"]);
+  });
+
+  it("CI #545: a Check now outcome written after the core's next pass is still read once the service is idle", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const sch0 = await schedule(pid, HANDLES[0]);
+    delayOutcomeWrites(2);
+    const r = await call({ method: "POST", url: `/projects/${pid}/scheduled-checks/${sch0.id}/check-now` });
+    expect(r.status, r.body).toBe(200);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "finished" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId: run!.runId });
+    expect(svc.state.profileChecks.memory().going).toBe(0);
+  });
+
+  it("CI #545: a check's end is tracked only from its end told, not from its start (a close or a move would wait for the whole check); its attempt's write is tracked too, until it is written", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // What the holder hands to the service's background work, and whether it has ended. A close or a move waits for that
+    // work (the close for up to the grace, 2 s here), so a check's end tracked from the start of the check would hold them
+    // for the whole check. Its attempt's write is tracked too (FR-942), from the door's answer until it is written only.
+    const labels: Array<{ what: string; settled: boolean }> = [];
+    const track = svc.state.track.bind(svc.state);
+    vi.spyOn(svc.state, "track").mockImplementation((p, what = "") => {
+      const l = { what, settled: false };
+      labels.push(l);
+      const settled = () => void (l.settled = true);
+      void p.then(settled, settled);
+      return track(p, what);
+    });
+    const ofCheck = () => labels.filter((l) => l.what.includes("scheduled check"));
+    const held = hold((j) => j.input.includes(`/video/${idOf(1)(2)}`));
+    shift += 2 * DAY;
+    await held.reached;
+    expect(starts).toHaveLength(1);
+    expect(ends).toHaveLength(0);
+    expect(svc.state.profileChecks.memory().going).toBe(1);
+    // While the run goes on, nothing of the check is tracked unsettled: its attempt's write was, and it has ended.
+    await vi.waitFor(() => expect(ofCheck()).toEqual([{ what: "recording a scheduled check's attempt", settled: true }]));
+    // Let go: its end is told, and only then is recording it tracked, once.
+    held.release();
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ofCheck().map((l) => l.what)).toEqual(["recording a scheduled check's attempt", "recording a scheduled check's end"]);
+    expect(svc.state.profileChecks.memory().going).toBe(0);
   });
 });
 
@@ -656,6 +753,26 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect(ends).toHaveLength(1);
   });
 
+  it("CI #545: an outcome written after the core's next pass is still read once the service is idle", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    delayOutcomeWrites(2);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "finished" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId: run!.runId });
+    expect(holderGoing()).toBe(0);
+  });
+
   it("another project's due check does not start while the continuation runs; it starts after it ended", async () => {
     await start();
     await openLibrary();
@@ -786,5 +903,701 @@ describe("a Stop asked during a scheduled check's listing (Ruling R837 (4))", ()
     shift += 2 * DAY;
     await afterEnds(2);
     expect(starts.map((x) => x.projectId)).toEqual([a, b]);
+  });
+});
+
+describe("FR-942: a library move and a scheduled check's last writes", () => {
+  const video = (h: number, n: number) => (j: SubmittedJob) => j.input.includes(`/video/${idOf(h)(n)}`);
+  /** How long after the move first drained its work a held write is let go by itself (see `holdWrites`). */
+  const FALLBACK_MS = 5_000;
+  /** Set as the move's copy begins (the route's `beforeExecuteMove`); `atCopy` runs then. */
+  let copyBegan = false;
+  let atCopy: (() => void) | undefined;
+  async function startMovable(more: Partial<ServiceOptions> = {}): Promise<void> {
+    copyBegan = false;
+    atCopy = undefined;
+    await start({
+      ...more,
+      beforeExecuteMove: async () => {
+        copyBegan = true;
+        atCopy?.();
+      },
+    });
+  }
+
+  /**
+   * Holds the holder's schedule writes of one kind at the library's own write (after the holder's checks: a write under
+   * way), until the test lets them go: when the move's copy begins, or FALLBACK_MS after the move first drained its work,
+   * so that a move that waits for the write is not held until its own limit. Records, for each write, whether it went to
+   * the library open when the hold was set (the old one) and whether the move's copy had begun. `done` settles once the
+   * first held write has ended, either way.
+   */
+  function holdWrites(kind: "recordScheduleAttempt" | "recordScheduleOutcome") {
+    const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+    const write = holder.deps[kind] as (repo: unknown, ...rest: unknown[]) => Promise<unknown>;
+    const old = svc.state.session!.repo;
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    releases.push(open);
+    let ended!: () => void;
+    const done = new Promise<void>((r) => (ended = r));
+    const went: Array<{ old: boolean; afterCopyBegan: boolean }> = [];
+    const held = async (repo: unknown, ...rest: unknown[]) => {
+      reach();
+      await gate;
+      went.push({ old: repo === old, afterCopyBegan: copyBegan });
+      try {
+        return await write(repo, ...rest);
+      } finally {
+        ended();
+      }
+    };
+    holder.deps = { ...holder.deps, [kind]: held } as ProfileCheckDeps;
+    return { reached, release: open, went, done };
+  }
+
+  /** Moves the library; `atFirstDrain` runs once the move has asked its work to drain the first time. */
+  async function move(atFirstDrain: () => void): Promise<{ status: number; body: string }> {
+    const drain = svc.state.drainWork.bind(svc.state);
+    let first = true;
+    vi.spyOn(svc.state, "drainWork").mockImplementation((ms, which) => {
+      const drained = drain(ms, which);
+      if (first) {
+        first = false;
+        atFirstDrain();
+      }
+      return drained;
+    });
+    return call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+  }
+
+  it("an outcome write under way as the move begins never lands in the old library once its copy has begun; the moved library has the outcome", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const outcome = holdWrites("recordScheduleOutcome");
+    atCopy = outcome.release;
+    shift += 2 * DAY;
+    await outcome.reached;
+    // The check's run finished and its end was told just before the move; its outcome is being written.
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const runId = ends[0]!.runId;
+    const moved = await move(() => void setTimeout(outcome.release, FALLBACK_MS).unref());
+    await outcome.done;
+    expect(outcome.went.filter((w) => w.old && w.afterCopyBegan)).toEqual([]);
+    await svc.state.idle();
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId });
+  });
+
+  it("an outcome write under way as the move begins that ends only after the copy is not lost: the moved library has the outcome", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const outcome = holdWrites("recordScheduleOutcome");
+    // Let go once the copy has ended and the move opens the library at its new place (the old one is closed by then).
+    const openLib = svc.state.openLibrary.bind(svc.state);
+    vi.spyOn(svc.state, "openLibrary").mockImplementation(async (root) => {
+      outcome.release();
+      await outcome.done;
+      return openLib(root);
+    });
+    shift += 2 * DAY;
+    await outcome.reached;
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const runId = ends[0]!.runId;
+    const moved = await move(() => void setTimeout(outcome.release, FALLBACK_MS).unref());
+    await outcome.done;
+    await svc.state.idle();
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId });
+  });
+
+  it("an attempt write under way as the move begins never lands in the old library once its copy has begun; the moved library has the attempt and the continuation's outcome", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const attempt = holdWrites("recordScheduleAttempt");
+    atCopy = attempt.release;
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await attempt.reached;
+    await held.reached;
+    const runId = (await runs(pid))[0]!.runId;
+    // The download held at the move's drain is let go once the drain has asked the run to stop (as moveWhileHeld).
+    const moved = await move(() => {
+      held.release();
+      setTimeout(attempt.release, FALLBACK_MS).unref();
+    });
+    await attempt.done;
+    expect(attempt.went.filter((w) => w.old && w.afterCopyBegan)).toEqual([]);
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    await afterEnds(1);
+    await svc.state.idle();
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId });
+  });
+
+  /** Every schedule write of the holder from now on (attempt or outcome), as `holdWrites` records them, none held. */
+  function watchWrites(): Array<{ kind: string; old: boolean; afterCopyBegan: boolean }> {
+    const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+    const old = svc.state.session!.repo;
+    const went: Array<{ kind: string; old: boolean; afterCopyBegan: boolean }> = [];
+    const watched = (kind: "recordScheduleAttempt" | "recordScheduleOutcome") => {
+      const write = holder.deps[kind] as (repo: unknown, ...rest: unknown[]) => Promise<unknown>;
+      return async (repo: unknown, ...rest: unknown[]) => {
+        went.push({ kind, old: repo === old, afterCopyBegan: copyBegan });
+        return write(repo, ...rest);
+      };
+    };
+    holder.deps = { ...holder.deps, recordScheduleAttempt: watched("recordScheduleAttempt"), recordScheduleOutcome: watched("recordScheduleOutcome") } as ProfileCheckDeps;
+    return went;
+  }
+
+  /** The service's own sentence when work cannot be paused for a move. */
+  const NOT_PAUSED = "Some background work could not be paused in time, so the library was not moved; try again in a moment.";
+
+  it("a move waits for a check's profile comparison and its outcome write (the end told before the move); the moved library has the outcome", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const compared = holdComparison();
+    atCopy = compared.release;
+    const went = watchWrites();
+    shift += 2 * DAY;
+    await compared.reached;
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    const runId = ends[0]!.runId;
+    const moved = await move(() => void setTimeout(compared.release, FALLBACK_MS).unref());
+    await svc.state.idle();
+    expect(went).toEqual([
+      { kind: "recordScheduleAttempt", old: true, afterCopyBegan: false },
+      { kind: "recordScheduleOutcome", old: true, afterCopyBegan: false },
+    ]);
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId });
+  });
+
+  it("a check's end told while the move's drain stops its run (its last video ends, so the run finishes) is waited for: its outcome is written before the copy", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const last = hold(video(1, 1));
+    const outcome = holdWrites("recordScheduleOutcome");
+    let endsAtDrain = -1;
+    let endsAtCopy = -1;
+    atCopy = () => {
+      endsAtCopy = ends.length;
+      outcome.release();
+    };
+    shift += 2 * DAY;
+    await last.reached;
+    const moved = await move(() => {
+      endsAtDrain = ends.length;
+      last.release();
+      setTimeout(outcome.release, FALLBACK_MS).unref();
+    });
+    await svc.state.idle();
+    // Not ended as the drain began; ended (finished, not halted: no video was left) before the copy.
+    expect([endsAtDrain, endsAtCopy]).toEqual([0, 1]);
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    expect(outcome.went).toEqual([{ old: true, afterCopyBegan: false }]);
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId: ends[0]!.runId });
+  });
+
+  it("a check refused at the door while the move takes its plan: the move waits for its outcome, written before the copy; the moved library has it", async () => {
+    let planning = async (): Promise<void> => {};
+    await startMovable({ beforeMovePlan: () => planning() });
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // The rules no longer allow the downloader: the door refuses the check (an attempt, recorded refused).
+    setRules(pid, NO_DOWNLOADER);
+    const outcome = holdWrites("recordScheduleOutcome");
+    atCopy = outcome.release;
+    // While the move takes its plan (its checks still running, nothing stopped yet), the check comes due and is refused.
+    planning = async () => {
+      shift += 2 * DAY;
+      await outcome.reached;
+    };
+    const moved = await move(() => void setTimeout(outcome.release, FALLBACK_MS).unref());
+    await svc.state.idle();
+    expect(starts).toEqual([]);
+    expect(outcome.went).toEqual([{ old: true, afterCopyBegan: false }]);
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "refused", reason: expect.any(String) });
+  });
+
+  it("a check whose door answers only once the move has stopped the checks records nothing: nothing of it lands in the old library during the copy", async () => {
+    let planning = async (): Promise<void> => {};
+    await startMovable({ beforeMovePlan: () => planning() });
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const went = watchWrites();
+    // The door waits for the media helper while the move takes its plan; the helper cannot start, and the door says so
+    // (a failure that would be recorded) only once the move's copy has begun.
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    releases.push(open);
+    let answered!: () => void;
+    const doorAnswered = new Promise<void>((r) => (answered = r));
+    vi.spyOn(svc.state, "workerClient").mockImplementationOnce(async () => {
+      reach();
+      await gate;
+      answered();
+      throw new WorkerUnavailableError("the media helper cannot start");
+    });
+    atCopy = open;
+    planning = async () => {
+      shift += 2 * DAY;
+      await reached;
+    };
+    const moved = await move(() => {});
+    await doorAnswered;
+    await svc.state.idle();
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    expect(starts).toEqual([]);
+    expect(went).toEqual([]);
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toBeUndefined();
+    expect(sch!.lastOutcome).toBeUndefined();
+  });
+
+  it("a write that does not end: the move is refused with the service's sentence after its limit; the checks and the stopped work start again; the write lands later in the old library, still open", async () => {
+    await startMovable({ suspendTimeoutMs: 2_000 });
+    await openLibrary();
+    const pid = await project();
+    const other = await project({ name: "Other" });
+    await schedule(pid, HANDLES[0]);
+    const outcome = holdWrites("recordScheduleOutcome");
+    shift += 2 * DAY;
+    await outcome.reached;
+    const runId = ends[0]!.runId;
+    // Another project's capture by hand, held at a video: the move's drain stops it between videos (stopped work).
+    const held = hold(video(2, 2));
+    const captured = await call({ method: "POST", url: `/projects/${other}/capture-profile`, body: { url: urlOf(HANDLES[1]) } });
+    expect(captured.status, captured.body).toBe(200);
+    await held.reached;
+    const moved = await move(held.release);
+    expect(moved.status, moved.body).toBe(409);
+    expect(JSON.parse(moved.body).error).toMatchObject({ code: "CONFLICT", message: NOT_PAUSED });
+    expect(copyBegan).toBe(false);
+    expect(svc.state.moving).toBe(false);
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Lib"));
+    // Everything starts again: the checks' scheduler, and the capture stopped between videos.
+    expect(core()).toBeDefined();
+    expect(svc.state.stoppedWorkCount()).toBe(0);
+    expect(outcome.went).toEqual([]);
+    outcome.release();
+    await svc.state.idle();
+    expect(outcome.went).toEqual([{ old: true, afterCopyBegan: false }]);
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId });
+    expect(svc.state.profileChecks.memory().going).toBe(0);
+    // The capture went on here, in the library not moved, to its end.
+    expect((await runs(other))[0]).toMatchObject({ state: "finished" });
+  });
+
+  it("state.idle() waits for a check's attempt write, also while its run is stopped between videos as a move's drain leaves it", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // What the holder hands to the service's background work (what `idle()` waits for), and whether it has settled.
+    const labels: Array<{ what: string; settled: boolean }> = [];
+    const track = svc.state.track.bind(svc.state);
+    vi.spyOn(svc.state, "track").mockImplementation((p, what = "") => {
+      const l = { what, settled: false };
+      labels.push(l);
+      const settled = () => void (l.settled = true);
+      void p.then(settled, settled);
+      return track(p, what);
+    });
+    const ofAttempt = () => labels.filter((l) => l.what === "recording a scheduled check's attempt");
+    const attempt = holdWrites("recordScheduleAttempt");
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await attempt.reached;
+    await held.reached;
+    // A move's drain: the run stops between videos, and its continuation waits; no work of the run is left running.
+    const drained = svc.state.drainWork(60_000);
+    held.release();
+    expect(await drained).toBe(true);
+    expect(svc.state.stoppedWorkCount()).toBe(1);
+    // The attempt's write, held, is background work of the service, not settled: `idle()` waits for it.
+    expect(ofAttempt()).toEqual([{ what: "recording a scheduled check's attempt", settled: false }]);
+    let settledAtIdle: boolean | undefined;
+    const idled = svc.state.idle().then(() => (settledAtIdle = ofAttempt()[0]!.settled));
+    attempt.release();
+    await idled;
+    expect(settledAtIdle).toBe(true);
+    const runId = (await runs(pid))[0]!.runId;
+    expect((await listSchedules(repo(), pid))[0]!.lastAttempt).toMatchObject({ runId });
+    // As after a refused move: the run goes on here, and its end is recorded.
+    svc.state.restartStoppedWork();
+    await afterEnds(1);
+    await svc.state.idle();
+    expect((await listSchedules(repo(), pid))[0]!.lastOutcome).toMatchObject({ kind: "completed", runId });
+  });
+
+  it("once the move has waited, no write of a check begins until it ends: a check stopped between videos records nothing during the copy; its continuation's end is recorded in the moved library", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // Each record the holder begins, and whether the move had waited for the checks' writes then (from its wait, through
+    // its copy, to the moved library's opening: while the holder's own guard would refuse it).
+    let closed = false;
+    const begun: boolean[] = [];
+    const holder = svc.state.profileChecks as unknown as { record(...a: unknown[]): Promise<unknown> };
+    const record = holder.record.bind(holder);
+    vi.spyOn(holder, "record").mockImplementation((...a: unknown[]) => {
+      begun.push(closed);
+      return record(...a);
+    });
+    const settle = svc.state.profileChecks.settleWrites.bind(svc.state.profileChecks);
+    vi.spyOn(svc.state.profileChecks, "settleWrites").mockImplementation(async (ms, s) => {
+      const ok = await settle(ms, s);
+      closed = ok;
+      return ok;
+    });
+    let copied = false;
+    atCopy = () => (copied = closed);
+    const openLib = svc.state.openLibrary.bind(svc.state);
+    vi.spyOn(svc.state, "openLibrary").mockImplementation(async (root) => {
+      closed = false;
+      return openLib(root);
+    });
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    const runId = (await runs(pid))[0]!.runId;
+    // The attempt, before the move.
+    await vi.waitFor(() => expect(begun).toEqual([false]));
+    const moved = await move(held.release);
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    await afterEnds(1);
+    await svc.state.idle();
+    // The move waited, then copied; the attempt was begun before the move, the continuation's outcome after it: none
+    // while the move was past its wait.
+    expect(copied).toBe(true);
+    expect(begun).toEqual([false, false]);
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId });
+  });
+
+  /** A project's audit entries in the library at `root`, as "action/op/result", read now. */
+  function auditOf(root: string, folder: string): string[] {
+    const dir = join(root, folder, "audit");
+    const out: string[] = [];
+    for (const f of readdirSync(dir).sort()) {
+      for (const l of readFileSync(join(dir, f), "utf8").split("\n")) {
+        if (!l.trim()) continue;
+        const e = JSON.parse(l) as { action?: string; details?: { op?: string }; decision?: { result?: string } };
+        out.push(`${e.action}/${e.details?.op ?? ""}/${e.decision?.result ?? ""}`);
+      }
+    }
+    return out;
+  }
+  const DOOR_REFUSED = "capture/capture.preflight/deny";
+
+  it("a check's door asked before the move stopped the checks, its decision waiting its turn behind another change: the audit of its refusal is written before the copy (the moved library has it), and nothing lands in the old library once the copy has begun", async () => {
+    let planned = async (): Promise<void> => {};
+    await startMovable({ afterMovePlan: () => planned() });
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // The rules no longer allow the downloader: the door refuses the check, and audits its refusal.
+    setRules(pid, NO_DOWNLOADER);
+    const s = svc.state.session!;
+    const folder = s.repo.getProject(pid).folder;
+    // As the door is asked, the library's write queue is busy with another change (a slow disk): the door's decision, and
+    // the audit of its refusal, wait their turn behind it.
+    let free!: () => void;
+    const busy = new Promise<void>((r) => (free = r));
+    releases.push(free);
+    let called!: () => void;
+    const doorCalled = new Promise<void>((r) => (called = r));
+    const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+    const door = holder.deps.startProfileRun;
+    holder.deps = {
+      ...holder.deps,
+      startProfileRun: (...a: Parameters<ProfileCheckDeps["startProfileRun"]>) => {
+        void svc.state.writeQueueTurn(s)(() => busy);
+        const p = door(...a);
+        called();
+        return p;
+      },
+    };
+    const went = watchWrites();
+    // The plan accepted, the check comes due and its door is asked, before the move stops the checks.
+    planned = async () => {
+      shift += 2 * DAY;
+      await doorCalled;
+    };
+    let atCopyOld: string[] = [];
+    atCopy = () => {
+      atCopyOld = auditOf(s.lib.root, folder);
+      free();
+    };
+    const moved = await move(() => void setTimeout(free, FALLBACK_MS).unref());
+    await svc.state.idle();
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    expect(atCopyOld).toContain(DOOR_REFUSED);
+    expect(auditOf(s.lib.root, folder)).toEqual(atCopyOld);
+    expect(auditOf(join(tmp, "Moved"), folder)).toContain(DOOR_REFUSED);
+    // The holder records nothing of it: its door answered once the move had stopped the checks.
+    expect(went).toEqual([]);
+  });
+
+  it("only the moved library's writes are waited for: a check's write stuck in a library closed since does not hold the move of the library open now; let go, nothing of it lands there", async () => {
+    await startMovable({ suspendTimeoutMs: 2_000 });
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // The attempt's write in library A does not return (a write stuck on a folder that went away).
+    const attempt = holdWrites("recordScheduleAttempt");
+    shift += 2 * DAY;
+    await attempt.reached;
+    // The researcher opens another library (A's close waits its grace for A's background work, then goes on).
+    const b = await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "LibB"), name: "LibB" } });
+    expect(b.status, b.body).toBe(200);
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "LibB"));
+    const moved = await move(() => {});
+    expect(moved.status, moved.body).toBe(200);
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    // A's write, let go, is made against A's library (closed meanwhile) only; nothing of A is in the moved library.
+    attempt.release();
+    await attempt.done;
+    await svc.state.idle();
+    expect(attempt.went.map((w) => w.old)).toEqual([true]);
+    expect(svc.state.session!.repo.listProjects()).toEqual([]);
+  });
+
+  /**
+   * The ways a move is refused once it has waited for the checks' writes: each set up (`arm`) for the next move only, and
+   * taken away (the function `arm` returns) once it was refused. `answer`: the refusal's error as the move answers it.
+   */
+  const IMPORT_NOT_PAUSED = "An import could not be paused in time, so the library was not moved; try again in a moment.";
+  const refusedAfterTheWait: Array<{ name: string; more?: Partial<ServiceOptions>; arm: (pid: string) => () => void; answer: { status: number; error: Record<string, unknown> } }> = [
+    {
+      name: "its copy fails before anything of the switch is marked",
+      arm: () => {
+        atCopy = () => {
+          throw new Error("the copy failed");
+        };
+        return () => void (atCopy = undefined);
+      },
+      answer: { status: 200, error: {} },
+    },
+    {
+      name: "an import cannot be paused in time",
+      arm: (pid) => {
+        const stuck = { projectId: pid, batchId: "b1", handle: { resume() {}, cancel() {}, done: Promise.resolve(undefined) } as never, pending: Promise.resolve(undefined) };
+        const spy = vi.spyOn(svc.state, "suspendBatches").mockResolvedValueOnce({ paused: [], stuck: [stuck] });
+        return () => spy.mockRestore();
+      },
+      answer: { status: 409, error: { code: "CONFLICT", message: IMPORT_NOT_PAUSED } },
+    },
+    {
+      name: "its last drain runs out of time",
+      arm: () => {
+        const drain = svc.state.drainWork.bind(svc.state);
+        let n = 0;
+        const spy = vi.spyOn(svc.state, "drainWork").mockImplementation((ms, which) => (++n === 2 ? Promise.resolve(false) : drain(ms, which)));
+        return () => spy.mockRestore();
+      },
+      answer: { status: 409, error: { code: "CONFLICT", message: NOT_PAUSED } },
+    },
+    {
+      name: "the watched folders cannot be stopped",
+      arm: () => {
+        const spy = vi.spyOn(svc.state, "stopWatches").mockRejectedValueOnce(new ApiError(409, "CONFLICT", NOT_PAUSED));
+        return () => spy.mockRestore();
+      },
+      answer: { status: 409, error: { code: "CONFLICT", message: NOT_PAUSED } },
+    },
+    {
+      name: "the library's write queue gives no turn in its time",
+      more: { suspendTimeoutMs: 1_000 },
+      arm: () => {
+        let free!: () => void;
+        const busy = new Promise<void>((r) => (free = r));
+        releases.push(free);
+        void svc.state.writeQueueTurn(svc.state.session!)(() => busy);
+        // Let go as a copy begins, should the move not wait for its turn (the old library's close would wait for it).
+        atCopy = free;
+        return () => {
+          atCopy = undefined;
+          free();
+        };
+      },
+      answer: { status: 409, error: { code: "CONFLICT", message: NOT_PAUSED } },
+    },
+  ];
+  for (const { name, more, arm, answer } of refusedAfterTheWait) {
+    it(`a move refused after its wait for the checks' writes (${name}) closes nothing: a check refused at the door while the next move takes its plan has its outcome in the moved library`, async () => {
+      let planning = async (): Promise<void> => {};
+      await startMovable({ ...more, beforeMovePlan: () => planning() });
+      await openLibrary();
+      const pid = await project();
+      await schedule(pid, HANDLES[0]);
+      await svc.state.idle();
+      const waits: boolean[] = [];
+      const settle = svc.state.profileChecks.settleWrites.bind(svc.state.profileChecks);
+      vi.spyOn(svc.state.profileChecks, "settleWrites").mockImplementation(async (ms, s) => {
+        const ok = await settle(ms, s);
+        waits.push(ok);
+        return ok;
+      });
+      const undo = arm(pid);
+      const first = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+      undo();
+      // Refused after the move waited for the checks' writes; the library stays where it was, its checks started again.
+      expect(waits).toEqual([true]);
+      expect(first.status, first.body).toBe(answer.status);
+      expect(JSON.parse(first.body.trim().split("\n").at(-1)!).error).toMatchObject(answer.error);
+      expect(svc.state.moving).toBe(false);
+      expect(svc.state.session!.lib.root).toBe(join(tmp, "Lib"));
+      expect(core()).toBeDefined();
+      // The next move: while it takes its plan, the check comes due and is refused at the door; its outcome is written.
+      const holder = svc.state.profileChecks as unknown as { record(...a: unknown[]): Promise<unknown> };
+      const record = holder.record.bind(holder);
+      const recorded: Array<Promise<unknown>> = [];
+      vi.spyOn(holder, "record").mockImplementation((...a: unknown[]) => {
+        const p = record(...a);
+        recorded.push(p);
+        return p;
+      });
+      let results: unknown[] = [];
+      planning = async () => {
+        setRules(pid, NO_DOWNLOADER);
+        shift += 2 * DAY;
+        await vi.waitFor(() => expect(recorded.length).toBeGreaterThan(0), { timeout: 20_000 });
+        results = await Promise.all(recorded);
+      };
+      const second = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved2") } });
+      await svc.state.idle();
+      expect(results).toEqual(["kept"]);
+      expect(second.body).toContain('"done":true');
+      expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved2"));
+      const [sch] = await listSchedules(repo(), pid);
+      expect(sch!.lastOutcome).toMatchObject({ kind: "refused" });
+    });
+  }
+
+  it("a check whose run fails at its own start (its media helper cannot start, after the door's last check) leaves nothing under way: the next move of the library goes ahead", async () => {
+    await startMovable({ suspendTimeoutMs: 2_000 });
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // The door's own media-helper check passes; the run's first call for it, after the door's last check, throws.
+    let armed = false;
+    beforeStart = () => void (armed = true);
+    const workerClient = svc.state.workerClient.bind(svc.state);
+    vi.spyOn(svc.state, "workerClient").mockImplementation(async (...a: unknown[]) => {
+      if (armed) {
+        armed = false;
+        throw new WorkerUnavailableError("the media helper cannot start");
+      }
+      return (workerClient as (...x: unknown[]) => ReturnType<typeof workerClient>)(...a);
+    });
+    shift += 2 * DAY;
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(starts).toHaveLength(1);
+    // Recorded as an attempt that started no run, with its outcome; no attempt of a run is written.
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toBeDefined();
+    expect(sch!.lastAttempt).not.toHaveProperty("runId");
+    expect(sch!.lastOutcome).toMatchObject({ kind: "failed", code: "WORKER_UNAVAILABLE" });
+    const moved = await move(() => {});
+    expect(moved.status, moved.body).toBe(200);
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+  });
+
+  it("the end of a check continued after a move, its outcome write under way in the moved library: a second move, of the moved library, waits for it; it is written before that copy begins", async () => {
+    await startMovable({ suspendTimeoutMs: 4_000 });
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    // The outcome write is held at the library's own write until let go; each write says where it went and when.
+    const holder = svc.state.profileChecks as unknown as { deps: ProfileCheckDeps };
+    const write = holder.deps.recordScheduleOutcome;
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    releases.push(open);
+    let movedRepo: unknown;
+    const went: Array<{ moved: boolean; afterCopyBegan: boolean }> = [];
+    holder.deps = {
+      ...holder.deps,
+      recordScheduleOutcome: (async (...a: Parameters<typeof write>) => {
+        reach();
+        await gate;
+        went.push({ moved: a[0] === movedRepo, afterCopyBegan: copyBegan });
+        return write(...a);
+      }) as typeof write,
+    };
+    shift += 2 * DAY;
+    await held.reached;
+    // Each move's first drain runs `atDrain` once (the first lets the held download go, so the run stops between videos).
+    const drain = svc.state.drainWork.bind(svc.state);
+    let atDrain: (() => void) | undefined = held.release;
+    vi.spyOn(svc.state, "drainWork").mockImplementation((ms, which) => {
+      const drained = drain(ms, which);
+      const f = atDrain;
+      atDrain = undefined;
+      f?.();
+      return drained;
+    });
+    const first = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    expect(first.body).toContain('"done":true');
+    movedRepo = svc.state.session!.repo;
+    // The run went on in the moved library and ended there; its outcome write is under way there.
+    await reached;
+    copyBegan = false;
+    atCopy = open;
+    atDrain = () => void setTimeout(open, 1_500).unref();
+    const second = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved2") } });
+    await svc.state.idle();
+    expect(second.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved2"));
+    expect(went).toEqual([{ moved: true, afterCopyBegan: false }]);
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed" });
   });
 });

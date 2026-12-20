@@ -284,7 +284,10 @@ describe("FR-837 (R892): the owner of a set-aside folder whose overwrite failed"
     retrySeams.delaysMs = [5_000, 5_000, 5_000, 5_000];
     failing((path, n) => basename(path) === "a.txt" && n === 1);
     const { aside } = await cutAndEnd({ "a.txt": "plain A" }, { closed: () => true });
-    await settleWithin(500, () => !existsSync(aside));
+    // At once: well before the first try again (5 s). The name is let go a moment after the removal has ended
+    // (`endAtClose`: removal, then `settle`), so the wait is for both (FR-955: on a busy machine the check of the name
+    // could come between the two).
+    await settleWithin(2_000, () => !existsSync(aside) && !activeTemp.has(basename(aside)));
     expect(existsSync(aside)).toBe(false);
     expect(activeTemp.has(basename(aside))).toBe(false);
     expect(retrySeams.held()).toEqual([]);
