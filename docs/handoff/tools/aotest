@@ -1,0 +1,37 @@
+#!/bin/bash
+# aotest — runs one check under the project's limits (R1062, R1086):
+#   * at most three checks at once across all agents (one of three file locks; waits for a free one),
+#   * nice -n 10, in the foreground, stopped after ten minutes,
+#   * inside an empty network namespace (loopback only), with a temporary HOME and ORT_DISABLE_TELEMETRY=1,
+#   * output logged to the file named first (and echoed).
+# Usage (from inside a worktree):  aotest <logfile> <command> [args...]
+#   e.g. aotest /tmp/x.log pnpm exec vitest run apps/library-service/src/pairing-status.test.ts
+# Set AOTEST_USER=nobody to run as an ordinary user (as GitHub's runner does); the worktree must be readable/writable.
+set -u
+if [ $# -lt 2 ]; then echo "usage: aotest <logfile> <command> [args...]" >&2; exit 2; fi
+log="$1"; shift
+mkdir -p /home/user/aolocks
+slot=""
+while [ -z "$slot" ]; do
+  for i in 1 2 3; do
+    exec 9>"/home/user/aolocks/slot$i"
+    if flock -n 9; then slot=$i; break; fi
+    exec 9>&-
+  done
+  [ -z "$slot" ] && sleep 5
+done
+tmphome=$(mktemp -d /tmp/aotest-home.XXXXXX)
+chmod 0777 "$tmphome"
+echo "[aotest] slot $slot · $(date -u +%H:%M:%SZ) · $(pwd) · $*" | tee "$log"
+inner='python3 -I /home/user/bin/lo-up.py && exec "$@"'
+if [ -n "${AOTEST_USER:-}" ]; then
+  timeout -k 10 600 nice -n 10 unshare -n sh -c "$inner" sh \
+    runuser -u "$AOTEST_USER" -- env HOME="$tmphome" ORT_DISABLE_TELEMETRY=1 PATH="$PATH" "$@" 2>&1 | tee -a "$log"
+else
+  timeout -k 10 600 nice -n 10 unshare -n sh -c "$inner" sh \
+    env HOME="$tmphome" ORT_DISABLE_TELEMETRY=1 "$@" 2>&1 | tee -a "$log"
+fi
+rc=${PIPESTATUS[0]}
+echo "[aotest] exit $rc · $(date -u +%H:%M:%SZ)" | tee -a "$log"
+rm -rf "$tmphome"
+exit "$rc"

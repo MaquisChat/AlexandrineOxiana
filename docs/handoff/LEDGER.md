@@ -5374,3 +5374,29 @@ Next ruling R1103. Next list number FR-948.
 **Under way:** the FR-948 fix round (paused during the verification, resumed); the FR-945 pin tests (`05852c8a`, written, now being run). Scheduled development stays off.
 
 Next ruling R1104. Next list number FR-956.
+
+## R1104 — GitHub is green on all seven held branches; the HTML strip repair waits for one second look; the separate-process design is drafted; work stops at the usage limit and is handed over (20 December 2026 UTC)
+
+**GitHub, read.** The seven held branches pushed at R1103 passed: #582 (`held/ci-test-fixes` `c3b4d95d`) and #583–#588. Also green: #580 (FR-945 `b40e347f`), #581 (the guards `75c585eb`), #590 (FR-945's pins `cb088bd8`), #591 (FR-948 `4b93326e`). #589 (`wip/ci-test-fixes-5` `d8fce0e0`, which only changes one unit test) failed on one Chromium test it does not touch, which its base passed on #582: `e2e/saved-pages.spec.ts:118`, the "Record a reason" dialog not found within 15 s after the web-page default basis was chosen (FR-956, not diagnosed).
+
+**FR-945's pin tests, finished** (`wip/watch-transient-blocks` `cb088bd8`, pushed; tests only). Each of the third look's five planted faults (J1, J3, J4, J5, J6) now fails at least one test; `watch.test.ts` 188/188 twice, `watch-local.test.ts` 51/51. Coordinator's run: J1 planted, its test fails; clean, it passes. Joins with the next batch.
+
+**FR-948's fix round, finished** (`6e800997` tests, `4b93326e` fix; pushed). Each round's output is bounded in the strip's own rounds as well as the last one, and pinned by six child-process tests at 256 and 512 MB with pages that pass the pre-scan and then grow (markup hidden in a style, 600 template/select/table units, amp8). A round counts two bytes a character when its input may make V8 keep two (`mayWiden`: a character outside U+0001–U+00FF, a backslash, or a character reference other than the five plain ones). The adoption agency's clones are counted as parse5 makes them (the 2 MB page of about 196,000 elements is stored again). Comments say the bound, not the pre-scan, is the guard for every gap. The fixer's plants were all caught. Coordinator's run: with the bound only in the last round (P10), the 6 new child tests fail; clean, 179/179 without the larger heap setting.
+- **Reviewer 1's second look: approve with Minors.** No page ended the process (46 real-worker runs near 48 MiB at 256 and 512 MB); 20,000 random pages through up to three rounds: `mayWiden` never missed a two-byte output. M1: the new counts can fall one element short of parse5's per occurrence where the earlier over-count hid the reopening-order gap (FR-953); suggested: count inner clones as min(3 × rounds, the active formatting elements after the last marker other than the formatting element), order-free. M2: `mayWiden` also counts references that decode to U+00FF or below and backslashes that decode to nothing wide, so a page whose stored HTML would be 24 to 48 MiB and holds, say, `it&#39;s` now keeps only its screenshot (rare; conservative). M3: the inner loop's extra attribute charge is not pinned by any test.
+- **Reviewer 2's second look stopped at the usage limit** during its test phase; its verdict is unknown.
+- **Ruled:** M1 repaired with the order-free count if a test shows it never falls below parse5 and still stores the 196,000-element page, otherwise pinned under FR-953; M2 accepted as is and listed (FR-957); M3 one test. Then a second look by a fresh reviewer in reviewer 2's place, the coordinator's own run, and the join.
+
+**FR-928 step 2, designed, not reviewed.** The designer wrote all eight sections and then stopped at the usage limit before its report. The draft is saved at `docs/handoff/drafts/2026-12-17-fr928-step2-design.md`. It proposes:
+- each helper runs as a child Node process through a small helper host, which runs today's worker file unchanged;
+- pages and styles travel by pipes only, as bounded frames;
+- the service ends a helper only by killing it, which removes Guard B and FR-954 (2);
+- an environment allow-list and Node's permission model;
+- one process per page-text and strip run, and a small warm pool for citation styles.
+
+It measures Guard A after step 2 and recommends raising it to 8 Mi characters (or removing it; or keeping 3 Mi). It lists eight open questions, three of them for the owner (Guard A; each helper's heap, 512 MB recommended; extra confinement of the citation sandbox, none recommended for this step). Nothing in it is ruled.
+
+**Stopped at the usage limit.** On 17 December at about 12:00 UTC the account's weekly limit stopped every agent (it resets on 22 December at 07:00 UTC). Nothing is running. Every branch with finished work is pushed. The briefs for the open work are copied to `docs/handoff/briefs/`. Only on the coordinator's machine: `wip/scheduled-check-stops` (FR-939's deliberately failing tests; its list entry describes them) and the scratchpad logs.
+
+**Listed:** FR-956, FR-957.
+
+Next ruling R1105. Next list number FR-958.
