@@ -64,7 +64,7 @@ it.skipIf(!bundleAvailable()).each(["/cite", "/bibliography"])("%s retains the e
   expect(helperUsage()).toBe(0);
 });
 
-it.skipIf(!bundleAvailable())("early response close leaves the bibliography charge intact until the write ends", async () => {
+it.skipIf(!bundleAvailable()).each(["before rendering", "during the write"])("response close %s leaves the bibliography charge intact until the write ends", async (when) => {
   let disconnect!: () => void;
   let serialized = false;
   app.addHook("preSerialization", async (_req, _reply, data) => {
@@ -74,23 +74,38 @@ it.skipIf(!bundleAvailable())("early response close leaves the bibliography char
   app.addHook("preHandler", async (_req, reply) => {
     disconnect = () => reply.raw.emit("close");
   });
+  const early = when === "before rendering";
+  if (early) {
+    const get = kit.repo.getSource.bind(kit.repo);
+    vi.spyOn(kit.repo, "getSource").mockImplementationOnce(async (...args) => {
+      disconnect();
+      return get(...args);
+    });
+  }
   let held = 0;
   const write = atomic.writeFileAtomic;
   vi.spyOn(atomic, "writeFileAtomic").mockImplementation(async (...args) => {
     if (args[0].includes("bibliography - ")) {
-      disconnect();
+      if (!early) disconnect();
       await new Promise<void>((done) => setImmediate(done));
       held = helperUsage();
     }
     return write(...args);
   });
-  await expect(app.inject({ method: "POST", url: "/bibliography", payload })).rejects.toThrow("response destroyed");
-  await vi.waitFor(async () => {
-    const events = await auditEvents(kit, kit.repo.getProject(payload.projectId));
-    expect(events.some((e) => e.action === "export.bibliography")).toBe(true);
-    expect(helperUsage()).toBe(0);
-  });
-  expect(held).toBeGreaterThanOrEqual(2 * body.length);
+  // The file fits in 4 MiB. The escaped JSON response would not.
+  const other = early ? 380 * 1024 * 1024 : 0;
+  const release = reserveHelperBytes(other);
+  try {
+    await expect(app.inject({ method: "POST", url: "/bibliography", payload })).rejects.toThrow("response destroyed");
+    await vi.waitFor(async () => {
+      const events = await auditEvents(kit, kit.repo.getProject(payload.projectId));
+      expect(events.some((e) => e.action === "export.bibliography")).toBe(true);
+      expect(helperUsage()).toBe(other);
+    });
+  } finally {
+    release();
+  }
+  expect(held).toBeGreaterThanOrEqual(other + 4 * body.length + Buffer.byteLength(body));
   expect(serialized).toBe(false);
   expect(await readdir(join(kit.lib.root, "Exports"))).toHaveLength(1);
 });

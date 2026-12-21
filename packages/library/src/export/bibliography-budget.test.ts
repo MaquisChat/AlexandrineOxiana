@@ -142,6 +142,29 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
     expect((await exportBibliography(kit.repo, p.id, selection, id, "text")).content).toBe("ok\n");
   });
 
+  it("omits a closed response's JSON copy but keeps the decoded result, document and file write charged", async () => {
+    const p = await makeProject(kit);
+    const a = await addSource(kit, p, { title: "A" });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    const opts = { responseDone: Promise.resolve() };
+    body = "\u0000".repeat(12 * MiB);
+    const other = 272 * MiB;
+    const release = reserveHelperBytes(other);
+    try {
+      const result = await exportBibliography(kit.repo, p.id, { sourceIds: [a.source.id] }, id, "text", undefined, opts);
+      expect(result.content).toBe(body + "\n");
+      const retained = other + 2 * (body.length + result.content.length);
+      expect(atWrite).toBeGreaterThanOrEqual(retained + Buffer.byteLength(result.content));
+      expect(atAudit).toBeGreaterThanOrEqual(retained);
+      expect(helperUsage()).toBe(other);
+      expect(await citeSources(kit.repo, p.id, [{ sourceId: a.source.id }], id, "text", opts)).toBe(body);
+      expect(atAudit).toBeGreaterThanOrEqual(other + 2 * body.length);
+      expect(helperUsage()).toBe(other);
+    } finally {
+      release();
+    }
+  });
+
   it("checking whether a style is bundled never masks the existing participant refusal", async () => {
     const p = await makeProject(kit);
     const a = await addSource(kit, p, { title: "A" });
