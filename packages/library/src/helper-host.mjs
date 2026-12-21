@@ -3,7 +3,7 @@
 import { isAbsolute } from "node:path";
 import { Worker } from "node:worker_threads";
 import { INPUT_LIMIT, outputBody, readFrames, writeFrame } from "./helper-frames.mjs";
-import { validatePrepare, validateRender } from "./citation/sandbox-schema.mjs";
+import { validatePrepare, validateReceivedRender } from "./citation/sandbox-schema.mjs";
 
 const stop = () => process.exit(1);
 process.on("uncaughtException", stop);
@@ -111,7 +111,7 @@ function request({ op, body }) {
 
   const data = JSON.parse(body);
   if (op === "prepare") validatePrepare(data);
-  else validateRender(data);
+  else validateReceivedRender(data);
   // The sender uses JSON.stringify's field order and escaping. Parsing alone
   // would silently discard duplicate keys, including nested or escaped names.
   if (JSON.stringify(data) !== body) throw new Error();
