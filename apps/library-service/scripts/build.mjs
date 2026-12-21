@@ -663,7 +663,7 @@ const LICENCE_TEXT_FROM = [
 
 const START = `Alexandrine Oxiana library service (built folder)
 
-Start it with the Node.js 22 that matches build-info.json (same platform, architecture and ABI):
+Start it with Node.js 22.19.0 or later that matches build-info.json (same platform, architecture and ABI):
 
   node --max-old-space-size=512 service.mjs
 

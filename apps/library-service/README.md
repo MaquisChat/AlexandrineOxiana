@@ -21,6 +21,8 @@ The service never takes its access token from the environment or the command lin
 
 `pnpm --filter @ao/library-service run build` makes the shippable folder `dist/library-service/` that the desktop app carries (see `docs/adr/0013-desktop-shell.md`); `run smoke` checks it.
 
+For standalone use, run the built service with Node.js 22.19.0 or later. The runtime must match the platform, architecture and Node ABI in `build-info.json`.
+
 ## Rules that matter here
 
 - **Loopback only.** It listens on 127.0.0.1 and nowhere else.
