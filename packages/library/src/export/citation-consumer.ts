@@ -67,10 +67,6 @@ export class CitationConsumer {
     }
   }
 
-  get bundled(): boolean {
-    return !this.tracking;
-  }
-
   /** On refusal the caller may still check a record, but must not keep it. */
   async retain(bytes: number): Promise<boolean> {
     if (this.reserve(bytes)) return true;
