@@ -22,7 +22,10 @@ export function readFrames(
   onHeaderStart?: () => void,
 ): Promise<void>;
 
-/** The caller serializes frames and must retire the stream on rejection. */
-export function writeFrame(stream: NodeJS.WritableStream, kind: "cite", id: number, op: string, body?: Body): Promise<void>;
+/** The caller serializes frames and must retire the stream on rejection.
+ * Report a write error synchronously to distinguish it from later cancellation. */
+export function writeFrame(
+  stream: NodeJS.WritableStream, kind: "cite", id: number, op: string, body?: Body, onWriteError?: () => void,
+): Promise<void>;
 
 export function outputBody(text: string): Body;

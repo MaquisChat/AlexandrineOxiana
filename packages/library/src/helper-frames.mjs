@@ -127,7 +127,7 @@ export function readFrames(stream, kind, accept, onFrame, onHeaderStart) {
 
 // The caller owns serialization. On any failure discard the pipe, since a partial
 // frame may already have escaped. Never pull a new chunk until the last was consumed.
-export async function writeFrame(stream, kind, id, op, body) {
+export async function writeFrame(stream, kind, id, op, body, onWriteError) {
   let cancel;
   let stopped = false;
   const stop = () => {
@@ -149,14 +149,23 @@ export async function writeFrame(stream, kind, id, op, body) {
         advance = resolve;
         cancel = reject;
         stream.on("drain", onDrain);
-        const ok = stream.write(bytes, (err) => {
-          if (err) reject();
-          else {
+        // Record callback errors and throws in event order. A later exit can
+        // cancel the pipe before the rejection reaches the supervisor.
+        const failed = () => {
+          reject();
+          if (!stopped && cancel === reject) onWriteError?.();
+        };
+        try {
+          const ok = stream.write(bytes, (err) => {
+            if (complete || stopped || cancel !== reject) return;
             complete = true;
-            if (drained) resolve();
-          }
-        });
-        if (ok) onDrain();
+            if (err) failed();
+            else if (drained) resolve();
+          });
+          if (ok) onDrain();
+        } catch {
+          failed();
+        }
       });
       if (stopped) throw new Error();
     } finally {
