@@ -20,9 +20,9 @@
  * outside the bundle are not resolved here: Node's own resolution finds them in the folder's
  * `node_modules/` (see the build script and ADR 0013).
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** Set by the build (esbuild `define`); absent when running from source. */
@@ -31,6 +31,7 @@ declare const __AO_BUNDLE__: { libraryVersion: string } | undefined;
 /** Where each resource sits inside a built folder (relative paths; the build script uses the same). */
 export const BUNDLE_LAYOUT = {
   jobLauncher: "ao-job-launcher",
+  helperHost: "workers/helper-host.mjs",
   sandboxWorker: "workers/citation-sandbox-worker.mjs",
   htmlStripWorker: "workers/html-strip-worker.mjs",
   pageTextWorker: "workers/page-text-worker.mjs",
@@ -53,6 +54,8 @@ export interface ResourceRoots {
 
 export interface Resolver {
   roots(): ResourceRoots;
+  helperHostUrl(kind: "cite"): URL;
+  helperReadRoots(kind: "cite"): string[];
   /** The citation-style sandbox's worker script (citation/sandbox.ts). */
   sandboxWorkerUrl(): URL;
   /** The HTML snapshot cleaner's worker script (capture/browser-capture.ts). */
@@ -71,19 +74,63 @@ export interface Resolver {
   libraryVersion(): string;
 }
 
+const PROCESSOR = "the citation processor (citeproc)";
+export const CITATION_SANDBOX = "the citation style sandbox";
+
+// A missing file is an installation error. EACCES, EMFILE etc. are ordinary launch failures.
+function required<T>(what: string, resolve: () => T): T {
+  try {
+    return resolve();
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "MODULE_NOT_FOUND") throw new ResourceMissingError(what);
+    throw e;
+  }
+}
+
+export function helperFile(path: string, what = CITATION_SANDBOX): string {
+  return required(what, () => {
+    const real = realpathSync(path);
+    if (!statSync(real).isFile()) throw new ResourceMissingError(what);
+    return real;
+  });
+}
+
+// citeproc has no runtime dependencies. Node checks the package at its lookup location
+// as well as the actual file, which pnpm may keep in a store outside the repository.
+// Require the package under this anchor, even if Node could find another copy higher up.
+function processorRoots(anchor: string, bundle?: string): string[] {
+  return required(PROCESSOR, () => {
+    const local = join(dirname(anchor), "node_modules", "citeproc");
+    const actual = realpathSync(local);
+    if (bundle && !actual.startsWith(bundle + sep)) throw new ResourceMissingError(PROCESSOR);
+    const manifest = helperFile(join(local, "package.json"), PROCESSOR);
+    const entry = helperFile(createRequire(anchor).resolve("citeproc"), PROCESSOR);
+    if (!manifest.startsWith(actual + sep) || !entry.startsWith(actual + sep)) throw new ResourceMissingError(PROCESSOR);
+    return actual === local ? [local] : [local, actual];
+  });
+}
+
 /** Resources found relative to this source file (the repository). */
 export function sourceResolver(): Resolver {
   const here = (rel: string) => new URL(rel, import.meta.url);
   const corePackageJson = () => createRequire(import.meta.url).resolve("@ao/core/package.json");
+  const anchor = () => required(PROCESSOR, () => {
+    const local = helperFile(fileURLToPath(here("../node_modules/@ao/core/package.json")), PROCESSOR);
+    if (local !== realpathSync(corePackageJson())) throw new ResourceMissingError(PROCESSOR);
+    return local;
+  });
   let version: string | undefined;
   return {
     roots: () => ({ layout: "source", root: fileURLToPath(here("./")).replace(/[\\/]$/, "") }),
+    helperHostUrl: () => here("./helper-host.mjs"),
+    helperReadRoots: () => [realpathSync(here("./")), ...processorRoots(anchor())],
     sandboxWorkerUrl: () => here("./citation/sandbox-worker.mjs"),
     htmlStripWorkerUrl: () => here("./capture/html-strip-worker.mjs"),
     pageTextWorkerUrl: () => here("./capture/page-text-worker.mjs"),
     migrationsUrl: () => here("./index/migrations/"),
     cslBundleDir: () => join(dirname(corePackageJson()), "csl"),
-    citeprocRequireFrom: corePackageJson,
+    citeprocRequireFrom: anchor,
     jobLauncherPath: () => fileURLToPath(here("../build/" + BUNDLE_LAYOUT.jobLauncher)),
     mediaWorkerSourceDir: () => fileURLToPath(here("../../../services/media-worker/")).replace(/[\\/]$/, ""),
     libraryVersion: () => (version ??= (JSON.parse(readFileSync(here("../package.json"), "utf8")) as { version: string }).version),
@@ -99,13 +146,19 @@ export function bundleResolver(root: string, info: { libraryVersion: string }): 
   };
   return {
     roots: () => ({ layout: "bundle", root }),
-    sandboxWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.sandboxWorker, "the citation style sandbox")),
+    helperHostUrl: () => pathToFileURL(helperFile(join(root, BUNDLE_LAYOUT.helperHost))),
+    helperReadRoots: () => {
+      const real = realpathSync(root);
+      processorRoots(join(real, "package.json"), real);
+      return [real];
+    },
+    sandboxWorkerUrl: () => pathToFileURL(helperFile(join(root, BUNDLE_LAYOUT.sandboxWorker))),
     htmlStripWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.htmlStripWorker, "the web page cleaner")),
     pageTextWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.pageTextWorker, "the saved page's text reader")),
     migrationsUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.migrations, "the index database's set-up files") + "/"),
     cslBundleDir: () => join(root, BUNDLE_LAYOUT.csl),
     citeprocRequireFrom: () => {
-      need(join("node_modules", "citeproc", "package.json"), "the citation processor (citeproc)");
+      helperFile(join(root, "node_modules", "citeproc", "package.json"), PROCESSOR);
       // A file directly in the folder: require("citeproc") from it finds <root>/node_modules/citeproc
       // (checked just above), before Node would look anywhere else.
       return join(root, "package.json");
@@ -136,6 +189,8 @@ export function useResolverForTests(r: Resolver | undefined): void {
 }
 
 export const resourceRoots =(): ResourceRoots => resolver().roots();
+export const helperHostUrl = (kind: "cite"): URL => resolver().helperHostUrl(kind);
+export const helperReadRoots = (kind: "cite"): string[] => resolver().helperReadRoots(kind);
 export const sandboxWorkerUrl = (): URL => resolver().sandboxWorkerUrl();
 export const htmlStripWorkerUrl = (): URL => resolver().htmlStripWorkerUrl();
 export const pageTextWorkerUrl = (): URL => resolver().pageTextWorkerUrl();
