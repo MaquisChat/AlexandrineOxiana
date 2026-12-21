@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { Writable } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { INPUT_LIMIT, OUTPUT_LIMIT, writeFrame, type Body } from "../helper-frames.mjs";
@@ -244,6 +245,41 @@ it("refuses an uncharged caller handoff without dropping other reservations", ()
   onTestFinished(() => consumer.release());
   expect(() => reserveInput(fixture(), consumer)).toThrow();
   expect(helperUsage()).toBe(1);
+});
+
+it("keeps the queued text without retaining large caller strings behind short slices", () => {
+  // Collect in a clean process so no test framework references affect the measurement.
+  const result = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "--input-type=module", "-e", `
+    import { reserveInput, helperUsage } from ${JSON.stringify(new URL("./sandbox-input.ts", import.meta.url).href)};
+    const slice = (c, size = 48) => c.repeat(3 * 1024 * 1024).slice(1, 1 + size);
+    function sample() {
+      return reserveInput({
+        styleXml: slice("s"), lang: slice("l"), locales: { [slice("k")]: slice("v") },
+        format: "text", kind: "citation", cites: [{ id: "a", locator: slice("p") }],
+        items: [{ id: "a", type: "book", title: slice("t"), author: [{ family: slice("雪", 70_000) }] }],
+      });
+    }
+    global.gc();
+    const start = process.memoryUsage().heapUsed;
+    const input = sample();
+    global.gc();
+    const held = process.memoryUsage().heapUsed - start;
+    const charged = helperUsage();
+    input.activate();
+    const decode = body => JSON.parse(Buffer.concat([...body.chunks()]).toString());
+    const prepare = decode(input.prepare);
+    const render = decode(input.render);
+    console.log(JSON.stringify({ held, charged, style: input.styleXml, lang: input.lang,
+      locale: prepare.locales["k".repeat(48)], title: render.items[0].title,
+      authorLength: render.items[0].author[0].family.length, locator: render.cites[0].locator }));
+    input.release();
+  `], { encoding: "utf8" });
+  const sample = JSON.parse(result);
+  expect(sample).toMatchObject({
+    style: "s".repeat(48), lang: "l".repeat(48), locale: "v".repeat(48),
+    title: "t".repeat(48), authorLength: 70_000, locator: "p".repeat(48),
+  });
+  expect(sample.held).toBeLessThan(sample.charged + 2 * MiB);
 });
 
 it("measures HTTP string values including quotes and every escaped control", () => {
