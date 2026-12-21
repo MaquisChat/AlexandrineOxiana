@@ -20,7 +20,7 @@ function checkParent() {
 checkParent();
 if (process.platform !== "win32") setInterval(checkParent, 1000);
 if (process.argv.length !== 6 || kind !== "cite" || !isAbsolute(workerPath) || !isAbsolute(citeprocFrom)) stop();
-if (!Number.isSafeInteger(heapMb) || heapMb < 16 || String(heapMb) !== heap) stop();
+if (!Number.isFinite(heapMb) || heapMb < 16 || heapMb > Number.MAX_SAFE_INTEGER || String(heapMb) !== heap) stop();
 
 let worker;
 let id = 0;
