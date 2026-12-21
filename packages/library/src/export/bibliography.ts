@@ -27,6 +27,7 @@
  */
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
+import { toUSVString } from "node:util";
 import {
   BIBLIO_FIELDS,
   ParticipantCodeMissingError,
@@ -433,7 +434,8 @@ export async function exportBibliography(
       return publishIn(dir, async () => {
         await checkDestination();
         const taken = await namesIn(dir);
-        const dated = datedFileName(`${project.name} - bibliography - ${styleId}`, clock(), EXT[format], tz);
+        // Node replaces lone surrogates with U+FFFD in paths. Compare and publish that same name.
+        const dated = toUSVString(datedFileName(`${project.name} - bibliography - ${styleId}`, clock(), EXT[format], tz));
         const file = join(dir, withCollisionSuffix(dated, (n) => taken.has(foldName(n))));
         await writeFileAtomic(file, content, { mode: 0o600 });
         return file;

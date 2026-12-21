@@ -116,6 +116,37 @@ it.skipIf(!styles.bundleAvailable())("FR-963: concurrent bibliographies keep bot
   }
 });
 
+it.skipIf(!styles.bundleAvailable()).each([
+  { kind: "intact", name: "Field 😀", prefix: "Field 😀" },
+  { kind: "clipped", name: "Field 😀".slice(0, -1), prefix: "Field \uFFFD" },
+])("FR-963: both bibliographies survive with the project name's emoji $kind", async ({ name, prefix }) => {
+  const kit = await makeKit("ao-bib-unicode-");
+  try {
+    const project = await makeProject(kit, OPEN_GOV, false, name);
+    const a = await addSource(kit, project, { title: "Orchids" });
+    const b = await addSource(kit, project, { title: "Rivulets" });
+    const results = await saveTogether([
+      { kit, project, sourceIds: [a.source.id] },
+      { kit, project, sourceIds: [b.source.id] },
+    ], "apa");
+    expect(results.map((r) => r.content)).toEqual([expect.stringContaining("Orchids"), expect.stringContaining("Rivulets")]);
+    expect(kit.repo.getProject(project.id).name).toBe(name);
+    const events = (await auditEvents(kit, project)).filter((e) => e.action === "export.bibliography");
+    expect(events.map((e) => e.decision)).toEqual([{ result: "allow" }, { result: "allow" }]);
+    expect(await kit.repo.verifyAudit(project.id)).toMatchObject({ ok: true, anchored: true });
+
+    const dir = join(kit.lib.root, "Exports");
+    const stem = `${prefix} - bibliography - apa - modified 2026-11-10 0930`;
+    const names = [`${stem} (2).txt`, `${stem}.txt`];
+    expect.soft((await readdir(dir)).sort()).toEqual(names);
+    expect.soft(results.map((r) => r.path).sort()).toEqual(names.map((n) => join(dir, n)));
+    expect.soft(await Promise.all(results.map((r) => readFile(r.path!, "utf8")))).toEqual(results.map((r) => r.content));
+  } finally {
+    vi.restoreAllMocks();
+    await kit.close();
+  }
+});
+
 it.skipIf(!styles.bundleAvailable())("FR-963: separate repositories keep every bibliography saved through two names for one external folder", async () => {
   const kits = await Promise.all(Array.from({ length: 5 }, () => makeKit("ao-shared-dest-")));
   try {
