@@ -57,7 +57,7 @@ import { writeSmallFileAtomic } from "../fs/atomic.js";
 import { prescanXml } from "../import/zotero-rdf.js";
 import type { Library } from "../library.js";
 import { appendLibraryEvent, authorizeProcessing, type Repo } from "../repo/repo.js";
-import type { HelperBudget } from "./sandbox-input.js";
+import { HelperBudget } from "./sandbox-input.js";
 import { SandboxError, renderForConsumer, renderInSandbox, type SandboxRequest } from "./sandbox.js";
 import { repoLibrary } from "../repo/repo.js";
 import { ResourceMissingError, cslBundleDir } from "../resources.js";
@@ -419,12 +419,32 @@ function serialFor<T>(root: string, fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/** Detach slices of larger caller strings before the per-library queue holds them. */
+function reserveImport(projectId: string, xml: string, { idUri, parent, independent }: ReturnType<typeof inspect>) {
+  const budget = new HelperBudget();
+  const bytes = 2 * (projectId.length + xml.length + idUri.length + (parent?.length ?? 0));
+  try {
+    // Include promises and closures, plus temporary buffers for lossless UTF-16 copies.
+    budget.grow(4096 + bytes + bytes);
+    const copy = (s: string) => Buffer.from(s, "utf16le").toString("utf16le");
+    const info = { idUri: copy(idUri), independent, parent: parent === undefined ? undefined : copy(parent) };
+    const input = { projectId: copy(projectId), xml: copy(xml), info, budget };
+    budget.shrink(bytes);
+    return input;
+  } catch {
+    budget.release();
+    throw citationPressure();
+  }
+}
+
 /** Imports a CSL style into `<Library>/styles/`; returns its style id. See the file comment. */
 export async function addCustomStyle(repo: Repo, projectId: string, xml: string): Promise<string> {
   const info = inspect(xml);
   const base = bundledCslLoader(); // ids must stay clear of the bundled styles
   const lib = repoLibrary(repo);
+  const input = reserveImport(projectId, xml, info);
   return serialFor(lib.root, async () => {
+    const { projectId, xml, info } = input;
     const custom = await listCustomStyles(lib);
     const loader = withCustomStyles(base, custom);
     if (info.independent) {
@@ -470,5 +490,5 @@ export async function addCustomStyle(repo: Repo, projectId: string, xml: string)
     // Audited once the file exists: a failed write imported nothing.
     await appendLibraryEvent(repo, projectId, "style.add", { styleId: id, sha256: hash, bytes: Buffer.byteLength(xml, "utf8") });
     return id;
-  });
+  }).finally(() => input.budget.release());
 }
