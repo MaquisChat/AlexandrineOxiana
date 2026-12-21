@@ -12,9 +12,8 @@
  *     CSL namespace (http://purl.org/net/xbiblio/csl); no `<info><id>` or `<info><title>`; an
  *     independent style without `<citation>`; one whose macros would expand more than
  *     MAX_MACRO_EXPANSIONS calls (a memoised walk of the macro graph; self-calling macros too); one
- *     that does not render a probe citation and bibliography in the sandbox (sandbox.ts: a worker
- *     pool: warm workers, 5 s per render, a 256 MB heap cap that a process-wide memory setting
- *     replaces: 512 MB per worker in the desktop app, see sandbox.ts); a dependent style whose independent parent is not a
+ *     that does not render a probe citation and bibliography in the sandbox (see sandbox.ts for
+ *     the worker pool's limits); a dependent style whose independent parent is not a
  *     bundled or imported independent style (R88 I3).
  *   - governed: evaluated as a `store` with no identifiable data and no location
  *     (authorizeProcessing; a deny is audited and thrown as PolicyDeniedError).
@@ -163,31 +162,21 @@ export async function listCustomStyles(lib: Pick<Library, "root">): Promise<Cust
   return out;
 }
 
-const probed = new Map<string, boolean>();
+type ProbeVerdict = "usable" | "tooComplex" | "unusable";
+const probed = new Map<string, ProbeVerdict>();
 
 /**
- * probeStyle's verdict for this exact XML (true: usable), remembered by its sha256 only when it
- * is deterministic (R89): usable, too complex, or refused by citeproc itself. A timeout or heap
- * overrun depends on the machine and its load, so it is never remembered: the next listing tries
- * again.
+ * Remember only completed checks of this exact XML (R89, FR-961). A thrown error, including
+ * a processor refusal, skips this file in listCustomStyles and leaves the next listing free to retry.
  */
 async function probeCached(xml: string): Promise<boolean> {
   const key = sha256(xml);
   const hit = probed.get(key);
-  if (hit !== undefined) return hit;
-  let ok = true;
-  let remember = true;
-  try {
-    await probeStyle(xml);
-  } catch (e) {
-    ok = false;
-    remember = !(e instanceof CustomStyleError && e.message === REASONS.tooSlow);
-  }
-  if (remember) {
-    if (probed.size > 1000) probed.clear();
-    probed.set(key, ok);
-  }
-  return ok;
+  if (hit !== undefined) return hit === "usable";
+  const verdict = await probeStyle(xml);
+  if (probed.size > 1000) probed.clear();
+  probed.set(key, verdict);
+  return verdict === "usable";
 }
 
 /**
@@ -247,9 +236,9 @@ function macroRefs(el: Element): string[] {
   return out;
 }
 
-/** Static and sandboxed checks of an independent style; throws CustomStyleError. */
-async function probeStyle(xml: string): Promise<void> {
-  if (macroExpansions(xml) > MAX_MACRO_EXPANSIONS) throw new CustomStyleError(REASONS.tooComplex);
+/** Only the static macro check and a marker in successful probe output can rule a style out. */
+async function probeStyle(xml: string): Promise<ProbeVerdict> {
+  if (macroExpansions(xml) > MAX_MACRO_EXPANSIONS) return "tooComplex";
   let out: string;
   try {
     out = await renderInSandbox({
@@ -265,7 +254,7 @@ async function probeStyle(xml: string): Promise<void> {
     if (e instanceof ResourceMissingError) throw e; // a damaged installation, not the researcher's style
     throw new CustomStyleError(e instanceof SandboxError && e.reason !== "error" ? REASONS.tooSlow : REASONS.unusable);
   }
-  if (out.includes("CSL STYLE ERROR")) throw new CustomStyleError(REASONS.unusable);
+  return out.includes("CSL STYLE ERROR") ? "unusable" : "usable";
 }
 
 /** Locale XML for the sandbox: the requested tag (its primary dialect for a bare language) and en-US. */
@@ -430,7 +419,8 @@ export async function addCustomStyle(repo: Repo, projectId: string, xml: string)
     const loader = withCustomStyles(base, custom);
     if (info.independent) {
       // It must render, in the sandbox, within the limits (R88 I3).
-      await probeStyle(xml);
+      const verdict = await probeStyle(xml);
+      if (verdict !== "usable") throw new CustomStyleError(REASONS[verdict]);
     } else {
       try {
         loadStyle(info.parent!, loader);
