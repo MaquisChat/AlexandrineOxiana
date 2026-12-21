@@ -36,10 +36,10 @@ vi.mock("../helper-process.js", () => ({
   helpersStopped: () => host.stopped,
 }));
 vi.mock("./sandbox-input.js", () => ({
-  reserveInput: ({ styleXml, lang }: SandboxRequest, consumer?: HelperBudget) => {
+  reserveInput: ({ styleXml, lang, locales }: SandboxRequest, consumer?: HelperBudget) => {
     host.reserve(consumer);
     return {
-      styleXml, lang, style: {}, prepare: {}, render: {},
+      styleXml, lang, localeKey: JSON.stringify(locales), style: {}, prepare: {}, render: {},
       activate: host.activate,
       transferReply: host.transfer,
       release: () => host.release(styleXml),
@@ -117,6 +117,37 @@ it("preserves distinct XML and language keys even for lone surrogates", async ()
   expect(await run("\ud800", "\ud801")).toBe("1");
   expect(await run("\ud801", "\ud800")).toBe("2");
   expect(host.onSend.mock.calls.filter(([op]) => op === "prepare")).toHaveLength(3);
+});
+
+it("finishes the admitted render and waits for exit before timing a replacement locale's preparation", async () => {
+  configureSandbox({ startTimeoutMs: 70, renderTimeoutMs: 5 });
+  const render = (en: string) => renderInSandbox({
+    styleXml: "A", lang: "en", locales: { en }, format: "text", kind: "bibliography", items: [],
+  }).catch((e: unknown) => e);
+  const answer = hold("render");
+  const first = render("one");
+  await flush();
+  const old = children[0]!;
+  old.autoExit = false;
+  const next = render("two");
+  expect(old.kill).not.toHaveBeenCalled();
+  answer({ op: "out", body: "One" });
+  expect(await first).toBe("One");
+  expect(old.kill).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(children).toHaveLength(1);
+  expect(host.activate).toHaveBeenCalledTimes(1);
+  hold("prepare", 2);
+  old.exit();
+  await flush();
+  expect(host.onSend.mock.calls.map(([op, pid]) => [op, pid])).toEqual([
+    ["style", 1], ["prepare", 1], ["render", 1], ["style", 2], ["prepare", 2],
+  ]);
+  await vi.advanceTimersByTimeAsync(69);
+  expect(children[1]!.kill).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await next).toMatchObject(timeout("load"));
+  expect(host.release).toHaveBeenCalledTimes(2);
 });
 
 it("keeps both places counted during eviction and runs the oldest eligible waiter first", async () => {
