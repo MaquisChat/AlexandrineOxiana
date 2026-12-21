@@ -74,6 +74,8 @@ export interface ServiceOptions {
   closeGraceMs?: number;
   /** How long the orderly stop waits for the requests in flight, and for a pairing's taking back (test seam; default IN_FLIGHT_WAIT_MS). */
   inFlightWaitMs?: number;
+  /** The standalone process stops accepting helper work after the request drain or its deadline. */
+  afterRequestDrain?: () => void;
   /** Rebuilds the index when needed (test seam). */
   rebuildIndexIfNeeded?: typeof rebuildIndexIfNeeded;
   /** Test seam (a fake clock) for GET /libraries' wait at start. */
@@ -473,6 +475,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
           idleWaiters.push(r);
           setTimeout(r, inFlightWaitMs).unref?.();
         });
+        opts.afterRequestDrain?.();
         await state.shutdown();
         // A browser's port being recorded (R171) finishes its atomic write before the service exits. A pairing being taken
         // back (FR-718) is waited for no longer than a request in flight (R508 M2): a save that never lands must not hold
