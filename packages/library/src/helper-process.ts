@@ -208,6 +208,10 @@ function supervise(child: ChildProcess, pid: number): Helper {
     retire();
   }
 
+  function writeFailed() {
+    if (!draining()) fail();
+  }
+
   function deliver() {
     if (writing || !pending?.response) return;
     const { response, resolve } = pending;
@@ -244,13 +248,13 @@ function supervise(child: ChildProcess, pid: number): Helper {
         },
       };
       writing = true;
-      void writeFrame(input!, "cite", ++id, call.op, guarded).then(() => {
+      void writeFrame(input!, "cite", ++id, call.op, guarded, writeFailed).then(() => {
         writing = false;
         deliver();
         finish();
       }, () => {
         writing = false;
-        if (!draining()) fail();
+        writeFailed();
         deliver();
         finish();
       });
@@ -313,9 +317,7 @@ function supervise(child: ChildProcess, pid: number): Helper {
     finish();
   });
   for (const pipe of pipes) {
-    pipe.on("error", () => {
-      if (pipe !== input || !draining()) fail();
-    });
+    pipe.on("error", pipe === input ? writeFailed : fail);
     pipe.once("close", () => {
       pipes.delete(pipe);
       if (pipe === status && !launched) fail();

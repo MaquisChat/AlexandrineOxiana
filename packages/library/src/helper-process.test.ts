@@ -408,14 +408,16 @@ function blockLastWrite() {
 
 it.each([
   ["exit", "out"], ["exit", "end-memory"], ["close", "out"], ["close", "end-memory"],
+  ["late error", "out"], ["late error", "end-memory"],
 ] as const)("drains buffered stdout after %s with the final write blocked (%s)", async (event, op) => {
   const h = await preparedHelper();
   const late = blockLastWrite();
   const render = h.request("render", JSON_BODY).catch((e) => e);
   await turn();
   expect(late.getMockImplementation()).toBeDefined();
-  if (event === "exit") child.emit("exit", 0, null);
-  else child.stdin.destroy();
+  if (event === "close") child.stdin.destroy();
+  else child.emit("exit", 0, null);
+  if (event === "late error") late(new Error());
   await turn();
   expect(h.dead).toBe(true);
   child.stdout.write("1 cite 3 ");
@@ -430,12 +432,13 @@ it.each([
   expect(child.stdin.listenerCount("drain")).toBe(0);
 });
 
-it.each(["cancel", "error", "truncated"])("keeps %s definitive during final write cancellation", async (event) => {
+it.each(["cancel", "error", "callback", "truncated"])("keeps %s definitive during final write cancellation", async (event) => {
   const h = await preparedHelper();
-  blockLastWrite();
+  const late = blockLastWrite();
   const render = h.request("render", JSON_BODY).catch((e) => e);
   await turn();
   if (event === "error") child.stdin.emit("error", new Error());
+  if (event === "callback") late(new Error());
   child.emit("exit", 0, null);
   await turn();
   if (event === "cancel") h.kill();

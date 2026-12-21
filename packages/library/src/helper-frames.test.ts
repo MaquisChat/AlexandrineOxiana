@@ -146,4 +146,19 @@ describe("citation pipe frames", () => {
     read.destroy(new Error("private"));
     await expect(receiving).rejects.not.toThrow(/private/);
   });
+
+  it.each(["callback", "throw"])("reports a write %s before any later exit without disclosing details", async (mode) => {
+    const failed = vi.fn();
+    const pipe = Object.assign(new EventEmitter(), {
+      write: (_: unknown, done: (error?: Error) => void) => {
+        if (mode === "throw") throw new Error("private");
+        done(new Error("private"));
+        return false;
+      },
+    });
+    const sent = writeFrame(pipe as unknown as NodeJS.WritableStream, "cite", 0, "hello", undefined, failed);
+    const observed = failed.mock.calls.slice();
+    await expect(sent).rejects.not.toThrow(/private/);
+    expect(observed).toEqual([[]]);
+  });
 });
