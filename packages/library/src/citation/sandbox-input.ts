@@ -1,3 +1,4 @@
+import { createHash, type Hash } from "node:crypto";
 import { getHeapStatistics } from "node:v8";
 import { INPUT_LIMIT, OUTPUT_LIMIT, type Body } from "../helper-frames.mjs";
 import { splitRequest, validatePrepare, validateRender } from "./sandbox-schema.mjs";
@@ -55,6 +56,7 @@ export function reserveHelperBytes(bytes: number): () => void {
 export interface ReservedInput {
   readonly styleXml: string;
   readonly lang: string;
+  readonly localeKey: string;
   readonly style: Body;
   readonly prepare: Body;
   readonly render: Body;
@@ -143,19 +145,38 @@ type Data = string | number | Data[] | { [key: string]: Data };
 // A small substring can keep its entire backing string alive. Copy through
 // one bounded scratch buffer per request, preserving every UTF-16 code unit
 // even if a surrogate pair crosses a chunk boundary.
-function compact(value: string, scratch: Buffer): string {
+function compact(value: string, scratch: Buffer, hash?: Hash): string {
   const step = scratch.length / 2;
+  if (hash) {
+    scratch.writeUInt32LE(value.length);
+    hash.update(scratch.subarray(0, 4));
+  }
   let text = "";
   for (let start = 0; start < value.length; start += step) {
     const part = value.length <= step ? value : value.slice(start, start + step);
     const bytes = scratch.write(part, "utf16le");
     if (bytes !== part.length * 2) throw new Error();
+    hash?.update(scratch.subarray(0, bytes));
     text += scratch.toString("utf16le", 0, bytes);
   }
   return text;
 }
 
-function copy(value: unknown, scratch?: Buffer, root?: "locales" | "sharedItems"): Data {
+// FR-964: fingerprint every length-prefixed tag and XML value from the private
+// copy buffer. Use wire order so even a large map needs no sorted key list.
+// Reordering a direct caller's entries can therefore cost a fresh preparation.
+function copyLocales(source: Record<string, string>, scratch: Buffer) {
+  const hash = createHash("sha256");
+  const locales: Record<string, string> = Object.create(null); // Includes "__proto__".
+  for (const key in source) {
+    if (!Object.hasOwn(source, key)) continue;
+    const name = compact(key, scratch, hash);
+    locales[name] = compact(source[key]!, scratch, hash);
+  }
+  return { locales, localeKey: hash.digest("hex") };
+}
+
+function copy(value: unknown, scratch?: Buffer, root?: "sharedItems"): Data {
   if (typeof value === "string") return scratch ? compact(value, scratch) : value;
   if (typeof value === "number") return value;
   if (Array.isArray(value)) {
@@ -167,11 +188,7 @@ function copy(value: unknown, scratch?: Buffer, root?: "locales" | "sharedItems"
   const out: Record<string, Data> = {};
   for (const key in fields) {
     if (!Object.hasOwn(fields, key) || fields[key] === undefined) continue;
-    const field = copy(fields[key], root === "sharedItems" && key === "items" ? undefined : scratch);
-    const name = root === "locales" ? compact(key, scratch!) : key;
-    // A direct caller can supply any locale key, including "__proto__".
-    if (name === "__proto__") Object.defineProperty(out, name, { value: field, enumerable: true });
-    else out[name] = field;
+    out[key] = copy(fields[key], root === "sharedItems" && key === "items" ? undefined : scratch);
   }
   return out;
 }
@@ -280,6 +297,7 @@ function* xml(value: string, wide: boolean): Generator<Uint8Array> {
 interface Snapshot {
   styleXml: string;
   lang: string;
+  localeKey: string;
   prepare: Data;
   render: Data;
 }
@@ -312,6 +330,7 @@ function reservation(
   return {
     get styleXml() { return peek().styleXml; },
     get lang() { return peek().lang; },
+    get localeKey() { return peek().localeKey; },
     style: body("style", style),
     prepare: body("prepare", prepare),
     render: body("render", render),
@@ -363,9 +382,10 @@ export function reserveInput(req: SandboxRequest, consumer?: HelperBudget): Rese
   try {
     const scratch = Buffer.allocUnsafe(scratchBytes);
     const lang = compact(prepare.lang, scratch);
+    const { locales, localeKey } = copyLocales(prepare.locales, scratch);
     const data = {
-      styleXml: compact(styleXml, scratch), lang,
-      prepare: { lang, locales: copy(prepare.locales, scratch, "locales") },
+      styleXml: compact(styleXml, scratch), lang, localeKey,
+      prepare: { lang, locales },
       render: copy(render, scratch, consumer ? "sharedItems" : undefined),
     };
     budget.shrink(scratchBytes);

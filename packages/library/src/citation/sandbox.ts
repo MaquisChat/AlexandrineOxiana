@@ -66,7 +66,7 @@ interface Call {
 
 interface Slot {
   key: string;
-  langs: Set<string>;
+  localesByLang: Map<string, string>;
   helper?: Helper;
   call?: Call;
   retiring: boolean;
@@ -77,7 +77,7 @@ interface Slot {
 }
 
 // UTF-8 would give distinct lone surrogates the same key. Keep only fixed-size keys in the
-// language set and feed the hash in pieces even for direct calls with large styles or tags.
+// language map and feed the hash in pieces even for direct calls with large styles or tags.
 function keyOf(text: string): string {
   const hash = createHash("sha256");
   for (let i = 0; i < text.length; i += 32768) hash.update(text.slice(i, i + 32768), "utf16le");
@@ -158,7 +158,11 @@ class SandboxPool {
             i++;
             continue;
           }
-          if (match.helper?.dead || performance.now() >= (match.idleUntil ?? match.expires)) {
+          // A prepared engine keeps its locale lookup (including fallback data).
+          // Leave the caller queued through retirement, then prepare on a fresh child.
+          const prepared = match.localesByLang.get(call.langKey);
+          if (match.helper?.dead || performance.now() >= (match.idleUntil ?? match.expires) ||
+              (prepared !== undefined && prepared !== call.input.localeKey)) {
             this.retire(match);
             retiring++;
             i++;
@@ -177,7 +181,7 @@ class SandboxPool {
           continue;
         }
         this.queue.splice(i, 1);
-        const slot: Slot = match ?? { key: call.key, langs: new Set(), retiring: false, expires: 0 };
+        const slot: Slot = match ?? { key: call.key, localesByLang: new Map(), retiring: false, expires: 0 };
         this.slots.add(slot);
         clearTimeout(slot.idle);
         slot.call = call;
@@ -190,7 +194,7 @@ class SandboxPool {
 
   private async execute(slot: Slot, call: Call): Promise<void> {
     const { input, langKey } = call;
-    let loading = !slot.langs.has(langKey);
+    let loading = !slot.localesByLang.has(langKey);
     let deadline: number;
     const timeout = () => new SandboxError(loading ? "The citation style took too long to load." : "The citation style took too long to render.", "timeout");
     const tick = () => {
@@ -235,7 +239,7 @@ class SandboxPool {
         check();
         if (prepared.op === "refused") return this.fail(slot, call, stopped("error"));
         if (prepared.op !== "prepared") throw stopped();
-        slot.langs.add(langKey);
+        slot.localesByLang.set(langKey, input.localeKey);
         loading = false;
         arm(renderBudget());
       }
