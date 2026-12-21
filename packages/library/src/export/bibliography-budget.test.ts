@@ -105,6 +105,54 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
       ? citeSources(kit.repo, pid, sourceIds.map((sourceId) => ({ sourceId })), style, "text")
       : exportBibliography(kit.repo, pid, { sourceIds }, style, "text");
 
+    it("keeps the original source decisions if the caller edits its selection during a read", async () => {
+      const p = await makeProject(kit);
+      const a = await addSource(kit, p, { title: "A" });
+      const b = await addSource(kit, p, { title: "B" });
+      const id = await addCustomStyle(kit.repo, p.id, xml);
+      b.source.participantIds = ["participant"];
+      const sourceIds = [a.source.id, b.source.id];
+      const refs = sourceIds.map((sourceId) => ({ sourceId }));
+      const get = vi.spyOn(kit.repo, "getSource").mockImplementation(async (_, sid) => {
+        sourceIds[1] = a.source.id;
+        refs[1]!.sourceId = a.source.id;
+        return sid === a.source.id ? a : b;
+      });
+      const release = reserveHelperBytes(384 * MiB);
+      try {
+        const work = op === "cite"
+          ? citeSources(kit.repo, p.id, refs, id, "text")
+          : exportBibliography(kit.repo, p.id, { sourceIds }, id, "text");
+        await expect(work).rejects.toMatchObject({ reason: "no-list" });
+        expect(get.mock.calls).toEqual([[p.id, a.source.id], [p.id, b.source.id]]);
+      } finally {
+        release();
+      }
+    });
+
+    it("checks each distinct source once across blocks of direct API input larger than the route permits", async () => {
+      const p = await makeProject(kit);
+      const a = await addSource(kit, p, { title: "A" });
+      const b = await addSource(kit, p, { title: "B" });
+      const c = await addSource(kit, p, { title: "C" });
+      const id = await addCustomStyle(kit.repo, p.id, xml);
+      c.source.participantIds = ["participant"];
+      const ids = Array<string>(op === "cite" ? 8194 : 100_002).fill(a.source.id);
+      ids[1] = ids[4097] = b.source.id;
+      ids[ids.length - 1] = c.source.id;
+      const get = vi.spyOn(kit.repo, "getSource").mockImplementation(async (_, sid) => sid === a.source.id ? a : sid === b.source.id ? b : c);
+      const auth = vi.spyOn(repo, "authorizeProcessing");
+      const release = reserveHelperBytes(384 * MiB);
+      try {
+        await expect(run(p.id, ids, id)).rejects.toMatchObject({ reason: "no-list" });
+        expect(get.mock.calls).toEqual([[p.id, a.source.id], [p.id, b.source.id], [p.id, c.source.id]]);
+        expect(auth).toHaveBeenCalledTimes(3);
+        expect(helperUsage()).toBe(384 * MiB);
+      } finally {
+        release();
+      }
+    });
+
     it.each(["no-list", "no-code"])("preserves a later %s ahead of missing styles and render pressure", async (reason) => {
       const encrypted = reason === "no-code";
       const p = await makeProject(kit, encrypted ? PSEUDO_GOV : undefined, encrypted);
