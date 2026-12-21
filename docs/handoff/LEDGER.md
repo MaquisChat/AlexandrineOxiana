@@ -5478,3 +5478,13 @@ Next ruling R1110. Next list number FR-959.
 **Asked, awaiting decision.** My recommendations are to try 8,388,608 units only after all three helpers are verified, use 512 MiB of old space per worker subject to combined memory tests, defer added operating-system confinement and preserve current lock and close outcomes with a one-minute maximum age for warm reuse. Node 22 alone cannot enforce network or signal isolation. The age limit does not stop pending work. Changing cancellation or an export in progress needs its own scope decision. Keep the 3 Mi guard until then. The trial memory figures in the design grant no approval to reject currently supported work.
 
 Next ruling R1111. Next list number FR-962.
+
+## R1111 — The import timing failure recurred on one held branch (21 December 2026 UTC)
+
+[GitHub #597](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50714096060/job/156491089572) on `held/fr903-capture-draft-per-library` at `ad1110c6` failed the 10,000-item timing assertion in `bulk.scale.test.ts` line 122. The two check annotations from gh api show 120,756 and 129,509 ms against a strict 120,000 ms limit. The full job log request was forbidden. The count assertions precede the timing assertion. The memory assertion follows it, so neither hosted memory result is known. Later Python and browser checks did not run on that branch.
+
+**Decision.** Keep both limits and stop hosted retries after the automatic second attempt (R166, R1082). Raising the limit could hide a real slowdown. All seven held branches passed unit tests. The other six passed the scale step, as did the combined #593. I compared the complete diff against passing #595. Only four UI files differ. An independent review confirmed that the synthetic metadata and PDF test does not use the HTML cleanup change from the previous branch head. Timing variability matches prior observations under FR-941. This evidence leaves the cause on GitHub unproven.
+
+**Local comparison on the exact #597 commit.** I ran the three scale tests alone, offline, in sequence. All passed. The bulk import measured 109,023 ms and 349 MB peak RSS. The watched folder scan covered 40,200 files in 13.392 seconds. The separate synthetic Zotero check resumed a 12,000-item sync and finished in 256.284 seconds with 209 MB of live heap at the end. No product, test or workflow change.
+
+Next ruling R1112. Next list number FR-962.
