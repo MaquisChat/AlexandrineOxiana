@@ -11,13 +11,14 @@
 //    reports and some generic optional ones, in the home folder's .node_modules and
 //    .node_libraries, in a node_modules of the folder's parent and in a NODE_PATH folder (R153);
 // 4. starts it with plain `node` and the documented flags (--max-old-space-size=512), the token on
-//    standard input (R98), plus a guard preloaded with --import (in the service and every worker
-//    thread; written outside the repository): any fs call on a path in the repository, and any
+//    standard input (R98), plus a guard preloaded with --import (in the service and each of its worker
+//    threads, written outside the repository): any fs call on a path in the repository, and any
 //    module resolved from outside the copied folder (builtins aside), is refused and reported
 //    (`AO_GUARD_DENIED`), which fails the run even if the service swallowed the error. (Node's
 //    permission model would be stricter but disables fchmod, which the library's atomic writes
 //    use.) The child's environment names no path in the repository (PATH entries inside it are
-//    dropped);
+//    dropped). The guard observes the citation spawn. A second style runs with assertions inside
+//    the copied host and worker because child processes do not inherit the guard. Run offline;
 // 5. over HTTP: creates a library and a project, attaches a PDF, renders a citation with a bundled
 //    style and with an imported one (the sandbox worker and citeproc from the folder), cleans an
 //    HTML snapshot (the cleaner's worker), and searches for a word of the PDF's text;
@@ -27,11 +28,12 @@
 // 7. starts it again with NODE_PATH set to the planted folder: it must refuse to start, in plain
 //    words, and load nothing planted.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { instrument } from "./citation-smoke.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVICE = resolve(HERE, "..");
@@ -44,13 +46,14 @@ const argv = new Set(process.argv.slice(2));
  * `app` (the copied folder) is the only place modules may be resolved from (builtins aside, R153).
  * Paths are compared after path.resolve and, where they exist, realpath (review M3).
  */
-function guardSource(repo, app) {
+function guardSource(repo, app, launches) {
   return `// Test-only guard of the Task 37a smoke run.
 import fs from "node:fs";
 import path from "node:path";
 import Module, { register } from "node:module";
 import { fileURLToPath } from "node:url";
 import { isMainThread } from "node:worker_threads";
+import { observeCitations } from "./citation-smoke.mjs";
 
 const REPO = ${JSON.stringify(repo)};
 const APP = ${JSON.stringify(app)};
@@ -97,6 +100,7 @@ for (const name of Object.keys(fs.promises)) {
     return f.apply(this, args);
   };
 }
+if (isMainThread) observeCitations(APP, ${JSON.stringify(launches)});
 Module.syncBuiltinESMExports();
 const resolveFilename = Module._resolveFilename;
 Module._resolveFilename = function (...args) {
@@ -151,6 +155,16 @@ function step(msg) {
 }
 function check(cond, msg) {
   if (!cond) throw new Error(msg);
+}
+
+async function waitForExit(exit, ms) {
+  let timer;
+  const timeout = new Promise((done) => { timer = setTimeout(() => done({ timeout: true }), ms); });
+  try {
+    return await Promise.race([exit, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** How the token reaches the service: one line on standard input, never the environment (R98). */
@@ -288,18 +302,30 @@ async function main() {
       HOME: join(tmp, "home"),
       TMPDIR: join(tmp, "tmp"),
       LANG: "C.UTF-8",
+      TZ: "UTC",
+      LC_SMOKE_PRIVATE: "do-not-forward",
       AO_CONFIG_DIR: join(tmp, "config"),
       AO_SERVICE_PORT: "0",
       AO_NO_WORKER: "1",
     };
     const { env, stdin } = passToken(baseEnv, token);
     const guard = join(tmp, "guard", "guard.mjs");
+    const launches = join(tmp, "citation-pids");
+    writeFileSync(launches, "");
     mkdirSync(dirname(guard));
-    writeFileSync(guard, guardSource(REPO, app));
+    cpSync(join(HERE, "citation-smoke.mjs"), join(dirname(guard), "citation-smoke.mjs"));
+    writeFileSync(guard, guardSource(REPO, app, launches));
     const flags = ["--max-old-space-size=512"]; // the documented start (START.txt, ADR 0013)
     step(`starting: node ${flags.join(" ")} service.mjs (token on standard input; with the guard)`);
     const started = Date.now();
-    child = spawn(process.execPath, [...(argv.has("--no-guard") ? [] : ["--import", pathToFileURL(guard).href]), ...flags, "service.mjs"], { cwd: app, env, stdio: ["pipe", "pipe", "pipe"] });
+    const stdio = ["pipe", "pipe", "pipe"];
+    if (process.platform === "linux" || process.platform === "darwin") {
+      // Harmless inherited descriptors the citation launcher must close. Node
+      // skips holes in a sparse stdio array, so specify every index.
+      stdio.push(...Array(143).fill("ignore"));
+      stdio[142] = stdio[145] = 1;
+    }
+    child = spawn(process.execPath, [...(argv.has("--no-guard") ? [] : ["--import", pathToFileURL(guard).href]), ...flags, "service.mjs"], { cwd: app, env, stdio });
     if (stdin !== null) child.stdin.write(stdin);
     let logs = "";
     const denied = [];
@@ -331,13 +357,19 @@ async function main() {
     });
     step(`ready on port ${port} after ${Date.now() - started} ms`);
 
-    const call = async (method, path, body) => {
+    const call = async (method, path, body, missing) => {
       const res = await fetch(`http://127.0.0.1:${port}${path}`, {
         method,
         headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
       const text = await res.text();
+      if (missing) {
+        const message = `The library service cannot start part of its work: ${missing} is missing from the installation. Reinstall the app.`;
+        const failure = JSON.parse(text).error;
+        check(res.status === 503 && failure?.code === "UNAVAILABLE" && failure.message === message, `unexpected reply for missing ${missing}`);
+        return;
+      }
       if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${text.slice(0, 1000)}\n${logs.slice(-4000)}`);
       return text ? JSON.parse(text) : {};
     };
@@ -378,10 +410,50 @@ async function main() {
     const apa = await call("POST", "/cite", { projectId: project.id, refs: [{ sourceId }], style: "apa", format: "text" });
     check(/Quillfeather/.test(apa.text ?? ""), `the APA citation does not name the author: ${JSON.stringify(apa)}`);
     step(`citation (bundled style): ${apa.text}`);
+    // Exercise cold starts before a matching warm helper can be reused. A
+    // planted citeproc in the parent directory must not repair a missing one.
+    const sandbox = "the citation style sandbox";
+    const resources = [
+      ["workers/helper-host.mjs", sandbox],
+      ["workers/citation-sandbox-worker.mjs", sandbox],
+      ["node_modules/citeproc", "the citation processor (citeproc)"],
+    ];
+    if (process.platform === "linux" || process.platform === "darwin") resources.push(["ao-job-launcher", sandbox]);
+    for (const [name, what] of resources) {
+      const file = join(app, name);
+      const held = join(tmp, "held");
+      renameSync(file, held);
+      try {
+        await call("POST", "/styles", { projectId: project.id, xml: CUSTOM_STYLE }, what);
+      } finally {
+        renameSync(held, file);
+      }
+    }
+    step("missing citation resources refused before import");
     const { id: styleId } = await call("POST", "/styles", { projectId: project.id, xml: CUSTOM_STYLE });
     const custom = await call("POST", "/cite", { projectId: project.id, refs: [{ sourceId }], style: styleId, format: "text" });
     check(/^\[\[.*Quillfeather.*\]\]$/.test(custom.text ?? ""), `the imported style did not render: ${JSON.stringify(custom)}`);
     step(`citation (imported style, sandboxed): ${custom.text}`);
+    if (!argv.has("--no-guard")) {
+      const pids = () => readFileSync(launches, "utf8").split("\n").filter(Boolean).map(Number);
+      const initial = pids();
+      const [first] = initial;
+      check(initial.length === 1 && first > 0, "expected one warm citation helper for import and render");
+      if (process.platform === "linux") {
+        const limits = readFileSync(`/proc/${first}/limits`, "utf8");
+        check(/^Max core file size\s+0\s+0\s+bytes/m.test(limits), "citation helper permits core dumps");
+      }
+      const restore = instrument(app, child.pid);
+      try {
+        const xml = CUSTOM_STYLE.replace("smoke-test-style", "smoke-second-style");
+        const { id } = await call("POST", "/styles", { projectId: project.id, xml });
+        const after = pids();
+        check(id && id !== styleId && after.length === 2 && after[1] > 0 && after[1] !== first, "no fresh citation helper for the second style");
+      } finally {
+        restore();
+      }
+      step("checked citation launch, host and worker permissions");
+    }
 
     const page = `<!doctype html><html><head><title>Smoke page</title><script>alert(1)</script></head><body><p onclick="alert(2)">Snapshotword</p><img src="https://example.org/x.png" onerror="alert(3)"></body></html>`;
     const captured = await call("POST", "/capture/browser", { projectId: project.id, url: "https://example.org/smoke-page", html: page });
@@ -443,7 +515,7 @@ async function main() {
     }
 
     child.kill("SIGTERM");
-    const exit = await Promise.race([exited, new Promise((r) => setTimeout(() => r({ timeout: true }), 100_000))]);
+    const exit = await waitForExit(exited, 100_000);
     check(!exit.timeout, "the service did not stop within 100 s of SIGTERM");
     check(exit.code === 0, `the service exited with ${exit.code ?? exit.signal}\n${logs.slice(-4000)}`);
     child = undefined;
@@ -468,7 +540,7 @@ async function main() {
     let refusal = "";
     withPath.stderr.on("data", (d) => (refusal += d));
     withPath.stdout.on("data", (d) => (refusal += d));
-    const refused = await Promise.race([new Promise((r) => withPath.once("exit", (code) => r({ code }))), new Promise((r) => setTimeout(() => r({ timeout: true }), 30_000))]);
+    const refused = await waitForExit(new Promise((r) => withPath.once("exit", (code) => r({ code }))), 30_000);
     if (refused.timeout) withPath.kill("SIGKILL");
     check(refused.code === 1 && /The library service will not start: NODE_PATH is set/.test(refusal), `with NODE_PATH set the service did not refuse to start (${refused.code ?? "timeout"}): ${refusal.slice(-1000)}`);
     check(!/AO_SERVICE_READY/.test(refusal), "with NODE_PATH set the service started");
