@@ -1,0 +1,197 @@
+import { isUtf8 } from "node:buffer";
+import { setImmediate as yieldTurn } from "node:timers/promises";
+
+// Trial budgets for citations. The caller checks the combined style + prepare + render size.
+export const INPUT_LIMIT = 32 * 1024 * 1024;
+export const OUTPUT_LIMIT = 16 * 1024 * 1024;
+
+const terminal = new Set(["end-error", "end-exit", "end-memory", "end-host"]);
+const line = /^1 cite (0|[1-9][0-9]*) ([a-z-]+) (none|l1|u16|json) (0|[1-9][0-9]*)$/u;
+
+function valid(kind, id, op, encoding, length) {
+  if (kind !== "cite" || !Number.isInteger(id) || id < 0 || id > 0xffffffff) return false;
+  if (!Number.isInteger(length) || length < 0 || length > INPUT_LIMIT) return false;
+  const empty = encoding === "none" && length === 0;
+  if (terminal.has(op)) return empty;
+  if (op === "hello") return id === 0 && empty;
+  if (!id) return false;
+  switch (op) {
+    case "ready":
+    case "prepared":
+    case "refused":
+      return empty;
+    case "prepare":
+    case "render":
+      return encoding === "json" && length > 0;
+    case "style":
+    case "out":
+      if (op === "out" && length > OUTPUT_LIMIT) return false;
+      return encoding === "l1" || (encoding === "u16" && length > 0 && length % 2 === 0);
+    default:
+      return false;
+  }
+}
+
+function decode(encoding, bytes) {
+  if (encoding === "l1") return bytes.toString("latin1");
+  if (encoding === "u16") {
+    const value = bytes.toString("utf16le");
+    if (!/[^\x00-\xff]/u.test(value)) throw new Error();
+    return value;
+  }
+  if (!isUtf8(bytes)) throw new Error();
+  return bytes.toString("utf8");
+}
+
+// A failed write can report both a callback error and a later stream error.
+// Leave one stateless sink on each of these private pipes through close.
+const watched = new WeakSet();
+function watch(stream) {
+  if (!watched.has(stream)) {
+    stream.on("error", () => {});
+    watched.add(stream);
+  }
+}
+
+export function readFrames(stream, kind, accept, onFrame) {
+  return new Promise((resolve, reject) => {
+    const header = Buffer.allocUnsafe(128);
+    let used = 0;
+    let pending;
+    let ended = false;
+
+    function finish(ok) {
+      stream.off("data", data);
+      stream.off("error", fail);
+      stream.off("close", fail);
+      stream.off("end", eof);
+      pending = undefined;
+      if (ok) resolve();
+      else reject(new Error());
+    }
+    const fail = () => finish(false);
+    const eof = () => finish(!used && !pending);
+
+    function data(chunk) {
+      try {
+        if (!(chunk instanceof Uint8Array)) throw new Error();
+        let offset = 0;
+        while (offset < chunk.length) {
+          if (ended) throw new Error();
+          if (!pending) {
+            const b = chunk[offset++];
+            if (b !== 10) {
+              if (used === header.length - 1) throw new Error();
+              header[used++] = b;
+              continue;
+            }
+            // ASCII decoding would mask the high bits of malformed headers.
+            const fields = line.exec(header.toString("latin1", 0, used));
+            if (!fields) throw new Error();
+            used = 0;
+            const [, , op, encoding] = fields;
+            const id = Number(fields[1]);
+            const n = Number(fields[4]);
+            if (!valid(kind, id, op, encoding, n) || !accept(id, op, n)) throw new Error();
+            if (encoding === "none") {
+              ended = terminal.has(op);
+              onFrame({ id, op });
+              continue;
+            }
+            pending = { id, op, encoding, bytes: Buffer.allocUnsafe(n), offset: 0 };
+          }
+          const { id, op, encoding, bytes } = pending;
+          const count = Math.min(chunk.length - offset, bytes.length - pending.offset);
+          bytes.set(chunk.subarray(offset, offset + count), pending.offset);
+          pending.offset += count;
+          offset += count;
+          if (pending.offset === bytes.length) {
+            pending = undefined;
+            onFrame({ id, op, body: decode(encoding, bytes) });
+          }
+        }
+      } catch {
+        fail();
+      }
+    }
+
+    watch(stream);
+    stream.on("error", fail);
+    stream.on("close", fail);
+    stream.on("end", eof);
+    stream.on("data", data);
+    if (stream.destroyed) fail();
+  });
+}
+
+// The caller owns serialization. On any failure discard the pipe, since a partial
+// frame may already have escaped. Never pull a new chunk until the last was consumed.
+export async function writeFrame(stream, kind, id, op, body) {
+  let cancel;
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    cancel?.();
+  };
+
+  async function send(bytes) {
+    if (stopped || stream.destroyed || stream.writableEnded) throw new Error();
+    let drained = false;
+    let complete = false;
+    let advance;
+    const onDrain = () => {
+      drained = true;
+      if (complete) advance();
+    };
+    try {
+      await new Promise((resolve, reject) => {
+        advance = resolve;
+        cancel = reject;
+        stream.on("drain", onDrain);
+        const ok = stream.write(bytes, (err) => {
+          if (err) reject();
+          else {
+            complete = true;
+            if (drained) resolve();
+          }
+        });
+        if (ok) onDrain();
+      });
+      if (stopped) throw new Error();
+    } finally {
+      cancel = undefined;
+      stream.off("drain", onDrain);
+    }
+  }
+
+  try {
+    const encoding = body === undefined ? "none" : body.encoding;
+    const length = body === undefined ? 0 : body.length;
+    if (!valid(kind, id, op, encoding, length) || (body && encoding === "none")) throw new Error();
+    watch(stream);
+    stream.on("error", stop);
+    stream.on("close", stop);
+    stream.on("finish", stop);
+    await send(Buffer.from(`1 ${kind} ${id} ${op} ${encoding} ${length}\n`));
+    if (body === undefined) return;
+    let total = 0;
+    let count = 0;
+    for (const chunk of body.chunks()) {
+      if (!(chunk instanceof Uint8Array) || !chunk.length || chunk.length > 65536) throw new Error();
+      total += chunk.length;
+      if (total > length) throw new Error();
+      await send(chunk);
+      if (++count % 16 === 0 && total < length) {
+        await yieldTurn();
+        if (stopped) throw new Error();
+      }
+    }
+    if (total !== length) throw new Error();
+  } catch {
+    throw new Error();
+  } finally {
+    stream.off("error", stop);
+    stream.off("close", stop);
+    stream.off("finish", stop);
+  }
+}
