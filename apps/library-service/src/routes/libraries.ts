@@ -37,6 +37,7 @@ import { MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, moveNotFinish
 import { ApiError, badRequest, errorBody, errorLogFields, toApiError } from "../errors.js";
 import { isDesktopShell } from "../auth.js";
 import { sseFrame } from "../events.js";
+import { bibliographiesFor } from "../state.js";
 import { cheapLocationEnv } from "./watched-folders.js";
 import { ndjsonWriter, sseWriter } from "../streams.js";
 import { bodyAs, bodyOf, optStr, queryOf, str, strArray, type Ctx } from "./util.js";
@@ -334,8 +335,9 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     state.moving = true;
     state.planningMove = true;
     try {
-      // Changes already being made finish first (this request is one of the in-flight ones, R106 I1).
-      for (let waited = 0; state.inFlightMutating() > 1; waited += 25) {
+      // R106 I1. The move's own client can disconnect, leaving a connected export as the only counted request.
+      const bibliographies = bibliographiesFor(s);
+      for (let waited = 0; state.inFlightMutating() > 1 || bibliographies.connected > 0; waited += 25) {
         if (waited >= 60_000) throw new ApiError(409, "CONFLICT", "Some changes are still being made. Try the move again in a moment.");
         await new Promise((r) => setTimeout(r, 25));
       }
@@ -360,7 +362,22 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
         reply.raw.end();
         return;
       }
-      await ctx.afterMovePlan?.();
+      // FR-962. Stop new bibliography turns at acceptance, before yielding. Quiesce drains
+      // a turn already running. An earlier move can still be reporting its own rollback
+      // and clear the global flags, so only the last rollback may reopen this session.
+      bibliographies.acceptedMoves++;
+      bibliographies.writes.abort();
+      const resumeBibliographies = () => {
+        if (--bibliographies.acceptedMoves === 0 && state.session === s && !isClosed(s.lib)) {
+          bibliographies.writes = new AbortController();
+        }
+      };
+      try {
+        await ctx.afterMovePlan?.();
+      } catch (err) {
+        resumeBibliographies();
+        throw err;
+      }
       // R513 M1: accepted — from here no background work starts until the move ends (nothing was skipped before).
       state.planningMove = false;
       let paused: Awaited<ReturnType<typeof state.quiesce>>;
@@ -369,6 +386,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       } catch (err) {
         // Refused before anything was copied: a transcription the move stopped (FR-385) runs again
         // now, in the library still open, rather than at its next open.
+        resumeBibliographies();
         state.moving = false;
         state.resumeStoppedTranscriptions(s);
         throw err;
@@ -409,6 +427,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
           return;
         }
         // Not moved: the old library carries on as before.
+        resumeBibliographies();
         state.moving = false;
         if (state.session === s) {
           state.activate(s);

@@ -208,6 +208,12 @@ function notFinishedKind(err: unknown): MoveNotFinishedKind {
 }
 const exists = (p: string) => access(p).then(() => true, () => false);
 
+/** FR-962. Pending exports keep their original signal even if a failed move
+ * allows fresh requests. Shutdown's request grace precedes session removal. */
+export function bibliographiesFor(s: Session) {
+  return s.bibliographies ??= { connected: 0, acceptedMoves: 0, writes: new AbortController() };
+}
+
 export interface Session {
   lib: Library;
   repo: Repo;
@@ -222,6 +228,7 @@ export interface Session {
    * turn is then cancelled; with it the lookup client is stopped (`beginClosing`).
    */
   closing: AbortController;
+  bibliographies?: { connected: number; acceptedMoves: number; writes: AbortController };
   bulk: BulkImport | undefined;
   watches: Map<string, FolderWatch[]>;
   /** Batches started (or resumed) by this service, by id. */
@@ -1105,6 +1112,7 @@ export class ServiceState {
       this.openingNotes.delete(lib);
       s.sessionWarnings = [...(s.sessionWarnings ?? []), note];
     }
+    this.session?.bibliographies?.writes.abort();
     this.session = s;
     this.notFound = undefined;
     // FR-786 (I1): from here only this library's folder speaks; a frame that said another's was silent is taken back.
@@ -1780,6 +1788,7 @@ export class ServiceState {
       return;
     }
     this.session = undefined;
+    s.bibliographies?.writes.abort();
     this.cachedProjectWarnings = {};
     // FR-795 (R759): a closed state never says the folder is gone; said at once, if it was.
     this.publishLibraryFolder();
