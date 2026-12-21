@@ -368,11 +368,16 @@ function document(body: string, format: CitationFormat, notes: string[], consume
 // still agree if one stat fails. A failed publication must let the next writer proceed.
 const publishing = new Map<string, Promise<string>>();
 
-async function publishIn(dir: string, write: () => Promise<string>): Promise<string> {
-  const [real, id] = await Promise.all([realOrNearest(dir), folderId(dir)]);
+async function publishIn(dir: string, write: (sameFolder: () => Promise<boolean>) => Promise<string>): Promise<string> {
+  const destination = () => Promise.all([realOrNearest(dir), folderId(dir)]);
+  const [real, id] = await destination();
+  const sameFolder = async () => {
+    const [currentReal, currentId] = await destination();
+    return real === currentReal && id?.dev === currentId?.dev && id?.ino === currentId?.ino;
+  };
   const keys = [foldName(real)];
   if (id) keys.push(`${id.dev}:${id.ino}`);
-  const next = Promise.allSettled(keys.map((key) => publishing.get(key))).then(write);
+  const next = Promise.allSettled(keys.map((key) => publishing.get(key))).then(() => write(sameFolder));
   for (const key of keys) publishing.set(key, next);
   try {
     return await next;
@@ -445,15 +450,24 @@ export async function exportBibliography(
     const path = await saveBibliography(repo, projectId, details, async (clock, tz) => {
       await checkDestination();
       await fsp.mkdir(dir, { recursive: true });
-      return publishIn(dir, async () => {
-        await checkDestination();
+      return publishIn(dir, async (sameFolder) => {
+        // A link can change while waiting, listing names or opening the temporary file.
+        // This turn only owns the original folder. Keep the first open error on retry.
+        const recheck = async (failure?: unknown) => {
+          await checkDestination();
+          if (!await sameFolder()) {
+            throw failure ?? Object.assign(new Error("That file or folder cannot be written to."), { code: "EPERM" });
+          }
+        };
+        await recheck();
         const taken = await namesIn(dir);
         // Node replaces lone surrogates with U+FFFD in paths. Compare and publish that same name.
         const stem = `${project.name} - bibliography - ${styleId}`;
         const dated = toUSVString(datedFileName(stem, clock(), EXT[format], tz));
         const name = withCollisionSuffix(dated, (n) => taken.has(foldName(n)));
         const file = join(dir, name);
-        const write = async (path: string) => {
+        const write = async (path: string, failure?: unknown) => {
+          await recheck(failure);
           await writeFileAtomic(path, content, { mode: 0o600 });
           return path;
         };
@@ -468,9 +482,9 @@ export async function exportBibliography(
           if (!isTempNameOf(e.path, file) && !isTempNameOf(e.path, toUSVString(file))) throw error;
           const maxBytes = 255 - Buffer.byteLength(e.path.slice(file.length));
           if (Buffer.byteLength(name) <= maxBytes) throw error;
-          await checkDestination();
+          await recheck(error);
           const shorter = shorterBibliographyName(stem, dated, await namesIn(dir), maxBytes);
-          return write(join(dir, shorter));
+          return write(join(dir, shorter), error);
         }
       });
     });
