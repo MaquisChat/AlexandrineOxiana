@@ -17,7 +17,7 @@ export interface Body {
 export function readFrames(
   stream: NodeJS.ReadableStream,
   kind: "cite",
-  accept: (id: number, op: string, n: number) => boolean,
+  accept: (id: number, op: string, n: number, encoding: Body["encoding"] | "none") => boolean,
   onFrame: (frame: Frame) => void,
 ): Promise<void>;
 

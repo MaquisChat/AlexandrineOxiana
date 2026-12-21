@@ -92,7 +92,7 @@ export function readFrames(stream, kind, accept, onFrame) {
             const [, , op, encoding] = fields;
             const id = Number(fields[1]);
             const n = Number(fields[4]);
-            if (!valid(kind, id, op, encoding, n) || !accept(id, op, n)) throw new Error();
+            if (!valid(kind, id, op, encoding, n) || !accept(id, op, n, encoding)) throw new Error();
             if (encoding === "none") {
               ended = terminal.has(op);
               onFrame({ id, op });
