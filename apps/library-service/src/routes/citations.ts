@@ -44,7 +44,7 @@ function responseLifetime({ raw }: FastifyReply) {
 
 /**
  * Fastify retains the original parsed JSON, including duplicate IDs and unused fields.
- * Walk iteratively. The 1 MiB body limit bounds the stack to at most one reference per
+ * Walk iteratively. Each route's body limit bounds the stack to at most one reference per
  * JSON container, with no stack entries for strings, primitive values or array indices.
  * The validated refs and anchors add containers but share the request's strings.
  */
@@ -86,10 +86,17 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
     return { styles: await listStyles({ root }, q) };
   });
 
-  app.post("/styles", { bodyLimit: 2 * CUSTOM_STYLE_MAX_BYTES + 64 * 1024 }, async (req) => {
+  app.post("/styles", { bodyLimit: 2 * CUSTOM_STYLE_MAX_BYTES + 64 * 1024 }, async (req, reply) => {
     const s = state.requireWritable();
     const b = bodyOf(req);
-    return { id: await addCustomStyle(s.repo, project(ctx, b), str(b, "xml", 2 * CUSTOM_STYLE_MAX_BYTES)) };
+    const projectId = project(ctx, b);
+    const xml = str(b, "xml", 2 * CUSTOM_STYLE_MAX_BYTES);
+    const response = responseLifetime(reply);
+    const id = await addCustomStyle(s.repo, projectId, xml, {
+      responseDone: response.responseDone, requestBytes: requestBytes(b),
+    });
+    if (response.closed()) return;
+    return { id };
   });
 
   app.post("/cite", async (req, reply) => {
