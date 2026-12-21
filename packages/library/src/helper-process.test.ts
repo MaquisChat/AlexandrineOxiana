@@ -447,6 +447,20 @@ it.each(["cancel", "error", "truncated"])("keeps %s definitive during final writ
 
 const request = { styleXml: "demo", locales: {}, lang: "en", kind: "bibliography", format: "text" } as const;
 
+it("keeps service admission closed across explicit pool shutdown", async () => {
+  // Isolate the irreversible service stop from other tests in this file.
+  vi.resetModules();
+  const processLayer = await import("./helper-process.js");
+  const pool = await import("./citation/sandbox.js");
+  expect(processLayer.helpersStopped()).toBe(false);
+  processLayer.stopHelperAdmissions();
+  await pool.shutdownSandbox();
+  expect(processLayer.helpersStopped()).toBe(true);
+  expect(() => processLayer.startHelper(512)).toThrow(processLayer.HelperError);
+  await expect(pool.renderInSandbox({ ...request, items: [] })).rejects.toMatchObject({ reason: "resources" });
+  expect(spawn).not.toHaveBeenCalled();
+});
+
 async function readyToRender(c: Child) {
   await c.launch();
   c.stdout.write(READY);

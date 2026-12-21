@@ -77,10 +77,15 @@ export function helpersStopped(): boolean {
   return stopped;
 }
 
+/** Service shutdown is permanent. An explicit pool shutdown alone may reopen. */
+export function stopHelperAdmissions(): void {
+  stopped = true;
+}
+
 // endService runs exit listeners synchronously on the forced path too. Do not rely
 // on another tick, an awaited pool shutdown, or a previous attempt having succeeded.
 process.once("exit", () => {
-  stopped = true;
+  stopHelperAdmissions();
   for (const kill of live) kill();
 });
 
