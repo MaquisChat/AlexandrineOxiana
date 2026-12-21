@@ -10,19 +10,20 @@ import { INPUT_LIMIT, readFrames, writeFrame, type Frame } from "./helper-frames
 import { sourceResolver } from "./resources.js";
 
 const host = fileURLToPath(new URL("./helper-host.mjs", import.meta.url));
+const orderedHost = fileURLToPath(new URL("../tests/helper-host/ordered-host.mjs", import.meta.url));
 const fixture = fileURLToPath(new URL("../tests/helper-host/worker.mjs", import.meta.url));
 const source = sourceResolver();
 const anchor = source.citeprocRequireFrom();
 const locale = join(source.cslBundleDir(), "locales", "locales-en-US.xml");
 
-function launch({ real = false, parent = process.pid, partial = false, heap = 128 } = {}) {
+function launch({ real = false, parent = process.pid, partial = false, heap = 128, order = "" } = {}) {
   const workerPath = real ? fileURLToPath(source.sandboxWorkerUrl()) : fixture;
   const reads = [dirname(host), dirname(workerPath)];
   if (real) reads.push(dirname(anchor), realpathSync(join(dirname(anchor), "node_modules", "citeproc")));
   const child = spawn(process.execPath, [
     "--permission", ...reads.map((p) => "--allow-fs-read=" + p), "--allow-worker",
     "--disable-warning=SecurityWarning", "--disallow-code-generation-from-strings",
-    host, "cite", workerPath, String(heap), anchor,
+    ...(order ? [orderedHost, order] : [host]), "cite", workerPath, String(heap), anchor,
   ], {
     cwd: dirname(host), windowsHide: true,
     env: { AO_HELPER_PARENT: String(parent), NODE_V8_COVERAGE: undefined, SYSTEMROOT: process.env.SYSTEMROOT },
@@ -209,6 +210,31 @@ describe("citation helper host", () => {
       expect(await h.next()).toBeUndefined();
     },
   );
+
+  it.each([
+    ["error-first", "end-error"], ["answer-first", "end-error"],
+    ["memory-first", "end-memory"], ["error-before-next", "end-error"],
+  ])("drains the posted answer and ends once in controlled order (%s)", async (order, op) => {
+    const h = launch({ order });
+    await h.prepare("echo");
+    await h.send(3, "render", render);
+    const answer = await h.next();
+    expect(answer?.op).toBe("out");
+    expect(answer).toEqual({ id: 3, op: "out", body: "中".repeat(150000) });
+    if (order === "error-before-next") {
+      h.child.stdin.write("1 cite 4 render json " + Buffer.byteLength(renderBody) + "\n" + renderBody);
+    }
+    expect(await h.next()).toEqual({ id: 3, op });
+    expect(await h.next()).toBeUndefined();
+  });
+
+  it("keeps the memory classification when exit drains no answer", async () => {
+    const h = launch({ order: "memory-only" });
+    await h.prepare("echo");
+    await h.send(3, "render", render);
+    expect(await h.next()).toEqual({ id: 3, op: "end-memory" });
+    expect(await h.next()).toBeUndefined();
+  });
 
   it("exits at stdin EOF even with a large reply blocked", async () => {
     const h = launch({ partial: true });

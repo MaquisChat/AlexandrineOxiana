@@ -26,6 +26,7 @@ let worker;
 let id = 0;
 let busy = true;
 let closing = false;
+let workerError;
 let pending;
 let styleBytes = 0;
 let prepareBytes = 0;
@@ -50,11 +51,11 @@ const failed = () => end("end-host");
 
 function beginHeader() {
   // A request begun while busy cannot become valid by delaying its newline.
-  if (closing || busy) throw new Error();
+  if (closing || workerError || busy) throw new Error();
 }
 
 function accept(next, op, n) {
-  if (closing || busy || next !== id + 1) return false;
+  if (closing || workerError || busy || next !== id + 1) return false;
   if (!worker) {
     if (op !== "style") return false;
     styleBytes = n;
@@ -92,7 +93,7 @@ function answer(message) {
 }
 
 function request({ op, body }) {
-  if (closing) return;
+  if (closing || workerError) return;
   if (op === "style") {
     worker = new Worker(workerPath, {
       workerData: { styleXml: body, citeprocFrom },
@@ -108,8 +109,12 @@ function request({ op, body }) {
     worker.stderr.on("error", failed).resume();
     worker.on("message", answer);
     worker.on("messageerror", failed);
-    worker.on("error", (e) => end(e?.code === "ERR_WORKER_OUT_OF_MEMORY" ? "end-memory" : "end-error"));
-    worker.on("exit", () => end("end-exit"));
+    // An error can overtake an already posted message. Stop taking requests
+    // now, but Node delivers all posted messages before the Worker's exit.
+    worker.on("error", (e) => {
+      workerError ??= e?.code === "ERR_WORKER_OUT_OF_MEMORY" ? "end-memory" : "end-error";
+    });
+    worker.on("exit", () => end(workerError ?? "end-exit"));
     reply("ready");
     return;
   }
@@ -125,5 +130,8 @@ function request({ op, body }) {
   worker.postMessage({ id, type: op, ...data });
 }
 
-void readFrames(process.stdin, kind, accept, request, beginHeader).then(stop, failed);
+void readFrames(process.stdin, kind, accept, request, beginHeader).then(stop, () => {
+  // Rejecting further input must not interrupt the pending answer or replace the worker error.
+  if (!workerError) failed();
+});
 reply("hello");
