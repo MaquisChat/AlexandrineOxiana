@@ -14,14 +14,14 @@ const source = sourceResolver();
 const anchor = source.citeprocRequireFrom();
 const locale = join(source.cslBundleDir(), "locales", "locales-en-US.xml");
 
-function launch({ real = false, parent = process.pid, partial = false } = {}) {
+function launch({ real = false, parent = process.pid, partial = false, heap = 128 } = {}) {
   const workerPath = real ? fileURLToPath(source.sandboxWorkerUrl()) : fixture;
   const reads = [dirname(host), dirname(workerPath)];
   if (real) reads.push(dirname(anchor), realpathSync(join(dirname(anchor), "node_modules", "citeproc")));
   const child = spawn(process.execPath, [
     "--permission", ...reads.map((p) => "--allow-fs-read=" + p), "--allow-worker",
     "--disable-warning=SecurityWarning", "--disallow-code-generation-from-strings",
-    host, "cite", workerPath, "128", anchor,
+    host, "cite", workerPath, String(heap), anchor,
   ], {
     cwd: dirname(host), windowsHide: true,
     env: { AO_HELPER_PARENT: String(parent), NODE_V8_COVERAGE: undefined, SYSTEMROOT: process.env.SYSTEMROOT },
@@ -71,6 +71,17 @@ describe("citation helper host", () => {
   it("checks the parent before hello", async () => {
     const h = launch({ parent: process.pid + 1 });
     expect(await h.next()).toBeUndefined();
+  });
+
+  it("preserves an explicit fractional heap and the quarter-heap young-generation rule", async () => {
+    const h = launch({ heap: 117.5 });
+    await h.prepare("limits");
+    await h.send(3, "render", render);
+    const result = await h.next();
+    expect(result?.op).toBe("out");
+    expect(JSON.parse(result!.body!)).toMatchObject({
+      maxOldGenerationSizeMb: 117.5, maxYoungGenerationSizeMb: 29, stackSizeMb: 4,
+    });
   });
 
   it("rejects a request before style without waiting for its body", async () => {

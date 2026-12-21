@@ -1,5 +1,5 @@
 // Synthetic worker for the host's inner message boundary only.
-import { parentPort, workerData } from "node:worker_threads";
+import { parentPort, resourceLimits, workerData } from "node:worker_threads";
 
 const send = (reply) => parentPort.postMessage(reply);
 parentPort.on("message", ({ id, type, items }) => {
@@ -8,6 +8,8 @@ parentPort.on("message", ({ id, type, items }) => {
     return;
   }
   switch (workerData.styleXml) {
+    case "limits":
+      return send({ id, op: "out", out: JSON.stringify(resourceLimits) });
     case "missing":
       return send({ id, op: "out" });
     case "extra":
