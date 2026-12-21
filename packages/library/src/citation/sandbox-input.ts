@@ -164,14 +164,46 @@ function* quoted(s: string): Generator<string> {
   yield '"';
 }
 
+// Use the native encoder for bounded runs of short array entries. An upper
+// bound avoids scanning long strings twice. Allow six bytes per UTF-16 unit,
+// punctuation, and more than the longest finite JS number representation.
+function remaining(value: Data, room: number): number {
+  if (typeof value === "string") return room - 2 - value.length * 6;
+  if (typeof value === "number") return room - 26;
+  room -= 2;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length && room > 0; i++) room = remaining(value[i]!, room - 1);
+  } else {
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      room = remaining(value[key]!, room - 4 - key.length * 6);
+      if (room <= 0) break;
+    }
+  }
+  return room;
+}
+
 function* tokens(value: Data): Generator<string> {
   if (typeof value === "string") yield* quoted(value);
   else if (typeof value === "number") yield String(value);
   else if (Array.isArray(value)) {
     yield "[";
-    for (let i = 0; i < value.length; i++) {
+    for (let i = 0; i < value.length;) {
       if (i) yield ",";
-      yield* tokens(value[i]!);
+      let end = i;
+      let room = CHUNK - 2;
+      while (end < value.length) {
+        room = remaining(value[end]!, room - 1);
+        if (room <= 0) break;
+        end++;
+      }
+      if (end === i) {
+        yield* tokens(value[i]!); // A large entry streams in smaller pieces.
+        i++;
+      } else {
+        yield JSON.stringify(value.slice(i, end)).slice(1, -1);
+        i = end;
+      }
     }
     yield "]";
   } else {
