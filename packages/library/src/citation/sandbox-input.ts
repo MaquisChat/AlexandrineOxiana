@@ -59,6 +59,7 @@ export interface ReservedInput {
   readonly prepare: Body;
   readonly render: Body;
   activate(): void;
+  reserveReply(bytes: number, units: number): void;
   transferReply(consumer: HelperBudget, units: number): void;
   release(): void;
 }
@@ -66,7 +67,7 @@ export interface ReservedInput {
 const CHUNK = 64 * 1024;
 const SEGMENT = 8192; // Even six-byte JSON escapes fit in a chunk, including quotes.
 const ENTRY_BYTES = 4096; // Queue entry, promises, descriptors and closures.
-const ACTIVE_BYTES = 3 * OUTPUT_LIMIT + MiB; // Reply buffer, decoded text, pipe and encoding scratch.
+const ACTIVE_BYTES = MiB; // Pipe and encoding scratch. Reserve the reply at its header.
 
 function pair(s: string, index: number): boolean {
   const a = s.charCodeAt(index);
@@ -271,6 +272,7 @@ function reservation(
   style: number, prepare: number, render: number, shared: number, owner?: HelperBudget,
 ): ReservedInput {
   let active = false;
+  let replyUnits: number | undefined;
   let transferred = false;
   function peek(): Snapshot {
     if (!data) throw new Error();
@@ -301,8 +303,14 @@ function reservation(
       budget.grow(ACTIVE_BYTES);
       active = true;
     },
+    reserveReply(bytes, units) {
+      if (!active || replyUnits !== undefined || !Number.isSafeInteger(units) || units < 0 ||
+          bytes > OUTPUT_LIMIT || (bytes !== units && bytes !== 2 * units)) throw new Error();
+      budget.grow(bytes + 2 * units);
+      replyUnits = units;
+    },
     transferReply(consumer, units) {
-      if (!active || transferred || !Number.isSafeInteger(units) || units < 0 || units > OUTPUT_LIMIT) throw new Error();
+      if (replyUnits === undefined || units !== replyUnits || transferred) throw new Error();
       if (owner && owner !== consumer) throw new Error();
       budget.transferTo(consumer, shared + 2 * units);
       transferred = true;

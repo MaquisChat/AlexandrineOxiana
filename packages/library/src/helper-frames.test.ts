@@ -61,7 +61,7 @@ describe("citation pipe frames", () => {
     const done = collect(pipe, [], accept);
     pipe.write("1 cite 4294967295 out l1 33554432\n");
     await expect(done).rejects.toThrow();
-    expect(accept).toHaveBeenCalledWith(4294967295, "out", 33554432);
+    expect(accept).toHaveBeenCalledWith(4294967295, "out", 33554432, "l1");
     pipe.destroy();
   });
 

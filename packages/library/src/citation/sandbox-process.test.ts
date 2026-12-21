@@ -1,11 +1,34 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished } from "vitest";
 import { sourceResolver } from "../resources.js";
+import { helperUsage } from "./sandbox-input.js";
+import { configureSandbox, renderInSandbox, sandboxStats, shutdownSandbox } from "./sandbox.js";
 
 const locale = join(sourceResolver().cslBundleDir(), "locales", "locales-en-US.xml");
+
+it.skipIf(!existsSync(locale) && process.env.CI !== "true")("runs four short distinct styles together when configured", async () => {
+  configureSandbox({ maxWorkers: 4 });
+  onTestFinished(async () => {
+    await shutdownSandbox();
+    configureSandbox({});
+  });
+  const locales = { "en-US": readFileSync(locale, "utf8") };
+  const titles = ["A", "B", "C", "D"];
+  const work = titles.map((title) => renderInSandbox({
+    styleXml: `<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+      <info><title>${title}</title><id>synthetic-${title}</id><updated>2026-01-01T00:00:00Z</updated></info>
+      <citation><layout><text variable="title"/></layout></citation>
+      <bibliography><layout><text variable="title"/></layout></bibliography>
+    </style>`,
+    lang: "en-US", locales, kind: "bibliography", format: "text", items: [{ id: "1", type: "book", title }],
+  }).catch((error) => error.reason));
+  expect(await Promise.all(work)).toEqual(titles);
+  expect(sandboxStats().live).toBe(4);
+  expect(helperUsage()).toBe(0);
+});
 
 async function standIn(mode: string, desktop = false) {
   const script = fileURLToPath(new URL("./fixtures/sandbox-service.mjs", import.meta.url));

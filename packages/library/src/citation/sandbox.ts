@@ -240,7 +240,7 @@ class SandboxPool {
         arm(renderBudget());
       }
       check();
-      const result = await slot.helper.request("render", input.render, allowed);
+      const result = await slot.helper.request("render", input.render, allowed, input.reserveReply);
       check();
       if (result.op === "refused") return this.fail(slot, call, stopped("error"));
       if (result.op !== "out" || typeof result.body !== "string") throw stopped();

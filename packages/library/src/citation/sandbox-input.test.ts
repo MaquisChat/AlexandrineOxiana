@@ -164,7 +164,10 @@ it("refuses pressure before retaining a queue entry or starting a reply, then re
   release();
   queued[0]!.activate();
   queued[1]!.activate();
-  expect(helperUsage()).toBeGreaterThanOrEqual(before + 6 * OUTPUT_LIMIT);
+  expect(helperUsage()).toBe(before + 2 * MiB);
+  queued[0]!.reserveReply(OUTPUT_LIMIT, OUTPUT_LIMIT);
+  queued[1]!.reserveReply(OUTPUT_LIMIT, OUTPUT_LIMIT / 2);
+  expect(helperUsage()).toBe(before + 2 * MiB + 5 * OUTPUT_LIMIT);
   queued.forEach((q) => q.release());
   expect(helperUsage()).toBe(0);
   expect(() => queued[0]!.activate()).toThrow();
@@ -175,9 +178,13 @@ it("transfers only the actual decoded reply once, without a double charge or una
   const consumer = new HelperBudget();
   onTestFinished(() => { input.release(); consumer.release(); });
   input.activate();
+  expect(() => input.transferReply(consumer, 300)).toThrow();
+  input.reserveReply(600, 300);
+  expect(() => input.reserveReply(600, 300)).toThrow();
   const release = reserveHelperBytes(384 * MiB - helperUsage());
   onTestFinished(release);
   expect(() => input.transferReply(consumer, OUTPUT_LIMIT + 1)).toThrow();
+  expect(() => input.transferReply(consumer, 301)).toThrow();
   input.transferReply(consumer, 300);
   expect(helperUsage()).toBe(384 * MiB);
   expect(() => input.transferReply(consumer, 300)).toThrow();
@@ -216,6 +223,7 @@ it("counts immutable item strings once through caller handoff, reply and cancell
     expect(helperUsage()).toBe(queued + 1);
     input.activate();
     if (success) {
+      input.reserveReply(2, 2);
       input.transferReply(consumer, 2);
       input.release();
       expect(helperUsage()).toBe(bytes + 1 + 4);

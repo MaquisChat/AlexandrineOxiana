@@ -13,12 +13,13 @@ import {
 } from "./resources.js";
 
 type Request = "style" | "prepare" | "render";
+type ReserveReply = (bytes: number, units: number) => void;
 
 export interface Helper {
   readonly pid: number | undefined;
   readonly exited: Promise<void>;
   readonly dead: boolean;
-  request(op: Request, body: Body, shouldSend?: () => boolean): Promise<Frame>;
+  request(op: Request, body: Body, shouldSend?: () => boolean, reserveReply?: ReserveReply): Promise<Frame>;
   kill(): void;
   ref(): void;
   unref(): void;
@@ -121,6 +122,7 @@ interface Pending {
   op: Request;
   body: Body;
   shouldSend?: () => boolean;
+  reserveReply?: ReserveReply;
   resolve: (frame: Frame) => void;
   reject: (error: HelperError) => void;
   dispatched?: boolean;
@@ -240,8 +242,8 @@ function supervise(child: ChildProcess, pid: number): Helper {
     }
   }
 
-  function accept(n: number, op: string): boolean {
-    if (failure || n !== id) return false;
+  function accept(replyId: number, op: string, bytes: number, encoding: string): boolean {
+    if (failure || replyId !== id) return false;
     if (op.startsWith("end-")) return true; // codec has already checked the four allowed names
     if (!hello) return op === "hello";
     // A peer can respond before the last write callback, but not before the last chunk.
@@ -249,7 +251,11 @@ function supervise(child: ChildProcess, pid: number): Helper {
     switch (pending.op) {
       case "style": return op === "ready";
       case "prepare": return op === "prepared" || op === "refused";
-      case "render": return op === "out" || op === "refused";
+      case "render":
+        if (op !== "out") return op === "refused";
+        // The codec has checked the limit and encoding, but hasn't allocated the body yet.
+        pending.reserveReply?.(bytes, encoding === "u16" ? bytes / 2 : bytes);
+        return true;
     }
   }
 
@@ -320,7 +326,7 @@ function supervise(child: ChildProcess, pid: number): Helper {
   return {
     pid, exited,
     get dead() { return gone || !!failure; },
-    request(op, body, shouldSend) {
+    request(op, body, shouldSend, reserveReply) {
       if (gone || failure || stopped) return Promise.reject(failure ?? new HelperError());
       if (pending || id === 0xffffffff || (op === "style") !== (id === 0) || (op === "render" && !prepared)) {
         fail();
@@ -328,7 +334,7 @@ function supervise(child: ChildProcess, pid: number): Helper {
       }
       references("ref");
       return new Promise((resolve, reject) => {
-        pending = { op, body, shouldSend, resolve, reject };
+        pending = { op, body, shouldSend, reserveReply, resolve, reject };
         dispatch();
       });
     },
