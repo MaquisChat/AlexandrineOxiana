@@ -5496,3 +5496,11 @@ I rechecked the seven remote heads against the separate commits in R1109 and rea
 The automatic development job is still paused. The four FR-928 choices in R1110 remain with the owner. No implementation has begun. No main change, release or pull request.
 
 Next ruling R1113. Next list number FR-962.
+
+## R1113 — The owner approved all four helper decisions (21 December 2026 UTC)
+
+The owner approved all four recommendations from R1110 and asked to continue one helper at a time, starting with citations. After all three migrations pass review and verification, try stored HTML up to 8,388,608 UTF-16 units. Keep the 3,145,728 limit until then. Use 512 MiB of old space per inner worker by default with explicit overrides and combined memory tests. This is not a process memory ceiling. Defer additional operating-system confinement. Node alone does not guarantee network or signal isolation. Preserve lock and close outcomes and cap warm citation reuse at one minute from spawn. Already admitted work can finish. Queued work is not cancelled by this decision.
+
+Use the [reviewed contract](drafts/2026-12-21-fr928-step2-review.md) and the full process for each round. The trial transport sizes require measurement. Losing supported work or changing visible words still needs approval. Rechecked GitHub #595 and the exact remote base before assigning separate worktrees. A failed attempt to isolate a helper could still stop the library service.
+
+Next ruling R1114. Next list number FR-962.
