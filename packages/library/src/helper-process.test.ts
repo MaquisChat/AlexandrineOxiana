@@ -305,3 +305,34 @@ it("rejects a forged response coalesced with hello, before any style bytes could
   child.finish();
   await h.exited;
 });
+
+it("handles a failed spawn without streams when the service runs out of descriptors", async () => {
+  child.pid = undefined;
+  const bare = Object.assign(new EventEmitter(), { pid: undefined, stdio: undefined });
+  spawn.mockReturnValue(bare);
+  const h = startHelper(512);
+  bare.emit("error", Object.assign(new Error(), { code: "EMFILE" }));
+  await expect(h.request("style", STYLE)).rejects.toMatchObject(RESOURCE_FAILURE);
+  await expect(h.exited).resolves.toBeUndefined();
+});
+
+it("does not revoke a complete reply when a terminal event precedes the last write callback", async () => {
+  const h = startHelper(512);
+  const send = child.stdin.write.bind(child.stdin);
+  let complete!: () => void;
+  child.stdin.write = vi.fn((chunk: Buffer, callback) => {
+    if (chunk.toString() === "demo") {
+      complete = callback;
+      return true;
+    }
+    return send(chunk, callback);
+  }) as typeof child.stdin.write;
+  const call = h.request("style", STYLE);
+  await child.launch();
+  child.stdout.write(READY + "1 cite 1 end-exit none 0\n");
+  complete();
+  await expect(call).resolves.toEqual({ id: 1, op: "ready" });
+  expect(h.dead).toBe(true);
+  child.finish();
+  await h.exited;
+});
