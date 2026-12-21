@@ -20,23 +20,39 @@ export function recordBytes(value: unknown): number {
   return n;
 }
 
-/** One consumer from the first permitted source through both the audit and the HTTP write. */
+/** One consumer from request entry through both the audit and the HTTP write. */
 export class CitationConsumer {
   private readonly budget = new HelperBudget();
   private tracking = true;
+  private full = false;
+  private refusal?: { error: unknown };
   private custom = false;
 
   constructor(
     private readonly lib: Library, private readonly styleId: string,
-    private responseDone?: Promise<void>, private readonly requestBytes = 0,
+    private responseDone?: Promise<void>, requestBytes = 0,
   ) {
+    this.reserve(4096 + Math.max(0, requestBytes));
     // The route skips serialization once closed. Keep the work and write charges until finish().
     const closed = () => { this.responseDone = undefined; };
     void responseDone?.then(closed, closed);
   }
 
+  /** Attempt admission before the first await. A failure must not preempt a policy decision. */
+  reserve(bytes: number): boolean {
+    if (!this.tracking) return true;
+    if (this.full) return false;
+    try {
+      if (bytes !== 0) this.budget.grow(bytes);
+      return true;
+    } catch {
+      this.full = true;
+      return false;
+    }
+  }
+
   /** Never probe a style for an empty or entirely withheld selection. */
-  async begin(ids: string[]): Promise<void> {
+  begin(): void {
     try {
       const base = bundledCslLoader();
       const xml = base.styleXml(this.styleId);
@@ -44,37 +60,43 @@ export class CitationConsumer {
       // Only exact bundled ids have priority. A renamed id can be shadowed by an imported file.
       if (xml !== undefined && (parent === undefined || base.styleXml(parent) !== undefined)) {
         this.tracking = false;
-        return;
+        this.budget.release();
       }
     } catch {
       // Leave installation errors to normal resolution after the participant checks.
     }
-    // Original request, selection, de-duplication set, source map and arrays, plus overhead.
-    let bytes = 4096 + Math.max(0, this.requestBytes);
-    for (const id of ids) bytes += 160 + 2 * id.length;
-    await this.retain(bytes);
   }
 
-  async retain(bytes: number): Promise<void> {
-    if (!this.tracking) return;
+  get bundled(): boolean {
+    return !this.tracking;
+  }
+
+  /** On refusal the caller may still check a record, but must not keep it. */
+  async retain(bytes: number): Promise<boolean> {
+    if (this.reserve(bytes)) return true;
+    if (this.refusal) return false;
     try {
-      this.budget.grow(bytes);
-    } catch {
-      // A dependent file can name a bundled parent. Check the actual renderer on pressure
-      // before refusing. Leave unknown styles and installation errors to normal resolution.
-      if (resolveStyle(this.styleId, await libraryCslLoader(this.lib)).custom) throw citationPressure();
-      this.tracking = false;
-      this.budget.release();
+      // A dependent file can name a bundled parent. Only that renderer can still proceed.
+      if (!resolveStyle(this.styleId, await libraryCslLoader(this.lib)).custom) {
+        this.tracking = false;
+        this.budget.release();
+        return true;
+      }
+      this.refusal = { error: citationPressure() };
+    } catch (error) {
+      this.refusal = { error };
     }
+    return false;
   }
 
-  drop(bytes: number): void {
-    if (this.tracking) this.budget.shrink(bytes);
+  /** Check only after all source decisions and participant refusals have taken priority. */
+  check(): void {
+    if (this.refusal) throw this.refusal.error;
   }
 
   /** Invoked only for a resolved sandbox render. The pool transfers the decoded reply here. */
   readonly handoff = (): HelperBudget => {
-    if (!this.tracking) throw citationPressure();
+    if (!this.tracking || this.full) throw citationPressure();
     this.custom = true;
     return this.budget;
   };
