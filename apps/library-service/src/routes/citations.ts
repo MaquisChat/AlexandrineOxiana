@@ -5,8 +5,9 @@
  */
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { Anchor, type CitationFormat } from "@ao/core";
-import { CUSTOM_STYLE_MAX_BYTES, REFMAN_FORMATS, addCustomStyle, citeSources, exportBibliography, exportRefman, listStyles, writeRefmanExport, type BibliographySelection, type CiteRef, type RefmanFormat } from "@ao/library";
+import { CUSTOM_STYLE_MAX_BYTES, REFMAN_FORMATS, addCustomStyle, citeSources, exportBibliography, exportRefman, listStyles, whileOpen, writeRefmanExport, type BibliographySelection, type CiteRef, type RefmanFormat } from "@ao/library";
 import { badRequest } from "../errors.js";
+import { bibliographiesFor } from "../state.js";
 import { bodyOf, optBool, optObj, optStr, queryOf, str, strArray, type Ctx, type Obj } from "./util.js";
 import { isLocalAbsolutePath } from "./local-path.js";
 
@@ -133,9 +134,13 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
     if (dest !== undefined && !isLocalAbsolutePath(dest)) throw badRequest('"dest" must be an absolute path.');
     const lang = optStr(b, "lang", 35);
     const response = responseLifetime(reply);
-    const r = await exportBibliography(s.repo, projectId, selection, str(b, "style", 200), format(b), dest, {
+    const pending = bibliographiesFor(s);
+    pending.connected++;
+    void response.responseDone.then(() => { pending.connected--; });
+    // The original session guards every write turn, including a denial before rendering.
+    const r = await whileOpen(s.lib, pending.writes.signal, () => exportBibliography(s.repo, projectId, selection, str(b, "style", 200), format(b), dest, {
       ...(lang ? { lang } : {}), responseDone: response.responseDone, requestBytes: requestBytes(b),
-    });
+    }));
     if (response.closed()) return; // Fastify serializes a returned object even after disconnect.
     // `path` is either the folder the researcher chose or the library's Exports/ folder: shown library-relative there.
     const path = r.path && !dest && r.path.startsWith(s.lib.root) ? r.path.slice(s.lib.root.length + 1) : r.path;
