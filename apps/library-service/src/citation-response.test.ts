@@ -66,6 +66,11 @@ it.skipIf(!bundleAvailable()).each(["/cite", "/bibliography"])("%s retains the e
 
 it.skipIf(!bundleAvailable())("early response close leaves the bibliography charge intact until the write ends", async () => {
   let disconnect!: () => void;
+  let serialized = false;
+  app.addHook("preSerialization", async (_req, _reply, data) => {
+    serialized = true;
+    return data;
+  });
   app.addHook("preHandler", async (_req, reply) => {
     disconnect = () => reply.raw.emit("close");
   });
@@ -86,6 +91,7 @@ it.skipIf(!bundleAvailable())("early response close leaves the bibliography char
     expect(helperUsage()).toBe(0);
   });
   expect(held).toBeGreaterThanOrEqual(2 * body.length);
+  expect(serialized).toBe(false);
   expect(await readdir(join(kit.lib.root, "Exports"))).toHaveLength(1);
 });
 
