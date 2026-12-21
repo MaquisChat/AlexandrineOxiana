@@ -33,6 +33,7 @@ import {
   ParticipantCodeMissingError,
   datedFileName,
   locatorFromAnchor,
+  sanitizeSegment,
   toCslItem,
   withCollisionSuffix,
   type Anchor,
@@ -44,7 +45,7 @@ import {
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { renderBibliographyIn, renderCitationIn } from "../citation/custom-styles.js";
 import { CitationConsumer, recordBytes } from "./citation-consumer.js";
-import { writeFileAtomic } from "../fs/atomic.js";
+import { isTempNameOf, writeFileAtomic } from "../fs/atomic.js";
 import { exportDestinationInsideLibrary, folderId, realOrNearest } from "../fs/inside-library.js";
 import { InvalidInputError, NotFoundError } from "../repo/errors.js";
 import { participantNames } from "../repo/pseudonyms.js";
@@ -380,6 +381,19 @@ async function publishIn(dir: string, write: () => Promise<string>): Promise<str
   }
 }
 
+// FR-036: a move uses the same atomic temp suffix, so leave room for it in the saved
+// name. Keep the entire original date and let each actual collision number set the
+// remaining budget. Either spelling on disk reserves that number.
+function shorterBibliographyName(stem: string, dated: string, taken: Set<string>, maxBytes: number): string {
+  const date = dated.slice(dated.lastIndexOf(" - modified "), dated.lastIndexOf("."));
+  const fit = (name: string) => {
+    const tail = date + name.slice(name === dated ? name.lastIndexOf(".") : name.lastIndexOf(" ("));
+    return toUSVString(sanitizeSegment(stem, maxBytes - Buffer.byteLength(tail))) + tail;
+  };
+  const free = withCollisionSuffix(dated, (name) => taken.has(foldName(name)) || taken.has(foldName(fit(name))));
+  return fit(free);
+}
+
 /**
  * The bibliography of `selection` in `styleId`, written to Exports/ (or the folder `dest`) under a
  * dated name. Throws PolicyDeniedError when the project's rules refuse it (nothing is written), and InvalidInputError
@@ -435,10 +449,27 @@ export async function exportBibliography(
         await checkDestination();
         const taken = await namesIn(dir);
         // Node replaces lone surrogates with U+FFFD in paths. Compare and publish that same name.
-        const dated = toUSVString(datedFileName(`${project.name} - bibliography - ${styleId}`, clock(), EXT[format], tz));
-        const file = join(dir, withCollisionSuffix(dated, (n) => taken.has(foldName(n))));
-        await writeFileAtomic(file, content, { mode: 0o600 });
-        return file;
+        const stem = `${project.name} - bibliography - ${styleId}`;
+        const dated = toUSVString(datedFileName(stem, clock(), EXT[format], tz));
+        const name = withCollisionSuffix(dated, (n) => taken.has(foldName(n)));
+        const file = join(dir, name);
+        const write = async (path: string) => {
+          await writeFileAtomic(path, content, { mode: 0o600 });
+          return path;
+        };
+        try {
+          return await write(file);
+        } catch (error) {
+          // Keep the full name wherever it works. Retry only a failed open of this
+          // exact temporary file, before publication, and only once.
+          const e = error as NodeJS.ErrnoException;
+          if (e?.code !== "ENAMETOOLONG" || e.syscall !== "open" || typeof e.path !== "string" || !isTempNameOf(e.path, file)) throw error;
+          const maxBytes = 255 - Buffer.byteLength(e.path.slice(file.length));
+          if (Buffer.byteLength(name) <= maxBytes) throw error;
+          await checkDestination();
+          const shorter = shorterBibliographyName(stem, dated, await namesIn(dir), maxBytes);
+          return write(join(dir, shorter));
+        }
       });
     });
     return { content, path, withheld: prep.withheld, notes };
