@@ -294,11 +294,17 @@ function dateParts(s: string | undefined, timestamp = false): CslDate | undefine
   return { "date-parts": [[m[1], m[2], m[3]].filter((x): x is string => x !== undefined).map(Number)] };
 }
 
+/** The caller may drop annotations, provenance and other unrelated records after its policy checks. */
+interface CitationSource {
+  source: Pick<SourceFile["source"], BiblioField | "id" | "type" | "creators" | "title" | "container" | "publisher" | "identifiers" | "issued" | "accessed" | "citationKey" | "participantIds">;
+  assets: Pick<SourceFile["assets"][number], "kind" | "mime" | "role">[];
+}
+
 /**
  * A social post that is a video: its original media is a video (an Instagram reel), or its platform
  * only carries videos (TikTok), or its URL is a reel's.
  */
-function isVideoPost(sf: SourceFile): boolean {
+function isVideoPost(sf: CitationSource): boolean {
   const s = sf.source;
   if (sf.assets.some((a) => a.role === "original" && (a.kind === "video" || a.mime.toLowerCase().startsWith("video/")))) return true;
   if (s.identifiers.platform === "tiktok") return true;
@@ -306,7 +312,7 @@ function isVideoPost(sf: SourceFile): boolean {
   return /^https?:\/\/(?:www\.)?instagram\.com\/(?:[^/?#]+\/)?reels?\//iu.test(url);
 }
 
-export function toCslItem(sf: SourceFile, opts: ToCslOptions): CslItem {
+export function toCslItem(sf: CitationSource, opts: ToCslOptions): CslItem {
   const s = sf.source;
   const mapped = TYPE_MAP[s.type] ?? TYPE_MAP.other;
   let type = mapped.type;

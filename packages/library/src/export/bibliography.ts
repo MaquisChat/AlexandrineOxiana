@@ -28,6 +28,7 @@
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import {
+  BIBLIO_FIELDS,
   ParticipantCodeMissingError,
   datedFileName,
   locatorFromAnchor,
@@ -42,6 +43,7 @@ import {
 } from "@ao/core";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { renderBibliographyIn, renderCitationIn } from "../citation/custom-styles.js";
+import { CitationConsumer, recordBytes } from "./citation-consumer.js";
 import { writeFileAtomic } from "../fs/atomic.js";
 import { exportDestinationInsideLibrary } from "../fs/inside-library.js";
 import { InvalidInputError, NotFoundError } from "../repo/errors.js";
@@ -73,6 +75,8 @@ export interface CiteRef {
 export interface CiteOptions {
   /** BCP-47 language of the document the citation goes into (default: the project's first target language, else en-US). */
   lang?: string;
+  /** @internal Settles when the service has finished or discarded this HTTP response. */
+  responseDone?: Promise<void>;
 }
 
 export interface BibliographyResult {
@@ -107,11 +111,25 @@ export async function participantRules(
   return { pseudonyms, requireCodes, keepsNameList: projectEncrypted(repo, projectId) };
 }
 
+type CitationRecord = Parameters<typeof toCslItem>[0] & { identifiable: boolean };
+
+/** Keep the result of the original integrity-checked read, limited to the fields used below. */
+function citationRecord({ source: s, assets }: SourceFile): CitationRecord {
+  const { id, type, title, creators, identifiers, container, publisher, issued, accessed, citationKey, participantIds } = s;
+  const record: CitationRecord = {
+    source: { id, type, title, creators, identifiers, container, publisher, issued, accessed, citationKey, participantIds },
+    identifiable: s.provenance.identifiable,
+    assets: type === "social-post" ? assets.map(({ role, kind, mime }) => ({ role, kind, mime })) : [],
+  };
+  for (const field of BIBLIO_FIELDS) if (s[field] !== undefined) record.source[field] = s[field];
+  return record;
+}
+
 interface Prepared {
   /** Allowed sources, in the order asked. */
-  allowed: SourceFile[];
+  allowed: CitationRecord[];
   withheld: number;
-  cslOptions: (sf: SourceFile) => ToCslOptions;
+  cslOptions: (sf: CitationRecord) => ToCslOptions;
   /** FR-804: whether the project keeps a list of participants' names at all (participantRules). */
   keepsNameList: boolean;
   lang: string;
@@ -121,7 +139,7 @@ interface Prepared {
  * FR-804: one source as a CSL item, refused as the reference export decides (refman-export.ts): a source with a
  * participant in a project that keeps no list of names (an unencrypted one) is refused for that reason, `no-list`.
  */
-function cslItemOf(prep: Prepared, sf: SourceFile): CslItem {
+function cslItemOf(prep: Prepared, sf: CitationRecord): CslItem {
   try {
     return toCslItem(sf, prep.cslOptions(sf));
   } catch (err) {
@@ -131,9 +149,9 @@ function cslItemOf(prep: Prepared, sf: SourceFile): CslItem {
 }
 
 /** Evaluates the export of each source; deidentified-only leaves identifiable ones out. */
-async function prepare(repo: Repo, projectId: string, sourceIds: string[], op: string, lang?: string): Promise<Prepared> {
+async function prepare(repo: Repo, projectId: string, sourceIds: string[], op: string, consumer: CitationConsumer, lang?: string): Promise<Prepared> {
   const project = repo.getProject(projectId);
-  const allowed: SourceFile[] = [];
+  const allowed: CitationRecord[] = [];
   let withheld = 0;
   const ids = [...new Set(sourceIds)];
   if (ids.length === 0) {
@@ -152,9 +170,17 @@ async function prepare(repo: Repo, projectId: string, sourceIds: string[], op: s
       withheld++;
       continue;
     }
-    allowed.push(sf);
+    if (!allowed.length) await consumer.begin(ids);
+    const record = citationRecord(sf);
+    await consumer.retain(recordBytes(record));
+    allowed.push(record);
   }
   const rules = await participantRules(repo, projectId);
+  if (allowed.length) {
+    let mapBytes = 0;
+    for (const [key, value] of rules.pseudonyms) mapBytes += 128 + (key.length + value.length) * 2;
+    await consumer.retain(mapBytes);
+  }
   const docLang = lang ?? project.targetLanguages[0] ?? "en-US";
   return {
     allowed,
@@ -165,7 +191,7 @@ async function prepare(repo: Repo, projectId: string, sourceIds: string[], op: s
       translatedTitles: "off",
       script: "original",
       pseudonyms: rules.pseudonyms,
-      requireParticipantCodes: rules.requireCodes && sf.source.provenance.identifiable,
+      requireParticipantCodes: rules.requireCodes && sf.identifiable,
     }),
     keepsNameList: rules.keepsNameList,
   };
@@ -184,23 +210,35 @@ export async function citeSources(
   format: CitationFormat,
   opts: CiteOptions = {},
 ): Promise<string> {
-  const prep = await prepare(repo, projectId, refs.map((r) => r.sourceId), "export.citation", opts.lang);
-  const byId = new Map(prep.allowed.map((sf) => [sf.source.id, sf]));
-  const items: CitationItemInput[] = [];
-  for (const r of refs) {
-    const sf = byId.get(r.sourceId);
-    if (!sf) continue;
-    const loc = r.anchor ? locatorFromAnchor(r.anchor) : undefined;
-    items.push({ item: cslItemOf(prep, sf), ...(loc ? { locator: loc.locator, label: loc.label } : {}) });
+  const consumer = new CitationConsumer(repoLibrary(repo), styleId, opts.responseDone);
+  try {
+    const prep = await prepare(repo, projectId, refs.map((r) => r.sourceId), "export.citation", consumer, opts.lang);
+    const byId = new Map(prep.allowed.map((sf) => [sf.source.id, sf]));
+    const items: CitationItemInput[] = [];
+    for (const r of refs) {
+      const sf = byId.get(r.sourceId);
+      if (!sf) continue;
+      const loc = r.anchor ? locatorFromAnchor(r.anchor) : undefined;
+      const entry = { item: cslItemOf(prep, sf), ...(loc ? { locator: loc.locator, label: loc.label } : {}) };
+      await consumer.retain(recordBytes(entry) + 128);
+      items.push(entry);
+    }
+    const text = items.length ? await renderCitationIn(repoLibrary(repo), items, styleId, format, prep.lang, consumer.handoff) : "";
+    // `refs` may name one source twice (two locators); withheld counts sources.
+    const withheld = new Set(refs.map((r) => r.sourceId).filter((id) => !byId.has(id))).size;
+    let content = text;
+    if (withheld) {
+      consumer.format(2 * text.length + 4096);
+      const note = `[${WITHHELD_NOTE(withheld)}]`;
+      const marked = format === "html" ? `<span class="ao-withheld">${escapeHtml(note)}</span>` : format === "rtf" ? escapeRtf(note) : note;
+      content = text ? `${text} ${marked}` : marked;
+    }
+    consumer.output(content, false);
+    await appendLibraryEvent(repo, projectId, "export.citation", { style: styleId, format, exported: items.length, withheld });
+    return content;
+  } finally {
+    consumer.finish();
   }
-  const text = items.length ? await renderCitationIn(repoLibrary(repo), items, styleId, format, prep.lang) : "";
-  // `refs` may name one source twice (two locators); withheld counts sources.
-  const withheld = new Set(refs.map((r) => r.sourceId).filter((id) => !byId.has(id))).size;
-  await appendLibraryEvent(repo, projectId, "export.citation", { style: styleId, format, exported: items.length, withheld });
-  if (!withheld) return text;
-  const note = `[${WITHHELD_NOTE(withheld)}]`;
-  const marked = format === "html" ? `<span class="ao-withheld">${escapeHtml(note)}</span>` : format === "rtf" ? escapeRtf(note) : note;
-  return text ? `${text} ${marked}` : marked;
 }
 
 /** The source ids a selection names: as given; a collection with its subcollections; a tag. */
@@ -226,15 +264,48 @@ async function selected(repo: Repo, projectId: string, selection: BibliographySe
 
 const EXT: Record<CitationFormat, string> = { html: "html", rtf: "rtf", text: "txt" };
 
-function document(body: string, format: CitationFormat, notes: string[]): string {
+/** Two linear passes. A short line costs no retained object, even with millions of newlines. */
+function rtf(body: string, notes: string[], consumer: CitationConsumer): string {
+  const head = "{\\rtf1\\ansi\\uc1\\deff0{\\fonttbl{\\f0 Times New Roman;}}\\f0\\fs24\n";
+  const walk = (put: (s: string) => void) => {
+    put(head);
+    let first = true;
+    const line = (s: string) => {
+      if (!first) put("\n");
+      put(s);
+      put("\\par");
+      first = false;
+    };
+    for (let i = 0; i < body.length; ) {
+      const n = body.indexOf("\n", i);
+      const part = body.slice(i, n === -1 ? body.length : n);
+      if (part.trim()) line(part);
+      if (n === -1) break;
+      i = n + 1;
+    }
+    for (const note of notes) line(escapeRtf(note));
+    put("\n}\n");
+  };
+  let units = 0;
+  walk((s) => { units += s.length; });
+  const wide = /[^\x00-\xff]/u.test(body);
+  const encoding = wide ? "utf16le" : "latin1";
+  const bytes = units * (wide ? 2 : 1);
+  consumer.format(bytes + 2 * units);
+  const out = Buffer.allocUnsafe(bytes);
+  let offset = 0;
+  walk((s) => { offset += out.write(s, offset, encoding); });
+  const result = out.toString(encoding, 0, offset);
+  consumer.formatted(bytes);
+  return result;
+}
+
+function document(body: string, format: CitationFormat, notes: string[], consumer: CitationConsumer): string {
+  if (format === "rtf") return rtf(body, notes, consumer);
+  consumer.format(2 * body.length + 4096);
   if (format === "html") {
     const extra = notes.map((n) => `<p class="ao-withheld">${escapeHtml(n)}</p>\n`).join("");
     return `<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<title>Bibliography</title>\n</head>\n<body>\n${body}\n${extra}</body>\n</html>\n`;
-  }
-  if (format === "rtf") {
-    const entries = body.split("\n").filter((l) => l.trim());
-    const lines = [...entries, ...notes.map(escapeRtf)];
-    return `{\\rtf1\\ansi\\uc1\\deff0{\\fonttbl{\\f0 Times New Roman;}}\\f0\\fs24\n${lines.map((l) => `${l}\\par`).join("\n")}\n}\n`;
   }
   return `${body}${notes.length ? `\n\n${notes.join("\n")}` : ""}\n`;
 }
@@ -263,19 +334,34 @@ export async function exportBibliography(
   if (await exportDestinationInsideLibrary(dir, repoLibrary(repo))) throw new InvalidInputError(IN_LIBRARY_TEXT.exportFile);
   const project = repo.getProject(projectId);
   const ids = await selected(repo, projectId, selection);
-  const prep = await prepare(repo, projectId, ids, "export.bibliography", opts.lang);
-  const items: CslItem[] = prep.allowed.map((sf) => cslItemOf(prep, sf));
-  const body = items.length ? await renderBibliographyIn(repoLibrary(repo), items, styleId, format, prep.lang) : "";
-  const notes = prep.withheld ? [WITHHELD_NOTE(prep.withheld)] : [];
-  const content = document(body, format, notes);
+  const consumer = new CitationConsumer(repoLibrary(repo), styleId, opts.responseDone);
+  try {
+    const prep = await prepare(repo, projectId, ids, "export.bibliography", consumer, opts.lang);
+    const items: CslItem[] = [];
+    // Replace each record with its CSL item. Do not retain both complete arrays.
+    prep.allowed.reverse();
+    while (prep.allowed.length) {
+      const sf = prep.allowed.pop()!;
+      const item = cslItemOf(prep, sf);
+      consumer.drop(recordBytes(sf));
+      await consumer.retain(recordBytes(item));
+      items.push(item);
+    }
+    const body = items.length ? await renderBibliographyIn(repoLibrary(repo), items, styleId, format, prep.lang, consumer.handoff) : "";
+    const notes = prep.withheld ? [WITHHELD_NOTE(prep.withheld)] : [];
+    const content = document(body, format, notes, consumer);
+    consumer.output(content, true);
 
-  const { clock, tz } = await lookupPolicyInfo(repo, projectId);
-  await fsp.mkdir(dir, { recursive: true });
-  const taken = await namesIn(dir);
-  const name = withCollisionSuffix(datedFileName(`${project.name} - bibliography - ${styleId}`, clock(), EXT[format], tz), (n) => taken.has(foldName(n)));
-  const path = join(dir, name);
-  await writeFileAtomic(path, content, { mode: 0o600 });
-  // Audited once the file exists: a failed write is not an export.
-  await appendLibraryEvent(repo, projectId, "export.bibliography", { style: styleId, format, exported: items.length, withheld: prep.withheld });
-  return { content, path, withheld: prep.withheld, notes };
+    const { clock, tz } = await lookupPolicyInfo(repo, projectId);
+    await fsp.mkdir(dir, { recursive: true });
+    const taken = await namesIn(dir);
+    const name = withCollisionSuffix(datedFileName(`${project.name} - bibliography - ${styleId}`, clock(), EXT[format], tz), (n) => taken.has(foldName(n)));
+    const path = join(dir, name);
+    await writeFileAtomic(path, content, { mode: 0o600 });
+    // Audited once the file exists: a failed write is not an export.
+    await appendLibraryEvent(repo, projectId, "export.bibliography", { style: styleId, format, exported: items.length, withheld: prep.withheld });
+    return { content, path, withheld: prep.withheld, notes };
+  } finally {
+    consumer.finish();
+  }
 }

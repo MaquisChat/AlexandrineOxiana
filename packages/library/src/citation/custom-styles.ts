@@ -57,7 +57,8 @@ import { writeSmallFileAtomic } from "../fs/atomic.js";
 import { prescanXml } from "../import/zotero-rdf.js";
 import type { Library } from "../library.js";
 import { appendLibraryEvent, authorizeProcessing, type Repo } from "../repo/repo.js";
-import { SandboxError, renderInSandbox } from "./sandbox.js";
+import type { HelperBudget } from "./sandbox-input.js";
+import { SandboxError, renderForConsumer, renderInSandbox, type SandboxRequest } from "./sandbox.js";
 import { repoLibrary } from "../repo/repo.js";
 import { ResourceMissingError, cslBundleDir } from "../resources.js";
 
@@ -286,19 +287,28 @@ async function renderVia<T>(
   }
 }
 
+/** Internal: a consumer refusal has the same outcome as sandbox memory pressure. */
+export function citationPressure(): CustomStyleError {
+  return new CustomStyleError(REASONS.tooSlow);
+}
+
+function sandbox(req: SandboxRequest, consumer?: () => HelperBudget): Promise<string> {
+  return consumer ? renderForConsumer(req, consumer()) : renderInSandbox(req);
+}
+
 /** renderCitation with the library's styles (see renderVia). */
-export async function renderCitationIn(lib: Pick<Library, "root">, items: CitationItemInput[], styleId: string, format: CitationFormat, lang = "en-US"): Promise<string> {
+export async function renderCitationIn(lib: Pick<Library, "root">, items: CitationItemInput[], styleId: string, format: CitationFormat, lang = "en-US", consumer?: () => HelperBudget): Promise<string> {
   if (items.length === 0) return "";
   return renderVia(lib, styleId, lang, (loader, tag) => renderCitation(items, styleId, format, tag, loader), (styleXml, locales, tag) =>
-    renderInSandbox({ styleXml, locales, lang: tag, format, kind: "citation", items: items.map((i) => i.item), cites: citeprocCitationItems(items) }),
+    sandbox({ styleXml, locales, lang: tag, format, kind: "citation", items: items.map((i) => i.item), cites: citeprocCitationItems(items) }, consumer),
   ) as Promise<string>;
 }
 
 /** renderBibliography with the library's styles (see renderVia). */
-export async function renderBibliographyIn(lib: Pick<Library, "root">, items: CslItem[], styleId: string, format: CitationFormat, lang = "en-US"): Promise<string> {
+export async function renderBibliographyIn(lib: Pick<Library, "root">, items: CslItem[], styleId: string, format: CitationFormat, lang = "en-US", consumer?: () => HelperBudget): Promise<string> {
   if (items.length === 0) return "";
   return renderVia(lib, styleId, lang, (loader, tag) => renderBibliography(items, styleId, format, tag, loader), (styleXml, locales, tag) =>
-    renderInSandbox({ styleXml, locales, lang: tag, format, kind: "bibliography", items }),
+    sandbox({ styleXml, locales, lang: tag, format, kind: "bibliography", items }, consumer),
   ) as Promise<string>;
 }
 

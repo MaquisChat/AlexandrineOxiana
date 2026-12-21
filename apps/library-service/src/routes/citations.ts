@@ -3,7 +3,7 @@
  * exports, custom styles. Governance applies inside the library (withheld sources, de-identified
  * exports, participant codes); every output is audited there.
  */
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { Anchor, type CitationFormat } from "@ao/core";
 import { CUSTOM_STYLE_MAX_BYTES, REFMAN_FORMATS, addCustomStyle, citeSources, exportBibliography, exportRefman, listStyles, writeRefmanExport, type BibliographySelection, type CiteRef, type RefmanFormat } from "@ao/library";
 import { badRequest } from "../errors.js";
@@ -25,6 +25,20 @@ function project(ctx: Ctx, b: Obj): string {
   return id;
 }
 
+/** The caller may disconnect long before an export finishes, or read the result slowly. */
+function responseDone({ raw }: FastifyReply): Promise<void> {
+  return new Promise((resolve) => {
+    if (raw.closed || raw.writableFinished) return resolve();
+    const done = () => {
+      raw.off("close", done);
+      raw.off("finish", done);
+      resolve();
+    };
+    raw.once("close", done);
+    raw.once("finish", done);
+  });
+}
+
 export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
   const { state } = ctx;
 
@@ -41,7 +55,7 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
     return { id: await addCustomStyle(s.repo, project(ctx, b), str(b, "xml", 2 * CUSTOM_STYLE_MAX_BYTES)) };
   });
 
-  app.post("/cite", async (req) => {
+  app.post("/cite", async (req, reply) => {
     const s = state.requireSession();
     const b = bodyOf(req);
     const projectId = project(ctx, b);
@@ -53,11 +67,11 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
       return { sourceId: str(o, "sourceId", 64), ...(anchor ? { anchor } : {}) };
     });
     const lang = optStr(b, "lang", 35);
-    const text = await citeSources(s.repo, projectId, refs, str(b, "style", 200), format(b), lang ? { lang } : {});
+    const text = await citeSources(s.repo, projectId, refs, str(b, "style", 200), format(b), { ...(lang ? { lang } : {}), responseDone: responseDone(reply) });
     return { text };
   });
 
-  app.post("/bibliography", async (req) => {
+  app.post("/bibliography", async (req, reply) => {
     const s = state.requireWritable();
     const b = bodyOf(req);
     const projectId = project(ctx, b);
@@ -70,7 +84,7 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
     const dest = optStr(b, "dest", 4096);
     if (dest !== undefined && !isLocalAbsolutePath(dest)) throw badRequest('"dest" must be an absolute path.');
     const lang = optStr(b, "lang", 35);
-    const r = await exportBibliography(s.repo, projectId, selection, str(b, "style", 200), format(b), dest, lang ? { lang } : {});
+    const r = await exportBibliography(s.repo, projectId, selection, str(b, "style", 200), format(b), dest, { ...(lang ? { lang } : {}), responseDone: responseDone(reply) });
     // `path` is either the folder the researcher chose or the library's Exports/ folder: shown library-relative there.
     const path = r.path && !dest && r.path.startsWith(s.lib.root) ? r.path.slice(s.lib.root.length + 1) : r.path;
     return { content: r.content, ...(path ? { path } : {}), withheld: r.withheld, notes: r.notes };
