@@ -42,6 +42,40 @@ function responseLifetime({ raw }: FastifyReply) {
   return { responseDone, closed: () => closed };
 }
 
+/**
+ * Fastify retains the original parsed JSON, including duplicate IDs and unused fields.
+ * Walk iteratively. The 1 MiB body limit bounds the stack to at most one reference per
+ * JSON container, with no stack entries for strings, primitive values or array indices.
+ * The validated refs and anchors add containers but share the request's strings.
+ */
+function requestBytes(body: Obj, refs?: CiteRef[]): number {
+  let bytes = 0;
+  function count(root: object, sharedStrings: boolean) {
+    const pending = [root];
+    const entry = (value: unknown) => {
+      bytes += 16;
+      if (typeof value === "string" && !sharedStrings) bytes += 24 + 2 * value.length;
+      if (value !== null && typeof value === "object") pending.push(value);
+    };
+    while (pending.length) {
+      const node = pending.pop()!;
+      bytes += 64;
+      if (Array.isArray(node)) {
+        for (const value of node) entry(value);
+      } else {
+        for (const key in node) {
+          if (!Object.hasOwn(node, key)) continue;
+          if (!sharedStrings) bytes += 24 + 2 * key.length;
+          entry((node as Obj)[key]);
+        }
+      }
+    }
+  }
+  count(body, false);
+  if (refs) count(refs, true);
+  return bytes;
+}
+
 export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
   const { state } = ctx;
 
@@ -71,7 +105,9 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
     });
     const lang = optStr(b, "lang", 35);
     const response = responseLifetime(reply);
-    const text = await citeSources(s.repo, projectId, refs, str(b, "style", 200), format(b), { ...(lang ? { lang } : {}), responseDone: response.responseDone });
+    const text = await citeSources(s.repo, projectId, refs, str(b, "style", 200), format(b), {
+      ...(lang ? { lang } : {}), responseDone: response.responseDone, requestBytes: requestBytes(b, refs),
+    });
     if (response.closed()) return; // Fastify serializes a returned object even after disconnect.
     return { text };
   });
@@ -90,7 +126,9 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
     if (dest !== undefined && !isLocalAbsolutePath(dest)) throw badRequest('"dest" must be an absolute path.');
     const lang = optStr(b, "lang", 35);
     const response = responseLifetime(reply);
-    const r = await exportBibliography(s.repo, projectId, selection, str(b, "style", 200), format(b), dest, { ...(lang ? { lang } : {}), responseDone: response.responseDone });
+    const r = await exportBibliography(s.repo, projectId, selection, str(b, "style", 200), format(b), dest, {
+      ...(lang ? { lang } : {}), responseDone: response.responseDone, requestBytes: requestBytes(b),
+    });
     if (response.closed()) return; // Fastify serializes a returned object even after disconnect.
     // `path` is either the folder the researcher chose or the library's Exports/ folder: shown library-relative there.
     const path = r.path && !dest && r.path.startsWith(s.lib.root) ? r.path.slice(s.lib.root.length + 1) : r.path;

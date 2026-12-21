@@ -26,7 +26,10 @@ export class CitationConsumer {
   private tracking = true;
   private custom = false;
 
-  constructor(private readonly lib: Library, private readonly styleId: string, private responseDone?: Promise<void>) {
+  constructor(
+    private readonly lib: Library, private readonly styleId: string,
+    private responseDone?: Promise<void>, private readonly requestBytes = 0,
+  ) {
     // The route skips serialization once closed. Keep the work and write charges until finish().
     const closed = () => { this.responseDone = undefined; };
     void responseDone?.then(closed, closed);
@@ -46,8 +49,8 @@ export class CitationConsumer {
     } catch {
       // Leave installation errors to normal resolution after the participant checks.
     }
-    // Selection, de-duplication set, source map and arrays, plus per-request overhead.
-    let bytes = 4096;
+    // Original request, selection, de-duplication set, source map and arrays, plus overhead.
+    let bytes = 4096 + Math.max(0, this.requestBytes);
     for (const id of ids) bytes += 160 + 2 * id.length;
     await this.retain(bytes);
   }

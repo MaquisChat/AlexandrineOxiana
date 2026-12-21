@@ -77,6 +77,8 @@ export interface CiteOptions {
   lang?: string;
   /** @internal Settles when the service has finished or discarded this HTTP response. */
   responseDone?: Promise<void>;
+  /** @internal Estimated bytes retained by the original HTTP request and parsed anchors. */
+  requestBytes?: number;
 }
 
 export interface BibliographyResult {
@@ -210,7 +212,7 @@ export async function citeSources(
   format: CitationFormat,
   opts: CiteOptions = {},
 ): Promise<string> {
-  const consumer = new CitationConsumer(repoLibrary(repo), styleId, opts.responseDone);
+  const consumer = new CitationConsumer(repoLibrary(repo), styleId, opts.responseDone, opts.requestBytes);
   try {
     const prep = await prepare(repo, projectId, refs.map((r) => r.sourceId), "export.citation", consumer, opts.lang);
     const byId = new Map(prep.allowed.map((sf) => [sf.source.id, sf]));
@@ -334,7 +336,7 @@ export async function exportBibliography(
   if (await exportDestinationInsideLibrary(dir, repoLibrary(repo))) throw new InvalidInputError(IN_LIBRARY_TEXT.exportFile);
   const project = repo.getProject(projectId);
   const ids = await selected(repo, projectId, selection);
-  const consumer = new CitationConsumer(repoLibrary(repo), styleId, opts.responseDone);
+  const consumer = new CitationConsumer(repoLibrary(repo), styleId, opts.responseDone, opts.requestBytes);
   try {
     const prep = await prepare(repo, projectId, ids, "export.bibliography", consumer, opts.lang);
     const items: CslItem[] = [];
