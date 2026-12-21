@@ -1,36 +1,18 @@
 /**
- * Renders with an imported (custom) citation style in worker_threads workers (R88 I3, R89).
- * Bundled styles render in-process (@ao/core); a style someone imported is untrusted, and
- * citeproc-js has no limits of its own (a style whose macros fan out runs for hours).
+ * Imported styles run in a separate process with one heap-limited inner worker (R88, R89,
+ * FR-928). The service's own V8 flags no longer override the worker's old-space limit. Each
+ * worker has its own allowance, in addition to the hosts, their buffers and the service.
  *
- * The pool:
- *   - at most `maxWorkers` (2) workers alive at once; further renders wait their turn;
- *   - one warm worker per style (keyed by the sha256 of its XML and the heap cap), whose engine
- *     is kept and reused (each render starts from fresh engine state); a worker for another
- *     style that is idle is retired when a slot is needed, and any worker after `idleMs` (60 s)
- *     idle;
- *   - starting a worker and building its engine for a language has `startTimeoutMs` (10 s); each
- *     render `renderTimeoutMs` (5 s), counted from when the worker begins that render (time spent
- *     waiting for a free worker does not count);
- *   - a heap cap of `maxHeapMb` (256 MB) per worker, given to the worker as `resourceLimits`. A
- *     process-wide `--max-old-space-size` (on the command line or in NODE_OPTIONS) overrides it:
- *     where such a setting is given, every worker's cap is that setting, whatever `maxHeapMb` says
- *     (tried with Node 22: 64 or 512 gives every worker that cap, for a `maxHeapMb` of 16, 256 or
- *     1024; R503 k, FR-740). The desktop app starts the service with `--max-old-space-size=512`
- *     (src-tauri/src/service.rs), so in the app EACH worker's cap is 512 MB. The setting is a cap
- *     per thread, not a total for the process: the service's main thread has 512 MB and every
- *     worker its own 512 MB; with `maxWorkers` (2) runaway styles at once the service can approach
- *     three times 512 MB (R506 M6). A style that allocates without end still ends only its worker
- *     ("resources"), later than at 256 MB. The render time limit holds whatever the setting;
- *   - on a timeout, a heap overrun or an error the worker is terminated (the next render gets a
- *     fresh one).
- * Every failure is a SandboxError (`reason`: timeout, resources, or error — the last is
- * deterministic: citeproc itself failed); the library process is never affected.
+ * One warm place per XML and heap, prepared once per language. A call owns its place across
+ * startup and rendering. Failure settles the caller immediately, but the child occupies the
+ * place through exit and pipe cleanup. Idle reuse ends after at most a minute from spawn,
+ * even if another language keeps the style busy (FR-960).
  */
 import { createHash } from "node:crypto";
-import { Worker } from "node:worker_threads";
 import type { CitationFormat, CslItem } from "@ao/core";
-import { citeprocRequireFrom, sandboxWorkerUrl } from "../resources.js";
+import { HelperError, helpersStopped, startHelper, type Helper } from "../helper-process.js";
+import { ResourceMissingError } from "../resources.js";
+import { reserveInput, type HelperBudget, type ReservedInput } from "./sandbox-input.js";
 
 export interface SandboxConfig {
   maxWorkers: number;
@@ -40,10 +22,10 @@ export interface SandboxConfig {
   maxHeapMb: number;
 }
 
-const DEFAULTS: SandboxConfig = { maxWorkers: 2, renderTimeoutMs: 5000, startTimeoutMs: 10_000, idleMs: 60_000, maxHeapMb: 256 };
+const DEFAULTS: SandboxConfig = { maxWorkers: 2, renderTimeoutMs: 5000, startTimeoutMs: 10_000, idleMs: 60_000, maxHeapMb: 512 };
 export const SANDBOX_TIMEOUT_MS = DEFAULTS.renderTimeoutMs;
 export const SANDBOX_MAX_HEAP_MB = DEFAULTS.maxHeapMb;
-// Below about 4 MB a worker cannot even start, and V8 then aborts the whole process: never go there.
+const MAX_REUSE_MS = 60_000;
 const SANDBOX_MIN_HEAP_MB = 16;
 
 export class SandboxError extends Error {
@@ -70,164 +52,264 @@ export interface SandboxRequest {
   cites?: Array<{ id: string; locator?: string; label?: string }>;
 }
 
-interface Reply {
-  ok: boolean;
-  out?: string;
-  error?: string;
+interface Call {
+  key: string;
+  langKey: string;
+  heap: number;
+  input: ReservedInput;
+  consumer?: HelperBudget;
+  timeoutMs?: number;
+  resolve: (out: string) => void;
+  reject: (error: Error) => void;
+  timer?: NodeJS.Timeout;
 }
 
 interface Slot {
   key: string;
-  worker: Worker;
-  busy: boolean;
-  dead: boolean;
   langs: Set<string>;
-  idle?: ReturnType<typeof setTimeout>;
-  pending?: { resolve: (r: Reply) => void; reject: (e: SandboxError) => void; timer: ReturnType<typeof setTimeout> };
+  helper?: Helper;
+  call?: Call;
+  retiring: boolean;
+  expires: number;
+  idle?: NodeJS.Timeout;
+  retained?: ReservedInput;
+}
+
+// UTF-8 would give distinct lone surrogates the same key. Keep only fixed-size keys in the
+// language set and feed the hash in pieces even for direct calls with large styles or tags.
+function keyOf(text: string): string {
+  const hash = createHash("sha256");
+  for (let i = 0; i < text.length; i += 32768) hash.update(text.slice(i, i + 32768), "utf16le");
+  return hash.digest("hex");
+}
+
+function stopped(reason: "error" | "resources" = "resources"): SandboxError {
+  return new SandboxError("The citation style renderer stopped.", reason);
+}
+
+function failure(error: unknown): Error {
+  if (error instanceof ResourceMissingError) return error;
+  if (error instanceof HelperError) {
+    if (error.memory) return new SandboxError("The citation style needed too much memory to render.", "resources");
+    return stopped(error.reason);
+  }
+  return stopped();
+}
+
+function stopChild(child: Helper): void {
+  child.ref();
+  try {
+    child.kill();
+  } catch {
+    // Only exited proves completion, even when the kill itself failed.
+  }
 }
 
 class SandboxPool {
-  config: SandboxConfig = { ...DEFAULTS };
+  config = { ...DEFAULTS };
   private readonly slots = new Set<Slot>();
-  private waiters: Array<() => void> = [];
+  private readonly queue: Call[] = [];
+  private closing?: Promise<void>;
+  private dispatching = false;
   spawned = 0;
   peakWorkers = 0;
+  live = 0;
 
-  get live(): number {
-    return this.slots.size;
+  run(req: SandboxRequest, opts: { timeoutMs?: number; maxHeapMb?: number }, consumer?: HelperBudget): Promise<string> {
+    return new Promise((resolve, reject) => {
+      if (this.closing || helpersStopped()) return reject(stopped());
+      let input: ReservedInput | undefined;
+      try {
+        const heap = Math.max(SANDBOX_MIN_HEAP_MB, opts.maxHeapMb ?? this.config.maxHeapMb);
+        const timeoutMs = opts.timeoutMs;
+        input = reserveInput(req);
+        const key = `${keyOf(input.styleXml)}|${heap}`;
+        const langKey = keyOf(input.lang);
+        if (this.closing || helpersStopped()) throw stopped();
+        this.queue.push({ key, langKey, heap, input, timeoutMs, consumer, resolve, reject });
+      } catch {
+        input?.release();
+        return reject(stopped());
+      }
+      this.dispatch();
+    });
   }
 
-  async run(req: SandboxRequest, opts: { timeoutMs?: number; maxHeapMb?: number }): Promise<string> {
-    const heap = Math.max(SANDBOX_MIN_HEAP_MB, opts.maxHeapMb ?? this.config.maxHeapMb);
-    const key = `${createHash("sha256").update(req.styleXml).digest("hex")}|${heap}`;
-    const slot = await this.acquire(key, req.styleXml, heap);
+  // Reserve synchronously in queue order. A blocked key doesn't block an unrelated style.
+  // Count distinct cold keys needing space, so a single waiter retires at most one idle child.
+  dispatch(): void {
+    if (this.dispatching || this.closing || helpersStopped()) return;
+    this.dispatching = true;
     try {
-      if (!slot.langs.has(req.lang)) {
-        const r = await this.call(slot, { type: "prepare", lang: req.lang, locales: req.locales }, this.config.startTimeoutMs, "start");
-        if (!r.ok) throw new SandboxError(`The citation style could not be loaded: ${r.error ?? "unknown error"}`, "error");
-        slot.langs.add(req.lang);
+      const limit = this.config.maxWorkers;
+      let retiring = 0;
+      for (const slot of this.slots) {
+        if (!slot.call && (slot.helper?.dead || performance.now() >= slot.expires || this.slots.size - retiring > limit)) this.retire(slot);
+        if (slot.retiring) retiring++;
       }
-      const { styleXml: _x, locales: _l, ...msg } = req;
-      const r = await this.call(slot, { type: "render", ...msg }, opts.timeoutMs ?? this.config.renderTimeoutMs, "render");
-      if (!r.ok) throw new SandboxError(`The citation style could not be rendered: ${r.error ?? "unknown error"}`, "error");
-      return r.out ?? "";
-    } catch (e) {
-      this.kill(slot); // timeout, heap or error: never reuse this worker
-      throw e;
-    } finally {
-      this.release(slot);
-    }
-  }
-
-  private async acquire(key: string, styleXml: string, heap: number): Promise<Slot> {
-    for (;;) {
-      const mine = [...this.slots].find((s) => s.key === key && !s.dead);
-      if (mine && !mine.busy) {
-        mine.busy = true;
-        if (mine.idle) clearTimeout(mine.idle);
-        return mine;
-      }
-      if (!mine) {
-        if (this.slots.size >= this.config.maxWorkers) {
-          const idle = [...this.slots].find((s) => !s.busy);
-          if (idle) this.kill(idle);
+      const cold = new Set<string>();
+      for (let i = 0; i < this.queue.length && !this.closing && !helpersStopped();) {
+        const call = this.queue[i]!;
+        const slots = [...this.slots];
+        const match = slots.find((slot) => slot.key === call.key);
+        if (match) {
+          if (match.call || match.retiring || this.slots.size > limit) {
+            i++;
+            continue;
+          }
+          if (match.helper?.dead || performance.now() >= match.expires) {
+            this.retire(match);
+            retiring++;
+            i++;
+            continue;
+          }
+        } else if (this.slots.size >= limit) {
+          cold.add(call.key);
+          if (this.slots.size - retiring + cold.size > limit) {
+            const idle = slots.find((slot) => !slot.call && !slot.retiring);
+            if (idle) {
+              this.retire(idle);
+              retiring++;
+            }
+          }
+          i++;
+          continue;
         }
-        if (this.slots.size < this.config.maxWorkers) return this.spawn(key, styleXml, heap);
+        this.queue.splice(i, 1);
+        const slot: Slot = match ?? { key: call.key, langs: new Set(), retiring: false, expires: 0 };
+        this.slots.add(slot);
+        clearTimeout(slot.idle);
+        slot.call = call;
+        void this.execute(slot, call);
       }
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    } finally {
+      this.dispatching = false;
     }
   }
 
-  private spawn(key: string, styleXml: string, heap: number): Slot {
-    const worker = new Worker(sandboxWorkerUrl(), {
-      workerData: { citeprocFrom: citeprocRequireFrom(), styleXml },
-      resourceLimits: { maxOldGenerationSizeMb: heap, maxYoungGenerationSizeMb: Math.min(32, Math.max(1, Math.floor(heap / 4))), stackSizeMb: 4 },
-      stdout: true,
-      stderr: true,
-    });
-    worker.unref(); // an idle warm worker never keeps the process alive
-    const slot: Slot = { key, worker, busy: true, dead: false, langs: new Set() };
-    const fail = (e: SandboxError) => {
-      const p = slot.pending;
-      slot.pending = undefined;
-      if (p) {
-        clearTimeout(p.timer);
-        p.reject(e);
-      }
-      this.kill(slot);
+  private async execute(slot: Slot, call: Call): Promise<void> {
+    const { input, langKey } = call;
+    let loading = !slot.langs.has(langKey);
+    let deadline: number;
+    const timeout = () => new SandboxError(loading ? "The citation style took too long to load." : "The citation style took too long to render.", "timeout");
+    const tick = () => {
+      if (slot.call !== call) return;
+      const left = deadline - performance.now();
+      if (left > 0) call.timer = setTimeout(tick, Math.ceil(left));
+      else this.fail(slot, call, timeout());
     };
-    worker.on("message", (r: Reply) => {
-      const p = slot.pending;
-      slot.pending = undefined;
-      if (p) {
-        clearTimeout(p.timer);
-        p.resolve(r);
+    const arm = (ms: number) => {
+      clearTimeout(call.timer);
+      deadline = performance.now() + (Number.isFinite(ms) ? ms : 1);
+      call.timer = setTimeout(tick, ms);
+    };
+    // The call identity is revoked synchronously on shutdown, also during launch. Check
+    // again before the transport sends (possibly after waiting for hello or a pipe drain).
+    const allowed = () => slot.call === call && !helpersStopped() && performance.now() < deadline;
+    const check = () => {
+      if (!allowed()) throw stopped();
+    };
+    const renderBudget = () => call.timeoutMs ?? this.config.renderTimeoutMs;
+    arm(loading ? this.config.startTimeoutMs : renderBudget());
+    try {
+      slot.helper?.ref();
+      input.activate();
+      check();
+      if (!slot.helper) {
+        slot.expires = performance.now() + MAX_REUSE_MS;
+        const child = slot.helper = startHelper(call.heap);
+        if (child.pid !== undefined) {
+          this.spawned++;
+          this.peakWorkers = Math.max(this.peakWorkers, ++this.live);
+        }
+        void child.exited.then(() => this.reap(slot));
+        if (slot.retiring) return stopChild(child);
+        check();
+        const ready = await child.request("style", input.style, allowed);
+        check();
+        if (ready.op !== "ready") throw stopped();
       }
-    });
-    worker.on("error", (e: Error & { code?: string }) =>
-      fail(
-        e.code === "ERR_WORKER_OUT_OF_MEMORY"
-          ? new SandboxError("The citation style needed too much memory to render.", "resources")
-          : new SandboxError(`The citation style could not be rendered: ${e.message.slice(0, 300)}`, "error"),
-      ),
-    );
-    worker.on("exit", (code) => fail(new SandboxError(`The citation style renderer stopped (exit ${code}).`, "error")));
-    this.slots.add(slot);
-    this.spawned++;
-    this.peakWorkers = Math.max(this.peakWorkers, this.slots.size);
-    return slot;
-  }
-
-  private call(slot: Slot, msg: unknown, timeoutMs: number, phase: "start" | "render"): Promise<Reply> {
-    return new Promise<Reply>((resolve, reject) => {
-      if (slot.dead) return reject(new SandboxError("The citation style renderer stopped.", "error"));
-      const timer = setTimeout(() => {
-        slot.pending = undefined;
-        this.kill(slot);
-        reject(new SandboxError(phase === "start" ? "The citation style took too long to load." : "The citation style took too long to render.", "timeout"));
-      }, timeoutMs);
-      slot.pending = { resolve, reject, timer };
-      slot.worker.postMessage(structuredClone(msg));
-    });
-  }
-
-  private release(slot: Slot): void {
-    slot.busy = false;
-    if (!slot.dead) {
-      const t = setTimeout(() => {
-        if (!slot.busy) this.kill(slot);
-      }, this.config.idleMs);
-      t.unref?.();
-      slot.idle = t;
+      if (loading) {
+        const prepared = await slot.helper.request("prepare", input.prepare, allowed);
+        check();
+        if (prepared.op === "refused") return this.fail(slot, call, stopped("error"));
+        if (prepared.op !== "prepared") throw stopped();
+        slot.langs.add(langKey);
+        loading = false;
+        arm(renderBudget());
+      }
+      check();
+      const result = await slot.helper.request("render", input.render, allowed);
+      check();
+      if (result.op === "refused") return this.fail(slot, call, stopped("error"));
+      if (result.op !== "out" || typeof result.body !== "string") throw stopped();
+      if (call.consumer) input.transferReply(call.consumer, result.body.length);
+      clearTimeout(call.timer);
+      slot.call = undefined;
+      input.release();
+      call.resolve(result.body);
+      this.idle(slot);
+    } catch (error) {
+      if (slot.call === call) this.fail(slot, call, performance.now() >= deadline! ? timeout() : failure(error));
+    } finally {
+      if (!slot.helper) this.reap(slot); // no child was created
     }
-    this.wake();
   }
 
-  private kill(slot: Slot): void {
-    if (slot.idle) clearTimeout(slot.idle);
-    if (!slot.dead) {
-      slot.dead = true;
-      void slot.worker.terminate();
+  private idle(slot: Slot): void {
+    const left = Math.min(this.config.idleMs, slot.expires - performance.now());
+    if (left <= 0 || slot.helper!.dead) {
+      this.retire(slot);
+    } else {
+      slot.idle = setTimeout(() => this.retire(slot), Math.ceil(left));
+      slot.idle.unref();
+      slot.helper!.unref();
     }
+    this.dispatch();
+  }
+
+  private fail(slot: Slot, call: Call, error: Error): void {
+    clearTimeout(call.timer);
+    slot.call = undefined;
+    call.reject(error);
+    if (this.slots.has(slot)) slot.retained = call.input;
+    else call.input.release();
+    this.retire(slot);
+  }
+
+  private retire(slot: Slot): void {
+    if (slot.retiring) return;
+    slot.retiring = true;
+    clearTimeout(slot.idle);
+    if (slot.helper) stopChild(slot.helper);
+  }
+
+  private reap(slot: Slot): void {
+    clearTimeout(slot.idle);
+    if (slot.helper?.pid !== undefined) this.live--;
+    slot.retained?.release();
     this.slots.delete(slot);
-    this.wake();
+    this.dispatch();
   }
 
-  private wake(): void {
-    const w = this.waiters;
-    this.waiters = [];
-    for (const f of w) f();
-  }
-
-  async shutdown(): Promise<void> {
+  shutdown(): Promise<void> {
+    if (this.closing) return this.closing;
     const all = [...this.slots];
-    for (const s of all) {
-      if (s.idle) clearTimeout(s.idle);
-      s.dead = true;
-      this.slots.delete(s);
+    // A resolver can call shutdown synchronously before startHelper returns its handle.
+    // Cancel admission and ownership now, collect those handles on the next microtask.
+    this.closing = Promise.resolve().then(async () => {
+      await Promise.all(all.map((slot) => slot.helper?.exited));
+      this.closing = undefined;
+    });
+    for (const call of this.queue.splice(0)) {
+      call.input.release();
+      call.reject(stopped());
     }
-    await Promise.all(all.map((s) => s.worker.terminate()));
-    this.wake();
+    for (const slot of all) {
+      if (slot.call) this.fail(slot, slot.call, stopped());
+      else this.retire(slot);
+    }
+    return this.closing;
   }
 }
 
@@ -238,17 +320,23 @@ export function renderInSandbox(req: SandboxRequest, opts: { timeoutMs?: number;
   return pool.run(req, opts);
 }
 
+/** Internal: transfer the reply's memory charge to the downstream consumer on success. */
+export function renderForConsumer(req: SandboxRequest, consumer: HelperBudget): Promise<string> {
+  return pool.run(req, {}, consumer);
+}
+
 /** Sets the pool's limits (anything left out: the defaults). For tests and the app's settings. */
 export function configureSandbox(config: Partial<SandboxConfig>): void {
   pool.config = { ...DEFAULTS, ...config };
+  pool.dispatch();
 }
 
-/** Workers started so far, the most alive at once, and those alive now. */
+/** Children started so far, the most alive at once, and those alive now (including retirement). */
 export function sandboxStats(): { spawned: number; peakWorkers: number; live: number } {
   return { spawned: pool.spawned, peakWorkers: pool.peakWorkers, live: pool.live };
 }
 
-/** Terminates every worker (app shutdown, tests). */
+/** Interrupts the current calls and waits for every child to finish before reopening the pool. */
 export function shutdownSandbox(): Promise<void> {
   return pool.shutdown();
 }
