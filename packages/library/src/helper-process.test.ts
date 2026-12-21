@@ -336,3 +336,13 @@ it("does not revoke a complete reply when a terminal event precedes the last wri
   child.finish();
   await h.exited;
 });
+
+it.each([READY, "invalid final bytes\n"])("bars immediate reuse when a valid reply is followed by %j", async (extra) => {
+  const h = startHelper(512);
+  const response = h.request("style", STYLE).then((frame) => ({ frame, dead: h.dead }));
+  await child.launch();
+  child.stdout.write(READY + extra);
+  expect(await response).toEqual({ frame: { id: 1, op: "ready" }, dead: true });
+  child.finish();
+  await h.exited;
+});
