@@ -1341,3 +1341,7 @@ Reported 20 December 2026 UTC (GitHub #589, `wip/ci-test-fixes-5` `d8fce0e0`, wh
 ### FR-957 — The HTML strip's size bound counts some narrow pages as wide
 
 Reported 20 December 2026 UTC (reviewer 1's second look at FR-948). `mayWiden` counts a round two bytes a character when its input holds any character reference other than the five plain ones, or any backslash, although most of them (`&#39;`, `&copy;`, `&eacute;`, `C:\Users`) decode to nothing above U+00FF. A page whose stored HTML would be 24 to 48 MiB and holds one of them now keeps only its screenshot; FR-948's first version stored it. Rare, and on the safe side. A sharper rule (a reference only when it decodes above U+00FF or is one of the remapped ones; a backslash only before an escape above U+00FF) would store them again. Not repaired.
+
+### FR-958 — The scheduled-check browser test can choose an expiry date that is still today
+
+Reported 21 December 2026 UTC (local combined verification, R1107). At 00:41 UTC on 21 December it was still 20 December in US Central. The test in `e2e/scheduled-checks.spec.ts` used the previous UTC day, 20 December, for a protocol meant to be expired. With no project zone set, the computer's date applies. The protocol is valid through that day, so the check completed. The test fixture needs a date already past in every time zone. The product rule stays unchanged.
