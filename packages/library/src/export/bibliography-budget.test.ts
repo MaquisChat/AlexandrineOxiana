@@ -1,3 +1,4 @@
+import { AsyncResource } from "node:async_hooks";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +8,9 @@ import { addCustomStyle, bundleAvailable, CustomStyleError } from "../citation/c
 import { helperUsage, reserveHelperBytes, type HelperBudget } from "../citation/sandbox-input.js";
 import type { SandboxRequest } from "../citation/sandbox.js";
 import * as atomic from "../fs/atomic.js";
-import { PolicyDeniedError } from "../repo/errors.js";
+import { whileOpen } from "../library.js";
+import { LibraryClosedError, PolicyDeniedError, RecoveryPendingError } from "../repo/errors.js";
+import * as io from "../repo/io.js";
 import * as repo from "../repo/repo.js";
 import { citeSources, exportBibliography } from "./bibliography.js";
 import { addSource, auditEvents, DEID_GOV, makeKit, makeProject, PSEUDO_GOV, type Kit } from "./test-kit.js";
@@ -50,10 +53,11 @@ beforeEach(async () => {
     if (args[0].includes("bibliography - ")) atWrite = helperUsage();
     return write(...args);
   });
-  const audit = repo.appendLibraryEvent;
-  vi.spyOn(repo, "appendLibraryEvent").mockImplementation((...args) => {
-    if (args[2].startsWith("export.")) atAudit = helperUsage();
-    return audit(...args);
+  const core = kit.repo["core"];
+  const audit = core.auditNow.bind(core);
+  vi.spyOn(core, "auditNow").mockImplementation(async (state, event) => {
+    await audit(state, event);
+    if (event.action.startsWith("export.")) atAudit = helperUsage();
   });
 });
 
@@ -301,6 +305,63 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
       expect((await auditEvents(kit, p)).filter((e) => e.action.startsWith("export"))).toEqual([]);
       expect(await readdir(join(kit.lib.root, "Exports"))).toEqual([]);
     });
+  });
+
+  it.each(["close during render", "session ended in queue", "recovery pending in queue"])("FR-962: releases a refused bibliography without creating its folder (%s)", async (stop) => {
+    const p = await makeProject(kit);
+    const a = await addSource(kit, p, { title: "A" });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    const dir = join(kit.tmp, "external");
+    const core = kit.repo["core"];
+    const session = new AbortController();
+    const original = styles.renderBibliographyIn;
+    vi.spyOn(styles, "renderBibliographyIn").mockImplementation(async (...args) => {
+      expect(core.inRunningTurn()).toBe(false);
+      const result = await original(...args);
+      if (stop === "close during render") {
+        await kit.lib.close();
+      } else {
+        // Intervene after submission, before the real queue's first microtask starts this turn.
+        const serial = core.serial.bind(core);
+        vi.spyOn(core, "serial").mockImplementationOnce((run) => {
+          const queued = serial(run);
+          if (stop === "session ended in queue") session.abort();
+          else core.state(p.id).recoveryPending = true;
+          return queued;
+        });
+      }
+      return result;
+    });
+    const work = whileOpen(kit.lib, session.signal, () => exportBibliography(kit.repo, p.id, { sourceIds: [a.source.id] }, id, "text", dir));
+    await expect(work).rejects.toBeInstanceOf(stop === "recovery pending in queue" ? RecoveryPendingError : LibraryClosedError);
+    expect(atRender).toBeGreaterThan(0);
+    expect(helperUsage()).toBe(0);
+    expect((await auditEvents(kit, p)).filter((e) => e.action === "export.bibliography")).toEqual([]);
+    expect(atWrite).toBe(0);
+    await expect(readdir(dir)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("FR-962: close waits for an admitted publication and its charged audit before releasing the library", async () => {
+    const p = await makeProject(kit);
+    const a = await addSource(kit, p, { title: "A" });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    const dir = join(kit.lib.root, "Exports");
+    let closing: Promise<void> | undefined;
+    let chargedAtAudit = 0;
+    // Close from the test's context, outside the save's running turn.
+    const close = AsyncResource.bind(() => kit.lib.close({ beforeRelease: () => { chargedAtAudit = atAudit; } }));
+    const list = io.namesIn;
+    vi.spyOn(io, "namesIn").mockImplementation(async (folder) => {
+      const names = await list(folder);
+      if (folder === dir) closing = close();
+      return names;
+    });
+    const result = await exportBibliography(kit.repo, p.id, { sourceIds: [a.source.id] }, id, "text");
+    expect(closing).toBeDefined();
+    await closing;
+    expect(chargedAtAudit).toBeGreaterThanOrEqual(2 * result.content.length);
+    expect(await readFile(result.path!, "utf8")).toBe(result.content);
+    expect((await auditEvents(kit, p)).filter((e) => e.action === "export.bibliography")).toHaveLength(1);
   });
 
   it("charges the first source before loading the second, the file before writing and the result through audit", async () => {
