@@ -293,3 +293,15 @@ it("restores references for retirement even when no request is waiting", async (
   child.finish();
   await h.exited;
 });
+
+it("rejects a forged response coalesced with hello, before any style bytes could arrive", async () => {
+  const h = startHelper(512);
+  const call = h.request("style", STYLE);
+  child.emit("spawn");
+  child.status.end();
+  await turn();
+  child.stdout.write(HELLO + READY);
+  await expect(call).rejects.toMatchObject(RESOURCE_FAILURE);
+  child.finish();
+  await h.exited;
+});
