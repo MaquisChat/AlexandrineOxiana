@@ -26,10 +26,12 @@ function project(ctx: Ctx, b: Obj): string {
 }
 
 /** The caller may disconnect long before an export finishes, or read the result slowly. */
-function responseDone({ raw }: FastifyReply): Promise<void> {
-  return new Promise((resolve) => {
-    if (raw.closed || raw.writableFinished) return resolve();
+function responseLifetime({ raw }: FastifyReply) {
+  let closed = raw.closed || raw.writableFinished;
+  const responseDone = new Promise<void>((resolve) => {
+    if (closed) return resolve();
     const done = () => {
+      closed = true;
       raw.off("close", done);
       raw.off("finish", done);
       resolve();
@@ -37,6 +39,7 @@ function responseDone({ raw }: FastifyReply): Promise<void> {
     raw.once("close", done);
     raw.once("finish", done);
   });
+  return { responseDone, closed: () => closed };
 }
 
 export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
@@ -67,7 +70,9 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
       return { sourceId: str(o, "sourceId", 64), ...(anchor ? { anchor } : {}) };
     });
     const lang = optStr(b, "lang", 35);
-    const text = await citeSources(s.repo, projectId, refs, str(b, "style", 200), format(b), { ...(lang ? { lang } : {}), responseDone: responseDone(reply) });
+    const response = responseLifetime(reply);
+    const text = await citeSources(s.repo, projectId, refs, str(b, "style", 200), format(b), { ...(lang ? { lang } : {}), responseDone: response.responseDone });
+    if (response.closed()) return; // Fastify serializes a returned object even after disconnect.
     return { text };
   });
 
@@ -84,7 +89,9 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
     const dest = optStr(b, "dest", 4096);
     if (dest !== undefined && !isLocalAbsolutePath(dest)) throw badRequest('"dest" must be an absolute path.');
     const lang = optStr(b, "lang", 35);
-    const r = await exportBibliography(s.repo, projectId, selection, str(b, "style", 200), format(b), dest, { ...(lang ? { lang } : {}), responseDone: responseDone(reply) });
+    const response = responseLifetime(reply);
+    const r = await exportBibliography(s.repo, projectId, selection, str(b, "style", 200), format(b), dest, { ...(lang ? { lang } : {}), responseDone: response.responseDone });
+    if (response.closed()) return; // Fastify serializes a returned object even after disconnect.
     // `path` is either the folder the researcher chose or the library's Exports/ folder: shown library-relative there.
     const path = r.path && !dest && r.path.startsWith(s.lib.root) ? r.path.slice(s.lib.root.length + 1) : r.path;
     return { content: r.content, ...(path ? { path } : {}), withheld: r.withheld, notes: r.notes };
