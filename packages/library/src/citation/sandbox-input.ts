@@ -140,21 +140,38 @@ class Measure {
 // No structuredClone staging buffer or list of all serialized tokens.
 type Data = string | number | Data[] | { [key: string]: Data };
 
-function copy(value: unknown): Data {
-  if (typeof value === "string" || typeof value === "number") return value;
+// A small substring can keep its entire backing string alive. Copy through
+// one bounded scratch buffer per request, preserving every UTF-16 code unit
+// even if a surrogate pair crosses a chunk boundary.
+function compact(value: string, scratch: Buffer): string {
+  const step = scratch.length / 2;
+  let text = "";
+  for (let start = 0; start < value.length; start += step) {
+    const part = value.length <= step ? value : value.slice(start, start + step);
+    const bytes = scratch.write(part, "utf16le");
+    if (bytes !== part.length * 2) throw new Error();
+    text += scratch.toString("utf16le", 0, bytes);
+  }
+  return text;
+}
+
+function copy(value: unknown, scratch?: Buffer, root?: "locales" | "sharedItems"): Data {
+  if (typeof value === "string") return scratch ? compact(value, scratch) : value;
+  if (typeof value === "number") return value;
   if (Array.isArray(value)) {
     const out = new Array<Data>(value.length);
-    for (let i = 0; i < value.length; i++) out[i] = copy(value[i]);
+    for (let i = 0; i < value.length; i++) out[i] = copy(value[i], scratch);
     return out;
   }
   const fields = value as Record<string, unknown>;
   const out: Record<string, Data> = {};
   for (const key in fields) {
     if (!Object.hasOwn(fields, key) || fields[key] === undefined) continue;
-    const field = copy(fields[key]);
+    const field = copy(fields[key], root === "sharedItems" && key === "items" ? undefined : scratch);
+    const name = root === "locales" ? compact(key, scratch!) : key;
     // A direct caller can supply any locale key, including "__proto__".
-    if (key === "__proto__") Object.defineProperty(out, key, { value: field, enumerable: true });
-    else out[key] = field;
+    if (name === "__proto__") Object.defineProperty(out, name, { value: field, enumerable: true });
+    else out[name] = field;
   }
   return out;
 }
@@ -341,9 +358,17 @@ export function reserveInput(req: SandboxRequest, consumer?: HelperBudget): Rese
     size.scratch.release();
   }
   const budget = new HelperBudget();
-  budget.grow(size.retained);
+  const scratchBytes = Math.min(CHUNK, size.wire * 2);
+  budget.grow(size.retained + scratchBytes);
   try {
-    const data = { styleXml, lang: prepare.lang, prepare: copy(prepare), render: copy(render) };
+    const scratch = Buffer.allocUnsafe(scratchBytes);
+    const lang = compact(prepare.lang, scratch);
+    const data = {
+      styleXml: compact(styleXml, scratch), lang,
+      prepare: { lang, locales: copy(prepare.locales, scratch, "locales") },
+      render: copy(render, scratch, consumer ? "sharedItems" : undefined),
+    };
+    budget.shrink(scratchBytes);
     const input = reservation(budget, data, wide, style, prepared, size.wire - prepared - style, size.shared, consumer);
     // A governed caller has already charged the immutable CSL item values.
     // Keep that charge here through cancellation even if its response closes.
