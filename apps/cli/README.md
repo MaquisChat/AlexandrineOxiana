@@ -9,7 +9,7 @@ You do not need to be a programmer. You type a few short commands into a termina
 
 ## 1. Install (once)
 
-1. Install **Node.js 22 or newer** from <https://nodejs.org> (choose the "LTS" or "Current" download).
+1. Install **Node.js 22.19.0 or newer** from <https://nodejs.org> (choose the "LTS" or "Current" download).
 2. Install **pnpm**: open a terminal and type `npm install -g pnpm`.
 3. Install **Python 3.12 or newer** (<https://www.python.org>). It runs the "media helper" that
    downloads and transcribes.

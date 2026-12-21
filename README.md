@@ -27,7 +27,7 @@ The command-line tool: run `pnpm ao --help` (see `apps/cli/README.md`). The desk
 
 ## Requirements
 
-Node 22+, pnpm 10 (pnpm 9 or later works), Python 3.12+.
+Node.js 22.19.0 or later, pnpm 10 (pnpm 9 or later works), Python 3.12+.
 
 ## Commands
 
