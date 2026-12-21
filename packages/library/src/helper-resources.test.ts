@@ -61,7 +61,7 @@ it("confines a relocated bundle's grant and host to the service directory", () =
   processor(root);
   const resolver = bundleResolver(root, { libraryVersion: "1" });
   expect(BUNDLE_LAYOUT.helperHost).toBe("workers/helper-host.mjs");
-  expect(fileURLToPath(resolver.helperHostUrl("cite"))).toBe(join(root, "workers/helper-host.mjs"));
+  expect(fileURLToPath(resolver.helperHostUrl("cite"))).toBe(join(realpathSync(root), "workers/helper-host.mjs"));
   expect(resolver.helperReadRoots("cite")).toEqual([realpathSync(root)]);
 });
 
