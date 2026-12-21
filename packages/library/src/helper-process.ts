@@ -166,7 +166,7 @@ function supervise(child: ChildProcess, pid: number): Helper {
     if (!gone || !closed || pipes.size || !readDone || writing) return;
     if (pending) retire();
     live.delete(signal);
-    complete();
+    queueMicrotask(complete); // after any answer queued by deliver()
   }
 
   function retire(error = new HelperError()) {
@@ -193,7 +193,9 @@ function supervise(child: ChildProcess, pid: number): Helper {
     const { response, resolve } = pending;
     pending = undefined;
     if (response.op === "prepared") prepared = true;
-    resolve(response);
+    // Keep this first complete answer, but let a protocol failure in the same
+    // read mark the helper dead before the caller can dispatch another request.
+    queueMicrotask(() => resolve(response));
     if (response.op === "refused") retire(new HelperError("error"));
   }
 
