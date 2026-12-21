@@ -5436,3 +5436,11 @@ Local heads in the shared checkout are `held/ci-test-fixes` `aed9c0be`, `held/p2
 **FR-958, test only.** The scheduled-check scenario expected the protocol to have expired on UTC yesterday. At 00:41 UTC on 21 December, 20 December was still the current day in US Central. Protocols remain valid through the expiry day in the effective project time zone. The rule was correct. An incorrect fix to the rule could stop permitted work a day early. A separate test-only branch uses a fixed date in the past. FR-956 remains pending by owner choice.
 
 Next ruling R1108. Next list number FR-959.
+
+## R1108 — The scheduled-check browser test now uses a date already past in every time zone (21 December 2026 UTC)
+
+The original Chromium scenario failed at the UTC day boundary (R1107). A fixed date of 2000-01-01 now supplies the expired protocol and the expected reason. The test still checks the exact reason, library warning, pause and removal. The policy engine already tests the inclusive expiry day and zones. Changing policy to fit the old test could have refused a valid capture.
+
+The fresh reviewer approved. My checks passed on `12c32773` from `aed9c0be`: E2E typecheck, diff check, and the full scheduled-check Chromium scenario in America/Chicago (2.4 minutes) and UTC (2.3 minutes). The isolated helper used an ordinary account, dropped namespace privileges and loopback only. I pushed `wip/scheduled-expiry-date`, verified the remote ID and checked that [#594](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50705075090) started at that commit. It is separate from the seven branches in the combined verification and joins with a later batch.
+
+Next ruling R1109. Next list number FR-959.
