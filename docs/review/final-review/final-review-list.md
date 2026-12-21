@@ -1359,3 +1359,19 @@ Found 21 December 2026 UTC during FR-928 design review at `aed9c0be`. `citation/
 ### FR-961 — The citation style list remembers a missing installation file as a bad style
 
 Found 21 December 2026 UTC during FR-928 design review at `aed9c0be`. Direct import propagates `ResourceMissingError`. During listing, `probeCached` in `citation/custom-styles.ts` remembers a negative result for the same XML after this temporary failure. I confirmed this through the real list function with an invented style and a simulated missing worker. Restoring the worker left the style out. Adding only a newline to the XML made it appear. The proposed rule retries temporary failures and remembers only success or a confirmed refusal of the style. Check both paths in the first helper round.
+
+### FR-962 — A bibliography can be written after its library closes
+
+Found 21 December 2026 UTC during FR-928 review (R1115). While an imported bibliography waits, close the library, switch to another, or disconnect the client and complete a move. On resumption the original Exports folder gains a readable file, even though the original library rejects the success audit. A connected caller receives 409. Both renderers reproduce it. The pending export must stay with its original library, without a late file or a success audit when that library no longer accepts writes. Preserve the lock choice under R1113.
+
+### FR-963 — Concurrent bibliographies can overwrite each other
+
+Found 21 December 2026 UTC during FR-928 review (R1115). Start ten bibliography exports for distinct synthetic sources in the same project, style, format and minute. Filename selection and replacement in `export/bibliography.ts` can overlap. Ten successful replies and ten audits left only five files in the coordinator’s checks on the old and new renderers. Check the saved content for every returned path.
+
+### FR-964 — A direct citation request can reuse earlier locale text
+
+Found 21 December 2026 UTC during FR-928 review (R1115). Keep the same style XML and language, then change a supplied locale term from “one” to “two” through the exported sandbox API. A warm render returned “One” again. A fresh render returned “Two”. Both versions behaved alike. The app normally supplies fixed bundled locales.
+
+### FR-965 — A small request can time out after a large bibliography
+
+Found 21 December 2026 UTC during FR-928 review (R1114–1115). Both versions completed a synthetic 100,000-entry bibliography but timed out clearing the old entries for a two-item request. Retiring the helper before the next request worked in a separate trial. A change to warm reuse awaits the owner.
