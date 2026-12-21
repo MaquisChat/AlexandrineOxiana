@@ -155,26 +155,19 @@ function cslItemOf({ rules, lang }: Pick<Prepared, "rules" | "lang">, sf: Citati
 
 const idOf = (entry: string | CiteRef) => typeof entry === "string" ? entry : entry.sourceId;
 
-/** Charge explicit ids, the de-duplication set, source map and arrays before allocating them. */
-function* unique(entries: string[] | CiteRef[], consumer: CitationConsumer): Iterable<string> {
+/**
+ * Take the complete policy selection before any source read can yield to the caller.
+ * Try to charge the selection, source map and arrays first. If that fails, the policy
+ * pass still needs this one set of existing string references outside the helper
+ * allowance. It scales with distinct IDs. No custom render can then be admitted.
+ */
+function unique(entries: string[] | CiteRef[], consumer: CitationConsumer): Set<string> {
   let bytes = 0;
   for (const entry of entries) bytes += 160 + 2 * idOf(entry).length;
-  const count = entries.length;
-  // Even on refusal the policy pass needs stable IDs. One set of existing string
-  // references covers the route maxima, also for direct calls within those sizes.
-  const routeMax = typeof entries[0] === "string" ? 100_000 : 500;
-  let all = consumer.reserve(bytes) || count <= routeMax;
-  for (let start = 0; start < count;) {
-    // Larger direct calls still have no count limit. On pressure, take a bounded
-    // block, dropping earlier hits without retaining every previous block.
-    const end = all ? count : Math.min(start + 4096, count);
-    const ids = new Set<string>();
-    for (let i = start; i < end; i++) ids.add(idOf(entries[i]!));
-    for (let i = 0; i < start && ids.size; i++) ids.delete(idOf(entries[i]!));
-    yield* ids;
-    start = end;
-    all = consumer.bundled;
-  }
+  consumer.reserve(bytes);
+  const ids = new Set<string>();
+  for (const entry of entries) ids.add(idOf(entry));
+  return ids;
 }
 
 /** Evaluates the export of each source; deidentified-only leaves identifiable ones out. */
@@ -256,14 +249,23 @@ export async function citeSources(
   const consumer = new CitationConsumer(repoLibrary(repo), styleId, opts.responseDone, opts.requestBytes);
   try {
     const prep = await prepare(repo, projectId, unique(refs, consumer), "export.citation", consumer, opts.lang);
-    const byId = new Map(prep.allowed.map((sf) => [sf.source.id, sf]));
+    // Check every original source once, even if a caller edited refs during a read.
+    const byId = new Map<string, { item: CslItem; charged: number }>();
+    for (const sf of prep.allowed) {
+      const item = cslItemOf(prep, sf);
+      const charged = recordBytes(item);
+      if (await consumer.retain(charged)) byId.set(item.id, { item, charged });
+    }
+    consumer.check();
     const items: CitationItemInput[] = [];
     for (const r of refs) {
-      const sf = byId.get(r.sourceId);
-      if (!sf) continue;
+      const source = byId.get(r.sourceId);
+      if (!source) continue;
       const loc = r.anchor ? locatorFromAnchor(r.anchor) : undefined;
-      const entry = { item: cslItemOf(prep, sf), ...(loc ? { locator: loc.locator, label: loc.label } : {}) };
-      if (await consumer.retain(recordBytes(entry) + 128)) items.push(entry);
+      const entry = { item: source.item, ...(loc ? { locator: loc.locator, label: loc.label } : {}) };
+      // The map paid for this item's first occurrence. The sandbox counts every repetition.
+      if (await consumer.retain(recordBytes(entry) + 128 - source.charged)) items.push(entry);
+      source.charged = 0;
     }
     consumer.check();
     const text = items.length ? await renderCitationIn(repoLibrary(repo), items, styleId, format, prep.lang, consumer.handoff) : "";
