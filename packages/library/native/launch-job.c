@@ -5,6 +5,9 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 /* fd 3 carries one byte on failure and closes at exec on success. */
@@ -16,7 +19,8 @@ static void failed(void) {
 #if defined(__linux__)
 #include <dirent.h>
 #include <limits.h>
-#include <stdlib.h>
+#include <signal.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 
 static void close_extra(void) {
@@ -51,11 +55,35 @@ extern char **environ;
 #error Unsupported job launcher platform
 #endif
 
+/* Only the helper form takes a parent PID and an absolute program name.
+   The media worker keeps its original limits and PATH lookup. */
+static void prepare_helper(const char *parent) {
+    if (*parent < '1' || *parent > '9') failed();
+    char *end;
+    errno = 0;
+    long expected = strtol(parent, &end, 10);
+    if (errno != 0 || *end != '\0') failed();
+    struct rlimit core = {0, 0};
+    if (setrlimit(RLIMIT_CORE, &core) != 0) failed();
+#if defined(__linux__)
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) failed();
+#endif
+    /* Catch a parent lost before the death signal was armed. */
+    if (getppid() != expected) failed();
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || fcntl(3, F_SETFD, FD_CLOEXEC) < 0) failed();
+    int helper = strcmp(argv[1], "--helper") == 0;
+    if (helper) {
+        if (argc < 4 || argv[3][0] != '/') failed();
+        prepare_helper(argv[2]);
+        argv += 2;
+    }
 #if defined(__linux__)
     close_extra();
-    execvp(argv[1], argv + 1);
+    if (helper) execv(argv[1], argv + 1);
+    else execvp(argv[1], argv + 1);
 #elif defined(__APPLE__)
     /* Darwin's SETEXEC replaces this PID; CLOEXEC_DEFAULT closes everything
        except descriptors explicitly inherited by file actions. */
@@ -67,7 +95,8 @@ int main(int argc, char **argv) {
     for (int fd = 0; fd < 3; ++fd) {
         if (posix_spawn_file_actions_addinherit_np(&actions, fd) != 0) failed();
     }
-    posix_spawnp(NULL, argv[1], &actions, &attr, argv + 1, environ);
+    if (helper) posix_spawn(NULL, argv[1], &actions, &attr, argv + 1, environ);
+    else posix_spawnp(NULL, argv[1], &actions, &attr, argv + 1, environ);
 #endif
     failed();
 }
