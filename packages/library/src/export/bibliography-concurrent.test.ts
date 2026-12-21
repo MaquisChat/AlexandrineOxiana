@@ -1,5 +1,5 @@
 import { mkdir, readFile, readdir, realpath, rename, stat, symlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { expect, it, vi } from "vitest";
 import * as styles from "../citation/custom-styles.js";
@@ -141,6 +141,143 @@ it.skipIf(!styles.bundleAvailable()).each([
     expect.soft((await readdir(dir)).sort()).toEqual(names);
     expect.soft(results.map((r) => r.path).sort()).toEqual(names.map((n) => join(dir, n)));
     expect.soft(await Promise.all(results.map((r) => readFile(r.path!, "utf8")))).toEqual(results.map((r) => r.content));
+  } finally {
+    vi.restoreAllMocks();
+    await kit.close();
+  }
+});
+
+it.skipIf(!styles.bundleAvailable())("FR-963: a 234-byte external bibliography and its second copy both save and can move", async () => {
+  const kit = await makeKit("ao-bib-long-");
+  try {
+    const name = "林".repeat(56);
+    const project = await makeProject(kit, OPEN_GOV, false, name);
+    const style = await styles.addCustomStyle(kit.repo, project.id, xml);
+    const a = await addSource(kit, project, { title: "Meadows" });
+    const b = await addSource(kit, project, { title: "Woodlands" });
+    const dest = join(kit.tmp, "outside");
+    const stem = `${name} - bibliography - ${style} - modified 2026-11-10 0930`;
+    const first = `${stem}.txt`;
+    const second = `${stem} (2).txt`;
+    expect([Buffer.byteLength(first), Buffer.byteLength(second)]).toEqual([234, 238]);
+    // Some filesystems will accept even the second name with its 21-byte temp suffix.
+    let expected = second;
+    try {
+      await writeFile(atomic.tempPathFor(join(kit.tmp, second)), "probe", { flag: "wx" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
+      expected = `${name} - bibliography - concurrent… - modified 2026-11-10 0930 (2).txt`;
+    }
+    const results = await saveTogether([
+      { kit, project, sourceIds: [a.source.id], dest },
+      { kit, project, sourceIds: [b.source.id], dest },
+    ], style);
+    expect(results.map((r) => r.content)).toEqual(["Meadows\n", "Woodlands\n"]);
+    expect(results.map((r) => r.path).sort()).toEqual([join(dest, first), join(dest, expected)].sort());
+    expect((await readdir(dest)).sort()).toEqual([first, expected].sort());
+    const moved = join(kit.tmp, "copies");
+    await mkdir(moved);
+    for (const r of results) {
+      expect(await readFile(r.path!, "utf8")).toBe(r.content);
+      if (process.platform !== "win32") expect((await stat(r.path!)).mode & 0o777).toBe(0o600);
+      const copy = join(moved, basename(r.path!));
+      await atomic.copyFileAtomic(r.path!, copy);
+      expect(await readFile(copy, "utf8")).toBe(r.content);
+    }
+    const events = (await auditEvents(kit, project)).filter((e) => e.action === "export.bibliography");
+    expect(events.map((e) => e.decision)).toEqual([{ result: "allow" }, { result: "allow" }]);
+    for (const event of events) expect(event.details).toEqual({ style, format: "text", exported: 1, withheld: 0 });
+    expect(await kit.repo.verifyAudit(project.id)).toMatchObject({ ok: true, anchored: true });
+  } finally {
+    vi.restoreAllMocks();
+    await shutdownSandbox();
+    await kit.close();
+  }
+});
+
+function tooLong(file: string) {
+  return Object.assign(new Error("Name too long"), { code: "ENAMETOOLONG", syscall: "open", path: atomic.tempPathFor(file) });
+}
+
+it("FR-963: an overflow skips folded original and shortened names and allows room for (10)", async () => {
+  const kit = await makeKit("ao-bib-suffix-");
+  try {
+    const name = "Café" + "林".repeat(58);
+    const project = await makeProject(kit, OPEN_GOV, false, name + "\uD83D");
+    const dir = join(kit.lib.root, "Exports");
+    const date = " - modified 2026-11-10 0930";
+    const full = `${name}\uFFFD - bibliography - apa${date}`;
+    const short = `${name}\uFFFD - bibliograph…${date}`;
+    const previous = [`${full}.txt`, `${short} (2).txt`, `${full} (3).txt`];
+    for (let i = 4; i <= 9; i++) previous.push(`${short} (${i}).txt`);
+    const existing = previous.map((n) => n.toUpperCase().normalize("NFD"));
+    for (const n of existing.slice(0, -1)) await writeFile(join(dir, n), n);
+    const publish = atomic.writeFileAtomic;
+    vi.spyOn(atomic, "writeFileAtomic").mockImplementation(async (file, ...args) => {
+      if (file === join(dir, `${full} (2).txt`)) {
+        const ninth = existing.at(-1)!;
+        await writeFile(join(dir, ninth), ninth);
+        kit.clock.now = new Date("2026-11-10T09:31:00Z");
+        throw tooLong(file);
+      }
+      return publish(file, ...args);
+    });
+    const result = await exportBibliography(kit.repo, project.id, { sourceIds: [] }, "apa", "text");
+    const expected = `${name}\uFFFD - bibliograp…${date} (10).txt`;
+    expect(Buffer.byteLength(expected)).toBe(234);
+    expect(result.path).toBe(join(dir, expected));
+    expect(await readFile(result.path!, "utf8")).toBe(result.content);
+    for (const n of existing) expect(await readFile(join(dir, n), "utf8")).toBe(n);
+    expect((await auditEvents(kit, project)).filter((e) => e.action === "export.bibliography")).toHaveLength(1);
+  } finally {
+    vi.restoreAllMocks();
+    await kit.close();
+  }
+});
+
+it("FR-963: only an oversized temp open retries once, with no success audit on failure", async () => {
+  const kit = await makeKit("ao-bib-retry-");
+  try {
+    const name = "林".repeat(60) + "AB";
+    const project = await makeProject(kit, OPEN_GOV, false, name);
+    const dest = join(kit.tmp, "outside");
+    const full = join(dest, `${name} - bibliography - apa - modified 2026-11-10 0930`);
+    const file = `${full}.html`;
+    const fits = `${full}.txt`;
+    expect([Buffer.byteLength(basename(file)), Buffer.byteLength(basename(fits))]).toEqual([235, 234]);
+    const save = (format: "text" | "html") => exportBibliography(kit.repo, project.id, { sourceIds: [] }, "apa", format, dest);
+    const publish = atomic.writeFileAtomic;
+    const attempts: string[] = [];
+    const retryError = new Error("Retry failed");
+    let refusal: Error | undefined;
+    vi.spyOn(atomic, "writeFileAtomic").mockImplementation(async (path, data, options) => {
+      if (dirname(path) !== dest) return publish(path, data, options);
+      attempts.push(path);
+      if (refusal) throw attempts.length === 1 ? refusal : retryError;
+      // Model a volume that accepts the original temp name.
+      await writeFile(path, data, { flag: "wx", mode: options?.mode });
+    });
+    for (const [target, error] of [
+      [file, Object.assign(tooLong(file), { code: "EACCES" })],
+      [file, Object.assign(tooLong(file), { syscall: "rename" })],
+      [file, tooLong(join(kit.tmp, basename(file)))],
+      [fits, tooLong(fits)],
+    ] as const) {
+      attempts.length = 0;
+      refusal = error;
+      await expect(save(target === fits ? "text" : "html")).rejects.toBe(error);
+      expect(attempts).toEqual([target]);
+    }
+    attempts.length = 0;
+    refusal = tooLong(file);
+    await expect(save("html")).rejects.toBe(retryError);
+    expect(attempts).toEqual([file, join(dest, `${name} - bibliography -… - modified 2026-11-10 0930.html`)]);
+    expect(await readdir(dest)).toEqual([]);
+    expect((await auditEvents(kit, project)).filter((e) => e.action === "export.bibliography")).toEqual([]);
+    attempts.length = 0;
+    refusal = undefined;
+    expect((await save("html")).path).toBe(file);
+    expect(attempts).toEqual([file]);
   } finally {
     vi.restoreAllMocks();
     await kit.close();
