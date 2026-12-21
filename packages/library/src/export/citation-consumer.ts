@@ -1,4 +1,4 @@
-import { resolveStyle } from "@ao/core";
+import { dependentParentOf, resolveStyle } from "@ao/core";
 import { bundledCslLoader, citationPressure, libraryCslLoader } from "../citation/custom-styles.js";
 import { HelperBudget, stringBytes } from "../citation/sandbox-input.js";
 import type { Library } from "../library.js";
@@ -30,11 +30,17 @@ export class CitationConsumer {
 
   /** Never probe a style for an empty or entirely withheld selection. */
   async begin(ids: string[]): Promise<void> {
-    const base = bundledCslLoader();
-    if (base.styleXml(this.styleId) !== undefined) {
-      // A bundled file has priority. The actual resolution at render time remains authoritative.
-      this.tracking = false;
-      return;
+    try {
+      const base = bundledCslLoader();
+      const xml = base.styleXml(this.styleId);
+      const parent = xml === undefined ? undefined : dependentParentOf(xml);
+      // Only exact bundled ids have priority. A renamed id can be shadowed by an imported file.
+      if (xml !== undefined && (parent === undefined || base.styleXml(parent) !== undefined)) {
+        this.tracking = false;
+        return;
+      }
+    } catch {
+      // Leave installation errors to normal resolution after the participant checks.
     }
     // Selection, de-duplication set, source map and arrays, plus per-request overhead.
     let bytes = 4096;
