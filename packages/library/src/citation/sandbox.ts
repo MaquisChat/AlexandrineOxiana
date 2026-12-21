@@ -26,6 +26,7 @@ const DEFAULTS: SandboxConfig = { maxWorkers: 2, renderTimeoutMs: 5000, startTim
 export const SANDBOX_TIMEOUT_MS = DEFAULTS.renderTimeoutMs;
 export const SANDBOX_MAX_HEAP_MB = DEFAULTS.maxHeapMb;
 const MAX_REUSE_MS = 60_000;
+const MAX_REUSE_ITEMS = 10_000;
 const SANDBOX_MIN_HEAP_MB = 16;
 
 export class SandboxError extends Error {
@@ -249,11 +250,12 @@ class SandboxPool {
       if (result.op === "refused") return this.fail(slot, call, stopped("error"));
       if (result.op !== "out" || typeof result.body !== "string") throw stopped();
       if (call.consumer) input.transferReply(call.consumer, result.body.length);
+      const itemCount = input.itemCount;
       clearTimeout(call.timer);
       slot.call = undefined;
       input.release();
       call.resolve(result.body);
-      this.idle(slot);
+      this.idle(slot, itemCount);
     } catch (error) {
       if (slot.call === call) this.fail(slot, call, performance.now() >= deadline! ? timeout() : failure(error));
     } finally {
@@ -261,11 +263,12 @@ class SandboxPool {
     }
   }
 
-  private idle(slot: Slot): void {
+  private idle(slot: Slot, itemCount: number): void {
     const now = performance.now();
     slot.idleUntil = Math.min(now + this.config.idleMs, slot.expires);
     const left = slot.idleUntil - now;
-    if (left <= 0 || slot.helper!.dead) {
+    // Clearing a large citeproc registry can consume the next render's entire deadline (FR-965).
+    if (itemCount > MAX_REUSE_ITEMS || left <= 0 || slot.helper!.dead) {
       this.retire(slot);
     } else {
       slot.idle = setTimeout(() => this.retire(slot), Math.ceil(left));

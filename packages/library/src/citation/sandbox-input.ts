@@ -57,6 +57,7 @@ export interface ReservedInput {
   readonly styleXml: string;
   readonly lang: string;
   readonly localeKey: string;
+  readonly itemCount: number;
   readonly style: Body;
   readonly prepare: Body;
   readonly render: Body;
@@ -298,6 +299,7 @@ interface Snapshot {
   styleXml: string;
   lang: string;
   localeKey: string;
+  itemCount: number;
   prepare: Data;
   render: Data;
 }
@@ -331,6 +333,7 @@ function reservation(
     get styleXml() { return peek().styleXml; },
     get lang() { return peek().lang; },
     get localeKey() { return peek().localeKey; },
+    get itemCount() { return peek().itemCount; },
     style: body("style", style),
     prepare: body("prepare", prepare),
     render: body("render", render),
@@ -386,6 +389,7 @@ export function reserveInput(req: SandboxRequest, consumer?: HelperBudget): Rese
     const data = {
       styleXml: compact(styleXml, scratch), lang, localeKey,
       prepare: { lang, locales },
+      itemCount: render.items.length,
       render: copy(render, scratch, consumer ? "sharedItems" : undefined),
     };
     budget.shrink(scratchBytes);
