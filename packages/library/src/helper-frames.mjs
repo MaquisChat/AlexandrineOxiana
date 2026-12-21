@@ -2,8 +2,8 @@ import { isUtf8 } from "node:buffer";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 
 // Trial budgets for citations. The caller checks the combined style + prepare + render size.
-export const INPUT_LIMIT = 32 * 1024 * 1024;
-export const OUTPUT_LIMIT = 16 * 1024 * 1024;
+export const INPUT_LIMIT = 64 * 1024 * 1024;
+export const OUTPUT_LIMIT = 32 * 1024 * 1024;
 
 const terminal = new Set(["end-error", "end-exit", "end-memory", "end-host"]);
 const line = /^1 cite (0|[1-9][0-9]*) ([a-z-]+) (none|l1|u16|json) (0|[1-9][0-9]*)$/u;

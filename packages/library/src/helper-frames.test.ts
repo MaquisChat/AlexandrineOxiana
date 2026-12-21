@@ -37,7 +37,7 @@ describe("citation pipe frames", () => {
     "1 cite 1 ready none 1\n", "1 cite 1 ready l1 0\n", "1 cite 1 nope none 0\n",
     "1 cite 1 out none 0\n", "1 cite 1 out u16 1\n", "1 cite 1 out u16 0\n",
     "1 cite 1 render l1 2\n", "1 cite 1 prepare json 0\n", "1 cite 1 style json 2\n",
-    "1 cite 1 style l1 33554433\n", "1 cite 1 render json 33554433\n", "1 cite 1 out l1 16777217\n",
+    "1 cite 1 style l1 67108865\n", "1 cite 1 render json 67108865\n", "1 cite 1 out l1 33554433\n",
     "a".repeat(128),
   ])("rejects an invalid header before waiting for the body (%#)", async (header) => {
     const pipe = new PassThrough();
@@ -49,13 +49,19 @@ describe("citation pipe frames", () => {
     pipe.destroy();
   });
 
+  it.each(["style l1 67108864", "render json 67108864", "out u16 33554432"])("admits the trial boundary (%s)", async (header) => {
+    const accept = vi.fn(() => false);
+    await expect(collect(Readable.from([Buffer.from(`1 cite 1 ${header}\n`)]), [], accept)).rejects.toThrow();
+    expect(accept).toHaveBeenCalledOnce();
+  });
+
   it("checks the phase and id as soon as the complete valid header arrives", async () => {
     const pipe = new PassThrough();
     const accept = vi.fn(() => false);
     const done = collect(pipe, [], accept);
-    pipe.write("1 cite 4294967295 out l1 16777216\n");
+    pipe.write("1 cite 4294967295 out l1 33554432\n");
     await expect(done).rejects.toThrow();
-    expect(accept).toHaveBeenCalledWith(4294967295, "out", 16777216);
+    expect(accept).toHaveBeenCalledWith(4294967295, "out", 33554432);
     pipe.destroy();
   });
 
@@ -95,7 +101,7 @@ describe("citation pipe frames", () => {
     const small = body("l1", Buffer.of(65));
     await expect(writeFrame(pipe, "cite", 0, "out", small)).rejects.toThrow();
     await expect(writeFrame(pipe, "cite", 1, "prepared", small)).rejects.toThrow();
-    await expect(writeFrame(pipe, "cite", 1, "out", { ...small, length: 16777217 })).rejects.toThrow();
+    await expect(writeFrame(pipe, "cite", 1, "out", { ...small, length: 33554433 })).rejects.toThrow();
     expect(data).not.toHaveBeenCalled();
     for (const length of [0, 2]) await expect(writeFrame(pipe, "cite", 1, "out", { ...small, length })).rejects.toThrow();
     await expect(writeFrame(pipe, "cite", 1, "out", body("l1", Buffer.alloc(65537)))).rejects.toThrow();
