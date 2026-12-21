@@ -62,7 +62,7 @@ it("runs the real launcher with just the expected environment, flags and argumen
     "--permission", ...[...source.helperReadRoots("cite"), dir].map((p) => "--allow-fs-read=" + p),
     "--allow-worker", "--disable-warning=SecurityWarning", "--disallow-code-generation-from-strings",
   ];
-  const argv = [process.execPath, host, "cite", realpathSync(source.sandboxWorkerUrl()), "117", source.citeprocRequireFrom()];
+  const argv = [process.execPath, host, "cite", realpathSync(source.sandboxWorkerUrl()), "117.5", source.citeprocRequireFrom()];
   writeFileSync(host, `
     import assert from "node:assert/strict";
     import { createRequire } from "node:module";
@@ -86,7 +86,7 @@ it("runs the real launcher with just the expected environment, flags and argumen
       if (input.endsWith("demo")) process.stdout.write("1 cite 1 ready none 0\\n");
     });
   `);
-  helper = startHelper(117);
+  helper = startHelper(117.5);
   expect(helper.pid).toBeGreaterThan(1);
   expect(await helper.request("style", STYLE)).toEqual({ id: 1, op: "ready" });
   helper.unref();
