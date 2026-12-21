@@ -2,7 +2,10 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Readable } from "node:stream";
 import { setImmediate as tick } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
-import { readFrames, writeFrame, type Body, type Frame } from "./helper-frames.mjs";
+import { outputBody, readFrames, writeFrame, type Body, type Frame } from "./helper-frames.mjs";
+
+const inputBytes = 80 * 1024 * 1024;
+const outputBytes = 36 * 1024 * 1024;
 
 function collect(stream: NodeJS.ReadableStream, frames: Frame[] = [], accept = (_id: number, _op: string, _n: number) => true) {
   return readFrames(stream, "cite", accept, (f) => frames.push(f)).then(() => frames);
@@ -37,11 +40,13 @@ describe("citation pipe frames", () => {
     "1 cite 1 ready none 1\n", "1 cite 1 ready l1 0\n", "1 cite 1 nope none 0\n",
     "1 cite 1 out none 0\n", "1 cite 1 out u16 1\n", "1 cite 1 out u16 0\n",
     "1 cite 1 render l1 2\n", "1 cite 1 prepare json 0\n", "1 cite 1 style json 2\n",
-    "1 cite 1 style l1 67108865\n", "1 cite 1 render json 67108865\n", "1 cite 1 out l1 33554433\n",
+    `1 cite 1 style l1 ${inputBytes + 1}\n`, `1 cite 1 style u16 ${inputBytes + 2}\n`,
+    `1 cite 1 prepare json ${inputBytes + 1}\n`, `1 cite 1 render json ${inputBytes + 1}\n`,
+    `1 cite 1 out l1 ${outputBytes + 1}\n`, `1 cite 1 out u16 ${outputBytes + 2}\n`,
     "a".repeat(128),
   ])("rejects an invalid header before waiting for the body (%#)", async (header) => {
     const pipe = new PassThrough();
-    const accept = vi.fn(() => true);
+    const accept = vi.fn(() => false);
     const done = collect(pipe, [], accept);
     pipe.write(Buffer.from(header, "latin1"));
     await expect(done).rejects.toThrow();
@@ -49,7 +54,10 @@ describe("citation pipe frames", () => {
     pipe.destroy();
   });
 
-  it.each(["style l1 67108864", "render json 67108864", "out u16 33554432"])("admits the trial boundary (%s)", async (header) => {
+  it.each([
+    `style l1 ${inputBytes}`, `style u16 ${inputBytes}`, `prepare json ${inputBytes}`,
+    `render json ${inputBytes}`, `out l1 ${outputBytes}`, `out u16 ${outputBytes}`,
+  ])("admits the trial boundary (%s)", async (header) => {
     const accept = vi.fn(() => false);
     await expect(collect(Readable.from([Buffer.from(`1 cite 1 ${header}\n`)]), [], accept)).rejects.toThrow();
     expect(accept).toHaveBeenCalledOnce();
@@ -59,9 +67,9 @@ describe("citation pipe frames", () => {
     const pipe = new PassThrough();
     const accept = vi.fn(() => false);
     const done = collect(pipe, [], accept);
-    pipe.write("1 cite 4294967295 out l1 33554432\n");
+    pipe.write(`1 cite 4294967295 out l1 ${outputBytes}\n`);
     await expect(done).rejects.toThrow();
-    expect(accept).toHaveBeenCalledWith(4294967295, "out", 33554432, "l1");
+    expect(accept).toHaveBeenCalledWith(4294967295, "out", outputBytes, "l1");
     pipe.destroy();
   });
 
@@ -101,11 +109,22 @@ describe("citation pipe frames", () => {
     const small = body("l1", Buffer.of(65));
     await expect(writeFrame(pipe, "cite", 0, "out", small)).rejects.toThrow();
     await expect(writeFrame(pipe, "cite", 1, "prepared", small)).rejects.toThrow();
-    await expect(writeFrame(pipe, "cite", 1, "out", { ...small, length: 33554433 })).rejects.toThrow();
+    await expect(writeFrame(pipe, "cite", 1, "out", { ...small, length: outputBytes + 1 })).rejects.toThrow();
     expect(data).not.toHaveBeenCalled();
     for (const length of [0, 2]) await expect(writeFrame(pipe, "cite", 1, "out", { ...small, length })).rejects.toThrow();
     await expect(writeFrame(pipe, "cite", 1, "out", body("l1", Buffer.alloc(65537)))).rejects.toThrow();
     pipe.destroy();
+  });
+
+  it("streams 36 MiB of Latin-1 output and refuses one more byte before encoding", async () => {
+    const text = "é".repeat(outputBytes);
+    const pipe = new PassThrough();
+    let bytes = 0;
+    pipe.on("data", (chunk: Buffer) => { bytes += chunk.length; });
+    await writeFrame(pipe, "cite", 1, "out", outputBody(text));
+    expect(bytes).toBe(Buffer.byteLength(`1 cite 1 out l1 ${outputBytes}\n`) + outputBytes);
+    pipe.destroy();
+    expect(() => outputBody(text + "x")).toThrow();
   });
 
   it("waits for both drain and callback before advancing and cancels on close", async () => {

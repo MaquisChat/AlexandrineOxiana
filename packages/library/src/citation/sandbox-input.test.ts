@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { Writable } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { INPUT_LIMIT, OUTPUT_LIMIT, writeFrame, type Body } from "../helper-frames.mjs";
+import { OUTPUT_LIMIT, writeFrame, type Body } from "../helper-frames.mjs";
 import type { SandboxRequest } from "./sandbox.js";
 import { HelperBudget, helperUsage, reserveHelperBytes, reserveInput, stringBytes } from "./sandbox-input.js";
 
@@ -128,16 +128,16 @@ it("preserves optional undefined as omission and allows direct language tags, em
   }
 });
 
-it("stops at the combined style, prepare and render trial limit including escapes and punctuation", () => {
+it("admits 80 MiB of style, prepare and render including escapes and punctuation, then refuses one more byte", () => {
   const req = fixture();
   req.styleXml = "文";
   req.items[0]!.title = "";
   const { prepare, render } = expected(req);
-  const available = INPUT_LIMIT - 2 - Buffer.byteLength(prepare) - Buffer.byteLength(render);
+  const available = 80 * MiB - 2 - Buffer.byteLength(prepare) - Buffer.byteLength(render);
   req.items[0]!.title = "\u0000".repeat(Math.floor(available / 6)) + "x".repeat(available % 6);
   const input = reserveInput(req);
   onTestFinished(() => input.release());
-  expect(input.style.length + input.prepare.length + input.render.length).toBe(INPUT_LIMIT);
+  expect(input.style.length + input.prepare.length + input.render.length).toBe(80 * MiB);
   input.activate();
   let count = 0;
   for (const chunk of input.render.chunks()) {
@@ -166,9 +166,13 @@ it("refuses pressure before retaining a queue entry or starting a reply, then re
   queued[0]!.activate();
   queued[1]!.activate();
   expect(helperUsage()).toBe(before + 2 * MiB);
-  queued[0]!.reserveReply(OUTPUT_LIMIT, OUTPUT_LIMIT);
-  queued[1]!.reserveReply(OUTPUT_LIMIT, OUTPUT_LIMIT / 2);
-  expect(helperUsage()).toBe(before + 2 * MiB + 5 * OUTPUT_LIMIT);
+  const reply = 36 * MiB;
+  expect(() => queued[0]!.reserveReply(reply + 1, reply + 1)).toThrow();
+  expect(() => queued[1]!.reserveReply(reply + 2, reply / 2 + 1)).toThrow();
+  expect(helperUsage()).toBe(before + 2 * MiB);
+  queued[0]!.reserveReply(reply, reply);
+  queued[1]!.reserveReply(reply, reply / 2);
+  expect(helperUsage()).toBe(before + 2 * MiB + 5 * reply);
   queued.forEach((q) => q.release());
   expect(helperUsage()).toBe(0);
   expect(() => queued[0]!.activate()).toThrow();
