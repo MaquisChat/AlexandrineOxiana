@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { jobLauncherPath } from "../../../packages/library/src/resources.js";
 import { instrument } from "./citation-smoke.mjs";
 
 const smoke = join(import.meta.dirname, "smoke.mjs");
@@ -30,17 +31,28 @@ describe("packaged citation helper", () => {
       `);
       writeFileSync(worker, 'console.log("probe finished")');
       const restore = instrument(app, process.pid);
-      const run = (extra = []) => spawnSync(process.execPath, [
+      const posix = process.platform === "linux" || process.platform === "darwin";
+      const program = posix ? jobLauncherPath() : process.execPath;
+      const prefix = posix ? ["--helper", String(process.pid), process.execPath] : [];
+      const stdio = ["pipe", "pipe", "pipe"];
+      if (posix) {
+        // Supply the launcher status pipe and both descriptors checked by the smoke probe.
+        stdio.push("pipe", ...Array(142).fill("ignore"));
+        stdio[142] = stdio[145] = 1;
+      }
+      const run = (extra = []) => spawnSync(program, [
+        ...prefix,
         "--permission", "--allow-fs-read=" + app, "--allow-worker", "--disable-warning=SecurityWarning",
         "--disallow-code-generation-from-strings", ...extra,
         host, "cite", worker, "512", join(app, "package.json"),
       ], {
-        cwd: workers,
+        cwd: workers, stdio,
         env: { LANG: "C.UTF-8", TZ: "UTC", AO_HELPER_PARENT: String(process.pid), NODE_V8_COVERAGE: undefined },
         encoding: "utf8",
       });
       const good = run();
       expect(good.status, good.stderr).toBe(0);
+      if (posix) expect(good.output[3]).toBe("");
       expect(good.stdout.trim()).toBe("probe finished");
       expect(run(["--allow-fs-write=" + app]).status).toBe(1);
       // A worker with the wrong limit, even though the host arguments are correct.

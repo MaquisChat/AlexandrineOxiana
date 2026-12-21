@@ -16,11 +16,16 @@ describe.runIf(linux || process.platform === "darwin")("POSIX job launcher", () 
   });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-  function run(exe: string, args: string[]) {
+  function probeStdio(status: "pipe" | "ignore") {
     const stdio: Exclude<StdioOptions, string> = Array(146).fill("ignore");
-    stdio[0] = stdio[1] = stdio[2] = stdio[3] = "pipe";
+    stdio[0] = stdio[1] = stdio[2] = "pipe";
+    stdio[3] = status;
     stdio[142] = stdio[145] = 1;
-    const p = spawnSync(exe, args, { stdio, encoding: "utf8" });
+    return stdio;
+  }
+
+  function run(exe: string, args: string[]) {
+    const p = spawnSync(exe, args, { stdio: probeStdio("pipe"), encoding: "utf8" });
     expect(p.error).toBeUndefined();
     expect(p.stderr).toBe("");
     expect(p.status).toBe(127);
@@ -61,8 +66,13 @@ describe.runIf(linux || process.platform === "darwin")("POSIX job launcher", () 
     }
   });
 
+  it("detects inherited descriptors when the launcher is bypassed", () => {
+    const leaked = spawnSync(probe, ["two words"], { stdio: probeStdio("ignore") });
+    expect(leaked.status).toBe(3);
+  });
+
   it("preserves the media command, limits, descriptors and ordinary exit code 127", () => {
-    const direct = spawnSync(probe, ["two words"], { encoding: "utf8" });
+    const direct = spawnSync(probe, ["--reference"], { stdio: probeStdio("ignore"), encoding: "utf8" });
     expect(direct.status).toBe(127);
     const p = run(launcher, [probe, "two words"]);
     expect(p.output[3]).toBe("");
