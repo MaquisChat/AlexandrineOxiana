@@ -44,19 +44,19 @@ import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { renderBibliographyIn, renderCitationIn } from "../citation/custom-styles.js";
 import { CitationConsumer, recordBytes } from "./citation-consumer.js";
 import { writeFileAtomic } from "../fs/atomic.js";
-import { exportDestinationInsideLibrary } from "../fs/inside-library.js";
+import { exportDestinationInsideLibrary, folderId, realOrNearest } from "../fs/inside-library.js";
 import { InvalidInputError, NotFoundError } from "../repo/errors.js";
 import { participantNames } from "../repo/pseudonyms.js";
 import { foldName, namesIn } from "../repo/io.js";
 import {
   appendLibraryEvent,
   authorizeProcessing,
-  lookupPolicyInfo,
   projectCollectionsAndTags,
   projectEncrypted,
   projectPseudonymMap,
   pseudonymizesIdentifiable,
   repoLibrary,
+  saveBibliography,
   type Repo,
 } from "../repo/repo.js";
 
@@ -361,6 +361,24 @@ function document(body: string, format: CitationFormat, notes: string[], consume
   return `${body}${notes.length ? `\n\n${notes.join("\n")}` : ""}\n`;
 }
 
+// Separate repositories in this process can share a destination. Hold it only from the
+// listing through publication. Keep the real path as well as the disk identity so callers
+// still agree if one stat fails. A failed publication must let the next writer proceed.
+const publishing = new Map<string, Promise<string>>();
+
+async function publishIn(dir: string, write: () => Promise<string>): Promise<string> {
+  const [real, id] = await Promise.all([realOrNearest(dir), folderId(dir)]);
+  const keys = [foldName(real)];
+  if (id) keys.push(`${id.dev}:${id.ino}`);
+  const next = Promise.allSettled(keys.map((key) => publishing.get(key))).then(write);
+  for (const key of keys) publishing.set(key, next);
+  try {
+    return await next;
+  } finally {
+    for (const key of keys) if (publishing.get(key) === next) publishing.delete(key);
+  }
+}
+
 /**
  * The bibliography of `selection` in `styleId`, written to Exports/ (or the folder `dest`) under a
  * dated name. Throws PolicyDeniedError when the project's rules refuse it (nothing is written), and InvalidInputError
@@ -381,10 +399,14 @@ export async function exportBibliography(
   // the reference export's check: by real path, links followed): a folder the researcher names, and the default
   // `Exports` too (FR-691: replaced by a link that leads into a project, it is refused). Refused before anything is
   // evaluated, made, written or audited.
-  const dir = dest ?? join(repoLibrary(repo).root, "Exports");
-  const consumer = new CitationConsumer(repoLibrary(repo), styleId, opts.responseDone, opts.requestBytes);
+  const lib = repoLibrary(repo);
+  const dir = dest ?? join(lib.root, "Exports");
+  const checkDestination = async () => {
+    if (await exportDestinationInsideLibrary(dir, lib)) throw new InvalidInputError(IN_LIBRARY_TEXT.exportFile);
+  };
+  const consumer = new CitationConsumer(lib, styleId, opts.responseDone, opts.requestBytes);
   try {
-    if (await exportDestinationInsideLibrary(dir, repoLibrary(repo))) throw new InvalidInputError(IN_LIBRARY_TEXT.exportFile);
+    await checkDestination();
     const project = repo.getProject(projectId);
     const ids = await selected(repo, projectId, selection, consumer);
     const prep = await prepare(repo, projectId, ids, "export.bibliography", consumer, opts.lang);
@@ -399,19 +421,24 @@ export async function exportBibliography(
       if (await consumer.retain(Math.max(0, recordBytes(item) - recordBytes(sf)))) items.push(item);
     }
     consumer.check();
-    const body = items.length ? await renderBibliographyIn(repoLibrary(repo), items, styleId, format, prep.lang, consumer.handoff) : "";
+    const body = items.length ? await renderBibliographyIn(lib, items, styleId, format, prep.lang, consumer.handoff) : "";
     const notes = prep.withheld ? [WITHHELD_NOTE(prep.withheld)] : [];
     const content = document(body, format, notes, consumer);
     consumer.output(content, true);
 
-    const { clock, tz } = await lookupPolicyInfo(repo, projectId);
-    await fsp.mkdir(dir, { recursive: true });
-    const taken = await namesIn(dir);
-    const name = withCollisionSuffix(datedFileName(`${project.name} - bibliography - ${styleId}`, clock(), EXT[format], tz), (n) => taken.has(foldName(n)));
-    const path = join(dir, name);
-    await writeFileAtomic(path, content, { mode: 0o600 });
-    // Audited once the file exists: a failed write is not an export.
-    await appendLibraryEvent(repo, projectId, "export.bibliography", { style: styleId, format, exported: items.length, withheld: prep.withheld });
+    const details = { style: styleId, format, exported: items.length, withheld: prep.withheld };
+    const path = await saveBibliography(repo, projectId, details, async (clock, tz) => {
+      await checkDestination();
+      await fsp.mkdir(dir, { recursive: true });
+      return publishIn(dir, async () => {
+        await checkDestination();
+        const taken = await namesIn(dir);
+        const dated = datedFileName(`${project.name} - bibliography - ${styleId}`, clock(), EXT[format], tz);
+        const file = join(dir, withCollisionSuffix(dated, (n) => taken.has(foldName(n))));
+        await writeFileAtomic(file, content, { mode: 0o600 });
+        return file;
+      });
+    });
     return { content, path, withheld: prep.withheld, notes };
   } finally {
     consumer.finish();

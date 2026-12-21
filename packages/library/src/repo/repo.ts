@@ -4,7 +4,7 @@ import * as fsp from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_GOVERNANCE, effectivePolicy, evaluate, likelyPairs, parseGovernance, recheckSourceFile, verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
-import type { Annotation, Asset, Collection, DateRule, ConsentRecord, EntityType, GovernanceConfig, PolicyDecision, Participant, PendingOcr, PendingProxy, Project, Provenance, Session, Source, SourceDraft, SourceFile, Tag, VerifyContext, WatchedFolder } from "@ao/core";
+import type { Annotation, Asset, CitationFormat, Collection, DateRule, ConsentRecord, EntityType, GovernanceConfig, PolicyDecision, Participant, PendingOcr, PendingProxy, Project, Provenance, Session, Source, SourceDraft, SourceFile, Tag, VerifyContext, WatchedFolder } from "@ao/core";
 import { legalBasisFor } from "../capture/legal-basis.js";
 import { KeyNotAvailableError } from "../crypto/format.js";
 import type { KeyRing } from "../crypto/keys.js";
@@ -970,6 +970,35 @@ export async function appendLibraryEvent(
       decision: { result: "allow" },
       details,
     });
+  });
+}
+
+/**
+ * Package-internal (FR-962, FR-963). A bibliography already admitted for rendering may finish
+ * across a project lock. The original library must still accept a write when the save turn starts.
+ * Once admitted, close and move wait for both publication and its success audit.
+ */
+export async function saveBibliography(
+  repo: Repo,
+  projectId: string,
+  details: { style: string; format: CitationFormat; exported: number; withheld: number },
+  publish: (clock: () => Date, tz: string) => Promise<string>,
+): Promise<string> {
+  const core = cores.get(repo)!;
+  core.assertWritable();
+  return core.serial(async () => {
+    core.assertWritable();
+    const st = core.state(projectId);
+    if (st.recoveryPending) throw new RecoveryPendingError(projectId, pendingReason(st));
+    const path = await publish(core.clock, core.zoneOf(st.project));
+    await core.auditNow(st, {
+      ...core.auditBase(st, core.clock().toISOString()),
+      action: "export.bibliography",
+      entity: { type: "project", id: projectId },
+      decision: { result: "allow" },
+      details,
+    });
+    return path;
   });
 }
 
