@@ -463,7 +463,9 @@ export async function exportBibliography(
           // Keep the full name wherever it works. Retry only a failed open of this
           // exact temporary file, before publication, and only once.
           const e = error as NodeJS.ErrnoException;
-          if (e?.code !== "ENAMETOOLONG" || e.syscall !== "open" || typeof e.path !== "string" || !isTempNameOf(e.path, file)) throw error;
+          if (e?.code !== "ENAMETOOLONG" || e.syscall !== "open" || typeof e.path !== "string") throw error;
+          // Node can report lone surrogates in the folder as U+FFFD, still one UTF-16 unit each.
+          if (!isTempNameOf(e.path, file) && !isTempNameOf(e.path, toUSVString(file))) throw error;
           const maxBytes = 255 - Buffer.byteLength(e.path.slice(file.length));
           if (Buffer.byteLength(name) <= maxBytes) throw error;
           await checkDestination();

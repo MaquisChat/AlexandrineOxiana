@@ -147,7 +147,12 @@ it.skipIf(!styles.bundleAvailable()).each([
   }
 });
 
-it.skipIf(!styles.bundleAvailable())("FR-963: a 234-byte external bibliography and its second copy both save and can move", async () => {
+const externalFolders = [
+  { kind: "ordinary", folder: "outside" },
+  { kind: "clipped emoji", folder: "outside 😀".slice(0, -1) },
+];
+
+it.skipIf(!styles.bundleAvailable()).each(externalFolders)("FR-963: a 234-byte external bibliography and its second copy both save and can move ($kind folder name)", async ({ folder }) => {
   const kit = await makeKit("ao-bib-long-");
   try {
     const name = "林".repeat(56);
@@ -155,7 +160,7 @@ it.skipIf(!styles.bundleAvailable())("FR-963: a 234-byte external bibliography a
     const style = await styles.addCustomStyle(kit.repo, project.id, xml);
     const a = await addSource(kit, project, { title: "Meadows" });
     const b = await addSource(kit, project, { title: "Woodlands" });
-    const dest = join(kit.tmp, "outside");
+    const dest = join(kit.tmp, folder);
     const stem = `${name} - bibliography - ${style} - modified 2026-11-10 0930`;
     const first = `${stem}.txt`;
     const second = `${stem} (2).txt`;
@@ -235,12 +240,12 @@ it("FR-963: an overflow skips folded original and shortened names and allows roo
   }
 });
 
-it("FR-963: only an oversized temp open retries once, with no success audit on failure", async () => {
+it.each(externalFolders)("FR-963: only an oversized temp open retries once, with no success audit on failure ($kind folder name)", async ({ folder }) => {
   const kit = await makeKit("ao-bib-retry-");
   try {
     const name = "林".repeat(60) + "AB";
     const project = await makeProject(kit, OPEN_GOV, false, name);
-    const dest = join(kit.tmp, "outside");
+    const dest = join(kit.tmp, folder);
     const full = join(dest, `${name} - bibliography - apa - modified 2026-11-10 0930`);
     const file = `${full}.html`;
     const fits = `${full}.txt`;
@@ -261,6 +266,8 @@ it("FR-963: only an oversized temp open retries once, with no success audit on f
       [file, Object.assign(tooLong(file), { code: "EACCES" })],
       [file, Object.assign(tooLong(file), { syscall: "rename" })],
       [file, tooLong(join(kit.tmp, basename(file)))],
+      [file, tooLong(`${full}.HTML`)],
+      [file, Object.assign(tooLong(file), { path: `${atomic.tempPathFor(file)}a` })],
       [fits, tooLong(fits)],
     ] as const) {
       attempts.length = 0;
@@ -269,6 +276,7 @@ it("FR-963: only an oversized temp open retries once, with no success audit on f
       expect(attempts).toEqual([target]);
     }
     attempts.length = 0;
+    // Preserve the retry if the failed open reports the supplied path verbatim.
     refusal = tooLong(file);
     await expect(save("html")).rejects.toBe(retryError);
     expect(attempts).toEqual([file, join(dest, `${name} - bibliography -… - modified 2026-11-10 0930.html`)]);
