@@ -36,7 +36,7 @@ function bytesOf(body: Body) {
   return data;
 }
 
-it("measures escaped UTF-8 and streams the exact JSON without stringifying whole objects or large strings", () => {
+it("measures escaped UTF-8 and streams the exact JSON without stringifying whole frames or large strings", () => {
   const req = fixture();
   const edge = "x".repeat(8191) + "🌳" + "\uDC00" + "\ud800" + "\u0000\n\b\f\t\r\\\"\u001f\u007f\u00ff\u07ff\u0800\u2028";
   req.locales[edge] = edge.repeat(20);
@@ -45,9 +45,11 @@ it("measures escaped UTF-8 and streams the exact JSON without stringifying whole
   const stringify = JSON.stringify;
   let calls = 0;
   const spy = vi.spyOn(JSON, "stringify").mockImplementation((value: unknown) => {
-    if (typeof value !== "string" || value.length > 65536) throw new Error();
+    if (typeof value !== "string" && !Array.isArray(value)) throw new Error();
+    const encoded = stringify(value);
+    if (Buffer.byteLength(encoded) > 65536) throw new Error();
     calls++;
-    return stringify(value);
+    return encoded;
   });
   try {
     const input = reserveInput(req);
@@ -242,5 +244,34 @@ it("measures HTTP string values including quotes and every escaped control", () 
     const exact = Buffer.byteLength(JSON.stringify(value));
     expect(stringBytes(value, exact)).toBe(exact);
     expect(() => stringBytes(value, exact - 1)).toThrow();
+  }
+});
+
+it("batches short items within 64 KiB even when a large or escaped entry interrupts the run", () => {
+  const req = fixture();
+  req.items = Array.from({ length: 2000 }, (_, n) => ({
+    id: String(n), type: "book", title: "\u0001".repeat(n === 1000 ? 18000 : 60),
+    issued: { "date-parts": [[2020, -Number.MAX_VALUE], [Number.MIN_VALUE]] },
+  }));
+  const want = expected(req).render;
+  const input = reserveInput(req);
+  onTestFinished(() => input.release());
+  input.activate();
+  const stringify = JSON.stringify;
+  let batched = 0;
+  const spy = vi.spyOn(JSON, "stringify").mockImplementation((value: unknown) => {
+    if (Array.isArray(value) && value.length > 1) batched += value.length;
+    const encoded = stringify(value);
+    if (Buffer.byteLength(encoded) > 65536) throw new Error();
+    return encoded;
+  });
+  try {
+    const chunks = [...input.render.chunks()];
+    spy.mockRestore();
+    expect(Buffer.concat(chunks).toString()).toBe(want);
+    expect(chunks.every((chunk) => chunk.length > 0 && chunk.length <= 65536)).toBe(true);
+    expect(batched).toBeGreaterThan(1900);
+  } finally {
+    spy.mockRestore();
   }
 });
