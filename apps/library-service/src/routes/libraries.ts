@@ -320,6 +320,9 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       }
     },
   );
+  // A rolled-back move can still be reporting its failure when a new move starts.
+  // Only the request that set the current flags may clear them and resume work.
+  let moveOwner: FastifyRequest | undefined;
   const runMove = async (req: FastifyRequest, reply: FastifyReply, onFinished: () => void) => {
     if (state.moving) throw new ApiError(409, "CONFLICT", "A move of this library is already running.");
     const s = state.requireWritable();
@@ -332,6 +335,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     // From here every change is refused (503 MOVE_IN_PROGRESS, R102 N2); background work waits once the plan is
     // accepted and the move starts stopping work for itself (planningMove, R513 M1).
     // An earlier failure is kept until this move has its own outcome (R399 c).
+    moveOwner = req;
     state.moving = true;
     state.planningMove = true;
     try {
@@ -363,8 +367,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
         return;
       }
       // FR-962. Stop new bibliography turns at acceptance, before yielding. Quiesce drains
-      // a turn already running. An earlier move can still be reporting its own rollback
-      // and clear the global flags, so only the last rollback may reopen this session.
+      // a turn already running. A rollback can reopen only the original, still-live session.
       bibliographies.acceptedMoves++;
       bibliographies.writes.abort();
       const resumeBibliographies = () => {
@@ -489,9 +492,12 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       });
       reply.raw.end();
     } finally {
-      state.moving = false;
-      state.planningMove = false;
-      state.transcriptionList.afterMove(); // what was kicked during the move starts now (R692 M9)
+      if (moveOwner === req) {
+        moveOwner = undefined;
+        state.moving = false;
+        state.planningMove = false;
+        state.transcriptionList.afterMove(); // what was kicked during the move starts now (R692 M9)
+      }
     }
   };
 

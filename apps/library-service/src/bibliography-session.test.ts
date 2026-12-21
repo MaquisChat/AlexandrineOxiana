@@ -183,46 +183,52 @@ it("the move still waits for a connected export when the move client disconnects
   expect((await repo.verifyAudit(h.project.id)).ok).toBe(true);
 });
 
-it("finishing an earlier rollback cannot allow writes during a second accepted move", async () => {
-  const reporting = gate(), finish = gate(), ended = gate(), accepted = gate(), resume = gate();
+it.each(["planning", "accepted"])("finishing an earlier rollback cannot admit an export while the second move is %s", async stage => {
+  const reporting = gate(), finish = gate(), held = gate(), resume = gate();
+  const hold = async () => { held.release(); await resume.promise; };
+  const stopCopy = vi.fn(async () => { throw new Error("Stop before copying"); });
   let attempts = 0;
   const h = await heldExport({
-    afterMovePlan: async () => {
-      if (++attempts === 2) {
-        accepted.release();
-        await resume.promise;
-      }
-    },
-    beforeExecuteMove: async () => { throw new Error("Stop before copying"); },
+    beforeMovePlan: async () => { if (++attempts === 2 && stage === "planning") await hold(); },
+    afterMovePlan: async () => { if (attempts === 2 && stage === "accepted") await hold(); },
+    beforeExecuteMove: stopCopy,
   });
   h.release();
   expect((await h.request).statusCode).toBe(200);
   // The first move has restored the session. Delay reporting its failure
-  // until a second plan is accepted, then let the first run its finally.
+  // until the second move has drained connected requests or accepted its plan.
   const stale = copies.staleMoveCopyAt;
   vi.spyOn(copies, "staleMoveCopyAt").mockImplementationOnce(async (...args) => {
     reporting.release();
     await finish.promise;
     return stale(...args);
   });
-  const { transcriptionList } = service.state;
-  const after = transcriptionList.afterMove.bind(transcriptionList);
-  vi.spyOn(transcriptionList, "afterMove").mockImplementationOnce(() => { after(); ended.release(); });
+  const { state } = service;
+  const afterMove = vi.spyOn(state.transcriptionList, "afterMove");
   const first = h.move();
   await Promise.race([reporting.promise, first.then(() => { throw new Error("First move ended early"); })]);
   h.disconnectMove();
   await expect(first).rejects.toMatchObject({ code: "LIGHT_ECONNRESET" });
   const second = h.move();
   try {
-    await Promise.race([accepted.promise, second.then(() => { throw new Error("Second move ended early"); })]);
+    await Promise.race([held.promise, second.then(() => { throw new Error("Second move ended early"); })]);
+    expect(state.movesAsked).toBe(2);
     finish.release();
-    await ended.promise;
-    expect.soft([409, 503]).toContain((await h.submit()).statusCode);
+    // The disconnected handler loses its mark only after its finally has run.
+    await vi.waitFor(() => expect(state.movesAsked).toBe(1));
+    const response = await h.submit();
+    expect.soft(response.statusCode).toBe(503);
+    expect.soft(response.json()).toMatchObject({ error: { code: "MOVE_IN_PROGRESS" } });
+    if (stage === "planning") expect.soft(state.planningMove).toBe(true);
+    expect.soft(afterMove).not.toHaveBeenCalled();
     expect.soft(await h.events()).toHaveLength(1);
+    expect.soft(await readdir(join(kit.lib.root, "Exports"))).toHaveLength(1);
   } finally {
     finish.release();
     resume.release();
     await second;
   }
+  expect(stopCopy).toHaveBeenCalledTimes(2);
+  expect(afterMove).toHaveBeenCalledOnce();
   expect((await h.submit()).statusCode).toBe(200);
 });
