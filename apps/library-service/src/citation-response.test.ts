@@ -11,9 +11,11 @@ import { toApiError } from "./errors.js";
 import type { RouteContext } from "./server.js";
 
 const body = 'a'.repeat(16383) + '🫐\ud800\n\u0000\r\b\\\t"字'.repeat(48_000);
+let atRender = 0;
 vi.mock("../../../packages/library/src/citation/sandbox.js", async (original) => {
   const render = async ({ kind }: { kind: string }, consumer?: HelperBudget) => {
     if (kind === "probe") return "probe";
+    atRender = helperUsage();
     consumer?.grow(2 * body.length);
     return body;
   };
@@ -45,6 +47,40 @@ afterEach(async () => {
   await app.close();
   await kit.close();
   expect(helperUsage()).toBe(0);
+});
+
+async function chargeFor(url: string, json: string) {
+  atRender = 0;
+  const res = await app.inject({ method: "POST", url, headers: { "content-type": "application/json" }, payload: json });
+  expect(res.statusCode).toBe(200);
+  expect(atRender).toBeGreaterThan(0);
+  expect(helperUsage()).toBe(0);
+  return atRender;
+}
+
+it.skipIf(!bundleAvailable())("charges the original bibliography ID array before deduplication", async () => {
+  const single = await chargeFor("/bibliography", JSON.stringify(payload));
+  const id = payload.selection.sourceIds[0]!;
+  const sourceIds = Array<string>(25_000).fill(id);
+  const many = await chargeFor("/bibliography", JSON.stringify({ ...payload, selection: { sourceIds } }));
+  expect(many - single).toBeGreaterThanOrEqual((sourceIds.length - 1) * (2 * id.length + 16));
+});
+
+it.skipIf(!bundleAvailable())("charges even an anchor quote that supplies no locator", async () => {
+  const simple = await chargeFor("/cite", JSON.stringify(payload));
+  const sourceId = payload.refs[0]!.sourceId;
+  const anchor = { kind: "text-range", id: sourceId, assetId: sourceId, start: 0, end: 1, quote: "q".repeat(800_000) };
+  const quoted = await chargeFor("/cite", JSON.stringify({ ...payload, refs: [{ sourceId, anchor }] }));
+  expect(quoted - simple).toBeGreaterThanOrEqual(2 * anchor.quote.length);
+});
+
+it.skipIf(!bundleAvailable())("counts extra fields in the parsed request without recursing through arbitrary JSON", async () => {
+  const original = JSON.stringify(payload);
+  const simple = await chargeFor("/cite", original);
+  const depth = 15_000;
+  const extra = `${original.slice(0, -1)},"extra":${"[".repeat(depth)}0${"]".repeat(depth)}}`;
+  const nested = await chargeFor("/cite", extra);
+  expect(nested - simple).toBeGreaterThanOrEqual(depth * 64);
 });
 
 it.skipIf(!bundleAvailable()).each(["/cite", "/bibliography"])("%s retains the escaped HTTP copy until Fastify finishes", async (url) => {
