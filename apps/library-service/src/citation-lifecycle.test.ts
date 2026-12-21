@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@ao/core";
-import { addCustomStyle, bundleAvailable, deviceDeps, LibraryClosedError, listCustomStyles, shutdownSandbox } from "@ao/library";
+import { addCustomStyle, bundleAvailable, deviceDeps, isClosed, LibraryClosedError, listCustomStyles, shutdownSandbox } from "@ao/library";
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 import { helperUsage } from "../../../packages/library/src/citation/sandbox-input.js";
 import * as engine from "../../../packages/library/src/export/bibliography.js";
@@ -116,6 +116,35 @@ function watchBibliography() {
       return work.mock.results[0]!.value;
     },
   };
+}
+
+async function holdDisconnectedBibliography() {
+  const handler = watchBibliography();
+  const { project, bibliography } = await setup();
+  const { request, release } = await startHeld(bibliography);
+  try {
+    expect(service.state.inFlightMutating()).toBe(1);
+    handler.disconnect();
+    await expect(request).rejects.toMatchObject({ code: "LIGHT_ECONNRESET" });
+    expect(service.state.inFlightMutating()).toBe(0);
+    return { project, release, result: handler.result() };
+  } catch (err) {
+    release();
+    throw err;
+  }
+}
+
+async function checkNoMovedExport(project: Project, dest: string) {
+  const { lib, repo } = service.state.requireSession();
+  expect(lib.root).toBe(dest);
+  const { events } = await repo.readAudit(project.id);
+  expect.soft(events.filter(e => e.action.startsWith("export."))).toEqual([]);
+  expect.soft((await repo.verifyAudit(project.id)).ok).toBe(true);
+  expect.soft(await exportsOf(project)).toEqual([]);
+  for (const [copy, root] of [["source", kit.lib.root], ["destination", dest]] as const) {
+    expect.soft(await pendingMarkers(root), copy).toBe(0);
+    expect.soft(await readdir(join(root, "Exports")), copy).toEqual([]);
+  }
 }
 
 describe.skipIf(!bundleAvailable())("imported citations across project and library changes", () => {
@@ -244,16 +273,10 @@ describe.skipIf(!bundleAvailable())("imported citations across project and libra
   });
 
   it.each([false, true])("a disconnected bibliography writes only to an open library (move accepted: %s)", async accepted => {
-    const handler = watchBibliography();
-    const { project, projectId, bibliography } = await setup();
+    const { project, release, result } = await holdDisconnectedBibliography();
     const root = kit.lib.root;
     const dest = accepted ? join(kit.tmp, "Moved") : root;
-    const { request, release } = await startHeld(bibliography);
     try {
-      expect(service.state.inFlightMutating()).toBe(1);
-      handler.disconnect();
-      await expect(request).rejects.toMatchObject({ code: "LIGHT_ECONNRESET" });
-      expect(service.state.inFlightMutating()).toBe(0);
       const move = await post("/libraries/move", { dest });
       if (accepted) expect(move.body).toContain('"done":true');
       else expect(move.json().error.code).toBe("POLICY_DENIED");
@@ -265,22 +288,48 @@ describe.skipIf(!bundleAvailable())("imported citations across project and libra
       release();
     }
     if (accepted) {
-      await expect(handler.result()).rejects.toBeInstanceOf(LibraryClosedError);
-      const { repo } = service.state.requireSession();
-      const { events } = await repo.readAudit(projectId);
-      expect(events.filter(e => e.action.startsWith("export."))).toEqual([]);
-      expect((await repo.verifyAudit(projectId)).ok).toBe(true);
-      expect(await exportsOf(project)).toEqual([]);
-      expect(await pendingMarkers(dest)).toBe(0);
-      expect(await pendingMarkers(root)).toBe(0);
-      expect(await readdir(join(dest, "Exports"))).toEqual([]);
-      expect(await readdir(join(root, "Exports"))).toEqual([]);
+      await expect(result).rejects.toBeInstanceOf(LibraryClosedError);
+      await checkNoMovedExport(project, dest);
       return;
     }
-    const result = await handler.result();
+    const saved = await result;
     expect(await pendingMarkers(root)).toBe(0);
     expect(await exportsOf(project)).toEqual([verdict("export.bibliography")]);
     const file = await checkFile(root);
-    expect(result).toEqual({ ...file, path: join(root, file.path) });
+    expect(saved).toEqual({ ...file, path: join(root, file.path) });
+  });
+
+  it("a disconnected bibliography cannot save between move verification and source close", async () => {
+    const { project, release, result } = await holdDisconnectedBibliography();
+    const { state } = service;
+    const { lib } = state.requireSession();
+    const dest = join(kit.tmp, "Moved");
+    // The move has drained the write queue and verified the copy. Delay the
+    // actual close so checking the original handle alone would still pass.
+    const closing = gate(), resume = gate();
+    const close = lib.close.bind(lib);
+    vi.spyOn(lib, "close").mockImplementationOnce(async (...args) => {
+      closing.release();
+      await resume.promise;
+      return close(...args);
+    });
+    const move = post("/libraries/move", { dest });
+    try {
+      await Promise.race([closing.promise, move.then(() => { throw new Error("Move ended before source close"); })]);
+      expect(state.startsHeld).toBe(true);
+      expect(state.requireSession().lib).toBe(lib);
+      expect(lib.mode).toBe("read-write");
+      expect(isClosed(lib)).toBe(false);
+      expect(helperUsage()).toBeGreaterThan(0);
+      release();
+      const [outcome] = await Promise.allSettled([result]);
+      expect.soft(outcome).toMatchObject({ status: "rejected", reason: expect.any(LibraryClosedError) });
+    } finally {
+      release();
+      resume.release();
+      await move;
+    }
+    expect((await move).body).toContain('"done":true');
+    await checkNoMovedExport(project, dest);
   });
 });
