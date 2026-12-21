@@ -453,6 +453,79 @@ describe.skipIf(!HAVE_BUNDLE)("R89: the sandbox pool", () => {
     expect(await renderBibliographyIn(lib, [item(3)], "apa-copy", "text")).not.toContain("Lab notes 2");
   }, 60_000);
 
+  function direct(lang = "en-US"): SandboxRequest {
+    const loader = bundledCslLoader();
+    return {
+      styleXml: style(),
+      lang,
+      locales: { "en-US": loader.localeXml("en-US")!, "fr-FR": loader.localeXml("fr-FR")! },
+      kind: "bibliography",
+      format: "text",
+      items: [item(1)],
+    };
+  }
+
+  it("includes cold resource resolution in the startup deadline", async () => {
+    await shutdownSandbox();
+    const request = direct();
+    const source = sourceResolver();
+    let clock = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    useResolverForTests({
+      ...source,
+      sandboxWorkerUrl() {
+        clock += 10_001;
+        return source.sandboxWorkerUrl();
+      },
+    });
+    try {
+      await expect(renderInSandbox(request)).rejects.toMatchObject({
+        name: "SandboxError",
+        message: "The citation style took too long to load.",
+        reason: "timeout",
+      });
+    } finally {
+      now.mockRestore();
+      useResolverForTests(undefined);
+    }
+  });
+
+  it("rotates after a minute despite language changes and replaces a same-ID author in every format", async () => {
+    await shutdownSandbox();
+    const before = sandboxStats().spawned;
+    let clock = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    try {
+      await expect(renderInSandbox(direct())).resolves.toBe("Rosa Diaz. Lab notes 1");
+      const edited = { ...item(1), title: "Revised", author: [{ literal: "P-706" }] };
+      for (const format of ["text", "html", "rtf"] as const) {
+        clock += 9_000;
+        for (const lang of ["fr-FR", "en-US"]) {
+          const out = await renderInSandbox({ ...direct(lang), items: [edited], format });
+          expect(out).toContain("P-706");
+          expect(out).toContain("Revised");
+          expect(out).not.toMatch(/Rosa|Diaz|Lab notes/);
+        }
+      }
+      expect(sandboxStats().spawned - before).toBe(1);
+      clock = 60_000; // No clock timer has fired. Acquisition must still check the original age.
+      await expect(renderInSandbox(direct("fr-FR"))).resolves.toBe("Rosa Diaz. Lab notes 1");
+      expect(sandboxStats().spawned - before).toBe(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("uses the submitted style and names even across equal-length edits while queued", async () => {
+    configureSandbox({ maxWorkers: 1 });
+    const request = direct();
+    const other = renderInSandbox({ ...direct(), styleXml: style({ title: "Temporary" }) });
+    const queued = renderInSandbox(request);
+    request.styleXml = request.styleXml.replace('variable="title"', 'variable="issue"');
+    request.items[0]!.author![0]!.family = "TEST";
+    await expect(Promise.all([other, queued])).resolves.toEqual(["Rosa Diaz. Lab notes 1", "Rosa Diaz. Lab notes 1"]);
+  });
+
   it("terminates an idle worker", async () => {
     configureSandbox({ idleMs: 200 });
     const p = await project();
