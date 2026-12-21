@@ -36,10 +36,10 @@ vi.mock("../helper-process.js", () => ({
   helpersStopped: () => host.stopped,
 }));
 vi.mock("./sandbox-input.js", () => ({
-  reserveInput: ({ styleXml, lang, locales }: SandboxRequest, consumer?: HelperBudget) => {
+  reserveInput: ({ styleXml, lang, locales, items }: SandboxRequest, consumer?: HelperBudget) => {
     host.reserve(consumer);
     return {
-      styleXml, lang, localeKey: JSON.stringify(locales), style: {}, prepare: {}, render: {},
+      styleXml, lang, localeKey: JSON.stringify(locales), itemCount: items.length, style: {}, prepare: {}, render: {},
       activate: host.activate,
       transferReply: host.transfer,
       release: () => host.release(styleXml),
