@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { splitRequest, validatePrepare, validateRender, validateRender as validateReceivedRender } from "./sandbox-schema.mjs";
+import { splitRequest, validatePrepare, validateReceivedRender, validateRender } from "./sandbox-schema.mjs";
 import type { CslItem } from "@ao/core";
 
 const prepare = { lang: "eo", locales: { ["__proto__"]: "a", constructor: "b", eo: "c" } };

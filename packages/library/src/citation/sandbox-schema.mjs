@@ -33,7 +33,13 @@ function plain(value) {
 }
 
 // Accessors and proxies could edit already measured fields during the very same turn.
-function read(value, key) {
+// Only the helper's freshly parsed or cloned data has no accessors. Even a
+// structured clone can have array holes, so still require an own property.
+function read(value, key, received) {
+  if (received) {
+    if (!Object.hasOwn(value, key)) invalid();
+    return value[key];
+  }
   const property = Object.getOwnPropertyDescriptor(value, key);
   if (!property?.enumerable || !Object.hasOwn(property, "value")) invalid();
   return property.value;
@@ -56,7 +62,7 @@ export function splitRequest(value) {
 
 // The optional visitor counts one node at a time, in JSON order. Only a record's
 // optional properties can be undefined. Such properties produce no wire bytes.
-function walk(value, schema, visit, key, comma = false, inItem = false) {
+function walk(value, schema, visit, received = false, key, comma = false, inItem = false) {
   if (schema === text || schema === "number" || schema instanceof Set) {
     if (schema === text ? typeof value !== "string" : schema === "number" ? !Number.isFinite(value) : !schema.has(value)) invalid();
     visit?.(value, key, comma, inItem);
@@ -65,7 +71,9 @@ function walk(value, schema, visit, key, comma = false, inItem = false) {
   if (Array.isArray(schema)) {
     if (isProxy(value) || !Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) invalid();
     visit?.(value, key, comma, inItem);
-    for (let i = 0; i < value.length; i++) walk(read(value, i), schema[0], visit, undefined, i > 0, inItem);
+    for (let i = 0; i < value.length; i++) {
+      walk(read(value, i, received), schema[0], visit, received, undefined, i > 0, inItem);
+    }
     // Check named properties only after the bounded walk, never make an index
     // array up front. A hole or an accessor already failed in read().
     let count = 0;
@@ -80,11 +88,12 @@ function walk(value, schema, visit, key, comma = false, inItem = false) {
     for (const k of schema.required) if (!Object.hasOwn(value, k)) invalid();
   }
   let more = false;
-  for (const k of Reflect.ownKeys(value)) {
+  // JSON and structured cloning only deliver enumerable string keys on records.
+  for (const k of received ? Object.keys(value) : Reflect.ownKeys(value)) {
     if (typeof k !== "string" || (!locales && !Object.hasOwn(schema.fields, k))) invalid();
-    const field = read(value, k);
+    const field = read(value, k, received);
     if (field === undefined && !locales && !schema.required.includes(k)) continue;
-    walk(field, locales ? text : schema.fields[k], visit, k, more, inItem || schema === item);
+    walk(field, locales ? text : schema.fields[k], visit, received, k, more, inItem || schema === item);
     more = true;
   }
 }
@@ -95,4 +104,9 @@ export function validatePrepare(value, visit) {
 
 export function validateRender(value, visit) {
   walk(value, render, visit);
+}
+
+// For the helper host and its inner worker only, never caller-owned values.
+export function validateReceivedRender(value) {
+  walk(value, render, undefined, true);
 }

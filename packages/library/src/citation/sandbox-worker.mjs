@@ -2,7 +2,7 @@
 // of the entire helper process. Keep engine and item state per language and
 // fully reset the registry and citation state on every render (R88, R89).
 import { outputBody } from "../helper-frames.mjs";
-import { validatePrepare, validateRender } from "./sandbox-schema.mjs";
+import { validatePrepare, validateReceivedRender } from "./sandbox-schema.mjs";
 import { createRequire } from "node:module";
 import { parentPort, workerData } from "node:worker_threads";
 
@@ -49,7 +49,7 @@ parentPort.on("message", ({ id, type, ...data }) => {
   last = id;
   try {
     if (type === "prepare") validatePrepare(data);
-    else if (type === "render") validateRender(data);
+    else if (type === "render") validateReceivedRender(data);
     else return invalid();
     if (engines.has(data.lang) !== (type === "render")) return invalid();
   } catch {
