@@ -1,0 +1,295 @@
+// A child with individually controlled pipes and process events. The frame reader/writer
+// are real. Real launch, permissions and end-of-process checks live in helper-spawn.test.ts.
+import { EventEmitter, once } from "node:events";
+import { PassThrough } from "node:stream";
+import { setImmediate as turn } from "node:timers/promises";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { helperSeams, HelperError, startHelper } from "./helper-process.js";
+import { sourceResolver, useResolverForTests } from "./resources.js";
+
+const spawn = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", async (real) => ({ ...await real<typeof import("node:child_process")>(), spawn }));
+
+function pipe() {
+  return Object.assign(new PassThrough(), { ref: vi.fn(), unref: vi.fn() });
+}
+
+class Child extends EventEmitter {
+  pid: number | undefined = 12345;
+  readonly stdin = pipe();
+  readonly stdout = pipe();
+  readonly stderr = pipe();
+  readonly status = pipe();
+  readonly stdio = [this.stdin, this.stdout, this.stderr, this.status];
+  readonly kill = vi.fn(() => true);
+  readonly ref = vi.fn();
+  readonly unref = vi.fn();
+  input = "";
+  constructor() {
+    super();
+    this.stdin.on("data", (b: Buffer) => { this.input += b.toString(); });
+  }
+  async launch() {
+    this.emit("spawn");
+    this.status.end();
+    this.stdout.write(HELLO);
+    await turn();
+  }
+  finish() {
+    if (this.pid !== undefined) this.emit("exit", 0, null);
+    for (const s of this.stdio) s.destroy();
+    this.emit("close", 0, null);
+  }
+}
+
+const HELLO = "1 cite 0 hello none 0\n";
+const READY = "1 cite 1 ready none 0\n";
+const STYLE = { encoding: "l1" as const, length: 4, chunks: () => [Buffer.from("demo")] };
+const JSON_BODY = { encoding: "json" as const, length: 2, chunks: () => [Buffer.from("{}")] };
+const RESOURCE_FAILURE = { reason: "resources", memory: false };
+let child: Child;
+
+beforeEach(() => {
+  useResolverForTests({ ...sourceResolver(), helperHostUrl: () => new URL(import.meta.url) });
+  child = new Child();
+  spawn.mockReset().mockReturnValue(child);
+});
+afterEach(() => {
+  delete helperSeams.beforeSend;
+  vi.unstubAllEnvs();
+  child.finish();
+  useResolverForTests(undefined);
+});
+
+it("maps synchronous spawn and resolver exceptions to a fixed outcome without diagnostics", () => {
+  const secret = "fixture-only detail";
+  spawn.mockImplementationOnce(() => { throw new Error(secret); });
+  const check = () => {
+    let failure: unknown;
+    try { startHelper(512); } catch (e) { failure = e; }
+    expect(failure).toBeInstanceOf(HelperError);
+    expect(failure).toMatchObject(RESOURCE_FAILURE);
+    expect(String(failure)).not.toContain(secret);
+  };
+  check();
+  useResolverForTests({ ...sourceResolver(), helperHostUrl: () => { throw new Error(secret); } });
+  check();
+  expect(spawn).toHaveBeenCalledTimes(1);
+});
+
+it("handles error then close without exit when spawn gave no PID", async () => {
+  child.pid = undefined;
+  const h = startHelper(512);
+  const call = h.request("style", STYLE);
+  child.emit("error", new Error("fixture failure"));
+  child.finish();
+  await expect(call).rejects.toMatchObject(RESOURCE_FAILURE);
+  await h.exited;
+  expect(child.kill).not.toHaveBeenCalled();
+});
+
+it.each(["status", "hello"])("waits for both launch signals, receiving %s last", async (last) => {
+  const h = startHelper(512);
+  const call = h.request("style", STYLE);
+  child.emit("spawn");
+  if (last === "status") child.stdout.write(HELLO);
+  else child.status.end();
+  await turn();
+  if (last === "hello" || process.platform !== "win32") expect(child.input).toBe("");
+  if (last === "status") child.status.end();
+  else child.stdout.write(HELLO);
+  await turn();
+  expect(child.input).toBe("1 cite 1 style l1 4\ndemo");
+  child.stdout.write(READY);
+  expect(await call).toEqual({ id: 1, op: "ready" });
+  expect(child.stdin.writable).toBe(true);
+  h.kill();
+  child.finish();
+  await h.exited;
+});
+
+it.skipIf(process.platform === "win32").each(["byte", "error", "close"])("drops a pending style on launch status %s", async (fault) => {
+  const h = startHelper(512);
+  const call = h.request("style", STYLE);
+  child.emit("spawn");
+  child.stdout.write(HELLO);
+  if (fault === "byte") child.status.end("!");
+  if (fault === "error") child.status.emit("error", new Error());
+  if (fault === "close") child.status.destroy();
+  await expect(call).rejects.toMatchObject(RESOURCE_FAILURE);
+  expect(child.input).toBe("");
+  expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+  child.finish();
+  await h.exited;
+});
+
+it("checks admission again before first send and before each chunk", async () => {
+  const h = startHelper(512);
+  const allowed = vi.fn().mockReturnValue(false);
+  const rejected = expect(h.request("style", STYLE, allowed)).rejects.toMatchObject(RESOURCE_FAILURE);
+  await child.launch();
+  await rejected;
+  expect(allowed).toHaveBeenCalled();
+  expect(child.input).toBe("");
+  child.finish();
+  await h.exited;
+  child = new Child();
+  spawn.mockReturnValue(child);
+  const next = startHelper(512);
+  const interrupted = expect(next.request("style", {
+    ...STYLE, chunks: () => [Buffer.from("de"), Buffer.from("mo")],
+  }, () => !child.input.endsWith("de"))).rejects.toMatchObject(RESOURCE_FAILURE);
+  await child.launch();
+  await interrupted;
+  expect(child.input).toBe("1 cite 1 style l1 4\nde");
+  child.finish();
+  await next.exited;
+});
+
+it("honors the send seam only in test mode and never commits a withheld request", async () => {
+  const h = startHelper(512);
+  helperSeams.beforeSend = vi.fn(() => false);
+  const call = h.request("style", STYLE);
+  await child.launch();
+  expect(helperSeams.beforeSend).toHaveBeenCalledWith("style", child.pid);
+  expect(child.input).toBe("");
+  h.kill();
+  await expect(call).rejects.toMatchObject(RESOURCE_FAILURE);
+  child.finish();
+  await h.exited;
+  child = new Child();
+  spawn.mockReturnValue(child);
+  vi.stubEnv("NODE_ENV", "production");
+  const next = startHelper(512);
+  const sent = next.request("style", STYLE);
+  await child.launch();
+  expect(child.input).toContain("demo");
+  child.stdout.write(READY);
+  await sent;
+  next.kill();
+});
+
+it.each([
+  ["end-memory", "resources", true], ["end-host", "resources", false],
+  ["end-error", "error", false], ["end-exit", "error", false],
+] as const)("retains the %s classification through child errors and exit", async (op, reason, memory) => {
+  const h = startHelper(512);
+  const call = h.request("style", STYLE);
+  await child.launch();
+  child.stdout.write("1 cite 1 " + op + " none 0\n");
+  child.emit("error", new Error());
+  child.finish();
+  await expect(call).rejects.toMatchObject({ reason, memory });
+  await h.exited;
+  expect(h.dead).toBe(true);
+});
+
+it.each([
+  HELLO, "1 cite 1 prepared none 0\n", "1 cite 1 out l1 0\n", "1 cite 0 end-error none 0\n",
+  "1 cite 2 ready none 0\n", "1 cite 1 ready none ", "",
+])("rejects wrong phase, wrong ID or incomplete response %j", async (frame) => {
+  const h = startHelper(512);
+  const call = h.request("style", STYLE);
+  await child.launch();
+  child.stdout.end(frame);
+  await expect(call).rejects.toMatchObject(RESOURCE_FAILURE);
+  expect(h.dead).toBe(true);
+  child.finish();
+  await h.exited;
+});
+
+it("validates each request ID and keeps a delivered answer if unsolicited bytes follow", async () => {
+  const h = startHelper(512);
+  const style = h.request("style", STYLE);
+  await child.launch();
+  child.stdout.write(READY);
+  await style;
+  const prepare = h.request("prepare", JSON_BODY);
+  await turn();
+  child.stdout.write("1 cite 2 prepared none 0\n");
+  await prepare;
+  const render = h.request("render", JSON_BODY);
+  await turn();
+  expect(child.input).toContain("1 cite 2 prepare json 2\n{}1 cite 3 render json 2\n{}");
+  child.stdout.write("1 cite 3 out l1 2\nok1 cite 3 out l1 2\nx2");
+  expect(await render).toEqual({ id: 3, op: "out", body: "ok" });
+  await turn();
+  expect(h.dead).toBe(true);
+  child.finish();
+  await h.exited;
+});
+
+it("invalidates on PID exit but drains a buffered reply and counts the remaining pipes", async () => {
+  const h = startHelper(512);
+  const call = h.request("style", STYLE);
+  await child.launch();
+  const completed = vi.fn();
+  void h.exited.then(completed);
+  child.emit("exit", 0, null);
+  expect(h.dead).toBe(true);
+  child.stdout.end(READY);
+  expect(await call).toEqual({ id: 1, op: "ready" });
+  await turn();
+  expect(completed).not.toHaveBeenCalled();
+  child.finish();
+  await h.exited;
+  expect(completed).toHaveBeenCalledOnce();
+});
+
+it.each(["throws", "returns false", "emits error"])("keeps a PID counted when kill %s", async (mode) => {
+  const h = startHelper(512);
+  const call = h.request("style", STYLE);
+  await child.launch();
+  child.kill.mockImplementation(() => {
+    if (mode === "throws") throw new Error();
+    if (mode === "emits error") child.emit("error", new Error());
+    return false;
+  });
+  const completed = vi.fn();
+  void h.exited.then(completed);
+  h.kill();
+  await expect(call).rejects.toMatchObject(RESOURCE_FAILURE);
+  for (const s of child.stdio) s.emit("error", new Error("late"));
+  await turn();
+  expect(child.kill).toHaveBeenCalledOnce();
+  expect(completed).not.toHaveBeenCalled();
+  child.finish();
+  await h.exited;
+  expect(completed).toHaveBeenCalledOnce();
+});
+
+it("cancels a stalled write and ignores its late callback and EPIPE", async () => {
+  const h = startHelper(512);
+  let fail!: (e: Error) => void;
+  child.stdin.write = vi.fn((_chunk, cb) => { fail = cb; return false; }) as typeof child.stdin.write;
+  const call = h.request("style", STYLE);
+  await child.launch();
+  h.kill();
+  await expect(call).rejects.toMatchObject(RESOURCE_FAILURE);
+  child.finish();
+  await h.exited;
+  fail(new Error("late"));
+  child.stdin.emit("error", Object.assign(new Error(), { code: "EPIPE" }));
+  expect(child.stdin.listenerCount("drain")).toBe(0);
+});
+
+it("restores references for retirement even when no request is waiting", async () => {
+  const h = startHelper(512);
+  const call = h.request("style", STYLE);
+  await child.launch();
+  h.unref();
+  expect(child.unref).not.toHaveBeenCalled();
+  child.stdout.write(READY);
+  await call;
+  h.unref();
+  for (const handle of [child, child.stdin, child.stdout, child.stderr]) {
+    expect(handle.unref).toHaveBeenCalledOnce();
+    handle.ref.mockClear();
+  }
+  const inputClosed = once(child.stdin, "close");
+  h.kill();
+  for (const handle of [child, child.stdin, child.stdout, child.stderr]) expect(handle.ref).toHaveBeenCalled();
+  await inputClosed;
+  child.finish();
+  await h.exited;
+});
