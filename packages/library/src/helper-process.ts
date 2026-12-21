@@ -103,7 +103,8 @@ export function startHelper(heapMb: number): Helper {
     const exited = new Promise<void>((done) => {
       child.on("error", () => done());
       child.once("close", () => done());
-      for (const pipe of child.stdio) {
+      // EMFILE can leave even the stdio array uninitialized in Node 22.
+      for (const pipe of child.stdio ?? []) {
         pipe?.on("error", () => {});
         pipe?.destroy();
       }
@@ -172,8 +173,12 @@ function supervise(child: ChildProcess, pid: number): Helper {
     if (failure) return;
     failure = error;
     references("ref");
-    pending?.reject(error);
-    pending = undefined;
+    // A complete reply may already be waiting for the final write callback.
+    // Let the writer finish (or observe the cancellation) before releasing it.
+    if (!pending?.response) {
+      pending?.reject(error);
+      pending = undefined;
+    }
     signal();
     // Cancels the reader's partial body and the writer's callback/drain waits.
     for (const pipe of pipes) pipe.destroy();
@@ -224,6 +229,7 @@ function supervise(child: ChildProcess, pid: number): Helper {
       }, () => {
         writing = false;
         fail();
+        deliver();
         finish();
       });
     } catch {
