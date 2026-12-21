@@ -26,7 +26,11 @@ export class CitationConsumer {
   private tracking = true;
   private custom = false;
 
-  constructor(private readonly lib: Library, private readonly styleId: string, private readonly responseDone?: Promise<void>) {}
+  constructor(private readonly lib: Library, private readonly styleId: string, private responseDone?: Promise<void>) {
+    // The route skips serialization once closed. Keep the work and write charges until finish().
+    const closed = () => { this.responseDone = undefined; };
+    void responseDone?.then(closed, closed);
+  }
 
   /** Never probe a style for an empty or entirely withheld selection. */
   async begin(ids: string[]): Promise<void> {
