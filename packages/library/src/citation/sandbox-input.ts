@@ -101,6 +101,8 @@ class Measure {
   wire = 0;
   shared = 0;
   retained = ENTRY_BYTES;
+  readonly scratch = new HelperBudget();
+  private indexBytes = 0;
 
   // Estimates for the private copy, including array slots and record fields
   // even for empty values. Immutable strings may be shared but still count.
@@ -120,8 +122,15 @@ class Measure {
     } else {
       this.wire += 2; // [ ] or { }
       this.retained += Array.isArray(value) ? 64 + value.length * 24 : 128;
+      // Checking an array for unexpected properties with for-in can cost
+      // about 32 bytes per index on Node 22. Only one such loop runs at once.
+      if (Array.isArray(value) && value.length * 48 > this.indexBytes) {
+        this.scratch.grow(value.length * 48 - this.indexBytes);
+        this.indexBytes = value.length * 48;
+      }
     }
-    if (this.wire > INPUT_LIMIT || this.retained > IN_FLIGHT_LIMIT - inFlight) throw new Error();
+    // Scratch is gone before the private copy starts.
+    if (this.wire > INPUT_LIMIT || this.retained > IN_FLIGHT_LIMIT - inFlight + this.indexBytes) throw new Error();
   };
 }
 
@@ -315,9 +324,14 @@ export function reserveInput(req: SandboxRequest, consumer?: HelperBudget): Rese
   const size = new Measure(consumer !== undefined);
   size.wire = style;
   size.retained += 2 * styleXml.length;
-  validatePrepare(prepare, size.visit);
-  const prepared = size.wire - style;
-  validateRender(render, size.visit);
+  let prepared: number;
+  try {
+    validatePrepare(prepare, size.visit);
+    prepared = size.wire - style;
+    validateRender(render, size.visit);
+  } finally {
+    size.scratch.release();
+  }
   const budget = new HelperBudget();
   budget.grow(size.retained);
   try {

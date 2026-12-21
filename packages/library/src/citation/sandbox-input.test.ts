@@ -275,3 +275,18 @@ it("batches short items within 64 KiB even when a large or escaped entry interru
     spy.mockRestore();
   }
 });
+
+it("allows for temporary V8 index keys while validating long arrays under pressure", () => {
+  const req = fixture();
+  req.items[0]!.issued = { "date-parts": [Array(100_000).fill(1)] };
+  const release = reserveHelperBytes(381 * MiB);
+  onTestFinished(release);
+  expect(() => reserveInput(req)).toThrow();
+  expect(helperUsage()).toBe(381 * MiB);
+  release();
+  const input = reserveInput(req);
+  onTestFinished(() => input.release());
+  expect(helperUsage()).toBeLessThan(3 * MiB);
+  input.release();
+  expect(helperUsage()).toBe(0);
+});
