@@ -14,7 +14,7 @@
 //                                  environment or a mismatched Node/platform, then loads main.mjs
 //   main.mjs                       the service, bundled by esbuild (our code and every pure-JS dependency)
 //   ao-job-launcher                native process launcher (macOS and Linux)
-//   workers/                       worker-thread scripts: the citation style sandbox, the web page cleaner,
+//   workers/                       the citation helper host and sandbox, the web page cleaner,
 //                                  the saved page's text (jsdom and Readability, loaded from node_modules/)
 //   migrations/                    the index's SQL migrations
 //   csl/                           the citation styles and locales, with their CC BY-SA 3.0 licence and
@@ -48,6 +48,7 @@ const CSL = join(CORE, "csl");
 
 // Must match BUNDLE_LAYOUT in packages/library/src/resources.ts.
 const LAYOUT = {
+  helperHost: "workers/helper-host.mjs",
   sandboxWorker: "workers/citation-sandbox-worker.mjs",
   htmlStripWorker: "workers/html-strip-worker.mjs",
   pageTextWorker: "workers/page-text-worker.mjs",
@@ -246,6 +247,7 @@ async function main() {
       outfile: join(out, "main.mjs"),
       define: { __AO_BUNDLE__: JSON.stringify({ libraryVersion }) },
     }),
+    await esbuild.build({ ...common, entryPoints: [join(LIBRARY, "src", "helper-host.mjs")], outfile: join(out, LAYOUT.helperHost) }),
     await esbuild.build({ ...common, entryPoints: [join(LIBRARY, "src", "citation", "sandbox-worker.mjs")], outfile: join(out, LAYOUT.sandboxWorker) }),
     await esbuild.build({ ...common, entryPoints: [join(LIBRARY, "src", "capture", "html-strip-worker.mjs")], outfile: join(out, LAYOUT.htmlStripWorker) }),
     await esbuild.build({ ...common, entryPoints: [join(LIBRARY, "src", "capture", "page-text-worker.mjs")], outfile: join(out, LAYOUT.pageTextWorker) }),

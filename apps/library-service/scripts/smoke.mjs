@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Smoke run of the built library service outside the repository (Task 37a):
 //
-//   node apps/library-service/scripts/smoke.mjs [--no-build] [--keep]
+//   node apps/library-service/scripts/smoke.mjs [--no-build | --artifact <service folder>] [--keep]
+//   For a staged app, invoke this with its own Node executable and --artifact pointing at its service.
 //
-// 1. builds the folder (scripts/build.mjs), unless --no-build;
+// 1. builds the folder (scripts/build.mjs), unless --no-build or --artifact;
 // 2. copies it to an empty folder under os.tmpdir(), outside the repository, and checks no file
 //    in the copy names the repository's path;
 // 3. plants modules (each writes a marker file if loaded) under every package name the build
@@ -230,19 +231,25 @@ function processesNaming(needle) {
 }
 
 async function main() {
-  if (!argv.has("--no-build")) {
+  let source = DIST;
+  if (argv.has("--artifact")) {
+    const folder = process.argv[process.argv.indexOf("--artifact") + 1];
+    check(folder && !folder.startsWith("--"), "expected a service folder after --artifact");
+    source = resolve(folder);
+  } else if (!argv.has("--no-build")) {
     step("building");
     execFileSync(process.execPath, [join(HERE, "build.mjs"), "--out", DIST], { stdio: "inherit" });
   }
-  check(existsSync(join(DIST, "service.mjs")), "no built folder (run the build first)");
+  check(existsSync(join(source, "service.mjs")), "no built folder (run the build first)");
+  check(existsSync(join(source, "workers/helper-host.mjs")), "missing workers/helper-host.mjs");
 
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), "ao-service-smoke-")));
   check(!tmp.startsWith(REPO + sep), "the temporary folder is inside the repository");
-  const app = join(tmp, "app");
+  const app = join(tmp, "service 中");
   let child;
   let ok = false;
   try {
-    cpSync(DIST, app, { recursive: true, dereference: true });
+    cpSync(source, app, { recursive: true, dereference: true });
     if (process.platform === "darwin" || process.platform === "linux") {
       const probe = spawnSync(join(app, "ao-job-launcher"), [process.execPath, "-p", "process.pid"], {
         cwd: app, env: {}, encoding: "utf8", stdio: ["ignore", "pipe", "pipe", "pipe"],

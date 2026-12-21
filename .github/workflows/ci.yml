@@ -157,7 +157,7 @@ jobs:
             echo "The push changed 300 files or more (the comparison's limit); running the desktop job."
             echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          if printf '%s\n' "$files" | grep -E -q '^(apps/desktop/|apps/library-service/scripts/|services/media-worker/packaging/|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$files" | grep -E -q '^(apps/desktop/|apps/library-service/scripts/|packages/library/native/|scripts/build-job-launcher\.mjs$|services/media-worker/packaging/|\.github/workflows/ci\.yml$)'; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
