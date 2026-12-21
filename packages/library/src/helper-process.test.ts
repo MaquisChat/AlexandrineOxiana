@@ -5,6 +5,8 @@ import { PassThrough } from "node:stream";
 import { setImmediate as turn } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { helperSeams, HelperError, startHelper } from "./helper-process.js";
+import { HelperBudget, helperUsage, reserveHelperBytes } from "./citation/sandbox-input.js";
+import { renderForConsumer, renderInSandbox, shutdownSandbox } from "./citation/sandbox.js";
 import { sourceResolver, useResolverForTests } from "./resources.js";
 
 const spawn = vi.hoisted(() => vi.fn());
@@ -345,4 +347,95 @@ it.each([READY, "invalid final bytes\n"])("bars immediate reuse when a valid rep
   expect(await response).toEqual({ frame: { id: 1, op: "ready" }, dead: true });
   child.finish();
   await h.exited;
+});
+
+const request = { styleXml: "demo", locales: {}, lang: "en", kind: "bibliography", format: "text" } as const;
+
+async function readyToRender(c: Child) {
+  await c.launch();
+  c.stdout.write(READY);
+  await turn();
+  c.stdout.write("1 cite 2 prepared none 0\n");
+  await turn();
+}
+
+it("reserves competing replies at the valid header before allocating either body", async () => {
+  const other = new Child();
+  spawn.mockReturnValueOnce(child).mockReturnValueOnce(other);
+  const consumer = new HelperBudget();
+  const first = renderForConsumer({ ...request, items: [] }, consumer).catch((e) => e.reason);
+  const second = renderInSandbox({ ...request, styleXml: "other", items: [] }).catch((e) => e.reason);
+  const releases: Array<() => void> = [];
+  const n = 65538;
+  try {
+    await Promise.all([readyToRender(child), readyToRender(other)]);
+    // Leave room for the wide answer and one byte less than the second answer.
+    const room = 2 * n + 3 * 8193 - 1;
+    const remaining = 384 * 1024 * 1024 - helperUsage() - room;
+    for (let i = 0; i < remaining; i += 128 * 1024 * 1024) {
+      releases.push(reserveHelperBytes(Math.min(128 * 1024 * 1024, remaining - i)));
+    }
+    const before = helperUsage();
+    child.stdout.write(`1 cite 3 out u16 ${n}`);
+    expect(helperUsage()).toBe(before);
+    const allocate = vi.spyOn(Buffer, "allocUnsafe");
+    try {
+      child.stdout.write("\n");
+      expect(allocate).toHaveBeenCalledWith(n);
+      expect(helperUsage()).toBe(before + 2 * n);
+      other.stdout.write("1 cite 3 out l1 8193\n");
+      await turn();
+      expect(allocate).not.toHaveBeenCalledWith(8193);
+      expect(other.kill).toHaveBeenCalled();
+    } finally {
+      allocate.mockRestore();
+    }
+    expect(await second).toBe("resources");
+    const text = "文".repeat(n / 2);
+    child.stdout.write(Buffer.from(text, "utf16le"));
+    expect(await first).toBe(text);
+    other.finish();
+    await turn();
+    for (const release of releases) release();
+    expect(helperUsage()).toBe(n);
+  } finally {
+    const done = shutdownSandbox();
+    for (const release of releases) release();
+    consumer.release();
+    other.finish();
+    child.finish();
+    await done;
+  }
+  expect(helperUsage()).toBe(0);
+});
+
+it("keeps a blocked render's reply charge through cancellation and pipe cleanup", async () => {
+  const send = child.stdin.write.bind(child.stdin);
+  let blocked = false;
+  child.stdin.write = vi.fn((chunk: Buffer, cb) => {
+    if (chunk.toString().startsWith('{"kind"')) {
+      blocked = true;
+      return false;
+    }
+    return send(chunk, cb);
+  }) as typeof child.stdin.write;
+  const result = renderInSandbox({ ...request, items: [] }).catch((e) => e.reason);
+  try {
+    await readyToRender(child);
+    expect(blocked).toBe(true);
+    const active = helperUsage();
+    child.stdout.write("1 cite 3 out l1 4\ntext");
+    await turn();
+    expect(helperUsage()).toBe(active + 12);
+    const closing = shutdownSandbox();
+    expect(await result).toBe("resources");
+    await turn();
+    expect(helperUsage()).toBe(active + 12);
+    child.finish();
+    await closing;
+  } finally {
+    child.finish();
+    await shutdownSandbox();
+  }
+  expect(helperUsage()).toBe(0);
 });
