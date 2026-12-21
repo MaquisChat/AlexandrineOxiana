@@ -4,12 +4,13 @@ import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { expect, it, vi } from "vitest";
 import * as atomic from "../fs/atomic.js";
 import { InvalidInputError } from "../repo/errors.js";
+import * as io from "../repo/io.js";
 import { exportBibliography } from "./bibliography.js";
 import { auditEvents, makeKit, makeProject, OPEN_GOV } from "./test-kit.js";
 
 // Some volumes accept longer names. Fail only the oversized temporary open and
 // let the real atomic writer publish anything that fits.
-function limitTempNames(dir: string, onOverflow?: () => Promise<void>) {
+function limitTempNames(dir: string, onOverflow?: (error: Error) => Promise<void>) {
   const publish = atomic.writeFileAtomic;
   const attempts: string[] = [];
   vi.spyOn(atomic, "writeFileAtomic").mockImplementation(async (file, ...args) => {
@@ -17,14 +18,72 @@ function limitTempNames(dir: string, onOverflow?: () => Promise<void>) {
       attempts.push(file);
       const path = atomic.tempPathFor(file);
       if (Buffer.byteLength(basename(path)) > 255) {
-        await onOverflow?.();
-        throw Object.assign(new Error("Name too long"), { code: "ENAMETOOLONG", syscall: "open", path });
+        const error = Object.assign(new Error("Name too long"), { code: "ENAMETOOLONG", syscall: "open", path });
+        await onOverflow?.(error);
+        throw error;
       }
     }
     return publish(file, ...args);
   });
   return attempts;
 }
+
+it.each(["first listing", "failed open", "retry listing"])("FR-963: a folder changed at the %s cannot receive a save queued elsewhere", async (when) => {
+  const kit = await makeKit("ao-bib-folder-");
+  try {
+    const ordinary = when === "first listing";
+    const project = await makeProject(kit, OPEN_GOV, false, ordinary ? "Field" : "星".repeat(64));
+    const dir = join(kit.tmp, "outside");
+    const other = join(kit.tmp, "other");
+    const alias = join(kit.tmp, "choice");
+    await mkdir(dir);
+    await symlink(dir, alias, "junction");
+    const events = await auditEvents(kit, project);
+    const redirect = async () => {
+      await rename(alias, join(kit.tmp, "earlier"));
+      await symlink(other, alias, "junction");
+    };
+    let failure: Error | undefined;
+    const attempts = limitTempNames(alias, async (error) => {
+      if (when === "failed open" && !failure) {
+        await mkdir(other);
+        await redirect();
+      }
+      failure = error;
+    });
+    const list = io.namesIn;
+    let listings = 0;
+    vi.spyOn(io, "namesIn").mockImplementation(async (folder) => {
+      const names = await list(folder);
+      if (folder === alias) {
+        listings++;
+        if (ordinary && listings === 1) {
+          await rename(dir, other);
+          await mkdir(dir); // Same real path, different folder.
+        } else if (when === "retry listing" && listings === 2) {
+          await rename(dir, other);
+          await redirect(); // Same folder, different real path.
+        }
+      }
+      return names;
+    });
+
+    const save = () => exportBibliography(kit.repo, project.id, { sourceIds: [] }, "apa", "text", alias);
+    const result = await save().catch((error: unknown) => error);
+    if (ordinary) expect.soft(result).toMatchObject({ code: "EPERM" });
+    else expect.soft(result).toBe(failure);
+    expect.soft(attempts).toHaveLength(ordinary ? 0 : 1);
+    expect.soft(listings).toBe(when === "retry listing" ? 2 : 1);
+    expect.soft(await readdir(dir)).toEqual([]);
+    expect.soft(await readdir(other)).toEqual([]);
+    expect(await auditEvents(kit, project)).toEqual(events);
+    const fresh = await save();
+    expect(await readFile(fresh.path!, "utf8")).toBe(fresh.content);
+  } finally {
+    vi.restoreAllMocks();
+    await kit.close();
+  }
+});
 
 it("FR-963: the shortened RTF name keeps the whole emoji at (9) and drops it at (10)", async () => {
   const kit = await makeKit("ao-bib-grapheme-");
