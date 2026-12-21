@@ -1372,9 +1372,13 @@ R1119 update on `wip/fr928-cite-join` (`d4625ed2`, [#605](https://github.com/Maq
 
 Found 21 December 2026 UTC during FR-928 review (R1115). While an imported bibliography waits, close the library, switch to another, or disconnect the client and complete a move. On resumption the original Exports folder gains a readable file, even though the original library rejects the success audit. A connected caller receives 409. Both renderers reproduce it. The pending export must stay with its original library, without a late file or a success audit when that library no longer accepts writes. Preserve the lock choice under R1113.
 
+R1121 development update on `76952317`. Late saves are stopped on close, switch and accepted moves. Only the latest move resumes work after a rollback. Both lock outcomes remain unchanged.
+
 ### FR-963 — Concurrent bibliographies can overwrite each other
 
 Found 21 December 2026 UTC during FR-928 review (R1115). Start ten bibliography exports for distinct synthetic sources in the same project, style, format and minute. Filename selection and replacement in `export/bibliography.ts` can overlap. Ten successful replies and ten audits left only five files in the coordinator’s checks on the old and new renderers. Check the saved content for every returned path.
+
+R1121 development update on `76952317`. One save turn protects the name, private publication and audit. An in-process queue protects shared destinations. File names now use the spelling Node writes, even when a project name ends in a clipped emoji. FR-036 can still prevent a second save from fitting on disk.
 
 ### FR-964 — A direct citation request can reuse earlier locale text
 
@@ -1385,3 +1389,13 @@ R1119 update on `wip/fr928-cite-join` (`d4625ed2`, [#605](https://github.com/Maq
 ### FR-965 — A small request can time out after a large bibliography
 
 Found 21 December 2026 UTC during FR-928 review (R1114–1115). Both versions completed a synthetic 100,000-entry bibliography but timed out clearing the old entries for a two-item request. Retiring the helper before the next request worked in a separate trial. A change to warm reuse awaits the owner.
+
+R1121 update for FR-965. The owner approved retirement after more than 10,000 entries. In two direct pairs and one single 100,000-entry render on `7ec34548`, all five answers matched. Each next two-item request succeeded on a new PID. The previous intermittent simultaneous timeouts remain relevant.
+
+### FR-966 — A failed audit append can leave a readable bibliography
+
+Found in FR-928 review and reproduced independently on `d4625ed2` and `7ec34548` (R1121). Inject a failure just before the success event is appended. The request fails after the bibliography has been published. The default Exports folder and an external folder each kept a readable file and zero success entries. Retry kept two files and one entry. No crash is needed. Do not delete by filename or record an external path in the audit. A separate recovery design is needed.
+
+### FR-967 — Two repositories for the same library handle can reuse audit sequence numbers
+
+Found in FR-928 review (R1121). Open two writable repositories on one Library handle before either export. Both bibliography files survive, but each repository can use the same next audit number, invalidating the chain. The coordinator reproduced this even with sequential calls on `d4625ed2` and `7ec34548`. The ordinary service uses one repository per library. Check direct API ownership and legitimate reopen cases before any repair.
