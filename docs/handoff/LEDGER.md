@@ -5444,3 +5444,21 @@ The original Chromium scenario failed at the UTC day boundary (R1107). A fixed d
 The fresh reviewer approved. My checks passed on `12c32773` from `aed9c0be`: E2E typecheck, diff check, and the full scheduled-check Chromium scenario in America/Chicago (2.4 minutes) and UTC (2.3 minutes). The isolated helper used an ordinary account, dropped namespace privileges and loopback only. I pushed `wip/scheduled-expiry-date`, verified the remote ID and checked that [#594](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50705075090) started at that commit. It is separate from the seven branches in the combined verification and joins with a later batch.
 
 Next ruling R1109. Next list number FR-959.
+
+## R1109 — The combined build passed on GitHub and all seven held branches are pushed (21 December 2026 UTC)
+
+GitHub [#592](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50696225196) passed on `5be6d2d8`. [#593](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50704547123) passed on the complete combination `c3101f51` from R1107, including desktop, unit, scale, Python, Chromium, WebKit and extension checks. The isolated local run and its limitations remain recorded at R1107. I pushed the seven component branches together after the combined run passed, checked every remote ID and matched it to its GitHub run. No change to main. Individual results pending at this checkpoint.
+
+| Branch under held/ | Verified head | GitHub run |
+|---|---|---|
+| ci-test-fixes | `aed9c0be` | [#595](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50714095976) |
+| fr896-job-rows-after-swap | `07d4de29` | [#596](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50714096039) |
+| fr903-capture-draft-per-library | `ad1110c6` | [#597](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50714096060) |
+| library-switch-check | `0f12df19` | [#598](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50714096193) |
+| transcript-edit-after-destroy | `b3c403d5` | [#599](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50714096268) |
+| p2-picture-comment-normalizer | `aeb311df` | [#600](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50714096307) |
+| fr897-outside-change-visible | `e61a1b95` | [#601](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50714096448) |
+
+The separate FR-958 run [#594](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50705075090) is still running. Evidence comes from job and step metadata through `gh api`. Raw log downloads previously returned HTTP 403. The owner left FR-956 pending. FR-928 step 2 remains a draft under review.
+
+Next ruling R1110. Next list number FR-959.
