@@ -1,0 +1,327 @@
+/**
+ * Parent side of the imported style helper (FR-928, FR-949). One caller at a time.
+ * The pool owns deadlines and slot admission. A call may settle well before the PID
+ * is reaped and its pipes close. Only `exited` releases that physical place.
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import { dirname, isAbsolute, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { readFrames, writeFrame, type Body, type Frame } from "./helper-frames.mjs";
+import {
+  CITATION_SANDBOX, ResourceMissingError, citeprocRequireFrom, helperFile,
+  helperHostUrl, helperReadRoots, jobLauncherPath, resourceRoots, sandboxWorkerUrl,
+} from "./resources.js";
+
+type Request = "style" | "prepare" | "render";
+
+export interface Helper {
+  readonly pid: number | undefined;
+  readonly exited: Promise<void>;
+  readonly dead: boolean;
+  request(op: Request, body: Body, shouldSend?: () => boolean): Promise<Frame>;
+  kill(): void;
+  ref(): void;
+  unref(): void;
+}
+
+export class HelperError extends Error {
+  constructor(readonly reason: "resources" | "error" = "resources", readonly memory = false) {
+    super("The citation style renderer stopped.");
+    this.name = "HelperError";
+  }
+}
+
+/** Test only (R47). A false return withholds the write until the pool cancels the call. */
+export const helperSeams: { beforeSend?: (op: string, pid: number) => boolean | void } = {};
+
+const native = process.platform === "linux" || process.platform === "darwin";
+const localeKeys = [
+  "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES",
+  "LC_TIME", "LC_NUMERIC", "LC_MONETARY", "TZ",
+  ...(process.platform === "win32" ? ["SYSTEMROOT", "WINDIR"] : []),
+];
+
+function helperCommand(heapMb: number) {
+  if (!Number.isSafeInteger(heapMb) || heapMb < 16) throw new HelperError();
+  const host = helperFile(fileURLToPath(helperHostUrl("cite")));
+  const worker = helperFile(fileURLToPath(sandboxWorkerUrl()));
+  const from = citeprocRequireFrom();
+  const roots = helperReadRoots("cite");
+  if (roots.some((root) => !isAbsolute(root) || root.includes("*")) || !isAbsolute(from)) throw new HelperError();
+  const permitted = (path: string) => roots.some((root) => path.startsWith(root + sep));
+  const launcher = native ? helperFile(jobLauncherPath()) : undefined;
+  if (!permitted(host) || !permitted(worker) || (launcher && resourceRoots().layout === "bundle" && !permitted(launcher))) {
+    throw new ResourceMissingError(CITATION_SANDBOX);
+  }
+  helperFile(process.execPath);
+  const parent = String(process.pid);
+  const env: NodeJS.ProcessEnv = Object.create(null);
+  for (const key of localeKeys) if (process.env[key] !== undefined) env[key] = process.env[key];
+  env.AO_HELPER_PARENT = parent;
+  // Node copies this from the service behind the caller's back unless the key is present.
+  env.NODE_V8_COVERAGE = undefined;
+  const args = [
+    ...(launcher ? ["--helper", parent, process.execPath] : []),
+    "--permission", ...roots.map((root) => "--allow-fs-read=" + root),
+    "--allow-worker", "--disable-warning=SecurityWarning", "--disallow-code-generation-from-strings",
+    host, "cite", worker, String(heapMb), from,
+  ];
+  return { file: launcher ?? process.execPath, args, cwd: dirname(host), env };
+}
+
+const live = new Set<() => void>();
+let stopped = false;
+
+export function helpersStopped(): boolean {
+  return stopped;
+}
+
+// endService runs exit listeners synchronously on the forced path too. Do not rely
+// on another tick, an awaited pool shutdown, or a previous attempt having succeeded.
+process.once("exit", () => {
+  stopped = true;
+  for (const kill of live) kill();
+});
+
+export function startHelper(heapMb: number): Helper {
+  let child: ChildProcess;
+  try {
+    if (stopped) throw new HelperError();
+    const { file, args, cwd, env } = helperCommand(heapMb);
+    child = spawn(file, args, {
+      cwd, env, windowsHide: true, shell: false, detached: false,
+      stdio: native ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
+    });
+  } catch (e) {
+    if (e instanceof ResourceMissingError) throw e;
+    throw new HelperError();
+  }
+
+  // An asynchronous spawn failure may have no exit event at all. No PID was
+  // created, so the error itself confirms completion in this case only.
+  if (child.pid === undefined) {
+    const exited = new Promise<void>((done) => {
+      child.on("error", () => done());
+      child.once("close", () => done());
+      for (const pipe of child.stdio) {
+        pipe?.on("error", () => {});
+        pipe?.destroy();
+      }
+    });
+    return {
+      pid: undefined, dead: true, exited,
+      request: () => Promise.reject(new HelperError()), kill() {}, ref() {}, unref() {},
+    };
+  }
+  return supervise(child, child.pid);
+}
+
+interface Pending {
+  op: Request;
+  body: Body;
+  shouldSend?: () => boolean;
+  resolve: (frame: Frame) => void;
+  reject: (error: HelperError) => void;
+  dispatched?: boolean;
+  response?: Frame;
+}
+
+function supervise(child: ChildProcess, pid: number): Helper {
+  let gone = false;
+  let closed = false;
+  function signal() {
+    if (gone) return;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // A denied kill never frees a slot. Keep waiting for the PID.
+    }
+  }
+  live.add(signal);
+  const [input, output, errors, status] = child.stdio;
+  const pipes = new Set(child.stdio.filter((pipe) => pipe != null));
+  let complete!: () => void;
+  const exited = new Promise<void>((resolve) => { complete = resolve; });
+  let readDone = false;
+  let writing = false;
+  let failure: HelperError | undefined;
+  let pending: Pending | undefined;
+  let spawned = false;
+  let launched = !native;
+  let hello = false;
+  let prepared = false;
+  let id = 0;
+
+  function references(method: "ref" | "unref") {
+    child[method]();
+    for (const pipe of pipes) {
+      // Node's stdio pipes are sockets, typed only as Readable/Writable.
+      (pipe as { ref?: () => void; unref?: () => void })[method]?.();
+    }
+  }
+
+  function finish() {
+    if (!gone || !closed || pipes.size || !readDone || writing) return;
+    if (pending) retire();
+    live.delete(signal);
+    complete();
+  }
+
+  function retire(error = new HelperError()) {
+    if (failure) return;
+    failure = error;
+    references("ref");
+    pending?.reject(error);
+    pending = undefined;
+    signal();
+    // Cancels the reader's partial body and the writer's callback/drain waits.
+    for (const pipe of pipes) pipe.destroy();
+  }
+
+  function fail() {
+    retire();
+  }
+
+  function deliver() {
+    if (writing || !pending?.response) return;
+    const { response, resolve } = pending;
+    pending = undefined;
+    if (response.op === "prepared") prepared = true;
+    resolve(response);
+    if (response.op === "refused") retire(new HelperError("error"));
+  }
+
+  function dispatch() {
+    const call = pending;
+    if (!call || call.dispatched || !spawned || !launched || !hello || gone || failure) return;
+    function check() {
+      if (gone || failure || stopped || call?.shouldSend?.() === false) throw new HelperError();
+    }
+    try {
+      if (process.env.NODE_ENV === "test" && helperSeams.beforeSend?.(call.op, pid) === false) return;
+      check();
+      call.dispatched = true;
+      const { body } = call;
+      const guarded: Body = {
+        encoding: body.encoding, length: body.length,
+        *chunks() {
+          for (const chunk of body.chunks()) {
+            check();
+            yield chunk;
+          }
+        },
+      };
+      writing = true;
+      void writeFrame(input!, "cite", ++id, call.op, guarded).then(() => {
+        writing = false;
+        deliver();
+        finish();
+      }, () => {
+        writing = false;
+        fail();
+        finish();
+      });
+    } catch {
+      writing = false;
+      fail();
+    }
+  }
+
+  function accept(n: number, op: string): boolean {
+    if (failure || n !== id) return false;
+    if (op.startsWith("end-")) return true; // codec has already checked the four allowed names
+    if (!hello) return op === "hello";
+    if (!pending?.dispatched || pending.response) return false;
+    switch (pending.op) {
+      case "style": return op === "ready";
+      case "prepare": return op === "prepared" || op === "refused";
+      case "render": return op === "out" || op === "refused";
+    }
+  }
+
+  function receive(frame: Frame) {
+    switch (frame.op) {
+      case "hello":
+        hello = true;
+        dispatch();
+        return;
+      case "end-error":
+      case "end-exit": return retire(new HelperError("error"));
+      case "end-memory": return retire(new HelperError("resources", true));
+      case "end-host": return fail();
+      default:
+        pending!.response = frame;
+        deliver();
+    }
+  }
+
+  child.on("error", fail);
+  child.once("close", () => {
+    closed = true;
+    finish();
+  });
+  child.once("exit", () => {
+    gone = true;
+    references("ref");
+    // There may still be a complete answer in stdout at this point.
+    input?.destroy();
+    finish();
+  });
+  for (const pipe of pipes) {
+    pipe.on("error", fail);
+    pipe.once("close", () => {
+      pipes.delete(pipe);
+      if (pipe === status && !launched) fail();
+      if (pipe === input && !gone) fail();
+      finish();
+    });
+  }
+  child.once("spawn", () => {
+    spawned = true;
+    dispatch();
+  });
+  if (!input || !output || !errors || (native && !status)) {
+    readDone = true;
+    fail();
+  } else {
+    errors.resume(); // Never retain or forward a diagnostic, even on failure.
+    if (native) {
+      status!.on("data", fail);
+      status!.once("end", () => {
+        launched = true;
+        dispatch();
+      });
+    }
+    void readFrames(output, "cite", accept, receive).then(() => {
+      readDone = true;
+      if (!gone || launched) fail();
+      finish();
+    }, () => {
+      readDone = true;
+      fail();
+      finish();
+    });
+  }
+
+  return {
+    pid, exited,
+    get dead() { return gone || !!failure; },
+    request(op, body, shouldSend) {
+      if (gone || failure || stopped) return Promise.reject(failure ?? new HelperError());
+      if (pending || id === 0xffffffff || (op === "style") !== (id === 0) || (op === "render" && !prepared)) {
+        fail();
+        return Promise.reject(new HelperError());
+      }
+      references("ref");
+      return new Promise((resolve, reject) => {
+        pending = { op, body, shouldSend, resolve, reject };
+        dispatch();
+      });
+    },
+    kill: fail,
+    ref: () => references("ref"),
+    unref: () => {
+      if (hello && launched && !pending && !failure && !gone) references("unref");
+    },
+  };
+}
