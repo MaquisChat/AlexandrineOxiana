@@ -5488,3 +5488,11 @@ Next ruling R1111. Next list number FR-962.
 **Local comparison on the exact #597 commit.** I ran the three scale tests alone, offline, in sequence. All passed. The bulk import measured 109,023 ms and 349 MB peak RSS. The watched folder scan covered 40,200 files in 13.392 seconds. The separate synthetic Zotero check resumed a 12,000-item sync and finished in 256.284 seconds with 209 MB of live heap at the end. No product, test or workflow change.
 
 Next ruling R1112. Next list number FR-962.
+
+## R1112 — The combined run and six of seven held branches passed (21 December 2026 UTC)
+
+I rechecked the seven remote heads against the separate commits in R1109 and read the job steps through gh api. #595, #596, #598, #599, #600 and #601 passed unit, scale, Python, extension and app browser checks. The desktop job was skipped on those individual runs. The combined #593 included desktop and passed. #597 passed unit tests and stopped at the import time. R1111 records the check annotations and the isolated comparison. Keep the limits and leave the failure visible.
+
+The automatic development job is still paused. The four FR-928 choices in R1110 remain with the owner. No implementation has begun. No main change, release or pull request.
+
+Next ruling R1113. Next list number FR-962.
