@@ -110,7 +110,7 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
     const long = "亞".repeat(75_000);
     body = `  \n\uFEFF\n\u2000\n\tWord\r\n\n \ud800 \n${"a\n".repeat(120_000)}${long}\n`;
     const split = String.prototype.split;
-    const guard = vi.spyOn(String.prototype, "split").mockImplementation(function (this: string, sep: string, limit?: number) {
+    const guard = vi.spyOn(String.prototype, "split").mockImplementation(function (this: string, sep: unknown, limit?: number) {
       if (sep === "\n" && this.valueOf() === body) throw new Error("unbounded RTF split");
       return Reflect.apply(split, this, [sep, limit]);
     });
@@ -119,7 +119,7 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
     const expected = String.raw`{\rtf1\ansi\uc1\deff0{\fonttbl{\f0 Times New Roman;}}\f0\fs24` +
       `\n\tWord\r\\par\n \ud800 \\par\n${"a\\par\n".repeat(120_000)}${long}\\par\n1 source withheld by project policy\\par\n}\n`;
     expect(result.content).toBe(expected);
-    expect(await readFile(result.path!)).toEqual(Buffer.from(expected));
+    expect((await readFile(result.path!)).equals(Buffer.from(expected))).toBe(true);
   });
 
   it("rejects pressure before a file or success audit and an ordinary export works again", async () => {

@@ -1,4 +1,4 @@
-import Fastify from "fastify";
+import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { addCustomStyle, bundleAvailable } from "@ao/library";
 import { helperUsage, reserveHelperBytes, type HelperBudget } from "../../../packages/library/src/citation/sandbox-input.js";
@@ -21,7 +21,7 @@ vi.mock("../../../packages/library/src/citation/sandbox.js", async (original) =>
 });
 
 let kit: Kit;
-let app: ReturnType<typeof Fastify>;
+let app: FastifyInstance;
 let payload: { projectId: string; style: string; selection: { sourceIds: string[] }; refs: { sourceId: string }[] };
 
 beforeEach(async () => {
@@ -79,7 +79,12 @@ it.skipIf(!bundleAvailable())("early response close leaves the bibliography char
     }
     return write(...args);
   });
-  await app.inject({ method: "POST", url: "/bibliography", payload });
+  await expect(app.inject({ method: "POST", url: "/bibliography", payload })).rejects.toThrow("response destroyed");
+  await vi.waitFor(async () => {
+    const events = await auditEvents(kit, kit.repo.getProject(payload.projectId));
+    expect(events.some((e) => e.action === "export.bibliography")).toBe(true);
+    expect(helperUsage()).toBe(0);
+  });
   expect(held).toBeGreaterThanOrEqual(2 * body.length);
   expect(await readdir(join(kit.lib.root, "Exports"))).toHaveLength(1);
 });
