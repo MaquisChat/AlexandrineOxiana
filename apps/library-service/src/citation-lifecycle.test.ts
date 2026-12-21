@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@ao/core";
-import { addCustomStyle, bundleAvailable, deviceDeps, listCustomStyles, shutdownSandbox } from "@ao/library";
+import { addCustomStyle, bundleAvailable, deviceDeps, LibraryClosedError, listCustomStyles, shutdownSandbox } from "@ao/library";
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 import { helperUsage } from "../../../packages/library/src/citation/sandbox-input.js";
 import * as engine from "../../../packages/library/src/export/bibliography.js";
@@ -179,9 +179,15 @@ describe.skipIf(!bundleAvailable())("imported citations across project and libra
     expect(await pendingMarkers(kit.lib.root)).toBe(0);
   });
 
-  it.each(["close", "switch"])("a held citation cannot answer with the old title after %s", async action => {
-    const { project, cite } = await setup();
-    const { request, release } = await startHeld(cite);
+  it.each([
+    { operation: "cite", action: "close" },
+    { operation: "cite", action: "switch" },
+    { operation: "bibliography", action: "close" },
+    { operation: "bibliography", action: "switch" },
+  ] as const)("a held $operation returns no title and leaves no export after $action", async ({ operation, action }) => {
+    const fixture = await setup();
+    const { project } = fixture;
+    const { request, release } = await startHeld(fixture[operation]);
     const dest = join(kit.tmp, "Replacement");
     try {
       const change = action === "close" ? await post("/libraries/close") : await post("/libraries", { path: dest, name: "Replacement" });
@@ -237,24 +243,39 @@ describe.skipIf(!bundleAvailable())("imported citations across project and libra
     expect(await pendingMarkers(dest)).toBe(0);
   });
 
-  it("a refused move leaves a disconnected bibliography running in its library", async () => {
+  it.each([false, true])("a disconnected bibliography writes only to an open library (move accepted: %s)", async accepted => {
     const handler = watchBibliography();
-    const { project, bibliography } = await setup();
+    const { project, projectId, bibliography } = await setup();
     const root = kit.lib.root;
+    const dest = accepted ? join(kit.tmp, "Moved") : root;
     const { request, release } = await startHeld(bibliography);
     try {
       expect(service.state.inFlightMutating()).toBe(1);
       handler.disconnect();
       await expect(request).rejects.toMatchObject({ code: "LIGHT_ECONNRESET" });
       expect(service.state.inFlightMutating()).toBe(0);
-      const move = await post("/libraries/move", { dest: root });
-      expect(move.json().error.code).toBe("POLICY_DENIED");
-      expect(service.state.requireSession().lib.root).toBe(root);
+      const move = await post("/libraries/move", { dest });
+      if (accepted) expect(move.body).toContain('"done":true');
+      else expect(move.json().error.code).toBe("POLICY_DENIED");
+      expect(service.state.requireSession().lib.root).toBe(dest);
       expect(helperUsage()).toBeGreaterThan(0);
       expect(await exportsOf(project)).toEqual([]);
       expect(await readdir(join(root, "Exports"))).toEqual([]);
     } finally {
       release();
+    }
+    if (accepted) {
+      await expect(handler.result()).rejects.toBeInstanceOf(LibraryClosedError);
+      const { repo } = service.state.requireSession();
+      const { events } = await repo.readAudit(projectId);
+      expect(events.filter(e => e.action.startsWith("export."))).toEqual([]);
+      expect((await repo.verifyAudit(projectId)).ok).toBe(true);
+      expect(await exportsOf(project)).toEqual([]);
+      expect(await pendingMarkers(dest)).toBe(0);
+      expect(await pendingMarkers(root)).toBe(0);
+      expect(await readdir(join(dest, "Exports"))).toEqual([]);
+      expect(await readdir(join(root, "Exports"))).toEqual([]);
+      return;
     }
     const result = await handler.result();
     expect(await pendingMarkers(root)).toBe(0);
