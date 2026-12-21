@@ -1,0 +1,183 @@
+/** FR-962. Hold an empty selection just before its real export decision. It
+ * needs no renderer, but can still write a refusal or a file and success. */
+import { readFile, readdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { deviceDeps, isClosed, LibraryClosedError } from "@ao/library";
+import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
+import * as engine from "../../../packages/library/src/export/bibliography.js";
+import { auditEvents, makeKit, makeProject, OPEN_GOV, type Kit } from "../../../packages/library/src/export/test-kit.js";
+import { createService, type LibraryService, type ServiceOptions } from "./server.js";
+
+const token = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
+const headers = { authorization: "Bearer " + token, origin: "tauri://localhost" };
+let kit: Kit, service: LibraryService;
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
+
+async function post(url: string, payload: Record<string, unknown> = {}) {
+  return service.app.inject({ method: "POST", url, headers, payload });
+}
+
+async function heldExport(opts: Partial<ServiceOptions> = {}) {
+  kit = await makeKit("ao-bibliography-session-");
+  const project = await makeProject(kit, OPEN_GOV + "residency: { allowed: [device, removable, network] }\n");
+  await kit.lib.close();
+  service = await createService({
+    token, deps: { ...deviceDeps(join(kit.tmp, "config")), settleMs: 0 }, worker: null, logLevel: "silent", ...opts,
+  });
+  let dropExport!: () => void, dropMove!: () => void;
+  service.app.addHook("preHandler", async (req, reply) => {
+    if (req.url === "/bibliography") dropExport = () => reply.raw.destroy();
+    if (req.url === "/libraries/move") dropMove = () => reply.raw.destroy();
+  });
+  expect((await post("/libraries/open", { path: kit.lib.root })).statusCode).toBe(200);
+  const session = service.state.requireSession();
+  const entered = gate(), resume = gate();
+  const save = engine.exportBibliography;
+  const work = vi.spyOn(engine, "exportBibliography").mockImplementationOnce(async (...args) => {
+    entered.release();
+    await resume.promise;
+    return save(...args);
+  });
+  const submit = () => post("/bibliography", { projectId: project.id, style: "apa", selection: { sourceIds: [] } });
+  const request = submit();
+  await Promise.race([entered.promise, request.then(() => { throw new Error("Export did not start"); })]);
+  const events = async () => (await auditEvents(kit, project)).filter(e => e.action.startsWith("export"));
+  const dest = join(kit.tmp, "Moved");
+  return {
+    session, project, events, submit, dest, request, release: resume.release,
+    move: () => post("/libraries/move", { dest }), disconnectMove: () => dropMove(),
+    async disconnect() {
+      dropExport();
+      await expect(request).rejects.toMatchObject({ code: "LIGHT_ECONNRESET" });
+      expect(service.state.inFlightMutating()).toBe(0);
+      return { result: work.mock.results[0]!.value as ReturnType<typeof save> };
+    },
+  };
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await service.close();
+  await kit.close();
+});
+
+it("session removal refuses the pending export before the library handle closes", async () => {
+  const h = await heldExport();
+  const removed = gate(), finish = gate();
+  const { state } = service;
+  const stop = state.stopSessionWork.bind(state);
+  vi.spyOn(state, "stopSessionWork").mockImplementationOnce(async (...args) => {
+    removed.release();
+    await finish.promise;
+    return stop(...args);
+  });
+  const close = post("/libraries/close");
+  try {
+    await removed.promise;
+    expect(state.session).toBeUndefined();
+    expect(isClosed(h.session.lib)).toBe(false);
+    h.release();
+    const response = await h.request;
+    expect.soft(response.statusCode).toBe(409);
+    expect.soft(response.json()).toEqual({ error: { code: "LIBRARY_CLOSED", message: LIBRARY_CLOSED_TEXT } });
+    expect.soft(await h.events()).toEqual([]);
+    expect(await readdir(join(kit.lib.root, "Exports"))).toEqual([]);
+  } finally {
+    h.release();
+    finish.release();
+    await close;
+  }
+});
+
+it("a connected export still has the service shutdown grace period", async () => {
+  const h = await heldExport();
+  const closing = service.close();
+  try {
+    expect(h.session.closing.signal.aborted).toBe(true);
+    expect(service.state.session).toBe(h.session);
+  } finally {
+    h.release();
+    await closing;
+  }
+  expect((await h.request).statusCode).toBe(200);
+  expect(await h.events()).toMatchObject([{ action: "export.bibliography" }]);
+});
+
+it.each(["acceptance", "rollback"])("an earlier disconnected export cannot write a denial at move %s", async stage => {
+  const accepted = gate(), resume = gate();
+  const stopCopy = vi.fn(async () => { throw new Error("Stop before copying"); });
+  const h = await heldExport({
+    afterMovePlan: async () => { accepted.release(); await resume.promise; },
+    beforeExecuteMove: stopCopy,
+  });
+  const { result } = await h.disconnect();
+  const move = h.move();
+  const rules = join(kit.lib.root, h.project.folder, "governance.yaml");
+  const original = await readFile(rules);
+  try {
+    await Promise.race([accepted.promise, move.then(() => { throw new Error("Plan refused"); })]);
+    if (stage === "rollback") {
+      resume.release();
+      await move;
+    }
+    // Unreadable rules would normally require a refusal audit in the original library.
+    await writeFile(rules, "identifiability: [not, a, mapping]\n");
+    h.release();
+    const [outcome] = await Promise.allSettled([result]);
+    expect.soft(outcome).toMatchObject({ status: "rejected", reason: expect.any(LibraryClosedError) });
+    expect.soft(await h.events()).toEqual([]);
+  } finally {
+    h.release();
+    await writeFile(rules, original);
+    resume.release();
+    await move;
+  }
+  expect(stopCopy).toHaveBeenCalledOnce();
+  expect(service.state.session).toBe(h.session);
+  expect((await h.submit()).statusCode).toBe(200);
+  expect(await h.events()).toMatchObject([{ action: "export.bibliography" }]);
+});
+
+it("the move still waits for a connected export when the move client disconnects", async () => {
+  const draining = gate(), checked = gate(), allowPlan = gate(), done = gate();
+  const plan = vi.fn(async () => { checked.release(); await allowPlan.promise; });
+  const h = await heldExport({ beforeMovePlan: plan });
+  const { state } = service;
+  const count = state.inFlightMutating;
+  let polls = 0;
+  vi.spyOn(state, "inFlightMutating").mockImplementation(() => {
+    const n = count();
+    if (n === 2) draining.release();
+    // One poll sees the move has disconnected. A second proves we kept waiting.
+    if (n === 1 && ++polls === 2) checked.release();
+    return n;
+  });
+  const after = state.transcriptionList.afterMove.bind(state.transcriptionList);
+  vi.spyOn(state.transcriptionList, "afterMove").mockImplementation(() => { after(); done.release(); });
+  const move = h.move();
+  try {
+    await draining.promise;
+    h.disconnectMove();
+    await expect(move).rejects.toMatchObject({ code: "LIGHT_ECONNRESET" });
+    await checked.promise;
+    expect(count()).toBe(1);
+    expect.soft(plan).not.toHaveBeenCalled();
+    h.release();
+    expect((await h.request).statusCode).toBe(200);
+  } finally {
+    h.release();
+    allowPlan.release();
+    await done.promise;
+  }
+  const { repo, lib } = state.requireSession();
+  expect(lib.root).toBe(h.dest);
+  expect(await readdir(join(h.dest, "Exports"))).toHaveLength(1);
+  expect((await repo.readAudit(h.project.id)).events.filter(e => e.action === "export.bibliography")).toHaveLength(1);
+  expect((await repo.verifyAudit(h.project.id)).ok).toBe(true);
+});
