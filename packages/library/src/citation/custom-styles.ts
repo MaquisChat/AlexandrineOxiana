@@ -419,16 +419,31 @@ function serialFor<T>(root: string, fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/** @internal Fastify keeps the parsed request in addition to the detached import. */
+interface StyleRequest {
+  requestBytes: number;
+  responseDone: Promise<void>;
+}
+
 /** Detach slices of larger caller strings before the per-library queue holds them. */
-function reserveImport(projectId: string, xml: string, { idUri, parent, independent }: ReturnType<typeof inspect>) {
+function reserveImport(projectId: string, xml: string, { idUri, parent, independent }: ReturnType<typeof inspect>, http?: StyleRequest) {
   const budget = new HelperBudget();
   const bytes = 2 * (projectId.length + xml.length + idUri.length + (parent?.length ?? 0));
+  const detached = 4096 + bytes;
   try {
     // Include promises and closures, plus temporary buffers for lossless UTF-16 copies.
-    budget.grow(4096 + bytes + bytes);
+    budget.grow(detached + bytes + Math.max(0, http?.requestBytes ?? 0));
+    const responseDone = http?.responseDone;
+    const release = () => budget.release();
+    const finish = () => {
+      if (!responseDone) return release();
+      // The import has ended. A disconnect can precede this point, or the reply can still be pending.
+      budget.shrink(detached);
+      void responseDone.then(release, release);
+    };
     const copy = (s: string) => Buffer.from(s, "utf16le").toString("utf16le");
     const info = { idUri: copy(idUri), independent, parent: parent === undefined ? undefined : copy(parent) };
-    const input = { projectId: copy(projectId), xml: copy(xml), info, budget };
+    const input = { projectId: copy(projectId), xml: copy(xml), info, finish };
     budget.shrink(bytes);
     return input;
   } catch {
@@ -438,11 +453,11 @@ function reserveImport(projectId: string, xml: string, { idUri, parent, independ
 }
 
 /** Imports a CSL style into `<Library>/styles/`; returns its style id. See the file comment. */
-export async function addCustomStyle(repo: Repo, projectId: string, xml: string): Promise<string> {
+export async function addCustomStyle(repo: Repo, projectId: string, xml: string, http: StyleRequest | undefined = undefined): Promise<string> {
   const info = inspect(xml);
   const base = bundledCslLoader(); // ids must stay clear of the bundled styles
   const lib = repoLibrary(repo);
-  const input = reserveImport(projectId, xml, info);
+  const input = reserveImport(projectId, xml, info, http);
   return serialFor(lib.root, async () => {
     const { projectId, xml, info } = input;
     const custom = await listCustomStyles(lib);
@@ -490,5 +505,5 @@ export async function addCustomStyle(repo: Repo, projectId: string, xml: string)
     // Audited once the file exists: a failed write imported nothing.
     await appendLibraryEvent(repo, projectId, "style.add", { styleId: id, sha256: hash, bytes: Buffer.byteLength(xml, "utf8") });
     return id;
-  }).finally(() => input.budget.release());
+  }).finally(input.finish);
 }
