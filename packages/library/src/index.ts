@@ -354,6 +354,7 @@ export {
 } from "./citation/custom-styles.js";
 export { SANDBOX_MAX_HEAP_MB, SANDBOX_TIMEOUT_MS, SandboxError, configureSandbox, renderInSandbox, sandboxStats, shutdownSandbox } from "./citation/sandbox.js";
 export type { SandboxConfig } from "./citation/sandbox.js";
+export { stopHelperAdmissions } from "./helper-process.js";
 export {
   WATCH_REASONS,
   WATCH_STABILITY_MS,

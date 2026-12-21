@@ -52,7 +52,7 @@
  * same shutdown. While a read of a source file that was let go may still be stuck in a file thread (FR-780),
  * `process.exit` would not return, so after the clean close the service then ends itself the same way.
  */
-import { openLibrary, useSecretsFromEnv, useZoteroApiOriginFromEnv } from "@ao/library";
+import { openLibrary, shutdownSandbox, stopHelperAdmissions, useSecretsFromEnv, useZoteroApiOriginFromEnv } from "@ao/library";
 import { listenOnRememberedPort } from "./port-memory.js";
 import { createService } from "./server.js";
 import { downloadFreeBytesFromEnv } from "./downloads.js";
@@ -81,7 +81,17 @@ async function main(): Promise<void> {
   const downloadFreeBytes = downloadFreeBytesFromEnv(process.env);
   const forceExitMs = forceExitMsFromEnv(process.env, FORCE_EXIT_MS);
   const folderGrants = new FolderGrants();
-  const svc = await createService({ token, folderGrants, ...(downloadFreeBytes ? { downloadFreeBytes } : {}), ...(process.env.AO_NO_WORKER === "1" ? { worker: null } : {}) });
+  const svc = await createService({
+    token, folderGrants,
+    ...(downloadFreeBytes ? { downloadFreeBytes } : {}),
+    ...(process.env.AO_NO_WORKER === "1" ? { worker: null } : {}),
+    afterRequestDrain() {
+      // Only this entry point owns the process. Reject late calls permanently and
+      // cancel pending renders now. The exit listener retries any outstanding kills.
+      stopHelperAdmissions();
+      void shutdownSandbox();
+    },
+  });
 
   let stopping = false;
   const stop = (signal: string) => {
