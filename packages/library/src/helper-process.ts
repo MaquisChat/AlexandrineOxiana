@@ -42,7 +42,7 @@ const localeKeys = [
 ];
 
 function helperCommand(heapMb: number) {
-  if (!Number.isSafeInteger(heapMb) || heapMb < 16) throw new HelperError();
+  if (!Number.isFinite(heapMb) || heapMb < 16 || heapMb > Number.MAX_SAFE_INTEGER) throw new HelperError();
   const host = helperFile(fileURLToPath(helperHostUrl("cite")));
   const worker = helperFile(fileURLToPath(sandboxWorkerUrl()));
   const from = citeprocRequireFrom();
@@ -123,6 +123,7 @@ interface Pending {
   resolve: (frame: Frame) => void;
   reject: (error: HelperError) => void;
   dispatched?: boolean;
+  offered?: boolean;
   response?: Frame;
 }
 
@@ -202,11 +203,15 @@ function supervise(child: ChildProcess, pid: number): Helper {
       check();
       call.dispatched = true;
       const { body } = call;
+      call.offered = body.length === 0;
       const guarded: Body = {
         encoding: body.encoding, length: body.length,
         *chunks() {
+          let remaining = body.length;
           for (const chunk of body.chunks()) {
             check();
+            remaining -= chunk.byteLength;
+            if (remaining === 0) call!.offered = true;
             yield chunk;
           }
         },
@@ -231,7 +236,8 @@ function supervise(child: ChildProcess, pid: number): Helper {
     if (failure || n !== id) return false;
     if (op.startsWith("end-")) return true; // codec has already checked the four allowed names
     if (!hello) return op === "hello";
-    if (!pending?.dispatched || pending.response) return false;
+    // A peer can respond before the last write callback, but not before the last chunk.
+    if (!pending?.offered || pending.response) return false;
     switch (pending.op) {
       case "style": return op === "ready";
       case "prepare": return op === "prepared" || op === "refused";
