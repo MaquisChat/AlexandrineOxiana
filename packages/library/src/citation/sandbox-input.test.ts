@@ -2,7 +2,7 @@ import { Writable } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { INPUT_LIMIT, OUTPUT_LIMIT, writeFrame, type Body } from "../helper-frames.mjs";
 import type { SandboxRequest } from "./sandbox.js";
-import { HelperBudget, helperUsage, reserveHelperBytes } from "./sandbox-input.js";
+import { HelperBudget, helperUsage, reserveHelperBytes, reserveInput, stringBytes } from "./sandbox-input.js";
 
 const MiB = 1024 * 1024;
 
@@ -36,8 +36,7 @@ function bytesOf(body: Body) {
   return data;
 }
 
-it("measures escaped UTF-8 and streams the exact JSON without stringifying whole objects or large strings", async () => {
-  const { reserveInput } = await import("./sandbox-input.js");
+it("measures escaped UTF-8 and streams the exact JSON without stringifying whole objects or large strings", () => {
   const req = fixture();
   const edge = "x".repeat(8191) + "🌳" + "\uDC00" + "\ud800" + "\u0000\n\b\f\t\r\\\"\u001f\u007f\u00ff\u07ff\u0800\u2028";
   req.locales[edge] = edge.repeat(20);
@@ -71,7 +70,6 @@ it("measures escaped UTF-8 and streams the exact JSON without stringifying whole
 });
 
 it("sends the original style, locale, name, date and locator despite equal-size edits during a blocked write", async () => {
-  const { reserveInput } = await import("./sandbox-input.js");
   const req = fixture();
   req.styleXml = "ø".repeat(90000) + "\ud800";
   req.items[0]!.title = "A".repeat(180000);
@@ -113,8 +111,7 @@ it("sends the original style, locale, name, date and locator despite equal-size 
   expect(bytesOf(input.style).toString("utf16le")).toBe(style);
 });
 
-it("preserves optional undefined as omission and allows direct language tags, empty frames and wide XML", async () => {
-  const { reserveInput } = await import("./sandbox-input.js");
+it("preserves optional undefined as omission and allows direct language tags, empty frames and wide XML", () => {
   for (const styleXml of ["", "à".repeat(1100000), "x".repeat(1100000) + "文"]) {
     const req = { ...fixture(), styleXml, kind: "bibliography" as const, cites: undefined };
     const input = reserveInput(req);
@@ -128,8 +125,7 @@ it("preserves optional undefined as omission and allows direct language tags, em
   }
 });
 
-it("stops at the combined style, prepare and render trial limit including escapes and punctuation", async () => {
-  const { reserveInput } = await import("./sandbox-input.js");
+it("stops at the combined style, prepare and render trial limit including escapes and punctuation", () => {
   const req = fixture();
   req.styleXml = "文";
   req.items[0]!.title = "";
@@ -152,8 +148,7 @@ it("stops at the combined style, prepare and render trial limit including escape
   expect(helperUsage()).toBe(0);
 });
 
-it("refuses pressure before retaining a queue entry or starting a reply, then recovers", async () => {
-  const { reserveInput } = await import("./sandbox-input.js");
+it("refuses pressure before retaining a queue entry or starting a reply, then recovers", () => {
   const empty = { ...fixture(), styleXml: "", items: [], cites: [], locales: {} };
   const queued = Array.from({ length: 10 }, () => reserveInput(empty));
   onTestFinished(() => queued.forEach((q) => q.release()));
@@ -173,8 +168,7 @@ it("refuses pressure before retaining a queue entry or starting a reply, then re
   expect(() => queued[0]!.activate()).toThrow();
 });
 
-it("transfers only the actual decoded reply once, without a double charge or unaccounted gap", async () => {
-  const { reserveInput } = await import("./sandbox-input.js");
+it("transfers only the actual decoded reply once, without a double charge or unaccounted gap", () => {
   const input = reserveInput(fixture());
   const consumer = new HelperBudget();
   onTestFinished(() => { input.release(); consumer.release(); });
@@ -192,8 +186,7 @@ it("transfers only the actual decoded reply once, without a double charge or una
   expect(helperUsage()).toBe(0);
 });
 
-it("includes per-record overhead and rejects invalid fields before any private copy", async () => {
-  const { reserveInput } = await import("./sandbox-input.js");
+it("includes per-record overhead and rejects invalid fields before any private copy", () => {
   const req = fixture();
   req.items[0]!.author = Array(5000).fill({});
   const input = reserveInput(req);
@@ -203,4 +196,51 @@ it("includes per-record overhead and rejects invalid fields before any private c
   req.items[0]!.issued!["date-parts"][0]!.push(NaN);
   expect(() => reserveInput(req)).toThrow();
   expect(helperUsage()).toBe(0);
+});
+
+it("counts immutable item strings once through caller handoff, reply and cancellation", () => {
+  const req = fixture();
+  req.locales.items = "a locale named items";
+  req.items = [{ id: "a", type: "book", title: "中", author: [{ family: "雪", given: "A" }], volume: undefined }];
+  const bytes = 2 * "abook中雪A".length;
+  const baseline = reserveInput(req);
+  const queued = helperUsage();
+  baseline.release();
+  for (const success of [true, false]) {
+    const consumer = new HelperBudget();
+    consumer.grow(bytes + 1);
+    const input = reserveInput(req, consumer);
+    onTestFinished(() => { input.release(); consumer.release(); });
+    expect(helperUsage()).toBe(queued + 1);
+    input.activate();
+    if (success) {
+      input.transferReply(consumer, 2);
+      input.release();
+      expect(helperUsage()).toBe(bytes + 1 + 4);
+      consumer.release();
+    } else {
+      const active = helperUsage();
+      consumer.release();
+      expect(helperUsage()).toBe(active - 1);
+      input.release();
+    }
+    expect(helperUsage()).toBe(0);
+  }
+});
+
+it("refuses an uncharged caller handoff without dropping other reservations", () => {
+  const consumer = new HelperBudget();
+  consumer.grow(1);
+  onTestFinished(() => consumer.release());
+  expect(() => reserveInput(fixture(), consumer)).toThrow();
+  expect(helperUsage()).toBe(1);
+});
+
+it("measures HTTP string values including quotes and every escaped control", () => {
+  const controls = Array.from({ length: 32 }, (_, n) => String.fromCharCode(n)).join("");
+  for (const value of ["", controls, '"\\', "Åא文🌳", "\ud800X\udfff"]) {
+    const exact = Buffer.byteLength(JSON.stringify(value));
+    expect(stringBytes(value, exact)).toBe(exact);
+    expect(() => stringBytes(value, exact - 1)).toThrow();
+  }
 });

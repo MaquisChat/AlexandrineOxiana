@@ -1,12 +1,12 @@
 import { expect, it } from "vitest";
+import { splitRequest, validatePrepare, validateRender } from "./sandbox-schema.mjs";
 import type { CslItem } from "@ao/core";
 
 const prepare = { lang: "eo", locales: { ["__proto__"]: "a", constructor: "b", eo: "c" } };
 const item = { id: "a", type: "book", title: "A" };
 const render = { kind: "probe", lang: "eo", format: "html", items: [item] };
 
-it("allows typed CSL fields, arbitrary locales, date parts, names and cites", async () => {
-  const { validatePrepare, validateRender } = await import("./sandbox-schema.mjs");
+it("allows typed CSL fields, arbitrary locales, date parts, names and cites", () => {
   const fields: Required<CslItem> = {
     ...item, author: [{ given: "A", family: "B" }], editor: [{ literal: "C" }], translator: [],
     interviewer: [{}], contributor: [], "container-title": "", publisher: "", "publisher-place": "",
@@ -21,8 +21,7 @@ it("allows typed CSL fields, arbitrary locales, date parts, names and cites", as
   validateRender({ ...render, items: [fields], cites: [{ id: "", label: "other" }] });
 });
 
-it("requires exact objects at both boundaries, even for the public request", async () => {
-  const { validatePrepare, validateRender, splitRequest } = await import("./sandbox-schema.mjs");
+it("requires exact objects at both boundaries, even for the public request", () => {
   const request = { ...prepare, ...render, styleXml: "" };
   expect(splitRequest(request)).toEqual({ prepare, render, styleXml: "" });
   expect(() => splitRequest({ ...request, op: "render" })).toThrow();
@@ -38,8 +37,7 @@ it("requires exact objects at both boundaries, even for the public request", asy
   }
 });
 
-it("rejects unexpected and ill-typed nested fields and nonfinite values", async () => {
-  const { validateRender } = await import("./sandbox-schema.mjs");
+it("rejects unexpected and ill-typed nested fields and nonfinite values", () => {
   for (const bad of [null, [], { ...item, id: 1 }, { ...item, type: undefined }, { ...item, isbn: "x" },
     { ...item, ISSN: 3 }, { ...item, author: [{ name: "name" }] }, { ...item, translator: [null] },
     { ...item, contributor: [{ literal: false }] }, { ...item, issued: { year: 2000 } },
@@ -49,8 +47,7 @@ it("rejects unexpected and ill-typed nested fields and nonfinite values", async 
   }
 });
 
-it("only visits plain data and never invokes input code", async () => {
-  const { validateRender, splitRequest } = await import("./sandbox-schema.mjs");
+it("only visits plain data and never invokes input code", () => {
   let read = false;
   const getter = () => { read = true; return "private"; };
   const bad = Object.defineProperty({ ...item }, "title", { get: getter });
