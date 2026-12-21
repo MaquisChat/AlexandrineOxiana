@@ -57,12 +57,10 @@ it.each(["first listing", "failed open", "retry listing"])("FR-963: a folder cha
       const names = await list(folder);
       if (folder === alias) {
         listings++;
-        if (ordinary && listings === 1) {
+        if ((ordinary && listings === 1) || (when === "retry listing" && listings === 2)) {
           await rename(dir, other);
           await mkdir(dir); // Same real path, different folder.
-        } else if (when === "retry listing" && listings === 2) {
-          await rename(dir, other);
-          await redirect(); // Same folder, different real path.
+          if (!ordinary) await redirect(); // Same folder, different real path.
         }
       }
       return names;
