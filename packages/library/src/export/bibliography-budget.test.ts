@@ -1,0 +1,159 @@
+import { readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toCslItem, type CslItem } from "@ao/core";
+import { addCustomStyle, bundleAvailable, CustomStyleError } from "../citation/custom-styles.js";
+import { helperUsage, reserveHelperBytes, type HelperBudget } from "../citation/sandbox-input.js";
+import type { SandboxRequest } from "../citation/sandbox.js";
+import * as atomic from "../fs/atomic.js";
+import * as repo from "../repo/repo.js";
+import { citeSources, exportBibliography } from "./bibliography.js";
+import { addSource, auditEvents, DEID_GOV, makeKit, makeProject, PSEUDO_GOV, type Kit } from "./test-kit.js";
+
+// The pool transfers the exact decoded size before releasing its own reservation.
+const render = vi.hoisted(() => vi.fn<(req: SandboxRequest, consumer?: HelperBudget) => Promise<string>>());
+vi.mock("../citation/sandbox.js", async (original) => ({
+  ...(await original<typeof import("../citation/sandbox.js")>()),
+  renderInSandbox: render,
+  renderForConsumer: render,
+}));
+
+const xml = `<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0">
+  <info><title>Budget</title><id>http://example.org/fixture-consumer</id></info>
+  <citation><layout><text variable="title"/></layout></citation>
+</style>`;
+const MiB = 1024 * 1024;
+const slow = new CustomStyleError("This CSL style took too long or needed too much memory to render, so it cannot be used.");
+let kit: Kit;
+let body: string;
+let items: CslItem[];
+let atRender: number;
+let atWrite: number;
+let atAudit: number;
+
+beforeEach(async () => {
+  kit = await makeKit("ao-bib-budget-");
+  body = "bibliography";
+  items = [];
+  atRender = atWrite = atAudit = 0;
+  render.mockImplementation(async (req, consumer) => {
+    if (req.kind === "probe") return "probe";
+    items = req.items;
+    atRender = helperUsage();
+    consumer?.grow(body.length * 2);
+    return body;
+  });
+  const write = atomic.writeFileAtomic;
+  vi.spyOn(atomic, "writeFileAtomic").mockImplementation((...args) => {
+    if (args[0].includes("bibliography - ")) atWrite = helperUsage();
+    return write(...args);
+  });
+  const audit = repo.appendLibraryEvent;
+  vi.spyOn(repo, "appendLibraryEvent").mockImplementation((...args) => {
+    if (args[2].startsWith("export.")) atAudit = helperUsage();
+    return audit(...args);
+  });
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await kit.close();
+  expect(helperUsage()).toBe(0);
+});
+
+describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
+  it("charges the first source before loading the second, the file before writing and the result through audit", async () => {
+    const p = await makeProject(kit);
+    const a = await addSource(kit, p, { title: "A" });
+    const b = await addSource(kit, p, { title: "B" });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    const large = "書".repeat(128 * 1024);
+    let second = 0;
+    const get = kit.repo.getSource.bind(kit.repo);
+    vi.spyOn(kit.repo, "getSource").mockImplementation(async (pid, sid) => {
+      if (sid === b.source.id) second = helperUsage();
+      const sf = await get(pid, sid);
+      if (sid === a.source.id) sf.source.publisher = large;
+      return sf;
+    });
+    body = "題".repeat(512 * 1024);
+    const result = await exportBibliography(kit.repo, p.id, { sourceIds: [a.source.id, b.source.id] }, id, "text");
+    expect(second).toBeGreaterThanOrEqual(large.length * 2);
+    expect(atRender).toBeGreaterThanOrEqual(large.length * 2);
+    expect(atWrite).toBeGreaterThanOrEqual(2 * result.content.length + Buffer.byteLength(result.content));
+    expect(atAudit).toBeGreaterThanOrEqual(2 * result.content.length);
+    expect(await readFile(result.path!, "utf8")).toBe(result.content);
+  });
+
+  it("preserves the fields read by toCslItem including media, creator codes and title replacement", async () => {
+    const p = await makeProject(kit, PSEUDO_GOV, true);
+    const sf = await addSource(kit, p, {
+      title: "A paper by Maria Cocina", type: "social-post", creators: [{ literal: "Maria Cocina", role: "uploader" }],
+      identifiers: { doi: "10.1000/demo", isbn: ["isbn"], issn: "issn" }, container: "Review", issued: "2000", identifiable: true,
+    });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    Object.assign(sf.source, { volume: "I", number: "2", page: "3", edition: "first", publisherPlace: "Bath", accessed: "2020-01-02T00:00:00Z" });
+    sf.assets = [{ role: "original", kind: "other", mime: "VIDEO/mp4" } as typeof sf.assets[number]];
+    vi.spyOn(kit.repo, "getSource").mockResolvedValue(sf);
+    await citeSources(kit.repo, p.id, [{ sourceId: sf.source.id }], id, "html");
+    const expected = toCslItem(sf, { citationLanguage: "en", translatedTitles: "off", script: "original", requireParticipantCodes: true, pseudonyms: new Map([["Maria Cocina", "P-001"]]) });
+    expect(items).toEqual([expected]);
+    expect(items[0]).toMatchObject({ author: [{ literal: "P-001" }], title: "A paper by P-001", genre: "Video" });
+    expect(atAudit).toBeGreaterThanOrEqual(body.length * 2);
+  });
+
+  it("keeps the RTF line bytes, whitespace and notes without an array entry per line", async () => {
+    const p = await makeProject(kit, DEID_GOV);
+    const a = await addSource(kit, p, { title: "Allowed" });
+    const b = await addSource(kit, p, { title: "Withheld", identifiable: true });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    const long = "亞".repeat(75_000);
+    body = `  \n\uFEFF\n\u2000\n\tWord\r\n\n \ud800 \n${"a\n".repeat(120_000)}${long}\n`;
+    const split = String.prototype.split;
+    const guard = vi.spyOn(String.prototype, "split").mockImplementation(function (this: string, sep: unknown, limit?: number) {
+      if (sep === "\n" && this.valueOf() === body) throw new Error("unbounded RTF split");
+      return Reflect.apply(split, this, [sep, limit]);
+    });
+    const result = await exportBibliography(kit.repo, p.id, { sourceIds: [a.source.id, b.source.id] }, id, "rtf");
+    guard.mockRestore();
+    const expected = String.raw`{\rtf1\ansi\uc1\deff0{\fonttbl{\f0 Times New Roman;}}\f0\fs24` +
+      `\n\tWord\r\\par\n \ud800 \\par\n${"a\\par\n".repeat(120_000)}${long}\\par\n1 source withheld by project policy\\par\n}\n`;
+    expect(result.content).toBe(expected);
+    expect((await readFile(result.path!)).equals(Buffer.from(expected))).toBe(true);
+  });
+
+  it("rejects pressure before a file or success audit and an ordinary export works again", async () => {
+    const p = await makeProject(kit);
+    const a = await addSource(kit, p, { title: "A" });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    const selection = { sourceIds: [a.source.id] };
+    const release = reserveHelperBytes(383 * MiB);
+    body = "a\n".repeat(200_000);
+    try {
+      await expect(exportBibliography(kit.repo, p.id, selection, id, "rtf").then(() => undefined)).rejects.toThrow(slow);
+      expect(await readdir(join(kit.lib.root, "Exports"))).toEqual([]);
+      expect((await auditEvents(kit, p)).filter((e) => e.action === "export.bibliography")).toEqual([]);
+      expect(helperUsage()).toBe(383 * MiB);
+    } finally {
+      release();
+    }
+    body = "ok";
+    expect((await exportBibliography(kit.repo, p.id, selection, id, "text")).content).toBe("ok\n");
+  });
+
+  it("does not charge a bundled style, its imported alias or an all-withheld result", async () => {
+    const p = await makeProject(kit, DEID_GOV);
+    const a = await addSource(kit, p, { title: "A" });
+    const b = await addSource(kit, p, { title: "Withheld", identifiable: true });
+    const dependent = xml.replace("</info>", '<link rel="independent-parent" href="http://www.zotero.org/styles/apa"/></info>');
+    const id = await addCustomStyle(kit.repo, p.id, dependent);
+    const release = reserveHelperBytes(384 * MiB);
+    try {
+      const cite = (style: string, sourceId: string) => citeSources(kit.repo, p.id, [{ sourceId }], style, "text");
+      expect(await cite(id, a.source.id)).toBe(await cite("apa", a.source.id));
+      expect(await cite("absent", b.source.id)).toBe("[1 source withheld by project policy]");
+    } finally {
+      release();
+    }
+  });
+});
