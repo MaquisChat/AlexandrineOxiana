@@ -5582,3 +5582,13 @@ On isolated repeats, WebKit passed the capture case in 10.9 seconds. Chromium ag
 Rebuilt the Linux service folder from the exact final commit and repeated the relocated synthetic smoke on Linux Node 22.19.0 and 22.23.4. Both passed with no child left running. This confirms the Linux package only. The size, reuse and runtime choices and FR-962/963 are still open. The latter two can leave an unexpected readable file or replace a previously exported file. Keep live picture-post capture and automatic development off. No release or held integration.
 
 Next ruling R1120. Next list number FR-966.
+
+## R1120 — Owner approved the four citation follow-ups (21 December 2026 UTC)
+
+The owner approved all four additional recommendations recorded in the R1119 handover, starting with both bibliography repairs. R1113 still governs other choices. No change to any wording in the app. The desktop Node pin stays. The larger transport sizes are a trial under the same 384 MiB shared estimate. Hold the render deadline at five seconds, the previous worker limits and the 60-second age limit. Retire after more than 10,000 entries so clearing an old registry cannot consume the next small request’s deadline.
+
+On `d4625ed2` the coordinator repeated ten simultaneous bibliography requests with distinct synthetic titles for one project, style and minute. Ten correct replies and ten success audits left four matching files. Plan one write turn in the original repository for choosing the name, publishing the file and auditing success. A move can pass its queue barrier while a disconnected request is still rendering. Stop new bibliography changes during an accepted move and once the original session closes. Preserve refusal at the planning stage, connected waits, project lock behavior and service shutdown grace. Review the save path independently, including controlled mistakes. A queue alone cannot make a file write and its audit crash-atomic or coordinate another process.
+
+Getting these decisions wrong can lose a bibliography, expose a readable file after closure or refuse a previously supported request. No integration into the held branches yet.
+
+Next ruling R1121. Next list number FR-966.
