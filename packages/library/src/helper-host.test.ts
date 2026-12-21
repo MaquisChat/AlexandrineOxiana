@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
+import { setImmediate as tick } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { INPUT_LIMIT, readFrames, writeFrame, type Frame } from "./helper-frames.mjs";
@@ -89,6 +90,50 @@ describe("citation helper host", () => {
     expect(await h.next()).toEqual({ id: 0, op: "hello" });
     h.child.stdin.write("1 cite 1 prepare json 99\n");
     expect((await h.next())?.op).toBe("end-host");
+  });
+
+  const prepareBody = JSON.stringify({ lang: "en-US", locales: {} });
+  const prepareHeader = "1 cite 2 prepare json " + Buffer.byteLength(prepareBody);
+  const renderBody = JSON.stringify(render);
+  const renderHeader = "1 cite 3 render json " + Buffer.byteLength(renderBody);
+
+  it("rejects a prepare header begun before ready even if its newline follows ready", async () => {
+    const h = launch();
+    expect(await h.next()).toEqual({ id: 0, op: "hello" });
+    h.child.stdin.write("1 cite 1 style l1 4\necho" + prepareHeader);
+    // The style reply is already queued and must precede the terminal frame.
+    expect(await h.next()).toEqual({ id: 1, op: "ready" });
+    h.child.stdin.write("\n" + prepareBody);
+    expect(await h.next()).toEqual({ id: 1, op: "end-host" });
+    expect(await h.next()).toBeUndefined();
+  });
+
+  it("rejects a render header begun while the worker is still preparing", async () => {
+    const h = launch();
+    await h.start("echo");
+    h.child.stdin.write(prepareHeader + "\n" + prepareBody + renderHeader);
+    const first = await h.next();
+    // If the host missed the early header, complete it only after prepared.
+    const replies = [first];
+    if (first?.op === "prepared") {
+      h.child.stdin.write("\n" + renderBody);
+      replies.push(await h.next());
+    }
+    expect(replies).toEqual([{ id: 2, op: "end-host" }]);
+    expect(await h.next()).toBeUndefined();
+  });
+
+  it("accepts split headers begun after the preceding reply", async () => {
+    const h = launch();
+    await h.start("echo");
+    h.child.stdin.write(prepareHeader);
+    await tick();
+    h.child.stdin.write("\n" + prepareBody);
+    expect(await h.next()).toEqual({ id: 2, op: "prepared" });
+    h.child.stdin.write(renderHeader);
+    await tick();
+    h.child.stdin.write("\n" + renderBody);
+    expect(await h.next()).toEqual({ id: 3, op: "out", body: "" });
   });
 
   it.each([
