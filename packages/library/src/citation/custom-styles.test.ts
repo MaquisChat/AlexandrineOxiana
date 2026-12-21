@@ -4,9 +4,9 @@ import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { CustomStyleSandboxError, renderBibliography, type CslItem, type Project } from "@ao/core";
+import { helperSeams } from "../helper-process.js";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, type Library } from "../library.js";
@@ -234,8 +234,7 @@ function fanOut(depth: number, fan = 2): string {
   return style({ id: `http://www.zotero.org/styles/fan-${depth}`, body: `${macros.join("\n")}<citation><layout><text macro="m0"/></layout></citation><bibliography><layout><text macro="m0"/></layout></bibliography>` });
 }
 
-/** NODE_OPTIONS without its process-wide heap setting (FR-740): a `--max-old-space-size` there
- *  overrides the heap cap the sandbox gives its worker; every other option is kept. */
+/** Set the stand-in service's heap explicitly, preserving all other options. */
 function withoutHeapSetting(nodeOptions: string | undefined): string {
   return (nodeOptions ?? "").replace(/(^|\s)--max[-_]old[-_]space[-_]size(=|\s+)\S+/g, "").trim();
 }
@@ -368,8 +367,7 @@ describe.skipIf(!HAVE_BUNDLE)("R88 I3: imported styles cannot block or exhaust t
     // A render that always takes far longer than its 1 ms budget (a fan-out the static cap would
     // refuse), so the outcome never depends on machine load: the timeout fires first.
     await expect(renderInSandbox({ ...ok, styleXml: fanOut(22) }, { timeoutMs: 1 })).rejects.toMatchObject({ name: "SandboxError", reason: "timeout" });
-    // A heap cap: a style that builds ever longer output runs out of its (here 16 MB) heap. In a
-    // child process without a process-wide heap setting, which would override the cap (FR-740).
+    // An explicit worker cap (16 MB) with no heap setting on the service process.
     const big = { ...ok, styleXml: fanOut(18), items: [{ id: "x", type: "book", title: "T".repeat(1000) }] };
     const withLocale = { ...ok, locales: { "en-US": bundledCslLoader().localeXml("en-US")! } };
     const capped = await sandboxInChild([], big, { maxHeapMb: 16, timeoutMs: 15_000 }, withLocale);
@@ -384,9 +382,8 @@ describe.skipIf(!HAVE_BUNDLE)("R88 I3: imported styles cannot block or exhaust t
   it("under the app's own setting (the service's 512 MB ceiling) a render that needs too much memory ends only its worker, and the process renders again (FR-740)", async () => {
     const ok = { styleXml: style(), locales: {}, lang: "en-US", format: "text" as const, kind: "bibliography" as const, items: [{ id: "x", type: "book", title: "T" }] };
     const big = { ...ok, styleXml: fanOut(18), items: [{ id: "x", type: "book", title: "T".repeat(1000) }] };
-    // As the desktop shell starts the service (src-tauri/src/service.rs): the sandbox's own cap
-    // (256 MB) is overridden, so each worker's real cap is 512 MB. A generous time limit, so that the
-    // memory cap, not the clock, ends the render.
+    // The desktop shell starts the service at 512 MB. Each worker independently defaults to
+    // 512 MB of old space. Allow enough time for memory to be the limiting factor.
     const withLocale = { ...ok, locales: { "en-US": bundledCslLoader().localeXml("en-US")! } };
     const r = await sandboxInChild(["--max-old-space-size=512"], big, { timeoutMs: 90_000 }, withLocale);
     expect(r.execArgv).toContain("--max-old-space-size=512");
@@ -453,6 +450,79 @@ describe.skipIf(!HAVE_BUNDLE)("R89: the sandbox pool", () => {
     expect(await renderBibliographyIn(lib, [item(3)], "apa-copy", "text")).not.toContain("Lab notes 2");
   }, 60_000);
 
+  function direct(lang = "en-US"): SandboxRequest {
+    const loader = bundledCslLoader();
+    return {
+      styleXml: style(),
+      lang,
+      locales: { "en-US": loader.localeXml("en-US")!, "fr-FR": loader.localeXml("fr-FR")! },
+      kind: "bibliography",
+      format: "text",
+      items: [item(1)],
+    };
+  }
+
+  it("includes cold resource resolution in the startup deadline", async () => {
+    await shutdownSandbox();
+    const request = direct();
+    const source = sourceResolver();
+    let clock = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    useResolverForTests({
+      ...source,
+      sandboxWorkerUrl() {
+        clock += 10_001;
+        return source.sandboxWorkerUrl();
+      },
+    });
+    try {
+      await expect(renderInSandbox(request)).rejects.toMatchObject({
+        name: "SandboxError",
+        message: "The citation style took too long to load.",
+        reason: "timeout",
+      });
+    } finally {
+      now.mockRestore();
+      useResolverForTests(undefined);
+    }
+  });
+
+  it("rotates after a minute despite language changes and replaces a same-ID author in every format", async () => {
+    await shutdownSandbox();
+    const before = sandboxStats().spawned;
+    let clock = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    try {
+      await expect(renderInSandbox(direct())).resolves.toBe("Rosa Diaz. Lab notes 1");
+      const edited = { ...item(1), title: "Revised", author: [{ literal: "P-706" }] };
+      for (const format of ["text", "html", "rtf"] as const) {
+        clock += 9_000;
+        for (const lang of ["fr-FR", "en-US"]) {
+          const out = await renderInSandbox({ ...direct(lang), items: [edited], format });
+          expect(out).toContain("P-706");
+          expect(out).toContain("Revised");
+          expect(out).not.toMatch(/Rosa|Diaz|Lab notes/);
+        }
+      }
+      expect(sandboxStats().spawned - before).toBe(1);
+      clock = 60_000; // No clock timer has fired. Acquisition must still check the original age.
+      await expect(renderInSandbox(direct("fr-FR"))).resolves.toBe("Rosa Diaz. Lab notes 1");
+      expect(sandboxStats().spawned - before).toBe(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("uses the submitted style and names even across equal-length edits while queued", async () => {
+    configureSandbox({ maxWorkers: 1 });
+    const request = direct();
+    const other = renderInSandbox({ ...direct(), styleXml: style({ title: "Temporary" }) });
+    const queued = renderInSandbox(request);
+    request.styleXml = request.styleXml.replace('variable="title"', 'variable="issue"');
+    request.items[0]!.author![0]!.family = "TEST";
+    await expect(Promise.all([other, queued])).resolves.toEqual(["Rosa Diaz. Lab notes 1", "Rosa Diaz. Lab notes 1"]);
+  });
+
   it("terminates an idle worker", async () => {
     configureSandbox({ idleMs: 200 });
     const p = await project();
@@ -467,33 +537,33 @@ describe.skipIf(!HAVE_BUNDLE)("R89: the sandbox pool", () => {
     await import("node:fs/promises").then((fs) => fs.mkdir(stylesDir(), { recursive: true }));
     // Bytes no earlier test has probed (verdicts are remembered by sha256).
     await writeFile(join(stylesDir(), "dropped-ok.csl"), style({ id: "http://www.zotero.org/styles/dropped-ok", title: `Dropped OK ${Date.now()}` }));
-    async function expireRender(kind: SandboxRequest["kind"], check: () => Promise<void>): Promise<void> {
-      const postMessage = Worker.prototype.postMessage;
-      const withheld: SandboxRequest["kind"][] = [];
-      // Let the worker prepare. Withhold the render request so no reply can beat the real deadline.
-      const spy = vi.spyOn(Worker.prototype, "postMessage").mockImplementation(function (this: Worker, message, transferList) {
-        if (message.type === "render") {
-          withheld.push(message.kind);
-          return;
+    async function expireRender(check: () => Promise<void>): Promise<void> {
+      const withheld: number[] = [];
+      // Let the helper prepare. Withhold the render so no reply can beat the real deadline.
+      helperSeams.beforeSend = (op, pid) => {
+        if (op === "render") {
+          withheld.push(pid);
+          return false;
         }
-        postMessage.call(this, message, transferList);
-      });
-      configureSandbox({ renderTimeoutMs: 1 });
+      };
+      configureSandbox({ renderTimeoutMs: 100 });
       try {
         await check();
-        expect(withheld).toEqual([kind]);
+        expect(withheld).toHaveLength(1);
+        expect(withheld[0]).toBeGreaterThan(0);
+        expect(withheld[0]).not.toBe(process.pid);
       } finally {
-        spy.mockRestore();
+        helperSeams.beforeSend = undefined;
         configureSandbox({});
       }
     }
 
-    await expireRender("probe", async () => {
+    await expireRender(async () => {
       expect((await listCustomStyles(lib)).map((s) => s.id)).toEqual([]);
     });
     expect((await listCustomStyles(lib)).map((s) => s.id)).toEqual(["dropped-ok"]);
     // A render that timed out does not poison the worker either.
-    await expireRender("bibliography", async () => {
+    await expireRender(async () => {
       const rendered = renderBibliographyIn(lib, [item(1)], "dropped-ok", "text");
       await expect(rendered).rejects.toBeInstanceOf(CustomStyleError);
       await expect(rendered).rejects.toThrow("took too long");
