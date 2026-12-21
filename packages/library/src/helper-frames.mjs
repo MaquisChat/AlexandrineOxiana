@@ -53,7 +53,7 @@ function watch(stream) {
   }
 }
 
-export function readFrames(stream, kind, accept, onFrame) {
+export function readFrames(stream, kind, accept, onFrame, onHeaderStart) {
   return new Promise((resolve, reject) => {
     const header = Buffer.allocUnsafe(128);
     let used = 0;
@@ -79,6 +79,7 @@ export function readFrames(stream, kind, accept, onFrame) {
         while (offset < chunk.length) {
           if (ended) throw new Error();
           if (!pending) {
+            if (used === 0) onHeaderStart?.();
             const b = chunk[offset++];
             if (b !== 10) {
               if (used === header.length - 1) throw new Error();

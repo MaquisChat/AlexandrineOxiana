@@ -349,7 +349,117 @@ it.each([READY, "invalid final bytes\n"])("bars immediate reuse when a valid rep
   await h.exited;
 });
 
+async function preparedHelper() {
+  const h = startHelper(512);
+  const style = h.request("style", STYLE);
+  await child.launch();
+  child.stdout.write(READY);
+  await style;
+  const prepare = h.request("prepare", JSON_BODY);
+  await turn();
+  child.stdout.write("1 cite 2 prepared none 0\n");
+  await prepare;
+  return h;
+}
+
+it.each(["1", "1 cite 4 out l1 2", "incorrect"])("closes admission on a trailing partial header %j", async (extra) => {
+  const h = await preparedHelper();
+  const first = h.request("render", JSON_BODY);
+  await turn();
+  child.stdout.write("1 cite 3 out l1 2\nok" + extra);
+  expect(await first).toEqual({ id: 3, op: "out", body: "ok" });
+  const unavailable = h.dead;
+  const second = h.request("render", JSON_BODY).catch((e) => e.reason);
+  await turn();
+  child.stdout.end(extra === "1" ? " cite 4 out l1 2\nXX" : "\nXX");
+  expect(await second).toBe("resources");
+  expect(unavailable).toBe(true);
+  expect(child.input).not.toContain("1 cite 4 render");
+  child.finish();
+  await h.exited;
+});
+
+it.each(["ready", "end-memory"])("binds a split %s header to the phase when its first byte arrived", async (op) => {
+  const h = startHelper(512);
+  const call = h.request("style", STYLE).catch((e) => e);
+  child.emit("spawn");
+  child.status.end();
+  await turn();
+  child.stdout.write(HELLO + "1");
+  await turn(); // enough time to offer the remaining style bytes
+  const unavailable = h.dead;
+  child.stdout.write(` cite 1 ${op} none 0\n`);
+  expect(await call).toMatchObject({ reason: "resources", memory: op === "end-memory" });
+  expect(unavailable).toBe(true);
+  child.finish();
+  await h.exited;
+});
+
+function blockLastWrite() {
+  const write = child.stdin.write.bind(child.stdin);
+  const late = vi.fn<(error?: Error) => void>();
+  child.stdin.write = vi.fn((chunk: Buffer, callback) => {
+    if (chunk.toString() !== "{}") return write(chunk, callback);
+    late.mockImplementation(callback);
+    return false;
+  }) as typeof child.stdin.write;
+  return late;
+}
+
+it.each([
+  ["exit", "out"], ["exit", "end-memory"], ["close", "out"], ["close", "end-memory"],
+] as const)("drains buffered stdout after %s with the final write blocked (%s)", async (event, op) => {
+  const h = await preparedHelper();
+  const late = blockLastWrite();
+  const render = h.request("render", JSON_BODY).catch((e) => e);
+  await turn();
+  expect(late.getMockImplementation()).toBeDefined();
+  if (event === "exit") child.emit("exit", 0, null);
+  else child.stdin.destroy();
+  await turn();
+  expect(h.dead).toBe(true);
+  child.stdout.write("1 cite 3 ");
+  await turn();
+  child.stdout.end(op === "out" ? "out l1 2\nok" : "end-memory none 0\n");
+  const result = await render;
+  if (op === "out") expect(result).toEqual({ id: 3, op, body: "ok" });
+  else expect(result).toMatchObject({ reason: "resources", memory: true });
+  child.finish();
+  await h.exited;
+  late(new Error("late"));
+  expect(child.stdin.listenerCount("drain")).toBe(0);
+});
+
+it.each(["cancel", "error", "truncated"])("keeps %s definitive during final write cancellation", async (event) => {
+  const h = await preparedHelper();
+  blockLastWrite();
+  const render = h.request("render", JSON_BODY).catch((e) => e);
+  await turn();
+  if (event === "error") child.stdin.emit("error", new Error());
+  child.emit("exit", 0, null);
+  await turn();
+  if (event === "cancel") h.kill();
+  child.stdout.end(event === "truncated" ? "1 cite 3 out l1 2\nx" : "1 cite 3 end-memory none 0\n");
+  expect(await render).toMatchObject(RESOURCE_FAILURE);
+  child.finish();
+  await h.exited;
+});
+
 const request = { styleXml: "demo", locales: {}, lang: "en", kind: "bibliography", format: "text" } as const;
+
+it("keeps service admission closed across explicit pool shutdown", async () => {
+  // Isolate the irreversible service stop from other tests in this file.
+  vi.resetModules();
+  const processLayer = await import("./helper-process.js");
+  const pool = await import("./citation/sandbox.js");
+  expect(processLayer.helpersStopped()).toBe(false);
+  processLayer.stopHelperAdmissions();
+  await pool.shutdownSandbox();
+  expect(processLayer.helpersStopped()).toBe(true);
+  expect(() => processLayer.startHelper(512)).toThrow(processLayer.HelperError);
+  await expect(pool.renderInSandbox({ ...request, items: [] })).rejects.toMatchObject({ reason: "resources" });
+  expect(spawn).not.toHaveBeenCalled();
+});
 
 async function readyToRender(c: Child) {
   await c.launch();
