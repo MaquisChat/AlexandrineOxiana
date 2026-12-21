@@ -100,6 +100,29 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
     expect(atRender).toBeGreaterThanOrEqual(family.length * 2);
   });
 
+  it("keeps each repeated citation's locator, order and charge after one source decision", async () => {
+    const p = await makeProject(kit);
+    const a = await addSource(kit, p, { title: "A" });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    const sourceId = a.source.id;
+    const publisher = "字".repeat(64 * 1024);
+    a.source.publisher = publisher;
+    vi.spyOn(kit.repo, "getSource").mockResolvedValue(a);
+    const auth = vi.spyOn(repo, "authorizeProcessing");
+    const refs = [9, 3, 6].map((page) => ({
+      sourceId,
+      anchor: { kind: "pdf" as const, id: "11111111-1111-4111-8111-11111111111" + page, assetId: sourceId, page, rects: [{ x: 0, y: 0, w: 1, h: 1 }] },
+    }));
+    expect(await citeSources(kit.repo, p.id, refs, id, "text")).toBe(body);
+    expect(auth).toHaveBeenCalledTimes(1);
+    expect(items).toHaveLength(3);
+    expect(render.mock.lastCall?.[0].cites).toEqual(["9", "3", "6"].map((locator) => ({ id: sourceId, label: "page", locator })));
+    expect(atRender).toBeGreaterThanOrEqual((1 + refs.length) * 2 * publisher.length);
+    expect((await auditEvents(kit, p)).filter((e) => e.action === "export.citation")).toMatchObject([
+      { details: { exported: 3, withheld: 0 } },
+    ]);
+  });
+
   describe.each(["cite", "bibliography"])("%s under pressure", (op) => {
     const run = (pid: string, sourceIds: string[], style: string) => op === "cite"
       ? citeSources(kit.repo, pid, sourceIds.map((sourceId) => ({ sourceId })), style, "text")
@@ -130,7 +153,49 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
       }
     });
 
-    it("checks each distinct source once across blocks of direct API input larger than the route permits", async () => {
+    it.each([
+      ["imported", "duplicate"], ["missing-style", "duplicate"], ["apa", "duplicate"],
+      ["imported", "last"], ["missing-style", "last"], ["apa", "last"],
+    ])("keeps the original participant for a large %s request when the %s ID changes", async (style, edit) => {
+      const p = await makeProject(kit);
+      const a = await addSource(kit, p, { title: "A" });
+      const b = await addSource(kit, p, { title: "B" });
+      const id = style === "imported" ? await addCustomStyle(kit.repo, p.id, xml) : style;
+      b.source.participantIds = ["participant"];
+      const sourceIds = Array<string>(op === "cite" ? 4097 : 100_001).fill(a.source.id);
+      sourceIds[sourceIds.length - 1] = b.source.id;
+      const refs = op === "cite" ? sourceIds.map((sourceId) => ({ sourceId })) : [];
+      const get = vi.spyOn(kit.repo, "getSource").mockImplementation(async (_, sid) => {
+        if (sid === a.source.id) {
+          const index = edit === "duplicate" ? 1 : sourceIds.length - 1;
+          const replacement = edit === "duplicate" ? b.source.id : a.source.id;
+          if (op === "cite") refs[index]!.sourceId = replacement;
+          else sourceIds[index] = replacement;
+          return a;
+        }
+        return b;
+      });
+      const auth = vi.spyOn(repo, "authorizeProcessing");
+      // The refusal must precede even bundled rendering. Avoid formatting thousands of duplicate locators on failure.
+      const cite = vi.spyOn(styles, "renderCitationIn").mockResolvedValue("A");
+      const release = reserveHelperBytes(384 * MiB);
+      try {
+        const work = op === "cite"
+          ? citeSources(kit.repo, p.id, refs, id, "text")
+          : exportBibliography(kit.repo, p.id, { sourceIds }, id, "text");
+        await expect.soft(work).rejects.toMatchObject({ reason: "no-list" });
+        expect.soft(get.mock.calls).toEqual([[p.id, a.source.id], [p.id, b.source.id]]);
+        expect.soft(auth).toHaveBeenCalledTimes(2);
+        expect.soft(cite.mock.calls.length).toBe(0);
+        expect(helperUsage()).toBe(384 * MiB);
+      } finally {
+        release();
+      }
+      expect.soft(await readdir(join(kit.lib.root, "Exports"))).toEqual([]);
+      expect((await auditEvents(kit, p)).filter((e) => e.action.startsWith("export"))).toEqual([]);
+    });
+
+    it("checks each distinct source once for direct API input larger than the route permits", async () => {
       const p = await makeProject(kit);
       const a = await addSource(kit, p, { title: "A" });
       const b = await addSource(kit, p, { title: "B" });
