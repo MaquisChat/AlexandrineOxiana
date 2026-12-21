@@ -76,7 +76,7 @@ function pair(s: string, index: number): boolean {
 
 // Exact byte count for well-formed JSON.stringify strings in UTF-8, including
 // the quotes. Don't create an escaped string to find out that it won't fit.
-function stringBytes(s: string, room: number): number {
+export function stringBytes(s: string, room: number): number {
   if (s.length + 2 > room) throw new Error();
   let n = 2;
   for (let i = 0; i < s.length; i++) {
@@ -96,12 +96,15 @@ function stringBytes(s: string, room: number): number {
 }
 
 class Measure {
+  constructor(private readonly sharedItems: boolean) {}
+
   wire = 0;
+  shared = 0;
   retained = ENTRY_BYTES;
 
   // Estimates for the private copy, including array slots and record fields
   // even for empty values. Immutable strings may be shared but still count.
-  visit = (value: string | number | object, key: string | undefined, comma: boolean): void => {
+  visit = (value: string | number | object, key: string | undefined, comma: boolean, inItem: boolean): void => {
     if (comma) this.wire++;
     if (key !== undefined) {
       this.wire += 1 + stringBytes(key, INPUT_LIMIT - this.wire);
@@ -109,7 +112,9 @@ class Measure {
     }
     if (typeof value === "string") {
       this.wire += stringBytes(value, INPUT_LIMIT - this.wire);
-      this.retained += 24 + value.length * 2;
+      this.retained += 24;
+      if (inItem && this.sharedItems) this.shared += value.length * 2;
+      else this.retained += value.length * 2;
     } else if (typeof value === "number") {
       this.wire += String(value).length;
     } else {
@@ -222,7 +227,7 @@ interface Snapshot {
 
 function reservation(
   budget: HelperBudget, data: Snapshot | undefined, wide: boolean,
-  style: number, prepare: number, render: number,
+  style: number, prepare: number, render: number, shared: number, owner?: HelperBudget,
 ): ReservedInput {
   let active = false;
   let transferred = false;
@@ -257,7 +262,8 @@ function reservation(
     },
     transferReply(consumer, units) {
       if (!active || transferred || !Number.isSafeInteger(units) || units < 0 || units > OUTPUT_LIMIT) throw new Error();
-      budget.transferTo(consumer, 2 * units);
+      if (owner && owner !== consumer) throw new Error();
+      budget.transferTo(consumer, shared + 2 * units);
       transferred = true;
     },
     release() {
@@ -268,13 +274,13 @@ function reservation(
 }
 
 /** Validate, size, reserve and snapshot in one turn before joining the pool. */
-export function reserveInput(req: SandboxRequest): ReservedInput {
+export function reserveInput(req: SandboxRequest, consumer?: HelperBudget): ReservedInput {
   const { styleXml, prepare, render } = splitRequest(req);
   if (styleXml.length > INPUT_LIMIT) throw new Error();
   const wide = /[^\x00-\xff]/u.test(styleXml);
   const style = styleXml.length * (wide ? 2 : 1);
   if (style > INPUT_LIMIT) throw new Error();
-  const size = new Measure();
+  const size = new Measure(consumer !== undefined);
   size.wire = style;
   size.retained += 2 * styleXml.length;
   validatePrepare(prepare, size.visit);
@@ -284,7 +290,11 @@ export function reserveInput(req: SandboxRequest): ReservedInput {
   budget.grow(size.retained);
   try {
     const data = { styleXml, lang: prepare.lang, prepare: copy(prepare), render: copy(render) };
-    return reservation(budget, data, wide, style, prepared, size.wire - prepared - style);
+    const input = reservation(budget, data, wide, style, prepared, size.wire - prepared - style, size.shared, consumer);
+    // A governed caller has already charged the immutable CSL item values.
+    // Keep that charge here through cancellation even if its response closes.
+    consumer?.transferTo(budget, size.shared);
+    return input;
   } catch {
     budget.release();
     throw new Error();

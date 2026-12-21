@@ -56,16 +56,16 @@ export function splitRequest(value) {
 
 // The optional visitor counts one node at a time, in JSON order. Only a record's
 // optional properties can be undefined. Such properties produce no wire bytes.
-function walk(value, schema, visit, key, comma = false) {
+function walk(value, schema, visit, key, comma = false, inItem = false) {
   if (schema === text || schema === "number" || schema instanceof Set) {
     if (schema === text ? typeof value !== "string" : schema === "number" ? !Number.isFinite(value) : !schema.has(value)) invalid();
-    visit?.(value, key, comma);
+    visit?.(value, key, comma, inItem);
     return;
   }
   if (Array.isArray(schema)) {
     if (isProxy(value) || !Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) invalid();
-    visit?.(value, key, comma);
-    for (let i = 0; i < value.length; i++) walk(read(value, i), schema[0], visit, undefined, i > 0);
+    visit?.(value, key, comma, inItem);
+    for (let i = 0; i < value.length; i++) walk(read(value, i), schema[0], visit, undefined, i > 0, inItem);
     // Check named properties only after the bounded walk, never make an index
     // array up front. A hole or an accessor already failed in read().
     let count = 0;
@@ -74,7 +74,7 @@ function walk(value, schema, visit, key, comma = false) {
     return;
   }
   plain(value);
-  visit?.(value, key, comma);
+  visit?.(value, key, comma, inItem);
   const locales = schema === "locales";
   if (!locales) {
     for (const k of schema.required) if (!Object.hasOwn(value, k)) invalid();
@@ -84,7 +84,7 @@ function walk(value, schema, visit, key, comma = false) {
     if (typeof k !== "string" || (!locales && !Object.hasOwn(schema.fields, k))) invalid();
     const field = read(value, k);
     if (field === undefined && !locales && !schema.required.includes(k)) continue;
-    walk(field, locales ? text : schema.fields[k], visit, k, more);
+    walk(field, locales ? text : schema.fields[k], visit, k, more, inItem || schema === item);
     more = true;
   }
 }
