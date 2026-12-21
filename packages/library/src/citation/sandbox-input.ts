@@ -1,4 +1,7 @@
 import { getHeapStatistics } from "node:v8";
+import { INPUT_LIMIT, OUTPUT_LIMIT, type Body } from "../helper-frames.mjs";
+import { splitRequest, validatePrepare, validateRender } from "./sandbox-schema.mjs";
+import type { SandboxRequest } from "./sandbox.js";
 
 // FR-928 trial allowances for service data. Count external buffers too. Check
 // actual V8 headroom separately, since other work also uses the service heap.
@@ -29,6 +32,13 @@ export class HelperBudget {
     inFlight -= bytes;
   }
 
+  /** The same bytes change hands synchronously, with no growth or second charge. */
+  transferTo(other: HelperBudget, bytes: number): void {
+    if (other.#released || this.#released || !Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.#bytes) throw new Error();
+    this.#bytes -= bytes;
+    other.#bytes += bytes;
+  }
+
   release(): void {
     if (this.#released) return;
     this.shrink(this.#bytes);
@@ -40,4 +50,243 @@ export function reserveHelperBytes(bytes: number): () => void {
   const budget = new HelperBudget();
   budget.grow(bytes);
   return () => budget.release();
+}
+
+export interface ReservedInput {
+  readonly styleXml: string;
+  readonly lang: string;
+  readonly style: Body;
+  readonly prepare: Body;
+  readonly render: Body;
+  activate(): void;
+  transferReply(consumer: HelperBudget, units: number): void;
+  release(): void;
+}
+
+const CHUNK = 64 * 1024;
+const SEGMENT = 8192; // Even six-byte JSON escapes fit in a chunk, including quotes.
+const ENTRY_BYTES = 4096; // Queue entry, promises, descriptors and closures.
+const ACTIVE_BYTES = 3 * OUTPUT_LIMIT + MiB; // Reply buffer, decoded text, pipe and encoding scratch.
+
+function pair(s: string, index: number): boolean {
+  const a = s.charCodeAt(index);
+  const b = s.charCodeAt(index + 1);
+  return a >= 0xd800 && a <= 0xdbff && b >= 0xdc00 && b <= 0xdfff;
+}
+
+// Exact byte count for well-formed JSON.stringify strings in UTF-8, including
+// the quotes. Don't create an escaped string to find out that it won't fit.
+function stringBytes(s: string, room: number): number {
+  if (s.length + 2 > room) throw new Error();
+  let n = 2;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 34 || c === 92) n += 2;
+    else if (c < 32) n += c === 8 || c === 9 || c === 10 || c === 12 || c === 13 ? 2 : 6;
+    else if (c < 128) n++;
+    else if (c < 2048) n += 2;
+    else if (c < 0xd800 || c > 0xdfff) n += 3;
+    else if (pair(s, i)) {
+      n += 4;
+      i++;
+    } else n += 6;
+    if (n > room) throw new Error();
+  }
+  return n;
+}
+
+class Measure {
+  wire = 0;
+  retained = ENTRY_BYTES;
+
+  // Estimates for the private copy, including array slots and record fields
+  // even for empty values. Immutable strings may be shared but still count.
+  visit = (value: string | number | object, key: string | undefined, comma: boolean): void => {
+    if (comma) this.wire++;
+    if (key !== undefined) {
+      this.wire += 1 + stringBytes(key, INPUT_LIMIT - this.wire);
+      this.retained += 48 + key.length * 2;
+    }
+    if (typeof value === "string") {
+      this.wire += stringBytes(value, INPUT_LIMIT - this.wire);
+      this.retained += 24 + value.length * 2;
+    } else if (typeof value === "number") {
+      this.wire += String(value).length;
+    } else {
+      this.wire += 2; // [ ] or { }
+      this.retained += Array.isArray(value) ? 64 + value.length * 24 : 128;
+    }
+    if (this.wire > INPUT_LIMIT || this.retained > IN_FLIGHT_LIMIT - inFlight) throw new Error();
+  };
+}
+
+// The schema bounds recursion and has already excluded getters, holes and
+// proxies. Copy mutable containers, omitting undefined only on optional fields.
+// No structuredClone staging buffer or list of all serialized tokens.
+type Data = string | number | Data[] | { [key: string]: Data };
+
+function copy(value: unknown): Data {
+  if (typeof value === "string" || typeof value === "number") return value;
+  if (Array.isArray(value)) {
+    const out = new Array<Data>(value.length);
+    for (let i = 0; i < value.length; i++) out[i] = copy(value[i]);
+    return out;
+  }
+  const fields = value as Record<string, unknown>;
+  const out: Record<string, Data> = {};
+  for (const key in fields) {
+    if (!Object.hasOwn(fields, key) || fields[key] === undefined) continue;
+    const field = copy(fields[key]);
+    // A direct caller can supply any locale key, including "__proto__".
+    if (key === "__proto__") Object.defineProperty(out, key, { value: field, enumerable: true });
+    else out[key] = field;
+  }
+  return out;
+}
+
+function* quoted(s: string): Generator<string> {
+  if (s.length <= SEGMENT) {
+    yield JSON.stringify(s);
+    return;
+  }
+  yield '"';
+  for (let at = 0; at < s.length;) {
+    let end = Math.min(s.length, at + SEGMENT);
+    if (pair(s, end - 1)) end--;
+    yield JSON.stringify(s.slice(at, end)).slice(1, -1);
+    at = end;
+  }
+  yield '"';
+}
+
+function* tokens(value: Data): Generator<string> {
+  if (typeof value === "string") yield* quoted(value);
+  else if (typeof value === "number") yield String(value);
+  else if (Array.isArray(value)) {
+    yield "[";
+    for (let i = 0; i < value.length; i++) {
+      if (i) yield ",";
+      yield* tokens(value[i]!);
+    }
+    yield "]";
+  } else {
+    yield "{";
+    let comma = false;
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      if (comma) yield ",";
+      yield* quoted(key);
+      yield ":";
+      yield* tokens(value[key]!);
+      comma = true;
+    }
+    yield "}";
+  }
+}
+
+// One bounded chunk per pull. writeFrame waits for both the write callback
+// and any required drain before requesting another.
+function* json(value: Data, length: number): Generator<Uint8Array> {
+  let chunk = Buffer.allocUnsafe(Math.min(length, CHUNK));
+  let sent = 0;
+  let used = 0;
+  for (const token of tokens(value)) {
+    const size = Buffer.byteLength(token);
+    if (size > CHUNK || sent + used + size > length) throw new Error();
+    if (used + size > chunk.length) {
+      yield chunk.subarray(0, used);
+      sent += used;
+      chunk = Buffer.allocUnsafe(Math.min(length - sent, CHUNK));
+      used = 0;
+    }
+    if (chunk.write(token, used) !== size) throw new Error();
+    used += size;
+  }
+  if (sent + used !== length) throw new Error();
+  if (used) yield chunk.subarray(0, used);
+}
+
+function* xml(value: string, wide: boolean): Generator<Uint8Array> {
+  const step = wide ? CHUNK / 2 : CHUNK;
+  for (let i = 0; i < value.length; i += step) {
+    yield Buffer.from(value.slice(i, i + step), wide ? "utf16le" : "latin1");
+  }
+}
+
+interface Snapshot {
+  styleXml: string;
+  lang: string;
+  prepare: Data;
+  render: Data;
+}
+
+function reservation(
+  budget: HelperBudget, data: Snapshot | undefined, wide: boolean,
+  style: number, prepare: number, render: number,
+): ReservedInput {
+  let active = false;
+  let transferred = false;
+  function peek(): Snapshot {
+    if (!data) throw new Error();
+    return data;
+  }
+  function body(op: "style" | "prepare" | "render", length: number): Body {
+    return {
+      encoding: op === "style" ? (wide ? "u16" : "l1") : "json",
+      length,
+      *chunks() {
+        if (!active) throw new Error();
+        const chunks = op === "style" ? xml(peek().styleXml, wide) : json(peek()[op], length);
+        for (const chunk of chunks) {
+          if (!data) throw new Error();
+          yield chunk;
+        }
+      },
+    };
+  }
+  return {
+    get styleXml() { return peek().styleXml; },
+    get lang() { return peek().lang; },
+    style: body("style", style),
+    prepare: body("prepare", prepare),
+    render: body("render", render),
+    activate() {
+      if (active) throw new Error();
+      budget.grow(ACTIVE_BYTES);
+      active = true;
+    },
+    transferReply(consumer, units) {
+      if (!active || transferred || !Number.isSafeInteger(units) || units < 0 || units > OUTPUT_LIMIT) throw new Error();
+      budget.transferTo(consumer, 2 * units);
+      transferred = true;
+    },
+    release() {
+      data = undefined;
+      budget.release();
+    },
+  };
+}
+
+/** Validate, size, reserve and snapshot in one turn before joining the pool. */
+export function reserveInput(req: SandboxRequest): ReservedInput {
+  const { styleXml, prepare, render } = splitRequest(req);
+  if (styleXml.length > INPUT_LIMIT) throw new Error();
+  const wide = /[^\x00-\xff]/u.test(styleXml);
+  const style = styleXml.length * (wide ? 2 : 1);
+  if (style > INPUT_LIMIT) throw new Error();
+  const size = new Measure();
+  size.wire = style;
+  size.retained += 2 * styleXml.length;
+  validatePrepare(prepare, size.visit);
+  const prepared = size.wire - style;
+  validateRender(render, size.visit);
+  const budget = new HelperBudget();
+  budget.grow(size.retained);
+  try {
+    const data = { styleXml, lang: prepare.lang, prepare: copy(prepare), render: copy(render) };
+    return reservation(budget, data, wide, style, prepared, size.wire - prepared - style);
+  } catch {
+    budget.release();
+    throw new Error();
+  }
 }
