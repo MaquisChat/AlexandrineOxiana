@@ -1345,3 +1345,15 @@ Reported 20 December 2026 UTC (reviewer 1's second look at FR-948). `mayWiden` c
 ### FR-958 — The scheduled-check browser test can choose an expiry date that is still today
 
 Reported 21 December 2026 UTC (local combined verification, R1107). At 00:41 UTC on 21 December it was still 20 December in US Central. The test in `e2e/scheduled-checks.spec.ts` used the previous UTC day, 20 December, for a protocol meant to be expired. With no project zone set, the computer's date applies. The protocol is valid through that day, so the check completed. The test fixture needs a date already past in every time zone. The product rule stays unchanged. Repaired on `wip/scheduled-expiry-date` (`12c32773`, R1108). The test passed with the fixed date in both US Central time and UTC.
+
+### FR-959 — The HTML cleanup queue can start work after a project locks
+
+Found 21 December 2026 UTC during FR-928 design review at `aed9c0be`. Both extension and pasted-page capture check the original stop signal around HTML cleanup. The queue in `capture/browser-capture.ts` has two active jobs, up to eight waiting and no stop signal. The ten-second timer starts only after admission. A page waiting when the project locks can reach a worker later. In a run with two busy places and a third page waiting, I triggered the synthetic lock signal. The third worker still started. Capture then returned the original stop before saving. This finding concerns how long the page can stay in memory. No incorrect save was demonstrated. Decide whether to extend cancellation before changing that behavior.
+
+### FR-960 — A frequently used citation style can keep earlier items in memory
+
+Found 21 December 2026 UTC during FR-928 design review at `aed9c0be`. `citation/sandbox-worker.mjs` keeps a separate engine and item map per language. Using the same style in another language refreshes the style's idle timer. A synthetic check using the worker functions and a substitute engine retained the first language's items through four later calls. The pool key contains the style hash and heap setting only. The sixty-second idle timer puts no limit on retention during continuous use. No display of another project's items was demonstrated. The design proposes a maximum age for reuse. Cancellation at lock or close is a separate decision.
+
+### FR-961 — The citation style list remembers a missing installation file as a bad style
+
+Found 21 December 2026 UTC during FR-928 design review at `aed9c0be`. Direct import propagates `ResourceMissingError`. During listing, `probeCached` in `citation/custom-styles.ts` remembers a negative result for the same XML after this temporary failure. I confirmed this through the real list function with an invented style and a simulated missing worker. Restoring the worker left the style out. Adding only a newline to the XML made it appear. The proposed rule retries temporary failures and remembers only success or a confirmed refusal of the style. Check both paths in the first helper round.
