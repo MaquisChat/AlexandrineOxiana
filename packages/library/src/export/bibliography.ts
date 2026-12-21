@@ -39,7 +39,6 @@ import {
   type CitationItemInput,
   type CslItem,
   type SourceFile,
-  type ToCslOptions,
 } from "@ao/core";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { renderBibliographyIn, renderCitationIn } from "../citation/custom-styles.js";
@@ -131,9 +130,7 @@ interface Prepared {
   /** Allowed sources, in the order asked. */
   allowed: CitationRecord[];
   withheld: number;
-  cslOptions: (sf: CitationRecord) => ToCslOptions;
-  /** FR-804: whether the project keeps a list of participants' names at all (participantRules). */
-  keepsNameList: boolean;
+  rules: Awaited<ReturnType<typeof participantRules>>;
   lang: string;
 }
 
@@ -141,26 +138,56 @@ interface Prepared {
  * FR-804: one source as a CSL item, refused as the reference export decides (refman-export.ts): a source with a
  * participant in a project that keeps no list of names (an unencrypted one) is refused for that reason, `no-list`.
  */
-function cslItemOf(prep: Prepared, sf: CitationRecord): CslItem {
+function cslItemOf({ rules, lang }: Pick<Prepared, "rules" | "lang">, sf: CitationRecord): CslItem {
   try {
-    return toCslItem(sf, prep.cslOptions(sf));
+    return toCslItem(sf, {
+      citationLanguage: lang,
+      translatedTitles: "off",
+      script: "original",
+      pseudonyms: rules.pseudonyms,
+      requireParticipantCodes: rules.requireCodes && sf.identifiable,
+    });
   } catch (err) {
-    if (err instanceof ParticipantCodeMissingError && !prep.keepsNameList && sf.source.participantIds.length > 0) throw new ParticipantCodeMissingError("no-list");
+    if (err instanceof ParticipantCodeMissingError && !rules.keepsNameList && sf.source.participantIds.length > 0) throw new ParticipantCodeMissingError("no-list");
     throw err;
   }
 }
 
+const idOf = (entry: string | CiteRef) => typeof entry === "string" ? entry : entry.sourceId;
+
+/** Charge explicit ids, the de-duplication set, source map and arrays before allocating them. */
+function* unique(entries: string[] | CiteRef[], consumer: CitationConsumer): Iterable<string> {
+  let bytes = 0;
+  for (const entry of entries) bytes += 160 + 2 * idOf(entry).length;
+  const count = entries.length;
+  // Even on refusal the policy pass needs stable IDs. One set of existing string
+  // references covers the route maxima, also for direct calls within those sizes.
+  const routeMax = typeof entries[0] === "string" ? 100_000 : 500;
+  let all = consumer.reserve(bytes) || count <= routeMax;
+  for (let start = 0; start < count;) {
+    // Larger direct calls still have no count limit. On pressure, take a bounded
+    // block, dropping earlier hits without retaining every previous block.
+    const end = all ? count : Math.min(start + 4096, count);
+    const ids = new Set<string>();
+    for (let i = start; i < end; i++) ids.add(idOf(entries[i]!));
+    for (let i = 0; i < start && ids.size; i++) ids.delete(idOf(entries[i]!));
+    yield* ids;
+    start = end;
+    all = consumer.bundled;
+  }
+}
+
 /** Evaluates the export of each source; deidentified-only leaves identifiable ones out. */
-async function prepare(repo: Repo, projectId: string, sourceIds: string[], op: string, consumer: CitationConsumer, lang?: string): Promise<Prepared> {
+async function prepare(repo: Repo, projectId: string, ids: Iterable<string>, op: string, consumer: CitationConsumer, lang?: string): Promise<Prepared> {
   const project = repo.getProject(projectId);
+  const docLang = lang ?? project.targetLanguages[0] ?? "en-US";
   const allowed: CitationRecord[] = [];
   let withheld = 0;
-  const ids = [...new Set(sourceIds)];
-  if (ids.length === 0) {
-    // Nothing selected: the export is still a decision of the project's rules.
-    await authorizeProcessing(repo, projectId, { action: "export", export: { identifiable: false, hasLocation: false } }, { op, entity: { type: "project", id: projectId } });
-  }
+  let empty = true;
+  let refused: { requireCodes: boolean } | undefined;
+  let participantFailure: { error: unknown } | undefined;
   for (const id of ids) {
+    empty = false;
     const sf = await repo.getSource(projectId, id);
     const d = await authorizeProcessing(
       repo,
@@ -172,31 +199,45 @@ async function prepare(repo: Repo, projectId: string, sourceIds: string[], op: s
       withheld++;
       continue;
     }
-    if (!allowed.length) await consumer.begin(ids);
+    if (participantFailure) continue;
+    if (refused && !sf.source.participantIds.length && !(refused.requireCodes && sf.source.provenance.identifiable)) continue;
+    if (!allowed.length && !refused) consumer.begin();
     const record = citationRecord(sf);
-    await consumer.retain(recordBytes(record));
-    allowed.push(record);
+    if (await consumer.retain(recordBytes(record))) {
+      allowed.push(record);
+      continue;
+    }
+
+    // A failed reservation rules out rendering. Check the already charged prefix and the
+    // current source, then discard them. Don't keep an uncharged names map across reads.
+    // A later source denial or read error still wins over the first participant refusal.
+    try {
+      const rules = await participantRules(repo, projectId);
+      refused = { requireCodes: rules.requireCodes };
+      const prep = { rules, lang: docLang };
+      for (const earlier of allowed) cslItemOf(prep, earlier);
+      cslItemOf(prep, record);
+    } catch (error) {
+      participantFailure = { error };
+    }
+    allowed.length = 0;
   }
+  if (empty) {
+    // Nothing selected: the export is still a decision of the project's rules.
+    await authorizeProcessing(repo, projectId, { action: "export", export: { identifiable: false, hasLocation: false } }, { op, entity: { type: "project", id: projectId } });
+  }
+  if (participantFailure) throw participantFailure.error;
+  consumer.check();
   const rules = await participantRules(repo, projectId);
   if (allowed.length) {
     let mapBytes = 0;
     for (const [key, value] of rules.pseudonyms) mapBytes += 128 + (key.length + value.length) * 2;
-    await consumer.retain(mapBytes);
+    if (!await consumer.retain(mapBytes)) {
+      for (const record of allowed) cslItemOf({ rules, lang: docLang }, record);
+      consumer.check();
+    }
   }
-  const docLang = lang ?? project.targetLanguages[0] ?? "en-US";
-  return {
-    allowed,
-    withheld,
-    lang: docLang,
-    cslOptions: (sf) => ({
-      citationLanguage: docLang,
-      translatedTitles: "off",
-      script: "original",
-      pseudonyms: rules.pseudonyms,
-      requireParticipantCodes: rules.requireCodes && sf.identifiable,
-    }),
-    keepsNameList: rules.keepsNameList,
-  };
+  return { allowed, withheld, rules, lang: docLang };
 }
 
 /**
@@ -214,7 +255,7 @@ export async function citeSources(
 ): Promise<string> {
   const consumer = new CitationConsumer(repoLibrary(repo), styleId, opts.responseDone, opts.requestBytes);
   try {
-    const prep = await prepare(repo, projectId, refs.map((r) => r.sourceId), "export.citation", consumer, opts.lang);
+    const prep = await prepare(repo, projectId, unique(refs, consumer), "export.citation", consumer, opts.lang);
     const byId = new Map(prep.allowed.map((sf) => [sf.source.id, sf]));
     const items: CitationItemInput[] = [];
     for (const r of refs) {
@@ -222,12 +263,12 @@ export async function citeSources(
       if (!sf) continue;
       const loc = r.anchor ? locatorFromAnchor(r.anchor) : undefined;
       const entry = { item: cslItemOf(prep, sf), ...(loc ? { locator: loc.locator, label: loc.label } : {}) };
-      await consumer.retain(recordBytes(entry) + 128);
-      items.push(entry);
+      if (await consumer.retain(recordBytes(entry) + 128)) items.push(entry);
     }
+    consumer.check();
     const text = items.length ? await renderCitationIn(repoLibrary(repo), items, styleId, format, prep.lang, consumer.handoff) : "";
     // `refs` may name one source twice (two locators); withheld counts sources.
-    const withheld = new Set(refs.map((r) => r.sourceId).filter((id) => !byId.has(id))).size;
+    const withheld = prep.withheld;
     let content = text;
     if (withheld) {
       consumer.format(2 * text.length + 4096);
@@ -244,9 +285,13 @@ export async function citeSources(
 }
 
 /** The source ids a selection names: as given; a collection with its subcollections; a tag. */
-async function selected(repo: Repo, projectId: string, selection: BibliographySelection): Promise<string[]> {
-  if ("sourceIds" in selection) return [...new Set(selection.sourceIds)];
+async function selected(repo: Repo, projectId: string, selection: BibliographySelection, consumer: CitationConsumer): Promise<Iterable<string>> {
+  if ("sourceIds" in selection) return unique(selection.sourceIds, consumer);
+  // listSourceIds copies the keys of the repository's map. Compact that private, unique
+  // list in place, charging its slots before reading the collection or the first source.
   const ids = repo.listSourceIds(projectId);
+  consumer.reserve(ids.length * 16);
+  let count = 0;
   if ("collectionId" in selection) {
     const { collections } = await projectCollectionsAndTags(repo, projectId);
     if (!collections.some((c) => c.id === selection.collectionId)) throw new NotFoundError("Collection", selection.collectionId);
@@ -255,13 +300,15 @@ async function selected(repo: Repo, projectId: string, selection: BibliographySe
       grew = false;
       for (const c of collections) if (c.parentId && wanted.has(c.parentId) && !wanted.has(c.id)) (wanted.add(c.id), (grew = true));
     }
-    const out: string[] = [];
-    for (const id of ids) if ((await repo.getSource(projectId, id)).source.collectionIds.some((c) => wanted.has(c))) out.push(id);
-    return out;
+    for (const id of ids) if ((await repo.getSource(projectId, id)).source.collectionIds.some((c) => wanted.has(c))) ids[count++] = id;
+  } else {
+    for (const id of ids) if ((await repo.getSource(projectId, id)).source.tagIds.includes(selection.tagId)) ids[count++] = id;
   }
-  const out: string[] = [];
-  for (const id of ids) if ((await repo.getSource(projectId, id)).source.tagIds.includes(selection.tagId)) out.push(id);
-  return out;
+  ids.length = count;
+  let bytes = 0;
+  for (const id of ids) bytes += 144 + 2 * id.length;
+  consumer.reserve(bytes);
+  return ids;
 }
 
 const EXT: Record<CitationFormat, string> = { html: "html", rtf: "rtf", text: "txt" };
@@ -333,11 +380,11 @@ export async function exportBibliography(
   // `Exports` too (FR-691: replaced by a link that leads into a project, it is refused). Refused before anything is
   // evaluated, made, written or audited.
   const dir = dest ?? join(repoLibrary(repo).root, "Exports");
-  if (await exportDestinationInsideLibrary(dir, repoLibrary(repo))) throw new InvalidInputError(IN_LIBRARY_TEXT.exportFile);
-  const project = repo.getProject(projectId);
-  const ids = await selected(repo, projectId, selection);
   const consumer = new CitationConsumer(repoLibrary(repo), styleId, opts.responseDone, opts.requestBytes);
   try {
+    if (await exportDestinationInsideLibrary(dir, repoLibrary(repo))) throw new InvalidInputError(IN_LIBRARY_TEXT.exportFile);
+    const project = repo.getProject(projectId);
+    const ids = await selected(repo, projectId, selection, consumer);
     const prep = await prepare(repo, projectId, ids, "export.bibliography", consumer, opts.lang);
     const items: CslItem[] = [];
     // Replace each record with its CSL item. Do not retain both complete arrays.
@@ -345,10 +392,11 @@ export async function exportBibliography(
     while (prep.allowed.length) {
       const sf = prep.allowed.pop()!;
       const item = cslItemOf(prep, sf);
-      consumer.drop(recordBytes(sf));
-      await consumer.retain(recordBytes(item));
-      items.push(item);
+      // A trimmed CSL name can still keep its entire original string alive. Keep the
+      // larger charge even after replacing the source with its CSL item.
+      if (await consumer.retain(Math.max(0, recordBytes(item) - recordBytes(sf)))) items.push(item);
     }
+    consumer.check();
     const body = items.length ? await renderBibliographyIn(repoLibrary(repo), items, styleId, format, prep.lang, consumer.handoff) : "";
     const notes = prep.withheld ? [WITHHELD_NOTE(prep.withheld)] : [];
     const content = document(body, format, notes, consumer);
