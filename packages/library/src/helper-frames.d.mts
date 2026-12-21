@@ -1,0 +1,25 @@
+export const INPUT_LIMIT: number;
+export const OUTPUT_LIMIT: number;
+
+export interface Frame {
+  id: number;
+  op: string;
+  body?: string;
+}
+
+export interface Body {
+  encoding: "json" | "l1" | "u16";
+  length: number;
+  chunks(): Iterable<Uint8Array>;
+}
+
+/** Checks wire constraints before accept, and calls accept before any body allocation. */
+export function readFrames(
+  stream: NodeJS.ReadableStream,
+  kind: "cite",
+  accept: (id: number, op: string, n: number) => boolean,
+  onFrame: (frame: Frame) => void,
+): Promise<void>;
+
+/** The caller serializes frames and must retire the stream on rejection. */
+export function writeFrame(stream: NodeJS.WritableStream, kind: "cite", id: number, op: string, body?: Body): Promise<void>;

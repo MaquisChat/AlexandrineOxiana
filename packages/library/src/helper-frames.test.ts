@@ -1,0 +1,143 @@
+import { EventEmitter } from "node:events";
+import { PassThrough, Readable } from "node:stream";
+import { setImmediate as tick } from "node:timers/promises";
+import { describe, expect, it, vi } from "vitest";
+import { readFrames, writeFrame, type Body, type Frame } from "./helper-frames.mjs";
+
+function collect(stream: NodeJS.ReadableStream, frames: Frame[] = [], accept = (_id: number, _op: string, _n: number) => true) {
+  return readFrames(stream, "cite", accept, (f) => frames.push(f)).then(() => frames);
+}
+
+function body(encoding: Body["encoding"], bytes: Buffer): Body {
+  return { encoding, length: bytes.length, *chunks() { if (bytes.length) yield bytes; } };
+}
+
+describe("citation pipe frames", () => {
+  it("reads byte by byte, keeps lone surrogates and separates concatenated messages", async () => {
+    const bytes = Buffer.concat([
+      Buffer.from("1 cite 0 hello none 0\n1 cite 1 style l1 3\n\n\0ÿ", "latin1"),
+      Buffer.from("1 cite 2 prepare json 4\n\"é\"1 cite 3 out u16 8\n"),
+      Buffer.from("\ud800A🖋", "utf16le"),
+      Buffer.from("1 cite 4 out l1 0\n1 cite 4 end-exit none 0\n"),
+    ]);
+    const expected = [
+      { id: 0, op: "hello" }, { id: 1, op: "style", body: "\n\0ÿ" },
+      { id: 2, op: "prepare", body: '"é"' }, { id: 3, op: "out", body: "\ud800A🖋" },
+      { id: 4, op: "out", body: "" }, { id: 4, op: "end-exit" },
+    ];
+    expect(await collect(Readable.from([...bytes].map((b) => Buffer.of(b))))).toEqual(expected);
+    expect(await collect(Readable.from([bytes]))).toEqual(expected);
+  });
+
+  it.each([
+    "2 cite 1 ready none 0\n", "1 page 1 ready none 0\n", "1 cite 1 ready none 0\r\n",
+    "1  cite 1 ready none 0\n", "1 cîté 1 ready none 0\n", "1 cite 1 ready none 0 x\n",
+    "1 cite 00 ready none 0\n", "1 cite -1 ready none 0\n", "1 cite 4294967296 ready none 0\n",
+    "1 cite 0 ready none 0\n", "1 cite 1 hello none 0\n", "1 cite 1 ready none 00\n",
+    "1 cite 1 ready none 1\n", "1 cite 1 ready l1 0\n", "1 cite 1 nope none 0\n",
+    "1 cite 1 out none 0\n", "1 cite 1 out u16 1\n", "1 cite 1 out u16 0\n",
+    "1 cite 1 render l1 2\n", "1 cite 1 prepare json 0\n", "1 cite 1 style json 2\n",
+    "1 cite 1 style l1 33554433\n", "1 cite 1 render json 33554433\n", "1 cite 1 out l1 16777217\n",
+    "a".repeat(128),
+  ])("rejects an invalid header before waiting for the body (%#)", async (header) => {
+    const pipe = new PassThrough();
+    const accept = vi.fn(() => true);
+    const done = collect(pipe, [], accept);
+    pipe.write(Buffer.from(header, "latin1"));
+    await expect(done).rejects.toThrow();
+    expect(accept).not.toHaveBeenCalled();
+    pipe.destroy();
+  });
+
+  it("checks the phase and id as soon as the complete valid header arrives", async () => {
+    const pipe = new PassThrough();
+    const accept = vi.fn(() => false);
+    const done = collect(pipe, [], accept);
+    pipe.write("1 cite 4294967295 out l1 16777216\n");
+    await expect(done).rejects.toThrow();
+    expect(accept).toHaveBeenCalledWith(4294967295, "out", 16777216);
+    pipe.destroy();
+  });
+
+  it.each([
+    "1 cite 1", "1 cite 1 out l1 2\nx", "1 cite 1 out u16 2\na\0",
+    "1 cite 1 prepare json 2\n\xc0\x80", "1 cite 1 render json 3\n\xed\xa0\x80",
+  ])("rejects truncation, noncanonical wide text and invalid UTF-8 (%#)", async (data) => {
+    const frames: Frame[] = [];
+    await expect(collect(Readable.from([Buffer.from(data, "latin1")]), frames)).rejects.toThrow();
+    expect(frames).toEqual([]);
+  });
+
+  it("never retracts prior output or accepts any byte following a terminal event", async () => {
+    const frames: Frame[] = [];
+    await expect(collect(Readable.from([Buffer.from("1 cite 1 prepared none 0\n1 cite 1 end-error none 0\n!")]), frames)).rejects.toThrow();
+    expect(frames).toEqual([{ id: 1, op: "prepared" }, { id: 1, op: "end-error" }]);
+  });
+
+  it("writes exact headers and bodies including empty text", async () => {
+    const pipe = new PassThrough();
+    const done = collect(pipe);
+    await writeFrame(pipe, "cite", 1, "style", body("l1", Buffer.from([255])));
+    await writeFrame(pipe, "cite", 2, "render", body("json", Buffer.from("{}")));
+    await writeFrame(pipe, "cite", 2, "out", body("l1", Buffer.alloc(0)));
+    await writeFrame(pipe, "cite", 2, "end-memory");
+    pipe.end();
+    expect(await done).toEqual([
+      { id: 1, op: "style", body: "ÿ" }, { id: 2, op: "render", body: "{}" },
+      { id: 2, op: "out", body: "" }, { id: 2, op: "end-memory" },
+    ]);
+  });
+
+  it("rejects unsupported combinations before writing, and checks encoder lengths and chunks", async () => {
+    const pipe = new PassThrough();
+    const data = vi.fn();
+    pipe.on("data", data);
+    const small = body("l1", Buffer.of(65));
+    await expect(writeFrame(pipe, "cite", 0, "out", small)).rejects.toThrow();
+    await expect(writeFrame(pipe, "cite", 1, "prepared", small)).rejects.toThrow();
+    await expect(writeFrame(pipe, "cite", 1, "out", { ...small, length: 16777217 })).rejects.toThrow();
+    expect(data).not.toHaveBeenCalled();
+    for (const length of [0, 2]) await expect(writeFrame(pipe, "cite", 1, "out", { ...small, length })).rejects.toThrow();
+    await expect(writeFrame(pipe, "cite", 1, "out", body("l1", Buffer.alloc(65537)))).rejects.toThrow();
+    pipe.destroy();
+  });
+
+  it("waits for both drain and callback before advancing and cancels on close", async () => {
+    const callbacks: Array<(error?: Error) => void> = [];
+    const pipe = Object.assign(new EventEmitter(), {
+      write: (_: unknown, cb: (error?: Error) => void) => { callbacks.push(cb); return false; },
+    });
+    const chunks = vi.fn(function* () { yield Buffer.of(65); yield Buffer.of(66); });
+    const done = writeFrame(pipe as unknown as NodeJS.WritableStream, "cite", 1, "style", { encoding: "l1", length: 2, chunks });
+    callbacks[0]!();
+    await tick();
+    expect(chunks).not.toHaveBeenCalled();
+    pipe.emit("drain");
+    await tick();
+    pipe.emit("drain");
+    await tick();
+    expect(callbacks).toHaveLength(2);
+    callbacks[1]!();
+    await tick();
+    expect(callbacks).toHaveLength(3);
+    pipe.emit("close");
+    await expect(done).rejects.toThrow();
+    expect(pipe.listenerCount("drain")).toBe(0);
+    callbacks[2]!();
+  });
+
+  it("absorbs callback plus stream errors and drops exception contents", async () => {
+    const pipe = Object.assign(new EventEmitter(), {
+      write: (_: unknown, cb: (error?: Error) => void) => {
+        queueMicrotask(() => { cb(new Error("private")); pipe.emit("error", new Error("private")); });
+        return false;
+      },
+    });
+    const done = writeFrame(pipe as unknown as NodeJS.WritableStream, "cite", 0, "hello");
+    await expect(done).rejects.not.toThrow(/private/);
+    const read = new PassThrough();
+    const receiving = collect(read);
+    read.destroy(new Error("private"));
+    await expect(receiving).rejects.not.toThrow(/private/);
+  });
+});
