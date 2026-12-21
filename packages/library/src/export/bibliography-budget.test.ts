@@ -1,7 +1,8 @@
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { toCslItem, type CslItem } from "@ao/core";
+import { CslBundleMissingError, toCslItem, type CslItem } from "@ao/core";
+import * as styles from "../citation/custom-styles.js";
 import { addCustomStyle, bundleAvailable, CustomStyleError } from "../citation/custom-styles.js";
 import { helperUsage, reserveHelperBytes, type HelperBudget } from "../citation/sandbox-input.js";
 import type { SandboxRequest } from "../citation/sandbox.js";
@@ -139,6 +140,15 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
     }
     body = "ok";
     expect((await exportBibliography(kit.repo, p.id, selection, id, "text")).content).toBe("ok\n");
+  });
+
+  it("checking whether a style is bundled never masks the existing participant refusal", async () => {
+    const p = await makeProject(kit);
+    const a = await addSource(kit, p, { title: "A" });
+    a.source.participantIds = ["participant"];
+    vi.spyOn(kit.repo, "getSource").mockResolvedValue(a);
+    vi.spyOn(styles, "bundledCslLoader").mockImplementation(() => { throw new CslBundleMissingError(); });
+    await expect(citeSources(kit.repo, p.id, [{ sourceId: a.source.id }], "apa", "text")).rejects.toMatchObject({ reason: "no-list" });
   });
 
   it("does not charge a bundled style, its imported alias or an all-withheld result", async () => {
