@@ -18,8 +18,10 @@ parentPort.on("message", ({ id, type, items }) => {
       return send({ id: id - 1, op: "out", out: "private" });
     case "wrong":
       return send({ id, op: "prepared" });
+    case "limit":
+      return send({ id, op: "out", out: "中".repeat(18 * 1024 * 1024) });
     case "large":
-      return send({ id, op: "out", out: "中".repeat(16 * 1024 * 1024 + 1) });
+      return send({ id, op: "out", out: "中".repeat(18 * 1024 * 1024 + 1) });
     case "blocked":
       return send({ id, op: "out", out: "z".repeat(8 * 1024 * 1024) });
     case "exit":

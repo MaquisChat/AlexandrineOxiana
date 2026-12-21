@@ -188,6 +188,17 @@ describe("citation helper host", () => {
     expect(await h.next()).toEqual({ id: 5, op: "end-host" });
   });
 
+  it("returns all 36 MiB of a wide reply at the limit", async () => {
+    const h = launch();
+    await h.prepare("limit");
+    await h.send(3, "render", render);
+    const reply = await h.next();
+    expect(reply?.op).toBe("out");
+    expect(reply?.id).toBe(3);
+    expect(reply?.body?.length).toBe(18 * 1024 * 1024);
+    expect(/[^中]/u.test(reply!.body!)).toBe(false);
+  });
+
   it.each([
     ["missing", "end-host"], ["extra", "end-host"], ["stale", "end-host"],
     ["wrong", "end-host"], ["large", "end-host"], ["noisy", "refused"],
@@ -196,7 +207,9 @@ describe("citation helper host", () => {
     const h = launch();
     await h.prepare(style);
     await h.send(3, "render", render);
-    expect(await h.next()).toEqual({ id: 3, op });
+    const reply = await h.next();
+    expect(reply?.body?.length).toBeUndefined(); // Avoid printing an oversized reply on failure.
+    expect(reply).toEqual({ id: 3, op });
     if (op !== "refused") expect(await h.next()).toBeUndefined();
   });
 
