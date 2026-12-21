@@ -195,3 +195,22 @@ export async function writeFrame(stream, kind, id, op, body) {
     stream.off("finish", stop);
   }
 }
+
+// Check the result inside the worker before cloning it, and in the host again
+// before offering it to the pipe. A split in a surrogate pair is lossless here.
+export function outputBody(text) {
+  if (typeof text !== "string" || text.length > OUTPUT_LIMIT) throw new Error();
+  const wide = /[^\x00-\xff]/u.test(text);
+  const length = text.length * (wide ? 2 : 1);
+  if (length > OUTPUT_LIMIT) throw new Error();
+  return {
+    encoding: wide ? "u16" : "l1",
+    length,
+    *chunks() {
+      const step = wide ? 32768 : 65536;
+      for (let i = 0; i < text.length; i += step) {
+        yield Buffer.from(text.slice(i, i + step), wide ? "utf16le" : "latin1");
+      }
+    },
+  };
+}

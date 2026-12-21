@@ -1,16 +1,8 @@
-// The sandbox worker for one imported citation style (R88 I3, R89): kept warm by the parent's pool
-// and reused for that style's renders. It runs in a worker_threads Worker with a heap cap (256 MB, or
-// the process-wide memory setting where one is given: 512 MB per worker in the desktop app; sandbox.ts); the
-// parent terminates it on a timeout, an error or after it has been idle, so a style that loops or
-// allocates without end cannot block or exhaust the library process. Plain JavaScript (no build
-// step): it needs only citeproc.
-//
-// Messages, one at a time:
-//   { type: "prepare", lang, locales }  builds the engine for `lang` (kept, one per language)
-//   { type: "render", kind, lang, format, items, cites }
-// Each render starts from fresh engine state (item registry and citation state emptied), like
-// @ao/core's render.ts. Inputs are already cleaned by @ao/core (citationLang,
-// citeprocCitationItems); output is joined the way @ao/core's joinBibliography does.
+// One capped worker inside the citation helper. The service owns the lifetime
+// of the entire helper process. Keep engine and item state per language and
+// fully reset the registry and citation state on every render (R88, R89).
+import { outputBody } from "../helper-frames.mjs";
+import { validatePrepare, validateRender } from "./sandbox-schema.mjs";
 import { createRequire } from "node:module";
 import { parentPort, workerData } from "node:worker_threads";
 
@@ -21,7 +13,8 @@ const engines = new Map(); // lang -> { engine, items }
 function prepare(lang, locales) {
   if (engines.has(lang)) return;
   const items = new Map();
-  const locale = (l) => locales[l] ?? locales[lang] ?? locales["en-US"] ?? false;
+  const xml = (key) => Object.hasOwn(locales, key) ? locales[key] : undefined;
+  const locale = (l) => xml(l) ?? xml(lang) ?? xml("en-US") ?? false;
   const engine = new CSL.Engine({ retrieveLocale: locale, retrieveItem: (id) => items.get(id) }, styleXml, lang, true);
   engines.set(lang, { engine, items });
 }
@@ -47,15 +40,38 @@ function render(req) {
   return bibliography();
 }
 
-parentPort.on("message", (msg) => {
+// The host handled request 1 (style). Preserve the id from the actual
+// request all the way back, including when the processor refuses a style.
+let last = 1;
+parentPort.on("message", ({ id, type, ...data }) => {
+  const invalid = () => parentPort.postMessage({ id, op: "end-host" });
+  if (id !== last + 1 || id > 0xffffffff) return invalid();
+  last = id;
   try {
-    if (msg.type === "prepare") {
-      prepare(msg.lang, msg.locales);
-      parentPort.postMessage({ ok: true });
-    } else {
-      parentPort.postMessage({ ok: true, out: String(render(msg)) });
-    }
-  } catch (e) {
-    parentPort.postMessage({ ok: false, error: String(e?.message ?? e).slice(0, 300) });
+    if (type === "prepare") validatePrepare(data);
+    else if (type === "render") validateRender(data);
+    else return invalid();
+    if (engines.has(data.lang) !== (type === "render")) return invalid();
+  } catch {
+    return invalid();
   }
+
+  let out;
+  try {
+    if (type === "prepare") prepare(data.lang, data.locales);
+    else out = render(data);
+  } catch {
+    parentPort.postMessage({ id, op: "refused" });
+    return;
+  }
+  if (type === "prepare") {
+    parentPort.postMessage({ id, op: "prepared" });
+    return;
+  }
+  try {
+    outputBody(out);
+  } catch {
+    return invalid();
+  }
+  parentPort.postMessage({ id, op: "out", out });
 });

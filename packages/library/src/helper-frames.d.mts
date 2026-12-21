@@ -23,3 +23,5 @@ export function readFrames(
 
 /** The caller serializes frames and must retire the stream on rejection. */
 export function writeFrame(stream: NodeJS.WritableStream, kind: "cite", id: number, op: string, body?: Body): Promise<void>;
+
+export function outputBody(text: string): Body;
