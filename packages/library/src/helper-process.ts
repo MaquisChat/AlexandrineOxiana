@@ -155,6 +155,19 @@ function supervise(child: ChildProcess, pid: number): Helper {
   let hello = false;
   let prepared = false;
   let id = 0;
+  let headerId = 0;
+  let expected: "hello" | Request | "terminal" = "hello";
+  let inputClosed = false;
+
+  function unavailable() {
+    return gone || inputClosed || !!failure || expected === "terminal";
+  }
+
+  // An exit or early stdin close can cancel a callback after the host has
+  // received all the bytes. In that case stdout still decides the outcome.
+  function draining() {
+    return expected === "terminal" || (pending?.offered && (gone || inputClosed));
+  }
 
   function references(method: "ref" | "unref") {
     child[method]();
@@ -203,9 +216,9 @@ function supervise(child: ChildProcess, pid: number): Helper {
 
   function dispatch() {
     const call = pending;
-    if (!call || call.dispatched || !spawned || !launched || !hello || gone || failure) return;
+    if (!call || call.dispatched || !spawned || !launched || !hello || unavailable()) return;
     function check() {
-      if (gone || failure || stopped || call?.shouldSend?.() === false) throw new HelperError();
+      if (unavailable() || stopped || call?.shouldSend?.() === false) throw new HelperError();
     }
     try {
       if (process.env.NODE_ENV === "test" && helperSeams.beforeSend?.(call.op, pid) === false) return;
@@ -232,7 +245,7 @@ function supervise(child: ChildProcess, pid: number): Helper {
         finish();
       }, () => {
         writing = false;
-        fail();
+        if (!draining()) fail();
         deliver();
         finish();
       });
@@ -242,19 +255,26 @@ function supervise(child: ChildProcess, pid: number): Helper {
     }
   }
 
+  function beginHeader() {
+    // Never let a later request claim a header already in the pipe. Between
+    // calls or before the last chunk only a terminal event can be valid.
+    headerId = id;
+    if (!hello) expected = "hello";
+    else expected = pending?.offered && !pending.response ? pending.op : "terminal";
+  }
+
   function accept(replyId: number, op: string, bytes: number, encoding: string): boolean {
-    if (failure || replyId !== id) return false;
+    if (failure || replyId !== headerId) return false;
     if (op.startsWith("end-")) return true; // codec has already checked the four allowed names
-    if (!hello) return op === "hello";
-    // A peer can respond before the last write callback, but not before the last chunk.
-    if (!pending?.offered || pending.response) return false;
-    switch (pending.op) {
+    switch (expected) {
+      case "hello": return op === "hello";
+      case "terminal": return false;
       case "style": return op === "ready";
       case "prepare": return op === "prepared" || op === "refused";
       case "render":
         if (op !== "out") return op === "refused";
         // The codec has checked the limit and encoding, but hasn't allocated the body yet.
-        pending.reserveReply?.(bytes, encoding === "u16" ? bytes / 2 : bytes);
+        pending!.reserveReply?.(bytes, encoding === "u16" ? bytes / 2 : bytes);
         return true;
     }
   }
@@ -288,11 +308,19 @@ function supervise(child: ChildProcess, pid: number): Helper {
     finish();
   });
   for (const pipe of pipes) {
-    pipe.on("error", fail);
+    pipe.on("error", () => {
+      if (pipe !== input || !draining()) fail();
+    });
     pipe.once("close", () => {
       pipes.delete(pipe);
       if (pipe === status && !launched) fail();
-      if (pipe === input && !gone) fail();
+      if (pipe === input && !gone && !failure) {
+        inputClosed = true;
+        if (draining()) {
+          references("ref");
+          signal();
+        } else fail();
+      }
       finish();
     });
   }
@@ -312,7 +340,7 @@ function supervise(child: ChildProcess, pid: number): Helper {
         dispatch();
       });
     }
-    void readFrames(output, "cite", accept, receive).then(() => {
+    void readFrames(output, "cite", accept, receive, beginHeader).then(() => {
       readDone = true;
       if (!gone || launched) fail();
       finish();
@@ -325,9 +353,9 @@ function supervise(child: ChildProcess, pid: number): Helper {
 
   return {
     pid, exited,
-    get dead() { return gone || !!failure; },
+    get dead() { return unavailable(); },
     request(op, body, shouldSend, reserveReply) {
-      if (gone || failure || stopped) return Promise.reject(failure ?? new HelperError());
+      if (unavailable() || stopped) return Promise.reject(failure ?? new HelperError());
       if (pending || id === 0xffffffff || (op === "style") !== (id === 0) || (op === "render" && !prepared)) {
         fail();
         return Promise.reject(new HelperError());
@@ -341,7 +369,7 @@ function supervise(child: ChildProcess, pid: number): Helper {
     kill: fail,
     ref: () => references("ref"),
     unref: () => {
-      if (hello && launched && !pending && !failure && !gone) references("unref");
+      if (hello && launched && !pending && !unavailable()) references("unref");
     },
   };
 }

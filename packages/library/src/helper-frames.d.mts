@@ -13,12 +13,13 @@ export interface Body {
   chunks(): Iterable<Uint8Array>;
 }
 
-/** Checks wire constraints before accept, and calls accept before any body allocation. */
+/** Notify on the first byte. Check wire constraints before accept, and call accept before any body allocation. */
 export function readFrames(
   stream: NodeJS.ReadableStream,
   kind: "cite",
   accept: (id: number, op: string, n: number, encoding: Body["encoding"] | "none") => boolean,
   onFrame: (frame: Frame) => void,
+  onHeaderStart?: () => void,
 ): Promise<void>;
 
 /** The caller serializes frames and must retire the stream on rejection. */
