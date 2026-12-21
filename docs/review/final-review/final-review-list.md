@@ -1380,6 +1380,8 @@ Found 21 December 2026 UTC during FR-928 review (R1115). Start ten bibliography 
 
 R1121 development update on `76952317`. One save turn protects the name, private publication and audit. An in-process queue protects shared destinations. File names now use the spelling Node writes, even when a project name ends in a clipped emoji. FR-036 can still prevent a second save from fitting on disk.
 
+R1122 development update on `efb2266e`. Bibliography exports retry a temporary filename that is too long with a shorter stem, preserving the date and collision number. A changed folder stops the save. Eleven long names and their copies retained the right content and audit records. FR-036 stays open for other operations.
+
 ### FR-964 — A direct citation request can reuse earlier locale text
 
 Found 21 December 2026 UTC during FR-928 review (R1115). Keep the same style XML and language, then change a supplied locale term from “one” to “two” through the exported sandbox API. A warm render returned “One” again. A fresh render returned “Two”. Both versions behaved alike. The app normally supplies fixed bundled locales.
