@@ -1,12 +1,13 @@
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CslBundleMissingError, toCslItem, type CslItem } from "@ao/core";
+import { CslBundleMissingError, UnknownStyleError, toCslItem, type CslItem } from "@ao/core";
 import * as styles from "../citation/custom-styles.js";
 import { addCustomStyle, bundleAvailable, CustomStyleError } from "../citation/custom-styles.js";
 import { helperUsage, reserveHelperBytes, type HelperBudget } from "../citation/sandbox-input.js";
 import type { SandboxRequest } from "../citation/sandbox.js";
 import * as atomic from "../fs/atomic.js";
+import { PolicyDeniedError } from "../repo/errors.js";
 import * as repo from "../repo/repo.js";
 import { citeSources, exportBibliography } from "./bibliography.js";
 import { addSource, auditEvents, DEID_GOV, makeKit, makeProject, PSEUDO_GOV, type Kit } from "./test-kit.js";
@@ -63,6 +64,132 @@ afterEach(async () => {
 });
 
 describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
+  it("charges the original request before selection and the first read, even for a tag or collection scan", async () => {
+    const p = await makeProject(kit);
+    const tag = await kit.repo.createTag(p.id, "target");
+    const collection = await kit.repo.createCollection(p.id, "target");
+    const a = await addSource(kit, p, { title: "A", tagIds: [tag.id], collectionIds: [collection.id] });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    const opts = { requestBytes: 2 * MiB };
+    const seen: number[] = [];
+    const get = kit.repo.getSource.bind(kit.repo);
+    vi.spyOn(kit.repo, "getSource").mockImplementation((...args) => {
+      seen.push(helperUsage());
+      return get(...args);
+    });
+    const cite = citeSources(kit.repo, p.id, [{ sourceId: a.source.id }], id, "text", opts);
+    seen.push(helperUsage());
+    await cite;
+    for (const selection of [{ sourceIds: [a.source.id] }, { tagId: tag.id }, { collectionId: collection.id }]) {
+      const bib = exportBibliography(kit.repo, p.id, selection, id, "text", undefined, opts);
+      seen.push(helperUsage());
+      await bib;
+    }
+    expect(Math.min(...seen)).toBeGreaterThanOrEqual(opts.requestBytes);
+  });
+
+  it("keeps a padded family name charged when CSL retains only its trimmed slice", async () => {
+    const p = await makeProject(kit);
+    const a = await addSource(kit, p, { title: "A" });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    const family = " ".repeat(128 * 1024) + "An invented surname";
+    a.source.creators = [{ family, role: "author" }];
+    vi.spyOn(kit.repo, "getSource").mockResolvedValue(a);
+    await exportBibliography(kit.repo, p.id, { sourceIds: [a.source.id] }, id, "text");
+    expect(items[0]?.author).toEqual([{ family: family.trim() }]);
+    expect(atRender).toBeGreaterThanOrEqual(family.length * 2);
+  });
+
+  describe.each(["cite", "bibliography"])("%s under pressure", (op) => {
+    const run = (pid: string, sourceIds: string[], style: string) => op === "cite"
+      ? citeSources(kit.repo, pid, sourceIds.map((sourceId) => ({ sourceId })), style, "text")
+      : exportBibliography(kit.repo, pid, { sourceIds }, style, "text");
+
+    it.each(["no-list", "no-code"])("preserves a later %s ahead of missing styles and render pressure", async (reason) => {
+      const encrypted = reason === "no-code";
+      const p = await makeProject(kit, encrypted ? PSEUDO_GOV : undefined, encrypted);
+      const a = await addSource(kit, p, { title: "A" });
+      const b = await addSource(kit, p, { title: "B", identifiable: encrypted });
+      const id = await addCustomStyle(kit.repo, p.id, xml);
+      b.source.participantIds = ["participant"];
+      b.source.creators = [{ family: "Uncoded", role: "author" }];
+      vi.spyOn(kit.repo, "getSource").mockImplementation(async (_, sid) => sid === a.source.id ? a : b);
+      const ids = [a.source.id, a.source.id, b.source.id];
+      const auth = vi.spyOn(repo, "authorizeProcessing");
+      for (const style of [id, "missing-style"]) {
+        await expect(run(p.id, ids, style)).rejects.toMatchObject({ reason });
+        const release = reserveHelperBytes(384 * MiB);
+        try {
+          await expect(run(p.id, ids, style)).rejects.toMatchObject({ reason });
+          expect(helperUsage()).toBe(384 * MiB);
+        } finally {
+          release();
+        }
+      }
+      expect(auth).toHaveBeenCalledTimes(8);
+      expect(ids).toEqual([a.source.id, a.source.id, b.source.id]);
+      expect(atRender).toBe(0);
+      expect(atAudit).toBe(0);
+      expect(await readdir(join(kit.lib.root, "Exports"))).toEqual([]);
+    });
+
+    it("audits a later denial once even after a participant error and a failed reservation", async () => {
+      const p = await makeProject(kit);
+      const a = await addSource(kit, p, { title: "A" });
+      const b = await addSource(kit, p, { title: "B" });
+      const id = await addCustomStyle(kit.repo, p.id, xml);
+      a.source.participantIds = ["participant"];
+      vi.spyOn(kit.repo, "getSource").mockImplementation(async (_, sid) => {
+        if (sid === a.source.id) return a;
+        await writeFile(join(kit.lib.root, p.folder, "governance.yaml"), "identifiability: [not, a, mapping]\n");
+        return b;
+      });
+      const release = reserveHelperBytes(384 * MiB);
+      try {
+        await expect(run(p.id, [a.source.id, b.source.id], id)).rejects.toBeInstanceOf(PolicyDeniedError);
+      } finally {
+        release();
+      }
+      const events = (await auditEvents(kit, p)).filter((e) => e.action.startsWith("export"));
+      expect(events).toMatchObject([{ action: "export", entity: { id: b.source.id }, decision: { result: "deny" } }]);
+      expect(await readdir(join(kit.lib.root, "Exports"))).toEqual([]);
+    });
+
+    it("preserves a participant error from an admitted source if the next record cannot fit", async () => {
+      const p = await makeProject(kit);
+      const a = await addSource(kit, p, { title: "A" });
+      const b = await addSource(kit, p, { title: "B" });
+      const id = await addCustomStyle(kit.repo, p.id, xml);
+      a.source.participantIds = ["participant"];
+      b.source.publisher = "文".repeat(MiB);
+      vi.spyOn(kit.repo, "getSource").mockImplementation(async (_, sid) => sid === a.source.id ? a : b);
+      const release = reserveHelperBytes(383 * MiB);
+      try {
+        await expect(run(p.id, [a.source.id, b.source.id], id)).rejects.toMatchObject({ reason: "no-list" });
+        expect(helperUsage()).toBe(383 * MiB);
+      } finally {
+        release();
+      }
+    });
+
+    it("still refuses an otherwise permitted import or unknown style without rendering or auditing", async () => {
+      const p = await makeProject(kit);
+      const a = await addSource(kit, p, { title: "A" });
+      const id = await addCustomStyle(kit.repo, p.id, xml);
+      const release = reserveHelperBytes(384 * MiB);
+      try {
+        await expect(run(p.id, [a.source.id], id)).rejects.toThrow(slow);
+        await expect(run(p.id, [a.source.id], "missing-style")).rejects.toBeInstanceOf(UnknownStyleError);
+        expect(helperUsage()).toBe(384 * MiB);
+      } finally {
+        release();
+      }
+      expect(atRender).toBe(0);
+      expect((await auditEvents(kit, p)).filter((e) => e.action.startsWith("export"))).toEqual([]);
+      expect(await readdir(join(kit.lib.root, "Exports"))).toEqual([]);
+    });
+  });
+
   it("charges the first source before loading the second, the file before writing and the result through audit", async () => {
     const p = await makeProject(kit);
     const a = await addSource(kit, p, { title: "A" });
@@ -184,7 +311,14 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
     try {
       const cite = (style: string, sourceId: string) => citeSources(kit.repo, p.id, [{ sourceId }], style, "text");
       expect(await cite(id, a.source.id)).toBe(await cite("apa", a.source.id));
+      const bib = (style: string, sourceIds: string[]) => exportBibliography(kit.repo, p.id, { sourceIds }, style, "text");
+      expect((await bib(id, [a.source.id])).content).toBe((await bib("apa", [a.source.id])).content);
+      const loader = vi.spyOn(styles, "libraryCslLoader");
       expect(await cite("absent", b.source.id)).toBe("[1 source withheld by project policy]");
+      expect(await citeSources(kit.repo, p.id, [], "absent", "text")).toBe("");
+      expect((await bib("absent", [b.source.id])).withheld).toBe(1);
+      expect((await bib("absent", [])).withheld).toBe(0);
+      expect(loader).not.toHaveBeenCalled();
     } finally {
       release();
     }
