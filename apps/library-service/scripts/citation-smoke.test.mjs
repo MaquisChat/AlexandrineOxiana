@@ -1,12 +1,58 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { instrument } from "./citation-smoke.mjs";
 
 const smoke = join(import.meta.dirname, "smoke.mjs");
 
 describe("packaged citation helper", () => {
+  it("checks both the host and worker under Node permissions and catches missing restrictions", () => {
+    const app = realpathSync(mkdtempSync(join(tmpdir(), "smoke 中 ")));
+    const workers = join(app, "workers");
+    try {
+      mkdirSync(workers);
+      mkdirSync(join(app, "node_modules", "citeproc"), { recursive: true });
+      writeFileSync(join(app, "package.json"), "{}");
+      writeFileSync(join(app, "node_modules", "citeproc", "index.js"), "");
+      const host = join(workers, "helper-host.mjs");
+      const worker = join(workers, "citation-sandbox-worker.mjs");
+      const heap = join(workers, "heap.txt");
+      writeFileSync(heap, "512");
+      writeFileSync(host, `
+        import { readFileSync } from "node:fs";
+        import { Worker } from "node:worker_threads";
+        new Worker(process.argv[3], {
+          workerData: { citeprocFrom: process.argv[5] },
+          resourceLimits: { maxOldGenerationSizeMb: Number(readFileSync("heap.txt", "utf8")) },
+        });
+      `);
+      writeFileSync(worker, 'console.log("probe finished")');
+      const restore = instrument(app, process.pid);
+      const run = (extra = []) => spawnSync(process.execPath, [
+        "--permission", "--allow-fs-read=" + app, "--allow-worker", "--disable-warning=SecurityWarning",
+        "--disallow-code-generation-from-strings", ...extra,
+        host, "cite", worker, "512", join(app, "package.json"),
+      ], {
+        cwd: workers,
+        env: { LANG: "C.UTF-8", TZ: "UTC", AO_HELPER_PARENT: String(process.pid), NODE_V8_COVERAGE: undefined },
+        encoding: "utf8",
+      });
+      const good = run();
+      expect(good.status, good.stderr).toBe(0);
+      expect(good.stdout.trim()).toBe("probe finished");
+      expect(run(["--allow-fs-write=" + app]).status).toBe(1);
+      // A worker with the wrong limit, even though the host arguments are correct.
+      writeFileSync(heap, "128");
+      expect(run().status).toBe(1);
+      restore();
+      expect(run().status).toBe(0);
+    } finally {
+      rmSync(app, { recursive: true, force: true });
+    }
+  });
+
   it("checks the supplied artifact for the host without rebuilding or substituting a checkout build", () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "staged 中 ")));
     try {
