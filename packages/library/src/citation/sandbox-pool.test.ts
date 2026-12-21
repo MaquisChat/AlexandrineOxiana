@@ -17,6 +17,7 @@ const host = vi.hoisted(() => ({
   stopped: false,
   onStart: vi.fn<(heap: number) => void>(),
   onSend: vi.fn<(op: Op, pid: number, allowed: () => boolean) => Reply | Promise<Reply> | void>(),
+  reserve: vi.fn<(consumer?: HelperBudget) => void>(),
   activate: vi.fn<() => void>(),
   transfer: vi.fn<(other: HelperBudget, units: number) => void>(),
   release: vi.fn<(key: string) => void>(),
@@ -35,12 +36,15 @@ vi.mock("../helper-process.js", () => ({
   helpersStopped: () => host.stopped,
 }));
 vi.mock("./sandbox-input.js", () => ({
-  reserveInput: ({ styleXml, lang }: SandboxRequest) => ({
-    styleXml, lang, style: {}, prepare: {}, render: {},
-    activate: host.activate,
-    transferReply: host.transfer,
-    release: () => host.release(styleXml),
-  }),
+  reserveInput: ({ styleXml, lang }: SandboxRequest, consumer?: HelperBudget) => {
+    host.reserve(consumer);
+    return {
+      styleXml, lang, style: {}, prepare: {}, render: {},
+      activate: host.activate,
+      transferReply: host.transfer,
+      release: () => host.release(styleXml),
+    };
+  },
 }));
 
 const children: Child[] = [];
@@ -296,9 +300,22 @@ it("moves the result charge to the consumer before releasing the input", async (
   const request: SandboxRequest = { styleXml: "A", lang: "fr", locales: {}, format: "text", kind: "bibliography", items: [] };
   host.onSend.mockImplementation((op) => op === "render" ? { op: "out", body: "notes 😀" } : undefined);
   await expect(renderForConsumer(request, consumer)).resolves.toBe("notes 😀");
+  expect(host.reserve).toHaveBeenCalledExactlyOnceWith(consumer);
   expect(host.transfer).toHaveBeenCalledExactlyOnceWith(consumer, 8);
   expect(host.transfer.mock.invocationCallOrder[0]).toBeLessThan(host.release.mock.invocationCallOrder[0]!);
   host.onSend.mockImplementation((op) => op === "render" ? { op: "refused" } : undefined);
   await expect(renderForConsumer(request, consumer)).rejects.toMatchObject({ reason: "error" });
   expect(host.transfer).toHaveBeenCalledTimes(1);
+});
+
+it("checks the configured idle cutoff on acquisition even if the timer has not run", async () => {
+  configureSandbox({ idleMs: 50 });
+  const now = vi.spyOn(performance, "now").mockReturnValue(10);
+  try {
+    expect(await run()).toBe("1");
+    now.mockReturnValue(60);
+    expect(await run()).toBe("2");
+  } finally {
+    now.mockRestore();
+  }
 });

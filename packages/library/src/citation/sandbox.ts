@@ -72,6 +72,7 @@ interface Slot {
   retiring: boolean;
   expires: number;
   idle?: NodeJS.Timeout;
+  idleUntil?: number;
   retained?: ReservedInput;
 }
 
@@ -122,7 +123,7 @@ class SandboxPool {
       try {
         const heap = Math.max(SANDBOX_MIN_HEAP_MB, opts.maxHeapMb ?? this.config.maxHeapMb);
         const timeoutMs = opts.timeoutMs;
-        input = reserveInput(req);
+        input = reserveInput(req, consumer);
         const key = `${keyOf(input.styleXml)}|${heap}`;
         const langKey = keyOf(input.lang);
         if (this.closing || helpersStopped()) throw stopped();
@@ -144,7 +145,7 @@ class SandboxPool {
       const limit = this.config.maxWorkers;
       let retiring = 0;
       for (const slot of this.slots) {
-        if (!slot.call && (slot.helper?.dead || performance.now() >= slot.expires || this.slots.size - retiring > limit)) this.retire(slot);
+        if (!slot.call && (slot.helper?.dead || performance.now() >= (slot.idleUntil ?? slot.expires) || this.slots.size - retiring > limit)) this.retire(slot);
         if (slot.retiring) retiring++;
       }
       const cold = new Set<string>();
@@ -157,7 +158,7 @@ class SandboxPool {
             i++;
             continue;
           }
-          if (match.helper?.dead || performance.now() >= match.expires) {
+          if (match.helper?.dead || performance.now() >= (match.idleUntil ?? match.expires)) {
             this.retire(match);
             retiring++;
             i++;
@@ -257,7 +258,9 @@ class SandboxPool {
   }
 
   private idle(slot: Slot): void {
-    const left = Math.min(this.config.idleMs, slot.expires - performance.now());
+    const now = performance.now();
+    slot.idleUntil = Math.min(now + this.config.idleMs, slot.expires);
+    const left = slot.idleUntil - now;
     if (left <= 0 || slot.helper!.dead) {
       this.retire(slot);
     } else {
