@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { deviceDeps, isClosed, LibraryClosedError } from "@ao/library";
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 import * as engine from "../../../packages/library/src/export/bibliography.js";
+import * as copies from "../../../packages/library/src/old-copies.js";
 import { auditEvents, makeKit, makeProject, OPEN_GOV, type Kit } from "../../../packages/library/src/export/test-kit.js";
 import { createService, type LibraryService, type ServiceOptions } from "./server.js";
 
@@ -180,4 +181,48 @@ it("the move still waits for a connected export when the move client disconnects
   expect(await readdir(join(h.dest, "Exports"))).toHaveLength(1);
   expect((await repo.readAudit(h.project.id)).events.filter(e => e.action === "export.bibliography")).toHaveLength(1);
   expect((await repo.verifyAudit(h.project.id)).ok).toBe(true);
+});
+
+it("finishing an earlier rollback cannot allow writes during a second accepted move", async () => {
+  const reporting = gate(), finish = gate(), ended = gate(), accepted = gate(), resume = gate();
+  let attempts = 0;
+  const h = await heldExport({
+    afterMovePlan: async () => {
+      if (++attempts === 2) {
+        accepted.release();
+        await resume.promise;
+      }
+    },
+    beforeExecuteMove: async () => { throw new Error("Stop before copying"); },
+  });
+  h.release();
+  expect((await h.request).statusCode).toBe(200);
+  // The first move has restored the session. Delay reporting its failure
+  // until a second plan is accepted, then let the first run its finally.
+  const stale = copies.staleMoveCopyAt;
+  vi.spyOn(copies, "staleMoveCopyAt").mockImplementationOnce(async (...args) => {
+    reporting.release();
+    await finish.promise;
+    return stale(...args);
+  });
+  const { transcriptionList } = service.state;
+  const after = transcriptionList.afterMove.bind(transcriptionList);
+  vi.spyOn(transcriptionList, "afterMove").mockImplementationOnce(() => { after(); ended.release(); });
+  const first = h.move();
+  await Promise.race([reporting.promise, first.then(() => { throw new Error("First move ended early"); })]);
+  h.disconnectMove();
+  await expect(first).rejects.toMatchObject({ code: "LIGHT_ECONNRESET" });
+  const second = h.move();
+  try {
+    await Promise.race([accepted.promise, second.then(() => { throw new Error("Second move ended early"); })]);
+    finish.release();
+    await ended.promise;
+    expect.soft([409, 503]).toContain((await h.submit()).statusCode);
+    expect.soft(await h.events()).toHaveLength(1);
+  } finally {
+    finish.release();
+    resume.release();
+    await second;
+  }
+  expect((await h.submit()).statusCode).toBe(200);
 });
