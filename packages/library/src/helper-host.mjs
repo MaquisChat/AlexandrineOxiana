@@ -48,6 +48,11 @@ function end(op) {
 }
 const failed = () => end("end-host");
 
+function beginHeader() {
+  // A request begun while busy cannot become valid by delaying its newline.
+  if (closing || busy) throw new Error();
+}
+
 function accept(next, op, n) {
   if (closing || busy || next !== id + 1) return false;
   if (!worker) {
@@ -120,5 +125,5 @@ function request({ op, body }) {
   worker.postMessage({ id, type: op, ...data });
 }
 
-void readFrames(process.stdin, kind, accept, request).then(stop, failed);
+void readFrames(process.stdin, kind, accept, request, beginHeader).then(stop, failed);
 reply("hello");
