@@ -5630,3 +5630,13 @@ Two fresh reviewers then independently changed a shortcut to point at another ex
 The development push was verified at `efb2266e` on `wip/fr928-cite-join`. Full offline verification started alone at 5:44 PM US Central under `citation2`. [#607](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50928058936) queued behind #606. Leave FR-966 and FR-967 separate pending a scope decision. No held branch changed.
 
 Next ruling R1123. Next list number FR-968.
+
+## R1123 — Owner’s feature guide and citation check in progress (22 December 2026 UTC)
+
+The owner asked for a list of specified features and their implementation. Six independent readers used separate checkouts and no tests. The [feature guide](../review/feature-guide-2026-12-21.md) reconciles the original design, plans, decisions, Build 30 and later branches through R1122. It groups related options. The 193 entries include 99 built by Build 30, 19 previews, four in progress, 16 partial, 43 planned, seven proposed and five deferred. Treating these counts as a completion percentage would assign the same effort to a control and an entire mobile app. No roadmap, release or app wording changed.
+
+The coordinator read GitHub [#606](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50922080049/job/157193060893) using gh api for status and the GitHub connector when the log redirect failed. The smoke check, 16,387 unit cases, 636 Python cases, nine extension cases and 260 app cases passed. The unit run skipped 89. The 10,000-item import took 54,514 ms with peak RSS of 358 MB. The matching desktop job was recorded at R1122. GitHub #607 skipped the desktop job under its file filter.
+
+In the local solo check at `efb2266e`, 15,970 unit cases passed, 135 skipped and 381 failed. One additional failure over R1119 was `ENOTEMPTY` removing the temporary lookup cache directory in the R782 person case in `src/find/runner.test.ts`. No search code changed. Rerun alone after full verification before attributing a cause. The separate permissions check had the same 32 named failures as before.
+
+Next ruling R1124. Next list number FR-968.
