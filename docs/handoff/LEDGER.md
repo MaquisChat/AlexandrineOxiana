@@ -5640,3 +5640,23 @@ The coordinator read GitHub [#606](https://github.com/MaquisChat/AlexandrineOxia
 In the local solo check at `efb2266e`, 15,970 unit cases passed, 135 skipped and 381 failed. One additional failure over R1119 was `ENOTEMPTY` removing the temporary lookup cache directory in the R782 person case in `src/find/runner.test.ts`. No search code changed. Rerun alone after full verification before attributing a cause. The separate permissions check had the same 32 named failures as before.
 
 Next ruling R1124. Next list number FR-968.
+
+## R1124 — Citation checks finished locally and one WebKit failure returned on GitHub (22 December 2026 UTC)
+
+**Local verification.** The clean `efb2266e` checkout ran with the three test slots reserved and only loopback networking. R1123 has the early results. The workspace session ended after 100 browser cases. The coordinator preserved that partial output, confirmed the test processes had ended and the remote commit was unchanged, and repeated the entire browser stage followed by the Python stage. There was no change to the software or time limits. The completed runs cover all stages. The local suite remains red.
+
+The separate Find file passed all 350 cases alone. The R782 person case took 98 ms and the slowest case took 5.466 s. Track the one cleanup failure at FR-968 without assuming its cause.
+
+The browser run had 252 passes, 14 skips and eight failures. Both browsers received a refusal for a backup and lacked the allowed row for moving a library, as in R1119. Three Chromium tests waited for the reason dialog in capture, saved pages and whole-channel capture. The citation base lacks the FR-937 repair. On the previously verified combined checkout `c3101f51`, Chromium passed capture line 45 and whole-channel line 309 together in 49.6 seconds. Several things differ between the checkouts. Keep the owner’s hold on FR-956 and run #589.
+
+The Chromium scheduled check expected refusal and saw completion. The old test used the previous UTC date, which was still the current date in US Central. No change to expiry policy. Python had 628 passes and two missing fixture skips. Six speech cases could not set up the uncached tiny model offline. No external download attempted outside the network isolation.
+
+The existing FR-958 test fix at `12c32773` passed the complete scheduled-check scenario in 2.3 minutes under America/Chicago. Leave that fix on its own branch. FR-966 and FR-967 remain separate. Bibliography output may outlive an unsuccessful audit append, and direct clients with two writable repositories for one handle can reuse sequence numbers. They require a separate scope decision. Production readiness also requires the outstanding Mac checks and later combined capacity checks.
+
+**[GitHub #607, first attempt](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50928058936/job/157239261450).** The coordinator used gh api for jobs and artifact metadata. The redirected logs and report returned Forbidden with the CLI and were read via GitHub’s connector. Smoke passed. Unit tests had 16,397 passes and 89 skips. The 10,000-item import took 94,153 ms and 362 MB peak RSS. Python passed 636 and the browser extension passed nine. App tests passed 259, skipped 14 and failed one.
+
+WebKit waited 15 seconds for the Capture methods region in `e2e/whole-channel.spec.ts:131` while setting up the test at line 482. It never reached channel capture or removing a finished row. The attached service log in `playwright-app.json` showed successful library requests ending at 2,343 ms, followed by no requests until 17,395 ms. No Governance request. The report named a page snapshot that was absent from the archive. This matches FR-929 on #554. The failure precedes the controls involved in FR-937. No cause inferred from the missing requests. Only bibliography export and two related test files changed since #606.
+
+The exact WebKit test passed all three isolated repeats in 59.3 seconds. The coordinator requested one [repeat of the failed job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50928058936/job/157295277054) without changing code or limits. Investigate separately. A passing repeat alone cannot rule out a missed click for a researcher.
+
+Next ruling R1125. Next list number FR-969.
