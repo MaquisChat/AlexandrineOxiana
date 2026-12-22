@@ -5770,3 +5770,9 @@ The coordinator repeated `find-copies.spec.ts:753` and `capture.spec.ts:45` indi
 The stand-in client's default reoffer omits the supplied preparation callback. In the overlapping and ordinary controls that took this route, only job 1’s test callback ran. In a separate coordinator control that passed the test callbacks through every retry, both jobs finished once in all four orders. Both late-lock cases still failed the original count. The app registers its own reoffer in `apps/library-service/src/state.ts:2221,2251` and prepares transcription work in `transcriptions.ts:206`. The synthetic image job supplied a callback of its own. No actual recording or live service was used. These experiments demonstrate a possible difference between worker responses and retained results. They do not prove the original timing or a duplicate saved result. Record the distinction before any test redesign. No shipping or permanent test code changed in this investigation.
 
 Next ruling R1134. Next list number FR-971.
+
+## R1134 — Feature guide through the completed header checks (22 December 2026 UTC)
+
+The owner’s feature list now includes the header verification and the distinction between a retry and an extra saved file. The coordinator compared the complete HTML, CSV and Markdown lists again, including all 193 entries, checked the six status filters, search and three widths offline. The list groups related options. Its counts are 99 built by Build 30, 23 previews, 16 partial, 43 planned, seven proposed and five deferred. The previews span separate branches. The guide is no release claim or estimate of remaining effort.
+
+Next ruling R1135. Next list number FR-971.
