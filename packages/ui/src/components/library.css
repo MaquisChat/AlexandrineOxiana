@@ -201,7 +201,7 @@ button:disabled,
   grid-area: 1 / 1;
 }
 
-.ao-library__review > [inert] {
+.ao-library__review > [aria-hidden="true"] {
   visibility: hidden;
   /* In some fonts ten digits can exceed the width of the sample. */
   padding-inline-end: 0.25em;
