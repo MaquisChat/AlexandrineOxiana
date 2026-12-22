@@ -5686,3 +5686,11 @@ Removing the service session while its handle was still open also permitted a la
 **Planning only.** Three independent readers checked the caller, protocol and memory plan. Keep citation limits distinct from the 48 MiB HTML reply limit. The current packaged check assumes every helper is a citation. A complete one-shot reply must not become a timeout because a write callback is late. Copying citation memory arithmetic would reserve 288 MiB for two maximum replies and 100 MiB for ten full inputs, exceeding the 384 MiB trial before overhead. These are estimates. Measure actual retention during storage and later text extraction, mixed loads and waiting writes before changing capacity. No new page rejection or lowered concurrency approved.
 
 Next ruling R1127. Next list number FR-970.
+
+## R1127 — Feature guide includes the completed local checks and the move warning (22 December 2026 UTC)
+
+Updated the [feature guide](../review/feature-guide-2026-12-21.md) to distinguish the finished local citation run from a passing build, report the open WebKit failure and flag the disconnected browser save risk near the relevant features. The evidence now points to the records at `234f165e`. The totals at R1123 stand. Counting the development builds as one release would overstate what is available in Build 30.
+
+The coordinator compared all seven fields of every HTML entry with the CSV and all five row fields with the Markdown. Offline Chromium checks passed for all seven status filters, search by issue and ruling, the library section, clearing filters and document widths of 390, 820 and 1,280 pixels. Files for the owner are in the active workspace. Only the Markdown copy is in the repository.
+
+Next ruling R1128. Next list number FR-970.
