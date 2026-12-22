@@ -203,6 +203,8 @@ button:disabled,
 
 .ao-library__review > [inert] {
   visibility: hidden;
+  /* In some fonts ten digits can exceed the width of the sample. */
+  padding-inline-end: 0.25em;
 }
 
 .ao-library__review span {
