@@ -55,7 +55,8 @@ const captureHref = (projectId: string) => `${PATHS.capture}?project=${encodeURI
 export const reviewQueueHref = (projectId: string, sourceId?: string) =>
   `${REVIEW_QUEUE_PATH}?project=${encodeURIComponent(projectId)}${sourceId ? `&source=${encodeURIComponent(sourceId)}` : ""}`;
 
-const reviewQueueLabel = (total: number) => <>Review queue{total > 0 && <span> ({total} waiting)</span>}</>;
+const reviewQueueLabel = (total: number) =>
+  total > 0 ? <>Review queue <span>({total} waiting)</span></> : "Review queue";
 
 export interface LibraryProps {
   api: LibraryApi;
