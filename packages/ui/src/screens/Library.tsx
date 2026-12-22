@@ -1063,7 +1063,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             <span className="ao-library__review">
               {/* FR-929: keep the next link still through reads and refreshes. Allow ten digits
                   (the queue's array length) plus room for differences between digit widths. */}
-              <span aria-hidden="true" inert>{reviewQueueLabel(10_000_000_000)}</span>
+              <span aria-hidden="true">{reviewQueueLabel(10_000_000_000)}</span>
               {waiting?.projectId === project.id && (
                 <a href={reviewQueueHref(project.id)} onClick={(e) => follow(e, reviewQueueHref(project.id))}>
                   {reviewQueueLabel(waiting.total)}
