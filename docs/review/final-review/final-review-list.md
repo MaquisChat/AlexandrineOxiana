@@ -1242,6 +1242,8 @@ R1130. GitHub #608 and the local check found the same five dialog test failures.
 
 R1132. Both reviewers and the coordinator passed the unchanged dialog checks after the sizing sample stopped using the dialog attribute. The correction is on `wip/fr929-join` at `3e2db4a8`. Full verification and [GitHub #609](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50966364166) are pending.
 
+R1133. [GitHub #609](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50966364166) passed. The two new cases and both earlier WebKit scenarios passed locally and on GitHub. The demonstrated header shift is repaired on the development branch. The old reports have no pointer trace to confirm their historical cause.
+
 ### FR-930 — A capture started just as the library closes quietly resets "Check again"
 
 Reported 16 December 2026 UTC (found in the second look at the FR-917 repair). When a profile's Start is answered after the library has closed, the run is listed but its "Check again" schedule is not set, and the choice goes back to "never", with nothing said. This follows the coordinator's ruling: nothing is sent while the library is closed, as after a replacement. Saying why on screen needs new words, so it is the owner's decision, together with FR-926.
@@ -1419,3 +1421,7 @@ Local verification of `efb2266e` on 22 December 2026 UTC, R1124. The R782 person
 ### FR-969 — A disconnected browser capture can write only to the old library after a move
 
 Critical data risk, R1126, 22 December 2026 UTC. A real synthetic extension request disconnected while HTML cleanup was paused. The raw close in `apps/library-service/src/server.ts` removed its request count. The service could proceed with a move while `routes/capture.ts` was still awaiting `captureBrowserPage`. After verification but before the old handle closed, the save wrote the page, source record and derived text only in the old folder. The move reported completion. The new copy failed audit verification against the anchor. Removal of the original service session also allowed a save until the handle closed. After full close or move a temporary HTML file could still be staged before cleanup. A refused plan allowed the original save as expected. Reproduced with controlled timing at `efb2266e` and `c3101f51`. No evidence of a real owner incident. Full review required.
+
+### FR-970 — A lock and retry test can count a removed result as an extra completion
+
+Local full run, R1133, 22 December 2026 UTC. The rapid unlock, lock, unlock case in `packages/library/src/job-journal.test.ts:657` saw `[0,0,1]`. The file then passed 28/28 in isolation and on GitHub. A controlled lock after the temporary output write reproduced the count on `aed9c0be` and `3e2db4a8`. A worker had already replied before the first output was removed. Each job had one surviving output and one final done entry. The default test client can retry without the test’s finish callback. Supplying it on every retry yielded one finish per job and the same extra count. Keep checks of early cancellation, late rollback, retained files and logical finishes separate. Historical cause unproven. No job or test change yet.
