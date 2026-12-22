@@ -55,6 +55,8 @@ const captureHref = (projectId: string) => `${PATHS.capture}?project=${encodeURI
 export const reviewQueueHref = (projectId: string, sourceId?: string) =>
   `${REVIEW_QUEUE_PATH}?project=${encodeURIComponent(projectId)}${sourceId ? `&source=${encodeURIComponent(sourceId)}` : ""}`;
 
+const reviewQueueLabel = (total: number) => <>Review queue{total > 0 && <span> ({total} waiting)</span>}</>;
+
 export interface LibraryProps {
   api: LibraryApi;
   current: CurrentLibrary;
@@ -1056,10 +1058,17 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             </a>
           )}
           {/* What the ways in left for the researcher to decide (Task 67): after Import and Capture. */}
-          {project && !locked && waiting?.projectId === project.id && (
-            <a href={reviewQueueHref(project.id)} onClick={(e) => follow(e, reviewQueueHref(project.id))}>
-              {waiting.total > 0 ? `Review queue (${waiting.total} waiting)` : "Review queue"}
-            </a>
+          {project && !locked && (
+            <span className="ao-library__review">
+              {/* FR-929: keep the next link still through reads and refreshes. Allow ten digits
+                  (the queue's array length) plus room for differences between digit widths. */}
+              <span aria-hidden="true" inert>{reviewQueueLabel(10_000_000_000)}</span>
+              {waiting?.projectId === project.id && (
+                <a href={reviewQueueHref(project.id)} onClick={(e) => follow(e, reviewQueueHref(project.id))}>
+                  {reviewQueueLabel(waiting.total)}
+                </a>
+              )}
+            </span>
           )}
           {project && (
             <a href={governanceHref(project.id)} onClick={(e) => follow(e, governanceHref(project.id))}>
