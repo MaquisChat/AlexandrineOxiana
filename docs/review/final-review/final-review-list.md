@@ -1234,6 +1234,8 @@ Reported 16 December 2026 UTC (R1097). On CI #530 `e2e/capture.spec.ts:562` fail
 
 Seen again on [#607, attempt 1](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50928058936/job/157239261450) at `e2e/whole-channel.spec.ts:482` during setup at line 131 (R1124). No request for the rules page in the uploaded service log. WebKit passed the exact case three times alone on the same code. Cause open.
 
+R1125 reproduced missed navigation on two checkouts. A late review count moved the Governance link 109 pixels between pressing and releasing the mouse. WebKit sent the click to the links’ common parent, and no rules request followed. The uploaded CI report cannot identify the actual click target.
+
 ### FR-930 — A capture started just as the library closes quietly resets "Check again"
 
 Reported 16 December 2026 UTC (found in the second look at the FR-917 repair). When a profile's Start is answered after the library has closed, the run is listed but its "Check again" schedule is not set, and the choice goes back to "never", with nothing said. This follows the coordinator's ruling: nothing is sent while the library is closed, as after a replacement. Saying why on screen needs new words, so it is the owner's decision, together with FR-926.

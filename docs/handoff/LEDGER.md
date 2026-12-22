@@ -5660,3 +5660,13 @@ WebKit waited 15 seconds for the Capture methods region in `e2e/whole-channel.sp
 The exact WebKit test passed all three isolated repeats in 59.3 seconds. The coordinator requested one [repeat of the failed job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50928058936/job/157295277054) without changing code or limits. Investigate separately. A passing repeat alone cannot rule out a missed click for a researcher.
 
 Next ruling R1125. Next list number FR-969.
+
+## R1125 — A late review count can move the Governance link during a click (22 December 2026 UTC)
+
+**Evidence.** Two independent readers traced setup and navigation separately. The library heading and project selection can be ready before the review count. In `packages/ui/src/screens/Library.tsx`, the count inserts Review queue before Governance and records even when zero. A separate reader ran 45 WebKit clicks, including 35 with the read delayed by 5–100 ms. All passed. Varying speed alone did not reproduce the issue.
+
+With the actual synthetic review response held until after mouse-down, the same link moved from x=524 to x=633 under a stationary pointer at x=613. Mouse-up landed over Review queue. WebKit sent the click to the common parent. No navigation or further request followed. The usual Capture methods assertion expired at 15 seconds. Both releases during the press lost the click. Both controls with the queue already visible opened Governance. The coordinator read the probe and repeated it on the previously verified combined tree `c3101f51` with the same four outcomes. The worker used `efb2266e`. This can affect a person. It does not prove that the hosted test saw that ordering.
+
+**Decision.** Keep the queue in the existing reading and keyboard order. Reserve space while the count is pending, arrives, refreshes or fails. Show only the actual current project’s link and count after a valid response. No delayed input, forced navigation or changes to Governance controls. Keep all wording, lock rules, accessible names, project checks and time limits. Moving the link to the end alone can still shift a wrapping row, changes keyboard order and leaves other targets vulnerable. Scope is movement from the review count. Evaluate narrow layouts, long counts and the cost of extra space. The wrong repair could display an old project’s count, direct a click elsewhere or hide a control. Use full review under R1089 on the separate development line. No integration with citation work or existing held branches.
+
+Next ruling R1126. Next list number FR-969.
