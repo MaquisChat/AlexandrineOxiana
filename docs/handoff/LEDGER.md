@@ -5694,3 +5694,13 @@ Updated the [feature guide](../review/feature-guide-2026-12-21.md) to distinguis
 The coordinator compared all seven fields of every HTML entry with the CSV and all five row fields with the Markdown. Offline Chromium checks passed for all seven status filters, search by issue and ruling, the library section, clearing filters and document widths of 390, 820 and 1,280 pixels. Files for the owner are in the active workspace. Only the Markdown copy is in the repository.
 
 Next ruling R1128. Next list number FR-970.
+
+## R1128 — HTML cleaner handled ten large requests together on the current build (22 December 2026 UTC)
+
+**FR-928 baseline.** Before changing the cleaner, a worker and the coordinator ran the same synthetic test in separate clean checkouts of `efb2266e` using Node 22.24.0. The coordinator read the probe and both logs. Submit eleven distinct strings to `stripHtmlSnapshot` in the same turn. Each has exactly 5,242,880 UTF-16 units. Append a two-digit index and one Han character in the paragraph text and pad inside the opening tag using spaces. Leave the ten-second worker limit in place. Check the active, queued and started counts before and after the first asynchronous handoff.
+
+Both runs reached two active and eight queued. Only the first ten started. All ten returned their own exact text inside 262 units of cleaned HTML including the content policy. Only the eleventh returned busy. Both runs ended with no active or queued work and subsequently handled a small paragraph. The waves took 1.79 and 3.35 seconds. Peak sampled process memory was 301.04 and 299.33 MiB respectively, including the test runner, worker threads and all eleven inputs. The measurements are observations under shared load. No claim about saved files, the full service or the future process model follows.
+
+Carry this acceptance case into the second migration. Applying the citation estimate unchanged could reject an existing success before any reply is known (R1126). Preserve the 384 MiB shared trial and check real simultaneous work, storage and retained results before proposing any change. The workspace probes are outside the repository. No product, limit or permission changed.
+
+Next ruling R1129. Next list number FR-970.
