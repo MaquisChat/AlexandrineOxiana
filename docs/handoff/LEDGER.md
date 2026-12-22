@@ -5742,3 +5742,15 @@ The smoke check and 16,397 unit tests passed. There were 89 unit skips. The 10,0
 No change to the held branches, automatic job, live capture or release. Keep the separate 3,145,728-unit page-text guard. The larger trial authorized at R1113 waits until all three helpers have been reviewed and verified.
 
 Next ruling R1132. Next list number FR-970.
+
+## R1132 — The hidden review count no longer conflicts with dialog checks (22 December 2026 UTC)
+
+**Correction.** The worker repeated all five failures before changing only two lines at `fd094562`. The noninteractive sample still has the same hidden accessibility state and CSS visibility. Its own selector uses that existing state and the sample has no inert attribute. The library’s actual dialog behavior, the R145 assertions and all permanent tests are unchanged. A missing selector would let the hidden constant appear in copied research material.
+
+**Two new independent reviews.** Each restored the extra attribute temporarily, reproduced the same five failures and got 42 passes after restoring the fix. One added a keyboard stop to the wrapper. The pending Tab assertion failed. The other reverted just the style selector. Chromium search, selection, both clipboard formats and print-mode text exposed the sample, even though the accessibility tree excluded it. Neither reviewer left changes. The final probes exercised keyboard focus and blocked background interaction while a count arrived under New project, opening and closing the recovery dialog, lock and project changes, timed out and refused reads, a sample of custom fonts and the read-only state. Actual copy and paste in WebKit and Chromium kept the real content and excluded the sample. Print was emulated. No claim about every font or assistive device.
+
+**Second looks and coordinator checks.** Both reviewers approved again at `fd094562`. The coordinator compared the integrated patch at `3e2db4a8` with the reviewed diff. All 42 dialog checks and 81 Library checks passed, slowest 823 ms and 2.302 seconds. Both permanent cases passed on both browsers. The earlier individual WebKit capture and channel cases passed. All 13 controlled presses reached the correct page and the Chromium copy probe passed. The session ended during the browser test type check. The coordinator confirmed the existing checkout and logs, repeated that check, passed both UI lints and verified the pushed ID and [GitHub #609](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50966364166). The UI type check had already passed. A complete new offline run started alone at 9:48 PM Central on 21 December. No results from #608 are counted toward the new verification.
+
+**Feature guide.** After R1131 the four citation and bibliography entries meet the guide’s definition of Preview. No release or change to Build 30. All 193 entries still agree across HTML, Markdown and CSV. The coordinator confirmed all six filters, search for FR-969, the library section and three widths in Chromium.
+
+Next ruling R1133. Next list number FR-970.

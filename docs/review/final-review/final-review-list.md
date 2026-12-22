@@ -1240,6 +1240,8 @@ R1129 holds the space for Review queue through the count read. Both reviewers ap
 
 R1130. GitHub #608 and the local check found the same five dialog test failures. The sizing span was marked inert after the dialogs closed. The correction is still under review.
 
+R1132. Both reviewers and the coordinator passed the unchanged dialog checks after the sizing sample stopped using the dialog attribute. The correction is on `wip/fr929-join` at `3e2db4a8`. Full verification and [GitHub #609](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50966364166) are pending.
+
 ### FR-930 — A capture started just as the library closes quietly resets "Check again"
 
 Reported 16 December 2026 UTC (found in the second look at the FR-917 repair). When a profile's Start is answered after the library has closed, the run is listed but its "Check again" schedule is not set, and the choice goes back to "never", with nothing said. This follows the coordinator's ruling: nothing is sent while the library is closed, as after a replacement. Saying why on screen needs new words, so it is the owner's decision, together with FR-926.
