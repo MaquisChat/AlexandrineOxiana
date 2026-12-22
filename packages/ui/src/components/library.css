@@ -187,6 +187,30 @@ button:disabled,
   margin: 0;
 }
 
+/* As in the review queue (R319), size one cell even while its link is absent.
+   Put the count below the label to keep the gap small when nothing waits. */
+.ao-library__review {
+  display: grid;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  align-items: center;
+  justify-items: start;
+}
+
+.ao-library__review > * {
+  grid-area: 1 / 1;
+}
+
+.ao-library__review > [inert] {
+  visibility: hidden;
+  /* In some fonts ten digits can exceed the width of the sample. */
+  padding-inline-end: 0.25em;
+}
+
+.ao-library__review span {
+  display: block;
+}
+
 .ao-library__side {
   padding: var(--space-2) var(--space-3);
   border-inline-end: 1px solid var(--line);
