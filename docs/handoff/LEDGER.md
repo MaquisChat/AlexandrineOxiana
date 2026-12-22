@@ -5732,3 +5732,13 @@ The local run on the same commit passed installation, type checks and script tes
 The coordinator repeated the unmodified 42-case dialog file on `db89c495`. It failed the same five and passed 37. Remove the unnecessary marker only on the text-only sizing sample and retain the actual hiding, non-interactivity and absence from copied or accessible text. Do not change the dialogs.
 
 Next ruling R1131. Next list number FR-970.
+
+## R1131 — The unchanged citation and bibliography branch passed GitHub on its second attempt (22 December 2026 UTC)
+
+The coordinator verified the full remote SHA `efb2266eb0c05cbc7d44effd756f184307fb907a` against [run #607](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50928058936/attempts/2). The gh api job and run records show success. After the raw log redirect was refused, the coordinator read [the test job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50928058936/job/157295277054) through the GitHub connector. It finished at 9:39 PM US Central on 21 December.
+
+The smoke check and 16,397 unit tests passed. There were 89 unit skips. The 10,000-item import took 55,763 ms and reached 361 MB RSS. The Python suite passed 636 cases. All nine extension cases passed. The app passed 260 cases and skipped 14. The raw log showed passes in WebKit for both `capture.spec.ts:562` and `whole-channel.spec.ts:482`. Desktop and worker bundle jobs were skipped for this change. Do not infer that the repeat disproves the missed-click mechanism or certifies the later header branch. This run contained no FR-929 repair. Local limitations remain as recorded at R1124.
+
+No change to the held branches, automatic job, live capture or release. Keep the separate 3,145,728-unit page-text guard. The larger trial authorized at R1113 waits until all three helpers have been reviewed and verified.
+
+Next ruling R1132. Next list number FR-970.
