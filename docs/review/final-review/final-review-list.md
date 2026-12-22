@@ -1238,6 +1238,8 @@ R1125 reproduced missed navigation on two checkouts. A late review count moved t
 
 R1129 holds the space for Review queue through the count read. Both reviewers approved `db89c495`’s contents after an installed-font correction. The two controlled browser cases and both historical WebKit cases passed locally. At some widths the header takes an extra line. Other installed fonts remain unverified. [GitHub #608](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50957592025) and the full local check are in progress. Keep the historical cause open.
 
+R1130. GitHub #608 and the local check found the same five dialog test failures. The sizing span was marked inert after the dialogs closed. The correction is still under review.
+
 ### FR-930 — A capture started just as the library closes quietly resets "Check again"
 
 Reported 16 December 2026 UTC (found in the second look at the FR-917 repair). When a profile's Start is answered after the library has closed, the run is listed but its "Check again" schedule is not set, and the choice goes back to "never", with nothing said. This follows the coordinator's ruling: nothing is sent while the library is closed, as after a replacement. Saying why on screen needs new words, so it is the owner's decision, together with FR-926.

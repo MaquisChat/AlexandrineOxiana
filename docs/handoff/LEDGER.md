@@ -5720,3 +5720,15 @@ Next ruling R1129. Next list number FR-970.
 All 81 Library cases passed again on the merge, slowest 2.381 s. Existing mock-handler warnings included Zotero sync. The UI and browser-test type checks, both UI lints and the diff check passed. The solo run began at 8:50 PM US Central on 21 December with network isolation and all three local test slots reserved. The coordinator verified the full SHA on `wip/fr929-join` and [GitHub #608](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50957592025). Both full checks remain in progress. The citation repeat has advanced past the unit stage.
 
 Next ruling R1130. Next list number FR-970.
+
+## R1130 — Five dialog checks found the hidden count after the dialogs closed (22 December 2026 UTC)
+
+The coordinator read the GitHub job list with gh api. Raw log redirects failed, so the official GitHub connector supplied the scope, desktop and test logs. [Linux desktop](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50957592025/job/157312029226) passed 144 tests, launch checks and one browser scenario. Nine scenarios needed system setup and did not run. Mac quit needs macOS. The main test job passed the smoke check and 16,072 unit cases, skipped 89 and failed five. Later stages did not run.
+
+New project, New recovery code, Interrupted changes and two save-recovery steps restore focus and then check that no element has the inert attribute (R145 lines 155 and 352). Each found the hidden queue sizing span. A working dialog can still produce that result. The 81 Library cases did not cover the dialog-wide assertion. The original safety tests must remain intact. A missed failure to release the background could prevent people from continuing their work.
+
+The local run on the same commit passed installation, type checks and script tests. Unit cases passed 15,646, skipped 135 and failed 385. Five additional failure names against the first citation run were exactly the same as on GitHub. Once the failures were established, the coordinator ended this superseded verification before the remaining stages and let the active permissions checks finish before any other tests. A complete new solo run is required on the corrected merge. Do not count the interrupted run as a full check.
+
+The coordinator repeated the unmodified 42-case dialog file on `db89c495`. It failed the same five and passed 37. Remove the unnecessary marker only on the text-only sizing sample and retain the actual hiding, non-interactivity and absence from copied or accessible text. Do not change the dialogs.
+
+Next ruling R1131. Next list number FR-970.
