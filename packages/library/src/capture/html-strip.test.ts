@@ -20,7 +20,7 @@ import {
   TOKEN_PREFIXES as CORE_TOKEN_PREFIXES,
   secretName as coreSecretName,
 } from "@ao/core";
-import { BROWSER_CAPTURE_LIMITS, stripHtmlSnapshot } from "./browser-capture.js";
+import { BROWSER_CAPTURE_LIMITS, htmlStripStats, stripHtmlSnapshot } from "./browser-capture.js";
 import { KEY_PREFIXES, ORDINARY_WORDS, SECRET_WORDS, SIGNED_LINK_NAMES, SnapshotRefused, TOKEN_PREFIXES, cleanUrl, secretName, stripHtml } from "./html-strip.mjs";
 
 const S = "SECRETX";
@@ -313,6 +313,36 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     expect(busy.every((r) => (r as PromiseRejectedResult).reason instanceof bc.HtmlSnapshotRefusedError)).toBe(true);
     expect(all.filter((r) => r.status === "fulfilled")).toHaveLength(10);
   }, 120_000);
+
+  it("R1128: strips ten distinct 5 Mi-unit pages submitted together and refuses the eleventh as busy", async () => {
+    const units = 5 * 1024 * 1024;
+    const pages = Array.from({ length: 11 }, (_, index) => {
+      const text = `Capacity page ${String(index + 1).padStart(2, "0")} 漢`;
+      const start = "<html><body><p";
+      const end = `>${text}</p></body></html>`;
+      return { html: `${start}${" ".repeat(units - start.length - end.length)}${end}`, text };
+    });
+    expect(pages.map(({ html }) => html.length)).toEqual(Array(11).fill(units));
+
+    const { started } = htmlStripStats();
+    const settled = Promise.allSettled(pages.map(({ html }) => stripHtmlSnapshot(html)));
+    const admitted = htmlStripStats();
+    // Drain every request before asserting, including when a capacity regression changes admission.
+    const results = await settled;
+    expect(admitted).toMatchObject({ active: 2, queued: 8 });
+    expect(htmlStripStats()).toMatchObject({ active: 0, queued: 0, started: started + 10 });
+    for (const [index, result] of results.slice(0, 10).entries()) {
+      if (result.status === "rejected") throw result.reason;
+      expect(result.value).toContain(`<body><p>${pages[index]!.text}</p></body>`);
+    }
+    expect(results[10]).toMatchObject({
+      status: "rejected",
+      reason: { name: "HtmlSnapshotRefusedError", message: expect.stringMatching(/\bbusy\b/i) },
+    });
+
+    await expect(stripHtmlSnapshot("<p>After the queue drains</p>")).resolves.toContain("<p>After the queue drains</p>");
+    expect(htmlStripStats()).toMatchObject({ active: 0, queued: 0, started: started + 11 });
+  });
 
   it("meta refresh is removed entirely", async () => {
     const out = await stripHtmlSnapshot(`<html><head><meta http-equiv="refresh" content="5; url=/next"><meta http-equiv="REFRESH" content="0"></head><body><p>x</p></body></html>`);
