@@ -1,18 +1,22 @@
-import { readdir, writeFile } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { basename, join, sep } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { OPEN_GOV, PASS, addSource, auditEvents, makeKit, makeProject, type Kit } from "../export/test-kit.js";
+import { _renameRetry } from "../fs/atomic.js";
+import { readJobJournal } from "../job-journal.js";
 import { whileOpen } from "../library.js";
 import { LibraryClosedError, ProjectLockedError } from "../repo/errors.js";
 import * as io from "../repo/io.js";
+import { projectDataKey, setProjectAutomation } from "../repo/repo.js";
 import { pauseBetweenSourceFilesForTests } from "../repo/sources.js";
 import * as copies from "../stored-copies.js";
-import type { WorkerClient } from "../worker-client.js";
+import { WorkerClient, publishSeams } from "../worker-client.js";
 import { captureBrowserPage, htmlStripStats } from "./browser-capture.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
 import { pageTextIdle, pageTextStats } from "./page-text.js";
 
+const { readdir, writeFile } = fs;
 const GOV = OPEN_GOV.replace("downloader]", "downloader, browser_capture]");
 const page = { url: "https://example.org/page", html: "<p>A saved page.</p>", screenshotPng: tinyPng().toString("base64") };
 let kit: Kit;
@@ -43,6 +47,8 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   afterWrite = undefined;
+  delete publishSeams.afterFile;
+  _renameRetry.force = false;
   pauseBetweenSourceFilesForTests(undefined);
   vi.restoreAllMocks();
   await kit.lib.close();
@@ -177,4 +183,128 @@ it.each(["download", "metadata", "store", "open"])("a partial download with sess
     expect(sf.assets.map(a => a.kind)).toEqual(["video", "platform-metadata", ...(when === "open" ? ["platform-captions", "screenshot"] : [])]);
   } else expect(ids).toEqual([]);
   expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+});
+
+// Keep the real journal, private output, publication and cleanup. Only the worker's HTTP replies are synthetic.
+function mediaWorker(onReply: (type: string) => void | Promise<void>) {
+  let job: { output: string; type: string };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    if (init?.method === "POST") {
+      job = JSON.parse(String(init.body));
+      if (job.type === "capture.download") {
+        await writeFile(join(job.output, "page.mp4"), "synthetic");
+        await writeFile(join(job.output, "page.info.json"), '{"title":"Partial"}');
+      }
+      return Response.json({ id: "fake" });
+    }
+    const { output, type } = job;
+    await onReply(type);
+    const data = type === "audio.transcribe"
+      ? { texts: { "segments.json": "[]", "transcript.vtt": "WEBVTT" } }
+      : { meta: { files: [join(output, "page.mp4")], infoJson: [join(output, "page.info.json")], partial: true, errorCode: "RATE_LIMITED" } };
+    return Response.json({ status: "done", result: { output, ...data } });
+  });
+  return new WorkerClient({ repo: kit.repo, worker: { baseUrl: "http://127.0.0.1:1", token: "test" }, pollMs: 1 });
+}
+
+function captureWithWorker(worker: WorkerClient, projectId: string, profile = false) {
+  const url = profile ? "https://www.youtube.com/@aoTest00001" : "https://youtu.be/aoTest00001";
+  const linkCapture = createLinkCapture({ repo: kit.repo, worker });
+  return captureBrowserPage(kit.repo, projectId, { url, screenshotPng: page.screenshotPng }, { linkCapture });
+}
+
+it.each(["download", "profile", "between files", "last file", "rename retry", "sealed rename retry", "transcript sealing"])(
+  "worker publication stops at session closure (%s)", async when => {
+    const transcript = when === "transcript sealing";
+    const p = await makeProject(kit, GOV, transcript || when === "sealed rename retry");
+    if (transcript) await setProjectAutomation(kit.repo, p.id, { transcribeNewMedia: true });
+    const worker = mediaWorker(type => {
+      if (when === "download" || when === "profile") closing.abort();
+      if (type === "audio.transcribe") {
+        const encrypt = io.encryptBytes;
+        vi.spyOn(io, "encryptBytes").mockImplementationOnce(async (...args) => {
+          const sealed = await encrypt(...args);
+          closing.abort();
+          return sealed;
+        });
+      }
+    });
+    const published: string[] = [];
+    publishSeams.afterFile = async path => {
+      published.push(basename(path));
+      if (when === "between files" || (when === "last file" && published.length === 2)) closing.abort();
+    };
+    const unlink = vi.spyOn(fs, "unlink");
+    let interrupted: string | undefined;
+    if (when.endsWith("rename retry")) {
+      _renameRetry.force = true;
+      const rename = fs.rename;
+      vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+        if (!interrupted && String(to).endsWith(sep + "page.info.json")) {
+          interrupted = String(from);
+          closing.abort();
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        return rename(from, to);
+      });
+    }
+    try {
+      await expect(whileOpen(kit.lib, closing.signal, () => captureWithWorker(worker, p.id, when === "profile"))).rejects.toBeInstanceOf(LibraryClosedError);
+      expect(published).toEqual(transcript || when === "last file" ? ["page.info.json", "page.mp4"] : when === "between files" ? ["page.info.json"] : []);
+      if (when === "sealed rename retry") expect(unlink).toHaveBeenCalledWith(interrupted);
+      expect(kit.repo.listSourceIds(p.id)).toHaveLength(transcript ? 1 : 0);
+      expect((await readdir(join(kit.lib.root, ".tmp"))).filter(name => /^(capture|worker)-/.test(name))).toEqual([]);
+      const journal = await readJobJournal(kit.lib.root, p.folder, p.id, projectDataKey(kit.repo, p.id));
+      expect([...journal.records.values()].map(r => r.status)).toEqual(transcript ? ["done", "cancelled"] : ["cancelled"]);
+    } finally {
+      await worker.close();
+    }
+  },
+);
+
+it("a worker that finishes before an ordinary cancellation takes effect still publishes its files", async () => {
+  const p = await makeProject(kit, GOV);
+  const cancel = new AbortController();
+  const worker = mediaWorker(() => cancel.abort());
+  try {
+    const output = join(kit.lib.root, ".tmp", "capture-ordinary");
+    const done = await whileOpen(kit.lib, closing.signal, () => worker.submit(p.id, {
+      type: "capture.download", input: "https://youtu.be/aoTest00001", output, signal: cancel.signal,
+    }));
+    expect(done.files.map(file => basename(file))).toEqual(["page.info.json", "page.mp4"]);
+  } finally {
+    await worker.close();
+  }
+});
+
+it("a direct browser capture without a session stops publishing if its library closes", async () => {
+  const p = await makeProject(kit, GOV);
+  const worker = mediaWorker(() => kit.lib.close());
+  const published: string[] = [];
+  publishSeams.afterFile = async path => void published.push(path);
+  try {
+    await expect(captureWithWorker(worker, p.id)).rejects.toBeInstanceOf(LibraryClosedError);
+    expect(published).toEqual([]);
+    const journal = await readJobJournal(kit.lib.root, p.folder, p.id, null);
+    expect([...journal.records.values()].map(r => r.status)).toEqual(["running"]);
+  } finally {
+    await worker.close();
+  }
+});
+
+it("a lock during publication takes precedence over browser session closure", async () => {
+  const p = await makeProject(kit, GOV, true);
+  const worker = mediaWorker(() => {});
+  publishSeams.afterFile = async () => {
+    await kit.repo.lockProject(p.id);
+    closing.abort();
+  };
+  try {
+    await expect(whileOpen(kit.lib, closing.signal, () => captureWithWorker(worker, p.id))).rejects.toBeInstanceOf(ProjectLockedError);
+    await kit.repo.unlockProject(p.id, PASS);
+    const journal = await readJobJournal(kit.lib.root, p.folder, p.id, projectDataKey(kit.repo, p.id));
+    expect([...journal.records.values()]).toMatchObject([{ status: "cancelled", error: "PROJECT_LOCKED" }]);
+  } finally {
+    await worker.close();
+  }
 });
