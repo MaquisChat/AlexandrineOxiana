@@ -3,6 +3,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { cleanAddress, eventDay, isWebAddress, type SourceDraft } from "@ao/core";
 import { clean } from "../extract/names.js";
+import type { BoundedHtml } from "../helper-frames.mjs";
 import { projectDataKey, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
 import { browserCaptureDefaults, pageLabel, type SourceInputFile } from "../repo/sources.js";
 import { checkCaptureAllowed, preflightPastedPage } from "../source-actions.js";
@@ -74,7 +75,7 @@ async function storePage(
   repo: Repo, projectId: string, url: string, page: FetchedPage,
   given: string | undefined, stop: AbortSignal, lock: AbortSignal,
 ): Promise<PastedPageResult> {
-  let html: string | undefined;
+  let html: string | BoundedHtml | undefined;
   let refused = false;
   if (page.html) {
     try {
@@ -108,7 +109,7 @@ async function storePage(
   const work = join(repoLibrary(repo).root, ".tmp", name);
   const files: SourceInputFile[] = [];
   const parts: PastedPageResult["parts"] = [];
-  const put = async (part: typeof parts[number], data: Buffer | string, kind: string, ext: string, mime: string, label: string) => {
+  const put = async (part: typeof parts[number], data: Buffer | string | BoundedHtml, kind: string, ext: string, mime: string, label: string) => {
     stop.throwIfAborted();
     const path = join(work, `page.${ext}`);
     await writeCaptureFile(projectId, key, path, data, () => stop.throwIfAborted());

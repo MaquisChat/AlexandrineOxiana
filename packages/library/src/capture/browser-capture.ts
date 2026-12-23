@@ -25,7 +25,8 @@ import { join } from "node:path";
 import { type Asset, Creator, EdtfLite, MultiText, cleanAddress, eventDay, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
 import { captureBasis } from "@ao/core/blank";
 import { WEB_PAGE_BASIS_CAPTURE_NOTE } from "@ao/shared";
-import { extractHtmlString } from "../extract/html.js";
+import { extractHtmlString, MAX_METADATA_SCAN } from "../extract/html.js";
+import type { BoundedHtml } from "../helper-frames.mjs";
 import { closingSignal, isClosed } from "../library.js";
 import { InvalidInputError, LibraryClosedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { encryptBytes } from "../repo/io.js";
@@ -34,8 +35,8 @@ import { browserCaptureDefaults } from "../repo/sources.js";
 import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
 import type { DerivedTextInput } from "../repo/assets.js";
-import { PAGE_TEXT_KIND, type PageText, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
-import { captureTextChunks, sealCaptureChunks } from "./capture-file.js";
+import { PAGE_TEXT_KIND, PAGE_TEXT_MAX_HTML_CHARS, type PageText, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
+import { captureChunks, sealCaptureChunks, wholeHtml } from "./capture-file.js";
 import { cleanPageMetadata } from "./page-capture-metadata.js";
 import { instagramPermalink, socialAddress, socialIdentity } from "./page-parent.js";
 import { classifyUrl } from "./platforms.js";
@@ -170,8 +171,10 @@ interface PageDeclared {
  * R847), each also as `PAGE_DECLARED` evidence whose quote is the value as found, cut at DECLARED_QUOTE_CHARS. A page's
  * values are a stranger's text: kept as text, never logged.
  */
-export function pageDeclared(strippedHtml: string, at: string, method?: Provenance["captureMethod"]): PageDeclared {
-  const x = extractHtmlString(strippedHtml, "page.html", { text: false, cleanMetadata: method === "page_fetch" ? cleanPageMetadata : undefined });
+export function pageDeclared(strippedHtml: string | BoundedHtml, at: string, method?: Provenance["captureMethod"]): PageDeclared {
+  // Without its body text the reader looks no further than this prefix.
+  const html = typeof strippedHtml === "string" ? strippedHtml : strippedHtml.slice(0, Math.min(strippedHtml.length, MAX_METADATA_SCAN));
+  const x = extractHtmlString(html, "page.html", { text: false, cleanMetadata: method === "page_fetch" ? cleanPageMetadata : undefined });
   const q = x.declared ?? {};
   // Ruling R877 (C1): a declared value never makes the capture fail. Each value is kept only if the source model's own
   // check of its field accepts it, as the import does (`import/resolve.ts`, EdtfLite); one it refuses is dropped with its
@@ -201,12 +204,11 @@ export function pageDeclared(strippedHtml: string, at: string, method?: Provenan
 }
 
 /** FR-821: both browser capture paths seal each original before its first write. */
-export async function writeCaptureFile(projectId: string, key: ReturnType<typeof projectDataKey>, path: string, data: Buffer | string, beforeWrite?: () => void) {
-  const chunks = captureTextChunks(data);
-  let bytes: Buffer | string | Iterable<Buffer> = chunks ?? data;
+export async function writeCaptureFile(projectId: string, key: ReturnType<typeof projectDataKey>, path: string, data: Buffer | string | BoundedHtml, beforeWrite?: () => void) {
+  let bytes = captureChunks(data);
   if (key) {
     try {
-      bytes = chunks ? await sealCaptureChunks(key.key, key.keyId, chunks) : await encryptBytes(key.key, key.keyId, data);
+      bytes = typeof bytes === "string" || Buffer.isBuffer(bytes) ? await encryptBytes(key.key, key.keyId, bytes) : await sealCaptureChunks(key.key, key.keyId, bytes);
     } catch (err) {
       // A lock landing now wipes the key: answered as for a locked project, as link capture does (FR-700).
       throw isLockedRefusal(err) ? new ProjectLockedError(projectId) : err;
@@ -266,7 +268,7 @@ async function storeBrowserPage(
   // change the platform used for governance. Persist only the veto for backfill.
   const conflict = c.platform === "other" && (!!ex.postId || socialAddress(ex.canonicalUrl) ||
     /^(instagram|tiktok|youtube)$/i.test(ex.platform ?? "") || /^(post|reel|carousel|story-highlight)$/i.test(ex.kind ?? ""));
-  let html: string | undefined;
+  let html: string | BoundedHtml | undefined;
   let htmlNote: string | undefined;
   if (v.html !== undefined) {
     try {
@@ -402,11 +404,19 @@ async function storeBrowserPage(
  * source stays without its text and the later press finds it by `pageTextNeeded`. Nothing of the page or of an error is
  * logged. `created` (the source as just created) lets the job take its place in the queue at once.
  * The promise covers this job through any derived write. Capture answers without awaiting it.
+ *
+ * FR-928: bounded HTML longer than PAGE_TEXT_MAX_HTML_CHARS starts no job. Guard A (`runExtraction`) gives neither a web
+ * page nor a post any text above that length, so a job could store nothing and would only keep the body. Shorter HTML is
+ * made a string here, as its worker needs one; the job never holds the bounded value.
  */
 export function startCaptureText(
-  repo: Repo, projectId: string, sourceId: string, strippedHtml: string, stop: AbortSignal,
+  repo: Repo, projectId: string, sourceId: string, strippedHtml: string | BoundedHtml, stop: AbortSignal,
   origin: { created: SourceFile } | { attached: Asset },
 ): Promise<void> {
+  if (typeof strippedHtml !== "string") {
+    if (strippedHtml.length > PAGE_TEXT_MAX_HTML_CHARS) return Promise.resolve();
+    return startCaptureText(repo, projectId, sourceId, wholeHtml(strippedHtml), stop, origin);
+  }
   return pageTextJob(repo, stop, async (signal) => {
     const sf = "created" in origin ? origin.created : await repo.getSource(projectId, sourceId);
     const parent = pageTextNeeded(sf);
