@@ -279,7 +279,7 @@ describe("ao import", () => {
       expect(messages, stderr).toEqual(["held"]);
       child.kill("SIGINT");
       await Promise.race([cancelled.ready, ended]);
-      expect(JSON.parse(stdout)).toMatchObject({ state: "cancelled" }); // said before the library is released
+      expect(JSON.parse(stdout.slice(0, stdout.indexOf("\n")))).toMatchObject({ state: "cancelled" }); // said before the library is released
       expect(await within(ended, 1000)).toBe("still waiting");
       expect(existsSync(lockFile)).toBe(true);
       child.send("release");

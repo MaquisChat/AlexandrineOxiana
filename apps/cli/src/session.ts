@@ -147,7 +147,7 @@ export async function openSession(opts: OpenSessionOptions): Promise<Session> {
     close() {
       closing ??= (async () => {
         // FR-971 (R1152): no lookup cache write begins from here on. Work is told to stop before the client is, so that a
-        // batch ends cancelled and not as one its closing library cut; then no request is waited for.
+        // batch ends cancelled and not as one its closing library cut; then no lookup is waited for.
         http?.setDiskCache(false);
         for (const h of hooks) {
           await Promise.resolve().then(h.cancel).catch(() => {});
