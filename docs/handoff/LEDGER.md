@@ -6020,3 +6020,17 @@ Next ruling R1153. Next list number FR-973.
 **Findings.** FR-973 explains #619. FR-974 and FR-975 are new. FR-970 is a test fault. The FR-966 design needs correction before it goes to the owner.
 
 Next ruling R1154. Next list number FR-976.
+
+## R1154 — The owner approves the FR-975 repair and the FR-966 design (23 December 2026 UTC)
+
+The owner answered "Yes" to one question covering both proposals, wording included.
+
+**FR-975: choice A.** Build the repair as prototyped. The two read-only gaps stay as they are today, and the build adds a permanent test for each. No new wording. [Proposal](drafts/2026-12-23-fr975-proposal.md)
+
+**FR-966: choice A for all four questions.** [Design](drafts/2026-12-23-fr966-design.md)
+1. Add a "started" audit entry just before the file appears and a "finished" entry after it.
+2. If the file is saved and "finished" fails, the save succeeds and shows the file with: "The bibliography was saved, but the audit log shows only that the save was started."
+3. The audit screen shows "started" as: "A bibliography save was started. Without a matching finished entry, the file may or may not exist." "Finished" keeps its present name.
+4. Bibliographies first. Reference-manager files and whole-project exports follow as a separate step.
+
+Order: FR-975, then bibliographies on top of it. Both take the full process on development branches. No other wording is approved.

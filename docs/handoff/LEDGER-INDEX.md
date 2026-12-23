@@ -1084,3 +1084,5 @@ R1151 (2026-12-23 UTC) — The internal FR-928 page-text promise follows each jo
 R1152 (2026-12-23 UTC) — The owner lifted the pause and approved the FR-971 repair, a design for FR-966 and a reachability check for FR-967. [R1152](LEDGER.md#r1152--the-owner-resumes-work-and-approves-the-three-queued-decisions-23-december-2026-utc)
 
 R1153 (2026-12-23 UTC) — The bounded reader, pool and staging passed review and are pushed at `88bc016f`. Live capture is unchanged. [R1153](LEDGER.md#r1153--bounded-reader-pool-and-staging-reviewed-and-pushed-23-december-2026-utc)
+
+R1154 (2026-12-23 UTC) — The owner approved the FR-975 repair (A) and all four FR-966 choices (A), wording included. [R1154](LEDGER.md#r1154--the-owner-approves-the-fr-975-repair-and-the-fr-966-design-23-december-2026-utc)
