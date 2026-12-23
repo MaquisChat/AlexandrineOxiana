@@ -2,16 +2,17 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
-import { auditEvents, makeKit, makeProject, OPEN_GOV, PASS, walk, type Kit } from "../export/test-kit.js";
+import { auditEvents, makeKit, makeProject, OPEN_GOV, PASS, plainOf, walk, type Kit } from "../export/test-kit.js";
 import { createIndexSink, IndexHandle, search } from "../index/index.js";
 import { AuditStore } from "../repo/audit-store.js";
 import { seams, SimulatedCrash } from "../repo/testing.js";
 import { readAssetText } from "../source-actions.js";
 import { captureBrowserPage, PAGE_DECLARED } from "./browser-capture.js";
+import { SNAPSHOT_CSP } from "./html-strip.mjs";
 import { capturePastedPage, NoPagePartsError, PagePlatformError } from "./page-capture.js";
 import type { FetchedPage } from "./page-fetch/fetch.js";
 import { addPageText } from "./page-text-backfill.js";
-import { pageTextIdle } from "./page-text.js";
+import { pageTextIdle, pageTextStats } from "./page-text.js";
 
 const url = "https://example.org/start?token=aB3dE5fG7hJ9kL1mN3pQ5rS7tU9";
 const gov = OPEN_GOV.replace("downloader]", "downloader, page_fetch]").replace(
@@ -135,6 +136,29 @@ it("keeps direct HTML over 5 Mi UTF-16 units and indexes the retained text", asy
     await pageTextIdle(kit.repo);
     index.close();
   }
+});
+
+it.each([false, true])("reopens direct HTML still over 5 Mi UTF-16 units after cleanup without starting a text worker (encrypted=%s)", async encrypted => {
+  // R1126, R1135: the last visible character is one unit beyond the browser limit.
+  const limit = 5 * 1024 * 1024;
+  const paragraph = `<p>${"0123456789abcdef ".repeat(256)}</p>`;
+  const body = paragraph.repeat(Math.floor(limit / paragraph.length)).padEnd(limit, "Field notes. ") + (encrypted ? "漢" : "Z");
+  const p = await makeProject(kit, gov, encrypted);
+  const before = pageTextStats().started;
+  const { sourceId, parts } = await save(p.id, { html: body });
+  expect(parts).toEqual(["html"]);
+  await pageTextIdle(kit.repo);
+  expect(pageTextStats().started).toBe(before);
+
+  if (encrypted) await kit.repo.lockProject(p.id);
+  await kit.reopen();
+  if (encrypted) await kit.repo.unlockProject(p.id, PASS);
+  const sf = await kit.repo.getSource(p.id, sourceId);
+  const expected = Buffer.from(`<html><head>${SNAPSHOT_CSP}</head><body>${body}</body></html>`);
+  expect(sf.assets).toMatchObject([{ kind: "html-snapshot", role: "original", encrypted, bytes: expected.length }]);
+  const snapshot = sf.assets[0]!;
+  if (encrypted) expect(snapshot.path).toMatch(/\.enc$/);
+  expect((await plainOf(kit, p, snapshot.path)).equals(expected)).toBe(true);
 });
 
 it("keeps a PDF alone after a scrub refusal without claiming the screenshot survived", async () => {
