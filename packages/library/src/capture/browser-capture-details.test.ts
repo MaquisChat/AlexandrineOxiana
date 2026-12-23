@@ -311,14 +311,18 @@ describe("Ruling R877 (C1): a declared value never makes the capture fail", () =
   }
   const randomDate = (r: () => number) => (r() < 0.5 ? DATES[Math.floor(r() * DATES.length)]! : randomText(r));
 
-  it.each([0, 1, 2, 3, 4, 5])("300 random pages (part %i of 6, 50 each): every one is saved, nothing throws, nothing is logged", async (part) => {
+  it.each(Array.from({ length: 12 }, (_, index) => index))("300 random pages (batch %i, 25 each): every one is saved, nothing throws, nothing is logged", async (batch) => {
     const p = await makeProject(kit, GOV);
+    const part = Math.floor(batch / 2);
+    const firstPage = (batch % 2) * 25;
     const r = rng(877_000 + part);
     let kept = 0;
     let declaredSeen = 0;
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < firstPage + 25; i++) {
       const authors = Array.from({ length: Math.floor(r() * 4) }, () => meta("citation_author", attr(randomText(r)))).join("");
       const html = page(meta("citation_title", attr(randomText(r))) + authors + meta("citation_publication_date", attr(randomDate(r))) + meta("og:site_name", attr(randomText(r)), "property"));
+      // Advance the same seed through the first half before capturing the second half.
+      if (i < firstPage) continue;
       const res = await captureBrowserPage(kit.repo, p.id, { url: `${URL_}/${part}-${i}`, screenshotPng: PNG, html });
       expect(res.status).toBe("created");
       const sf = await kit.repo.getSource(p.id, res.sourceId);
@@ -344,7 +348,7 @@ describe("Ruling R877 (C1): a declared value never makes the capture fail", () =
     await pageTextIdle(kit.repo);
     expect(logged).toEqual([]);
     // The pages did reach the reader: most kept their HTML, and declared values were taken.
-    expect(kept).toBeGreaterThanOrEqual(25);
+    expect(kept).toBeGreaterThanOrEqual(13);
     expect(declaredSeen).toBeGreaterThan(0);
   });
 });

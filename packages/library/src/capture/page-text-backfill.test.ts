@@ -15,7 +15,7 @@ import { confirmField } from "../source-actions.js";
 import { WorkerClient } from "../worker-client.js";
 import { addPageText, pagesWithoutText } from "../index.js";
 import { captureBrowserPage, startCaptureText, stripHtmlSnapshot } from "./browser-capture.js";
-import { disposePageText, pageTextIdle, pageTextStats } from "./page-text.js";
+import { disposePageText, pageTextIdle, pageTextJob, pageTextStats } from "./page-text.js";
 import { holdPageTextWorkers, type HeldPageTextWorker } from "./page-text-testing.js";
 
 const GOV = DEID_GOV.replace("downloader]", "downloader, browser_capture, page_fetch]");
@@ -284,6 +284,60 @@ it("a lock and unlock during the background derivation's initial read still stop
   expect(await derives(p)).toHaveLength(0);
   expect(await pagesWithoutText(kit.repo, p.id)).toEqual([sourceId]);
   expect(await addPageText(kit.repo, p.id, sourceId)).toBe("added");
+});
+
+it.each(["save", "abort"] as const)("FR-928 capture completion waits for its own derived write only (%s)", async (action) => {
+  const p = await makeProject(kit, GOV);
+  const created = await saved(p);
+  const stop = new AbortController();
+  let release!: () => void, releaseOther!: () => void, reached!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  const other = new Promise<void>((resolve) => { releaseOther = resolve; });
+  const ready = new Promise<void>((resolve) => { reached = resolve; });
+  const store = kit.repo.addDerivedText.bind(kit.repo);
+  const write = vi.spyOn(kit.repo, "addDerivedText").mockImplementationOnce(async (...args) => {
+    reached();
+    await waiting;
+    return store(...args);
+  });
+  const unrelated = pageTextJob(kit.repo, undefined, () => other);
+  try {
+    const done = startCaptureText(kit.repo, p.id, created.source.id, HTML, stop.signal, { created });
+    let settled = false;
+    void done.then(() => { settled = true; });
+    await Promise.race([ready, done]);
+    expect(write).toHaveBeenCalledOnce();
+    if (action === "abort") stop.abort();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(settled).toBe(false);
+    release();
+    const result = write.mock.results[0]!.value;
+    if (action === "abort") await expect(result).rejects.toBe(stop.signal.reason);
+    else await expect(result).resolves.toMatchObject({ kind: "page-text" });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(settled).toBe(true);
+    await expect(done).resolves.toBeUndefined();
+    expect(await derives(p)).toHaveLength(action === "save" ? 1 : 0);
+  } finally {
+    release();
+    releaseOther();
+    await unrelated;
+  }
+});
+
+it("FR-928 capture completion resolves when the source has no snapshot", async () => {
+  const p = await makeProject(kit, GOV);
+  const created = await saved(p, "Missing", "");
+  const before = pageTextStats().started;
+  await expect(startCaptureText(kit.repo, p.id, created.source.id, HTML, kit.repo.lockStopOf(p.id), { created })).resolves.toBeUndefined();
+  expect(pageTextStats().started).toBe(before);
+});
+
+it.each(["aborted", "closed", "threw"])("FR-928 page-text job completion resolves when %s", async (why) => {
+  const run = vi.fn(() => { throw new Error("failed"); });
+  if (why === "closed") await kit.lib.close();
+  await expect(pageTextJob(kit.repo, why === "aborted" ? AbortSignal.abort() : undefined, run)).resolves.toBeUndefined();
+  expect(run).toHaveBeenCalledTimes(why === "threw" ? 1 : 0);
 });
 
 async function pasted(p: Project) {

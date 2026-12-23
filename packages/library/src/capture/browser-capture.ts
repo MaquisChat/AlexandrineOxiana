@@ -401,12 +401,13 @@ async function storeBrowserPage(
  * stored (`addDerivedText` refuses a locked project or a closed library as the second guard). Whatever goes wrong, the
  * source stays without its text and the later press finds it by `pageTextNeeded`. Nothing of the page or of an error is
  * logged. `created` (the source as just created) lets the job take its place in the queue at once.
+ * The promise covers this job through any derived write. Capture answers without awaiting it.
  */
 export function startCaptureText(
   repo: Repo, projectId: string, sourceId: string, strippedHtml: string, stop: AbortSignal,
   origin: { created: SourceFile } | { attached: Asset },
-): void {
-  pageTextJob(repo, stop, async (signal) => {
+): Promise<void> {
+  return pageTextJob(repo, stop, async (signal) => {
     const sf = "created" in origin ? origin.created : await repo.getSource(projectId, sourceId);
     const parent = pageTextNeeded(sf);
     if (!parent) return;

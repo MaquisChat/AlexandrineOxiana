@@ -361,10 +361,11 @@ function jobsFor(lib: Library): LibraryJobs {
 /**
  * Runs `run` in the background as a page-text job of `repo`'s library: never once the library is closed or the project's
  * `lockStop` is aborted. `run` gets the job's stop (the library's close, and `lockStop` for an encrypted project).
- * Never rejects; nothing of an error is logged.
+ * Resolves when this job finishes or cannot start. A worker still loading may outlive the job (Guard B).
+ * Never rejects or logs an error.
  */
-export function pageTextJob(repo: Repo, lockStop: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<void>): void {
-  void runPageTextJob(repo, lockStop, run).catch(() => {
+export function pageTextJob(repo: Repo, lockStop: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  return runPageTextJob(repo, lockStop, run).catch(() => {
     // The page stays without its text; the press adds it later.
   });
 }
