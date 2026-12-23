@@ -1,6 +1,6 @@
 # Alexandrine Oxiana — notes for agents
 
-**Start with [the 15 December handover](docs/handoff/HANDOVER-2026-12-15.md).** Then read `docs/handoff/PROCESS.md` and `docs/PLAN.md`. Use [the 15 December prompt](docs/handoff/HANDOVER-PROMPT-2026-12-15.md) to start a new coordinating session. `docs/handoff/HANDOFF.md` holds the earlier project history.
+**Start with [the current handover](docs/handoff/HANDOVER-2026-12-15.md).** Then read `docs/handoff/PROCESS.md` and `docs/PLAN.md`. Use [the current coordinator prompt](docs/handoff/HANDOVER-PROMPT-2026-12-23.md) to start a new coordinating session. `docs/handoff/HANDOFF.md` holds the earlier project history.
 
 The binding rules (rulings R1–R119, with new ones appended from R120) are in `docs/handoff/LEDGER.md`, which is kept in git and appended to directly. They override defaults. `docs/handoff/LEDGER-INDEX.md` is a one-line-per-ruling lookup; grep the ledger by ruling number.
 

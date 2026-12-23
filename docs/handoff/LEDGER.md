@@ -5786,3 +5786,19 @@ Keep support for larger HTML from a caller-supplied fetcher. The managed browser
 FR-969 is in development from `efb2266e` under the full review process and remains unreleased. The coordinator rechecked the passed citation and header runs. The local host blocked network namespace setup. Focused checks use the bundled network guard and local synthetic fixtures. Full FR-969 verification remains outstanding. [GitHub #607, attempt 2](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50928058936/attempts/2) · [GitHub #609](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50966364166)
 
 Next ruling R1136. Next list number FR-971.
+
+## R1136 — Combined review of the browser-save repair (23 December 2026 UTC)
+
+The first local combination on `wip/fr969-join` was `a6683217` from `efb2266e`. Synthetic video and profile final replies caused `WorkerClient` to publish files into `.tmp/capture-*` after close. Neither case created a source. Both output tests detected a mutation that restored publication on retry. The second review also caught a late readable media input for encrypted automatic transcription after close.
+
+The correction at `92db09e8` guards the readable media copy and worker launch against an ended session. Five cases failed first. They covered directory creation and rename retry, the wrong lock error after close, and late launches over HTTP and in a separate process. Independent reviewers cleared the service at `751a5cea` and the library at `92db09e8`. The library reviewer removed the guard on the decrypted copy and two tests caught late readable writes. All 29 passed after restoration. The verified push is `caeff465` on `wip/fr969-join`.
+
+The repair tracks accepted saves in their original session through disconnect. It waits up to 60 seconds before planning a move and refuses the move on timeout while the original save continues. Close and switch stop new staging and publication and suppress stale events. Project lock takes precedence over session closure, then the original permission or worker startup refusal applies. Completed store turns and shutdown grace are preserved. For a possible commit, the reply uses “The app could not confirm whether the page was saved. Check the library before trying again.” A delayed cleaner exposed a false one-second timeout in a test assertion.
+
+At `caeff465` the coordinator passed 29 library closure, 18 revised service, 24 page and 12 worker, lock and destruction cases, plus both package typechecks. The page cases included direct HTML over 5 Mi UTF-16 units. The 25 atomic write tests passed at `f2e0d757` with the same atomic test file. Earlier focused passes included 34 browser legal checks, 19 sealed browser captures, 23 sealed pastes, four moves and three browser routes. Five of six batches of 50 pages timed out under load. The solo rerun at `caeff465` passed all 32 browser details cases, including all six seeded batches with the unchanged 30-second limit. The longest took 21.252 seconds. The R847 move test received the same storage-policy refusal on the base and first combination. The host could not confirm a local destination. R847 was not rerun locally on the final commit.
+
+Local checks used synthetic fixtures and the Node network guard because network namespaces were unavailable. No local full suite was run. Full verification is pending. Check GitHub #610 before starting HTML cleanup. [GitHub #610](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51287845924)
+
+The repair remains unreleased. Work stays on the development branch without a change to `main` or a pull request. Let browser saves finish before moving or closing a library in installed builds. HTML cleanup follows under FR-928 and R1113, R1128 and R1135. Keep Guard A and leave live picture-post comment capture off. FR-956, FR-966 and FR-967 stay pending. FR-970 stays separate.
+
+Next ruling R1137. Next list number FR-971.
