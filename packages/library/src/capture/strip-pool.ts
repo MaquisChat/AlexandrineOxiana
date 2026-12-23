@@ -53,7 +53,11 @@ function snapshot(html: string, budget: HelperBudget) {
   return { body, hash: hash.digest("hex") };
 }
 
-/** The storage caller owns the charge for the reply, as a string or bytes, until done. */
+/**
+ * Internal trial. The storage caller owns the charge for the reply, as a string or bytes, until done.
+ * From delivery onward it must also charge its own slice scratch: 2 * STRIP_SLICE_LIMIT for each live
+ * slice of a bounded reply. The place's allowance for one slice ends with the helper.
+ */
 export class StripPool {
   readonly #limits: { heapMb?: number; timeoutMs?: number };
   readonly #timeouts = new Map<string, number>();
@@ -138,6 +142,9 @@ export class StripPool {
         job.reject(error instanceof ResourceMissingError || error instanceof StripPoolError
           ? error : new StripPoolError("failed"));
       }
+      // The exit callback keeps the job. Its settlers would keep the promise, and
+      // with it a reply that the consumer may stop charging before the helper exits.
+      job.resolve = job.reject = () => {};
       if (!helper) return this.#release(job.budget); // no process launched
       try {
         helper.kill();

@@ -259,6 +259,26 @@ describe("bounded strip replies", () => {
     });
   }
 
+  it.each([["l1", "latin1", "short ÿ"], ["u16", "utf16le", "short 漢"]] as const)(
+    "copies a retained %s body that shares a chunk with its header into exactly its own buffer", async (encoding, codec, text) => {
+      const body = Buffer.from(text, codec);
+      const chunk = Buffer.concat([Buffer.from(`1 strip 1 html ${encoding} ${body.length}\n`), body]);
+      const [frame] = await collectStrip([chunk], 0);
+      chunk.fill(0);
+      const view = frame?.body;
+      if (!view || typeof view === "string") throw new Error("expected bounded HTML");
+      const decode = vi.spyOn(Buffer.prototype, "toString");
+      try {
+        const copy = view.slice(0, view.length);
+        const backing = decode.mock.contexts.map(bytes => (bytes as Buffer).buffer.byteLength);
+        expect(copy).toBe(text);
+        expect(backing).toEqual([body.length]);
+      } finally {
+        decode.mockRestore();
+      }
+    },
+  );
+
   it("preserves split and lone surrogates between adjacent bodyless frames", async () => {
     const text = "\ud800A🖋\udc00";
     const bytes = Buffer.concat([
