@@ -20,7 +20,7 @@
  */
 import { captureBasis } from "@ao/core/blank";
 import { dateRuleZone, dayIn } from "@ao/core/dates";
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import {
   AUTOMATION_TEXT,
@@ -214,6 +214,12 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     setPending(null);
     setCancelled((n) => n + 1);
   }, []);
+  /** FR-956: the rules shown when their second read (the library's identity) began, until that read is over. */
+  const [rereading, setRereading] = useState<Revision | null>(null);
+  /** FR-956: the entry fields left with a changed text, in turn, until the rules may take it. */
+  const [held, setHeld] = useState<string[]>([]);
+  /** The entry field being typed in: a dialog for a held one waits until it is left. */
+  const [typing, setTyping] = useState<string | null>(null);
   const rawId = useId();
 
   /** R605 M3: one read at a time (a newer one replaces it), cancelled when the screen is left. */
@@ -266,10 +272,12 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     if (libraryIdentityPending && saved?.pictureCommentsApproved !== undefined) requireIdentifiedProjects?.();
   }, [libraryIdentityPending, saved?.pictureCommentsApproved, requireIdentifiedProjects]);
   useLayoutEffect(() => {
-    if (!needsIdentityCheck || libraryIdentityPending || !saved || refreshing || busy || pending) return;
+    if (!needsIdentityCheck || libraryIdentityPending || !saved || refreshing || busy || pending || held.length) return;
     setNeedsIdentityCheck(false);
-    if (saved.pictureCommentsApproved !== undefined) void load(text !== saved.yaml ? saved : undefined);
-  }, [needsIdentityCheck, libraryIdentityPending, saved, refreshing, busy, pending, load, text]);
+    if (saved.pictureCommentsApproved === undefined) return;
+    setRereading(saved);
+    void load(text !== saved.yaml ? saved : undefined);
+  }, [needsIdentityCheck, libraryIdentityPending, saved, refreshing, busy, pending, held, load, text]);
 
   const lastAccess = useRef(access);
   // Leave the editor or lose access while hashing: stop dispatch and ignore late answers.
@@ -322,6 +330,41 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   const cfg = parsed.cfg;
   const unavailable = blocked || refreshing || busy || status?.kind === "recheck";
   const editingDisabled = unavailable || !!picture;
+  // FR-956: during the second read the entry fields alone stay editable; what is left in them is held until it is over.
+  const entriesOff = !cfg || blocked || busy || status?.kind === "recheck" || !!picture || (refreshing && !rereading);
+  useLayoutEffect(() => {
+    if (!rereading && !held.length) return;
+    const lost = entriesOff || loadError !== null;
+    if (rereading && refreshing && !lost) return;
+    setRereading(null);
+    const changed = rereading && (saved?.sha256 !== rereading.sha256 || saved.yaml !== rereading.yaml);
+    if (!lost && !changed) return;
+    // Never commit an entry made against other rules, or keep showing it as if it had been taken.
+    setHeld([]);
+    if (lost) setTyping(null);
+    setCancelled((n) => n + 1);
+  }, [rereading, refreshing, held, entriesOff, loadError, saved]);
+  // A field switched off while it is typed in may never report being left.
+  useLayoutEffect(() => {
+    if (entriesOff) setTyping(null);
+  }, [entriesOff]);
+  const entries: Entries = {
+    disabled: entriesOff,
+    reset: cancelled,
+    typing,
+    held,
+    turn: rereading || editingDisabled || pending || typing ? undefined : held[0],
+    type: (field) => {
+      setTyping(field);
+      setHeld((h) => h.filter((x) => x !== field));
+    },
+    leave: (field, changed) => {
+      setTyping(null);
+      // While a dialog is open, the field losing focus to it is the one it asks about.
+      if (changed && !pending) setHeld((h) => (h.includes(field) ? h : [...h, field]));
+    },
+    take: (field) => setHeld((h) => h.filter((x) => x !== field)),
+  };
   const verified = saved?.readable === true && saved.pictureCommentsApproved === true && savedCfg?.consent?.instagramPictureComments === true;
   // Never turn a carry into an ordinary save while waiting for proof.
   const waitForApproval = needsIdentityCheck && saved?.pictureCommentsApproved !== undefined && savedCfg?.consent?.instagramPictureComments === true;
@@ -566,7 +609,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
         <ControlCard violations={violations} title="Processing location" controls={["processing", "vendors"]}>
           <p className="ao-hint">Per operation: "local" (on this computer) or named vendors, separated by commas.</p>
           {PROCESSING_OPS.map((op) => (
-            <ListInput key={op} reset={cancelled} label={PROCESSING_LABEL[op]} disabled={off} value={cfg?.processing[op] ?? []} onCommit={(v) => change(`processing.${op}`, v)} />
+            <ListInput key={op} entries={entries} label={PROCESSING_LABEL[op]} value={cfg?.processing[op] ?? []} onCommit={(v) => change(`processing.${op}`, v)} />
           ))}
           <ProfileNotes cfg={cfg} rules={PROFILE_VENDOR_RULES} />
         </ControlCard>
@@ -588,7 +631,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             disabled={off}
             encrypted={encrypted}
             {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})}
-            cancelled={cancelled}
+            entries={entries}
             projectZone={projectZone}
             onChange={change}
             onClearDefault={(path) => {
@@ -606,7 +649,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             unsaved={text !== saved.yaml}
             disabled={off}
             {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})}
-            cancelled={cancelled}
+            entries={entries}
             onChange={change}
             onClearDefault={(path) => {
               setStatus(null);
@@ -668,9 +711,9 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
           <TextField type="date" label="Approved from" disabled={off} value={cfg?.protocol.approvedFrom ?? ""} onChange={(v) => change("protocol.approvedFrom", v || null)} />
           <TextField type="date" label="Approval expires" disabled={off} value={cfg?.protocol.expires ?? ""} onChange={(v) => change("protocol.expires", v || null)} />
           <p className="ao-hint">Approved scope, separated by commas (empty: not restricted).</p>
-          <ListInput reset={cancelled} label="Platforms" disabled={off} value={cfg?.protocol.platforms ?? []} onCommit={(v) => change("protocol.platforms", v)} />
-          <ListInput reset={cancelled} label="Populations" disabled={off} value={cfg?.protocol.populations ?? []} onCommit={(v) => change("protocol.populations", v)} />
-          <ListInput reset={cancelled} label="Languages" disabled={off} value={cfg?.protocol.languages ?? []} onCommit={(v) => change("protocol.languages", v)} />
+          <ListInput entries={entries} label="Platforms" value={cfg?.protocol.platforms ?? []} onCommit={(v) => change("protocol.platforms", v)} />
+          <ListInput entries={entries} label="Populations" value={cfg?.protocol.populations ?? []} onCommit={(v) => change("protocol.populations", v)} />
+          <ListInput entries={entries} label="Languages" value={cfg?.protocol.languages ?? []} onCommit={(v) => change("protocol.languages", v)} />
           <CheckControl cfg={cfg} disabled={off} onChange={change} control="protocol.requireBeforeCapture" label="A protocol record is required before capture" />
           <ProtocolDocuments api={api} projectId={projectId} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
         </ControlCard>
@@ -682,7 +725,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             <Required cfg={cfg} control="dmp.repository" />
           </div>
           <div className="ao-field">
-            <ListInput reset={cancelled} label="Formats" disabled={off} value={cfg?.dmp.formats ?? []} onCommit={(v) => change("dmp.formats", v)} />
+            <ListInput entries={entries} label="Formats" value={cfg?.dmp.formats ?? []} onCommit={(v) => change("dmp.formats", v)} />
             <Required cfg={cfg} control="dmp.formats" />
           </div>
           <TextField label="Metadata standard" disabled={off} value={cfg?.dmp.metadataStandard ?? ""} onChange={(v) => change("dmp.metadataStandard", v || null)} />
@@ -980,7 +1023,7 @@ function CaptureMethods({
   disabled,
   encrypted,
   whyId,
-  cancelled,
+  entries,
   onChange,
   onClearDefault,
   projectZone,
@@ -992,8 +1035,8 @@ function CaptureMethods({
   projectZone: string | null;
   /** The element saying why the rules cannot be changed now. */
   whyId?: string;
-  /** Changes when a reason dialog is cancelled: the default legal basis field is reset from the rules. */
-  cancelled: number;
+  /** The form's entry fields: the default legal basis fields are two of them. */
+  entries: Entries;
   onChange: (control: string, value: unknown, said?: ReactNode) => void;
   onClearDefault: (path: string) => void;
 }) {
@@ -1059,10 +1102,9 @@ function CaptureMethods({
           return (
             <CommitInput
               key={category}
-              reset={cancelled}
+              entries={entries}
               label={page ? WEB_PAGE_BASIS_LABEL : SOCIAL_MEDIA_BASIS_LABEL}
               hint="For example: Public task, GDPR Art. 6(1)(e). Setting or changing it loosens the rules, so it asks for a reason."
-              disabled={disabled}
               value={cfg?.consent.defaultLegalBasis?.[category] ?? ""}
               onCommit={(v) => {
                 if (!captureBasis(v)) return onClearDefault(path);
@@ -1185,7 +1227,7 @@ function FindAcquireWays({
   unsaved,
   disabled,
   whyId,
-  cancelled,
+  entries,
   onChange,
   onClearDefault,
 }: {
@@ -1198,7 +1240,7 @@ function FindAcquireWays({
   unsaved: boolean;
   disabled: boolean;
   whyId?: string;
-  cancelled: number;
+  entries: Entries;
   onChange: (control: string, value: unknown, said?: ReactNode, write?: (text: string) => string) => void;
   onClearDefault: (path: string) => void;
 }) {
@@ -1290,10 +1332,9 @@ function FindAcquireWays({
         ) : null}
       </fieldset>
       <CommitInput
-        reset={cancelled}
+        entries={entries}
         label="Default legal basis for records made from typed references (recorded with each such record)"
         hint="For records made from references you type into Find and acquire. For example: Legitimate interest, GDPR Art. 6(1)(f). Setting or changing it loosens the rules, so it asks for a reason."
-        disabled={disabled}
         value={basis}
         onCommit={(v) =>
           v
@@ -1311,35 +1352,71 @@ function FindAcquireWays({
   );
 }
 
-/** One line of text, committed when the field loses focus or on Enter (a loosening asks for a reason once, not per keystroke). */
-function CommitInput({ label, hint, value, onCommit, disabled, reset }: { label: string; hint: string; value: string; onCommit: (v: string) => void; disabled?: boolean; reset: number }) {
+/**
+ * FR-956: the fields whose text goes into the rules when the field is left or on Enter. What is left is held and taken in
+ * turn: at once as a rule, after the rules' second read when that is under way, one reason dialog at a time.
+ */
+interface Entries {
+  disabled: boolean;
+  /** Changes when a reason dialog is cancelled or a held entry is dropped: the drafts go back to the rules. */
+  reset: number;
+  /** The field being typed in, and those held. */
+  typing: string | null;
+  held: string[];
+  /** The held field whose text the rules take now. */
+  turn: string | undefined;
+  type: (field: string) => void;
+  leave: (field: string, changed: boolean) => void;
+  take: (field: string) => void;
+}
+
+/** The draft of one entry field. `change`: what puts a draft into the rules, or null when it changes nothing. */
+function useEntry(entries: Entries, value: string, change: (draft: string) => (() => void) | null) {
   const id = useId();
   const [draft, setDraft] = useState(value);
-  // `reset` (the count of cancelled reason dialogs): the draft goes back to the rules in place, not
-  // by a remount, so focus stays on the field (R468).
-  useEffect(() => setDraft(value), [value, reset]);
-  const commit = () => {
-    const next = draft.trim();
-    if (next !== value.trim()) onCommit(next);
+  useEffect(() => setDraft(value), [value]);
+  // The draft goes back to the rules in place, not by a remount, so focus stays on the field (R468). A field still held
+  // or typed in keeps its draft: the cancelled dialog was about another one.
+  const { reset } = entries;
+  const own = entries.typing === id || entries.held.includes(id);
+  const seen = useRef(reset);
+  useEffect(() => {
+    if (seen.current === reset) return;
+    seen.current = reset;
+    if (!own) setDraft(value);
+  }, [reset, own, value]);
+  useLayoutEffect(() => {
+    if (entries.turn !== id) return;
+    entries.take(id);
+    change(draft)?.();
+  });
+  const leave = () => entries.leave(id, change(draft) !== null);
+  return {
+    id,
+    disabled: entries.disabled,
+    value: draft,
+    onChange: (e: ChangeEvent<HTMLInputElement>) => {
+      setDraft(e.target.value);
+      entries.type(id);
+    },
+    onBlur: leave,
+    onKeyDown: (e: KeyboardEvent) => {
+      if (e.key === "Enter") leave();
+    },
   };
+}
+
+/** One line of text, committed when the field loses focus or on Enter (a loosening asks for a reason once, not per keystroke). */
+function CommitInput({ label, hint, value, onCommit, entries }: { label: string; hint: string; value: string; onCommit: (v: string) => void; entries: Entries }) {
+  const input = useEntry(entries, value, (draft) => {
+    const next = draft.trim();
+    return next === value.trim() ? null : () => onCommit(next);
+  });
   return (
     <div className="ao-field">
-      <label htmlFor={id}>{label}</label>
-      <input
-        id={id}
-        type="text"
-        dir="auto"
-        maxLength={2000}
-        disabled={disabled}
-        aria-describedby={`${id}-hint`}
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") commit();
-        }}
-      />
-      <p id={`${id}-hint`} className="ao-hint">
+      <label htmlFor={input.id}>{label}</label>
+      <input {...input} type="text" dir="auto" maxLength={2000} aria-describedby={`${input.id}-hint`} />
+      <p id={`${input.id}-hint`} className="ao-hint">
         {hint}
       </p>
     </div>
@@ -1369,37 +1446,22 @@ function TextField({ label, value, onChange, disabled, type = "text" }: { label:
 }
 
 /**
- * A comma-separated list, committed when the field loses focus or on Enter. `reset` is the count of
- * cancelled reason dialogs: when it changes the draft goes back to the rules as they are, so a list
- * whose loosening was not recorded is not left showing it (FR-390). The field is not remounted for
- * this, so focus stays where it was (R468).
+ * A comma-separated list, committed when the field loses focus or on Enter. When its reason dialog is cancelled the
+ * draft goes back to the rules as they are, so a list whose loosening was not recorded is not left showing it (FR-390).
  */
-function ListInput({ label, value, onCommit, disabled, reset }: { label: string; value: string[]; onCommit: (v: string[]) => void; disabled?: boolean; reset: number }) {
-  const id = useId();
+function ListInput({ label, value, onCommit, entries }: { label: string; value: string[]; onCommit: (v: string[]) => void; entries: Entries }) {
   const joined = value.join(", ");
-  const [draft, setDraft] = useState(joined);
-  useEffect(() => setDraft(joined), [joined, reset]);
-  const commit = () => {
+  const input = useEntry(entries, joined, (draft) => {
     const next = draft
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    if (next.join(", ") !== joined) onCommit(next);
-  };
+    return next.join(", ") === joined ? null : () => onCommit(next);
+  });
   return (
     <div className="ao-field">
-      <label htmlFor={id}>{label}</label>
-      <input
-        id={id}
-        type="text"
-        disabled={disabled}
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") commit();
-        }}
-      />
+      <label htmlFor={input.id}>{label}</label>
+      <input {...input} type="text" />
     </div>
   );
 }
