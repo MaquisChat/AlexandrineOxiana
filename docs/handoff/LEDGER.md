@@ -5848,3 +5848,15 @@ Tests failed first in 17 of 87 frame cases and 22 of 23 host cases. Two real wor
 Check GitHub on the new head before continuing launch, resource resolution and packaging under full review. Preserve R1113, R1128 and R1135–R1139. No release. Defer owner decisions under R1138. [HTML cleanup brief](briefs/fr928-html-cleanup.md) · [GitHub #610](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51287845924) · [GitHub #611](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51291997561)
 
 Next ruling R1141. Next list number FR-971.
+
+## R1141 — Search sources copy and record checkpoints (23 December 2026 UTC)
+
+On `c1ce4f75`, GitHub #612 passed the desktop job and all 201 helper tests. The `test (3.13)` job failed. The failure was the TypeScript test at src/find/runner.test.ts:5121 run via pnpm test. Unit tests had 16,509 passes and 89 skips. Copy R326 expected two changes but observed three while the queue was identical. [Failed job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51315308125/job/158524624839)
+
+Independent scratch replays added 430 ms and 450 ms between the visible switched-off queue line and its notification. Both reproduced copy at three changes instead of two and the sibling record part at two instead of one. A test-only wait for two matching record-complete notices in copy, and the matching failed notice in record, passed both replays. All assertions and post-wake monitoring remain. A fresh reviewer deliberately added a notification 10 ms after the settings check returned. Both tests caught it, including on the coordinator’s replay.
+
+No production or wording change was made. The replays demonstrate a timing issue in the tests. They showed no change to the stored queue. The test-only fix is pushed at 046aeea3 on wip/fr928-strip-checks. All 350 runner.test.ts checks passed, including nine R326 cases. The library typecheck passed. No full local suite ran. Resume FR-928 step 2 only after GitHub #613 passes. Keep FR-966 and FR-967 open and retain physical Mac checks. [GitHub #613](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51326028834)
+
+Under pnpm, resolve parse5 and its entities package using the source and real paths, including decode and escape. Do not fall back to an unrelated ancestor copy. Keep parse5 bundled and strip independent of citeproc. Preserve prior limits and open checks. Save owner decisions. No release.
+
+Next ruling R1142. Next list number FR-971.
