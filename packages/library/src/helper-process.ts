@@ -6,7 +6,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { dirname, isAbsolute, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFrames, writeFrame, type Body, type Frame } from "./helper-frames.mjs";
+import {
+  readBoundedStripFrames, readFrames, STRIP_STRING_LIMIT, writeFrame, type Body, type BoundedStripFrame, type Frame,
+} from "./helper-frames.mjs";
 import {
   CITATION_SANDBOX, HTML_CLEANER, ResourceMissingError, citeprocRequireFrom, helperFile,
   helperHostUrl, helperReadRoots, htmlStripWorkerUrl, jobLauncherPath, resourceRoots, sandboxWorkerUrl,
@@ -16,11 +18,12 @@ type Kind = "cite" | "strip";
 type Request = "style" | "prepare" | "render" | "clean";
 type ReserveReply = (bytes: number, units: number) => void;
 
-export interface Helper {
+/** A cleaner's HTML above STRIP_STRING_LIMIT stays as bytes. A citation reply is always a string. */
+export interface Helper<Reply extends BoundedStripFrame = Frame> {
   readonly pid: number | undefined;
   readonly exited: Promise<void>;
   readonly dead: boolean;
-  request(op: Request, body: Body, shouldSend?: () => boolean, reserveReply?: ReserveReply): Promise<Frame>;
+  request(op: Request, body: Body, shouldSend?: () => boolean, reserveReply?: ReserveReply): Promise<Reply>;
   kill(): void;
   ref(): void;
   unref(): void;
@@ -94,7 +97,9 @@ process.once("exit", () => {
   for (const kill of live) kill();
 });
 
-export function startHelper(heapMb: number, kind: Kind = "cite"): Helper {
+export function startHelper(heapMb: number, kind?: "cite"): Helper;
+export function startHelper(heapMb: number, kind: Kind): Helper<BoundedStripFrame>;
+export function startHelper(heapMb: number, kind: Kind = "cite"): Helper<BoundedStripFrame> {
   let child: ChildProcess;
   try {
     if (stopped) throw new HelperError();
@@ -125,22 +130,33 @@ export function startHelper(heapMb: number, kind: Kind = "cite"): Helper {
       request: () => Promise.reject(new HelperError()), kill() {}, ref() {}, unref() {},
     };
   }
-  return supervise(child, child.pid, kind);
+  return kind === "strip" ? supervise(child, child.pid, kind, readStrip) : supervise(child, child.pid, kind, readCite);
 }
 
-interface Pending {
+type ReadReplies<Reply> = (
+  stream: NodeJS.ReadableStream, accept: Parameters<typeof readFrames>[2],
+  onFrame: (frame: Reply) => void, onHeaderStart: () => void,
+) => Promise<void>;
+
+const readCite: ReadReplies<Frame> = (stream, ...calls) => readFrames(stream, "cite", ...calls);
+const readStrip: ReadReplies<BoundedStripFrame> = (stream, ...calls) =>
+  readBoundedStripFrames(stream, STRIP_STRING_LIMIT, ...calls);
+
+interface Pending<Reply> {
   op: Request;
   body: Body;
   shouldSend?: () => boolean;
   reserveReply?: ReserveReply;
-  resolve: (frame: Frame) => void;
+  resolve: (frame: Reply) => void;
   reject: (error: HelperError) => void;
   dispatched?: boolean;
   offered?: boolean;
-  response?: Frame;
+  response?: Reply;
 }
 
-function supervise(child: ChildProcess, pid: number, kind: Kind): Helper {
+function supervise<Reply extends BoundedStripFrame>(
+  child: ChildProcess, pid: number, kind: Kind, readReplies: ReadReplies<Reply>,
+): Helper<Reply> {
   let gone = false;
   let closed = false;
   function signal() {
@@ -159,7 +175,7 @@ function supervise(child: ChildProcess, pid: number, kind: Kind): Helper {
   let readDone = false;
   let writing = false;
   let failure: HelperError | undefined;
-  let pending: Pending | undefined;
+  let pending: Pending<Reply> | undefined;
   let spawned = false;
   let launched = !native;
   let hello = false;
@@ -299,7 +315,7 @@ function supervise(child: ChildProcess, pid: number, kind: Kind): Helper {
     }
   }
 
-  function receive(frame: Frame) {
+  function receive(frame: Reply) {
     switch (frame.op) {
       case "hello":
         hello = true;
@@ -361,7 +377,7 @@ function supervise(child: ChildProcess, pid: number, kind: Kind): Helper {
         dispatch();
       });
     }
-    void readFrames(output, kind, accept, receive, beginHeader).then(() => {
+    void readReplies(output, accept, receive, beginHeader).then(() => {
       readDone = true;
       if (!gone || launched) fail();
       finish();

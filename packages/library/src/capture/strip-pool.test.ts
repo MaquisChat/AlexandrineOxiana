@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
-import { type Body, type Frame, STRIP_OUTPUT_LIMIT, stripOutputBody } from "../helper-frames.mjs";
+import {
+  type Body, type BoundedStripFrame, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, stripOutputBody,
+} from "../helper-frames.mjs";
 import { HTML_CLEANER, ResourceMissingError } from "../resources.js";
 import { StripPool } from "./strip-pool.js";
 
@@ -18,14 +20,14 @@ class Child {
   body!: Body;
   allowed!: () => boolean;
   reserve!: (bytes: number, units: number) => void;
-  reply!: (frame: Frame) => void;
+  reply!: (frame: BoundedStripFrame) => void;
   fail!: (error: Error) => void;
   request(op: string, body: Body, allowed: () => boolean, reserve: Child["reserve"]) {
     expect(op).toBe("clean");
     this.body = body;
     this.allowed = allowed;
     this.reserve = reserve;
-    return new Promise<Frame>((resolve, reject) => {
+    return new Promise<BoundedStripFrame>((resolve, reject) => {
       this.reply = resolve;
       this.fail = reject;
     });
@@ -64,7 +66,7 @@ it("hands a retiring slot directly to the oldest waiter, even with a reentrant a
   children[0]!.answer("0");
   await calls[0];
   expect(pool.stats()).toMatchObject({ active: 2, alive: 2, queued: 8 });
-  let arrival!: Promise<Frame>;
+  let arrival!: Promise<BoundedStripFrame>;
   // A wake-then-increment implementation lets this callback take the waiter's place.
   void children[0]!.exited.then(() => { arrival = run("a"); });
   children[0]!.exit();
@@ -166,10 +168,15 @@ it("preserves split pairs and distinguishes lone surrogates in the wire body and
   await distinct;
 });
 
-it("reserves ten wide inputs and two maximum replies before dispatch and transfers only decoded bytes", async () => {
+it("reserves ten wide inputs and two maximum replies before dispatch and transfers only retained bytes", async () => {
   const wide = "漢".repeat(5 * MiB);
   const calls = Array.from({ length: 10 }, () => run(wide));
-  expect(helperUsage()).toBeGreaterThan(100 * MiB + 4 * STRIP_OUTPUT_LIMIT + 2 * 65536);
+  // Each input: entry, UTF-16 snapshot and 128 bytes for every 64 KiB chunk.
+  const inputs = 10 * (4096 + 10 * MiB + 160 * 128);
+  // Each place: pipe scratch, one maximum wide slice and the largest wire buffer.
+  const places = 2 * (MiB + 2 * STRIP_SLICE_LIMIT + STRIP_OUTPUT_LIMIT);
+  expect(helperUsage()).toBe(inputs + places);
+  expect(helperUsage()).toBe(209_960_960);
   expect(host.launch).toHaveBeenCalledWith(512, "strip");
   const held = helperUsage();
   children[0]!.answer("é");
@@ -183,6 +190,31 @@ it("reserves ten wide inputs and two maximum replies before dispatch and transfe
   }
   expect((await Promise.all(calls)).slice(2)).toEqual(Array(8).fill({ id: 1, op: "depth" }));
   expect(helperUsage()).toBe(3);
+});
+
+it("charges the consumer for the wire buffer of a bounded reply until it is released", async () => {
+  const call = run("x");
+  const held = helperUsage();
+  const body = { length: STRIP_OUTPUT_LIMIT, slice: () => "" };
+  children[0]!.reserve(STRIP_OUTPUT_LIMIT, STRIP_OUTPUT_LIMIT);
+  children[0]!.reply({ id: 1, op: "html", body });
+  expect((await call).body).toBe(body);
+  expect(helperUsage()).toBe(held);
+  children[0]!.exit();
+  await tick();
+  expect(helperUsage()).toBe(STRIP_OUTPUT_LIMIT);
+});
+
+it("covers the buffer and string of the largest decoded reply within one place", async () => {
+  const call = run("");
+  // At the threshold the wire buffer and its decoded string briefly coexist.
+  expect(helperUsage()).toBeGreaterThanOrEqual(2 * 2 * STRIP_STRING_LIMIT + MiB + 2 * STRIP_SLICE_LIMIT);
+  children[0]!.reserve(2 * STRIP_STRING_LIMIT, STRIP_STRING_LIMIT);
+  children[0]!.reply({ id: 1, op: "html", body: "x" });
+  await call;
+  children[0]!.exit();
+  await tick();
+  expect(helperUsage()).toBe(2 * STRIP_STRING_LIMIT);
 });
 
 it("allows a wide direct import above both 5 Mi units and 10 MiB wire bytes", async () => {

@@ -3,9 +3,10 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Readable } from "node:stream";
 import { setImmediate as tick } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
+import { PAGE_TEXT_MAX_HTML_CHARS } from "./capture/page-text.js";
 import {
-  needsUtf16, outputBody, readFrames, stripInputBody, stripOutputBody, STRIP_OUTPUT_LIMIT, writeFrame, type Body, type Frame,
-  readBoundedStripFrames, type BoundedStripFrame,
+  needsUtf16, outputBody, readFrames, stripInputBody, stripOutputBody, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT,
+  writeFrame, type Body, type Frame, readBoundedStripFrames, type BoundedStripFrame,
 } from "./helper-frames.mjs";
 
 const inputBytes = 80 * 1024 * 1024;
@@ -199,6 +200,12 @@ describe("citation pipe frames", () => {
 describe("bounded strip replies", () => {
   const guard = 3 * 1024 * 1024;
   const maxRead = 524288;
+
+  it("matches the page text guard and keeps the documented slice limit", () => {
+    expect(STRIP_STRING_LIMIT).toBe(PAGE_TEXT_MAX_HTML_CHARS);
+    expect(STRIP_STRING_LIMIT).toBe(guard);
+    expect(STRIP_SLICE_LIMIT).toBe(maxRead);
+  });
 
   async function collectStrip(chunks: Buffer[], limit = guard) {
     const frames: BoundedStripFrame[] = [];
