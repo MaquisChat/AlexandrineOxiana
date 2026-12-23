@@ -3,10 +3,11 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { auditEvents, makeKit, makeProject, OPEN_GOV, PASS, walk, type Kit } from "../export/test-kit.js";
+import { createIndexSink, IndexHandle, search } from "../index/index.js";
 import { AuditStore } from "../repo/audit-store.js";
 import { seams, SimulatedCrash } from "../repo/testing.js";
 import { readAssetText } from "../source-actions.js";
-import { PAGE_DECLARED } from "./browser-capture.js";
+import { captureBrowserPage, PAGE_DECLARED } from "./browser-capture.js";
 import { capturePastedPage, NoPagePartsError, PagePlatformError } from "./page-capture.js";
 import type { FetchedPage } from "./page-fetch/fetch.js";
 import { addPageText } from "./page-text-backfill.js";
@@ -99,6 +100,41 @@ it("strips the snapshot, reads its declared details and derives the text from th
   const child = sf.assets.find(a => a.kind === "page-text")!;
   expect(child.derivation).toMatchObject({ parents: [snapshot.id], triggeredBy: "capture" });
   expect(await readAssetText(kit.repo, p.id, result.sourceId, child.id)).toContain("Field report body.");
+});
+
+it("keeps direct HTML over 5 Mi UTF-16 units and indexes the retained text", async () => {
+  const word = "Herbariumqj";
+  const visible = `Field notes from ${word} 漢.`;
+  const paragraph = `<p>${visible}</p>`;
+  const start = "<!--removable padding ";
+  const end = `-->${paragraph}`;
+  const units = 5 * 1024 * 1024 + 1;
+  const html = `${start}${"x".repeat(units - start.length - end.length)}${end}`;
+  expect(html).toHaveLength(units);
+
+  const index = new IndexHandle(kit.lib.root);
+  try {
+    await kit.reopen({ index: createIndexSink(index, { root: kit.lib.root, keyRing: kit.ring }) });
+    const p = await makeProject(kit, gov);
+    await expect(captureBrowserPage(kit.repo, p.id, { url, html })).rejects.toThrow("html must be text of at most 5 MB");
+    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+
+    const { sourceId, parts } = await save(p.id, { html });
+    expect(parts).toEqual(["html"]);
+    await pageTextIdle(kit.repo);
+    const sf = await kit.repo.getSource(p.id, sourceId);
+    const snapshot = sf.assets.find(a => a.kind === "html-snapshot")!;
+    const stored = await readFile(join(kit.lib.root, snapshot.path), "utf8");
+    expect(stored).toContain(`<body>${paragraph}</body>`);
+    expect(stored).not.toContain(start);
+    const child = sf.assets.find(a => a.kind === "page-text")!;
+    expect(child.derivation).toMatchObject({ parents: [snapshot.id] });
+    expect(await readAssetText(kit.repo, p.id, sourceId, child.id)).toContain(visible);
+    expect(search(index.db, { text: word }).items.map(i => i.id)).toEqual([sourceId]);
+  } finally {
+    await pageTextIdle(kit.repo);
+    index.close();
+  }
 });
 
 it("keeps a PDF alone after a scrub refusal without claiming the screenshot survived", async () => {
