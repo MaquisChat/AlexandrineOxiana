@@ -1,0 +1,735 @@
+diff --git a/apps/library-service/src/overlapping-opens.test.ts b/apps/library-service/src/overlapping-opens.test.ts
+new file mode 100644
+index 00000000..738696a2
+--- /dev/null
++++ b/apps/library-service/src/overlapping-opens.test.ts
+@@ -0,0 +1,118 @@
++/** FR-975: overlapping requests for one library folder, with the real settle time and a slow file check. */
++import { existsSync } from "node:fs";
++import { mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { deviceDeps, openLibrary, type Deps } from "@ao/library";
++import { buildPdf } from "../../../tests/fixtures/generate.mjs";
++import { createService, type LibraryService, type ServiceOptions } from "./server.js";
++
++const slow = vi.hoisted(() => ({ ms: 0 }));
++vi.mock("@ao/library", async (orig) => {
++  const actual = await orig<typeof import("@ao/library")>();
++  const reconnect: typeof actual.reconnect = (p, id, d, o) =>
++    actual.reconnect(p, id, d, { ...o, sample: "full", integrity: { stat: async (f) => (await new Promise((r) => setTimeout(r, slow.ms)), stat(f)) } });
++  return { ...actual, reconnect };
++});
++
++const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
++const GOV = "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\n";
++const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
++let tmp: string;
++let path: string;
++let id: string;
++let deps: Deps;
++let svc: LibraryService;
++
++const start = async (over: Partial<ServiceOptions> = {}) => (svc = await createService({ token: TOKEN, deps, worker: null, logLevel: "silent", ...over }));
++async function post(url: string, body: unknown) {
++  const res = await svc.app.inject({ method: "POST", url, headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, payload: JSON.stringify(body) });
++  return { status: res.statusCode, body: res.body };
++}
++const lockThere = () => existsSync(join(path, ".lock"));
++
++beforeEach(async () => {
++  tmp = await mkdtemp(join(tmpdir(), "ao-overlap-"));
++  path = join(tmp, "Lib");
++  slow.ms = 0;
++  deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
++  await start();
++  expect((await post("/libraries", { path, name: "Lib" })).status).toBe(200);
++  id = svc.state.session!.lib.id;
++  for (const name of ["P", "Q", "R", "S"]) expect((await post("/projects", { name, governanceYaml: GOV, encryption: { enabled: false } })).status).toBe(200);
++  await writeFile(join(tmp, "a.pdf"), await buildPdf({ title: "A", author: "B", lines: ["A."] }));
++  for (const p of svc.state.session!.repo.listProjects()) expect((await post(`/projects/${p.id}/attach`, { paths: [join(tmp, "a.pdf")] })).status).toBe(200);
++  await svc.close(); // the library stays remembered as the last one open
++  delete deps.settleMs;
++});
++afterEach(async () => {
++  await svc.close().catch(() => {});
++  await rm(tmp, { recursive: true, force: true });
++});
++
++/** The later choice is open and writable, holds the lock, and no audit chain has forked. */
++async function survivor(): Promise<void> {
++  const s = svc.state.session!;
++  expect(s.lib.mode).toBe("read-write");
++  expect(lockThere()).toBe(true);
++  expect((await post("/projects", { name: "Later", governanceYaml: GOV, encryption: { enabled: false } })).status).toBe(200);
++  for (const p of s.repo.listProjects()) expect(await s.repo.verifyAudit(p.id), p.name).toMatchObject({ ok: true });
++  const other = await openLibrary(path, { ...deps, pid: process.ppid });
++  expect(other.mode).toBe("read-only");
++  await other.close();
++}
++
++describe.each([0, 600, 1200])("two requests %i ms apart", (gap) => {
++  it.each(["open", "reconnect"])("%s: the later is open and writable, the earlier answered 409", async (what) => {
++    slow.ms = 400;
++    await start();
++    const ask = () => post(`/libraries/${what}`, { path, libraryId: id });
++    const first = ask();
++    await sleep(gap);
++    const [a, b] = await Promise.all([first, ask()]);
++    expect(a.status, a.body).toBe(409);
++    expect(a.body).toContain("OPEN_SUPERSEDED");
++    expect(b.status, b.body).toBe(200);
++    await survivor();
++  }, 40_000);
++});
++
++it("the second request through a symbolic link", async () => {
++  const link = join(tmp, "Link");
++  await symlink(path, link, "junction");
++  await start();
++  const first = post("/libraries/reconnect", { path, libraryId: id });
++  await sleep(300);
++  expect((await post("/libraries/reconnect", { path: link, libraryId: id })).status).toBe(200);
++  expect((await first).status).toBe(409);
++  await survivor();
++}, 40_000);
++
++it.each(["reopen first", "open first"])("the slow reopen at start and one Open of the same library, both let go at once (%s)", async (order) => {
++  const wait: Array<() => void> = [];
++  await start({ openLibrary: async (...a) => (await new Promise<void>((r) => wait.push(r)), openLibrary(...a)) });
++  const reopening = svc.state.reopenLast();
++  await vi.waitFor(() => expect(wait).toHaveLength(1));
++  const opened = post("/libraries/open", { path });
++  await vi.waitFor(() => expect(wait).toHaveLength(2));
++  for (const go of order === "reopen first" ? wait : wait.reverse()) go();
++  expect((await opened).status).toBe(200);
++  await reopening;
++  await survivor();
++}, 40_000);
++
++it("the reopen at start stuck for ever: Open is answered and writable; let go, it changes nothing", async () => {
++  let letGo!: () => void;
++  let n = 0;
++  const gate = new Promise<void>((r) => (letGo = r));
++  await start({ openLibrary: async (...a) => (n++ === 0 && (await gate), openLibrary(...a)) });
++  const reopening = svc.state.reopenLast();
++  await vi.waitFor(() => expect(n).toBe(1));
++  expect((await post("/libraries/open", { path })).status).toBe(200);
++  await survivor();
++  letGo();
++  await reopening;
++  expect(svc.state.session!.lib.mode).toBe("read-write");
++  expect(lockThere()).toBe(true);
++}, 40_000);
+diff --git a/apps/library-service/src/routes/libraries.ts b/apps/library-service/src/routes/libraries.ts
+index 5e7fc1ac..3fa2fc5e 100644
+--- a/apps/library-service/src/routes/libraries.ts
++++ b/apps/library-service/src/routes/libraries.ts
+@@ -147,7 +147,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
+       await state.closeLibrary();
+       if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
+       await check();
+-      const lib = await createLibrary(path, name, state.deps);
++      const lib = await createLibrary(path, name, state.deps, { stillWanted });
+       await check(lib);
+       await state.adopt(lib, { newLibrary: true, stillWanted });
+       return libraryView(ctx);
+@@ -176,7 +176,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
+     return state.openSuperseding(async ({ stillWanted, check }) => {
+       await state.closeLibrary();
+       await check();
+-      const lib = await state.openLibrary(path);
++      const lib = await state.openLibrary(path, stillWanted);
+       await check(lib);
+       await state.adopt(lib, { stillWanted });
+       return libraryView(ctx);
+@@ -218,13 +218,13 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
+     const libraryId = str(b, "libraryId", 64);
+     state.roots.add(path);
+     // FR-798 (R801): a later open, create or reconnect supersedes this one while it is in hand.
+-    const r = await state.openSuperseding(async ({ stillWanted, check }) => {
++    const r = await state.openSuperseding(async ({ stillWanted, check, signal }) => {
+       await state.closeLibrary();
+       if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
+       await check();
+       // FR-755 (R578): this computer's own unfinished move into this folder is finished first.
+       const note = await state.finishUnfinishedMove(path);
+-      const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState() });
++      const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState(), signal });
+       await check(r.library);
+       if (note) state.noteOpening(r.library, note);
+       await state.adopt(r.library, { stillWanted });
+diff --git a/apps/library-service/src/state.ts b/apps/library-service/src/state.ts
+index f618ff04..fceed011 100644
+--- a/apps/library-service/src/state.ts
++++ b/apps/library-service/src/state.ts
+@@ -606,11 +606,11 @@ export class ServiceState {
+   shuttingDown = false;
+ 
+   /** Opens a library folder (honours the shutdown gate before and after the lock is taken). */
+-  async openLibrary(root: string): Promise<Library> {
++  async openLibrary(root: string, stillWanted?: () => boolean): Promise<Library> {
+     if (this.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
+     const note = await this.finishUnfinishedMove(root);
+     const open = this.opts.openLibrary ?? openLibrary;
+-    const lib = await open(root, this.deps, { onLockLost: () => this.publishState() });
++    const lib = await open(root, this.deps, { onLockLost: () => this.publishState(), ...(stillWanted ? { stillWanted } : {}) });
+     if (note) this.noteOpening(lib, note);
+     return lib;
+   }
+@@ -1262,7 +1262,7 @@ export class ServiceState {
+         const at = entry.lastKnownPaths[0];
+         try {
+           if (!at) throw new Error("no known location");
+-          const lib = await this.openLibrary(at);
++          const lib = await this.openLibrary(at, () => !dropped());
+           if (dropped()) {
+             await lib.close().catch(() => {});
+             return;
+@@ -1289,7 +1289,7 @@ export class ServiceState {
+   }
+ 
+   /** FR-798: the open, create or reconnect of a library in hand; a later one supersedes it. */
+-  private openAttempt: { superseded: boolean } | undefined;
++  private openAttempt: AbortController | undefined;
+ 
+   /**
+    * FR-798 (R801 ruling 31): a later open, create or reconnect SUPERSEDES the one in hand, as the reopen at start is
+@@ -1298,18 +1298,18 @@ export class ServiceState {
+    * (`check(lib)`, or `adopt`'s `stillWanted`: its lock file, its keys, its folder probe), and it is answered 409
+    * OPEN_SUPERSEDED. A close does not supersede it (as before FR-798, an open in hand goes on).
+    */
+-  async openSuperseding<T>(fn: (o: { stillWanted: () => boolean; check: (lib?: Library) => Promise<void> }) => Promise<T>): Promise<T> {
+-    if (this.openAttempt) this.openAttempt.superseded = true;
+-    const attempt = { superseded: false };
++  async openSuperseding<T>(fn: (o: { stillWanted: () => boolean; check: (lib?: Library) => Promise<void>; signal: AbortSignal }) => Promise<T>): Promise<T> {
++    this.openAttempt?.abort(new Error("superseded"));
++    const attempt = new AbortController();
+     this.openAttempt = attempt;
+-    const stillWanted = () => !attempt.superseded;
++    const stillWanted = () => !attempt.signal.aborted;
+     const check = async (lib?: Library) => {
+       if (stillWanted()) return;
+       await lib?.close().catch(() => {});
+       throw new Error("superseded");
+     };
+     try {
+-      const r = await fn({ stillWanted, check });
++      const r = await fn({ stillWanted, check, signal: attempt.signal });
+       await check();
+       return r;
+     } catch (err) {
+@@ -2642,7 +2642,7 @@ export class ServiceState {
+         run.closing = this.closeLibrary({ quiet: true });
+         await run.closing;
+         if (dropped()) return;
+-        const lib = await this.openLibrary(root);
++        const lib = await this.openLibrary(root, () => !dropped());
+         if (dropped()) {
+           await lib.close().catch(() => {});
+           return;
+diff --git a/packages/library/src/library.ts b/packages/library/src/library.ts
+index 5561d83a..80955ba8 100644
+--- a/packages/library/src/library.ts
++++ b/packages/library/src/library.ts
+@@ -1,5 +1,5 @@
+ import { AsyncLocalStorage } from "node:async_hooks";
+-import { lstat, mkdir, readFile, readdir } from "node:fs/promises";
++import { lstat, mkdir, readFile, readdir, realpath } from "node:fs/promises";
+ import { basename, join, resolve } from "node:path";
+ import { newId } from "@ao/core";
+ import type { Deps } from "./deps.js";
+@@ -146,10 +146,21 @@ export class LibraryMovedError extends Error {
+ export interface OpenOptions {
+   /** Called when a read-write handle loses its lock (see startHeartbeat). */
+   onLockLost?: (holder: LockInfo | null) => void;
++  /**
++   * FR-975: false once a later choice superseded this opening. It then takes no write access (none is taken from the later
++   * opening either) and leaves no lock: the handle is read-only, for the caller to close.
++   */
++  stillWanted?: () => boolean;
+ }
+ 
+-/** Roots opened read-write by this process (guards a same-process double open). */
+-const openRoots = new Set<string>();
++/**
++ * FR-975: the opening of each folder (by its real path) that has, or is about to have, write access in this process. The
++ * lock file names the process only, so this says which of its handles the lock belongs to. A claim is made BEFORE the
++ * lock is waited for. A later opening takes over a claim not yet `held` (it never waits behind it: its read may be stuck
++ * for ever, FR-798, R801 ruling 31); the earlier one finds it gone and stays read-only. Only the handle whose claim it is
++ * removes the claim, and only it (or the last one, when nobody has a claim) removes the lock file.
++ */
++const claims = new Map<string, { held: boolean }>();
+ 
+ export class AlreadyALibraryError extends Error {
+   constructor(root: string) {
+@@ -279,7 +290,7 @@ export async function openLibraryInternal(
+   internal: { ignoreMoveJournal?: boolean },
+ ): Promise<Library> {
+   const meta = await readMeta(root);
+-  const key = resolve(root);
++  const key = await realpath(root).catch(() => resolve(root));
+   const readOnly = (reason: NonNullable<Library["readOnlyReason"]>, movedTo?: Library["movedTo"], holder?: LockInfo | null): Library =>
+     makeHandle(meta, root, deps, { mode: "read-only", reason, ...holderName(holder) }, movedTo);
+ 
+@@ -308,32 +319,65 @@ export async function openLibraryInternal(
+   }
+   // Same-process double open: the lock on disk is ours, so the lock rules
+   // alone would let a second handle through.
+-  const onDisk = await readLock(root);
+-  if (openRoots.has(key) && onDisk !== null && onDisk !== "corrupt" && onDisk.deviceId === deps.deviceId && onDisk.pid === deps.pid) {
+-    await note(root, meta, deps);
+-    return readOnly("locked-by-other-device", undefined, onDisk);
++  const wanted = () => opts.stillWanted?.() ?? true;
++  const claim = { held: false };
++  for (;;) {
++    if (!wanted()) return readOnly("locked-by-other-device");
++    const other = claims.get(key);
++    if (other?.held) {
++      const onDisk = await readLock(root);
++      if (onDisk !== null && onDisk !== "corrupt" && onDisk.deviceId === deps.deviceId && onDisk.pid === deps.pid) {
++        await note(root, meta, deps);
++        return readOnly("locked-by-other-device", undefined, onDisk);
++      }
++      if (claims.get(key) !== other || !wanted()) continue; // changed while the lock was read
++    }
++    claims.set(key, claim);
++    break;
+   }
++  const mine = () => claims.get(key) === claim;
++  const unclaim = () => {
++    claim.held = false;
++    if (mine()) claims.delete(key);
++  };
++  /** Gives the lock back, unless a later opening has the claim now. The claim stays (not held) until the file is gone. */
++  const release = async () => {
++    claim.held = false;
++    try {
++      await releaseLock(root, deps, () => mine() || !claims.has(key));
++    } finally {
++      unclaim();
++    }
++  };
+   const peeked = await peekLock(root, deps);
+   if (peeked) {
++    unclaim();
+     await note(root, meta, deps);
+     return readOnly("locked-by-other-device", undefined, peeked);
+   }
+   let got: Awaited<ReturnType<typeof acquireLock>>;
+   try {
+-    got = await acquireLock(root, deps);
++    got = await acquireLock(root, deps, () => mine() && wanted());
+   } catch (err) {
++    unclaim();
+     if (err instanceof LockNotWritableError) {
+       await note(root, meta, deps);
+       return readOnly("not-writable");
+     }
+     throw err;
+   }
++  if (!mine() || !wanted()) {
++    // A later opening took over while the lock was waited for, or the person chose another library.
++    await release().catch(() => {});
++    return readOnly("locked-by-other-device");
++  }
+   if (!got.acquired) {
++    unclaim();
+     await note(root, meta, deps);
+     return readOnly("locked-by-other-device", undefined, got.holder);
+   }
+ 
+-  openRoots.add(key);
++  claim.held = true;
+   const state: HandleState = { mode: "read-write" };
+   let hb: ReturnType<typeof startHeartbeat> | undefined;
+   /** Lock lost: demote this handle to read-only and tell the caller. */
+@@ -341,8 +385,7 @@ export async function openLibraryInternal(
+     state.mode = "read-only";
+     state.reason = "locked-by-other-device";
+     state.lockedBy = holderName(holder).lockedBy;
+-    state.held = false;
+-    openRoots.delete(key);
++    unclaim();
+     opts.onLockLost?.(holder);
+   };
+   try {
+@@ -358,18 +401,16 @@ export async function openLibraryInternal(
+     }
+     await note(root, fresh, deps);
+   } catch (err) {
+-    openRoots.delete(key);
++    claim.held = false;
+     await hb?.stop();
+-    await releaseLock(root, deps).catch(() => {});
++    await release().catch(() => {});
+     throw err;
+   }
+-  state.held = true;
+ 
+   const lib = makeHandle(meta, root, deps, state, undefined, async () => {
+-    if (state.held) openRoots.delete(key);
+-    state.held = false;
++    claim.held = false;
+     await hb?.stop();
+-    await releaseLock(root, deps);
++    await release();
+   });
+   const ctl = controls.get(lib)!;
+   ctl.stopLock = async () => {
+@@ -382,28 +423,27 @@ export async function openLibraryInternal(
+     // Back online: the lock must be ours again before the handle may write.
+     const holder = await peekLock(root, deps);
+     if (ctl.closed) return;
+-    if (holder) {
++    if (holder || !mine()) {
+       lockLost(holder);
+       return;
+     }
+     let again: Awaited<ReturnType<typeof acquireLock>>;
+     try {
+-      again = await acquireLock(root, deps);
++      again = await acquireLock(root, deps, mine);
+     } catch (err) {
+       // A drive that is still coming back may refuse writes for a moment: stay offline (the
+       // caller retries) unless the caller has seen this persist.
+       if (err instanceof LockNotWritableError && acceptNotWritable) {
+         state.mode = "read-only";
+         state.reason = "not-writable";
+-        state.held = false;
+-        openRoots.delete(key);
++        unclaim();
+         return;
+       }
+       throw err;
+     }
+     if (ctl.closed) {
+       // Closed while we were re-acquiring: give the lock back.
+-      if (again.acquired) await releaseLock(root, deps).catch(() => {});
++      if (again.acquired) await release().catch(() => {});
+       return;
+     }
+     if (!again.acquired) {
+@@ -436,8 +476,6 @@ interface HandleState {
+   reason?: Library["readOnlyReason"];
+   /** The lock holder's device name while `reason` is locked-by-other-device. */
+   lockedBy?: string | undefined;
+-  /** True while this handle holds the library lock. */
+-  held?: boolean;
+ }
+ 
+ /** Package-internal control of a handle's availability (see `watchAvailability` in reconnect.ts). */
+diff --git a/packages/library/src/lock.ts b/packages/library/src/lock.ts
+index 72439bef..77637533 100644
+--- a/packages/library/src/lock.ts
++++ b/packages/library/src/lock.ts
+@@ -131,9 +131,11 @@ export class LockNotWritableError extends Error {
+ 
+ export const NOT_WRITABLE_CODES = new Set(["EACCES", "EROFS", "EPERM"]);
+ 
++/** `stillMine` (FR-975): asked just before the lock is written; an opening that gave way in this process writes nothing. */
+ export async function acquireLock(
+   root: string,
+   deps: Deps,
++  stillMine: () => boolean = () => true,
+ ): Promise<{ acquired: true } | { acquired: false; holder: LockInfo }> {
+   // Attempt twice: if the lock vanishes during the settle window (its holder
+   // released it), try once more instead of giving up.
+@@ -160,6 +162,7 @@ export async function acquireLock(
+       heartbeatAt: nowIso,
+     };
+     last = mine;
++    if (!stillMine()) return { acquired: false, holder: mine };
+     try {
+       await writeFileAtomic(lockPath(root), JSON.stringify(mine));
+     } catch (err) {
+@@ -250,10 +253,10 @@ export function startHeartbeat(
+   };
+ }
+ 
+-/** Removes the lock only if it is still ours. */
+-export async function releaseLock(root: string, deps: Deps): Promise<void> {
++/** Removes the lock only if it is still ours, and (FR-975) `free` says that no newer opening of this process relies on it. */
++export async function releaseLock(root: string, deps: Deps, free: () => boolean = () => true): Promise<void> {
+   const l = await readLock(root);
+-  if (l === null || l === "corrupt" || !isOurs(l, deps)) return;
++  if (l === null || l === "corrupt" || !isOurs(l, deps) || !free()) return;
+   try {
+     await unlink(lockPath(root));
+   } catch (err) {
+diff --git a/packages/library/src/overlapping-opens.test.ts b/packages/library/src/overlapping-opens.test.ts
+new file mode 100644
+index 00000000..570eccf8
+--- /dev/null
++++ b/packages/library/src/overlapping-opens.test.ts
+@@ -0,0 +1,210 @@
++/** FR-975: overlapping openings of one library folder in one process, with the real settle time: at most one may write. */
++import { spawn } from "node:child_process";
++import { existsSync } from "node:fs";
++import { mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { fileURLToPath } from "node:url";
++import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
++import { KeyRing } from "./crypto/keys.js";
++import type { Deps } from "./deps.js";
++import { createLibrary, openLibrary, type Library } from "./library.js";
++import { reconnect } from "./reconnect.js";
++import { openRepo } from "./repo/index.js";
++import { openTestRepo } from "./repo/testing.js";
++
++/** Holds the next read of a file whose path ends so, until let go (a drive that does not answer). */
++const held = vi.hoisted(() => ({ end: undefined as string | undefined, gate: undefined as Promise<void> | undefined, reached: undefined as (() => void) | undefined }));
++vi.mock("node:fs/promises", async (orig) => {
++  const actual = await orig<typeof import("node:fs/promises")>();
++  const readFile = async (...a: Parameters<typeof actual.readFile>) => {
++    if (held.end && String(a[0]).endsWith(held.end)) {
++      held.end = undefined;
++      held.reached?.();
++      await held.gate;
++    }
++    return actual.readFile(...a);
++  };
++  return { ...actual, readFile, default: { ...actual, readFile } };
++});
++function holdNextRead(end: string): { reached: Promise<void>; letGo: () => void } {
++  let letGo!: () => void;
++  held.gate = new Promise<void>((r) => (letGo = r));
++  const reached = new Promise<void>((r) => (held.reached = r));
++  held.end = end;
++  onTestFinished(letGo);
++  return { reached, letGo };
++}
++
++const GOV = "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\n";
++const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
++let tmp: string;
++let root: string;
++let id: string;
++let deps: Deps;
++let open: Library[];
++
++const alive = (pid: number) => {
++  try {
++    process.kill(pid, 0);
++    return true;
++  } catch {
++    return false;
++  }
++};
++const lockThere = () => existsSync(join(root, ".lock"));
++const keep = <T extends Library>(l: T): T => (open.push(l), l);
++
++beforeEach(async () => {
++  tmp = await mkdtemp(join(tmpdir(), "ao-overlap-"));
++  root = join(tmp, "Lib");
++  open = [];
++  deps = { clock: () => new Date(), deviceId: "dev-A", hostname: "host-A", pid: process.pid, isPidAlive: alive, appConfigDir: join(tmp, "config") };
++  const lib = await createLibrary(root, "Lib", { ...deps, settleMs: 0 });
++  id = lib.id;
++  const repo = await openTestRepo(lib, new KeyRing(), { scryptN: 1024 });
++  await writeFile(join(tmp, "a.pdf"), "%PDF-1.7 body\n");
++  const draft = {
++    projectIds: [], type: "article-journal" as const, title: { variants: [{ lang: "en", kind: "original" as const, value: "One" }] }, creators: [], identifiers: {}, caseAttributes: {},
++    availability: { status: "available" as const }, collectionIds: [], tagIds: [], participantIds: [],
++  };
++  const provenance = { captureMethod: "manual_upload" as const, capturedAt: "2026-11-09T14:30:00.000Z", tool: { name: "ao", version: "0" }, fileHashes: {}, legal: { status: "public" as const }, identifiable: false };
++  for (const name of ["P", "Q"]) {
++    const { project } = await repo.createProject({ name, governanceYaml: GOV, encryption: { enabled: false } });
++    for (let i = 0; i < 2; i++) await repo.createSource(project.id, draft, [{ path: join(tmp, "a.pdf"), role: "original", handling: "copy" }], { provenance });
++  }
++  await lib.close();
++});
++afterEach(async () => {
++  held.end = undefined;
++  for (const l of open) await l.close().catch(() => {});
++  await rm(tmp, { recursive: true, force: true });
++});
++
++/** Every project's audit chain, read by a fresh opening. */
++async function chains(): Promise<string[]> {
++  for (const l of open) await l.close();
++  const lib = await openLibrary(root, { ...deps, settleMs: 0 });
++  try {
++    expect(lib.mode).toBe("read-write");
++    const repo = await openRepo(lib, new KeyRing());
++    return await Promise.all(repo.listProjects().map(async (p) => ((c) => (c.ok ? "ok" : JSON.stringify(c)))(await repo.verifyAudit(p.id))));
++  } finally {
++    await lib.close();
++  }
++}
++
++describe.each([0, 600, 1200])("two openings %i ms apart, the real settle time", (gap) => {
++  it("opens: the later one writes, the earlier is read-only, and its close leaves the lock", async () => {
++    const first = openLibrary(root, deps);
++    await sleep(gap);
++    const [a, b] = (await Promise.all([first, openLibrary(root, deps)])).map(keep);
++    expect([a!.mode, b!.mode]).toEqual(["read-only", "read-write"]);
++    await a!.close();
++    expect(lockThere()).toBe(true);
++    // The claim is still the later one's: a third opening is refused write access.
++    expect(keep(await openLibrary(root, deps)).mode).toBe("read-only");
++    await b!.close();
++    expect(lockThere()).toBe(false);
++  });
++
++  it.each([false, true])("reconnects with a slow file check (the earlier told it is superseded: %s): one writes, no chain forks", async (told) => {
++    const slow = { stat: async (p: string) => (await sleep(400), stat(p)) };
++    const ac = new AbortController();
++    const first = reconnect(root, id, deps, { sample: "full", integrity: slow, ...(told ? { signal: ac.signal } : {}) }).then((r) => keep(r.library), (e: Error) => e.message);
++    await sleep(gap);
++    if (told) ac.abort(new Error("superseded"));
++    const b = keep((await reconnect(root, id, deps, { sample: "full", integrity: slow })).library);
++    const a = await first;
++    if (told) expect(a).toBe("superseded");
++    else expect((a as Library).mode).toBe("read-only");
++    expect(b.mode).toBe("read-write");
++    if (typeof a !== "string") await a.close();
++    expect(lockThere()).toBe(true);
++    // Reconnect, then the repository the service opens on the same handle.
++    const repo = await openRepo(b, new KeyRing());
++    await repo.createProject({ name: "R", governanceYaml: GOV, encryption: { enabled: false } });
++    expect(await chains()).toEqual(["ok", "ok", "ok"]);
++  }, 30_000);
++});
++
++it("a reconnect superseded during its file check stops there, records nothing and gives the lock back", async () => {
++  const ac = new AbortController();
++  let checked = 0;
++  const integrity = { stat: async (p: string) => (++checked === 1 && ac.abort(new Error("superseded")), stat(p)) };
++  await expect(reconnect(root, id, deps, { sample: "full", integrity, signal: ac.signal })).rejects.toThrow("superseded");
++  expect(checked).toBeGreaterThan(0);
++  expect(lockThere()).toBe(false);
++  const lib = keep(await openLibrary(root, deps));
++  const repo = await openRepo(lib, new KeyRing());
++  for (const p of repo.listProjects()) expect((await repo.readAudit(p.id)).events.map((e) => e.action)).not.toContain("library.reconnect");
++}, 20_000);
++
++it("a symbolic link to the folder is the same folder", async () => {
++  const link = join(tmp, "Link");
++  await symlink(root, link, "junction");
++  const first = openLibrary(root, deps);
++  const [a, b] = (await Promise.all([first, sleep(300).then(() => openLibrary(link, deps))])).map(keep);
++  expect([a!.mode, b!.mode]).toEqual(["read-only", "read-write"]);
++  const c = keep(await openLibrary(root, deps));
++  expect(c.mode).toBe("read-only");
++  await a!.close();
++  await c.close();
++  expect(lockThere()).toBe(true);
++});
++
++describe.each(["library.json", ".lock"])("a first opening stuck reading %s", (file) => {
++  it("does not hold up a later one; let go, it writes nothing and leaves the later one's lock and claim", async () => {
++    const stuck = holdNextRead(file);
++    let wanted = true;
++    const first = openLibrary(root, deps, { stillWanted: () => wanted });
++    await stuck.reached;
++    wanted = false;
++    const t0 = Date.now();
++    const b = keep(await openLibrary(root, deps));
++    expect(b.mode).toBe("read-write");
++    expect(Date.now() - t0).toBeLessThan(6_000);
++    const lock = await readFile(join(root, ".lock"), "utf8");
++    stuck.letGo();
++    const a = keep(await first);
++    expect(a.mode).toBe("read-only");
++    await a.close();
++    expect(await readFile(join(root, ".lock"), "utf8")).toBe(lock);
++    expect(keep(await openLibrary(root, deps)).mode).toBe("read-only");
++  }, 20_000);
++
++  it("let go after the later one has closed, it leaves no lock behind", async () => {
++    const stuck = holdNextRead(file);
++    let wanted = true;
++    const first = openLibrary(root, deps, { stillWanted: () => wanted });
++    await stuck.reached;
++    wanted = false;
++    await (await openLibrary(root, deps)).close();
++    stuck.letGo();
++    expect(keep(await first).mode).toBe("read-only");
++    expect(lockThere()).toBe(false);
++    expect(keep(await openLibrary(root, deps)).mode).toBe("read-write");
++  }, 20_000);
++});
++
++it("a real second process is refused while the later opening is open, and allowed once it has closed", async () => {
++  const first = openLibrary(root, deps);
++  const b = keep(await openLibrary(root, deps));
++  await keep(await first).close();
++  const other = () =>
++    new Promise<string>((done, fail) => {
++      const code = `import { openLibrary } from ${JSON.stringify(new URL("./library.ts", import.meta.url).href)};
++        const l = await openLibrary(${JSON.stringify(root)}, { clock: () => new Date(), deviceId: "dev-A", hostname: "host-A", pid: process.pid,
++          isPidAlive: (p) => { try { process.kill(p, 0); return true; } catch { return false; } }, appConfigDir: ${JSON.stringify(join(tmp, "config"))} });
++        process.stdout.write(l.mode); await l.close();`;
++      const p = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["ignore", "pipe", "inherit"] });
++      let out = "";
++      p.stdout.on("data", (d) => (out += String(d)));
++      p.on("error", fail);
++      p.on("close", () => done(out));
++    });
++  expect(await other()).toBe("read-only");
++  expect(lockThere()).toBe(true);
++  await b.close();
++  expect(await other()).toBe("read-write");
++}, 60_000);
+diff --git a/packages/library/src/reconnect.ts b/packages/library/src/reconnect.ts
+index bd5ef447..fae1cce7 100644
+--- a/packages/library/src/reconnect.ts
++++ b/packages/library/src/reconnect.ts
+@@ -736,6 +736,11 @@ export interface ReconnectOptions {
+   sample?: IntegritySample;
+   /** Passed to openLibrary. */
+   onLockLost?: OpenOptions["onLockLost"];
++  /**
++   * FR-975: aborted once a later choice superseded this reconnect: it ends with the signal's reason, its handle closed,
++   * before it opens the projects, checks further files, rebuilds the index or records anything.
++   */
++  signal?: AbortSignal;
+   /** For the audit events. */
+   tz?: string;
+   actor?: string;
+@@ -782,7 +787,11 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
+     throw new LibraryMovedError(root, movedTo, toHint);
+   }
+ 
+-  const library = await openLibrary(root, deps, opts.onLockLost ? { onLockLost: opts.onLockLost } : {});
++  const { signal } = opts;
++  const library = await openLibrary(root, deps, {
++    ...(opts.onLockLost ? { onLockLost: opts.onLockLost } : {}),
++    ...(signal ? { stillWanted: () => !signal.aborted } : {}),
++  });
+   const warnings: string[] = [];
+   const result: ReconnectResult = { library, integrity: emptyReport(), rebuilt: false, warnings };
+   try {
+@@ -795,6 +804,7 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
+     }
+ 
+     const writable = library.mode === "read-write";
++    signal?.throwIfAborted();
+     // The repo first: opening it finishes or rolls back writes interrupted by a crash.
+     let repo: Repo | undefined;
+     let repoError: unknown;
+@@ -810,8 +820,9 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
+     if (library.readOnlyReason === "newer-format") {
+       result.integrity = { ...emptyReport(), skipped: "newer-format" };
+     } else {
+-      result.integrity = await checkIntegrity(library, sample, { ...opts.integrity, keyRing });
++      result.integrity = await checkIntegrity(library, sample, { ...(signal ? { signal } : {}), ...opts.integrity, keyRing });
+     }
++    signal?.throwIfAborted();
+ 
+     if (!writable) {
+       result.rebuildSkipped = `the library opened read-only (${library.readOnlyReason ?? "unknown"}); the index is checked and rebuilt when it is opened read-write`;
+@@ -825,8 +836,10 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
+     }
+ 
+     if (library.readOnlyReason !== "move-incomplete" && library.readOnlyReason !== "newer-format") {
++      signal?.throwIfAborted();
+       await recordLocation(library.id, resolve(root), deps).catch((err: unknown) => warnings.push(`The location could not be recorded (${msg(err)})`));
+     }
++    signal?.throwIfAborted();
+ 
+     if (repo) {
+       const i = result.integrity;

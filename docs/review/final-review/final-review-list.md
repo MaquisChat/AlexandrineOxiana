@@ -1465,3 +1465,7 @@ Found 23 December 2026 UTC during the FR-967 check (R1152) at `57743466`. Two re
 ### FR-976 — Pending jobs can fail to resume when the index is rebuilt
 
 Found 23 December 2026 UTC by code reading during the FR-973 repair. Not reproduced. `resumePending` (`packages/library/src/worker-client.ts:543`) keeps the index connection across later waits and then prepares a statement on it at `:557` for locked projects. A rebuild that swaps the connection in between can make it throw. Same cause as FR-973, outside the import path. Not repaired.
+
+### FR-977 — A waiting relink note can block finishing an interrupted move
+
+Found 23 December 2026 UTC during the FR-966 check at `57743466`. When a move was interrupted after its audit step and a project held a waiting relink note, the first attempt to finish the move was refused (files differ, count 2). Two causes: opening the project records the note as an audit line the move does not allow, and it removes a note file the move expects to find. The old copy stayed whole. The same interruption without a note finished normally. Not repaired.
