@@ -1,4 +1,4 @@
-// Runs stripHtml for one snapshot off the main event loop (R101 N2); the parent caps its heap and time.
+// Runs stripHtml for one snapshot in the cleaner process (R101 N2, FR-928); helper-host.mjs caps its heap, the service its time.
 import { parentPort, workerData } from "node:worker_threads";
 import { SnapshotRefused, stripHtml } from "./html-strip.mjs";
 

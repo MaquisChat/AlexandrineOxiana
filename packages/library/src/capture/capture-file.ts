@@ -25,7 +25,7 @@ function* boundedChunks(html: BoundedHtml): Generator<Buffer> {
   }
 }
 
-/** The whole HTML as a string: only for a page short enough to be handed to a text worker. */
+/** The whole HTML as a string. A capture makes one only of a page short enough to be handed to a text worker. */
 export function wholeHtml(html: BoundedHtml): string {
   let text = "";
   while (text.length < html.length) text += html.slice(text.length, Math.min(text.length + READ, html.length));

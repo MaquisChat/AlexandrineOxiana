@@ -60,7 +60,7 @@ export interface Resolver {
   helperReadRoots(kind: HelperKind): string[];
   /** The citation-style sandbox's worker script (citation/sandbox.ts). */
   sandboxWorkerUrl(): URL;
-  /** The HTML snapshot cleaner's worker script (capture/browser-capture.ts). */
+  /** The HTML snapshot cleaner's worker script, for the cleaner's process (helper-process.ts). */
   htmlStripWorkerUrl(): URL;
   /** The saved page's text worker script (capture/page-text.ts). */
   pageTextWorkerUrl(): URL;

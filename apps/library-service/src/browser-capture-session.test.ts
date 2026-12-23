@@ -6,11 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
-import { deviceDeps, isClosed, pageTextIdle } from "@ao/library";
+import { deviceDeps, htmlStripStats, isClosed, pageTextIdle } from "@ao/library";
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 import * as actions from "../../../packages/library/src/source-actions.js";
 import * as resources from "../../../packages/library/src/resources.js";
 import { stripInputBody } from "../../../packages/library/src/helper-frames.mjs";
+import * as helpers from "../../../packages/library/src/helper-process.js";
 import { helperSeams, startHelper } from "../../../packages/library/src/helper-process.js";
 import * as browser from "../../../packages/library/src/capture/browser-capture.js";
 import { pauseBetweenSourceFilesForTests } from "../../../packages/library/src/repo/sources.js";
@@ -173,6 +174,46 @@ it("holds the real strip helper until release, then cleans the page and exits", 
     helper.kill();
     await helper.exited;
   }
+});
+
+it("cleans each captured page in a fresh process, which has exited after the request", async () => {
+  const h = await setup();
+  const cleaners: ReturnType<typeof startHelper>[] = [];
+  const launch = helpers.startHelper;
+  vi.spyOn(helpers, "startHelper").mockImplementation((heap, kind) => {
+    const helper = launch(heap, kind);
+    if (kind === "strip") cleaners.push(helper);
+    return helper;
+  });
+  const running = (pid: number) => {
+    try {
+      return process.kill(pid, 0);
+    } catch (error) {
+      expect(error).toMatchObject({ code: "ESRCH" });
+      return false;
+    }
+  };
+  const cleaner = await holdCleaner();
+  const request = h.send();
+  await cleaner.entered;
+  expect(cleaners).toHaveLength(1);
+  const pid = cleaners[0]!.pid!;
+  expect(pid).toBeGreaterThan(1);
+  expect(pid).not.toBe(process.pid);
+  expect(running(pid)).toBe(true);
+  expect(htmlStripStats()).toMatchObject({ active: 1, alive: 1 });
+  cleaner.release();
+  expect((await request).statusCode).toBe(200);
+  await cleaners[0]!.exited;
+  expect(running(pid)).toBe(false);
+  await expectSavedPage(h.project.id);
+  expect((await h.send()).statusCode).toBe(200);
+  expect(cleaners).toHaveLength(2);
+  await cleaners[1]!.exited;
+  expect(cleaners[1]!.pid).not.toBe(pid);
+  expect(running(cleaners[1]!.pid!)).toBe(false);
+  expect(htmlStripStats()).toMatchObject({ active: 0, alive: 0, queued: 0 });
+  await pageTextIdle(h.session.repo);
 });
 
 it.each(["move", "refusal"])("waits before planning a %s even after the paired browser disconnects", async outcome => {

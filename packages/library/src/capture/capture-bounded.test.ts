@@ -18,7 +18,7 @@ vi.mock("node:fs/promises", async (orig) => {
 });
 vi.mock("./browser-capture.js", async (orig) => {
   const real = await orig<typeof browser>();
-  return { ...real, stripHtmlSnapshot: vi.fn(real.stripHtmlSnapshot) };
+  return { ...real, cleanHtml: vi.fn(real.cleanHtml) };
 });
 
 const { pageDeclared, startCaptureText, writeCaptureFile } = browser;
@@ -204,7 +204,7 @@ describe("a pasted page", () => {
     const p = await makeProject(kit, GOV, encrypted);
     const found = [];
     for (const html of [text, (await bounded(text)).html]) {
-      vi.mocked(browser.stripHtmlSnapshot).mockResolvedValueOnce(html as string);
+      vi.mocked(browser.cleanHtml).mockResolvedValueOnce(html);
       const r = await capturePastedPage(kit.repo, p.id, "https://example.org/page", {
         stop: new AbortController().signal,
         fetch: () => Promise.resolve({ requestedUrl: "https://example.org/page", finalUrl: "https://example.org/page", browserVersion: "1", status: 200, redirects: 0, notes: [], title: "", html: "x" }),

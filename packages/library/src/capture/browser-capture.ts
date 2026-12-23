@@ -16,23 +16,22 @@
  *
  * SECURITY (R101, binding for Tasks 33/34): a stored HTML snapshot is only ever rendered in a
  * sandboxed iframe (no allow-scripts, no allow-same-origin, CSP script-src 'none', separate origin
- * or blob), never in the app's webview. See stripHtmlSnapshot.
+ * or blob), never in the app's webview. See cleanHtml.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { Worker } from "node:worker_threads";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { type Asset, Creator, EdtfLite, MultiText, cleanAddress, eventDay, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
 import { captureBasis } from "@ao/core/blank";
 import { WEB_PAGE_BASIS_CAPTURE_NOTE } from "@ao/shared";
+import { HelperBudget } from "../citation/sandbox-input.js";
 import { extractHtmlString, MAX_METADATA_SCAN } from "../extract/html.js";
-import type { BoundedHtml } from "../helper-frames.mjs";
+import type { BoundedHtml, BoundedStripFrame } from "../helper-frames.mjs";
 import { closingSignal, isClosed } from "../library.js";
 import { InvalidInputError, LibraryClosedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { encryptBytes } from "../repo/io.js";
 import { addCapturedOriginal, projectDataKey, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
 import { browserCaptureDefaults } from "../repo/sources.js";
-import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
 import type { DerivedTextInput } from "../repo/assets.js";
 import { PAGE_TEXT_KIND, PAGE_TEXT_MAX_HTML_CHARS, type PageText, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
@@ -41,6 +40,7 @@ import { cleanPageMetadata } from "./page-capture-metadata.js";
 import { instagramPermalink, socialAddress, socialIdentity } from "./page-parent.js";
 import { classifyUrl } from "./platforms.js";
 import { stripSnapshot } from "./snapshot.js";
+import { StripPool, StripPoolError } from "./strip-pool.js";
 import type { CaptureOutcome, LinkCapture } from "./link-capture.js";
 
 export const BROWSER_CAPTURE_LIMITS = {
@@ -239,7 +239,7 @@ export async function captureBrowserPage(
   // Check the exact text both paths receive. A cut may remove the only visible character.
   const basis = given ? captureBasis(cutUnits(given, 2000)) : undefined;
   try {
-    return await storeBrowserPage(repo, projectId, v, basis, opts.linkCapture, stop, check);
+    return await chargingHtml((charge) => storeBrowserPage(repo, projectId, v, basis, opts.linkCapture, stop, check, charge));
   } finally {
     // Check after cleanup too. Even if the session also closed, a lock followed by an unlock still wins.
     check();
@@ -254,6 +254,7 @@ async function storeBrowserPage(
   linkCapture: LinkCapture | undefined,
   stop: AbortSignal,
   check: () => void,
+  charge: HtmlCharge,
 ): Promise<BrowserCaptureResult> {
   const { url, png, ex } = v;
   const c = classifyUrl(url.href);
@@ -272,7 +273,7 @@ async function storeBrowserPage(
   let htmlNote: string | undefined;
   if (v.html !== undefined) {
     try {
-      html = await stripHtmlSnapshot(v.html);
+      html = await cleanHtml(v.html, charge.consumer);
     } catch (err) {
       // The HTML is refused; the screenshot (if any) is still the page as seen (R104).
       if (!(err instanceof HtmlSnapshotRefusedError) || !png) throw err;
@@ -329,7 +330,7 @@ async function storeBrowserPage(
           check();
         }
         // Later attachments have no standalone provenance hash. Never authorize post text from them.
-        if (html && attached && c.platform === "other" && !conflict) startCaptureText(repo, projectId, sourceId, html, stop, { attached });
+        if (html && attached && c.platform === "other" && !conflict) charge.until(startCaptureText(repo, projectId, sourceId, html, stop, { attached }));
         return { sourceId, status: "merged", download, ...(htmlNote ? { htmlNote } : {}) };
       }
     }
@@ -384,7 +385,7 @@ async function storeBrowserPage(
     check();
     await repo.recheckSource(projectId, sf.source.id);
     check();
-    if (html) startCaptureText(repo, projectId, sf.source.id, html, stop, { created: sf });
+    if (html) charge.until(startCaptureText(repo, projectId, sf.source.id, html, stop, { created: sf }));
     return { sourceId: sf.source.id, status: "created", ...(download ? { download } : {}), ...(htmlNote ? { htmlNote } : {}), ...(browser.borrowed ? { legalNote: WEB_PAGE_BASIS_CAPTURE_NOTE } : {}) };
   } finally {
     await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
@@ -451,112 +452,100 @@ export function pageTextInput(parent: Asset, made: PageText, at: string, trigger
 // ------------------------------------------------------------------------------------------
 // HTML snapshot stripping (R41/R42 applied to markup; R101 N1/N2, R102 N4)
 
-/**
- * The time budget of one snapshot in its worker (R107), and each worker's heap cap (R104 I2), given to the worker as
- * `resourceLimits`. A process-wide `--max-old-space-size` (on the command line or in NODE_OPTIONS) overrides that cap:
- * where such a setting is given, every worker's cap is that setting (FR-740, as for the citation sandbox, R501, R506).
- * The desktop app starts the service with `--max-old-space-size=512` (src-tauri/src/service.rs), so in the app EACH
- * worker's cap is 512 MB. The setting is a cap per thread, not a total: with HTML_STRIP_MAX_WORKERS (2) runaway strips
- * at once the service can approach three times 512 MB. A strip that grows without end still ends only its worker
- * (html-strip.test.ts, under that setting); the time budget holds whatever the setting.
- */
+/** The time budget of one snapshot, from the moment it has a place (R107). */
 export const HTML_STRIP_TIMEOUT_MS = 10_000;
-const HTML_STRIP_HEAP_MB = 256;
-/** Workers stripping at the same time; more requests wait their turn (R104 I2) … */
-export const HTML_STRIP_MAX_WORKERS = 2;
-/** … at most this many (R107); beyond that a snapshot is refused at once (its screenshot kept). */
-export const HTML_STRIP_MAX_WAITING = 8;
-/** A page that ran out of time is refused at once if sent again within this long (R107). */
-export const HTML_STRIP_RETRY_AFTER_TIMEOUT_MS = 10 * 60_000;
-/** Test seam: the time budget in force (HTML_STRIP_TIMEOUT_MS). */
-export const htmlStripTuning = { timeoutMs: HTML_STRIP_TIMEOUT_MS };
+/**
+ * The heap cap of the cleaner's worker, in its own process (FR-928). The service's `--max-old-space-size` does not reach
+ * it, so the cap is the same in the desktop app and in a source checkout. A strip that grows without end, or asks for
+ * more in one piece than V8 can give, ends only that process.
+ */
+const HTML_STRIP_HEAP_MB = 512;
+export { PLACES as HTML_STRIP_MAX_WORKERS, RETRY_MS as HTML_STRIP_RETRY_AFTER_TIMEOUT_MS, WAITING as HTML_STRIP_MAX_WAITING } from "./strip-pool.js";
+/** Test seam: the limits in force (HTML_STRIP_TIMEOUT_MS, HTML_STRIP_HEAP_MB). */
+export const htmlStripTuning = { timeoutMs: HTML_STRIP_TIMEOUT_MS, heapMb: HTML_STRIP_HEAP_MB };
 
 /** The page's HTML was not stored (too large or deep, or markup that does not settle); the screenshot still is. */
 export class HtmlSnapshotRefusedError extends InvalidInputError {
   override name = "HtmlSnapshotRefusedError";
 }
 
-let active = 0;
-let peak = 0;
-let started = 0;
-const waiting: Array<() => void> = [];
-/** Pages (sha256 of their HTML) that ran out of time, and when (R107). */
-const timedOut = new Map<string, number>();
+/** Shared by every capture of the service. */
+const pool = new StripPool(htmlStripTuning);
 
-/** Workers running now, the most seen at once, those waiting, and workers started so far (tests, diagnostics). */
-export function htmlStripStats(): { active: number; peak: number; queued: number; started: number } {
-  return { active, peak, queued: waiting.length, started };
+/**
+ * Places in use (each until its process has gone), the most seen at once, processes alive, pages waiting, and processes
+ * started so far (tests, diagnostics).
+ */
+export function htmlStripStats(): { active: number; alive: number; peak: number; queued: number; started: number } {
+  return pool.stats();
 }
 
-const BUSY = "The service is busy, so the page's HTML was not kept; its screenshot was.";
-const TIMED_OUT = "The page's HTML could not be processed in time, so only its screenshot was kept.";
+const NOT_PROCESSED = "The page's HTML could not be processed, so only its screenshot was kept.";
+const NOT_CLEANED: Record<StripPoolError["reason"], string> = {
+  busy: "The service is busy, so the page's HTML was not kept; its screenshot was.",
+  timeout: "The page's HTML could not be processed in time, so only its screenshot was kept.",
+  recent: "The page's HTML ran out of time recently, so only its screenshot was kept.",
+  failed: NOT_PROCESSED,
+};
+/** The reasons of the cleaner's own refusals (html-strip.mjs), which its process sends as these names (helper-host.mjs). */
+const REFUSED = new Map([
+  ["depth", "too deeply nested"],
+  ["elements", "too many elements"],
+  ["attributes", "too many attributes"],
+  ["attribute-bytes", "too many attribute bytes"],
+  ["unsettled", "its markup does not settle"],
+]);
 
-async function slot(): Promise<() => void> {
-  if (active >= HTML_STRIP_MAX_WORKERS) {
-    if (waiting.length >= HTML_STRIP_MAX_WAITING) throw new HtmlSnapshotRefusedError(BUSY);
-    await new Promise<void>((r) => waiting.push(r));
-  }
-  active++;
-  peak = Math.max(peak, active);
-  return () => {
-    active--;
-    waiting.shift()?.();
-  };
-}
-
-function runWorker(html: string, hash: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    started++;
-    const worker = new Worker(htmlStripWorkerUrl(), { workerData: { html }, resourceLimits: { maxOldGenerationSizeMb: HTML_STRIP_HEAP_MB } });
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      void worker.terminate().catch(() => {});
-      fn();
-    };
-    const timer = setTimeout(
-      () =>
-        finish(() => {
-          timedOut.set(hash, Date.now());
-          reject(new HtmlSnapshotRefusedError(TIMED_OUT));
-        }),
-      htmlStripTuning.timeoutMs,
-    );
-    worker.once("message", (m: { ok: boolean; html?: string; refused?: boolean; reason?: string }) =>
-      finish(() =>
-        m.ok && typeof m.html === "string"
-          ? resolve(m.html)
-          : reject(new HtmlSnapshotRefusedError(m.refused ? `The page's HTML was not kept (${m.reason ?? "refused"}); its screenshot was.` : "The page's HTML could not be processed, so only its screenshot was kept.")),
-      ),
-    );
-    worker.once("error", () => finish(() => reject(new HtmlSnapshotRefusedError("The page's HTML could not be processed, so only its screenshot was kept."))));
-    worker.once("exit", () => finish(() => reject(new HtmlSnapshotRefusedError("The page's HTML could not be processed, so only its screenshot was kept."))));
-  });
+/** What a capture does with its cleaned HTML's charge: `consumer` holds it, `until` keeps it for a job after the answer. */
+export interface HtmlCharge {
+  consumer: HelperBudget;
+  until(job: Promise<void>): void;
 }
 
 /**
- * The page's HTML as stored (html-strip.mjs: pre-scan limits, parse5 to a fixpoint, CSP meta first
- * in its head), in a worker thread from a pool of HTML_STRIP_MAX_WORKERS so a large or adversarial
- * page never blocks the service's event loop, and a strip that runs out of memory ends only its worker
- * (each worker's cap: see HTML_STRIP_HEAP_MB). Each snapshot has HTML_STRIP_TIMEOUT_MS;
- * at most HTML_STRIP_MAX_WAITING wait for a worker, and a page that ran out of time is refused at
- * once for HTML_STRIP_RETRY_AFTER_TIMEOUT_MS (R107). HtmlSnapshotRefusedError when not kept.
+ * FR-928: the cleaned HTML counts against the shared helper memory from the cleaner's reply until its last use has
+ * ended: `capture` (sealing, staging, the page's declared details, the store) and the page text job it started, if any.
+ * The answer never waits for that job.
+ */
+export async function chargingHtml<T>(capture: (charge: HtmlCharge) => Promise<T>): Promise<T> {
+  const consumer = new HelperBudget();
+  let text: Promise<void> | undefined;
+  try {
+    return await capture({ consumer, until: (job) => { text = job; } });
+  } finally {
+    if (text) void text.then(() => consumer.release());
+    else consumer.release();
+  }
+}
+
+/**
+ * The page's HTML as stored (html-strip.mjs: pre-scan limits, parse5 to a fixpoint, CSP meta first in its head), made in
+ * a process of its own (StripPool, FR-928) so that neither a large or adversarial page nor one that runs out of memory
+ * can block or end the service. At most HTML_STRIP_MAX_WORKERS run at once and HTML_STRIP_MAX_WAITING wait; each has
+ * HTML_STRIP_TIMEOUT_MS, and a page that ran out of time is refused at once for HTML_STRIP_RETRY_AFTER_TIMEOUT_MS
+ * (R107). HtmlSnapshotRefusedError when not kept; a cleaner missing from the installation is reported as such.
+ * `consumer` is charged for the result, which stays as bytes when it is long.
  *
  * Archived snapshots are only ever rendered in a sandboxed iframe — no allow-scripts, no
  * allow-same-origin, CSP `script-src 'none'`, served from a separate origin or a blob — never in
  * the app's webview (R101, binding for Tasks 33/34). This stripping is defence in depth.
  */
-export async function stripHtmlSnapshot(html: string): Promise<string> {
-  const hash = createHash("sha256").update(html).digest("hex");
-  const now = Date.now();
-  for (const [h, at] of timedOut) if (now - at >= HTML_STRIP_RETRY_AFTER_TIMEOUT_MS) timedOut.delete(h);
-  if (timedOut.has(hash)) throw new HtmlSnapshotRefusedError("The page's HTML ran out of time recently, so only its screenshot was kept.");
-  const release = await slot();
+export async function cleanHtml(html: string, consumer: HelperBudget): Promise<string | BoundedHtml> {
+  let frame: BoundedStripFrame;
   try {
-    return await runWorker(html, hash);
-  } finally {
-    release();
+    frame = await pool.run(html, consumer);
+  } catch (err) {
+    throw err instanceof StripPoolError ? new HtmlSnapshotRefusedError(NOT_CLEANED[err.reason]) : err;
   }
+  if (frame.op === "html" && frame.body !== undefined) return frame.body;
+  const reason = REFUSED.get(frame.op);
+  throw new HtmlSnapshotRefusedError(reason ? `The page's HTML was not kept (${reason}); its screenshot was.` : NOT_PROCESSED);
+}
+
+/** `cleanHtml` as one string, however long, for tests and tools. The captures keep a long page as bytes. */
+export function stripHtmlSnapshot(html: string): Promise<string> {
+  return chargingHtml(async ({ consumer }) => {
+    const cleaned = await cleanHtml(html, consumer);
+    return typeof cleaned === "string" ? cleaned : wholeHtml(cleaned);
+  });
 }

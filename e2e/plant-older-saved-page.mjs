@@ -1,4 +1,4 @@
-// Launched from a file so the HTML sanitizer worker can inherit Node’s exec flags.
+// Launched from a file: `--import tsx` loads the library from its TypeScript source.
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { KeyRing, createIndexSink, deviceDeps, openIndexChecked, openLibrary, openRepo } from "../packages/library/src/index.ts";

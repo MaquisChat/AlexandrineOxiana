@@ -1,0 +1,250 @@
+/**
+ * FR-928: both captures clean the page in a separate process. They keep the sentences they had, and count the cleaned
+ * HTML against the shared helper memory until its last use ends, including the page text job they do not wait for.
+ */
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
+import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
+import { makeKit, makeProject, OPEN_GOV, PASS, type Kit } from "../export/test-kit.js";
+import type { BoundedStripFrame } from "../helper-frames.mjs";
+import * as helpers from "../helper-process.js";
+import { LibraryClosedError, ProjectLockedError } from "../repo/errors.js";
+import { ResourceMissingError, sourceResolver, useResolverForTests } from "../resources.js";
+import { captureBrowserPage, htmlStripStats, htmlStripTuning } from "./browser-capture.js";
+import { PRESCAN_LIMITS, SnapshotRefused, stripHtml } from "./html-strip.mjs";
+import type { LinkCapture } from "./link-capture.js";
+import { capturePastedPage, NoPagePartsError } from "./page-capture.js";
+import { PageFetchEnded } from "./page-fetch/fetch.js";
+import { holdPageTextWorkers } from "./page-text-testing.js";
+import { PAGE_TEXT_MAX_HTML_CHARS, pageTextIdle, pageTextStats } from "./page-text.js";
+
+const GOV = OPEN_GOV.replace("downloader]", "downloader, browser_capture, page_fetch]").replace(
+  "requireLegalBasis: false", "defaultLegalBasis: { web-page: synthetic, social-media: synthetic }",
+);
+const url = "https://example.org/page";
+const HTML = "<html><head><title>Kept</title></head><body><p>Tagkept page</p></body></html>";
+const CHARGE = stripHtml(HTML).length; // Latin-1 on the wire, one byte a unit.
+const callers = ["browser", "pasted"] as const;
+type Caller = (typeof callers)[number];
+const BUSY = "The service is busy, so the page's HTML was not kept; its screenshot was.";
+const TIMED_OUT = "The page's HTML could not be processed in time, so only its screenshot was kept.";
+const RECENT = "The page's HTML ran out of time recently, so only its screenshot was kept.";
+const NOT_PROCESSED = "The page's HTML could not be processed, so only its screenshot was kept.";
+
+let kit: Kit;
+beforeEach(async () => {
+  expect(helperUsage()).toBe(0);
+  kit = await makeKit("ao-capture-charge-");
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  useResolverForTests(undefined);
+  await kit.lib.close();
+  await pageTextIdle(kit.repo);
+  await kit.close();
+  await cleaned();
+  expect(helperUsage()).toBe(0);
+});
+
+/** Every cleaner has exited, so only the captures' own charges are left. */
+const cleaned = () => vi.waitFor(() => expect(htmlStripStats()).toMatchObject({ active: 0, alive: 0, queued: 0 }));
+
+function save(caller: Caller, projectId: string, html = HTML, picture = true, stop = new AbortController().signal) {
+  if (caller === "browser") {
+    return captureBrowserPage(kit.repo, projectId, { url, html, ...(picture ? { screenshotPng: tinyPng().toString("base64") } : {}) });
+  }
+  return capturePastedPage(kit.repo, projectId, url, {
+    stop,
+    fetch: async () => ({
+      requestedUrl: url, finalUrl: url, browserVersion: "1", title: "", redirects: 0, status: 200, notes: [], html,
+      ...(picture ? { png: tinyPng() } : {}),
+    }),
+  });
+}
+
+/** Stands in for the cleaner's process with one reply, and exits when it is killed. */
+function answerWith(frame: BoundedStripFrame) {
+  vi.spyOn(helpers, "startHelper").mockImplementationOnce(() => {
+    let exit!: () => void;
+    const exited = new Promise<void>((resolve) => { exit = resolve; });
+    return {
+      pid: 1, exited, dead: false, kill: exit, ref() {}, unref() {},
+      request: async (_op, _body, _send, reserve) => {
+        if (typeof frame.body === "string") reserve?.(frame.body.length, frame.body.length);
+        return frame;
+      },
+    } as helpers.Helper<BoundedStripFrame>;
+  });
+}
+
+describe("the sentence of a refused page", () => {
+  const attributes = Array.from({ length: PRESCAN_LIMITS.attributes + 1 }, (_, i) => `a${i}`).join(" ");
+  it.each([
+    ["depth", "too deeply nested", "<div>".repeat(PRESCAN_LIMITS.depth + 1)],
+    ["elements", "too many elements", "<b></b>".repeat(PRESCAN_LIMITS.elements + 1)],
+    ["attributes", "too many attributes", `<p ${attributes}>`],
+    ["attribute-bytes", "too many attribute bytes", `<p a="${"x".repeat(PRESCAN_LIMITS.attributeBytes)}">`],
+  ])("names the cleaner's own reason, %s", async (_op, reason, html) => {
+    const p = await makeProject(kit, GOV);
+    expect(() => stripHtml(html)).toThrow(new SnapshotRefused(reason));
+    expect(await save("browser", p.id, html)).toMatchObject({ status: "created", htmlNote: `The page's HTML was not kept (${reason}); its screenshot was.` });
+    await expect(save("browser", p.id, html, false)).rejects.toMatchObject({
+      name: "HtmlSnapshotRefusedError", message: `The page's HTML was not kept (${reason}); its screenshot was.`,
+    });
+    expect(await save("pasted", p.id, html)).toMatchObject({ parts: ["picture"], htmlNote: "refused" });
+    await expect(save("pasted", p.id, html, false)).rejects.toBeInstanceOf(NoPagePartsError);
+  });
+
+  it.each([
+    ["unsettled", "The page's HTML was not kept (its markup does not settle); its screenshot was."],
+    ["failed", NOT_PROCESSED],
+  ])("answers %s", async (op, message) => {
+    const p = await makeProject(kit, GOV);
+    answerWith({ id: 1, op });
+    expect(await save("browser", p.id)).toMatchObject({ status: "created", htmlNote: message });
+  });
+
+  it("answers a launch that fails as a page that could not be processed", async () => {
+    const p = await makeProject(kit, GOV);
+    vi.spyOn(helpers, "startHelper").mockImplementationOnce(() => { throw new helpers.HelperError(); });
+    expect(await save("browser", p.id)).toMatchObject({ htmlNote: NOT_PROCESSED });
+  });
+
+  it("tells a time-out, and the same page soon after, from a full service", async () => {
+    const p = await makeProject(kit, GOV);
+    const html = `<p>slow ${Math.random()}</p>`;
+    const { timeoutMs } = htmlStripTuning;
+    htmlStripTuning.timeoutMs = 1;
+    try {
+      expect(await save("browser", p.id, html)).toMatchObject({ htmlNote: TIMED_OUT });
+    } finally {
+      htmlStripTuning.timeoutMs = timeoutMs;
+    }
+    expect(await save("browser", p.id, html)).toMatchObject({ htmlNote: RECENT });
+    await cleaned();
+    // The shared helper memory is taken: refused before any process, and not remembered as a time-out.
+    const other = new HelperBudget();
+    onTestFinished(() => other.release());
+    other.grow(384 * 1024 * 1024);
+    const { started } = htmlStripStats();
+    expect(await save("browser", p.id)).toMatchObject({ htmlNote: BUSY });
+    expect(await save("pasted", p.id)).toMatchObject({ parts: ["picture"], htmlNote: "refused" });
+    expect(htmlStripStats().started).toBe(started);
+    other.release();
+    expect(await save("browser", p.id)).not.toHaveProperty("htmlNote");
+  });
+
+  it.each(callers)("reports a missing cleaner as a missing installation, %s", async (caller) => {
+    const p = await makeProject(kit, GOV);
+    const missing = new ResourceMissingError("the web page cleaner");
+    useResolverForTests({ ...sourceResolver(), htmlStripWorkerUrl: () => { throw missing; } });
+    await expect(save(caller, p.id)).rejects.toBe(missing);
+    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+    expect(helperUsage()).toBe(0);
+  });
+});
+
+describe.each(callers)("the charge for the cleaned HTML, %s", (caller) => {
+  async function held() {
+    const text = await holdPageTextWorkers();
+    onTestFinished(() => text.dispose());
+    return text;
+  }
+
+  it("is held through sealing and staging and the text job after the answer, then released", async () => {
+    const text = await held();
+    const p = await makeProject(kit, GOV);
+    const create = kit.repo.createSource.bind(kit.repo);
+    vi.spyOn(kit.repo, "createSource").mockImplementationOnce(async (...args) => {
+      await cleaned();
+      expect(helperUsage()).toBe(CHARGE);
+      return create(...args);
+    });
+    const { sourceId } = await save(caller, p.id);
+    await text.beating("kept:article");
+    expect(helperUsage()).toBe(CHARGE);
+    const derive = kit.repo.addDerivedText.bind(kit.repo);
+    vi.spyOn(kit.repo, "addDerivedText").mockImplementationOnce(async (...args) => {
+      const made = await derive(...args);
+      expect(helperUsage()).toBe(CHARGE); // through the derived write
+      return made;
+    });
+    await text.release();
+    await pageTextIdle(kit.repo);
+    await vi.waitFor(() => expect(helperUsage()).toBe(0));
+    expect(kit.repo.addDerivedText).toHaveBeenCalledOnce();
+    expect((await kit.repo.getSource(p.id, sourceId)).assets.filter((a) => a.kind === "page-text")).toHaveLength(1);
+  });
+
+  it.each(["lock", "close"])("is released when a %s ends the text job", async (how) => {
+    const text = await held();
+    const p = await makeProject(kit, GOV, true);
+    await save(caller, p.id);
+    await text.beating("kept:article");
+    await cleaned();
+    expect(helperUsage()).toBe(CHARGE);
+    if (how === "lock") await kit.repo.lockProject(p.id);
+    else await kit.lib.close();
+    await vi.waitFor(() => expect(helperUsage()).toBe(0));
+  });
+
+  it("is released when the store fails, and when a lock comes during cleaning", async () => {
+    const p = await makeProject(kit, GOV, true);
+    const failure = new Error("store");
+    vi.spyOn(kit.repo, "createSource").mockRejectedValueOnce(failure);
+    await expect(save(caller, p.id)).rejects.toBe(failure);
+    await cleaned();
+    expect(helperUsage()).toBe(0);
+    const { started } = htmlStripStats();
+    const running = save(caller, p.id);
+    const refused = expect(running).rejects.toBeInstanceOf(ProjectLockedError);
+    await vi.waitFor(() => expect(htmlStripStats().started).toBe(started + 1), { interval: 1 });
+    await kit.repo.lockProject(p.id);
+    await refused;
+    await cleaned();
+    expect(helperUsage()).toBe(0);
+  });
+
+  it("is released with the answer for a page above the text limit", async () => {
+    const p = await makeProject(kit, GOV);
+    const { started } = pageTextStats();
+    const html = `<p>${"\u00a0".repeat(PAGE_TEXT_MAX_HTML_CHARS / 6)}</p>`;
+    const { sourceId } = await save(caller, p.id, html);
+    await cleaned();
+    expect(helperUsage()).toBe(0);
+    expect(pageTextStats().started).toBe(started);
+    const snapshot = (await kit.repo.getSource(p.id, sourceId)).assets.find((a) => a.kind === "html-snapshot")!;
+    expect(snapshot.bytes).toBe(stripHtml(html).length);
+    expect(snapshot.bytes).toBeGreaterThan(PAGE_TEXT_MAX_HTML_CHARS);
+  });
+});
+
+it("releases the charge when the library closes, or a pasted page is stopped, during cleaning", async () => {
+  const p = await makeProject(kit, GOV);
+  const stop = new AbortController();
+  const { started } = htmlStripStats();
+  const stopped = expect(save("pasted", p.id, HTML, true, stop.signal)).rejects.toMatchObject({ constructor: PageFetchEnded });
+  await vi.waitFor(() => expect(htmlStripStats().started).toBe(started + 1), { interval: 1 });
+  stop.abort();
+  await stopped;
+  const closed = expect(save("browser", p.id)).rejects.toBeInstanceOf(LibraryClosedError);
+  await kit.lib.close();
+  await closed;
+  await cleaned();
+  expect(helperUsage()).toBe(0);
+});
+
+it("holds the charge through the text job of a page added to an earlier source", async () => {
+  const text = await holdPageTextWorkers();
+  onTestFinished(() => text.dispose());
+  const p = await makeProject(kit, GOV);
+  const { sourceId } = await captureBrowserPage(kit.repo, p.id, { url, screenshotPng: tinyPng().toString("base64") });
+  const linkCapture = { captureUrl: async () => ({ status: "created", sourceId }) } as unknown as LinkCapture;
+  expect(await captureBrowserPage(kit.repo, p.id, { url, html: HTML }, { linkCapture })).toMatchObject({ status: "merged" });
+  await text.beating("kept:article");
+  await cleaned();
+  expect(helperUsage()).toBe(CHARGE);
+  await text.release();
+  await pageTextIdle(kit.repo);
+  await vi.waitFor(() => expect(helperUsage()).toBe(0));
+});

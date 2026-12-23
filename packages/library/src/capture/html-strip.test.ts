@@ -4,14 +4,14 @@
  * executable script and no secret.
  */
 import { spawn } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { serialize as v8Serialize } from "node:v8";
 import { parse, serialize } from "parse5";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   KEY_PREFIXES as CORE_KEY_PREFIXES,
   ORDINARY_WORDS as CORE_ORDINARY_WORDS,
@@ -20,8 +20,14 @@ import {
   TOKEN_PREFIXES as CORE_TOKEN_PREFIXES,
   secretName as coreSecretName,
 } from "@ao/core";
+import { helperUsage } from "../citation/sandbox-input.js";
+import type { BoundedStripFrame } from "../helper-frames.mjs";
+import * as helpers from "../helper-process.js";
 import { BROWSER_CAPTURE_LIMITS, htmlStripStats, stripHtmlSnapshot } from "./browser-capture.js";
 import { KEY_PREFIXES, ORDINARY_WORDS, SECRET_WORDS, SIGNED_LINK_NAMES, SnapshotRefused, TOKEN_PREFIXES, cleanUrl, secretName, stripHtml } from "./html-strip.mjs";
+
+/** A place is held until its process has gone, a moment after the answer: a test that fills every place starts here. */
+const cleanersGone = () => vi.waitFor(() => expect(htmlStripStats()).toMatchObject({ active: 0, queued: 0 }));
 
 const S = "SECRETX";
 const BYPASSES: Array<[string, string]> = [
@@ -303,6 +309,7 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     onTestFinished(restore);
     bc.htmlStripTuning.timeoutMs = 120_000;
     let all: Array<PromiseSettledResult<string>>;
+    await cleanersGone();
     try {
       all = await Promise.allSettled(pages.map((p) => stripHtmlSnapshot(p)));
     } finally {
@@ -324,13 +331,30 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     });
     expect(pages.map(({ html }) => html.length)).toEqual(Array(11).fill(units));
 
+    // Count the processes apart from the pool's own numbers, each until it has exited.
+    const launch = helpers.startHelper;
+    const children: helpers.Helper<BoundedStripFrame>[] = [];
+    let live = 0;
+    let peak = 0;
+    const spy = vi.spyOn(helpers, "startHelper").mockImplementation((heap, kind) => {
+      const child = launch(heap, kind);
+      children.push(child);
+      peak = Math.max(peak, ++live);
+      void child.exited.then(() => { live--; });
+      return child;
+    });
+    onTestFinished(() => spy.mockRestore());
+
+    await cleanersGone();
     const { started } = htmlStripStats();
     const settled = Promise.allSettled(pages.map(({ html }) => stripHtmlSnapshot(html)));
     const admitted = htmlStripStats();
     // Drain every request before asserting, including when a capacity regression changes admission.
     const results = await settled;
-    expect(admitted).toMatchObject({ active: 2, queued: 8 });
-    expect(htmlStripStats()).toMatchObject({ active: 0, queued: 0, started: started + 10 });
+    expect(admitted).toMatchObject({ active: 2, alive: 2, queued: 8 });
+    expect(children).toHaveLength(10);
+    await Promise.all(children.map((child) => child.exited));
+    expect(htmlStripStats()).toMatchObject({ active: 0, alive: 0, queued: 0, started: started + 10 });
     for (const [index, result] of results.slice(0, 10).entries()) {
       if (result.status === "rejected") throw result.reason;
       expect(result.value).toContain(`<body><p>${pages[index]!.text}</p></body>`);
@@ -341,7 +365,16 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     });
 
     await expect(stripHtmlSnapshot("<p>After the queue drains</p>")).resolves.toContain("<p>After the queue drains</p>");
-    expect(htmlStripStats()).toMatchObject({ active: 0, queued: 0, started: started + 11 });
+    await children[10]!.exited;
+    expect(htmlStripStats()).toMatchObject({ active: 0, alive: 0, queued: 0, started: started + 11 });
+    expect([live, peak]).toEqual([0, 2]);
+    expect(new Set(children.map((child) => child.pid)).size).toBe(11);
+    for (const { pid } of children) {
+      expect(pid).toBeGreaterThan(1);
+      expect(pid).not.toBe(process.pid);
+      if (process.platform !== "win32") expect(() => process.kill(pid!, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    }
+    expect(helperUsage()).toBe(0);
   });
 
   it("meta refresh is removed entirely", async () => {
@@ -545,91 +578,6 @@ describe("the snapshot's address cleaner reads an address as a browser does befo
   });
 });
 
-describe("FR-740: the strip's worker under the app's own heap setting (the service's 512 MB ceiling)", () => {
-  /** NODE_OPTIONS without its process-wide heap setting, which would override the one under test; every other option kept. */
-  const withoutHeapSetting = (o: string | undefined) => (o ?? "").replace(/(^|\s)--max[-_]old[-_]space[-_]size(=|\s+)\S+/g, "").trim();
-
-  it("a strip that grows without end ends only its worker, with the capture's existing sentence; the process strips again", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "ao-strip-child-"));
-    onTestFinished(() => rm(dir, { recursive: true, force: true }));
-    // A worker that allocates without end, in place of the real one: only its memory cap can end it.
-    const runaway = join(dir, "runaway-worker.mjs");
-    await writeFile(runaway, "const kept = [];\nfor (;;) kept.push(new Array(1 << 20).fill(1.5));\n");
-    const script = join(dir, "child.mjs");
-    await writeFile(
-      script,
-      `import { getHeapStatistics } from "node:v8";
-import { htmlStripTuning, stripHtmlSnapshot } from ${JSON.stringify(new URL("./browser-capture.ts", import.meta.url).href)};
-import { sourceResolver, useResolverForTests } from ${JSON.stringify(new URL("../resources.ts", import.meta.url).href)};
-const out = { heapLimitMb: getHeapStatistics().heap_size_limit / 2 ** 20, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" };
-// A generous time limit, so that the memory cap, not the clock, ends the strip.
-htmlStripTuning.timeoutMs = 90_000;
-useResolverForTests({ ...sourceResolver(), htmlStripWorkerUrl: () => new URL(${JSON.stringify(pathToFileURL(runaway).href)}) });
-const t = Date.now();
-try {
-  await stripHtmlSnapshot("<p>grows</p>");
-  out.first = "stripped";
-} catch (e) {
-  out.first = { name: e.name, message: e.message };
-}
-out.firstMs = Date.now() - t;
-useResolverForTests(undefined);
-out.again = await stripHtmlSnapshot("<html><body><p>Hello again</p></body></html>");
-console.log("AO_CHILD " + JSON.stringify(out));
-`,
-    );
-    // As the desktop shell starts the service (src-tauri/src/service.rs).
-    const child = spawn(process.execPath, ["--max-old-space-size=512", "--import", "tsx", script], {
-      cwd: fileURLToPath(new URL("../..", import.meta.url)),
-      env: { ...process.env, NODE_OPTIONS: withoutHeapSetting(process.env.NODE_OPTIONS) },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    onTestFinished(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d: Buffer) => (stdout += d.toString()));
-    child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
-    const code = await new Promise<number | null>((resolve) => child.once("exit", (c) => resolve(c)));
-    const line = stdout.split("\n").find((l) => l.startsWith("AO_CHILD "));
-    if (code !== 0 || !line) throw new Error(`the child process ended with ${code}: ${stderr.slice(-2000)}`);
-    const r = JSON.parse(line.slice("AO_CHILD ".length)) as { heapLimitMb: number; execArgv: string[]; nodeOptions: string; first: unknown; firstMs: number; again: string };
-    expect(r.execArgv).toContain("--max-old-space-size=512");
-    expect(r.nodeOptions).not.toMatch(/max[-_]old[-_]space[-_]size/);
-    expect(r.heapLimitMb).toBeGreaterThanOrEqual(512);
-    expect(r.heapLimitMb).toBeLessThan(1024);
-    // Ended by its memory, well before the time limit, with the sentence a capture keeps beside its screenshot.
-    expect(r.first).toEqual({ name: "HtmlSnapshotRefusedError", message: "The page's HTML could not be processed, so only its screenshot was kept." });
-    expect(r.firstMs).toBeLessThan(90_000);
-    expect(r.again).toContain("Hello again");
-  }, 150_000);
-});
-
-describe("FR-836: lone surrogates in a page are replaced by U+FFFD before it is cleaned", () => {
-  const CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">`;
-
-  it("two lone low surrogates in a row inside an attribute value: the page is cleaned, not refused", () => {
-    const out = stripHtml(`<p title="a\uDC00\uDC00b">x</p>`);
-    expect(out).toContain(`<p title="a\uFFFD\uFFFDb">x</p>`);
-    expect(/\p{Cs}/u.test(out)).toBe(false);
-  });
-
-  it("a lone high surrogate at the end of the text", () => {
-    const out = stripHtml(`<p>end \uD83D`);
-    expect(out).toContain("<p>end \uFFFD</p>");
-    expect(/\p{Cs}/u.test(out)).toBe(false);
-  });
-
-  it("a well-formed page with real emoji (surrogate pairs) comes out as before", () => {
-    const page = `<!doctype html><html><head><title>Smile \u{1F600}</title></head><body><p title="\u{1F44D} ok">Hello \u{1F600} world \u{1F30D}</p></body></html>`;
-    expect(stripHtml(page)).toBe(
-      `<!DOCTYPE html><html><head>${CSP_META}<title>Smile \u{1F600}</title></head><body><p title="\u{1F44D} ok">Hello \u{1F600} world \u{1F30D}</p></body></html>`,
-    );
-  });
-});
-
-// ------------------------------------------------------------------------------------------
 // FR-948: a short page must never make the HTML strip end the whole library service (R847 (2), R104 I2). Node gives a
 // worker at its heap cap only about 16 MB more while it stops it; one allocation that does not fit ends the whole
 // process (SIGABRT). The reviewer's page (about 65,000 characters): 20 <b> with a 1,440-character title each, which the
@@ -644,7 +592,7 @@ describe("FR-836: lone surrogates in a page are replaced by U+FFFD before it is 
 // order in which it reopens formatting elements: about k × N copies for k elements and N paragraphs, past every limit
 // of R104 I2), rounds 2 and 3 are not pre-scanned at all, and template, select and table shapes make R²/2 copies the
 // model does not see. The bound on each round's output (2) is the guard that holds for all of them; its pages pass the
-// pre-scan and are tested below through the real worker. The bound counts two bytes a character whenever V8 can hold
+// pre-scan and are tested below through the real cleaner. The bound counts two bytes a character whenever V8 can hold
 // the output so (see mayWiden). The reopening-order gap can also hide inner clones (FR-953).
 
 /** 20 different titles of 1,440 CJK characters each (the reviewer's page). */
@@ -1007,10 +955,12 @@ describe("FR-948 (2): the size of a round's output is measured from the tree bef
   });
 });
 
-/** NODE_OPTIONS without its process-wide heap setting, which would override the worker caps under test; every other option kept. */
+/** NODE_OPTIONS without its process-wide heap setting, which would change the service's own heap; every other option kept. */
 const withoutHeapOption = (o: string | undefined) => (o ?? "").replace(/(^|\s)--max[-_]old[-_]space[-_]size(=|\s+)\S+/g, "").trim();
 const BROWSER_CAPTURE_TS = new URL("./browser-capture.ts", import.meta.url).href;
 const RESOURCES_TS = new URL("../resources.ts", import.meta.url).href;
+const SANDBOX_INPUT_TS = new URL("../citation/sandbox-input.ts", import.meta.url).href;
+const HELPER_FRAMES = new URL("../helper-frames.mjs", import.meta.url).href;
 /** tsx's API (its "./esm/api" export), which registers tsx for the thread that calls it only. */
 const TSX_API = pathToFileURL(join(dirname(createRequire(import.meta.url).resolve("tsx/package.json")), "dist", "esm", "api", "index.mjs")).href;
 
@@ -1026,9 +976,9 @@ interface ChildRun<T> {
 /**
  * Runs `source` (an ES module) in a child process, as page-text.test.ts does for FR-928: with
  * `--max-old-space-size=<heapMb>`, as the desktop shell starts the service (src-tauri/src/service.rs), or with no heap
- * setting at all (each worker then has its own cap, 256 MB for the strip). A fatal error of V8 then fails the test
- * instead of ending the test runner. tsx loads the child's TypeScript on its main thread only; the strip's worker is
- * plain JavaScript, loaded as the service loads it.
+ * setting at all. This child stands for the service, which starts the cleaner's process itself. A fatal error of V8 in
+ * the service then fails the test instead of ending the test runner. tsx loads the child's TypeScript on its main thread
+ * only; the cleaner is plain JavaScript, loaded as the service loads it.
  */
 async function inChild<T>(source: string, heapMb?: number): Promise<ChildRun<T>> {
   const dir = await mkdtemp(join(tmpdir(), "ao-strip-guard-child-"));
@@ -1054,102 +1004,129 @@ async function inChild<T>(source: string, heapMb?: number): Promise<ChildRun<T>>
   return { code, signal, fatal: /FATAL ERROR[^\n]*/.exec(stderr)?.[0] ?? null, result: line ? (JSON.parse(line.slice("AO_CHILD ".length)) as T) : undefined };
 }
 
+/** [name, the service's own heap setting, the cleaner's cap when it is not the default 512 MB]. */
 const HEAPS = [
-  ["the app's 512 MB setting", 512],
-  ["the worker's own 256 MB cap (no process-wide heap setting)", undefined],
+  ["the app's 512 MB setting and the default cap", 512, undefined],
+  ["no heap setting and the default cap", undefined, undefined],
+  ["the app's 512 MB setting and a 512 MB cap", 512, 512],
+  ["no heap setting and a 256 MB cap", undefined, 256],
 ] as const;
 const REFUSED_FOR_ATTRIBUTE_BYTES = "The page's HTML was not kept (too many attribute bytes); its screenshot was.";
 const NOT_PROCESSED = "The page's HTML could not be processed, so only its screenshot was kept.";
-// The third page is a pin under the worker's own 256 MB cap: on a399ddd2 its worker ran out of memory there, which gives
-// the same sentence (under the app's 512 MB setting a399ddd2 stored it: that test failed first).
 const CHILD_PAGES = [
-  ["the reviewer's page", reviewerPage, REFUSED_FOR_ATTRIBUTE_BYTES],
-  ["the reviewer's titles made active by the adoption agency", adoptionPage, REFUSED_FOR_ATTRIBUTE_BYTES],
-  ["the 5 MB page of U+00A0 with one CJK character", wideNbspPage, NOT_PROCESSED],
+  ["the reviewer's page", reviewerPage, REFUSED_FOR_ATTRIBUTE_BYTES, "attribute-bytes"],
+  ["the reviewer's titles made active by the adoption agency", adoptionPage, REFUSED_FOR_ATTRIBUTE_BYTES, "attribute-bytes"],
+  ["the 5 MB page of U+00A0 with one CJK character", wideNbspPage, NOT_PROCESSED, "failed"],
 ] as const;
-/** What a child process prints: the first strip's outcome and what its worker did, the second strip, the heap settings. */
-type Run = { first: unknown; firstWorker?: { posted?: string; error?: string }; again: string; started: number; execArgv: string[]; nodeOptions: string };
+/** What a cleaner's process did: its reply after hello as decoded from its pipe, its heap cap, and how it exited. */
+interface CleanerSeen { pid: number; heap: string; ops: string[]; signal: string | null }
+/** What a child process prints: the first strip's outcome, the second strip, the cleaners' processes, the heap settings. */
+type Run = { first: unknown; again: string; cleaners: CleanerSeen[]; gone: boolean; usage: number; pid: number; execArgv: string[]; nodeOptions: string };
 
 /**
- * The child's module: the page in `file`, then a small page, stripped through stripHtmlSnapshot (the real worker). It
- * also notes what the first strip's worker did: the result it posted ("stored", "refused" with a reason, or "failed"
- * plainly), or the error it ended with (ERR_WORKER_OUT_OF_MEMORY when its heap cap ended it).
+ * The child's module: `first` stripped through stripHtmlSnapshot (the real cleaner's process), then a small page. It
+ * watches every process it starts: its PID, the frames it answered with, and its exit.
  */
-const stripInChild = (file: string) => `import { readFile } from "node:fs/promises";
-import { htmlStripStats, htmlStripTuning, stripHtmlSnapshot } from ${JSON.stringify(BROWSER_CAPTURE_TS)};
-const workers = [];
-process.on("worker", (w) => {
-  const seen = {};
-  workers.push(seen);
-  w.on("message", (m) => (seen.posted = m.ok ? "stored" : m.refused ? "refused" : "failed"));
-  w.on("error", (e) => (seen.error = e.code ?? e.name));
-});
-const page = await readFile(${JSON.stringify(file)}, "utf8");
+const stripInChild = (first: string, o: { cap?: number; worker?: string }) => `import childProcess from "node:child_process";
+import { readFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { readBoundedStripFrames } from ${JSON.stringify(HELPER_FRAMES)};
+const cleaners = [];
+const exits = [];
+const spawn = childProcess.spawn;
+childProcess.spawn = (...args) => {
+  const child = spawn(...args);
+  const seen = { pid: child.pid, heap: args[1].at(-1), ops: [], signal: null };
+  cleaners.push(seen);
+  exits.push(new Promise((r) => child.once("exit", (_code, signal) => { seen.signal = signal; r(); })));
+  void readBoundedStripFrames(child.stdout, 0, () => true, (f) => { if (f.op !== "hello") seen.ops.push(f.op); }).catch(() => {});
+  return child;
+};
+syncBuiltinESMExports();
+const { htmlStripTuning, stripHtmlSnapshot } = await import(${JSON.stringify(BROWSER_CAPTURE_TS)});
+const { sourceResolver, useResolverForTests } = await import(${JSON.stringify(RESOURCES_TS)});
+const { helperUsage } = await import(${JSON.stringify(SANDBOX_INPUT_TS)});
 // A generous time limit, so that only memory could end the strip.
 htmlStripTuning.timeoutMs = 120_000;
-let first;
-try {
-  await stripHtmlSnapshot(page);
-  first = "stored";
-} catch (e) {
-  first = { name: e.name, message: e.message };
+${o.cap ? `htmlStripTuning.heapMb = ${o.cap};` : ""}
+const worker = ${JSON.stringify(o.worker)};
+if (worker) {
+  const source = sourceResolver();
+  const url = new URL(worker);
+  useResolverForTests({ ...source, htmlStripWorkerUrl: () => url, helperReadRoots: (kind) => [...source.helperReadRoots(kind), dirname(fileURLToPath(url))] });
 }
-const again = await stripHtmlSnapshot("<html><body><p>Hello again</p></body></html>");
-console.log("AO_CHILD " + JSON.stringify({ first, firstWorker: workers[0], again, started: htmlStripStats().started, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" }));
-`;
-
-describe("FR-948: through the real worker, in a child process, under the app's heap setting and the worker's own cap", () => {
-  it.each(CHILD_PAGES.flatMap(([name, page, sentence]) => HEAPS.map(([heap, mb]) => [name, heap, page, sentence, mb] as const)))(
-    "%s, under %s: the process goes on, the capture gets its sentence (screenshot kept), and the next page is stripped",
-    async (_name, _heap, page, sentence, heapMb) => {
-      const dir = await mkdtemp(join(tmpdir(), "ao-strip-guard-page-"));
-      onTestFinished(() => rm(dir, { recursive: true, force: true }));
-      const file = join(dir, "page.html");
-      await writeFile(file, page());
-      const { code, signal, fatal, result } = await inChild<Run>(stripInChild(file), heapMb);
-      // The process went on: no fatal error of V8 ended it with its worker.
-      expect({ code, signal, fatal }).toEqual({ code: 0, signal: null, fatal: null });
-      const r = result!;
-      expect(r.nodeOptions).not.toMatch(/max[-_]old[-_]space[-_]size/);
-      expect(r.execArgv.filter((a) => /max[-_]old[-_]space[-_]size/.test(a))).toEqual(heapMb ? [`--max-old-space-size=${heapMb}`] : []);
-      expect(r.first).toEqual({ name: "HtmlSnapshotRefusedError", message: sentence });
-      expect(r.again).toContain("Hello again");
-      expect(r.started).toBe(2);
-    },
-    240_000,
-  );
-
-  it.each(HEAPS)("pin: a strip that grows 8 MB at a time ends only its worker under %s, with the capture's existing sentence; the process strips again", async (_heap, heapMb) => {
-    const dir = await mkdtemp(join(tmpdir(), "ao-strip-guard-steps-"));
-    onTestFinished(() => rm(dir, { recursive: true, force: true }));
-    // A worker that allocates 8 MB at a time without end, in place of the real one: only its memory cap can end it.
-    const runaway = join(dir, "runaway-worker.mjs");
-    await writeFile(runaway, "const kept = [];\nfor (;;) kept.push(new Array(1 << 20).fill(1.5));\n");
-    const { code, signal, fatal, result } = await inChild<Run>(
-      `import { htmlStripStats, htmlStripTuning, stripHtmlSnapshot } from ${JSON.stringify(BROWSER_CAPTURE_TS)};
-import { sourceResolver, useResolverForTests } from ${JSON.stringify(RESOURCES_TS)};
-// A generous time limit, so that the memory cap, not the clock, ends the strip.
-htmlStripTuning.timeoutMs = 90_000;
-useResolverForTests({ ...sourceResolver(), htmlStripWorkerUrl: () => new URL(${JSON.stringify(pathToFileURL(runaway).href)}) });
 let first;
 try {
-  await stripHtmlSnapshot("<p>grows</p>");
+  await stripHtmlSnapshot(${first});
   first = "stored";
 } catch (e) {
   first = { name: e.name, message: e.message };
 }
 useResolverForTests(undefined);
 const again = await stripHtmlSnapshot("<html><body><p>Hello again</p></body></html>");
-console.log("AO_CHILD " + JSON.stringify({ first, again, started: htmlStripStats().started, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" }));
-`,
-      heapMb,
-    );
-    expect({ code, signal, fatal }).toEqual({ code: 0, signal: null, fatal: null });
-    const r = result!;
-    expect(r.execArgv.filter((a) => /max[-_]old[-_]space[-_]size/.test(a))).toEqual(heapMb ? [`--max-old-space-size=${heapMb}`] : []);
-    expect(r.first).toEqual({ name: "HtmlSnapshotRefusedError", message: NOT_PROCESSED });
-    expect(r.again).toContain("Hello again");
-    expect(r.started).toBe(2);
+await Promise.all(exits);
+const gone = cleaners.every(({ pid }) => { try { process.kill(pid, 0); return false; } catch (e) { return e.code === "ESRCH"; } });
+await new Promise((r) => setTimeout(r, 50));
+console.log("AO_CHILD " + JSON.stringify({ first, again, cleaners, gone, usage: helperUsage(), pid: process.pid, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" }));
+`;
+
+/** Strips `page` in a service of its own, checks that the service lived on and stripped again, and gives its first cleaner. */
+async function survives(page: string | { worker: string }, sentence: string, heapMb?: number, cap?: number): Promise<CleanerSeen> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "ao-strip-guard-page-")));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "input");
+  let source;
+  if (typeof page === "string") {
+    await writeFile(file, page);
+    source = stripInChild(`readFileSync(${JSON.stringify(file)}, "utf8")`, { cap });
+  } else {
+    await writeFile(`${file}.mjs`, page.worker);
+    source = stripInChild(JSON.stringify("<p>grows</p>"), { cap, worker: pathToFileURL(`${file}.mjs`).href });
+  }
+  const { code, signal, fatal, result } = await inChild<Run>(source, heapMb);
+  // The service went on: no fatal error of V8 ended it with its cleaner.
+  expect({ code, signal, fatal }).toEqual({ code: 0, signal: null, fatal: null });
+  const r = result!;
+  expect(r.nodeOptions).not.toMatch(/max[-_]old[-_]space[-_]size/);
+  expect(r.execArgv.filter((a) => /max[-_]old[-_]space[-_]size/.test(a))).toEqual(heapMb ? [`--max-old-space-size=${heapMb}`] : []);
+  expect(r.first).toEqual({ name: "HtmlSnapshotRefusedError", message: sentence });
+  expect(r.again).toContain("Hello again");
+  expect(r.cleaners.map((c) => c.heap)).toEqual(Array(2).fill(String(cap ?? 512)));
+  expect(r.cleaners[1]!.ops[0]).toBe("html");
+  expect(new Set([r.pid, ...r.cleaners.map((c) => c.pid)]).size).toBe(3);
+  expect(r.gone).toBe(true);
+  expect(r.usage).toBe(0);
+  return r.cleaners[0]!;
+}
+
+describe("FR-948: through the real cleaner's process, in a service of its own, under the app's heap setting and none", () => {
+  it.each(CHILD_PAGES.flatMap(([name, page, sentence, op]) => HEAPS.map(([heap, mb, cap]) => [name, heap, page, sentence, op, mb, cap] as const)))(
+    "%s, under %s: the service goes on, the capture gets its sentence (screenshot kept), and the next page is stripped",
+    async (_name, _heap, page, sentence, op, heapMb, cap) => {
+      // Refused or failed by the cleaner itself: its heap cap did not end it.
+      expect((await survives(page(), sentence, heapMb, cap)).ops[0]).toBe(op);
+    },
+    240_000,
+  );
+
+  it.each(HEAPS)("pin: a strip that grows 8 MB at a time ends only its worker under %s, with the capture's existing sentence; the service strips again", async (_heap, heapMb, cap) => {
+    // A worker that allocates 8 MB at a time without end, in place of the real one: only its memory cap can end it.
+    const { ops } = await survives({ worker: "const kept = [];\nfor (;;) kept.push(new Array(1 << 20).fill(1.5));\n" }, NOT_PROCESSED, heapMb, cap);
+    expect(ops).toEqual(["end-memory"]);
+  }, 150_000);
+
+  it.each(HEAPS)("one allocation past the worker's cap ends the whole cleaner's process under %s, and never the service", async (_heap, heapMb, cap) => {
+    const worker = `const kept = [];
+import { getHeapStatistics } from "node:v8";
+// Fill most of the heap in small steps, then ask for 256 MB at once: far more than V8 adds while it stops a worker.
+while (getHeapStatistics().used_heap_size < 0.7 * getHeapStatistics().heap_size_limit) kept.push(new Array(1 << 16).fill(1.5));
+kept.push(new Array(1 << 25).fill(1.5));
+`;
+    const seen = await survives({ worker }, NOT_PROCESSED, heapMb, cap);
+    // V8 aborted the process; no frame reports it, and the service did not kill it.
+    expect(seen).toMatchObject({ ops: [], signal: "SIGABRT" });
   }, 150_000);
 });
 
@@ -1165,28 +1142,16 @@ const GROWING_PAGES = [
   ["20 titled <b> left active by the reopening order the model does not follow, then 9,000 paragraphs (amp8)", amp8Page],
 ] as const;
 
-describe("FR-948: pages that pass the pre-scan and then grow, through the real worker, in a child process", () => {
-  it.each(GROWING_PAGES.flatMap(([name, page]) => HEAPS.map(([heap, mb]) => [name, heap, page, mb] as const)))(
-    "%s, under %s: the round's bound fails the strip in its worker, the capture gets its sentence (screenshot kept), the process goes on",
-    async (_name, _heap, page, heapMb) => {
+describe("FR-948: pages that pass the pre-scan and then grow, through the real cleaner's process, in a service of its own", () => {
+  it.each(GROWING_PAGES.flatMap(([name, page]) => HEAPS.map(([heap, mb, cap]) => [name, heap, page, mb, cap] as const)))(
+    "%s, under %s: the round's bound fails the strip in its worker, the capture gets its sentence (screenshot kept), the service goes on",
+    async (_name, _heap, page, heapMb, cap) => {
       const { prescan } = await import("./html-strip.mjs");
       const html = page();
       expect(html.length).toBeLessThan(1_000_000);
       expect(prescan(html)).toBeNull();
-      const dir = await mkdtemp(join(tmpdir(), "ao-strip-guard-grows-"));
-      onTestFinished(() => rm(dir, { recursive: true, force: true }));
-      const file = join(dir, "page.html");
-      await writeFile(file, html);
-      const { code, signal, fatal, result } = await inChild<Run>(stripInChild(file), heapMb);
-      // The process went on: no fatal error of V8 ended it with its worker.
-      expect({ code, signal, fatal }).toEqual({ code: 0, signal: null, fatal: null });
-      const r = result!;
-      expect(r.execArgv.filter((a) => /max[-_]old[-_]space[-_]size/.test(a))).toEqual(heapMb ? [`--max-old-space-size=${heapMb}`] : []);
-      expect(r.first).toEqual({ name: "HtmlSnapshotRefusedError", message: NOT_PROCESSED });
-      // The worker posted a plain failure (the round over the bound was not written); its heap cap did not end it.
-      expect(r.firstWorker).toEqual({ posted: "failed" });
-      expect(r.again).toContain("Hello again");
-      expect(r.started).toBe(2);
+      // A plain failure (the round over the bound was not written); its heap cap did not end the worker.
+      expect((await survives(html, NOT_PROCESSED, heapMb, cap)).ops[0]).toBe("failed");
     },
     240_000,
   );

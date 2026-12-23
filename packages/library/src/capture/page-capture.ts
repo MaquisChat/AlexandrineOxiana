@@ -8,7 +8,9 @@ import { projectDataKey, repoClock, repoLibrary, type Repo } from "../repo/repo.
 import { browserCaptureDefaults, pageLabel, type SourceInputFile } from "../repo/sources.js";
 import { checkCaptureAllowed, preflightPastedPage } from "../source-actions.js";
 import { activeTemp } from "../tmp-registry.js";
-import { cutUnits, HtmlSnapshotRefusedError, pageDeclared, startCaptureText, stripHtmlSnapshot, writeCaptureFile } from "./browser-capture.js";
+import {
+  chargingHtml, cleanHtml, cutUnits, type HtmlCharge, HtmlSnapshotRefusedError, pageDeclared, startCaptureText, writeCaptureFile,
+} from "./browser-capture.js";
 import { cleanPageMetadata } from "./page-capture-metadata.js";
 import { PageFetchEnded, type FetchedPage, type PageNote } from "./page-fetch/fetch.js";
 import { socialAddress } from "./page-parent.js";
@@ -60,7 +62,8 @@ export async function capturePastedPage(repo: Repo, projectId: string, url: stri
     checkPageAddress(page.finalUrl);
     await checkCaptureAllowed(repo, projectId, [url], ["page_fetch"]);
     stop.throwIfAborted();
-    return await storePage(repo, projectId, url, page, given, stop, lock);
+    const fetched = page;
+    return await chargingHtml((charge) => storePage(repo, projectId, url, fetched, given, stop, lock, charge));
   } catch (error) {
     lock.throwIfAborted();
     if (o.stop.aborted) throw new PageFetchEnded("stopped");
@@ -73,13 +76,13 @@ export async function capturePastedPage(repo: Repo, projectId: string, url: stri
 
 async function storePage(
   repo: Repo, projectId: string, url: string, page: FetchedPage,
-  given: string | undefined, stop: AbortSignal, lock: AbortSignal,
+  given: string | undefined, stop: AbortSignal, lock: AbortSignal, charge: HtmlCharge,
 ): Promise<PastedPageResult> {
   let html: string | BoundedHtml | undefined;
   let refused = false;
   if (page.html) {
     try {
-      html = await stripHtmlSnapshot(page.html);
+      html = await cleanHtml(page.html, charge.consumer);
     } catch (error) {
       if (!(error instanceof HtmlSnapshotRefusedError)) throw error;
       // The extension's refusal sentences assume a screenshot survived. Here only the actual parts can say that.
@@ -145,7 +148,7 @@ async function storePage(
     const sourceId = sf.source.id;
     if (!lock.aborted) {
       await repo.recheckSource(projectId, sourceId).catch(() => {});
-      if (html && !lock.aborted) startCaptureText(repo, projectId, sourceId, html, lock, { created: sf });
+      if (html && !lock.aborted) charge.until(startCaptureText(repo, projectId, sourceId, html, lock, { created: sf }));
     }
     return { sourceId, parts, status, notes, ...(refused ? { htmlNote: "refused" as const } : {}) };
   } finally {
