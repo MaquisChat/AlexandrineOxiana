@@ -40,7 +40,7 @@ import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import type { Asset, EntityType, PolicyDecision, ProcessingOp } from "@ao/core";
 import { decryptStream, encryptStream } from "./crypto/format.js";
-import { copyFileAtomic, renameWithRetry, writeFileAtomic } from "./fs/atomic.js";
+import { checkWrite, copyFileAtomic, renameWithRetry, writeFileAtomic } from "./fs/atomic.js";
 import { insideFolder, insideLibrary, libraryRealRoot, realOrNearest } from "./fs/inside-library.js";
 import type { IndexDb } from "./index/db.js";
 import {
@@ -51,7 +51,7 @@ import {
 import { NotFoundError, PolicyDeniedError, ProjectLockedError } from "./repo/errors.js";
 import { activeTemp, heldTemp, holdPlace, isStaleWorkDir, releasePlace } from "./tmp-registry.js";
 import { holdRemoveAndOwn } from "./lock-overwrites.js";
-import { onClose, type Library } from "./library.js";
+import { closingSignal, isClosed, onClose, type Library } from "./library.js";
 import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
 import { shredPath } from "./fs/shred.js";
 import { encryptBytes } from "./repo/io.js";
@@ -710,6 +710,14 @@ export class WorkerClient {
     life: { cutEnded: boolean; destroyed?: boolean },
     ending: JobHandle,
   ): Promise<JobResult> {
+    // FR-969: link downloads, profile listings and their transcripts stage outside a repository turn.
+    // Keep the submitting session separate from job.signal (an ordinary cancel can race a completed job).
+    const lib = repoLibrary(this.repo);
+    const closing = closingSignal(lib);
+    const checkCapture = !resumed && !job.finish && DIR_OUTPUTS.has(job.type) ? () => {
+      if (isClosed(lib)) throw new WorkerUnavailableError(CLOSED);
+      if (closing?.aborted) throw new WorkerJobError("CANCELLED", "the job was cancelled");
+    } : undefined;
     let decision: PolicyDecision | undefined;
     let stored: StoredJob;
     try {
@@ -794,7 +802,7 @@ export class WorkerClient {
       throw err;
     }
 
-    const root = repoLibrary(this.repo).root;
+    const root = lib.root;
     const tmp = join(root, ".tmp", `worker-${id}`);
     // FR-828 point 4: the job's own process, once started (killed by the lock and a destruction, below); `release`: its
     // transcription slot, when a lock's bound passed before its exit (given back by the exit tail, at the exit).
@@ -949,7 +957,11 @@ export class WorkerClient {
         let files: string[];
         try {
           // FR-825 point 4: texts handed over in memory are sealed from it; files (an older worker's) are published.
-          files = texts ? await sealTexts(texts, finalBase, dataKey!, written) : await publish(outDir, finalBase, dataKey, written);
+          checkCapture?.();
+          files = texts
+            ? await sealTexts(texts, finalBase, dataKey!, written, checkCapture)
+            : await publish(outDir, finalBase, dataKey, written, checkCapture);
+          checkCapture?.();
           texts = undefined;
         } catch (err) {
           if (endedBy()) await unpublish();
@@ -1668,18 +1680,19 @@ async function outputInWork(root: string, job: Pick<WorkerJob, "type" | "output"
 }
 
 /** Moves (or encrypts) every file under `from` to the same relative path under `to`. */
-async function publish(from: string, to: string, dataKey: { key: Uint8Array; keyId: string } | null, written: string[] = []): Promise<string[]> {
+async function publish(from: string, to: string, dataKey: { key: Uint8Array; keyId: string } | null, written: string[], check?: () => void): Promise<string[]> {
   for (const src of await walkFiles(from)) {
     const dest = join(to, relative(from, src));
+    check?.();
     await fsp.mkdir(dirname(dest), { recursive: true });
     if (dataKey) {
-      await copyFileAtomic(src, dest, { transform: (r) => r.pipe(encryptStream(dataKey.key, dataKey.keyId)), mode: 0o600 });
+      await copyFileAtomic(src, dest, { [checkWrite]: check, transform: (r) => r.pipe(encryptStream(dataKey.key, dataKey.keyId)), mode: 0o600 });
     } else {
       try {
-        await renameWithRetry(src, dest);
+        await renameWithRetry(src, dest, check);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
-        await copyFileAtomic(src, dest);
+        await copyFileAtomic(src, dest, { [checkWrite]: check });
       }
     }
     written.push(dest);
@@ -1711,14 +1724,16 @@ function takeTexts(state: WorkerJobState, names: readonly string[] | undefined):
  * FR-825 point 4: writes each text sealed with the project key to `<to>/<name>` (0600, atomically), pushing each to
  * `written` as soon as it is in place; the plain bytes are zeroed once sealed. Nothing plain is written.
  */
-async function sealTexts(items: ReadonlyArray<readonly [string, string]>, to: string, dataKey: { key: Uint8Array; keyId: string }, written: string[]): Promise<string[]> {
+async function sealTexts(items: ReadonlyArray<readonly [string, string]>, to: string, dataKey: { key: Uint8Array; keyId: string }, written: string[], check?: () => void): Promise<string[]> {
   for (const [name, text] of items) {
     const dest = join(to, name);
+    check?.();
     await fsp.mkdir(to, { recursive: true });
+    check?.();
     const plain = Buffer.from(text, "utf8");
     try {
       const sealed = await encryptBytes(dataKey.key, dataKey.keyId, plain);
-      await writeFileAtomic(dest, sealed, { mode: 0o600 });
+      await writeFileAtomic(dest, sealed, { mode: 0o600, [checkWrite]: check });
     } finally {
       plain.fill(0);
     }

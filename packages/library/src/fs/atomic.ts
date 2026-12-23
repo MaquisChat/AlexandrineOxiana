@@ -84,8 +84,17 @@ async function withHeldFileRetry<T>(op: () => Promise<T>): Promise<T> {
   }
 }
 
-export async function renameWithRetry(from: string, to: string): Promise<void> {
-  await withHeldFileRetry(() => fsp.rename(from, to));
+/** Package-internal: a temporary output can lose permission to write while awaiting I/O (FR-969). */
+export const checkWrite = Symbol("checkWrite");
+interface AsyncWriteGuard {
+  [checkWrite]?: () => void;
+}
+
+export async function renameWithRetry(from: string, to: string, check?: () => void): Promise<void> {
+  await withHeldFileRetry(() => {
+    check?.();
+    return fsp.rename(from, to);
+  });
 }
 
 /**
@@ -101,8 +110,8 @@ export async function readMaybeWithRetry(path: string): Promise<Buffer | null> {
   }
 }
 
-async function commit(tmp: string, dest: string): Promise<void> {
-  await renameWithRetry(tmp, dest);
+async function commit(tmp: string, dest: string, check?: () => void): Promise<void> {
+  await renameWithRetry(tmp, dest, check);
   await fsyncDir(dirname(dest));
 }
 
@@ -121,20 +130,23 @@ export interface WriteOptions {
 export async function writeFileAtomic(
   path: string,
   data: Uint8Array | string,
-  opts: WriteOptions = {},
+  opts: WriteOptions & AsyncWriteGuard = {},
 ): Promise<void> {
+  const check = opts[checkWrite];
   const tmp = tempPathFor(path);
   // If the exclusive open fails, the temp path is not ours: never unlink it.
+  check?.();
   const fh = await fsp.open(tmp, "wx", opts.mode);
   try {
     try {
       await applyMode(fh, opts.mode);
+      check?.();
       await fh.writeFile(data);
       await fh.sync();
     } finally {
       await fh.close();
     }
-    await commit(tmp, path);
+    await commit(tmp, path, check);
   } catch (err) {
     await removeQuietly(tmp);
     throw err;
@@ -229,13 +241,14 @@ export interface CopyOptions {
 export async function copyFileAtomic(
   src: string,
   dest: string,
-  opts: CopyOptions = {},
+  opts: CopyOptions & AsyncWriteGuard = {},
 ): Promise<{ sha256: string; bytes: number; storedSha256: string }> {
   // R454: every stream below is made, given its error listeners and consumed with NO `await` in between. The source
   // starts reading (and failing: a missing file, a lock, a damaged or foreign file) as soon as it is made; an `await`
   // there lets that error arrive with no listener — an uncaught exception, which stops the service — and leaves the
   // copy waiting for ever on a stream that is already dead. So both files are opened and the mode applied first.
   const tmp = tempPathFor(dest);
+  const check = opts[checkWrite];
   const stop = opts.stop;
   // With noFollow, the source is opened first, without following a link at its path (ELOOP). The open is a read of the
   // source: given up under a stop that has run out its limit, and a handle that arrives late is closed (FR-780).
@@ -245,6 +258,7 @@ export async function copyFileAtomic(
   let abandoned: SourceAbandonedError | undefined;
   let fh: fsp.FileHandle | undefined;
   try {
+    check?.();
     fh = await fsp.open(tmp, "wx", opts.mode);
     await applyMode(fh, opts.mode);
     // The test seam of a held copy (R47), here so that a temporary file exists when it is given up.
@@ -304,6 +318,7 @@ export async function copyFileAtomic(
       // R735 3, R742 I1: the copy's own write to the library's disk is not the source's silence (the report, the limit).
       watch.ownWrite();
       for (let off = 0; off < chunk.length; ) {
+        check?.();
         off += (await fh.write(chunk, off)).bytesWritten;
       }
       watch.nextRead();
@@ -316,7 +331,7 @@ export async function copyFileAtomic(
     await fh.sync();
     await fh.close();
     fh = undefined;
-    await commit(tmp, dest);
+    await commit(tmp, dest, check);
     return { sha256: hash.digest("hex"), bytes, storedSha256: stored.digest("hex") };
   } catch (err) {
     watch.dispose();
