@@ -4,7 +4,7 @@ Take over coordination for MaquisChat/AlexandrineOxiana, a local-first research 
 
 Honor the latest owner hold or manual resume. A scheduled wake leaves any active pause in force. Leave automation settings as they are.
 
-Start by checking `wip/fr969-join`, its worktrees, local and remote heads, and the corresponding GitHub status and logs. Compare them with the newest checkpoint, resume at the latest unfinished step and carry forward completed reviews and checks. Finish any review and verification still due for FR-969 under the full process. Then continue FR-928 with HTML cleanup as the current record directs under R1113, R1128 and R1135. Preserve larger direct imports, the managed browser and extension limits, cleanup capacity and Guard A. Use only synthetic data and keep live picture-post comment capture off.
+Start from the newest handover checkpoint. Check its development branch, worktrees, local and remote heads and corresponding GitHub status and logs. Resume the latest unfinished step under the full process and carry forward completed reviews and checks. For FR-928, follow R1113, R1128 and R1135. Preserve larger direct imports, the managed browser and extension limits, cleanup capacity and Guard A. Use only synthetic data and keep live picture-post comment capture off.
 
 Under R1062, split independent work by dependency and assign separate files and worktrees to up to six workers, as capacity allows. At most three agents may run tests at once. Use the strongest available reviewers for sensitive work. Under the full process, get a fresh adversarial review, verify each fix round and get the required second looks. Read failing logs before changing code and run full verification alone after integration.
 
