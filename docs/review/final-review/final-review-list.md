@@ -1440,6 +1440,8 @@ R1142, 23 December 2026 UTC, on `046aeea3`. In a disposable library with a mocke
 
 Two runs switching from A to B found A unlocked and B locked before the held rename. The marker appeared only in A. A sensitive lookup and a lookup with disk caching already disabled both left the disk caches empty. Research data loss, encrypted cache writes and an actual move remain outside the evidence. The larger repair awaits the owner. [R1142](../../handoff/LEDGER.md#r1142--lookup-cache-writes-after-close-23-december-2026-utc)
 
+Repaired, 23 December 2026 UTC. R1152 approved the repair. It is pushed on `wip/fr971-cache-close` at `551fb67f`. Closing or moving a library begins no new cache write, cuts lookups in the air and waits for writes already begun before the lock goes. The review found the same fault in the command line tool after Ctrl+C, shown in a real process, and that is repaired too. A second look found no fault in the repair, only an unreliable new test and an inexact comment. The coordinator corrected both. For the coordinator, 103 focused tests and three type checks passed. The Ctrl+C test during a capture was skipped, because the media worker is not installed there. The wait for a write already begun has no time limit, so a stuck disk holds the close. In the command line tool a second Ctrl+C still ends at once.
+
 ### FR-972 — A refused citation input can stay in memory
 
 R1145, 23 December 2026 UTC. Two Node 22.23.5 probes passed a synthetic Han `styleXml` of 41 Mi UTF-16 units (42,991,616 units, 82 MiB). The width check in `citation/sandbox-input.ts:368–370` ran before `reserveInput` refused it. `RegExp.input` still held the string after two garbage collections while `helperUsage` was zero. An unrelated successful regex match released about 82 MiB. A refused request can leave memory outside the helper budget and skew mixed-load measurements.
@@ -1469,3 +1471,7 @@ Found 23 December 2026 UTC by code reading during the FR-973 repair. Not reprodu
 ### FR-977 — A waiting relink note can block finishing an interrupted move
 
 Found 23 December 2026 UTC during the FR-966 check at `57743466`. When a move was interrupted after its audit step and a project held a waiting relink note, the first attempt to finish the move was refused (files differ, count 2). Two causes: opening the project records the note as an audit line the move does not allow, and it removes a note file the move expects to find. The old copy stayed whole. The same interruption without a note finished normally. Not repaired.
+
+### FR-978 — Ctrl+C during a Zotero sync can wait for a request in the air
+
+Found 23 December 2026 UTC during the second look at FR-971. It was there before that repair. On `ao zotero sync`, Ctrl+C waits for a Zotero page request that has not been answered, and the library stays locked meanwhile. A probe was still waiting after 25 seconds, with and without the repair. By the code, the request's own limit is 60 seconds for headers or 120 seconds for the body, with retries. No lookup cache write is involved. A second Ctrl+C ends at once. Not repaired.
