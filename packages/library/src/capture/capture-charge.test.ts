@@ -125,7 +125,8 @@ describe("the sentence of a refused page", () => {
     // The shared helper memory is taken: refused before any process, and not remembered as a time-out.
     const other = new HelperBudget();
     onTestFinished(() => other.release());
-    other.grow(384 * 1024 * 1024);
+    // In steps, as one large charge also needs that much free service heap.
+    for (let i = 0; i < 24; i++) other.grow(16 * 1024 * 1024);
     const { started } = htmlStripStats();
     expect(await save("browser", p.id)).toMatchObject({ htmlNote: BUSY });
     expect(await save("pasted", p.id)).toMatchObject({ parts: ["picture"], htmlNote: "refused" });
