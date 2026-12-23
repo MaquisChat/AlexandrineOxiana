@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import rawSelectors from "./selectors.json";
 import { validateSelectors } from "./selectors-schema.js";
-import { snapshotHtml } from "./index.js";
+import { createContentApi, snapshotHtml } from "./index.js";
 import { ProfileCollector } from "./profile-scroll.js";
 
 const selectors = validateSelectors(rawSelectors);
@@ -41,6 +41,29 @@ describe("snapshotHtml (pre-strip in the page; the service strips again)", () =>
     expect(inert).not.toBe(doc);
     expect(html).toContain('<video src="/v.mp4" preload="auto"></video>');
   });
+});
+
+it("collects exactly 5 Mi UTF-16 units and omits HTML one unit over", () => {
+  const url = "https://example.org/field-notes";
+  const doc = new DOMParser().parseFromString("<title>Field notes</title><p>One observation.</p>", "text/html");
+  const page = { document: doc, location: { href: url } } as Window;
+  const api = createContentApi(page, { finish: async () => undefined, cancel: () => {} });
+  const limit = 5 * 1024 * 1024;
+  // The astral character is one code point, two UTF-16 units and four UTF-8 bytes.
+  const padding = doc.createComment("🙂");
+  doc.body.append(padding);
+  padding.appendData("x".repeat(limit - snapshotHtml(doc).length));
+
+  const atLimit = api.collect(rawSelectors);
+  expect(atLimit.html?.length).toBe(limit);
+  expect(atLimit.htmlNote).toBeUndefined();
+  expect(atLimit.extracted).toMatchObject({ canonicalUrl: url, caption: "Field notes" });
+
+  padding.appendData("x");
+  const overLimit = api.collect(rawSelectors);
+  expect(overLimit.html?.length).toBeUndefined();
+  expect(overLimit.extracted).toEqual(atLimit.extracted);
+  expect(overLimit.htmlNote).toBe("The page's HTML is larger than 5 MB, so only the screenshot was kept.");
 });
 
 describe("ProfileCollector (profile as I scroll)", () => {
