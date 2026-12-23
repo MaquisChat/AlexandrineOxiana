@@ -1,0 +1,28 @@
+# FR-928 · HTML cleanup in a separate process
+
+**Before starting** verify passing GitHub runs [#610](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51287845924) at `caeff465` and [#611](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51291997561) at `3aa6d9ba`. Read the latest [handover](../HANDOVER-2026-12-15.md) on `work`. Use `3aa6d9ba` on `wip/fr969-import-checks` as the development base. Follow the [reviewed contract](../drafts/2026-12-21-fr928-step2-review.md) with [ledger](../LEDGER.md) R1113, R1126, R1128 and R1135–R1137.
+
+## Approved scope
+
+Keep larger direct HTML imports. R1135 supersedes the draft’s 10 MiB input trial for caller-supplied fetchers. R1137 demonstrates 5,242,881 UTF-16 units. No new ceiling was approved. One Han character can take that request to 10,485,762 wire bytes. Keep the managed browser and extension limits at 5 Mi UTF-16 units. Page text follows separately. Keep Guard A at 3,145,728 stored units. Preserve every on-screen word.
+
+Alongside R1137’s retained-body tests, copy the [direct import probe](fr928-direct-size.test.ts.txt) into `packages/library/src/capture/r1138-direct-size.test.ts` in a clean test checkout. From `packages/library` run `pnpm exec vitest run src/capture/r1138-direct-size.test.ts` offline on the base and candidate. It exercises spaces inside the opening paragraph tag at 10,485,761 UTF-16 units with ASCII alone and with one Han character. On `3aa6d9ba` both direct inputs cleaned to small snapshots (283 and 285 bytes), reopened with derived text and passed audit verification. The extension capture API refused both as expected. The probe checks UTF-8 bytes via `Buffer.byteLength`. The proposed transport would instead occupy 10,485,761 Latin-1 bytes and 20,971,522 UTF-16LE bytes respectively.
+
+For comparison, in a scratch copy set `start` to `"<!--removable padding "`, `end` to `"-->" + paragraph` and use `"x"` as the padding character. At the same lengths both base cases ended in `NoPagePartsError` before storage. The cause is unknown. Record results for both shapes. Do not encode that failure as a required outcome or infer an input ceiling from these examples.
+
+## Proposed branch split
+
+Use separate development worktrees. Paths below start at `packages/library/src` unless marked otherwise. Agree the frame, launch, completion and memory interfaces first. Write failing tests before fixes in each branch. Preserve all three R1137 checks as passing baselines.
+
+1. **Transport and worker.** Extend `helper-frames.mjs`, its declarations, `helper-host.mjs` and `capture/html-strip-worker.mjs`. Validate one `clean` request, canonical lossless text, `html`, five known refusals and plain `failed`. Keep `capture/html-strip.mjs`’s `serializeBounded` through final CSP and the 48 MiB reply bound.
+2. **Launch and packaging.** In parallel extend `helper-process.ts` and `resources.ts` by kind. Reuse `startHelper` and the native launcher. Resolve parse5 and dependencies in source and keep parse5 bundled. Strip must work without citeproc. Preserve cleaner-specific missing-resource errors. In `apps/library-service/scripts/{citation-smoke,smoke}.mjs` retain citation checks, verify a separate one-shot strip launch and reject unknown kinds. Check relocated Apple Silicon staging with embedded Node and `--artifact`.
+3. **Capture and memory.** Prepare tests alongside 1 and 2, then connect their interfaces in `capture/{browser-capture,page-capture}.ts`. In `stripHtmlSnapshot` reserve each FIFO handoff before waking the waiter. Hold capacity through `Helper.exited` or confirmed launch failure without a child. Add `alive` to `htmlStripStats()`. Start ten seconds at admission. A complete reply wins over a delayed write callback. Remember only actual timeouts for ten minutes.
+4. **Session tests.** Independently replace `holdCleaner`’s BroadcastChannel in `apps/library-service/src/browser-capture-session.test.ts` with a controlled cross-process fixture. Run against the joined capture path.
+
+## Evidence before merge
+
+- Share `citation/sandbox-input.ts`’s `HelperBudget` trial of 384 MiB with 128 MiB V8 headroom. Keep 80/36 MiB specific to citations. Charge queued inputs before retention and reserve both maximum replies before dispatch. Track retained strings, buffers and pending writes through storage and text extraction. Measure two simultaneous 48 MiB replies through plain and sealed storage with mixed workloads. Show charges return to zero. If the trial would lose a supported case, revisit the accounting and transport before adopting any limits.
+- In `capture/html-strip.test.ts` replace parent Worker spies with decoded replies and real PID exits. Prove two active, eight waiting, eleventh busy, ten correct answers and recovery. Keep at most two live strip PIDs through retirement. Verify FR-948 plain failure before exhaustion with explicit 256 and 512 MiB inner heaps and the 512 MiB default. Show service survival under both allocation faults. Test blocked writes and parent loss.
+- Reopen larger imports in plain and encrypted projects. Check surviving PNG/PDF and no-parts outcomes, both sealed suites and FR-969 through disconnect. Preserve the 60-second pre-plan wait, refusal on timeout while saving continues, lock precedence, close and switch barriers against staging and publication, durable saves and audits.
+
+Use synthetic offline fixtures and the [full process](../PROCESS.md). Record first failures, planted faults, focused results, typechecks, gaps, two independent reviews, fixes and second looks. Run full verification alone after integration. Stop affected work on lost support or new refusals. Report the evidence and defer any change to size, concurrency or wording to the owner. No release.

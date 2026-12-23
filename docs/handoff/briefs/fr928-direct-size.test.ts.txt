@@ -1,0 +1,58 @@
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { makeKit, makeProject, OPEN_GOV, plainOf, type Kit } from "../export/test-kit.js";
+import { readAssetText } from "../source-actions.js";
+import { captureBrowserPage } from "./browser-capture.js";
+import { SNAPSHOT_CSP } from "./html-strip.mjs";
+import { capturePastedPage } from "./page-capture.js";
+import { pageTextIdle } from "./page-text.js";
+
+const url = "https://baseline.invalid/notes";
+const units = 10_485_761;
+const gov = OPEN_GOV.replace("downloader]", "downloader, page_fetch]").replace(
+  "requireLegalBasis: false", "defaultLegalBasis: { web-page: synthetic, social-media: synthetic }",
+);
+
+let kit: Kit;
+beforeEach(async () => { kit = await makeKit(); });
+afterEach(async () => {
+  await pageTextIdle(kit.repo);
+  await kit.close();
+});
+
+// Build only the current case, with the distinguishing character after all padding.
+it.each(["ASCII", "mixed"])("reopens a direct 10,485,761-unit %s page and its derived text", async kind => {
+  const project = await makeProject(kit, gov);
+  const visible = `Field report for sample R1138-${kind === "ASCII" ? "A" : "漢"}.`;
+  const paragraph = `<p>${visible}</p>`;
+  const start = "<p";
+  const end = `>${visible}</p>`;
+  const html = start + " ".repeat(units - start.length - end.length) + end;
+  expect(html.length).toBe(units);
+  expect(Buffer.byteLength(html)).toBe(units + (kind === "ASCII" ? 0 : 2));
+
+  await expect(captureBrowserPage(kit.repo, project.id, { url, html })).rejects.toThrow("html must be text of at most 5 MB");
+  expect(kit.repo.listSourceIds(project.id)).toEqual([]);
+
+  const { sourceId, parts } = await capturePastedPage(kit.repo, project.id, url, {
+    stop: new AbortController().signal,
+    fetch: async () => ({
+      requestedUrl: url, finalUrl: url, browserVersion: "158.0.8127.107",
+      title: "Field notes", redirects: 0, status: 200, notes: [], html,
+    }),
+  });
+  expect(parts).toEqual(["html"]);
+  await pageTextIdle(kit.repo);
+  await kit.reopen();
+
+  const sf = await kit.repo.getSource(project.id, sourceId);
+  const snapshot = sf.assets.find(asset => asset.kind === "html-snapshot")!;
+  const expected = Buffer.from(`<html><head>${SNAPSHOT_CSP}</head><body>${paragraph}</body></html>`);
+  expect(snapshot.bytes).toBe(expected.length);
+  expect((await plainOf(kit, project, snapshot.path)).equals(expected)).toBe(true);
+  const child = sf.assets.find(asset => asset.kind === "page-text")!;
+  expect(child.derivation).toMatchObject({ parents: [snapshot.id], triggeredBy: "capture" });
+  const text = await readAssetText(kit.repo, project.id, sourceId, child.id);
+  expect(text.trim() === visible).toBe(true);
+  expect((await kit.repo.verifyAudit(project.id)).ok).toBe(true);
+  console.info(kind, { units, snapshotBytes: snapshot.bytes, textBytes: child.bytes });
+});
