@@ -1082,3 +1082,5 @@ R1150 (2026-12-23 UTC) — The manual FR-928 combined Linux pressure test passed
 R1151 (2026-12-23 UTC) — The internal FR-928 page-text promise follows each job through its derived write. Full reviews passed and 366 focused cases passed across runs. Verified at `57743466`. #618 and #619 were in progress. The owner paused work, scheduled automation is disabled and R1152 remains separate. [R1151](LEDGER.md#r1151--individual-background-page-text-completion-for-fr-928-23-december-2026-utc)
 
 R1152 (2026-12-23 UTC) — The owner lifted the pause and approved the FR-971 repair, a design for FR-966 and a reachability check for FR-967. [R1152](LEDGER.md#r1152--the-owner-resumes-work-and-approves-the-three-queued-decisions-23-december-2026-utc)
+
+R1153 (2026-12-23 UTC) — The bounded reader, pool and staging passed review and are pushed at `88bc016f`. Live capture is unchanged. [R1153](LEDGER.md#r1153--bounded-reader-pool-and-staging-reviewed-and-pushed-23-december-2026-utc)

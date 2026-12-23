@@ -6006,3 +6006,17 @@ The owner lifted the R1151 pause by explicit instruction and then chose option A
 The bounded reader draft that carried this number in the R1151 handoff is recorded with its results in a later ruling. Scheduled automation stays off. No release, `main` change or pull request.
 
 Next ruling R1153. Next list number FR-973.
+
+## R1153 — Bounded reader, pool and staging reviewed and pushed (23 December 2026 UTC)
+
+`wip/fr928-bounded-frames` at `88bc016f` joins the opt-in bounded reader (`8fc5c195`), the pool on that reader (`732eb1af`, fix `8195ba1c`) and bounded staging (`210d249d`), from `57743466`. Live capture still uses the original cleaner.
+
+**Reviews.** Separate fresh reviews passed the reader and staging. The pool review found that the pool kept a delivered reply of up to 48 MiB until the helper exited, after its charge was released. The fix passed a second look. An active place now reserves 50 MiB instead of 97 MiB. Bounded cases for a short pasted page, a created capture and a merged capture are still owed with the live wiring.
+
+**Coordinator reruns.** Type check clean. 454 of 455 cases passed in 15 files. The 5 MB U+00A0 page kept only its screenshot once, while the machine was at load 14 on four cores. Alone it passed 3/3 on the join and 3/3 on `57743466`. The cleaner is unchanged. Load is the likely cause, not proven. No full verification. [#620](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51442322738) was queued.
+
+**Owner.** Work may use more helpers than R1062's six. Three tests at once stays the limit. The owner approved the FR-956 repair.
+
+**Findings.** FR-973 explains #619. FR-974 and FR-975 are new. FR-970 is a test fault. The FR-966 design needs correction before it goes to the owner.
+
+Next ruling R1154. Next list number FR-976.
