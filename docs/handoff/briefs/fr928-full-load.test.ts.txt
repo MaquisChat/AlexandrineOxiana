@@ -1,0 +1,331 @@
+// Manual offline FR-928 full-load measurement on the joined bounded reader, pool and staging.
+// Capture is not wired: a test bridge hands each pool reply to the real capturePastedPage,
+// pageDeclared, writeCaptureFile and store. Path "original" uses the live Worker instead.
+//
+// Copy to packages/library/src/capture/full-load.test.ts. From packages/library, run ONE test per command:
+//   NODE_OPTIONS=--max-old-space-size=512 pnpm exec vitest run src/capture/full-load.test.ts -t 'load ascii plain pool' --reporter=verbose
+// Name: load <ascii|latin|tag|text|big|three|expand|all|again> <plain|encrypted> <pool|original>.
+//   ascii  two 48 MiB ASCII replies, eight waiting 5 Mi wide inputs, two held text jobs, a live citation helper
+//   latin  the same with two 48 MiB Latin-1 replies that are not ASCII (96 MiB of UTF-8 each)
+//   tag    ten wide direct imports of 10 Mi units, padded inside a tag, real cleaner, small replies
+//   text   ten wide direct imports of 10 Mi units of page text, real cleaner, 20 MiB wide replies
+//   big    ten wide direct imports of 10 Mi units, the first two answered with 48 MiB ASCII
+//   three  the same with the first three answered with 48 MiB
+//   expand ten 5 Mi wide inputs that all grow to 30 MiB ASCII, as nonbreaking spaces do (six units each)
+//   all    ten 5 Mi wide inputs that are all answered with 48 MiB ASCII, the most the protocol allows
+//   again  four rounds of "tag" back to back, so garbage from one round is still on the heap in the next
+// Lines starting LOAD are the numbers. A refused capture is reported and does not fail the test.
+// The bridge releases a consumer's charge when its capture settles, or after page text when a job started.
+// Sampled peaks are points 10 ms apart in the parent and include the test runner. In ascii and latin the
+// synthetic cleaner answers at once, so its duration means nothing.
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { getHeapStatistics } from "node:v8";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
+import { renderInSandbox, sandboxStats, shutdownSandbox } from "../citation/sandbox.js";
+import { OPEN_GOV, PASS, auditEvents, makeKit, makeProject, plainOf } from "../export/test-kit.js";
+import { STRIP_STRING_LIMIT, type BoundedHtml } from "../helper-frames.mjs";
+import { pageTextWorkerUrl, sourceResolver, useResolverForTests } from "../resources.js";
+import type * as browser from "./browser-capture.js";
+import { SNAPSHOT_CSP } from "./html-strip.mjs";
+import { capturePastedPage } from "./page-capture.js";
+import { holdPageTextWorkers } from "./page-text-testing.js";
+import { disposePageText, pageTextIdle, pageTextOf, pageTextStats } from "./page-text.js";
+import { StripPool } from "./strip-pool.js";
+
+const Mi = 1024 * 1024;
+const large = 48 * Mi;
+const mib = (n: number) => Math.round(n / Mi * 100) / 100;
+const head = `<html><head>${SNAPSHOT_CSP}</head><body><p>`;
+const tail = "</p></body></html>";
+
+interface Scenario { units: number; fill: string; big: number; real: boolean; pair: boolean; text?: boolean; rounds?: number; size?: number }
+const scenarios: Record<string, Scenario> = {
+  ascii: { units: 5 * Mi, fill: "x", big: 2, real: false, pair: true },
+  latin: { units: 5 * Mi, fill: "é", big: 2, real: false, pair: true },
+  tag: { units: 10 * Mi, fill: "x", big: 0, real: true, pair: false },
+  text: { units: 10 * Mi, fill: "x", big: 0, real: true, pair: false, text: true },
+  big: { units: 10 * Mi, fill: "x", big: 2, real: false, pair: false },
+  three: { units: 10 * Mi, fill: "x", big: 3, real: false, pair: false },
+  expand: { units: 5 * Mi, fill: "x", big: 10, size: 30 * Mi, real: false, pair: false },
+  all: { units: 5 * Mi, fill: "x", big: 10, real: false, pair: false },
+  again: { units: 10 * Mi, fill: "x", big: 0, real: true, pair: false, rounds: 4 },
+};
+
+// Every input is wide and distinct, and all but its last few units are padding.
+const mark = (id: number) => `漢${id}`;
+function input(s: Scenario, id: number) {
+  return s.text ? `<p>${"x".repeat(s.units - 9)}${mark(id)}</p>` : `<p${" ".repeat(s.units - 9)}>${mark(id)}</p>`;
+}
+// The whole expected reply is start + fill * count + end.
+function reply(s: Scenario, id: number) {
+  if (s.real) return { start: head, count: s.text ? s.units - 9 : 0, end: mark(id) + tail };
+  const start = `${head}Tagabc${id}`;
+  return { start, count: id < s.big ? (s.size ?? large) - start.length - tail.length : 0, end: tail };
+}
+const length = (s: Scenario, id: number) => { const r = reply(s, id); return r.start.length + r.count + r.end.length; };
+function digest(s: Scenario, id: number) {
+  const r = reply(s, id);
+  const sha = createHash("sha256").update(r.start);
+  let bytes = Buffer.byteLength(r.start) + Buffer.byteLength(r.end);
+  const chunk = s.fill.repeat(65536);
+  for (let n = r.count; n > 0; n -= 65536) {
+    const part = Buffer.from(n >= 65536 ? chunk : chunk.slice(0, n));
+    sha.update(part);
+    bytes += part.length;
+  }
+  return { sha256: sha.update(r.end).digest("hex"), bytes };
+}
+
+async function fixture(tmp: string, s: Scenario) {
+  const dir = await realpath(await mkdtemp(join(tmp, "worker-")));
+  const path = join(dir, "fixture.mjs");
+  await writeFile(path, `
+    import { parentPort, workerData } from "node:worker_threads";
+    const text = workerData.html;
+    const id = text.at(-5);
+    if (text.length !== ${s.units} || !text.endsWith("漢" + id + "</p>")) throw Error();
+    const start = ${JSON.stringify(`${head}Tagabc`)} + id;
+    const fill = Number(id) < ${s.big} ? ${s.size ?? large} - start.length - ${tail.length} : 0;
+    parentPort.postMessage({ ok: true, html: start + ${JSON.stringify(s.fill)}.repeat(fill) + ${JSON.stringify(tail)} });
+  `, { mode: 0o400 });
+  const textUrl = pageTextWorkerUrl(); // Keep the worker installed by holdPageTextWorkers.
+  const source = sourceResolver();
+  useResolverForTests({
+    ...source, pageTextWorkerUrl: () => textUrl,
+    ...(s.real ? {} : {
+      htmlStripWorkerUrl: () => pathToFileURL(path),
+      helperReadRoots: (kind: Parameters<typeof source.helperReadRoots>[0]) =>
+        kind === "strip" ? [...source.helperReadRoots(kind), dir] : source.helperReadRoots(kind),
+    }),
+  });
+}
+
+// All arrivals leave together in input order. "false" when some never came.
+function barrier(count: number, ms: number) {
+  const pending = new Map<number, (all: boolean) => void>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const open = (all: boolean) => {
+    clearTimeout(timer);
+    for (const key of [...pending.keys()].sort((a, b) => a - b)) pending.get(key)!(all);
+    pending.clear();
+  };
+  return (id: number) => new Promise<boolean>(resolve => {
+    pending.set(id, resolve);
+    timer ??= setTimeout(() => open(false), ms);
+    if (pending.size === count) queueMicrotask(() => open(true));
+  });
+}
+
+type Strip = (html: string) => Promise<string | BoundedHtml>;
+let strip: Strip;
+const actual = vi.hoisted((): { strip?: typeof browser.stripHtmlSnapshot; stats?: typeof browser.htmlStripStats } => ({}));
+vi.mock("./browser-capture.js", async orig => {
+  const real = await orig<typeof browser>();
+  actual.strip = real.stripHtmlSnapshot;
+  actual.stats = real.htmlStripStats;
+  return { ...real, stripHtmlSnapshot: (html: string) => strip(html) };
+});
+
+type Write = typeof writeFile;
+let intercept: ((write: Write, ...args: Parameters<Write>) => Promise<void>) | undefined;
+vi.mock("node:fs/promises", async orig => {
+  const fs = await orig<typeof import("node:fs/promises")>();
+  return { ...fs, writeFile: (...args: Parameters<Write>) =>
+    intercept ? intercept(fs.writeFile, ...args) : fs.writeFile(...args) };
+});
+
+function cite() {
+  return renderInSandbox({
+    styleXml: `<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+      <info><title>Mixed</title><id>synthetic-mixed</id></info>
+      <citation><layout prefix="[" suffix="]"><text variable="title"/></layout></citation>
+    </style>`,
+    locales: { "en-US": `<locale xmlns="http://purl.org/net/xbiblio/csl" xml:lang="en-US">
+      <terms><term name="and">and</term></terms></locale>` },
+    lang: "en-US", kind: "citation", format: "text", items: [{ id: "1", type: "book", title: "Mixed 漢" }],
+    cites: [{ id: "1" }],
+  });
+}
+
+// Resident pages of every descendant, so a cleaner process compares with a cleaner thread.
+function childRss() {
+  const kids = new Map<number, number[]>();
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const parent = Number(/\) \S (\d+)/.exec(readFileSync(`/proc/${name}/stat`, "utf8"))![1]);
+      kids.set(parent, [...kids.get(parent) ?? [], Number(name)]);
+    } catch { /* gone */ }
+  }
+  let sum = 0;
+  const walk = (pid: number) => {
+    for (const kid of kids.get(pid) ?? []) {
+      try { sum += 4096 * Number(readFileSync(`/proc/${kid}/statm`, "utf8").split(" ")[1]); } catch { /* gone */ }
+      walk(kid);
+    }
+  };
+  walk(process.pid);
+  return sum;
+}
+
+const cases = Object.keys(scenarios).flatMap(name =>
+  ["plain", "encrypted"].flatMap(mode => ["pool", "original"].map(path => [name, mode, path] as const)));
+
+it.each(cases)("load %s %s %s", { timeout: 180_000 }, async (name, mode, path) => {
+  const s = scenarios[name]!;
+  const encrypted = mode === "encrypted";
+  const total = 10 * (s.rounds ?? 1);
+  const kit = await makeKit("ao-load-");
+  onTestFinished(() => kit.close());
+  const held = await holdPageTextWorkers();
+  const pool = new StripPool();
+  const consumers = Array.from({ length: total }, () => new HelperBudget());
+  const stop = new AbortController();
+  const primes: ReturnType<typeof pageTextOf>[] = [];
+  const origin = performance.now();
+  let caller = 0, sealed = 0, writes = 0, firstWrite = true;
+  const peak: Record<string, number> = {};
+  let least = Infinity;
+  const now = () => {
+    const heap = getHeapStatistics();
+    const { rss, external, heapUsed } = process.memoryUsage();
+    const charge = helperUsage();
+    least = Math.min(least, heap.total_available_size);
+    const state = { charge, caller, sealed, sum: charge + caller + sealed, external, heapUsed, rss };
+    for (const [key, value] of Object.entries(state)) peak[key] = Math.max(peak[key] ?? 0, value);
+    return { ...state, available: heap.total_available_size };
+  };
+  const report = (phase: string, values: Record<string, unknown> = now()) => {
+    const shown = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, typeof v === "number" ? mib(v) : v]));
+    const cleaner = path === "pool" ? pool.stats() : actual.stats!();
+    console.log(`LOAD ${name} ${mode} ${path} ${phase} ${JSON.stringify({ ms: Math.round(performance.now() - origin), ...shown,
+      cleaner: `${cleaner.active}+${cleaner.queued}/${cleaner.started}`, text: pageTextStats().active, cite: sandboxStats().live, writes })}`);
+  };
+  const fast = setInterval(now, 10);
+  const slow = setInterval(() => { peak.children = Math.max(peak.children ?? 0, childRss()); }, 150);
+  try {
+    await fixture(kit.tmp, s);
+    const project = await makeProject(kit, OPEN_GOV.replace("downloader]", "downloader, page_fetch]"), encrypted);
+    for (const tag of ["first", "second"]) primes.push(pageTextOf(`<p>Tag${tag}</p>`, stop.signal));
+    await vi.waitFor(() => { for (const tag of ["first", "second"]) expect(held.count(`${tag}:article`)).toBeGreaterThan(0); });
+    report("before");
+
+    let batch = barrier(10, 20_000);
+    const both = barrier(2, 15_000);
+    let entered = 0, round = 0;
+    strip = async html => {
+      const id = Number(html.at(-5));
+      expect(await batch(id)).toBe(true);
+      const budget = consumers[round * 10 + id]!;
+      const answer: Promise<string | BoundedHtml> = path === "original" ? actual.strip!(html)
+        : pool.run(html, budget).then(frame => {
+          if (frame.op !== "html" || frame.body === undefined) throw Error(`reply ${frame.op}`);
+          return frame.body;
+        });
+      if (++entered % 10 === 0) report("admitted");
+      const body = await answer;
+      if (body.length !== length(s, id)) throw Error(`unexpected reply ${id} of ${body.length}`);
+      if (path === "pool") expect(typeof body).toBe(body.length > STRIP_STRING_LIMIT ? "object" : "string");
+      return body;
+    };
+
+    // Both big replies are staged, neither is written, two text jobs run and a citation is live.
+    async function overlap(all: boolean) {
+      if (all) {
+        const render = cite();
+        report("overlap");
+        await expect(render).resolves.toBe("[Mixed 漢]");
+      } else report("one big reply only");
+      await held.release();
+    }
+    let meeting: Promise<void> | undefined;
+    intercept = async (write, file, data, options) => {
+      if (typeof file !== "string" || basename(file) !== "page.html" || typeof data === "string" || Buffer.isBuffer(data)) return write(file, data, options);
+      let bytes = 0;
+      if (Array.isArray(data)) for (const part of data) bytes += (part as Buffer).byteLength;
+      sealed += bytes;
+      writes++;
+      try {
+        if (firstWrite) {
+          firstWrite = false;
+          report("first write");
+        } else now();
+        if (s.pair) {
+          const all = await both(writes);
+          await (meeting ??= overlap(all));
+        }
+        await write(file, data, options);
+      } finally {
+        writes--;
+        sealed -= bytes;
+      }
+    };
+
+    const capture = (budget: HelperBudget, id: number) => {
+      const url = `https://example.invalid/page/${round}${id}`;
+      return capturePastedPage(kit.repo, project.id, url, {
+        stop: stop.signal,
+        fetch: async () => {
+          const html = input(s, id);
+          caller += 2 * html.length;
+          return { requestedUrl: url, finalUrl: url, browserVersion: "123.4.5.6", status: 200, redirects: 0, notes: [], title: `sample${id}`, html };
+        },
+      }).finally(() => {
+        caller -= 2 * s.units;
+        if (length(s, id) > STRIP_STRING_LIMIT) budget.release();
+      });
+    };
+    const results: PromiseSettledResult<Awaited<ReturnType<typeof capturePastedPage>>>[] = [];
+    for (; round < total / 10; round++) {
+      batch = barrier(10, 20_000);
+      results.push(...await Promise.allSettled(consumers.slice(round * 10, round * 10 + 10).map(capture)));
+    }
+    intercept = undefined;
+    report("settled");
+    await held.release();
+    await shutdownSandbox();
+    await Promise.all(primes);
+    await pageTextIdle(kit.repo);
+    await vi.waitFor(() => expect(pool.stats().active).toBe(0));
+    for (const budget of consumers) budget.release();
+    report("released");
+    clearInterval(fast);
+    clearInterval(slow);
+    report("PEAK", { ...peak, leastAvailable: least });
+    const failed = results.flatMap((r, id) => r.status === "rejected" ? [`${id}:${r.reason?.reason ?? r.reason?.message ?? r.reason}`] : []);
+    report("RESULT", { stored: `${total - failed.length} of ${total}`, failed: failed.join(" | ") });
+    expect(helperUsage()).toBe(0);
+
+    // What was stored must reopen exactly.
+    await kit.reopen();
+    if (encrypted && !kit.repo.isUnlocked(project.id)) await kit.repo.unlockProject(project.id, PASS);
+    for (const [index, result] of results.entries()) {
+      const id = index % 10;
+      if (result.status !== "fulfilled") continue;
+      const sf = await kit.repo.getSource(project.id, result.value.sourceId);
+      const asset = sf.assets.find(a => a.kind === "html-snapshot")!;
+      const want = digest(s, id);
+      expect(asset).toMatchObject({ encrypted, ...want });
+      expect(createHash("sha256").update(await plainOf(kit, project, asset.path)).digest("hex")).toBe(want.sha256);
+      if (length(s, id) > STRIP_STRING_LIMIT) expect(sf.assets.some(a => a.kind === "page-text")).toBe(false);
+    }
+    expect((await auditEvents(kit, project)).filter(e => e.details?.op === "source.create")).toHaveLength(2 * (total - failed.length));
+    expect((await kit.repo.verifyAudit(project.id)).ok).toBe(true);
+    console.log(`LOAD ${name} ${mode} ${path} VERIFIED`);
+  } finally {
+    clearInterval(fast);
+    clearInterval(slow);
+    intercept = undefined;
+    stop.abort();
+    await shutdownSandbox();
+    await disposePageText(kit.repo);
+    await Promise.allSettled(primes);
+    for (const budget of consumers) budget.release();
+    await held.dispose();
+  }
+});
