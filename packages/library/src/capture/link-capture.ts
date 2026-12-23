@@ -38,11 +38,12 @@ import { applyVerification, eventStamp, verifyDraft, type Asset, type Provenance
 import { captureBasis } from "@ao/core/blank";
 import type { IndexDb } from "../index/db.js";
 import { findSourceBy, getMeta } from "../index/db.js";
+import { closingSignal, isClosed } from "../library.js";
 import { activeTemp } from "../tmp-registry.js";
 import { dropStoredCopies } from "../stored-copies.js";
 import { decryptBytes, encryptBytes } from "../repo/io.js";
 import { authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
-import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
+import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { freshComments, type SourceInputFile } from "../repo/sources.js";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { WorkerJobError, WorkerToolError, WorkerUnavailableError, type JobResult, type WorkerClient } from "../worker-client.js";
@@ -251,6 +252,12 @@ function lanesFor(repo: Repo): Map<Platform, Promise<unknown>> {
 
 export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
   const { repo, worker } = deps;
+  // FR-969: work before and between stores is outside the repository's write queue.
+  // Look up the calling session here, not when this downloader was constructed.
+  function checkOpen() {
+    const lib = repoLibrary(repo);
+    if (isClosed(lib) || closingSignal(lib)?.aborted) throw new LibraryClosedError();
+  }
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   /** Per-platform queue, shared by every capture of this library: captures against one platform never overlap (R116). */
   const lanes = lanesFor(repo);
@@ -349,9 +356,11 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     const root = repoLibrary(repo).root;
     const name = `capture-${randomUUID()}`;
     const work = join(root, ".tmp", name);
+    checkOpen();
     activeTemp.add(name);
     try {
       await fsp.mkdir(join(root, ".tmp"), { recursive: true });
+      checkOpen();
       await fsp.mkdir(work, { mode: 0o700 });
       if (process.platform !== "win32") await fsp.chmod(work, 0o700);
     } catch (err) {
@@ -371,17 +380,19 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
   async function writeSnapshot(work: string, name: string, data: unknown, projectId: string, encrypted: boolean): Promise<string> {
     const path = join(work, name);
     const json = JSON.stringify(data, null, 2);
+    let bytes: Buffer | string = json;
     if (encrypted) {
       const k = projectDataKey(repo, projectId)!;
-      await fsp.writeFile(path, await encryptBytes(k.key, k.keyId, json), { mode: 0o600 });
-    } else {
-      await fsp.writeFile(path, json, { mode: 0o600 });
+      bytes = await encryptBytes(k.key, k.keyId, json);
     }
+    checkOpen();
+    await fsp.writeFile(path, bytes, { mode: 0o600 });
     return path;
   }
 
   async function download(projectId: string, c: ClassifiedUrl, opts: CaptureOptions, work: string, metadataOnly: boolean, comments = false, signal?: AbortSignal): Promise<JobResult> {
     const tool = toolFor(c);
+    checkOpen();
     return worker.submit(projectId, {
       type: "capture.download",
       input: c.canonicalUrl,
@@ -424,9 +435,13 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     work: string,
     triggeredBy: string,
   ): Promise<{ files: string[]; flaggedSegments: number }> {
-    const root = repoLibrary(repo).root;
+    const lib = repoLibrary(repo);
+    const root = lib.root;
+    const signal = closingSignal(lib);
+    checkOpen();
     const r = await worker.submit(projectId, {
       type: "audio.transcribe",
+      ...(signal ? { signal } : {}),
       input: media.linked ? media.linked.absolutePath : join(root, ...media.path.split("/")),
       inputEncrypted: media.encrypted,
       // A file linked in place is recorded as its asset, never by its path (R379, R400 a).
@@ -436,6 +451,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       params: { model: params.model ?? DEFAULT_SPEECH_MODEL, ...(params.language && params.language !== "auto" ? { language: params.language } : {}) },
       entity: { type: "asset", id: media.id },
     });
+    checkOpen();
     const stored = await storeTranscript(repo, projectId, sf.source.id, media, r, params, triggeredBy);
     // FR-837 (Ruling B): the transcript's files, once stored, leave the work folder at once.
     await dropStoredCopies({ root, projectId, work, paths: r.files });
@@ -651,6 +667,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const parent = firstMedia ?? sf.assets.find((a) => a.role === "original" && a.kind !== "platform-metadata");
       let captionsFailed = false;
       for (const f of captions) {
+        checkOpen();
         try {
           await repo.addDerivedAsset(projectId, sf.source.id, {
             fromPath: f,
@@ -783,7 +800,12 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
   }
 
   return {
-    captureUrl: (projectId, url, opts) => captureUrl(projectId, url, opts),
+    captureUrl: (projectId, url, opts) => {
+      const closing = closingSignal(repoLibrary(repo));
+      if (!closing) return captureUrl(projectId, url, opts);
+      const signal = AbortSignal.any([closing, repo.lockStopOf(projectId)]);
+      return captureUrl(projectId, url, opts, { signal, cancelled: () => signal.aborted });
+    },
     captureUrls,
     captureProfile: profiles.captureProfile,
     listProfile: profiles.listProfile,
