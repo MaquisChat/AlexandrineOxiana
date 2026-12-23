@@ -58,3 +58,42 @@ it("checks actual V8 headroom independently on every growth", async () => {
   expect(helperUsage()).toBe(1);
   caller.release();
 });
+
+it("checks V8 headroom only for the part of a growth that goes on the heap, and the allowance for all of it", async () => {
+  let available = 129 * MiB;
+  vi.doMock("node:v8", () => ({ getHeapStatistics: () => ({ total_available_size: available }) }));
+  const { HelperBudget, helperUsage } = await import("./sandbox-input.js");
+  const caller = new HelperBudget();
+  expect(() => caller.grow(48 * MiB)).toThrow(); // A citation's charge, as before.
+  caller.grow(48 * MiB, MiB);
+  expect([caller.charged, helperUsage()]).toEqual([48 * MiB, 48 * MiB]);
+  expect(() => caller.grow(48 * MiB, MiB + 1)).toThrow();
+  available = 1024 * MiB;
+  expect(() => caller.grow(336 * MiB + 1, 0)).toThrow();
+  caller.grow(336 * MiB, 0);
+  caller.release();
+  expect([caller.charged, helperUsage()]).toEqual([0, 0]);
+});
+
+it("tells a waiter once that a charge was given back, after the giver's own turn", async () => {
+  const { HelperBudget, helperUsage, onHelperRelease } = await import("./sandbox-input.js");
+  const one = new HelperBudget();
+  const two = new HelperBudget();
+  one.grow(10);
+  const seen: number[] = [];
+  onHelperRelease(() => seen.push(helperUsage()));
+  one.transferTo(two, 4);
+  two.shrink(0);
+  await Promise.resolve();
+  expect(seen).toEqual([]);
+  one.shrink(1);
+  one.release();
+  one.release();
+  expect(seen).toEqual([]);
+  two.grow(1); // The giver of a charge takes its next one before any waiter.
+  await Promise.resolve();
+  expect(seen).toEqual([5]);
+  two.release();
+  await Promise.resolve();
+  expect(seen).toEqual([5]);
+});

@@ -92,7 +92,7 @@ it("returns a large real reply as bytes, charged at its wire size", async () => 
     same &&= body.slice(i, end) === want.slice(i, end);
   }
   expect(same).toBe(true);
-  await checkRetirement(1, 2 * want.length);
+  await checkRetirement(1, 2 * want.length + 2 * STRIP_SLICE_LIMIT);
 });
 
 it("keeps larger direct imports and reports the cleaner's named depth refusal", async () => {
@@ -129,4 +129,54 @@ it("cleans ten direct imports of 10 Mi wide units at once under the app's own he
     units: Array(10).fill(10_485_760), active: 2, queued: 8,
     answers: Array.from({ length: 10 }, (_, i) => expected(`漢${i}`).body), remaining: 0,
   });
+});
+
+/** A pool in a process of its own under the app's own heap setting (service.rs), after `body` has prepared it. */
+function inService(body: string) {
+  return JSON.parse(execFileSync(process.execPath, ["--max-old-space-size=512", "--expose-gc", "--import", "tsx", "--input-type=module", "-e", `
+    import { getHeapStatistics } from "node:v8";
+    import { HelperBudget, helperUsage } from ${JSON.stringify(new URL("../citation/sandbox-input.ts", import.meta.url).href)};
+    import { stopHelperAdmissions } from ${JSON.stringify(new URL("../helper-process.ts", import.meta.url).href)};
+    import { StripPool } from ${JSON.stringify(new URL("./strip-pool.ts", import.meta.url).href)};
+    const MiB = 1024 * 1024;
+    const pool = new StripPool();
+    const consumer = new HelperBudget();
+    const clean = html => pool.run(html, consumer).then(frame => frame.body ?? frame.op, e => e.reason);
+    ${body}
+  `], { encoding: "utf8" })) as unknown;
+}
+
+it("keeps a small page on an idle service whose heap has 160 MiB left", () => {
+  expect(inService(`
+    const kept = [];
+    const free = () => { global.gc(); return getHeapStatistics().total_available_size; };
+    while (free() > 160 * MiB) kept.push(new Array(MiB / 8).fill(kept.length + 0.5));
+    const before = free();
+    const answer = await clean("<p>small</p>");
+    console.log(JSON.stringify({ answer, tight: before < 160 * MiB && before > 150 * MiB, held: kept.length > 100 }));
+  `)).toEqual({ answer: expected("small").body, tight: true, held: true });
+});
+
+it("ends a page that waits for memory when the service stops helper work", () => {
+  expect(inService(`
+    const other = new HelperBudget();
+    for (let i = 0; i < 24; i++) other.grow((i ? 16 : 15) * MiB);
+    const call = clean("<p>waits</p>");
+    const waiting = pool.stats();
+    await new Promise(setImmediate);
+    stopHelperAdmissions();
+    console.log(JSON.stringify({ queued: waiting.queued, active: waiting.active, answer: await call, held: helperUsage() / MiB }));
+  `)).toEqual({ queued: 1, active: 0, answer: "failed", held: 383 });
+});
+
+it("decodes a slice or a short reply into at most a slice's size of V8 heap", () => {
+  // Node keeps a longer decoded string outside the heap. The pool's check of free heap relies on it.
+  const grown = [["latin1", STRIP_STRING_LIMIT], ["utf16le", 2 * STRIP_STRING_LIMIT], ["utf16le", 2 * STRIP_SLICE_LIMIT], ["latin1", 1_000_000]] as const;
+  for (const [encoding, bytes] of grown) {
+    const wire = Buffer.alloc(bytes, 0x61);
+    const before = process.memoryUsage().heapUsed;
+    const text = wire.toString(encoding);
+    expect.soft(process.memoryUsage().heapUsed - before).toBeLessThan(2 * STRIP_SLICE_LIMIT + 128 * 1024);
+    expect(text.length).toBe(encoding === "latin1" ? bytes : bytes / 2);
+  }
 });

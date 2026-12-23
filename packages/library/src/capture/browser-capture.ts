@@ -307,6 +307,16 @@ async function storeBrowserPage(
     }
     const at = repoClock(repo)().toISOString(); // the repository's clock, one reading for what is stored and labelled (FR-807)
     const evidence = pageEvidence(ex, at);
+    const social = c.platform !== "other";
+    // Stage 2, Task 3 (R862): a web page's own declared details, used only where its source is created (a merge below
+    // changes none of the existing source's fields). A social post keeps what the extension read.
+    const declared = html && !social ? pageDeclared(html, at) : undefined;
+    // FR-928: the staged HTML is now needed only for its text. Where it can have none (Guard A, or not a page or post
+    // that gets text, `pageTextApplies`), let it and its charge go: the download below can last minutes.
+    if (html && (html.length > PAGE_TEXT_MAX_HTML_CHARS || conflict || (social && c.platform !== "instagram"))) {
+      html = undefined;
+      charge.consumer.release();
+    }
 
     let download: CaptureOutcome | undefined;
     if (linkCapture) {
@@ -336,10 +346,6 @@ async function storeBrowserPage(
     }
 
     // A source of its own, captured in the browser.
-    const social = c.platform !== "other";
-    // Stage 2, Task 3 (R862): a web page's own declared details, only here, where its source is created (a merge above
-    // changes none of the existing source's fields). A social post keeps what the extension read.
-    const declared = html && !social ? pageDeclared(html, at) : undefined;
     // The title (and so the folder name) from the CLEANED address: a `;jsessionid=…` in the path never reaches it (R391 a).
     const shown = URL.canParse(c.canonicalUrl) ? new URL(c.canonicalUrl) : undefined;
     const title =
@@ -505,7 +511,7 @@ export interface HtmlCharge {
 /**
  * FR-928: the cleaned HTML counts against the shared helper memory from the cleaner's reply until its last use has
  * ended: `capture` (sealing, staging, the page's declared details, the store) and the page text job it started, if any.
- * The answer never waits for that job.
+ * `capture` may release it sooner. The answer never waits for that job.
  */
 export async function chargingHtml<T>(capture: (charge: HtmlCharge) => Promise<T>): Promise<T> {
   const consumer = new HelperBudget();
@@ -521,9 +527,10 @@ export async function chargingHtml<T>(capture: (charge: HtmlCharge) => Promise<T
 /**
  * The page's HTML as stored (html-strip.mjs: pre-scan limits, parse5 to a fixpoint, CSP meta first in its head), made in
  * a process of its own (StripPool, FR-928) so that neither a large or adversarial page nor one that runs out of memory
- * can block or end the service. At most HTML_STRIP_MAX_WORKERS run at once and HTML_STRIP_MAX_WAITING wait; each has
- * HTML_STRIP_TIMEOUT_MS, and a page that ran out of time is refused at once for HTML_STRIP_RETRY_AFTER_TIMEOUT_MS
- * (R107). HtmlSnapshotRefusedError when not kept; a cleaner missing from the installation is reported as such.
+ * can block or end the service. At most HTML_STRIP_MAX_WORKERS run at once and HTML_STRIP_MAX_WAITING more wait, for a
+ * place or for shared helper memory that other work holds; each has HTML_STRIP_TIMEOUT_MS from its start, and a page
+ * that ran out of time is refused at once for HTML_STRIP_RETRY_AFTER_TIMEOUT_MS (R107). HtmlSnapshotRefusedError when
+ * not kept; a cleaner missing from the installation is reported as such.
  * `consumer` is charged for the result, which stays as bytes when it is long.
  *
  * Archived snapshots are only ever rendered in a sandboxed iframe — no allow-scripts, no

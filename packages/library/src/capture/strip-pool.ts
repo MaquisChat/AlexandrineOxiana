@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { compact, HelperBudget } from "../citation/sandbox-input.js";
+import { compact, HelperBudget, helperUsage, onHelperRelease } from "../citation/sandbox-input.js";
 import {
   type Body, type BoundedStripFrame, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, stripInputBody,
 } from "../helper-frames.mjs";
@@ -8,7 +8,7 @@ import { ResourceMissingError } from "../resources.js";
 
 /** Cleaner processes at once, through each one's exit (R104 I2) … */
 export const PLACES = 2;
-/** … and pages waiting for a place (R107). Beyond that a page is refused at once. */
+/** … and pages waiting beyond those (R107), for a place or for memory. After that a page is refused at once. */
 export const WAITING = 8;
 /** A page that ran out of time is refused at once if sent again within this long (R107). */
 export const RETRY_MS = 10 * 60_000;
@@ -24,7 +24,9 @@ const CHUNK_OVERHEAD = 128; // String header, concatenation node and alignment.
 // FR-928 trial allowances for one active place, in bytes. V8 strings and wire
 // bodies take at most two bytes a unit. No citation-specific limits or browser cap.
 const PIPE_SCRATCH = 1024 * 1024; // Pipe chunks and input encoding.
-const SLICE_SCRATCH = 2 * STRIP_SLICE_LIMIT; // One maximum slice of a bounded reply.
+// One maximum slice of a bounded reply. A place needs no more of the V8 heap than this: the wire buffer is external,
+// and Node keeps a decoded string longer than about 1 MB outside the heap too (strip-pool-real.test.ts checks).
+const SLICE_SCRATCH = 2 * STRIP_SLICE_LIMIT;
 const BOUNDED_REPLY = STRIP_OUTPUT_LIMIT; // Above the threshold only the wire buffer is held.
 const DECODED_REPLY = 2 * (2 * STRIP_STRING_LIMIT); // Otherwise the wire buffer and its string briefly coexist.
 const ACTIVE_BYTES = PIPE_SCRATCH + SLICE_SCRATCH + Math.max(BOUNDED_REPLY, DECODED_REPLY);
@@ -46,13 +48,15 @@ interface Job {
 }
 
 // Charge the input at two bytes a unit until its process has exited, whether or not it is copied: the pool may outlive
-// the caller's use of it. The check for that much free heap also leaves V8 room to flatten a string built of parts.
+// the caller's use of it. Only a copy needs free heap: a longer input is there already, as one flat string (JSON.parse).
 // Hash its UTF-16 units through one small buffer. The body only encodes them as the helper pulls bytes.
 function snapshot(html: string, budget: HelperBudget) {
   const bytes = 2 * html.length;
   const copied = html.length <= COPY_UNITS;
-  const scratch = Math.min(CHUNK, bytes) + (copied ? bytes : 0); // The copy's own flattening too.
-  budget.grow(ENTRY_BYTES + bytes + (copied ? Math.ceil(bytes / CHUNK) * CHUNK_OVERHEAD : 0) + scratch);
+  const overhead = copied ? Math.ceil(bytes / CHUNK) * CHUNK_OVERHEAD : 0;
+  const flattening = copied ? bytes : 0; // The copy's own.
+  const scratch = Math.min(CHUNK, bytes) + flattening;
+  budget.grow(ENTRY_BYTES + bytes + overhead + scratch, ENTRY_BYTES + overhead + 2 * flattening);
   const buffer = Buffer.allocUnsafe(Math.min(CHUNK, bytes));
   const hash = createHash("sha256");
   for (let i = 0; i < html.length; i += CHUNK / 2) {
@@ -65,8 +69,12 @@ function snapshot(html: string, budget: HelperBudget) {
 
 /**
  * Internal trial. The storage caller owns the charge for the reply, as a string or bytes, until done.
- * From delivery onward it must also charge its own slice scratch: 2 * STRIP_SLICE_LIMIT for each live
- * slice of a bounded reply. The place's allowance for one slice ends with the helper.
+ * With a bounded reply it also takes over the place's allowance for one slice, so it may keep one live at a time.
+ *
+ * Pages start in the order they came, each once a place is free and the shared allowance has room for it. A page whose
+ * memory does not fit stays first in the queue while any charge is held that does not belong to the queue itself, and
+ * is tried again whenever one is given back. So it always ends: it starts, the service stops helper work, or nothing
+ * is left that could give memory back and it is refused as busy. This counts on one pool a service.
  */
 export class StripPool {
   readonly #limits: { heapMb?: number; timeoutMs?: number };
@@ -103,32 +111,49 @@ export class StripPool {
       }
       for (const [key, until] of this.#timeouts) if (now >= until) this.#timeouts.delete(key);
       const recent = this.#timeouts.has(input.hash);
-      if (recent || this.#waiting.length >= WAITING) {
+      if (recent || this.#active + this.#waiting.length >= PLACES + WAITING) {
         budget.release();
         throw new StripPoolError(recent ? "recent" : "busy");
       }
-      const job = { ...input, budget, consumer, resolve, reject };
-      if (this.#active === PLACES) {
-        this.#waiting.push(job);
-        return;
-      }
-      ++this.#active;
-      this.#peak = Math.max(this.#peak, this.#active);
-      this.#start(job, now);
+      this.#waiting.push({ ...input, budget, consumer, resolve, reject });
+      this.#next();
     });
   }
 
   #release(budget: HelperBudget) {
     budget.release();
-    const next = this.#waiting.shift();
-    // The waiter already owns the place. No await and no decrement/increment gap.
-    if (next) this.#start(next, performance.now());
-    else --this.#active;
+    --this.#active;
+    // No await, so an arrival never finds the place free before the oldest waiter has had it.
+    this.#next();
   }
 
-  #start(job: Job, admitted: number) {
+  /** Starts waiting pages, oldest first, while there are places and memory for them. */
+  readonly #next = () => {
+    while (this.#active < PLACES && this.#waiting.length) {
+      const job = this.#waiting[0]!;
+      if (!helpersStopped()) { // Otherwise #start refuses the page.
+        try {
+          job.budget.grow(ACTIVE_BYTES, SLICE_SCRATCH);
+        } catch {
+          // The queue's own charges stay until each page's turn, so only the others can make room.
+          const queued = this.#waiting.reduce((n, { budget }) => n + budget.charged, 0);
+          if (helperUsage() > queued) return onHelperRelease(this.#next);
+          this.#waiting.shift();
+          job.budget.release();
+          job.reject(new StripPoolError("busy"));
+          continue;
+        }
+      }
+      this.#waiting.shift();
+      ++this.#active;
+      this.#peak = Math.max(this.#peak, this.#active);
+      this.#start(job);
+    }
+  };
+
+  #start(job: Job) {
     const { heapMb = 512, timeoutMs = 10_000 } = this.#limits;
-    const deadline = admitted + timeoutMs;
+    const deadline = performance.now() + timeoutMs;
     let helper: Helper<BoundedStripFrame> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
@@ -143,7 +168,8 @@ export class StripPool {
         job.reject(new StripPoolError("timeout"));
       } else if (frame) {
         try {
-          if (frame.op === "html") job.budget.transferTo(job.consumer, bytes);
+          // Within the place's reservation, so nothing can refuse the reply here.
+          if (frame.op === "html") job.budget.transferTo(job.consumer, bytes + (typeof frame.body === "string" ? 0 : SLICE_SCRATCH));
           job.resolve(frame);
         } catch {
           job.reject(new StripPoolError("failed"));
@@ -170,12 +196,6 @@ export class StripPool {
     const allowed = () => !settled && !helpersStopped() && performance.now() < deadline;
     if (!allowed()) return finish();
     try {
-      job.budget.grow(ACTIVE_BYTES);
-    } catch {
-      return finish(new StripPoolError("busy"));
-    }
-    try {
-      if (!allowed()) return finish();
       helper = startHelper(heapMb, "strip");
       const launched = helper.pid !== undefined;
       if (launched) {

@@ -15,14 +15,39 @@ export function helperUsage(): number {
   return inFlight;
 }
 
+let waiters = new Set<() => void>();
+let waking = false;
+
+/** Calls `retry` once, after any charge has next been given back or helper work has been stopped. */
+export function onHelperRelease(retry: () => void): void {
+  waiters.add(retry);
+}
+
+/** In a turn of its own, so whoever gives back a charge can first take the next one it needs, as before. */
+export function wakeHelperWaiters(): void {
+  if (waking || !waiters.size) return;
+  waking = true;
+  queueMicrotask(() => {
+    const due = waiters;
+    waiters = new Set();
+    waking = false;
+    for (const retry of due) retry();
+  });
+}
+
 /** Keep a charge until all of its work and writes have finished, including on disconnect. */
 export class HelperBudget {
   #bytes = 0;
   #released = false;
 
-  grow(bytes: number): void {
+  get charged(): number {
+    return this.#bytes;
+  }
+
+  /** `onHeap` is the part that will be allocated on the V8 heap. The rest is external, and counts against the allowance only. */
+  grow(bytes: number, onHeap = bytes): void {
     if (this.#released || !Number.isSafeInteger(bytes) || bytes < 0 || bytes > IN_FLIGHT_LIMIT - inFlight) throw new Error();
-    if (bytes + HEADROOM > getHeapStatistics().total_available_size) throw new Error();
+    if (onHeap + HEADROOM > getHeapStatistics().total_available_size) throw new Error();
     this.#bytes += bytes;
     inFlight += bytes;
   }
@@ -31,6 +56,7 @@ export class HelperBudget {
     if (this.#released || !Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.#bytes) throw new Error();
     this.#bytes -= bytes;
     inFlight -= bytes;
+    if (bytes) wakeHelperWaiters();
   }
 
   /** The same bytes change hands synchronously, with no growth or second charge. */

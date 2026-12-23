@@ -1,13 +1,20 @@
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
+import { HelperBudget, helperUsage, wakeHelperWaiters } from "../citation/sandbox-input.js";
 import {
   type Body, type BoundedStripFrame, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, stripOutputBody,
 } from "../helper-frames.mjs";
 import { HTML_CLEANER, ResourceMissingError } from "../resources.js";
 import { StripPool } from "./strip-pool.js";
 
-const host = vi.hoisted(() => ({ stopped: false, launch: vi.fn<() => Child>() }));
+const host = vi.hoisted(() => ({ stopped: false, launch: vi.fn<() => Child>(), available: undefined as number | undefined }));
+vi.mock("node:v8", async (orig) => {
+  const real = await orig<typeof import("node:v8")>();
+  return {
+    ...real,
+    getHeapStatistics: () => ({ ...real.getHeapStatistics(), ...(host.available === undefined ? {} : { total_available_size: host.available }) }),
+  };
+});
 vi.mock("../helper-process.js", () => ({ helpersStopped: () => host.stopped, startHelper: host.launch }));
 
 // Separate accepting a complete frame from reaping the process and draining pending writes.
@@ -41,6 +48,14 @@ class Child {
 let consumer: HelperBudget;
 let pool: StripPool;
 const run = (html: string) => pool.run(html, consumer);
+/** A charge of other work, given back after the test at the latest. */
+let others: HelperBudget[] = [];
+function hold(bytes: number) {
+  const other = new HelperBudget();
+  others.push(other);
+  other.grow(bytes);
+  return other;
+}
 const tick = () => vi.advanceTimersByTimeAsync(0);
 const MiB = 1024 * 1024;
 
@@ -48,6 +63,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
   children.length = 0;
   host.stopped = false;
+  host.available = undefined;
   host.launch.mockReset().mockImplementation(() => new Child());
   consumer = new HelperBudget();
   pool = new StripPool();
@@ -56,6 +72,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   consumer.release();
+  for (const other of others.splice(0)) other.release();
   expect(helperUsage()).toBe(0);
 });
 
@@ -254,12 +271,14 @@ it("lets go of an input when it is refused, and otherwise once its process has e
     await new Promise(setImmediate);
     exit(children[10]);
     await sample("no memory for the next");
-    exit(children[11]);
+    exit(children[11]); // Gives back what the waiting page needs.
+    await sample("memory given back");
     other.release();
     consumer.release();
     for (const c of "xyz") void submit(c);
     globalThis.stopped = true;
     exit(children[12]);
+    exit(children[13]);
     await sample("shut down");
     console.log(JSON.stringify({ samples, kept, remaining: helperUsage() }));
   `], { encoding: "utf8" });
@@ -270,8 +289,9 @@ it("lets go of an input when it is refused, and otherwise once its process has e
       ["exited", 8, ""],
       ["answered, still running", 8, "c depth"],
       ["queue ended", 0, "d failed, e failed, f failed, g failed, h failed, i failed, j failed"],
-      ["no memory for the next", 1, "l html, n busy"],
-      ["shut down", 0, "m failed, y failed, z failed, x failed"],
+      ["no memory for the next", 2, "l html"],
+      ["memory given back", 1, "m failed"],
+      ["shut down", 0, "n failed, y failed, z failed, x failed"],
     ],
     kept: true, remaining: 0,
   });
@@ -340,7 +360,7 @@ it("frees a settled reply before the helper exits, and the input once it has", (
     console.log(JSON.stringify(samples));
   `], { encoding: "utf8" });
   expect(JSON.parse(result)).toEqual([
-    { outcome: "x", released: 32 * MiB, reply: true, alive: 1, input: true, remaining: 0 },
+    { outcome: "x", released: 32 * MiB + 2 * STRIP_SLICE_LIMIT, reply: true, alive: 1, input: true, remaining: 0 },
     { outcome: "failed", released: 0, reply: true, alive: 1, input: true, remaining: 0 },
   ]);
 });
@@ -406,7 +426,7 @@ it("reserves ten wide inputs and two maximum replies before dispatch and transfe
   expect(helperUsage()).toBe(3);
 });
 
-it("charges the consumer for the wire buffer of a bounded reply until it is released", async () => {
+it("charges the consumer for the wire buffer of a bounded reply and one slice until it is released", async () => {
   const call = run("x");
   const held = helperUsage();
   const body = { length: STRIP_OUTPUT_LIMIT, slice: () => "" };
@@ -416,7 +436,8 @@ it("charges the consumer for the wire buffer of a bounded reply until it is rele
   expect(helperUsage()).toBe(held);
   children[0]!.exit();
   await tick();
-  expect(helperUsage()).toBe(STRIP_OUTPUT_LIMIT);
+  // The place's allowance for one slice goes with the bytes, as only the caller reads slices now.
+  expect(helperUsage()).toBe(STRIP_OUTPUT_LIMIT + 2 * STRIP_SLICE_LIMIT);
 });
 
 it("covers the buffer and string of the largest decoded reply within one place", async () => {
@@ -439,20 +460,100 @@ it("allows a wide direct import above both 5 Mi units and 10 MiB wire bytes", as
   await call;
 });
 
-it("checks the shared budget before queue retention and again before launch", async () => {
-  const one = run("a");
-  const two = run("b");
-  const third = run("c");
-  consumer.grow(384 * MiB - helperUsage());
-  await expect(run("d")).rejects.toMatchObject({ reason: "busy" });
-  children[0]!.answer("x".repeat(8192));
+/** What one place reserves: pipe scratch, one slice and the largest wire buffer. */
+const PLACE = MiB + 2 * STRIP_SLICE_LIMIT + STRIP_OUTPUT_LIMIT;
+const SMALL = 4096 + 2 + 128; // The charge of a one-unit page in the queue.
+
+it("needs free V8 heap only for what it allocates there, not for a reply's bytes or its caller's long string", async () => {
+  // 128 MiB always stays free. The rest is the entry, the input's copy with its scratch, and one slice.
+  host.available = 128 * MiB + SMALL + 2;
+  await expect(run("x")).rejects.toMatchObject({ reason: "busy" }); // Nothing in flight could give anything back.
+  expect(helperUsage()).toBe(0);
+  host.available = 129 * MiB;
+  for (const html of ["x", "漢".repeat(5 * MiB)]) {
+    const call = run(html);
+    children.at(-1)!.answer("kept");
+    children.at(-1)!.exit();
+    expect(await call).toMatchObject({ body: "kept" });
+    await tick();
+  }
+  expect(helperUsage()).toBe(8);
+});
+
+it("keeps a page whose memory does not fit first in the queue until other work gives enough back", async () => {
+  const calls = Array.from({ length: 5 }, (_, i) => run(String(i)));
+  const other = hold(384 * MiB - helperUsage());
+  await expect(run("late")).rejects.toMatchObject({ reason: "busy" }); // An input is charged before it may wait.
+  children[0]!.answer("x".repeat(8192)); // Its caller keeps part of what page 2 needs.
   children[0]!.exit();
-  await one;
-  await expect(third).rejects.toMatchObject({ reason: "busy" });
+  await calls[0];
+  await tick();
+  expect(pool.stats()).toEqual({ active: 1, alive: 1, peak: 2, queued: 3, started: 2 });
+  other.shrink(8192 - SMALL - 1);
+  await tick();
+  expect(pool.stats()).toMatchObject({ active: 1, queued: 3 });
+  other.shrink(1);
+  expect(children).toHaveLength(2); // Whoever gives memory back can first take what it needs next, as a citation does.
+  other.grow(1);
+  await tick();
   expect(children).toHaveLength(2);
-  children[1]!.answer();
-  children[1]!.exit();
-  await two;
+  other.shrink(1);
+  await tick();
+  expect(pool.stats()).toMatchObject({ active: 2, queued: 2 });
+  for (let i = 1; i < 5; i++) {
+    expect(Buffer.concat([...children[i]!.body.chunks()]).toString()).toBe(String(i));
+    children[i]!.answer(String(i));
+    children[i]!.exit();
+    await expect(calls[i]).resolves.toMatchObject({ body: String(i) });
+    await tick();
+  }
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("lets ten pages wait for memory on an idle pool, with their whole time still ahead of them", async () => {
+  const other = hold(384 * MiB - PLACE);
+  const calls = Array.from({ length: 10 }, (_, i) => run(String(i)));
+  expect(pool.stats()).toEqual({ active: 0, alive: 0, peak: 0, queued: 10, started: 0 });
+  await expect(run("overflow")).rejects.toMatchObject({ reason: "busy" });
+  vi.advanceTimersByTime(600_000);
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 10 });
+  other.release();
+  await tick();
+  expect(pool.stats()).toMatchObject({ active: 2, queued: 8 });
+  vi.advanceTimersByTime(9_999);
+  for (let i = 0; i < 10; i++) {
+    children[i]!.answer(String(i));
+    children[i]!.exit();
+    await expect(calls[i]).resolves.toMatchObject({ body: String(i) });
+    await tick();
+  }
+});
+
+it("refuses a waiting page once nothing is left that could give memory back, and goes on with the next", async () => {
+  const first = run("a");
+  const other = hold(1);
+  host.available = 128 * MiB + 128 * 1024; // Enough to wait, too little to start.
+  const calls = [run("b"), run("c"), run("d")];
+  children[0]!.answer("");
+  children[0]!.exit();
+  await first;
+  await tick();
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 3 });
+  other.release();
+  // The pages behind it cannot give anything back before their own turn, so they do not keep it waiting.
+  for (const call of calls) await expect(call).rejects.toMatchObject({ reason: "busy" });
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 0 });
+  expect(helperUsage()).toBe(0);
+  expect(children).toHaveLength(1);
+});
+
+it("ends pages that wait for memory at service shutdown, though nothing is given back", async () => {
+  hold(384 * MiB - PLACE);
+  const calls = [run("a"), run("b")];
+  host.stopped = true;
+  wakeHelperWaiters(); // As stopHelperAdmissions does.
+  for (const call of calls) await expect(call).rejects.toMatchObject({ reason: "failed" });
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 0 });
 });
 
 it("times out blocked sends, retaining charges and capacity until exit, and excludes queue wait", async () => {

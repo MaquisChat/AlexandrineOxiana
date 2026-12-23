@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
+import { helperUsage } from "../citation/sandbox-input.js";
 import * as format from "../crypto/format.js";
 import { DEID_GOV, makeKit, makeProject, plainOf, type Kit } from "../export/test-kit.js";
 import { readBoundedStripFrames, stripOutputBody, type BoundedHtml, type BoundedStripFrame } from "../helper-frames.mjs";
@@ -11,6 +12,7 @@ import * as helpers from "../helper-process.js";
 import { LibraryClosedError, ProjectLockedError } from "../repo/errors.js";
 import * as io from "../repo/io.js";
 import * as browser from "./browser-capture.js";
+import { stripHtml } from "./html-strip.mjs";
 import type { LinkCapture } from "./link-capture.js";
 import { capturePastedPage } from "./page-capture.js";
 import { PAGE_TEXT_MAX_HTML_CHARS, pageTextIdle, pageTextStats } from "./page-text.js";
@@ -267,6 +269,7 @@ describe.each([
     const page = (padding: number) => `<html><head><title>Títle 漢</title></head><body>${body}<i class="${"x".repeat(padding)}"></i></body></html>`;
     const below = page(PAGE_TEXT_MAX_HTML_CHARS - page(0).length);
     const above = page(PAGE_TEXT_MAX_HTML_CHARS);
+    expect(stripHtml(above).length).toBeGreaterThan(3 * 1024 * 1024); // The real cleaner's reply stays as bytes.
     const texts = [];
     const run = vi.spyOn(StripPool.prototype, "run");
     for (const [given, reply] of [[below, below], [below, (await bounded(below)).html], [above, undefined]] as const) {
@@ -277,10 +280,12 @@ describe.each([
       expect(typeof (await answer!.value as BoundedStripFrame).body).toBe(reply === below ? "string" : "object");
       await pageTextIdle(kit.repo);
       const { assets } = await kit.repo.getSource(p.id, sourceId);
-      const want = given === above ? await browser.stripHtmlSnapshot(above) : below;
+      const want = given === above ? stripHtml(above) : below;
       const saved = assets.find((a) => a.kind === "html-snapshot")!;
       expect(saved).toMatchObject({ encrypted, sha256: sha(want), bytes: Buffer.byteLength(want) });
-      expect(sha(await plainOf(kit, p, saved.path))).toBe(saved.sha256);
+      const stored = await plainOf(kit, p, saved.path);
+      expect(sha(stored)).toBe(saved.sha256);
+      expect(stored.equals(Buffer.from(want))).toBe(true);
       const made = assets.filter((a) => a.kind === "page-text");
       expect(made).toHaveLength(given === above ? 0 : 1);
       for (const text of made) {
@@ -290,5 +295,6 @@ describe.each([
     }
     expect(texts[1]).toContain("Boundedword 漢 among ordinary words.");
     expect(texts[1]).toBe(texts[0]);
+    await vi.waitFor(() => expect(helperUsage()).toBe(0));
   }, 60_000);
 });

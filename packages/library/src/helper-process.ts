@@ -6,6 +6,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { dirname, isAbsolute, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { wakeHelperWaiters } from "./citation/sandbox-input.js";
 import {
   readBoundedStripFrames, readFrames, STRIP_STRING_LIMIT, writeFrame, type Body, type BoundedStripFrame, type Frame,
 } from "./helper-frames.mjs";
@@ -88,6 +89,7 @@ export function helpersStopped(): boolean {
 /** Service shutdown is permanent. An explicit pool shutdown alone may reopen. */
 export function stopHelperAdmissions(): void {
   stopped = true;
+  wakeHelperWaiters(); // A page that waits for memory ends now.
 }
 
 // endService runs exit listeners synchronously on the forced path too. Do not rely

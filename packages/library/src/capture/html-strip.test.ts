@@ -578,6 +578,30 @@ describe("the snapshot's address cleaner reads an address as a browser does befo
   });
 });
 
+describe("FR-836: lone surrogates in a page are replaced by U+FFFD before it is cleaned", () => {
+  const CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">`;
+
+  it("two lone low surrogates in a row inside an attribute value: the page is cleaned, not refused", () => {
+    const out = stripHtml(`<p title="a\uDC00\uDC00b">x</p>`);
+    expect(out).toContain(`<p title="a\uFFFD\uFFFDb">x</p>`);
+    expect(/\p{Cs}/u.test(out)).toBe(false);
+  });
+
+  it("a lone high surrogate at the end of the text", () => {
+    const out = stripHtml(`<p>end \uD83D`);
+    expect(out).toContain("<p>end \uFFFD</p>");
+    expect(/\p{Cs}/u.test(out)).toBe(false);
+  });
+
+  it("a well-formed page with real emoji (surrogate pairs) comes out as before", () => {
+    const page = `<!doctype html><html><head><title>Smile \u{1F600}</title></head><body><p title="\u{1F44D} ok">Hello \u{1F600} world \u{1F30D}</p></body></html>`;
+    expect(stripHtml(page)).toBe(
+      `<!DOCTYPE html><html><head>${CSP_META}<title>Smile \u{1F600}</title></head><body><p title="\u{1F44D} ok">Hello \u{1F600} world \u{1F30D}</p></body></html>`,
+    );
+  });
+});
+
+// ------------------------------------------------------------------------------------------
 // FR-948: a short page must never make the HTML strip end the whole library service (R847 (2), R104 I2). Node gives a
 // worker at its heap cap only about 16 MB more while it stops it; one allocation that does not fit ends the whole
 // process (SIGABRT). The reviewer's page (about 65,000 characters): 20 <b> with a 1,440-character title each, which the

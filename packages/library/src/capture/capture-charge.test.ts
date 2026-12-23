@@ -2,6 +2,7 @@
  * FR-928: both captures clean the page in a separate process. They keep the sentences they had, and count the cleaned
  * HTML against the shared helper memory until its last use ends, including the page text job they do not wait for.
  */
+import { join } from "node:path";
 import { setImmediate as turn } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -12,14 +13,14 @@ import { makeKit, makeProject, OPEN_GOV, PASS, type Kit } from "../export/test-k
 import type { BoundedStripFrame } from "../helper-frames.mjs";
 import * as helpers from "../helper-process.js";
 import { LibraryClosedError, ProjectLockedError } from "../repo/errors.js";
-import { ResourceMissingError, sourceResolver, useResolverForTests } from "../resources.js";
+import { HTML_CLEANER, ResourceMissingError, sourceResolver, useResolverForTests } from "../resources.js";
 import { captureBrowserPage, htmlStripStats, htmlStripTuning } from "./browser-capture.js";
 import { PRESCAN_LIMITS, SnapshotRefused, stripHtml } from "./html-strip.mjs";
 import type { LinkCapture } from "./link-capture.js";
 import { capturePastedPage, NoPagePartsError } from "./page-capture.js";
 import { PageFetchEnded } from "./page-fetch/fetch.js";
 import { holdPageTextWorkers } from "./page-text-testing.js";
-import { PAGE_TEXT_MAX_HTML_CHARS, pageTextIdle, pageTextStats } from "./page-text.js";
+import { PAGE_TEXT_MAX_HTML_CHARS, PAGE_TEXT_MAX_WAITING, PAGE_TEXT_MAX_WORKERS, pageTextIdle, pageTextStats } from "./page-text.js";
 
 const GOV = OPEN_GOV.replace("downloader]", "downloader, browser_capture, page_fetch]").replace(
   "requireLegalBasis: false", "defaultLegalBasis: { web-page: synthetic, social-media: synthetic }",
@@ -48,6 +49,14 @@ afterEach(async () => {
   await cleaned();
   expect(helperUsage()).toBe(0);
 });
+
+/** What this process holds once everything unused has been collected. */
+async function memory() {
+  setFlagsFromString("--expose-gc");
+  await turn();
+  (runInNewContext("gc") as () => void)();
+  return process.memoryUsage();
+}
 
 /** Every cleaner has exited, so only the captures' own charges are left. */
 const cleaned = () => vi.waitFor(() => expect(htmlStripStats()).toMatchObject({ active: 0, alive: 0, queued: 0 }));
@@ -138,11 +147,14 @@ describe("the sentence of a refused page", () => {
     expect(await save("browser", p.id)).not.toHaveProperty("htmlNote");
   });
 
-  it.each(callers)("reports a missing cleaner as a missing installation, %s", async (caller) => {
+  it.each(callers.flatMap((caller) => (["cleaner", "launcher"] as const).map((part) => [caller, part] as const)))("reports a missing cleaner as a missing installation, %s without its %s", async (caller, part) => {
     const p = await makeProject(kit, GOV);
-    const missing = new ResourceMissingError("the web page cleaner");
-    useResolverForTests({ ...sourceResolver(), htmlStripWorkerUrl: () => { throw missing; } });
-    await expect(save(caller, p.id)).rejects.toBe(missing);
+    const missing = new ResourceMissingError(HTML_CLEANER);
+    useResolverForTests({
+      ...sourceResolver(),
+      ...(part === "cleaner" ? { htmlStripWorkerUrl: () => { throw missing; } } : { jobLauncherPath: () => join(kit.tmp, "no-launcher.mjs") }),
+    });
+    await expect(save(caller, p.id)).rejects.toEqual(missing);
     expect(kit.repo.listSourceIds(p.id)).toEqual([]);
     expect(helperUsage()).toBe(0);
   });
@@ -211,13 +223,7 @@ describe.each(callers)("the charge for the cleaned HTML, %s", (caller) => {
 
   it.each(["kept", "timeout", "busy", "lock"])("covers the page as given, which is let go when its capture ends: %s", async (how) => {
     // The cleaner reads the caller's own string (FR-928). Only the capture and the pool hold it, so the heap shows it.
-    setFlagsFromString("--expose-gc");
-    const gc = runInNewContext("gc") as () => void;
-    const heap = async () => {
-      await turn();
-      gc();
-      return process.memoryUsage().heapUsed;
-    };
+    const heap = async () => (await memory()).heapUsed;
     const units = 5 * 1024 * 1024;
     // On the V8 heap, as a real capture's string is. A large one decoded from a Buffer is not.
     const page = (tag: string) => JSON.parse(JSON.stringify(`<p${" ".repeat(units - 32)}>漢Tag${tag}</p>`)) as string;
@@ -292,4 +298,93 @@ it("holds the charge through the text job of a page added to an earlier source",
   await text.release();
   await pageTextIdle(kit.repo);
   await vi.waitFor(() => expect(helperUsage()).toBe(0));
+});
+
+it("holds a charge for each page whose text is made or waits, and none for a page the full text queue turned away", async () => {
+  const text = await holdPageTextWorkers();
+  onTestFinished(() => text.dispose());
+  const p = await makeProject(kit, GOV);
+  const room = PAGE_TEXT_MAX_WORKERS + PAGE_TEXT_MAX_WAITING;
+  const sources: string[] = [];
+  let charge = 0;
+  for (let i = 0; i < room + 2; i++) {
+    const html = `<p>Tagpage${i} ${"x".repeat(i)}</p>`;
+    if (i < room) charge += stripHtml(html).length;
+    sources.push((await save("browser", p.id, html)).sourceId);
+    await cleaned();
+    await vi.waitFor(() => expect(helperUsage()).toBe(charge));
+  }
+  await text.release();
+  await pageTextIdle(kit.repo);
+  await vi.waitFor(() => expect(helperUsage()).toBe(0));
+  const texts = await Promise.all(sources.map(async (id) => (await kit.repo.getSource(p.id, id)).assets.filter((a) => a.kind === "page-text").length));
+  expect(texts).toEqual([...Array(room).fill(1), 0, 0]);
+}, 60_000);
+
+describe("a page also downloaded", () => {
+  const LARGE = `<html><head><title>Declared large</title></head><body><p>${"\u00a0".repeat(PAGE_TEXT_MAX_HTML_CHARS / 6)}</p></body></html>`;
+  const tiktok = "https://www.tiktok.com/@synthetic/video/7000000000000000001";
+  /** A download that ends when the test says so. */
+  function downloading(outcome: object) {
+    let begin!: () => void;
+    let end!: () => void;
+    const begun = new Promise<void>((resolve) => { begin = resolve; });
+    const ended = new Promise<void>((resolve) => { end = resolve; });
+    const captureUrl = async () => {
+      begin();
+      await ended;
+      return outcome;
+    };
+    return { linkCapture: { captureUrl } as unknown as LinkCapture, begun, end };
+  }
+
+  it.each([
+    ["an ordinary page, whose text may still be made", url, HTML, CHARGE],
+    ["a page above the text limit", url, LARGE, 0],
+    ["a post that never has page text", tiktok, HTML, 0],
+  ])("keeps its charge during the download only while its HTML has a use: %s", async (_name, address, html, charge) => {
+    const p = await makeProject(kit, GOV);
+    const { sourceId } = await captureBrowserPage(kit.repo, p.id, { url, screenshotPng: tinyPng().toString("base64") });
+    for (const status of ["created", "failed"]) {
+      const before = (await memory()).arrayBuffers;
+      const d = downloading(status === "created" ? { status, sourceId } : { status, url: address });
+      const running = captureBrowserPage(kit.repo, p.id, { url: address, html }, { linkCapture: d.linkCapture });
+      await d.begun;
+      await cleaned();
+      expect(helperUsage()).toBe(charge);
+      expect((await memory()).arrayBuffers - before).toBeLessThan(1024 * 1024); // The large page's bytes have really gone.
+      d.end();
+      const r = await running;
+      expect(r).toMatchObject({ status: status === "created" ? "merged" : "created" });
+      const saved = await kit.repo.getSource(p.id, r.sourceId);
+      expect(saved.assets.find((a) => a.kind === "html-snapshot")!.bytes).toBe(Buffer.byteLength(stripHtml(html)));
+      if (status === "failed" && address === url) expect(JSON.stringify(saved.source.title)).toContain(html === LARGE ? "Declared large" : "Kept");
+      await pageTextIdle(kit.repo);
+      await vi.waitFor(() => expect(helperUsage()).toBe(0));
+    }
+  });
+
+  it("makes a page that needs its memory wait for the download's end, and no longer", async () => {
+    const p = await makeProject(kit, GOV);
+    const { sourceId } = await captureBrowserPage(kit.repo, p.id, { url, screenshotPng: tinyPng().toString("base64") });
+    const d = downloading({ status: "created", sourceId });
+    const first = captureBrowserPage(kit.repo, p.id, { url, html: HTML }, { linkCapture: d.linkCapture });
+    await d.begun;
+    await cleaned();
+    // Everything else but one byte less than a place needs, as many held pages would leave it.
+    const other = new HelperBudget();
+    onTestFinished(() => other.release());
+    const place = 50 * 1024 * 1024;
+    const input = 4096 + 2 * HTML.length + 128;
+    for (let rest = 384 * 1024 * 1024 - helperUsage() - place - input + 1; rest > 0; rest -= 16 * 1024 * 1024) other.grow(Math.min(rest, 16 * 1024 * 1024));
+    let ended = false;
+    const second = save("pasted", p.id).finally(() => { ended = true; });
+    await vi.waitFor(() => expect(htmlStripStats()).toMatchObject({ active: 0, queued: 1 }));
+    await turn();
+    expect(ended).toBe(false);
+    d.end();
+    await first;
+    expect(await second).toMatchObject({ parts: ["picture", "html"] });
+    other.release();
+  });
 });
