@@ -102,20 +102,25 @@ export class IndexHandle {
   releaseSwap(gate: Promise<void>): void {
     if (this.gate === gate) this.gate = undefined;
   }
-  /** FR-973: for each rebuild pass under way, the sources written meanwhile. */
+  /** FR-973: for each rebuild pass under way, the sources changed meanwhile. */
   private readonly watched = new Set<Set<string>>();
-  /** The sources written while the live index was built, until written again: it can hold an earlier state of them. */
+  /** The sources whose earlier state the live index can hold: changed while it was built, or not written into it yet. */
   private behind = new Set<string>();
-  /** A rebuild pass begins: `swapped` when its index is live, `ended` in any case. */
+  /** A rebuild pass begins: `swapped` when its index is in place, `ended` in any case. */
   watchWrites(): { swapped: () => void; ended: () => void } {
-    const written = new Set<string>();
-    this.watched.add(written);
-    return { swapped: () => (this.behind = written), ended: () => this.watched.delete(written) };
+    // A change committed before the pass is in the files it reads.
+    const changed = new Set<string>();
+    this.watched.add(changed);
+    return { swapped: () => (this.behind = changed), ended: () => this.watched.delete(changed) };
+  }
+  /** A source's change is committed and its index write begins (before any wait, so also while a swap is under way). */
+  writing(id: string): void {
+    this.behind.add(id);
+    for (const w of this.watched) w.add(id);
   }
   /** A source's current state was written into the live index. */
   wrote(id: string): void {
     this.behind.delete(id);
-    for (const w of this.watched) w.add(id);
   }
   isBehind(id: string): boolean {
     return this.behind.has(id);

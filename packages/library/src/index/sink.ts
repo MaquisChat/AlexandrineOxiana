@@ -190,6 +190,7 @@ export function createIndexSink(
   }
   return {
     indexSource(sf, extractedText) {
+      handle.writing(sf.source.id);
       return counted(async () => {
         const i = await info(sf.source.projectIds[0] ?? "");
         // A source passed without its annotations loaded (source.json lists only their count): they

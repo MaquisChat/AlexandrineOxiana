@@ -14,8 +14,9 @@
  * FR-973: a rebuild of the index swaps its connection, so none is kept: every lookup asks the live one, waiting while a
  * swap closes the index and while an encrypted project's rows are loaded again. A new index can lack a source written
  * while it was built (until the rebuild's next pass), or hold its earlier state, so at the first lookup on each
- * connection those of the project's sources are read from their files into the in-batch keys. An in-batch key can go out
- * of date while the batch runs (a file destroyed, a DOI corrected), so a match by one is confirmed in the source's record.
+ * connection those of the project's sources are read from their files into the in-batch keys. A key can be out of date (a
+ * file destroyed, a DOI corrected), in the batch or in the index, which is written after the change: so every match by an
+ * exact key is confirmed in the source's record.
  */
 import { normalizeTitle, primary, toIsbn13, type DupKey, type SourceFile } from "@ao/core";
 import { duplicateHashes, findSourceBy, normalizeDoi, type IndexDb, type IndexHandle } from "../../index/db.js";
@@ -172,7 +173,7 @@ export class BatchDedupe {
     const held = await this.inBatch(keys, key, storedOnly);
     if (held) return held;
     for (const { id } of await this.live((db) => findSourceBy(db, q)))
-      if (this.alive(id) && (!this.index.isBehind(id) || (await this.confirmed(id, keys, key)))) return id;
+      if (this.alive(id) && (await this.confirmed(id, keys, key))) return id;
     return this.inBatch(keys, key, storedOnly);
   }
 
@@ -197,9 +198,7 @@ export class BatchDedupe {
          UNION ALL SELECT id, title, creators_text, issued_year, doi, isbn13 FROM temp.t_sources WHERE project_id = ?`;
     const rows = (await this.live((db) => db.prepare(sql).all(this.project.id, this.project.id))) as Array<{ id: string; title: string; creators_text: string; issued_year: string | null; doi: string | null; isbn13: string | null }>;
     this.buckets = new Map();
-    const loaded = new Set<string>();
     for (const r of rows) {
-      loaded.add(r.id);
       if (!this.alive(r.id)) continue;
       this.put({
         sourceId: r.id,
@@ -211,7 +210,7 @@ export class BatchDedupe {
         ...(r.isbn13 ? { isbns: [r.isbn13] } : {}),
       });
     }
-    for (const e of this.early) if ((!loaded.has(e.sourceId) || this.index.isBehind(e.sourceId)) && this.alive(e.sourceId)) this.put(e);
+    for (const e of this.early) if (this.alive(e.sourceId)) this.put(e); // beside an indexed row, which can be older
     this.early.length = 0;
     return this.buckets;
   }
@@ -246,9 +245,8 @@ export class BatchDedupe {
     }
     const y = yearOf(c.year);
     if (c.title && c.firstCreatorFamily && y !== null) {
-      const exact = out.length > 0;
       const buckets = await this.loadBuckets();
-      for (const yy of [y - 1, y, y + 1]) for (const e of buckets.get(bucketKey(c.firstCreatorFamily, yy)) ?? []) if (this.alive(e.sourceId)) out.push(exact ? e : await this.current(e, c));
+      for (const yy of [y - 1, y, y + 1]) for (const e of buckets.get(bucketKey(c.firstCreatorFamily, yy)) ?? []) if (this.alive(e.sourceId)) out.push(await this.current(e, c));
     }
     return out;
   }

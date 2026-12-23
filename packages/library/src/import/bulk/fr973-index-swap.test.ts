@@ -15,11 +15,12 @@ import { KeyRing } from "../../crypto/keys.js";
 import type { Deps } from "../../deps.js";
 import { shutdownExtractors } from "../../extract/index.js";
 import { IndexHandle } from "../../index/db.js";
-import { rebuildIndex, rebuildIndexIfNeeded, type RebuildOptions } from "../../index/rebuild.js";
+import { rebuildIndex, rebuildIndexIfNeeded, rebuildSeams, type RebuildOptions } from "../../index/rebuild.js";
 import { createIndexSink, indexUnlockedProject } from "../../index/sink.js";
 import { createLibrary, type Library } from "../../library.js";
 import { HttpClient } from "../../lookup/index.js";
 import { projectReviewEntries, type Repo } from "../../repo/repo.js";
+import type { IndexSink } from "../../repo/state.js";
 import { openTestRepo } from "../../repo/testing.js";
 import { destroyRaw } from "../../retention.js";
 import { BatchDedupe } from "./dedupe.js";
@@ -39,6 +40,7 @@ let lib: Library;
 let ring: KeyRing;
 let repo: Repo;
 let handle: IndexHandle;
+let sink: IndexSink;
 let agent: MockAgent;
 let bulk: BulkImport;
 
@@ -59,7 +61,8 @@ beforeEach(async () => {
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   handle = new IndexHandle(lib.root);
-  repo = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+  sink = createIndexSink(handle, { root: lib.root, keyRing: ring });
+  repo = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", index: sink });
   agent = new MockAgent();
   agent.disableNetConnect();
   bulk = createBulkImport({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle });
@@ -185,7 +188,8 @@ describe("FR-973: an import and a rebuild of the index", () => {
   it("an encrypted project whose rows are still being loaded again: the check waits for them and finds the source", async () => {
     const p = await project(true);
     const other = await project();
-    await add(p, 1);
+    const match = (await add(p, 1)).source.id;
+    await add(p, 5);
     const read = vi.spyOn(repo, "getSourceRecordWithAssets"); // the loaded rows answer, not a second reading of every source
     const load = latch();
     const loading = latch();
@@ -205,13 +209,14 @@ describe("FR-973: an import and a rebuild of the index", () => {
     load.open();
     expect(await h.done).toMatchObject({ state: "finished", counts: { needsReview: 1, duplicates: 1, failed: 0 } });
     await rebuilt;
-    expect(read).not.toHaveBeenCalled();
-    expect(repo.listSourceIds(p.id)).toHaveLength(2);
+    expect(new Set(read.mock.calls.map(([, id]) => id))).toEqual(new Set([match])); // the match alone is confirmed
+    expect(repo.listSourceIds(p.id)).toHaveLength(3);
   });
 
   it("an encrypted project: a check made the moment the swap ends, before the load has begun, waits too", async () => {
     const p = await project(true);
-    await add(p, 1);
+    const match = (await add(p, 1)).source.id;
+    await add(p, 5);
     const read = vi.spyOn(repo, "getSourceRecordWithAssets");
     const go = latch();
     let h!: Awaited<ReturnType<BulkImport["startBatch"]>>;
@@ -225,7 +230,7 @@ describe("FR-973: an import and a rebuild of the index", () => {
     });
     await go.held;
     expect(await h.done).toMatchObject({ state: "finished", counts: { needsReview: 0, duplicates: 1, failed: 0 } });
-    expect(read).not.toHaveBeenCalled();
+    expect(new Set(read.mock.calls.map(([, id]) => id))).toEqual(new Set([match]));
   });
 
   it("a source written while the pass ran is found in the new index's first moment, by DOI, by file and by title", async () => {
@@ -440,9 +445,136 @@ for (const encrypted of [false, true])
       const r = await skipping(p, await fileItem("first", pdf), await fileItem("same", pdf), () => destroyFiles(p, repo.listSourceIds(p.id)[0]!), await fileItem("after", pdf));
       expect(r).toMatchObject({ state: "finished", counts: { needsReview: 2, duplicates: 1, failed: 0 } });
     });
+
+    it("the destruction commits while the index is closed", async () => {
+      const p = await project(encrypted);
+      const pdf = await pdfFile();
+      const id = (await withFile(p, pdf)).source.id;
+      let ended!: Promise<unknown>;
+      const r = await skipping(
+        p,
+        record(1),
+        async () => {
+          const swap = await closedIndex();
+          ended = Promise.all([swap.done, destroyFiles(p, id)]);
+          await vi.waitFor(async () => expect((await repo.getSourceRecordWithAssets(p.id, id)).assets.find((a) => a.role === "original")?.status).toBe("destroyed"));
+          void asked().then(swap.open);
+        },
+        await fileItem("after", pdf),
+      );
+      expect(r).toMatchObject({ state: "finished", counts: { needsReview: 2, duplicates: 0, failed: 0 } });
+      await ended;
+    });
+
+    it("the destruction has committed and its re-index has not begun", async () => {
+      const p = await project(encrypted);
+      const pdf = await pdfFile();
+      const id = (await withFile(p, pdf)).source.id;
+      let ended!: Promise<unknown>;
+      const r = await skipping(
+        p,
+        record(1),
+        { ...record(1), key: "again" }, // stores the queue
+        async () => {
+          const write = latch();
+          const committed = latch();
+          const index = sink.indexSource.bind(sink);
+          vi.spyOn(sink, "indexSource").mockImplementationOnce(async (...a) => (committed.open(), await write.held, index(...a)));
+          ended = destroyFiles(p, id);
+          await committed.held;
+          void asked().then(write.open);
+        },
+        await fileItem("after", pdf),
+      );
+      expect(r).toMatchObject({ state: "finished", counts: { needsReview: 2, duplicates: 1, failed: 0 } });
+      await ended;
+    });
   });
 
 describe("FR-973: keys that change while an import runs", () => {
+  for (const encrypted of [false, true])
+    it(`a DOI changed while the index is closed is found by the new one (${encrypted ? "encrypted" : "plain"} project)`, async () => {
+      const p = await project(encrypted);
+      const id = (await add(p, 2)).source.id;
+      let ended!: Promise<unknown>;
+      const r = await skipping(
+        p,
+        record(1),
+        { ...record(1), key: "again" },
+        async () => {
+          const swap = await closedIndex();
+          const write = vi.spyOn(sink, "indexSource");
+          ended = Promise.all([swap.done, repo.updateSource(p.id, id, { identifiers: { doi: doi(3) } })]);
+          await vi.waitFor(() => expect(write).toHaveBeenCalled());
+          void asked().then(swap.open);
+        },
+        record(3),
+      );
+      expect(r).toMatchObject({ state: "finished", counts: { needsReview: 1, duplicates: 2, failed: 0 } });
+      await ended;
+      expect(repo.listSourceIds(p.id)).toHaveLength(2);
+    });
+
+  it("a DOI changed while the index is closed by a swap that then fails is found by the new one", async () => {
+    const p = await project();
+    const id = (await add(p, 2)).source.id;
+    let ended!: Promise<unknown>;
+    rebuildSeams.renameFails = () => true;
+    try {
+      const r = await skipping(
+        p,
+        record(1),
+        async () => {
+          const swap = await closedIndex();
+          const write = vi.spyOn(sink, "indexSource");
+          ended = Promise.all([expect(swap.done).rejects.toThrow("simulated rename failure"), repo.updateSource(p.id, id, { identifiers: { doi: doi(3) } })]);
+          await vi.waitFor(() => expect(write).toHaveBeenCalled());
+          void asked().then(swap.open);
+        },
+        record(3),
+      );
+      expect(r).toMatchObject({ state: "finished", counts: { needsReview: 1, duplicates: 1, failed: 0 } });
+      await ended;
+    } finally {
+      delete rebuildSeams.renameFails;
+    }
+  });
+
+  it("a DOI changed during a pass whose first reopen fails is found by the new one", async () => {
+    const p = await project();
+    const id = (await add(p, 2)).source.id;
+    vi.spyOn(handle, "reopen").mockImplementationOnce(() => {
+      throw new Error("reopen refused");
+    });
+    await expect(passWith(() => repo.updateSource(p.id, id, { identifiers: { doi: doi(3) } }))).rejects.toThrow("reopen refused");
+    expect(handle.isOpen).toBe(true);
+    expect(await skipping(p, record(3))).toMatchObject({ state: "finished", counts: { needsReview: 0, duplicates: 1, failed: 0 } });
+  });
+
+  it("a DOI corrected since the titles were read never decides a merge, also beside another exact match", async () => {
+    const p = await project();
+    const isbn = "9780306406157";
+    const corrected = (await add(p, 5, person)).source.id;
+    const right = (await add(p, 6, { identifiers: { isbn: [isbn] } })).source.id;
+    const item = { ...titled(5), referenceMetadata: { ...titled(5).referenceMetadata, identifiers: { doi: doi(5), isbn: [isbn] } } } as ScanItem;
+    const adapter = steps(titled(1), () => repo.updateSource(p.id, corrected, { identifiers: { doi: doi(77) } }), item);
+    expect(await (await bulk.startBatch(p.id, adapter, { duplicates: "merge" })).done).toMatchObject({ state: "finished", counts: { merged: 1, failed: 0 } });
+    expect((await repo.getSourceRecord(p.id, corrected)).identifiers).toEqual({ doi: doi(77) });
+    expect((await repo.getSourceRecord(p.id, right)).identifiers).toMatchObject({ doi: doi(5), isbn: [isbn] });
+  });
+
+  it("a source the batch created whose record cannot be read keeps its keys: the same item is not brought in again", async () => {
+    const p = await project();
+    const unreadable = () => {
+      const [id] = repo.listSourceIds(p.id);
+      const read = repo.getSourceRecordWithAssets.bind(repo);
+      vi.spyOn(repo, "getSourceRecordWithAssets").mockImplementation((project, s) => (s === id ? Promise.reject(new Error("unreadable")) : read(project, s)));
+    };
+    const r = await skipping(p, record(1), { ...record(1), key: "stored" }, unreadable, { ...record(1), key: "again" });
+    expect(r).toMatchObject({ state: "finished", counts: { needsReview: 1, duplicates: 2, failed: 0 } });
+    expect(repo.listSourceIds(p.id)).toHaveLength(1);
+  });
+
   it("the DOI of a source the batch created is corrected: its old DOI no longer matches", async () => {
     const p = await project();
     const item = (key: string) => ({ ...titled(1), key, referenceMetadata: { ...titled(1).referenceMetadata, identifiers: { doi: doi(1) } } }) as ScanItem;

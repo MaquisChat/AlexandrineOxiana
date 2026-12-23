@@ -457,8 +457,8 @@ async function rebuildOnce(
     const replaced = oldFh;
     oldFh = undefined;
     try {
+      writes.swapped(); // also when the reopen fails and the error path opens it
       handle.reopen();
-      writes.swapped();
       result.dirty = alreadyWriting || start !== handle.writesBegun || handle.writesActive;
       if (!result.dirty) deleteMeta(handle.db, NEEDS_REBUILD);
     } finally {
