@@ -311,6 +311,8 @@ export class HttpClient {
   private readonly libraryRoot: string;
   /** R247 (c): false once the service has said the library is closing or moving: nothing more is written to disk. */
   private diskCache = true;
+  /** FR-971: the disk cache writes begun and not yet ended (`cacheWritesSettled`). */
+  private readonly cacheWrites = new Set<Promise<void>>();
   /** FR-749 (R546 2, 3): aborted by `stop()`: from then on the client sends nothing more, for every caller. */
   private readonly stopped = new AbortController();
   private readonly dispatcher?: Dispatcher;
@@ -508,6 +510,20 @@ export class HttpClient {
     this.diskCache = on;
   }
 
+  /**
+   * FR-971 (R1152; R247 c): settles once every disk cache write begun before the call has ended, whatever its outcome.
+   * Asked after `setDiskCache(false)`, before the library's lock is released or its folder copied. It waits for the
+   * local disk only, never for a request, and has no time limit of its own.
+   */
+  async cacheWritesSettled(): Promise<void> {
+    await Promise.all(this.cacheWrites);
+  }
+
+  /** Whether a disk cache write may begin or go on to its file: never once the client is stopped (it is not used again). */
+  private mayWriteCache(): boolean {
+    return this.diskCache && !this.stopped.signal.aborted;
+  }
+
   private remember(name: string, e: CacheEntry, sensitive: boolean): void {
     const prior = this.memory.get(name);
     this.memory.delete(name);
@@ -538,8 +554,16 @@ export class HttpClient {
     }
   }
 
+  /** Begins a disk cache write in the step it is asked, unless none may begin any more. Never rejects. */
   private async writeCache(name: string, e: CacheEntry): Promise<void> {
-    if (!this.diskCache) return;
+    if (!this.mayWriteCache()) return;
+    const write = this.writeCacheFile(name, e);
+    this.cacheWrites.add(write);
+    await write;
+    this.cacheWrites.delete(write);
+  }
+
+  private async writeCacheFile(name: string, e: CacheEntry): Promise<void> {
     try {
       const parent = join(this.cacheDir, "..");
       if (this.rootExisted) {
@@ -560,7 +584,7 @@ export class HttpClient {
       // Never chmod or write through a symlink planted in place of the cache directory.
       if (!(await this.realDir(this.cacheDir))) return;
       if (process.platform !== "win32") await fsp.chmod(this.cacheDir, 0o700);
-      if (!this.diskCache) return;
+      if (!this.mayWriteCache()) return;
       await writeFileAtomic(join(this.cacheDir, `${name}.json`), JSON.stringify(e), { mode: 0o600 });
     } catch {
       // The cache is an optimisation: a read-only or full disk only costs a repeat lookup.
