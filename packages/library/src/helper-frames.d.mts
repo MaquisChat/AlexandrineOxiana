@@ -8,6 +8,18 @@ export interface Frame {
   body?: string;
 }
 
+export interface BoundedHtml {
+  readonly length: number;
+  /** Read [start, end) in UTF-16 units. Both bounds are required and at most 524288 units may be read. */
+  readonly slice: (start: number, end: number) => string;
+}
+
+export interface BoundedStripFrame {
+  id: number;
+  op: string;
+  body?: string | BoundedHtml;
+}
+
 export interface Body {
   encoding: "json" | "l1" | "u16";
   length: number;
@@ -20,6 +32,15 @@ export function readFrames(
   kind: "cite" | "strip",
   accept: (id: number, op: string, n: number, encoding: Body["encoding"] | "none") => boolean,
   onFrame: (frame: Frame) => void,
+  onHeaderStart?: () => void,
+): Promise<void>;
+
+/** Parent-side strip reader. Only HTML replies above stringLimit UTF-16 units use BoundedHtml. */
+export function readBoundedStripFrames(
+  stream: NodeJS.ReadableStream,
+  stringLimit: number,
+  accept: Parameters<typeof readFrames>[2],
+  onFrame: (frame: BoundedStripFrame) => void,
   onHeaderStart?: () => void,
 ): Promise<void>;
 

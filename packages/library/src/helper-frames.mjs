@@ -63,6 +63,27 @@ function decode(encoding, bytes) {
   return bytes.toString("utf8");
 }
 
+// Keep only the completed wire body, outside the parser's stream closure.
+function boundedHtml(encoding, bytes) {
+  const wide = encoding === "u16";
+  if (wide) {
+    // Canonical UTF-16LE requires at least one unit outside Latin-1.
+    let high = 1;
+    while (high < bytes.length && bytes[high] === 0) high += 2;
+    if (high >= bytes.length) throw new Error();
+  }
+  const width = wide ? 2 : 1;
+  const length = bytes.length / width;
+  return Object.freeze({
+    length,
+    slice(start, end) {
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+          start < 0 || end < start || end > length || end - start > 524288) throw new RangeError();
+      return bytes.toString(wide ? "utf16le" : "latin1", start * width, end * width);
+    },
+  });
+}
+
 // A failed write can report both a callback error and a later stream error.
 // Leave one stateless sink on each of these private pipes through close.
 const watched = new WeakSet();
@@ -74,6 +95,15 @@ function watch(stream) {
 }
 
 export function readFrames(stream, kind, accept, onFrame, onHeaderStart) {
+  return parseFrames(stream, kind, accept, onFrame, onHeaderStart, Infinity);
+}
+
+export function readBoundedStripFrames(stream, stringLimit, accept, onFrame, onHeaderStart) {
+  if (!Number.isSafeInteger(stringLimit) || stringLimit < 0) return Promise.reject(new RangeError());
+  return parseFrames(stream, "strip", accept, onFrame, onHeaderStart, stringLimit);
+}
+
+function parseFrames(stream, kind, accept, onFrame, onHeaderStart, stringLimit) {
   return new Promise((resolve, reject) => {
     const header = Buffer.allocUnsafe(128);
     let used = 0;
@@ -119,16 +149,19 @@ export function readFrames(stream, kind, accept, onFrame, onHeaderStart) {
               onFrame({ id, op });
               continue;
             }
-            pending = { id, op, encoding, bytes: Buffer.allocUnsafe(n), offset: 0 };
+            const bounded = op === "html" && n / (encoding === "u16" ? 2 : 1) > stringLimit;
+            // Keep retained bodies off the shared buffer pool even for small thresholds.
+            const bytes = bounded ? Buffer.allocUnsafeSlow(n) : Buffer.allocUnsafe(n);
+            pending = { id, op, encoding, bounded, bytes, offset: 0 };
           }
-          const { id, op, encoding, bytes } = pending;
+          const { id, op, encoding, bounded, bytes } = pending;
           const count = Math.min(chunk.length - offset, bytes.length - pending.offset);
           bytes.set(chunk.subarray(offset, offset + count), pending.offset);
           pending.offset += count;
           offset += count;
           if (pending.offset === bytes.length) {
             pending = undefined;
-            onFrame({ id, op, body: decode(encoding, bytes) });
+            onFrame({ id, op, body: bounded ? boundedHtml(encoding, bytes) : decode(encoding, bytes) });
           }
         }
       } catch {

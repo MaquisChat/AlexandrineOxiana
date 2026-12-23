@@ -5,6 +5,7 @@ import { setImmediate as tick } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import {
   needsUtf16, outputBody, readFrames, stripInputBody, stripOutputBody, STRIP_OUTPUT_LIMIT, writeFrame, type Body, type Frame,
+  readBoundedStripFrames, type BoundedStripFrame,
 } from "./helper-frames.mjs";
 
 const inputBytes = 80 * 1024 * 1024;
@@ -192,6 +193,130 @@ describe("citation pipe frames", () => {
     const observed = failed.mock.calls.slice();
     await expect(sent).rejects.not.toThrow(/private/);
     expect(observed).toEqual([[]]);
+  });
+});
+
+describe("bounded strip replies", () => {
+  const guard = 3 * 1024 * 1024;
+  const maxRead = 524288;
+
+  async function collectStrip(chunks: Buffer[], limit = guard) {
+    const frames: BoundedStripFrame[] = [];
+    await readBoundedStripFrames(Readable.from(chunks), limit, () => true, frame => frames.push(frame));
+    return frames;
+  }
+
+  for (const [encoding, codec, last] of [["l1", "latin1", "ÿ"], ["u16", "utf16le", "漢"]] as const) {
+    it(`keeps strings through Guard A in ${encoding} and leaves the ordinary reader unchanged`, async () => {
+      for (const units of [guard - 1, guard, guard + 1]) {
+        const text = "x".repeat(units - 1) + last;
+        const body = Buffer.from(text, codec);
+        const chunks = [Buffer.from(`1 strip 1 html ${encoding} ${body.length}\n`), body];
+        if (units <= guard) {
+          expect((await collectStrip(chunks))[0]?.body).toBe(text);
+        } else {
+          const frames: Frame[] = [];
+          await readFrames(Readable.from(chunks), "strip", () => true, frame => frames.push(frame));
+          expect(frames[0]?.body).toBe(text);
+        }
+      }
+    });
+
+    it(`retains a private ${encoding} reply above Guard A and decodes only the requested ranges`, async () => {
+      const bytes = Buffer.from("x".repeat(guard) + last, codec);
+      const header = Buffer.from(`1 strip 1 html ${encoding} ${bytes.length}\n`);
+      const decode = vi.spyOn(Buffer.prototype, "toString");
+      try {
+        const [frame] = await collectStrip([header.subarray(0, 1), header.subarray(1), bytes.subarray(0, -1), bytes.subarray(-1)]);
+        bytes.fill(0);
+        const view = frame?.body;
+        if (!view || typeof view === "string") throw new Error("expected bounded HTML");
+        const tail = view.slice(guard, guard + 1);
+        const prefix = view.slice(0, maxRead);
+        const reads = decode.mock.results.map(result => result.value.length);
+        decode.mockRestore();
+        expect(reads).toEqual([header.length - 1, 1, maxRead]);
+        expect(view.length).toBe(guard + 1);
+        expect(Object.isFrozen(view)).toBe(true);
+        expect(Reflect.ownKeys(view).sort()).toEqual(["length", "slice"]);
+        expect(tail).toBe(last);
+        expect(prefix).toBe("x".repeat(maxRead));
+        expect(view.slice(view.length, view.length)).toBe("");
+        for (const [start, end] of [
+          [-1, 0], [2, 1], [0, maxRead + 1], [guard, guard + 2], [0.1, 1], [0, 1.1], [NaN, 1], [0, NaN],
+          [0, Infinity], [Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER + 1],
+        ] as const) expect(() => view.slice(start, end)).toThrow(RangeError);
+      } finally {
+        decode.mockRestore();
+      }
+    });
+  }
+
+  it("preserves split and lone surrogates between adjacent bodyless frames", async () => {
+    const text = "\ud800A🖋\udc00";
+    const bytes = Buffer.concat([
+      Buffer.from(`1 strip 0 hello none 0\n1 strip 1 html u16 ${text.length * 2}\n`),
+      Buffer.from(text, "utf16le"), Buffer.from("1 strip 1 end-exit none 0\n"),
+    ]);
+    const frames = await collectStrip([...bytes].map(b => Buffer.of(b)), 0);
+    expect(frames.map(f => [f.id, f.op])).toEqual([[0, "hello"], [1, "html"], [1, "end-exit"]]);
+    const view = frames[1]?.body;
+    if (!view || typeof view === "string") throw new Error("expected bounded HTML");
+    for (let i = 0; i < text.length; i++) expect(view.slice(i, i + 1)).toBe(text[i]);
+    expect(view.slice(2, 4)).toBe("🖋");
+  });
+
+  it("keeps requests, empty HTML and citation outputs as strings", async () => {
+    const frames = await collectStrip([Buffer.from("1 strip 1 clean u16 2\n\0\x011 strip 1 html l1 0\n")], 0);
+    expect(frames).toEqual([{ id: 1, op: "clean", body: "Ā" }, { id: 1, op: "html", body: "" }]);
+    expect(await collect(Readable.from([Buffer.from("1 cite 1 out l1 1\nx")]))).toEqual([{ id: 1, op: "out", body: "x" }]);
+  });
+
+  it.each([
+    "1 cite 1 out l1 1\na", "1 strip 1 html u16 3\na\0b", "1 strip 1 html u16 4\nÿ\0A\0",
+    "1 strip 1 html l1 2\na", "1 strip 1 html u16 2\na", "1 strip 1 html l1",
+  ])("rejects wrong kinds, malformed, noncanonical and truncated replies (%#)", async wire => {
+    const frame = vi.fn();
+    const pipe = Readable.from([Buffer.from(wire, "latin1")]);
+    await expect(readBoundedStripFrames(pipe, 0, () => true, frame)).rejects.toThrow();
+    expect(frame).not.toHaveBeenCalled();
+  });
+
+  it.each([STRIP_OUTPUT_LIMIT, STRIP_OUTPUT_LIMIT + 1])(
+    "notifies on the first byte and checks wire size and admission before allocation (%i bytes)", async size => {
+      const pipe = new PassThrough();
+      const start = vi.fn();
+      const accept = vi.fn(() => false);
+      const done = readBoundedStripFrames(pipe, 0, accept, vi.fn(), start);
+      pipe.write("1");
+      expect(start).toHaveBeenCalledOnce();
+      expect(accept).not.toHaveBeenCalled();
+      const attempts: string[] = [];
+      const spies = (["allocUnsafe", "allocUnsafeSlow"] as const).map(name => {
+        const allocate = Buffer[name];
+        return vi.spyOn(Buffer, name).mockImplementation(n => {
+          if (n >= STRIP_OUTPUT_LIMIT) {
+            attempts.push(name);
+            throw new Error();
+          }
+          return allocate(n);
+        });
+      });
+      try {
+        pipe.write(` strip 1 html l1 ${size}\n`);
+        await expect(done).rejects.toThrow();
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+        pipe.destroy();
+      }
+      expect(attempts).toEqual([]);
+      expect(start).toHaveBeenCalledOnce();
+      expect(accept.mock.calls).toEqual(size === STRIP_OUTPUT_LIMIT ? [[1, "html", size, "l1"]] : []);
+    },
+  );
+
+  it.each([-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])("rejects invalid string thresholds (%#)", async limit => {
+    await expect(collectStrip([], limit)).rejects.toThrow(RangeError);
   });
 });
 
