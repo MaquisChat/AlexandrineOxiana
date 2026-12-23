@@ -843,6 +843,7 @@ export class WorkerClient {
       // R142: a job whose project is locked before it starts does not start (and decrypts nothing);
       // it runs again at the next unlock. FR-834: nor one whose input a destruction ended meanwhile.
       await endIfCut();
+      checkCapture?.();
       let input = job.input;
       if (job.inputEncrypted) {
         if (!dataKey) throw new WorkerJobError("INPUT_NOT_DECRYPTABLE", "the input is encrypted but the project is not");
@@ -851,7 +852,11 @@ export class WorkerClient {
         const getKey = (keyId: string) => (keyId === dataKey.keyId ? dataKey.key : undefined);
         // FR-825 (R852 4): the decryption ends at the lock (the copy's own stop, FR-780, lets go only of a source that
         // stopped answering; a large file read without pause would run on, holding the key): its stream is destroyed.
-        await copyFileAtomic(job.input, input, { transform: (r) => endsAtLock(r.pipe(decryptStream(getKey)), stop), mode: 0o600 });
+        await copyFileAtomic(job.input, input, {
+          [checkWrite]: checkCapture,
+          transform: (r) => endsAtLock(r.pipe(decryptStream(getKey)), stop),
+          mode: 0o600,
+        });
       }
       const outDir = join(tmp, "out");
       await privateDir(outDir);
@@ -861,12 +866,13 @@ export class WorkerClient {
 
       if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
       await endIfCut();
+      checkCapture?.();
       // FR-825 point 4: what is sent (never recorded): an encrypted project's transcription asks for its texts.
       const params = inMemory ? { ...(job.params ?? {}), returnText: true } : (job.params ?? {});
       let state: WorkerJobState;
       if (this.jobProcess && OWN_PROCESS.has(job.type)) {
         // FR-828 point 4: the job runs in a process of its own; undefined: a lock or a destruction cut it.
-        const own = await this.runOwnProcess(id, projectId, job, { type: "audio.transcribe", input, output: workerOutput, params }, tmp, stop, lockStop, cut, ownRef, endedBy);
+        const own = await this.runOwnProcess(id, projectId, job, { type: "audio.transcribe", input, output: workerOutput, params }, tmp, stop, lockStop, cut, ownRef, endedBy, checkCapture);
         if (!own) {
           if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
           if (endedBy() === "destroy") throw new JobEndedByDestructionError();
@@ -992,8 +998,10 @@ export class WorkerClient {
       // ends it (R142: cancelled-locked; its job kept only with a finish step, R850 (A)), unless the caller's own abort came too.
       // FR-834: a job a destruction cut (and not its lock first) ends unrecorded, whatever else ended it: it stays pending
       // until the destruction has returned (ended for good, or offered again).
-      if (endedBy() === "destroy" && !job.signal?.aborted) throw err instanceof JobEndedByDestructionError ? err : new JobEndedByDestructionError();
-      if (cut.at && cut.by !== "destroy" && !(err instanceof ProjectLockedError) && !job.signal?.aborted) {
+      // FR-969: auto-transcription passes the session itself as its signal. Its closure cannot override a lock or destruction.
+      const callerAborted = job.signal?.aborted && !(checkCapture && job.signal === closing);
+      if (endedBy() === "destroy" && !callerAborted) throw err instanceof JobEndedByDestructionError ? err : new JobEndedByDestructionError();
+      if (cut.at && cut.by !== "destroy" && !(err instanceof ProjectLockedError) && !callerAborted) {
         if (recorded !== undefined && UNFINISHED.has(recorded)) await this.transition(id, "cancelled", LOCKED_CODE, job.finish !== undefined).catch(() => {});
         throw new ProjectLockedError(projectId);
       }
@@ -1108,6 +1116,7 @@ export class WorkerClient {
     cut: LockCut,
     ownRef: { proc?: JobProcess; release?: () => void },
     endedBy: () => "lock" | "destroy" | undefined,
+    checkCapture?: () => void,
   ): Promise<WorkerJobState | undefined> {
     const callerStop = () => {
       if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
@@ -1133,6 +1142,7 @@ export class WorkerClient {
       if (stop.aborted || endedBy()) return undefined;
       callerStop();
       if (this.closed) throw new WorkerUnavailableError(CLOSED);
+      checkCapture?.();
       let proc: JobProcess;
       try {
         proc = this.jobProcess!.start(request, { tmpDir });
