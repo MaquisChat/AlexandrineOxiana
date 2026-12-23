@@ -83,6 +83,16 @@ export class IndexHandle {
       }
     });
   }
+  /** Announces a load that begins later (a rebuild's, before it ends its swap); ended by the returned function. */
+  announceLoad(): () => void {
+    let ended!: () => void;
+    const done = new Promise<void>((r) => (ended = r));
+    this.loaders.add(done);
+    return () => {
+      this.loaders.delete(done);
+      ended();
+    };
+  }
   claimSwap(gate: Promise<void>): void {
     this.gate = gate;
   }

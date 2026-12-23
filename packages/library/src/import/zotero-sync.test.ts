@@ -1297,10 +1297,8 @@ describe("R244 (d) M8: endings that had no test", () => {
     await articles(3);
     // The engine's index cannot be reached when the run begins: the batch itself ends `failed` (not an item failure).
     const index = {
-      get db(): never {
-        throw new Error("index broken");
-      },
-    };
+      withLiveDb: () => Promise.reject(new Error("index broken")),
+    } as unknown as IndexHandle;
     const r = await sync(await linked(linkOf(p)), {}, { index });
     expect(r).toMatchObject({ outcome: "failed", reason: "error", batchId: expect.any(String) });
   });
@@ -1519,10 +1517,8 @@ describe("R781 (Minor 7): a sync with too little room says the disk is full", ()
     const p = await project();
     await articles(3);
     const index = {
-      get db(): never {
-        throw new Error("index broken");
-      },
-    };
+      withLiveDb: () => Promise.reject(new Error("index broken")),
+    } as unknown as IndexHandle;
     const r = await sync(await linked(linkOf(p)), {}, { index });
     expect(r).toMatchObject({ outcome: "failed", reason: "error" });
     expect(zoteroSyncReasonText(r.reason, new Date())).toBe("Something went wrong during the sync.");

@@ -462,9 +462,16 @@ async function rebuildOnce(
     } finally {
       if (replaced) await overwriteAndClose(replaced);
     }
-    settle();
-    await opts.afterSwap?.();
-    result.errors.push(...(await reloadUnlocked(handle, root, keyRing, opts.reloadProject)));
+    // FR-973: announced before the swap ends, so that an import never takes an encrypted project's rows for complete
+    // between the swap and their load.
+    const loaded = handle.announceLoad();
+    try {
+      settle();
+      await opts.afterSwap?.();
+      result.errors.push(...(await reloadUnlocked(handle, root, keyRing, opts.reloadProject)));
+    } finally {
+      loaded();
+    }
     // A project locked during the reload holds manifest-level rows only, as a locked project does: reported as one.
     for (const e of await listProjectEntries(root).catch(() => [])) {
       const d = e.data;

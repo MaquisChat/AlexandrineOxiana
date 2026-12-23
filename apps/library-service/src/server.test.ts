@@ -2925,6 +2925,107 @@ describe("review round 4: stopped work, in-flight changes, refusals, resumes (R1
     await svc.state.idle();
     expect(await batchState(pid, batchId)).toBe("finished");
     expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(20);
+    expect((await call({ url: `/imports/${batchId}/report` })).json.counts.failed).toBe(0);
+  }, 60_000);
+
+  // FR-973: the index's rebuild swaps its connection under an import. `closed`: held while the index is closed.
+  for (const closed of [false, true])
+    it(`FR-973: a move's rebuild swaps the index just after the resumed import began${closed ? ", and holds it closed until a duplicate check waits" : ""}: all 20 come in, none fails`, async () => {
+      const { rebuildIndexIfNeeded: real } = await import("@ao/library");
+      let resumed: Promise<unknown> = Promise.resolve();
+      let swaps = 0;
+      await start({
+        rebuildIndexIfNeeded: (h, k, l, o) =>
+          real(h, k, l, {
+            ...o,
+            rebuild: {
+              beforeRename: () => resumed.then(() => {}),
+              afterClose: async () => {
+                if (!closed || svc.state.session!.batches.size === 0) return;
+                await new Promise<void>((asked) => {
+                  const live = h.withLiveDb.bind(h);
+                  h.withLiveDb = (step) => {
+                    h.withLiveDb = live;
+                    asked();
+                    return live(step);
+                  };
+                });
+              },
+              afterSwap: () => void swaps++,
+            },
+          }),
+      });
+      await openNewLibrary();
+      const pid = await newProject();
+      const dir = await pdfFolder(20, "rs");
+      const p = holdBatch((d) => d.done >= 2);
+      const { batchId } = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json;
+      await p;
+      const s = svc.state.session!;
+      resumed = nextEvent((e) => e.type === "import.progress" && e.data.batchId === batchId && svc.state.session !== s && svc.state.session !== undefined);
+      expect((await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } })).body).toContain('"done":true');
+      await svc.state.idle();
+      expect(swaps).toBeGreaterThan(0);
+      expect(await batchState(pid, batchId)).toBe("finished");
+      expect((await call({ url: `/imports/${batchId}/report` })).json.counts).toMatchObject({ failed: 0, duplicates: 0 });
+      expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(20);
+    }, 60_000);
+
+  it("FR-973: \"Rebuild library from folder\" while an import is paused, then resumed: all 20 come in, none fails", async () => {
+    await start();
+    await openNewLibrary();
+    const pid = await newProject();
+    const dir = await pdfFolder(20, "rs");
+    const p = holdBatch((d) => d.done >= 2);
+    const { batchId } = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json;
+    await p;
+    expect((await call({ method: "POST", url: "/libraries/rebuild-index" })).status).toBe(200);
+    expect((await call({ method: "POST", url: `/imports/${batchId}/resume` })).status).toBe(200);
+    await svc.state.idle();
+    expect(await batchState(pid, batchId)).toBe("finished");
+    expect((await call({ url: `/imports/${batchId}/report` })).json.counts).toMatchObject({ failed: 0, duplicates: 0 });
+    expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(20);
+  }, 60_000);
+
+  it("FR-973: the library is closed while an import waits for the index's swap: both end, and the import resumes with nothing lost", async () => {
+    const { rebuildIndexIfNeeded: real } = await import("@ao/library");
+    let open!: () => void;
+    const held = new Promise<void>((r) => (open = r));
+    let closedNow!: () => void;
+    const closed = new Promise<void>((r) => (closedNow = r));
+    let hold = false;
+    await start({
+      rebuildIndexIfNeeded: (h, k, l, o) => real(h, k, l, { ...o, rebuild: { afterClose: () => (hold ? (closedNow(), held) : undefined) } }),
+    });
+    const path = await openNewLibrary();
+    const pid = await newProject();
+    const dir = await pdfFolder(20, "rs");
+    const p = holdBatch((d) => d.done >= 2);
+    const { batchId } = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json;
+    await p;
+    hold = true;
+    const index = svc.state.session!.index!;
+    const rebuilding = call({ method: "POST", url: "/libraries/rebuild-index" });
+    await closed;
+    const waiting = new Promise<void>((asked) => {
+      const live = index.withLiveDb.bind(index);
+      index.withLiveDb = (step) => (asked(), live(step));
+    });
+    expect((await call({ method: "POST", url: `/imports/${batchId}/resume` })).status).toBe(200);
+    await waiting;
+    hold = false;
+    const closing = svc.state.closeLibrary();
+    open();
+    await Promise.all([closing, rebuilding]);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+    await svc.state.idle();
+    if ((await batchState(pid, batchId)) !== "finished") {
+      expect((await call({ method: "POST", url: `/imports/${batchId}/resume` })).status).toBe(200);
+      await svc.state.idle();
+    }
+    expect(await batchState(pid, batchId)).toBe("finished");
+    expect((await call({ url: `/imports/${batchId}/report` })).json.counts).toMatchObject({ failed: 0, duplicates: 0 });
+    expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(20);
   }, 60_000);
 });
 

@@ -1699,10 +1699,14 @@ describe("review round 2 (R63)", () => {
     const real = await repo.createSource(p.id, plainDraft("With a DOI", { identifiers: { doi: "10.5555/dead.placeholder" } }), [], { provenance: plainProvenance() });
     const { BatchDedupe } = await import("./dedupe.js");
     const { hasSource } = await import("../../repo/repo.js");
-    const d = new BatchDedupe(handle.db, p.id, (id) => hasSource(repo, p.id, id));
+    const d = new BatchDedupe(
+      handle,
+      { id: p.id, encrypted: false, has: (id) => hasSource(repo, p.id, id), ids: () => repo.listSourceIds(p.id), read: (id) => repo.getSource(p.id, id) },
+      (wait) => wait,
+    );
     d.addPending("pending:1", { sha256s: [], doi: "10.5555/dead.placeholder", isbns: ["9780262033848"] });
     d.dropPending(["pending:1"]);
-    expect(d.candidates({ sha256s: [], doi: "10.5555/dead.placeholder" }).map((c) => c.sourceId)).toEqual([real.source.id]);
+    expect((await d.candidates({ sha256s: [], doi: "10.5555/dead.placeholder" })).map((c) => c.sourceId)).toEqual([real.source.id]);
   });
 
   it("revertedMerges counts only merges where undo reverted something", async () => {
