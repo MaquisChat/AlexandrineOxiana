@@ -5802,3 +5802,17 @@ Local checks used synthetic fixtures and the Node network guard because network 
 The repair remains unreleased. Work stays on the development branch without a change to `main` or a pull request. Let browser saves finish before moving or closing a library in installed builds. HTML cleanup follows under FR-928 and R1113, R1128 and R1135. Keep Guard A and leave live picture-post comment capture off. FR-956, FR-966 and FR-967 stay pending. FR-970 stays separate.
 
 Next ruling R1137. Next list number FR-971.
+
+## R1137 — Tests for existing HTML import behavior before FR-928 (23 December 2026 UTC)
+
+The coordinator verified the push of `3aa6d9ba` to `wip/fr969-import-checks` from `caeff465`. The change covers three test files.
+
+- `611b2fd1` checks that the extension collects HTML at exactly 5 Mi UTF-16 units, including a character outside the Basic Multilingual Plane. One unit over omits HTML and keeps the other fields and the approved note. The test caught independent off-by-one changes on both sides of the boundary.
+- `fb390693` imports 5,242,881 UTF-16 units of direct HTML in plain and encrypted projects. Reopening the saved sources confirms that cleanup preserved visible data. Both skip the page-text worker above Guard A. The checks caught independent changes that corrupted data without changing its length and truncated the import after cleanup.
+- `8fbdfbaa` submits eleven distinct large pages under R1128. It checks two active and eight queued, the correct response for each of the first ten pages, the busy refusal for the eleventh and success on the next small request. It caught a reduced queue and a mix-up between the ninth and tenth pages. The coordinator’s run took 2.854 seconds with the default worker limit.
+
+All three independent reviews and both library second looks passed. The reviewers removed every deliberate change. On `3aa6d9ba` the coordinator passed six extension, 26 page capture and 182 HTML cleanup tests, plus both package typechecks. Local testing used only synthetic fixtures and the Node network guard. No local full suite ran.
+
+GitHub #610 is still running on the FR-969 repair at `caeff465` and its desktop job passed. GitHub #611 is running on `3aa6d9ba`. Verify both runs before starting the FR-928 HTML cleanup migration from that commit with these checks in place. No release. [GitHub #610](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51287845924) · [GitHub #611](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51291997561)
+
+Next ruling R1138. Next list number FR-971.
