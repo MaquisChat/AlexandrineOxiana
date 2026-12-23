@@ -10,6 +10,8 @@
 // 3. plants modules (each writes a marker file if loaded) under every package name the build
 //    reports and some generic optional ones, in the home folder's .node_modules and
 //    .node_libraries, in a node_modules of the folder's parent and in a NODE_PATH folder (R153);
+// 3b. checks the standalone HTML cleaner in the copied folder under its own permissions.
+//    This is separate from the service's browser capture below;
 // 4. starts it with plain `node` and the documented flags (--max-old-space-size=512), the token on
 //    standard input (R98), plus a guard preloaded with --import (in the service and each of its worker
 //    threads, written outside the repository): any fs call on a path in the repository, and any
@@ -34,6 +36,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { instrument } from "./citation-smoke.mjs";
+import { probeStrip } from "./strip-smoke.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVICE = resolve(HERE, "..");
@@ -256,6 +259,7 @@ async function main() {
   }
   check(existsSync(join(source, "service.mjs")), "no built folder (run the build first)");
   check(existsSync(join(source, "workers/helper-host.mjs")), "missing workers/helper-host.mjs");
+  check(existsSync(join(source, "workers/html-strip-worker.mjs")), "missing workers/html-strip-worker.mjs");
 
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), "ao-service-smoke-")));
   check(!tmp.startsWith(REPO + sep), "the temporary folder is inside the repository");
@@ -287,6 +291,17 @@ async function main() {
     plant(join(tmp, "node_modules"), plantNames, markers, "parent-node_modules");
     plant(join(tmp, "nodepath"), plantNames, markers, "NODE_PATH");
     step(`planted ${plantNames.length} module names in the home folder, a parent folder and a NODE_PATH folder`);
+    if (!argv.has("--no-guard")) {
+      const restore = instrument(app, process.pid, "strip");
+      try {
+        await probeStrip(app);
+      } catch {
+        throw new Error("standalone HTML cleaner check failed");
+      } finally {
+        restore();
+      }
+      step("checked standalone HTML cleaner launch, reply and exit");
+    }
     const pdfPath = join(tmp, "in", "smoke.pdf");
     writeFileSync(pdfPath, makePdf("A page of the smoke test PDF"));
 
