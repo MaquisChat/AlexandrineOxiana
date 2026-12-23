@@ -8,7 +8,16 @@ Keep larger direct HTML imports. R1135 supersedes the draft’s 10 MiB input tri
 
 Alongside R1137’s retained-body tests, copy the [direct import probe](fr928-direct-size.test.ts.txt) into `packages/library/src/capture/r1138-direct-size.test.ts` in a clean test checkout. From `packages/library` run `pnpm exec vitest run src/capture/r1138-direct-size.test.ts` offline on the base and candidate. It exercises spaces inside the opening paragraph tag at 10,485,761 UTF-16 units with ASCII alone and with one Han character. On `3aa6d9ba` both direct inputs cleaned to small snapshots (283 and 285 bytes), reopened with derived text and passed audit verification. The extension capture API refused both as expected. The probe checks UTF-8 bytes via `Buffer.byteLength`. The proposed transport would instead occupy 10,485,761 Latin-1 bytes and 20,971,522 UTF-16LE bytes respectively.
 
-For comparison, in a scratch copy set `start` to `"<!--removable padding "`, `end` to `"-->" + paragraph` and use `"x"` as the padding character. At the same lengths both base cases ended in `NoPagePartsError` before storage. The cause is unknown. Record results for both shapes. Do not encode that failure as a required outcome or infer an input ceiling from these examples.
+R1139 traced the two comment-padded failures to `ERR_WORKER_OUT_OF_MEMORY` on the unchanged `3aa6d9ba` Linux base. At 10,485,761 UTF-16 units, the all-ASCII input and the input with one Han character exhausted the worker before the 10-second limit. Both direct imports succeeded with the 512 MiB old-space option and reopened with the expected bytes, derived text and verified audits. The supported ceiling remains undetermined. [R1139](../LEDGER.md#r1139--html-cleanup-worker-ran-out-of-memory-on-large-comments-23-december-2026-utc)
+
+Copy the [comment heap probe](fr928-comment-heap.test.ts.txt) into `packages/library/src/capture/r1139-compare.test.ts` in a clean test checkout. From `packages/library`, run the same Vitest file offline on the base and candidate in both modes.
+
+```sh
+env -u NODE_OPTIONS pnpm exec vitest run src/capture/r1139-compare.test.ts
+NODE_OPTIONS=--max-old-space-size=512 pnpm exec vitest run src/capture/r1139-compare.test.ts
+```
+
+Record results for both padding shapes. To count the run with the 512 MiB option, check for `desktop: true` and a `reopened` line for each comment fixture. Keep both reopened-output checks passing through migration. Use the default outcome for diagnosis. A clean refusal can pass in that run. The observer reports on the first in-process worker. Gather separate evidence for the child helper's PID and heap limit on the candidate.
 
 ## Proposed branch split
 
