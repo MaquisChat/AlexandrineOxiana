@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
 import { STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, type BoundedStripFrame } from "../helper-frames.mjs";
@@ -102,4 +103,30 @@ it("keeps larger direct imports and reports the cleaner's named depth refusal", 
   expect(await clean(page)).toEqual(expected("漢"));
   expect(await clean("<div>".repeat(PRESCAN_LIMITS.depth + 1))).toEqual({ id: 1, op: "depth" });
   await checkRetirement(2);
+});
+
+it("cleans ten direct imports of 10 Mi wide units at once under the app's own heap setting", () => {
+  // The desktop app starts the service with this flag (service.rs). It also beats any NODE_OPTIONS here. The service's
+  // own modules and the strings its callers hold leave no room for a second copy of every input.
+  const result = execFileSync(process.execPath, ["--max-old-space-size=512", "--import", "tsx", "--input-type=module", "-e", `
+    import { HelperBudget, helperUsage } from ${JSON.stringify(new URL("../citation/sandbox-input.ts", import.meta.url).href)};
+    import ${JSON.stringify(new URL("../index.ts", import.meta.url).href)};
+    import { StripPool } from ${JSON.stringify(new URL("./strip-pool.ts", import.meta.url).href)};
+    const units = 10 * 1024 * 1024;
+    // One flat string each on the V8 heap, as JSON.parse gives a capture. A large one decoded from a Buffer is not.
+    const pages = Array.from({ length: 10 }, (_, i) =>
+      JSON.parse(JSON.stringify("<p" + " ".repeat(units - 9) + ">漢" + i + "</p>")));
+    const pool = new StripPool();
+    const consumers = pages.map(() => new HelperBudget());
+    const calls = pages.map((html, i) => pool.run(html, consumers[i]).then(frame => frame.body ?? frame.op, e => e.reason));
+    const { active, queued } = pool.stats();
+    const answers = await Promise.all(calls);
+    while (pool.stats().alive) await new Promise(done => setTimeout(done, 10));
+    for (const consumer of consumers) consumer.release();
+    console.log(JSON.stringify({ units: pages.map(html => html.length), active, queued, answers, remaining: helperUsage() }));
+  `], { encoding: "utf8" });
+  expect(JSON.parse(result)).toEqual({
+    units: Array(10).fill(10_485_760), active: 2, queued: 8,
+    answers: Array.from({ length: 10 }, (_, i) => expected(`漢${i}`).body), remaining: 0,
+  });
 });

@@ -2,6 +2,9 @@
  * FR-928: both captures clean the page in a separate process. They keep the sentences they had, and count the cleaned
  * HTML against the shared helper memory until its last use ends, including the page text job they do not wait for.
  */
+import { setImmediate as turn } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
@@ -204,6 +207,47 @@ describe.each(callers)("the charge for the cleaned HTML, %s", (caller) => {
     await refused;
     await cleaned();
     expect(helperUsage()).toBe(0);
+  });
+
+  it.each(["kept", "timeout", "busy", "lock"])("covers the page as given, which is let go when its capture ends: %s", async (how) => {
+    // The cleaner reads the caller's own string (FR-928). Only the capture and the pool hold it, so the heap shows it.
+    setFlagsFromString("--expose-gc");
+    const gc = runInNewContext("gc") as () => void;
+    const heap = async () => {
+      await turn();
+      gc();
+      return process.memoryUsage().heapUsed;
+    };
+    const units = 5 * 1024 * 1024;
+    // On the V8 heap, as a real capture's string is. A large one decoded from a Buffer is not.
+    const page = (tag: string) => JSON.parse(JSON.stringify(`<p${" ".repeat(units - 32)}>漢Tag${tag}</p>`)) as string;
+    const p = await makeProject(kit, GOV, true);
+    await save(caller, p.id, page("warm")); // Loads what a first capture loads.
+    await pageTextIdle(kit.repo);
+    await cleaned();
+    const text = await held();
+    const before = await heap();
+
+    const tag = `${caller}${how}`; // A page that timed out is refused for a while, so each case has its own.
+    const { timeoutMs } = htmlStripTuning;
+    const other = new HelperBudget();
+    if (how === "timeout") htmlStripTuning.timeoutMs = 1;
+    if (how === "busy") for (let i = 0; i < 24; i++) other.grow(16 * 1024 * 1024);
+    const { started } = htmlStripStats();
+    const running = save(caller, p.id, page(tag)).then((r) => ("htmlNote" in r ? "refused" : "kept"), (e: Error) => e.name);
+    if (how === "lock") {
+      await vi.waitFor(() => expect(htmlStripStats().started).toBe(started + 1), { interval: 1 });
+      expect(await heap() - before).toBeGreaterThan(1.9 * units);
+      expect(helperUsage()).toBeGreaterThan(2 * units);
+      await kit.repo.lockProject(p.id);
+    }
+    expect(await running).toBe({ kept: "kept", timeout: "refused", busy: "refused", lock: "ProjectLockedError" }[how]);
+    htmlStripTuning.timeoutMs = timeoutMs;
+    other.release();
+    await cleaned();
+    // The page's text job still runs, on the cleaned page alone.
+    if (how === "kept") await text.beating(`${tag}:article`);
+    expect(await heap() - before).toBeLessThan(units);
   });
 
   it("is released with the answer for a page above the text limit", async () => {

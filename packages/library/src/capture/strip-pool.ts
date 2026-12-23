@@ -14,6 +14,12 @@ export const WAITING = 8;
 export const RETRY_MS = 10 * 60_000;
 const ENTRY_BYTES = 4096;
 const CHUNK = 64 * 1024;
+// An input of up to 1 Mi units is copied, so that a small part of a large string never keeps the whole of it alive
+// uncharged (R1145). JavaScript cannot tell such a part from a string of its own, so length alone decides. A longer
+// input is read from the caller's own string, as the service's heap has no room for another copy of each of ten large
+// pages. No capture hands over a part: its page is a whole string of its own from JSON.parse (the request's body, or
+// the browser's answer), which the capture holds until the pool has settled.
+const COPY_UNITS = 1024 * 1024;
 const CHUNK_OVERHEAD = 128; // String header, concatenation node and alignment.
 // FR-928 trial allowances for one active place, in bytes. V8 strings and wire
 // bodies take at most two bytes a unit. No citation-specific limits or browser cap.
@@ -39,17 +45,21 @@ interface Job {
   reject(error: Error): void;
 }
 
-// Copy even short slices, which can pin an arbitrarily large backing string.
-// Hash the same UTF-16 units and check width while there's room for V8 to
-// flatten the chunks. The body only encodes them as the helper pulls bytes.
+// Charge the input at two bytes a unit until its process has exited, whether or not it is copied: the pool may outlive
+// the caller's use of it. The check for that much free heap also leaves V8 room to flatten a string built of parts.
+// Hash its UTF-16 units through one small buffer. The body only encodes them as the helper pulls bytes.
 function snapshot(html: string, budget: HelperBudget) {
   const bytes = 2 * html.length;
-  const scratch = Math.max(4, Math.min(CHUNK, bytes)); // Four-byte length prefix.
-  const retained = ENTRY_BYTES + bytes + Math.ceil(bytes / CHUNK) * CHUNK_OVERHEAD;
-  budget.grow(retained + bytes + scratch);
+  const copied = html.length <= COPY_UNITS;
+  const scratch = Math.min(CHUNK, bytes) + (copied ? bytes : 0); // The copy's own flattening too.
+  budget.grow(ENTRY_BYTES + bytes + (copied ? Math.ceil(bytes / CHUNK) * CHUNK_OVERHEAD : 0) + scratch);
+  const buffer = Buffer.allocUnsafe(Math.min(CHUNK, bytes));
   const hash = createHash("sha256");
-  const body = stripInputBody(compact(html, Buffer.allocUnsafe(scratch), hash));
-  budget.shrink(bytes + scratch);
+  for (let i = 0; i < html.length; i += CHUNK / 2) {
+    hash.update(buffer.subarray(0, buffer.write(html.slice(i, i + CHUNK / 2), "utf16le")));
+  }
+  const body = stripInputBody(copied ? compact(html, buffer) : html);
+  budget.shrink(scratch);
   return { body, hash: hash.digest("hex") };
 }
 

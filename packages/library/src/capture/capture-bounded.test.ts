@@ -3,14 +3,18 @@ import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import * as format from "../crypto/format.js";
 import { DEID_GOV, makeKit, makeProject, plainOf, type Kit } from "../export/test-kit.js";
 import { readBoundedStripFrames, stripOutputBody, type BoundedHtml, type BoundedStripFrame } from "../helper-frames.mjs";
+import * as helpers from "../helper-process.js";
 import { LibraryClosedError, ProjectLockedError } from "../repo/errors.js";
 import * as io from "../repo/io.js";
 import * as browser from "./browser-capture.js";
+import type { LinkCapture } from "./link-capture.js";
 import { capturePastedPage } from "./page-capture.js";
 import { PAGE_TEXT_MAX_HTML_CHARS, pageTextIdle, pageTextStats } from "./page-text.js";
+import { StripPool } from "./strip-pool.js";
 
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof fs>();
@@ -218,5 +222,73 @@ describe("a pasted page", () => {
       found.push([sf.source.title, sf.fieldEvidence.map((e) => [e.field, e.value, e.quote]), r.parts]);
     }
     expect(found[1]).toEqual(found[0]);
+  }, 60_000);
+});
+
+/** Stands in for the cleaner's process with one reply, and exits when it is killed. */
+function answerWith(body: string | BoundedHtml, wireBytes: number) {
+  vi.spyOn(helpers, "startHelper").mockImplementationOnce(() => {
+    let exit!: () => void;
+    const exited = new Promise<void>((resolve) => { exit = resolve; });
+    return {
+      pid: 1, exited, dead: false, kill: exit, ref() {}, unref() {},
+      request: async (_op, _body, _send, reserve) => {
+        reserve?.(wireBytes, body.length);
+        return { id: 1, op: "html", body };
+      },
+    } as helpers.Helper<BoundedStripFrame>;
+  });
+}
+
+/**
+ * A bounded reply from the pool to the stored files and text. The real cleaner's reply stays as bytes only above Guard A,
+ * as in the last case here, so a stand-in for its process gives the shorter one.
+ */
+describe.each([
+  ["pasted", false], ["pasted", true], ["created", false], ["created", true], ["merged", false], ["merged", true],
+] as const)("a %s page (encrypted=%s)", (how, encrypted) => {
+  const url = "https://example.org/page";
+  async function capture(projectId: string, html: string) {
+    if (how === "pasted") {
+      return capturePastedPage(kit.repo, projectId, url, {
+        stop: new AbortController().signal,
+        fetch: async () => ({ requestedUrl: url, finalUrl: url, browserVersion: "1", status: 200, redirects: 0, notes: [], title: "", html }),
+      });
+    }
+    if (how === "created") return browser.captureBrowserPage(kit.repo, projectId, { url, html });
+    const { sourceId } = await browser.captureBrowserPage(kit.repo, projectId, { url, screenshotPng: tinyPng().toString("base64") });
+    const linkCapture = { captureUrl: async () => ({ status: "created", sourceId }) } as unknown as LinkCapture;
+    return browser.captureBrowserPage(kit.repo, projectId, { url, html }, { linkCapture });
+  }
+
+  it("keeps a bounded reply whole, with its text up to Guard A and none above it", async () => {
+    const p = await makeProject(kit, GOV, encrypted);
+    const body = `<p>${"Boundedword 漢 among ordinary words. ".repeat(40)}</p>`;
+    const page = (padding: number) => `<html><head><title>Títle 漢</title></head><body>${body}<i class="${"x".repeat(padding)}"></i></body></html>`;
+    const below = page(PAGE_TEXT_MAX_HTML_CHARS - page(0).length);
+    const above = page(PAGE_TEXT_MAX_HTML_CHARS);
+    const texts = [];
+    const run = vi.spyOn(StripPool.prototype, "run");
+    for (const [given, reply] of [[below, below], [below, (await bounded(below)).html], [above, undefined]] as const) {
+      run.mockClear();
+      if (reply !== undefined) answerWith(reply, 2 * below.length);
+      const { sourceId } = await capture(p.id, given);
+      const [answer] = run.mock.results;
+      expect(typeof (await answer!.value as BoundedStripFrame).body).toBe(reply === below ? "string" : "object");
+      await pageTextIdle(kit.repo);
+      const { assets } = await kit.repo.getSource(p.id, sourceId);
+      const want = given === above ? await browser.stripHtmlSnapshot(above) : below;
+      const saved = assets.find((a) => a.kind === "html-snapshot")!;
+      expect(saved).toMatchObject({ encrypted, sha256: sha(want), bytes: Buffer.byteLength(want) });
+      expect(sha(await plainOf(kit, p, saved.path))).toBe(saved.sha256);
+      const made = assets.filter((a) => a.kind === "page-text");
+      expect(made).toHaveLength(given === above ? 0 : 1);
+      for (const text of made) {
+        expect(text).toMatchObject({ encrypted, derivation: { parents: [saved.id] } });
+        texts.push((await plainOf(kit, p, text.path)).toString());
+      }
+    }
+    expect(texts[1]).toContain("Boundedword 漢 among ordinary words.");
+    expect(texts[1]).toBe(texts[0]);
   }, 60_000);
 });

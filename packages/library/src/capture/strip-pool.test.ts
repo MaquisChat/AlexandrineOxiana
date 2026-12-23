@@ -131,6 +131,152 @@ it("drops the backing strings of short active and queued slices before yielding"
   expect(sample.remaining).toBe(0);
 });
 
+it("copies an input of up to 1 Mi units, and sends a longer one from the caller's own string", () => {
+  // Collect outside Vitest, with both places taken so that every sample waits in the queue.
+  const stub = `
+    export const helpersStopped = () => false;
+    export function startHelper() {
+      const { promise, resolve } = Promise.withResolvers();
+      return { pid: 1, exited: promise, kill: resolve, request: () => new Promise(done => setTimeout(done, 1, { id: 1, op: "depth" })) };
+    }
+  `;
+  const result = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "--input-type=module", "-e", `
+    import { registerHooks } from "node:module";
+    import { HelperBudget, helperUsage } from ${JSON.stringify(new URL("../citation/sandbox-input.ts", import.meta.url).href)};
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier !== "../helper-process.js") return next(specifier, context);
+      return { shortCircuit: true, url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(stub))} };
+    } });
+    const { StripPool } = await import(${JSON.stringify(new URL("./strip-pool.ts", import.meta.url).href)});
+    const pool = new StripPool();
+    const consumer = new HelperBudget();
+    const heap = () => { global.gc(); return process.memoryUsage().heapUsed; };
+    // All in one turn, before any answer.
+    for (const page of ["a", "b"]) void pool.run(page, consumer);
+    const limit = 1024 * 1024;
+    // On the V8 heap, as a capture's are. The caller keeps these and, for the slice below, nothing at all.
+    const whole = [limit, limit + 1].map(n => JSON.parse(JSON.stringify("漢".repeat(n))));
+    const samples = [];
+    for (const submit of [
+      () => void pool.run(whole[0], consumer),
+      () => void pool.run(whole[1], consumer),
+      () => void pool.run("c".repeat(16 * limit).slice(1, limit + 1), consumer),
+    ]) {
+      const before = heap();
+      const charged = helperUsage();
+      submit();
+      samples.push({ grown: heap() - before, charge: helperUsage() - charged });
+    }
+    console.log(JSON.stringify(samples));
+  `], { encoding: "utf8" });
+  const [copied, own, slice] = JSON.parse(result) as { grown: number; charge: number }[];
+  expect.soft(copied!.grown).toBeGreaterThan(1.9 * MiB);
+  expect.soft(own!.grown).toBeLessThan(0.5 * MiB);
+  expect.soft(own!.charge).toBe(4096 + 2 * MiB + 2);
+  // The 16 MiB string behind the slice is gone. Only the charged copy stays.
+  expect.soft(slice!.grown).toBeLessThan(slice!.charge + 0.5 * MiB);
+  for (const { charge } of [copied!, slice!]) expect.soft(charge).toBe(4096 + 2 * MiB + 32 * 128);
+});
+
+it("lets go of an input when it is refused, and otherwise once its process has exited", () => {
+  // Collect outside Vitest. Nothing but the pool holds the 16 MiB inputs, so the heap counts them.
+  const stub = `
+    export const helpersStopped = () => !!globalThis.stopped;
+    export function startHelper() {
+      const { promise: exited, resolve: exit } = Promise.withResolvers();
+      const child = { pid: 1, exited, exit, kill() {}, request(op, body, allowed, reserve) {
+        child.body = body;
+        const { promise, resolve, reject } = Promise.withResolvers();
+        Object.assign(child, { reserve, fail: reject, answer: resolve });
+        return promise;
+      } };
+      globalThis.children.push(child);
+      return child;
+    }
+  `;
+  const result = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "--input-type=module", "-e", `
+    import { registerHooks } from "node:module";
+    import { HelperBudget, helperUsage } from ${JSON.stringify(new URL("../citation/sandbox-input.ts", import.meta.url).href)};
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier !== "../helper-process.js") return next(specifier, context);
+      return { shortCircuit: true, url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(stub))} };
+    } });
+    const { StripPool } = await import(${JSON.stringify(new URL("./strip-pool.ts", import.meta.url).href)});
+    const children = globalThis.children = [];
+    const limits = { timeoutMs: 50 };
+    const pool = new StripPool(limits);
+    const consumer = new HelperBudget();
+    const size = 16 * 1024 * 1024;
+    const log = [];
+    const input = c => JSON.parse(JSON.stringify((c + "漢").repeat(size / 4))); // On the V8 heap.
+    const submit = c => pool.run(input(c), consumer).then(frame => log.push(c + " " + frame.op), e => log.push(c + " " + e.reason));
+    // Like the real supervisor, a dead child fails and drops its call. Only the pool could still keep its input.
+    const exit = child => {
+      child.fail(new Error());
+      child.exit();
+      child.body = child.reserve = child.fail = child.answer = undefined;
+    };
+    const held = async () => {
+      await new Promise(setImmediate);
+      global.gc();
+      return Math.round((process.memoryUsage().heapUsed - start) / size);
+    };
+    global.gc();
+    const start = process.memoryUsage().heapUsed;
+    const samples = [];
+    const sample = async (step, inputs) => samples.push([step, inputs ?? await held(), log.splice(0).join(", ")]);
+    const first = [submit("a"), submit("b")];
+    limits.timeoutMs = 600_000;
+    for (const c of "cdefghij") void submit(c);
+    await submit("k");
+    const full = await held();
+    const charge = helperUsage();
+    await Promise.all(first); // Even if they ran out of time above.
+    await sample("queue full", full);
+    await submit("a");
+    await sample("timed out, still running");
+    const kept = helperUsage() === charge;
+    exit(children[0]);
+    exit(children[1]);
+    await sample("exited");
+    children[2].answer({ id: 1, op: "depth" });
+    await sample("answered, still running");
+    for (let i = 2; i < 10; i++) {
+      exit(children[i]);
+      await new Promise(setImmediate); // The next page starts.
+    }
+    await sample("queue ended");
+    for (const c of "lmn") void submit(c);
+    const other = new HelperBudget();
+    other.grow(384 * 1024 * 1024 - helperUsage());
+    children[10].reserve(48 * 1024 * 1024);
+    children[10].answer({ id: 1, op: "html", body: "" }); // Its caller now has the memory the next page needs.
+    await new Promise(setImmediate);
+    exit(children[10]);
+    await sample("no memory for the next");
+    exit(children[11]);
+    other.release();
+    consumer.release();
+    for (const c of "xyz") void submit(c);
+    globalThis.stopped = true;
+    exit(children[12]);
+    await sample("shut down");
+    console.log(JSON.stringify({ samples, kept, remaining: helperUsage() }));
+  `], { encoding: "utf8" });
+  expect(JSON.parse(result)).toEqual({
+    samples: [
+      ["queue full", 10, "k busy, a timeout, b timeout"],
+      ["timed out, still running", 10, "a recent"],
+      ["exited", 8, ""],
+      ["answered, still running", 8, "c depth"],
+      ["queue ended", 0, "d failed, e failed, f failed, g failed, h failed, i failed, j failed"],
+      ["no memory for the next", 1, "l html, n busy"],
+      ["shut down", 0, "m failed, y failed, z failed, x failed"],
+    ],
+    kept: true, remaining: 0,
+  });
+});
+
 it("frees a settled reply before the helper exits, and the input once it has", () => {
   // Collect outside Vitest. Like the real supervisor, the stub drops its call when it answers.
   const stub = `
@@ -239,12 +385,12 @@ it("preserves split pairs and distinguishes lone surrogates in the wire body and
 it("reserves ten wide inputs and two maximum replies before dispatch and transfers only retained bytes", async () => {
   const wide = "漢".repeat(5 * MiB);
   const calls = Array.from({ length: 10 }, () => run(wide));
-  // Each input: entry, UTF-16 snapshot and 128 bytes for every 64 KiB chunk.
-  const inputs = 10 * (4096 + 10 * MiB + 160 * 128);
+  // Each input: entry and the caller's own string at two bytes a unit, with no second copy.
+  const inputs = 10 * (4096 + 10 * MiB);
   // Each place: pipe scratch, one maximum wide slice and the largest wire buffer.
   const places = 2 * (MiB + 2 * STRIP_SLICE_LIMIT + STRIP_OUTPUT_LIMIT);
   expect(helperUsage()).toBe(inputs + places);
-  expect(helperUsage()).toBe(209_960_960);
+  expect(helperUsage()).toBe(209_756_160);
   expect(host.launch).toHaveBeenCalledWith(512, "strip");
   const held = helperUsage();
   children[0]!.answer("é");
