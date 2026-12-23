@@ -1,0 +1,203 @@
+// Manual offline pressure probe. Synthetic inner worker, real pipes, pool and storage.
+// No storage reservation. Keep consumer charges through page-text idle.
+import { createHash } from "node:crypto";
+import { mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { getHeapStatistics } from "node:v8";
+import { expect, it, vi } from "vitest";
+import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
+import { OPEN_GOV, PASS, auditEvents, makeKit, makeProject, plainOf } from "../export/test-kit.js";
+import { sourceResolver, useResolverForTests } from "../resources.js";
+import * as browser from "./browser-capture.js";
+import { SNAPSHOT_CSP } from "./html-strip.mjs";
+import { capturePastedPage } from "./page-capture.js";
+import { PAGE_TEXT_MAX_HTML_CHARS, pageTextIdle, pageTextStats } from "./page-text.js";
+import { StripPool } from "./strip-pool.js";
+
+const Mi = 1024 * 1024;
+const units = 5 * Mi, large = 48 * Mi;
+const head = `<html><head>${SNAPSHOT_CSP}</head><body><p>sample`;
+const tail = "</p></body></html>";
+const size = (id: number) => id < 2 ? large : head.length + 1 + tail.length;
+
+async function fixture(tmp: string) {
+  const dir = await realpath(await mkdtemp(join(tmp, "worker-")));
+  const path = join(dir, "fixture.mjs");
+  await writeFile(path, `
+    import { parentPort, workerData } from "node:worker_threads";
+    const text = workerData.html;
+    const id = text.at(-5);
+    if (text.length !== ${units} || !text.endsWith(">漢" + id + "</p>")) throw Error();
+    const start = ${JSON.stringify(head)} + id;
+    const end = ${JSON.stringify(tail)};
+    const fill = Number(id) < 2 ? ${large} - start.length - end.length : 0;
+    parentPort.postMessage({ ok: true, html: start + "x".repeat(fill) + end });
+  `, { mode: 0o400 });
+  const source = sourceResolver();
+  useResolverForTests({
+    ...source, htmlStripWorkerUrl: () => pathToFileURL(path),
+    helperReadRoots: kind => kind === "strip" ? [...source.helperReadRoots(kind), dir] : source.helperReadRoots(kind),
+  });
+}
+
+// Generate the reference digest incrementally, without a second large snapshot.
+function digest(id: number) {
+  const sha = createHash("sha256").update(head + id);
+  const chunk = "x".repeat(65536);
+  for (let n = size(id) - head.length - 1 - tail.length; n > 0; n -= chunk.length) sha.update(chunk.slice(0, n));
+  return sha.update(tail).digest("hex");
+}
+
+// Release arrivals in input order within one turn, even if policy checks finish out of order.
+function barrier(count: number) {
+  const pending = new Map<number, () => void>();
+  let failure: Error | undefined;
+  let closed = false;
+  function finish(error?: Error) {
+    failure = error;
+    closed = true;
+    clearTimeout(timer);
+    for (const key of [...pending.keys()].sort((a, b) => a - b)) pending.get(key)!();
+    pending.clear();
+  }
+  const timer = setTimeout(() => finish(Error("pressure gate timed out")), 10_000);
+  return async (id: number) => {
+    if (closed) throw failure ?? Error("pressure gate already closed");
+    if (pending.has(id)) {
+      finish(Error(`duplicate pressure gate id ${id}`));
+      throw failure;
+    }
+    await new Promise<void>(resolve => {
+      pending.set(id, resolve);
+      if (pending.size === count) finish();
+    });
+    if (failure) throw failure;
+  };
+}
+
+it("rejects both pressure gate waiters immediately on a duplicate id", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const gate = barrier(2);
+    let results: PromiseSettledResult<void>[] | undefined;
+    void Promise.allSettled([gate(0), gate(0)]).then(settled => { results = settled; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(results).toEqual(Array(2).fill({ status: "rejected", reason: Error("duplicate pressure gate id 0") }));
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// Avoid Vitest retaining large inputs and replies in a mock's call history.
+let strip: typeof browser.stripHtmlSnapshot;
+vi.mock("./browser-capture.js", async orig => ({
+  ...await orig<typeof browser>(), stripHtmlSnapshot: (html: string) => strip(html),
+}));
+
+it.each(["plain", "encrypted"])("pressure %s", async mode => {
+  const kit = await makeKit("ao-pressure-");
+  const pool = new StripPool();
+  const consumers = Array.from({ length: 10 }, () => new HelperBudget());
+  const sample = (phase: string) => {
+    const { total_available_size: available, heap_size_limit: limit } = getHeapStatistics();
+    const { rss, external, heapUsed } = process.memoryUsage();
+    console.log(JSON.stringify({ phase, usage: helperUsage(), available, limit, rss, external, heapUsed, ...pool.stats() }));
+  };
+  try {
+    await fixture(kit.tmp);
+    const encrypted = mode === "encrypted";
+    const project = await makeProject(kit, OPEN_GOV.replace("downloader]", "downloader, page_fetch]"), encrypted);
+    const batch = barrier(10), both = barrier(2);
+    const started = pageTextStats().started;
+    let admitted: ReturnType<StripPool["stats"]> | undefined;
+    const arrivals = new Set<number>();
+    let admittedBytes = 0, gated = 0;
+    expect(helperUsage()).toBe(0);
+    sample("before");
+    strip = async html => {
+      const id = Number(html.at(-5));
+      await batch(id);
+      const reply = pool.run(html, consumers[id]!);
+      if (id === 9) { admitted = pool.stats(); admittedBytes = helperUsage(); sample("admitted"); }
+      const frame = await reply;
+      if (frame.op !== "html" || frame.body?.length !== size(id)) throw Error(`unexpected reply ${id} ${frame.op}`);
+      return frame.body;
+    };
+    const write = browser.writeCaptureFile;
+    const spy = vi.spyOn(browser, "writeCaptureFile").mockImplementation(async (pid, key, path, data, check) => {
+      if (data.length !== large) return write(pid, key, path, data, check);
+      const id = Number(data[head.length]);
+      sample(`gate ${id}`);
+      arrivals.add(id);
+      await both(id);
+      expect(arrivals).toEqual(new Set([0, 1]));
+      gated++;
+      spy.mockClear();
+      const pendingWrite = write(pid, key, path, data, () => { check?.(); sample(`before file write ${id}`); });
+      sample(`write pending ${id}`);
+      await pendingWrite;
+      sample(`written ${id}`);
+    });
+    const results = await Promise.allSettled(consumers.map((_, id) => {
+      const url = `https://example.invalid/page/${id}`;
+      return capturePastedPage(kit.repo, project.id, url, {
+        stop: new AbortController().signal,
+        fetch: async () => ({
+          requestedUrl: url, finalUrl: url, browserVersion: "123.4.5.6", status: 200, redirects: 0, notes: [],
+          title: `sample${id}`, html: "<p" + " ".repeat(units - 9) + `>漢${id}</p>`,
+        }),
+      });
+    }));
+    spy.mockRestore();
+    sample("captures settled");
+    await pageTextIdle(kit.repo);
+    await vi.waitFor(() => expect(pool.stats().active).toBe(0));
+    sample("retired");
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    expect(admitted).toMatchObject({ active: 2, alive: 2, queued: 8 });
+    // Ten compact wide inputs plus wire and decoded space for each active reply.
+    expect(admittedBytes).toBeGreaterThanOrEqual(10 * 2 * units + 2 * 2 * large);
+    expect(gated).toBe(2);
+    expect(pool.stats()).toMatchObject({ started: 10, peak: 2, alive: 0, queued: 0 });
+    expect(helperUsage()).toBe(consumers.reduce((sum, _, id) => sum + size(id), 0));
+    for (const budget of consumers) budget.release();
+    sample("released");
+    expect(helperUsage()).toBe(0);
+    expect(PAGE_TEXT_MAX_HTML_CHARS).toBe(3 * Mi);
+    expect(pageTextStats().started - started).toBe(8);
+
+    await kit.reopen();
+    if (encrypted) {
+      if (!kit.repo.isUnlocked(project.id)) await kit.repo.unlockProject(project.id, PASS);
+      expect(kit.repo.isUnlocked(project.id)).toBe(true);
+    }
+    for (const [id, result] of results.entries()) {
+      if (result.status !== "fulfilled") throw result.reason;
+      expect(result.value.parts).toEqual(["html"]);
+      const sf = await kit.repo.getSource(project.id, result.value.sourceId);
+      const asset = sf.assets.find(a => a.kind === "html-snapshot")!;
+      const sha256 = digest(id);
+      expect(asset.path.endsWith(".enc")).toBe(encrypted);
+      expect(createHash("sha256").update(await plainOf(kit, project, asset.path)).digest("hex")).toBe(sha256);
+      expect(asset).toMatchObject({ encrypted, bytes: size(id), sha256 });
+      expect(sf.source.provenance.fileHashes[asset.id]).toBe(sha256);
+      const text = sf.assets.find(a => a.kind === "page-text");
+      if (id < 2) expect(text).toBeUndefined();
+      else {
+        expect(text!.path.endsWith(".enc")).toBe(encrypted);
+        expect((await plainOf(kit, project, text!.path)).toString()).toContain(`sample${id}`);
+      }
+    }
+    const events = (await auditEvents(kit, project)).filter(e => e.details?.op === "source.create");
+    expect(events.map(e => e.action)).toEqual(Array(10).fill(["capture", "store"]).flat());
+    expect((await kit.repo.verifyAudit(project.id)).ok).toBe(true);
+    sample("verified");
+  } finally {
+    vi.restoreAllMocks();
+    useResolverForTests(undefined);
+    for (const budget of consumers) budget.release();
+    await kit.close();
+  }
+});
