@@ -1080,3 +1080,5 @@ R1149 (2026-12-23 UTC) — The large HTML staging change passed both independent
 R1150 (2026-12-23 UTC) — The manual FR-928 combined Linux pressure test passed in both storage modes at `6f058fe0`. Estimated admission exceeded the trial budget. #617 passed. Check #618 and follow individual page-text completion through its derived write before revisiting transport and accounting. [R1150](LEDGER.md#r1150--combined-offline-html-cleaner-pressure-test-23-december-2026-utc)
 
 R1151 (2026-12-23 UTC) — The internal FR-928 page-text promise follows each job through its derived write. Full reviews passed and 366 focused cases passed across runs. Verified at `57743466`. #618 and #619 were in progress. The owner paused work, scheduled automation is disabled and R1152 remains separate. [R1151](LEDGER.md#r1151--individual-background-page-text-completion-for-fr-928-23-december-2026-utc)
+
+R1152 (2026-12-23 UTC) — The owner lifted the pause and approved the FR-971 repair, a design for FR-966 and a reachability check for FR-967. [R1152](LEDGER.md#r1152--the-owner-resumes-work-and-approves-the-three-queued-decisions-23-december-2026-utc)

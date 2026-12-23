@@ -5994,3 +5994,15 @@ GitHub #618 and #619 were in progress at 1:32 p.m. Central. R1152 remains a sepa
 FR-971 remains open. The recommendation is to finish local cache writes already in progress before releasing the library lock or starting a move, and to cancel network requests promptly. [R1142](LEDGER.md#r1142--lookup-cache-writes-after-close-23-december-2026-utc)
 
 FR-966 and FR-967 scope decisions and hands-on Mac checks remain open, including Build 30 Checks A and B and the external-drive preview. Keep live picture-post comment capture off, FR-956 pending and FR-970 separate. Let browser saves finish before moving or closing a library in installed builds. No release. Next ruling R1152. Next list number FR-973.
+
+## R1152 — The owner resumes work and approves the three queued decisions (23 December 2026 UTC)
+
+The owner lifted the R1151 pause by explicit instruction and then chose option A for all three queued decisions.
+
+- **FR-971.** Build the repair. Let local lookup cache writes already in progress finish before releasing the library lock or starting a move. Cancel network requests promptly. Full process. If wrong, a close or move waits on a slow disk, or a cache file still lands after the lock is gone.
+- **FR-966.** Approved for a design only. Bring it to the owner before building. Never delete by filename or record an external path in the audit.
+- **FR-967.** Approved for a check of whether any real use can open two writable repositories on one library handle, then a proposal for the owner. No repair yet.
+
+The bounded reader draft that carried this number in the R1151 handoff is recorded with its results in a later ruling. Scheduled automation stays off. No release, `main` change or pull request.
+
+Next ruling R1153. Next list number FR-973.
