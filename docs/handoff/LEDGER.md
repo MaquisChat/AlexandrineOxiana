@@ -5776,3 +5776,13 @@ Next ruling R1134. Next list number FR-971.
 The owner’s feature list now includes the header verification and the distinction between a retry and an extra saved file. The coordinator compared the complete HTML, CSV and Markdown lists again, including all 193 entries, checked the six status filters, search and three widths offline. The list groups related options. Its counts are 99 built by Build 30, 23 previews, 16 partial, 43 planned, seven proposed and five deferred. The previews span separate branches. The guide is no release claim or estimate of remaining effort.
 
 Next ruling R1135. Next list number FR-971.
+
+## R1135 — The owner chooses to wait for browser saves and keep larger direct HTML imports (23 December 2026 UTC)
+
+On 22 December the owner answered “Wait and keep larger imports” to the two choices in R1126. Track each accepted browser save in its original library session through completion, even after the connection closes. Use the existing wait of up to 60 seconds before planning a move. If the wait expires, refuse the move and let the original save finish in its session. Once close or switch invalidates the session, prevent further staging and publication and preserve already committed data. Keep lock precedence and shutdown grace. Physical worker cleanup can finish after close.
+
+Keep support for larger HTML from a caller-supplied fetcher. The managed browser and extension retain their 5 Mi UTF-16-unit input limits. Guard A still limits the stored HTML sent to the page-text worker to 3 Mi UTF-16 units under R1105. Preserve the cleanup capacity recorded in R1128, with two active and eight queued.
+
+FR-969 is in development from `efb2266e` under the full review process and remains unreleased. The coordinator rechecked the passed citation and header runs. The local host blocked network namespace setup. Focused checks use the bundled network guard and local synthetic fixtures. Full FR-969 verification remains outstanding. [GitHub #607, attempt 2](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50928058936/attempts/2) · [GitHub #609](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/50966364166)
+
+Next ruling R1136. Next list number FR-971.
