@@ -13,6 +13,7 @@ import { LibraryClosedError, PolicyDeniedError, RecoveryPendingError } from "../
 import * as io from "../repo/io.js";
 import * as repo from "../repo/repo.js";
 import { citeSources, exportBibliography } from "./bibliography.js";
+import { CitationConsumer } from "./citation-consumer.js";
 import { addSource, auditEvents, DEID_GOV, makeKit, makeProject, PSEUDO_GOV, type Kit } from "./test-kit.js";
 
 // The pool transfers the exact decoded size before releasing its own reservation.
@@ -422,6 +423,31 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
       `\n\tWord\r\\par\n \ud800 \\par\n${"a\\par\n".repeat(120_000)}${long}\\par\n1 source withheld by project policy\\par\n}\n`;
     expect(result.content).toBe(expected);
     expect((await readFile(result.path!)).equals(Buffer.from(expected))).toBe(true);
+  });
+
+  it("does not retain a wide RTF body in RegExp.input after a formatting refusal", async () => {
+    const p = await makeProject(kit);
+    const a = await addSource(kit, p, { title: "A" });
+    const id = await addCustomStyle(kit.repo, p.id, xml);
+    // The decoded body fits in the remaining MiB, but its formatted copy does not.
+    body = "a".repeat(400_000) + "Ā";
+    const format = vi.spyOn(CitationConsumer.prototype, "format");
+    const release = reserveHelperBytes(383 * MiB);
+    let failure: unknown;
+    try {
+      await exportBibliography(kit.repo, p.id, { sourceIds: [a.source.id] }, id, "rtf");
+    } catch (error) {
+      failure = error;
+    } finally {
+      release();
+    }
+    // Capture before a matcher can replace the last successful regex subject.
+    const retained = RegExp.input === body;
+    expect(format).toHaveBeenCalledTimes(1);
+    expect(format.mock.calls[0]![0]).toBeGreaterThan(4 * body.length);
+    expect(failure).toEqual(slow);
+    expect(helperUsage()).toBe(0);
+    expect(retained).toBe(false);
   });
 
   it("rejects pressure before a file or success audit and an ordinary export works again", async () => {

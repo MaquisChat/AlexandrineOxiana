@@ -29,6 +29,7 @@ export function writeFrame(
   stream: NodeJS.WritableStream, kind: "cite" | "strip", id: number, op: string, body?: Body, onWriteError?: () => void,
 ): Promise<void>;
 
+export function needsUtf16(text: string): boolean;
 export function outputBody(text: string): Body;
 export function stripInputBody(text: string): Body;
 export function stripOutputBody(text: string): Body;

@@ -4,7 +4,7 @@ import { PassThrough, Readable } from "node:stream";
 import { setImmediate as tick } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import {
-  outputBody, readFrames, stripInputBody, stripOutputBody, STRIP_OUTPUT_LIMIT, writeFrame, type Body, type Frame,
+  needsUtf16, outputBody, readFrames, stripInputBody, stripOutputBody, STRIP_OUTPUT_LIMIT, writeFrame, type Body, type Frame,
 } from "./helper-frames.mjs";
 
 const inputBytes = 80 * 1024 * 1024;
@@ -17,6 +17,16 @@ function collect(stream: NodeJS.ReadableStream, frames: Frame[] = [], accept = (
 function body(encoding: Body["encoding"], bytes: Buffer): Body {
   return { encoding, length: bytes.length, *chunks() { if (bytes.length) yield bytes; } };
 }
+
+it.each([["", false], ["A\0ÿ", false], ["ÿĀ", true], ["A\ud800", true]])(
+  "detects whether %j needs UTF-16 without updating RegExp.input",
+  (input, expected) => {
+    /seed/.test("seed");
+    const wide = needsUtf16(input);
+    expect(RegExp.input).toBe("seed");
+    expect(wide).toBe(expected);
+  },
+);
 
 describe("citation pipe frames", () => {
   it("reads byte by byte, keeps lone surrogates and separates concatenated messages", async () => {

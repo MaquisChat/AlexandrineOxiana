@@ -47,6 +47,7 @@ import { renderBibliographyIn, renderCitationIn } from "../citation/custom-style
 import { CitationConsumer, recordBytes } from "./citation-consumer.js";
 import { isTempNameOf, writeFileAtomic } from "../fs/atomic.js";
 import { exportDestinationInsideLibrary, folderId, realOrNearest } from "../fs/inside-library.js";
+import { needsUtf16 } from "../helper-frames.mjs";
 import { InvalidInputError, NotFoundError } from "../repo/errors.js";
 import { participantNames } from "../repo/pseudonyms.js";
 import { foldName, namesIn } from "../repo/io.js";
@@ -341,7 +342,7 @@ function rtf(body: string, notes: string[], consumer: CitationConsumer): string 
   };
   let units = 0;
   walk((s) => { units += s.length; });
-  const wide = /[^\x00-\xff]/u.test(body);
+  const wide = needsUtf16(body);
   const encoding = wide ? "utf16le" : "latin1";
   const bytes = units * (wide ? 2 : 1);
   consumer.format(bytes + 2 * units);

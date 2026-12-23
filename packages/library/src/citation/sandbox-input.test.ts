@@ -128,6 +128,39 @@ it("preserves optional undefined as omission and allows direct language tags, em
   }
 });
 
+it("refuses a wide style over 80 MiB without retaining it in RegExp.input", () => {
+  const req = { ...fixture(), styleXml: "文".repeat(40 * MiB + 1) };
+  let refused = false;
+  /seed/.test("seed");
+  try {
+    reserveInput(req).release();
+  } catch {
+    refused = true;
+  }
+  // Inspect before any assertion can run another regex. Avoid diffing the whole XML.
+  const seedUnchanged = RegExp.input === "seed";
+  expect(refused).toBe(true);
+  expect(helperUsage()).toBe(0);
+  expect(seedUnchanged).toBe(true);
+});
+
+it.each([
+  ["l1", "x".repeat(65536) + "\u00ff"],
+  ["u16", "x".repeat(32768) + "\u0100"],
+  ["u16", "x".repeat(32767) + "🌳"],
+  ["u16", "\ud800x\udfff"],
+] as const)("preserves %s style bytes without retaining the XML in RegExp.input (%#)", (encoding, styleXml) => {
+  const req = { ...fixture(), styleXml };
+  /seed/.test("seed");
+  const input = reserveInput(req);
+  const seedUnchanged = RegExp.input === "seed";
+  onTestFinished(() => input.release());
+  input.activate();
+  expect(input.style.encoding).toBe(encoding);
+  expect(bytesOf(input.style).toString(encoding === "l1" ? "latin1" : "utf16le")).toBe(styleXml);
+  expect(seedUnchanged).toBe(true);
+});
+
 it("admits 80 MiB of style, prepare and render including escapes and punctuation, then refuses one more byte", () => {
   const req = fixture();
   req.styleXml = "文";

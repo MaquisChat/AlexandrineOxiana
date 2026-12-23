@@ -1,6 +1,6 @@
 import { createHash, type Hash } from "node:crypto";
 import { getHeapStatistics } from "node:v8";
-import { INPUT_LIMIT, OUTPUT_LIMIT, type Body } from "../helper-frames.mjs";
+import { INPUT_LIMIT, OUTPUT_LIMIT, needsUtf16, type Body } from "../helper-frames.mjs";
 import { splitRequest, validatePrepare, validateRender } from "./sandbox-schema.mjs";
 import type { SandboxRequest } from "./sandbox.js";
 
@@ -365,7 +365,7 @@ function reservation(
 export function reserveInput(req: SandboxRequest, consumer?: HelperBudget): ReservedInput {
   const { styleXml, prepare, render } = splitRequest(req);
   if (styleXml.length > INPUT_LIMIT) throw new Error();
-  const wide = /[^\x00-\xff]/u.test(styleXml);
+  const wide = needsUtf16(styleXml);
   const style = styleXml.length * (wide ? 2 : 1);
   if (style > INPUT_LIMIT) throw new Error();
   const size = new Measure(consumer !== undefined);

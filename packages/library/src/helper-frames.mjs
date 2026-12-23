@@ -45,7 +45,7 @@ function valid(kind, id, op, encoding, length) {
 }
 
 // A successful regex match would keep the entire body alive in RegExp.input.
-function needsUtf16(text) {
+export function needsUtf16(text) {
   for (let i = 0; i < text.length; i++) {
     if (text.charCodeAt(i) > 0xff) return true;
   }
