@@ -27,6 +27,7 @@ import {
   checkCaptureAllowed,
   plainReason,
   createLinkCapture,
+  LibraryClosedError,
   whileOpen,
   type BrowserName,
   type CaptureOutcome,
@@ -450,12 +451,19 @@ export function registerCapture(app: FastifyInstance, ctx: Ctx): void {
       const r = await whileOpen(s.lib, signal, async () => {
         let linkCapture;
         if (alsoDownload) {
-          await checkCaptureAllowed(s.repo, projectId, [url]);
-          lock.throwIfAborted();
-          signal.throwIfAborted();
-          const worker = await state.workerClient();
-          lock.throwIfAborted();
-          signal.throwIfAborted();
+          // A refusal can arrive after a lock (even if unlocked again) or close too.
+          const checkSession = () => {
+            lock.throwIfAborted();
+            signal.throwIfAborted();
+          };
+          let worker;
+          try {
+            await checkCaptureAllowed(s.repo, projectId, [url]);
+            checkSession();
+            worker = await state.workerClient();
+          } finally {
+            checkSession();
+          }
           linkCapture = createLinkCapture({ repo: s.repo, worker, index: s.index });
         }
         const extracted = optObj(b, "extracted");
@@ -470,7 +478,14 @@ export function registerCapture(app: FastifyInstance, ctx: Ctx): void {
             ...(typeof b.legalBasis === "string" ? { legalBasis: b.legalBasis } : {}),
           },
           linkCapture ? { linkCapture } : {},
-        );
+        ).catch((err: unknown) => {
+          lock.throwIfAborted();
+          // A store turn already under way can commit before close releases the library (R546).
+          if (err instanceof LibraryClosedError) {
+            throw new ApiError(409, "LIBRARY_CLOSED", "The app could not confirm whether the page was saved. Check the library before trying again.");
+          }
+          throw err;
+        });
       });
       // A save already completed still answers its caller, but a replacement
       // session must never hear the original library's result.
