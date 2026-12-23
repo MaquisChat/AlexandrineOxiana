@@ -188,6 +188,29 @@ describe("citation pipe frames", () => {
 describe("one-shot strip pipe frames", () => {
   const replyBytes = 48 * 1024 * 1024;
 
+  it.each([stripInputBody, stripOutputBody])("does not retain wide text in RegExp.input when forming a body (%#)", makeBody => {
+    /seed/.test("seed");
+    const encoded = makeBody("ÿĀ");
+    expect(RegExp.input).toBe("seed");
+    expect(encoded.encoding).toBe("u16");
+  });
+
+  it("does not retain decoded HTML in RegExp.input", async () => {
+    const bytes = Buffer.concat([Buffer.from("1 strip 1 html u16 4\n"), Buffer.from("ÿĀ", "utf16le")]);
+    let subject: string | undefined;
+    let decoded: string | undefined;
+    await readFrames(Readable.from([bytes]), "strip", () => {
+      // Seed after the header match and inspect before returning from the frame callback.
+      /seed/.test("seed");
+      return true;
+    }, frame => {
+      subject = RegExp.input;
+      decoded = frame.body;
+    });
+    expect(subject).toBe("seed");
+    expect(decoded).toBe("ÿĀ");
+  });
+
   it("decodes fragmented text and separates a final event from the answer", async () => {
     const bytes = Buffer.concat([
       Buffer.from("1 strip 0 hello none 0\n1 strip 1 html u16 8\n"),

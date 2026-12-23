@@ -1,14 +1,17 @@
 /** FR-969. A paired browser's request may outlive its connection. Hold the
  * cleaner before it processes the page, then let the real capture run. */
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { BroadcastChannel } from "node:worker_threads";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { deviceDeps, isClosed, pageTextIdle } from "@ao/library";
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 import * as actions from "../../../packages/library/src/source-actions.js";
 import * as resources from "../../../packages/library/src/resources.js";
+import { stripInputBody } from "../../../packages/library/src/helper-frames.mjs";
+import { helperSeams, startHelper } from "../../../packages/library/src/helper-process.js";
 import * as browser from "../../../packages/library/src/capture/browser-capture.js";
 import { pauseBetweenSourceFilesForTests } from "../../../packages/library/src/repo/sources.js";
 import { auditEvents, makeKit, makeProject, OPEN_GOV, PASS, type Kit } from "../../../packages/library/src/export/test-kit.js";
@@ -28,7 +31,7 @@ vi.mock("node:fs/promises", async orig => {
   return { ...real, writeFile };
 });
 
-let service: LibraryService, kit: Kit, host: string, channel: BroadcastChannel;
+let service: LibraryService, kit: Kit, host: string;
 function gate() {
   let release!: () => void;
   const promise = new Promise<void>(resolve => { release = resolve; });
@@ -78,26 +81,37 @@ async function setup(opts: Partial<ServiceOptions> = {}, encrypted = false, allo
   };
 }
 
-async function holdCleaner() {
+async function holdCleaner(timeoutMs = 9000) {
+  // BroadcastChannel cannot reach a Worker in a different process. Only
+  // the parent writes the release marker. Never grant the helper kit.tmp.
   const entered = gate();
-  channel = new BroadcastChannel(kit.tmp);
-  channel.onmessage = entered.release;
-  const path = join(kit.tmp, "held-cleaner.mjs");
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "ao-held-cleaner-")));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const marker = join(dir, "release");
+  const path = join(dir, "held-cleaner.mjs");
   await writeFile(path, `
-    import { BroadcastChannel } from "node:worker_threads";
-    const ch = new BroadcastChannel(${JSON.stringify(kit.tmp)});
-    await new Promise(resolve => { ch.onmessage = resolve; ch.postMessage("ready"); });
-    ch.close();
+    import { existsSync } from "node:fs";
+    import { setTimeout as delay } from "node:timers/promises";
+    const deadline = performance.now() + ${timeoutMs};
+    while (!existsSync(${JSON.stringify(marker)})) {
+      if (performance.now() >= deadline) throw new Error("Cleaner was not released");
+      await delay(5);
+    }
     await import(${JSON.stringify(resources.htmlStripWorkerUrl().href)});
   `);
-  vi.spyOn(resources, "htmlStripWorkerUrl").mockReturnValueOnce(pathToFileURL(path));
-  return { entered: entered.promise, release: () => channel.postMessage("go") };
+  const roots = resources.helperReadRoots;
+  vi.spyOn(resources, "helperReadRoots").mockImplementation(kind =>
+    kind === "strip" ? [...roots(kind), dir] : roots(kind));
+  vi.spyOn(resources, "htmlStripWorkerUrl").mockImplementationOnce(() => {
+    entered.release(); // The request selected the held cleaner, even if it has yet to start.
+    return pathToFileURL(path);
+  });
+  return { entered: entered.promise, release: () => writeFileSync(marker, "") };
 }
 
 afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
-  channel?.close();
   await service?.close();
   await kit?.close();
   staged.length = 0;
@@ -114,6 +128,52 @@ async function expectSavedPage(projectId: string, expectedId?: string) {
   expect((await repo.readAudit(projectId)).events.filter(e => e.action === "capture")).toHaveLength(1);
   expect((await repo.verifyAudit(projectId)).ok).toBe(true);
 }
+
+it("cannot clean a page in the real strip helper when the marker is withheld", async () => {
+  await holdCleaner(10);
+  const helper = startHelper(512, "strip");
+  try {
+    expect(helper.pid).toBeGreaterThan(1);
+    await expect(helper.request("clean", stripInputBody("<p>Oxiana test article</p>")))
+      .rejects.toMatchObject({ name: "HelperError", reason: "error" });
+    await helper.exited;
+    expect(helper.dead).toBe(true);
+  } finally {
+    helper.kill();
+    await helper.exited;
+  }
+});
+
+it("holds the real strip helper until release, then cleans the page and exits", async () => {
+  const cleaner = await holdCleaner();
+  const helper = startHelper(512, "strip");
+  const admitted = gate();
+  const previous = helperSeams.beforeSend;
+  try {
+    expect(helper.pid).toBeGreaterThan(1);
+    expect(helper.pid).not.toBe(process.pid);
+    helperSeams.beforeSend = (op, pid) => {
+      if (op === "clean" && pid === helper.pid) admitted.release();
+    };
+    const reply = helper.request("clean", stripInputBody("<p>Oxiana test article</p><script>discard()</script>"));
+    await Promise.race([
+      Promise.all([cleaner.entered, admitted.promise]),
+      reply.then(() => { throw new Error("Cleaner answered before release"); }),
+    ]);
+    expect(helper.dead).toBe(false);
+    cleaner.release();
+    const answer = await reply;
+    expect(answer).toMatchObject({ op: "html", id: 1 });
+    expect(answer.body).toContain("<p>Oxiana test article</p>");
+    expect(answer.body).not.toContain("discard()");
+    await helper.exited;
+    expect(helper.dead).toBe(true);
+  } finally {
+    helperSeams.beforeSend = previous;
+    helper.kill();
+    await helper.exited;
+  }
+});
 
 it.each(["move", "refusal"])("waits before planning a %s even after the paired browser disconnects", async outcome => {
   const checked = gate(), planning = gate(), allowPlan = gate();

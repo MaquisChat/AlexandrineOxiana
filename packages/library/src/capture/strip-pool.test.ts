@@ -1,0 +1,332 @@
+import { execFileSync } from "node:child_process";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
+import { type Body, type Frame, STRIP_OUTPUT_LIMIT, stripOutputBody } from "../helper-frames.mjs";
+import { HTML_CLEANER, ResourceMissingError } from "../resources.js";
+import { StripPool } from "./strip-pool.js";
+
+const host = vi.hoisted(() => ({ stopped: false, launch: vi.fn<() => Child>() }));
+vi.mock("../helper-process.js", () => ({ helpersStopped: () => host.stopped, startHelper: host.launch }));
+
+// Separate accepting a complete frame from reaping the process and draining pending writes.
+const children: Child[] = [];
+class Child {
+  pid: number | undefined = children.push(this);
+  exit!: () => void;
+  readonly exited = new Promise<void>((resolve) => { this.exit = resolve; });
+  readonly kill = vi.fn();
+  body!: Body;
+  allowed!: () => boolean;
+  reserve!: (bytes: number, units: number) => void;
+  reply!: (frame: Frame) => void;
+  fail!: (error: Error) => void;
+  request(op: string, body: Body, allowed: () => boolean, reserve: Child["reserve"]) {
+    expect(op).toBe("clean");
+    this.body = body;
+    this.allowed = allowed;
+    this.reserve = reserve;
+    return new Promise<Frame>((resolve, reject) => {
+      this.reply = resolve;
+      this.fail = reject;
+    });
+  }
+  answer(body = "") {
+    this.reserve(stripOutputBody(body).length, body.length);
+    this.reply({ id: 1, op: "html", body });
+  }
+}
+
+let consumer: HelperBudget;
+let pool: StripPool;
+const run = (html: string) => pool.run(html, consumer);
+const tick = () => vi.advanceTimersByTimeAsync(0);
+const MiB = 1024 * 1024;
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+  children.length = 0;
+  host.stopped = false;
+  host.launch.mockReset().mockImplementation(() => new Child());
+  consumer = new HelperBudget();
+  pool = new StripPool();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  consumer.release();
+  expect(helperUsage()).toBe(0);
+});
+
+it("hands a retiring slot directly to the oldest waiter, even with a reentrant arrival", async () => {
+  const calls = Array.from({ length: 10 }, (_, i) => run(String(i)));
+  expect(pool.stats()).toEqual({ active: 2, alive: 2, peak: 2, queued: 8, started: 2 });
+  await expect(run("overflow")).rejects.toMatchObject({ reason: "busy" });
+  children[0]!.answer("0");
+  await calls[0];
+  expect(pool.stats()).toMatchObject({ active: 2, alive: 2, queued: 8 });
+  let arrival!: Promise<Frame>;
+  // A wake-then-increment implementation lets this callback take the waiter's place.
+  void children[0]!.exited.then(() => { arrival = run("a"); });
+  children[0]!.exit();
+  await tick();
+  expect(pool.stats()).toEqual({ active: 2, alive: 2, peak: 2, queued: 8, started: 3 });
+  calls.push(arrival);
+  for (let i = 1; i < calls.length; ++i) {
+    const child = children[i]!;
+    const label = i.toString(16);
+    expect(Buffer.concat([...child.body.chunks()]).toString()).toBe(label);
+    child.answer(label);
+    child.exit();
+    await expect(calls[i]).resolves.toEqual({ id: 1, op: "html", body: label });
+    await tick();
+  }
+  expect(pool.stats()).toEqual({ active: 0, alive: 0, peak: 2, queued: 0, started: 11 });
+  expect(helperUsage()).toBe(11);
+});
+
+it("drops the backing strings of short active and queued slices before yielding", () => {
+  // Collect outside Vitest. The stub resolves on a microtask, so both slots
+  // stay occupied until after the synchronous heap measurements.
+  const stub = `
+    export const helpersStopped = () => false;
+    export function startHelper() {
+      const { promise, resolve } = Promise.withResolvers();
+      return { pid: 1, exited: promise, kill: resolve,
+        async request() { return { id: 1, op: "depth" }; } };
+    }
+  `;
+  const result = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "--input-type=module", "-e", `
+    import { registerHooks } from "node:module";
+    import { HelperBudget, helperUsage } from ${JSON.stringify(new URL("../citation/sandbox-input.ts", import.meta.url).href)};
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier !== "../helper-process.js") return next(specifier, context);
+      return { shortCircuit: true, url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(stub))} };
+    } });
+    const { StripPool } = await import(${JSON.stringify(new URL("./strip-pool.ts", import.meta.url).href)});
+    const pool = new StripPool();
+    const consumer = new HelperBudget();
+    const heap = () => { global.gc(); return process.memoryUsage().heapUsed; };
+    const submit = c => pool.run(c.repeat(8 * 1024 * 1024).slice(1, 49), consumer);
+    const start = heap();
+    const calls = [submit("a"), pool.run("b", consumer)];
+    const active = heap();
+    const initial = helperUsage();
+    calls.push(submit("c"));
+    const queued = heap();
+    const charge = helperUsage() - initial;
+    const stats = pool.stats();
+    await Promise.all(calls);
+    await new Promise(setImmediate);
+    console.log(JSON.stringify({ stats, active: active - start, queued: queued - active, charge,
+      retired: heap() - start, remaining: helperUsage() }));
+  `], { encoding: "utf8" });
+  const sample = JSON.parse(result);
+  expect(sample.stats).toMatchObject({ active: 2, alive: 2, queued: 1 });
+  expect.soft(sample.active).toBeLessThan(2 * MiB);
+  expect.soft(sample.charge).toBeLessThan(65536);
+  expect.soft(sample.queued).toBeLessThan(sample.charge + 2 * MiB);
+  expect(sample.retired).toBeLessThan(2 * MiB);
+  expect(sample.remaining).toBe(0);
+});
+
+it("reserves bounded scratch and temporary string storage while copying queued input", async () => {
+  const calls = [run(""), run("x")];
+  const allocate = Buffer.allocUnsafe;
+  const observed: { size: number; charge: number }[] = [];
+  const spy = vi.spyOn(Buffer, "allocUnsafe").mockImplementation((size) => {
+    observed.push({ size, charge: helperUsage() });
+    return allocate(size);
+  });
+  try {
+    calls.push(run("漢".repeat(100_000)));
+  } finally {
+    spy.mockRestore();
+  }
+  const queued = helperUsage();
+  for (let i = 0; i < calls.length; i++) {
+    children[i]!.answer();
+    children[i]!.exit();
+    await tick();
+  }
+  await Promise.all(calls);
+  expect(observed).toEqual([{ size: 65536, charge: queued + 65536 + 200_000 }]);
+});
+
+it("preserves split pairs and distinguishes lone surrogates in the wire body and timeout key", async () => {
+  const html = "x".repeat(32767) + "🌳\ud800x\udfff";
+  const first = run(html);
+  expect(Buffer.concat([...children[0]!.body.chunks()]).toString("utf16le")).toBe(html);
+  vi.advanceTimersByTime(10_000);
+  await expect(first).rejects.toMatchObject({ reason: "timeout" });
+  children[0]!.exit();
+  await expect(run(html)).rejects.toMatchObject({ reason: "recent" });
+  const distinct = run(html.replace("\ud800", "\ud801"));
+  children[1]!.answer();
+  children[1]!.exit();
+  await distinct;
+});
+
+it("reserves ten wide inputs and two maximum replies before dispatch and transfers only decoded bytes", async () => {
+  const wide = "漢".repeat(5 * MiB);
+  const calls = Array.from({ length: 10 }, () => run(wide));
+  expect(helperUsage()).toBeGreaterThan(100 * MiB + 4 * STRIP_OUTPUT_LIMIT + 2 * 65536);
+  expect(host.launch).toHaveBeenCalledWith(512, "strip");
+  const held = helperUsage();
+  children[0]!.answer("é");
+  children[1]!.answer("漢");
+  await Promise.all(calls.slice(0, 2));
+  expect(helperUsage()).toBe(held);
+  for (let i = 0; i < calls.length; ++i) {
+    if (i >= 2) children[i]!.reply({ id: 1, op: "depth" });
+    children[i]!.exit();
+    await tick();
+  }
+  expect((await Promise.all(calls)).slice(2)).toEqual(Array(8).fill({ id: 1, op: "depth" }));
+  expect(helperUsage()).toBe(3);
+});
+
+it("allows a wide direct import above both 5 Mi units and 10 MiB wire bytes", async () => {
+  const call = run(" ".repeat(10 * MiB) + "漢");
+  expect(children[0]!.body).toMatchObject({ length: 20 * MiB + 2, encoding: "u16" });
+  children[0]!.answer();
+  children[0]!.exit();
+  await call;
+});
+
+it("checks the shared budget before queue retention and again before launch", async () => {
+  const one = run("a");
+  const two = run("b");
+  const third = run("c");
+  consumer.grow(384 * MiB - helperUsage());
+  await expect(run("d")).rejects.toMatchObject({ reason: "busy" });
+  children[0]!.answer("x".repeat(8192));
+  children[0]!.exit();
+  await one;
+  await expect(third).rejects.toMatchObject({ reason: "busy" });
+  expect(children).toHaveLength(2);
+  children[1]!.answer();
+  children[1]!.exit();
+  await two;
+});
+
+it("times out blocked sends, retaining charges and capacity until exit, and excludes queue wait", async () => {
+  const first = run("a");
+  const second = run("b");
+  const third = run("c");
+  const held = helperUsage();
+  vi.advanceTimersByTime(10_000);
+  await expect(first).rejects.toMatchObject({ reason: "timeout" });
+  await expect(second).rejects.toMatchObject({ reason: "timeout" });
+  expect(children[0]!.allowed()).toBe(false);
+  expect(children[0]!.kill).toHaveBeenCalled();
+  expect(helperUsage()).toBe(held);
+  await expect(run("a")).rejects.toMatchObject({ reason: "recent" });
+  expect(children).toHaveLength(2);
+  children[0]!.fail(new Error());
+  children[0]!.exit();
+  children[1]!.exit();
+  await tick();
+  vi.advanceTimersByTime(9999);
+  expect(children[2]!.allowed()).toBe(true);
+  children[2]!.answer();
+  children[2]!.exit();
+  await third;
+  vi.advanceTimersByTime(600_000 - 9999);
+  const retry = run("a");
+  children[3]!.answer();
+  children[3]!.exit();
+  await retry;
+});
+
+it("includes synchronous launch and refuses late replies even before the timer runs", async () => {
+  pool = new StripPool({ heapMb: 256, timeoutMs: 20 });
+  let now = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    host.launch.mockImplementationOnce(() => { now = 20; return new Child(); });
+    await expect(run("x")).rejects.toMatchObject({ reason: "timeout" });
+    expect(host.launch).toHaveBeenCalledWith(256, "strip");
+    expect(children[0]!.body).toBeUndefined();
+    children[0]!.exit();
+    const call = run("y");
+    children[1]!.answer();
+    now = 40;
+    expect(children[1]!.allowed()).toBe(false);
+    await expect(call).rejects.toMatchObject({ reason: "timeout" });
+    children[1]!.exit();
+    await tick();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("retains the place on asynchronous failure without a PID and preserves missing resources", async () => {
+  const missing = new ResourceMissingError(HTML_CLEANER);
+  host.launch.mockImplementationOnce(() => { throw missing; });
+  await expect(run("x")).rejects.toBe(missing);
+  expect(pool.stats().active).toBe(0);
+  expect(helperUsage()).toBe(0);
+  host.launch.mockImplementationOnce(() => {
+    const child = new Child();
+    child.pid = undefined;
+    return child;
+  });
+  const failed = run("x");
+  children[0]!.fail(new Error("private"));
+  await expect(failed).rejects.toMatchObject({ reason: "failed", message: "" });
+  expect(pool.stats()).toMatchObject({ active: 1, alive: 0 });
+  const retry = run("x");
+  const queued = run("z");
+  expect(children).toHaveLength(2);
+  children[0]!.exit();
+  await tick();
+  children[1]!.answer();
+  children[1]!.exit();
+  children[2]!.answer();
+  children[2]!.exit();
+  await Promise.all([retry, queued]);
+});
+
+it("stops new work and rejects waiting callers on service shutdown", async () => {
+  const calls = [run("a"), run("b"), run("c"), run("d")];
+  host.stopped = true;
+  await expect(run("e")).rejects.toMatchObject({ reason: "failed" });
+  expect(children[0]!.allowed()).toBe(false);
+  for (const child of children) {
+    child.fail(new Error());
+    child.exit();
+  }
+  await Promise.all(calls.map((call) => expect(call).rejects.toMatchObject({ reason: "failed" })));
+  expect(children).toHaveLength(2);
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 0 });
+});
+
+it("survives a thrown kill and a synchronous launch failure while handing off a slot", async () => {
+  const calls = [run("blocked"), run("other"), run("bad"), run("next")];
+  children[0]!.kill.mockImplementationOnce(() => { throw new Error(); });
+  vi.advanceTimersByTime(10_000);
+  for (const call of calls.slice(0, 2)) await expect(call).rejects.toMatchObject({ reason: "timeout" });
+  expect(children).toHaveLength(2);
+  host.launch.mockImplementationOnce(() => { throw new Error(); });
+  children[0]!.exit();
+  await expect(calls[2]).rejects.toMatchObject({ reason: "failed" });
+  expect(pool.stats()).toMatchObject({ alive: 2, active: 2, queued: 0 });
+  children[2]!.answer("ok");
+  children[2]!.exit();
+  children[1]!.exit();
+  await expect(calls[3]).resolves.toMatchObject({ body: "ok" });
+});
+
+it("does not transfer a late result if the deadline is reached during settlement", async () => {
+  const call = run("deadline");
+  children[0]!.answer("late");
+  const clock = vi.spyOn(performance, "now").mockReturnValue(10_000).mockReturnValueOnce(9999);
+  try {
+    await expect(call).rejects.toMatchObject({ reason: "timeout" });
+    children[0]!.exit();
+    await tick();
+    expect(helperUsage()).toBe(0);
+  } finally {
+    clock.mockRestore();
+  }
+});

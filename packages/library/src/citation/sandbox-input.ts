@@ -146,7 +146,7 @@ type Data = string | number | Data[] | { [key: string]: Data };
 // A small substring can keep its entire backing string alive. Copy through
 // one bounded scratch buffer per request, preserving every UTF-16 code unit
 // even if a surrogate pair crosses a chunk boundary.
-function compact(value: string, scratch: Buffer, hash?: Hash): string {
+export function compact(value: string, scratch: Buffer, hash?: Hash): string {
   const step = scratch.length / 2;
   if (hash) {
     scratch.writeUInt32LE(value.length);

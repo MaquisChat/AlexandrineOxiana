@@ -1,0 +1,181 @@
+import { createHash } from "node:crypto";
+import { compact, HelperBudget } from "../citation/sandbox-input.js";
+import { type Body, type Frame, STRIP_OUTPUT_LIMIT, stripInputBody } from "../helper-frames.mjs";
+import { type Helper, helpersStopped, startHelper } from "../helper-process.js";
+import { ResourceMissingError } from "../resources.js";
+
+const PLACES = 2;
+const WAITING = 8;
+const RETRY_MS = 10 * 60_000;
+const ENTRY_BYTES = 4096;
+const CHUNK = 64 * 1024;
+const CHUNK_OVERHEAD = 128; // String header, concatenation node and alignment.
+// FR-928 trial. One MiB for pipe and chunk scratch, plus the maximum wire
+// buffer and decoded V8 string. No citation-specific limits or browser cap.
+const ACTIVE_BYTES = 1024 * 1024 + 2 * STRIP_OUTPUT_LIMIT;
+
+export class StripPoolError extends Error {
+  constructor(readonly reason: "busy" | "recent" | "timeout" | "failed") {
+    super();
+    this.name = "StripPoolError";
+  }
+}
+
+interface Job {
+  body: Body;
+  hash: string;
+  budget: HelperBudget;
+  consumer: HelperBudget;
+  resolve(frame: Frame): void;
+  reject(error: Error): void;
+}
+
+// Copy even short slices, which can pin an arbitrarily large backing string.
+// Hash the same UTF-16 units and check width while there's room for V8 to
+// flatten the chunks. The body only encodes them as the helper pulls bytes.
+function snapshot(html: string, budget: HelperBudget) {
+  const bytes = 2 * html.length;
+  const scratch = Math.max(4, Math.min(CHUNK, bytes)); // Four-byte length prefix.
+  const retained = ENTRY_BYTES + bytes + Math.ceil(bytes / CHUNK) * CHUNK_OVERHEAD;
+  budget.grow(retained + bytes + scratch);
+  const hash = createHash("sha256");
+  const body = stripInputBody(compact(html, Buffer.allocUnsafe(scratch), hash));
+  budget.shrink(bytes + scratch);
+  return { body, hash: hash.digest("hex") };
+}
+
+/** Internal trial. The storage caller owns the decoded reply charge until done. */
+export class StripPool {
+  readonly #heapMb: number;
+  readonly #timeoutMs: number;
+  readonly #timeouts = new Map<string, number>();
+  readonly #waiting: Job[] = [];
+  #active = 0;
+  #peak = 0;
+  #alive = 0;
+  #started = 0;
+
+  constructor({ heapMb = 512, timeoutMs = 10_000 } = {}) {
+    this.#heapMb = heapMb;
+    this.#timeoutMs = timeoutMs;
+  }
+
+  stats() {
+    return {
+      active: this.#active, alive: this.#alive, queued: this.#waiting.length,
+      started: this.#started, peak: this.#peak,
+    };
+  }
+
+  run(html: string, consumer: HelperBudget): Promise<Frame> {
+    return new Promise((resolve, reject) => {
+      if (helpersStopped() || typeof html !== "string") throw new StripPoolError("failed");
+      const now = performance.now();
+      const budget = new HelperBudget();
+      let input;
+      try {
+        input = snapshot(html, budget);
+      } catch {
+        budget.release();
+        throw new StripPoolError("busy");
+      }
+      for (const [key, until] of this.#timeouts) if (now >= until) this.#timeouts.delete(key);
+      const recent = this.#timeouts.has(input.hash);
+      if (recent || this.#waiting.length >= WAITING) {
+        budget.release();
+        throw new StripPoolError(recent ? "recent" : "busy");
+      }
+      const job = { ...input, budget, consumer, resolve, reject };
+      if (this.#active === PLACES) {
+        this.#waiting.push(job);
+        return;
+      }
+      ++this.#active;
+      this.#peak = Math.max(this.#peak, this.#active);
+      this.#start(job, now);
+    });
+  }
+
+  #release(budget: HelperBudget) {
+    budget.release();
+    const next = this.#waiting.shift();
+    // The waiter already owns the place. No await and no decrement/increment gap.
+    if (next) this.#start(next, performance.now());
+    else --this.#active;
+  }
+
+  #start(job: Job, admitted: number) {
+    const deadline = admitted + this.#timeoutMs;
+    let helper: Helper | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    let bytes = 0;
+    const finish = (error?: unknown, frame?: Frame) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const now = performance.now();
+      if (now >= deadline) {
+        this.#timeouts.set(job.hash, now + RETRY_MS);
+        job.reject(new StripPoolError("timeout"));
+      } else if (frame) {
+        try {
+          if (frame.op === "html") job.budget.transferTo(job.consumer, bytes);
+          job.resolve(frame);
+        } catch {
+          job.reject(new StripPoolError("failed"));
+        }
+      } else {
+        job.reject(error instanceof ResourceMissingError || error instanceof StripPoolError
+          ? error : new StripPoolError("failed"));
+      }
+      if (!helper) return this.#release(job.budget); // no process launched
+      try {
+        helper.kill();
+      } catch {
+        // The caller is settled. Only exited can release this place.
+      }
+    };
+    const watch = () => {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) finish();
+      else timer = setTimeout(watch, Math.ceil(remaining));
+    };
+    const allowed = () => !settled && !helpersStopped() && performance.now() < deadline;
+    if (!allowed()) return finish();
+    try {
+      job.budget.grow(ACTIVE_BYTES);
+    } catch {
+      return finish(new StripPoolError("busy"));
+    }
+    try {
+      if (!allowed()) return finish();
+      helper = startHelper(this.#heapMb, "strip");
+      const launched = helper.pid !== undefined;
+      if (launched) {
+        ++this.#alive;
+        ++this.#started;
+      }
+      // Includes a pending write after a complete answer, and asynchronous
+      // launch errors without a PID. Never free capacity merely on kill().
+      void helper.exited.then(() => {
+        if (launched) --this.#alive;
+        this.#release(job.budget);
+      });
+      if (!allowed()) return finish();
+      watch();
+      if (settled) return;
+      void helper.request("clean", job.body, allowed, (wireBytes) => {
+        // The codec validates encoding and size before this call. Latin-1
+        // and UTF-16LE decode to at most their own byte count in V8.
+        if (!allowed()) throw new StripPoolError("failed");
+        bytes = wireBytes;
+      }).then((frame) => {
+        if (!allowed()) return finish();
+        finish(undefined, frame);
+      }, finish);
+    } catch (error) {
+      finish(error);
+    }
+  }
+}

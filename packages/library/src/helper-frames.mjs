@@ -44,11 +44,19 @@ function valid(kind, id, op, encoding, length) {
   }
 }
 
+// A successful regex match would keep the entire body alive in RegExp.input.
+function needsUtf16(text) {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0xff) return true;
+  }
+  return false;
+}
+
 function decode(encoding, bytes) {
   if (encoding === "l1") return bytes.toString("latin1");
   if (encoding === "u16") {
     const value = bytes.toString("utf16le");
-    if (!/[^\x00-\xff]/u.test(value)) throw new Error();
+    if (!needsUtf16(value)) throw new Error();
     return value;
   }
   if (!isUtf8(bytes)) throw new Error();
@@ -234,7 +242,7 @@ export function stripOutputBody(text) {
 
 function textBody(text, limit) {
   if (typeof text !== "string" || text.length > limit) throw new Error();
-  const wide = /[^\x00-\xff]/u.test(text);
+  const wide = needsUtf16(text);
   const length = text.length * (wide ? 2 : 1);
   if (length > limit) throw new Error();
   return {
