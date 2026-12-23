@@ -1,4 +1,4 @@
-**Owner PAUSE. Development automation was disabled and verified.** Resume only on explicit owner instruction, including after a scheduled wake. Do not re-enable automation automatically.
+**The owner lifted the R1151 pause on 23 December at about 2:20 p.m. Central.** One Claude session is coordinating. Leave the work with it unless the owner says otherwise. Do not re-enable automation automatically.
 
 On resumption, coordinate MaquisChat/AlexandrineOxiana. Check for another coordinator and preserve existing edits and worktrees. Fetch `work` for records. Read `CLAUDE.md`, the newest checkpoint in `docs/handoff/HANDOVER-2026-12-15.md`, `docs/handoff/PROCESS.md`, `docs/PLAN.md` §8, the ledger and owner answers. Reconcile local and remote product heads and worktrees on `wip/fr928-combined-session` against R1151 at `57743466`. Leave `main` untouched.
 
