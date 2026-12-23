@@ -13,13 +13,14 @@ import { pauseBetweenSourceFilesForTests } from "../repo/sources.js";
 import { seams, SimulatedCrash } from "../repo/testing.js";
 import { TxnLog } from "../repo/txn.js";
 import { stripHtmlSnapshot } from "./browser-capture.js";
+import * as captureFile from "./capture-file.js";
 import { capturePastedPage } from "./page-capture.js";
 import { PageFetchEnded, type FetchedPage } from "./page-fetch/fetch.js";
 import { pageTextIdle } from "./page-text.js";
 
 // As in browser-capture-text.test, watch transient writes as well as the files left
 // on disk. Take copies at the call so wiping an input later cannot mask a leak.
-const writes: { path: string; bytes: Buffer }[] = [];
+const writes: { path: string; bytes: Buffer; chunks?: number }[] = [];
 function record(path: unknown, data: unknown) {
   if (typeof path === "string" && (typeof data === "string" || data instanceof Uint8Array)) {
     writes.push({ path, bytes: typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data) });
@@ -54,6 +55,21 @@ vi.mock("../fs/atomic.js", async (orig) => {
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
   const writeFile = (...a: Parameters<typeof real.writeFile>) => {
+    const [path, data, options] = a;
+    if (typeof path === "string" && typeof data !== "string" && !ArrayBuffer.isView(data)) {
+      // Observe each part as the real write pulls it. Also catch markers split across parts.
+      const parts: Buffer[] = [];
+      const observed = (async function* () {
+        for await (const part of data) {
+          parts.push(typeof part === "string" ? Buffer.from(part)
+            : Buffer.from(new Uint8Array(part.buffer, part.byteOffset, part.byteLength)));
+          yield part;
+        }
+      })();
+      return real.writeFile(path, observed, options).finally(() => {
+        writes.push({ path, bytes: Buffer.concat(parts), chunks: parts.length });
+      });
+    }
     record(a[0], a[1]);
     return real.writeFile(...a);
   };
@@ -145,11 +161,11 @@ async function expectNothing(p: Project) {
   await expectSealed();
 }
 
-async function expectOriginals(p: Project, id: string) {
+async function expectOriginals(p: Project, id: string, html = HTML) {
   const sf = await kit.repo.getSource(p.id, id);
   const files = sf.assets.filter(a => a.role === "original");
   expect(files.map(a => a.kind).sort()).toEqual(["html-snapshot", "page-pdf", "screenshot"]);
-  const stripped = Buffer.from(await stripHtmlSnapshot(HTML));
+  const stripped = Buffer.from(await stripHtmlSnapshot(html));
   expect(stripped.toString()).toContain(WORD);
   for (const a of files) {
     const expected = a.kind === "screenshot" ? PNG : a.kind === "page-pdf" ? PDF : stripped;
@@ -159,6 +175,60 @@ async function expectOriginals(p: Project, id: string) {
   }
   return sf;
 }
+
+it.each([true, false])("stages large HTML in parts and reopens the exact UTF-8 snapshot (encrypted=%s)", async encrypted => {
+  const p = await makeProject(kit, GOV, encrypted);
+  // Place a surrogate pair across the first 64 Ki UTF-16 units of the cleaned page.
+  const offset = (await stripHtmlSnapshot(HTML)).indexOf(WORD);
+  expect(offset).toBeGreaterThan(0);
+  const text = WORD.padEnd(64 * 1024 - 1 - offset, "界") + "📚" + WORD;
+  const html = HTML.replace(WORD, text);
+  const real = kit.repo.createSource.bind(kit.repo);
+  const create = vi.spyOn(kit.repo, "createSource").mockImplementationOnce(async (...args) => {
+    const path = args[2].find(a => a.kind === "html-snapshot")!.path;
+    if (process.platform !== "win32") expect((await stat(path)).mode & 0o777).toBe(0o600);
+    const staged = underRoot().filter(w => w.path === path);
+    expect(staged).toHaveLength(1);
+    expect.soft(staged[0]!.chunks ?? 1).toBeGreaterThan(1);
+    expect(staged[0]!.bytes.equals(await readFile(path))).toBe(true);
+    if (encrypted) await expectSealed();
+    return real(...args);
+  });
+  const { sourceId } = await capture(p, async () => ({ ...page(), html }));
+  expect(create).toHaveBeenCalledTimes(1);
+  await pageTextIdle(kit.repo);
+  expect(await tmp("capture-")).toEqual([]);
+  await kit.reopen();
+  if (encrypted && !kit.repo.isUnlocked(p.id)) await kit.repo.unlockProject(p.id, PASS);
+  await expectOriginals(p, sourceId, html);
+  expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+  if (encrypted) await expectSealed();
+});
+
+it.each(["Stop", "lock", "Stop then lock"])("%s at the end of sealing large HTML prevents even a temporary write", async when => {
+  const p = await makeProject(kit, GOV, true);
+  const before = (await auditEvents(kit, p)).length;
+  const real = captureFile.sealCaptureChunks;
+  const seal = vi.spyOn(captureFile, "sealCaptureChunks").mockImplementationOnce(async (...args) => {
+    const chunks = await real(...args);
+    if (when !== "lock") stop.abort();
+    if (when !== "Stop") await kit.repo.lockProject(p.id);
+    return chunks;
+  });
+  const create = vi.spyOn(kit.repo, "createSource");
+  const html = HTML.replace(WORD, WORD + "界".repeat(64 * 1024));
+  const running = capture(p, async () => ({ ...page(), html, png: undefined, pdf: undefined }));
+  if (when === "Stop") await expect(running).rejects.toMatchObject({ end: "stopped" });
+  else {
+    await expect(running).rejects.toBeInstanceOf(ProjectLockedError);
+    await kit.repo.unlockProject(p.id, PASS);
+  }
+  expect(seal).toHaveBeenCalledTimes(1);
+  expect(create).not.toHaveBeenCalled();
+  expect((await auditEvents(kit, p)).slice(before).map(e => e.action)).toEqual(when === "Stop" ? [] : ["key.unlock"]);
+  await expectNothing(p);
+  expect(underRoot().filter(w => w.path.includes(sep + ".tmp" + sep + "capture-")).map(w => w.path)).toEqual([]);
+});
 
 it.each([true, false])("the three private temporary files hold exactly the originals (encrypted=%s)", async encrypted => {
   handle = new IndexHandle(kit.lib.root);

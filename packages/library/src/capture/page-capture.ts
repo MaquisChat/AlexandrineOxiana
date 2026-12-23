@@ -111,7 +111,7 @@ async function storePage(
   const put = async (part: typeof parts[number], data: Buffer | string, kind: string, ext: string, mime: string, label: string) => {
     stop.throwIfAborted();
     const path = join(work, `page.${ext}`);
-    await writeCaptureFile(projectId, key, path, data);
+    await writeCaptureFile(projectId, key, path, data, () => stop.throwIfAborted());
     files.push({
       path, kind, ext, mime, role: "original", handling: "copy", [pageLabel]: `${label} ${eventDay(at)}`,
       ...(key ? { encrypted: true } : {}),

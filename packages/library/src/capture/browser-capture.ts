@@ -35,6 +35,7 @@ import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
 import type { DerivedTextInput } from "../repo/assets.js";
 import { PAGE_TEXT_KIND, type PageText, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
+import { captureTextChunks, sealCaptureChunks } from "./capture-file.js";
 import { cleanPageMetadata } from "./page-capture-metadata.js";
 import { instagramPermalink, socialAddress, socialIdentity } from "./page-parent.js";
 import { classifyUrl } from "./platforms.js";
@@ -201,10 +202,11 @@ export function pageDeclared(strippedHtml: string, at: string, method?: Provenan
 
 /** FR-821: both browser capture paths seal each original before its first write. */
 export async function writeCaptureFile(projectId: string, key: ReturnType<typeof projectDataKey>, path: string, data: Buffer | string, beforeWrite?: () => void) {
-  let bytes = data;
+  const chunks = captureTextChunks(data);
+  let bytes: Buffer | string | Iterable<Buffer> = chunks ?? data;
   if (key) {
     try {
-      bytes = await encryptBytes(key.key, key.keyId, data);
+      bytes = chunks ? await sealCaptureChunks(key.key, key.keyId, chunks) : await encryptBytes(key.key, key.keyId, data);
     } catch (err) {
       // A lock landing now wipes the key: answered as for a locked project, as link capture does (FR-700).
       throw isLockedRefusal(err) ? new ProjectLockedError(projectId) : err;
