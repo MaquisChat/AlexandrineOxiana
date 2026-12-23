@@ -12,6 +12,7 @@ import {
   HttpClient,
   IndexHandle,
   KeyRing,
+  LibraryClosedError,
   WorkerUnavailableError,
   backupFailure,
   backupIfDue,
@@ -228,6 +229,9 @@ export interface Session {
    * turn is then cancelled; with it the lookup client is stopped (`beginClosing`).
    */
   closing: AbortController;
+  /** FR-969. Count browser saves through settlement, independently of their
+   * connections. Session removal ends their write scope after shutdown grace. */
+  browserSaves: { pending: number; stop: AbortController };
   bibliographies?: { connected: number; acceptedMoves: number; writes: AbortController };
   bulk: BulkImport | undefined;
   watches: Map<string, FolderWatch[]>;
@@ -1086,6 +1090,7 @@ export class ServiceState {
         contactEmailFor: (h) => this.searchEmailForHost(h),
       }),
       closing: new AbortController(),
+      browserSaves: { pending: 0, stop: new AbortController() },
       bulk: undefined,
       watches: new Map(),
       watchStarting: new Map(),
@@ -1112,6 +1117,7 @@ export class ServiceState {
       this.openingNotes.delete(lib);
       s.sessionWarnings = [...(s.sessionWarnings ?? []), note];
     }
+    this.session?.browserSaves.stop.abort(new LibraryClosedError());
     this.session?.bibliographies?.writes.abort();
     this.session = s;
     this.notFound = undefined;
@@ -1788,6 +1794,7 @@ export class ServiceState {
       return;
     }
     this.session = undefined;
+    s.browserSaves.stop.abort(new LibraryClosedError());
     s.bibliographies?.writes.abort();
     this.cachedProjectWarnings = {};
     // FR-795 (R759): a closed state never says the folder is gone; said at once, if it was.
