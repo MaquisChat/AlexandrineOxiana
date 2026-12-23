@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Project, SourceDraft } from "@ao/core";
+import { findDuplicate, type Project, type SourceDraft } from "@ao/core";
 import { buildPdf } from "../../../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "../../crypto/keys.js";
 import type { Deps } from "../../deps.js";
@@ -561,6 +561,53 @@ describe("FR-973: keys that change while an import runs", () => {
     expect(await (await bulk.startBatch(p.id, adapter, { duplicates: "merge" })).done).toMatchObject({ state: "finished", counts: { merged: 1, failed: 0 } });
     expect((await repo.getSourceRecord(p.id, corrected)).identifiers).toEqual({ doi: doi(77) });
     expect((await repo.getSourceRecord(p.id, right)).identifiers).toMatchObject({ doi: doi(5), isbn: [isbn] });
+  });
+
+  for (const encrypted of [false, true])
+    it(`an ISBN stored with other white space is confirmed by the index's own rule (${encrypted ? "encrypted" : "plain"} project)`, async () => {
+      const p = await project(encrypted);
+      const isbn = (value: string) => ({ identifiers: { isbn: [value] } });
+      await add(p, 1, isbn("978\u00a00\u00a0306\u00a040615\u00a07"));
+      const item = { ...record(1), referenceMetadata: { ...record(1).referenceMetadata, ...isbn("9780306406157") } } as ScanItem;
+      expect(await skipping(p, item)).toMatchObject({ state: "finished", counts: { needsReview: 0, duplicates: 1, failed: 0 } });
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+    });
+
+  it("many items with one ISBN, creator and year: each reads a few records, not every earlier one", async () => {
+    const p = await project();
+    const n = 30;
+    const words = ["Harbour", "Lantern", "Quarry", "Meadow", "Turbine", "Saffron"];
+    const chapter = (i: number) => {
+      const value = `${words[i % 6]} ${words[(i * 5 + 1) % 6]} chapter ${"abcdefghijklmnopqrstuvwxyzABCD"[i]!.repeat(12)}`;
+      return { key: `chapter-${i}`, files: [], referenceMetadata: { type: "chapter", title: { variants: [{ lang: "en", kind: "original", value }] }, ...person, identifiers: { isbn: ["9780306406157"] } } } as unknown as ScanItem;
+    };
+    const read = vi.spyOn(repo, "getSourceRecordWithAssets");
+    const r = await (await bulk.startBatch(p.id, steps(...Array.from({ length: n }, (_, i) => chapter(i))), { duplicates: "keep-both" })).done;
+    expect(r).toMatchObject({ state: "finished", counts: { duplicates: 0, failed: 0 } });
+    expect(repo.listSourceIds(p.id)).toHaveLength(n);
+    expect(read.mock.calls.length).toBeLessThanOrEqual(5 * n);
+  });
+
+  it("a key is settled only by an entry that is kept whole: a stale DOI behind one with a stale ISBN decides nothing", async () => {
+    const p = await project();
+    const isbns = ["9780306406157", "9781861972712"];
+    const both = { ...person, identifiers: { doi: doi(1), isbn: [isbns[0]!] } };
+    const first = (await add(p, 1, both)).source.id;
+    const second = (await add(p, 1, both)).source.id;
+    const third = (await add(p, 1, { ...person, identifiers: { doi: doi(1) } })).source.id;
+    const dedupe = new BatchDedupe(
+      handle,
+      { id: p.id, encrypted: false, has: (s) => repo.listSourceIds(p.id).includes(s), ids: () => repo.listSourceIds(p.id), read: (s) => repo.getSourceRecordWithAssets(p.id, s) },
+      (wait) => wait,
+    );
+    const key = { sha256s: [], doi: doi(1), isbns: [isbns[0]!], title: "Harbour record number 1", firstCreatorFamily: "Souza", year: "2019" };
+    await dedupe.candidates(key); // the titles are read
+    await repo.updateSource(p.id, first, { identifiers: { doi: doi(1), isbn: [isbns[1]!] } });
+    await repo.updateSource(p.id, second, { identifiers: { doi: doi(8), isbn: [isbns[0]!] } });
+    await repo.updateSource(p.id, third, { identifiers: { doi: doi(9) } });
+    dedupe.addPending("pending:1", key); // another queued item with these keys, which a check before storing leaves out
+    const stored = (await dedupe.candidates(key)).filter((e) => e.sourceId !== "pending:1");
+    expect(findDuplicate(key, stored)).toMatchObject({ sourceId: first, reason: "fuzzy" });
   });
 
   it("a source the batch created whose record cannot be read keeps its keys: the same item is not brought in again", async () => {

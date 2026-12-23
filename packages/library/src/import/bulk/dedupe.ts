@@ -19,7 +19,7 @@
  * exact key is confirmed in the source's record.
  */
 import { normalizeTitle, primary, toIsbn13, type DupKey, type SourceFile } from "@ao/core";
-import { duplicateHashes, findSourceBy, normalizeDoi, type IndexDb, type IndexHandle } from "../../index/db.js";
+import { duplicateHashes, findSourceBy, normalizeDoi, normalizeIsbn13, type IndexDb, type IndexHandle } from "../../index/db.js";
 import { LibraryClosedError } from "../../repo/errors.js";
 
 type Existing = DupKey & { sourceId: string };
@@ -113,9 +113,9 @@ export class BatchDedupe {
     return id.startsWith("pending:") ? this.pending.has(id) : this.project.has(id);
   }
 
-  /** The exact keys among a candidate's keys, each with the map it belongs to. */
+  /** The exact keys among a candidate's keys, by the index's own rule, each with the map it belongs to. */
   private keysOf(k: Pick<DupKey, "sha256s" | "doi" | "isbns">): Array<[Keys, string]> {
-    const isbns = (k.isbns ?? []).map(toIsbn13).filter((v) => v !== null);
+    const isbns = (k.isbns ?? []).map(normalizeIsbn13).filter((v) => v !== undefined);
     return [
       ...k.sha256s.map((h): [Keys, string] => [this.sha, h.toLowerCase()]),
       ...(k.doi ? [[this.doi, normalizeDoi(k.doi)] as [Keys, string]] : []),
@@ -141,15 +141,21 @@ export class BatchDedupe {
     return !rec || this.keysOfRecord(rec).some(([ks, k]) => ks === keys && k === key);
   }
 
-  /** A bucket's entry without its DOI and ISBNs when one of them is the candidate's and its source no longer has it. */
-  private async current(e: Existing, c: DupKey): Promise<Existing> {
+  /**
+   * A bucket's entry without its DOI and ISBNs when one of them is the candidate's and its source no longer has it.
+   * `settled`: the keys an earlier stored match has. The first match by a key wins, so later entries are not read for it:
+   * else each of many items with one ISBN would read all those before it.
+   */
+  private async current(e: Existing, c: DupKey, settled: Set<string>): Promise<Existing> {
     if (e.sourceId.startsWith("pending:")) return e;
     const wanted = this.keysOf(c);
-    for (const [keys, key] of this.keysOf(e)) {
-      if (!wanted.some(([ks, k]) => ks === keys && k === key) || (await this.confirmed(e.sourceId, keys, key))) continue;
+    const shared = this.keysOf(e).filter(([keys, key]) => !settled.has(key) && wanted.some(([ks, k]) => ks === keys && k === key));
+    for (const [keys, key] of shared) {
+      if (await this.confirmed(e.sourceId, keys, key)) continue;
       const { doi: _doi, isbns: _isbns, ...rest } = e;
       return rest;
     }
+    for (const [, key] of shared) settled.add(key); // only an entry kept whole
     return e;
   }
 
@@ -228,10 +234,12 @@ export class BatchDedupe {
   async candidates(c: DupKey): Promise<Existing[]> {
     const out: Existing[] = [];
     const seen = new Set<string>();
+    const settled = new Set<string>();
     const add = (id: string | undefined, e: Omit<Existing, "sourceId">) => {
       if (!id || !this.alive(id) || seen.has(`${id}|${e.doi ?? ""}|${e.isbns?.[0] ?? ""}|${e.title ?? ""}`)) return;
       seen.add(`${id}|${e.doi ?? ""}|${e.isbns?.[0] ?? ""}|${e.title ?? ""}`);
       out.push({ sourceId: id, ...e });
+      if (!id.startsWith("pending:")) for (const [, key] of this.keysOf(e)) settled.add(key);
     };
     for (const h of c.sha256s) add(await this.bySha(h), { sha256s: [h] });
     if (c.doi) {
@@ -246,7 +254,7 @@ export class BatchDedupe {
     const y = yearOf(c.year);
     if (c.title && c.firstCreatorFamily && y !== null) {
       const buckets = await this.loadBuckets();
-      for (const yy of [y - 1, y, y + 1]) for (const e of buckets.get(bucketKey(c.firstCreatorFamily, yy)) ?? []) if (this.alive(e.sourceId)) out.push(await this.current(e, c));
+      for (const yy of [y - 1, y, y + 1]) for (const e of buckets.get(bucketKey(c.firstCreatorFamily, yy)) ?? []) if (this.alive(e.sourceId)) out.push(await this.current(e, c, settled));
     }
     return out;
   }
