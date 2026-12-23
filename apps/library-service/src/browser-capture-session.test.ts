@@ -10,11 +10,13 @@ import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 import * as actions from "../../../packages/library/src/source-actions.js";
 import * as resources from "../../../packages/library/src/resources.js";
 import * as browser from "../../../packages/library/src/capture/browser-capture.js";
+import { pauseBetweenSourceFilesForTests } from "../../../packages/library/src/repo/sources.js";
 import { auditEvents, makeKit, makeProject, OPEN_GOV, PASS, type Kit } from "../../../packages/library/src/export/test-kit.js";
 import { createService, type LibraryService, type ServiceOptions } from "./server.js";
 
 const token = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+const unconfirmed = "The app could not confirm whether the page was saved. Check the library before trying again.";
 const staged: string[] = [];
 vi.mock("node:fs/promises", async orig => {
   const real = await orig<typeof import("node:fs/promises")>();
@@ -38,9 +40,9 @@ async function post(url: string, payload: Record<string, unknown> = {}) {
   return service.app.inject({ method: "POST", url, headers, payload });
 }
 
-async function setup(opts: Partial<ServiceOptions> = {}, encrypted = false) {
+async function setup(opts: Partial<ServiceOptions> = {}, encrypted = false, allowDownload = true) {
   kit = await makeKit("ao-browser-session-");
-  const project = await makeProject(kit, OPEN_GOV.replace("downloader]", "downloader, browser_capture]") +
+  const project = await makeProject(kit, OPEN_GOV.replace("downloader]", allowDownload ? "downloader, browser_capture]" : "browser_capture]") +
     "residency: { allowed: [device, removable, network] }\n", encrypted);
   await kit.lib.close();
   kit.ring.clear();
@@ -101,9 +103,21 @@ afterEach(async () => {
   staged.length = 0;
 });
 
+async function expectSavedPage(projectId: string, expectedId?: string) {
+  const { repo, lib } = service.state.requireSession();
+  const ids = repo.listSourceIds(projectId);
+  expect(ids).toHaveLength(1);
+  if (expectedId !== undefined) expect(ids[0]).toBe(expectedId);
+  const source = await repo.getSource(projectId, ids[0]!);
+  const snapshot = source.assets.find(a => a.kind === "html-snapshot")!;
+  expect(await readFile(join(lib.root, snapshot.path), "utf8")).toContain("Oxiana test article");
+  expect((await repo.readAudit(projectId)).events.filter(e => e.action === "capture")).toHaveLength(1);
+  expect((await repo.verifyAudit(projectId)).ok).toBe(true);
+}
+
 it.each(["move", "refusal"])("waits before planning a %s even after the paired browser disconnects", async outcome => {
-  const checked = gate(), allowPlan = gate();
-  const plan = vi.fn(async () => { checked.release(); await allowPlan.promise; });
+  const checked = gate(), planning = gate(), allowPlan = gate();
+  const plan = vi.fn(async () => { checked.release(); planning.release(); await allowPlan.promise; });
   const h = await setup({ beforeMovePlan: plan });
   const dest = outcome === "move" ? h.dest : kit.tmp; // nonempty
   const cleaner = await holdCleaner();
@@ -120,27 +134,22 @@ it.each(["move", "refusal"])("waits before planning a %s even after the paired b
     await checked.promise;
     expect.soft(plan).not.toHaveBeenCalled();
     cleaner.release();
-    await vi.waitFor(() => expect(h.events()).toMatchObject([{ status: "created", finished: true }]));
+    await Promise.race([planning.promise, moving]);
+    expect(plan).toHaveBeenCalledOnce();
+    expect(h.session.browserSaves.pending).toBe(0);
+    expect(h.events()).toMatchObject([{ status: "created", finished: true, sourceId: expect.any(String) }]);
     await pageTextIdle(h.session.repo);
   } finally {
     allowPlan.release();
     await moving;
   }
-  expect(plan).toHaveBeenCalledOnce();
-  const { repo, lib } = state.requireSession();
   if (outcome === "refusal") {
     expect(state.failedMove()).toBeDefined();
     expect(state.session).toBe(h.session);
   } else {
-    expect(lib.root).toBe(dest);
+    expect(state.requireSession().lib.root).toBe(dest);
   }
-  const id = h.events()[0]!.sourceId as string;
-  expect(repo.listSourceIds(h.project.id)).toEqual([id]);
-  const source = await repo.getSource(h.project.id, id);
-  const snapshot = source.assets.find(a => a.kind === "html-snapshot")!;
-  expect(await readFile(join(lib.root, snapshot.path), "utf8")).toContain("Oxiana test article");
-  expect((await repo.readAudit(h.project.id)).events.filter(e => e.action === "capture")).toHaveLength(1);
-  expect((await repo.verifyAudit(h.project.id)).ok).toBe(true);
+  await expectSavedPage(h.project.id, h.events()[0]!.sourceId as string);
 });
 
 it.each(["close", "switch"])("does not stage or publish after session removal during a %s", async action => {
@@ -165,7 +174,7 @@ it.each(["close", "switch"])("does not stage or publish after session removal du
     cleaner.release();
     const response = await request;
     expect.soft(response.statusCode).toBe(409);
-    expect.soft(response.json()).toEqual({ error: { code: "LIBRARY_CLOSED", message: LIBRARY_CLOSED_TEXT } });
+    expect.soft(response.json()).toEqual({ error: { code: "LIBRARY_CLOSED", message: unconfirmed } });
     expect.soft(staged).toEqual([]);
     expect.soft(h.events()).toEqual([]);
     expect((await auditEvents(kit, h.project)).filter(e => e.action === "capture")).toEqual([]);
@@ -173,6 +182,35 @@ it.each(["close", "switch"])("does not stage or publish after session removal du
     finish.release();
     await closing;
   }
+});
+
+it("does not claim nothing changed when close lets a browser save finish its store turn", async () => {
+  const h = await setup();
+  const writing = gate(), resume = gate();
+  pauseBetweenSourceFilesForTests(async () => {
+    writing.release();
+    await resume.promise;
+  });
+  const request = h.send();
+  const removed = gate();
+  h.session.browserSaves.stop.signal.addEventListener("abort", removed.release, { once: true });
+  let closing;
+  try {
+    await Promise.race([writing.promise, request.then(() => { throw new Error("Capture answered before the store turn"); })]);
+    closing = post("/libraries/close");
+    await Promise.race([removed.promise, closing.then(() => { throw new Error("Close answered during the store turn"); })]);
+  } finally {
+    pauseBetweenSourceFilesForTests(undefined);
+    resume.release();
+  }
+  expect((await closing).statusCode).toBe(200);
+  const response = await request;
+  expect(response.statusCode).toBe(409);
+  expect.soft(response.json()).toEqual({ error: { code: "LIBRARY_CLOSED", message: unconfirmed } });
+  expect(h.events()).toEqual([]);
+  expect(h.session.browserSaves.pending).toBe(0);
+  expect((await post("/libraries/open", { path: kit.lib.root })).statusCode).toBe(200);
+  await expectSavedPage(h.project.id);
 });
 
 it("keeps a completed save but never announces it in a replacement session", async () => {
@@ -285,3 +323,47 @@ it("remembers a project lock and unlock during optional download preflight", asy
   expect(worker).not.toHaveBeenCalled();
   expect(h.events()).toEqual([]);
 });
+
+for (const step of ["permission", "worker"]) {
+  it.each(["lock", "lock-close", "close", "unchanged"])(`checks the original session after ${step} rejection during %s`, async action => {
+    const h = await setup({}, action.includes("lock"), step === "worker");
+    const entered = gate(), resume = gate();
+    const holdError = async (err: unknown): Promise<never> => {
+      entered.release();
+      await resume.promise;
+      throw err;
+    };
+    if (step === "permission") {
+      const check = actions.checkCaptureAllowed;
+      vi.spyOn(actions, "checkCaptureAllowed").mockImplementationOnce((...args) => check(...args).catch(holdError));
+    } else {
+      const worker = service.state.workerClient.bind(service.state);
+      vi.spyOn(service.state, "workerClient").mockImplementationOnce(() => worker().catch(holdError));
+    }
+    const request = h.send(true);
+    await Promise.race([entered.promise, request.then(() => { throw new Error("Capture answered before rejection"); })]);
+    try {
+      if (action.includes("lock")) {
+        expect((await post(`/projects/${h.project.id}/lock`)).statusCode).toBe(200);
+        expect((await h.unlock()).statusCode).toBe(200);
+      }
+      if (action.includes("close")) expect((await post("/libraries/close")).statusCode).toBe(200);
+    } finally {
+      resume.release();
+    }
+    const response = await request;
+    expect(h.session.browserSaves.pending).toBe(0);
+    expect(h.events()).toEqual([]);
+    expect(staged).toEqual([]);
+    if (action.includes("lock")) {
+      expect(response.json().error.code).toBe("PROJECT_LOCKED");
+      expect(response.statusCode).toBe(423);
+    } else if (action === "close") {
+      expect(response.json()).toEqual({ error: { code: "LIBRARY_CLOSED", message: LIBRARY_CLOSED_TEXT } });
+      expect(response.statusCode).toBe(409);
+    } else {
+      expect(response.json().error.code).toBe(step === "permission" ? "POLICY_DENIED" : "WORKER_UNAVAILABLE");
+      expect(response.statusCode).toBe(step === "permission" ? 403 : 503);
+    }
+  });
+}
