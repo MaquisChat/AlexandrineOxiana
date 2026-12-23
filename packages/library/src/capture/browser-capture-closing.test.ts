@@ -5,7 +5,8 @@ import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { OPEN_GOV, PASS, addSource, auditEvents, makeKit, makeProject, type Kit } from "../export/test-kit.js";
 import { _renameRetry } from "../fs/atomic.js";
 import { readJobJournal } from "../job-journal.js";
-import { whileOpen } from "../library.js";
+import { jobProcessSeams, type JobProcessLauncher } from "../job-process.js";
+import { isClosed, whileOpen } from "../library.js";
 import { LibraryClosedError, ProjectLockedError } from "../repo/errors.js";
 import * as io from "../repo/io.js";
 import { projectDataKey, setProjectAutomation } from "../repo/repo.js";
@@ -48,6 +49,7 @@ beforeEach(async () => {
 afterEach(async () => {
   afterWrite = undefined;
   delete publishSeams.afterFile;
+  delete jobProcessSeams.beforeSpawn;
   _renameRetry.force = false;
   pauseBetweenSourceFilesForTests(undefined);
   vi.restoreAllMocks();
@@ -186,7 +188,7 @@ it.each(["download", "metadata", "store", "open"])("a partial download with sess
 });
 
 // Keep the real journal, private output, publication and cleanup. Only the worker's HTTP replies are synthetic.
-function mediaWorker(onReply: (type: string) => void | Promise<void>) {
+function mediaWorker(onReply: (type: string) => void | Promise<void>, jobProcess?: JobProcessLauncher) {
   let job: { output: string; type: string };
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     if (init?.method === "POST") {
@@ -204,7 +206,7 @@ function mediaWorker(onReply: (type: string) => void | Promise<void>) {
       : { meta: { files: [join(output, "page.mp4")], infoJson: [join(output, "page.info.json")], partial: true, errorCode: "RATE_LIMITED" } };
     return Response.json({ status: "done", result: { output, ...data } });
   });
-  return new WorkerClient({ repo: kit.repo, worker: { baseUrl: "http://127.0.0.1:1", token: "test" }, pollMs: 1 });
+  return new WorkerClient({ repo: kit.repo, worker: { baseUrl: "http://127.0.0.1:1", token: "test" }, pollMs: 1, jobProcess });
 }
 
 function captureWithWorker(worker: WorkerClient, projectId: string, profile = false) {
@@ -212,6 +214,75 @@ function captureWithWorker(worker: WorkerClient, projectId: string, profile = fa
   const linkCapture = createLinkCapture({ repo: kit.repo, worker });
   return captureBrowserPage(kit.repo, projectId, { url, screenshotPng: page.screenshotPng }, { linkCapture });
 }
+
+it.each(["input directory creation", "rename retry", "project lock"])("does not stage decrypted media after session closure during %s", async when => {
+  const p = await makeProject(kit, GOV, true);
+  await setProjectAutomation(kit.repo, p.id, { transcribeNewMedia: true });
+  const worker = mediaWorker(() => {});
+  const { mkdir, rename } = fs;
+  const opened = vi.spyOn(fs, "open");
+  let inputDir: string | undefined;
+  const published: string[] = [];
+  vi.spyOn(fs, "mkdir").mockImplementation(async (...args) => {
+    const result = await mkdir(...args);
+    const dir = String(args[0]);
+    if (dir.includes(sep + "worker-") && dir.endsWith(sep + "in")) {
+      inputDir = dir;
+      if (when === "project lock") await kit.repo.lockProject(p.id);
+      if (when !== "rename retry") closing.abort();
+    }
+    return result;
+  });
+  _renameRetry.force = when === "rename retry";
+  vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+    if (!inputDir || !String(to).startsWith(inputDir + sep)) return rename(from, to);
+    if (!closing.signal.aborted) {
+      closing.abort();
+      throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    }
+    await rename(from, to);
+    published.push(await fs.readFile(to, "utf8"));
+  });
+  try {
+    const locked = when === "project lock";
+    await expect(whileOpen(kit.lib, closing.signal, () => captureWithWorker(worker, p.id))).rejects.toBeInstanceOf(locked ? ProjectLockedError : LibraryClosedError);
+    expect(closing.signal.aborted).toBe(true);
+    if (locked) await kit.repo.unlockProject(p.id, PASS);
+    expect(kit.repo.listSourceIds(p.id)).toHaveLength(1);
+    expect(published).toEqual([]);
+    if (when !== "rename retry") expect(opened.mock.calls.some(([path]) => String(path).startsWith(inputDir + sep))).toBe(false);
+    const journal = await readJobJournal(kit.lib.root, p.folder, p.id, projectDataKey(kit.repo, p.id));
+    expect([...journal.records.values()]).toMatchObject([{ status: "done" }, { status: "cancelled", error: locked ? "PROJECT_LOCKED" : "CANCELLED" }]);
+  } finally {
+    await worker.close();
+  }
+});
+
+it.each(["HTTP", "own process"])("stops before launching transcription when the library closes (%s)", async mode => {
+  const p = await makeProject(kit, GOV, true);
+  await setProjectAutomation(kit.repo, p.id, { transcribeNewMedia: true });
+  const start = vi.fn(() => { throw new Error("unexpected launch"); });
+  const worker = mediaWorker(() => {}, mode === "own process" ? { start } : undefined);
+  if (mode === "own process") jobProcessSeams.beforeSpawn = () => kit.lib.close();
+  else {
+    const mkdir = fs.mkdir;
+    let outputs = 0;
+    vi.spyOn(fs, "mkdir").mockImplementation(async (...args) => {
+      const result = await mkdir(...args);
+      const dir = String(args[0]);
+      if (dir.includes(sep + "worker-") && dir.endsWith(sep + "out") && ++outputs === 2) await kit.lib.close();
+      return result;
+    });
+  }
+  try {
+    await expect(captureWithWorker(worker, p.id)).rejects.toBeInstanceOf(LibraryClosedError);
+    expect(isClosed(kit.lib)).toBe(true);
+    expect(start).not.toHaveBeenCalled();
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  } finally {
+    await worker.close();
+  }
+});
 
 it.each(["download", "profile", "between files", "last file", "rename retry", "sealed rename retry", "transcript sealing"])(
   "worker publication stops at session closure (%s)", async when => {
@@ -261,6 +332,28 @@ it.each(["download", "profile", "between files", "last file", "rename retry", "s
     }
   },
 );
+
+it("a caller's own cancellation still wins when a lock and session closure coincide", async () => {
+  const p = await makeProject(kit, GOV, true);
+  const cancel = new AbortController();
+  const worker = mediaWorker(() => {});
+  vi.mocked(fetch).mockImplementation(async (_url, init) => {
+    if (init?.method === "POST") return Response.json({ id: "fake" });
+    cancel.abort();
+    await kit.repo.lockProject(p.id);
+    closing.abort();
+    return Response.json({ status: "cancelled" });
+  });
+  try {
+    const output = join(kit.lib.root, ".tmp", "capture-cancel");
+    await expect(whileOpen(kit.lib, closing.signal, () => worker.submit(p.id, {
+      type: "capture.download", input: "https://youtu.be/aoTest00001", output, signal: cancel.signal,
+    }))).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(closing.signal.aborted).toBe(true);
+  } finally {
+    await worker.close();
+  }
+});
 
 it("a worker that finishes before an ordinary cancellation takes effect still publishes its files", async () => {
   const p = await makeProject(kit, GOV);
