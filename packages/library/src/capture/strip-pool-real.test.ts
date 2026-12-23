@@ -1,5 +1,6 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
+import { STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, type BoundedStripFrame } from "../helper-frames.mjs";
 import * as helpers from "../helper-process.js";
 import { PRESCAN_LIMITS, SNAPSHOT_CSP } from "./html-strip.mjs";
 import { StripPool } from "./strip-pool.js";
@@ -15,7 +16,7 @@ function observePool() {
   // Count real launches independently of pool stats. Register before the pool
   // sees the helper, so the PID stays counted through process and pipe cleanup.
   const launch = helpers.startHelper;
-  const children: helpers.Helper[] = [];
+  const children: helpers.Helper<BoundedStripFrame>[] = [];
   const budgets: HelperBudget[] = [];
   let live = 0;
   let peak = 0;
@@ -40,7 +41,7 @@ function observePool() {
     return pool.run(html, budget);
   }
 
-  async function checkRetirement(count: number) {
+  async function checkRetirement(count: number, charge?: number) {
     await Promise.all(children.map((child) => child.exited));
     expect(live).toBe(0);
     expect(peak).toBeLessThanOrEqual(2);
@@ -55,6 +56,7 @@ function observePool() {
     }
     expect(pool.stats()).toMatchObject({ active: 0, alive: 0, queued: 0, started: count });
     expect(helperUsage()).toBeGreaterThan(0);
+    if (charge !== undefined) expect(helperUsage()).toBe(charge);
     for (const budget of budgets) budget.release();
     expect(helperUsage()).toBe(0);
   }
@@ -74,6 +76,22 @@ it("runs ten distinct pages in two real slots, rejects the eleventh and recovers
   expect(await clean("<p>again</p>")).toEqual(expected("again"));
   await checkRetirement(11);
   expect(pool.stats().peak).toBe(2);
+});
+
+it("returns a large real reply as bytes, charged at its wire size", async () => {
+  const { clean, checkRetirement } = observePool();
+  const text = "漢" + "x".repeat(STRIP_STRING_LIMIT);
+  const { body } = await clean(`<p>${text}</p>`);
+  if (!body || typeof body === "string") throw new Error("expected bounded HTML");
+  const want = expected(text).body;
+  expect(body.length).toBe(want.length);
+  let same = true;
+  for (let i = 0; i < want.length; i += STRIP_SLICE_LIMIT) {
+    const end = Math.min(want.length, i + STRIP_SLICE_LIMIT);
+    same &&= body.slice(i, end) === want.slice(i, end);
+  }
+  expect(same).toBe(true);
+  await checkRetirement(1, 2 * want.length);
 });
 
 it("keeps larger direct imports and reports the cleaner's named depth refusal", async () => {

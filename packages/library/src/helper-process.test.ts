@@ -4,7 +4,7 @@ import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { setImmediate as turn } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { stripInputBody } from "./helper-frames.mjs";
+import { stripInputBody, STRIP_STRING_LIMIT } from "./helper-frames.mjs";
 import { helperSeams, HelperError, startHelper } from "./helper-process.js";
 import { HelperBudget, helperUsage, reserveHelperBytes } from "./citation/sandbox-input.js";
 import { renderForConsumer, renderInSandbox, shutdownSandbox } from "./citation/sandbox.js";
@@ -474,6 +474,45 @@ it("keeps the complete clean reply ahead of a blocked write, but waits for PID a
   await h.exited;
   late(new Error("late"));
   expect(child.stdin.listenerCount("drain")).toBe(0);
+});
+
+it.each([["l1", "latin1", "ÿ"], ["u16", "utf16le", "漢"]] as const)(
+  "keeps a large %s cleaner reply as bytes only above the string threshold", async (encoding, codec, last) => {
+    for (const units of [STRIP_STRING_LIMIT, STRIP_STRING_LIMIT + 1]) {
+      child = new Child();
+      spawn.mockReturnValue(child);
+      const h = startHelper(512, "strip");
+      const reserve = vi.fn();
+      const call = h.request("clean", stripInputBody("x"), undefined, reserve);
+      await child.launch(STRIP_HELLO);
+      const text = "x".repeat(units - 1) + last;
+      const bytes = Buffer.from(text, codec);
+      child.stdout.write(`1 strip 1 html ${encoding} ${bytes.length}\n`);
+      child.stdout.write(bytes);
+      const { body } = await call;
+      expect(reserve).toHaveBeenCalledWith(bytes.length, units);
+      expect(typeof body).toBe(units > STRIP_STRING_LIMIT ? "object" : "string");
+      expect(body!.length).toBe(units);
+      expect(body!.slice(units - 2, units)).toBe("x" + last);
+      child.finish();
+      await h.exited;
+    }
+  },
+);
+
+it("leaves a citation output above the cleaner's threshold as a string", async () => {
+  const h = await preparedHelper();
+  const call = h.request("render", JSON_BODY);
+  await turn();
+  const units = STRIP_STRING_LIMIT + 1;
+  child.stdout.write(`1 cite 3 out l1 ${units}\n`);
+  child.stdout.write(Buffer.alloc(units, "x"));
+  const { body } = await call;
+  expect(typeof body).toBe("string");
+  expect(body!.length).toBe(units);
+  h.kill();
+  child.finish();
+  await h.exited;
 });
 
 it.each(["depth", "elements", "attributes", "attribute-bytes", "unsettled", "failed"])(

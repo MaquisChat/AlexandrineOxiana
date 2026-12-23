@@ -1,6 +1,10 @@
 export const INPUT_LIMIT: number;
 export const OUTPUT_LIMIT: number;
 export const STRIP_OUTPUT_LIMIT: number;
+/** UTF-16 units. A longer cleaner reply stays as bytes in the parent. */
+export const STRIP_STRING_LIMIT: number;
+/** UTF-16 units one BoundedHtml slice may read. */
+export const STRIP_SLICE_LIMIT: number;
 
 export interface Frame {
   id: number;
@@ -10,7 +14,7 @@ export interface Frame {
 
 export interface BoundedHtml {
   readonly length: number;
-  /** Read [start, end) in UTF-16 units. Both bounds are required and at most 524288 units may be read. */
+  /** Read [start, end) in UTF-16 units. Both bounds are required and at most STRIP_SLICE_LIMIT units may be read. */
   readonly slice: (start: number, end: number) => string;
 }
 

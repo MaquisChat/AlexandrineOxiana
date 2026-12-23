@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { BoundedStripFrame } from "./helper-frames.mjs";
 import { type Helper, startHelper } from "./helper-process.js";
 import { ResourceMissingError, sourceResolver, useResolverForTests } from "./resources.js";
 
@@ -10,7 +11,7 @@ const sandbox = new ResourceMissingError("the citation style sandbox");
 const STYLE = { encoding: "l1" as const, length: 4, chunks: () => [Buffer.from("demo")] };
 let dir: string;
 let host: string;
-let helper: Helper | undefined;
+let helper: Helper<BoundedStripFrame> | undefined;
 const source = sourceResolver();
 
 beforeEach(() => {

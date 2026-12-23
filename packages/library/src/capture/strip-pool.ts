@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { compact, HelperBudget } from "../citation/sandbox-input.js";
-import { type Body, type Frame, STRIP_OUTPUT_LIMIT, stripInputBody } from "../helper-frames.mjs";
+import {
+  type Body, type BoundedStripFrame, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, stripInputBody,
+} from "../helper-frames.mjs";
 import { type Helper, helpersStopped, startHelper } from "../helper-process.js";
 import { ResourceMissingError } from "../resources.js";
 
@@ -10,9 +12,13 @@ const RETRY_MS = 10 * 60_000;
 const ENTRY_BYTES = 4096;
 const CHUNK = 64 * 1024;
 const CHUNK_OVERHEAD = 128; // String header, concatenation node and alignment.
-// FR-928 trial. One MiB for pipe and chunk scratch, plus the maximum wire
-// buffer and decoded V8 string. No citation-specific limits or browser cap.
-const ACTIVE_BYTES = 1024 * 1024 + 2 * STRIP_OUTPUT_LIMIT;
+// FR-928 trial allowances for one active place, in bytes. V8 strings and wire
+// bodies take at most two bytes a unit. No citation-specific limits or browser cap.
+const PIPE_SCRATCH = 1024 * 1024; // Pipe chunks and input encoding.
+const SLICE_SCRATCH = 2 * STRIP_SLICE_LIMIT; // One maximum slice of a bounded reply.
+const BOUNDED_REPLY = STRIP_OUTPUT_LIMIT; // Above the threshold only the wire buffer is held.
+const DECODED_REPLY = 2 * (2 * STRIP_STRING_LIMIT); // Otherwise the wire buffer and its string briefly coexist.
+const ACTIVE_BYTES = PIPE_SCRATCH + SLICE_SCRATCH + Math.max(BOUNDED_REPLY, DECODED_REPLY);
 
 export class StripPoolError extends Error {
   constructor(readonly reason: "busy" | "recent" | "timeout" | "failed") {
@@ -26,7 +32,7 @@ interface Job {
   hash: string;
   budget: HelperBudget;
   consumer: HelperBudget;
-  resolve(frame: Frame): void;
+  resolve(frame: BoundedStripFrame): void;
   reject(error: Error): void;
 }
 
@@ -44,7 +50,7 @@ function snapshot(html: string, budget: HelperBudget) {
   return { body, hash: hash.digest("hex") };
 }
 
-/** Internal trial. The storage caller owns the decoded reply charge until done. */
+/** Internal trial. The storage caller owns the charge for the reply, as a string or bytes, until done. */
 export class StripPool {
   readonly #heapMb: number;
   readonly #timeoutMs: number;
@@ -67,7 +73,7 @@ export class StripPool {
     };
   }
 
-  run(html: string, consumer: HelperBudget): Promise<Frame> {
+  run(html: string, consumer: HelperBudget): Promise<BoundedStripFrame> {
     return new Promise((resolve, reject) => {
       if (helpersStopped() || typeof html !== "string") throw new StripPoolError("failed");
       const now = performance.now();
@@ -106,11 +112,11 @@ export class StripPool {
 
   #start(job: Job, admitted: number) {
     const deadline = admitted + this.#timeoutMs;
-    let helper: Helper | undefined;
+    let helper: Helper<BoundedStripFrame> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
     let bytes = 0;
-    const finish = (error?: unknown, frame?: Frame) => {
+    const finish = (error?: unknown, frame?: BoundedStripFrame) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -166,8 +172,9 @@ export class StripPool {
       watch();
       if (settled) return;
       void helper.request("clean", job.body, allowed, (wireBytes) => {
-        // The codec validates encoding and size before this call. Latin-1
-        // and UTF-16LE decode to at most their own byte count in V8.
+        // The codec validates encoding and size before this call. The caller
+        // keeps either exactly these bytes or their string, which takes at
+        // most as many in V8. The rest of the reservation ends with the helper.
         if (!allowed()) throw new StripPoolError("failed");
         bytes = wireBytes;
       }).then((frame) => {

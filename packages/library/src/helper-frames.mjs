@@ -8,6 +8,11 @@ export const OUTPUT_LIMIT = 36 * 1024 * 1024;
 // Bound the final HTML including CSP. A direct request may exceed the browser
 // limit, so only require that its decoded body can be a JavaScript string.
 export const STRIP_OUTPUT_LIMIT = 48 * 1024 * 1024;
+// Longest cleaner reply the parent decodes into one string, in UTF-16 units. It
+// equals Guard A (PAGE_TEXT_MAX_HTML_CHARS), above which no page text is taken.
+export const STRIP_STRING_LIMIT = 3 * 1024 * 1024;
+// Most units one slice of a longer reply may decode.
+export const STRIP_SLICE_LIMIT = 512 * 1024;
 const stripEmpty = new Set(["depth", "elements", "attributes", "attribute-bytes", "unsettled", "failed"]);
 
 const terminal = new Set(["end-error", "end-exit", "end-memory", "end-host"]);
@@ -78,7 +83,7 @@ function boundedHtml(encoding, bytes) {
     length,
     slice(start, end) {
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-          start < 0 || end < start || end > length || end - start > 524288) throw new RangeError();
+          start < 0 || end < start || end > length || end - start > STRIP_SLICE_LIMIT) throw new RangeError();
       return bytes.toString(wide ? "utf16le" : "latin1", start * width, end * width);
     },
   });
