@@ -92,6 +92,24 @@ it("a write begun is waited for and finishes, though the client was told to stop
   expect(await inAir).toBeInstanceOf(LookupCancelledError);
 });
 
+it("every write begun is waited for, not only the first to end", async () => {
+  const paths = ["/works/W1", "/works/W2"];
+  for (const p of paths) reply(p);
+  const gates: Array<() => void> = [];
+  tap.before = (step) => (step === "rename" ? new Promise<void>((r) => gates.push(r)) : Promise.resolve());
+  const asked = paths.map((p) => ask(p));
+  await vi.waitFor(() => expect(gates).toHaveLength(2));
+  http.setDiskCache(false);
+  const waiting = http.cacheWritesSettled();
+  gates[0]!();
+  await Promise.race(asked); // the first write has ended
+  expect(await settled(waiting)).toBe(false);
+  gates[1]!();
+  await waiting;
+  expect((await readdir(lookups)).filter((n) => n.endsWith(".json"))).toHaveLength(2);
+  await Promise.all(asked);
+});
+
 it("a write still making the cache's folder is waited for, and goes no further", async () => {
   reply("/works/W1");
   const held = hold("mkdir");
@@ -120,6 +138,24 @@ it("a write that had not begun when the client was stopped never begins, though 
   expect(JSON.parse(body!)).toEqual({ path: "/works/W1" });
   await http.cacheWritesSettled();
   expect(existsSync(join(tmp, "Lib", ".cache"))).toBe(false);
+});
+
+it("a write that has ended, done or failed, is no longer kept", async () => {
+  const kept = (http as unknown as { cacheWrites: Set<Promise<void>> }).cacheWrites;
+  reply("/works/W1");
+  reply("/works/W2");
+  const held = hold("rename");
+  const first = ask("/works/W1");
+  await held.reached;
+  expect(kept.size).toBe(1);
+  held.release();
+  await first;
+  expect(kept.size).toBe(0);
+  tap.before = async (s) => {
+    if (s === "rename") throw Object.assign(new Error("full"), { code: "ENOSPC" });
+  };
+  await ask("/works/W2");
+  expect(kept.size).toBe(0);
 });
 
 it("a write that fails is waited for too, and the next one works", async () => {

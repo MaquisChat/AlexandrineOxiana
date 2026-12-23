@@ -20,6 +20,7 @@ import { createLibrary, openLibrary, type Library } from "../../library.js";
 import { HttpClient } from "../../lookup/index.js";
 import type { Repo } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
+import { bibtexAdapter } from "../refman.js";
 import { batchDirs, readJournal } from "./batch.js";
 import { createBulkImport, folderAdapter } from "./index.js";
 
@@ -132,6 +133,29 @@ describe("a Bulk Import cut by the library's closing (FR-749, R551 I1)", () => {
     const lines = await readJournal(repo, p.id, `imports/${dir!.name}`);
     expect(lines.map((l) => l.key).sort()).toEqual(["alpha.pdf", "beta.pdf", "gamma.pdf"]);
     expect(lines.every((l) => l.outcome !== "failed")).toBe(true);
+  }, 60_000);
+
+  it("a batch cancelled just before the client's stop (the command line's Ctrl+C) ends cancelled, not paused, without waiting for the lookup; it resumes and imports the item once (FR-971, R1152)", async () => {
+    const { project: p } = await repo.createProject({ name: "Study", governanceYaml: GOV.replace("manual_upload", "refman_import"), encryption: { enabled: false } });
+    // A reference without a file (and without a title, so it is looked up): the cancel itself does not let its lookup go.
+    const file = join(tmp, "refs.bib");
+    await writeFile(file, "@article{a, author={Souza, Ana}, doi={10.1234/harbour}}\n");
+    const slow = agentAnswering(() => ({ statusCode: 429, data: "slow down", responseOptions: { headers: { "retry-after": "3600" } } }));
+    const http = new HttpClient({ libraryRoot: lib.root, dispatcher: slow.agent });
+    const h = await createBulkImport({ repo, http, index: handle }).startBatch(p.id, bibtexAdapter(file));
+    await slow.asked;
+    h.cancel();
+    http.stop();
+    const r = await h.done;
+    expect(r).toMatchObject({ state: "cancelled", counts: { failed: 0 } });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+
+    const fine = agentAnswering(() => ({ statusCode: 404, data: "" }));
+    const bulk2 = createBulkImport({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: fine.agent }), index: handle });
+    expect((await bulk2.listBatches(p.id))[0]).toMatchObject({ batchId: h.batchId, state: "cancelled" });
+    const resumed = await (await bulk2.resumeBatch(p.id, h.batchId)).done;
+    expect(resumed).toMatchObject({ state: "finished", counts: { failed: 0 } });
+    expect(repo.listSourceIds(p.id)).toHaveLength(1);
   }, 60_000);
 
   it("a write the closed library refused (the library closed while an item was looked up): nothing failed; after reopening, the batch resumes and imports each item once", async () => {

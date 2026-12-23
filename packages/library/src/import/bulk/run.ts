@@ -1325,7 +1325,8 @@ class Run {
     } catch (caught) {
       // FR-780: a read given up at a stop is the stop's own condition (a cancel, a lock, a closing cut).
       const err = this.stopCondition(caught);
-      if (this.cancelled && (err as Error)?.name === "AbortError") state = "cancelled";
+      // FR-971 (R1152): so is a lookup the client's stop cut after the cancel (the command line's Ctrl+C).
+      if (this.cancelled && ((err as Error)?.name === "AbortError" || err instanceof LookupCancelledError)) state = "cancelled";
       // FR-749 (R546 2, 3; R551 I1): the library is being closed: its lookup client let the item's lookup go, or the
       // closed library refused a write. The item in hand is not stored (its record would rest on a lookup that was cut
       // short) and not journaled: the batch is left paused on disk exactly as a suspend leaves it (R99 I4) — when the
