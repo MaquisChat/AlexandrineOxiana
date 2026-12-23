@@ -340,8 +340,9 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     state.planningMove = true;
     try {
       // R106 I1. The move's own client can disconnect, leaving a connected export as the only counted request.
+      // FR-969. Browser saves remain changes even after their own clients disconnect.
       const bibliographies = bibliographiesFor(s);
-      for (let waited = 0; state.inFlightMutating() > 1 || bibliographies.connected > 0; waited += 25) {
+      for (let waited = 0; state.inFlightMutating() > 1 || bibliographies.connected > 0 || s.browserSaves.pending > 0; waited += 25) {
         if (waited >= 60_000) throw new ApiError(409, "CONFLICT", "Some changes are still being made. Try the move again in a moment.");
         await new Promise((r) => setTimeout(r, 25));
       }

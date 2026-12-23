@@ -27,6 +27,7 @@ import {
   checkCaptureAllowed,
   plainReason,
   createLinkCapture,
+  whileOpen,
   type BrowserName,
   type CaptureOutcome,
   type CaptureStatus,
@@ -440,22 +441,46 @@ export function registerCapture(app: FastifyInstance, ctx: Ctx): void {
     if (!s.repo.listProjects().some((p) => p.id === projectId)) throw notFound("That project");
     const url = str(b, "url", 2048);
     const alsoDownload = optBool(b, "alsoDownload") ?? false;
-    if (alsoDownload) await checkCaptureAllowed(s.repo, projectId, [url]);
-    const linkCapture = alsoDownload ? createLinkCapture({ repo: s.repo, worker: await state.workerClient(), index: s.index }) : undefined;
-    const extracted = optObj(b, "extracted");
-    const r = await captureBrowserPage(
-      s.repo,
-      projectId,
-      {
-        url,
-        ...(extracted ? { extracted } : {}),
-        ...(typeof b.screenshotPng === "string" ? { screenshotPng: b.screenshotPng } : {}),
-        ...(typeof b.html === "string" ? { html: b.html } : {}),
-        ...(typeof b.legalBasis === "string" ? { legalBasis: b.legalBasis } : {}),
-      },
-      linkCapture ? { linkCapture } : {},
-    );
-    state.events.publish("capture.progress", { kind: "browser", projectId, sourceId: r.sourceId, status: r.status, finished: true } satisfies BrowserCaptureProgressEvent);
-    return r;
+    const lock = s.repo.lockStopOf(projectId);
+    const { signal } = s.browserSaves.stop;
+    // Count the optional downloader's permission check too. A lost connection
+    // ends neither this work nor its place in the move's pre-plan wait.
+    s.browserSaves.pending++;
+    try {
+      const r = await whileOpen(s.lib, signal, async () => {
+        let linkCapture;
+        if (alsoDownload) {
+          await checkCaptureAllowed(s.repo, projectId, [url]);
+          lock.throwIfAborted();
+          signal.throwIfAborted();
+          const worker = await state.workerClient();
+          lock.throwIfAborted();
+          signal.throwIfAborted();
+          linkCapture = createLinkCapture({ repo: s.repo, worker, index: s.index });
+        }
+        const extracted = optObj(b, "extracted");
+        return captureBrowserPage(
+          s.repo,
+          projectId,
+          {
+            url,
+            ...(extracted ? { extracted } : {}),
+            ...(typeof b.screenshotPng === "string" ? { screenshotPng: b.screenshotPng } : {}),
+            ...(typeof b.html === "string" ? { html: b.html } : {}),
+            ...(typeof b.legalBasis === "string" ? { legalBasis: b.legalBasis } : {}),
+          },
+          linkCapture ? { linkCapture } : {},
+        );
+      });
+      // A save already completed still answers its caller, but a replacement
+      // session must never hear the original library's result.
+      lock.throwIfAborted();
+      if (state.session === s) {
+        state.events.publish("capture.progress", { kind: "browser", projectId, sourceId: r.sourceId, status: r.status, finished: true } satisfies BrowserCaptureProgressEvent);
+      }
+      return r;
+    } finally {
+      s.browserSaves.pending--;
+    }
   });
 }
