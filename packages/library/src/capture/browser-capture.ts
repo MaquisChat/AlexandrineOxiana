@@ -26,7 +26,8 @@ import { type Asset, Creator, EdtfLite, MultiText, cleanAddress, eventDay, reche
 import { captureBasis } from "@ao/core/blank";
 import { WEB_PAGE_BASIS_CAPTURE_NOTE } from "@ao/shared";
 import { extractHtmlString } from "../extract/html.js";
-import { InvalidInputError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
+import { closingSignal, isClosed } from "../library.js";
+import { InvalidInputError, LibraryClosedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { encryptBytes } from "../repo/io.js";
 import { addCapturedOriginal, projectDataKey, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
 import { browserCaptureDefaults } from "../repo/sources.js";
@@ -199,7 +200,7 @@ export function pageDeclared(strippedHtml: string, at: string, method?: Provenan
 }
 
 /** FR-821: both browser capture paths seal each original before its first write. */
-export async function writeCaptureFile(projectId: string, key: ReturnType<typeof projectDataKey>, path: string, data: Buffer | string) {
+export async function writeCaptureFile(projectId: string, key: ReturnType<typeof projectDataKey>, path: string, data: Buffer | string, beforeWrite?: () => void) {
   let bytes = data;
   if (key) {
     try {
@@ -209,6 +210,7 @@ export async function writeCaptureFile(projectId: string, key: ReturnType<typeof
       throw isLockedRefusal(err) ? new ProjectLockedError(projectId) : err;
     }
   }
+  beforeWrite?.(); // Sealing may have outlived the session.
   await fsp.writeFile(path, bytes, { mode: 0o600 });
 }
 
@@ -221,14 +223,23 @@ export async function captureBrowserPage(
 ): Promise<BrowserCaptureResult> {
   const v = validate(input);
   const stop = repo.lockStopOf(projectId);
-  stop.throwIfAborted();
+  const lib = repoLibrary(repo);
+  const closing = closingSignal(lib);
+  // R546: the repository guards entry to each storage turn. Guard the work outside those turns too.
+  const check = () => {
+    stop.throwIfAborted();
+    if (isClosed(lib) || closing?.aborted) throw new LibraryClosedError();
+  };
+  check();
   const given = captureBasis(input.legalBasis);
   // Check the exact text both paths receive. A cut may remove the only visible character.
   const basis = given ? captureBasis(cutUnits(given, 2000)) : undefined;
-  const result = await storeBrowserPage(repo, projectId, v, basis, opts.linkCapture, stop);
-  // A lock, even followed by an unlock during cleanup, ends this request's access to the result.
-  stop.throwIfAborted();
-  return result;
+  try {
+    return await storeBrowserPage(repo, projectId, v, basis, opts.linkCapture, stop, check);
+  } finally {
+    // Check after cleanup too. Even if the session also closed, a lock followed by an unlock still wins.
+    check();
+  }
 }
 
 async function storeBrowserPage(
@@ -238,6 +249,7 @@ async function storeBrowserPage(
   legalBasis: string | undefined,
   linkCapture: LinkCapture | undefined,
   stop: AbortSignal,
+  check: () => void,
 ): Promise<BrowserCaptureResult> {
   const { url, png, ex } = v;
   const c = classifyUrl(url.href);
@@ -266,7 +278,7 @@ async function storeBrowserPage(
   // FR-821 (R30, R50): in an encrypted project the page's files wait in the work folder sealed with the project's key, in
   // its one file format, as link capture's do; the store takes them as already sealed. A locked project throws
   // ProjectLockedError here, before anything is written.
-  stop.throwIfAborted();
+  check();
   const key = projectDataKey(repo, projectId);
   const root = repoLibrary(repo).root;
   const name = `capture-${randomUUID()}`;
@@ -274,15 +286,18 @@ async function storeBrowserPage(
   activeTemp.add(name);
   try {
     await fsp.mkdir(work, { recursive: true, mode: 0o700 });
+    check();
     const files: Array<{ path: string; kind: string; ext: string; mime: string; label: string }> = [];
     if (png) {
       const p = join(work, "screenshot.png");
-      await writeCaptureFile(projectId, key, p, png);
+      await writeCaptureFile(projectId, key, p, png, check);
+      check();
       files.push({ path: p, kind: "screenshot", ext: "png", mime: "image/png", label: "page screenshot" });
     }
     if (html) {
       const p = join(work, "page.html");
-      await writeCaptureFile(projectId, key, p, html);
+      await writeCaptureFile(projectId, key, p, html, check);
+      check();
       files.push({ path: p, kind: "html-snapshot", ext: "html", mime: "text/html", label: "page snapshot" });
     }
     const at = repoClock(repo)().toISOString(); // the repository's clock, one reading for what is stored and labelled (FR-807)
@@ -290,9 +305,8 @@ async function storeBrowserPage(
 
     let download: CaptureOutcome | undefined;
     if (linkCapture) {
-      stop.throwIfAborted();
       download = await linkCapture.captureUrl(projectId, url.href, { transcribe: "project-default", ...(legalBasis ? { legalBasis } : {}) });
-      stop.throwIfAborted();
+      check();
       if (download.sourceId && download.status !== "failed") {
         const sourceId = download.sourceId;
         let attached: Asset | undefined;
@@ -301,14 +315,14 @@ async function storeBrowserPage(
             platform: c.platform,
           });
           if (f.kind === "html-snapshot") attached = asset;
-          stop.throwIfAborted();
+          check();
         }
         if (evidence.length) {
           await updateSourceRechecked(repo, projectId, sourceId, {}, {
             fieldEvidence: (cur) => [...cur.fieldEvidence, ...evidence],
             verification: (next) => recheckSourceFile(next, {}).verification,
           });
-          stop.throwIfAborted();
+          check();
         }
         // Later attachments have no standalone provenance hash. Never authorize post text from them.
         if (html && attached && c.platform === "other" && !conflict) startCaptureText(repo, projectId, sourceId, html, stop, { attached });
@@ -363,9 +377,9 @@ async function storeBrowserPage(
       files.map((f) => ({ path: f.path, role: "original" as const, handling: "copy" as const, kind: f.kind, ext: f.ext, mime: f.mime, ...(key ? { encrypted: true } : {}) })),
       { provenance, fieldEvidence: declared ? [...evidence, ...declared.evidence] : evidence, [browserCaptureDefaults]: browser },
     );
-    stop.throwIfAborted();
+    check();
     await repo.recheckSource(projectId, sf.source.id);
-    stop.throwIfAborted();
+    check();
     if (html) startCaptureText(repo, projectId, sf.source.id, html, stop, { created: sf });
     return { sourceId: sf.source.id, status: "created", ...(download ? { download } : {}), ...(htmlNote ? { htmlNote } : {}), ...(browser.borrowed ? { legalNote: WEB_PAGE_BASIS_CAPTURE_NOTE } : {}) };
   } finally {
