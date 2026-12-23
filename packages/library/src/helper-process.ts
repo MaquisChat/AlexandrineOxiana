@@ -1,5 +1,5 @@
 /**
- * Parent side of the imported style helper (FR-928, FR-949). One caller at a time.
+ * Parent side of the style and HTML cleanup helpers (FR-928, FR-949). One caller at a time.
  * The pool owns deadlines and slot admission. A call may settle well before the PID
  * is reaped and its pipes close. Only `exited` releases that physical place.
  */
@@ -8,11 +8,12 @@ import { dirname, isAbsolute, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFrames, writeFrame, type Body, type Frame } from "./helper-frames.mjs";
 import {
-  CITATION_SANDBOX, ResourceMissingError, citeprocRequireFrom, helperFile,
-  helperHostUrl, helperReadRoots, jobLauncherPath, resourceRoots, sandboxWorkerUrl,
+  CITATION_SANDBOX, HTML_CLEANER, ResourceMissingError, citeprocRequireFrom, helperFile,
+  helperHostUrl, helperReadRoots, htmlStripWorkerUrl, jobLauncherPath, resourceRoots, sandboxWorkerUrl,
 } from "./resources.js";
 
-type Request = "style" | "prepare" | "render";
+type Kind = "cite" | "strip";
+type Request = "style" | "prepare" | "render" | "clean";
 type ReserveReply = (bytes: number, units: number) => void;
 
 export interface Helper {
@@ -42,19 +43,23 @@ const localeKeys = [
   ...(process.platform === "win32" ? ["SYSTEMROOT", "WINDIR"] : []),
 ];
 
-function helperCommand(heapMb: number) {
+function helperCommand(heapMb: number, kind: Kind) {
+  if (kind !== "cite" && kind !== "strip") throw new HelperError();
   if (!Number.isFinite(heapMb) || heapMb < 16 || heapMb > Number.MAX_SAFE_INTEGER) throw new HelperError();
-  const host = helperFile(fileURLToPath(helperHostUrl("cite")));
-  const worker = helperFile(fileURLToPath(sandboxWorkerUrl()));
-  const from = citeprocRequireFrom();
-  const roots = helperReadRoots("cite");
-  if (roots.some((root) => !isAbsolute(root) || root.includes("*")) || !isAbsolute(from)) throw new HelperError();
-  const permitted = (path: string) => roots.some((root) => path.startsWith(root + sep));
-  const launcher = native ? helperFile(jobLauncherPath()) : undefined;
-  if (!permitted(host) || !permitted(worker) || (launcher && resourceRoots().layout === "bundle" && !permitted(launcher))) {
-    throw new ResourceMissingError(CITATION_SANDBOX);
+  const label = kind === "strip" ? HTML_CLEANER : CITATION_SANDBOX;
+  const host = helperFile(fileURLToPath(helperHostUrl(kind)), label);
+  const worker = helperFile(fileURLToPath(kind === "strip" ? htmlStripWorkerUrl() : sandboxWorkerUrl()), label);
+  const anchor = kind === "cite" ? [citeprocRequireFrom()] : [];
+  const roots = helperReadRoots(kind);
+  if (roots.some((root) => !isAbsolute(root) || root.includes("*")) || anchor.some((p) => !isAbsolute(p))) {
+    throw new HelperError();
   }
-  helperFile(process.execPath);
+  const permitted = (path: string) => roots.some((root) => path.startsWith(root + sep));
+  const launcher = native ? helperFile(jobLauncherPath(), label) : undefined;
+  if (!permitted(host) || !permitted(worker) || (launcher && resourceRoots().layout === "bundle" && !permitted(launcher))) {
+    throw new ResourceMissingError(label);
+  }
+  helperFile(process.execPath, label);
   const parent = String(process.pid);
   const env: NodeJS.ProcessEnv = Object.create(null);
   for (const key of localeKeys) if (process.env[key] !== undefined) env[key] = process.env[key];
@@ -65,7 +70,7 @@ function helperCommand(heapMb: number) {
     ...(launcher ? ["--helper", parent, process.execPath] : []),
     "--permission", ...roots.map((root) => "--allow-fs-read=" + root),
     "--allow-worker", "--disable-warning=SecurityWarning", "--disallow-code-generation-from-strings",
-    host, "cite", worker, String(heapMb), from,
+    host, kind, worker, String(heapMb), ...anchor,
   ];
   return { file: launcher ?? process.execPath, args, cwd: dirname(host), env };
 }
@@ -89,11 +94,11 @@ process.once("exit", () => {
   for (const kill of live) kill();
 });
 
-export function startHelper(heapMb: number): Helper {
+export function startHelper(heapMb: number, kind: Kind = "cite"): Helper {
   let child: ChildProcess;
   try {
     if (stopped) throw new HelperError();
-    const { file, args, cwd, env } = helperCommand(heapMb);
+    const { file, args, cwd, env } = helperCommand(heapMb, kind);
     child = spawn(file, args, {
       cwd, env, windowsHide: true, shell: false, detached: false,
       stdio: native ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
@@ -120,7 +125,7 @@ export function startHelper(heapMb: number): Helper {
       request: () => Promise.reject(new HelperError()), kill() {}, ref() {}, unref() {},
     };
   }
-  return supervise(child, child.pid);
+  return supervise(child, child.pid, kind);
 }
 
 interface Pending {
@@ -135,7 +140,7 @@ interface Pending {
   response?: Frame;
 }
 
-function supervise(child: ChildProcess, pid: number): Helper {
+function supervise(child: ChildProcess, pid: number, kind: Kind): Helper {
   let gone = false;
   let closed = false;
   function signal() {
@@ -213,14 +218,17 @@ function supervise(child: ChildProcess, pid: number): Helper {
   }
 
   function deliver() {
-    if (writing || !pending?.response) return;
+    // Warm helpers cannot be reused until the send settles. One-shots can
+    // deliver immediately and cancel the send. finish() still waits for it.
+    if ((writing && kind === "cite") || !pending?.response) return;
     const { response, resolve } = pending;
     pending = undefined;
     if (response.op === "prepared") prepared = true;
     // Keep this first complete answer, but let a protocol failure in the same
     // read mark the helper dead before the caller can dispatch another request.
     queueMicrotask(() => resolve(response));
-    if (response.op === "refused") retire(new HelperError("error"));
+    if (kind === "strip") retire();
+    else if (response.op === "refused") retire(new HelperError("error"));
   }
 
   function dispatch() {
@@ -248,7 +256,7 @@ function supervise(child: ChildProcess, pid: number): Helper {
         },
       };
       writing = true;
-      void writeFrame(input!, "cite", ++id, call.op, guarded, writeFailed).then(() => {
+      void writeFrame(input!, kind, ++id, call.op, guarded, writeFailed).then(() => {
         writing = false;
         deliver();
         finish();
@@ -280,8 +288,11 @@ function supervise(child: ChildProcess, pid: number): Helper {
       case "terminal": return false;
       case "style": return op === "ready";
       case "prepare": return op === "prepared" || op === "refused";
+      case "clean":
       case "render":
-        if (op !== "out") return op === "refused";
+        if (expected === "clean") {
+          if (op !== "html") return ["depth", "elements", "attributes", "attribute-bytes", "unsettled", "failed"].includes(op);
+        } else if (op !== "out") return op === "refused";
         // The codec has checked the limit and encoding, but hasn't allocated the body yet.
         pending!.reserveReply?.(bytes, encoding === "u16" ? bytes / 2 : bytes);
         return true;
@@ -292,7 +303,10 @@ function supervise(child: ChildProcess, pid: number): Helper {
     switch (frame.op) {
       case "hello":
         hello = true;
-        dispatch();
+        // An empty clean request has no body. Check for any unsolicited
+        // header in the hello chunk before offering even its first byte.
+        if (kind === "strip") queueMicrotask(dispatch);
+        else dispatch();
         return;
       case "end-error":
       case "end-exit": return retire(new HelperError("error"));
@@ -347,7 +361,7 @@ function supervise(child: ChildProcess, pid: number): Helper {
         dispatch();
       });
     }
-    void readFrames(output, "cite", accept, receive, beginHeader).then(() => {
+    void readFrames(output, kind, accept, receive, beginHeader).then(() => {
       readDone = true;
       if (!gone || launched) fail();
       finish();
@@ -363,7 +377,9 @@ function supervise(child: ChildProcess, pid: number): Helper {
     get dead() { return unavailable(); },
     request(op, body, shouldSend, reserveReply) {
       if (unavailable() || stopped) return Promise.reject(failure ?? new HelperError());
-      if (pending || id === 0xffffffff || (op === "style") !== (id === 0) || (op === "render" && !prepared)) {
+      const allowed = kind === "strip" ? id === 0 && op === "clean"
+        : id === 0 ? op === "style" : op === "prepare" || (op === "render" && prepared);
+      if (pending || id === 0xffffffff || !allowed) {
         fail();
         return Promise.reject(new HelperError());
       }

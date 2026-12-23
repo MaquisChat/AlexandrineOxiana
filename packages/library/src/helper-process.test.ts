@@ -4,6 +4,7 @@ import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { setImmediate as turn } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { stripInputBody } from "./helper-frames.mjs";
 import { helperSeams, HelperError, startHelper } from "./helper-process.js";
 import { HelperBudget, helperUsage, reserveHelperBytes } from "./citation/sandbox-input.js";
 import { renderForConsumer, renderInSandbox, shutdownSandbox } from "./citation/sandbox.js";
@@ -31,10 +32,10 @@ class Child extends EventEmitter {
     super();
     this.stdin.on("data", (b: Buffer) => { this.input += b.toString(); });
   }
-  async launch() {
+  async launch(hello = HELLO) {
     this.emit("spawn");
     this.status.end();
-    this.stdout.write(HELLO);
+    this.stdout.write(hello);
     await turn();
   }
   finish() {
@@ -446,6 +447,124 @@ it.each(["cancel", "error", "callback", "truncated"])("keeps %s definitive durin
   expect(await render).toMatchObject(RESOURCE_FAILURE);
   child.finish();
   await h.exited;
+});
+
+const STRIP_HELLO = "1 strip 0 hello none 0\n";
+
+it("keeps the complete clean reply ahead of a blocked write, but waits for PID and pipes to free the place", async () => {
+  const h = startHelper(512, "strip");
+  const late = blockLastWrite();
+  const reserve = vi.fn();
+  const call = h.request("clean", stripInputBody("{}"), undefined, reserve).catch((e) => e);
+  await child.launch(STRIP_HELLO);
+  expect(child.input).toBe("1 strip 1 clean l1 2\n");
+  expect(late.getMockImplementation()).toBeDefined();
+  child.stdout.write("1 strip 1 html u16 4\n");
+  expect(reserve).toHaveBeenCalledWith(4, 2);
+  child.stdout.write(Buffer.from("文!", "utf16le"));
+  const exited = vi.fn();
+  void h.exited.then(exited);
+  await turn();
+  expect(h.dead).toBe(true);
+  expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+  expect(await call).toEqual({ id: 1, op: "html", body: "文!" });
+  await expect(h.request("clean", stripInputBody(""))).rejects.toMatchObject(RESOURCE_FAILURE);
+  expect(exited).not.toHaveBeenCalled();
+  child.finish();
+  await h.exited;
+  late(new Error("late"));
+  expect(child.stdin.listenerCount("drain")).toBe(0);
+});
+
+it.each(["depth", "elements", "attributes", "attribute-bytes", "unsettled", "failed"])(
+  "passes through the bodyless cleaner answer %s exactly once", async (op) => {
+    const h = startHelper(512, "strip");
+    const reserve = vi.fn();
+    const call = h.request("clean", stripInputBody(""), undefined, reserve).catch((e) => e);
+    await child.launch(STRIP_HELLO);
+    expect(child.input).toBe("1 strip 1 clean l1 0\n");
+    child.stdout.write(`1 strip 1 ${op} none 0\n1 strip 1 html l1 1\nx`);
+    expect(await call).toEqual({ id: 1, op });
+    expect(h.dead).toBe(true);
+    expect(reserve).not.toHaveBeenCalled();
+    child.finish();
+    await h.exited;
+  },
+);
+
+it.each(["1 strip 1 clean l1 0\n", "1 cite 1 out l1 0\n", "1 strip 1 html l1 50331649\n"])(
+  "rejects the wrong cleaner answer %j without reserving", async (frame) => {
+    const h = startHelper(512, "strip");
+    const reserve = vi.fn();
+    const call = h.request("clean", stripInputBody("x"), undefined, reserve).catch((e) => e);
+    await child.launch(STRIP_HELLO);
+    expect(child.input).toBe("1 strip 1 clean l1 1\nx");
+    child.stdout.end(frame);
+    expect(await call).toMatchObject(RESOURCE_FAILURE);
+    expect(reserve).not.toHaveBeenCalled();
+    child.finish();
+    await h.exited;
+  },
+);
+
+it("refuses a forged reply coalesced with hello even with zero input bytes", async () => {
+  const h = startHelper(512, "strip");
+  const call = h.request("clean", stripInputBody("")).catch((e) => e);
+  child.emit("spawn");
+  child.status.end();
+  await turn();
+  child.stdout.write(STRIP_HELLO + "1 strip 1 html l1 2\nok");
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  expect(child.input).toBe("");
+  child.finish();
+  await h.exited;
+});
+
+it("reserves the clean answer before allocating any body bytes", async () => {
+  const h = startHelper(512, "strip");
+  const reserve = vi.fn(() => { throw new Error(); });
+  const call = h.request("clean", stripInputBody("x"), undefined, reserve).catch((e) => e);
+  await child.launch(STRIP_HELLO);
+  const allocate = vi.spyOn(Buffer, "allocUnsafe");
+  try {
+    child.stdout.write("1 strip 1 html l1 8193\n");
+    expect(reserve).toHaveBeenCalledWith(8193, 8193);
+    expect(allocate).not.toHaveBeenCalledWith(8193);
+  } finally {
+    allocate.mockRestore();
+  }
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  child.finish();
+  await h.exited;
+});
+
+it("rejects a style on a cleaner before sending anything", async () => {
+  const h = startHelper(512, "strip");
+  const call = h.request("style", STYLE).catch((e) => e);
+  await turn();
+  expect(h.dead).toBe(true);
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  expect(child.input).toBe("");
+  child.finish();
+  await h.exited;
+});
+
+it("does not send a clean request to a prepared citation helper", async () => {
+  const h = await preparedHelper();
+  const shouldSend = vi.fn();
+  const call = h.request("clean", stripInputBody("x"), shouldSend).catch((e) => e);
+  expect(shouldSend).not.toHaveBeenCalled();
+  await turn();
+  expect(h.dead).toBe(true);
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  expect(child.input).not.toContain("clean");
+  child.finish();
+  await h.exited;
+});
+
+it("rejects unknown helper kinds before spawn", () => {
+  expect(() => startHelper(512, "unknown" as "strip")).toThrow(HelperError);
+  expect(spawn).not.toHaveBeenCalled();
 });
 
 const request = { styleXml: "demo", locales: {}, lang: "en", kind: "bibliography", format: "text" } as const;

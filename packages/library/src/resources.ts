@@ -22,7 +22,7 @@
  */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** Set by the build (esbuild `define`); absent when running from source. */
@@ -52,10 +52,12 @@ export interface ResourceRoots {
   root: string;
 }
 
+type HelperKind = "cite" | "strip";
+
 export interface Resolver {
   roots(): ResourceRoots;
-  helperHostUrl(kind: "cite"): URL;
-  helperReadRoots(kind: "cite"): string[];
+  helperHostUrl(kind: HelperKind): URL;
+  helperReadRoots(kind: HelperKind): string[];
   /** The citation-style sandbox's worker script (citation/sandbox.ts). */
   sandboxWorkerUrl(): URL;
   /** The HTML snapshot cleaner's worker script (capture/browser-capture.ts). */
@@ -76,6 +78,13 @@ export interface Resolver {
 
 const PROCESSOR = "the citation processor (citeproc)";
 export const CITATION_SANDBOX = "the citation style sandbox";
+export const HTML_CLEANER = "the web page cleaner";
+
+function helperName(kind: HelperKind): string {
+  if (kind === "cite") return CITATION_SANDBOX;
+  if (kind === "strip") return HTML_CLEANER;
+  throw new TypeError();
+}
 
 // A missing file is an installation error. EACCES, EMFILE etc. are ordinary launch failures.
 function required<T>(what: string, resolve: () => T): T {
@@ -111,10 +120,51 @@ function processorRoots(anchor: string, bundle?: string): string[] {
   });
 }
 
+// The pinned parse5 and entities have one runtime target per import. Check those
+// exports before relying on require.resolve for ESM. A future conditional split
+// needs another review. Resolve at the importers, never from the service's cwd.
+function cleanerRoots(src: string): string[] {
+  return required(HTML_CLEANER, () => {
+    const roots = new Set([src]);
+    const missing = () => new ResourceMissingError(HTML_CLEANER);
+    const inside = (root: string, file: string) => {
+      const path = helperFile(file, HTML_CLEANER);
+      if (!path.startsWith(root + sep)) throw missing();
+      return path;
+    };
+    function dependency(local: string, name: string, imports: [string, string][]) {
+      const real = realpathSync(local);
+      if (basename(real) !== name || basename(dirname(real)) !== "node_modules") throw missing();
+      const manifest = inside(real, join(local, "package.json"));
+      const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+      if (pkg?.name !== name) throw missing();
+      for (const [caller, subpath] of imports) {
+        const target = pkg.exports?.["." + subpath];
+        if (typeof target?.default !== "string" || Object.keys(target).some(k => k !== "types" && k !== "default")) {
+          throw missing();
+        }
+        const entry = inside(real, createRequire(caller).resolve(name + subpath));
+        if (entry !== inside(real, join(real, target.default))) throw missing();
+      }
+      roots.add(local);
+      roots.add(real);
+      return real;
+    }
+    const parser = dependency(join(src, "../node_modules/parse5"), "parse5", [
+      [inside(src, join(src, "capture/html-strip.mjs")), ""],
+    ]);
+    dependency(join(dirname(parser), "entities"), "entities", [
+      [inside(parser, join(parser, "dist/tokenizer/index.js")), "/decode"],
+      [inside(parser, join(parser, "dist/serializer/index.js")), "/escape"],
+    ]);
+    return [...roots];
+  });
+}
+
 /** Resources found relative to this source file (the repository). */
-export function sourceResolver(): Resolver {
-  const here = (rel: string) => new URL(rel, import.meta.url);
-  const corePackageJson = () => createRequire(import.meta.url).resolve("@ao/core/package.json");
+export function sourceResolver(moduleUrl = import.meta.url): Resolver {
+  const here = (rel: string) => new URL(rel, moduleUrl);
+  const corePackageJson = () => createRequire(moduleUrl).resolve("@ao/core/package.json");
   const anchor = () => required(PROCESSOR, () => {
     const local = helperFile(fileURLToPath(here("../node_modules/@ao/core/package.json")), PROCESSOR);
     if (local !== realpathSync(corePackageJson())) throw new ResourceMissingError(PROCESSOR);
@@ -123,8 +173,11 @@ export function sourceResolver(): Resolver {
   let version: string | undefined;
   return {
     roots: () => ({ layout: "source", root: fileURLToPath(here("./")).replace(/[\\/]$/, "") }),
-    helperHostUrl: () => here("./helper-host.mjs"),
-    helperReadRoots: () => [realpathSync(here("./")), ...processorRoots(anchor())],
+    helperHostUrl: (kind) => pathToFileURL(helperFile(fileURLToPath(here("./helper-host.mjs")), helperName(kind))),
+    helperReadRoots: (kind) => {
+      const src = required(helperName(kind), () => realpathSync(here("./")));
+      return kind === "strip" ? cleanerRoots(src) : [src, ...processorRoots(anchor())];
+    },
     sandboxWorkerUrl: () => here("./citation/sandbox-worker.mjs"),
     htmlStripWorkerUrl: () => here("./capture/html-strip-worker.mjs"),
     pageTextWorkerUrl: () => here("./capture/page-text-worker.mjs"),
@@ -146,14 +199,15 @@ export function bundleResolver(root: string, info: { libraryVersion: string }): 
   };
   return {
     roots: () => ({ layout: "bundle", root }),
-    helperHostUrl: () => pathToFileURL(helperFile(join(root, BUNDLE_LAYOUT.helperHost))),
-    helperReadRoots: () => {
-      const real = realpathSync(root);
-      processorRoots(join(real, "package.json"), real);
+    helperHostUrl: (kind) => pathToFileURL(helperFile(join(root, BUNDLE_LAYOUT.helperHost), helperName(kind))),
+    helperReadRoots: (kind) => {
+      const real = required(helperName(kind), () => realpathSync(root));
+      // The bundle inlines parse5 and entities into the cleaner.
+      if (kind === "cite") processorRoots(join(real, "package.json"), real);
       return [real];
     },
     sandboxWorkerUrl: () => pathToFileURL(helperFile(join(root, BUNDLE_LAYOUT.sandboxWorker))),
-    htmlStripWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.htmlStripWorker, "the web page cleaner")),
+    htmlStripWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.htmlStripWorker, HTML_CLEANER)),
     pageTextWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.pageTextWorker, "the saved page's text reader")),
     migrationsUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.migrations, "the index database's set-up files") + "/"),
     cslBundleDir: () => join(root, BUNDLE_LAYOUT.csl),
@@ -189,8 +243,8 @@ export function useResolverForTests(r: Resolver | undefined): void {
 }
 
 export const resourceRoots =(): ResourceRoots => resolver().roots();
-export const helperHostUrl = (kind: "cite"): URL => resolver().helperHostUrl(kind);
-export const helperReadRoots = (kind: "cite"): string[] => resolver().helperReadRoots(kind);
+export const helperHostUrl = (kind: HelperKind): URL => resolver().helperHostUrl(kind);
+export const helperReadRoots = (kind: HelperKind): string[] => resolver().helperReadRoots(kind);
 export const sandboxWorkerUrl = (): URL => resolver().sandboxWorkerUrl();
 export const htmlStripWorkerUrl = (): URL => resolver().htmlStripWorkerUrl();
 export const pageTextWorkerUrl = (): URL => resolver().pageTextWorkerUrl();
