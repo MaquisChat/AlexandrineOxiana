@@ -1,8 +1,11 @@
+import { constants } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { PassThrough, Readable } from "node:stream";
 import { setImmediate as tick } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
-import { outputBody, readFrames, writeFrame, type Body, type Frame } from "./helper-frames.mjs";
+import {
+  outputBody, readFrames, stripInputBody, stripOutputBody, STRIP_OUTPUT_LIMIT, writeFrame, type Body, type Frame,
+} from "./helper-frames.mjs";
 
 const inputBytes = 80 * 1024 * 1024;
 const outputBytes = 36 * 1024 * 1024;
@@ -179,5 +182,99 @@ describe("citation pipe frames", () => {
     const observed = failed.mock.calls.slice();
     await expect(sent).rejects.not.toThrow(/private/);
     expect(observed).toEqual([[]]);
+  });
+});
+
+describe("one-shot strip pipe frames", () => {
+  const replyBytes = 48 * 1024 * 1024;
+
+  it("decodes fragmented text and separates a final event from the answer", async () => {
+    const bytes = Buffer.concat([
+      Buffer.from("1 strip 0 hello none 0\n1 strip 1 html u16 8\n"),
+      Buffer.from("\ud800A🖋", "utf16le"),
+      Buffer.from("1 strip 1 end-exit none 0\n"),
+    ]);
+    const frames: Frame[] = [];
+    await readFrames(Readable.from([...bytes].map((b) => Buffer.of(b))), "strip", () => true, f => frames.push(f));
+    expect(frames).toEqual([
+      { id: 0, op: "hello" }, { id: 1, op: "html", body: "\ud800A🖋" }, { id: 1, op: "end-exit" },
+    ]);
+  });
+
+  it.each([
+    "depth", "elements", "attributes", "attribute-bytes", "unsettled", "failed",
+    "end-error", "end-exit", "end-memory", "end-host",
+  ])("round trips the bodyless %s", async op => {
+    const pipe = new PassThrough();
+    const frames: Frame[] = [];
+    const done = readFrames(pipe, "strip", () => true, f => frames.push(f));
+    await writeFrame(pipe, "strip", 1, op);
+    pipe.end();
+    await done;
+    expect(frames).toEqual([{ id: 1, op }]);
+  });
+
+  it("keeps large direct inputs, Latin-1 bytes, empty text and split pairs intact", async () => {
+    const wide = "x".repeat(32767) + "🖋" + "x".repeat(10 * 1024 * 1024 - 32768);
+    for (const text of ["", "ÿ\n\0", wide]) {
+      const pipe = new PassThrough();
+      const frames: Frame[] = [];
+      const done = readFrames(pipe, "strip", () => true, f => frames.push(f));
+      const input = stripInputBody(text);
+      expect(input.encoding).toBe(text === wide ? "u16" : "l1");
+      expect(input.length).toBe(text.length * (text === wide ? 2 : 1));
+      await writeFrame(pipe, "strip", 1, "clean", input);
+      pipe.end();
+      await done;
+      expect(frames).toEqual([{ id: 1, op: "clean", body: text }]);
+    }
+  });
+
+  it.each([
+    "1 cite 0 hello none 0", "1 cite 1 clean l1 0", "1 strip 1 style l1 0", "1 strip 1 ready none 0",
+    "1 strip 0 clean l1 0", "1 strip 2 html l1 0", "1 strip 2 end-memory none 0", "1 strip 0 failed none 0",
+    "1 strip 1 hello none 0", "1 strip 1 clean none 0", "1 strip 1 html json 2", "1 strip 1 clean u16 3",
+    "1 strip 1 html u16 0", "1 strip 1 refused none 0", "1 strip 1 failed l1 0", "1 strip 1 depth l1 1",
+    `1 strip 1 html l1 ${replyBytes + 1}`, `1 strip 1 html u16 ${replyBytes + 2}`,
+    `1 strip 1 clean l1 ${constants.MAX_STRING_LENGTH + 1}`, `1 strip 1 clean u16 ${2 * constants.MAX_STRING_LENGTH + 2}`,
+  ])("rejects a malformed header before admission (%s)", async header => {
+    const accept = vi.fn(() => false);
+    await expect(readFrames(Readable.from([Buffer.from(header + "\n")]), "strip", accept, vi.fn())).rejects.toThrow();
+    expect(accept).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    `clean l1 ${constants.MAX_STRING_LENGTH}`, `clean u16 ${2 * constants.MAX_STRING_LENGTH}`,
+    `html l1 ${replyBytes}`, `html u16 ${replyBytes}`,
+  ])("offers valid boundaries for admission before allocation (%s)", async fields => {
+    const accept = vi.fn(() => false);
+    const pipe = Readable.from([Buffer.from(`1 strip 1 ${fields}\n`)]);
+    await expect(readFrames(pipe, "strip", accept, vi.fn())).rejects.toThrow();
+    expect(accept).toHaveBeenCalledOnce();
+  });
+
+  it("rejects wrong kinds, noncanonical wide bodies and truncated replies", async () => {
+    await expect(collect(Readable.from([Buffer.from("1 strip 0 hello none 0\n")]))).rejects.toThrow();
+    for (const data of ["1 strip 1 clean u16 2\na\0", "1 strip 1 html l1 2\na"]) {
+      const frame = vi.fn();
+      await expect(readFrames(Readable.from([Buffer.from(data)]), "strip", () => true, frame)).rejects.toThrow();
+      expect(frame).not.toHaveBeenCalled();
+    }
+  });
+
+  it("bounds replies in canonical wire bytes, separately from citations", async () => {
+    expect(STRIP_OUTPUT_LIMIT).toBe(replyBytes);
+    expect(stripOutputBody("ÿ".repeat(replyBytes)).length).toBe(replyBytes);
+    expect(stripOutputBody("漢".repeat(replyBytes / 2)).length).toBe(replyBytes);
+    expect(() => stripOutputBody("漢".repeat(replyBytes / 2 + 1))).toThrow();
+    expect(() => stripOutputBody("a".repeat(replyBytes + 1))).toThrow();
+    const pipe = new PassThrough();
+    const data = vi.fn();
+    pipe.on("data", data);
+    const forged = { ...body("l1", Buffer.of(1)), length: replyBytes + 1 };
+    await expect(writeFrame(pipe, "strip", 1, "html", forged)).rejects.toThrow();
+    await expect(writeFrame(pipe, "strip", 1, "prepared")).rejects.toThrow();
+    expect(data).not.toHaveBeenCalled();
+    pipe.destroy();
   });
 });

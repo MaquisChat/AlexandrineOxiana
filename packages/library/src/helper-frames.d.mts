@@ -1,5 +1,6 @@
 export const INPUT_LIMIT: number;
 export const OUTPUT_LIMIT: number;
+export const STRIP_OUTPUT_LIMIT: number;
 
 export interface Frame {
   id: number;
@@ -16,7 +17,7 @@ export interface Body {
 /** Notify on the first byte. Check wire constraints before accept, and call accept before any body allocation. */
 export function readFrames(
   stream: NodeJS.ReadableStream,
-  kind: "cite",
+  kind: "cite" | "strip",
   accept: (id: number, op: string, n: number, encoding: Body["encoding"] | "none") => boolean,
   onFrame: (frame: Frame) => void,
   onHeaderStart?: () => void,
@@ -25,7 +26,9 @@ export function readFrames(
 /** The caller serializes frames and must retire the stream on rejection.
  * Report a write error synchronously to distinguish it from later cancellation. */
 export function writeFrame(
-  stream: NodeJS.WritableStream, kind: "cite", id: number, op: string, body?: Body, onWriteError?: () => void,
+  stream: NodeJS.WritableStream, kind: "cite" | "strip", id: number, op: string, body?: Body, onWriteError?: () => void,
 ): Promise<void>;
 
 export function outputBody(text: string): Body;
+export function stripInputBody(text: string): Body;
+export function stripOutputBody(text: string): Body;

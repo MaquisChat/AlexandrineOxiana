@@ -1,20 +1,32 @@
-import { isUtf8 } from "node:buffer";
+import { constants, isUtf8 } from "node:buffer";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 
 // Trial budgets for citations. The caller checks the combined style + prepare + render size.
 export const INPUT_LIMIT = 80 * 1024 * 1024;
 export const OUTPUT_LIMIT = 36 * 1024 * 1024;
 
+// Bound the final HTML including CSP. A direct request may exceed the browser
+// limit, so only require that its decoded body can be a JavaScript string.
+export const STRIP_OUTPUT_LIMIT = 48 * 1024 * 1024;
+const stripEmpty = new Set(["depth", "elements", "attributes", "attribute-bytes", "unsettled", "failed"]);
+
 const terminal = new Set(["end-error", "end-exit", "end-memory", "end-host"]);
-const line = /^1 cite (0|[1-9][0-9]*) ([a-z-]+) (none|l1|u16|json) (0|[1-9][0-9]*)$/u;
+const line = /^1 (cite|strip) (0|[1-9][0-9]*) ([a-z-]+) (none|l1|u16|json) (0|[1-9][0-9]*)$/u;
 
 function valid(kind, id, op, encoding, length) {
-  if (kind !== "cite" || !Number.isInteger(id) || id < 0 || id > 0xffffffff) return false;
-  if (!Number.isInteger(length) || length < 0 || length > INPUT_LIMIT) return false;
+  if (kind !== "cite" && kind !== "strip") return false;
+  if (!Number.isInteger(id) || id < 0 || id > (kind === "strip" ? 1 : 0xffffffff)) return false;
+  if (!Number.isInteger(length) || length < 0 || (kind === "cite" && length > INPUT_LIMIT)) return false;
   const empty = encoding === "none" && length === 0;
   if (terminal.has(op)) return empty;
   if (op === "hello") return id === 0 && empty;
   if (!id) return false;
+  const text = encoding === "l1" || (encoding === "u16" && length > 0 && length % 2 === 0);
+  if (kind === "strip") {
+    if (op === "clean") return text && length <= constants.MAX_STRING_LENGTH * (encoding === "u16" ? 2 : 1);
+    if (op === "html") return text && length <= STRIP_OUTPUT_LIMIT;
+    return stripEmpty.has(op) && empty;
+  }
   switch (op) {
     case "ready":
     case "prepared":
@@ -26,7 +38,7 @@ function valid(kind, id, op, encoding, length) {
     case "style":
     case "out":
       if (op === "out" && length > OUTPUT_LIMIT) return false;
-      return encoding === "l1" || (encoding === "u16" && length > 0 && length % 2 === 0);
+      return text;
     default:
       return false;
   }
@@ -88,11 +100,11 @@ export function readFrames(stream, kind, accept, onFrame, onHeaderStart) {
             }
             // ASCII decoding would mask the high bits of malformed headers.
             const fields = line.exec(header.toString("latin1", 0, used));
-            if (!fields) throw new Error();
+            if (!fields || fields[1] !== kind) throw new Error();
             used = 0;
-            const [, , op, encoding] = fields;
-            const id = Number(fields[1]);
-            const n = Number(fields[4]);
+            const [, , , op, encoding] = fields;
+            const id = Number(fields[2]);
+            const n = Number(fields[5]);
             if (!valid(kind, id, op, encoding, n) || !accept(id, op, n, encoding)) throw new Error();
             if (encoding === "none") {
               ended = terminal.has(op);
@@ -209,10 +221,22 @@ export async function writeFrame(stream, kind, id, op, body, onWriteError) {
 // Check the result inside the worker before cloning it, and in the host again
 // before offering it to the pipe. A split in a surrogate pair is lossless here.
 export function outputBody(text) {
-  if (typeof text !== "string" || text.length > OUTPUT_LIMIT) throw new Error();
+  return textBody(text, OUTPUT_LIMIT);
+}
+
+export function stripInputBody(text) {
+  return textBody(text, 2 * constants.MAX_STRING_LENGTH);
+}
+
+export function stripOutputBody(text) {
+  return textBody(text, STRIP_OUTPUT_LIMIT);
+}
+
+function textBody(text, limit) {
+  if (typeof text !== "string" || text.length > limit) throw new Error();
   const wide = /[^\x00-\xff]/u.test(text);
   const length = text.length * (wide ? 2 : 1);
-  if (length > OUTPUT_LIMIT) throw new Error();
+  if (length > limit) throw new Error();
   return {
     encoding: wide ? "u16" : "l1",
     length,

@@ -1,8 +1,8 @@
-// One process per warm imported style. The capped Worker runs the processor,
+// One process per warm imported style or one-shot HTML cleanup. A capped Worker runs the job,
 // leaving this thread available to watch the parent and service both pipes.
 import { isAbsolute } from "node:path";
 import { Worker } from "node:worker_threads";
-import { INPUT_LIMIT, outputBody, readFrames, writeFrame } from "./helper-frames.mjs";
+import { INPUT_LIMIT, outputBody, readFrames, stripOutputBody, writeFrame } from "./helper-frames.mjs";
 import { validatePrepare, validateReceivedRender } from "./citation/sandbox-schema.mjs";
 
 const stop = () => process.exit(1);
@@ -19,7 +19,10 @@ function checkParent() {
 }
 checkParent();
 if (process.platform !== "win32") setInterval(checkParent, 1000);
-if (process.argv.length !== 6 || kind !== "cite" || !isAbsolute(workerPath) || !isAbsolute(citeprocFrom)) stop();
+if (kind === "cite") {
+  if (process.argv.length !== 6 || !isAbsolute(citeprocFrom)) stop();
+} else if (kind !== "strip" || process.argv.length !== 5) stop();
+if (!isAbsolute(workerPath)) stop();
 if (!Number.isFinite(heapMb) || heapMb < 16 || heapMb > Number.MAX_SAFE_INTEGER || String(heapMb) !== heap) stop();
 
 let worker;
@@ -51,12 +54,14 @@ const failed = () => end("end-host");
 
 function beginHeader() {
   // A request begun while busy cannot become valid by delaying its newline.
-  if (closing || workerError || busy) throw new Error();
+  if (closing || workerError || busy || (kind === "strip" && id !== 0)) throw new Error();
 }
 
 function accept(next, op, n) {
   if (closing || workerError || busy || next !== id + 1) return false;
-  if (!worker) {
+  if (kind === "strip") {
+    if (op !== "clean" || next !== 1) return false;
+  } else if (!worker) {
     if (op !== "style") return false;
     styleBytes = n;
   } else {
@@ -72,12 +77,36 @@ function accept(next, op, n) {
   return true;
 }
 
+// Only these SnapshotRefused reasons can become specific refusals. Never
+// forward a diagnostic (or a worker-supplied operation) through the pipe.
+const refusals = new Map([
+  ["too deeply nested", "depth"],
+  ["too many elements", "elements"],
+  ["too many attributes", "attributes"],
+  ["too many attribute bytes", "attribute-bytes"],
+  ["its markup does not settle", "unsettled"],
+]);
+
+function stripAnswer(message) {
+  const count = Object.keys(message).length;
+  if (message.ok === true && count === 2) {
+    reply("html", stripOutputBody(message.html));
+  } else if (message.ok === false && count === 3 && Object.hasOwn(message, "reason")) {
+    if (message.refused === false && message.reason === undefined) return reply("failed");
+    const op = refusals.get(message.reason);
+    if (message.refused === true && op) return reply(op);
+    failed();
+  } else failed();
+}
+
 function answer(message) {
   if (closing) return;
   try {
-    if (!pending || !message || Object.getPrototypeOf(message) !== Object.prototype || message.id !== id) return failed();
+    if (!pending || !message || Object.getPrototypeOf(message) !== Object.prototype) return failed();
     const { type, lang } = pending;
     pending = undefined;
+    if (kind === "strip") return stripAnswer(message);
+    if (message.id !== id) return failed();
     const keys = Object.keys(message);
     if (message.op === "out" && type === "render" && keys.length === 3) {
       reply("out", outputBody(message.out));
@@ -94,9 +123,10 @@ function answer(message) {
 
 function request({ op, body }) {
   if (closing || workerError) return;
-  if (op === "style") {
+  if (op === "style" || op === "clean") {
+    if (op === "clean") pending = { type: op };
     worker = new Worker(workerPath, {
-      workerData: { styleXml: body, citeprocFrom },
+      workerData: op === "clean" ? { html: body } : { styleXml: body, citeprocFrom },
       resourceLimits: {
         maxOldGenerationSizeMb: heapMb,
         maxYoungGenerationSizeMb: Math.min(32, Math.max(1, Math.floor(heapMb / 4))),
@@ -115,7 +145,7 @@ function request({ op, body }) {
       workerError ??= e?.code === "ERR_WORKER_OUT_OF_MEMORY" ? "end-memory" : "end-error";
     });
     worker.on("exit", () => end(workerError ?? "end-exit"));
-    reply("ready");
+    if (op === "style") reply("ready");
     return;
   }
 
