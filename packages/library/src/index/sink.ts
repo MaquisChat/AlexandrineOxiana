@@ -214,6 +214,7 @@ export function createIndexSink(
           }
           indexSource(db, full, texts.extracted, { protected: i.prot, withTemp, commentText: texts.comments });
           published(db, sf.source.id);
+          handle.wrote(sf.source.id);
         });
         await stamp(i);
       });

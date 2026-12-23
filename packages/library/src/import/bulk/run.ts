@@ -791,7 +791,7 @@ function dedupeProject(repo: Repo, projectId: string): DedupeProject {
     has: (id) => hasSource(repo, projectId, id),
     ids: () => repo.listSourceIds(projectId),
     read: (id) =>
-      repo.getSource(projectId, id).catch((err: unknown) => {
+      repo.getSourceRecordWithAssets(projectId, id).catch((err: unknown) => {
         if (isLockedRefusal(err) || isClosingCut(err)) throw err;
         return undefined; // unreadable: an index could not hold it either
       }),

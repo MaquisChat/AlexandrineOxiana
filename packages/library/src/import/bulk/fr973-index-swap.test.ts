@@ -4,7 +4,7 @@
  * holds although the new index does not hold it yet. Each moment is placed by a seam of the rebuild or by the import's
  * own source, never by time.
  */
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockAgent } from "undici";
@@ -21,6 +21,8 @@ import { createLibrary, type Library } from "../../library.js";
 import { HttpClient } from "../../lookup/index.js";
 import { projectReviewEntries, type Repo } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
+import { destroyRaw } from "../../retention.js";
+import { BatchDedupe } from "./dedupe.js";
 import { createBulkImport, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 
 const GOV = (atRest: string) => `identifiability:
@@ -184,7 +186,7 @@ describe("FR-973: an import and a rebuild of the index", () => {
     const p = await project(true);
     const other = await project();
     await add(p, 1);
-    const read = vi.spyOn(repo, "getSource"); // the loaded rows answer, not a second reading of every source
+    const read = vi.spyOn(repo, "getSourceRecordWithAssets"); // the loaded rows answer, not a second reading of every source
     const load = latch();
     const loading = latch();
     const rebuilt = rebuildIndex(handle, ring, lib, undefined, {
@@ -210,7 +212,7 @@ describe("FR-973: an import and a rebuild of the index", () => {
   it("an encrypted project: a check made the moment the swap ends, before the load has begun, waits too", async () => {
     const p = await project(true);
     await add(p, 1);
-    const read = vi.spyOn(repo, "getSource");
+    const read = vi.spyOn(repo, "getSourceRecordWithAssets");
     const go = latch();
     let h!: Awaited<ReturnType<BulkImport["startBatch"]>>;
     await rebuildIndex(handle, ring, lib, undefined, {
@@ -346,5 +348,147 @@ describe("FR-973: an import and a rebuild of the index", () => {
     expect(await (await bulk.startBatch(p.id, zotero(false))).done).toMatchObject({ state: "finished", counts: { failed: 0 } });
     expect((await (await bulk.startBatch(p.id, zotero(true))).done).state).toBe("finished");
     expect(known).toEqual([{ sha256 }, { sha256 }, { sha256 }]);
+  });
+});
+
+const person = { creators: [{ family: "Souza", given: "Ana", role: "author" }], issued: "2019" } as unknown as Partial<SourceDraft>;
+/** Record n by its title, first creator and year only. */
+const titled = (n: number): ScanItem =>
+  ({ key: `titled-${n}`, files: [], referenceMetadata: { type: "article-journal", title: { variants: [{ lang: "en", kind: "original", value: `Harbour record number ${n}` }] }, ...person } }) as unknown as ScanItem;
+/** An import of these items; a function among them runs before the next item is given. */
+const steps = (...all: Array<ScanItem | (() => unknown)>): ImportSourceAdapter => ({
+  kind: "csl-json",
+  location: "synthetic",
+  async *scan(): AsyncGenerator<ScanItem> {
+    for (const s of all) {
+      if (typeof s === "function") await s();
+      else yield s;
+    }
+  },
+});
+const skipping = async (p: Project, ...all: Parameters<typeof steps>) => (await bulk.startBatch(p.id, steps(...all), { duplicates: "skip" })).done;
+async function pdfFile(): Promise<string> {
+  const pdf = join(tmp, "tides.pdf");
+  await writeFile(pdf, await buildPdf({ title: "Tide tables of the northern harbour", author: "Ana Souza", lines: ["One."] }));
+  return pdf;
+}
+/** An item with its own copy of the file (a batch takes one path once). */
+async function fileItem(key: string, path: string): Promise<ScanItem> {
+  const own = join(tmp, `${key}.pdf`);
+  await copyFile(path, own);
+  return { key, files: [{ path: own }] } as ScanItem;
+}
+const withFile = (p: Project, path: string) => repo.createSource(p.id, draft(9, { identifiers: {} }), [{ path }] as never, { provenance: provenance() });
+const destroyFiles = async (p: Project, id: string) => {
+  const sf = await repo.getSource(p.id, id);
+  await destroyRaw(repo, p.id, sf.assets.filter((a) => a.role === "original").map((a) => a.id), "tester");
+};
+/** One rebuild pass whose index lacks what `write` writes; an encrypted project's rows are not loaded again. */
+const passWith = (write: () => Promise<unknown>) =>
+  rebuildIndex(handle, ring, lib, undefined, { beforeRename: async () => void (await write()), reloadProject: async () => ({ indexed: 0, errors: [] }) });
+
+describe("FR-973: a running import when the index is swapped for one that lacks a source written during the pass", () => {
+  // The first item given again stores the queue before the swap: the check of the last item is then the only one made.
+  it("finds it by DOI, from its record alone", async () => {
+    const p = await project();
+    const full = vi.spyOn(repo, "getSource");
+    const r = await skipping(p, record(1), { ...record(1), key: "again" }, () => passWith(() => add(p, 2)), record(2));
+    expect(r).toMatchObject({ state: "finished", counts: { needsReview: 1, duplicates: 2, failed: 0 } });
+    expect(full).not.toHaveBeenCalled();
+    expect(repo.listSourceIds(p.id)).toHaveLength(2);
+  });
+
+  it("finds it by title", async () => {
+    const p = await project();
+    let id = "";
+    const r = await skipping(p, titled(1), () => passWith(async () => (id = (await add(p, 2, { ...person, identifiers: {} })).source.id)), titled(2));
+    expect(r).toMatchObject({ state: "finished", counts: { needsReview: 2, failed: 0 } });
+    expect((await projectReviewEntries(repo, p.id)).map((e) => e.duplicateOf?.sourceId).filter(Boolean)).toEqual([id]);
+  });
+});
+
+for (const encrypted of [false, true])
+  describe(`FR-973: a destroyed file is not "already here" (${encrypted ? "encrypted" : "plain"} project)`, () => {
+    it("the index lacks the source: its record is read by the index's rule", async () => {
+      const p = await project(encrypted);
+      const pdf = await pdfFile();
+      await destroyFiles(p, (await withFile(p, pdf)).source.id);
+      handle.close();
+      await rm(join(lib.root, "library.sqlite"));
+      handle.reopen();
+      expect(await skipping(p, await fileItem("again", pdf))).toMatchObject({ state: "finished", counts: { needsReview: 1, duplicates: 0, failed: 0 } });
+    });
+
+    it("the file is destroyed after the running import read the source", async () => {
+      const p = await project(encrypted);
+      const pdf = await pdfFile();
+      let id = "";
+      const r = await skipping(
+        p,
+        record(1),
+        () => passWith(async () => (id = (await withFile(p, pdf)).source.id)),
+        await fileItem("before", pdf),
+        () => destroyFiles(p, id),
+        await fileItem("after", pdf),
+      );
+      expect(r).toMatchObject({ state: "finished", counts: { needsReview: 2, duplicates: 1, failed: 0 } });
+    });
+
+    it("the file of a source the batch itself created is destroyed", async () => {
+      const p = await project(encrypted);
+      const pdf = await pdfFile();
+      const r = await skipping(p, await fileItem("first", pdf), await fileItem("same", pdf), () => destroyFiles(p, repo.listSourceIds(p.id)[0]!), await fileItem("after", pdf));
+      expect(r).toMatchObject({ state: "finished", counts: { needsReview: 2, duplicates: 1, failed: 0 } });
+    });
+  });
+
+describe("FR-973: keys that change while an import runs", () => {
+  it("the DOI of a source the batch created is corrected: its old DOI no longer matches", async () => {
+    const p = await project();
+    const item = (key: string) => ({ ...titled(1), key, referenceMetadata: { ...titled(1).referenceMetadata, identifiers: { doi: doi(1) } } }) as ScanItem;
+    const r = await skipping(p, item("first"), item("same"), () => repo.updateSource(p.id, repo.listSourceIds(p.id)[0]!, { identifiers: { doi: doi(7) } }), item("after"));
+    expect(r).toMatchObject({ state: "finished", counts: { needsReview: 2, duplicates: 1, failed: 0 } });
+  });
+
+  for (const running of [true, false])
+    it(`an indexed source's DOI is changed during the pass: ${running ? "a running import" : "an import started after the swap"} goes by the new one`, async () => {
+      const p = await project();
+      const id = (await add(p, 2)).source.id;
+      const pass = () => passWith(() => repo.updateSource(p.id, id, { identifiers: { doi: doi(3) } }));
+      if (!running) await pass();
+      const r = await skipping(p, record(1), ...(running ? [pass] : []), record(3), record(2));
+      expect(r).toMatchObject({ state: "finished", counts: { needsReview: 2, duplicates: 1, failed: 0 } });
+      const dois = await Promise.all(repo.listSourceIds(p.id).map(async (s) => (await repo.getSourceRecord(p.id, s)).identifiers.doi));
+      expect(dois.sort()).toEqual([doi(1), doi(2), doi(3)]);
+    });
+
+  for (const running of [true, false])
+    it(`an indexed source's title is changed during the pass: ${running ? "a running import" : "an import started after the swap"} finds it by the new one`, async () => {
+      const p = await project();
+      const id = (await add(p, 8, { ...person, identifiers: {} })).source.id;
+      const pass = () => passWith(() => repo.updateSource(p.id, id, { title: { variants: [{ lang: "en", kind: "original", value: "Tide tables of the northern coast" }] } }));
+      if (!running) await pass();
+      const item = { ...titled(3), referenceMetadata: { ...titled(3).referenceMetadata, title: { variants: [{ lang: "en", kind: "original", value: "Tide tables of the northern coast" }] } } } as ScanItem;
+      const r = await skipping(p, ...(running ? [titled(1), pass] : []), item);
+      expect(r).toMatchObject({ state: "finished", counts: { failed: 0 } });
+      expect((await projectReviewEntries(repo, p.id)).at(-1)?.duplicateOf?.sourceId).toBe(id);
+    });
+
+  it("a queued item that is not stored leaves the keys of a source known only from its files", async () => {
+    const p = await project();
+    let id = "";
+    await passWith(async () => (id = (await add(p, 1)).source.id));
+    const dedupe = new BatchDedupe(
+      handle,
+      { id: p.id, encrypted: false, has: (s) => repo.listSourceIds(p.id).includes(s), ids: () => repo.listSourceIds(p.id), read: (s) => repo.getSourceRecordWithAssets(p.id, s) },
+      (wait) => wait,
+    );
+    const key = { sha256s: [], doi: doi(1) };
+    const found = async () => (await dedupe.candidates(key)).map((e) => e.sourceId);
+    expect(await found()).toEqual([id]);
+    dedupe.addPending("pending:1", key);
+    expect(await found()).toEqual(["pending:1"]);
+    dedupe.dropPending(["pending:1"]);
+    expect(await found()).toEqual([id]);
   });
 });

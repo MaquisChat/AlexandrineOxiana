@@ -393,6 +393,7 @@ async function rebuildOnce(
   // R880: the pass stops at its next check when the library closes (`opts.signal`) or a destruction overtakes it.
   const signal = opts.signal ? AbortSignal.any([opts.signal, running.stop.signal]) : running.stop.signal;
   RUNNING_REBUILDS.set(tmp, running); // its own file: a destruction meanwhile leaves it alone (R868 3), or overtakes it (R871)
+  const writes = handle.watchWrites();
   try {
     const old = handle.isOpen ? handle.db : undefined;
     // Job rows from before the journal are written into the journals first (R31 upgrade).
@@ -457,6 +458,7 @@ async function rebuildOnce(
     oldFh = undefined;
     try {
       handle.reopen();
+      writes.swapped();
       result.dirty = alreadyWriting || start !== handle.writesBegun || handle.writesActive;
       if (!result.dirty) deleteMeta(handle.db, NEEDS_REBUILD);
     } finally {
@@ -516,6 +518,7 @@ async function rebuildOnce(
     throw err;
   } finally {
     RUNNING_REBUILDS.delete(tmp);
+    writes.ended();
     // A failed swap: the catch above has reopened whichever index is in place; a waiting re-index may now write.
     settle();
     ended(); // the pass's files are discarded (or in place): a destruction waiting on it may go on (R880)

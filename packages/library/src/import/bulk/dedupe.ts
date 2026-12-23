@@ -13,14 +13,18 @@
  *
  * FR-973: a rebuild of the index swaps its connection, so none is kept: every lookup asks the live one, waiting while a
  * swap closes the index and while an encrypted project's rows are loaded again. A new index can lack a source written
- * while it was built (until the rebuild's next pass), so at the first lookup on each connection the project's sources
- * it lacks are read from their files into the in-batch keys.
+ * while it was built (until the rebuild's next pass), or hold its earlier state, so at the first lookup on each
+ * connection those of the project's sources are read from their files into the in-batch keys. An in-batch key can go out
+ * of date while the batch runs (a file destroyed, a DOI corrected), so a match by one is confirmed in the source's record.
  */
 import { normalizeTitle, primary, toIsbn13, type DupKey, type SourceFile } from "@ao/core";
-import { findSourceBy, normalizeDoi, type IndexDb, type IndexHandle } from "../../index/db.js";
+import { duplicateHashes, findSourceBy, normalizeDoi, type IndexDb, type IndexHandle } from "../../index/db.js";
 import { LibraryClosedError } from "../../repo/errors.js";
 
 type Existing = DupKey & { sourceId: string };
+type SourceRecord = Pick<SourceFile, "source" | "assets">;
+/** Exact key → the ids that have it, the latest added last. */
+type Keys = Map<string, string[]>;
 
 const familyOf = (creatorsText: string) => creatorsText.split(";")[0]!.split(",")[0]!.trim();
 const bucketKey = (family: string, year: number) => `${normalizeTitle(family)}|${year}`;
@@ -38,14 +42,14 @@ export interface DedupeProject {
   has(id: string): boolean;
   /** The ids of its sources now, from its own record. */
   ids(): string[];
-  /** One source from its files; undefined when it cannot be read. */
-  read(id: string): Promise<SourceFile | undefined>;
+  /** One source's record and assets from its files; undefined when it cannot be read. */
+  read(id: string): Promise<SourceRecord | undefined>;
 }
 
 export class BatchDedupe {
-  private readonly sha = new Map<string, string>();
-  private readonly doi = new Map<string, string>();
-  private readonly isbn = new Map<string, string>();
+  private readonly sha: Keys = new Map();
+  private readonly doi: Keys = new Map();
+  private readonly isbn: Keys = new Map();
   private buckets: Map<string, Existing[]> | null = null;
   /** Fuzzy keys of sources added before the buckets were loaded. */
   private readonly early: Existing[] = [];
@@ -77,7 +81,7 @@ export class BatchDedupe {
           if (db === this.compared) return { value: step(db) };
           const rows = db.prepare("SELECT id FROM v_sources WHERE project_id = ? AND locked = 0").all(this.project.id) as Array<{ id: string }>;
           const indexed = new Set(rows.map((r) => r.id));
-          return { db, missing: this.project.ids().filter((id) => !indexed.has(id) && !this.added.has(id)) };
+          return { db, missing: this.project.ids().filter((id) => (!indexed.has(id) && !this.added.has(id)) || this.index.isBehind(id)) };
         }),
       );
       if ("value" in got) return got.value;
@@ -108,34 +112,80 @@ export class BatchDedupe {
     return id.startsWith("pending:") ? this.pending.has(id) : this.project.has(id);
   }
 
+  /** The exact keys among a candidate's keys, each with the map it belongs to. */
+  private keysOf(k: Pick<DupKey, "sha256s" | "doi" | "isbns">): Array<[Keys, string]> {
+    const isbns = (k.isbns ?? []).map(toIsbn13).filter((v) => v !== null);
+    return [
+      ...k.sha256s.map((h): [Keys, string] => [this.sha, h.toLowerCase()]),
+      ...(k.doi ? [[this.doi, normalizeDoi(k.doi)] as [Keys, string]] : []),
+      ...isbns.map((v): [Keys, string] => [this.isbn, v]),
+    ];
+  }
+
+  /** The exact keys of a stored source, by the index's own rule. */
+  private keysOfRecord(rec: SourceRecord): Array<[Keys, string]> {
+    const { doi, isbn } = rec.source.identifiers;
+    return this.keysOf({ sha256s: duplicateHashes(rec), ...(doi ? { doi } : {}), ...(isbn ? { isbns: isbn } : {}) });
+  }
+
+  /** Puts `id` last under the key. A stored source stays there beside a placeholder, which may never be stored. */
+  private hold(keys: Keys, key: string, id: string): void {
+    const others = (keys.get(key) ?? []).filter((o) => o !== id && (!o.startsWith("pending:") || this.pending.has(o)));
+    keys.set(key, [...others, id]);
+  }
+
+  /** Whether a stored source has the key in its record now. One that cannot be read keeps it, as its index row would. */
+  private async confirmed(id: string, keys: Keys, key: string): Promise<boolean> {
+    const rec = await this.project.read(id);
+    return !rec || this.keysOfRecord(rec).some(([ks, k]) => ks === keys && k === key);
+  }
+
+  /** A bucket's entry without its DOI and ISBNs when one of them is the candidate's and its source no longer has it. */
+  private async current(e: Existing, c: DupKey): Promise<Existing> {
+    if (e.sourceId.startsWith("pending:")) return e;
+    const wanted = this.keysOf(c);
+    for (const [keys, key] of this.keysOf(e)) {
+      if (!wanted.some(([ks, k]) => ks === keys && k === key) || (await this.confirmed(e.sourceId, keys, key))) continue;
+      const { doi: _doi, isbns: _isbns, ...rest } = e;
+      return rest;
+    }
+    return e;
+  }
+
+  /** The latest in-batch source under a key that is alive and still has it. */
+  private async inBatch(keys: Keys, key: string, storedOnly: boolean): Promise<string | undefined> {
+    for (const id of [...(keys.get(key) ?? [])].reverse()) {
+      if (!this.alive(id)) continue;
+      if (id.startsWith("pending:")) {
+        if (!storedOnly) return id;
+      } else if (await this.confirmed(id, keys, key)) return id;
+      else keys.set(key, (keys.get(key) ?? []).filter((o) => o !== id));
+    }
+    return undefined;
+  }
+
   /**
    * Exact keys come from the index on every lookup, so they include sources added meanwhile by anyone. The in-batch key
    * is asked again after it: that lookup may have read sources the index lacks.
    */
-  private async find(held: () => string | undefined, q: Parameters<typeof findSourceBy>[1]): Promise<string | undefined> {
-    return held() ?? (await this.live((db) => findSourceBy(db, q))).find((row) => this.alive(row.id))?.id ?? held();
-  }
-
-  /** The in-batch source under a key, while it is alive. */
-  private inBatch(keys: Map<string, string>, key: string): string | undefined {
-    const id = keys.get(key);
-    return id && this.alive(id) ? id : undefined;
+  private async find(keys: Keys, key: string, q: Parameters<typeof findSourceBy>[1], storedOnly = false): Promise<string | undefined> {
+    const held = await this.inBatch(keys, key, storedOnly);
+    if (held) return held;
+    for (const { id } of await this.live((db) => findSourceBy(db, q)))
+      if (this.alive(id) && (!this.index.isBehind(id) || (await this.confirmed(id, keys, key)))) return id;
+    return this.inBatch(keys, key, storedOnly);
   }
 
   /** The source holding a file with this SHA-256, if any. */
   bySha(sha256: string): Promise<string | undefined> {
     const h = sha256.toLowerCase();
-    return this.find(() => this.inBatch(this.sha, h), { sha256: h });
+    return this.find(this.sha, h, { sha256: h });
   }
 
   /** A stored source (never a queued placeholder) holding a file with this SHA-256, from the live index. */
   storedBySha(sha256: string): Promise<string | undefined> {
     const h = sha256.toLowerCase();
-    const stored = () => {
-      const id = this.inBatch(this.sha, h);
-      return id?.startsWith("pending:") ? undefined : id;
-    };
-    return this.find(stored, { sha256: h });
+    return this.find(this.sha, h, { sha256: h }, true);
   }
 
   private async loadBuckets(): Promise<Map<string, Existing[]>> {
@@ -161,7 +211,7 @@ export class BatchDedupe {
         ...(r.isbn13 ? { isbns: [r.isbn13] } : {}),
       });
     }
-    for (const e of this.early) if (!loaded.has(e.sourceId) && this.alive(e.sourceId)) this.put(e);
+    for (const e of this.early) if ((!loaded.has(e.sourceId) || this.index.isBehind(e.sourceId)) && this.alive(e.sourceId)) this.put(e);
     this.early.length = 0;
     return this.buckets;
   }
@@ -187,17 +237,18 @@ export class BatchDedupe {
     for (const h of c.sha256s) add(await this.bySha(h), { sha256s: [h] });
     if (c.doi) {
       const d = normalizeDoi(c.doi);
-      add(await this.find(() => this.inBatch(this.doi, d), { doi: d }), { sha256s: [], doi: d });
+      add(await this.find(this.doi, d, { doi: d }), { sha256s: [], doi: d });
     }
     for (const i of c.isbns ?? []) {
       const v = toIsbn13(i);
       if (!v) continue;
-      add(await this.find(() => this.inBatch(this.isbn, v), { isbn: v }), { sha256s: [], isbns: [v] });
+      add(await this.find(this.isbn, v, { isbn: v }), { sha256s: [], isbns: [v] });
     }
     const y = yearOf(c.year);
     if (c.title && c.firstCreatorFamily && y !== null) {
+      const exact = out.length > 0;
       const buckets = await this.loadBuckets();
-      for (const yy of [y - 1, y, y + 1]) for (const e of buckets.get(bucketKey(c.firstCreatorFamily, yy)) ?? []) if (this.alive(e.sourceId)) out.push(e);
+      for (const yy of [y - 1, y, y + 1]) for (const e of buckets.get(bucketKey(c.firstCreatorFamily, yy)) ?? []) if (this.alive(e.sourceId)) out.push(exact ? e : await this.current(e, c));
     }
     return out;
   }
@@ -208,12 +259,7 @@ export class BatchDedupe {
    */
   addPending(placeholder: string, k: DupKey): void {
     this.pending.add(placeholder);
-    for (const h of k.sha256s) this.sha.set(h.toLowerCase(), placeholder);
-    if (k.doi) this.doi.set(normalizeDoi(k.doi), placeholder);
-    for (const i of k.isbns ?? []) {
-      const v = toIsbn13(i);
-      if (v) this.isbn.set(v, placeholder);
-    }
+    for (const [keys, key] of this.keysOf(k)) this.hold(keys, key, placeholder);
     const e: Existing = { sourceId: placeholder, ...k, sha256s: [] };
     if (this.buckets) this.put(e);
     else this.early.push(e);
@@ -225,15 +271,10 @@ export class BatchDedupe {
   }
 
   /** Adds a source the batch created or merged into, or one the index lacks. */
-  add(sf: SourceFile): void {
-    const s = sf.source;
+  add(rec: SourceRecord): void {
+    const s = rec.source;
     this.added.add(s.id);
-    for (const a of sf.assets) if (a.role === "original") this.sha.set(a.sha256.toLowerCase(), s.id);
-    if (s.identifiers.doi) this.doi.set(normalizeDoi(s.identifiers.doi), s.id);
-    for (const i of s.identifiers.isbn ?? []) {
-      const v = toIsbn13(i);
-      if (v) this.isbn.set(v, s.id);
-    }
+    for (const [keys, key] of this.keysOfRecord(rec)) this.hold(keys, key, s.id);
     const c = s.creators[0];
     const family = c?.family ?? c?.literal;
     const e: Existing = {
