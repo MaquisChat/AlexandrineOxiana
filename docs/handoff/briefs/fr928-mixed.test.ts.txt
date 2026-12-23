@@ -1,0 +1,130 @@
+// Manual offline probe. Real strip and citation helpers, synthetic fetch and held page-text workers.
+// The test caller keeps decoded reply charges until pageTextIdle. Storage allocations remain uncharged.
+import { createHash } from "node:crypto";
+import { getHeapStatistics } from "node:v8";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
+import { renderInSandbox, sandboxStats, shutdownSandbox } from "../citation/sandbox.js";
+import { OPEN_GOV, PASS, auditEvents, makeKit, makeProject, plainOf } from "../export/test-kit.js";
+import type * as browser from "./browser-capture.js";
+import { SNAPSHOT_CSP } from "./html-strip.mjs";
+import { capturePastedPage } from "./page-capture.js";
+import { holdPageTextWorkers } from "./page-text-testing.js";
+import { disposePageText, pageTextIdle, pageTextStats } from "./page-text.js";
+import { StripPool } from "./strip-pool.js";
+
+let strip: typeof browser.stripHtmlSnapshot;
+vi.mock("./browser-capture.js", async orig => ({
+  ...await orig<typeof browser>(), stripHtmlSnapshot: (html: string) => strip(html),
+}));
+
+function cite() {
+  return renderInSandbox({
+    styleXml: `<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+      <info><title>Mixed</title><id>synthetic-mixed</id></info>
+      <citation><layout prefix="[" suffix="]"><text variable="title"/></layout></citation>
+    </style>`,
+    locales: { "en-US": `<locale xmlns="http://purl.org/net/xbiblio/csl" xml:lang="en-US">
+      <terms><term name="and">and</term></terms></locale>` },
+    lang: "en-US", kind: "citation", format: "text", items: [{ id: "1", type: "book", title: "Mixed 漢" }],
+    cites: [{ id: "1" }],
+  });
+}
+
+it.each(["plain", "encrypted"])("mixed %s", async mode => {
+  const kit = await makeKit("ao-mixed-");
+  onTestFinished(() => kit.close());
+  const held = await holdPageTextWorkers();
+  const pool = new StripPool();
+  const pages = ["one", "two", "three", "four", "five"].map((tag, i) => {
+    const body = `<p>Tag${tag} ${i % 2 ? "漢" : "sample"}</p>`;
+    const snapshot = `<html><head>${SNAPSHOT_CSP}</head><body>${body}</body></html>`;
+    return { tag, html: body + "<script>discard()</script>", snapshot, budget: new HelperBudget(),
+      charge: snapshot.length * (i % 2 ? 2 : 1) };
+  });
+  const sample = (phase: string) => {
+    const { total_available_size: available, heap_size_limit: limit } = getHeapStatistics();
+    const { rss, external, heapUsed } = process.memoryUsage();
+    const state = { mode, phase, usage: helperUsage(), available, limit, rss, external, heapUsed,
+      strip: pool.stats(), text: pageTextStats(), citation: sandboxStats() };
+    console.log(JSON.stringify(state));
+    return state;
+  };
+  try {
+    const encrypted = mode === "encrypted";
+    const project = await makeProject(kit, OPEN_GOV.replace("downloader]", "downloader, page_fetch]"), encrypted);
+    const started = pageTextStats().started;
+    expect(sample("before").usage).toBe(0);
+    const results = [];
+    for (const [i, page] of pages.entries()) {
+      strip = async html => {
+        expect(html).toBe(page.html);
+        const cleaning = pool.run(html, page.budget);
+        // Start both helpers in one turn, with four earlier replies still charged.
+        if (i === pages.length - 1) {
+          const before = sample("cleaning").usage;
+          const render = cite();
+          const overlap = sample("overlap");
+          await Promise.allSettled([render, cleaning]);
+          expect(await render).toBe("[Mixed 漢]");
+          expect(overlap).toMatchObject({ strip: { alive: 1 }, text: { active: 2, alive: 2, queued: 2 }, citation: { live: 1 } });
+          expect(overlap.usage).toBeGreaterThan(before);
+        }
+        const frame = await cleaning;
+        expect(frame).toMatchObject({ op: "html", body: page.snapshot });
+        return frame.body!;
+      };
+      const url = `https://example.invalid/${page.tag}`;
+      const result = await capturePastedPage(kit.repo, project.id, url, {
+        stop: new AbortController().signal,
+        fetch: async () => ({ requestedUrl: url, finalUrl: url, browserVersion: "123.4.5.6", status: 200,
+          redirects: 0, notes: [], title: page.tag, html: page.html }),
+      });
+      expect(result.parts).toEqual(["html"]);
+      results.push({ page, sourceId: result.sourceId });
+      await vi.waitFor(() => {
+        if (i < 2) expect(held.count(page.tag + ":article")).toBeGreaterThan(0);
+        expect(pool.stats().active).toBe(0);
+      });
+      expect(helperUsage()).toBe(results.reduce((sum, r) => sum + r.page.charge, 0));
+    }
+    await shutdownSandbox();
+    const total = pages.reduce((sum, p) => sum + p.charge, 0);
+    expect(sample("held")).toMatchObject({ usage: total, citation: { live: 0 },
+      strip: { alive: 0, started: 5 }, text: { active: 2, alive: 2, queued: 3 } });
+    await held.release();
+    await pageTextIdle(kit.repo);
+    expect(sample("idle")).toMatchObject({ usage: total, text: { active: 0, queued: 0, started: started + 5 } });
+    for (const p of pages) p.budget.release();
+    expect(sample("released").usage).toBe(0);
+
+    await kit.reopen();
+    if (encrypted) {
+      if (!kit.repo.isUnlocked(project.id)) await kit.repo.unlockProject(project.id, PASS);
+      expect(kit.repo.isUnlocked(project.id)).toBe(true);
+    }
+    for (const { page, sourceId } of results) {
+      const sf = await kit.repo.getSource(project.id, sourceId);
+      const html = sf.assets.find(a => a.kind === "html-snapshot")!;
+      const text = sf.assets.find(a => a.kind === "page-text")!;
+      const sha256 = createHash("sha256").update(page.snapshot).digest("hex");
+      expect(html).toMatchObject({ encrypted, sha256, bytes: Buffer.byteLength(page.snapshot) });
+      expect(sf.source.provenance.fileHashes[html.id]).toBe(sha256);
+      expect(html.path.endsWith(".enc")).toBe(encrypted);
+      expect((await plainOf(kit, project, html.path)).toString()).toBe(page.snapshot);
+      expect(text.path.endsWith(".enc")).toBe(encrypted);
+      const derived = await plainOf(kit, project, text.path);
+      expect(derived.toString()).toContain(`Heldtextqh ${page.tag} `);
+      expect(text).toMatchObject({ encrypted, sha256: createHash("sha256").update(derived).digest("hex"), bytes: derived.length });
+    }
+    const events = (await auditEvents(kit, project)).filter(e => e.details?.op === "source.create");
+    expect(events.map(e => e.action)).toEqual(pages.flatMap(() => ["capture", "store"]));
+    expect((await kit.repo.verifyAudit(project.id)).ok).toBe(true);
+  } finally {
+    await shutdownSandbox();
+    await disposePageText(kit.repo);
+    await held.dispose();
+    for (const p of pages) p.budget.release();
+    await vi.waitFor(() => expect(pool.stats().active).toBe(0));
+  }
+});
