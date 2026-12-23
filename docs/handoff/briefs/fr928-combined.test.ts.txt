@@ -1,0 +1,355 @@
+// Manual offline R1150 probe. Run each mode alone. Synthetic fetch, strip inner worker and
+// held text workers. Real strip pool and pipes, inline citation helper and local storage.
+// Parent samples are points in time, not peaks. No caller or storage charge is added.
+import { createHash } from "node:crypto";
+import { mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { getHeapStatistics } from "node:v8";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
+import { renderInSandbox, sandboxStats, shutdownSandbox } from "../citation/sandbox.js";
+import { OPEN_GOV, PASS, auditEvents, makeKit, makeProject, plainOf } from "../export/test-kit.js";
+import { pageTextWorkerUrl, sourceResolver, useResolverForTests } from "../resources.js";
+import type * as browser from "./browser-capture.js";
+import { SNAPSHOT_CSP } from "./html-strip.mjs";
+import { capturePastedPage } from "./page-capture.js";
+import { holdPageTextWorkers } from "./page-text-testing.js";
+import { disposePageText, PAGE_TEXT_MAX_HTML_CHARS, pageTextIdle, pageTextOf, pageTextStats } from "./page-text.js";
+import { StripPool } from "./strip-pool.js";
+
+const Mi = 1024 * 1024;
+const units = 5 * Mi, large = 48 * Mi;
+const head = `<html><head>${SNAPSHOT_CSP}</head><body><p>Tagabc`;
+const tail = "</p></body></html>";
+const size = (id: number) => id < 2 ? large : head.length + 1 + tail.length;
+
+async function fixture(tmp: string) {
+  const dir = await realpath(await mkdtemp(join(tmp, "worker-")));
+  const path = join(dir, "fixture.mjs");
+  await writeFile(path, `
+    import { parentPort, workerData } from "node:worker_threads";
+    const text = workerData.html;
+    const id = text.at(-5);
+    if (text.length !== ${units} || !text.endsWith(">漢" + id + "</p>")) throw Error();
+    const start = ${JSON.stringify(head)} + id;
+    const end = ${JSON.stringify(tail)};
+    const fill = Number(id) < 2 ? ${large} - start.length - end.length : 0;
+    parentPort.postMessage({ ok: true, html: start + "x".repeat(fill) + end });
+  `, { mode: 0o400 });
+  const textUrl = pageTextWorkerUrl(); // Keep the worker installed by holdPageTextWorkers.
+  const source = sourceResolver();
+  useResolverForTests({
+    ...source, pageTextWorkerUrl: () => textUrl, htmlStripWorkerUrl: () => pathToFileURL(path),
+    helperReadRoots: kind => kind === "strip" ? [...source.helperReadRoots(kind), dir] : source.helperReadRoots(kind),
+  });
+}
+
+// Generate the reference digest incrementally, without a second large snapshot.
+function digest(id: number) {
+  const sha = createHash("sha256").update(head + id);
+  const chunk = "x".repeat(65536);
+  for (let n = size(id) - head.length - 1 - tail.length; n > 0; n -= chunk.length) sha.update(chunk.slice(0, n));
+  return sha.update(tail).digest("hex");
+}
+
+// Release arrivals in input order within one turn, even if policy checks finish out of order.
+function barrier(count: number) {
+  const pending = new Map<number, () => void>();
+  let failure: Error | undefined;
+  let closed = false;
+  function finish(error?: Error) {
+    failure = error;
+    closed = true;
+    clearTimeout(timer);
+    for (const key of [...pending.keys()].sort((a, b) => a - b)) pending.get(key)!();
+    pending.clear();
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return async (id: number) => {
+    if (closed) throw failure ?? Error("pressure gate already closed");
+    timer ??= setTimeout(() => finish(Error("pressure gate timed out")), 10_000);
+    if (pending.has(id)) {
+      finish(Error(`duplicate pressure gate id ${id}`));
+      throw failure;
+    }
+    await new Promise<void>(resolve => {
+      pending.set(id, resolve);
+      // The final arrival must attach its await before we wake anyone.
+      if (pending.size === count) queueMicrotask(() => { if (!closed) finish(); });
+    });
+    if (failure) throw failure;
+  };
+}
+
+it("rejects duplicates and timeouts and releases the barrier in input order when zero arrives last", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const duplicate = barrier(2), missing = barrier(2);
+    const repeated = Promise.allSettled([duplicate(0), duplicate(0)]);
+    const late = Promise.allSettled([missing(1)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(await repeated).toEqual(Array(2).fill({ status: "rejected", reason: Error("duplicate pressure gate id 0") }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await late).toEqual([{ status: "rejected", reason: Error("pressure gate timed out") }]);
+    await expect(missing(0)).rejects.toThrow("pressure gate timed out");
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+  const gate = barrier(10);
+  const released: number[] = [];
+  await Promise.all([9, 8, 7, 6, 5, 4, 3, 2, 1, 0].map(async id => {
+    await gate(id);
+    released.push(id);
+  }));
+  expect(released).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+});
+
+let strip: typeof browser.stripHtmlSnapshot;
+vi.mock("./browser-capture.js", async orig => ({
+  ...await orig<typeof browser>(), stripHtmlSnapshot: (html: string) => strip(html),
+}));
+
+function cite() {
+  return renderInSandbox({
+    styleXml: `<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+      <info><title>Mixed</title><id>synthetic-mixed</id></info>
+      <citation><layout prefix="[" suffix="]"><text variable="title"/></layout></citation>
+    </style>`,
+    locales: { "en-US": `<locale xmlns="http://purl.org/net/xbiblio/csl" xml:lang="en-US">
+      <terms><term name="and">and</term></terms></locale>` },
+    lang: "en-US", kind: "citation", format: "text", items: [{ id: "1", type: "book", title: "Mixed 漢" }],
+    cites: [{ id: "1" }],
+  });
+}
+
+// Plain functions avoid keeping buffers or strings in mock call history. The write
+// hook only holds an argument while its own call is in flight, just like writeFile.
+type Write = typeof writeFile;
+let intercept: ((write: Write, ...args: Parameters<Write>) => Promise<void>) | undefined;
+vi.mock("node:fs/promises", async orig => {
+  const fs = await orig<typeof import("node:fs/promises")>();
+  return { ...fs, writeFile: (...args: Parameters<Write>) =>
+    intercept ? intercept(fs.writeFile, ...args) : fs.writeFile(...args) };
+});
+
+it.each(["plain", "encrypted"])("combined %s", async mode => {
+  const kit = await makeKit("ao-combined-");
+  onTestFinished(() => kit.close());
+  const held = await holdPageTextWorkers();
+  const pool = new StripPool();
+  const consumers = Array.from({ length: 10 }, () => new HelperBudget());
+  const stop = new AbortController();
+  const started = pageTextStats().started;
+  const encrypted = mode === "encrypted";
+  const tags = ["first", "second"];
+  const primes: ReturnType<typeof pageTextOf>[] = [];
+  const paths = new Set<string>();
+  // Each fetched page stays in capturePastedPage through its finally. Count logical
+  // UTF-16 payloads only. Neither these counters nor release imply GC or V8 layout.
+  let callerEstimate = 0, decodedCharges = 0, sealedBytes = 0, pendingWrites = 0;
+  let plainYielded = 0, plainCurrent = 0, plainMax = 0;
+  // Count one current backing per suspended generator. This does not measure
+  // filesystem scratch or how long already-consumed chunks survive.
+  function* observePlain(chunks: Iterable<Buffer>) {
+    for (const part of chunks) {
+      plainYielded += part.byteLength;
+      plainCurrent += part.buffer.byteLength;
+      plainMax = Math.max(plainMax, plainCurrent);
+      try {
+        yield part;
+      } finally {
+        plainCurrent -= part.buffer.byteLength;
+      }
+    }
+  }
+  const sample = (phase: string) => {
+    const { total_available_size: available, heap_size_limit: limit } = getHeapStatistics();
+    const { rss, external, heapUsed } = process.memoryUsage();
+    const state = { mode, phase, usage: helperUsage(), decodedCharges, callerEstimate,
+      pendingWrites, sealedBytes, plainCurrent, plainMax, plainYielded, available, limit, rss, external, heapUsed,
+      strip: pool.stats(), text: pageTextStats(), citation: sandboxStats() };
+    console.log(JSON.stringify(state));
+    return state;
+  };
+  try {
+    await fixture(kit.tmp);
+    const project = await makeProject(kit, OPEN_GOV.replace("downloader]", "downloader, page_fetch]"), encrypted);
+    for (const tag of tags) primes.push(pageTextOf(`<p>Tag${tag}</p>`, stop.signal));
+    await vi.waitFor(() => {
+      for (const tag of tags) expect(held.count(tag + ":article")).toBeGreaterThan(0);
+    });
+    expect(sample("before").usage).toBe(0);
+    const batch = barrier(10), both = barrier(2);
+    let admitted: ReturnType<typeof sample> | undefined;
+    strip = async html => {
+      const id = Number(html.at(-5));
+      await batch(id);
+      const reply = pool.run(html, consumers[id]!);
+      if (id === 9) admitted = sample("admitted");
+      const frame = await reply;
+      if (frame.op !== "html" || frame.body?.length !== size(id)) throw Error(`unexpected reply ${id} ${frame.op}`);
+      decodedCharges += frame.body.length; // All replies are Latin-1 on the wire.
+      return frame.body;
+    };
+
+    // Neither generator can advance and neither sealed array can drain until both
+    // write calls are parked. Start one real citation and verify its reply here.
+    async function overlap() {
+      const before = sample("both staged");
+      const render = cite();
+      const during = sample("overlap");
+      expect(await render).toBe("[Mixed 漢]");
+      expect(during).toMatchObject({ pendingWrites: 2, plainYielded: 0, text: { active: 2, alive: 2, started: started + 2 },
+        citation: { live: 1 } });
+      expect(during.usage).toBeGreaterThan(before.usage);
+      expect(during.callerEstimate).toBeGreaterThanOrEqual(2 * 2 * units);
+      expect(during.decodedCharges).toBeGreaterThanOrEqual(2 * large);
+      if (encrypted) expect(during.sealedBytes).toBeGreaterThan(2 * large);
+      else expect(during.sealedBytes).toBe(0);
+      await held.release();
+    }
+    let meeting: Promise<void> | undefined;
+    intercept = async (write, path, data, options) => {
+      if (typeof path !== "string" || basename(path) !== "page.html" || typeof data === "string" || Buffer.isBuffer(data)) {
+        return write(path, data, options);
+      }
+      const index = paths.size;
+      if (paths.has(path) || index >= 2) throw Error("unexpected additional staged write");
+      paths.add(path);
+      expect(Symbol.iterator in data).toBe(true);
+      expect(Array.isArray(data)).toBe(encrypted);
+      // Sum actual sealed payload lengths. This excludes array and allocator overhead
+      // and partial sealing before writeFile. Plain generators have yet to encode.
+      let bytes = 0;
+      if (Array.isArray(data)) {
+        for (const part of data) {
+          if (!Buffer.isBuffer(part)) throw Error("unexpected sealed part");
+          bytes += part.byteLength;
+        }
+        expect(bytes).toBeGreaterThan(large);
+      }
+      sealedBytes += bytes;
+      pendingWrites++;
+      try {
+        sample(`staged ${index}`);
+        await both(index);
+        await (meeting ??= overlap());
+        sample(`draining ${index}`);
+        await write(path, encrypted ? data : observePlain(data as Iterable<Buffer>), options);
+      } finally {
+        pendingWrites--;
+        sealedBytes -= bytes;
+        sample(`write settled ${index}`);
+      }
+    };
+    const results = await Promise.allSettled(consumers.map((_, id) => {
+      const url = `https://example.invalid/page/${id}`;
+      let bytes = 0;
+      return capturePastedPage(kit.repo, project.id, url, {
+        stop: stop.signal,
+        fetch: async () => {
+          const html = "<p" + " ".repeat(units - 9) + `>漢${id}</p>`;
+          bytes = 2 * html.length;
+          callerEstimate += bytes;
+          return { requestedUrl: url, finalUrl: url, browserVersion: "123.4.5.6", status: 200, redirects: 0, notes: [],
+            title: `sample${id}`, html };
+        },
+      }).finally(() => {
+        callerEstimate -= bytes;
+        sample(`capture settled ${id}`);
+      });
+    }));
+    intercept = undefined;
+    const failed = results.flatMap((result, id) => result.status === "rejected" ? [{ id, error: result.reason }] : []);
+    if (failed.length) {
+      const summary = failed.map(({ id, error }) => `capture ${id} failed with ${error?.reason ?? String(error)}`);
+      throw new AggregateError(failed.map(f => f.error), summary.join("\n"));
+    }
+    expect(paths.size).toBe(2);
+    expect(admitted).toMatchObject({ callerEstimate: 10 * 2 * units, strip: { active: 2, alive: 2, queued: 8 } });
+    expect(admitted!.usage).toBeGreaterThanOrEqual(10 * 2 * units + 2 * 2 * large);
+    await shutdownSandbox();
+    for (const [i, prime] of primes.entries()) expect((await prime)?.text).toContain(`Heldtextqh ${tags[i]} `);
+    await pageTextIdle(kit.repo);
+    await vi.waitFor(() => {
+      expect(pool.stats().active).toBe(0);
+      expect(pageTextStats().alive).toBe(0);
+    });
+    const total = consumers.reduce((sum, _, id) => sum + size(id), 0);
+    expect(sample("retired")).toMatchObject({ usage: total, decodedCharges: total, callerEstimate: 0,
+      pendingWrites: 0, sealedBytes: 0, plainCurrent: 0, plainYielded: encrypted ? 0 : 2 * large,
+      strip: { started: 10, peak: 2, alive: 0, queued: 0 },
+      text: { active: 0, started: started + 2 + 8, queued: 0 }, citation: { live: 0 } });
+    expect(plainMax).toBeLessThanOrEqual(2 * 64 * 1024);
+    for (const budget of consumers) budget.release();
+    decodedCharges = 0;
+    expect(sample("released").usage).toBe(0);
+    expect(PAGE_TEXT_MAX_HTML_CHARS).toBe(3 * Mi);
+
+    await kit.reopen();
+    if (encrypted) {
+      if (!kit.repo.isUnlocked(project.id)) await kit.repo.unlockProject(project.id, PASS);
+      expect(kit.repo.isUnlocked(project.id)).toBe(true);
+    }
+    const sourceIds = new Set<string>();
+    for (const [id, result] of results.entries()) {
+      if (result.status !== "fulfilled") throw result.reason;
+      expect(result.value.parts).toEqual(["html"]);
+      const sf = await kit.repo.getSource(project.id, result.value.sourceId);
+      expect(sf.source.id).toBe(result.value.sourceId);
+      expect(sf.source.provenance.captureMethod).toBe("page_fetch");
+      sourceIds.add(sf.source.id);
+      const asset = sf.assets.find(a => a.kind === "html-snapshot")!;
+      const sha256 = digest(id);
+      expect(asset.path.endsWith(".enc")).toBe(encrypted);
+      expect(createHash("sha256").update(await plainOf(kit, project, asset.path)).digest("hex")).toBe(sha256);
+      expect(asset).toMatchObject({ encrypted, bytes: size(id), sha256 });
+      expect(sf.source.provenance.fileHashes[asset.id]).toBe(sha256);
+      const text = sf.assets.find(a => a.kind === "page-text");
+      if (id < 2) expect(text).toBeUndefined();
+      else {
+        expect(text!.path.endsWith(".enc")).toBe(encrypted);
+        const derived = await plainOf(kit, project, text!.path);
+        expect(derived.toString()).toContain(`Heldtextqh abc${id} `);
+        expect(text).toMatchObject({ encrypted, bytes: derived.length, sha256: createHash("sha256").update(derived).digest("hex") });
+      }
+    }
+    expect(sourceIds.size).toBe(10);
+    const events = (await auditEvents(kit, project)).filter(e => e.details?.op === "source.create");
+    expect(events).toHaveLength(20);
+    const transactions = new Set<string>();
+    for (let i = 0; i < events.length; i += 2) {
+      const capture = events[i]!, store = events[i + 1]!;
+      const id = capture.entity?.id, txn = capture.details?.txn;
+      if (!id || !sourceIds.delete(id)) throw Error("missing, unknown or repeated audit source");
+      if (typeof txn !== "string" || !txn.trim()) throw Error("missing audit transaction");
+      transactions.add(txn);
+      const pair = { entity: { type: "source", id }, details: { method: "page_fetch", txn } };
+      expect(capture).toMatchObject({ ...pair, action: "capture" });
+      expect(store).toMatchObject({ ...pair, action: "store" });
+    }
+    expect(sourceIds.size).toBe(0);
+    expect(transactions.size).toBe(10);
+    expect((await kit.repo.verifyAudit(project.id)).ok).toBe(true);
+    sample("verified");
+  } finally {
+    intercept = undefined;
+    stop.abort();
+    try {
+      await shutdownSandbox();
+      await disposePageText(kit.repo);
+      await Promise.allSettled(primes);
+      await vi.waitFor(() => {
+        expect(pool.stats().active).toBe(0);
+        expect(pageTextStats().alive).toBe(0);
+      });
+    } finally {
+      for (const budget of consumers) budget.release();
+      await held.dispose();
+      expect(helperUsage()).toBe(0);
+    }
+  }
+});
