@@ -1,0 +1,105 @@
+// FR-968 / R247 c manual diagnostic. Copy to apps/library-service/src/r1142-portable.test.ts.
+// From apps/library-service run pnpm exec vitest run src/r1142-portable.test.ts --reporter=verbose.
+// Use synthetic replies only. The original revision should pass the control and fail the close case.
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { deviceDeps } from "@ao/library";
+import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
+import { expect, it, vi } from "vitest";
+import { createService } from "./server.js";
+
+type Rename = typeof import("node:fs/promises").rename;
+const tap = vi.hoisted(() => ({ rename: undefined as Rename | undefined }));
+vi.mock("node:fs/promises", async original => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return { ...fs, rename: (...args: Parameters<Rename>) => (tap.rename ?? fs.rename)(...args) };
+});
+
+function signal() {
+  let send!: () => void;
+  const ready = new Promise<void>(resolve => { send = resolve; });
+  return { ready, send };
+}
+
+it.each(["control", "close"])("lookup cache publication and library lock, %s", async mode => {
+  const dir = await mkdtemp(join(tmpdir(), "ao-lookup-close-"));
+  const token = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
+  const previous = getGlobalDispatcher();
+  const agent = new MockAgent();
+  agent.disableNetConnect();
+  setGlobalDispatcher(agent);
+  const gate = signal();
+  const reached = signal();
+  const drain = signal();
+  let svc: Awaited<ReturnType<typeof createService>> | undefined;
+  let lookup: Promise<unknown> | undefined;
+  let close: Promise<void> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    svc = await createService({ token, deps: { ...deviceDeps(join(dir, "config")), settleMs: 0 }, worker: null, logLevel: "silent" });
+    const res = await svc.app.inject({
+      method: "POST", url: "/libraries", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+      payload: JSON.stringify({ path: join(dir, "Lib"), name: "Lib" }),
+    });
+    expect(res.statusCode).toBe(200);
+    const { http, lib } = svc.state.requireSession();
+    const lock = join(lib.root, ".lock");
+    expect(lib.mode).toBe("read-write");
+    expect(existsSync(lock)).toBe(true);
+    const marker = { test: "synthetic cache marker" };
+    agent.get("https://api.openalex.org").intercept({ path: "/works/W12345", method: "GET" }).reply(200, marker);
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let target = "";
+    let before: boolean | undefined, after: boolean | undefined;
+    tap.rename = async (from, to) => {
+      if (typeof to !== "string" || dirname(to) !== join(lib.root, ".cache", "lookups")) return fs.rename(from, to);
+      target = to;
+      reached.send();
+      if (mode === "close") await gate.ready;
+      before = existsSync(lock);
+      await fs.rename(from, to);
+      after = existsSync(lock);
+    };
+    lookup = http.getJson("https://api.openalex.org/works/W12345", { cacheKey: "synthetic", sensitive: false });
+    await Promise.race([reached.ready, lookup.then(() => { throw new Error("No cache rename observed"); })]);
+    expect(agent.pendingInterceptors()).toHaveLength(0);
+    expect(existsSync(lock)).toBe(true);
+    if (mode === "close") {
+      expect(existsSync(target)).toBe(false);
+      // On a repaired version signal drain.send() only from an observer of the actual close
+      // waiting for this pending cache write. Elapsed time alone cannot prove that wait.
+      close = svc.state.closeLibrary();
+      const phase = await Promise.race([
+        close.then(() => "closed"), drain.ready.then(() => "draining"),
+        new Promise<string>(resolve => { timer = setTimeout(() => resolve("inconclusive"), 10_000); }),
+      ]);
+      console.log("While rename held", { phase, locked: existsSync(lock), published: existsSync(target) });
+      if (phase === "inconclusive") throw new Error("Inconclusive: no observed close or drain. Releasing the gate for cleanup.");
+      expect(existsSync(lock)).toBe(phase === "draining");
+      gate.send();
+    }
+    expect(await lookup).toEqual(marker);
+    if (close) await close;
+    const published = existsSync(target);
+    console.log("Rename", { mode, lockedBefore: before, lockedAfter: after, published });
+    if (published) expect(JSON.parse(JSON.parse(await readFile(target, "utf8")).body)).toEqual(marker);
+    if (mode === "control") {
+      expect(published).toBe(true);
+      expect(existsSync(lock)).toBe(true);
+    }
+    if (mode === "control" || published || after !== undefined) expect([before, after]).toEqual([true, true]);
+    await (close ?? svc.state.closeLibrary());
+    expect(existsSync(lock)).toBe(false);
+  } finally {
+    clearTimeout(timer);
+    gate.send();
+    await Promise.allSettled([lookup, close]);
+    tap.rename = undefined;
+    setGlobalDispatcher(previous);
+    await agent.close();
+    await svc?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
