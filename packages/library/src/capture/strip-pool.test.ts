@@ -131,6 +131,74 @@ it("drops the backing strings of short active and queued slices before yielding"
   expect(sample.remaining).toBe(0);
 });
 
+it("frees a settled reply before the helper exits, and the input once it has", () => {
+  // Collect outside Vitest. Like the real supervisor, the stub drops its call when it answers.
+  const stub = `
+    export const helpersStopped = () => false;
+    export function startHelper() {
+      const { promise: exited, resolve: exit } = Promise.withResolvers();
+      const child = { pid: 1, exited, exit, kill() {},
+        request(op, body, allowed, reserve) {
+          child.input = new WeakRef(body);
+          const { promise, resolve } = Promise.withResolvers();
+          child.answer = bytes => {
+            child.answer = undefined;
+            reserve(bytes.length, bytes.length);
+            child.reply = new WeakRef(bytes);
+            resolve({ id: 1, op: "html", body: { length: bytes.length, slice: () => bytes.toString("latin1", 0, 1) } });
+          };
+          return promise;
+        } };
+      return globalThis.child = child;
+    }
+  `;
+  const result = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "--input-type=module", "-e", `
+    import { registerHooks } from "node:module";
+    import { HelperBudget, helperUsage } from ${JSON.stringify(new URL("../citation/sandbox-input.ts", import.meta.url).href)};
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier !== "../helper-process.js") return next(specifier, context);
+      return { shortCircuit: true, url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(stub))} };
+    } });
+    const { StripPool } = await import(${JSON.stringify(new URL("./strip-pool.ts", import.meta.url).href)});
+    const pool = new StripPool();
+    const size = 32 * 1024 * 1024;
+    const collected = async ref => {
+      await new Promise(setImmediate);
+      global.gc();
+      return ref.deref() === undefined;
+    };
+    // The frame and the caller's promise go out of scope with this call.
+    async function settle(consumer) {
+      const call = pool.run("input", consumer);
+      globalThis.child.answer(Buffer.alloc(size, "x"));
+      try {
+        return (await call).body.slice(0, 1);
+      } catch (error) {
+        return error.reason;
+      }
+    }
+    const samples = [];
+    for (const refuse of [false, true]) {
+      const consumer = new HelperBudget();
+      if (refuse) consumer.release(); // The transfer fails, so the call is rejected after a reply.
+      const outcome = await settle(consumer);
+      const delivered = helperUsage();
+      consumer.release();
+      const released = delivered - helperUsage();
+      const reply = await collected(globalThis.child.reply);
+      const { alive } = pool.stats();
+      globalThis.child.exit();
+      samples.push({ outcome, released, reply, alive,
+        input: await collected(globalThis.child.input), remaining: helperUsage() });
+    }
+    console.log(JSON.stringify(samples));
+  `], { encoding: "utf8" });
+  expect(JSON.parse(result)).toEqual([
+    { outcome: "x", released: 32 * MiB, reply: true, alive: 1, input: true, remaining: 0 },
+    { outcome: "failed", released: 0, reply: true, alive: 1, input: true, remaining: 0 },
+  ]);
+});
+
 it("reserves bounded scratch and temporary string storage while copying queued input", async () => {
   const calls = [run(""), run("x")];
   const allocate = Buffer.allocUnsafe;
