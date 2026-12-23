@@ -5112,7 +5112,8 @@ processing:
         const { p, r, eid } = await recordUnderFile();
         await until(async () => (await entryOf(p, eid))?.reason?.code === "switched-off", "the settings' refusal");
         const before = await queueOf(p);
-        await quiet();
+        // The queue line can be visible before its event. The record and the stopped copy each report "record-complete".
+        await until(() => changes.filter((c) => c.entryId === eid && c.state === "record-complete").length === 2, "the copy refusal's event");
         const events = changes.length;
         await save([]);
         await r.wakeSettings(p.id);
@@ -5193,7 +5194,7 @@ processing:
       it("the record part: settings that still stop it leave the entry as it is — no service asked, no new line", async () => {
         const { p, r, eid } = await recordStopped();
         const before = await queueOf(p);
-        await quiet();
+        await until(() => changes.some((c) => c.entryId === eid && c.state === "failed"), "the record refusal's event");
         const events = changes.length;
         await saveRecord(false);
         await r.wakeSettings(p.id);
