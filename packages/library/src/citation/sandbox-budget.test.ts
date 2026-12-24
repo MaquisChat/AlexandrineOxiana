@@ -59,19 +59,17 @@ it("checks actual V8 headroom independently on every growth", async () => {
   caller.release();
 });
 
-it("checks V8 headroom only for the part of a growth that goes on the heap, and the allowance for all of it", async () => {
-  let available = 129 * MiB;
-  vi.doMock("node:v8", () => ({ getHeapStatistics: () => ({ total_available_size: available }) }));
+it("charges a captured page's memory against the allowance alone, whatever V8 headroom is left", async () => {
+  vi.doMock("node:v8", () => ({ getHeapStatistics: () => ({ total_available_size: 0 }) }));
   const { HelperBudget, helperUsage } = await import("./sandbox-input.js");
   const caller = new HelperBudget();
-  expect(() => caller.grow(48 * MiB)).toThrow(); // A citation's charge, as before.
-  caller.grow(48 * MiB, MiB);
+  expect(() => caller.grow(1)).toThrow(); // A citation's charge, as before.
+  caller.charge(48 * MiB);
   expect([caller.charged, helperUsage()]).toEqual([48 * MiB, 48 * MiB]);
-  expect(() => caller.grow(48 * MiB, MiB + 1)).toThrow();
-  available = 1024 * MiB;
-  expect(() => caller.grow(336 * MiB + 1, 0)).toThrow();
-  caller.grow(336 * MiB, 0);
+  for (const bad of [336 * MiB + 1, -1, 0.5, NaN]) expect(() => caller.charge(bad)).toThrow();
+  caller.charge(336 * MiB);
   caller.release();
+  expect(() => caller.charge(1)).toThrow();
   expect([caller.charged, helperUsage()]).toEqual([0, 0]);
 });
 

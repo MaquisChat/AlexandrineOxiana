@@ -26,6 +26,8 @@ const CHUNK_OVERHEAD = 128; // String header, concatenation node and alignment.
 const PIPE_SCRATCH = 1024 * 1024; // Pipe chunks and input encoding.
 // One maximum slice of a bounded reply. A place needs no more of the V8 heap than this: the wire buffer is external,
 // and Node keeps a decoded string longer than about 1 MB outside the heap too (strip-pool-real.test.ts checks).
+// With at most 4 MiB for the copy of an input, that is too little to refuse a page for, or to make it wait, when the
+// heap is short: pages count against the shared allowance alone.
 const SLICE_SCRATCH = 2 * STRIP_SLICE_LIMIT;
 const BOUNDED_REPLY = STRIP_OUTPUT_LIMIT; // Above the threshold only the wire buffer is held.
 const DECODED_REPLY = 2 * (2 * STRIP_STRING_LIMIT); // Otherwise the wire buffer and its string briefly coexist.
@@ -48,15 +50,15 @@ interface Job {
 }
 
 // Charge the input at two bytes a unit until its process has exited, whether or not it is copied: the pool may outlive
-// the caller's use of it. Only a copy needs free heap: a longer input is there already, as one flat string (JSON.parse).
-// Hash its UTF-16 units through one small buffer. The body only encodes them as the helper pulls bytes.
+// the caller's use of it. Hash its UTF-16 units through one small buffer. The body only encodes them as the helper
+// pulls bytes.
 function snapshot(html: string, budget: HelperBudget) {
   const bytes = 2 * html.length;
   const copied = html.length <= COPY_UNITS;
   const overhead = copied ? Math.ceil(bytes / CHUNK) * CHUNK_OVERHEAD : 0;
   const flattening = copied ? bytes : 0; // The copy's own.
   const scratch = Math.min(CHUNK, bytes) + flattening;
-  budget.grow(ENTRY_BYTES + bytes + overhead + scratch, ENTRY_BYTES + overhead + 2 * flattening);
+  budget.charge(ENTRY_BYTES + bytes + overhead + scratch);
   const buffer = Buffer.allocUnsafe(Math.min(CHUNK, bytes));
   const hash = createHash("sha256");
   for (let i = 0; i < html.length; i += CHUNK / 2) {
@@ -133,7 +135,7 @@ export class StripPool {
       const job = this.#waiting[0]!;
       if (!helpersStopped()) { // Otherwise #start refuses the page.
         try {
-          job.budget.grow(ACTIVE_BYTES, SLICE_SCRATCH);
+          job.budget.charge(ACTIVE_BYTES);
         } catch {
           // The queue's own charges stay until each page's turn, so only the others can make room.
           const queued = this.#waiting.reduce((n, { budget }) => n + budget.charged, 0);

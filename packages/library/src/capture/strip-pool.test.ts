@@ -464,20 +464,19 @@ it("allows a wide direct import above both 5 Mi units and 10 MiB wire bytes", as
 const PLACE = MiB + 2 * STRIP_SLICE_LIMIT + STRIP_OUTPUT_LIMIT;
 const SMALL = 4096 + 2 + 128; // The charge of a one-unit page in the queue.
 
-it("needs free V8 heap only for what it allocates there, not for a reply's bytes or its caller's long string", async () => {
-  // 128 MiB always stays free. The rest is the entry, the input's copy with its scratch, and one slice.
-  host.available = 128 * MiB + SMALL + 2;
-  await expect(run("x")).rejects.toMatchObject({ reason: "busy" }); // Nothing in flight could give anything back.
-  expect(helperUsage()).toBe(0);
-  host.available = 129 * MiB;
-  for (const html of ["x", "漢".repeat(5 * MiB)]) {
+it.each([0, 128 * MiB])("starts a page at once however little V8 heap is free: %i bytes, with other work's charge held", async (available) => {
+  // The page costs that heap a few MiB at most. Heap that comes free again wakes no waiter, so none may wait for it.
+  hold(1);
+  host.available = available;
+  for (const html of ["x", "x".repeat(MiB), "漢".repeat(5 * MiB)]) {
     const call = run(html);
+    expect(pool.stats()).toMatchObject({ active: 1, queued: 0 });
     children.at(-1)!.answer("kept");
     children.at(-1)!.exit();
     expect(await call).toMatchObject({ body: "kept" });
     await tick();
   }
-  expect(helperUsage()).toBe(8);
+  expect(helperUsage()).toBe(1 + 12);
 });
 
 it("keeps a page whose memory does not fit first in the queue until other work gives enough back", async () => {
@@ -530,21 +529,26 @@ it("lets ten pages wait for memory on an idle pool, with their whole time still 
 });
 
 it("refuses a waiting page once nothing is left that could give memory back, and goes on with the next", async () => {
-  const first = run("a");
-  const other = hold(1);
-  host.available = 128 * MiB + 128 * 1024; // Enough to wait, too little to start.
-  const calls = [run("b"), run("c"), run("d")];
-  children[0]!.answer("");
-  children[0]!.exit();
-  await first;
+  // Far larger pages than any capture's. Ten of those (R1150) leave room for both places.
+  const html = "x".repeat(18 * MiB);
+  const other = hold(344 * MiB);
+  const calls = Array.from({ length: 10 }, (_, i) => {
+    if (i) other.shrink(36 * MiB);
+    return run(html);
+  });
   await tick();
-  expect(pool.stats()).toMatchObject({ active: 0, queued: 3 });
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 10 });
   other.release();
   // The pages behind it cannot give anything back before their own turn, so they do not keep it waiting.
-  for (const call of calls) await expect(call).rejects.toMatchObject({ reason: "busy" });
-  expect(pool.stats()).toMatchObject({ active: 0, queued: 0 });
-  expect(helperUsage()).toBe(0);
-  expect(children).toHaveLength(1);
+  await expect(calls[0]).rejects.toMatchObject({ reason: "busy" });
+  expect(pool.stats()).toMatchObject({ active: 1, queued: 8 });
+  for (let i = 1; i < 10; i++) {
+    children[i - 1]!.answer();
+    children[i - 1]!.exit();
+    await calls[i];
+    await tick();
+  }
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 9 });
 });
 
 it("ends pages that wait for memory at service shutdown, though nothing is given back", async () => {

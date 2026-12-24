@@ -44,10 +44,14 @@ export class HelperBudget {
     return this.#bytes;
   }
 
-  /** `onHeap` is the part that will be allocated on the V8 heap. The rest is external, and counts against the allowance only. */
-  grow(bytes: number, onHeap = bytes): void {
+  grow(bytes: number): void {
+    if (bytes + HEADROOM > getHeapStatistics().total_available_size) throw new Error();
+    this.charge(bytes);
+  }
+
+  /** Counts against the allowance alone, for work that puts little on the V8 heap (strip-pool.ts). */
+  charge(bytes: number): void {
     if (this.#released || !Number.isSafeInteger(bytes) || bytes < 0 || bytes > IN_FLIGHT_LIMIT - inFlight) throw new Error();
-    if (onHeap + HEADROOM > getHeapStatistics().total_available_size) throw new Error();
     this.#bytes += bytes;
     inFlight += bytes;
   }

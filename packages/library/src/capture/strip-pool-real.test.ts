@@ -146,14 +146,15 @@ function inService(body: string) {
   `], { encoding: "utf8" })) as unknown;
 }
 
-it("keeps a small page on an idle service whose heap has 160 MiB left", () => {
+it.each([160, 100, 60])("keeps a small page on an idle service whose heap has %i MiB left", (left) => {
   expect(inService(`
     const kept = [];
-    const free = () => { global.gc(); return getHeapStatistics().total_available_size; };
-    while (free() > 160 * MiB) kept.push(new Array(MiB / 8).fill(kept.length + 0.5));
+    const free = () => getHeapStatistics().total_available_size;
+    global.gc(); // Once: V8 ends a nearly full process that collects again and again.
+    while (free() > ${left} * MiB) kept.push(new Array(MiB / 8).fill(kept.length + 0.5));
     const before = free();
     const answer = await clean("<p>small</p>");
-    console.log(JSON.stringify({ answer, tight: before < 160 * MiB && before > 150 * MiB, held: kept.length > 100 }));
+    console.log(JSON.stringify({ answer, tight: before < ${left} * MiB && before > ${left - 10} * MiB, held: kept.length > 100 }));
   `)).toEqual({ answer: expected("small").body, tight: true, held: true });
 });
 
@@ -170,7 +171,7 @@ it("ends a page that waits for memory when the service stops helper work", () =>
 });
 
 it("decodes a slice or a short reply into at most a slice's size of V8 heap", () => {
-  // Node keeps a longer decoded string outside the heap. The pool's check of free heap relies on it.
+  // Node keeps a longer decoded string outside the heap. So a page costs the service little heap, and the pool checks none.
   const grown = [["latin1", STRIP_STRING_LIMIT], ["utf16le", 2 * STRIP_STRING_LIMIT], ["utf16le", 2 * STRIP_SLICE_LIMIT], ["latin1", 1_000_000]] as const;
   for (const [encoding, bytes] of grown) {
     const wire = Buffer.alloc(bytes, 0x61);
