@@ -17,8 +17,8 @@ const CHUNK = 64 * 1024;
 // An input of up to 1 Mi units is copied, so that a small part of a large string never keeps the whole of it alive
 // uncharged (R1145). JavaScript cannot tell such a part from a string of its own, so length alone decides. A longer
 // input is read from the caller's own string. The copy is a buffer, as the service's heap may have no room for another
-// copy of each of ten pages. No capture hands over a part: its page is a whole string of its own from JSON.parse (the request's body, or
-// the browser's answer), which the capture holds until the pool has settled.
+// copy of each of ten pages. No capture hands over a part: its page is a whole string of its own from JSON.parse (the
+// request's body, or the browser's answer), which the capture holds until the pool has settled.
 const COPY_UNITS = 1024 * 1024;
 // FR-928 trial allowances for one active place, in bytes. V8 strings and wire
 // bodies take at most two bytes a unit. No citation-specific limits or browser cap.
@@ -134,19 +134,22 @@ export class StripPool {
         throw new StripPoolError(recent ? "recent" : "busy");
       }
       const job: Job = { ...input, budget, consumer, resolve, reject };
-      if (stop) {
-        const leave = () => {
-          this.#waiting.splice(this.#waiting.indexOf(job), 1);
-          // Also wakes the queue, if this page was the one that waited for memory.
-          job.budget.release();
-          job.reject(stop.reason as Error);
-        };
-        stop.addEventListener("abort", leave, { once: true });
-        job.unlisten = () => stop.removeEventListener("abort", leave);
-      }
+      if (stop) this.#leaveOn(stop, job);
       this.#waiting.push(job);
       this.#next();
     });
+  }
+
+  /** Ends a waiting page with its capture. A method of its own, so that its listener does not keep the caller's string. */
+  #leaveOn(stop: AbortSignal, job: Job) {
+    const leave = () => {
+      this.#waiting.splice(this.#waiting.indexOf(job), 1);
+      // Also wakes the queue, if this page was the one that waited for memory.
+      job.budget.release();
+      job.reject(stop.reason as Error);
+    };
+    stop.addEventListener("abort", leave, { once: true });
+    job.unlisten = () => stop.removeEventListener("abort", leave);
   }
 
   /** The oldest page leaves the queue, to start or to be refused. */

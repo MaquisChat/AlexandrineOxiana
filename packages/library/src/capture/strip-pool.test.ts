@@ -126,7 +126,8 @@ it("drops the backing strings of short active and queued slices before yielding"
     const pool = new StripPool();
     const consumer = new HelperBudget();
     const heap = () => { global.gc(); return process.memoryUsage().heapUsed; };
-    const submit = c => pool.run(c.repeat(8 * 1024 * 1024).slice(1, 49), consumer);
+    const { signal } = new AbortController(); // As every capture passes one.
+    const submit = c => pool.run(c.repeat(8 * 1024 * 1024).slice(1, 49), consumer, signal);
     const start = heap();
     const calls = [submit("a"), pool.run("b", consumer)];
     const active = heap();

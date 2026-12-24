@@ -245,7 +245,7 @@ describe.each(callers)("the charge for the cleaned HTML, %s", (caller) => {
     const running = save(caller, p.id, page(tag)).then((r) => ("htmlNote" in r ? "refused" : "kept"), (e: Error) => e.name);
     if (how === "lock") {
       await vi.waitFor(() => expect(htmlStripStats().started).toBe(started + 1), { interval: 1 });
-      expect(await heap() - before).toBeGreaterThan(1.9 * units);
+      expect(await heap() - before).toBeGreaterThan(units); // It takes two bytes a unit. V8 may free older memory meanwhile.
       expect(helperUsage()).toBeGreaterThan(2 * units);
       await kit.repo.lockProject(p.id);
     }
