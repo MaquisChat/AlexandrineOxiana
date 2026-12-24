@@ -67,6 +67,8 @@ const PLAIN_OPS: Record<string, { allowed: string; refused: string }> = {
 const PLAIN_ACTIONS: Record<string, string> = {
   "key.recovery-activated": "A new recovery code was put in place when the library opened (it may not have been shown)",
   "export.bibliography-started": "A bibliography save was started. Without a matching finished entry, the file may or may not exist.",
+  "export.refman-started": "An export of references was started. Without a matching finished entry, the file may or may not have been written.",
+  "export.project-started": "A project export was started. Without a matching finished entry, its files may or may not exist.",
 };
 
 /** The "what" cell: a plain description where there is one, else the operation, else the entity type. */
