@@ -1,8 +1,10 @@
-// One process per warm imported style or one-shot HTML cleanup. A capped Worker runs the job,
+// One process per warm imported style, one-shot HTML cleanup or attempt at a page's text. A capped Worker runs the job,
 // leaving this thread available to watch the parent and service both pipes.
 import { isAbsolute } from "node:path";
 import { Worker } from "node:worker_threads";
-import { INPUT_LIMIT, outputBody, readFrames, stripOutputBody, writeFrame } from "./helper-frames.mjs";
+import {
+  INPUT_LIMIT, outputBody, PAGE_OUTPUT_UNITS, pageOutputBody, pagePostBody, readFrames, stripOutputBody, writeFrame,
+} from "./helper-frames.mjs";
 import { validatePrepare, validateReceivedRender } from "./citation/sandbox-schema.mjs";
 
 const stop = () => process.exit(1);
@@ -21,7 +23,7 @@ checkParent();
 if (process.platform !== "win32") setInterval(checkParent, 1000);
 if (kind === "cite") {
   if (process.argv.length !== 6 || !isAbsolute(citeprocFrom)) stop();
-} else if (kind !== "strip" || process.argv.length !== 5) stop();
+} else if ((kind !== "strip" && kind !== "page") || process.argv.length !== 5) stop();
 if (!isAbsolute(workerPath)) stop();
 if (!Number.isFinite(heapMb) || heapMb < 16 || heapMb > Number.MAX_SAFE_INTEGER || String(heapMb) !== heap) stop();
 
@@ -34,6 +36,11 @@ let pending;
 let styleBytes = 0;
 let prepareBytes = 0;
 const prepared = new Set();
+// Page text only: the last request taken, and the post its caption belongs to.
+let pageStep;
+let postId;
+const PAGE_MIN_ARTICLE = 500; // PAGE_TEXT_MIN_ARTICLE_CHARS
+const pageModes = new Map([["article", "article"], ["whole", "whole"], ["social", "social-post"]]);
 
 // At most one answer and a following terminal event. An exit after a message
 // cannot erase the answer even if its last chunk is still waiting for drain.
@@ -54,13 +61,23 @@ const failed = () => end("end-host");
 
 function beginHeader() {
   // A request begun while busy cannot become valid by delaying its newline.
-  if (closing || workerError || busy || (kind === "strip" && id !== 0)) throw new Error();
+  if (closing || workerError || busy || (kind === "strip" && id !== 0) || pageModes.has(pageStep)) throw new Error();
+}
+
+// The page follows only its own worker's loaded report, or the post its caption belongs to.
+function pageAccept(op) {
+  if (pageStep === undefined) return op === "start";
+  if (pageStep === "start") return op === "post" || op === "article" || op === "whole";
+  return pageStep === "post" && op === "social";
 }
 
 function accept(next, op, n) {
   if (closing || workerError || busy || next !== id + 1) return false;
   if (kind === "strip") {
     if (op !== "clean" || next !== 1) return false;
+  } else if (kind === "page") {
+    if (!pageAccept(op)) return false;
+    pageStep = op;
   } else if (!worker) {
     if (op !== "style") return false;
     styleBytes = n;
@@ -99,6 +116,22 @@ function stripAnswer(message) {
   } else failed();
 }
 
+function pageAnswer(message, step) {
+  const count = Object.keys(message).length;
+  if (step === "start") {
+    if (message.loaded !== true || count !== 1) return failed();
+    return reply("loaded");
+  }
+  if (message.ok === false && count === 1) return reply("failed");
+  const { ok, text, method } = message;
+  const known = step === "social" ? method === "social-post"
+    : method === "whole-page" || (method === "readability" && step === "article");
+  if (ok !== true || count !== 3 || !known) return failed();
+  if (text !== null) return reply(method, pageOutputBody(text));
+  if (method === "readability") return failed();
+  reply(step === "social" ? "null-social" : "null-whole");
+}
+
 function answer(message) {
   if (closing) return;
   try {
@@ -106,6 +139,7 @@ function answer(message) {
     const { type, lang } = pending;
     pending = undefined;
     if (kind === "strip") return stripAnswer(message);
+    if (kind === "page") return pageAnswer(message, type);
     if (message.id !== id) return failed();
     const keys = Object.keys(message);
     if (message.op === "out" && type === "render" && keys.length === 3) {
@@ -123,10 +157,21 @@ function answer(message) {
 
 function request({ op, body }) {
   if (closing || workerError) return;
-  if (op === "style" || op === "clean") {
-    if (op === "clean") pending = { type: op };
+  if (op === "post") {
+    pagePostBody(body); // Throws unless it is a post's id.
+    postId = body;
+    return reply("ready");
+  }
+  if (pageModes.has(op)) {
+    pending = { type: op };
+    const page = { html: body, mode: pageModes.get(op), minChars: PAGE_MIN_ARTICLE, maxChars: PAGE_OUTPUT_UNITS };
+    return worker.postMessage(op === "social" ? { ...page, postId } : page);
+  }
+  if (op === "style" || op === "clean" || op === "start") {
+    if (op !== "style") pending = { type: op };
     worker = new Worker(workerPath, {
-      workerData: op === "clean" ? { html: body } : { styleXml: body, citeprocFrom },
+      // A page is never given before its worker has loaded.
+      workerData: op === "start" ? undefined : op === "clean" ? { html: body } : { styleXml: body, citeprocFrom },
       resourceLimits: {
         maxOldGenerationSizeMb: heapMb,
         maxYoungGenerationSizeMb: Math.min(32, Math.max(1, Math.floor(heapMb / 4))),
