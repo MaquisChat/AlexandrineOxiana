@@ -1,10 +1,11 @@
 /**
  * FR-966. A whole project exported in open formats has a "started" audit entry before its first readable copy is made and
  * a "finished" entry (`export.project`) in the write turn that gives the folder its name, both with one random id.
- * "Started" is never taken back, a folder that has its name is never removed, and no later opening adds anything.
+ * "Started" is never taken back, a folder that has its name is never removed, and no later opening adds anything. When
+ * only the "finished" entry fails, the export succeeds and the last of the notes it returns says so; no file holds it.
  */
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rename, symlink, utimes } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, stat, symlink, utimes } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuditEvent, Project } from "@ao/core";
@@ -14,7 +15,8 @@ import * as shred from "../fs/shred.js";
 import { markOffline } from "../library.js";
 import { LibraryClosedError, isLockedRefusal } from "../repo/errors.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
-import { ExportCancelledError, ExportDestinationError, ExportFailedError, exportProjectOpenFormats } from "./project-export.js";
+import { WITHHELD_NOTE } from "./bibliography.js";
+import { ExportCancelledError, ExportDestinationError, ExportFailedError, PROJECT_EXPORT_UNFINISHED_NOTE, exportProjectOpenFormats } from "./project-export.js";
 import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "./test-kit.js";
 
 /** Every folder asked for by its path, to see one that was made and removed again. */
@@ -67,6 +69,25 @@ async function projectWith(encrypted = false): Promise<{ p: Project; id: string 
   const file = await scratchFile(kit, "Quiet Lagoon.pdf", "%PDF-1.7\nledger\n%%EOF\n");
   const sf = await addSource(kit, p, { title: TITLE, files: [{ path: file, role: "original", handling: "copy" }] });
   return { p, id: sf.source.id };
+}
+
+/** A project that withholds one of its two sources from every export: its exports have a note, and so a notes.txt. */
+async function projectWithholding(): Promise<Project> {
+  const p = await makeProject(kit, DEID_GOV, false, NAME);
+  const file = await scratchFile(kit, "Quiet Lagoon.pdf", "%PDF-1.7\nledger\n%%EOF\n");
+  await addSource(kit, p, { title: TITLE, files: [{ path: file, role: "original", handling: "copy" }] });
+  await addSource(kit, p, { title: "Withheld title", identifiable: true });
+  return p;
+}
+
+/** Every file of an export by its place in it, with its bytes. */
+async function filesOf(root: string): Promise<Map<string, Buffer>> {
+  const out = new Map<string, Buffer>();
+  for (const rel of await walk(root)) {
+    const path = join(root, ...rel.split("/"));
+    if ((await stat(path)).isFile()) out.set(rel, await readFile(path));
+  }
+  return out;
 }
 
 /** Runs `step` around the copying of each original into the export. */
@@ -308,25 +329,69 @@ describe("FR-966: a project export that does not finish", () => {
     await unchangedByReopening(p);
   });
 
-  it("without its finished entry it is still an error, with the folder whole and the started entry alone", async () => {
-    const { p } = await projectWith(true);
-    onRename(async (go) => {
+  it.each([
+    { others: "no other note (an encrypted project)", withheld: 0 },
+    { others: "a note of its own before it", withheld: 1 },
+  ])("without its finished entry it is still exported, with $others: the folder whole, the started entry alone, the one sentence last in the notes and in no file", async ({ withheld }) => {
+    const p = withheld ? await projectWithholding() : (await projectWith(true)).p;
+    const own = withheld ? [WITHHELD_NOTE(1)] : [];
+    const spy = onRename(async (go) => {
       await go();
       seams.failAuditAppendFor = p.id;
     });
-    await expect(run(p)).rejects.toBeInstanceOf(ExportFailedError);
+    const r = await run(p);
     seams.failAuditAppendFor = undefined;
+    spy.mockRestore();
+    expect(PROJECT_EXPORT_UNFINISHED_NOTE).toBe("The project was exported, but the audit log shows only that the export was started.");
+    expect(r.notes).toEqual([...own, PROJECT_EXPORT_UNFINISHED_NOTE]);
+    expect(r).toMatchObject({ exported: 1, withheld, omittedFiles: 0 });
     await expectWhole();
+    const unfinished = await filesOf(r.path);
+    expect([...unfinished.keys()]).toEqual(expect.arrayContaining(["sources.bib", "sources.csl.json"]));
+    for (const [, bytes] of unfinished) expect(bytes.toString("utf8")).not.toContain("audit log");
     expect(await actions(p)).toEqual([STARTED]);
     await unchangedByReopening(p);
+
+    // A finished export of the same project: the same answer but for the sentence, and the same files, byte for byte.
+    // notes.txt is among them only when the export has a note of its own.
+    const again = await run(p);
+    expect(again.path).not.toBe(r.path);
+    expect(again).toEqual({ ...r, path: again.path, notes: own });
+    const finished = await filesOf(again.path);
+    expect(unfinished).toEqual(finished);
+    expect(unfinished.get("notes.txt")?.toString("utf8")).toBe(withheld ? `${WITHHELD_NOTE(1)}\n` : undefined);
+    expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
   });
 
-  it("a finished entry refused by a closed library is not said to be a cancelled export: the folder is there", async () => {
+  it("a finished entry refused as if by a closed library is not a cancelled export, which would say that none was made: it is exported, with the sentence", async () => {
     const { p } = await projectWith();
     onEntry(FINISHED, () => Promise.reject(new LibraryClosedError()));
-    await expect(run(p)).rejects.toBeInstanceOf(ExportFailedError);
+    const r = await run(p);
+    expect(r.notes).toEqual(["The project was exported, but the audit log shows only that the export was started."]);
     await expectWhole();
     expect(await actions(p)).toEqual([STARTED]);
+  });
+
+  it.each(["before", "while"])("the program dying %s the finished entry is written is no export that succeeded: the folder whole and the started entry alone", async (when) => {
+    const { p } = await projectWith();
+    if (when === "before") {
+      onEntry(FINISHED, async () => {
+        throw new SimulatedCrash("died before the finished entry");
+      });
+    } else {
+      onRename(async (go) => {
+        await go();
+        seams.crashAt = "torn-audit";
+      });
+    }
+    const dead = vi.spyOn(shred, "shredPath").mockRejectedValue(new SimulatedCrash("a dead program removes nothing"));
+    await expect(run(p)).rejects.toThrow();
+    dead.mockRestore();
+    vi.restoreAllMocks();
+    await expectWhole();
+    await kit.reopen();
+    expect(await actions(p)).toEqual([STARTED]);
+    await unchangedByReopening(p);
   });
 
   it("a destination that leads into the library by the time it is to be named is refused; nothing gets the final name", async () => {

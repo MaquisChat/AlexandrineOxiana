@@ -35,7 +35,9 @@
  * counts and one random `saveId`; never a path, a name, a title or a source's id. Without "started" nothing is copied.
  * "Started" alone means that the export was attempted and its files may or may not be there; it is never taken back. A
  * folder that has its final name is never removed: a close, or a library gone offline, refuses the turn before the
- * rename, and only the `.partial` folder goes.
+ * rename, and only the `.partial` folder goes. When only `export.project` cannot be written, the folder is whole and
+ * stays, and the export succeeds: the last of the notes it returns says so (PROJECT_EXPORT_UNFINISHED_NOTE). No exported
+ * file holds that note: notes.txt was written before the folder got its name.
  */
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
@@ -90,6 +92,9 @@ export class ExportDestinationError extends Error {
   }
 }
 
+/** FR-966 (the owner's words, word for word): the folder is whole, and only its "finished" audit entry could not be written. */
+export const PROJECT_EXPORT_UNFINISHED_NOTE = "The project was exported, but the audit log shows only that the export was started.";
+
 export interface ProjectExportResult {
   /** The export folder. */
   path: string;
@@ -97,6 +102,7 @@ export interface ProjectExportResult {
   withheld: number;
   /** Files left out (location rule, destroyed). */
   omittedFiles: number;
+  /** What the person is told about this export: also in notes.txt, except PROJECT_EXPORT_UNFINISHED_NOTE. */
   notes: string[];
 }
 
@@ -746,8 +752,9 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     await shredPath(workDir).catch(() => {});
     activeTemp.delete(work);
   }
-  // Only the "finished" entry failed: the folder stays and the caller gets an error. Never the sentence of a cancelled
-  // export, which says that no export was made: the folder is there.
-  if (!published.finished) throw published.error instanceof LibraryClosedError ? new ExportFailedError() : published.error;
-  return { path: finalRoot, exported: allowed.length, withheld, omittedFiles, notes };
+  // Only the "finished" entry failed: the folder is whole and stays, so the export succeeded, and the last note says what
+  // the log lacks. Whatever that failure was, it is never answered as a failed or a cancelled export: those sentences say
+  // that the export could not be completed, or that none was made. The note goes to the caller only: notes.txt was
+  // written before the folder got its name.
+  return { path: finalRoot, exported: allowed.length, withheld, omittedFiles, notes: published.finished ? notes : [...notes, PROJECT_EXPORT_UNFINISHED_NOTE] };
 }

@@ -330,7 +330,7 @@ export {
   setBackupSettings,
 } from "./export/backup.js";
 export type { BackupEntry, BackupFailure, BackupOptions, BackupResult, RestoreOptions, RestoreResult } from "./export/backup.js";
-export { ExportCancelledError, ExportDestinationError, ExportFailedError, escapeMarkdown, exportProjectOpenFormats } from "./export/project-export.js";
+export { ExportCancelledError, ExportDestinationError, ExportFailedError, PROJECT_EXPORT_UNFINISHED_NOTE, escapeMarkdown, exportProjectOpenFormats } from "./export/project-export.js";
 export type { ProjectExportResult } from "./export/project-export.js";
 export { DESTROY_PLAN_RETRIES, DESTRUCTION_NOTICE, backupsAwaitingRemoval, destroyRaw, listDestructions, oldCopiesAwaitingDeletion, oldCopiesBehindWarning, readDestruction, resumeDestruction, retentionDue } from "./retention.js";
 export type { BackupsStepStatus, DestroyOptions, DestroyResult, DestructionAmendment, DestructionRecord, DueItem, PendingRemoval } from "./retention.js";
