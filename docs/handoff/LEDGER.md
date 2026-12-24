@@ -6141,6 +6141,8 @@ Next ruling R1160. Next list number FR-984.
 
 **Failed only for tools this machine does not have.** 123 WebKit tests could not start, each with "Executable doesn't exist". All 144 Chromium tests that ran passed. Python: 626 passed, one failed with `TOOL_NOT_INSTALLED`, and six could not be set up without the speech model. The join had the same failures. GitHub [#629](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51560336816) runs WebKit and was still in progress at 11:07 UTC.
 
+**Update, 11:22 UTC: #629 passed.** The same 17,194 unit tests, 260 app browser tests (all 123 WebKit tests among them, 14 skipped), 9 extension tests and all 636 Python tests. Neither FR-904 nor FR-981 showed. The desktop job passed too.
+
 **Next.** The "started" and "finished" entries of FR-966 for reference files and whole projects are being built on `wip/fr966-other-exports`, from `6b879e28`, without new words (R1159).
 
 Next ruling R1161. Next list number FR-984.
