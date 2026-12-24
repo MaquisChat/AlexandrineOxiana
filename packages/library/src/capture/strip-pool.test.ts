@@ -636,6 +636,30 @@ it("gives a page 20 s when the pool is given no time, and otherwise exactly the 
   await timesOutAfter(given, 20_000);
 });
 
+it("gives a page that waited the time in force when it starts, not the time in force when it was sent (FR-985)", async () => {
+  const limits = { timeoutMs: 10_000 };
+  pool = new StripPool(limits);
+  const calls = [run("a"), run("b"), run("c")];
+  limits.timeoutMs = 40_000; // While the third page waits for a place.
+  for (const i of [0, 1]) {
+    children[i]!.answer();
+    children[i]!.exit();
+    await calls[i];
+  }
+  await tick();
+  expect(children).toHaveLength(3);
+  const child = children[2]!;
+  vi.advanceTimersByTime(39_999);
+  expect(child.allowed()).toBe(true);
+  expect(child.kill).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(child.allowed()).toBe(false);
+  expect(child.kill).toHaveBeenCalledOnce();
+  await expect(calls[2]).rejects.toMatchObject({ reason: "timeout" });
+  child.exit();
+  await tick();
+});
+
 it("times out blocked sends, retaining charges and capacity until exit, and excludes queue wait", async () => {
   const first = run("a");
   const second = run("b");
@@ -658,7 +682,13 @@ it("times out blocked sends, retaining charges and capacity until exit, and excl
   children[2]!.answer();
   children[2]!.exit();
   await third;
-  vi.advanceTimersByTime(600_000 - 19_999);
+  // The refusal lasts ten minutes from the time-out and no less: one millisecond before their end the page is still
+  // refused, without a process.
+  vi.advanceTimersByTime(600_000 - 19_999 - 1);
+  const early = run("a");
+  expect(children).toHaveLength(3);
+  await expect(early).rejects.toMatchObject({ reason: "recent" });
+  vi.advanceTimersByTime(1);
   const retry = run("a");
   children[3]!.answer();
   children[3]!.exit();
