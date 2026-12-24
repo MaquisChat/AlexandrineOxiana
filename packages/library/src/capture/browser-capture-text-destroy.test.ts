@@ -145,7 +145,7 @@ describe("FR-832 for a saved page's text: a text stored between the destruction'
     held = await holdPageTextWorkers();
     const p = await makeProject(kit, GOV);
     const r = await captureBrowserPage(kit.repo, p.id, input(page("Plainword", W)));
-    await held.beating(`${W}:article`);
+    await held.given(`${W}:article`);
     const html = await htmlOf(p, r.sourceId);
     expect(await pageTexts(p, r.sourceId)).toEqual([]);
     let late: Asset | undefined;
@@ -178,7 +178,7 @@ describe("FR-832 for a saved page's text: a text stored between the destruction'
     held = await holdPageTextWorkers();
     const p = await makeProject(kit, GOV);
     const r = await captureBrowserPage(kit.repo, p.id, input(page("Plainword", W)));
-    await held.beating(`${W}:article`);
+    await held.given(`${W}:article`);
     const html = await htmlOf(p, r.sourceId);
     const res = await destroyRaw(kit.repo, p.id, [html.id], "tester", { includeDerived: true });
     expect(await certIds(p, res.certificatePath)).toEqual([html.id]);

@@ -1,9 +1,12 @@
-import { readFile } from "node:fs/promises";
-import { afterEach, describe, expect, it } from "vitest";
-import { sourceResolver, useResolverForTests } from "../resources.js";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
+import { useResolverForTests } from "../resources.js";
 import { stripHtmlSnapshot } from "./browser-capture.js";
 import { stripHtml } from "./html-strip.mjs";
 import { socialPostText } from "./page-text-dom.mjs";
+import { usePageTextWorkerForTests } from "./page-text-testing.js";
 import { PAGE_TEXT_TIMEOUT_MS, pageTextStats, pageTextTuning, socialPostTextOf } from "./page-text.js";
 
 const id = "Ab_9-z";
@@ -16,7 +19,8 @@ const list = `<ul class="_a9z6">${caption}<li>reply</li></ul>`;
 const article = `<article>${list}${stamp}</article>`;
 const page = `<head>${canonical}</head><body><main>${article}</main></body>`;
 
-afterEach(() => {
+afterEach(async () => {
+  await until(() => pageTextStats().occupied === 0); // a place outlives its job until its process has ended
   useResolverForTests(undefined);
   pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
 });
@@ -56,33 +60,36 @@ describe("socialPostTextOf", () => {
     expect(await socialPostTextOf(page, id, new AbortController().signal)).toBeUndefined();
     const s = pageTextStats();
     expect(s.started).toBe(before + 1);
-    // A worker still loading at its time-out keeps the job's slot until it has ended (FR-928, R1101).
-    expect(s.active).toBe(s.held);
-    await until(() => pageTextStats().active === 0);
+    // The job has ended, and keeps its place until its process has (FR-928).
+    expect(s.active).toBe(0);
+    await until(() => pageTextStats().occupied === 0);
     expect(pageTextStats().started).toBe(before + 1);
   });
 
   it.each(["throw new Error('failed')", "parentPort.postMessage({ok:true,method:'whole-page',text:'reply'})"])(
     "rejects a broken worker without a second run (%s)", async (body) => {
       const code = `import { parentPort } from 'node:worker_threads'; parentPort.once('message', () => { ${body} }); parentPort.postMessage({ loaded: true });`;
-      useResolverForTests({ ...sourceResolver(), pageTextWorkerUrl: () => new URL("data:text/javascript," + encodeURIComponent(code)) });
+      const dir = await mkdtemp(join(tmpdir(), "ao-social-text-seam-"));
+      onTestFinished(() => rm(dir, { recursive: true, force: true }));
+      await writeFile(join(dir, "worker.mjs"), code);
+      usePageTextWorkerForTests(join(dir, "worker.mjs"));
       const before = pageTextStats().started;
       expect(await socialPostTextOf(page, id, new AbortController().signal)).toBeUndefined();
       expect(pageTextStats().started - before).toBe(1);
     },
   );
 
-  it("aborts running and waiting jobs together and releases their slots once their workers, still loading, have ended", async () => {
+  it("aborts running and waiting jobs together and frees their places once their processes, still loading, have ended", async () => {
     const stop = new AbortController();
     const jobs = Array.from({ length: 3 }, () => socialPostTextOf(page, id, stop.signal));
     await Promise.resolve();
     expect(pageTextStats()).toMatchObject({ active: 2, queued: 1 });
     stop.abort();
     expect(await Promise.all(jobs)).toEqual([undefined, undefined, undefined]);
-    // The two workers had only just started: each keeps its slot until it has reported loaded and ended (FR-928, R1101).
-    expect(pageTextStats()).toMatchObject({ active: 2, queued: 0, held: 2 });
-    await until(() => pageTextStats().active === 0);
-    expect(pageTextStats()).toMatchObject({ queued: 0, held: 0 });
+    // Each process keeps its place until it has ended (FR-928).
+    expect(pageTextStats()).toMatchObject({ active: 0, occupied: 2, queued: 0 });
+    await until(() => pageTextStats().occupied === 0);
+    expect(pageTextStats()).toMatchObject({ active: 0, alive: 0, queued: 0 });
   });
 });
 

@@ -2,6 +2,7 @@ import { link, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Project, SourceFile, SourceType } from "@ao/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
 import { DEID_GOV, PASS, auditEvents, makeKit, makeProject, plainOf, scratchFile, walk, type Kit } from "../export/test-kit.js";
 import { sourceTest } from "../fs/source-stop.js";
 import { createIndexSink, IndexHandle, search } from "../index/index.js";
@@ -15,7 +16,7 @@ import { confirmField } from "../source-actions.js";
 import { WorkerClient } from "../worker-client.js";
 import { addPageText, pagesWithoutText } from "../index.js";
 import { captureBrowserPage, startCaptureText, stripHtmlSnapshot } from "./browser-capture.js";
-import { disposePageText, pageTextIdle, pageTextJob, pageTextStats } from "./page-text.js";
+import { disposePageText, PAGE_TEXT_MAX_CHARS, pageTextIdle, pageTextJob, pageTextStats } from "./page-text.js";
 import { holdPageTextWorkers, type HeldPageTextWorker } from "./page-text-testing.js";
 
 const GOV = DEID_GOV.replace("downloader]", "downloader, browser_capture, page_fetch]");
@@ -35,6 +36,7 @@ afterEach(async () => {
   await held?.release();
   await kit.lib.close();
   await pageTextIdle(kit.repo);
+  await vi.waitFor(() => expect(pageTextStats().occupied).toBe(0)); // a place outlives its job until its process has ended
   await held?.dispose();
   held = undefined;
   handle?.close();
@@ -195,7 +197,7 @@ for (const action of ["lock", "close", "move", "edit", "destroy", "delete"] as c
     const id = sf.source.id;
     held = await holdPageTextWorkers();
     const job = addPageText(kit.repo, p.id, id).catch((e: unknown) => e);
-    await held.beating("older:article");
+    await held.given("older:article");
     if (action === "lock") {
       await kit.repo.lockProject(p.id);
       await expect(pagesWithoutText(kit.repo, p.id)).rejects.toBeInstanceOf(ProjectLockedError);
@@ -222,6 +224,53 @@ for (const action of ["lock", "close", "move", "edit", "destroy", "delete"] as c
     if (action === "lock") expect(await pagesWithoutText(kit.repo, p.id)).toEqual([id]);
   });
 }
+
+it("FR-928: a press counts its page once while the text is made, and the text until it is stored", async () => {
+  const p = await makeProject(kit, GOV);
+  const sf = await saved(p);
+  held = await holdPageTextWorkers();
+  const job = addPageText(kit.repo, p.id, sf.source.id);
+  await held.given("older:article");
+  const place = 1024 * 1024 + 4 * PAGE_TEXT_MAX_CHARS;
+  expect(helperUsage()).toBe(place + 2 * HTML.length);
+  let storing: number | undefined;
+  pauseBetweenSourceFilesForTests(async () => {
+    await vi.waitFor(() => expect(pageTextStats().occupied).toBe(0));
+    storing = helperUsage();
+  });
+  await held.release();
+  expect(await job).toBe("added");
+  expect(storing).toBe(2 * `Heldtextqh older ${"pad ".repeat(150)}`.length);
+  expect(helperUsage()).toBe(0);
+});
+
+it.each(["press", "capture", "stopped press"])("FR-928: a page waits for shared helper memory and is never refused for it: %s", async (how) => {
+  const p = await makeProject(kit, GOV);
+  const sf = await saved(p);
+  const other = new HelperBudget();
+  const { started } = pageTextStats();
+  other.charge(380 * 1024 * 1024);
+  try {
+    const stop = new AbortController();
+    const job = how === "capture"
+      ? startCaptureText(kit.repo, p.id, sf.source.id, HTML, kit.repo.lockStopOf(p.id), { created: sf })
+      : addPageText(kit.repo, p.id, sf.source.id, stop.signal).catch((e: unknown) => e);
+    await vi.waitFor(() => expect(pageTextStats()).toMatchObject({ active: 0, queued: 1, started }));
+    if (how === "stopped press") {
+      stop.abort();
+      expect(await job).toBe(stop.signal.reason);
+      expect(pageTextStats()).toMatchObject({ queued: 0, started });
+      return;
+    }
+    other.release();
+    const made = await job;
+    if (how === "press") expect(made).toBe("added");
+    expect(await derives(p)).toHaveLength(1);
+  } finally {
+    other.release();
+  }
+  await vi.waitFor(() => expect(helperUsage()).toBe(0));
+});
 
 it("a lock interrupts an outstanding read before any worker runs, even with immediate unlock", async () => {
   const p = await makeProject(kit, GOV, true);

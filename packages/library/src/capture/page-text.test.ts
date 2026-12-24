@@ -1,29 +1,30 @@
 /**
  * Stage 2, Task 2: a saved page's text, made without running the page. Readability's article (jsdom, no script, no
- * fetch, a silent console) in a worker that gets and gives text by message only; else the whole page's text, by the ONE
- * markupToText, in the same worker run. The worker pool has the page cleaner's limits (R104 I2, R107): 2 at once, 8
- * waiting, a time budget, a heap cap. Ruling R847 (2): nothing of the page is parsed or decoded on the main thread; one
- * job is at most two worker runs — when the first runs out of time or memory or fails, a second makes ONLY the whole
- * page's text under its own budget; when that fails too, or the queue is full, the page gets no text now. Ruling R847 (4):
- * a time-out, or the job's stop, really ends its worker.
+ * fetch, a silent console) in a process of its own (FR-928); else the whole page's text, by the ONE markupToText, in the
+ * same run. The pool has the page cleaner's limits (R104 I2, R107): 2 at once, 8 waiting, a time budget, a heap cap.
+ * Ruling R847 (2): nothing of the page is parsed or decoded on the main thread; one job is at most two runs — when the
+ * first runs out of time or memory or fails, a second makes ONLY the whole page's text under its own budget; when that
+ * fails too, or the queue is full, the page gets no text now. Ruling R847 (4): a time-out, or the job's stop, really ends
+ * its process.
  */
 import { spawn } from "node:child_process";
 import { createServer, type Server } from "node:http";
+import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
-import { BroadcastChannel, Worker } from "node:worker_threads";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Asset, SourceFile } from "@ao/core";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { helperSeams } from "../helper-process.js";
 import { sourceResolver, useResolverForTests } from "../resources.js";
 import { stripHtmlSnapshot } from "./browser-capture.js";
 import { articleText } from "./page-text-dom.mjs";
-import { holdPageTextWorkers } from "./page-text-testing.js";
+import { holdPageTextWorkers, usePageTextWorkerForTests, watchPageText } from "./page-text-testing.js";
 import {
+  PAGE_TEXT_HEAP_MB,
   PAGE_TEXT_KIND,
-  PAGE_TEXT_LOAD_HOLD_MS,
   PAGE_TEXT_MAX_CHARS,
   PAGE_TEXT_MAX_HTML_CHARS,
   PAGE_TEXT_MAX_WAITING,
@@ -67,11 +68,11 @@ const MARKUP_URL = new URL("../extract/markup-text.mjs", import.meta.url).href;
 /** jsdom's resource loader (the package ships no types; the library declares none for it). */
 const { ResourceLoader } = createRequire(import.meta.url)("jsdom") as { ResourceLoader: { prototype: { fetch: (...a: unknown[]) => unknown } } };
 
-afterEach(() => {
+afterEach(async () => {
+  await idlePool(); // a place outlives its job until its process has ended
   useResolverForTests(undefined);
   pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
   pageTextTuning.wholeTimeoutMs = PAGE_TEXT_WHOLE_TIMEOUT_MS;
-  pageTextTuning.loadHoldMs = PAGE_TEXT_LOAD_HOLD_MS;
   vi.restoreAllMocks();
   // Ruling R847 (2): the main thread never parsed or decoded a page (counted per test).
   const calls = mainThread.markupToText;
@@ -81,42 +82,15 @@ afterEach(() => {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/**
- * Ruling R847 (4): heartbeats from seam workers (a BroadcastChannel; each beat carries the page's tag, `Tag<word>`).
- * `quietAfter()` waits a moment for beats already sent, then counts the beats of a further window: a worker that still
- * runs beats about 40 times in it.
- */
-function heartbeats() {
-  const name = `ao-page-text-beat-${Math.random().toString(36).slice(2)}`;
-  const chan = new BroadcastChannel(name);
-  const counts = new Map<string, number>();
-  const firsts = new Map<string, () => void>();
-  chan.onmessage = (e: unknown) => {
-    const tag = String((e as { data: unknown }).data);
-    counts.set(tag, (counts.get(tag) ?? 0) + 1);
-    firsts.get(tag)?.();
-  };
-  onTestFinished(() => chan.close());
-  const total = () => [...counts.values()].reduce((a, b) => a + b, 0);
-  return {
-    name,
-    count: (tag: string) => counts.get(tag) ?? 0,
-    /** Resolves at the tag's first beat. */
-    beating: (tag: string) => (counts.get(tag) ? Promise.resolve() : new Promise<void>((r) => firsts.set(tag, r))),
-    /** Beats of `tag` (or of all) in a 400 ms window after a 200 ms grace. */
-    async quietAfter(tag?: string): Promise<number> {
-      await sleep(200);
-      const c0 = tag ? (counts.get(tag) ?? 0) : total();
-      await sleep(400);
-      return (tag ? (counts.get(tag) ?? 0) : total()) - c0;
-    },
-  };
+/** What page text processes are sent and which still live (page-text-testing.ts), until the test's end. */
+function watched() {
+  const watch = watchPageText();
+  onTestFinished(() => watch.stop());
+  return watch;
 }
 
-/** A seam worker body that beats every 10 ms on `chan` with the page's tag and never answers, in both runs. */
-const beatingWorker = (chan: string) => `import { BroadcastChannel } from "node:worker_threads";
-const beats = new BroadcastChannel(${JSON.stringify(chan)});
-parentPort.once("message", (m) => { const tag = /Tag(\\w+)/.exec(String(m.html))?.[1] ?? "none"; setInterval(() => beats.postMessage(tag + ":" + m.mode), 10); });`;
+/** A seam worker body that never answers, in both runs. */
+const SILENT = `parentPort.once("message", () => setInterval(() => {}, 1_000));`;
 
 const para = (word: string, n = 40) => `<p>${`${word} sits among ordinary words of a long paragraph, `.repeat(n)}</p>`;
 const ARTICLE_PAGE =
@@ -135,9 +109,8 @@ async function seamFile(source: string): Promise<URL> {
   onTestFinished(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, "worker.mjs");
   await writeFile(file, source);
-  const url = pathToFileURL(file);
-  useResolverForTests({ ...sourceResolver(), pageTextWorkerUrl: () => url });
-  return url;
+  usePageTextWorkerForTests(file);
+  return pathToFileURL(file);
 }
 
 /** A seam worker: `body` after the import of parentPort; then it reports loaded, as the real worker does (FR-928, R1101). */
@@ -182,6 +155,8 @@ describe("the constants are the plan's", () => {
     // Ruling R847 (2): the second run's own budget.
     expect(PAGE_TEXT_WHOLE_TIMEOUT_MS).toBe(10_000);
     expect(pageTextTuning.wholeTimeoutMs).toBe(10_000);
+    // R1113: each process's own heap cap.
+    expect([PAGE_TEXT_HEAP_MB, pageTextTuning.heapMb]).toEqual([512, 512]);
   });
 });
 
@@ -199,7 +174,7 @@ describe("pageTextOf", () => {
     expect(r!.text.split("\n").some((l) => l.startsWith("Thirdparaqx"))).toBe(true);
   });
 
-  it("a page with no article (a list of links) gives the whole page's text, made by markupToText in the same worker run", async () => {
+  it("a page with no article (a list of links) gives the whole page's text, made by markupToText in the same run", async () => {
     const before = pageTextStats().started;
     const r = await pageTextOf(LINKS_PAGE);
     expect(r).toEqual({ text: wholeOf(LINKS_PAGE), method: "whole-page" });
@@ -309,7 +284,7 @@ describe("pageTextOf", () => {
     expect(code(dom).match(/new JSDOM\([^\n]*/g)).toEqual(['new JSDOM(html, { url: "about:blank", virtualConsole: new VirtualConsole() });']);
   });
 
-  it("whatever a worker writes to its console reaches no output of the process", async () => {
+  it("whatever a worker writes to its console reaches no output of the service", async () => {
     await seamWorker(`console.log("Workerlogqw"); console.error("Workererrqw"); process.stdout.write("Workerstdoutqw");
 parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "Seamtextqw ".repeat(80), method: "readability" }));`);
     const { result, out } = await processOutput(() => pageTextOf("<p>x</p>"));
@@ -403,22 +378,21 @@ parentPort.once("message", (m) => {
     });
   });
 
-  describe("Ruling R847 (4): a time-out, or the job's stop, really ends the worker", () => {
-    it("after the time-outs of both runs the worker's heartbeats stop", async () => {
-      const beats = heartbeats();
-      await seamWorker(beatingWorker(beats.name));
-      pageTextTuning.timeoutMs = 300;
-      pageTextTuning.wholeTimeoutMs = 300;
-      const job = pageTextOf("<p>Tagtimeoutqt</p>");
-      await beats.beating("timeoutqt:article");
-      expect(await job).toBeUndefined();
-      expect(beats.count("timeoutqt:whole")).toBeGreaterThan(0); // the second run started, and beat too
-      expect(await beats.quietAfter()).toBeLessThanOrEqual(1);
+  describe("Ruling R847 (4): a time-out, or the job's stop, really ends the process", () => {
+    it("after the time-outs of both runs neither process lives", async () => {
+      const watch = watched();
+      await seamWorker(SILENT);
+      pageTextTuning.timeoutMs = 2_000;
+      pageTextTuning.wholeTimeoutMs = 2_000;
+      expect(await pageTextOf("<p>Tagtimeoutqt</p>")).toBeUndefined();
+      // The second run started, and was given the page too.
+      expect((await watch.loading(2)).map((p) => p.sent)).toEqual([["start", "timeoutqt:article"], ["start", "timeoutqt:whole"]]);
+      await watch.ended();
     }, 30_000);
 
-    it("a running worker is ended at its job's stop, not at its budget; a waiting job leaves the queue at once", async () => {
-      const beats = heartbeats();
-      await seamWorker(beatingWorker(beats.name));
+    it("a running process is ended at its job's stop, not at its budget; a waiting job leaves the queue at once", async () => {
+      const watch = watched();
+      await seamWorker(SILENT);
       pageTextTuning.timeoutMs = 60_000;
       const stopA = new AbortController();
       const stopB = new AbortController();
@@ -426,7 +400,7 @@ parentPort.once("message", (m) => {
       onTestFinished(() => others.abort());
       const a = pageTextOf("<p>Tagrunqa</p>", stopA.signal);
       const o = pageTextOf("<p>Tagotherqo</p>", others.signal);
-      await Promise.all([beats.beating("runqa:article"), beats.beating("otherqo:article")]);
+      await Promise.all([watch.given("runqa:article"), watch.given("otherqo:article")]);
       const b = pageTextOf("<p>Tagwaitqb</p>", stopB.signal);
       expect(pageTextStats()).toMatchObject({ active: 2, queued: 1 });
       const t = Date.now();
@@ -437,52 +411,53 @@ parentPort.once("message", (m) => {
       expect(await a).toBeUndefined();
       expect(await b).toBeUndefined();
       expect(Date.now() - t).toBeLessThan(5_000);
-      expect(await beats.quietAfter("runqa:article")).toBeLessThanOrEqual(1);
-      expect(beats.count("waitqb:article")).toBe(0); // the waiting page never reached a worker
-      expect(beats.count("runqa:whole")).toBe(0); // a stopped job has no second run
-      expect(await beats.quietAfter("otherqo:article")).toBeGreaterThan(10); // the other job goes on
+      await watch.ended("runqa:article");
+      await until(() => pageTextStats().occupied === 1);
+      expect(watch.count("waitqb:article")).toBe(0); // the waiting page never reached a process
+      expect(watch.count("runqa:whole")).toBe(0); // a stopped job has no second run
+      expect(watch.living()).toHaveLength(1); // the other job goes on
+      expect(watch.living("otherqo:article")).toHaveLength(1);
       others.abort();
       expect(await o).toBeUndefined();
     }, 30_000);
 
     it("a job whose stop is already given starts nothing", async () => {
-      const beats = heartbeats();
-      await seamWorker(beatingWorker(beats.name));
+      await seamWorker(SILENT);
       const before = pageTextStats().started;
       expect(await pageTextOf("<p>Tagdeadqd</p>", AbortSignal.abort())).toBeUndefined();
       expect(pageTextStats().started).toBe(before);
     });
 
-    it("a stop that lands after the job's turn is granted but before its worker starts: no worker starts, the job ends at once", async () => {
-      const beats = heartbeats();
-      await seamWorker(beatingWorker(beats.name));
+    it("a stop in the same turn as the job's start: the job ends at once, its process ends, the page is never sent", async () => {
+      await idlePool();
+      const watch = watched();
+      await seamWorker(SILENT);
       expect(pageTextTuning.timeoutMs).toBe(PAGE_TEXT_TIMEOUT_MS); // the 15 s budget the job must not wait for
       const stop = new AbortController();
       const before = pageTextStats().started;
       const t = Date.now();
       const job = pageTextOf("<p>Taggapqg</p>", stop.signal);
-      // pageTextOf took its turn synchronously (a free slot, none waiting) and awaits it: its worker is not started yet.
-      expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, started: before });
-      stop.abort(); // in the gap between the turn and the worker's start
+      expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, started: before + 1 });
+      stop.abort();
+      expect(pageTextStats()).toMatchObject({ active: 0, occupied: 1 });
       expect(await job).toBeUndefined();
       expect(Date.now() - t).toBeLessThan(5_000);
-      expect(pageTextStats().started).toBe(before);
-      expect(await beats.quietAfter()).toBe(0);
-      expect(beats.count("gapqg:article")).toBe(0);
-      expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
+      await idlePool();
+      expect(pageTextStats().started).toBe(before + 1);
+      expect(watch.count()).toBe(0);
     }, 60_000);
   });
 
-  it("each worker's heap is capped at 256 MB", async () => {
+  it("each worker's heap is capped at 512 MB", async () => {
     await seamWorker(`import { getHeapStatistics } from "node:v8";
 parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "heap " + Math.round(getHeapStatistics().heap_size_limit / 2 ** 20) + " " + "pad ".repeat(200), method: "readability" }));`);
     const r = await pageTextOf("<p>x</p>");
     const mb = Number(/^heap (\d+)/.exec(r!.text)?.[1]);
-    expect(mb).toBeGreaterThanOrEqual(256);
-    expect(mb).toBeLessThan(400);
+    expect(mb).toBeGreaterThanOrEqual(512);
+    expect(mb).toBeLessThan(700);
   });
 
-  it("at most 2 workers at once and 8 waiting; beyond that the page gets no text now (Ruling R847 (2): nothing on the main thread)", async () => {
+  it("at most 2 processes at once and 8 waiting; beyond that the page gets no text now (Ruling R847 (2): nothing on the main thread)", async () => {
     await seamWorker(`parentPort.once("message", () => setTimeout(() => parentPort.postMessage({ ok: true, text: "Slowtextqp ".repeat(80), method: "readability" }), 400));`);
     const before = pageTextStats();
     const jobs = Array.from({ length: 12 }, () => pageTextOf("<p>Wholeqp</p>"));
@@ -494,6 +469,7 @@ parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "heap 
     expect(all.filter((r) => r?.method === "readability")).toHaveLength(10);
     expect(all.filter((r) => r === undefined)).toHaveLength(2);
     expect([after.active, after.queued]).toEqual([0, 0]);
+    await idlePool();
   }, 60_000);
 
   it("text longer than 1,000,000 characters is cut there", async () => {
@@ -583,19 +559,18 @@ describe("pageTextNeeded for captured web pages", () => {
 });
 
 // ------------------------------------------------------------------------------------------
-// FR-928 (R1101, step 1): a page-text worker can never end the library service. Guard A: a page whose (stripped) HTML is
-// longer than PAGE_TEXT_MAX_HTML_CHARS never reaches a worker — Node gives a worker at its heap cap about 16 MB more
-// while it stops it, and one larger allocation there ends the whole process (CI #534, #542). Guard B: a stop asked while
-// a worker still loads its modules is held until the worker reports that it has loaded — terminate() during the
-// instantiation of ES modules loaded with require() ends the whole process ("IsGraphAsync", CI #547).
+// FR-928 (R1101, R1113): nothing a page does, and no stop at any moment, can end the library service: its text is made in
+// a process of its own. Guard A still stands: a page whose (stripped) HTML is longer than PAGE_TEXT_MAX_HTML_CHARS never
+// reaches a process.
 
 /** PAGE_TEXT_MAX_HTML_CHARS as measured (page-text.ts); the inputs below are built from it. */
 const HTML_LIMIT = 3 * 1024 * 1024;
 
-/** NODE_OPTIONS without its process-wide heap setting, which would override the worker caps under test; every other option kept. */
+/** NODE_OPTIONS without its process-wide heap setting, so that each child's is the one under test; every other option kept. */
 const withoutHeapSetting = (o: string | undefined) => (o ?? "").replace(/(^|\s)--max[-_]old[-_]space[-_]size(=|\s+)\S+/g, "").trim();
 const PAGE_TEXT_TS = new URL("./page-text.ts", import.meta.url).href;
-const RESOURCES_TS = new URL("../resources.ts", import.meta.url).href;
+const HELPER_TS = new URL("../helper-process.ts", import.meta.url).href;
+const TESTING_TS = new URL("./page-text-testing.ts", import.meta.url).href;
 /** tsx's API (its "./esm/api" export), which registers tsx for the thread that calls it only. */
 const TSX_API = pathToFileURL(join(dirname(createRequire(import.meta.url).resolve("tsx/package.json")), "dist", "esm", "api", "index.mjs")).href;
 
@@ -610,10 +585,8 @@ interface ChildRun<T> {
 
 /**
  * Runs `source` (an ES module) in a child process: with `--max-old-space-size=<heapMb>`, as the desktop shell starts the
- * service (src-tauri/src/service.rs), or with no heap setting at all (each worker then has its own cap). A fatal error of
- * V8 then fails the test instead of ending the test runner. tsx loads the child's TypeScript on its main thread only: a
- * worker inherits `--import tsx`, and tsx would then load the worker's require() of ES modules as CommonJS, which is not
- * what the service's workers do (nor vitest's).
+ * service (src-tauri/src/service.rs), or with no heap setting at all. An end of that service then fails the test instead
+ * of ending the test runner.
  */
 async function inChild<T>(source: string, heapMb?: number): Promise<ChildRun<T>> {
   const dir = await mkdtemp(join(tmpdir(), "ao-page-text-child-"));
@@ -646,12 +619,12 @@ async function storedNbspPage(n: number): Promise<string> {
   return one.replace("&nbsp;", "&nbsp;".repeat(n));
 }
 
-describe("FR-928 (R1101) Guard A: a page longer than PAGE_TEXT_MAX_HTML_CHARS never reaches a worker", () => {
+describe("FR-928 (R1101) Guard A: a page longer than PAGE_TEXT_MAX_HTML_CHARS never reaches a process", () => {
   it("the limit is the measured one", () => {
     expect(PAGE_TEXT_MAX_HTML_CHARS).toBe(HTML_LIMIT);
   });
 
-  it("one character over the limit: no worker starts, and the page gets no text now, as when both runs run out of memory (R847 (2)); a page at the limit reaches its worker as before", async () => {
+  it("one character over the limit: no process starts, and the page gets no text now, as when both runs run out of memory (R847 (2)); a page at the limit reaches its worker as before", async () => {
     await seamWorker(`parentPort.once("message", (m) => parentPort.postMessage({ ok: true, text: "Seamlengthqa " + String(m.html).length + " " + "pad ".repeat(150), method: "readability" }));`);
     const at = `<p>${"x".repeat(HTML_LIMIT - 7)}</p>`;
     const over = `<p>${"x".repeat(HTML_LIMIT - 6)}</p>`;
@@ -666,9 +639,9 @@ describe("FR-928 (R1101) Guard A: a page longer than PAGE_TEXT_MAX_HTML_CHARS ne
     expect(pageTextStats().started).toBe(before + 1);
   }, 60_000);
 
-  it("the 5 MB page of U+00A0 of CI #534 and #542, as stored (each U+00A0 written as \"&nbsp;\": six times its raw length), is far over the limit: no worker starts", async () => {
-    const beats = heartbeats();
-    await seamWorker(beatingWorker(beats.name));
+  it("the 5 MB page of U+00A0 of CI #534 and #542, as stored (each U+00A0 written as \"&nbsp;\": six times its raw length), is far over the limit: no process starts", async () => {
+    const watch = watched();
+    await seamWorker(SILENT);
     pageTextTuning.timeoutMs = 300;
     pageTextTuning.wholeTimeoutMs = 300;
     const raw = 5 * 1024 * 1024 - 100; // the page of browser-capture-text.test.ts
@@ -678,11 +651,12 @@ describe("FR-928 (R1101) Guard A: a page longer than PAGE_TEXT_MAX_HTML_CHARS ne
     const before = pageTextStats().started;
     expect(await pageTextOf(page)).toBeUndefined();
     expect(pageTextStats().started).toBe(before);
-    expect(await beats.quietAfter()).toBe(0);
+    expect(watch.count()).toBe(0);
   }, 60_000);
 
   it.each([
-    ["its own 256 MB cap (no process-wide heap setting)", undefined],
+    ["no heap setting of the service's own", undefined],
+    ["a service with half the app's setting", 256],
     ["the app's 512 MB setting", 512],
   ] as const)("a page of U+00A0 just under the limit, through the real worker under %s: neither run runs out of memory, the page's text comes back, the process goes on", async (_name, heapMb) => {
     const base = (await storedNbspPage(0)).length;
@@ -722,37 +696,36 @@ console.log("AO_CHILD " + JSON.stringify({ article, afterArticle, whole, started
   }, 240_000);
 });
 
-describe("FR-928 (R1101): R847 (2) kept under the app's own heap setting (the service's 512 MB ceiling)", () => {
-  it("a first run whose memory grows 8 MB at a time ends only its worker: the process goes on, the caller gets the run's own failure, and the second run's whole page comes back", async () => {
-    // Node gives a worker at its cap about 16 MB more while it stops it: a run that grows in steps within that ends
-    // alone. (A run that grows 48 MB at a time ended the whole process; Guard A keeps the real worker from such steps.)
+describe("FR-928: R847 (2) kept under the app's own heap setting (the service's 512 MB ceiling)", () => {
+  // At 48 MB a step, more than Node gives a worker while it stops it, V8 ends the worker's whole process: once the service.
+  it.each([8, 48])("a first run whose memory grows %i MB at a time ends only its own process: the service goes on, the caller gets the run's own failure, and the second run's whole page comes back", async (step) => {
     const seam = await seamWorker(`import { markupToText } from ${JSON.stringify(MARKUP_URL)};
 parentPort.once("message", (m) => {
   if (m.mode === "whole") { const t = markupToText(String(m.html), m.maxChars); parentPort.postMessage({ ok: true, text: t || null, method: "whole-page" }); return; }
   const kept = [];
-  for (let i = 0; ; i++) kept.push(String(i % 10).repeat(8 << 20).toUpperCase());
+  for (let i = 0; ; i++) kept.push(String(i % 10).repeat(${step} << 20).toUpperCase());
 });`);
     const page = `<html><body><article>${para("Smallstepqz")}</article></body></html>`;
-    type Run = { text: unknown; ms: number; execArgv: string[]; nodeOptions: string };
+    type Run = { text: unknown; ms: number; started: number; execArgv: string[]; nodeOptions: string };
     const { code, signal, fatal, result } = await inChild<Run>(
-      `import { pageTextOf, pageTextTuning } from ${JSON.stringify(PAGE_TEXT_TS)};
-import { sourceResolver, useResolverForTests } from ${JSON.stringify(RESOURCES_TS)};
-useResolverForTests({ ...sourceResolver(), pageTextWorkerUrl: () => new URL(${JSON.stringify(seam.href)}) });
+      `import { pageTextOf, pageTextStats, pageTextTuning } from ${JSON.stringify(PAGE_TEXT_TS)};
+import { usePageTextWorkerForTests } from ${JSON.stringify(TESTING_TS)};
+usePageTextWorkerForTests(${JSON.stringify(fileURLToPath(seam))});
 // A generous time limit, so that the memory cap, not the clock, ends the first run.
 pageTextTuning.timeoutMs = 90_000;
 const t = Date.now();
 const text = await pageTextOf(${JSON.stringify(page)});
-console.log("AO_CHILD " + JSON.stringify({ text, ms: Date.now() - t, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" }));
+console.log("AO_CHILD " + JSON.stringify({ text, ms: Date.now() - t, started: pageTextStats().started, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" }));
 `,
       512,
     );
-    // The process went on: no fatal error of V8 ended it with its worker.
     expect({ code, signal, fatal }).toEqual({ code: 0, signal: null, fatal: null });
     const r = result!;
     expect(r.execArgv).toContain("--max-old-space-size=512");
     expect(r.nodeOptions).not.toMatch(/max[-_]old[-_]space[-_]size/);
     // The caller got the first run's own failure, well before its time limit, and went on to the second run.
     expect(r.text).toEqual({ text: wholeOf(page), method: "whole-page" });
+    expect(r.started).toBe(2);
     expect(r.ms).toBeLessThan(60_000);
   }, 150_000);
 });
@@ -774,10 +747,10 @@ async function slowGraph(dir: string, n: number): Promise<string> {
 }
 const GRAPH_MODULES = 2_000;
 
-/** Until no job runs or waits and no stop is held (as 64f06582 counts them) and no worker lives (FR-928). */
-const idlePool = () => until(() => pageTextStats().active === 0 && pageTextStats().queued === 0 && pageTextStats().held === 0 && !(pageTextStats().alive > 0));
+/** Until no job runs or waits and every process has ended. */
+const idlePool = () => until(() => { const s = pageTextStats(); return !s.active && !s.queued && !s.occupied && !s.alive; });
 
-/** The most workers alive at once (pageTextStats().alive) from now to the test's end: sampled every 2 ms and when read. */
+/** The most processes alive at once (pageTextStats().alive) from now to the test's end: sampled every 2 ms and when read. */
 function aliveWatch() {
   let most = 0;
   const sample = () => {
@@ -804,88 +777,75 @@ const POST_PAGE =
   `<ul class="_a9z6"><li><div class="_a9zr"><h1 class="_ap3a">Captionqc<br>two &amp; three</h1></div></li><li>reply</li></ul>` +
   `<div><a href="/p/${POST_ID}/"><time datetime="2026-03-14">today</time></a></div></article></main></body>`;
 
-describe("FR-928 (R1101) Guard B: a stop asked while a worker still loads its modules is held until the worker reports that it has loaded", () => {
-  it("the hold's limit", () => {
-    expect(PAGE_TEXT_LOAD_HOLD_MS).toBe(30_000);
-    expect(pageTextTuning.loadHoldMs).toBe(30_000);
-  });
-
-  it("stops while the worker instantiates ES modules it loads with require() (as jsdom loads parse5) do not end the process; each stopped job ends at once with no text, as today", async () => {
+describe("FR-928: a stop or a time-out while a process still loads its modules ends it at once, without the page", () => {
+  it("stops while the worker instantiates ES modules it loads with require() (as jsdom loads parse5) do not end the service; each stopped job ends at once with no text", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ao-page-text-graph-"));
     onTestFinished(() => rm(dir, { recursive: true, force: true }));
-    const root = await slowGraph(dir, GRAPH_MODULES);
-    const name = `ao-page-text-graph-${Math.random().toString(36).slice(2)}`;
+    await slowGraph(dir, GRAPH_MODULES);
     const seam = join(dir, "worker.mjs");
-    // Tells the test when it starts loading and when it has loaded; reports loaded to its parent, as the real worker does.
     await writeFile(
       seam,
       `import { createRequire } from "node:module";
-import { BroadcastChannel, parentPort } from "node:worker_threads";
-const chan = new BroadcastChannel(${JSON.stringify(name)});
-chan.postMessage("loading");
-createRequire(import.meta.url)(${JSON.stringify(root)});
-chan.postMessage("loaded");
-parentPort.postMessage({ loaded: true });
+import { parentPort } from "node:worker_threads";
+createRequire(import.meta.url)("./graph/root.mjs");
 parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "Graphtextqg ".repeat(60), method: "readability" }));
+parentPort.postMessage({ loaded: true });
 `,
     );
-    type Run = { first: unknown; ms: number; stops: Array<{ f: number; text: unknown; ms: number; held: unknown }>; stats: Record<string, number> };
-    const { code, signal, fatal, result } = await inChild<Run>(`import { BroadcastChannel } from "node:worker_threads";
-import { pageTextOf, pageTextStats } from ${JSON.stringify(PAGE_TEXT_TS)};
-import { sourceResolver, useResolverForTests } from ${JSON.stringify(RESOURCES_TS)};
-useResolverForTests({ ...sourceResolver(), pageTextWorkerUrl: () => new URL(${JSON.stringify(pathToFileURL(seam).href)}) });
-const listeners = new Set();
-const chan = new BroadcastChannel(${JSON.stringify(name)});
-chan.onmessage = (e) => { const at = performance.now(); for (const l of [...listeners]) l(e.data, at); };
-/** The time of the next message \`what\` from a worker. */
-const next = (what) => new Promise((resolve) => { const l = (d, at) => { if (d === what) { listeners.delete(l); resolve(at); } }; listeners.add(l); });
+    type Run = { first: unknown; ms: number; stops: Array<{ f: number; text: unknown; ms: number; sent: string[]; active: number; occupied: number }>; stats: Record<string, number> };
+    const { code, signal, fatal, result } = await inChild<Run>(`import { pageTextOf, pageTextStats } from ${JSON.stringify(PAGE_TEXT_TS)};
+import { helperSeams } from ${JSON.stringify(HELPER_TS)};
+import { usePageTextWorkerForTests } from ${JSON.stringify(TESTING_TS)};
+usePageTextWorkerForTests(${JSON.stringify(seam)});
+let sent = [];
+let started;
+helperSeams.beforeSend = (op) => { sent.push([op, performance.now()]); if (op === "start") started?.(); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-/** Until no stop is held (at most a minute). */
-const settled = async () => { const end = Date.now() + 60_000; while (pageTextStats().held && Date.now() < end) await sleep(5); };
-// One run undisturbed: how long its worker takes from the start of its loading to its report.
-const loading = next("loading");
-const loaded = next("loaded");
+/** Until the place is free (at most a minute). */
+const settled = async () => { const end = Date.now() + 60_000; while (pageTextStats().occupied && Date.now() < end) await sleep(5); };
+// One run undisturbed: how long its worker takes from the start of its loading to its page.
 const first = await pageTextOf("<p>Graphpageqg</p>");
-const ms = (await loaded) - (await loading);
-// Then stops at points across the loading, most of which is the instantiation of the graph. The wait before each is a
-// busy one: the event loop does not turn, so the worker's report cannot be read before the stop.
+const ms = sent[1][1] - sent[0][1];
+// Then stops at points across the loading, most of which is the instantiation of the graph.
 const stops = [];
 for (const f of [0.25, 0.4, 0.55, 0.7, 0.85]) {
   await settled();
+  sent = [];
+  const loading = new Promise((r) => { started = r; });
   const stop = new AbortController();
-  const at = next("loading");
   const job = pageTextOf("<p>Graphpageqg</p>", stop.signal);
-  const until = (await at) + f * ms;
-  while (performance.now() < until);
+  await loading;
+  await sleep(f * ms);
   const t = performance.now();
   stop.abort();
+  const { active, occupied } = pageTextStats();
   const text = await job;
-  stops.push({ f, text: text ?? null, ms: performance.now() - t, held: pageTextStats().held });
+  stops.push({ f, text: text ?? null, ms: performance.now() - t, sent: sent.map(([op]) => op), active, occupied });
 }
 await settled();
-chan.close();
 console.log("AO_CHILD " + JSON.stringify({ first, ms, stops, stats: pageTextStats() }));
 `);
-    // On the code before Guard B the child ends with "FATAL ERROR: v8::Module::IsGraphAsync" at its first stop.
+    // When the worker ran in the service, a stop here ended it with "FATAL ERROR: v8::Module::IsGraphAsync" (CI #547).
     expect({ code, signal, fatal }).toEqual({ code: 0, signal: null, fatal: null });
     const r = result!;
     expect(r.first).toEqual({ text: "Graphtextqg ".repeat(60), method: "readability" });
     expect(r.ms).toBeGreaterThan(50);
     expect(r.stops).toHaveLength(5);
     for (const s of r.stops) {
-      expect(s).toMatchObject({ text: null, held: 1 });
+      expect(s).toMatchObject({ text: null, active: 0, occupied: 1 });
       expect(s.ms).toBeLessThan(1_000);
     }
-    expect(r.stats).toMatchObject({ active: 0, queued: 0, held: 0 });
+    // The machine may load it sooner than the undisturbed run did, but most stops came before the page was sent.
+    expect(r.stops.filter((s) => s.sent.length === 1).length).toBeGreaterThanOrEqual(3);
+    expect(r.stats).toMatchObject({ active: 0, occupied: 0, alive: 0, queued: 0, started: 6 });
   }, 180_000);
 
-  it("stops at points across the real worker's loading: none ends the process, each job ends at once with no text, and each held stop is carried out once the worker reports loaded", async () => {
-    type Run = { first: { text?: string; method?: string } | undefined; stops: Array<{ d: number; started: number; text: unknown; ms: number; held: unknown }>; settleMs: number; stats: Record<string, number> };
+  it("stops at points across the real worker's loading: none ends the service, and each job and its process end at once with no text", async () => {
+    type Run = { first: { text?: string; method?: string } | undefined; stops: Array<{ d: number; started: number; text: unknown; ms: number; gone: number }>; stats: Record<string, number> };
     const { code, signal, fatal, result } = await inChild<Run>(`import { pageTextOf, pageTextStats } from ${JSON.stringify(PAGE_TEXT_TS)};
 const page = ${JSON.stringify(`<html><body><article><h1>Real</h1>${para("Realloadqr")}</article></body></html>`)};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-/** Until no stop is held (at most a minute). */
-const settled = async () => { const end = Date.now() + 60_000; while (pageTextStats().held && Date.now() < end) await sleep(5); };
+const settled = async () => { const end = Date.now() + 60_000; while (pageTextStats().occupied && Date.now() < end) await sleep(2); };
 const first = await pageTextOf(page);
 const stops = [];
 for (const d of [0, 2, 5, 10, 20, 40, 80, 120, 160, 200, 250, 300]) {
@@ -893,33 +853,30 @@ for (const d of [0, 2, 5, 10, 20, 40, 80, 120, 160, 200, 250, 300]) {
   const stop = new AbortController();
   const before = pageTextStats().started;
   const job = pageTextOf(page, stop.signal);
-  await new Promise((r) => setImmediate(r)); // its worker is started
-  // A busy wait: the event loop does not turn, so the worker's report cannot be read before the stop.
-  const until = performance.now() + d;
-  while (performance.now() < until);
+  await sleep(d);
   const t = performance.now();
   stop.abort();
   const text = await job;
-  stops.push({ d, started: pageTextStats().started - before, text: text ?? null, ms: performance.now() - t, held: pageTextStats().held });
+  const ms = performance.now() - t;
+  await settled();
+  stops.push({ d, started: pageTextStats().started - before, text: text ?? null, ms, gone: performance.now() - t });
 }
-const t = performance.now();
-await settled();
-console.log("AO_CHILD " + JSON.stringify({ first, stops, settleMs: performance.now() - t, stats: pageTextStats() }));
+console.log("AO_CHILD " + JSON.stringify({ first, stops, stats: pageTextStats() }));
 `);
     expect({ code, signal, fatal }).toEqual({ code: 0, signal: null, fatal: null });
     const r = result!;
     expect(r.first?.method).toBe("readability");
     expect(r.first?.text).toContain("Realloadqr");
+    expect(r.stops).toHaveLength(12);
     for (const s of r.stops) {
-      expect(s).toMatchObject({ started: 1, text: null, held: 1 });
+      expect(s).toMatchObject({ started: 1, text: null });
       expect(s.ms).toBeLessThan(1_000);
+      expect(s.gone).toBeLessThan(5_000);
     }
-    // The real worker reports loaded: its held stop is carried out well within the hold's limit.
-    expect(r.settleMs).toBeLessThan(20_000);
-    expect(r.stats).toMatchObject({ active: 0, queued: 0, held: 0 });
+    expect(r.stats).toMatchObject({ active: 0, occupied: 0, alive: 0, queued: 0 });
   }, 180_000);
 
-  it("a stop while the worker loads: the job ends at once, as today; the worker keeps the job's slot until it has ended; nothing of the page was ever posted to that worker; it is ended once it reports loaded, not before", async () => {
+  it("a stop while the worker loads: the job ends at once, its process is ended and keeps the place until it has ended; it was never sent the page", async () => {
     await idlePool();
     const held = await holdPageTextWorkers({ loading: true });
     onTestFinished(() => held.dispose());
@@ -927,223 +884,123 @@ console.log("AO_CHILD " + JSON.stringify({ first, stops, settleMs: performance.n
     const stop = new AbortController();
     const before = pageTextStats().started;
     const job = pageTextOf("<p>Tagloadstopql</p>", stop.signal);
-    const [id] = await held.loading(1);
+    const [first] = await held.loading(1);
     expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, started: before + 1 });
+    expect(held.living()).toEqual([first]);
     const t = Date.now();
     stop.abort();
+    expect(pageTextStats()).toMatchObject({ active: 0, occupied: 1, alive: 1 });
     expect(await job).toBeUndefined();
     expect(Date.now() - t).toBeLessThan(1_000);
-    // Not ended while it loads, and its slot is not free while it lives (FR-928: a held worker counts against the pool) …
-    expect(await held.quietAfter(`loading:${id}`)).toBeGreaterThan(10);
-    expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 1, alive: 1 });
-    // … but it is ended as soon as it reports loaded, and then its slot is free.
+    await idlePool();
+    expect(held.living()).toEqual([]);
     await held.releaseLoading();
-    await until(() => pageTextStats().held === 0 && pageTextStats().active === 0);
-    expect(pageTextStats()).toMatchObject({ alive: 0 });
-    expect(await held.quietAfter()).toBeLessThanOrEqual(1);
-    // The page is handed to a worker only once it has reported loaded: this one never had it.
-    expect(held.posted(id!)).toEqual([]);
-    expect(held.count("loadstopql:article")).toBe(0);
-    expect(held.count("loadstopql:whole")).toBe(0); // a stopped job has no second run
-    expect(pageTextStats()).toMatchObject({ active: 0, queued: 0, started: before + 1 });
+    expect(first!.sent).toEqual(["start"]);
+    expect(pageTextStats().started).toBe(before + 1); // a stopped job has no second run
   }, 30_000);
 
-  it("the page is posted to a worker only once it has reported loaded: nothing while it loads, and nothing ever to one whose job was stopped while it loaded", async () => {
+  it("the page is sent to a process only once its worker has reported loaded: nothing while it loads, and nothing ever to one whose job was stopped while it loaded", async () => {
     const held = await holdPageTextWorkers({ loading: true });
     onTestFinished(() => held.dispose());
     pageTextTuning.timeoutMs = 60_000;
     const job = pageTextOf("<p>Tagpostqp</p>");
     const stop = new AbortController();
     const stopped = pageTextOf("<p>Tagpoststopqp</p>", stop.signal);
-    const [a, b] = await held.loading(2);
+    await held.loading(2);
     await sleep(200);
-    // Both still load: neither has been handed its page.
-    expect([held.posted(a!), held.posted(b!)]).toEqual([[], []]);
+    // Both still load: neither has been sent its page.
+    expect(held.living().map((p) => p.sent)).toEqual([["start"], ["start"]]);
     stop.abort();
     expect(await stopped).toBeUndefined();
     await held.releaseLoading();
-    await held.beating("postqp:article");
+    await held.given("postqp:article");
     await held.release();
     expect(await job).toEqual({ text: `Heldtextqh postqp ${"pad ".repeat(150)}`, method: "readability" });
-    await until(() => pageTextStats().held === 0);
-    // The running job's worker got its page once, after its report; the stopped job's worker never got anything.
-    const posts = [held.posted(a!), held.posted(b!)].map((p) => p.map((m) => { const { html, mode } = m as { html?: unknown; mode?: unknown }; return `${String(html)} ${String(mode)}`; }));
-    expect(posts.sort()).toEqual([[], ["<p>Tagpostqp</p> article"]]);
-    expect(held.count("poststopqp:article")).toBe(0);
+    await idlePool();
+    expect((await held.loading(2)).map((p) => p.sent).sort()).toEqual([["start"], ["start", "postqp:article"]]);
   }, 30_000);
 
-  it("a time-out while the worker loads: the worker keeps the job's slot until it has ended, and the second run starts only then (never two workers for one job); the first is ended once it reports loaded, never handed the page", async () => {
+  it("a time-out while the worker loads: the second run starts only once the first process has ended (never two for one job), and the first is never sent the page", async () => {
     await idlePool();
     const held = await holdPageTextWorkers({ loading: true });
     onTestFinished(() => held.dispose());
     const alive = aliveWatch();
-    pageTextTuning.timeoutMs = 300;
+    pageTextTuning.timeoutMs = 1_000;
     pageTextTuning.wholeTimeoutMs = 60_000;
     const before = pageTextStats().started;
     const job = pageTextOf("<p>Tagloadtimeql</p>");
-    const [first] = await held.loading(1);
-    await sleep(600); // past the first run's time-out
-    expect(await held.quietAfter(`loading:${first}`)).toBeGreaterThan(10); // the first is not ended while it loads
-    // At 64f06582 the second run's worker started at the first's time-out, beside it.
-    expect(pageTextStats()).toMatchObject({ started: before + 1, active: 1, queued: 0, held: 1 });
+    const [first, second] = await held.loading(2);
+    expect(held.living()).toEqual([second]);
+    expect(pageTextStats()).toMatchObject({ started: before + 2, active: 1, occupied: 1, queued: 0, alive: 1 });
     await held.releaseLoading();
-    await held.beating("loadtimeql:whole");
-    expect(await held.quietAfter(`loading:${first}`)).toBe(0);
+    await held.given("loadtimeql:whole");
     await held.release();
     expect(await job).toEqual({ text: `Heldtextqh loadtimeql ${"pad ".repeat(150)}`, method: "whole-page" });
-    expect(held.posted(first!)).toEqual([]); // ended at its report, never handed the page
-    expect(held.count("loadtimeql:article")).toBe(0);
-    await until(() => pageTextStats().active === 0 && pageTextStats().alive === 0);
-    expect(pageTextStats()).toMatchObject({ started: before + 2, queued: 0, held: 0 });
-    expect(alive.most()).toBe(1);
-  }, 30_000);
-
-  it("a stop while the second run waits for a first worker that timed out while it loaded: the job ends at once with no text, no second worker starts, and the first worker keeps the job's slot until it has ended", async () => {
+    expect([first!.sent, second!.sent]).toEqual([["start"], ["start", "loadtimeql:whole"]]);
     await idlePool();
-    const held = await holdPageTextWorkers({ loading: true });
-    onTestFinished(() => held.dispose());
-    const alive = aliveWatch();
-    pageTextTuning.timeoutMs = 300;
-    pageTextTuning.wholeTimeoutMs = 60_000;
-    const before = pageTextStats().started;
-    const stop = new AbortController();
-    let settled = false;
-    const job = pageTextOf("<p>Tagwaitstopqw</p>", stop.signal);
-    void job.then(() => (settled = true));
-    const [first] = await held.loading(1);
-    // The first run times out while its worker loads (that worker is held), and the job waits for that worker's end.
-    await until(() => pageTextStats().held === 1);
-    await sleep(200);
-    expect(settled).toBe(false);
-    expect(pageTextStats()).toMatchObject({ started: before + 1, active: 1, queued: 0, held: 1, alive: 1 });
-    const t = Date.now();
-    stop.abort();
-    // At once: with the wait made to ignore the stop, the job settled only at the first worker's end (here not until its
-    // loading is let go; in the app up to PAGE_TEXT_LOAD_HOLD_MS later).
-    expect(await Promise.race([job, sleep(5_000).then(() => "still waiting")])).toBeUndefined();
-    expect(Date.now() - t).toBeLessThan(1_000);
-    // The first worker still loads, is not ended, and keeps the job's slot; no second worker started.
-    expect(await held.quietAfter(`loading:${first}`)).toBeGreaterThan(10);
-    expect(pageTextStats()).toMatchObject({ started: before + 1, active: 1, queued: 0, held: 1, alive: 1 });
-    await held.releaseLoading();
-    await until(() => pageTextStats().active === 0 && pageTextStats().held === 0 && pageTextStats().alive === 0);
-    expect(await held.quietAfter(`loading:${first}`)).toBeLessThanOrEqual(1);
-    expect(held.posted(first!)).toEqual([]); // ended at its report, never handed the page
-    expect(held.count("waitstopqw:article")).toBe(0);
-    expect(held.count("waitstopqw:whole")).toBe(0);
-    expect(pageTextStats()).toMatchObject({ started: before + 1, queued: 0 });
+    expect(pageTextStats().started).toBe(before + 2);
     expect(alive.most()).toBe(1);
   }, 30_000);
 
   it.each([
     ["runs out of time", 2_000, ""],
-    ["answers nonsense", 60_000, "parentPort.postMessage({ ok: false });"],
-  ])("a first run that %s after its worker loaded, then a stop while the second run's worker loads: the first worker's exit leaves the second run's loading alone, so the job's slot is kept until the second worker has ended", async (_name, timeoutMs, article) => {
+    ["answers nonsense", 60_000, "parentPort.postMessage({ ok: 1 });"],
+  ])("a first run that %s after its worker loaded, then a stop while the second run's worker loads: the job ends at once, and the second process is never sent the page", async (_name, timeoutMs, article) => {
     await idlePool();
-    const beats = heartbeats();
-    const dir = await mkdtemp(join(tmpdir(), "ao-page-text-second-"));
-    onTestFinished(() => rm(dir, { recursive: true, force: true }));
-    const firstMark = join(dir, "first");
-    const flag = join(dir, "loaded");
-    // The job's first worker loads at once, is handed the page and beats "page:<mode>" until it is ended; every later
-    // worker beats "loading" until the flag (or the folder's removal), then reports loaded.
-    await seamFile(`import { existsSync, writeFileSync } from "node:fs";
-import { BroadcastChannel, parentPort } from "node:worker_threads";
-const beats = new BroadcastChannel(${JSON.stringify(beats.name)});
-let first = true;
-try { writeFileSync(${JSON.stringify(firstMark)}, "1", { flag: "wx" }); } catch { first = false; }
-const pause = new Int32Array(new SharedArrayBuffer(4));
-while (!first && !existsSync(${JSON.stringify(flag)}) && existsSync(${JSON.stringify(dir)})) { beats.postMessage("loading"); Atomics.wait(pause, 0, 0, 10); }
-parentPort.once("message", (m) => {
-  const beat = () => beats.postMessage("page:" + m.mode);
-  beat();
-  setInterval(beat, 10);
-  if (m.mode === "article") { ${article} }
-});
-parentPort.postMessage({ loaded: true });
-`);
+    const watch = watched();
+    // Its worker loads at once, until "hold" lies beside it: then it never does.
+    const seam = await seamWorker(`import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+if (existsSync(fileURLToPath(new URL("hold", import.meta.url)))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+parentPort.once("message", () => { setInterval(() => {}, 1_000); ${article} });`);
+    const before = helperSeams.beforeSend;
+    helperSeams.beforeSend = (op, pid, body) => {
+      if (op === "article") writeFileSync(new URL("hold", seam), "1"); // before the page is sent
+      return before?.(op, pid, body);
+    };
+    onTestFinished(() => { helperSeams.beforeSend = before; });
     pageTextTuning.timeoutMs = timeoutMs;
     pageTextTuning.wholeTimeoutMs = 60_000;
-    const before = pageTextStats().started;
+    const { started } = pageTextStats();
     const stop = new AbortController();
     const job = pageTextOf("<p>Tagsecondqs</p>", stop.signal);
-    await beats.beating("page:article"); // the first worker loaded and was handed the page
-    await beats.beating("loading"); // its run failed and it is being ended: the second run's worker loads
-    // The first worker has ended (its exit came after the second run had started); the second still loads.
-    await until(() => pageTextStats().started === before + 2 && pageTextStats().alive === 1);
-    expect(await beats.quietAfter("page:article")).toBeLessThanOrEqual(1);
-    expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 0, alive: 1 });
+    const [first, second] = await watch.loading(2);
+    expect(first!.sent).toEqual(["start", "secondqs:article"]);
+    expect(watch.living()).toEqual([second]);
+    expect(pageTextStats()).toMatchObject({ active: 1, occupied: 1, queued: 0, alive: 1 });
     const t = Date.now();
     stop.abort();
     expect(await job).toBeUndefined();
     expect(Date.now() - t).toBeLessThan(1_000);
-    // The second worker is not ended while it loads, and keeps the job's slot. Had the first worker's exit cleared the
-    // second run's loading, the slot would have been freed at the stop, with the second worker still alive.
-    expect(await beats.quietAfter("loading")).toBeGreaterThan(10);
-    expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 1, alive: 1 });
-    await writeFile(flag, "1");
-    await until(() => pageTextStats().active === 0 && pageTextStats().held === 0 && pageTextStats().alive === 0);
-    expect(await beats.quietAfter()).toBe(0);
-    expect(beats.count("page:whole")).toBe(0); // ended at its report, never handed the page
-    expect(pageTextStats()).toMatchObject({ started: before + 2, queued: 0 });
+    expect(pageTextStats()).toMatchObject({ active: 0, occupied: 1 });
+    await idlePool();
+    expect(watch.living()).toEqual([]);
+    expect(second!.sent).toEqual(["start"]);
+    expect(pageTextStats().started).toBe(started + 2);
   }, 30_000);
 
-  it("a worker that never reports loaded is ended anyway once the hold's limit has passed", async () => {
-    const held = await holdPageTextWorkers({ loading: true }); // its loading is never let go
-    onTestFinished(() => held.dispose());
-    pageTextTuning.timeoutMs = 60_000;
-    pageTextTuning.loadHoldMs = 1_000;
-    const stop = new AbortController();
-    const job = pageTextOf("<p>Tagneverql</p>", stop.signal);
-    const [id] = await held.loading(1);
-    const t = Date.now();
-    stop.abort();
-    expect(await job).toBeUndefined();
-    await sleep(500);
-    const c = held.count(`loading:${id}`);
-    await sleep(200);
-    expect(held.count(`loading:${id}`)).toBeGreaterThan(c + 5); // still alive half-way through the hold
-    expect(pageTextStats()).toMatchObject({ active: 1, held: 1 }); // and its slot still taken
-    await until(() => pageTextStats().held === 0);
-    expect(Date.now() - t).toBeGreaterThanOrEqual(950);
-    expect(await held.quietAfter(`loading:${id}`)).toBeLessThanOrEqual(1); // ended at the limit, though it never loaded
-    expect(held.posted(id!)).toEqual([]);
+  it.each([
+    ["never reports loaded", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);"],
+    ["fails to load", `throw new Error("Loadfailqf");`],
+    ["answers before it reports loaded", `parentPort.postMessage({ ok: true, text: "Earlyqe", method: "readability" });`],
+  ])("a worker that %s: two runs, both ended, no text, and neither was sent the page", async (_name, body) => {
+    await idlePool();
+    const watch = watched();
+    await seamWorker(body);
+    pageTextTuning.timeoutMs = 2_000;
+    pageTextTuning.wholeTimeoutMs = 2_000;
+    expect(await pageTextOf("<p>Tagneverql</p>")).toBeUndefined();
+    await idlePool();
+    expect((await watch.loading(2)).map((p) => p.sent)).toEqual([["start"], ["start"]]);
+    expect(watch.living()).toEqual([]);
   }, 30_000);
 
-  it("a worker whose loading fails while its stop is held: the hold ends with the worker", async () => {
-    const beats = heartbeats();
-    const dir = await mkdtemp(join(tmpdir(), "ao-page-text-fail-"));
-    onTestFinished(() => rm(dir, { recursive: true, force: true }));
-    const flag = join(dir, "fail");
-    await seamFile(`import { existsSync } from "node:fs";
-import { BroadcastChannel } from "node:worker_threads";
-const beats = new BroadcastChannel(${JSON.stringify(beats.name)});
-const pause = new Int32Array(new SharedArrayBuffer(4));
-while (!existsSync(${JSON.stringify(flag)})) { beats.postMessage("loading"); Atomics.wait(pause, 0, 0, 10); }
-throw new Error("Loadfailqf");
-`);
-    pageTextTuning.timeoutMs = 60_000;
-    pageTextTuning.loadHoldMs = 60_000;
-    const stop = new AbortController();
-    const job = pageTextOf("<p>x</p>", stop.signal);
-    await beats.beating("loading");
-    stop.abort();
-    expect(await job).toBeUndefined();
-    expect(pageTextStats().held).toBe(1);
-    await writeFile(flag, "1");
-    const t = Date.now();
-    await until(() => pageTextStats().held === 0 && pageTextStats().active === 0, 10_000);
-    expect(Date.now() - t).toBeLessThan(5_000);
-    expect(await beats.quietAfter("loading")).toBe(0);
-  }, 30_000);
-
-  it("a burst of stops while workers load: never more than PAGE_TEXT_MAX_WORKERS workers alive (each held worker keeps its job's slot until it has ended); each stopped job ends at once with no text; a job started during the burst gets its text once the slots are free", async () => {
+  it("a burst of stops while workers load: never more than PAGE_TEXT_MAX_WORKERS processes alive; each stopped job ends at once with no text; a job started during the burst gets its text", async () => {
     await idlePool();
     const held = await holdPageTextWorkers({ loading: true });
     onTestFinished(() => held.dispose());
     const alive = aliveWatch();
     pageTextTuning.timeoutMs = 60_000;
-    const before = pageTextStats().started;
     let kept: ReturnType<typeof pageTextOf> | undefined;
     const STOPS = 10;
     for (let i = 0; i < STOPS; i++) {
@@ -1152,95 +1009,56 @@ throw new Error("Loadfailqf");
       const job = pageTextOf(`<p>Tagburst${i}qb</p>`, stop.signal);
       await new Promise((r) => setImmediate(r));
       alive.sample();
-      // When a worker started for it, the stop lands while that worker loads; otherwise while the job waits.
-      const n = pageTextStats().started - before;
-      if (n) await held.loading(n);
+      expect(held.living().length).toBeLessThanOrEqual(PAGE_TEXT_MAX_WORKERS);
       const t = Date.now();
       stop.abort();
       alive.sample();
       expect(await job).toBeUndefined();
       expect(Date.now() - t).toBeLessThan(1_000);
     }
-    // The workers still loading, counted by their own beats: at 64f06582 every stopped job's worker lived on (eleven).
-    expect((await held.loadingNow()).length).toBeLessThanOrEqual(PAGE_TEXT_MAX_WORKERS);
-    expect(alive.most()).toBeLessThanOrEqual(PAGE_TEXT_MAX_WORKERS);
-    expect(pageTextStats()).toMatchObject({ active: PAGE_TEXT_MAX_WORKERS, held: PAGE_TEXT_MAX_WORKERS, alive: PAGE_TEXT_MAX_WORKERS, queued: 1 });
-    // Once the held workers report loaded they are ended; then the job that waited gets a slot, and its text.
     await held.releaseLoading();
-    await held.beating("burstkeepqk:article");
+    await held.given("burstkeepqk:article");
     await held.release();
     expect(await kept).toEqual({ text: `Heldtextqh burstkeepqk ${"pad ".repeat(150)}`, method: "readability" });
-    await until(() => pageTextStats().active === 0 && pageTextStats().alive === 0);
+    await idlePool();
+    expect(alive.most()).toBeGreaterThan(0);
     expect(alive.most()).toBeLessThanOrEqual(PAGE_TEXT_MAX_WORKERS);
-    expect(pageTextStats()).toMatchObject({ queued: 0, held: 0, started: before + PAGE_TEXT_MAX_WORKERS + 1 });
-    for (let i = 0; i < STOPS; i++) expect(held.count(`burst${i}qb:article`)).toBe(0); // no stopped job's page reached a worker
+    expect(held.count()).toBe(1); // no stopped job's page was sent
   }, 60_000);
 
-  it("only its loaded report ends a worker's loading: a message before it (an answer) fails the run, but the worker is not ended while it still loads, is never handed the page, and keeps the job's slot until it has ended", async () => {
-    await idlePool();
-    const beats = heartbeats();
-    const dir = await mkdtemp(join(tmpdir(), "ao-page-text-early-"));
-    onTestFinished(() => rm(dir, { recursive: true, force: true }));
-    const flag = join(dir, "loaded");
-    // It answers first, then goes on loading until the flag; it beats "page" if it is ever handed one.
-    await seamFile(`import { existsSync } from "node:fs";
-import { BroadcastChannel, parentPort } from "node:worker_threads";
-const beats = new BroadcastChannel(${JSON.stringify(beats.name)});
-parentPort.postMessage({ ok: true, text: "Earlyqe", method: "social-post" });
-const pause = new Int32Array(new SharedArrayBuffer(4));
-while (!existsSync(${JSON.stringify(flag)}) && existsSync(${JSON.stringify(dir)})) { beats.postMessage("loading"); Atomics.wait(pause, 0, 0, 10); }
-parentPort.once("message", () => { beats.postMessage("page"); parentPort.postMessage({ ok: true, text: "Lateql", method: "social-post" }); });
-parentPort.postMessage({ loaded: true });
-`);
-    pageTextTuning.timeoutMs = 60_000;
-    const before = pageTextStats().started;
-    const job = socialPostTextOf(POST_PAGE, POST_ID, new AbortController().signal);
-    await beats.beating("loading");
-    // The run fails at once (an answer before the report is nonsense; a social post has no second run) …
-    expect(await Promise.race([job, sleep(5_000).then(() => "still running")])).toBeUndefined();
-    // … but the worker is still loading: at 64f06582 it was taken as loaded and ended at once.
-    expect(await beats.quietAfter("loading")).toBeGreaterThan(10);
-    expect(pageTextStats()).toMatchObject({ started: before + 1, active: 1, held: 1, alive: 1 });
-    await writeFile(flag, "1");
-    await until(() => pageTextStats().held === 0 && pageTextStats().active === 0 && pageTextStats().alive === 0);
-    expect(await beats.quietAfter("loading")).toBe(0);
-    expect(beats.count("page")).toBe(0); // ended at its report, never handed the page
-  }, 30_000);
-
-  it("the real worker reports loaded only once it has loaded every module: none is loaded after its report, in any mode (a later load could be cut by a held stop)", async () => {
-    type Loads = { thread: number; reported: boolean; before: string[]; after: string[] };
-    const name = `ao-page-text-loads-${Math.random().toString(36).slice(2)}`;
-    const chan = new BroadcastChannel(name);
-    onTestFinished(() => chan.close());
-    const records: Loads[] = [];
-    chan.onmessage = (e: unknown) => void records.push((e as { data: Loads }).data);
+  it("the real worker reports loaded only once it has loaded every module: none is loaded after its report, in any mode", async () => {
+    type Loads = { reported: boolean; before: string[]; after: string[] };
     // The real worker under a module-load hook of its own thread, which notes every module loaded before and after the
-    // worker posts its report, and sends what it noted as the worker answers.
+    // worker posts its report. What it noted goes out in place of the text.
     await seamFile(`import { registerHooks } from "node:module";
-import { BroadcastChannel, parentPort, threadId } from "node:worker_threads";
-const chan = new BroadcastChannel(${JSON.stringify(name)});
+import { parentPort } from "node:worker_threads";
 const before = [];
 const after = [];
 let reported = false;
 registerHooks({ load(url, context, next) { (reported ? after : before).push(url); return next(url, context); } });
 const post = parentPort.postMessage.bind(parentPort);
-parentPort.postMessage = (m, transfer) => {
+parentPort.postMessage = (m) => {
   if (m?.loaded === true) reported = true;
-  else chan.postMessage({ thread: threadId, reported, before, after });
-  return post(m, transfer);
+  else m.text = JSON.stringify({ reported, before, after, text: m.text });
+  return post(m);
 };
 await import(${JSON.stringify(WORKER_URL)});
 `);
     const styled = `<html><head><style>p { color: red } @media print { p { display: none } }</style></head><body><article style="display: block">${para("Styledqs")}</article><p style="visibility: hidden">x</p></body></html>`;
-    expect((await pageTextOf(ARTICLE_PAGE))?.method).toBe("readability");
-    expect((await pageTextOf(LINKS_PAGE))?.method).toBe("whole-page"); // no article: the whole page, in the same run
-    expect((await pageTextOf(styled))?.method).toBe("readability");
-    expect(await socialPostTextOf(POST_PAGE, POST_ID, new AbortController().signal)).toEqual({ text: "Captionqc\ntwo & three", method: "social-post" });
+    const runs: Array<Loads & { text: string; method: string }> = [];
+    const run = async (made: ReturnType<typeof pageTextOf>) => {
+      const r = (await made)!;
+      runs.push({ ...(JSON.parse(r.text) as Loads & { text: string }), method: r.method });
+    };
+    await run(pageTextOf(ARTICLE_PAGE));
+    await run(pageTextOf(LINKS_PAGE)); // no article: the whole page, in the same run
+    await run(pageTextOf(styled));
+    await run(socialPostTextOf(POST_PAGE, POST_ID, new AbortController().signal));
     pageTextTuning.timeoutMs = 1; // the first run out of time: the second, which makes only the whole page's text
-    expect((await pageTextOf(LINKS_PAGE))?.method).toBe("whole-page");
-    await until(() => records.length >= 5);
-    expect(records).toHaveLength(5);
-    for (const r of records) {
+    await run(pageTextOf(LINKS_PAGE));
+    expect(runs.map((r) => r.method)).toEqual(["readability", "whole-page", "readability", "social-post", "whole-page"]);
+    expect(runs[3]!.text).toBe("Captionqc\ntwo & three");
+    for (const r of runs) {
       expect(r.reported).toBe(true);
       // The hook saw the worker's own modules, Readability's and jsdom's load (parse5, an ES module jsdom requires, too) …
       expect(r.before.some((u) => u.endsWith("/capture/page-text-dom.mjs"))).toBe(true);
@@ -1252,15 +1070,4 @@ await import(${JSON.stringify(WORKER_URL)});
       expect(r.after).toEqual([]);
     }
   }, 120_000);
-
-  it("the held seam keeps what is posted to a worker by the worker itself: a post after its exit (threadId -1) is not missed", async () => {
-    const held = await holdPageTextWorkers();
-    onTestFinished(() => held.dispose());
-    const w = new Worker("", { eval: true });
-    const id = w.threadId;
-    await new Promise((r) => w.once("exit", r));
-    expect(w.threadId).toBe(-1);
-    w.postMessage("Lateqz");
-    expect(held.posted(id)).toEqual(["Lateqz"]);
-  });
 });

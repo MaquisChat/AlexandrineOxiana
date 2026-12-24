@@ -1048,7 +1048,7 @@ describe("browser extension pairing (R96)", () => {
     expect(locked.body + logs).not.toMatch(/legalNote|privateDefault|privateGiven|privateForgery/);
   });
 
-  it("Ruling R847 (1): a saved page's text in work holds neither the capture's answer, nor a move, nor the quit: its worker ends at each", async () => {
+  it("Ruling R847 (1): a saved page's text in work holds neither the capture's answer, nor a move, nor the quit: its process ends at each", async () => {
     const held = await holdPageTextWorkers();
     pageTextTuning.timeoutMs = 60_000;
     let atCopy: number | undefined;
@@ -1069,7 +1069,7 @@ describe("browser extension pairing (R96)", () => {
       const r = await capture("moveq");
       expect(r.statusCode, r.body).toBe(200);
       expect(r.json().status).toBe("created");
-      await held.beating("moveq:article");
+      await held.given("moveq:article");
       // A move: not refused for a change still being made; the worker is ended before the copy, not waited for.
       const t = Date.now();
       const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
@@ -1077,16 +1077,16 @@ describe("browser extension pairing (R96)", () => {
       expect(done.done, moved.body).toBe(true);
       expect(Date.now() - t).toBeLessThan(30_000);
       expect(atCopy).toBe(0); // nothing of it runs while the library is copied
-      expect(await held.quietAfter("moveq:article")).toBeLessThanOrEqual(1);
+      await held.ended("moveq:article");
       expect(pageTextStats().active).toBe(0);
       // The quit, with another page's text held.
       const r2 = await capture("quitq");
       expect(r2.statusCode, r2.body).toBe(200);
-      await held.beating("quitq:article");
+      await held.given("quitq:article");
       const t2 = Date.now();
       await svc.close();
       expect(Date.now() - t2).toBeLessThan(10_000);
-      expect(await held.quietAfter("quitq:article")).toBeLessThanOrEqual(1);
+      await held.ended("quitq:article");
       expect(pageTextStats().active).toBe(0);
     } finally {
       pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;

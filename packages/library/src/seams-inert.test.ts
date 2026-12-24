@@ -8,13 +8,17 @@ import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId, type Annotation } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { holdPageTextWorkers } from "./capture/page-text-testing.js";
+import { pageTextOf } from "./capture/page-text.js";
 import { addSource, makeKit, makeProject, type Kit } from "./export/test-kit.js";
+import { helperSeams } from "./helper-process.js";
 import * as entry from "./index.js";
 import { importChange } from "./repo/repo.js";
 import { seams } from "./repo/seams.js";
 import { confirmationSeams } from "./repo/sources.js";
 import { fromRel, identityOf, lookNow, undoEntries } from "./repo/txn.js";
+import { useResolverForTests } from "./resources.js";
 import { listDestructions, retentionSeams } from "./retention.js";
 
 const STORE = { action: "store" as const, store: { identifiable: false, hasLocation: false } };
@@ -150,5 +154,41 @@ describe("R526 M5: the roll-back's look seams are inert outside NODE_ENV=test", 
 
   it("FR-068 (R612 m-C): completeMove (which resumes any switching journal without the move's judgement) is not exported from the package's entry", () => {
     expect(Object.keys(entry)).not.toContain("completeMove");
+  });
+});
+
+/** FR-928 (R47): the seams that watch and replace the page text process. */
+describe("FR-928: the page text seams are inert outside NODE_ENV=test", () => {
+  const page = "<p>Taginertqz</p>";
+  afterEach(() => {
+    process.env.NODE_ENV = env;
+    delete helperSeams.beforeSend;
+    useResolverForTests(undefined);
+  });
+
+  it("helperSeams.beforeSend sees and can hold a page text request under test, never under production", async () => {
+    const before = vi.fn((_op: string, _pid: number) => false);
+    helperSeams.beforeSend = before;
+    expect(await under("production", () => pageTextOf(page))).toEqual({ text: "Taginertqz", method: "whole-page" });
+    expect(before).not.toHaveBeenCalled();
+    const stop = new AbortController();
+    const held = pageTextOf(page, stop.signal);
+    await vi.waitFor(() => expect(before).toHaveBeenCalledOnce());
+    expect(before.mock.calls[0]![0]).toBe("start");
+    stop.abort();
+    expect(await held).toBeUndefined();
+  });
+
+  it("no worker takes the page text worker's place under production", async () => {
+    await expect(under("production", () => holdPageTextWorkers())).rejects.toThrow(/NODE_ENV=test/);
+    expect(await pageTextOf(page)).toEqual({ text: "Taginertqz", method: "whole-page" });
+  });
+
+  it("neither is exported from the package's entry", () => {
+    const names = Object.keys(entry);
+    for (const name of ["helperSeams", "useResolverForTests", "holdPageTextWorkers", "watchPageText", "usePageTextWorkerForTests", "pageTextTuning"]) {
+      expect(names).not.toContain(name);
+    }
+    expect(Object.values(entry)).not.toContain(helperSeams);
   });
 });

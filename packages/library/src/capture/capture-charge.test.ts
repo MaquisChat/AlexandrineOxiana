@@ -22,7 +22,7 @@ import type { LinkCapture } from "./link-capture.js";
 import { capturePastedPage, NoPagePartsError } from "./page-capture.js";
 import { PageFetchEnded } from "./page-fetch/fetch.js";
 import { holdPageTextWorkers } from "./page-text-testing.js";
-import { PAGE_TEXT_MAX_HTML_CHARS, PAGE_TEXT_MAX_WAITING, PAGE_TEXT_MAX_WORKERS, pageTextIdle, pageTextStats } from "./page-text.js";
+import { PAGE_TEXT_MAX_CHARS, PAGE_TEXT_MAX_HTML_CHARS, PAGE_TEXT_MAX_WAITING, PAGE_TEXT_MAX_WORKERS, pageTextIdle, pageTextStats } from "./page-text.js";
 
 const GOV = OPEN_GOV.replace("downloader]", "downloader, browser_capture, page_fetch]").replace(
   "requireLegalBasis: false", "defaultLegalBasis: { web-page: synthetic, social-media: synthetic }",
@@ -30,6 +30,8 @@ const GOV = OPEN_GOV.replace("downloader]", "downloader, browser_capture, page_f
 const url = "https://example.org/page";
 const HTML = "<html><head><title>Kept</title></head><body><p>Tagkept page</p></body></html>";
 const CHARGE = stripHtml(HTML).length; // Latin-1 on the wire, one byte a unit.
+/** What a page text process's place counts, beside its page: that is the capture's own charge, never counted twice. */
+const TEXT_PLACE = 1024 * 1024 + 4 * PAGE_TEXT_MAX_CHARS;
 const callers = ["browser", "pasted"] as const;
 type Caller = (typeof callers)[number];
 const BUSY = "The service is busy, so the page's HTML was not kept; its screenshot was.";
@@ -49,6 +51,7 @@ afterEach(async () => {
   await pageTextIdle(kit.repo);
   await kit.close();
   await cleaned();
+  await vi.waitFor(() => expect(pageTextStats().occupied).toBe(0)); // a place outlives its job until its process has ended
   expect(helperUsage()).toBe(0);
 });
 
@@ -179,12 +182,13 @@ describe.each(callers)("the charge for the cleaned HTML, %s", (caller) => {
       return create(...args);
     });
     const { sourceId } = await save(caller, p.id);
-    await text.beating("kept:article");
-    expect(helperUsage()).toBe(CHARGE);
+    await text.given("kept:article");
+    expect(helperUsage()).toBe(CHARGE + TEXT_PLACE);
     const derive = kit.repo.addDerivedText.bind(kit.repo);
     vi.spyOn(kit.repo, "addDerivedText").mockImplementationOnce(async (...args) => {
       const made = await derive(...args);
-      expect(helperUsage()).toBe(CHARGE); // through the derived write
+      await vi.waitFor(() => expect(pageTextStats().occupied).toBe(0));
+      expect(helperUsage()).toBe(CHARGE + 2 * args[2].text.length); // the page and its text, through the derived write
       return made;
     });
     await text.release();
@@ -198,9 +202,9 @@ describe.each(callers)("the charge for the cleaned HTML, %s", (caller) => {
     const text = await held();
     const p = await makeProject(kit, GOV, true);
     await save(caller, p.id);
-    await text.beating("kept:article");
+    await text.given("kept:article");
     await cleaned();
-    expect(helperUsage()).toBe(CHARGE);
+    expect(helperUsage()).toBe(CHARGE + TEXT_PLACE);
     if (how === "lock") await kit.repo.lockProject(p.id);
     else await kit.lib.close();
     await vi.waitFor(() => expect(helperUsage()).toBe(0));
@@ -254,7 +258,7 @@ describe.each(callers)("the charge for the cleaned HTML, %s", (caller) => {
     other.release();
     await cleaned();
     // The page's text job still runs, on the cleaned page alone.
-    if (how === "kept") await text.beating(`${tag}:article`);
+    if (how === "kept") await text.given(`${tag}:article`);
     expect(await heap() - before).toBeLessThan(units);
   });
 
@@ -317,9 +321,9 @@ it("holds the charge through the text job of a page added to an earlier source",
   const { sourceId } = await captureBrowserPage(kit.repo, p.id, { url, screenshotPng: tinyPng().toString("base64") });
   const linkCapture = { captureUrl: async () => ({ status: "created", sourceId }) } as unknown as LinkCapture;
   expect(await captureBrowserPage(kit.repo, p.id, { url, html: HTML }, { linkCapture })).toMatchObject({ status: "merged" });
-  await text.beating("kept:article");
+  await text.given("kept:article");
   await cleaned();
-  expect(helperUsage()).toBe(CHARGE);
+  expect(helperUsage()).toBe(CHARGE + TEXT_PLACE);
   await text.release();
   await pageTextIdle(kit.repo);
   await vi.waitFor(() => expect(helperUsage()).toBe(0));
@@ -337,7 +341,7 @@ it("holds a charge for each page whose text is made or waits, and none for a pag
     if (i < room) charge += stripHtml(html).length;
     sources.push((await save("browser", p.id, html)).sourceId);
     await cleaned();
-    await vi.waitFor(() => expect(helperUsage()).toBe(charge));
+    await vi.waitFor(() => expect(helperUsage()).toBe(charge + TEXT_PLACE * Math.min(i + 1, PAGE_TEXT_MAX_WORKERS)));
   }
   await text.release();
   await pageTextIdle(kit.repo);

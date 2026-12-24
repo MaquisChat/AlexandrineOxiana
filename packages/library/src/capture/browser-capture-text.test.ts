@@ -9,7 +9,7 @@
  *
  * Ruling R847 (1, 3): the text is made AFTER the capture's answer, by a job of the open library (`pageTextIdle` waits for
  * it): the answer is not held by it; at the library's close, and at an encrypted project's lock, its waiting jobs leave
- * the queue and its running workers end at once (their heartbeats stop), and nothing is stored afterwards. Ruling R847
+ * the queue and its running processes end at once, and nothing is stored afterwards. Ruling R847
  * (2): the main thread never parses or decodes a page (markupToText is counted).
  */
 import { readFile } from "node:fs/promises";
@@ -102,6 +102,7 @@ afterEach(async () => {
   await held?.release();
   await kit.lib.close(); // ends every text job of the library at once
   await pageTextIdle(kit.repo);
+  await vi.waitFor(() => expect(pageTextStats().occupied).toBe(0)); // a place outlives its job until its process has ended
   await held?.dispose();
   held = undefined;
   pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
@@ -291,7 +292,7 @@ describe("Ruling R847 (1): the text is made after the capture's answer, by a job
     const p = await makeProject(kit, GOV);
     const r = await captureBrowserPage(kit.repo, p.id, { ...input, html: page("answerqa") });
     expect(r).toEqual({ sourceId: r.sourceId, status: "created" });
-    await held.beating("answerqa:article");
+    await held.given("answerqa:article");
     expect((await kit.repo.getSource(p.id, r.sourceId)).assets.map((a) => a.kind).sort()).toEqual(["html-snapshot", "screenshot"]);
     expect(await pageTexts(p, r.sourceId)).toEqual([]);
     await held.release();
@@ -302,7 +303,7 @@ describe("Ruling R847 (1): the text is made after the capture's answer, by a job
     expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
   });
 
-  it("twenty captures, ten at once (within the page cleaner's own 2 + 8, so every page keeps its HTML): every answer at once; the TEXT queue holds 2 workers at most and 8 waiting; the others get no text and no main-thread work", async () => {
+  it("twenty captures, ten at once (within the page cleaner's own 2 + 8, so every page keeps its HTML): every answer at once; the TEXT queue holds 2 processes at most and 8 waiting; the others get no text and no main-thread work", async () => {
     held = await holdPageTextWorkers();
     const p = await makeProject(kit, GOV);
     const before = pageTextStats().started;
@@ -340,7 +341,7 @@ describe("Ruling R847 (1): the text is made after the capture's answer, by a job
     expect(await readFile(join(kit.lib.root, ...texts[0]!.path.split("/")), "utf8")).toContain(RARE);
   }, 60_000);
 
-  it("the service keeps answering while a page of U+00A0 just under the text worker's input limit (FR-928, R1101) is in work: the longest event-loop block of the job stays under 250 ms", async () => {
+  it("the service keeps answering while a page of U+00A0 just under the page text input limit (FR-928, R1101) is in work: the longest event-loop block of the job stays under 250 ms", async () => {
     const p = await makeProject(kit, GOV);
     const nbspPage = (n: number) => `<html><body><p>Nbspwordqn</p><p>${"\u00a0".repeat(n)}</p></body></html>`;
     // Stored, each U+00A0 is written as "&nbsp;": as many as keep the stored page within the limit.
@@ -374,7 +375,7 @@ describe("Ruling R847 (1): the text is made after the capture's answer, by a job
     expect(stored.bytes).toBeGreaterThan(HTML_LIMIT - 6);
   }, 120_000);
 
-  it("FR-928 (R1101) Guard A: the 5 MB page of U+00A0 is stored far over the text worker's input limit (each U+00A0 written as \"&nbsp;\"): the capture answers as today, its text job starts no worker, no page-text is added, and pageTextNeeded still names its HTML for the later press", async () => {
+  it("FR-928 (R1101) Guard A: the 5 MB page of U+00A0 is stored far over the page text input limit (each U+00A0 written as \"&nbsp;\"): the capture answers as today, its text job starts no worker, no page-text is added, and pageTextNeeded still names its HTML for the later press", async () => {
     held = await holdPageTextWorkers();
     pageTextTuning.timeoutMs = 300;
     pageTextTuning.wholeTimeoutMs = 300;
@@ -403,14 +404,14 @@ describe("Ruling R847 (1): the text is made after the capture's answer, by a job
       const stored = vi.spyOn(kit.repo, "addDerivedText");
       const rs = [];
       for (const tag of ["closeaq", "closebq", "closecq"]) rs.push(await captureBrowserPage(kit.repo, p.id, { ...input, url: `https://example.org/${tag}`, html: page(tag) }));
-      await Promise.all([held.beating("closeaq:article"), held.beating("closebq:article")]);
+      await Promise.all([held.given("closeaq:article"), held.given("closebq:article")]);
       expect([pageTextStats().active, pageTextStats().queued]).toEqual([2, 1]);
       const t = Date.now();
       await kit.lib.close();
       expect(Date.now() - t).toBeLessThan(5_000);
       expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
       await pageTextIdle(kit.repo);
-      expect(await held.quietAfter()).toBeLessThanOrEqual(1);
+      await held.ended();
       expect(held.count("closecq:article")).toBe(0);
       await held.release();
       expect(stored).not.toHaveBeenCalled();
@@ -441,22 +442,22 @@ describe("Ruling R847 (3): at an encrypted project's lock its text work ends at 
     const cap = (p: Project, tag: string) => captureBrowserPage(kit.repo, p.id, { ...input, url: `https://example.org/${tag}`, html: HTML.replace("Heading", `Heading Tag${tag}`) });
     const a1 = await cap(a, "lockaq");
     const a2 = await cap(a, "lockbq");
-    await Promise.all([held.beating("lockaq:article"), held.beating("lockbq:article")]);
+    await Promise.all([held.given("lockaq:article"), held.given("lockbq:article")]);
     const b1 = await cap(b, "plainq");
     const a3 = await cap(a, "lockcq");
     expect([pageTextStats().active, pageTextStats().queued]).toEqual([2, 2]);
     const t = Date.now();
     kit.repo.lockProject(a.id);
-    // Inside the lock: both of a's workers ended, a's waiting page dropped; only b's page waits (for the next turn).
+    // Inside the lock: both of a's jobs ended, a's waiting page dropped; only b's page waits (for the next turn).
     expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 1]);
-    await held.beating("plainq:article");
+    await held.given("plainq:article");
     expect([pageTextStats().active, pageTextStats().queued]).toEqual([1, 0]);
     expect(Date.now() - t).toBeLessThan(5_000);
-    expect(await held.quietAfter("lockaq:article")).toBeLessThanOrEqual(1);
-    expect(await held.quietAfter("lockbq:article")).toBeLessThanOrEqual(1);
+    await held.ended("lockaq:article");
+    await held.ended("lockbq:article");
     expect(held.count("lockcq:article")).toBe(0);
     expect(held.count("lockaq:whole") + held.count("lockbq:whole")).toBe(0);
-    expect(await held.quietAfter("plainq:article")).toBeGreaterThan(10); // b's job goes on
+    expect(held.living()).toEqual([expect.objectContaining({ sent: ["start", "plainq:article"] })]); // b's job goes on
     await held.release();
     await pageTextIdle(kit.repo);
     expect(stored.mock.calls.map((c) => c[0])).toEqual([b.id]);
@@ -474,7 +475,7 @@ describe("Ruling R847 (3): at an encrypted project's lock its text work ends at 
     const a = await makeProject(kit, GOV, true);
     const b = await makeProject(kit, GOV);
     const r = await captureBrowserPage(kit.repo, b.id, { ...input, html: HTML.replace("Heading", "Heading Tagplainonlyq") });
-    await held.beating("plainonlyq:article");
+    await held.given("plainonlyq:article");
     kit.repo.lockProject(a.id);
     expect(pageTextStats().active).toBe(1);
     await held.release();
@@ -483,15 +484,15 @@ describe("Ruling R847 (3): at an encrypted project's lock its text work ends at 
   });
 });
 
-describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its modules ends the job as today; the page is never posted to it; the worker is ended once it reports loaded, and keeps its slot until it has ended", () => {
+describe("FR-928: a stop while the text's process still loads its modules ends the job and that process at once; the page is never sent to it", () => {
   const page = (tag: string) => HTML.replace("Heading", `Heading Tag${tag}`);
-  /** Resolves once `ok()` holds (checked every 10 ms); throws after 20 s. */
-  const until = async (ok: () => boolean) => {
-    const end = Date.now() + 20_000;
-    while (!ok()) {
-      if (Date.now() > end) throw new Error("the condition did not come true in time");
-      await new Promise((r) => setTimeout(r, 10));
-    }
+  /** The loading process has ended without the page, and its place is free (its library may be closed by then). */
+  const endedLoading = async (h: HeldPageTextWorker) => {
+    expect(pageTextStats()).toMatchObject({ active: 0, queued: 0 });
+    await h.ended();
+    await vi.waitFor(() => expect(pageTextStats()).toMatchObject({ active: 0, occupied: 0, alive: 0, queued: 0 }));
+    expect(await h.loading(1)).toEqual([expect.objectContaining({ sent: ["start"] })]);
+    expect(h.count()).toBe(0);
   };
 
   it("the library's close: the close does not wait, the job ends, nothing is stored, nothing rejects unhandled", async () => {
@@ -505,20 +506,12 @@ describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its
       const stored = vi.spyOn(kit.repo, "addDerivedText");
       const r = await captureBrowserPage(kit.repo, p.id, { ...input, url: "https://example.org/loadclose", html: page("loadcloseq") });
       expect(r.status).toBe("created");
-      const [id] = await held.loading(1);
+      await held.loading(1);
       const t = Date.now();
       await kit.lib.close();
       expect(Date.now() - t).toBeLessThan(5_000);
       await pageTextIdle(kit.repo);
-      // Not ended while it loads, and its slot is not free while it lives (a held worker counts against the pool) …
-      expect(await held.quietAfter(`loading:${id}`)).toBeGreaterThan(10);
-      expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 1 });
-      // … but as soon as it reports loaded; then its slot is free.
-      await held.releaseLoading();
-      await until(() => pageTextStats().held === 0 && pageTextStats().active === 0);
-      expect(await held.quietAfter()).toBeLessThanOrEqual(1);
-      expect(held.posted(id!)).toEqual([]); // nothing of the page ever reached that worker
-      expect(held.count("loadcloseq:article")).toBe(0);
+      await endedLoading(held);
       expect(stored).not.toHaveBeenCalled();
       expect((await walk(kit.lib.root)).filter((f) => f.includes("page-text"))).toEqual([]);
       await new Promise((r) => setTimeout(r, 50));
@@ -534,18 +527,13 @@ describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its
     const a = await makeProject(kit, GOV, true);
     const stored = vi.spyOn(kit.repo, "addDerivedText");
     const r = await captureBrowserPage(kit.repo, a.id, { ...input, url: "https://example.org/loadlock", html: page("loadlockq") });
-    const [id] = await held.loading(1);
+    await held.loading(1);
     const t = Date.now();
     kit.repo.lockProject(a.id);
     expect(Date.now() - t).toBeLessThan(5_000);
-    // The job ended inside the lock; its worker, still loading, keeps the slot until it has ended.
-    expect(await held.quietAfter(`loading:${id}`)).toBeGreaterThan(10);
-    expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 1 });
-    await held.releaseLoading();
-    await until(() => pageTextStats().held === 0 && pageTextStats().active === 0);
-    expect(await held.quietAfter()).toBeLessThanOrEqual(1);
-    expect(held.posted(id!)).toEqual([]); // nothing of the page ever reached that worker
-    expect(held.count("loadlockq:article")).toBe(0);
+    // The job ended inside the lock; its process keeps the place until it has ended.
+    expect(pageTextStats()).toMatchObject({ active: 0, occupied: 1 });
+    await endedLoading(held);
     await pageTextIdle(kit.repo);
     expect(stored).not.toHaveBeenCalled();
     await kit.repo.unlockProject(a.id, PASS);
@@ -560,17 +548,11 @@ describe("FR-928 (R1101) Guard B: a stop while the text's worker still loads its
     const p = await makeProject(kit, GOV);
     const stored = vi.spyOn(kit.repo, "addDerivedText");
     const r = await captureBrowserPage(kit.repo, p.id, { ...input, url: "https://example.org/loadmove", html: page("loadmoveq") });
-    const [id] = await held.loading(1);
+    await held.loading(1);
     const t = Date.now();
     await disposePageText(kit.repo);
     expect(Date.now() - t).toBeLessThan(5_000);
-    expect(await held.quietAfter(`loading:${id}`)).toBeGreaterThan(10);
-    expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, held: 1 });
-    await held.releaseLoading();
-    await until(() => pageTextStats().held === 0 && pageTextStats().active === 0);
-    expect(await held.quietAfter()).toBeLessThanOrEqual(1);
-    expect(held.posted(id!)).toEqual([]); // nothing of the page ever reached that worker
-    expect(held.count("loadmoveq:article")).toBe(0);
+    await endedLoading(held);
     expect(stored).not.toHaveBeenCalled();
     expect(pageTextNeeded(await kit.repo.getSource(p.id, r.sourceId))?.kind).toBe("html-snapshot");
   }, 60_000);
