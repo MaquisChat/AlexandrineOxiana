@@ -1090,3 +1090,5 @@ R1154 (2026-12-23 UTC) — The owner approved the FR-975 repair (A) and all four
 R1155 (2026-12-24 UTC) — FR-956, FR-966, FR-970, FR-971, FR-973, FR-975 and the live HTML cleaner are reviewed, pushed and joined on `wip/r1155-join`. Full verification is running. [R1155](LEDGER.md#r1155--repairs-and-the-live-html-cleaner-reviewed-pushed-and-joined-24-december-2026-utc)
 
 R1156 (2026-12-24 UTC) — The join passed every local check that this machine can run. GitHub's four first attempts failed for four different reasons, two of them new list items (FR-980, FR-981). Repeats are running. [R1156](LEDGER.md#r1156--full-verification-of-the-join-and-what-githubs-failures-are-24-december-2026-utc)
+
+R1157 (2026-12-24 UTC) — The join's repeat on GitHub passed all WebKit tests that ran and failed one Chromium test, the old and unexplained FR-904, not reproduced in 1,129 local captures. Page text in its own process starts from the join. [R1157](LEDGER.md#r1157--the-joins-repeat-on-github-and-fr-904-seen-again-24-december-2026-utc)

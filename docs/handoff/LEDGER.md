@@ -6083,3 +6083,15 @@ Next ruling R1156. Next list number FR-980.
 The failed jobs of all four were started again. Read those results before anything is built on the join.
 
 Next ruling R1157. Next list number FR-982.
+
+## R1157 — The join's repeat on GitHub, and FR-904 seen again (24 December 2026 UTC)
+
+**[#628](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51490958118), second attempt, on `c2e27026`: 259 browser tests passed, 14 were skipped and one failed.** Every WebKit test that ran passed, so FR-981 did not show. The unit tests passed, FR-980's included. The desktop job passed.
+
+**The failure.** Chromium, `paste-page.spec.ts:190`, a short 403 page. The app reported that its browser had stopped unexpectedly while opening the page. That is FR-904, seen once on 14 December and never explained. The step that failed is in `capture/page-fetch/`, which the join does not change.
+
+**Looked for here, not reproduced.** The same test passed 40 of 40 on the join. A direct loop of the page fetch, three at a time and part of it under heavy processor load, made 1,089 captures without a failure. One idea was tested: the memory check runs `ps` and reports any failure of it, a 900 ms time-out included, as a crashed browser. The slowest `ps` took 333 ms, so nothing here supports it, and it is not ruled out on GitHub's machine. The app keeps no record of which of its several paths ended the capture, so a run that fails cannot say.
+
+**Ruling.** The join is sound to build on. Page text in its own process (`briefs/fr928-page-text.md`) starts from it. #625 to #627 were still queued at 06:19 UTC. The join holds their code. Read them when they finish.
+
+Next ruling R1158. Next list number FR-982.
