@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { devWorkerPython, openLibrary } from "@ao/library";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
@@ -672,6 +672,42 @@ describe("import, export, secrets and maintenance", () => {
     const denied = await run(["export", "--project", "Broken", "--format", "csl-json", "--output", join(tmp, "denied.json")]);
     expect(denied.code).toBe(2);
     expect(existsSync(join(tmp, "denied.json"))).toBe(false);
+  }, 120_000);
+
+  it("FR-966: an export has a started and a finished entry; when only the finished one fails, the file stays and the command still fails", async () => {
+    await projectWith("RefsLog", GOV_NO_LOOKUPS);
+    const exportsOf = async () => {
+      const dir = join(lib, "Projects", "RefsLog", "audit");
+      const text = (await Promise.all((await readdir(dir)).sort().map((f) => readFile(join(dir, f), "utf8")))).join("");
+      return text.split("\n").filter(Boolean).map((l) => (JSON.parse(l) as { action: string }).action).filter((a) => a.startsWith("export."));
+    };
+    const good = await run(["export", "--project", "RefsLog", "--format", "ris", "--output", join(tmp, "logged.ris")]);
+    expect([good.code, good.stdout]).toEqual([0, "Exported 0 source(s) as ris to logged.ris.\n"]);
+    expect(await exportsOf()).toEqual(["export.refman-started", "export.refman"]);
+
+    // Loaded into the command's process: the log's file refuses the finished entry, and nothing else.
+    const preload = join(tmp, "refuse-finished.mjs");
+    await writeFile(
+      preload,
+      `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const write = fs.writeSync;
+fs.writeSync = (fd, data, ...rest) => {
+  if (Buffer.isBuffer(data) && data.includes('"action":"export.refman",')) throw Object.assign(new Error("EIO: i/o error, write"), { code: "EIO", errno: -5, syscall: "write" });
+  return write(fd, data, ...rest);
+};
+syncBuiltinESMExports();
+`,
+    );
+    const out = join(tmp, "unfinished.ris");
+    const failed = await run(["export", "--project", "RefsLog", "--format", "ris", "--output", out], { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
+    expect(failed.code).toBe(1);
+    expect(failed.stdout).toBe("");
+    expect(failed.stderr).toContain("EIO");
+    expect(failed.stderr).not.toContain(tmp);
+    expect(existsSync(out)).toBe(true);
+    expect(await exportsOf()).toEqual(["export.refman-started", "export.refman", "export.refman-started"]);
+    expect((await run(["verify-audit", "--project", "RefsLog"])).code).toBe(0);
   }, 120_000);
 
   it("verify-audit checks the chain (exit 1 when it was changed); rebuild-index rebuilds", async () => {

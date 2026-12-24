@@ -1,0 +1,410 @@
+/**
+ * FR-966. A reference file written for the user has a "started" audit entry before it can appear or replace anything and
+ * a "finished" entry (`export.refman`) after it, both with one random id. "Started" is never taken back, and nothing is
+ * added or guessed at the next opening. The text handed out without a file keeps its one entry, with no id.
+ */
+import { existsSync } from "node:fs";
+import { mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuditEvent, Project } from "@ao/core";
+import { IN_LIBRARY_TEXT } from "@ao/shared";
+import * as atomic from "../fs/atomic.js";
+import { markOffline } from "../library.js";
+import { LibraryClosedError, ReadOnlyLibraryError } from "../repo/errors.js";
+import { SimulatedCrash, seams } from "../repo/testing.js";
+import { EXPORT_FILE_IS_FOLDER, EXPORT_FILE_IS_LINK, exportRefman, writeRefmanExport } from "./refman-export.js";
+import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, type Kit } from "./test-kit.js";
+
+const STARTED = "export.refman-started";
+const FINISHED = "export.refman";
+const NAME = "Zanzibar Orchard";
+const TITLE = "Harbour ledgers of Lamu";
+const FILE = "Quiet Lagoon.ris";
+const KEYS = ["excluded", "exported", "format", "includeTags", "saveId"];
+const publishFile = atomic.writeFileAtomic;
+
+let kit: Kit;
+beforeEach(async () => {
+  kit = await makeKit("ao-refman-audit-");
+  await mkdir(join(kit.tmp, "Chosen Place"));
+  await mkdir(join(kit.lib.root, "Exports"), { recursive: true });
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  seams.failAuditAppendFor = undefined;
+  seams.crashAt = undefined;
+  await kit.close();
+});
+
+const entries = async (p: Project) => (await auditEvents(kit, p)).filter((e) => e.action.startsWith("export."));
+const actions = async (p: Project) => (await entries(p)).map((e) => e.action);
+const idOf = (e: AuditEvent | undefined) => e?.details?.saveId;
+const filesIn = async (dir: string) => (await readdir(dir)).sort();
+
+async function projectWith(encrypted = false): Promise<{ p: Project; ids: string[] }> {
+  const p = await makeProject(kit, OPEN_GOV, encrypted, NAME);
+  return { p, ids: [(await addSource(kit, p, { title: TITLE })).source.id] };
+}
+const save = (p: Project, ids: string[], out: string) => writeRefmanExport(kit.repo, p.id, ids, "ris", out);
+
+/** Runs `step` around the writing of the exported file only (the engine's other files are written as ever). */
+function onPublish(out: string, step: (write: () => Promise<void>) => Promise<void>) {
+  return vi.spyOn(atomic, "writeFileAtomic").mockImplementation((path, data, opts) => {
+    const write = () => publishFile(path, data, opts);
+    return path === out ? step(write) : write();
+  });
+}
+
+/** Runs `step` around the append of the entry named `action`. */
+function onEntry(action: string, step: (append: () => Promise<void>) => Promise<void>) {
+  const core = kit.repo["core"];
+  const append = core.auditNow.bind(core);
+  return vi.spyOn(core, "auditNow").mockImplementation((st, input) => (input.action === action ? step(() => append(st, input)) : append(st, input)));
+}
+
+/** Runs `step` once the export has asked for its own write turn; with `inTurn`, as the first thing in that turn. */
+function onTurn(step: () => unknown, inTurn = false) {
+  const core = kit.repo["core"];
+  const serial = core.serial.bind(core);
+  vi.spyOn(core, "serial").mockImplementation((run) => {
+    if (!/publishRecorded/u.test(new Error().stack ?? "")) return serial(run);
+    if (inTurn) {
+      return serial(async () => {
+        await step();
+        return run();
+      });
+    }
+    const work = serial(run);
+    step();
+    return work;
+  });
+}
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+/** The log is intact, and a later opening adds nothing about any export. */
+async function unchangedByReopening(p: Project) {
+  const before = await entries(p);
+  await kit.reopen();
+  expect(await entries(p)).toEqual(before);
+  expect(kit.repo.integrityWarnings.filter((w) => w.kind === "audit-recorded-late")).toEqual([]);
+  expect(await kit.repo.verifyAudit(p.id)).toMatchObject({ ok: true, anchored: true });
+  expect(existsSync(join(kit.lib.root, p.folder, "attention"))).toBe(false);
+}
+
+const FOLDERS = [{ folder: "the library's Exports" }, { folder: "a chosen folder" }];
+const dirOf = (folder: string) => (folder === "a chosen folder" ? join(kit.tmp, "Chosen Place") : join(kit.lib.root, "Exports"));
+
+describe("FR-966: a completed reference export", () => {
+  it.each(FOLDERS.flatMap((f) => [{ ...f, encrypted: false }, { ...f, encrypted: true }]))(
+    "has one started entry before the file and one finished entry after it, in $folder (encrypted: $encrypted)",
+    async ({ folder, encrypted }) => {
+      const { p, ids } = await projectWith(encrypted);
+      const tag = await kit.repo.createTag(p.id, "Saltpetre");
+      const dir = dirOf(folder);
+      const out = join(dir, FILE);
+      const seen: string[] = [];
+      onEntry(STARTED, async (append) => {
+        expect(await filesIn(dir)).toEqual([]);
+        await append();
+        seen.push("started");
+      });
+      onPublish(out, async (write) => {
+        expect(await actions(p)).toEqual([STARTED]);
+        await write();
+        seen.push("published");
+      });
+      onEntry(FINISHED, async (append) => {
+        expect(await filesIn(dir)).toEqual([FILE]);
+        await append();
+        seen.push("finished");
+      });
+      const tagged = await addSource(kit, p, { title: "Tagged title", tagIds: [tag.id] });
+      const all = [...ids, tagged.source.id];
+      const r = await writeRefmanExport(kit.repo, p.id, all, "ris", out, { includeTags: true });
+      expect(seen).toEqual(["started", "published", "finished"]);
+      expect(r).toMatchObject({ exported: 2, excluded: [], notes: [] });
+      expect(await readFile(out, "utf8")).toBe(r.text);
+      expect(r.text).toContain("Saltpetre");
+
+      const [started, finished, ...rest] = await entries(p);
+      expect(rest).toEqual([]);
+      const saveId = idOf(started);
+      expect(saveId).toMatch(/^[0-9a-f]{32}$/u);
+      const same = { entity: { type: "project", id: p.id }, decision: { result: "allow" } };
+      const details = { saveId, format: "ris", exported: 2, excluded: 0, includeTags: true };
+      expect(started).toMatchObject({ action: STARTED, ...same });
+      expect(finished).toMatchObject({ action: FINISHED, ...same });
+      expect(started!.details).toEqual(details);
+      expect(finished!.details).toEqual(details);
+      const text = JSON.stringify([started, finished]);
+      for (const secret of [kit.tmp, "Exports", "Chosen Place", NAME, TITLE, "Tagged title", "Saltpetre", tag.id, FILE, ".ris", ...all]) expect(text).not.toContain(secret);
+      await unchangedByReopening(p);
+    },
+  );
+
+  it("gives each export its own id, and both entries the counts, never which sources were left out", async () => {
+    const p = await makeProject(kit, DEID_GOV, false, NAME);
+    const held = await addSource(kit, p, { title: "Withheld title", identifiable: true });
+    const out = join(dirOf("a chosen folder"), FILE);
+    for (let i = 0; i < 2; i++) await save(p, [held.source.id], out);
+    const all = await entries(p);
+    expect(all.map((e) => e.action)).toEqual([STARTED, FINISHED, STARTED, FINISHED]);
+    for (const e of all) {
+      expect(e.details).toMatchObject({ format: "ris", exported: 0, excluded: 1, includeTags: false });
+      expect(Object.keys(e.details!).sort()).toEqual(KEYS);
+    }
+    expect(idOf(all[0])).toBe(idOf(all[1]));
+    expect(idOf(all[2])).toBe(idOf(all[3]));
+    expect(idOf(all[0])).not.toBe(idOf(all[2]));
+    expect(JSON.stringify(all)).not.toContain(held.source.id);
+  });
+
+  it("the text handed out without a file keeps its one entry, with no id", async () => {
+    const { p, ids } = await projectWith();
+    await exportRefman(kit.repo, p.id, ids, "bibtex");
+    const all = await entries(p);
+    expect(all.map((e) => e.action)).toEqual([FINISHED]);
+    expect(all[0]!.details).toEqual({ format: "bibtex", exported: 1, excluded: 0, includeTags: false });
+  });
+});
+
+describe.each(FOLDERS)("FR-966: a failure of a reference export in $folder", ({ folder }) => {
+  it.each([{ existing: false }, { existing: true }])("of the started entry stops the export: no entry, nothing written, an earlier file as it was (there: $existing); a retry works", async ({ existing }) => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf(folder), FILE);
+    if (existing) await writeFile(out, "an earlier file");
+    const publish = onPublish(out, (write) => write());
+    seams.failAuditAppendFor = p.id;
+    await expect(save(p, ids, out)).rejects.toThrow("simulated audit append failure");
+    seams.failAuditAppendFor = undefined;
+    expect(publish.mock.calls.filter(([path]) => dirname(path) === dirOf(folder))).toEqual([]);
+    expect(await filesIn(dirOf(folder))).toEqual(existing ? [FILE] : []);
+    if (existing) expect(await readFile(out, "utf8")).toBe("an earlier file");
+    expect(await actions(p)).toEqual([]);
+    const r = await save(p, ids, out);
+    expect(await readFile(out, "utf8")).toBe(r.text);
+    expect(await actions(p)).toEqual([STARTED, FINISHED]);
+    await unchangedByReopening(p);
+  });
+
+  it.each([{ appeared: false }, { appeared: true }])("of the writing shows its own error and keeps the started entry (the file appeared: $appeared); a retry has its own entries", async ({ appeared }) => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf(folder), FILE);
+    const failure = Object.assign(new Error("The disk said no"), { code: "EIO" });
+    const spy = onPublish(out, async (write) => {
+      if (appeared) await write(); // a network drive can report failure for a rename that worked
+      throw failure;
+    });
+    await expect(save(p, ids, out)).rejects.toBe(failure);
+    expect(await filesIn(dirOf(folder))).toEqual(appeared ? [FILE] : []);
+    expect(await actions(p)).toEqual([STARTED]);
+    spy.mockRestore();
+    await save(p, ids, out);
+    const all = await entries(p);
+    expect(all.map((e) => e.action)).toEqual([STARTED, STARTED, FINISHED]);
+    expect(idOf(all[1])).toBe(idOf(all[2]));
+    expect(idOf(all[0])).not.toBe(idOf(all[1]));
+    await unchangedByReopening(p);
+  });
+
+  it("of the finished entry is still an error, with the whole file there and the started entry alone", async () => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf(folder), FILE);
+    const failure = new Error("the log said no");
+    const spy = onEntry(FINISHED, async () => {
+      throw failure;
+    });
+    await expect(save(p, ids, out)).rejects.toBe(failure);
+    spy.mockRestore();
+    expect(await filesIn(dirOf(folder))).toEqual([FILE]);
+    const text = await readFile(out, "utf8");
+    expect(text).toContain(TITLE);
+    expect(text).not.toContain("audit log");
+    expect(await actions(p)).toEqual([STARTED]);
+    await unchangedByReopening(p);
+    expect((await save(p, ids, out)).text).toBe(text);
+    expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
+  });
+});
+
+describe.each(FOLDERS)("FR-966: the program dies during a reference export in $folder", ({ folder }) => {
+  it("while writing the started entry: an earlier file as it was, and the cut-off line is trimmed as ever", async () => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf(folder), FILE);
+    await writeFile(out, "an earlier file");
+    seams.crashAt = "torn-audit";
+    await expect(save(p, ids, out)).rejects.toBeInstanceOf(SimulatedCrash);
+    expect(await readFile(out, "utf8")).toBe("an earlier file");
+    await kit.reopen();
+    expect(await actions(p)).toEqual([]);
+    expect(await kit.repo.verifyAudit(p.id)).toMatchObject({ ok: true });
+  });
+
+  it("after the started entry, before the file has its name: started only", async () => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf(folder), FILE);
+    await writeFile(out, "an earlier file");
+    const spy = onPublish(out, async () => {
+      await writeFile(atomic.tempPathFor(out), "half");
+      throw new SimulatedCrash("died before the rename");
+    });
+    await expect(save(p, ids, out)).rejects.toBeInstanceOf(SimulatedCrash);
+    spy.mockRestore();
+    expect(await readFile(out, "utf8")).toBe("an earlier file");
+    expect(await actions(p)).toEqual([STARTED]);
+    await unchangedByReopening(p);
+  });
+
+  it.each(["before", "while"])("after the file, %s writing the finished entry: the file and started only", async (when) => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf(folder), FILE);
+    if (when === "before") {
+      onEntry(FINISHED, async () => {
+        throw new SimulatedCrash("died before the finished entry");
+      });
+    } else {
+      onPublish(out, async (write) => {
+        await write();
+        seams.crashAt = "torn-audit";
+      });
+    }
+    await expect(save(p, ids, out)).rejects.toBeInstanceOf(SimulatedCrash);
+    vi.restoreAllMocks();
+    expect(await readFile(out, "utf8")).toContain(TITLE);
+    await kit.reopen();
+    expect(await actions(p)).toEqual([STARTED]);
+    await unchangedByReopening(p);
+  });
+});
+
+describe("FR-966: the destination is checked again before and after the started entry", () => {
+  const CHANGES = [
+    { change: "a link", message: EXPORT_FILE_IS_LINK },
+    { change: "a folder", message: EXPORT_FILE_IS_FOLDER },
+    { change: "a place in the library", message: IN_LIBRARY_TEXT.exportFile },
+  ];
+  it.each(CHANGES.flatMap((c) => [{ ...c, when: "before" }, { ...c, when: "after" }]))("one that became $change $when it is refused; what is there is untouched", async ({ change, message, when }) => {
+    const { p, ids } = await projectWith();
+    const dir = dirOf("a chosen folder");
+    const rules = join(kit.lib.root, p.folder, "governance.yaml");
+    const out = join(dir, change === "a place in the library" ? "governance.yaml" : FILE);
+    const target = change === "a link" ? join(kit.tmp, "target.ris") : rules;
+    if (change === "a link") await writeFile(target, "keep me");
+    const before = await readFile(target);
+    const become = async () => {
+      if (change === "a link") await symlink(target, out);
+      else if (change === "a folder") await mkdir(out);
+      else {
+        await rm(dir, { recursive: true });
+        await symlink(dirname(rules), dir, "junction");
+      }
+    };
+    if (when === "before") onTurn(become, true);
+    else {
+      onEntry(STARTED, async (append) => {
+        await append();
+        await become();
+      });
+    }
+    const publish = onPublish(out, (write) => write());
+    await expect(save(p, ids, out)).rejects.toMatchObject({ message });
+    expect(publish.mock.calls.filter(([path]) => path === out)).toEqual([]);
+    expect(await readFile(target)).toEqual(before);
+    if (change === "a folder") expect(await filesIn(out)).toEqual([]);
+    expect(await actions(p)).toEqual(when === "before" ? [] : [STARTED]);
+  });
+});
+
+describe("FR-966: the states of the library during a reference export", () => {
+  it("a project locked after its text was made still gets the file and both entries", async () => {
+    const { p, ids } = await projectWith(true);
+    const out = join(dirOf("a chosen folder"), FILE);
+    let lock: Promise<void> | undefined;
+    onTurn(() => {
+      lock = kit.repo.lockProject(p.id);
+    });
+    const r = await save(p, ids, out);
+    await lock;
+    expect(lock).toBeDefined();
+    expect(kit.repo.isUnlocked(p.id)).toBe(false);
+    expect(await readFile(out, "utf8")).toBe(r.text);
+    expect(await actions(p)).toEqual([STARTED, FINISHED]);
+  });
+
+  it.each([{ selection: "a source" }, { selection: "nothing" }])("a library that becomes read-only before the export's turn is refused with no entry and no file (exporting $selection)", async ({ selection }) => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf("a chosen folder"), FILE);
+    let offline: Promise<void> | undefined;
+    onTurn(() => {
+      offline = markOffline(kit.lib);
+    });
+    await expect(save(p, selection === "nothing" ? [] : ids, out)).rejects.toBeInstanceOf(ReadOnlyLibraryError);
+    expect(offline).toBeDefined();
+    await offline;
+    expect(existsSync(out)).toBe(false);
+    expect(await actions(p)).toEqual([]);
+  });
+
+  it("an export of nothing from a library already read-only writes no file", async () => {
+    const { p } = await projectWith();
+    const out = join(dirOf("a chosen folder"), FILE);
+    await markOffline(kit.lib);
+    await expect(save(p, [], out)).rejects.toBeInstanceOf(ReadOnlyLibraryError);
+    expect(existsSync(out)).toBe(false);
+    expect(await actions(p)).toEqual([]);
+  });
+
+  it("a close before the export's turn leaves no entry and no file", async () => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf("a chosen folder"), FILE);
+    let close: Promise<void> | undefined;
+    // Asked just before the export asks for its turn: the export finds the library closed.
+    const core = kit.repo["core"];
+    const serial = core.serial.bind(core);
+    vi.spyOn(core, "serial").mockImplementation((run) => {
+      if (/publishRecorded/u.test(new Error().stack ?? "")) close = kit.lib.close();
+      return serial(run);
+    });
+    await expect(save(p, ids, out)).rejects.toBeInstanceOf(LibraryClosedError);
+    expect(close).toBeDefined();
+    await close;
+    expect(existsSync(out)).toBe(false);
+    expect(await actions(p)).toEqual([]);
+  });
+
+  it.each(["started", "publication", "finished"])("a close at the %s waits for the export, which ends with its file and both entries", async (step) => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf("a chosen folder"), FILE);
+    const entered = gate();
+    const resume = gate();
+    const hold = async (go: () => Promise<void>) => {
+      entered.release();
+      await resume.promise;
+      await go();
+    };
+    if (step === "publication") onPublish(out, hold);
+    else onEntry(step === "started" ? STARTED : FINISHED, hold);
+    const work = save(p, ids, out);
+    await Promise.race([entered.promise, work]);
+    let closed = false;
+    const close = kit.lib.close().then(() => {
+      closed = true;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closed).toBe(false);
+    resume.release();
+    const r = await work;
+    await close;
+    expect(await readFile(out, "utf8")).toBe(r.text);
+    expect(await filesIn(dirname(out))).toEqual([basename(out)]);
+    expect(await actions(p)).toEqual([STARTED, FINISHED]);
+  });
+});

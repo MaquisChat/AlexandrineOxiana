@@ -974,15 +974,61 @@ export async function appendLibraryEvent(
   });
 }
 
+/** The random id that joins an export's "started" entry to its "finished" one (FR-966). */
+export function newSaveId(): string {
+  return randomBytes(16).toString("hex");
+}
+
 /**
- * Package-internal (FR-962, FR-963). A bibliography already admitted for rendering may finish
- * across a project lock. The original library must still accept a write when the save turn starts.
- * Once admitted, close and move wait for both publication and its audit entries.
+ * Package-internal (FR-966, R1154): the publication of an export written outside every project folder, in one write turn
+ * with its audit entries. The library must still accept a write when the turn starts; once admitted, a close and a move
+ * wait for the publication and its entries. The project's key is not needed, so a lock does not refuse it.
  *
- * FR-966 (R1154). `publish` calls `started` after it has checked the folder and before the file can appear: it adds
- * `export.bibliography-started`, and a failure there stops the save. `export.bibliography` follows the publication with
- * the same random id. "Started" is never taken back, not even when publishing fails: that does not prove that there is
- * no file. When only the second entry fails, the save stands and `finished` is false. No later opening adds anything.
+ * `publish` calls `started` after it has checked the destination and before anything can appear there: it adds
+ * `<action>-started`, and a failure there stops the export. (A caller whose "started" entry had to come earlier, before a
+ * long copy, wrote it itself with `saveId` and does not call it.) `<action>` follows the publication with the same
+ * `details` and the same id. "Started" is never taken back, not even when publishing fails: that does not prove that
+ * nothing was written. When only the second entry fails, what was published stays, `finished` is false and `error` says
+ * why. No later opening adds anything. `details` holds counts and settings only, never a path, a name, a text or an id
+ * of a source.
+ */
+export async function publishRecorded<T>(
+  repo: Repo,
+  projectId: string,
+  action: "export.bibliography" | "export.refman" | "export.project",
+  details: Record<string, string | number | boolean>,
+  publish: (clock: () => Date, tz: string, started: () => Promise<void>) => Promise<T>,
+  saveId = newSaveId(),
+): Promise<{ result: T; finished: true } | { result: T; finished: false; error: unknown }> {
+  const core = cores.get(repo)!;
+  core.assertWritable();
+  return core.serial(async () => {
+    core.assertWritable();
+    const st = core.state(projectId);
+    if (st.recoveryPending) throw new RecoveryPendingError(projectId, pendingReason(st));
+    const record = (name: string) =>
+      core.auditNow(st, {
+        ...core.auditBase(st, core.clock().toISOString()),
+        action: name,
+        entity: { type: "project", id: projectId },
+        decision: { result: "allow" },
+        details: { ...details, saveId },
+      });
+    const result = await publish(core.clock, core.zoneOf(st.project), () => record(`${action}-started`));
+    try {
+      await record(action);
+      return { result, finished: true };
+    } catch (error) {
+      if (error instanceof SimulatedCrash) throw error; // test seam: the process died here
+      return { result, finished: false, error };
+    }
+  });
+}
+
+/**
+ * Package-internal (FR-962, FR-963, FR-966). A bibliography already admitted for rendering may finish across a project
+ * lock: its file and its entries, by `publishRecorded`. When only the "finished" entry fails, the save stands and
+ * `finished` is false.
  */
 export async function saveBibliography(
   repo: Repo,
@@ -990,30 +1036,8 @@ export async function saveBibliography(
   details: { style: string; format: CitationFormat; exported: number; withheld: number },
   publish: (clock: () => Date, tz: string, started: () => Promise<void>) => Promise<string>,
 ): Promise<{ path: string; finished: boolean }> {
-  const core = cores.get(repo)!;
-  core.assertWritable();
-  return core.serial(async () => {
-    core.assertWritable();
-    const st = core.state(projectId);
-    if (st.recoveryPending) throw new RecoveryPendingError(projectId, pendingReason(st));
-    const saveId = randomBytes(16).toString("hex");
-    const record = (action: string) =>
-      core.auditNow(st, {
-        ...core.auditBase(st, core.clock().toISOString()),
-        action,
-        entity: { type: "project", id: projectId },
-        decision: { result: "allow" },
-        details: { ...details, saveId },
-      });
-    const path = await publish(core.clock, core.zoneOf(st.project), () => record("export.bibliography-started"));
-    try {
-      await record("export.bibliography");
-      return { path, finished: true };
-    } catch (err) {
-      if (err instanceof SimulatedCrash) throw err; // test seam: the process died here
-      return { path, finished: false };
-    }
-  });
+  const { result, finished } = await publishRecorded(repo, projectId, "export.bibliography", details, publish);
+  return { path: result, finished };
 }
 
 /**

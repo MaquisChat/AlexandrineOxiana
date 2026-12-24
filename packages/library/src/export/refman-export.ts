@@ -37,12 +37,19 @@
  * Governance: each source is evaluated with `evaluate({action:'export', export:{identifiable,
  * hasLocation:false}})` (no files or locations are exported). A deny refuses the whole export
  * (PolicyDeniedError, audited, nothing written); `deidentified-only` leaves identifiable sources
- * out with a note. One `export.refman` audit event records the format and counts (never the path).
+ * out with a note.
+ *
+ * Audit (FR-966): `export.refman` with the format, the counts and whether tags were asked for; never a path, a name, a
+ * title, a tag or a source's id. The text handed out without a file (`exportRefman`) has that one entry. A file has
+ * `export.refman-started` too, just before it can appear or replace an earlier one, joined to `export.refman` by a random
+ * `saveId`, both in the write turn that writes it. "Started" alone means that the file may or may not have been written.
+ *
  * `writeRefmanExport` writes the file atomically (0600) to the path the user chose — never inside the open library's
  * own folder (R379, FR-A14: by real path, links followed, a path not there yet by its nearest existing parent; an
  * original, the rules file or any other library file is never replaced by an export) except its `Exports` folder
  * (R408 c), never over a folder or a
- * symbolic link. A refused destination is an invalid input: nothing is evaluated, written or audited.
+ * symbolic link. A refused destination is an invalid input: nothing is evaluated, written or audited. The destination is
+ * checked again just before and just after the "started" entry; one refused after it keeps that entry.
  */
 import type { Biblio, BiblioField, CslItem, CslName, Creator, Source, SourceFile, SourceType, ToCslOptions } from "@ao/core";
 import { BIBLIO_FIELDS, ParticipantCodeMissingError, biblioOf, mapKeys, primary, toCslItem } from "@ao/core";
@@ -51,7 +58,7 @@ import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { writeFileAtomic } from "../fs/atomic.js";
 import { exportDestinationInsideLibrary } from "../fs/inside-library.js";
 import { InvalidInputError } from "../repo/errors.js";
-import { appendLibraryEvent, authorizeProcessing, projectCollectionsAndTags, repoLibrary, type Repo } from "../repo/repo.js";
+import { appendLibraryEvent, authorizeProcessing, projectCollectionsAndTags, publishRecorded, repoLibrary, type Repo } from "../repo/repo.js";
 import { participantRules } from "./bibliography.js";
 
 export type RefmanFormat = "bibtex" | "ris" | "csl-json";
@@ -523,8 +530,13 @@ export async function buildExport(
   return { text, exported: refs.length, excluded, notes };
 }
 
-const auditExport = (repo: Repo, projectId: string, format: RefmanFormat, r: RefmanExportResult, opts: RefmanExportOptions) =>
-  appendLibraryEvent(repo, projectId, "export.refman", { format, exported: r.exported, excluded: r.excluded.length, includeTags: opts.includeTags === true });
+/** What an entry of an export says: `excluded` holds ids, so only how many there are. */
+const auditDetails = (format: RefmanFormat, r: RefmanExportResult, opts: RefmanExportOptions) => ({
+  format,
+  exported: r.exported,
+  excluded: r.excluded.length,
+  includeTags: opts.includeTags === true,
+});
 
 /**
  * The export text of `sourceIds` (in that order), audited as handed out. Throws PolicyDeniedError
@@ -538,7 +550,7 @@ export async function exportRefman(
   opts: RefmanExportOptions = {},
 ): Promise<RefmanExportResult> {
   const r = await buildExport(repo, projectId, sourceIds, format, opts);
-  await auditExport(repo, projectId, format, r, opts);
+  await appendLibraryEvent(repo, projectId, "export.refman", auditDetails(format, r, opts));
   return r;
 }
 
@@ -563,8 +575,10 @@ async function checkDestination(repo: Repo, outputPath: string): Promise<void> {
 }
 
 /**
- * exportRefman, then the text written atomically (0600) to `outputPath`. Nothing is written when the export or the
- * destination is refused (the destination is checked first, so a refused one is not even evaluated).
+ * The export, its text written atomically (0600) to `outputPath` between its two audit entries (FR-966). Nothing is
+ * written when the export or the destination is refused (the destination is checked first, so a refused one is not even
+ * evaluated) or when the "started" entry cannot be. When only the "finished" entry fails, the file stays and the error
+ * is thrown.
  */
 export async function writeRefmanExport(
   repo: Repo,
@@ -576,8 +590,12 @@ export async function writeRefmanExport(
 ): Promise<RefmanExportResult> {
   await checkDestination(repo, outputPath);
   const r = await buildExport(repo, projectId, sourceIds, format, opts);
-  await writeFileAtomic(outputPath, r.text, { mode: 0o600 });
-  // Audited once the file exists: a failed write is not an export.
-  await auditExport(repo, projectId, format, r, opts);
+  const saved = await publishRecorded(repo, projectId, "export.refman", auditDetails(format, r, opts), async (_clock, _tz, started) => {
+    await checkDestination(repo, outputPath); // again: it may have changed since the reading, or while this waited its turn
+    await started();
+    await checkDestination(repo, outputPath);
+    await writeFileAtomic(outputPath, r.text, { mode: 0o600 });
+  });
+  if (!saved.finished) throw saved.error;
   return r;
 }

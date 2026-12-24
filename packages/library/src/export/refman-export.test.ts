@@ -363,12 +363,13 @@ describe("governance", () => {
     expect(audit).toMatch(/"action":"export".*"result":"deny"/u);
   });
 
-  it("the export is audited only after the file was written", async () => {
+  it("the export is audited as finished only after the file was written; a failed write leaves the started entry alone", async () => {
     const p = await project();
     const id = await addSource(p, REFS[0]!);
     await expect(writeRefmanExport(repo, p.id, [id], "bibtex", join(tmp, "no-such-folder", "x.bib"))).rejects.toThrow();
     const audit = (await Promise.all((await readdir(join(lib.root, p.folder, "audit"))).map((f) => readFile(join(lib.root, p.folder, "audit", f), "utf8")))).join("");
     expect(audit).not.toContain('"action":"export.refman"');
+    expect(audit.split('"action":"export.refman-started"')).toHaveLength(2);
   });
 
   it("writes atomically: an existing file is replaced whole, and no temp file is left", async () => {

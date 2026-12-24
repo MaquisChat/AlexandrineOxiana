@@ -29,6 +29,7 @@ import {
 import { acquireLock, releaseLock } from "./lock.js";
 import { backupProject, backupSeams, listBackups, pruneBackups, restoreBackup } from "./export/backup.js";
 import { exportBibliography } from "./export/bibliography.js";
+import { writeRefmanExport } from "./export/refman-export.js";
 import { OldCopiesUnreadableError, addPendingOldCopy, markPendingComplete } from "./old-copies.js";
 import { listLibraries } from "./registry.js";
 import { projectWarnings, type Repo } from "./repo/index.js";
@@ -2114,6 +2115,24 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     await f.lib.close();
     expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
     expect((await auditOf(dest, f.a.folder)).map((e) => e.action).filter((a) => a.startsWith("export."))).toEqual(["export.bibliography-started"]);
+  });
+
+  it("FR-966: an interrupted move of a project whose reference export has only its started entry is finished, and the entry goes with it", async () => {
+    const f = await fixture();
+    const core = f.repo["core"];
+    const append = core.auditNow.bind(core);
+    const failed = vi.spyOn(core, "auditNow").mockImplementation(async (st, input) => {
+      if (input.action === "export.refman") throw new Error("the disk said no");
+      return append(st, input);
+    });
+    await expect(writeRefmanExport(f.repo, f.a.id, [], "ris", join(tmp, "refs.ris"))).rejects.toThrow("the disk said no");
+    failed.mockRestore();
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "close-source";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    expect((await auditOf(dest, f.a.folder)).map((e) => e.action).filter((a) => a.startsWith("export."))).toEqual(["export.refman-started"]);
   });
 
   it("R590 N2: the switch's own line changed by hand after the verified beginning (the chain broken): the finishing's own opening reports it, and the move is not finished", async () => {
