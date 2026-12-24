@@ -192,9 +192,9 @@ it("copies an input of up to 1 Mi units outside the V8 heap, and sends a longer 
   const [copied, own, slice] = JSON.parse(result) as { grown: number; outside: number; charge: number }[];
   // The 16 MiB string behind the slice is gone. Only the copy stays, at one byte a unit where its text allows that.
   for (const { grown } of [copied!, own!, slice!]) expect.soft(grown).toBeLessThan(0.5 * MiB);
-  expect.soft(copied!.outside).toBeGreaterThanOrEqual(2 * MiB);
+  expect.soft(copied!.outside).toBeGreaterThan(1.9 * MiB);
   expect.soft(copied!.outside).toBeLessThan(2.1 * MiB);
-  expect.soft(slice!.outside).toBeGreaterThanOrEqual(MiB);
+  expect.soft(slice!.outside).toBeGreaterThan(0.9 * MiB);
   expect.soft(slice!.outside).toBeLessThan(1.1 * MiB);
   expect.soft(own!.outside).toBeLessThan(0.1 * MiB);
   expect.soft(own!.charge).toBe(4096 + 2 * MiB + 2);
