@@ -5,7 +5,10 @@ import type { PageText } from "./page-text.js";
 
 /** Page text processes at once, through each one's exit … */
 export const PLACES = 2;
-/** … and pages waiting beyond those, for a place or for memory. After that a page gets no text now (R847 (2)). */
+/**
+ * … and pages waiting beyond those. With PLACES + WAITING jobs unsettled, all of which may wait for memory or for a
+ * process to exit, a page gets no text now (R847 (2)).
+ */
 export const WAITING = 8;
 // FR-928 trial allowance for one place, in bytes: pipe chunks and encoding, then the text's wire buffer and its string,
 // which briefly coexist, at two bytes a unit each.

@@ -70,13 +70,16 @@ const MARKUP_URL = new URL("../extract/markup-text.mjs", import.meta.url).href;
 const { ResourceLoader } = createRequire(import.meta.url)("jsdom") as { ResourceLoader: { prototype: { fetch: (...a: unknown[]) => unknown } } };
 
 afterEach(async () => {
-  await idlePool(); // a place outlives its job until its process has ended
-  // No page or text stays counted. A cleaner that a test used gives its share back as it exits.
-  await vi.waitFor(() => expect(helperUsage()).toBe(0), { timeout: 10_000 });
-  useResolverForTests(undefined);
-  pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
-  pageTextTuning.wholeTimeoutMs = PAGE_TEXT_WHOLE_TIMEOUT_MS;
-  vi.restoreAllMocks();
+  try {
+    await idlePool(); // a place outlives its job until its process has ended
+    // No page or text stays counted. A cleaner that a test used gives its share back as it exits.
+    await vi.waitFor(() => expect(helperUsage()).toBe(0), { timeout: 10_000 });
+  } finally {
+    useResolverForTests(undefined);
+    pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
+    pageTextTuning.wholeTimeoutMs = PAGE_TEXT_WHOLE_TIMEOUT_MS;
+    vi.restoreAllMocks();
+  }
   // Ruling R847 (2): the main thread never parsed or decoded a page (counted per test).
   const calls = mainThread.markupToText;
   mainThread.markupToText = 0;
@@ -795,7 +798,7 @@ parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "Graph
 parentPort.postMessage({ loaded: true });
 `,
     );
-    type Run = { first: unknown; ms: number; stops: Array<{ f: number; text: unknown; ms: number; sent: string[]; active: number; occupied: number }>; stats: Record<string, number> };
+    type Run = { first: unknown; ms: number; stops: Array<{ f: number; text: unknown; ms: number; gone: number; unsent: boolean; sent: string[]; active: number; occupied: number }>; stats: Record<string, number> };
     const { code, signal, fatal, result } = await inChild<Run>(`import { pageTextOf, pageTextStats } from ${JSON.stringify(PAGE_TEXT_TS)};
 import { helperSeams } from ${JSON.stringify(HELPER_TS)};
 import { usePageTextWorkerForTests } from ${JSON.stringify(TESTING_TS)};
@@ -823,9 +826,12 @@ for (const f of [0.25, 0.4, 0.55, 0.7, 0.85]) {
   stop.abort();
   const { active, occupied } = pageTextStats();
   const text = await job;
-  stops.push({ f, text: text ?? null, ms: performance.now() - t, sent: sent.map(([op]) => op), active, occupied });
+  const took = performance.now() - t;
+  const unsent = sent.length === 1;
+  await settled();
+  // Read once its process has gone, so that a page sent after the stop shows.
+  stops.push({ f, text: text ?? null, ms: took, gone: performance.now() - t, unsent, sent: sent.map(([op]) => op), active, occupied });
 }
-await settled();
 console.log("AO_CHILD " + JSON.stringify({ first, ms, stops, stats: pageTextStats() }));
 `);
     // When the worker ran in the service, a stop here ended it with "FATAL ERROR: v8::Module::IsGraphAsync" (CI #547).
@@ -840,9 +846,12 @@ console.log("AO_CHILD " + JSON.stringify({ first, ms, stops, stats: pageTextStat
     }
     // The machine may load it sooner than the undisturbed run did, even making the text before the stop. Most stops
     // came before the page was sent.
-    const loading = r.stops.filter((s) => s.sent.length === 1);
+    const loading = r.stops.filter((s) => s.unsent);
     expect(loading.length).toBeGreaterThanOrEqual(3);
-    for (const s of loading) expect(s).toMatchObject({ text: null, occupied: 1 });
+    for (const s of loading) {
+      expect(s).toMatchObject({ text: null, occupied: 1, sent: ["start"] });
+      expect(s.gone).toBeLessThan(2_500);
+    }
     expect(r.stats).toMatchObject({ active: 0, occupied: 0, alive: 0, queued: 0, started: 6 });
   }, 180_000);
 
