@@ -6,7 +6,7 @@ import {
   type Body, type BoundedStripFrame, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, stripOutputBody,
 } from "../helper-frames.mjs";
 import { HTML_CLEANER, ResourceMissingError } from "../resources.js";
-import { StripPool } from "./strip-pool.js";
+import { StripPool, TIMEOUT_MS } from "./strip-pool.js";
 
 const host = vi.hoisted(() => ({ stopped: false, launch: vi.fn<() => Child>(), available: undefined as number | undefined }));
 vi.mock("node:v8", async (orig) => {
@@ -398,7 +398,7 @@ it("preserves split pairs and distinguishes lone surrogates in the wire body and
   const html = "x".repeat(32767) + "🌳\ud800x\udfff";
   const first = run(html);
   expect(Buffer.concat([...children[0]!.body.chunks()]).toString("utf16le")).toBe(html);
-  vi.advanceTimersByTime(10_000);
+  vi.advanceTimersByTime(20_000);
   await expect(first).rejects.toMatchObject({ reason: "timeout" });
   children[0]!.exit();
   await expect(run(html)).rejects.toMatchObject({ reason: "recent" });
@@ -525,7 +525,7 @@ it("lets ten pages wait for memory on an idle pool, with their whole time still 
   other.release();
   await tick();
   expect(pool.stats()).toMatchObject({ active: 2, queued: 8 });
-  vi.advanceTimersByTime(9_999);
+  vi.advanceTimersByTime(19_999);
   for (let i = 0; i < 10; i++) {
     children[i]!.answer(String(i));
     children[i]!.exit();
@@ -607,12 +607,41 @@ it("ends pages that wait for memory at service shutdown, though nothing is given
   expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 0 });
 });
 
+it("gives a page 20 s when the pool is given no time, and otherwise exactly the time it is given (FR-985)", async () => {
+  /** A page of `strips` runs out of time after exactly `ms`, and no sooner. */
+  const timesOutAfter = async (strips: StripPool, ms: number) => {
+    const call = strips.run(`<p>${children.length}</p>`, consumer);
+    const child = children.at(-1)!;
+    vi.advanceTimersByTime(ms - 1);
+    expect(child.allowed()).toBe(true);
+    expect(child.kill).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(child.allowed()).toBe(false);
+    expect(child.kill).toHaveBeenCalledOnce();
+    await expect(call).rejects.toMatchObject({ reason: "timeout" });
+    child.exit();
+    await tick();
+  };
+  await timesOutAfter(pool, 20_000);
+  await timesOutAfter(new StripPool({ heapMb: 256 }), 20_000);
+  // One number: the pool's own, which the captures state as HTML_STRIP_TIMEOUT_MS (html-strip.test.ts).
+  expect(TIMEOUT_MS).toBe(20_000);
+  // As the captures give theirs (browser-capture.ts `htmlStripTuning`): one object, read as each page starts.
+  const limits: { timeoutMs?: number } = { timeoutMs: 10_000 };
+  const given = new StripPool(limits);
+  await timesOutAfter(given, 10_000);
+  limits.timeoutMs = 40_000;
+  await timesOutAfter(given, 40_000);
+  delete limits.timeoutMs;
+  await timesOutAfter(given, 20_000);
+});
+
 it("times out blocked sends, retaining charges and capacity until exit, and excludes queue wait", async () => {
   const first = run("a");
   const second = run("b");
   const third = run("c");
   const held = helperUsage();
-  vi.advanceTimersByTime(10_000);
+  vi.advanceTimersByTime(20_000);
   await expect(first).rejects.toMatchObject({ reason: "timeout" });
   await expect(second).rejects.toMatchObject({ reason: "timeout" });
   expect(children[0]!.allowed()).toBe(false);
@@ -624,12 +653,12 @@ it("times out blocked sends, retaining charges and capacity until exit, and excl
   children[0]!.exit();
   children[1]!.exit();
   await tick();
-  vi.advanceTimersByTime(9999);
+  vi.advanceTimersByTime(19_999);
   expect(children[2]!.allowed()).toBe(true);
   children[2]!.answer();
   children[2]!.exit();
   await third;
-  vi.advanceTimersByTime(600_000 - 9999);
+  vi.advanceTimersByTime(600_000 - 19_999);
   const retry = run("a");
   children[3]!.answer();
   children[3]!.exit();
@@ -702,7 +731,7 @@ it("stops new work and rejects waiting callers on service shutdown", async () =>
 it("survives a thrown kill and a synchronous launch failure while handing off a slot", async () => {
   const calls = [run("blocked"), run("other"), run("bad"), run("next")];
   children[0]!.kill.mockImplementationOnce(() => { throw new Error(); });
-  vi.advanceTimersByTime(10_000);
+  vi.advanceTimersByTime(20_000);
   for (const call of calls.slice(0, 2)) await expect(call).rejects.toMatchObject({ reason: "timeout" });
   expect(children).toHaveLength(2);
   host.launch.mockImplementationOnce(() => { throw new Error(); });
@@ -718,7 +747,7 @@ it("survives a thrown kill and a synchronous launch failure while handing off a 
 it("does not transfer a late result if the deadline is reached during settlement", async () => {
   const call = run("deadline");
   children[0]!.answer("late");
-  const clock = vi.spyOn(performance, "now").mockReturnValue(10_000).mockReturnValueOnce(9999);
+  const clock = vi.spyOn(performance, "now").mockReturnValue(20_000).mockReturnValueOnce(19_999);
   try {
     await expect(call).rejects.toMatchObject({ reason: "timeout" });
     children[0]!.exit();

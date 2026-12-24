@@ -40,7 +40,7 @@ import { cleanPageMetadata } from "./page-capture-metadata.js";
 import { instagramPermalink, socialAddress, socialIdentity } from "./page-parent.js";
 import { classifyUrl } from "./platforms.js";
 import { stripSnapshot } from "./snapshot.js";
-import { StripPool, StripPoolError } from "./strip-pool.js";
+import { StripPool, StripPoolError, TIMEOUT_MS } from "./strip-pool.js";
 import type { CaptureOutcome, LinkCapture } from "./link-capture.js";
 
 export const BROWSER_CAPTURE_LIMITS = {
@@ -459,8 +459,8 @@ export function pageTextInput(parent: Asset, made: PageText, at: string, trigger
 // ------------------------------------------------------------------------------------------
 // HTML snapshot stripping (R41/R42 applied to markup; R101 N1/N2, R102 N4)
 
-/** The time budget of one snapshot, from the moment it has a place (R107). */
-export const HTML_STRIP_TIMEOUT_MS = 10_000;
+/** The time budget of one snapshot, from the moment it has a place (R107): the pool's own number, 20 s (FR-985). */
+export const HTML_STRIP_TIMEOUT_MS = TIMEOUT_MS;
 /**
  * The heap cap of the cleaner's worker, in its own process (FR-928). The service's `--max-old-space-size` does not reach
  * it, so the cap is the same in the desktop app and in a source checkout. A strip that grows without end, or asks for

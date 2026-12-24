@@ -25,6 +25,7 @@ import type { BoundedStripFrame } from "../helper-frames.mjs";
 import * as helpers from "../helper-process.js";
 import { BROWSER_CAPTURE_LIMITS, htmlStripStats, stripHtmlSnapshot } from "./browser-capture.js";
 import { KEY_PREFIXES, ORDINARY_WORDS, SECRET_WORDS, SIGNED_LINK_NAMES, SnapshotRefused, TOKEN_PREFIXES, cleanUrl, secretName, stripHtml } from "./html-strip.mjs";
+import { TIMEOUT_MS } from "./strip-pool.js";
 
 /** A place is held until its process has gone, a moment after the answer: a test that fills every place starts here. */
 const cleanersGone = () => vi.waitFor(() => expect(htmlStripStats()).toMatchObject({ active: 0, queued: 0 }));
@@ -251,7 +252,7 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     };
     const small = shapes(1);
     for (const [i, s] of shapes(4).entries()) {
-      // What this guards is that the scan is linear, not its speed (the product's own limit is the worker's 10 s budget,
+      // What this guards is that the scan is linear, not its speed (the product's own limit is the worker's 20 s budget,
       // HTML_STRIP_TIMEOUT_MS). A quadratic scan of 4 MB takes minutes, so 5 s still catches it, and a busy shared
       // machine does not fail it (R776: a bound of 700 ms failed under load).
       const t0 = performance.now();
@@ -280,9 +281,13 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     }
   }, 60_000);
 
-  it("the per-capture time budget is 10 s; after a time-out the same page is refused for 10 minutes", async () => {
+  it("the per-capture time budget is 20 s; after a time-out the same page is refused for 10 minutes", async () => {
     const bc = await import("./browser-capture.js");
-    expect(bc.HTML_STRIP_TIMEOUT_MS).toBe(10_000);
+    expect(bc.HTML_STRIP_TIMEOUT_MS).toBe(20_000);
+    // FR-985: one number. It is the pool's own, which a pool given no time uses (strip-pool.test.ts), and it is the time
+    // the captures' pool is given.
+    expect(bc.HTML_STRIP_TIMEOUT_MS).toBe(TIMEOUT_MS);
+    expect(bc.htmlStripTuning.timeoutMs).toBe(bc.HTML_STRIP_TIMEOUT_MS);
     expect(bc.HTML_STRIP_RETRY_AFTER_TIMEOUT_MS).toBe(10 * 60_000);
     const page = `<p>timed out ${Math.random()}</p>`;
     bc.htmlStripTuning.timeoutMs = 1;
@@ -301,8 +306,9 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     const bc = await import("./browser-capture.js");
     expect(bc.HTML_STRIP_MAX_WAITING).toBe(8);
     const pages = Array.from({ length: 14 }, (_, i) => `<div>${`<p class="c${i}">x <b>y</b></p>`.repeat(30_000)}</div>`);
-    // The queue's limit does not depend on the time budget: under load a strip of these pages can pass the product's
-    // 10 s, so this test alone gives each 120 s (R776); the product's budget is unchanged.
+    // The queue's limit does not depend on the time budget: under load a strip of these pages can pass 10 s, and the
+    // product's 20 s is not known to be always enough for them, so this test alone gives each 120 s (R776); the
+    // product's budget is unchanged.
     const restore = () => {
       bc.htmlStripTuning.timeoutMs = bc.HTML_STRIP_TIMEOUT_MS;
     };
