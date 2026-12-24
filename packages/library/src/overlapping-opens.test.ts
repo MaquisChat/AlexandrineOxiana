@@ -191,6 +191,35 @@ describe.each(["library.json", ".lock"])("a first opening stuck reading %s", (fi
   }, 20_000);
 });
 
+it("a first opening whose lock file is read before the later one writes it, and answered only after, writes nothing", async () => {
+  const stuck = holdNextRead(".lock", true);
+  const first = openLibrary(root, deps); // not told that a later one superseded it
+  await stuck.reached;
+  const b = keep(await openLibrary(root, deps));
+  stuck.letGo();
+  const a = keep(await first);
+  expect([a.mode, b.mode]).toEqual(["read-only", "read-write"]);
+  await a.close();
+  expect(lockThere()).toBe(true);
+});
+
+it("a close keeps write access until its last step before the release (FR-971) has ended; an opening during the release itself keeps the lock", async () => {
+  const a = keep(await openLibrary(root, deps));
+  let written!: () => void;
+  const closing = a.close({ beforeRelease: () => new Promise<void>((r) => (written = r)) });
+  await vi.waitFor(() => expect(written).toBeDefined());
+  expect(keep(await openLibrary(root, deps)).mode).toBe("read-only");
+  const stuck = holdNextRead(".lock", true); // the release reads whose lock it is
+  written();
+  await stuck.reached;
+  const b = keep(await openLibrary(root, deps));
+  expect(b.mode).toBe("read-write");
+  stuck.letGo();
+  await closing;
+  expect(lockThere()).toBe(true);
+  expect(keep(await openLibrary(root, deps)).mode).toBe("read-only");
+}, 20_000);
+
 it("a real second process is refused while the later opening is open, and allowed once it has closed", async () => {
   const first = openLibrary(root, deps);
   const b = keep(await openLibrary(root, deps));

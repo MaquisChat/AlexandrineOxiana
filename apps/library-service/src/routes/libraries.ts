@@ -147,7 +147,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       await state.closeLibrary();
       if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
       await check();
-      const lib = await createLibrary(path, name, state.deps);
+      const lib = await createLibrary(path, name, state.deps, { stillWanted });
       await check(lib);
       await state.adopt(lib, { newLibrary: true, stillWanted });
       return libraryView(ctx);
@@ -176,7 +176,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     return state.openSuperseding(async ({ stillWanted, check }) => {
       await state.closeLibrary();
       await check();
-      const lib = await state.openLibrary(path);
+      const lib = await state.openLibrary(path, stillWanted);
       await check(lib);
       await state.adopt(lib, { stillWanted });
       return libraryView(ctx);
@@ -218,13 +218,13 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     const libraryId = str(b, "libraryId", 64);
     state.roots.add(path);
     // FR-798 (R801): a later open, create or reconnect supersedes this one while it is in hand.
-    const r = await state.openSuperseding(async ({ stillWanted, check }) => {
+    const r = await state.openSuperseding(async ({ stillWanted, check, signal }) => {
       await state.closeLibrary();
       if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
       await check();
       // FR-755 (R578): this computer's own unfinished move into this folder is finished first.
       const note = await state.finishUnfinishedMove(path);
-      const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState() });
+      const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState(), signal });
       await check(r.library);
       if (note) state.noteOpening(r.library, note);
       await state.adopt(r.library, { stillWanted });

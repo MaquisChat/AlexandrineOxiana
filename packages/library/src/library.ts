@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { lstat, mkdir, readFile, readdir } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { newId } from "@ao/core";
 import type { Deps } from "./deps.js";
@@ -146,10 +146,22 @@ export class LibraryMovedError extends Error {
 export interface OpenOptions {
   /** Called when a read-write handle loses its lock (see startHeartbeat). */
   onLockLost?: (holder: LockInfo | null) => void;
+  /**
+   * FR-975: false once a later choice superseded this opening. It then takes no write access (none is taken from the later
+   * opening either) and leaves no lock: the handle is read-only, for the caller to close.
+   */
+  stillWanted?: () => boolean;
 }
 
-/** Roots opened read-write by this process (guards a same-process double open). */
-const openRoots = new Set<string>();
+/**
+ * FR-975: the opening of each folder (by its real path) that has, or is about to have, write access in this process. The
+ * lock file names the process only, so this says which of its handles the lock belongs to. A claim is made BEFORE the
+ * lock is waited for. A later opening takes over a claim not yet `held` (it never waits behind it: its read may be stuck
+ * for ever, FR-798, R801 ruling 31); the earlier one finds it gone and stays read-only. A `held` one is taken over only
+ * when the lock file is no longer this process's, and is put back if that opening ends first. Only the handle whose claim
+ * it is removes the claim, and only it (or the last one, when nobody has a claim) removes the lock file.
+ */
+const claims = new Map<string, { held: boolean }>();
 
 export class AlreadyALibraryError extends Error {
   constructor(root: string) {
@@ -279,7 +291,7 @@ export async function openLibraryInternal(
   internal: { ignoreMoveJournal?: boolean },
 ): Promise<Library> {
   const meta = await readMeta(root);
-  const key = resolve(root);
+  const key = await realpath(root).catch(() => resolve(root));
   const readOnly = (reason: NonNullable<Library["readOnlyReason"]>, movedTo?: Library["movedTo"], holder?: LockInfo | null): Library =>
     makeHandle(meta, root, deps, { mode: "read-only", reason, ...holderName(holder) }, movedTo);
 
@@ -307,33 +319,68 @@ export async function openLibraryInternal(
     return Object.assign(lib, { ...(staleMoveOf ? { staleMoveOf } : {}), ...(anchorsNotCompared ? { anchorsNotCompared: true as const } : {}) });
   }
   // Same-process double open: the lock on disk is ours, so the lock rules
-  // alone would let a second handle through.
-  const onDisk = await readLock(root);
-  if (openRoots.has(key) && onDisk !== null && onDisk !== "corrupt" && onDisk.deviceId === deps.deviceId && onDisk.pid === deps.pid) {
-    await note(root, meta, deps);
-    return readOnly("locked-by-other-device", undefined, onDisk);
+  // alone would let a second handle through. The lock is read after the claim is seen held (a read begun before may
+  // answer from before it was written), and the claim is looked at again after the read.
+  const wanted = () => opts.stillWanted?.() ?? true;
+  let before = claims.get(key);
+  while (wanted() && before?.held) {
+    const onDisk = await readLock(root);
+    if (onDisk !== null && onDisk !== "corrupt" && onDisk.deviceId === deps.deviceId && onDisk.pid === deps.pid) {
+      await note(root, meta, deps);
+      return readOnly("locked-by-other-device", undefined, onDisk);
+    }
+    const now = claims.get(key);
+    if (now === before) break;
+    before = now;
   }
+  if (!wanted()) return readOnly("locked-by-other-device");
+  const claim = { held: false };
+  claims.set(key, claim);
+  const mine = () => claims.get(key) === claim;
+  const unclaim = () => {
+    claim.held = false;
+    if (!mine()) return;
+    if (before?.held) claims.set(key, before);
+    else claims.delete(key);
+  };
+  /** Gives the lock back, unless a later opening has the claim now. The claim stays (not held) until the file is gone. */
+  const release = async () => {
+    claim.held = false;
+    try {
+      await releaseLock(root, deps, () => mine() || !claims.has(key));
+    } finally {
+      unclaim();
+    }
+  };
   const peeked = await peekLock(root, deps);
   if (peeked) {
+    unclaim();
     await note(root, meta, deps);
     return readOnly("locked-by-other-device", undefined, peeked);
   }
   let got: Awaited<ReturnType<typeof acquireLock>>;
   try {
-    got = await acquireLock(root, deps);
+    got = await acquireLock(root, deps, () => mine() && wanted());
   } catch (err) {
+    unclaim();
     if (err instanceof LockNotWritableError) {
       await note(root, meta, deps);
       return readOnly("not-writable");
     }
     throw err;
   }
+  if (!mine() || !wanted()) {
+    // A later opening took over while the lock was waited for, or the person chose another library.
+    await release().catch(() => {});
+    return readOnly("locked-by-other-device");
+  }
   if (!got.acquired) {
+    unclaim();
     await note(root, meta, deps);
     return readOnly("locked-by-other-device", undefined, got.holder);
   }
 
-  openRoots.add(key);
+  claim.held = true;
   const state: HandleState = { mode: "read-write" };
   let hb: ReturnType<typeof startHeartbeat> | undefined;
   /** Lock lost: demote this handle to read-only and tell the caller. */
@@ -341,8 +388,7 @@ export async function openLibraryInternal(
     state.mode = "read-only";
     state.reason = "locked-by-other-device";
     state.lockedBy = holderName(holder).lockedBy;
-    state.held = false;
-    openRoots.delete(key);
+    unclaim();
     opts.onLockLost?.(holder);
   };
   try {
@@ -358,18 +404,16 @@ export async function openLibraryInternal(
     }
     await note(root, fresh, deps);
   } catch (err) {
-    openRoots.delete(key);
+    claim.held = false;
     await hb?.stop();
-    await releaseLock(root, deps).catch(() => {});
+    await release().catch(() => {});
     throw err;
   }
-  state.held = true;
 
   const lib = makeHandle(meta, root, deps, state, undefined, async () => {
-    if (state.held) openRoots.delete(key);
-    state.held = false;
+    claim.held = false;
     await hb?.stop();
-    await releaseLock(root, deps);
+    await release();
   });
   const ctl = controls.get(lib)!;
   ctl.stopLock = async () => {
@@ -382,32 +426,31 @@ export async function openLibraryInternal(
     // Back online: the lock must be ours again before the handle may write.
     const holder = await peekLock(root, deps);
     if (ctl.closed) return;
-    if (holder) {
+    if (holder || !mine()) {
       lockLost(holder);
       return;
     }
     let again: Awaited<ReturnType<typeof acquireLock>>;
     try {
-      again = await acquireLock(root, deps);
+      again = await acquireLock(root, deps, mine);
     } catch (err) {
       // A drive that is still coming back may refuse writes for a moment: stay offline (the
       // caller retries) unless the caller has seen this persist.
       if (err instanceof LockNotWritableError && acceptNotWritable) {
         state.mode = "read-only";
         state.reason = "not-writable";
-        state.held = false;
-        openRoots.delete(key);
+        unclaim();
         return;
       }
       throw err;
     }
     if (ctl.closed) {
       // Closed while we were re-acquiring: give the lock back.
-      if (again.acquired) await releaseLock(root, deps).catch(() => {});
+      if (again.acquired) await release().catch(() => {});
       return;
     }
-    if (!again.acquired) {
-      lockLost(again.holder);
+    if (!again.acquired || !mine()) {
+      lockLost(again.acquired ? null : again.holder);
       return;
     }
     hb = startHeartbeat(root, deps, lockLost);
@@ -436,8 +479,6 @@ interface HandleState {
   reason?: Library["readOnlyReason"];
   /** The lock holder's device name while `reason` is locked-by-other-device. */
   lockedBy?: string | undefined;
-  /** True while this handle holds the library lock. */
-  held?: boolean;
 }
 
 /** Package-internal control of a handle's availability (see `watchAvailability` in reconnect.ts). */

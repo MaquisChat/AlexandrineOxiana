@@ -606,11 +606,11 @@ export class ServiceState {
   shuttingDown = false;
 
   /** Opens a library folder (honours the shutdown gate before and after the lock is taken). */
-  async openLibrary(root: string): Promise<Library> {
+  async openLibrary(root: string, stillWanted?: () => boolean): Promise<Library> {
     if (this.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
     const note = await this.finishUnfinishedMove(root);
     const open = this.opts.openLibrary ?? openLibrary;
-    const lib = await open(root, this.deps, { onLockLost: () => this.publishState() });
+    const lib = await open(root, this.deps, { onLockLost: () => this.publishState(), ...(stillWanted ? { stillWanted } : {}) });
     if (note) this.noteOpening(lib, note);
     return lib;
   }
@@ -1262,7 +1262,7 @@ export class ServiceState {
         const at = entry.lastKnownPaths[0];
         try {
           if (!at) throw new Error("no known location");
-          const lib = await this.openLibrary(at);
+          const lib = await this.openLibrary(at, () => !dropped());
           if (dropped()) {
             await lib.close().catch(() => {});
             return;
@@ -1289,7 +1289,7 @@ export class ServiceState {
   }
 
   /** FR-798: the open, create or reconnect of a library in hand; a later one supersedes it. */
-  private openAttempt: { superseded: boolean } | undefined;
+  private openAttempt: AbortController | undefined;
 
   /**
    * FR-798 (R801 ruling 31): a later open, create or reconnect SUPERSEDES the one in hand, as the reopen at start is
@@ -1298,18 +1298,18 @@ export class ServiceState {
    * (`check(lib)`, or `adopt`'s `stillWanted`: its lock file, its keys, its folder probe), and it is answered 409
    * OPEN_SUPERSEDED. A close does not supersede it (as before FR-798, an open in hand goes on).
    */
-  async openSuperseding<T>(fn: (o: { stillWanted: () => boolean; check: (lib?: Library) => Promise<void> }) => Promise<T>): Promise<T> {
-    if (this.openAttempt) this.openAttempt.superseded = true;
-    const attempt = { superseded: false };
+  async openSuperseding<T>(fn: (o: { stillWanted: () => boolean; check: (lib?: Library) => Promise<void>; signal: AbortSignal }) => Promise<T>): Promise<T> {
+    this.openAttempt?.abort(new Error("superseded"));
+    const attempt = new AbortController();
     this.openAttempt = attempt;
-    const stillWanted = () => !attempt.superseded;
+    const stillWanted = () => !attempt.signal.aborted;
     const check = async (lib?: Library) => {
       if (stillWanted()) return;
       await lib?.close().catch(() => {});
       throw new Error("superseded");
     };
     try {
-      const r = await fn({ stillWanted, check });
+      const r = await fn({ stillWanted, check, signal: attempt.signal });
       await check();
       return r;
     } catch (err) {
@@ -2650,7 +2650,7 @@ export class ServiceState {
         run.closing = this.closeLibrary({ quiet: true });
         await run.closing;
         if (dropped()) return;
-        const lib = await this.openLibrary(root);
+        const lib = await this.openLibrary(root, () => !dropped());
         if (dropped()) {
           await lib.close().catch(() => {});
           return;
