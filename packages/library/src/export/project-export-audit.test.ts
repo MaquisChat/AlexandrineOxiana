@@ -19,13 +19,19 @@ import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scrat
 
 /** Every folder asked for by its path, to see one that was made and removed again. */
 const foldersMade = vi.hoisted((): string[] => []);
+/** Set: a .partial folder's mode cannot be changed, as on some network drives. */
+const chmodFails = vi.hoisted(() => ({ on: false }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
   const mkdir = ((path: string, opts?: Parameters<typeof real.mkdir>[1]) => {
     foldersMade.push(String(path));
     return real.mkdir(path, opts);
   }) as typeof real.mkdir;
-  return { ...real, mkdir };
+  const chmod: typeof real.chmod = (path, mode) =>
+    chmodFails.on && String(path).endsWith(".partial")
+      ? Promise.reject(Object.assign(new Error("not permitted"), { code: "EPERM" }))
+      : real.chmod(path, mode);
+  return { ...real, mkdir, chmod };
 });
 
 const STARTED = "export.project-started";
@@ -41,6 +47,7 @@ beforeEach(async () => {
   kit = await makeKit("ao-project-audit-");
   dest = join(kit.tmp, "Chosen Place");
   foldersMade.length = 0;
+  chmodFails.on = false;
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -232,6 +239,15 @@ describe("FR-966: a project export that does not finish", () => {
     expect(isLockedRefusal(err)).toBe(true);
     await locked;
     expect(foldersMade.some((f) => f.endsWith(".partial"))).toBe(true); // it was made, and removed again
+    expect(await foldersIn(dest)).toEqual([]);
+    expect(await actions(p)).toEqual([STARTED]);
+  });
+
+  it.skipIf(process.platform === "win32")("a folder whose mode cannot be set is removed again", async () => {
+    const { p } = await projectWith();
+    chmodFails.on = true;
+    await expect(run(p)).rejects.toThrow();
+    expect(foldersMade.some((f) => f.endsWith(".partial"))).toBe(true);
     expect(await foldersIn(dest)).toEqual([]);
     expect(await actions(p)).toEqual([STARTED]);
   });
