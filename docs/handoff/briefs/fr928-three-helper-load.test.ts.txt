@@ -1,0 +1,550 @@
+// Manual FR-928 measurement: ALL THREE real helpers together (citations, HTML cleaner, page text), synthetic pages only.
+// It also runs on c2e27026 (page text in a thread) and 57743466 (cleaner and page text in threads), for comparison.
+// Copy to packages/library/src/capture/load3.test.ts. From the worktree root run ONE test per command:
+//   LOAD3=<folder of sampler.mjs> NODE_OPTIONS=--max-old-space-size=512 pnpm exec vitest run packages/library/src/capture/load3.test.ts -t '<name>'
+// Names:
+//   load <typical|guard|worst|huge|rounds> <plain|encrypted>
+//     typical  three ordinary pages (0.4, 0.9, 1.5 Mi units) and citations
+//     guard    ten captures of 5 Mi wide units (the browser limit), stored HTML just under 3 Mi, and citations throughout
+//     worst    the same ten; once all ten texts are in work or waiting, ten more, four of which grow to 30 MiB of
+//              "&nbsp;"; and much larger citation inputs
+//     huge     "guard" with a citation input of 50 MiB of JSON in place of 5
+//     rounds   "guard" four times back to back
+//   end <stop|lock|close> <plain|encrypted>     "guard", ended while all three helpers work
+//   ten <Mi stored> <plain|encrypted>           as "guard" with that stored size (the trial of a higher limit)
+//   raised <worst|huge> <Mi> <plain|encrypted>   "worst" and "huge" with that stored size
+//   alone <shape> <Mi>  /  pair <shape> <Mi>    page text alone; shape: paragraphs|elements|nested|wide|news|dense|deep
+//     elements: 60,000 elements; dense: 160,000 (the cleaner stops at 200,000); nested: 60 deep; deep: 500 deep (it stops at 2,000)
+// Lines starting L3 are the numbers. A refusal is reported and does not fail the test.
+// Half of the captures come through captureBrowserPage and half through capturePastedPage, each from a JSON body, as in
+// the service. Seams only record: startHelper, pageTextOf, the citation sandbox and HelperBudget are wrapped, not changed.
+// The peak charge is exact (taken at every charge). Heap and external are sampled every 10 ms while the parent's thread is
+// free. Resident memory is sampled from outside every 20 ms; "hwm" is the kernel's own peak of each process, as last read.
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { getHeapStatistics, setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { addCustomStyle, renderBibliographyIn } from "../citation/custom-styles.js";
+import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
+import { sandboxStats, shutdownSandbox } from "../citation/sandbox.js";
+import { citeSources, exportBibliography } from "../export/bibliography.js";
+import { writeRefmanExport } from "../export/refman-export.js";
+import { addSource, auditEvents, makeKit, makeProject, OPEN_GOV, PASS, plainOf, type Kit } from "../export/test-kit.js";
+import { captureBrowserPage, htmlStripStats, stripHtmlSnapshot } from "./browser-capture.js";
+import { capturePastedPage } from "./page-capture.js";
+import { PAGE_TEXT_MAX_HTML_CHARS, pageTextIdle, pageTextOf, pageTextStats, pageTextTuning } from "./page-text.js";
+
+const Mi = 1024 * 1024;
+const BROWSER_LIMIT = 5 * Mi;
+const mib = (n: number) => Math.round(n / Mi * 10) / 10;
+const sha = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+const t0 = performance.now();
+const at = () => Math.round(performance.now() - t0);
+
+// For the trial only: other limits for the page text process (milliseconds, milliseconds, MiB).
+if (process.env.PT_TIMEOUT) pageTextTuning.timeoutMs = Number(process.env.PT_TIMEOUT);
+if (process.env.PT_WHOLE) pageTextTuning.wholeTimeoutMs = Number(process.env.PT_WHOLE);
+if (process.env.PT_HEAP) (pageTextTuning as { heapMb?: number }).heapMb = Number(process.env.PT_HEAP);
+
+// ---- recorders ----------------------------------------------------------------------------------------------------
+interface Req { op: string; bytes: number; from: number; to?: number; got?: string }
+interface Proc { kind: string; pid?: number; from: number; reqs: Req[]; killed?: number; exit?: number }
+interface TextJob { units: number; from: number; to?: number; got?: string }
+interface Cite { ms: number; reason?: string }
+const rec = vi.hoisted(() => ({ procs: [] as unknown[], texts: [] as unknown[], cites: [] as unknown[] }));
+const procs = rec.procs as Proc[], texts = rec.texts as TextJob[], sandboxCalls = rec.cites as Cite[];
+
+vi.mock("../helper-process.js", async (orig) => {
+  const real = await orig<typeof import("../helper-process.js")>();
+  return {
+    ...real,
+    startHelper: (heap: number, kind = "cite") => {
+      const p: Proc = { kind, from: performance.now(), reqs: [] };
+      (rec.procs as Proc[]).push(p);
+      const h = (real.startHelper as (h: number, k: string) => ReturnType<typeof real.startHelper>)(heap, kind);
+      p.pid = h.pid;
+      const { request, kill } = h;
+      h.request = (...args: Parameters<typeof request>) => {
+        const r: Req = { op: args[0], bytes: (args[1] as { length: number } | undefined)?.length ?? 0, from: performance.now() };
+        p.reqs.push(r);
+        const answer = request.apply(h, args);
+        const done = (got: string) => { r.to = performance.now(); r.got = got; };
+        answer.then((f) => done(f.op), (e) => done(e?.memory ? "MEMORY" : p.killed ? "killed" : `ERROR ${e?.reason ?? e?.name}`));
+        return answer;
+      };
+      h.kill = () => { p.killed ??= performance.now(); kill.call(h); };
+      void h.exited.then(() => { p.exit = performance.now(); });
+      return h;
+    },
+  };
+});
+vi.mock("./page-text.js", async (orig) => {
+  const real = await orig<typeof import("./page-text.js")>();
+  return {
+    ...real,
+    pageTextOf: async (html: string, signal?: AbortSignal) => {
+      const j: TextJob = { units: html.length, from: performance.now() };
+      (rec.texts as TextJob[]).push(j);
+      const made = await real.pageTextOf(html, signal);
+      j.to = performance.now();
+      j.got = made?.method ?? (signal?.aborted ? "stopped" : "none");
+      return made;
+    },
+  };
+});
+vi.mock("../citation/sandbox.js", async (orig) => {
+  const real = await orig<typeof import("../citation/sandbox.js")>();
+  const wrap = <A extends unknown[]>(f: (...a: A) => Promise<string>) => async (...a: A) => {
+    const c: Cite = { ms: 0 }, from = performance.now();
+    (rec.cites as Cite[]).push(c);
+    try { return await f(...a); } catch (e) { c.reason = (e as { reason?: string }).reason ?? (e as Error).name; throw e; } finally { c.ms = performance.now() - from; }
+  };
+  return { ...real, renderForConsumer: wrap(real.renderForConsumer), renderInSandbox: wrap(real.renderInSandbox) };
+});
+
+let peakCharge = 0;
+const denied: string[] = [];
+{
+  const proto = HelperBudget.prototype as unknown as Record<string, ((n: number) => void) | undefined>;
+  for (const name of ["grow", "charge"]) {
+    const real = proto[name];
+    if (!real) continue;
+    proto[name] = function (this: HelperBudget, n: number) {
+      const before = helperUsage();
+      try {
+        real.call(this, n);
+        peakCharge = Math.max(peakCharge, helperUsage());
+      } catch (e) {
+        // "charge" failures under a waiting page are its normal way to wait. "grow" failures refuse a citation.
+        if (name === "grow") {
+          const room = getHeapStatistics().total_available_size;
+          denied.push(`grow ${mib(n)} at charge ${mib(before)}, heap room ${mib(room)}: ${n > 384 * Mi - before ? "ALLOWANCE" : "HEAP ROOM"}`);
+        }
+        throw e;
+      }
+    };
+  }
+}
+
+function watcher() {
+  const child = spawn(process.execPath, [join(process.env.LOAD3!, "sampler.mjs"), String(process.pid)], { stdio: ["pipe", "pipe", "inherit"], env: { PATH: process.env.PATH } });
+  let text = "";
+  const lines: ((s: string) => void)[] = [];
+  child.stdout.on("data", (d) => {
+    text += d;
+    for (let i; (i = text.indexOf("\n")) >= 0; text = text.slice(i + 1)) lines.shift()?.(text.slice(0, i));
+  });
+  let heap = 0, external = 0, room = Infinity;
+  const timer = setInterval(() => {
+    const m = process.memoryUsage();
+    heap = Math.max(heap, m.heapUsed);
+    external = Math.max(external, m.external);
+    room = Math.min(room, getHeapStatistics().total_available_size);
+  }, 10);
+  return {
+    async take() {
+      const s = JSON.parse(await new Promise<string>((r) => { lines.push(r); child.stdin.write("x"); })) as
+        { longestGapMs: number; peakSum: number; atPeak: Record<string, number>; peakPss: number; minAvail: number; peakProcs: number; pids: Record<string, { kind: string; hwm: number }>; last: Record<string, number> };
+      const out = { ...s, heap: mib(heap), external: mib(external), leastRoom: mib(room) };
+      heap = external = 0;
+      room = Infinity;
+      return out;
+    },
+    cpu() { const f = readFileSync(`/proc/${child.pid}/stat`, "utf8").split(") ")[1]!.split(" "); return (Number(f[11]) + Number(f[12])) / 100; },
+    end() { clearInterval(timer); child.stdin.end(); },
+  };
+}
+const byKind = (pids: Record<string, { kind: string; hwm: number }>) => {
+  const out: Record<string, number> = {};
+  for (const { kind, hwm } of Object.values(pids)) out[kind] = Math.max(out[kind] ?? 0, hwm);
+  return out;
+};
+const say = (what: string, value: unknown) => console.log(`L3 ${what} ${typeof value === "string" ? value : JSON.stringify(value)}`);
+
+// ---- synthetic pages ------------------------------------------------------------------------------------------------
+const SHAPES = ["paragraphs", "elements", "nested", "wide", "news", "dense", "deep"] as const;
+type Shape = typeof SHAPES[number];
+const WORDS = "harbour lantern orchard valley copper meadow river paper window stone letter garden winter bridge market candle forest signal thread morning".split(" ");
+const CJK = "漢字文章頁面資料圖書館河流花園冬季橋樑市場森林早晨信件窗戶石頭";
+/** Text of about n units, the same for the same seed. `nbsp`: how many U+00A0 (each stored as six units) follow each word. */
+function prose(n: number, seed: number, nbsp = 0) {
+  const out: string[] = [];
+  let len = 0;
+  for (let i = seed; len < n; i++) {
+    const w = WORDS[(i * 7 + (i >> 3) * 3 + seed) % WORDS.length]! + (i % 11 === 0 ? "," : i % 17 === 0 ? "." : "");
+    const s = nbsp >= 1 ? "\u00a0".repeat(nbsp) + " " : nbsp && (i % 100) < nbsp * 100 ? "\u00a0" : " ";
+    out.push(w, s);
+    len += w.length + (nbsp >= 1 ? 6 * nbsp + 1 : s === " " ? 1 : 6);
+  }
+  return out.join("");
+}
+function cjk(n: number, seed: number, nbsp = 0) {
+  let s = "";
+  const gap = "\u00a0".repeat(Math.ceil(nbsp));
+  for (let i = seed; s.length < n; i++) s += (nbsp && i % 4 === 0 ? gap : "") + CJK[(i * 13 + (i >> 4)) % CJK.length]! + (i % 23 === 0 ? "，" : i % 41 === 0 ? "。" : "");
+  return s;
+}
+/** A page whose stored form is about `stored` units, given without its removed parts. */
+function body(shape: Shape, stored: number, seed: number, nbsp = 0) {
+  const parts: string[] = [];
+  let len = 0;
+  const cost = (s: string) => { let n = s.length; if (nbsp) for (let i = s.indexOf("\u00a0"); i >= 0; i = s.indexOf("\u00a0", i + 1)) n += 5; return n; };
+  let full = false;
+  const add = (s: string) => {
+    const n = cost(s);
+    if (len + n > stored - 8) { // An exact length, so that each page is told from the others by it.
+      parts.push(`<p>${"x".repeat(stored - len - 7)}</p>`);
+      full = true;
+    } else { parts.push(s); len += n; }
+  };
+  const small = Math.max(24, Math.ceil(stored / (shape === "dense" ? 80_000 : 30_000)) - 14); // As many elements whatever the size.
+  const depth = shape === "deep" ? 500 : 60;
+  for (let k = seed * 1000; !full; k++) {
+    if (shape === "paragraphs") add(`<p>${prose(700, k, nbsp)}</p>\n`);
+    else if (shape === "elements" || shape === "dense") add(`<p>${prose(small - 8, k, nbsp)}<b>w${k % 97}</b></p>`);
+    else if (shape === "nested" || shape === "deep") add("<div>".repeat(depth) + `<p>${prose(3000, k, nbsp)}</p>` + "</div>".repeat(depth));
+    else if (shape === "wide") add(`<p>${cjk(500, k, nbsp)}</p>\n`);
+    else add(`<article class="teaser teaser--large grid-item" id="item-${k}"><header class="teaser__head"><h2><a href="https://news.example.invalid/2026/11/story-${k}" class="teaser__link">${prose(60, k, nbsp)}</a></h2>`
+      + `<p class="byline">By <a href="/authors/${k % 40}" rel="author">Ana Example</a> <time datetime="2026-11-10T09:30:00Z">10 November</time></p></header>`
+      + `<figure><img src="https://img.example.invalid/${k}.jpg" alt="${prose(30, k)}" width="640" height="360"><figcaption>${prose(80, k, nbsp)}</figcaption></figure>`
+      + `<p>${prose(450, k, nbsp)}</p><p>${prose(380, k + 5, nbsp)} <a href="/topic/${k % 90}">${prose(20, k)}</a> ${prose(200, k + 9, nbsp)}</p>`
+      + `<ul class="related">${[1, 2, 3].map((i) => `<li><a href="/2026/related-${k}-${i}">${prose(40, k + i, nbsp)}</a></li>`).join("")}</ul></article>\n`);
+  }
+  return parts.join("");
+}
+/** A whole page: `stored` units once cleaned, and `sent` units with scripts that the cleaner removes. One wide title. */
+function page(shape: Shape, stored: number, seed: number, sent = 0) {
+  const start = `<!doctype html><html lang="en"><head><title>頁 ${shape} ${seed}</title><meta name="author" content="Ana Example"></head><body><main>`;
+  const end = "</main></body></html>";
+  const room = stored - start.length - end.length - 2048;
+  // Above the browser's limit only text that grows when stored can be this long: nbsp, six units each.
+  let inner = "";
+  for (const nbsp of [0, 0.3, 1, 2, 4]) {
+    inner = body(shape, room, seed, nbsp);
+    if (!sent || start.length + inner.length + end.length + 20 <= sent) break;
+  }
+  const pad = Math.max(0, sent - start.length - inner.length - end.length - 17);
+  return start + inner + (pad ? `<script>${"v=1;".repeat(Math.ceil(pad / 4)).slice(0, pad)}</script>` : "") + end;
+}
+
+// ---- project, captures, citations ---------------------------------------------------------------------------------
+const GOV = OPEN_GOV.replace("downloader]", "downloader, browser_capture, page_fetch]").replace(
+  "requireLegalBasis: false", "defaultLegalBasis: { web-page: synthetic, social-media: synthetic }",
+);
+const xml = (id: string) => `<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+  <info><title>${id}</title><id>https://example.invalid/styles/${id}</id></info>
+  <citation><layout prefix="(" suffix=")" delimiter="; "><names variable="author"><name form="short"/></names><text variable="title" prefix=" "/></layout></citation>
+  <bibliography><layout suffix="."><names variable="author"><name name-as-sort-order="all"/></names><text variable="title" prefix=" "/><date variable="issued" prefix=" "><date-part name="year"/></date></layout></bibliography>
+</style>`;
+
+async function setup(mode: string) {
+  const kit = await makeKit("ao-load3-");
+  onTestFinished(() => kit.close());
+  const project = await makeProject(kit, GOV, mode === "encrypted");
+  const style = await addCustomStyle(kit.repo, project.id, xml("load-titles"));
+  const big = await addCustomStyle(kit.repo, project.id, xml("load-large"));
+  const ids: string[] = [];
+  for (let i = 0; i < 150; i++) ids.push((await addSource(kit, project, { title: `Synthetic work ${i} ${prose(60, i)}`, issued: "2020" })).source.id);
+  await mkdir(join(kit.tmp, "in"), { recursive: true });
+  return { kit, project, style, big, ids };
+}
+type Setup = Awaited<ReturnType<typeof setup>>;
+
+/** The request's JSON body waits on disk, so that nothing of it is held before its capture begins. */
+async function given(kit: Kit, name: string, html: string) {
+  const file = join(kit.tmp, "in", name);
+  await writeFile(file, JSON.stringify({ html }));
+  return file;
+}
+async function capture(s: Setup, file: string, n: number, stop: AbortSignal) {
+  const { html } = JSON.parse(await readFile(file, "utf8")) as { html: string };
+  const url = `https://example.invalid/page/${n}`;
+  if (n % 2) return captureBrowserPage(s.kit.repo, s.project.id, { url, html });
+  return capturePastedPage(s.kit.repo, s.project.id, url, {
+    stop,
+    fetch: () => Promise.resolve({ requestedUrl: url, finalUrl: url, browserVersion: "123.4.5.6", status: 200, redirects: 0, notes: [], title: `s${n}`, html }),
+  });
+}
+
+/** Citations of three sizes, one after another each, until told to end. */
+function citations(s: Setup, chars = 900) {
+  const log: { kind: string; ms: number; error?: string }[] = [];
+  let over = false;
+  // Written once: the caller's own list. 5,000 references with a long field each: 5 MiB of JSON, 25 MiB in "worst", 50 MiB in "huge".
+  const filler = "a".repeat(chars);
+  const items = Array.from({ length: 5000 }, (_, i) => ({ id: `i${i}`, type: "book", title: `Work ${i}`, genre: `${i}${filler}` }));
+  const want = Array.from({ length: 5000 }, (_, i) => `Work ${i}`);
+  const work: Record<string, [number, () => Promise<unknown>]> = {
+    small: [250, async () => expect(await citeSources(s.kit.repo, s.project.id, [{ sourceId: s.ids[3]! }], s.style, "text")).toContain("Synthetic work 3")],
+    export: [1000, async () => expect((await exportBibliography(s.kit.repo, s.project.id, { sourceIds: s.ids }, s.style, "text")).content).toContain("Synthetic work 149")],
+    large: [1500, async () => {
+const out = await renderBibliographyIn(s.kit.lib, items as never, s.big, "text");
+      expect(out).toContain(want[4999]);
+    }],
+    refs: [4000, () => writeRefmanExport(s.kit.repo, s.project.id, s.ids, "ris", join(s.kit.tmp, `refs-${log.length}.ris`))],
+  };
+  const chains = Object.entries(work).map(async ([kind, [gap, run]]) => {
+    while (!over) {
+      const from = performance.now(), calls = sandboxCalls.length, refusals = denied.length;
+      try {
+        await run();
+        log.push({ kind, ms: performance.now() - from });
+      } catch (e) {
+        const why = denied.length > refusals ? ` [${denied.at(-1)}]` : "";
+        const reason = sandboxCalls.slice(calls).find((c) => c.reason)?.reason;
+        log.push({ kind, ms: performance.now() - from, error: `${(e as Error).name} ${reason ?? ""}${why}` });
+      }
+      for (const end = performance.now() + gap; !over && performance.now() < end;) await sleep(50);
+    }
+  });
+  return {
+    log,
+    async end() { over = true; await Promise.all(chains); },
+    summary() {
+      const out: Record<string, unknown> = {};
+      for (const kind of Object.keys(work)) {
+        const mine = log.filter((l) => l.kind === kind), ok = mine.filter((l) => !l.error);
+        const errors: Record<string, number> = {};
+        for (const l of mine) if (l.error) { const k = l.error; errors[k] = (errors[k] ?? 0) + 1; }
+        out[kind] = {
+          answered: ok.length, overDeadline: mine.filter((l) => /timeout/.test(l.error ?? "")).length,
+          refused: mine.filter((l) => l.error && !/timeout/.test(l.error)).length,
+          longestMs: Math.round(Math.max(0, ...mine.map((l) => l.ms))), medianMs: Math.round(ok.map((l) => l.ms).sort((a, b) => a - b)[ok.length >> 1] ?? 0),
+          ...(Object.keys(errors).length ? { errors } : {}),
+        };
+      }
+      return out;
+    },
+  };
+}
+
+/** Each attempt at a page's text: which, how long, and what it gave. */
+const attempts = (units: number, since = 0) => procs.flatMap((p) => p.kind !== "page" ? [] : p.reqs.filter((r) =>
+  r.from >= since && ["article", "whole"].includes(r.op) && (r.bytes === units || r.bytes === 2 * units)).map((r) =>
+  ({ op: r.op, loadMs: Math.round(r.from - p.from), ms: Math.round((r.to ?? performance.now()) - r.from), got: r.got, pid: p.pid })));
+const describeAttempts = (units: number, since = 0) => attempts(units, since).map((a) => `${a.op}:${a.got}@${(a.loadMs / 1000).toFixed(1)}+${(a.ms / 1000).toFixed(1)}s`).join(",");
+
+async function quiet() {
+  await vi.waitFor(() => {
+    const t = pageTextStats() as { active: number; alive: number };
+    expect([htmlStripStats().active, t.active, t.alive]).toEqual([0, 0, 0]);
+  }, { timeout: 40_000, interval: 20 });
+}
+const live = () => procs.filter((p) => p.pid !== undefined && p.exit === undefined).length;
+
+// Each shape once by each kind of capture. The worst mix has the two that cost the reader most.
+const shapeOf = (i: number, worst = false) => {
+  const s = SHAPES[(i % 10) >> 1]!;
+  return worst && s === "elements" ? "dense" : worst && s === "nested" ? "deep" : s;
+};
+
+async function load(name: string, mode: string, storedMi: number) {
+  const s = await setup(mode);
+  const typical = name === "typical", worst = name === "worst";
+  const stream = name === "stream";
+  const rounds = name === "rounds" ? 4 : worst || stream ? 2 : 1;
+  const files: { file: string; grow?: boolean }[][] = [];
+  for (let r = 0; r < rounds; r++) {
+    const row: typeof files[number] = [];
+    const sizes = typical ? [0.4, 0.9, 1.5] : Array.from({ length: 10 }, () => storedMi);
+    for (const [i, size] of sizes.entries()) {
+      const grow = worst && r === 1 && i < 4;
+      const html = grow ? `<html><head><title>grow ${i}</title></head><body><p>${"\u00a0".repeat(BROWSER_LIMIT - 90 - i)}</p></body></html>`
+        : page(typical ? "news" : shapeOf(i, worst && storedMi <= 5), size * Mi - (typical ? 0 : 97 * (r * 10 + i)), r * 10 + i + 1, typical ? size * 1.3 * Mi : BROWSER_LIMIT);
+      expect(html.length).toBeLessThanOrEqual(BROWSER_LIMIT);
+      row.push({ file: await given(s.kit, `${r}-${i}.json`, html), grow });
+    }
+    files.push(row);
+  }
+  await s.kit.repo.verifyAudit(s.project.id);
+  if (process.env.L3_GC) { // The garbage of making the pages would otherwise count as heap in use when the load begins.
+    setFlagsFromString("--expose-gc");
+    (runInNewContext("gc") as () => void)();
+  }
+  const w = watcher();
+  try {
+    await sleep(300);
+    const idle = await w.take();
+    say("IDLE", { rss: idle.last, heap: idle.heap, limit: mib(getHeapStatistics().heap_size_limit), guard: PAGE_TEXT_MAX_HTML_CHARS / Mi });
+    const begin = performance.now();
+    peakCharge = 0;
+    const cites = citations(s, worst ? 5000 : name === "huge" ? 10_000 : 900);
+    await sleep(700); // Their processes are warm, as in a session at work.
+    const stop = new AbortController();
+    const results: { n: number; ms: number; id?: string; error?: string }[] = [];
+    const one = async (r: number, i: number) => {
+      const from = performance.now(), n = r * 10 + i;
+      try {
+        const { sourceId, htmlNote } = await capture(s, files[r]![i]!.file, n, stop.signal);
+        results.push({ n, ms: performance.now() - from, id: sourceId, error: htmlNote });
+      } catch (e) {
+        results.push({ n, ms: performance.now() - from, error: `${(e as Error).name}: ${(e as Error).message}` });
+      }
+    };
+    if (stream) await Promise.all(files.flatMap((row, r) => row.map(async (_, i) => { await sleep((r * 10 + i) * 4000); await one(r, i); })));
+    else for (let r = 0; r < rounds; r++) {
+      await Promise.all(files[r]!.map((_, i) => one(r, i)));
+      if (worst) continue; // Latin-1 only: with one wide character the cleaner would refuse 30 Mi units as over 48 MiB. The next ten meet the first ten's texts.
+      await pageTextIdle(s.kit.repo);
+      if (rounds > 1) {
+        const p = await w.take();
+        say(`ROUND ${r + 1}`, { ms: at(), chargeNow: mib(helperUsage()), peakCharge: mib(peakCharge), peakSumRss: p.peakSum, peakPss: p.peakPss, parentNow: p.last.parent, heapNow: mib(process.memoryUsage().heapUsed), external: p.external, hwm: byKind(p.pids) });
+      }
+    }
+    await pageTextIdle(s.kit.repo);
+    const loadMs = performance.now() - begin;
+    await cites.end();
+    await quiet();
+    const chargeAfter = helperUsage(); // The warm citation processes hold none.
+    await shutdownSandbox();
+    const m = await w.take();
+    const liveAfter = { helpers: live(), sampled: Object.fromEntries(Object.entries(m.last).filter(([k]) => k !== "parent")), cite: sandboxStats().live, charge: helperUsage() };
+    const lost = results.filter((r) => r.error);
+    say("CAPTURES", { stored: results.filter((r) => r.id).length, refused: results.filter((r) => !r.id).length, longestMs: Math.round(Math.max(...results.map((r) => r.ms))), reasons: lost.map((l) => `${l.n}: ${l.error}`) });
+    say("CLEANER", procs.filter((p) => p.kind === "strip").map((p) => `${p.reqs[0]?.got}@${(((p.reqs[0]?.to ?? 0) - p.from) / 1000).toFixed(1)}`).join(" "));
+    say("CITES", cites.summary());
+    say("EACH", [...results].sort((a, b) => a.n - b.n).map((r) => `${r.n}:${r.id ? "ok" : "REFUSED"}:${(r.ms / 1000).toFixed(1)}`).join(" "));
+    say("CLEANED", procs.filter((p) => p.kind === "strip").map((p) => `${p.reqs[0]?.bytes}b/${p.reqs[0]?.got}@${(((p.reqs[0]?.to ?? 0) - p.from) / 1000).toFixed(2)}`).join(" "));
+    say("SAMPLER", { cpuSeconds: w.cpu(), sinceSeconds: Math.round((performance.now() - begin) / 1000) });
+    const waits = texts.map((t) => t.to! - t.from);
+    say("TEXTJOBS", { asked: texts.length, longestWaitMs: Math.round(Math.max(0, ...waits)), got: texts.map((t) => `${(t.units / Mi).toFixed(3)}Mi ${t.got} ${Math.round((t.to! - t.from) / 100) / 10}s <${describeAttempts(t.units)}>`) });
+    say("MEMORY", { loadMs: Math.round(loadMs), peakCharge: mib(peakCharge), chargeAfter: mib(chargeAfter), parentHeap: m.heap, parentExternal: m.external, leastHeapRoom: m.leastRoom, peakSumRss: m.peakSum, atPeak: m.atPeak, peakSumPss: m.peakPss, hwm: byKind(m.pids), leastMachineFree: m.minAvail, samplerGap: m.longestGapMs });
+    say("AFTER", liveAfter);
+    say("MEMORY-ENDS", { byMemory: procs.filter((p) => p.reqs.some((r) => r.got === "MEMORY")).map((p) => p.kind), errors: procs.flatMap((p) => p.reqs.filter((r) => r.got?.startsWith("ERROR")).map((r) => `${p.kind}:${r.op}:${r.got}`)) });
+    expect(helperUsage()).toBe(0);
+    expect(live()).toBe(0);
+
+    // Each stored page again, alone: is its text the same?
+    let written = 0, none = 0, same = 0, over = 0;
+    const differ: string[] = [], alone: string[] = [];
+    const events = await auditEvents(s.kit, s.project);
+    for (const r of results.sort((a, b) => a.n - b.n)) {
+      if (!r.id) continue;
+      const sf = await s.kit.repo.getSource(s.project.id, r.id);
+      const html = sf.assets.find((a) => a.kind === "html-snapshot");
+      if (!html) continue;
+      const child = sf.assets.find((a) => a.kind === "page-text");
+      const text = child ? (await plainOf(s.kit, s.project, child.path)).toString("utf8") : undefined;
+      if (child) written++; else none++;
+      const bytes = await plainOf(s.kit, s.project, html.path);
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(html.sha256);
+      const page = bytes.toString("utf8");
+      if (page.length > PAGE_TEXT_MAX_HTML_CHARS) { over++; continue; }
+      if (rounds === 4 && r.n >= 10) { if (!child) differ.push(`${r.n}: no text under load`); continue; } // Time.
+      const from = performance.now();
+      const solo = await pageTextOf(page);
+      alone.push(`${r.n}:${solo?.method ?? "none"}:${((performance.now() - from) / 1000).toFixed(1)}s`);
+      if ((solo && sha(solo.text)) === (text === undefined ? undefined : sha(text))) same++;
+      else differ.push(`${r.n}: load ${text?.length ?? "none"} alone ${solo?.text.length ?? "none"} (${solo?.method})`);
+    }
+    say("TEXTS", { written, none, ofWhichOverGuard: over, sameAsAlone: same, differ, alone });
+    expect(events.length).toBeGreaterThan(0);
+    expect((await s.kit.repo.verifyAudit(s.project.id)).ok).toBe(true);
+  } finally {
+    w.end();
+    await shutdownSandbox();
+  }
+}
+
+it.each(["typical", "guard", "worst", "huge", "rounds"].flatMap((n) => ["plain", "encrypted"].map((m) => [n, m] as const)))(
+  "load %s %s", { timeout: 570_000 }, (name, mode) => load(name, mode, 3));
+it.each([3, 4, 5, 6, 8].flatMap((n) => ["plain", "encrypted"].map((m) => [n, m] as const)))(
+  "ten %i %s", { timeout: 570_000 }, (n, mode) => load("ten", mode, n));
+
+it.each(["worst", "huge"].flatMap((name) => [4, 5, 6, 8].flatMap((n) => ["plain", "encrypted"].map((m) => [name, n, m] as const))))(
+  "raised %s %i %s", { timeout: 570_000 }, (name, n, mode) => load(name, mode, n));
+
+it.each([3, 4, 5, 8].map((n) => [n] as const))("stream %i plain", { timeout: 570_000 }, (n) => load("stream", "plain", n));
+
+it.each(["stop plain", "stop encrypted", "lock encrypted", "close plain", "close encrypted"])("end %s", { timeout: 300_000 }, async (name) => {
+  const [how, mode] = name.split(" ") as [string, string];
+  const s = await setup(mode);
+  const files: string[] = [];
+  for (let i = 0; i < 10; i++) files.push(await given(s.kit, `${i}.json`, page(shapeOf(i), 3 * Mi - 97 * i, i + 1, BROWSER_LIMIT)));
+  const w = watcher();
+  try {
+    const cites = citations(s);
+    await sleep(700);
+    const stop = new AbortController();
+    // For a stop every capture is a pasted one: only those can be stopped by themselves.
+    const all = files.map((f, i) => capture(s, f, how === "stop" ? 2 * i : i, stop.signal).then((r) => ({ id: r.sourceId, at: at() }), (e: Error) => ({ error: e.name, at: at() })));
+    await vi.waitFor(() => {
+      expect(htmlStripStats().active).toBe(2);
+      expect(htmlStripStats().queued).toBeGreaterThan(0);
+      expect(pageTextStats().active).toBe(2);
+      expect(sandboxStats().live).toBeGreaterThan(0);
+      expect(procs.filter((p) => p.kind === "page" && p.exit === undefined && p.reqs.some((r) => r.op === "article" && !r.to)).length).toBeGreaterThan(0);
+    }, { timeout: 60_000, interval: 5 });
+    const from = at();
+    say("BEFORE", { how, cleaner: htmlStripStats(), text: pageTextStats(), cite: sandboxStats().live, live: live(), charge: mib(helperUsage()) });
+    if (how === "stop") stop.abort();
+    const ending = how === "lock" ? s.kit.repo.lockProject(s.project.id) : how === "close" ? s.kit.lib.close() : undefined;
+    const settled = Promise.all(all);
+    await ending;
+    const ended = at() - from;
+    const got = await settled;
+    const captures = Math.max(...got.map((g) => g.at)) - from;
+    await pageTextIdle(s.kit.repo);
+    const idle = at() - from;
+    await vi.waitFor(() => expect([htmlStripStats().active, (pageTextStats() as { alive: number }).alive]).toEqual([0, 0]), { timeout: 40_000, interval: 5 });
+    const gone = at() - from;
+    await cites.end();
+    await shutdownSandbox();
+    await sleep(100);
+    const m = await w.take();
+    const texted = texts.map((t) => t.got);
+    say("ENDED", { how, mode, endMs: ended, capturesSettledMs: captures, textJobsOverMs: idle, cleanerAndTextProcessesGoneMs: gone,
+      stored: got.filter((g) => "id" in g).length, errors: got.flatMap((g) => "error" in g ? [g.error] : []), textJobs: texted,
+      cites: cites.summary(), peakCharge: mib(peakCharge), chargeAfter: helperUsage(), live: live(), sampled: m.last, peakSumRss: m.peakSum });
+    expect(helperUsage()).toBe(0);
+    expect(live()).toBe(0);
+    if (how === "close") return;
+    if (how === "lock") await s.kit.repo.unlockProject(s.project.id, PASS);
+    let withText = 0;
+    for (const g of got) if ("id" in g) withText += Number((await s.kit.repo.getSource(s.project.id, g.id)).assets.some((a) => a.kind === "page-text"));
+    say("ENDED-STORE", { withText, leftovers: readdirSync(join(s.kit.lib.root, ".tmp")).length, audit: (await s.kit.repo.verifyAudit(s.project.id)).ok });
+    // Work goes on afterwards.
+    const again = await capture(s, files[0]!, 101, new AbortController().signal);
+    await pageTextIdle(s.kit.repo);
+    say("ENDED-AGAIN", { text: (await s.kit.repo.getSource(s.project.id, again.sourceId)).assets.some((a) => a.kind === "page-text"), charge: helperUsage() });
+  } finally {
+    w.end();
+    await shutdownSandbox();
+  }
+});
+
+const sized = SHAPES.flatMap((shape) => [3, 4, 5, 6, 7, 8].map((n) => [shape, n] as const));
+async function texted(count: number, shape: Shape, n: number) {
+  const w = watcher();
+  try {
+    const cleaned: string[] = [], how: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const html = page(shape, n * Mi - 97 * i, i + 1);
+      const from = performance.now();
+      let kept = await stripHtmlSnapshot(html).catch((e: Error) => { how.push(e.message); return undefined; });
+      how.push(`${((performance.now() - from) / 1000).toFixed(1)}s`);
+      kept ??= html; // The cleaner would not keep it: its text is measured all the same.
+      cleaned.push(kept);
+    }
+    await quiet();
+    const strip = byKind((await w.take()).pids);
+    peakCharge = 0;
+    const since = performance.now();
+    const made = await Promise.all(cleaned.map((html) => pageTextOf(html)));
+    await quiet();
+    const m = await w.take();
+    say(`${count === 1 ? "ALONE" : "PAIR"} ${shape} ${n}`, { units: cleaned.map((c) => c.length), limitOk: cleaned.map((c) => c.length <= PAGE_TEXT_MAX_HTML_CHARS), cleaner: how, cleanerHwm: strip.strip,
+      text: made.map((t) => t ? `${t.method} ${t.text.length}` : "NONE"), attempts: cleaned.map((c) => describeAttempts(c.length, since)), pageHwm: Object.values(m.pids).filter((p) => p.kind === "page").map((p) => p.hwm),
+      peakSumRss: m.peakSum, peakCharge: mib(peakCharge), chargeAfter: helperUsage() });
+    expect(helperUsage()).toBe(0);
+  } finally {
+    w.end();
+  }
+}
+it.each(sized)("alone %s %i", { timeout: 200_000 }, (shape, n) => texted(1, shape, n));
+it.each(sized)("pair %s %i", { timeout: 200_000 }, (shape, n) => texted(2, shape, n));

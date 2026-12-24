@@ -1100,3 +1100,5 @@ R1159 (2026-12-24 UTC) — The plan for "started" and "finished" entries of the 
 R1160 (2026-12-24 UTC) — Page text passed full local verification at `6b879e28`. The only failures were for tools this machine lacks. GitHub #629 passed, WebKit included. FR-966 for the other two exports is being built. [R1160](LEDGER.md#r1160--page-text-passed-full-local-verification-24-december-2026-utc)
 
 R1161 (2026-12-24 UTC) — "Started" and "finished" audit entries for reference files and whole projects, without new words. Reviewed, repaired and pushed on `wip/fr966-other-exports` at `af85a1f8`. Full local verification and GitHub #630 passed. [R1161](LEDGER.md#r1161--started-and-finished-for-reference-files-and-whole-projects-reviewed-and-pushed-24-december-2026-utc)
+
+R1162 (2026-12-24 UTC) — All three helpers measured under full load. 8 Mi of page text is not safe, so the limit stays at 3,145,728 units. The cleaner's 10-second limit can cost a capture under the heaviest load (FR-985). [R1162](LEDGER.md#r1162--three-helpers-under-full-load-keep-the-3-mi-text-limit-24-december-2026-utc)

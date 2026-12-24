@@ -1,0 +1,50 @@
+// Samples the resident memory of a process and all its descendants, from outside it, every 20 ms.
+// node sampler.mjs <root pid>. Each line on stdin answers with one JSON line of the peaks so far, then starts afresh.
+import { readdirSync, readFileSync } from "node:fs";
+const root = Number(process.argv[2]);
+const read = (p) => { try { return readFileSync(p, "utf8"); } catch { return ""; } };
+const kindOf = new Map();
+let s;
+const fresh = () => { s = { samples: 0, longestGapMs: 0, peakSum: 0, atPeak: {}, peakPss: 0, minAvail: Infinity, peakProcs: 0, pids: {}, last: {} }; };
+fresh();
+let at = performance.now(), n = 0;
+function tick() {
+  const t = performance.now();
+  if (s.samples) s.longestGapMs = Math.max(s.longestGapMs, Math.round(t - at));
+  at = t; s.samples++; n++;
+  const kids = new Map();
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    const m = /\) (\S) (\d+)/.exec(read(`/proc/${name}/stat`));
+    if (!m || m[1] === "Z") continue;
+    (kids.get(+m[2]) ?? kids.set(+m[2], []).get(+m[2])).push(+name);
+  }
+  const all = [];
+  const walk = (p) => { if (p === process.pid) return; all.push(p); for (const k of kids.get(p) ?? []) walk(k); };
+  walk(root);
+  let sum = 0, pss = 0;
+  const by = {};
+  for (const p of all) {
+    if (!kindOf.has(p)) {
+      const c = read(`/proc/${p}/cmdline`).split("\0");
+      const i = c.findIndex((x) => x.endsWith("helper-host.mjs"));
+      if (i >= 0) kindOf.set(p, c[i + 1]);
+    }
+    const kind = p === root ? "parent" : kindOf.get(p) ?? "other";
+    const status = read(`/proc/${p}/status`);
+    const kb = (k) => Number(new RegExp(`${k}:\\s+(\\d+)`).exec(status)?.[1] ?? 0) / 1024;
+    const rss = kb("VmRSS");
+    sum += rss;
+    by[kind] = Math.round((by[kind] ?? 0) + rss);
+    by[kind + "#"] = (by[kind + "#"] ?? 0) + 1;
+    if (kind !== "parent") s.pids[p] = { kind, hwm: Math.round(Math.max(s.pids[p]?.hwm ?? 0, kb("VmHWM"))) };
+    if (n % 10 === 0) pss += Number(/^Pss:\s+(\d+)/m.exec(read(`/proc/${p}/smaps_rollup`))?.[1] ?? 0) / 1024;
+  }
+  s.last = by;
+  s.peakProcs = Math.max(s.peakProcs, all.length - 1);
+  if (sum > s.peakSum) { s.peakSum = Math.round(sum); s.atPeak = by; }
+  s.peakPss = Math.max(s.peakPss, Math.round(pss));
+  s.minAvail = Math.min(s.minAvail, Math.round(Number(/MemAvailable:\s+(\d+)/.exec(read("/proc/meminfo"))[1]) / 1024));
+}
+setInterval(tick, 20);
+process.stdin.on("data", () => { tick(); process.stdout.write(JSON.stringify(s) + "\n"); fresh(); }).on("end", () => process.exit());

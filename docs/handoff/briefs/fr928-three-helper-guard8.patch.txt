@@ -1,0 +1,33 @@
+diff --git a/packages/library/src/capture/page-text.ts b/packages/library/src/capture/page-text.ts
+index ad9df5e5..191ac124 100644
+--- a/packages/library/src/capture/page-text.ts
++++ b/packages/library/src/capture/page-text.ts
+@@ -52,7 +52,7 @@ export const PAGE_TEXT_HEAP_MB = 512;
+  * been measured (R1105, R1113). Its cost: ordinary pages of about 3.7 to 5.2 million characters, which once got their
+  * text under the app's 512 MB heap setting, get none now.
+  */
+-export const PAGE_TEXT_MAX_HTML_CHARS = 3 * 1024 * 1024;
++export const PAGE_TEXT_MAX_HTML_CHARS = 8 * 1024 * 1024;
+ /** Test seam: the limits in force (PAGE_TEXT_TIMEOUT_MS, PAGE_TEXT_WHOLE_TIMEOUT_MS, PAGE_TEXT_HEAP_MB). */
+ export const pageTextTuning = { timeoutMs: PAGE_TEXT_TIMEOUT_MS, wholeTimeoutMs: PAGE_TEXT_WHOLE_TIMEOUT_MS, heapMb: PAGE_TEXT_HEAP_MB };
+ 
+diff --git a/packages/library/src/helper-frames.mjs b/packages/library/src/helper-frames.mjs
+index db2eb093..8803d0f6 100644
+--- a/packages/library/src/helper-frames.mjs
++++ b/packages/library/src/helper-frames.mjs
+@@ -10,13 +10,13 @@ export const OUTPUT_LIMIT = 36 * 1024 * 1024;
+ export const STRIP_OUTPUT_LIMIT = 48 * 1024 * 1024;
+ // Longest cleaner reply the parent decodes into one string, in UTF-16 units. It
+ // equals Guard A (PAGE_TEXT_MAX_HTML_CHARS), above which no page text is taken.
+-export const STRIP_STRING_LIMIT = 3 * 1024 * 1024;
++export const STRIP_STRING_LIMIT = 8 * 1024 * 1024;
+ // Most units one slice of a longer reply may decode.
+ export const STRIP_SLICE_LIMIT = 512 * 1024;
+ const stripEmpty = new Set(["depth", "elements", "attributes", "attribute-bytes", "unsettled", "failed"]);
+ 
+ // A saved page and its text, in UTF-16 units: Guard A (PAGE_TEXT_MAX_HTML_CHARS) and PAGE_TEXT_MAX_CHARS.
+-export const PAGE_INPUT_UNITS = 3 * 1024 * 1024;
++export const PAGE_INPUT_UNITS = 8 * 1024 * 1024;
+ export const PAGE_OUTPUT_UNITS = 1_000_000;
+ const pageEmpty = new Set(["start", "loaded", "ready", "null-whole", "null-social", "failed"]);
+ const pageInputs = new Set(["article", "whole", "social"]);

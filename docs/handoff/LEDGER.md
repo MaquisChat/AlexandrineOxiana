@@ -6166,3 +6166,19 @@ Next ruling R1161. Next list number FR-984.
 **New.** FR-984.
 
 Next ruling R1162. Next list number FR-985.
+
+## R1162 — Three helpers under full load: keep the 3 Mi text limit (24 December 2026 UTC)
+
+**Asked by R1113.** Once all three helpers were verified, measure them together and try page text at 8,388,608 units. Measured at `af85a1f8` with synthetic pages, then checked by a second helper with its own runs. No product code changed. Report and harness: `briefs/fr928-three-helper-load.md` and the files beside it.
+
+**8 Mi is not safe.** A page of 8 Mi two-byte text, alone, runs out of the 512 MiB heap on both attempts, in both helpers' runs. Under load some pages lose their text or get a different one.
+
+**Ruling: the limit stays at 3,145,728 units**, as R1113 provides when the trial does not pass. 4 Mi is neither shown safe nor ruled out. Nothing above 5 Mi would gain much, because browser captures are limited to 5 Mi before cleaning.
+
+**What holds at 3 Mi on this machine.** Ten large pages at once with citations: every page stored, with the same text as alone. The shared charge peaked at 322.5 of 384 MiB and always returned to 0. No citation was late. One was refused, a 5,000-item bibliography in an extreme mix. Stops, locks and closes in the middle of full load left no helper behind.
+
+**What does not (FR-985).** The cleaner has 10 seconds a page. When many of the hardest pages arrive at once it can run out, and only the screenshot is kept. In the hardest mix 2 of 9 runs lost one capture each. On two cores 2 of 3 runs did, with less extreme pages. `c2e27026`, before page text had its own process, lost none in 3 runs of that mix and 1 on two cores. That is too few to say it got worse. A larger comparison of the two commits is running.
+
+**Limits.** One Linux machine, synthetic pages, no Mac or Windows result.
+
+Next ruling R1163. Next list number FR-986.

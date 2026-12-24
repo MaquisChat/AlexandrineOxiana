@@ -1,0 +1,8 @@
+#!/bin/bash
+# run.sh <log name> <exact test name>: one measurement, alone, from the worktree root (WT, default /home/user/wt/revw2).
+D=$(cd "$(dirname "$0")" && pwd); cd "${WT:-/home/user/wt/revw2}" || exit 1
+cp "$D/load3.test.ts.txt" packages/library/src/capture/load3.test.ts
+LOAD3=$D NODE_OPTIONS=--max-old-space-size=512 /home/user/bin/aotest "$D/$1.log" pnpm exec vitest run packages/library/src/capture/load3.test.ts -t "$2" > /dev/null
+rc=$?
+rm -f packages/library/src/capture/load3.test.ts
+grep -aE "^L3 |AssertionError|Error:|FATAL|heap out|Tests |\[aotest\]" "$D/$1.log" | grep -v '^\[aotest\] slot'; exit $rc
