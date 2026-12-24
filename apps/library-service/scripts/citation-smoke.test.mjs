@@ -19,8 +19,11 @@ function fixtureStdio() {
   return stdio;
 }
 
+const workerOf = { cite: "citation-sandbox-worker.mjs", strip: "html-strip-worker.mjs", page: "page-text-worker.mjs" };
+const noCode = "--disallow-code-generation-from-strings";
+
 describe("packaged helpers", () => {
-  it.each(["cite", "strip"])("checks the %s host and worker under Node permissions and catches missing restrictions", (kind) => {
+  it.each(["cite", "strip", "page"])("checks the %s host and worker under Node permissions and catches missing restrictions", (kind) => {
     const cite = kind === "cite";
     const app = realpathSync(mkdtempSync(join(tmpdir(), "smoke 中 ")));
     const workers = join(app, "workers");
@@ -31,17 +34,26 @@ describe("packaged helpers", () => {
         writeFileSync(join(app, "package.json"), "{}");
         writeFileSync(join(app, "node_modules", "citeproc", "index.js"), "");
       }
+      if (kind === "page") {
+        for (const name of ["jsdom", "@mozilla/readability"]) {
+          mkdirSync(join(app, "node_modules", name), { recursive: true });
+          writeFileSync(join(app, "node_modules", name, "index.js"), "");
+        }
+      }
       const host = join(workers, "helper-host.mjs");
-      const worker = join(workers, cite ? "citation-sandbox-worker.mjs" : "html-strip-worker.mjs");
+      const worker = join(workers, workerOf[kind]);
       const heap = join(workers, "heap.txt");
       writeFileSync(heap, "512");
       const input = join(workers, "input.json");
-      writeFileSync(input, JSON.stringify(cite ? { styleXml: "fixture", citeprocFrom: join(app, "package.json") } : { html: "fixture" }));
+      const given = {
+        cite: { styleXml: "fixture", citeprocFrom: join(app, "package.json") }, strip: { html: "fixture" }, page: undefined,
+      };
+      writeFileSync(input, JSON.stringify({ workerData: given[kind] }));
       writeFileSync(host, `
         import { readFileSync } from "node:fs";
         import { Worker } from "node:worker_threads";
         new Worker(process.argv[3], {
-          workerData: JSON.parse(readFileSync("input.json", "utf8")),
+          ...JSON.parse(readFileSync("input.json", "utf8")),
           resourceLimits: { maxOldGenerationSizeMb: Number(readFileSync("heap.txt", "utf8")) },
         });
       `);
@@ -50,10 +62,11 @@ describe("packaged helpers", () => {
       const program = posix ? jobLauncherPath() : process.execPath;
       const prefix = posix ? ["--helper", String(process.pid), process.execPath] : [];
       const stdio = fixtureStdio();
-      const run = (extra = [], mode = kind) => spawnSync(program, [
+      const own = kind === "page" ? [] : [noCode];
+      const run = (extra = [], mode = kind, code = own) => spawnSync(program, [
         ...prefix,
         "--permission", "--allow-fs-read=" + app, "--allow-worker", "--disable-warning=SecurityWarning",
-        "--disallow-code-generation-from-strings", ...extra,
+        ...code, ...extra,
         host, mode, worker, "512", ...(cite ? [join(app, "package.json")] : []),
       ], {
         cwd: workers, stdio,
@@ -66,12 +79,25 @@ describe("packaged helpers", () => {
       expect(good.stdout.trim()).toBe("probe finished");
       expect(run(["--allow-fs-write=" + app]).status).toBe(1);
       expect(run([], "other").status).toBe(1);
+      // The flag against generated code is for every kind but page.
+      expect(run([], kind, kind === "page" ? [noCode] : []).status).toBe(1);
       // A worker with the wrong limit, even though the host arguments are correct.
       writeFileSync(heap, "128");
       expect(run().status).toBe(1);
       writeFileSync(heap, "512");
-      writeFileSync(input, JSON.stringify(cite ? { citeprocFrom: join(app, "package.json") } : { html: "fixture", citeprocFrom: "unexpected" }));
+      const wrong = {
+        cite: { citeprocFrom: join(app, "package.json") }, strip: { html: "fixture", citeprocFrom: "unexpected" },
+        page: { html: "given before it loaded" },
+      };
+      writeFileSync(input, JSON.stringify({ workerData: wrong[kind] }));
       expect(run().status).toBe(1);
+      writeFileSync(input, JSON.stringify({ workerData: given[kind] }));
+      expect(run().status).toBe(0);
+      if (kind === "page") {
+        // A package missing from the folder is not made good from outside it.
+        rmSync(join(app, "node_modules", "jsdom"), { recursive: true });
+        expect(run().status).toBe(1);
+      }
       restore();
       expect(run().status).toBe(0);
     } finally {
@@ -88,6 +114,7 @@ describe("packaged helpers", () => {
       writeFileSync(host, "original");
       writeFileSync(join(workers, "citation-sandbox-worker.mjs"), "");
       writeFileSync(join(workers, "html-strip-worker.mjs"), "");
+      writeFileSync(join(workers, "page-text-worker.mjs"), "");
       expect(() => instrument(app, process.pid, "other")).toThrow();
       expect(readFileSync(host, "utf8")).toBe("original");
     } finally {
@@ -120,21 +147,27 @@ describe("packaged helpers", () => {
         const flags = [
           ...(posix ? ["--helper", String(process.pid), process.execPath] : []),
           "--permission", "--allow-fs-read=" + app, "--allow-worker", "--disable-warning=SecurityWarning",
-          "--disallow-code-generation-from-strings",
         ];
+        const noCode = "--disallow-code-generation-from-strings";
         const host = join(cwd, "helper-host.mjs");
         const anchor = join(app, "package.json");
         const citation = join(cwd, "citation-sandbox-worker.mjs");
         const cleaner = join(cwd, "html-strip-worker.mjs");
+        const reader = join(cwd, "page-text-worker.mjs");
         const cite = [host, "cite", citation, "512", anchor];
         const strip = [host, "strip", cleaner, "512"];
-        for (const args of [cite, strip]) childProcess.spawn(file, [...flags, ...args], opts);
+        const page = [host, "page", reader, "512"];
+        for (const args of [[noCode, ...cite], [noCode, ...strip], page]) childProcess.spawn(file, [...flags, ...args], opts);
+        for (const bad of [
+          cite, strip, [noCode, ...page], ["--allow-child-process", ...page], [...page, anchor],
+          [host, "page", cleaner, "512"], [host, "page", reader, "256"], [host, "strip", reader, "512"],
+        ]) assert.throws(() => childProcess.spawn(file, [...flags, ...bad], opts));
         for (const bad of [
           [host, "other", cleaner, "512"], [host, "cite", cleaner, "512", anchor],
           [host, "strip", citation, "512"], [host, "strip", cleaner, "256"],
           [...strip, anchor], cite.slice(0, -1), ["--allow-child-process", ...strip],
-        ]) assert.throws(() => childProcess.spawn(file, [...flags, ...bad], opts));
-        assert.equal(pid, 42);
+        ]) assert.throws(() => childProcess.spawn(file, [...flags, noCode, ...bad], opts));
+        assert.equal(pid, 43);
       `;
       const run = spawnSync(process.execPath, ["--input-type=module", "-e", fixture, app, report], {
         stdio: fixtureStdio(), encoding: "utf8",
@@ -142,6 +175,7 @@ describe("packaged helpers", () => {
       expect(run.status, run.stderr).toBe(0);
       expect(readFileSync(report, "utf8")).toBe("41\n");
       expect(readFileSync(report + ".strip", "utf8")).toBe("42\n");
+      expect(readFileSync(report + ".page", "utf8")).toBe("43\n");
     } finally {
       rmSync(app, { recursive: true, force: true });
     }

@@ -14,8 +14,8 @@
 //                                  environment or a mismatched Node/platform, then loads main.mjs
 //   main.mjs                       the service, bundled by esbuild (our code and every pure-JS dependency)
 //   ao-job-launcher                native process launcher (macOS and Linux)
-//   workers/                       the citation helper host and sandbox, the web page cleaner,
-//                                  the saved page's text (jsdom and Readability, loaded from node_modules/)
+//   workers/                       the helper host, and what it runs: the citation sandbox, the web page
+//                                  cleaner, the saved page's text (jsdom and Readability, loaded from node_modules/)
 //   migrations/                    the index's SQL migrations
 //   csl/                           the citation styles and locales, with their CC BY-SA 3.0 licence and
 //                                  NOTICE (R86), and the CPAL-1.0 text for citeproc-js (R124, R129)
@@ -36,7 +36,7 @@ import { createRequire, isBuiltin } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KNOWN_GAP_NOTE, collectLicenceTexts, isLicenceText, licenceFilesIn, licenceIds, loadStandardTexts, readLicenceFiles, renderLicenceTexts, sbomIn, seeLicenceIn, sourceList, verifyVerbatim } from "../../../scripts/notices/licence-texts.mjs";
-import { PAGE_TEXT_PROBES, probeAnswered, probeMessage, runPageTextProbe } from "./page-text-probe.mjs";
+import { PAGE_TEXT_PROBES, probeAnswered, runPageTextProbe } from "./page-text-probe.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVICE = resolve(HERE, "..");
@@ -300,19 +300,6 @@ async function main() {
     }
   }
 
-  // The saved page's text worker, run from the folder (stage 2, Task 2; Ruling R847 (2)): once on a small article (its
-  // first run: jsdom and Readability from the folder's own node_modules), and once in its second run's mode, which makes
-  // only the whole page's text (markupToText, bundled with it). A build whose worker cannot do either fails here.
-  // The probe itself: page-text-probe.mjs.
-  for (const probe of PAGE_TEXT_PROBES) {
-    try {
-      const answer = runPageTextProbe(join(out, LAYOUT.pageTextWorker), probeMessage(probe), { cwd: out });
-      if (!probeAnswered(probe, answer)) fail(`the saved page's text worker does not answer from the built folder (${probe.mode}).`);
-    } catch (err) {
-      fail(`the saved page's text worker does not run from the built folder (${probe.mode}): ${String(err.stderr ?? err).slice(0, 500)}`);
-    }
-  }
-
   writeLicences(out);
 
   writeFileSync(join(out, "package.json"), `${JSON.stringify({ name: "ao-library-service", version: servicePkg.version, private: true, type: "module", main: "service.mjs" }, null, 2)}\n`);
@@ -352,6 +339,19 @@ async function main() {
     )}\n`,
   );
   writeFileSync(join(out, "START.txt"), START);
+
+  // The saved page's text, made from the finished folder (stage 2, Task 2; Ruling R847 (2); FR-928) by its own launcher and
+  // helper: once on a small article (its first run: jsdom and Readability from the folder's own node_modules), and once in
+  // its second run's mode, which makes only the whole page's text (markupToText, bundled with it). A build that cannot do
+  // either fails here. The probe itself: page-text-probe.mjs.
+  for (const probe of PAGE_TEXT_PROBES) {
+    try {
+      const answer = await runPageTextProbe(out, probe);
+      if (!probeAnswered(probe, answer)) fail(`the saved page's text helper does not answer from the built folder (${probe.mode}).`);
+    } catch (err) {
+      fail(`the saved page's text helper does not run from the built folder (${probe.mode}): ${String(err?.message ?? err).slice(0, 500)}`);
+    }
+  }
 
   let bytes = 0;
   const size = (d) => {

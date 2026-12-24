@@ -10,8 +10,8 @@
 // 3. plants modules (each writes a marker file if loaded) under every package name the build
 //    reports and some generic optional ones, in the home folder's .node_modules and
 //    .node_libraries, in a node_modules of the folder's parent and in a NODE_PATH folder (R153);
-// 3b. checks the standalone HTML cleaner in the copied folder under its own permissions.
-//    This is separate from the service's browser capture below;
+// 3b. checks the standalone HTML cleaner and the standalone page text helper in the copied folder,
+//    each under its own permissions. This is separate from the service's browser capture below;
 // 4. starts it with plain `node` and the documented flags (--max-old-space-size=512), the token on
 //    standard input (R98), plus a guard preloaded with --import (in the service and each of its worker
 //    threads, written outside the repository): any fs call on a path in the repository, and any
@@ -19,11 +19,12 @@
 //    (`AO_GUARD_DENIED`), which fails the run even if the service swallowed the error. (Node's
 //    permission model would be stricter but disables fchmod, which the library's atomic writes
 //    use.) The child's environment names no path in the repository (PATH entries inside it are
-//    dropped). The guard observes the citation spawn. A second style runs with assertions inside
+//    dropped). The guard observes each helper's spawn. A second style runs with assertions inside
 //    the copied host and worker because child processes do not inherit the guard. Run offline;
 // 5. over HTTP: creates a library and a project, attaches a PDF, renders a citation with a bundled
 //    style and with an imported one (the sandbox worker and citeproc from the folder), cleans an
-//    HTML snapshot (the cleaner's worker), and searches for a word of the PDF's text;
+//    HTML snapshot (the cleaner's helper), makes a saved page's text (the page helper, with jsdom
+//    and Readability from the folder), and searches for a word of the PDF's text;
 // 5b. checks (Linux) that every native module mapped into the process is in the copied folder;
 // 6. stops it with SIGTERM and checks it exited cleanly and left no process behind, and that no
 //    planted module was loaded;
@@ -36,6 +37,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { instrument } from "./citation-smoke.mjs";
+import { probePage } from "./page-smoke.mjs";
 import { probeStrip } from "./strip-smoke.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -260,6 +262,7 @@ async function main() {
   check(existsSync(join(source, "service.mjs")), "no built folder (run the build first)");
   check(existsSync(join(source, "workers/helper-host.mjs")), "missing workers/helper-host.mjs");
   check(existsSync(join(source, "workers/html-strip-worker.mjs")), "missing workers/html-strip-worker.mjs");
+  check(existsSync(join(source, "workers/page-text-worker.mjs")), "missing workers/page-text-worker.mjs");
 
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), "ao-service-smoke-")));
   check(!tmp.startsWith(REPO + sep), "the temporary folder is inside the repository");
@@ -292,15 +295,17 @@ async function main() {
     plant(join(tmp, "nodepath"), plantNames, markers, "NODE_PATH");
     step(`planted ${plantNames.length} module names in the home folder, a parent folder and a NODE_PATH folder`);
     if (!argv.has("--no-guard")) {
-      const restore = instrument(app, process.pid, "strip");
-      try {
-        await probeStrip(app);
-      } catch {
-        throw new Error("standalone HTML cleaner check failed");
-      } finally {
-        restore();
+      for (const [kind, probe, name] of [["strip", probeStrip, "HTML cleaner"], ["page", probePage, "page text helper"]]) {
+        const restore = instrument(app, process.pid, kind);
+        try {
+          await probe(app);
+        } catch {
+          throw new Error(`standalone ${name} check failed`);
+        } finally {
+          restore();
+        }
+        step(`checked standalone ${name} launch, reply and exit`);
       }
-      step("checked standalone HTML cleaner launch, reply and exit");
     }
     const pdfPath = join(tmp, "in", "smoke.pdf");
     writeFileSync(pdfPath, makePdf("A page of the smoke test PDF"));
@@ -487,8 +492,8 @@ async function main() {
     check(!/<script/i.test(snap) && !/onclick|onerror|alert\(/i.test(snap), `the stored snapshot was not cleaned: ${snap.slice(0, 500)}`);
     step("HTML snapshot cleaned and stored");
 
-    // The saved page's text (stage 2, Task 2): Readability's article, made by the text worker from the folder (jsdom and
-    // Readability in its node_modules, under the guard), stored as a derived text named after its method.
+    // The saved page's text (stage 2, Task 2): Readability's article, made by the page helper from the folder (jsdom and
+    // Readability in its node_modules), stored as a derived text named after its method.
     const article = `<!doctype html><html><body><nav>Menu</nav><article><h1>Smoke article</h1><p>${"Pagetextsmoke sits among ordinary words of a paragraph. ".repeat(20)}</p></article></body></html>`;
     const capturedText = await call("POST", "/capture/browser", { projectId: project.id, url: "https://example.org/smoke-article", html: article });
     check(capturedText.sourceId, `the article page was not captured: ${JSON.stringify(capturedText).slice(0, 500)}`);
@@ -509,7 +514,12 @@ async function main() {
       await new Promise((r2) => setTimeout(r2, 200));
     }
     check(texts.some((t) => t.includes("Pagetextsmoke") && !t.includes("<")), "the saved page's text was not made by Readability from the folder");
-    step("saved page's text made (Readability in its worker, from the folder)");
+    if (!argv.has("--no-guard")) {
+      // The guard refuses any other launch, and notes each of these: this page's and the one before.
+      const pids = existsSync(launches + ".page") ? readFileSync(launches + ".page", "utf8").split("\n").filter(Boolean) : [];
+      check(new Set(pids).size >= 2, "the service did not start a page text helper for each page");
+    }
+    step("saved page's text made (Readability in its helper, from the folder)");
 
     let found;
     for (let i = 0; i < 50 && !found; i++) {
