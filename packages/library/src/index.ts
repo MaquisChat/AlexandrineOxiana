@@ -306,7 +306,7 @@ export { SECRETS_ENV, secretsBackendFromEnv, useSecretsFromEnv } from "./secrets
 export type { SecretName } from "./secrets.js";
 export { DEIDENTIFIED_NOTE, REFMAN_FORMATS, exportRefman, writeRefmanExport } from "./export/refman-export.js";
 export type { RefmanExportOptions, RefmanExportResult, RefmanFormat } from "./export/refman-export.js";
-export { WITHHELD_NOTE, citeSources, exportBibliography } from "./export/bibliography.js";
+export { BIBLIOGRAPHY_UNFINISHED_NOTE, WITHHELD_NOTE, citeSources, exportBibliography } from "./export/bibliography.js";
 export type { BibliographyResult, BibliographySelection, CiteOptions, CiteRef } from "./export/bibliography.js";
 export {
   AuditChainInvalidError,

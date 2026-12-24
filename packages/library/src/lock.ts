@@ -131,9 +131,11 @@ export class LockNotWritableError extends Error {
 
 export const NOT_WRITABLE_CODES = new Set(["EACCES", "EROFS", "EPERM"]);
 
+/** `stillMine` (FR-975): asked just before the lock is written; an opening that gave way in this process writes nothing. */
 export async function acquireLock(
   root: string,
   deps: Deps,
+  stillMine: () => boolean = () => true,
 ): Promise<{ acquired: true } | { acquired: false; holder: LockInfo }> {
   // Attempt twice: if the lock vanishes during the settle window (its holder
   // released it), try once more instead of giving up.
@@ -160,6 +162,7 @@ export async function acquireLock(
       heartbeatAt: nowIso,
     };
     last = mine;
+    if (!stillMine()) return { acquired: false, holder: mine };
     try {
       await writeFileAtomic(lockPath(root), JSON.stringify(mine));
     } catch (err) {
@@ -250,10 +253,10 @@ export function startHeartbeat(
   };
 }
 
-/** Removes the lock only if it is still ours. */
-export async function releaseLock(root: string, deps: Deps): Promise<void> {
+/** Removes the lock only if it is still ours, and (FR-975) `free` says that no newer opening of this process relies on it. */
+export async function releaseLock(root: string, deps: Deps, free: () => boolean = () => true): Promise<void> {
   const l = await readLock(root);
-  if (l === null || l === "corrupt" || !isOurs(l, deps)) return;
+  if (l === null || l === "corrupt" || !isOurs(l, deps) || !free()) return;
   try {
     await unlink(lockPath(root));
   } catch (err) {

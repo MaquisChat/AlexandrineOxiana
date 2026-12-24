@@ -4,7 +4,6 @@ import type { Command } from "commander";
 import type { ImportOptionsInput, Project } from "@ao/core";
 import {
   BatchRefusedError,
-  HttpClient,
   SecretStoreUnavailableError,
   ZOTERO_WEB_REASONS,
   bibtexAdapter,
@@ -143,15 +142,17 @@ async function startAndRun(s: Session, project: Project, out: Out, bulk: ReturnT
   let closing = false;
   const starting = start();
   starting.catch(() => {});
-  s.beforeClose(async () => {
-    closing = true;
-    // A batch still starting is waited for, then cancelled like a running one.
-    const handle = await starting.catch(() => undefined);
-    if (!handle) return;
-    handle.cancel();
-    const r = await handle.done.catch(() => undefined);
-    if (out.json && r && r.state !== "finished") process.stdout.write(`${JSON.stringify({ batchId: r.batchId, state: r.state })}\n`);
-  });
+  s.beforeClose(
+    async () => {
+      closing = true;
+      // A batch still starting is waited for (it asks no network), then cancelled like a running one.
+      (await starting.catch(() => undefined))?.cancel();
+    },
+    async () => {
+      const r = await starting.then((handle) => handle.done).catch(() => undefined);
+      if (out.json && r && r.state !== "finished") process.stdout.write(`${JSON.stringify({ batchId: r.batchId, state: r.state })}\n`);
+    },
+  );
   let h: BatchHandle;
   try {
     h = await starting;
@@ -239,7 +240,7 @@ export function registerImport(program: Command): void {
       await withProject(cmd, true, async (s, project, out, o) => {
         if (!s.index) throw new ExitError("This library is open read-only, so nothing can be imported.", EXIT.failure);
         const options = batchOptions(o);
-        const deps: BulkImportDeps = { repo: s.repo, http: new HttpClient({ libraryRoot: s.lib.root }), index: s.index };
+        const deps: BulkImportDeps = { repo: s.repo, http: s.needHttp(), index: s.index };
         const bulk = createBulkImport(deps);
         const zotero = target === "zotero" && (o.dataDir !== undefined || o.web !== undefined || !(await exists(resolveUserPath(target))));
         if (!zotero && (o.dataDir !== undefined || o.web !== undefined || o.full)) {

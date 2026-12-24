@@ -606,11 +606,11 @@ export class ServiceState {
   shuttingDown = false;
 
   /** Opens a library folder (honours the shutdown gate before and after the lock is taken). */
-  async openLibrary(root: string): Promise<Library> {
+  async openLibrary(root: string, stillWanted?: () => boolean): Promise<Library> {
     if (this.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
     const note = await this.finishUnfinishedMove(root);
     const open = this.opts.openLibrary ?? openLibrary;
-    const lib = await open(root, this.deps, { onLockLost: () => this.publishState() });
+    const lib = await open(root, this.deps, { onLockLost: () => this.publishState(), ...(stillWanted ? { stillWanted } : {}) });
     if (note) this.noteOpening(lib, note);
     return lib;
   }
@@ -1262,7 +1262,7 @@ export class ServiceState {
         const at = entry.lastKnownPaths[0];
         try {
           if (!at) throw new Error("no known location");
-          const lib = await this.openLibrary(at);
+          const lib = await this.openLibrary(at, () => !dropped());
           if (dropped()) {
             await lib.close().catch(() => {});
             return;
@@ -1289,7 +1289,7 @@ export class ServiceState {
   }
 
   /** FR-798: the open, create or reconnect of a library in hand; a later one supersedes it. */
-  private openAttempt: { superseded: boolean } | undefined;
+  private openAttempt: AbortController | undefined;
 
   /**
    * FR-798 (R801 ruling 31): a later open, create or reconnect SUPERSEDES the one in hand, as the reopen at start is
@@ -1298,18 +1298,18 @@ export class ServiceState {
    * (`check(lib)`, or `adopt`'s `stillWanted`: its lock file, its keys, its folder probe), and it is answered 409
    * OPEN_SUPERSEDED. A close does not supersede it (as before FR-798, an open in hand goes on).
    */
-  async openSuperseding<T>(fn: (o: { stillWanted: () => boolean; check: (lib?: Library) => Promise<void> }) => Promise<T>): Promise<T> {
-    if (this.openAttempt) this.openAttempt.superseded = true;
-    const attempt = { superseded: false };
+  async openSuperseding<T>(fn: (o: { stillWanted: () => boolean; check: (lib?: Library) => Promise<void>; signal: AbortSignal }) => Promise<T>): Promise<T> {
+    this.openAttempt?.abort(new Error("superseded"));
+    const attempt = new AbortController();
     this.openAttempt = attempt;
-    const stillWanted = () => !attempt.superseded;
+    const stillWanted = () => !attempt.signal.aborted;
     const check = async (lib?: Library) => {
       if (stillWanted()) return;
       await lib?.close().catch(() => {});
       throw new Error("superseded");
     };
     try {
-      const r = await fn({ stillWanted, check });
+      const r = await fn({ stillWanted, check, signal: attempt.signal });
       await check();
       return r;
     } catch (err) {
@@ -1691,8 +1691,11 @@ export class ServiceState {
       await this.endFind(s);
       // Nothing is written into the folder being copied, the lookup cache included (R247 c).
       s.http.setDiskCache(false);
+      // FR-971 (R1152): a cache write already in progress ends before anything is copied.
+      if (!(await withTimeout(s.http.cacheWritesSettled().then(() => true), ms))) throw new ApiError(409, "CONFLICT", "Some background work could not be paused in time, so the library was not moved; try again in a moment.");
     } catch (err) {
-      this.activate(s);
+      // Closed meanwhile (the service's stop): nothing is started again on it.
+      if (this.session === s) this.activate(s);
       this.resumeBatches(paused);
       this.restartStoppedWork();
       throw err;
@@ -1805,10 +1808,13 @@ export class ServiceState {
     await this.stopSessionWork(s, "close");
     // The engine's close waits for the change in its store turn (and a backup in flight) before the lock goes (R247 d);
     // that change still needs its project's key and updates the index, so both go only after it (R551 M7) — the index
-    // before the lock is released (its file is in the library, R247 c), the keys once it is.
+    // before the lock is released (its file is in the library, R247 c), the keys once it is. FR-971 (R1152): a lookup
+    // cache write already in progress is waited for likewise, without a limit of its own, whatever stopped the work
+    // (`stopSessionWork` let none begin any more).
     await s.lib
       .close({
-        beforeRelease: () => {
+        beforeRelease: async () => {
+          await s.http.cacheWritesSettled();
           try {
             s.index?.close();
           } catch {
@@ -2178,13 +2184,15 @@ export class ServiceState {
    * closing signal: an attach or a watched folder's bringing-in that has written nothing yet is cancelled (its lookup's
    * waits cut short; nothing of it is written), and none of their changes begins; a change in its store turn finishes.
    * Then Find and acquire stops (its runner lets go of its own lookups and records nothing of them), and the session's
-   * lookup client is stopped: it sends nothing more, for any caller (Bulk Import, Find, whatever holds it). Idempotent.
+   * lookup client is stopped: it sends nothing more, for any caller (Bulk Import, Find, whatever holds it). FR-971: in
+   * the same step, not once Find has stopped (its runner is already closed by then and records nothing). Idempotent.
    */
   async beginClosing(s: Session): Promise<void> {
     if (this.shuttingDown) this.pageCaptures.endAll("quit");
     s.closing.abort();
-    await this.endFind(s);
+    const findStopped = this.endFind(s);
     s.http.stop();
+    await findStopped;
   }
 
   private async endFind(s: Session): Promise<void> {
@@ -2642,7 +2650,7 @@ export class ServiceState {
         run.closing = this.closeLibrary({ quiet: true });
         await run.closing;
         if (dropped()) return;
-        const lib = await this.openLibrary(root);
+        const lib = await this.openLibrary(root, () => !dropped());
         if (dropped()) {
           await lib.close().catch(() => {});
           return;

@@ -23,7 +23,9 @@
  * `pseudonymize-names` condition, R92), not a reading of the settings here.
  *
  * Audit: `export.citation` / `export.bibliography` with the style id, format and counts; never a
- * path, title or name.
+ * path, title or name. A bibliography also has `export.bibliography-started` just before its file can
+ * appear, joined to `export.bibliography` by a random `saveId` (FR-966). "Started" alone means that the
+ * save was attempted and the log cannot say whether the file is there.
  */
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
@@ -66,6 +68,9 @@ import {
 /** "1 source withheld by project policy" / "3 sources withheld by project policy". */
 export const WITHHELD_NOTE = (n: number): string => `${n} ${n === 1 ? "source" : "sources"} withheld by project policy`;
 
+/** FR-966 (R1154, word for word): the file is saved, and only its "finished" audit entry could not be written. */
+export const BIBLIOGRAPHY_UNFINISHED_NOTE = "The bibliography was saved, but the audit log shows only that the save was started.";
+
 export type BibliographySelection = { sourceIds: string[] } | { collectionId: string } | { tagId: string };
 
 export interface CiteRef {
@@ -89,6 +94,7 @@ export interface BibliographyResult {
   path?: string;
   /** Sources left out by the project's rules. */
   withheld: number;
+  /** What the person is told about this save: also in `content`, except BIBLIOGRAPHY_UNFINISHED_NOTE. */
   notes: string[];
 }
 
@@ -448,7 +454,7 @@ export async function exportBibliography(
     consumer.output(content, true);
 
     const details = { style: styleId, format, exported: items.length, withheld: prep.withheld };
-    const path = await saveBibliography(repo, projectId, details, async (clock, tz) => {
+    const { path, finished } = await saveBibliography(repo, projectId, details, async (clock, tz, started) => {
       await checkDestination();
       await fsp.mkdir(dir, { recursive: true });
       return publishIn(dir, async (sameFolder) => {
@@ -460,6 +466,8 @@ export async function exportBibliography(
             throw failure ?? Object.assign(new Error("That file or folder cannot be written to."), { code: "EPERM" });
           }
         };
+        await recheck();
+        await started();
         await recheck();
         const taken = await namesIn(dir);
         // Node replaces lone surrogates with U+FFFD in paths. Compare and publish that same name.
@@ -489,7 +497,7 @@ export async function exportBibliography(
         }
       });
     });
-    return { content, path, withheld: prep.withheld, notes };
+    return { content, path, withheld: prep.withheld, notes: finished ? notes : [...notes, BIBLIOGRAPHY_UNFINISHED_NOTE] };
   } finally {
     consumer.finish();
   }

@@ -736,6 +736,11 @@ export interface ReconnectOptions {
   sample?: IntegritySample;
   /** Passed to openLibrary. */
   onLockLost?: OpenOptions["onLockLost"];
+  /**
+   * FR-975: aborted once a later choice superseded this reconnect: it ends with the signal's reason, its handle closed,
+   * before it opens the projects, checks further files, rebuilds the index or records anything.
+   */
+  signal?: AbortSignal;
   /** For the audit events. */
   tz?: string;
   actor?: string;
@@ -782,7 +787,11 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
     throw new LibraryMovedError(root, movedTo, toHint);
   }
 
-  const library = await openLibrary(root, deps, opts.onLockLost ? { onLockLost: opts.onLockLost } : {});
+  const { signal } = opts;
+  const library = await openLibrary(root, deps, {
+    ...(opts.onLockLost ? { onLockLost: opts.onLockLost } : {}),
+    ...(signal ? { stillWanted: () => !signal.aborted } : {}),
+  });
   const warnings: string[] = [];
   const result: ReconnectResult = { library, integrity: emptyReport(), rebuilt: false, warnings };
   try {
@@ -795,6 +804,7 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
     }
 
     const writable = library.mode === "read-write";
+    signal?.throwIfAborted();
     // The repo first: opening it finishes or rolls back writes interrupted by a crash.
     let repo: Repo | undefined;
     let repoError: unknown;
@@ -810,8 +820,9 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
     if (library.readOnlyReason === "newer-format") {
       result.integrity = { ...emptyReport(), skipped: "newer-format" };
     } else {
-      result.integrity = await checkIntegrity(library, sample, { ...opts.integrity, keyRing });
+      result.integrity = await checkIntegrity(library, sample, { ...(signal ? { signal } : {}), ...opts.integrity, keyRing });
     }
+    signal?.throwIfAborted();
 
     if (!writable) {
       result.rebuildSkipped = `the library opened read-only (${library.readOnlyReason ?? "unknown"}); the index is checked and rebuilt when it is opened read-write`;
@@ -824,6 +835,7 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
       }
     }
 
+    signal?.throwIfAborted();
     if (library.readOnlyReason !== "move-incomplete" && library.readOnlyReason !== "newer-format") {
       await recordLocation(library.id, resolve(root), deps).catch((err: unknown) => warnings.push(`The location could not be recorded (${msg(err)})`));
     }

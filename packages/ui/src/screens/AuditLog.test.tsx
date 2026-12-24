@@ -460,3 +460,33 @@ describe("FR-762: under strict mode (mounted, cleaned up, mounted again) the scr
     expect(await screen.findByText(/1 events? — hash chain intact/)).toBeTruthy();
   });
 });
+
+describe("FR-966: a bibliography save in the audit log", () => {
+  const details = { saveId: "0123456789abcdef0123456789abcdef", style: "apa", format: "text", exported: 2, withheld: 0 };
+  const sentence = "A bibliography save was started. Without a matching finished entry, the file may or may not exist.";
+
+  it("says in plain words, in its own row and cell, what a started entry means; the finished entry reads as before", async () => {
+    server.use(
+      http.get(url(`/projects/${PID}/audit`), () =>
+        HttpResponse.json({
+          events: [
+            { ...ev(3), action: "export.bibliography-started", entity: { type: "project", id: PID }, decision: { result: "allow" }, details: { ...details, saveId: "f".repeat(32) } },
+            { ...ev(2), action: "export.bibliography", entity: { type: "project", id: PID }, details },
+            { ...ev(1), action: "export.bibliography-started", entity: { type: "project", id: PID }, details },
+          ],
+          total: 3,
+        }),
+      ),
+    );
+    render(<AuditLog api={makeApi()} projectId={PID} pageSize={3} />);
+    const table = await screen.findByRole("table", { name: "Audit events" });
+    const cells = (n: number) => within(within(table).getAllByRole("row")[n]!).getAllByRole("cell").map((c) => c.textContent);
+    expect(cells(1).slice(3)).toEqual(["export.bibliography-started", sentence, "Allowed"]);
+    expect(cells(2).slice(3)).toEqual(["export.bibliography", "project", "Allowed"]);
+    expect(cells(3).slice(3)).toEqual(["export.bibliography-started", sentence, "Allowed"]);
+    // Plain text under the column's own header, not an alert: it is part of the record, read in place.
+    expect(within(table).getByRole("columnheader", { name: "Operation" })).toBeTruthy();
+    expect(within(table).getAllByRole("cell", { name: sentence })).toHaveLength(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});

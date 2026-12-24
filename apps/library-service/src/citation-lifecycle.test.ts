@@ -86,6 +86,10 @@ async function setup(encrypted = false) {
 const verdict = (action: string) => ({
   action, details: { style, format: "text", exported: 1, withheld: 0 },
 });
+/** FR-966: a saved bibliography's two entries, joined by one id. */
+const savedEntries = ["export.bibliography-started", "export.bibliography"].map(action => ({
+  action, details: { ...verdict(action).details, saveId: expect.stringMatching(/^[0-9a-f]{32}$/u) },
+}));
 async function exportsOf(project: Project) {
   return (await auditEvents(kit, project))
     .filter(e => e.action.startsWith("export."))
@@ -203,7 +207,7 @@ describe.skipIf(!bundleAvailable())("imported citations across project and libra
     }
     // The other project can use the very same style even while this one is locked.
     expect((await citeOther()).json()).toEqual({ text: otherTitle });
-    expect(await exportsOf(project)).toEqual([verdict(operation === "cite" ? "export.citation" : "export.bibliography")]);
+    expect(await exportsOf(project)).toEqual(operation === "cite" ? [verdict("export.citation")] : savedEntries);
     expect(await exportsOf(other)).toEqual([verdict("export.citation")]);
     expect(await pendingMarkers(kit.lib.root)).toBe(0);
   });
@@ -265,9 +269,9 @@ describe.skipIf(!bundleAvailable())("imported citations across project and libra
     expect(lib.root).toBe(dest);
     expect(reply.json()).toEqual(await checkFile(kit.lib.root));
     expect(reply.json()).toEqual(await checkFile(dest));
-    expect(await exportsOf(project)).toEqual([verdict("export.bibliography")]);
+    expect(await exportsOf(project)).toEqual(savedEntries);
     const { events } = await repo.readAudit(projectId);
-    expect(events.filter(e => e.action.startsWith("export."))).toMatchObject([verdict("export.bibliography")]);
+    expect(events.filter(e => e.action.startsWith("export."))).toMatchObject([...savedEntries].reverse());
     expect((await repo.verifyAudit(projectId)).ok).toBe(true);
     expect(await pendingMarkers(dest)).toBe(0);
   });
@@ -294,7 +298,7 @@ describe.skipIf(!bundleAvailable())("imported citations across project and libra
     }
     const saved = await result;
     expect(await pendingMarkers(root)).toBe(0);
-    expect(await exportsOf(project)).toEqual([verdict("export.bibliography")]);
+    expect(await exportsOf(project)).toEqual(savedEntries);
     const file = await checkFile(root);
     expect(saved).toEqual({ ...file, path: join(root, file.path) });
   });

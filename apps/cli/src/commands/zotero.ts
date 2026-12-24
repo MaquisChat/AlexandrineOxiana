@@ -1,6 +1,5 @@
 import type { Command } from "commander";
 import {
-  HttpClient,
   ZOTERO_SYNC_NEWER_SENTENCE,
   appConfigDir,
   listLibraries,
@@ -229,13 +228,13 @@ export function registerZotero(program: Command): void {
         let current: Promise<unknown> | undefined;
         // Ctrl+C: the engine's own stop (the batch is suspended at a safe point and the record says "stopped"), awaited
         // before the library is released.
-        s.beforeClose(async () => {
-          ac.abort("stopped-by-you");
-          await current?.catch(() => undefined);
-        });
+        s.beforeClose(
+          () => ac.abort("stopped-by-you"),
+          async () => void (await current?.catch(() => undefined)),
+        );
         const deps: ZoteroSyncDeps = {
           repo: s.repo,
-          http: new HttpClient({ libraryRoot: s.lib.root }),
+          http: s.needHttp(),
           index: s.index!,
           appConfigDir: s.deps.appConfigDir,
           libraryId: s.lib.id,

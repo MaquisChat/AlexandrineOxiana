@@ -1,5 +1,6 @@
 /** `openRepo` and the `Repo` facade: one per open library. */
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING as DESTRUCTION_OLD_COPIES_PENDING_WARNING_KIND, SCHEDULED_CHECK_FAILED_WARNING, WEB_PAGE_BASIS_BORROWED_WARNING } from "@ao/shared";
+import { randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -976,29 +977,42 @@ export async function appendLibraryEvent(
 /**
  * Package-internal (FR-962, FR-963). A bibliography already admitted for rendering may finish
  * across a project lock. The original library must still accept a write when the save turn starts.
- * Once admitted, close and move wait for both publication and its success audit.
+ * Once admitted, close and move wait for both publication and its audit entries.
+ *
+ * FR-966 (R1154). `publish` calls `started` after it has checked the folder and before the file can appear: it adds
+ * `export.bibliography-started`, and a failure there stops the save. `export.bibliography` follows the publication with
+ * the same random id. "Started" is never taken back, not even when publishing fails: that does not prove that there is
+ * no file. When only the second entry fails, the save stands and `finished` is false. No later opening adds anything.
  */
 export async function saveBibliography(
   repo: Repo,
   projectId: string,
   details: { style: string; format: CitationFormat; exported: number; withheld: number },
-  publish: (clock: () => Date, tz: string) => Promise<string>,
-): Promise<string> {
+  publish: (clock: () => Date, tz: string, started: () => Promise<void>) => Promise<string>,
+): Promise<{ path: string; finished: boolean }> {
   const core = cores.get(repo)!;
   core.assertWritable();
   return core.serial(async () => {
     core.assertWritable();
     const st = core.state(projectId);
     if (st.recoveryPending) throw new RecoveryPendingError(projectId, pendingReason(st));
-    const path = await publish(core.clock, core.zoneOf(st.project));
-    await core.auditNow(st, {
-      ...core.auditBase(st, core.clock().toISOString()),
-      action: "export.bibliography",
-      entity: { type: "project", id: projectId },
-      decision: { result: "allow" },
-      details,
-    });
-    return path;
+    const saveId = randomBytes(16).toString("hex");
+    const record = (action: string) =>
+      core.auditNow(st, {
+        ...core.auditBase(st, core.clock().toISOString()),
+        action,
+        entity: { type: "project", id: projectId },
+        decision: { result: "allow" },
+        details: { ...details, saveId },
+      });
+    const path = await publish(core.clock, core.zoneOf(st.project), () => record("export.bibliography-started"));
+    try {
+      await record("export.bibliography");
+      return { path, finished: true };
+    } catch (err) {
+      if (err instanceof SimulatedCrash) throw err; // test seam: the process died here
+      return { path, finished: false };
+    }
   });
 }
 

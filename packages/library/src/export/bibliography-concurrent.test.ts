@@ -76,6 +76,7 @@ it.skipIf(!styles.bundleAvailable())("FR-963: concurrent bibliographies keep bot
     });
     const audit = core.auditNow.bind(core);
     vi.spyOn(core, "auditNow").mockImplementation((state, event) => {
+      if (event.action === "export.bibliography-started") record("started");
       if (event.action === "export.bibliography") record("audit");
       return audit(state, event);
     });
@@ -93,8 +94,8 @@ it.skipIf(!styles.bundleAvailable())("FR-963: concurrent bibliographies keep bot
       expect(event.decision).toEqual({ result: "allow" });
     }
     expect(events.map((e) => e.details)).toEqual(expect.arrayContaining([
-      { style, format: "text", exported: 1, withheld: 0 },
-      { style, format: "text", exported: 2, withheld: 0 },
+      { saveId: expect.any(String), style, format: "text", exported: 1, withheld: 0 },
+      { saveId: expect.any(String), style, format: "text", exported: 2, withheld: 0 },
     ]));
     expect(JSON.stringify(events).normalize("NFC")).not.toMatch(/Exports|Café|Orchards|Rivers|Trails/iu);
     expect(await kit.repo.verifyAudit(project.id)).toMatchObject({ ok: true, anchored: true });
@@ -107,7 +108,7 @@ it.skipIf(!styles.bundleAvailable())("FR-963: concurrent bibliographies keep bot
     if (process.platform !== "win32") {
       for (const r of results) expect((await stat(r.path!)).mode & 0o777).toBe(0o600);
     }
-    expect([...turns.values()]).toEqual([["list", "published", "audit"], ["list", "published", "audit"]]);
+    expect([...turns.values()]).toEqual([["started", "list", "published", "audit"], ["started", "list", "published", "audit"]]);
     expect(turns.has(undefined)).toBe(false);
   } finally {
     vi.restoreAllMocks();
@@ -191,7 +192,7 @@ it.skipIf(!styles.bundleAvailable()).each(externalFolders)("FR-963: a 234-byte e
     }
     const events = (await auditEvents(kit, project)).filter((e) => e.action === "export.bibliography");
     expect(events.map((e) => e.decision)).toEqual([{ result: "allow" }, { result: "allow" }]);
-    for (const event of events) expect(event.details).toEqual({ style, format: "text", exported: 1, withheld: 0 });
+    for (const event of events) expect(event.details).toEqual({ saveId: expect.any(String), style, format: "text", exported: 1, withheld: 0 });
     expect(await kit.repo.verifyAudit(project.id)).toMatchObject({ ok: true, anchored: true });
   } finally {
     vi.restoreAllMocks();

@@ -2,6 +2,7 @@ import { userInfo } from "node:os";
 import { resolve } from "node:path";
 import type { Project } from "@ao/core";
 import {
+  HttpClient,
   IndexHandle,
   KeyRing,
   WrongPassphraseError,
@@ -69,9 +70,17 @@ export interface Session {
   worker?: CaptureWorker;
   /** Starts the media worker (once) and returns it. */
   needWorker(): Promise<CaptureWorker>;
-  /** Runs before the library is closed (e.g. cancelling a running import on Ctrl+C). */
-  beforeClose(fn: () => Promise<void>): void;
-  /** Stops the worker, closes the index and releases the library. Safe to call twice. */
+  /**
+   * The library's lookup client (made once), stopped by `close`. A command makes no other for the open library: the
+   * close would neither cut its requests nor wait for its cache writes (FR-971).
+   */
+  needHttp(): HttpClient;
+  /**
+   * Work that `close` ends first (e.g. a running import on Ctrl+C): `cancel` asks it to stop, `ended` waits until it
+   * has. Its lookups are cut in between, so `cancel` never waits for work that asks the network, and `ended` may.
+   */
+  beforeClose(cancel: () => void | Promise<void>, ended: () => Promise<void>): void;
+  /** Ends the work and its lookups, stops the worker, closes the index and releases the library. Safe to call twice. */
   close(): Promise<void>;
 }
 
@@ -113,7 +122,8 @@ export async function openSession(opts: OpenSessionOptions): Promise<Session> {
     throw err;
   }
   let closing: Promise<void> | undefined;
-  const hooks: Array<() => Promise<void>> = [];
+  let http: HttpClient | undefined;
+  const hooks: Array<{ cancel: () => void | Promise<void>; ended: () => Promise<void> }> = [];
   const session: Session = {
     deps,
     lib,
@@ -124,20 +134,34 @@ export async function openSession(opts: OpenSessionOptions): Promise<Session> {
       session.worker ??= await startCaptureWorker({ repo, index });
       return session.worker;
     },
-    beforeClose(fn) {
-      hooks.push(fn);
+    needHttp() {
+      http ??= new HttpClient({ libraryRoot: lib.root });
+      if (closing) http.stop(); // asked for once the library is closing
+      return http;
+    },
+    beforeClose(cancel, ended) {
+      hooks.push({ cancel, ended });
     },
     // One shared promise: the Ctrl+C handler and the command's own `finally` both wait for the
     // same shutdown, so the lock is released before the process exits whichever gets there first.
     close() {
       closing ??= (async () => {
-        for (const h of hooks) await h().catch(() => {});
+        // FR-971 (R1152): no lookup cache write begins from here on. Work is told to stop before the client is, so that a
+        // batch ends cancelled and not as one its closing library cut; then no lookup is waited for.
+        http?.setDiskCache(false);
+        for (const h of hooks) {
+          await Promise.resolve().then(h.cancel).catch(() => {});
+          http?.stop();
+          await h.ended().catch(() => {});
+        }
+        http?.stop();
         await session.worker?.stop().catch(() => {});
         // The library's close waits for a change in its store turn (R247 d), which still needs its key and updates the
         // index: both go after it (R551 M7) — the index before the lock is released (its file is in the library).
         await lib
           .close({
-            beforeRelease: () => {
+            beforeRelease: async () => {
+              await http?.cacheWritesSettled(); // those begun end while the lock is held
               try {
                 index?.close();
               } catch {
