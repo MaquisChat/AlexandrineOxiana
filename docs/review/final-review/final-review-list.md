@@ -1412,6 +1412,8 @@ R1121 update for FR-965. The owner approved retirement after more than 10,000 en
 
 Found in FR-928 review and reproduced independently on `d4625ed2` and `7ec34548` (R1121). Inject a failure just before the success event is appended. The request fails after the bibliography has been published. The default Exports folder and an external folder each kept a readable file and zero success entries. Retry kept two files and one entry. No crash is needed. Do not delete by filename or record an external path in the audit. A separate recovery design is needed.
 
+Built, reviewed and pushed on `wip/fr966-bibliography-audit` at `91f88813` (R1154, R1155), for bibliographies. Reference-manager files and whole-project exports are still to come. No screen offers the save yet.
+
 ### FR-967 — Two repositories for the same library handle can reuse audit sequence numbers
 
 Found in FR-928 review (R1121). Open two writable repositories on one Library handle before either export. Both bibliography files survive, but each repository can use the same next audit number, invalidating the chain. The coordinator reproduced this even with sequential calls on `d4625ed2` and `7ec34548`. The ordinary service uses one repository per library. Check direct API ownership and legitimate reopen cases before any repair.
@@ -1466,7 +1468,7 @@ Found 23 December 2026 UTC during the independent check of FR-973, with and with
 
 ### FR-975 — Two simultaneous opens of one library can break its audit chain
 
-Found 23 December 2026 UTC during the FR-967 check (R1152) at `57743466`. Two reconnect requests for the same folder sent together through the real service routes left the surviving session with a broken audit chain (repeated sequence number) and no lock file. Two opens sent together kept the chain valid but also left no lock file until the next heartbeat. Both opens pass the "already open here" check before either claims the folder. Opening through a symbolic link also bypasses that check. The independent check widened this. With four projects and a slowed file check, reconnects 600 and 1200 ms apart also broke the chain, so larger libraries are more exposed. One ordinary click can lose the lock file: at start the app reopens the last library, and on a slow drive a click on Open for the same library overlaps it. Until the next heartbeat, up to 30 seconds, another process could then open the library for writing. A broken chain still needs two overlapping reconnects or a second writer. FR-967 as written, two live writers on one library handle, was not reached by any real use found. The owner approved choice A (R1154). It is being built on `wip/fr975-open-overlap`, not reviewed.
+Found 23 December 2026 UTC during the FR-967 check (R1152) at `57743466`. Two reconnect requests for the same folder sent together through the real service routes left the surviving session with a broken audit chain (repeated sequence number) and no lock file. Two opens sent together kept the chain valid but also left no lock file until the next heartbeat. Both opens pass the "already open here" check before either claims the folder. Opening through a symbolic link also bypasses that check. The independent check widened this. With four projects and a slowed file check, reconnects 600 and 1200 ms apart also broke the chain, so larger libraries are more exposed. One ordinary click can lose the lock file: at start the app reopens the last library, and on a slow drive a click on Open for the same library overlaps it. Until the next heartbeat, up to 30 seconds, another process could then open the library for writing. A broken chain still needs two overlapping reconnects or a second writer. FR-967 as written, two live writers on one library handle, was not reached by any real use found. The owner approved choice A (R1154). It is built, reviewed and pushed on `wip/fr975-open-overlap` at `72c16738`. The two read-only gaps stay, as approved.
 
 ### FR-976 — Pending jobs can fail to resume when the index is rebuilt
 
@@ -1479,3 +1481,7 @@ Found 23 December 2026 UTC during the FR-966 check at `57743466`. When a move wa
 ### FR-978 — Ctrl+C during a Zotero sync can wait for a request in the air
 
 Found 23 December 2026 UTC during the second look at FR-971. It was there before that repair. On `ao zotero sync`, Ctrl+C waits for a Zotero page request that has not been answered, and the library stays locked meanwhile. A probe was still waiting after 25 seconds, with and without the repair. By the code, the request's own limit is 60 seconds for headers or 120 seconds for the body, with retries. No lookup cache write is involved. A second Ctrl+C ends at once. Not repaired.
+
+### FR-979 — A bibliography save that is waiting can finish after its library has lost the lock
+
+Found 24 December 2026 UTC by reading, during the review of FR-966. It was there before. When two saves share a folder and the library of the waiting one loses its lock meanwhile, that save still publishes its file and writes to the project's audit log. Another program could be writing to the same log. Not reproduced. A check at that point would be a new refusal, so it waits for the owner.

@@ -1,0 +1,397 @@
+// Manual offline FR-928 full-load measurement on the REAL wiring: capturePastedPage as it is, with its own cleaner,
+// charge, pageDeclared, writeCaptureFile, store and page-text job. The same file runs unchanged on the pool wiring
+// (path "pool") and on the commit before it, 57743466 (path "original"); it finds out which one it is on.
+//
+// Copy to packages/library/src/capture/full-load-real.test.ts. From the worktree root, run ONE test per command:
+//   NODE_OPTIONS=--max-old-space-size=512 pnpm exec vitest run packages/library/src/capture/full-load-real.test.ts -t 'load ascii plain'
+// Name: load <ascii|latin|tag|parsed|text|big|three|expand|all|again> <plain|encrypted>.
+//   ascii  two 48 MiB ASCII replies, eight waiting 5 Mi wide inputs, two held text jobs, a live citation helper (R1150)
+//   latin  the same with two 48 MiB Latin-1 replies that are not ASCII (96 MiB of UTF-8 each)
+//   tag    ten wide direct imports of 10 Mi units, padded inside a tag, real cleaner, small replies
+//   parsed the same, each input made by JSON.parse as in the app, with the garbage that leaves on the heap
+//   text   ten wide direct imports of 10 Mi units of page text, real cleaner, 20 MiB wide replies
+//   big    ten wide direct imports of 10 Mi units, the first two answered with 48 MiB ASCII
+//   three  the same with the first three answered with 48 MiB
+//   expand ten 5 Mi wide inputs that all grow to 30 MiB ASCII, as nonbreaking spaces do (six units each)
+//   all    ten 5 Mi wide inputs that are all answered with 48 MiB ASCII, the most the protocol allows
+//   again  four rounds of "tag" back to back
+// Name: small <MiB free> <plain|encrypted>: one small page, alone, once live ballast leaves only that much of the heap free.
+// Lines starting LOAD are the numbers. A refused capture is reported and does not fail the test. tag, parsed, text and
+// again run the real cleaner, so its ten-second limit makes them depend on how busy the machine is.
+// The only seams are a gate that lets ten captures reach the cleaner together and a recorder of the cleaner's refusal.
+// Sampled peaks are points 10 ms apart in the parent and include the test runner. "charge" on the original path is
+// the citation helper's only; its cleaner charged nothing.
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { getHeapStatistics } from "node:v8";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { helperUsage } from "../citation/sandbox-input.js";
+import { renderInSandbox, sandboxStats, shutdownSandbox } from "../citation/sandbox.js";
+import { OPEN_GOV, PASS, auditEvents, makeKit, makeProject, plainOf } from "../export/test-kit.js";
+import { pageTextWorkerUrl, sourceResolver, useResolverForTests } from "../resources.js";
+import type * as browser from "./browser-capture.js";
+import { SNAPSHOT_CSP } from "./html-strip.mjs";
+import { capturePastedPage } from "./page-capture.js";
+import { holdPageTextWorkers } from "./page-text-testing.js";
+import { disposePageText, pageTextIdle, pageTextOf, pageTextStats } from "./page-text.js";
+
+const Mi = 1024 * 1024;
+const large = 48 * Mi;
+const STRIP_STRING_LIMIT = 3 * Mi; // As in helper-frames.mjs, which the original path has not got; also Guard A.
+const mib = (n: number) => Math.round(n / Mi * 100) / 100;
+const head = `<html><head>${SNAPSHOT_CSP}</head><body><p>`;
+const tail = "</p></body></html>";
+
+interface Scenario { units: number; fill: string; big: number; real: boolean; pair: boolean; text?: boolean; rounds?: number; size?: number; parsed?: boolean }
+const scenarios: Record<string, Scenario> = {
+  ascii: { units: 5 * Mi, fill: "x", big: 2, real: false, pair: true },
+  latin: { units: 5 * Mi, fill: "é", big: 2, real: false, pair: true },
+  tag: { units: 10 * Mi, fill: "x", big: 0, real: true, pair: false },
+  parsed: { units: 10 * Mi, fill: "x", big: 0, real: true, pair: false, parsed: true },
+  text: { units: 10 * Mi, fill: "x", big: 0, real: true, pair: false, text: true },
+  big: { units: 10 * Mi, fill: "x", big: 2, real: false, pair: false },
+  three: { units: 10 * Mi, fill: "x", big: 3, real: false, pair: false },
+  expand: { units: 5 * Mi, fill: "x", big: 10, size: 30 * Mi, real: false, pair: false },
+  all: { units: 5 * Mi, fill: "x", big: 10, real: false, pair: false },
+  again: { units: 10 * Mi, fill: "x", big: 0, real: true, pair: false, rounds: 4 },
+};
+
+// Every input is wide and distinct, and all but its last few units are padding.
+const mark = (id: number) => `漢${id}`;
+function input(s: Scenario, id: number) {
+  const html = s.text ? `<p>${"x".repeat(s.units - 9)}${mark(id)}</p>` : `<p${" ".repeat(s.units - 9)}>${mark(id)}</p>`;
+  return s.parsed ? (JSON.parse(JSON.stringify({ html })) as { html: string }).html : html;
+}
+// The whole expected reply is start + fill * count + end.
+function reply(s: Scenario, id: number) {
+  if (s.real) return { start: head, count: s.text ? s.units - 9 : 0, end: mark(id) + tail };
+  const start = `${head}Tagabc${id}`;
+  return { start, count: id < s.big ? (s.size ?? large) - start.length - tail.length : 0, end: tail };
+}
+const length = (s: Scenario, id: number) => { const r = reply(s, id); return r.start.length + r.count + r.end.length; };
+function digest(s: Scenario, id: number) {
+  const r = reply(s, id);
+  const sha = createHash("sha256").update(r.start);
+  let bytes = Buffer.byteLength(r.start) + Buffer.byteLength(r.end);
+  const chunk = s.fill.repeat(65536);
+  for (let n = r.count; n > 0; n -= 65536) {
+    const part = Buffer.from(n >= 65536 ? chunk : chunk.slice(0, n));
+    sha.update(part);
+    bytes += part.length;
+  }
+  return { sha256: sha.update(r.end).digest("hex"), bytes };
+}
+
+async function fixture(tmp: string, s: Scenario) {
+  const dir = await realpath(await mkdtemp(join(tmp, "worker-")));
+  const path = join(dir, "fixture.mjs");
+  await writeFile(path, `
+    import { parentPort, workerData } from "node:worker_threads";
+    const text = workerData.html;
+    const id = text.at(-5);
+    if (text.length !== ${s.units} || !text.endsWith("漢" + id + "</p>")) throw Error();
+    const start = ${JSON.stringify(`${head}Tagabc`)} + id;
+    const fill = Number(id) < ${s.big} ? ${s.size ?? large} - start.length - ${tail.length} : 0;
+    parentPort.postMessage({ ok: true, html: start + ${JSON.stringify(s.fill)}.repeat(fill) + ${JSON.stringify(tail)} });
+  `, { mode: 0o400 });
+  const textUrl = pageTextWorkerUrl(); // Keep the worker installed by holdPageTextWorkers.
+  const source = sourceResolver();
+  useResolverForTests({
+    ...source, pageTextWorkerUrl: () => textUrl,
+    ...(s.real ? {} : {
+      htmlStripWorkerUrl: () => pathToFileURL(path),
+      helperReadRoots: (kind: Parameters<typeof source.helperReadRoots>[0]) =>
+        kind === "strip" ? [...source.helperReadRoots(kind), dir] : source.helperReadRoots(kind),
+    }),
+  });
+}
+
+// All arrivals leave together in input order. "false" when some never came.
+function barrier(count: number, ms: number) {
+  const pending = new Map<number, (all: boolean) => void>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const open = (all: boolean) => {
+    clearTimeout(timer);
+    for (const key of [...pending.keys()].sort((a, b) => a - b)) pending.get(key)!(all);
+    pending.clear();
+  };
+  return (id: number) => new Promise<boolean>(resolve => {
+    pending.set(id, resolve);
+    timer ??= setTimeout(() => open(false), ms);
+    if (pending.size === count) queueMicrotask(() => open(true));
+  });
+}
+
+// Wraps the real cleaner entry of either path: cleanHtml(html, consumer) or stripHtmlSnapshot(html).
+type Clean = (html: string, ...rest: unknown[]) => Promise<{ length: number }>;
+let around: ((clean: () => ReturnType<Clean>, html: string) => ReturnType<Clean>) | undefined;
+const actual = vi.hoisted((): { stats?: typeof browser.htmlStripStats; path?: string } => ({}));
+vi.mock("./browser-capture.js", async orig => {
+  const real = await orig<typeof browser>();
+  const name = "cleanHtml" in real ? "cleanHtml" : "stripHtmlSnapshot";
+  const clean = (real as unknown as Record<string, Clean>)[name]!;
+  actual.stats = real.htmlStripStats;
+  actual.path = name === "cleanHtml" ? "pool" : "original";
+  return { ...real, [name]: (html: string, ...rest: unknown[]) =>
+    around ? around(() => clean(html, ...rest), html) : clean(html, ...rest) };
+});
+
+type Write = typeof writeFile;
+let intercept: ((write: Write, ...args: Parameters<Write>) => Promise<void>) | undefined;
+vi.mock("node:fs/promises", async orig => {
+  const fs = await orig<typeof import("node:fs/promises")>();
+  return { ...fs, writeFile: (...args: Parameters<Write>) =>
+    intercept ? intercept(fs.writeFile, ...args) : fs.writeFile(...args) };
+});
+
+function cite() {
+  return renderInSandbox({
+    styleXml: `<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+      <info><title>Mixed</title><id>synthetic-mixed</id></info>
+      <citation><layout prefix="[" suffix="]"><text variable="title"/></layout></citation>
+    </style>`,
+    locales: { "en-US": `<locale xmlns="http://purl.org/net/xbiblio/csl" xml:lang="en-US">
+      <terms><term name="and">and</term></terms></locale>` },
+    lang: "en-US", kind: "citation", format: "text", items: [{ id: "1", type: "book", title: "Mixed 漢" }],
+    cites: [{ id: "1" }],
+  });
+}
+
+// Resident pages of every descendant, so a cleaner process compares with a cleaner thread.
+function childRss() {
+  const kids = new Map<number, number[]>();
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const parent = Number(/\) \S (\d+)/.exec(readFileSync(`/proc/${name}/stat`, "utf8"))![1]);
+      kids.set(parent, [...kids.get(parent) ?? [], Number(name)]);
+    } catch { /* gone */ }
+  }
+  let sum = 0;
+  const walk = (pid: number) => {
+    for (const kid of kids.get(pid) ?? []) {
+      try { sum += 4096 * Number(readFileSync(`/proc/${kid}/statm`, "utf8").split(" ")[1]); } catch { /* gone */ }
+      walk(kid);
+    }
+  };
+  walk(process.pid);
+  return sum;
+}
+
+const cases = Object.keys(scenarios).flatMap(name =>
+  ["plain", "encrypted"].map(mode => [name, mode] as const));
+
+it.each(cases)("load %s %s", { timeout: 300_000 }, async (name, mode) => {
+  const path = actual.path!;
+  const s = scenarios[name]!;
+  const encrypted = mode === "encrypted";
+  const total = 10 * (s.rounds ?? 1);
+  const kit = await makeKit("ao-load-");
+  onTestFinished(() => kit.close());
+  const held = await holdPageTextWorkers();
+  const stop = new AbortController();
+  const primes: ReturnType<typeof pageTextOf>[] = [];
+  const origin = performance.now();
+  let caller = 0, sealed = 0, writes = 0, firstWrite = true;
+  const peak: Record<string, number> = {};
+  let least = Infinity;
+  const now = () => {
+    const heap = getHeapStatistics();
+    const { rss, external, heapUsed } = process.memoryUsage();
+    const charge = helperUsage();
+    least = Math.min(least, heap.total_available_size);
+    const state = { charge, caller, sealed, sum: charge + caller + sealed, external, heapUsed, rss };
+    for (const [key, value] of Object.entries(state)) peak[key] = Math.max(peak[key] ?? 0, value);
+    return { ...state, available: heap.total_available_size };
+  };
+  const report = (phase: string, values: Record<string, unknown> = now()) => {
+    const shown = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, typeof v === "number" ? mib(v) : v]));
+    const cleaner = actual.stats!();
+    console.log(`LOAD ${name} ${mode} ${path} ${phase} ${JSON.stringify({ ms: Math.round(performance.now() - origin), ...shown,
+      cleaner: `${cleaner.active}+${cleaner.queued}/${cleaner.started}`, text: pageTextStats().active, cite: sandboxStats().live, writes, load: readFileSync("/proc/loadavg", "utf8").slice(0, 14) })}`);
+  };
+  const fast = setInterval(now, 10);
+  const slow = setInterval(() => { peak.children = Math.max(peak.children ?? 0, childRss()); }, 150);
+  try {
+    await fixture(kit.tmp, s);
+    const project = await makeProject(kit, OPEN_GOV.replace("downloader]", "downloader, page_fetch]"), encrypted);
+    for (const tag of ["first", "second"]) primes.push(pageTextOf(`<p>Tag${tag}</p>`, stop.signal));
+    await vi.waitFor(() => { for (const tag of ["first", "second"]) expect(held.count(`${tag}:article`)).toBeGreaterThan(0); });
+    report("before");
+
+    let batch = barrier(10, 20_000);
+    const both = barrier(2, 15_000);
+    let entered = 0, round = 0;
+    const refused = new Map<number, string>();
+    const done: string[] = [];
+    around = async (clean, html) => {
+      const id = Number(html.at(-5));
+      expect(await batch(id)).toBe(true);
+      const at = performance.now();
+      const answer = clean();
+      if (++entered % 10 === 0) report("admitted");
+      const end = (what: string) => done.push(`${id}${what}@${((performance.now() - at) / 1000).toFixed(1)}`);
+      try {
+        const body = await answer;
+        end("");
+        if (body.length !== length(s, id)) throw Error(`unexpected reply ${id} of ${body.length}`);
+        if (path === "pool") expect(typeof body).toBe(body.length > STRIP_STRING_LIMIT ? "object" : "string");
+        return body;
+      } catch (error) {
+        end("!");
+        refused.set(round * 10 + id, (error as Error).message);
+        throw error;
+      }
+    };
+
+    // Both big replies are staged, neither is written, two text jobs run and a citation is live.
+    async function overlap(all: boolean) {
+      if (all) {
+        const render = cite();
+        report("overlap");
+        await expect(render).resolves.toBe("[Mixed 漢]");
+      } else report("one big reply only");
+      await held.release();
+    }
+    let meeting: Promise<void> | undefined;
+    intercept = async (write, file, data, options) => {
+      if (typeof file !== "string" || basename(file) !== "page.html" || typeof data === "string" || Buffer.isBuffer(data)) return write(file, data, options);
+      let bytes = 0;
+      if (Array.isArray(data)) for (const part of data) bytes += (part as Buffer).byteLength;
+      sealed += bytes;
+      writes++;
+      try {
+        if (firstWrite) {
+          firstWrite = false;
+          report("first write");
+        } else now();
+        if (s.pair) {
+          const all = await both(writes);
+          await (meeting ??= overlap(all));
+        }
+        await write(file, data, options);
+      } finally {
+        writes--;
+        sealed -= bytes;
+      }
+    };
+
+    const capture = (_: unknown, id: number) => {
+      const url = `https://example.invalid/page/${round}${id}`;
+      return capturePastedPage(kit.repo, project.id, url, {
+        stop: stop.signal,
+        fetch: async () => {
+          const html = input(s, id);
+          caller += 2 * html.length;
+          return { requestedUrl: url, finalUrl: url, browserVersion: "123.4.5.6", status: 200, redirects: 0, notes: [], title: `sample${id}`, html };
+        },
+      }).finally(() => {
+        caller -= 2 * s.units;
+      });
+    };
+    const results: PromiseSettledResult<Awaited<ReturnType<typeof capturePastedPage>>>[] = [];
+    for (; round < total / 10; round++) {
+      batch = barrier(10, 20_000);
+      results.push(...await Promise.allSettled(Array.from({ length: 10 }, capture)));
+    }
+    intercept = undefined;
+    report("settled");
+    await held.release();
+    await shutdownSandbox();
+    await Promise.all(primes);
+    await pageTextIdle(kit.repo);
+    await vi.waitFor(() => expect(actual.stats!().active).toBe(0));
+    report("released");
+    clearInterval(fast);
+    clearInterval(slow);
+    report("PEAK", { ...peak, leastAvailable: least });
+    const failed = results.flatMap((r, id) => r.status === "rejected" ? [`${id}:${refused.get(id) ?? r.reason?.message ?? r.reason?.name ?? r.reason}`] : []);
+    report("RESULT", { stored: `${total - failed.length} of ${total}`, failed: failed.join(" | "), cleaned: done.join(" ") });
+    expect(helperUsage()).toBe(0);
+
+    // What was stored must reopen exactly.
+    await kit.reopen();
+    if (encrypted && !kit.repo.isUnlocked(project.id)) await kit.repo.unlockProject(project.id, PASS);
+    let texts = 0;
+    for (const [index, result] of results.entries()) {
+      const id = index % 10;
+      if (result.status !== "fulfilled") continue;
+      const sf = await kit.repo.getSource(project.id, result.value.sourceId);
+      const asset = sf.assets.find(a => a.kind === "html-snapshot")!;
+      const want = digest(s, id);
+      expect(asset).toMatchObject({ encrypted, ...want });
+      expect(createHash("sha256").update(await plainOf(kit, project, asset.path)).digest("hex")).toBe(want.sha256);
+      if (sf.assets.some(a => a.kind === "page-text")) texts++;
+      if (length(s, id) > STRIP_STRING_LIMIT) expect(sf.assets.some(a => a.kind === "page-text")).toBe(false);
+    }
+    expect((await auditEvents(kit, project)).filter(e => e.details?.op === "source.create")).toHaveLength(2 * (total - failed.length));
+    expect((await kit.repo.verifyAudit(project.id)).ok).toBe(true);
+    console.log(`LOAD ${name} ${mode} ${path} VERIFIED ${texts} with page text`);
+  } finally {
+    clearInterval(fast);
+    clearInterval(slow);
+    intercept = undefined;
+    around = undefined;
+    stop.abort();
+    await shutdownSandbox();
+    await disposePageText(kit.repo);
+    await Promise.allSettled(primes);
+    await held.dispose();
+  }
+});
+
+const small = `<html><head><title>Small</title></head><body><p>small 漢</p></body></html>`;
+it.each([180, 164, 150, 140, 130, 125, 110].flatMap(free => ["plain", "encrypted"].map(mode => [free, mode] as const)))(
+  "small %i %s", { timeout: 120_000 }, async (free, mode) => {
+    const path = actual.path!;
+    const encrypted = mode === "encrypted";
+    const kit = await makeKit("ao-small-");
+    onTestFinished(() => kit.close());
+    const project = await makeProject(kit, OPEN_GOV.replace("downloader]", "downloader, page_fetch]"), encrypted);
+    const available = () => getHeapStatistics().total_available_size;
+    const ballast: number[][] = [];
+    const start = available();
+    const peak: Record<string, number> = {};
+    let entry = 0, error = "", least = Infinity, most = 0;
+    const sample = () => {
+      const { rss, external, heapUsed } = process.memoryUsage();
+      for (const [key, value] of Object.entries({ charge: helperUsage(), external, heapUsed, rss })) peak[key] = Math.max(peak[key] ?? 0, value);
+      least = Math.min(least, available());
+      most = Math.max(most, available());
+    };
+    let timer: ReturnType<typeof setInterval> | undefined;
+    around = async clean => {
+      // A collection may free garbage on the way; go on until the reading holds for a moment.
+      for (let steady = 0; steady < 5; steady++) {
+        while (available() > free * Mi) { ballast.push(new Array<number>(65536).fill(1.5)); steady = 0; }
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+      timer = setInterval(sample, 5);
+      sample();
+      entry = available();
+      try { return await clean(); } catch (e) { error = (e as Error).message; throw e; }
+    };
+    try {
+      const url = "https://example.invalid/small";
+      const result = await capturePastedPage(kit.repo, project.id, url, {
+        stop: new AbortController().signal,
+        fetch: () => Promise.resolve({ requestedUrl: url, finalUrl: url, browserVersion: "123.4.5.6", status: 200, redirects: 0, notes: [], title: "small", html: small }),
+      }).catch(e => { error ||= String(e?.message ?? e); return undefined; });
+      sample();
+      clearInterval(timer);
+      const shown = Object.fromEntries(Object.entries({ limit: getHeapStatistics().heap_size_limit, start, entry, least, most, ballast: ballast.length * Mi / 2, ...peak }).map(([k, v]) => [k, mib(v)]));
+      ballast.length = 0;
+      await pageTextIdle(kit.repo);
+      const kept = result && (await kit.repo.getSource(project.id, result.sourceId)).assets.some(a => a.kind === "html-snapshot");
+      console.log(`LOAD small ${free} ${mode} ${path} RESULT ${JSON.stringify({ stored: kept ? "1 of 1" : "0 of 1", error, ...shown, load: readFileSync("/proc/loadavg", "utf8").slice(0, 14) })}`);
+      await vi.waitFor(() => expect(helperUsage()).toBe(0));
+    } finally {
+      clearInterval(timer);
+      around = undefined;
+      ballast.length = 0;
+      await disposePageText(kit.repo);
+    }
+  });

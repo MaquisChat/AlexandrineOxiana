@@ -6034,3 +6034,38 @@ The owner answered "Yes" to one question covering both proposals, wording includ
 4. Bibliographies first. Reference-manager files and whole-project exports follow as a separate step.
 
 Order: FR-975, then bibliographies on top of it. Both take the full process on development branches. No other wording is approved.
+
+## R1155 — Repairs and the live HTML cleaner reviewed, pushed and joined (24 December 2026 UTC)
+
+Each item below was built tests first on its own branch, reviewed afresh, corrected and pushed. The coordinator read each product change and reran its tests. `wip/r1155-join` at `c2e27026` joins them all without conflicts, and its type checks pass. The full verification of the join is running at this checkpoint.
+
+| Item | Branch and head | GitHub |
+|---|---|---|
+| FR-970, a test that counted wrongly | `wip/fr970-job-journal-test` `b26a8f3f` | [#621](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51443936092) passed |
+| FR-956, Governance entries during the second read | `wip/fr956-governance-entry` `c31eabb1` | [#622](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51454094051) passed |
+| FR-971, cache writes at close, command line too | `wip/fr971-cache-close` `551fb67f` | [#623](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51464858932) passed |
+| FR-973 and most of FR-974, imports through a rebuild | `wip/fr973-import-rebuild` `e3d5f84c` | [#624](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51474428008) passed |
+| FR-975, overlapping openings (R1154) | `wip/fr975-open-overlap` `72c16738` | [#625](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51490723722) running |
+| FR-928, live capture on the cleaner in its own process | `wip/fr928-live-cleaner` `0ba5f370` | [#626](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51490731458) running |
+| FR-966, bibliography audit entries (R1154) | `wip/fr966-bibliography-audit` `91f88813` | [#627](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51490736122) running |
+| The join | `wip/r1155-join` `c2e27026` | [#628](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51490958118) running |
+
+**FR-928, live cleaner.** Both captures now clean a page's HTML in a separate process. Full load under the app's 512 MiB setting stored 10 of 10 in every case, plain and encrypted, as on `57743466`. Ten replies of 48 MiB, which end the original with an out-of-memory error, are stored too. Rulings made on the way:
+- The first wiring refused pages that the original kept, when the service's heap was short. The pool now checks no heap for pages. They count against the shared 384 MiB alone.
+- A page that finds no room waits in its place until other work gives memory back. It leaves the queue at once when its capture is stopped, locked or closed.
+- A copy of a page of up to 1 Mi units is a buffer outside the V8 heap. As a string it ended the service when ten such pages met 60 MiB of free heap.
+- A missing cleaner fails the whole capture with the existing Reinstall message.
+- Still different from the original: a page is refused as busy when other work holds so much of the 384 MiB that its input does not fit. No load test reached that. The heaviest peaked at 375 MiB.
+- Not load-tested: the browser extension path. Large page-text imports take about 7 of the 10 seconds on this machine.
+
+Harness: `briefs/fr928-full-load-real.test.ts.txt`.
+
+**FR-966.** No screen, command or extension action saves a bibliography yet. Only the service route does. The approved sentence for a save whose "finished" entry failed is in that route's reply and is shown nowhere. A screen that offers the save must show it.
+
+**FR-975.** The approved gaps stay: the library can open read-only when a second request comes late, or while it is still closing. Opening it again works. Both have permanent tests.
+
+**The last small commits.** The coordinator wrote the final fixes of FR-973, FR-975 (test only) and the live cleaner, each from a reviewer's exact finding, each seen failing first. The very last commit on each of the three was not reviewed again.
+
+**New.** FR-978, FR-979.
+
+Next ruling R1156. Next list number FR-980.
