@@ -4,12 +4,15 @@ import { mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { deviceDeps, openLibrary, type Deps } from "@ao/library";
+import { createLibrary, deviceDeps, openLibrary, type Deps, type FolderAnswer } from "@ao/library";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
 import { createService, type LibraryService, type ServiceOptions } from "./server.js";
 
-/** Every file check of a reconnect takes `ms`; the next one also waits for `hold`, once (`reached` says it has begun). */
-const slow = vi.hoisted(() => ({ ms: 0, hold: undefined as Promise<void> | undefined, reached: () => {} }));
+/**
+ * Every file check of a reconnect takes `ms`; the next one also waits for `hold`, once (`reached` says it has begun).
+ * `create`: the next library made waits for it, once, between its folder made and its opening.
+ */
+const slow = vi.hoisted(() => ({ ms: 0, hold: undefined as Promise<void> | undefined, create: undefined as Promise<void> | undefined, reached: () => {} }));
 vi.mock("@ao/library", async (orig) => {
   const actual = await orig<typeof import("@ao/library")>();
   const slowStat = async (f: string) => {
@@ -21,7 +24,16 @@ vi.mock("@ao/library", async (orig) => {
     return stat(f);
   };
   const reconnect: typeof actual.reconnect = (p, id, d, o) => actual.reconnect(p, id, d, { ...o, sample: "full", integrity: { stat: slowStat } });
-  return { ...actual, reconnect };
+  const createLibrary: typeof actual.createLibrary = async (p, name, d, o) => {
+    const { create } = slow;
+    slow.create = undefined;
+    if (!create) return actual.createLibrary(p, name, d, o);
+    await (await actual.createLibrary(p, name, { ...d, settleMs: 0 })).close();
+    slow.reached();
+    await create;
+    return actual.openLibrary(p, d, o);
+  };
+  return { ...actual, reconnect, createLibrary };
 });
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
@@ -35,10 +47,13 @@ let svc: LibraryService;
 let letGo: () => void;
 
 const start = async (over: Partial<ServiceOptions> = {}) => (svc = await createService({ token: TOKEN, deps, worker: null, logLevel: "silent", ...over }));
+/** `start`'s seam: every opening waits its turn; `wait[n]` lets the one asked for n-th go. */
+const inTurn = (wait: Array<() => void>): Partial<ServiceOptions> => ({ openLibrary: async (...a) => (await new Promise<void>((r) => wait.push(r)), openLibrary(...a)) });
 async function post(url: string, body: unknown) {
   const res = await svc.app.inject({ method: "POST", url, headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, payload: JSON.stringify(body) });
   return { status: res.statusCode, body: res.body };
 }
+const soon = (seen: () => void) => vi.waitFor(seen, 20_000);
 const lockThere = () => existsSync(join(path, ".lock"));
 
 beforeEach(async () => {
@@ -46,6 +61,7 @@ beforeEach(async () => {
   path = join(tmp, "Lib");
   slow.ms = 0;
   slow.hold = undefined;
+  slow.create = undefined;
   letGo = () => {};
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
   await start();
@@ -109,7 +125,7 @@ it("the second request through a symbolic link", async () => {
 
 it.each(["reopen first", "open first"])("the slow reopen at start and one Open of the same library, both let go at once (%s)", async (order) => {
   const wait: Array<() => void> = [];
-  await start({ openLibrary: async (...a) => (await new Promise<void>((r) => wait.push(r)), openLibrary(...a)) });
+  await start(inTurn(wait));
   const reopening = svc.state.reopenLast();
   await vi.waitFor(() => expect(wait).toHaveLength(1));
   const opened = post("/libraries/open", { path });
@@ -132,6 +148,80 @@ it("the reopen at start stuck for ever: Open is answered and writable; let go, i
   await reopening;
   expect(svc.state.session!.lib.mode).toBe("read-write");
   expect(lockThere()).toBe(true);
+}, 40_000);
+
+// A request already superseded that is let go only while the later one waits for the lock.
+it("of two Opens of one library, the earlier, let go while the later waits for the lock, takes no write access from it", async () => {
+  const wait: Array<() => void> = [];
+  await start(inTurn(wait));
+  const first = post("/libraries/open", { path });
+  await soon(() => expect(wait).toHaveLength(1));
+  const second = post("/libraries/open", { path });
+  await soon(() => expect(wait).toHaveLength(2));
+  wait[1]!();
+  await soon(() => expect(lockThere()).toBe(true));
+  wait[0]!();
+  expect((await first).status).toBe(409);
+  expect((await second).status).toBe(200);
+  await survivor();
+}, 40_000);
+
+it("the same of a new library being made and an Open of it", async () => {
+  await start();
+  const fresh = join(tmp, "New");
+  slow.create = new Promise<void>((r) => (letGo = r));
+  const reached = new Promise<void>((r) => (slow.reached = r));
+  const first = post("/libraries", { path: fresh, name: "New" });
+  await reached;
+  const second = post("/libraries/open", { path: fresh });
+  await soon(() => expect(existsSync(join(fresh, ".lock"))).toBe(true));
+  letGo();
+  expect((await first).status).toBe(409);
+  expect((await second).status).toBe(200);
+  expect(svc.state.session!.lib).toMatchObject({ name: "New", mode: "read-write" });
+  expect(existsSync(join(fresh, ".lock"))).toBe(true);
+}, 40_000);
+
+it("the same of the opening again of a library whose folder is back, and an Open of it", async () => {
+  const wait: Array<() => void> = [];
+  let answer!: (a: FolderAnswer) => void;
+  await start({ ...inTurn(wait), watchLibraryFolder: (_root, _changed, o) => ((answer = o!.onAnswer!), { stop: () => {}, silent: () => false }) });
+  const opened = post("/libraries/open", { path });
+  await soon(() => expect(wait).toHaveLength(1));
+  wait[0]!();
+  expect((await opened).status).toBe(200);
+  for (let i = 0; i < 2; i++) answer({ kind: "gone", code: "ENOENT" });
+  answer({ kind: "there" });
+  await soon(() => expect(wait).toHaveLength(2));
+  const back = svc.state.folderBackSettled();
+  const second = post("/libraries/open", { path });
+  await soon(() => expect(wait).toHaveLength(3));
+  expect(lockThere()).toBe(false);
+  wait[2]!();
+  await soon(() => expect(lockThere()).toBe(true));
+  wait[1]!();
+  await back;
+  expect((await second).status).toBe(200);
+  await survivor();
+}, 40_000);
+
+it("a reconnect replaced during its file check by an Open of another library records nothing in the first one's logs", async () => {
+  await start();
+  const other = join(tmp, "Other");
+  await (await createLibrary(other, "Other", { ...deps, settleMs: 0 })).close();
+  slow.hold = new Promise<void>((r) => (letGo = r));
+  const reached = new Promise<void>((r) => (slow.reached = r));
+  const first = post("/libraries/reconnect", { path, libraryId: id });
+  await reached;
+  expect((await post("/libraries/open", { path: other })).status).toBe(200);
+  letGo();
+  expect((await first).status).toBe(409);
+  expect(svc.state.session!.lib).toMatchObject({ name: "Other", mode: "read-write" });
+  expect(lockThere()).toBe(false);
+  expect((await post("/libraries/open", { path })).status).toBe(200);
+  const { repo } = svc.state.session!;
+  expect(repo.listProjects()).toHaveLength(4);
+  for (const p of repo.listProjects()) expect((await repo.readAudit(p.id)).events.map((e) => e.action), p.name).not.toContain("library.reconnect");
 }, 40_000);
 
 /** The library is open here read-only, as when another program has it, and no audit log is damaged. */

@@ -158,10 +158,20 @@ export interface OpenOptions {
  * lock file names the process only, so this says which of its handles the lock belongs to. A claim is made BEFORE the
  * lock is waited for. A later opening takes over a claim not yet `held` (it never waits behind it: its read may be stuck
  * for ever, FR-798, R801 ruling 31); the earlier one finds it gone and stays read-only. A `held` one is taken over only
- * when the lock file is no longer this process's, and is put back if that opening ends first. Only the handle whose claim
- * it is removes the claim, and only it (or the last one, when nobody has a claim) removes the lock file.
+ * when the lock file is no longer this process's: the claim that takes over keeps it `below`, and it is put back once the
+ * openings above it have ended, however many overlapped. Only the handle whose claim it is removes the claim, and only it
+ * (or the last one, when nobody has a claim) removes the lock file.
  */
-const claims = new Map<string, { held: boolean }>();
+interface Claim {
+  held: boolean;
+  below?: Claim | undefined;
+}
+const claims = new Map<string, Claim>();
+/** `claim`, or the nearest one below it, that is held. */
+const nearestHeld = (claim: Claim | undefined): Claim | undefined => {
+  while (claim && !claim.held) claim = claim.below;
+  return claim;
+};
 
 export class AlreadyALibraryError extends Error {
   constructor(root: string) {
@@ -322,25 +332,26 @@ export async function openLibraryInternal(
   // alone would let a second handle through. The lock is read after the claim is seen held (a read begun before may
   // answer from before it was written), and the claim is looked at again after the read.
   const wanted = () => opts.stillWanted?.() ?? true;
-  let before = claims.get(key);
-  while (wanted() && before?.held) {
+  let before = nearestHeld(claims.get(key));
+  while (wanted() && before) {
     const onDisk = await readLock(root);
     if (onDisk !== null && onDisk !== "corrupt" && onDisk.deviceId === deps.deviceId && onDisk.pid === deps.pid) {
       await note(root, meta, deps);
       return readOnly("locked-by-other-device", undefined, onDisk);
     }
-    const now = claims.get(key);
+    const now = nearestHeld(claims.get(key));
     if (now === before) break;
     before = now;
   }
   if (!wanted()) return readOnly("locked-by-other-device");
-  const claim = { held: false };
+  const claim: Claim = { held: false, below: before };
   claims.set(key, claim);
   const mine = () => claims.get(key) === claim;
   const unclaim = () => {
     claim.held = false;
     if (!mine()) return;
-    if (before?.held) claims.set(key, before);
+    const below = nearestHeld(claim.below);
+    if (below) claims.set(key, below);
     else claims.delete(key);
   };
   /** Gives the lock back, unless a later opening has the claim now. The claim stays (not held) until the file is gone. */
@@ -362,7 +373,9 @@ export async function openLibraryInternal(
   try {
     got = await acquireLock(root, deps, () => mine() && wanted());
   } catch (err) {
-    unclaim();
+    // The lock there may be of an earlier opening that gave way to this one, and left it. A held claim's lock stays.
+    if (nearestHeld(claim.below)) unclaim();
+    else await release().catch(() => {});
     if (err instanceof LockNotWritableError) {
       await note(root, meta, deps);
       return readOnly("not-writable");
