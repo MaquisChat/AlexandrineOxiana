@@ -6134,3 +6134,13 @@ Next ruling R1159. Next list number FR-983.
 **New.** FR-983, listed and not part of this step.
 
 Next ruling R1160. Next list number FR-984.
+
+## R1160 — Page text passed full local verification (24 December 2026 UTC)
+
+**Passed, at `6b879e28`, alone and offline.** Install, typecheck, 17,194 unit tests (89 skipped), the scripts' tests, the tests that need an ordinary user, both style checks, the build of the screens and 9 extension browser tests. The service build and its relocated smoke test passed after it, on the same commit.
+
+**Failed only for tools this machine does not have.** 123 WebKit tests could not start, each with "Executable doesn't exist". All 144 Chromium tests that ran passed. Python: 626 passed, one failed with `TOOL_NOT_INSTALLED`, and six could not be set up without the speech model. The join had the same failures. GitHub [#629](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51560336816) runs WebKit and was still in progress at 11:07 UTC.
+
+**Next.** The "started" and "finished" entries of FR-966 for reference files and whole projects are being built on `wip/fr966-other-exports`, from `6b879e28`, without new words (R1159).
+
+Next ruling R1161. Next list number FR-984.

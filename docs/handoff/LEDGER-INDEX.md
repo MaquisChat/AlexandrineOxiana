@@ -1096,3 +1096,5 @@ R1157 (2026-12-24 UTC) — The join's repeat on GitHub passed all WebKit tests t
 R1158 (2026-12-24 UTC) — A saved page's text is made in its own process, the last of the three FR-928 helpers. Reviewed twice, repaired and pushed on `wip/fr928-page-text` at `6b879e28`. [R1158](LEDGER.md#r1158--a-saved-pages-text-in-its-own-process-reviewed-and-pushed-24-december-2026-utc)
 
 R1159 (2026-12-24 UTC) — The plan for "started" and "finished" entries of the other two exports is ready. Four sentences wait for the owner. [R1159](LEDGER.md#r1159--plan-for-the-other-two-exports-and-wording-for-the-owner-24-december-2026-utc)
+
+R1160 (2026-12-24 UTC) — Page text passed full local verification at `6b879e28`. The only failures were for tools this machine lacks. FR-966 for the other two exports is being built. [R1160](LEDGER.md#r1160--page-text-passed-full-local-verification-24-december-2026-utc)
