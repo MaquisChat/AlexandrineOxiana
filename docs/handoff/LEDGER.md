@@ -6095,3 +6095,26 @@ Next ruling R1157. Next list number FR-982.
 **Ruling.** The join is sound to build on. Page text in its own process (`briefs/fr928-page-text.md`) starts from it. #625 to #627 were still queued at 06:19 UTC. The join holds their code. Read them when they finish.
 
 Next ruling R1158. Next list number FR-982.
+
+## R1158 — A saved page's text in its own process, reviewed and pushed (24 December 2026 UTC)
+
+**Pushed** on `wip/fr928-page-text` at `6b879e28`, from the join `c2e27026`. It holds everything in the join. GitHub [#629](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51560336816). This is the third and last helper of FR-928, after citations and the HTML cleaner. Brief: `briefs/fr928-page-text.md`.
+
+**What changed.** Each attempt at a page's text runs in a process that can read only the app's own files, cannot write, and is ended at once by a stop, a lock, a close or a move. The in-process worker and Guard B are gone. Guard A stays at 3,145,728 characters. The heap is 512 MiB (R1113). The flag against generated code is left out for this helper only, as jsdom's selector engine needs it.
+
+**Same text.** Old and new gave identical text and method for 122 pages in the builder's comparison, again with the first attempt forced to fail, and for 39 other pages in a reviewer's own comparison. These include pages at the size limit, 60,000 elements, lone surrogates and null characters. A small page takes 14 to 100 ms longer. Near the size limit the times are alike.
+
+**Rulings made on the way.**
+- A page waits when the shared 384 MiB is full, and is not refused. A lock, close, move or stop ends the wait at once.
+- Up to ten pages count as waiting or at work, by jobs and not by places. The first version counted places, and so turned a page away while a finished page's process was still ending. A reviewer found it. Repaired, with a test seen failing first.
+- FR-954 is closed: the build's page check now uses the shipped launcher, host and flags, and ends its helper on success and on failure.
+
+**Reviews.** Two independent full reviews: READY, and READY WITH FIXES. All their findings on this code were repaired. 34 planted faults, of which two were missed. Tests now catch both. A second look at the repairs found no product fault. Its three small remarks about tests and a comment were taken by the coordinator in the last commit, which was not reviewed again.
+
+**Accepted, not changed.** Page text now takes a share of the 384 MiB that it did not take before, about 5 MiB for each page at work. A citation export or a page to be cleaned that arrives when the rest is full is still refused rather than made to wait. This needs a load near the limit. Measure all three helpers together before the 8 Mi trial.
+
+**New.** FR-982.
+
+**Not tested.** macOS, Windows, the packaged desktop app, and all three helpers under full load together.
+
+Next ruling R1159. Next list number FR-983.
