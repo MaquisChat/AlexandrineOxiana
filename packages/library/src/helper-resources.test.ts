@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, expect, it } from "vitest";
+import { articleText } from "./capture/page-text-dom.mjs";
 import { BUNDLE_LAYOUT, bundleResolver, helperHostUrl, helperReadRoots, ResourceMissingError, sourceResolver } from "./resources.js";
 
 const tmp = new Set<string>();
@@ -164,3 +165,158 @@ it.each(["ancestor parser", "ancestor entities", "missing decode", "missing esca
     expect(() => resolver.helperReadRoots("strip")).toThrowError(missingCleaner);
   },
 );
+
+const missingPage = new ResourceMissingError("the saved page's text reader");
+
+it("grants just source and jsdom's and Readability's own packages for page text", () => {
+  const src = realpathSync(import.meta.dirname);
+  expect(fileURLToPath(helperHostUrl("page"))).toBe(join(src, "helper-host.mjs"));
+  const [first, ...packages] = helperReadRoots("page");
+  expect(first).toBe(src);
+  const names = new Set(packages.map((root) => {
+    const { name } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { name: string };
+    // One package folder each: never a node_modules folder, a scope or the store.
+    expect(root.endsWith(join("node_modules", name))).toBe(true);
+    return name;
+  }));
+  for (const name of ["jsdom", "@mozilla/readability", "parse5", "entities", "@csstools/css-tokenizer"]) expect(names).toContain(name);
+  for (const name of ["canvas", "@noble/hashes", "bufferutil", "better-sqlite3", "undici"]) expect(names).not.toContain(name);
+  const mime = packages.filter((root) => root.endsWith(join("node_modules", "whatwg-mimetype"))).map((root) => realpathSync(root));
+  expect(new Set(mime).size).toBe(2);
+
+  // Real permission checks, with the same text as here, where nothing is withheld.
+  const page = `<title>t</title>
+    <article class="post"><h1 style="color: oklch(50% .1 20)">見出し</h1>${"<p>A sentence of the article, with some length &amp; 測試.</p>".repeat(40)}</article>`;
+  const post = `<!doctype html><html><head><link rel="canonical" href="https://www.instagram.com/p/x/">
+    <style>p:not(.a) > b { color: color-mix(in srgb, red, #0f0 calc(10% * 2)) }</style></head><body><main><article>
+    <div><a href="/p/x/"><time datetime="2026-01-01">1</time></a></div>
+    <ul class="_a9z6"><li><div class="_a9zr"><h1 class="_ap3a">Caption 測試</h1></div></li></ul></article></main></body></html>`;
+  const limits = { minChars: 500, maxChars: 1_000_000 };
+  const probe = spawnSync(process.execPath, [
+    "--permission", ...[src, ...packages].map((root) => "--allow-fs-read=" + root),
+    "--input-type=module", "-e", `
+      import { readFileSync } from "node:fs";
+      const [, module, denied, page, post, limits] = process.argv;
+      const { articleText, socialPostText } = await import(module);
+      const { maxChars } = JSON.parse(limits);
+      try { readFileSync(denied); process.exit(2); }
+      catch (e) { if (e.code !== "ERR_ACCESS_DENIED") process.exit(3); }
+      console.log(JSON.stringify([articleText(page, JSON.parse(limits)), socialPostText(post, "x", maxChars)]));
+    `, pathToFileURL(join(src, "capture/page-text-dom.mjs")).href, join(src, "../package.json"), page, post, JSON.stringify(limits),
+  ], { env: { NODE_V8_COVERAGE: undefined }, encoding: "utf8" });
+  expect(probe.status, probe.stderr).toBe(0);
+  const text = articleText(page, limits);
+  expect(text).toContain("測試");
+  expect(JSON.parse(probe.stdout)).toEqual([text, "Caption 測試"]);
+});
+
+/** jsdom and Readability with a few packages, linked from a store elsewhere. */
+function pageFixture() {
+  const root = realpathSync(folder());
+  const store = realpathSync(folder());
+  const src = join(root, "library/src");
+  const expected = new Set([src]);
+  mkdirSync(join(src, "capture"), { recursive: true });
+  writeFileSync(join(src, "capture/page-text-dom.mjs"), "");
+  const add = (id: string, name: string, manifest: object = {}) => {
+    const dir = join(store, id, "node_modules", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name, main: "index.js", ...manifest }));
+    writeFileSync(join(dir, "index.js"), "");
+    expected.add(dir);
+    return dir;
+  };
+  const link = (target: string, path: string) => {
+    mkdirSync(dirname(path), { recursive: true });
+    symlinkSync(target, path, "junction");
+    expected.add(path);
+  };
+  const jsdom = add("jsdom", "jsdom", { dependencies: { a: "1", "@s/b": "1" }, peerDependencies: { canvas: "3" }, peerDependenciesMeta: { canvas: { optional: true } } });
+  // An ESM-only package, back to the first, and one that names its peer.
+  const a = add("a", "a", { dependencies: { "@s/b": "2" }, exports: { ".": { import: "./index.js" } } });
+  const b = add("b", "@s/b", { dependencies: { a: "1" }, peerDependencies: { c: "1" } });
+  const b2 = add("b2", "@s/b");
+  const c = add("c", "c");
+  const readability = add("readability", "@mozilla/readability");
+  link(jsdom, join(root, "library/node_modules/jsdom"));
+  link(readability, join(root, "library/node_modules/@mozilla/readability"));
+  link(a, join(store, "jsdom/node_modules/a"));
+  link(b, join(store, "jsdom/node_modules/@s/b"));
+  link(b2, join(store, "a/node_modules/@s/b"));
+  link(a, join(store, "b/node_modules/a"));
+  link(c, join(store, "b/node_modules/c"));
+  return { root, store, expected, resolver: sourceResolver(pathToFileURL(join(src, "resources.ts")).href) };
+}
+
+it("follows page text's packages through a separate store, both versions and required peers", () => {
+  const { resolver, expected } = pageFixture();
+  const roots = resolver.helperReadRoots("page");
+  expect(new Set(roots)).toEqual(expected);
+  expect(roots).toHaveLength(expected.size);
+});
+
+it.each([
+  "library/node_modules/jsdom", "library/node_modules/@mozilla/readability",
+  "jsdom/node_modules/a", "b/node_modules/c", "a/node_modules/a/package.json", "jsdom/node_modules/jsdom/index.js",
+])("refuses page text without %s, and looks again once it is back", (path) => {
+  const { root, store, expected, resolver } = pageFixture();
+  const gone = join(path.startsWith("library") ? root : store, path);
+  const kept = gone + ".kept";
+  renameSync(gone, kept);
+  expect(() => resolver.helperReadRoots("page")).toThrowError(missingPage);
+  renameSync(kept, gone);
+  expect(new Set(resolver.helperReadRoots("page"))).toEqual(expected);
+});
+
+it.each(["library/node_modules/jsdom", "library/node_modules/@mozilla/readability", "jsdom/node_modules/a", "b/node_modules/c"])(
+  "never takes a copy higher up for %s", (path) => {
+    const { root, store, resolver } = pageFixture();
+    const base = path.startsWith("library") ? root : store;
+    rmSync(join(base, path));
+    const name = path.split("node_modules/")[1]!;
+    const above = join(base, "node_modules", name);
+    mkdirSync(above, { recursive: true });
+    writeFileSync(join(above, "package.json"), JSON.stringify({ name }));
+    writeFileSync(join(above, "index.js"), "");
+    expect(() => resolver.helperReadRoots("page")).toThrowError(missingPage);
+  },
+);
+
+it("finds page text's packages once, and hands out a list of its own each time", () => {
+  const { root, expected, resolver } = pageFixture();
+  resolver.helperReadRoots("page").length = 0;
+  rmSync(join(root, "library/node_modules/jsdom"));
+  expect(new Set(resolver.helperReadRoots("page"))).toEqual(expected);
+});
+
+it("confines a relocated bundle's page text to the service directory, with its own jsdom and Readability", () => {
+  const parent = folder();
+  const root = join(parent, "service");
+  mkdirSync(join(root, "workers"), { recursive: true });
+  const r = bundleResolver(root, { libraryVersion: "1" });
+  expect(() => r.helperHostUrl("page")).toThrowError(missingPage);
+  expect(() => r.pageTextWorkerUrl()).toThrowError(missingPage);
+  writeFileSync(join(root, BUNDLE_LAYOUT.helperHost), "");
+  expect(fileURLToPath(r.helperHostUrl("page"))).toBe(join(realpathSync(root), BUNDLE_LAYOUT.helperHost));
+  const install = (base: string, name: string) => {
+    const dir = join(base, "node_modules", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name }));
+    writeFileSync(join(dir, "index.js"), "");
+    return dir;
+  };
+  install(root, "@mozilla/readability");
+  expect(() => r.helperReadRoots("page")).toThrowError(missingPage);
+  install(root, "jsdom");
+  expect(r.helperReadRoots("page")).toEqual([realpathSync(root)]);
+
+  // Neither a copy higher up nor one that a link leads to outside the folder.
+  const other = join(parent, "other");
+  install(other, "@mozilla/readability");
+  install(parent, "jsdom");
+  expect(() => bundleResolver(other, { libraryVersion: "1" }).helperReadRoots("page")).toThrowError(missingPage);
+  const linked = join(parent, "linked");
+  install(linked, "@mozilla/readability");
+  symlinkSync(install(folder(), "jsdom"), join(linked, "node_modules/jsdom"), "junction");
+  expect(() => bundleResolver(linked, { libraryVersion: "1" }).helperReadRoots("page")).toThrowError(missingPage);
+});

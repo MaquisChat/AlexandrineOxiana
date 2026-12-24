@@ -52,7 +52,7 @@ export interface ResourceRoots {
   root: string;
 }
 
-type HelperKind = "cite" | "strip";
+type HelperKind = "cite" | "strip" | "page";
 
 export interface Resolver {
   roots(): ResourceRoots;
@@ -79,10 +79,12 @@ export interface Resolver {
 const PROCESSOR = "the citation processor (citeproc)";
 export const CITATION_SANDBOX = "the citation style sandbox";
 export const HTML_CLEANER = "the web page cleaner";
+export const PAGE_TEXT_READER = "the saved page's text reader";
 
 function helperName(kind: HelperKind): string {
   if (kind === "cite") return CITATION_SANDBOX;
   if (kind === "strip") return HTML_CLEANER;
+  if (kind === "page") return PAGE_TEXT_READER;
   throw new TypeError();
 }
 
@@ -161,6 +163,46 @@ function cleanerRoots(src: string): string[] {
   });
 }
 
+// The real folders of the two packages the page text worker imports, which stay outside the bundle too. Each must be
+// found from `importer`, in the node_modules folder given and not in one higher up.
+const PAGE_PACKAGES = ["jsdom", "@mozilla/readability"];
+function pagePackages(modules: string, importer: string): string[] {
+  return PAGE_PACKAGES.map((name) => {
+    const real = realpathSync(join(modules, name)); // First, as Node remembers a copy it finds elsewhere.
+    const entry = helperFile(createRequire(importer).resolve(name), PAGE_TEXT_READER);
+    if (!entry.startsWith(real + sep)) throw new ResourceMissingError(PAGE_TEXT_READER);
+    return real;
+  });
+}
+
+// jsdom loads some 45 packages. Node checks each at its lookup location as well as the actual folder, so both are
+// granted, one package at a time and never the store. Follow the installed manifests, as the packages' exports differ
+// in kind. pnpm keeps what a package needs, its required peers included, in the node_modules folder it lies in itself.
+// An optional peer that is absent (canvas, the ws add-ons) is one that its package does without.
+function pageRoots(src: string): string[] {
+  return required(PAGE_TEXT_READER, () => {
+    const roots = new Set([src]);
+    const seen = new Set<string>();
+    const visit = (modules: string, name: string) => {
+      const local = join(modules, name);
+      const real = realpathSync(local);
+      roots.add(local);
+      roots.add(real);
+      if (seen.has(real)) return;
+      seen.add(real);
+      const pkg = JSON.parse(readFileSync(helperFile(join(real, "package.json"), PAGE_TEXT_READER), "utf8"));
+      if (pkg?.name !== name || !real.endsWith(sep + join("node_modules", name))) throw new ResourceMissingError(PAGE_TEXT_READER);
+      const beside = real.slice(0, -join(sep, name).length);
+      const peers = Object.keys(pkg.peerDependencies ?? {}).filter((peer) => !pkg.peerDependenciesMeta?.[peer]?.optional);
+      for (const needed of [...Object.keys(pkg.dependencies ?? {}), ...peers]) visit(beside, needed);
+    };
+    const modules = join(src, "../node_modules");
+    pagePackages(modules, join(src, "capture/page-text-dom.mjs"));
+    for (const name of PAGE_PACKAGES) visit(modules, name);
+    return [...roots];
+  });
+}
+
 /** Resources found relative to this source file (the repository). */
 export function sourceResolver(moduleUrl = import.meta.url): Resolver {
   const here = (rel: string) => new URL(rel, moduleUrl);
@@ -171,11 +213,13 @@ export function sourceResolver(moduleUrl = import.meta.url): Resolver {
     return local;
   });
   let version: string | undefined;
+  let page: string[] | undefined; // Only a complete list is kept.
   return {
     roots: () => ({ layout: "source", root: fileURLToPath(here("./")).replace(/[\\/]$/, "") }),
     helperHostUrl: (kind) => pathToFileURL(helperFile(fileURLToPath(here("./helper-host.mjs")), helperName(kind))),
     helperReadRoots: (kind) => {
       const src = required(helperName(kind), () => realpathSync(here("./")));
+      if (kind === "page") return [...(page ??= pageRoots(src))];
       return kind === "strip" ? cleanerRoots(src) : [src, ...processorRoots(anchor())];
     },
     sandboxWorkerUrl: () => here("./citation/sandbox-worker.mjs"),
@@ -204,11 +248,17 @@ export function bundleResolver(root: string, info: { libraryVersion: string }): 
       const real = required(helperName(kind), () => realpathSync(root));
       // The bundle inlines parse5 and entities into the cleaner.
       if (kind === "cite") processorRoots(join(real, "package.json"), real);
+      if (kind === "page") {
+        required(PAGE_TEXT_READER, () => {
+          const found = pagePackages(join(real, "node_modules"), join(real, BUNDLE_LAYOUT.pageTextWorker));
+          if (found.some((path) => !path.startsWith(real + sep))) throw new ResourceMissingError(PAGE_TEXT_READER);
+        });
+      }
       return [real];
     },
     sandboxWorkerUrl: () => pathToFileURL(helperFile(join(root, BUNDLE_LAYOUT.sandboxWorker))),
     htmlStripWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.htmlStripWorker, HTML_CLEANER)),
-    pageTextWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.pageTextWorker, "the saved page's text reader")),
+    pageTextWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.pageTextWorker, PAGE_TEXT_READER)),
     migrationsUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.migrations, "the index database's set-up files") + "/"),
     cslBundleDir: () => join(root, BUNDLE_LAYOUT.csl),
     citeprocRequireFrom: () => {
