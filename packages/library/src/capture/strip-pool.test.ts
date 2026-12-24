@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HelperBudget, helperUsage, wakeHelperWaiters } from "../citation/sandbox-input.js";
 import {
@@ -47,13 +48,13 @@ class Child {
 
 let consumer: HelperBudget;
 let pool: StripPool;
-const run = (html: string) => pool.run(html, consumer);
+const run = (html: string, stop?: AbortSignal) => pool.run(html, consumer, stop);
 /** A charge of other work, given back after the test at the latest. */
 let others: HelperBudget[] = [];
 function hold(bytes: number) {
   const other = new HelperBudget();
   others.push(other);
-  other.grow(bytes);
+  other.charge(bytes);
   return other;
 }
 const tick = () => vi.advanceTimersByTimeAsync(0);
@@ -549,6 +550,47 @@ it("refuses a waiting page once nothing is left that could give memory back, and
     await tick();
   }
   expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 9 });
+});
+
+it("lets a waiting page leave the queue when its capture ends, and leaves a running one alone", async () => {
+  const stops = Array.from({ length: 4 }, () => new AbortController());
+  const calls = stops.map(({ signal }, i) => run(String(i), signal));
+  const reason = new Error("stopped");
+  const held = helperUsage();
+  stops[2]!.abort(reason);
+  await expect(calls[2]).rejects.toBe(reason);
+  expect(pool.stats()).toMatchObject({ active: 2, queued: 1 });
+  expect(helperUsage()).toBe(held - SMALL);
+  await expect(run("late", stops[2]!.signal)).rejects.toBe(reason);
+  expect(helperUsage()).toBe(held - SMALL);
+  stops[0]!.abort(reason);
+  expect(children[0]!.kill).not.toHaveBeenCalled();
+  for (const i of [0, 1, 3]) {
+    const child = children[Math.min(i, 2)]!;
+    expect(Buffer.concat([...child.body.chunks()]).toString()).toBe(String(i));
+    expect(getEventListeners(stops[i]!.signal, "abort")).toHaveLength(0);
+    child.answer(String(i));
+    child.exit();
+    await expect(calls[i]).resolves.toMatchObject({ body: String(i) });
+    await tick();
+  }
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 3 });
+});
+
+it("goes on with the next page when the one that waits for memory leaves", async () => {
+  const stop = new AbortController();
+  hold(384 * MiB - PLACE - 10 * MiB);
+  const large = run("漢".repeat(5 * MiB), stop.signal);
+  const next = run("n");
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 2 });
+  stop.abort();
+  await expect(large).rejects.toBe(stop.signal.reason);
+  await tick();
+  expect(pool.stats()).toMatchObject({ active: 1, queued: 0 });
+  children[0]!.answer("n");
+  children[0]!.exit();
+  await expect(next).resolves.toMatchObject({ body: "n" });
+  await tick();
 });
 
 it("ends pages that wait for memory at service shutdown, though nothing is given back", async () => {

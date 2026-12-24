@@ -13,6 +13,7 @@ import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
 import { makeKit, makeProject, OPEN_GOV, PASS, plainOf, type Kit } from "../export/test-kit.js";
 import { type BoundedStripFrame, stripOutputBody } from "../helper-frames.mjs";
 import * as helpers from "../helper-process.js";
+import { whileOpen } from "../library.js";
 import { LibraryClosedError, ProjectLockedError } from "../repo/errors.js";
 import { HTML_CLEANER, ResourceMissingError, sourceResolver, useResolverForTests } from "../resources.js";
 import { captureBrowserPage, htmlStripStats, htmlStripTuning } from "./browser-capture.js";
@@ -284,6 +285,29 @@ it("releases the charge when the library closes, or a pasted page is stopped, du
   await closed;
   await cleaned();
   expect(helperUsage()).toBe(0);
+});
+
+it.each([
+  ["pasted", "stop", PageFetchEnded], ["pasted", "lock", ProjectLockedError],
+  ["browser", "close", LibraryClosedError], ["browser", "lock", ProjectLockedError],
+] as const)("ends a %s page that waits for memory at once on %s, though nothing is given back", async (caller, how, error) => {
+  const p = await makeProject(kit, GOV, true);
+  const other = new HelperBudget();
+  onTestFinished(() => other.release());
+  other.charge(340 * 1024 * 1024);
+  const { started } = htmlStripStats();
+  const stop = new AbortController();
+  const running = expect(whileOpen(kit.lib, how === "close" ? stop.signal : undefined, async (): Promise<unknown> => save(caller, p.id, HTML, true, stop.signal)))
+    .rejects.toBeInstanceOf(error);
+  await vi.waitFor(() => expect(htmlStripStats()).toMatchObject({ active: 0, queued: 1 }));
+  if (how === "lock") await kit.repo.lockProject(p.id);
+  else stop.abort();
+  await running;
+  expect(htmlStripStats()).toMatchObject({ queued: 0, started });
+  expect(helperUsage()).toBe(other.charged);
+  other.release();
+  if (how === "lock") await kit.repo.unlockProject(p.id, PASS);
+  expect(kit.repo.listSourceIds(p.id)).toEqual([]);
 });
 
 it("holds the charge through the text job of a page added to an earlier source", async () => {

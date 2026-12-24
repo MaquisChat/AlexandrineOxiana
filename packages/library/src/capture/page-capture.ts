@@ -82,7 +82,7 @@ async function storePage(
   let refused = false;
   if (page.html) {
     try {
-      html = await cleanHtml(page.html, charge.consumer);
+      html = await cleanHtml(page.html, charge.consumer, stop);
     } catch (error) {
       if (!(error instanceof HtmlSnapshotRefusedError)) throw error;
       // The extension's refusal sentences assume a screenshot survived. Here only the actual parts can say that.

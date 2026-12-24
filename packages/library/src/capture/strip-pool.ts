@@ -45,6 +45,8 @@ interface Job {
   hash: string;
   budget: HelperBudget;
   consumer: HelperBudget;
+  /** Stops listening for the end of the page's capture, once the page is no longer in the queue. */
+  unlisten?(): void;
   resolve(frame: BoundedStripFrame): void;
   reject(error: Error): void;
 }
@@ -77,6 +79,9 @@ function snapshot(html: string, budget: HelperBudget) {
  * memory does not fit stays first in the queue while any charge is held that does not belong to the queue itself, and
  * is tried again whenever one is given back. So it always ends: it starts, the service stops helper work, or nothing
  * is left that could give memory back and it is refused as busy. This counts on one pool a service.
+ *
+ * A page still in the queue leaves it at once, with the signal's own reason, when `stop` ends its capture. A running
+ * one is left to finish.
  */
 export class StripPool {
   readonly #limits: { heapMb?: number; timeoutMs?: number };
@@ -99,9 +104,10 @@ export class StripPool {
     };
   }
 
-  run(html: string, consumer: HelperBudget): Promise<BoundedStripFrame> {
+  run(html: string, consumer: HelperBudget, stop?: AbortSignal): Promise<BoundedStripFrame> {
     return new Promise((resolve, reject) => {
       if (helpersStopped() || typeof html !== "string") throw new StripPoolError("failed");
+      stop?.throwIfAborted();
       const now = performance.now();
       const budget = new HelperBudget();
       let input;
@@ -117,9 +123,25 @@ export class StripPool {
         budget.release();
         throw new StripPoolError(recent ? "recent" : "busy");
       }
-      this.#waiting.push({ ...input, budget, consumer, resolve, reject });
+      const job: Job = { ...input, budget, consumer, resolve, reject };
+      if (stop) {
+        const leave = () => {
+          this.#waiting.splice(this.#waiting.indexOf(job), 1);
+          // Also wakes the queue, if this page was the one that waited for memory.
+          job.budget.release();
+          job.reject(stop.reason as Error);
+        };
+        stop.addEventListener("abort", leave, { once: true });
+        job.unlisten = () => stop.removeEventListener("abort", leave);
+      }
+      this.#waiting.push(job);
       this.#next();
     });
+  }
+
+  /** The oldest page leaves the queue, to start or to be refused. */
+  #shift() {
+    this.#waiting.shift()!.unlisten?.();
   }
 
   #release(budget: HelperBudget) {
@@ -140,13 +162,13 @@ export class StripPool {
           // The queue's own charges stay until each page's turn, so only the others can make room.
           const queued = this.#waiting.reduce((n, { budget }) => n + budget.charged, 0);
           if (helperUsage() > queued) return onHelperRelease(this.#next);
-          this.#waiting.shift();
+          this.#shift();
           job.budget.release();
           job.reject(new StripPoolError("busy"));
           continue;
         }
       }
-      this.#waiting.shift();
+      this.#shift();
       ++this.#active;
       this.#peak = Math.max(this.#peak, this.#active);
       this.#start(job);

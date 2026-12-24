@@ -239,7 +239,7 @@ export async function captureBrowserPage(
   // Check the exact text both paths receive. A cut may remove the only visible character.
   const basis = given ? captureBasis(cutUnits(given, 2000)) : undefined;
   try {
-    return await chargingHtml((charge) => storeBrowserPage(repo, projectId, v, basis, opts.linkCapture, stop, check, charge));
+    return await chargingHtml((charge) => storeBrowserPage(repo, projectId, v, basis, opts.linkCapture, stop, closing, check, charge));
   } finally {
     // Check after cleanup too. Even if the session also closed, a lock followed by an unlock still wins.
     check();
@@ -253,6 +253,7 @@ async function storeBrowserPage(
   legalBasis: string | undefined,
   linkCapture: LinkCapture | undefined,
   stop: AbortSignal,
+  closing: AbortSignal | undefined,
   check: () => void,
   charge: HtmlCharge,
 ): Promise<BrowserCaptureResult> {
@@ -273,7 +274,7 @@ async function storeBrowserPage(
   let htmlNote: string | undefined;
   if (v.html !== undefined) {
     try {
-      html = await cleanHtml(v.html, charge.consumer);
+      html = await cleanHtml(v.html, charge.consumer, closing ? AbortSignal.any([stop, closing]) : stop);
     } catch (err) {
       // The HTML is refused; the screenshot (if any) is still the page as seen (R104).
       if (!(err instanceof HtmlSnapshotRefusedError) || !png) throw err;
@@ -531,16 +532,17 @@ export async function chargingHtml<T>(capture: (charge: HtmlCharge) => Promise<T
  * place or for shared helper memory that other work holds; each has HTML_STRIP_TIMEOUT_MS from its start, and a page
  * that ran out of time is refused at once for HTML_STRIP_RETRY_AFTER_TIMEOUT_MS (R107). HtmlSnapshotRefusedError when
  * not kept; a cleaner missing from the installation is reported as such.
- * `consumer` is charged for the result, which stays as bytes when it is long.
+ * `consumer` is charged for the result, which stays as bytes when it is long. When `stop` ends the capture while the
+ * page still waits, this ends at once with its reason.
  *
  * Archived snapshots are only ever rendered in a sandboxed iframe — no allow-scripts, no
  * allow-same-origin, CSP `script-src 'none'`, served from a separate origin or a blob — never in
  * the app's webview (R101, binding for Tasks 33/34). This stripping is defence in depth.
  */
-export async function cleanHtml(html: string, consumer: HelperBudget): Promise<string | BoundedHtml> {
+export async function cleanHtml(html: string, consumer: HelperBudget, stop?: AbortSignal): Promise<string | BoundedHtml> {
   let frame: BoundedStripFrame;
   try {
-    frame = await pool.run(html, consumer);
+    frame = await pool.run(html, consumer, stop);
   } catch (err) {
     throw err instanceof StripPoolError ? new HtmlSnapshotRefusedError(NOT_CLEANED[err.reason]) : err;
   }
