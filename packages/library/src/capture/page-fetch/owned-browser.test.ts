@@ -1,11 +1,14 @@
-import { execFileSync } from "node:child_process";
-import { once } from "node:events";
+import { execFileSync, type ChildProcess } from "node:child_process";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { once, type EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import type { ConnectOverCDPOptions, ConnectOverCDPTransport } from "playwright-core";
 import { describe, expect, it, vi, onTestFinished } from "vitest";
+import * as browser from "./browser.js";
 import { PAGE_BROWSER_VERSION, type BrowserFound } from "./locate.js";
 import { startOwnedBrowser } from "./owned-browser.js";
 import { startFetchProxy } from "./proxy.js";
@@ -50,8 +53,8 @@ async function fixture(cleanup: (fn: () => void) => void) {
     const ps = execFileSync("/bin/ps", ["-Aww", "-o", "command="], { encoding: "utf8" });
     expect(ps.includes(workRoot)).toBe(false);
   }
-  function shell(script: string) {
-    writeFileSync(bin, "#!/bin/sh\n" + script + "\n", { mode: 0o700 });
+  function shell(script: string, mode = 0o700) {
+    writeFileSync(bin, "#!/bin/sh\n" + script + "\n", { mode });
     return launch();
   }
   return { launch, shell, controller, gone, files, real, workRoot, proxy, url: "http://127.0.0.1:" + address.port };
@@ -64,9 +67,31 @@ it("pre-abort never creates a profile or returns a sensitive reason", async ({ o
   expect(existsSync(f.workRoot)).toBe(false);
 });
 
+// The platform and the check are stand-ins here: the real check runs on macOS only.
+it("reports the quarantine that the macOS check finds before anything is created", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  const check = vi.spyOn(browser, "checkMac").mockRejectedValue(new browser.TrialError("quarantined"));
+  onTestFinished(() => { check.mockRestore(); });
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+  try {
+    await expect(f.launch()).rejects.toThrow(/^quarantined$/);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+  expect(check).toHaveBeenCalledOnce();
+  expect(existsSync(f.workRoot)).toBe(false);
+});
+
 it("a spawn failure cleans up without exposing the executable", async ({ onTestFinished }) => {
   const f = await fixture(onTestFinished);
   await expect(f.launch()).rejects.toThrow(/^not-executable$/);
+  f.gone();
+});
+
+it("a file that may not be run is reported as not-executable", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  await expect(f.shell("exit 0", 0o600)).rejects.toThrow(/^not-executable$/);
   f.gone();
 });
 
@@ -76,9 +101,89 @@ it("reports a shell killed during startup", async ({ onTestFinished }) => {
   f.gone();
 });
 
+// FR-980. One turn of the event loop can end the pipe, let Playwright write to it and only then
+// emit the pipe's close events, with the exit signal a turn later still. Hold both back to force it.
+async function closedByPlaywrightFirst(
+  f: Awaited<ReturnType<typeof fixture>>, script: string, cleanup: (fn: () => void) => void,
+) {
+  const { chromium } = await import("playwright-core");
+  let holding = true;
+  const held: (() => void)[] = [];
+  function holdBack(emitter: EventEmitter, name: string) {
+    const emit = emitter.emit.bind(emitter) as (event: string | symbol, ...args: unknown[]) => boolean;
+    emitter.emit = ((event: string | symbol, ...args: unknown[]) => {
+      if (!holding || event !== name) return emit(event, ...args);
+      held.push(() => { emit(event, ...args); });
+      return true;
+    }) as typeof emitter.emit;
+  }
+  let input: { destroyed: boolean } | null | undefined;
+  const spawned = (message: unknown) => {
+    const shell = (message as { process: ChildProcess }).process;
+    shell.once("spawn", () => {
+      holdBack(shell, "exit");
+      for (const stream of shell.stdio.slice(3)) if (stream) holdBack(stream, "close");
+      input = shell.stdio[3];
+    });
+  };
+  subscribe("child_process", spawned);
+  cleanup(() => { unsubscribe("child_process", spawned); });
+  let closed!: () => void;
+  const closedByPlaywright = new Promise<void>(resolve => { closed = resolve; });
+  const spy = vi.spyOn(chromium, "connectOverCDP").mockImplementationOnce((async (
+    transport: ConnectOverCDPTransport, options: ConnectOverCDPOptions,
+  ) => {
+    // Node has ended the pipe, and owned-browser.ts has not heard of it.
+    await vi.waitFor(() => { expect(input?.destroyed).toBe(true); }, { timeout: 3000, interval: 1 });
+    const close = transport.close.bind(transport);
+    transport.close = () => { close(); closed(); };
+    return chromium.connectOverCDP(transport, options);
+  }) as typeof chromium.connectOverCDP);
+  cleanup(() => { spy.mockRestore(); });
+
+  const pending = f.shell(script);
+  void pending.catch(() => {});
+  await closedByPlaywright;
+  // The held events arrive a turn after Playwright's close.
+  await new Promise(setImmediate);
+  holding = false;
+  for (const deliver of held.splice(0)) deliver();
+  return pending;
+}
+
+it.each(["exit 0", "exit 3", "kill -TERM $$"])("reports a shell that ends by itself (%s) as crashed", async script => {
+  const f = await fixture(onTestFinished);
+  await expect(f.shell(script)).rejects.toThrow(/^crashed$/);
+  f.gone();
+});
+
+it("a shell that exits stays crashed when Playwright closes the lost pipe first", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  await expect(closedByPlaywrightFirst(f, "exit 3", onTestFinished)).rejects.toThrow(/^crashed$/);
+  f.gone();
+});
+
+it("reports a killed shell as crashed when the clean-up fails", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  await expect(f.shell("printf replacement > .ao-page-work; kill -KILL $$")).rejects.toThrow(/^crashed$/);
+  expect(f.files()).toHaveLength(1);
+});
+
 it("scrubs malformed protocol data and kills the unresponsive child", async ({ onTestFinished }) => {
   const f = await fixture(onTestFinished);
   await expect(f.shell("printf 'private\\000' >&4; exec /bin/sleep 5")).rejects.toThrow(/^crashed$/);
+  f.gone();
+});
+
+// Playwright closes the transport before its time-out error arrives, so the reason is not "no-answer".
+it("reports its own kill of a shell that never answers as crashed, not killed", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  const { chromium } = await import("playwright-core");
+  const spy = vi.spyOn(chromium, "connectOverCDP").mockImplementationOnce(((
+    transport: ConnectOverCDPTransport, options: ConnectOverCDPOptions,
+  ) => chromium.connectOverCDP(transport, { ...options, timeout: 200 })) as typeof chromium.connectOverCDP);
+  onTestFinished(() => { spy.mockRestore(); });
+  await expect(f.shell("exec /bin/sleep 5")).rejects.toThrow(/^crashed$/);
   f.gone();
 });
 
