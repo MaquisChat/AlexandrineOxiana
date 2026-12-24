@@ -6200,3 +6200,36 @@ Next ruling R1163. Next list number FR-986.
 Each is built on its own branch from `af85a1f8`, tests first, with two independent reviews and full verification: `wip/fr966-export-words`, `wip/fr980-killed-reason`, `wip/fr985-cleaner-time`.
 
 Next ruling R1164. Next list number FR-986.
+
+## R1164 — After a machine restart: work resumed, plans for the listed faults, rulings (24 December 2026 UTC)
+
+**Restart.** The machine restarted at 22:43 UTC with helpers at work. Nothing on disk was lost. The three changes of R1163 stood like this: the export sentences built (`b832ae7b` on `wip/fr966-export-words`), both reviews unfinished; FR-980 built (`d6a75212` on `wip/fr980-killed-reason`), not yet reviewed; FR-985 built (`ace3973b` on `wip/fr985-cleaner-time`) and reviewed twice, both "ready with fixes", its repair half done and uncommitted. The unfinished helpers were started again from that state and given the interrupted helpers' notes. No other session is coordinating.
+
+**FR-985: what the two reviews found around the change.** The 20 seconds are in force and no other limit changed. Three consequences are listed and none is changed on that branch:
+- **FR-986.** The extension waits for a slow capture without keeping its background worker awake. An experiment in the test browser is running.
+- **FR-987.** A lock leaves a running cleaning of its project's page to finish, now for up to 20 seconds. A plan is being written.
+- **FR-988.** A full queue of the slowest pages can outlast the 60-second waits before a move and at quit. For the owner; recommended: leave both waits.
+
+**Plans for the listed faults.** One reader wrote a repair plan for each and a second tried to refute it, reading only: `briefs/plans-r1163/`. The checks of FR-967, FR-981 and FR-982 were cut off by the restart and are being finished.
+
+| Item | Plan and check say | Needs the owner |
+|---|---|---|
+| FR-904 | Diagnose first, small | No |
+| FR-967 | Repair, medium; no real use reaches it (check unfinished) | Yes: a refusal in the engine |
+| FR-974 | Leave listed | No |
+| FR-976 | Build nothing: repaired and reviewed on `held/fr896-job-rows-after-swap` (`affd6529`) | No |
+| FR-977 | Repair, small | Yes: existing sentences at other moments |
+| FR-978 | Repair, small | Yes: the same |
+| FR-979 | Repair before the export gets a screen, small | Yes: a refusal at a new moment |
+| FR-981 | Diagnose first: keep the failed test's page picture on GitHub (check unfinished) | No |
+| FR-982 | Repair, a test only (check unfinished) | No |
+| FR-983 | Repair before the export gets a screen, small | Yes: existing refusals at new moments |
+| FR-984 | Repair before the export gets a screen, small | No |
+
+**Rulings.**
+1. FR-904: R1072 stands. The wider trace is built in the end-to-end tests only, on `wip/fr904-bridge-trace`. No record in the product.
+2. FR-976 stays listed until its held branch is joined. FR-974 stays listed.
+3. Small repairs that nobody can see go ahead under the usual process, after their checks: FR-982, FR-984 (after the export sentences, which change the same file) and FR-981's evidence step.
+4. FR-967, FR-977, FR-978, FR-979, FR-983, FR-987 and FR-988 go to the owner in one batch, with recommendations. Nothing of them is built before an answer.
+
+Next ruling R1165. Next list number FR-989.
