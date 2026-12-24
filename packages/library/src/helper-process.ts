@@ -1,5 +1,5 @@
 /**
- * Parent side of the style and HTML cleanup helpers (FR-928, FR-949). One caller at a time.
+ * Parent side of the style, HTML cleanup and page text helpers (FR-928, FR-949). One caller at a time.
  * The pool owns deadlines and slot admission. A call may settle well before the PID
  * is reaped and its pipes close. Only `exited` releases that physical place.
  */
@@ -9,14 +9,19 @@ import { fileURLToPath } from "node:url";
 import { wakeHelperWaiters } from "./citation/sandbox-input.js";
 import {
   readBoundedStripFrames, readFrames, STRIP_STRING_LIMIT, writeFrame, type Body, type BoundedStripFrame, type Frame,
+  type Kind,
 } from "./helper-frames.mjs";
 import {
   CITATION_SANDBOX, HTML_CLEANER, ResourceMissingError, citeprocRequireFrom, helperFile,
   helperHostUrl, helperReadRoots, htmlStripWorkerUrl, jobLauncherPath, resourceRoots, sandboxWorkerUrl,
 } from "./resources.js";
 
-type Kind = "cite" | "strip";
-type Request = "style" | "prepare" | "render" | "clean";
+/**
+ * A page helper serves one attempt: `start` (no body, answered `loaded` once its modules are in), then `article` or
+ * `whole`, or for a social post `post` (answered `ready`) and `social`. The answer to the page retires the process.
+ */
+type PageRequest = "start" | "post" | "article" | "whole" | "social";
+type Request = "style" | "prepare" | "render" | "clean" | PageRequest;
 type ReserveReply = (bytes: number, units: number) => void;
 
 /** A cleaner's HTML above STRIP_STRING_LIMIT stays as bytes. A citation reply is always a string. */
@@ -24,7 +29,8 @@ export interface Helper<Reply extends BoundedStripFrame = Frame> {
   readonly pid: number | undefined;
   readonly exited: Promise<void>;
   readonly dead: boolean;
-  request(op: Request, body: Body, shouldSend?: () => boolean, reserveReply?: ReserveReply): Promise<Reply>;
+  /** Every request but `start` needs a body. */
+  request(op: Request, body?: Body, shouldSend?: () => boolean, reserveReply?: ReserveReply): Promise<Reply>;
   kill(): void;
   ref(): void;
   unref(): void;
@@ -38,7 +44,7 @@ export class HelperError extends Error {
 }
 
 /** Test only (R47). A false return withholds the write until the pool cancels the call. */
-export const helperSeams: { beforeSend?: (op: string, pid: number) => boolean | void } = {};
+export const helperSeams: { beforeSend?: (op: string, pid: number, body?: Body) => boolean | void } = {};
 
 const native = process.platform === "linux" || process.platform === "darwin";
 const localeKeys = [
@@ -99,7 +105,7 @@ process.once("exit", () => {
   for (const kill of live) kill();
 });
 
-export function startHelper(heapMb: number, kind?: "cite"): Helper;
+export function startHelper(heapMb: number, kind?: "cite" | "page"): Helper;
 export function startHelper(heapMb: number, kind: Kind): Helper<BoundedStripFrame>;
 export function startHelper(heapMb: number, kind: Kind = "cite"): Helper<BoundedStripFrame> {
   let child: ChildProcess;
@@ -146,7 +152,7 @@ const readStrip: ReadReplies<BoundedStripFrame> = (stream, ...calls) =>
 
 interface Pending<Reply> {
   op: Request;
-  body: Body;
+  body: Body | undefined;
   shouldSend?: () => boolean;
   reserveReply?: ReserveReply;
   resolve: (frame: Reply) => void;
@@ -259,7 +265,7 @@ function supervise<Reply extends BoundedStripFrame>(
       if (process.env.NODE_ENV === "test" && helperSeams.beforeSend?.(call.op, pid) === false) return;
       check();
       call.dispatched = true;
-      const { body } = call;
+      const body = call.body!;
       call.offered = body.length === 0;
       const guarded: Body = {
         encoding: body.encoding, length: body.length,
@@ -314,6 +320,7 @@ function supervise<Reply extends BoundedStripFrame>(
         // The codec has checked the limit and encoding, but hasn't allocated the body yet.
         pending!.reserveReply?.(bytes, encoding === "u16" ? bytes / 2 : bytes);
         return true;
+      default: return false; // A page helper's requests are not sent yet.
     }
   }
 

@@ -6,6 +6,13 @@ export const STRIP_STRING_LIMIT: number;
 /** UTF-16 units one BoundedHtml slice may read. */
 export const STRIP_SLICE_LIMIT: number;
 
+/** UTF-16 units of the longest saved page a page helper takes (Guard A). */
+export const PAGE_INPUT_UNITS: number;
+/** UTF-16 units of the longest text it answers with. */
+export const PAGE_OUTPUT_UNITS: number;
+
+export type Kind = "cite" | "strip" | "page";
+
 export interface Frame {
   id: number;
   op: string;
@@ -33,7 +40,7 @@ export interface Body {
 /** Notify on the first byte. Check wire constraints before accept, and call accept before any body allocation. */
 export function readFrames(
   stream: NodeJS.ReadableStream,
-  kind: "cite" | "strip",
+  kind: Kind,
   accept: (id: number, op: string, n: number, encoding: Body["encoding"] | "none") => boolean,
   onFrame: (frame: Frame) => void,
   onHeaderStart?: () => void,
@@ -51,10 +58,16 @@ export function readBoundedStripFrames(
 /** The caller serializes frames and must retire the stream on rejection.
  * Report a write error synchronously to distinguish it from later cancellation. */
 export function writeFrame(
-  stream: NodeJS.WritableStream, kind: "cite" | "strip", id: number, op: string, body?: Body, onWriteError?: () => void,
+  stream: NodeJS.WritableStream, kind: Kind, id: number, op: string, body?: Body, onWriteError?: () => void,
 ): Promise<void>;
 
 export function needsUtf16(text: string): boolean;
 export function outputBody(text: string): Body;
 export function stripInputBody(text: string): Body;
 export function stripOutputBody(text: string): Body;
+/** The post an isolated caption belongs to. Throws unless it is letters, digits, "_" and "-". */
+export function pagePostBody(postId: string): Body;
+/** A saved page, of at most PAGE_INPUT_UNITS. */
+export function pageInputBody(html: string): Body;
+/** A page's text, of 1 to PAGE_OUTPUT_UNITS. */
+export function pageOutputBody(text: string): Body;
