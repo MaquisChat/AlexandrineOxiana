@@ -1155,7 +1155,7 @@ async function* scanWeb(
           const snapshot = /^text\//iu.test(str(ad.contentType));
           // Stored by an earlier import at this very version (the engine's journal): nothing is asked for, not even
           // the redirect. Counts as brought in: the version token is the one a successful download gives.
-          const known = snapshot ? undefined : knownFile(ctx, `${ref}/${it.key}`, a.key, a.version);
+          const known = snapshot ? undefined : await knownFile(ctx, `${ref}/${it.key}`, a.key, a.version);
           if (snapshot) snapshots++;
           else if (known) {
             storedSha = known;
@@ -1359,10 +1359,10 @@ function wholeKeys(body: unknown, headers: Headers, seen: Tree): Set<string> | u
 const SHA256 = /^[0-9a-f]{64}$/u;
 
 /** Z4: the hash of a file the engine says it stored for this attachment at this version (ScanContext.fileKnown), if any. */
-function knownFile(ctx: ScanContext, versionId: string, attKey: string, attVersion: number): string | undefined {
+async function knownFile(ctx: ScanContext, versionId: string, attKey: string, attVersion: number): Promise<string | undefined> {
   let got: { sha256: string } | undefined;
   try {
-    got = ctx.fileKnown?.(versionId, attKey, attVersion);
+    got = await ctx.fileKnown?.(versionId, attKey, attVersion);
   } catch {
     got = undefined; // the file is downloaded, as before
   }

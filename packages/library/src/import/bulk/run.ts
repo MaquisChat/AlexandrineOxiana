@@ -82,7 +82,7 @@ import {
 } from "@ao/core";
 import { UnsafeFileError } from "../../extract/errors.js";
 import { extractMetadata } from "../../extract/index.js";
-import type { IndexDb } from "../../index/db.js";
+import type { IndexHandle } from "../../index/db.js";
 import { LookupCancelledError, TITLES_WITHHELD_NOTE, forgetSensitiveIfLocked, lookupContextFor, titlesWithheld, type HttpClient, type LookupContext } from "../../lookup/index.js";
 import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError, isLockedRefusal } from "../../repo/errors.js";
 import type { CreateSourceOptions, SourceInputFile } from "../../repo/sources.js";
@@ -146,7 +146,7 @@ import {
   type JournalEntry,
   type ShownState,
 } from "./batch.js";
-import { BatchDedupe } from "./dedupe.js";
+import { BatchDedupe, type DedupeProject } from "./dedupe.js";
 import { applyMerge, missingFields, type MarkRecord, type MergeRecord } from "./merge.js";
 import { OUTSIDE_NOTE, OUTSIDE_REASON, OutsidePolicy, approvalHashes } from "./outside.js";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
@@ -424,7 +424,7 @@ export interface BulkImportDeps {
   /** The lookup client (one per library). */
   http: HttpClient;
   /** The library index (dedupe keys; TEMP schema for unlocked encrypted projects). */
-  index: { db: IndexDb };
+  index: IndexHandle;
   /**
    * Queues OCR for sources whose PDFs have no text layer (Task 15's worker), when `options.ocr`:
    * called once per stored group with all of its sources (one governed change, R106).
@@ -758,6 +758,44 @@ class BatchSuspendedError extends Error {
   constructor() {
     super("The import was suspended.");
   }
+}
+
+/**
+ * FR-973: `p`, or the first of `stops` to come while it is awaited (a wait for the index to be swapped or loaded, or for
+ * a source's files): rejects at once with that stop's reason, the batch's condition and never the item's failure. What
+ * has already settled is not refused, so a check that need not wait is made even after a stop (the group in hand).
+ */
+async function orStopped<T>(p: Promise<T>, stops: Array<AbortSignal | undefined>): Promise<T> {
+  let off = () => {};
+  const stopped = new Promise<never>((_, reject) => {
+    const heard = stops.filter((s) => s !== undefined).map((s) => {
+      const stop = () => reject(s.reason as Error);
+      if (s.aborted) stop();
+      else s.addEventListener("abort", stop, { once: true });
+      return () => s.removeEventListener("abort", stop);
+    });
+    off = () => heard.forEach((f) => f());
+  });
+  try {
+    return await Promise.race([p, stopped]);
+  } finally {
+    off();
+  }
+}
+
+/** The project as the duplicate check asks it: its record in memory, and its sources' files. */
+function dedupeProject(repo: Repo, projectId: string): DedupeProject {
+  return {
+    id: projectId,
+    encrypted: projectEncrypted(repo, projectId),
+    has: (id) => hasSource(repo, projectId, id),
+    ids: () => repo.listSourceIds(projectId),
+    read: (id) =>
+      repo.getSourceRecordWithAssets(projectId, id).catch((err: unknown) => {
+        if (isLockedRefusal(err) || isClosingCut(err)) throw err;
+        return undefined; // unreadable: an index could not hold it either
+      }),
+  };
 }
 
 /**
@@ -1163,7 +1201,7 @@ class Run {
       // FR-780 (R724 I2): before the adapter is asked for anything (its count, its scan): a folder of the batch with a read
       // still outstanding is not touched; the batch stops at once with its sentence (ruling 5), resumable.
       if (sourceFoldersNotAnswering(this.adapter)) throw new SourceFolderNotAnsweringError();
-      const dedupe = new BatchDedupe(this.deps.index.db, this.projectId, (id) => hasSource(this.repo, this.projectId, id));
+      const dedupe = new BatchDedupe(this.deps.index, dedupeProject(this.repo, this.projectId), (p) => orStopped(p, [this.atOnce, this.ownStop()]));
       this.dedupe = dedupe;
       // FR-769 (R641 A1): the project's lock ends this run's lookups at once (nothing more is sent for it); the run then
       // ends as at any lock (ProjectLockedError: no item's failure, resumable).
@@ -1177,6 +1215,7 @@ class Run {
       // FR-780 (R715): the same stop lets go at once of a read of a file before the change (a cancel, the lock).
       this.atOnce = scanStop;
       if (process.env.NODE_ENV === "test") bulkRunTest.atOnce = scanStop;
+      await dedupe.ready(); // an index that cannot be asked is the batch's failure, not each item's
       if (this.adapter.viewingProxies) this.policyMode = (await projectPolicyOrDefault(this.repo, this.projectId))?.sharing.locationMetadata ?? "strip";
       // FR-780 (R727): the realpath of each of the batch's roots and of each approved folder is a read before the scan, let
       // go at once at a cancel or the lock. R729 M3: each is its own read, so one given up is registered under its own
@@ -1721,7 +1760,7 @@ class Run {
    * any missing file is. A source deleted here is not known, unless the item is to stay deleted (R73, no
    * `includeDeleted`): then its file is not needed either. Anything the index cannot confirm downloads.
    */
-  private fileKnown(versionId: string, attKey: string, attVersion: number): { sha256: string } | undefined {
+  private async fileKnown(versionId: string, attKey: string, attVersion: number): Promise<{ sha256: string } | undefined> {
     const k = this.known.get(versionId);
     const p = k?.parts && Object.hasOwn(k.parts, attKey) ? k.parts[attKey] : undefined;
     if (!k || !p || p.v !== attVersion || typeof p.sha256 !== "string") return undefined;
@@ -1731,21 +1770,13 @@ class Run {
       const zk = versionId.slice(versionId.lastIndexOf("/") + 1);
       return zk && !this.rec.options.includeDeleted && this.deletedHere(zk) ? { sha256: p.sha256 } : undefined;
     }
-    return this.hasAssetEntry(k.sourceId, p.sha256) ? { sha256: p.sha256 } : undefined;
+    return (await this.hasAssetEntry(k.sourceId, p.sha256)) ? { sha256: p.sha256 } : undefined;
   }
 
   /** Whether the index holds an asset entry (any status) of this source with this hash (Z4, I1); false when it cannot say. */
-  private hasAssetEntry(sourceId: string, sha256: string): boolean {
-    try {
-      this.assetEntry ??= this.deps.index.db.prepare(
-        "SELECT 1 FROM main.assets WHERE source_id = ? AND sha256 = ? UNION ALL SELECT 1 FROM temp.t_assets WHERE source_id = ? AND sha256 = ? LIMIT 1",
-      );
-      return this.assetEntry.get(sourceId, sha256, sourceId, sha256) !== undefined;
-    } catch {
-      return false;
-    }
+  private async hasAssetEntry(sourceId: string, sha256: string): Promise<boolean> {
+    return this.dedupe!.hasAsset(sourceId, sha256).catch(() => false);
   }
-  private assetEntry: { get(...params: unknown[]): unknown } | undefined;
 
   /**
    * Z4: a known file (its part carried from the previous line, not downloaded in this run) whose asset entries
@@ -1940,10 +1971,10 @@ class Run {
     prep.plan = await this.planProxies(inputs);
     // Same file → duplicate (whatever the duplicate policy).
     if (shas[0]) {
-      let same = dedupe.bySha(shas[0]);
+      let same = await dedupe.bySha(shas[0]);
       if (isPlaceholder(same)) {
         await this.flush();
-        same = dedupe.bySha(shas[0]);
+        same = await dedupe.bySha(shas[0]);
       }
       if (same) return this.queue({ key: item.key, outcome: "duplicate", sourceId: same, reason: REASONS.duplicateFile });
     }
@@ -1974,11 +2005,11 @@ class Run {
     if (r.unreadable) return this.queue({ key: item.key, outcome: "failed", reason: REASONS.unreadable });
 
     const key = candidateKey(r, shas);
-    let dup: DupMatch | null = findDuplicate(key, dedupe.candidates(key));
+    let dup: DupMatch | null = findDuplicate(key, await dedupe.candidates(key));
     if (dup && isPlaceholder(dup.sourceId)) {
       // A match with a source queued in this group: store the group, then look again.
       await this.flush();
-      dup = findDuplicate(key, dedupe.candidates(key));
+      dup = findDuplicate(key, await dedupe.candidates(key));
     }
     if (dup?.certainty === "certain") {
       if (dup.reason === "same-file") return this.queue({ key: item.key, outcome: "duplicate", sourceId: dup.sourceId, reason: REASONS.duplicateFile });
@@ -2187,10 +2218,10 @@ class Run {
    */
   private async recheck(q: Queued, dedupe: BatchDedupe): Promise<JournalEntry | null> {
     const sha = q.prep.shas[0];
-    const same = sha ? dedupe.storedBySha(sha) : undefined;
+    const same = sha ? await dedupe.storedBySha(sha) : undefined;
     if (same) return this.queue({ key: q.item.key, outcome: "duplicate", sourceId: same, reason: REASONS.duplicateFile });
     const key = candidateKey(q.r, q.prep.shas);
-    const dup = findDuplicate(key, dedupe.candidates(key).filter((e) => !isPlaceholder(e.sourceId)));
+    const dup = findDuplicate(key, (await dedupe.candidates(key)).filter((e) => !isPlaceholder(e.sourceId)));
     if (dup?.certainty !== "certain") return null;
     if (dup.reason === "same-file") return this.queue({ key: q.item.key, outcome: "duplicate", sourceId: dup.sourceId, reason: REASONS.duplicateFile });
     const how = this.rec.options.duplicates;
@@ -3357,7 +3388,7 @@ export async function dryRun(
   if (sourceFoldersNotAnswering(adapter)) throw new SourceFolderNotAnsweringError();
   await refuseLibrarySource(repo, adapter);
   await dryRunPolicy(repo, projectId, adapter.kind);
-  const dedupe = new BatchDedupe(deps.index.db, projectId, (id) => hasSource(repo, projectId, id));
+  const dedupe = new BatchDedupe(deps.index, dedupeProject(repo, projectId), (p) => orStopped(p, [lockStop]));
   const summary: ScanSummary = { items: 0, byType: {}, totalBytes: 0, likelyDuplicates: 0, alreadyImported: 0, unreadable: [], notes: [], outsideFiles: [], linkedFiles: 0 };
   const name = `batch-dry-${newId()}`;
   const dir = join(repoLibrary(repo).root, ".tmp", name);
@@ -3463,7 +3494,7 @@ export async function dryRun(
         const ids = [...(doi ? [`doi:${doi}`] : []), ...isbns.map((i) => `isbn:${i}`)];
         const inScan = ids.some((i) => seenIds.has(i));
         ids.forEach((i) => seenIds.add(i));
-        const inProject = dedupe.candidates({ sha256s: [], ...(doi ? { doi } : {}), ...(isbns.length ? { isbns } : {}) }).length > 0;
+        const inProject = (await dedupe.candidates({ sha256s: [], ...(doi ? { doi } : {}), ...(isbns.length ? { isbns } : {}) })).length > 0;
         if (inScan || inProject) summary.likelyDuplicates++;
         continue;
       }
@@ -3484,7 +3515,7 @@ export async function dryRun(
       }
       if (counted.length) {
         const sha = await shaOf(counted[0]!.path);
-        if (!dedupe.bySha(sha) && !copiedShas.has(sha)) {
+        if (!(await dedupe.bySha(sha)) && !copiedShas.has(sha)) {
           copiedShas.add(sha);
           for (const c of counted) {
             summary.totalBytes += c.bytes;
@@ -3503,7 +3534,7 @@ export async function dryRun(
         if ((await extractMetadata(f.path, stored.mime)).readFailed) summary.unreadable.push({ path: item.key, reason: REASONS.unreadable });
       }
       const sha = await shaOf(await fsp.realpath(f.path).catch(() => resolve(f.path)));
-      if (dedupe.bySha(sha)) summary.alreadyImported++;
+      if (await dedupe.bySha(sha)) summary.alreadyImported++;
       else if (seenSha.has(sha)) summary.likelyDuplicates++;
       seenSha.add(sha);
     }

@@ -83,6 +83,16 @@ export class IndexHandle {
       }
     });
   }
+  /** Announces a load that begins later (a rebuild's, before it ends its swap); ended by the returned function. */
+  announceLoad(): () => void {
+    let ended!: () => void;
+    const done = new Promise<void>((r) => (ended = r));
+    this.loaders.add(done);
+    return () => {
+      this.loaders.delete(done);
+      ended();
+    };
+  }
   claimSwap(gate: Promise<void>): void {
     this.gate = gate;
   }
@@ -91,6 +101,29 @@ export class IndexHandle {
   }
   releaseSwap(gate: Promise<void>): void {
     if (this.gate === gate) this.gate = undefined;
+  }
+  /** FR-973: for each rebuild pass under way, the sources changed meanwhile. */
+  private readonly watched = new Set<Set<string>>();
+  /** The sources whose earlier state the live index can hold: changed while it was built, or not written into it yet. */
+  private behind = new Set<string>();
+  /** A rebuild pass begins: `swapped` when its index is in place, `ended` in any case. */
+  watchWrites(): { swapped: () => void; ended: () => void } {
+    // A change committed before the pass is in the files it reads.
+    const changed = new Set<string>();
+    this.watched.add(changed);
+    return { swapped: () => (this.behind = changed), ended: () => this.watched.delete(changed) };
+  }
+  /** A source's change is committed and its index write begins (before any wait, so also while a swap is under way). */
+  writing(id: string): void {
+    this.behind.add(id);
+    for (const w of this.watched) w.add(id);
+  }
+  /** A source's current state was written into the live index. */
+  wrote(id: string): void {
+    this.behind.delete(id);
+  }
+  isBehind(id: string): boolean {
+    return this.behind.has(id);
   }
   private readonly logRetryMs: number;
   /** A scrub of the log is owed (it was busy, or WAL could not be restored): retried by `timer`. */
@@ -632,6 +665,21 @@ export interface IndexSourceOptions {
 }
 
 /**
+ * The hashes by which a source's files are recognised as already in the project. Destroyed files (retention, R92) are
+ * no longer duplicate keys: a re-import is not "already here".
+ */
+export function duplicateHashes({ source, assets }: Pick<SourceFile, "source" | "assets">): string[] {
+  const destroyed = new Set(assets.filter((a) => a.status === "destroyed").map((a) => a.id));
+  return [
+    ...new Set(
+      [...Object.entries(source.provenance.fileHashes).filter(([k]) => !destroyed.has(k)).map(([, h]) => h), ...assets.filter((a) => !destroyed.has(a.id)).map((a) => a.sha256)].map((h) =>
+        h.toLowerCase(),
+      ),
+    ),
+  ];
+}
+
+/**
  * Indexes (or re-indexes) one source. `extractedText` undefined keeps any text indexed earlier.
  * The text of its annotations comes from `sf.annotations` (callers that read source.json from
  * disk load annotations.json too, see load.ts); like the rest of the content it goes to TEMP only
@@ -640,15 +688,7 @@ export interface IndexSourceOptions {
 export function indexSource(db: IndexDb, sf: SourceFile, extractedText?: string, opts: IndexSourceOptions = {}): void {
   const s = sf.source;
   const projectId = s.projectIds[0] ?? "";
-  // Destroyed files (retention, R92) are no longer duplicate keys: a re-import is not "already here".
-  const destroyed = new Set(sf.assets.filter((a) => a.status === "destroyed").map((a) => a.id));
-  const sha256s = [
-    ...new Set(
-      [...Object.entries(s.provenance.fileHashes).filter(([k]) => !destroyed.has(k)).map(([, h]) => h), ...sf.assets.filter((a) => !destroyed.has(a.id)).map((a) => a.sha256)].map((h) =>
-        h.toLowerCase(),
-      ),
-    ),
-  ];
+  const sha256s = duplicateHashes(sf);
   const isbns = [...new Set((s.identifiers.isbn ?? []).map(normalizeIsbn13).filter((x): x is string => x !== undefined))];
   const detail: Detail = {
     id: s.id,

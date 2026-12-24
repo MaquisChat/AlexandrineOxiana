@@ -202,7 +202,7 @@ export interface ScanContext {
    * R73); otherwise undefined. A known file is not downloaded (no request at all) and its
    * annotations are anchored by `assetSha256`. Incremental adapters only; one that ignores it downloads.
    */
-  fileKnown?(versionId: string, attKey: string, attVersion: number): { sha256: string } | undefined;
+  fileKnown?(versionId: string, attKey: string, attVersion: number): { sha256: string } | undefined | Promise<{ sha256: string } | undefined>;
   /**
    * FR-800 (R781): the source read the container `key` whole, without its own failure — an archive opened and listed,
    * an export file or a library read, the Zotero library or the Zotero Web scan read to its end — whether or not anything

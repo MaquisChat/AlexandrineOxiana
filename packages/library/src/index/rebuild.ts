@@ -393,6 +393,7 @@ async function rebuildOnce(
   // R880: the pass stops at its next check when the library closes (`opts.signal`) or a destruction overtakes it.
   const signal = opts.signal ? AbortSignal.any([opts.signal, running.stop.signal]) : running.stop.signal;
   RUNNING_REBUILDS.set(tmp, running); // its own file: a destruction meanwhile leaves it alone (R868 3), or overtakes it (R871)
+  const writes = handle.watchWrites();
   try {
     const old = handle.isOpen ? handle.db : undefined;
     // Job rows from before the journal are written into the journals first (R31 upgrade).
@@ -456,15 +457,23 @@ async function rebuildOnce(
     const replaced = oldFh;
     oldFh = undefined;
     try {
+      writes.swapped(); // also when the reopen fails and the error path opens it
       handle.reopen();
       result.dirty = alreadyWriting || start !== handle.writesBegun || handle.writesActive;
       if (!result.dirty) deleteMeta(handle.db, NEEDS_REBUILD);
     } finally {
       if (replaced) await overwriteAndClose(replaced);
     }
-    settle();
-    await opts.afterSwap?.();
-    result.errors.push(...(await reloadUnlocked(handle, root, keyRing, opts.reloadProject)));
+    // FR-973: announced before the swap ends, so that an import never takes an encrypted project's rows for complete
+    // between the swap and their load.
+    const loaded = handle.announceLoad();
+    try {
+      settle();
+      await opts.afterSwap?.();
+      result.errors.push(...(await reloadUnlocked(handle, root, keyRing, opts.reloadProject)));
+    } finally {
+      loaded();
+    }
     // A project locked during the reload holds manifest-level rows only, as a locked project does: reported as one.
     for (const e of await listProjectEntries(root).catch(() => [])) {
       const d = e.data;
@@ -509,6 +518,7 @@ async function rebuildOnce(
     throw err;
   } finally {
     RUNNING_REBUILDS.delete(tmp);
+    writes.ended();
     // A failed swap: the catch above has reopened whichever index is in place; a waiting re-index may now write.
     settle();
     ended(); // the pass's files are discarded (or in place): a destruction waiting on it may go on (R880)
