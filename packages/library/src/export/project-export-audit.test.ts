@@ -1,0 +1,363 @@
+/**
+ * FR-966. A whole project exported in open formats has a "started" audit entry before its first readable copy is made and
+ * a "finished" entry (`export.project`) in the write turn that gives the folder its name, both with one random id.
+ * "Started" is never taken back, a folder that has its name is never removed, and no later opening adds anything.
+ */
+import { existsSync } from "node:fs";
+import { mkdir, readdir, rename, symlink } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuditEvent, Project } from "@ao/core";
+import { exportClosedSentence } from "@ao/shared";
+import * as atomic from "../fs/atomic.js";
+import * as shred from "../fs/shred.js";
+import { markOffline } from "../library.js";
+import { isLockedRefusal } from "../repo/errors.js";
+import { SimulatedCrash, seams } from "../repo/testing.js";
+import { ExportCancelledError, ExportDestinationError, ExportFailedError, exportProjectOpenFormats } from "./project-export.js";
+import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "./test-kit.js";
+
+const STARTED = "export.project-started";
+const FINISHED = "export.project";
+const NAME = "Zanzibar Orchard";
+const TITLE = "Harbour ledgers of Lamu";
+const copyFile = atomic.copyFileAtomic;
+const renameFolder = atomic.renameWithRetry;
+
+let kit: Kit;
+let dest: string;
+beforeEach(async () => {
+  kit = await makeKit("ao-project-audit-");
+  dest = join(kit.tmp, "Chosen Place");
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  seams.failAuditAppendFor = undefined;
+  seams.crashAt = undefined;
+  await kit.close();
+});
+
+const entries = async (p: Project) => (await auditEvents(kit, p)).filter((e) => e.action.startsWith("export."));
+const actions = async (p: Project) => (await entries(p)).map((e) => e.action);
+const idOf = (e: AuditEvent | undefined) => e?.details?.saveId;
+const foldersIn = async (dir: string) => (existsSync(dir) ? (await readdir(dir)).sort() : []);
+const run = (p: Project) => exportProjectOpenFormats(kit.repo, p.id, dest);
+
+async function projectWith(encrypted = false): Promise<{ p: Project; id: string }> {
+  const p = await makeProject(kit, OPEN_GOV, encrypted, NAME);
+  const file = await scratchFile(kit, "Quiet Lagoon.pdf", "%PDF-1.7\nledger\n%%EOF\n");
+  const sf = await addSource(kit, p, { title: TITLE, files: [{ path: file, role: "original", handling: "copy" }] });
+  return { p, id: sf.source.id };
+}
+
+/** Runs `step` around the copying of each original into the export. */
+function onCopy(step: (copy: () => Promise<unknown>) => Promise<unknown>) {
+  return vi.spyOn(atomic, "copyFileAtomic").mockImplementation(((...args: Parameters<typeof copyFile>) => {
+    const copy = () => copyFile(...args);
+    return args[1].includes(".partial") ? step(copy) : copy();
+  }) as typeof copyFile);
+}
+
+/** Runs `step` around the rename that gives the export its final name. */
+function onRename(step: (go: () => Promise<void>, to: string) => Promise<void>) {
+  return vi.spyOn(atomic, "renameWithRetry").mockImplementation((from, to, check) => {
+    const go = () => renameFolder(from, to, check);
+    return from.endsWith(".partial") ? step(go, to) : go();
+  });
+}
+
+/** Runs `step` around the append of the entry named `action`. */
+function onEntry(action: string, step: (append: () => Promise<void>) => Promise<void>) {
+  const core = kit.repo["core"];
+  const append = core.auditNow.bind(core);
+  return vi.spyOn(core, "auditNow").mockImplementation((st, input) => (input.action === action ? step(() => append(st, input)) : append(st, input)));
+}
+
+/** Runs `step` when the export asks for the turn that publishes it. */
+function beforeTurn(step: () => void) {
+  const core = kit.repo["core"];
+  const serial = core.serial.bind(core);
+  vi.spyOn(core, "serial").mockImplementation((work) => {
+    if (/publishRecorded/u.test(new Error().stack ?? "")) step();
+    return serial(work);
+  });
+}
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+/** The log is intact, and a later opening adds nothing about any export. */
+async function unchangedByReopening(p: Project) {
+  const before = await entries(p);
+  await kit.reopen();
+  expect(await entries(p)).toEqual(before);
+  expect(kit.repo.integrityWarnings.filter((w) => w.kind === "audit-recorded-late")).toEqual([]);
+  expect(await kit.repo.verifyAudit(p.id)).toMatchObject({ ok: true, anchored: true });
+  expect(existsSync(join(kit.lib.root, p.folder, "attention"))).toBe(false);
+}
+
+/** The one finished folder in the destination, whole. */
+async function expectWhole() {
+  const [name, ...others] = await foldersIn(dest);
+  expect(others).toEqual([]);
+  expect(name).not.toMatch(/\.partial$/u);
+  const inIt = await walk(join(dest, name!));
+  expect(inIt).toContain("sources.bib");
+  expect(inIt.some((n) => n.endsWith(".pdf"))).toBe(true);
+}
+
+describe("FR-966: a completed project export", () => {
+  it.each([{ encrypted: false }, { encrypted: true }])("has its started entry before the first copy and its finished one after the final name (encrypted: $encrypted)", async ({ encrypted }) => {
+    const { p, id } = await projectWith(encrypted);
+    const seen: string[] = [];
+    onEntry(STARTED, async (append) => {
+      expect(await foldersIn(dest)).toEqual([]);
+      await append();
+      seen.push("started");
+    });
+    onCopy(async (copy) => {
+      expect(await actions(p)).toEqual([STARTED]);
+      seen.push("copied");
+      return copy();
+    });
+    onRename(async (go) => {
+      expect(await actions(p)).toEqual([STARTED]);
+      await go();
+      seen.push("named");
+    });
+    onEntry(FINISHED, async (append) => {
+      await expectWhole();
+      await append();
+      seen.push("finished");
+    });
+    const r = await run(p);
+    expect(seen).toEqual(["started", "copied", "named", "finished"]);
+    expect(r).toMatchObject({ exported: 1, withheld: 0, omittedFiles: 0, notes: [] });
+
+    const [started, finished, ...rest] = await entries(p);
+    expect(rest).toEqual([]);
+    const saveId = idOf(started);
+    expect(saveId).toMatch(/^[0-9a-f]{32}$/u);
+    const same = { entity: { type: "project", id: p.id }, decision: { result: "allow" } };
+    expect(started).toMatchObject({ action: STARTED, ...same });
+    expect(finished).toMatchObject({ action: FINISHED, ...same });
+    expect(started!.details).toEqual({ exported: 1, withheld: 0, saveId });
+    expect(finished!.details).toEqual({ exported: 1, withheld: 0, files: 1, omittedFiles: 0, saveId });
+    const text = JSON.stringify([started, finished]);
+    for (const secret of [kit.tmp, "Chosen Place", NAME, TITLE, "Quiet Lagoon", basename(r.path), id]) expect(text).not.toContain(secret);
+    await unchangedByReopening(p);
+  });
+
+  it("both entries hold how many sources were withheld", async () => {
+    const p = await makeProject(kit, DEID_GOV, false, NAME);
+    const held = await addSource(kit, p, { title: "Withheld title", identifiable: true });
+    await run(p);
+    const all = await entries(p);
+    expect(all.map((e) => e.action)).toEqual([STARTED, FINISHED]);
+    for (const e of all) expect(e.details).toMatchObject({ exported: 0, withheld: 1 });
+    expect(JSON.stringify(all)).not.toContain(held.source.id);
+  });
+
+  it("two exports at once make two folders and two matching pairs", async () => {
+    const { p } = await projectWith();
+    const [a, b] = await Promise.all([run(p), run(p)]);
+    expect(a.path).not.toBe(b.path);
+    expect(await foldersIn(dest)).toEqual([basename(a.path), basename(b.path)].sort());
+    const all = await entries(p);
+    const ids = (action: string) => all.filter((e) => e.action === action).map(idOf).sort();
+    expect(all).toHaveLength(4);
+    expect(new Set(ids(STARTED)).size).toBe(2);
+    expect(ids(FINISHED)).toEqual(ids(STARTED));
+  });
+});
+
+describe("FR-966: a project export that does not finish", () => {
+  it("without a started entry copies nothing and makes no folder; a retry works", async () => {
+    const { p } = await projectWith(true);
+    const copy = onCopy((go) => go());
+    seams.failAuditAppendFor = p.id;
+    await expect(run(p)).rejects.toBeInstanceOf(ExportFailedError);
+    seams.failAuditAppendFor = undefined;
+    expect(copy).not.toHaveBeenCalled();
+    expect(await foldersIn(dest)).toEqual([]);
+    expect(await actions(p)).toEqual([]);
+    await run(p);
+    await expectWhole();
+    expect(await actions(p)).toEqual([STARTED, FINISHED]);
+    await unchangedByReopening(p);
+  });
+
+  it("a failure during the copy leaves no folder and the started entry alone; a retry has its own id", async () => {
+    const { p } = await projectWith(true);
+    const spy = onCopy(async (copy) => {
+      await copy();
+      throw Object.assign(new Error("The disk said no"), { code: "EIO" });
+    });
+    await expect(run(p)).rejects.toMatchObject({ name: "ExportFailedError", code: "EIO" });
+    spy.mockRestore();
+    expect(await foldersIn(dest)).toEqual([]);
+    expect(await actions(p)).toEqual([STARTED]);
+    await run(p);
+    const all = await entries(p);
+    expect(all.map((e) => e.action)).toEqual([STARTED, STARTED, FINISHED]);
+    expect(idOf(all[1])).toBe(idOf(all[2]));
+    expect(idOf(all[0])).not.toBe(idOf(all[1]));
+  });
+
+  it("a lock during the copy is still 'locked', leaves no folder and the started entry alone", async () => {
+    const { p } = await projectWith(true);
+    onCopy(async (copy) => {
+      await kit.repo.lockProject(p.id);
+      return copy();
+    });
+    expect(isLockedRefusal(await run(p).catch((e: unknown) => e))).toBe(true);
+    expect(await foldersIn(dest)).toEqual([]);
+    expect(await actions(p)).toEqual([STARTED]);
+  });
+
+  it("the program dying during the copy leaves the .partial folder and the started entry alone", async () => {
+    const { p } = await projectWith(true);
+    onCopy(async (copy) => {
+      await copy();
+      throw new SimulatedCrash("died during the copy");
+    });
+    const dead = vi.spyOn(shred, "shredPath").mockRejectedValue(new SimulatedCrash("a dead program removes nothing"));
+    await expect(run(p)).rejects.toThrow();
+    dead.mockRestore();
+    const left = await foldersIn(dest);
+    expect(left).toEqual([expect.stringMatching(/\.partial$/u)]);
+    expect(await actions(p)).toEqual([STARTED]);
+    await unchangedByReopening(p);
+    expect(await foldersIn(dest)).toEqual(left);
+  });
+
+  it("a rename that reports a failure after it worked leaves the finished folder and the started entry alone", async () => {
+    const { p } = await projectWith();
+    onRename(async (go) => {
+      await go();
+      throw Object.assign(new Error("The disk said no"), { code: "EIO" });
+    });
+    await expect(run(p)).rejects.toMatchObject({ name: "ExportFailedError", code: "EIO" });
+    await expectWhole();
+    expect(await actions(p)).toEqual([STARTED]);
+    await unchangedByReopening(p);
+  });
+
+  it("without its finished entry it is still an error, with the folder whole and the started entry alone", async () => {
+    const { p } = await projectWith(true);
+    onRename(async (go) => {
+      await go();
+      seams.failAuditAppendFor = p.id;
+    });
+    await expect(run(p)).rejects.toBeInstanceOf(ExportFailedError);
+    seams.failAuditAppendFor = undefined;
+    await expectWhole();
+    expect(await actions(p)).toEqual([STARTED]);
+    await unchangedByReopening(p);
+  });
+
+  it("a destination that leads into the library by the time it is to be named is refused; nothing gets the final name", async () => {
+    const { p } = await projectWith();
+    const elsewhere = join(kit.tmp, "earlier");
+    const inLibrary = join(kit.lib.root, p.folder);
+    const before = await foldersIn(inLibrary);
+    const named = onRename((go) => go());
+    onCopy(async (copy) => {
+      const r = await copy();
+      // Swapped as the last file of the export is written: the turn's own check is what sees it.
+      const write = atomic.writeFileAtomic;
+      vi.spyOn(atomic, "writeFileAtomic").mockImplementation(async (path, data, opts) => {
+        await write(path, data, opts);
+        if (basename(path) !== "sources.bib") return;
+        await rename(dest, elsewhere);
+        await symlink(inLibrary, dest, "junction");
+      });
+      return r;
+    });
+    await expect(run(p)).rejects.toBeInstanceOf(ExportDestinationError);
+    expect(named.mock.calls.filter(([from]) => from.endsWith(".partial"))).toEqual([]);
+    expect(await foldersIn(inLibrary)).toEqual(before);
+    expect(await actions(p)).toEqual([STARTED]);
+  });
+
+  it("a destination that leads into the library once the started entry is written gets no copy", async () => {
+    const { p } = await projectWith();
+    const inLibrary = join(kit.lib.root, p.folder);
+    const before = await foldersIn(inLibrary);
+    await mkdir(dest);
+    onEntry(STARTED, async (append) => {
+      await append();
+      await rename(dest, join(kit.tmp, "earlier"));
+      await symlink(inLibrary, dest, "junction");
+    });
+    const made = onCopy((copy) => copy());
+    await expect(run(p)).rejects.toBeInstanceOf(ExportDestinationError);
+    expect(made).not.toHaveBeenCalled();
+    expect(await foldersIn(inLibrary)).toEqual(before);
+    expect(await actions(p)).toEqual([STARTED]);
+  });
+
+  it("a library that goes offline before the publishing turn is refused before the final name; no folder is left", async () => {
+    const { p } = await projectWith();
+    let offline: Promise<void> | undefined;
+    beforeTurn(() => {
+      offline = markOffline(kit.lib);
+    });
+    await expect(run(p)).rejects.toBeInstanceOf(ExportFailedError);
+    expect(offline).toBeDefined();
+    await offline;
+    expect(await foldersIn(dest)).toEqual([]);
+    expect(await actions(p)).toEqual([STARTED]);
+  });
+});
+
+describe("FR-966: a close during a project export", () => {
+  it("before the publishing turn: cancelled in its own sentence, no folder, the started entry alone", async () => {
+    const { p } = await projectWith();
+    let close: Promise<void> | undefined;
+    beforeTurn(() => {
+      close = kit.lib.close();
+    });
+    const err = await run(p).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ExportCancelledError);
+    expect((err as Error).message).toBe(exportClosedSentence(NAME));
+    expect(close).toBeDefined();
+    await close;
+    expect(await foldersIn(dest)).toEqual([]);
+    expect(await actions(p)).toEqual([STARTED]);
+  });
+
+  it.each(["final name", "finished entry"])("at the %s: it waits for the export, which ends with its folder and both entries; the folder is never removed", async (step) => {
+    const { p } = await projectWith();
+    const entered = gate();
+    const resume = gate();
+    const hold = async (go: () => Promise<void>) => {
+      entered.release();
+      await resume.promise;
+      await go();
+    };
+    if (step === "final name") onRename(hold);
+    else onEntry(FINISHED, hold);
+    const removed = vi.spyOn(shred, "shredPath");
+    const work = run(p);
+    await Promise.race([entered.promise, work]);
+    let closed = false;
+    const close = kit.lib.close().then(() => {
+      closed = true;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closed).toBe(false);
+    resume.release();
+    const r = await work;
+    await close;
+    expect(dirname(r.path)).toBe(dest);
+    await expectWhole();
+    expect(removed.mock.calls.map(([path]) => path)).not.toContain(r.path);
+    expect(await actions(p)).toEqual([STARTED, FINISHED]);
+  });
+});

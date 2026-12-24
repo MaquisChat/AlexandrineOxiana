@@ -158,6 +158,11 @@ interface Row {
    * read under the wiped key).
    */
   decisionAudited?: string;
+  /**
+   * FR-966: the one entry (this audit action) that says the reading's own output was started: written before the output
+   * is begun and never taken back, so exactly one is allowed when the lock cuts the reading short after it.
+   */
+  startedAudited?: string;
   /** A refusal that is the locked answer of this reading (besides ProjectLockedError / KeyNotAvailableError). */
   lockedAnswer?: (err: unknown) => boolean;
   /**
@@ -443,6 +448,11 @@ async function exercise(row: Row): Promise<void> {
         const added = (await auditEvents(c.kit, c.p)).slice(eventsBefore);
         if (added.every((e) => e.details?.op === row.decisionAudited)) diff = diff.filter((d) => !/^changed Projects\/[^/]+\/audit\/\d+\.jsonl$/.test(d));
         else problems.push(`${tag}: audit entries added: ${added.map((e) => `${e.action}/${String(e.details?.op)}`).join(", ")}`);
+      }
+      if (row.startedAudited) {
+        const added = (await auditEvents(c.kit, c.p)).slice(eventsBefore);
+        if (added.length === 1 && added[0]!.action === row.startedAudited) diff = diff.filter((d) => !/^changed Projects\/[^/]+\/audit\/\d+\.jsonl$/.test(d));
+        else if (added.length) problems.push(`${tag}: audit entries added: ${added.map((e) => e.action).join(", ")}`);
       }
       if (diff.length) problems.push(`${tag}: files changed: ${diff.join(", ")}`);
     }
@@ -794,6 +804,7 @@ const ROWS: Row[] = [
     name: "exportProjectOpenFormats",
     where: "export/project-export.ts:248 (decryptStream :377, :412)",
     writes: true,
+    startedAudited: "export.project-started",
     run: async () => {
       const d = await fresh();
       const r = await exportProjectOpenFormats(c.kit.repo, c.p.id, d);

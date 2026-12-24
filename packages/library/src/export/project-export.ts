@@ -28,8 +28,14 @@
  * and removed by the next export. `dest` is checked where it really is (the realpath of its nearest
  * existing ancestor), before and after it is created. File and folder names are pseudonymized
  * with the project's pseudonym map when its governance requires it (names in the library already
- * are; this also covers codes assigned since). Everything is written 0600 (folders 0700). One
- * `export.project` audit event records the counts (never a path).
+ * are; this also covers codes assigned since). Everything is written 0600 (folders 0700).
+ *
+ * Audit (FR-966): `export.project-started` before the `.partial` folder is made, because readable copies are in it for as
+ * long as the copying takes, and `export.project` in the one write turn that gives the folder its final name. Both hold
+ * counts and one random `saveId`; never a path, a name, a title or a source's id. Without "started" nothing is copied.
+ * "Started" alone means that the export was attempted and its files may or may not be there; it is never taken back. A
+ * folder that has its final name is never removed: a close, or a library gone offline, refuses the turn before the
+ * rename, and only the `.partial` folder goes.
  */
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
@@ -62,8 +68,10 @@ import {
   authorizeProcessing,
   currentProjectLocationMode,
   lookupPolicyInfo,
+  newSaveId,
   projectDataKey,
   projectPseudonymMap,
+  publishRecorded,
   repoProjectInfo,
   pseudonymizesIdentifiable,
   repoLibrary,
@@ -544,6 +552,12 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     const st = await fsp.lstat(join(dest, n)).catch(() => null);
     if (st?.isDirectory() && Date.now() - st.mtimeMs > STALE_PARTIAL_MS) await shredPath(join(dest, n)).catch(() => {});
   }
+  // FR-966: recorded before the first readable copy, not just before the rename: a crash during a long copy leaves
+  // decrypted files behind, and the log must say that an export was under way. An export stopped later keeps the entry.
+  const saveId = newSaveId();
+  await refuseInside();
+  await appendLibraryEvent(repo, projectId, "export.project-started", { exported: allowed.length, withheld, saveId });
+  await refuseInside();
   let folder = "";
   let root = "";
   for (;;) {
@@ -580,6 +594,8 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
   // FR-797: left out only because the details could not be read (treated as located, R57): counted apart.
   let omittedUnread = 0;
   let filesWritten = 0;
+  let omittedFiles = 0;
+  let published: Awaited<ReturnType<typeof publishRecorded<void>>>;
   const work = `worker-export-${randomUUID()}`;
   const workDir = join(lib.root, ".tmp", work);
   activeTemp.add(work);
@@ -707,9 +723,21 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     }
     for (const basis of DESTROYED_BASES) if (omitted[basis]) notes.push(DESTROYED_NOTE[basis](omitted[basis], lossDates));
     if (notes.length) await writeFileAtomic(join(root, "notes.txt"), `${notes.join("\n")}\n`, { mode: 0o600 });
-    await renameWithRetry(root, finalRoot);
+    omittedFiles = omittedLocated + omittedUnread + DESTROYED_BASES.reduce((n, b) => n + omitted[b], 0);
+    published = await publishRecorded(
+      repo,
+      projectId,
+      "export.project",
+      { exported: allowed.length, withheld, files: filesWritten, omittedFiles },
+      async () => {
+        await refuseInside();
+        await renameWithRetry(root, finalRoot);
+      },
+      saveId,
+    );
   } catch (err) {
-    // A failed export leaves nothing half-written behind (decrypted files overwritten first).
+    // A failed export leaves nothing half-written behind (decrypted files overwritten first). Only the .partial folder:
+    // a rename that reported a failure can have worked, and the finished folder is never removed (FR-966).
     await shredPath(root).catch(() => {});
     throw err;
   } finally {
@@ -717,16 +745,8 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     await shredPath(workDir).catch(() => {});
     activeTemp.delete(work);
   }
-  const omittedDestroyed = DESTROYED_BASES.reduce((n, b) => n + omitted[b], 0);
-  await appendLibraryEvent(repo, projectId, "export.project", {
-    exported: allowed.length,
-    withheld,
-    files: filesWritten,
-    omittedFiles: omittedLocated + omittedUnread + omittedDestroyed,
-  }).catch(async (err: unknown) => {
-    // R551 M6: the library closed before the export could be recorded: no unrecorded export is left behind.
-    if (err instanceof LibraryClosedError) await shredPath(finalRoot).catch(() => {});
-    throw err;
-  });
-  return { path: finalRoot, exported: allowed.length, withheld, omittedFiles: omittedLocated + omittedUnread + omittedDestroyed, notes };
+  // Only the "finished" entry failed: the folder stays, and it is an error in no words of a cancelled export ("no export
+  // was made" would be untrue).
+  if (!published.finished) throw published.error instanceof LibraryClosedError ? new ExportFailedError() : published.error;
+  return { path: finalRoot, exported: allowed.length, withheld, omittedFiles, notes };
 }
