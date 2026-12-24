@@ -74,7 +74,10 @@ it.each(["first listing", "failed open", "retry listing"])("FR-963: a folder cha
     expect.soft(listings).toBe(when === "retry listing" ? 2 : 1);
     expect.soft(await readdir(dir)).toEqual([]);
     expect.soft(await readdir(other)).toEqual([]);
-    expect(await auditEvents(kit, project)).toEqual(events);
+    // FR-966: the save had started, once, whatever became of its folder afterwards.
+    const after = await auditEvents(kit, project);
+    expect(after.slice(0, -1)).toEqual(events);
+    expect(after.at(-1)!.action).toBe("export.bibliography-started");
     const fresh = await save();
     expect(await readFile(fresh.path!, "utf8")).toBe(fresh.content);
   } finally {
@@ -132,7 +135,9 @@ it("FR-963: a failed temporary open cannot redirect the retry into the project",
     expect.soft(attempts).toHaveLength(1);
     expect.soft(await readdir(inside)).toEqual(before);
     expect.soft(await readdir(outside)).toEqual([]);
-    expect(await auditEvents(kit, project)).toEqual(events);
+    const after = await auditEvents(kit, project);
+    expect(after.slice(0, -1)).toEqual(events);
+    expect(after.at(-1)!.action).toBe("export.bibliography-started");
   } finally {
     vi.restoreAllMocks();
     await kit.close();

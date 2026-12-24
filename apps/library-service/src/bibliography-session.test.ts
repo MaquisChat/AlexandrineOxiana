@@ -96,6 +96,28 @@ it("session removal refuses the pending export before the library handle closes"
   }
 });
 
+it("a saved file whose finished entry fails is answered as saved, with its place and the one sentence", async () => {
+  const h = await heldExport();
+  const core = h.session.repo["core"];
+  const append = core.auditNow.bind(core);
+  vi.spyOn(core, "auditNow").mockImplementation(async (st, input) => {
+    if (input.action === "export.bibliography") throw new Error("the disk said no: " + kit.lib.root);
+    return append(st, input);
+  });
+  h.release();
+  const response = await h.request;
+  expect(response.statusCode).toBe(200);
+  const [name, ...others] = await readdir(join(kit.lib.root, "Exports"));
+  expect(others).toEqual([]);
+  expect(response.json()).toEqual({
+    content: await readFile(join(kit.lib.root, "Exports", name!), "utf8"),
+    path: join("Exports", name!),
+    withheld: 0,
+    notes: ["The bibliography was saved, but the audit log shows only that the save was started."],
+  });
+  expect(await h.events()).toMatchObject([{ action: "export.bibliography-started" }]);
+});
+
 it("a connected export still has the service shutdown grace period", async () => {
   const h = await heldExport();
   const closing = service.close();
@@ -107,7 +129,7 @@ it("a connected export still has the service shutdown grace period", async () =>
     await closing;
   }
   expect((await h.request).statusCode).toBe(200);
-  expect(await h.events()).toMatchObject([{ action: "export.bibliography" }]);
+  expect(await h.events()).toMatchObject([{ action: "export.bibliography-started" }, { action: "export.bibliography" }]);
 });
 
 it.each(["acceptance", "rollback"])("an earlier disconnected export cannot write a denial at move %s", async stage => {
@@ -142,7 +164,7 @@ it.each(["acceptance", "rollback"])("an earlier disconnected export cannot write
   expect(stopCopy).toHaveBeenCalledOnce();
   expect(service.state.session).toBe(h.session);
   expect((await h.submit()).statusCode).toBe(200);
-  expect(await h.events()).toMatchObject([{ action: "export.bibliography" }]);
+  expect(await h.events()).toMatchObject([{ action: "export.bibliography-started" }, { action: "export.bibliography" }]);
 });
 
 it("the move still waits for a connected export when the move client disconnects", async () => {
@@ -221,7 +243,7 @@ it.each(["planning", "accepted"])("finishing an earlier rollback cannot admit an
     expect.soft(response.json()).toMatchObject({ error: { code: "MOVE_IN_PROGRESS" } });
     if (stage === "planning") expect.soft(state.planningMove).toBe(true);
     expect.soft(afterMove).not.toHaveBeenCalled();
-    expect.soft(await h.events()).toHaveLength(1);
+    expect.soft(await h.events()).toHaveLength(2);
     expect.soft(await readdir(join(kit.lib.root, "Exports"))).toHaveLength(1);
   } finally {
     finish.release();
