@@ -193,6 +193,7 @@ describe("one-attempt page text helper host", () => {
     ["another kind", [[hello, "1 strip 1 clean l1 1\nx"]], end(0)],
     ["an unusable post", [[hello, start], [hello + loaded, "1 page 2 post l1 3\na/b"]], loaded + end(2)],
     ["an article after a post", [...page(post), [hello + loaded + ready, "1 page 3 article l1 1\nx"]], loaded + ready + end(2)],
+    ["a whole page after a post", [...page(post), [hello + loaded + ready, "1 page 3 whole l1 1\nx"]], loaded + ready + end(2)],
     ["a second post", [...page(post), [hello + loaded + ready, "1 page 3 post l1 1\nx"]], loaded + ready + end(2)],
     ["a byte while the page is read", page(article + "1"), loaded + end(2)],
   ])("rejects %s", async (_, steps, reply) => {

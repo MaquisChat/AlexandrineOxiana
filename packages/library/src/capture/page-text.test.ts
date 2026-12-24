@@ -17,6 +17,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Asset, SourceFile } from "@ao/core";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { helperUsage } from "../citation/sandbox-input.js";
 import { helperSeams } from "../helper-process.js";
 import { sourceResolver, useResolverForTests } from "../resources.js";
 import { stripHtmlSnapshot } from "./browser-capture.js";
@@ -70,6 +71,8 @@ const { ResourceLoader } = createRequire(import.meta.url)("jsdom") as { Resource
 
 afterEach(async () => {
   await idlePool(); // a place outlives its job until its process has ended
+  // No page or text stays counted. A cleaner that a test used gives its share back as it exits.
+  await vi.waitFor(() => expect(helperUsage()).toBe(0), { timeout: 10_000 });
   useResolverForTests(undefined);
   pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
   pageTextTuning.wholeTimeoutMs = PAGE_TEXT_WHOLE_TIMEOUT_MS;
@@ -832,11 +835,14 @@ console.log("AO_CHILD " + JSON.stringify({ first, ms, stops, stats: pageTextStat
     expect(r.ms).toBeGreaterThan(50);
     expect(r.stops).toHaveLength(5);
     for (const s of r.stops) {
-      expect(s).toMatchObject({ text: null, active: 0, occupied: 1 });
+      expect(s.active).toBe(0);
       expect(s.ms).toBeLessThan(1_000);
     }
-    // The machine may load it sooner than the undisturbed run did, but most stops came before the page was sent.
-    expect(r.stops.filter((s) => s.sent.length === 1).length).toBeGreaterThanOrEqual(3);
+    // The machine may load it sooner than the undisturbed run did, even making the text before the stop. Most stops
+    // came before the page was sent.
+    const loading = r.stops.filter((s) => s.sent.length === 1);
+    expect(loading.length).toBeGreaterThanOrEqual(3);
+    for (const s of loading) expect(s).toMatchObject({ text: null, occupied: 1 });
     expect(r.stats).toMatchObject({ active: 0, occupied: 0, alive: 0, queued: 0, started: 6 });
   }, 180_000);
 

@@ -83,7 +83,8 @@ export class PageTextPool {
   run(page: PageRequest, consumer: HelperBudget, stop?: AbortSignal): Promise<PageText | undefined> {
     return new Promise((resolve) => {
       if (stop?.aborted || helpersStopped() || page.html.length > PAGE_INPUT_UNITS ||
-          this.#occupied + this.#waiting.length >= PLACES + WAITING) return resolve(undefined);
+          // By jobs, not places: a settled job whose process has yet to exit turns no page away.
+          this.#active + this.#waiting.length >= PLACES + WAITING) return resolve(undefined);
       const job: Job = { page, resolve, consumer, budget: new HelperBudget(), placed: false };
       if (stop) this.#endOn(stop, job);
       this.#waiting.push(job);

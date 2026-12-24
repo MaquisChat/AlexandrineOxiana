@@ -264,6 +264,23 @@ it("runs two at once, serves eight waiting pages in order, and gives the next no
   expect(pool.stats()).toMatchObject({ started: 10, peak: 2 });
 });
 
+it("lets a page wait while a settled job's process has yet to exit, though eight already do", async () => {
+  const calls = Array.from({ length: 10 }, (_, i) => run(String(i)));
+  await children[0]!.answer("loaded");
+  await children[0]!.answer("whole-page", "0");
+  calls.push(run("10"));
+  await expect(run("overflow")).resolves.toBeUndefined();
+  expect(pool.stats()).toMatchObject({ active: 1, occupied: 2, queued: 9 });
+  await children[0]!.end();
+  for (let i = 1; i < 11; ++i) {
+    await children[i]!.answer("loaded");
+    await children[i]!.answer("whole-page", String(i));
+    await expect(calls[i]).resolves.toMatchObject({ text: String(i) });
+    await children[i]!.end();
+  }
+  expect(pool.stats()).toMatchObject({ started: 11, peak: 2 });
+});
+
 it("gives a freed place to the oldest waiter, before any later page", async () => {
   const calls = ["a", "b", "c"].map((html) => run(html));
   void children[0]!.exited.then(() => { calls.push(run("late")); });
