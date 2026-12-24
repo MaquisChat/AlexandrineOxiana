@@ -6069,3 +6069,17 @@ Harness: `briefs/fr928-full-load-real.test.ts.txt`.
 **New.** FR-978, FR-979.
 
 Next ruling R1156. Next list number FR-980.
+
+## R1156 — Full verification of the join, and what GitHub's failures are (24 December 2026 UTC)
+
+**Local run.** `verify-reader.sh r1155 wip/r1155-join ext py`, alone and offline, on `c2e27026`. 16,930 unit tests passed and 89 were skipped. Type checks, scripts, the 75 ordinary-user tests, style rules, the UI build and all nine extension tests passed. All 137 Chromium tests passed. 123 WebKit tests could not start, as WebKit is not installed here. Python: 626 passed, one failed and six could not be set up, for want of the text recognition tools and of the speech model, which needs the network. No desktop build was made.
+
+**GitHub, first attempts of [#625](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51490723722) to [#628](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51490958118): all red, for four different reasons.**
+- **#628, the join.** One unit test, "reports a shell killed during startup". An old fault in unchanged code, now FR-980. Reproduced here in 5 of 400 starts and traced. The run stopped before the browser tests.
+- **#627.** The 10,000-item import took 123.5 s and 136.2 s against 120 s (FR-941). Three runs each here, in turn, nothing else running: 139.8 s on average on `57743466`, 139.6 s on FR-966, 141.9 s on the join. No sign that the new code is slower.
+- **#626, Chromium.** The "Record a reason" dialog did not appear right after the rules page opened. The service log has the page's second read of the rules just before. This is the kind of fault that FR-937 and FR-956 describe. That branch lacks the FR-956 repair and the join has it. That the repair covers this case is not proven.
+- **#625 and #626, WebKit.** Text or a click on the capture screen, just after it opened, had no effect. Now FR-981. Not explained.
+
+The failed jobs of all four were started again. Read those results before anything is built on the join.
+
+Next ruling R1157. Next list number FR-982.

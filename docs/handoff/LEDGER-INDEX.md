@@ -1088,3 +1088,5 @@ R1153 (2026-12-23 UTC) — The bounded reader, pool and staging passed review an
 R1154 (2026-12-23 UTC) — The owner approved the FR-975 repair (A) and all four FR-966 choices (A), wording included. [R1154](LEDGER.md#r1154--the-owner-approves-the-fr-975-repair-and-the-fr-966-design-23-december-2026-utc)
 
 R1155 (2026-12-24 UTC) — FR-956, FR-966, FR-970, FR-971, FR-973, FR-975 and the live HTML cleaner are reviewed, pushed and joined on `wip/r1155-join`. Full verification is running. [R1155](LEDGER.md#r1155--repairs-and-the-live-html-cleaner-reviewed-pushed-and-joined-24-december-2026-utc)
+
+R1156 (2026-12-24 UTC) — The join passed every local check that this machine can run. GitHub's four first attempts failed for four different reasons, two of them new list items (FR-980, FR-981). Repeats are running. [R1156](LEDGER.md#r1156--full-verification-of-the-join-and-what-githubs-failures-are-24-december-2026-utc)
