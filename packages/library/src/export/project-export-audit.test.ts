@@ -4,7 +4,7 @@
  * "Started" is never taken back, a folder that has its name is never removed, and no later opening adds anything.
  */
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rename, symlink } from "node:fs/promises";
+import { mkdir, readdir, rename, symlink, utimes } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuditEvent, Project } from "@ao/core";
@@ -12,10 +12,21 @@ import { exportClosedSentence } from "@ao/shared";
 import * as atomic from "../fs/atomic.js";
 import * as shred from "../fs/shred.js";
 import { markOffline } from "../library.js";
-import { isLockedRefusal } from "../repo/errors.js";
+import { LibraryClosedError, isLockedRefusal } from "../repo/errors.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
 import { ExportCancelledError, ExportDestinationError, ExportFailedError, exportProjectOpenFormats } from "./project-export.js";
 import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "./test-kit.js";
+
+/** Every folder asked for by its path, to see one that was made and removed again. */
+const foldersMade = vi.hoisted((): string[] => []);
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const mkdir = ((path: string, opts?: Parameters<typeof real.mkdir>[1]) => {
+    foldersMade.push(String(path));
+    return real.mkdir(path, opts);
+  }) as typeof real.mkdir;
+  return { ...real, mkdir };
+});
 
 const STARTED = "export.project-started";
 const FINISHED = "export.project";
@@ -29,6 +40,7 @@ let dest: string;
 beforeEach(async () => {
   kit = await makeKit("ao-project-audit-");
   dest = join(kit.tmp, "Chosen Place");
+  foldersMade.length = 0;
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -261,6 +273,14 @@ describe("FR-966: a project export that does not finish", () => {
     await unchangedByReopening(p);
   });
 
+  it("a finished entry refused by a closed library is not said to be a cancelled export: the folder is there", async () => {
+    const { p } = await projectWith();
+    onEntry(FINISHED, () => Promise.reject(new LibraryClosedError()));
+    await expect(run(p)).rejects.toBeInstanceOf(ExportFailedError);
+    await expectWhole();
+    expect(await actions(p)).toEqual([STARTED]);
+  });
+
   it("a destination that leads into the library by the time it is to be named is refused; nothing gets the final name", async () => {
     const { p } = await projectWith();
     const elsewhere = join(kit.tmp, "earlier");
@@ -285,7 +305,29 @@ describe("FR-966: a project export that does not finish", () => {
     expect(await actions(p)).toEqual([STARTED]);
   });
 
-  it("a destination that leads into the library once the started entry is written gets no copy", async () => {
+  it("a destination that leads into the library by the time the earlier leftovers are removed gets no entry", async () => {
+    const { p } = await projectWith();
+    const inLibrary = join(kit.lib.root, p.folder);
+    const before = await foldersIn(inLibrary);
+    const leftover = join(dest, `${NAME} - export - modified 2026-01-05 0800.partial`);
+    await mkdir(leftover, { recursive: true });
+    await utimes(leftover, new Date("2026-01-05T08:00:00Z"), new Date("2026-01-05T08:00:00Z"));
+    const remove = shred.shredPath;
+    let swapped = false;
+    vi.spyOn(shred, "shredPath").mockImplementation(async (path) => {
+      await remove(path);
+      if (path !== leftover) return;
+      await rename(dest, join(kit.tmp, "earlier"));
+      await symlink(inLibrary, dest, "junction");
+      swapped = true;
+    });
+    await expect(run(p)).rejects.toBeInstanceOf(ExportDestinationError);
+    expect(swapped).toBe(true);
+    expect(await foldersIn(inLibrary)).toEqual(before);
+    expect(await actions(p)).toEqual([]);
+  });
+
+  it("a destination that leads into the library once the started entry is written gets no copy and no folder, not even for a moment", async () => {
     const { p } = await projectWith();
     const inLibrary = join(kit.lib.root, p.folder);
     const before = await foldersIn(inLibrary);
@@ -298,6 +340,8 @@ describe("FR-966: a project export that does not finish", () => {
     const made = onCopy((copy) => copy());
     await expect(run(p)).rejects.toBeInstanceOf(ExportDestinationError);
     expect(made).not.toHaveBeenCalled();
+    expect(foldersMade).toContain(dest); // the recorder sees the export's own calls
+    expect(foldersMade.filter((path) => path.endsWith(".partial"))).toEqual([]);
     expect(await foldersIn(inLibrary)).toEqual(before);
     expect(await actions(p)).toEqual([STARTED]);
   });

@@ -745,8 +745,8 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     await shredPath(workDir).catch(() => {});
     activeTemp.delete(work);
   }
-  // Only the "finished" entry failed: the folder stays, and it is an error in no words of a cancelled export ("no export
-  // was made" would be untrue).
+  // Only the "finished" entry failed: the folder stays and the caller gets an error. Never the sentence of a cancelled
+  // export, which says that no export was made: the folder is there.
   if (!published.finished) throw published.error instanceof LibraryClosedError ? new ExportFailedError() : published.error;
   return { path: finalRoot, exported: allowed.length, withheld, omittedFiles, notes };
 }

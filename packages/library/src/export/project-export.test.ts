@@ -355,6 +355,8 @@ captureMethods: [manual_upload]
       const pngs = (await walk(r.path)).filter((f) => f.includes("/files/") && f.endsWith(".png"));
       expect(pngs).toHaveLength(markers.filter((m) => m === "PLAIN").length);
       expect(r.omittedFiles).toBe(markers.filter((m) => m !== "PLAIN").length);
+      const finished = (await auditEvents(kit, p)).filter((e) => e.action === "export.project");
+      expect(finished.map((e) => e.details?.omittedFiles)).toEqual([r.omittedFiles]);
     });
   });
 

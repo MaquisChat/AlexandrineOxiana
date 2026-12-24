@@ -4,7 +4,7 @@
  * added or guessed at the next opening. The text handed out without a file keeps its one entry, with no id.
  */
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuditEvent, Project } from "@ao/core";
@@ -132,6 +132,7 @@ describe("FR-966: a completed reference export", () => {
       expect(seen).toEqual(["started", "published", "finished"]);
       expect(r).toMatchObject({ exported: 2, excluded: [], notes: [] });
       expect(await readFile(out, "utf8")).toBe(r.text);
+      if (process.platform !== "win32") expect((await stat(out)).mode & 0o777).toBe(0o600);
       expect(r.text).toContain("Saltpetre");
 
       const [started, finished, ...rest] = await entries(p);

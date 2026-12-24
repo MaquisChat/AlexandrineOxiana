@@ -1341,6 +1341,7 @@ describe("FR-410: exporting a restored copy states a destruction as fact only wh
     const out = await exported(r.projectId);
     expect(destroyedNotes(await notesOf(out.path))).toEqual([RESTORED_UNVERIFIED]);
     expect(out.omittedFiles).toBe(1);
+    expect(detailsOf((await eventsOf(r.projectId)).at(-1)!)).toMatchObject({ omittedFiles: 1 }); // the finished entry counts it too
 
     // A backup of the copy, restored: the file keeps its mark (an earlier restore named it).
     later(HOUR);
