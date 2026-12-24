@@ -6146,3 +6146,23 @@ Next ruling R1160. Next list number FR-984.
 **Next.** The "started" and "finished" entries of FR-966 for reference files and whole projects are being built on `wip/fr966-other-exports`, from `6b879e28`, without new words (R1159).
 
 Next ruling R1161. Next list number FR-984.
+
+## R1161 — "Started" and "finished" for reference files and whole projects, reviewed and pushed (24 December 2026 UTC)
+
+**Pushed** on `wip/fr966-other-exports` at `af85a1f8`, from `6b879e28`. GitHub [#630](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51588015024). Full local verification was started after the push. Plan: `briefs/fr966-other-exports.md`, tasks A and B.
+
+**What changed.**
+- A reference file has `export.refman-started` before it can appear and `export.refman` after it, with one random `saveId`, in one write turn. If "started" cannot be written, nothing is written and an earlier file is untouched.
+- A whole project has `export.project-started` before the first readable copy. Its final name and `export.project` are one write turn. A finished folder is never removed.
+- The bibliography's code is now shared by all three. Bibliographies behave as before, and their tests are unchanged.
+- No new words. If only "finished" fails, the caller still gets an error although the file is there, and the audit screen shows the raw names, until the owner answers R1159.
+
+**Ruling.** The plan set aside an older fault: a lock at the wrong moment left an empty `.partial` folder with the project's name. The new "started" turn made that certain for a lock landing in it, so its repair belongs to this step. Key, mode and place are now read inside the part that removes the folder.
+
+**Reviews.** Two independent full reviews (READY, READY WITH FIXES), a second look at the repairs (READY) and a separate review of the folder repair (READY). The reviews planted faults, and tests now catch those missed in this step's code, with one exception: turning off the older check that a new `.partial` folder is not inside the library. The checks around "started" refuse first. The coordinator added one last test, for a mode that cannot be set, seen failing first and not reviewed again.
+
+**Tests.** 491 export tests and the typecheck of every workspace passed before that last test; the file it is in then passed, 21 of 21.
+
+**New.** FR-984.
+
+Next ruling R1162. Next list number FR-985.

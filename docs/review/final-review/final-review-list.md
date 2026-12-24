@@ -1418,7 +1418,7 @@ R1121 update for FR-965. The owner approved retirement after more than 10,000 en
 
 Found in FR-928 review and reproduced independently on `d4625ed2` and `7ec34548` (R1121). Inject a failure just before the success event is appended. The request fails after the bibliography has been published. The default Exports folder and an external folder each kept a readable file and zero success entries. Retry kept two files and one entry. No crash is needed. Do not delete by filename or record an external path in the audit. A separate recovery design is needed.
 
-Built, reviewed and pushed on `wip/fr966-bibliography-audit` at `91f88813` (R1154, R1155), for bibliographies. Reference-manager files and whole-project exports are still to come. No screen offers the save yet.
+Built, reviewed and pushed on `wip/fr966-bibliography-audit` at `91f88813` (R1154, R1155), for bibliographies. Reference-manager files and whole-project exports followed on `wip/fr966-other-exports` at `af85a1f8` (R1161). Four sentences for them wait for the owner (R1159). No screen offers the save yet.
 
 ### FR-967 — Two repositories for the same library handle can reuse audit sequence numbers
 
@@ -1507,3 +1507,7 @@ Found 24 December 2026 UTC. Test only. `server.test.ts`, "M1: a suspend that lan
 ### FR-983 — A reference export whose client has gone can write to the old library during a move
 
 Found 24 December 2026 UTC by reading, not reproduced. The service's route for a reference-manager file (`routes/citations.ts`, `POST /export/refman`) lacks the guard that the bibliography route has at a close, a switch or a move. A move waits for connected requests. An export whose client has disconnected is not waited for, and could still write its audit entry to the old library while the move copies it. No screen calls this route, and the command line does not use the service. Likely repair: the bibliography route's guard, with its existing message. Not repaired.
+
+### FR-984 — A stopped project export clears its folder by path
+
+Found 24 December 2026 UTC in the review of FR-966. When a whole-project export stops, it overwrites and removes its `.partial` folder by path, without checking that it is still the folder it made. If the chosen place is swapped meanwhile for a link to another folder that holds a `.partial` folder of the same name, that other folder is destroyed. Reproduced with a made-up case for a lock and for a mode that cannot be set. By reading, any failure while copying did this before. If the chosen place is moved away instead, the readable copies stay where it went. Nothing can start this export today except tests (FR-841). Likely repair: keep the folder's identity when it is made and pass it to `shredPath`, which already accepts one. Repair it before the export gets a screen. Not repaired.
