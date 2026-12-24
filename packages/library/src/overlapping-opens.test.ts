@@ -13,31 +13,60 @@ import { reconnect } from "./reconnect.js";
 import { openRepo } from "./repo/index.js";
 import { openTestRepo } from "./repo/testing.js";
 
-/** Holds the next read of a file whose path ends so, until let go (a drive that does not answer); `after`: its answer. */
-const held = vi.hoisted(() => ({ after: false, end: undefined as string | undefined, gate: undefined as Promise<void> | undefined, reached: undefined as (() => void) | undefined }));
+interface Hold {
+  op: "readFile" | "rename";
+  /** How the path (of a rename: the new path) ends. */
+  end: string;
+  /** How many such calls pass before the held one. */
+  skip?: number;
+  /** A read: it is done before the wait, and gives that answer after it. */
+  after?: boolean;
+  /** A rename: it fails with this code once let go. */
+  fail?: string;
+}
+/** The call to hold until let go (a drive that does not answer), once. */
+const held = vi.hoisted(() => ({ next: undefined as (Hold & { skip: number; gate: Promise<void>; reached: () => void }) | undefined }));
 vi.mock("node:fs/promises", async (orig) => {
   const actual = await orig<typeof import("node:fs/promises")>();
-  const readFile = async (...a: Parameters<typeof actual.readFile>) => {
-    if (held.end && String(a[0]).endsWith(held.end)) {
-      held.end = undefined;
-      const answer = held.after ? actual.readFile(...a) : undefined;
-      await answer?.catch(() => {});
-      held.reached?.();
-      await held.gate;
-      if (answer) return answer;
-    }
-    return actual.readFile(...a);
+  const take = (op: Hold["op"], path: unknown) => {
+    const h = held.next;
+    if (h?.op !== op || !String(path).endsWith(h.end) || h.skip-- > 0) return undefined;
+    held.next = undefined;
+    return h;
   };
-  return { ...actual, readFile, default: { ...actual, readFile } };
+  const readFile = async (...a: Parameters<typeof actual.readFile>) => {
+    const h = take("readFile", a[0]);
+    const answer = h?.after ? actual.readFile(...a) : undefined;
+    await answer?.catch(() => {});
+    h?.reached();
+    await h?.gate;
+    return answer ?? actual.readFile(...a);
+  };
+  const rename = async (...a: Parameters<typeof actual.rename>) => {
+    const h = take("rename", a[1]);
+    h?.reached();
+    await h?.gate;
+    if (h?.fail) throw Object.assign(new Error(h.fail), { code: h.fail });
+    return actual.rename(...a);
+  };
+  return { ...actual, readFile, rename, default: { ...actual, readFile, rename } };
 });
-function holdNextRead(end: string, after = false): { reached: Promise<void>; letGo: () => void } {
+function hold(h: Hold): { reached: Promise<void>; letGo: () => void } {
   let letGo!: () => void;
-  held.gate = new Promise<void>((r) => (letGo = r));
-  const reached = new Promise<void>((r) => (held.reached = r));
-  held.end = end;
-  held.after = after;
+  const gate = new Promise<void>((r) => (letGo = r));
+  const reached = new Promise<void>((r) => (held.next = { skip: 0, ...h, gate, reached: r }));
   onTestFinished(letGo);
   return { reached, letGo };
+}
+const holdNextRead = (end: string, after = false) => hold({ op: "readFile", end, after });
+
+/** Starts an opening and returns once it has its claim (its next step reads the lock), so that it is certainly the earlier one. */
+async function claimed<T>(start: () => Promise<T>): Promise<{ ended: Promise<T> }> {
+  const h = holdNextRead(".lock");
+  const ended = start();
+  await h.reached;
+  h.letGo();
+  return { ended };
 }
 
 const GOV = "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\n";
@@ -80,7 +109,7 @@ beforeEach(async () => {
   await lib.close();
 });
 afterEach(async () => {
-  held.end = undefined;
+  held.next = undefined;
   for (const l of open) await l.close().catch(() => {});
   await rm(tmp, { recursive: true, force: true });
 });
@@ -100,9 +129,9 @@ async function chains(): Promise<string[]> {
 
 describe.each([0, 600, 1200])("two openings %i ms apart, the real settle time", (gap) => {
   it("opens: the later one writes, the earlier is read-only, and its close leaves the lock", async () => {
-    const first = openLibrary(root, deps);
+    const first = await claimed(() => openLibrary(root, deps));
     await sleep(gap);
-    const [a, b] = (await Promise.all([first, openLibrary(root, deps)])).map(keep);
+    const [a, b] = (await Promise.all([first.ended, openLibrary(root, deps)])).map(keep);
     expect([a!.mode, b!.mode]).toEqual(["read-only", "read-write"]);
     await a!.close();
     expect(lockThere()).toBe(true);
@@ -115,11 +144,11 @@ describe.each([0, 600, 1200])("two openings %i ms apart, the real settle time", 
   it.each([false, true])("reconnects with a slow file check (the earlier told it is superseded: %s): one writes, no chain forks", async (told) => {
     const slow = { stat: async (p: string) => (await sleep(400), stat(p)) };
     const ac = new AbortController();
-    const first = reconnect(root, id, deps, { sample: "full", integrity: slow, ...(told ? { signal: ac.signal } : {}) }).then((r) => keep(r.library), (e: Error) => e.message);
+    const first = await claimed(() => reconnect(root, id, deps, { sample: "full", integrity: slow, ...(told ? { signal: ac.signal } : {}) }).then((r) => keep(r.library), (e: Error) => e.message));
     await sleep(gap);
     if (told) ac.abort(new Error("superseded"));
     const b = keep((await reconnect(root, id, deps, { sample: "full", integrity: slow })).library);
-    const a = await first;
+    const a = await first.ended;
     if (told) expect(a).toBe("superseded");
     else expect((a as Library).mode).toBe("read-only");
     expect(b.mode).toBe("read-write");
@@ -144,11 +173,81 @@ it("a reconnect superseded during its file check stops there, records nothing an
   for (const p of repo.listProjects()) expect((await repo.readAudit(p.id)).events.map((e) => e.action)).not.toContain("library.reconnect");
 }, 20_000);
 
+it("a reconnect superseded once it has the lock opens no project", async () => {
+  const ac = new AbortController();
+  // The third read of library.json: the reconnect's own, the opening's, and the opening's again once it has the lock.
+  const stuck = hold({ op: "readFile", end: "library.json", skip: 2 });
+  const first = reconnect(root, id, deps, { signal: ac.signal }).then(() => "opened", (e: Error) => e.message);
+  await stuck.reached;
+  expect(lockThere()).toBe(true);
+  const project = holdNextRead("project.json");
+  project.letGo();
+  ac.abort(new Error("superseded"));
+  stuck.letGo();
+  expect(await first).toBe("superseded");
+  expect(held.next?.end).toBe("project.json"); // none was read
+  expect(lockThere()).toBe(false);
+}, 20_000);
+
+it("a reconnect superseded at the end of its file check does not rebuild the index", async () => {
+  const ac = new AbortController();
+  const index = join(root, "library.sqlite"); // not made yet: a reconnect makes it
+  expect(existsSync(index)).toBe(false);
+  let checked = 0;
+  const integrity = {
+    stat: async (p: string) => {
+      if (++checked < 4) return stat(p);
+      // The last file, not there: nothing in the check looks at the signal after it.
+      ac.abort(new Error("superseded"));
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    },
+  };
+  await expect(reconnect(root, id, deps, { sample: "full", integrity, signal: ac.signal })).rejects.toThrow("superseded");
+  expect(checked).toBe(4);
+  expect(existsSync(index)).toBe(false);
+  expect(lockThere()).toBe(false);
+}, 20_000);
+
+it("a reconnect superseded while it rebuilds the index records nothing", async () => {
+  const ac = new AbortController();
+  let checked = 0;
+  let stuck!: ReturnType<typeof hold>;
+  const integrity = {
+    stat: async (p: string) => {
+      if (++checked === 4) stuck = holdNextRead("project.json"); // the last file: the next to read a project is the rebuild
+      return stat(p);
+    },
+  };
+  const first = reconnect(root, id, deps, { sample: "full", integrity, signal: ac.signal }).then(() => "opened", (e: Error) => e.message);
+  await vi.waitFor(() => expect(stuck).toBeDefined(), 10_000);
+  await stuck.reached;
+  ac.abort(new Error("superseded"));
+  stuck.letGo();
+  expect(await first).toBe("superseded");
+  const lib = keep(await openLibrary(root, deps));
+  const repo = await openRepo(lib, new KeyRing());
+  for (const p of repo.listProjects()) expect((await repo.readAudit(p.id)).events.map((e) => e.action)).not.toContain("library.reconnect");
+}, 20_000);
+
+it("a reconnect superseded while it is stuck, and let go while the later opening waits for the lock, takes nothing from it", async () => {
+  const ac = new AbortController();
+  const stuck = holdNextRead("library.json");
+  const first = reconnect(root, id, deps, { signal: ac.signal }).then((r) => keep(r.library).mode, (e: Error) => e.message);
+  await stuck.reached;
+  ac.abort(new Error("superseded"));
+  const later = openLibrary(root, deps);
+  await vi.waitFor(() => expect(lockThere()).toBe(true), 10_000);
+  stuck.letGo();
+  expect(await first).toBe("superseded");
+  expect(keep(await later).mode).toBe("read-write");
+  expect(lockThere()).toBe(true);
+}, 20_000);
+
 it("a symbolic link to the folder is the same folder", async () => {
   const link = join(tmp, "Link");
   await symlink(root, link, "junction");
-  const first = openLibrary(root, deps);
-  const [a, b] = (await Promise.all([first, sleep(300).then(() => openLibrary(link, deps))])).map(keep);
+  const first = await claimed(() => openLibrary(root, deps));
+  const [a, b] = (await Promise.all([first.ended, openLibrary(link, deps)])).map(keep);
   expect([a!.mode, b!.mode]).toEqual(["read-only", "read-write"]);
   const c = keep(await openLibrary(root, deps));
   expect(c.mode).toBe("read-only");
@@ -191,6 +290,30 @@ describe.each(["library.json", ".lock"])("a first opening stuck reading %s", (fi
   }, 20_000);
 });
 
+it("a first opening whose lock lands only after the later one has closed removes it", async () => {
+  const stuck = hold({ op: "rename", end: ".lock" });
+  const first = openLibrary(root, deps);
+  await stuck.reached;
+  await (await openLibrary(root, deps)).close();
+  expect(lockThere()).toBe(false);
+  stuck.letGo();
+  expect(keep(await first).mode).toBe("read-only");
+  expect(lockThere()).toBe(false);
+}, 20_000);
+
+it("a later opening whose lock write fails leaves no lock of the earlier one, which gave way to it", async () => {
+  const first = openLibrary(root, deps);
+  await vi.waitFor(() => expect(lockThere()).toBe(true), 10_000);
+  const stuck = hold({ op: "rename", end: ".lock", fail: "ENOSPC" });
+  const later = openLibrary(root, deps).then((l) => keep(l).mode, (e: Error) => e.message);
+  await stuck.reached;
+  expect(keep(await first).mode).toBe("read-only");
+  expect(lockThere()).toBe(true); // it may be the later one's
+  stuck.letGo();
+  expect(await later).toBe("ENOSPC");
+  expect(lockThere()).toBe(false);
+}, 20_000);
+
 it("a first opening whose lock file is read before the later one writes it, and answered only after, writes nothing", async () => {
   const stuck = holdNextRead(".lock", true);
   const first = openLibrary(root, deps); // not told that a later one superseded it
@@ -221,9 +344,9 @@ it("a close keeps write access until its last step before the release (FR-971) h
 }, 20_000);
 
 it("a real second process is refused while the later opening is open, and allowed once it has closed", async () => {
-  const first = openLibrary(root, deps);
+  const first = await claimed(() => openLibrary(root, deps));
   const b = keep(await openLibrary(root, deps));
-  await keep(await first).close();
+  await keep(await first.ended).close();
   const other = () =>
     new Promise<string>((done, fail) => {
       const code = `import { openLibrary } from ${JSON.stringify(new URL("./library.ts", import.meta.url).href)};
@@ -250,7 +373,8 @@ const lockOf = (pid: number, hostname = "host-A") => {
 
 it("the lock of a program that crashed is taken over by the later of two openings", async () => {
   await lockOf(2 ** 30);
-  const [a, b] = (await Promise.all([openLibrary(root, deps), openLibrary(root, deps)])).map(keep);
+  const first = await claimed(() => openLibrary(root, deps));
+  const [a, b] = (await Promise.all([first.ended, openLibrary(root, deps)])).map(keep);
   expect([a!.mode, b!.mode]).toEqual(["read-only", "read-write"]);
   await a!.close();
   expect(JSON.parse(await readFile(join(root, ".lock"), "utf8"))).toMatchObject({ deviceId: "dev-A", pid: process.pid });
@@ -277,6 +401,54 @@ it("an opening refused by another's lock does not cost the open library its writ
   expect(keep(await openLibrary(root, now)).mode).toBe("read-only");
 });
 
+describe("two openings that overlap are refused by another's lock while the library is open", () => {
+  /** The open library, another's lock in place of its own, and an opening whose claim is made and which has read that lock. */
+  async function refusing() {
+    const now = { ...deps, settleMs: 0 };
+    const a = keep(await openLibrary(root, now));
+    const own = await readFile(join(root, ".lock"), "utf8");
+    await lockOf(1, "host-B");
+    const stuck = hold({ op: "readFile", end: ".lock", skip: 1, after: true });
+    const refused = openLibrary(root, now);
+    await stuck.reached;
+    return { a, now, refused, stuck, ownLockBack: () => writeFile(join(root, ".lock"), own) };
+  }
+
+  it("once both have ended, the open library still has its write access", async () => {
+    const { a, now, refused, stuck, ownLockBack } = await refusing();
+    expect(keep(await openLibrary(root, now)).mode).toBe("read-only");
+    stuck.letGo();
+    expect(keep(await refused).mode).toBe("read-only");
+    await ownLockBack();
+    expect(a.mode).toBe("read-write");
+    expect(keep(await openLibrary(root, now)).mode).toBe("read-only");
+  });
+
+  it("its own lock back while one is still under way: another opening is refused too", async () => {
+    const { a, now, refused, stuck, ownLockBack } = await refusing();
+    await ownLockBack();
+    expect(a.mode).toBe("read-write");
+    expect(keep(await openLibrary(root, now)).mode).toBe("read-only");
+    stuck.letGo();
+    expect(keep(await refused).mode).toBe("read-only");
+  });
+});
+
+it("an opening whose lock write fails leaves the lock the open library has written again meanwhile", async () => {
+  const now = { ...deps, settleMs: 0 };
+  keep(await openLibrary(root, now));
+  const own = await readFile(join(root, ".lock"), "utf8");
+  await lockOf(2 ** 30);
+  const stuck = hold({ op: "rename", end: ".lock", fail: "ENOSPC" });
+  const failing = openLibrary(root, now).then((l) => keep(l).mode, (e: Error) => e.message);
+  await stuck.reached;
+  await writeFile(join(root, ".lock"), own);
+  stuck.letGo();
+  expect(await failing).toBe("ENOSPC");
+  expect(await readFile(join(root, ".lock"), "utf8")).toBe(own);
+  expect(keep(await openLibrary(root, now)).mode).toBe("read-only");
+});
+
 it("a check-only opening of an unfinished move takes nothing from the opening that finishes it", async () => {
   await writeFile(join(root, MOVE_JOURNAL), "{}");
   const check = keep(await openLibrary(root, deps));
@@ -292,6 +464,32 @@ it("a check-only opening of an unfinished move takes nothing from the opening th
 });
 
 describe("a drive that returns", () => {
+  it("the library opened again meanwhile and closed leaves no lock, and the returning one writes again", async () => {
+    const a = keep(await openLibrary(root, deps));
+    await markOffline(a);
+    await rm(join(root, ".lock"));
+    await (await openLibrary(root, deps)).close();
+    expect(lockThere()).toBe(false);
+    await markOnline(a);
+    expect(a.mode).toBe("read-write");
+    expect(keep(await openLibrary(root, deps)).mode).toBe("read-only");
+  }, 20_000);
+
+  it("the returning one, about to write its lock when another opening has taken over, does not write it", async () => {
+    const a = keep(await openLibrary(root, deps));
+    await markOffline(a);
+    await rm(join(root, ".lock"));
+    const stuck = hold({ op: "readFile", end: ".lock", skip: 1, after: true });
+    const back = markOnline(a);
+    await stuck.reached;
+    const b = keep(await openLibrary(root, deps));
+    const lock = await readFile(join(root, ".lock"), "utf8");
+    stuck.letGo();
+    await back;
+    expect([a.mode, b.mode]).toEqual(["read-only", "read-write"]);
+    expect(await readFile(join(root, ".lock"), "utf8")).toBe(lock);
+  }, 20_000);
+
   it("the library opened again meanwhile keeps its write access and its lock", async () => {
     const a = keep(await openLibrary(root, deps));
     await markOffline(a);
