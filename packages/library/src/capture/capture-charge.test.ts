@@ -3,14 +3,15 @@
  * HTML against the shared helper memory until its last use ends, including the page text job they do not wait for.
  */
 import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import { setImmediate as turn } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
-import { makeKit, makeProject, OPEN_GOV, PASS, type Kit } from "../export/test-kit.js";
-import type { BoundedStripFrame } from "../helper-frames.mjs";
+import { makeKit, makeProject, OPEN_GOV, PASS, plainOf, type Kit } from "../export/test-kit.js";
+import { type BoundedStripFrame, stripOutputBody } from "../helper-frames.mjs";
 import * as helpers from "../helper-process.js";
 import { LibraryClosedError, ProjectLockedError } from "../repo/errors.js";
 import { HTML_CLEANER, ResourceMissingError, sourceResolver, useResolverForTests } from "../resources.js";
@@ -339,20 +340,22 @@ describe("a page also downloaded", () => {
   }
 
   it.each([
-    ["an ordinary page, whose text may still be made", url, HTML, CHARGE],
-    ["a page above the text limit", url, LARGE, 0],
-    ["a post that never has page text", tiktok, HTML, 0],
-  ])("keeps its charge during the download only while its HTML has a use: %s", async (_name, address, html, charge) => {
+    ["an ordinary page, whose text may still be made", url, HTML, CHARGE, {}],
+    ["a page above the text limit", url, LARGE, 0, {}],
+    ["a post that never has page text", tiktok, HTML, 0, {}],
+    ["a page the extension took for a post", url, HTML, 0, { postId: "synthetic" }],
+  ])("keeps its charge during the download only while its HTML has a use: %s", async (_name, address, html, charge, extracted) => {
     const p = await makeProject(kit, GOV);
     const { sourceId } = await captureBrowserPage(kit.repo, p.id, { url, screenshotPng: tinyPng().toString("base64") });
     for (const status of ["created", "failed"]) {
       const before = (await memory()).arrayBuffers;
       const d = downloading(status === "created" ? { status, sourceId } : { status, url: address });
-      const running = captureBrowserPage(kit.repo, p.id, { url: address, html }, { linkCapture: d.linkCapture });
+      const running = captureBrowserPage(kit.repo, p.id, { url: address, html, extracted }, { linkCapture: d.linkCapture });
       await d.begun;
       await cleaned();
       expect(helperUsage()).toBe(charge);
-      expect((await memory()).arrayBuffers - before).toBeLessThan(1024 * 1024); // The large page's bytes have really gone.
+      // The large page's bytes have really gone. Node may free them a moment after the collection.
+      await vi.waitFor(async () => expect((await memory()).arrayBuffers - before).toBeLessThan(1024 * 1024));
       d.end();
       const r = await running;
       expect(r).toMatchObject({ status: status === "created" ? "merged" : "created" });
@@ -362,6 +365,34 @@ describe("a page also downloaded", () => {
       await pageTextIdle(kit.repo);
       await vi.waitFor(() => expect(helperUsage()).toBe(0));
     }
+  });
+
+  it("keeps an Instagram post's HTML during the download, as a failed one still leaves its caption to be stored", async () => {
+    const p = await makeProject(kit, GOV);
+    const address = "https://www.instagram.com/p/C0FAKEPOST1/";
+    const html = await readFile(new URL("../../../../tests/fixtures/pages/instagram-post.html", import.meta.url), "utf8");
+    const d = downloading({ status: "failed", url: address });
+    const running = captureBrowserPage(kit.repo, p.id, { url: address, html }, { linkCapture: d.linkCapture });
+    await d.begun;
+    await cleaned();
+    expect(helperUsage()).toBe(stripOutputBody(stripHtml(html)).length);
+    d.end();
+    const r = await running;
+    expect(r).toMatchObject({ status: "created", download: { status: "failed" } });
+    await pageTextIdle(kit.repo);
+    const texts = (await kit.repo.getSource(p.id, r.sourceId)).assets.filter((a) => a.kind === "page-text");
+    expect(texts).toHaveLength(1);
+    expect((await plainOf(kit, p, texts[0]!.path)).toString()).toContain("estuary");
+  });
+
+  it("says why its HTML was not kept when its screenshot joins the downloaded source", async () => {
+    const p = await makeProject(kit, GOV);
+    const { sourceId } = await captureBrowserPage(kit.repo, p.id, { url, screenshotPng: tinyPng().toString("base64") });
+    const linkCapture = { captureUrl: async () => ({ status: "created", sourceId }) } as unknown as LinkCapture;
+    const html = "<div>".repeat(PRESCAN_LIMITS.depth + 1);
+    expect(await captureBrowserPage(kit.repo, p.id, { url, html, screenshotPng: tinyPng().toString("base64") }, { linkCapture })).toMatchObject({
+      status: "merged", htmlNote: "The page's HTML was not kept (too deeply nested); its screenshot was.",
+    });
   });
 
   it("makes a page that needs its memory wait for the download's end, and no longer", async () => {

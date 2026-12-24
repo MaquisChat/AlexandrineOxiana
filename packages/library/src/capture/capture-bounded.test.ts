@@ -134,7 +134,8 @@ describe("writeCaptureFile", () => {
 });
 
 describe("pageDeclared", () => {
-  const head = '<html><head><meta name="citation_title" content="Déclaré 漢"><meta name="citation_author" content="Lima, Ana"><meta name="citation_date" content="2019/03/04">';
+  // A fetched page can echo the address it was asked for, with its credentials.
+  const head = '<html><head><meta name="citation_title" content="Déclaré 漢 https://user:secret@example.org/a"><meta name="citation_author" content="Lima, Ana"><meta name="citation_date" content="2019/03/04">';
   const site = '<meta property="og:site_name" content="Site">';
   it.each([
     ["short", head + site],
@@ -146,7 +147,8 @@ describe("pageDeclared", () => {
       const { html, reads } = await bounded(text);
       const found = pageDeclared(html, "2026-11-10T09:30:00.000Z", method);
       expect(found).toEqual(pageDeclared(text, "2026-11-10T09:30:00.000Z", method));
-      expect(found.title).toBe("Déclaré 漢");
+      expect(found.title).toBe(`Déclaré 漢 https://${method ? "" : "user:secret@"}example.org/a`);
+      if (method) expect(JSON.stringify(found)).not.toContain("secret");
       expect(found.site).toBe(name === "short" || name.startsWith("ending") ? "Site" : undefined);
       expect(reads).toEqual([[0, Math.min(text.length, READ)]]);
     }
