@@ -319,9 +319,11 @@ it("a first opening whose lock file is read before the later one writes it, and 
   const first = openLibrary(root, deps); // not told that a later one superseded it
   await stuck.reached;
   const b = keep(await openLibrary(root, deps));
+  const lock = await readFile(join(root, ".lock"), "utf8");
   stuck.letGo();
   const a = keep(await first);
   expect([a.mode, b.mode]).toEqual(["read-only", "read-write"]);
+  expect(await readFile(join(root, ".lock"), "utf8")).toBe(lock);
   await a.close();
   expect(lockThere()).toBe(true);
 });
