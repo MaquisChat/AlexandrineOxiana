@@ -3,9 +3,9 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Readable } from "node:stream";
 import { setImmediate as tick } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
-import { PAGE_TEXT_MAX_HTML_CHARS } from "./capture/page-text.js";
+import { PAGE_TEXT_MAX_CHARS, PAGE_TEXT_MAX_HTML_CHARS } from "./capture/page-text.js";
 import {
-  needsUtf16, outputBody, readFrames, stripInputBody, stripOutputBody, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT,
+  needsUtf16, outputBody, PAGE_INPUT_UNITS, PAGE_OUTPUT_UNITS, pageInputBody, pageOutputBody, pagePostBody, readFrames, stripInputBody, stripOutputBody, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT,
   writeFrame, type Body, type Frame, readBoundedStripFrames, type BoundedStripFrame,
 } from "./helper-frames.mjs";
 
@@ -459,6 +459,125 @@ describe("one-shot strip pipe frames", () => {
     const forged = { ...body("l1", Buffer.of(1)), length: replyBytes + 1 };
     await expect(writeFrame(pipe, "strip", 1, "html", forged)).rejects.toThrow();
     await expect(writeFrame(pipe, "strip", 1, "prepared")).rejects.toThrow();
+    expect(data).not.toHaveBeenCalled();
+    pipe.destroy();
+  });
+});
+
+describe("page text pipe frames", () => {
+  const input = 3 * 1024 * 1024;
+  const output = 1_000_000;
+
+  it("keeps the page text's own limits", () => {
+    expect(PAGE_INPUT_UNITS).toBe(PAGE_TEXT_MAX_HTML_CHARS);
+    expect(PAGE_INPUT_UNITS).toBe(input);
+    expect(PAGE_OUTPUT_UNITS).toBe(PAGE_TEXT_MAX_CHARS);
+    expect(PAGE_OUTPUT_UNITS).toBe(output);
+  });
+
+  async function collectPage(chunks: Buffer[]) {
+    const frames: Frame[] = [];
+    await readFrames(Readable.from(chunks), "page", () => true, f => frames.push(f));
+    return frames;
+  }
+
+  it("reads an attempt's frames byte by byte", async () => {
+    const bytes = Buffer.concat([
+      Buffer.from("1 page 0 hello none 0\n1 page 1 start none 0\n1 page 1 loaded none 0\n1 page 2 post l1 4\nA_-9"),
+      Buffer.from("1 page 2 ready none 0\n1 page 3 social u16 8\n"), Buffer.from("\ud800A🖋", "utf16le"),
+      Buffer.from("1 page 3 social-post l1 1\n\xff1 page 3 end-exit none 0\n", "latin1"),
+    ]);
+    expect(await collectPage([...bytes].map(b => Buffer.of(b)))).toEqual([
+      { id: 0, op: "hello" }, { id: 1, op: "start" }, { id: 1, op: "loaded" }, { id: 2, op: "post", body: "A_-9" },
+      { id: 2, op: "ready" }, { id: 3, op: "social", body: "\ud800A🖋" }, { id: 3, op: "social-post", body: "ÿ" },
+      { id: 3, op: "end-exit" },
+    ]);
+  });
+
+  it.each([
+    "start", "loaded", "ready", "null-whole", "null-social", "failed", "end-error", "end-exit", "end-memory", "end-host",
+  ])("round trips the bodyless %s and refuses it with a body", async op => {
+    const pipe = new PassThrough();
+    const frames: Frame[] = [];
+    const done = readFrames(pipe, "page", () => true, f => frames.push(f));
+    await writeFrame(pipe, "page", 2, op);
+    await expect(writeFrame(pipe, "page", 2, op, body("l1", Buffer.of(65)))).rejects.toThrow();
+    pipe.end();
+    await done;
+    expect(frames).toEqual([{ id: 2, op }]);
+  });
+
+  it.each([
+    "1 page 0 start none 0", "1 page 4 social l1 1", "1 page 4 end-exit none 0", "1 page 1 hello none 0",
+    "1 page 1 style l1 1", "1 page 1 clean l1 1", "1 page 1 html l1 1", "1 page 1 refused none 0",
+    "1 page 2 post none 0", "1 page 2 post l1 0", "1 page 2 post u16 2", "1 page 2 post json 2",
+    `1 page 2 post l1 ${constants.MAX_STRING_LENGTH + 1}`,
+    ...["article", "whole", "social"].flatMap(op => [
+      `1 page 2 ${op} none 0`, `1 page 2 ${op} json 2`, `1 page 2 ${op} u16 0`, `1 page 2 ${op} u16 3`,
+      // Units, not bytes: narrow text stops at half the wide text's bytes.
+      `1 page 2 ${op} l1 ${input + 1}`, `1 page 2 ${op} u16 ${2 * input + 2}`,
+    ]),
+    ...["readability", "whole-page", "social-post"].flatMap(op => [
+      `1 page 2 ${op} none 0`, `1 page 2 ${op} l1 0`, `1 page 2 ${op} u16 0`, `1 page 2 ${op} u16 3`,
+      `1 page 2 ${op} l1 ${output + 1}`, `1 page 2 ${op} u16 ${2 * output + 2}`,
+    ]),
+  ])("rejects a malformed header before admission (%s)", async header => {
+    const accept = vi.fn(() => false);
+    await expect(readFrames(Readable.from([Buffer.from(header + "\n")]), "page", accept, vi.fn())).rejects.toThrow();
+    expect(accept).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "post l1 1", ...["article", "whole", "social"].flatMap(op => [`${op} l1 0`, `${op} l1 ${input}`, `${op} u16 ${2 * input}`]),
+    ...["readability", "whole-page", "social-post"].flatMap(op => [`${op} l1 1`, `${op} l1 ${output}`, `${op} u16 ${2 * output}`]),
+  ])("offers valid boundaries for admission before allocation (%s)", async fields => {
+    const accept = vi.fn(() => false);
+    const pipe = Readable.from([Buffer.from(`1 page 2 ${fields}\n`)]);
+    await expect(readFrames(pipe, "page", accept, vi.fn())).rejects.toThrow();
+    expect(accept).toHaveBeenCalledOnce();
+  });
+
+  it("bounds the bodies in units, whatever their width", () => {
+    for (const [makeBody, units] of [[pageInputBody, input], [pageOutputBody, output]] as const) {
+      expect(makeBody("ÿ".repeat(units))).toMatchObject({ encoding: "l1", length: units });
+      expect(makeBody("漢".repeat(units))).toMatchObject({ encoding: "u16", length: 2 * units });
+      for (const c of ["ÿ", "漢"]) expect(() => makeBody(c.repeat(units + 1))).toThrow();
+    }
+    expect(pageInputBody("")).toMatchObject({ encoding: "l1", length: 0 });
+    expect(() => pageOutputBody("")).toThrow();
+  });
+
+  it("takes only a post's own characters", () => {
+    const post = pagePostBody("DA_b-9");
+    expect(post).toMatchObject({ encoding: "l1", length: 6 });
+    expect(Buffer.concat([...post.chunks()]).toString()).toBe("DA_b-9");
+    for (const id of ["", "a/b", "a b", "a\n", "é", "漢"]) expect(() => pagePostBody(id)).toThrow();
+  });
+
+  it("keeps a page of the greatest size intact, without holding it in RegExp.input", async () => {
+    const text = "x".repeat(32767) + "🖋" + "x".repeat(input - 32769);
+    const pipe = new PassThrough();
+    const frames: Frame[] = [];
+    let subject: string | undefined;
+    const done = readFrames(pipe, "page", () => { /seed/.test("seed"); return true; }, f => {
+      subject = RegExp.input;
+      frames.push(f);
+    });
+    await writeFrame(pipe, "page", 2, "article", pageInputBody(text));
+    pipe.end();
+    await done;
+    expect(subject).toBe("seed");
+    expect(frames[0]?.body === text).toBe(true);
+  });
+
+  it("keeps the three kinds apart", async () => {
+    await expect(collectPage([Buffer.from("1 strip 0 hello none 0\n")])).rejects.toThrow();
+    await expect(collect(Readable.from([Buffer.from("1 page 0 hello none 0\n")]))).rejects.toThrow();
+    const pipe = new PassThrough();
+    const data = vi.fn();
+    pipe.on("data", data);
+    await expect(writeFrame(pipe, "cite", 1, "start")).rejects.toThrow();
+    await expect(writeFrame(pipe, "strip", 1, "article", body("l1", Buffer.of(65)))).rejects.toThrow();
     expect(data).not.toHaveBeenCalled();
     pipe.destroy();
   });

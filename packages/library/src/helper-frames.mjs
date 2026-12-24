@@ -15,12 +15,20 @@ export const STRIP_STRING_LIMIT = 3 * 1024 * 1024;
 export const STRIP_SLICE_LIMIT = 512 * 1024;
 const stripEmpty = new Set(["depth", "elements", "attributes", "attribute-bytes", "unsettled", "failed"]);
 
+// A saved page and its text, in UTF-16 units: Guard A (PAGE_TEXT_MAX_HTML_CHARS) and PAGE_TEXT_MAX_CHARS.
+export const PAGE_INPUT_UNITS = 3 * 1024 * 1024;
+export const PAGE_OUTPUT_UNITS = 1_000_000;
+const pageEmpty = new Set(["start", "loaded", "ready", "null-whole", "null-social", "failed"]);
+const pageInputs = new Set(["article", "whole", "social"]);
+const pageOutputs = new Set(["readability", "whole-page", "social-post"]);
+const lastId = { cite: 0xffffffff, strip: 1, page: 3 };
+
 const terminal = new Set(["end-error", "end-exit", "end-memory", "end-host"]);
-const line = /^1 (cite|strip) (0|[1-9][0-9]*) ([a-z-]+) (none|l1|u16|json) (0|[1-9][0-9]*)$/u;
+const line = /^1 (cite|strip|page) (0|[1-9][0-9]*) ([a-z-]+) (none|l1|u16|json) (0|[1-9][0-9]*)$/u;
 
 function valid(kind, id, op, encoding, length) {
-  if (kind !== "cite" && kind !== "strip") return false;
-  if (!Number.isInteger(id) || id < 0 || id > (kind === "strip" ? 1 : 0xffffffff)) return false;
+  if (kind !== "cite" && kind !== "strip" && kind !== "page") return false;
+  if (!Number.isInteger(id) || id < 0 || id > lastId[kind]) return false;
   if (!Number.isInteger(length) || length < 0 || (kind === "cite" && length > INPUT_LIMIT)) return false;
   const empty = encoding === "none" && length === 0;
   if (terminal.has(op)) return empty;
@@ -31,6 +39,13 @@ function valid(kind, id, op, encoding, length) {
     if (op === "clean") return text && length <= constants.MAX_STRING_LENGTH * (encoding === "u16" ? 2 : 1);
     if (op === "html") return text && length <= STRIP_OUTPUT_LIMIT;
     return stripEmpty.has(op) && empty;
+  }
+  if (kind === "page") {
+    if (op === "post") return encoding === "l1" && length > 0 && length <= constants.MAX_STRING_LENGTH;
+    const units = encoding === "u16" ? length / 2 : length;
+    if (pageInputs.has(op)) return text && units <= PAGE_INPUT_UNITS;
+    if (pageOutputs.has(op)) return text && length > 0 && units <= PAGE_OUTPUT_UNITS;
+    return pageEmpty.has(op) && empty;
   }
   switch (op) {
     case "ready":
@@ -276,6 +291,26 @@ export function stripInputBody(text) {
 
 export function stripOutputBody(text) {
   return textBody(text, STRIP_OUTPUT_LIMIT);
+}
+
+export function pagePostBody(postId) {
+  if (typeof postId !== "string" || !/^[A-Za-z0-9_-]+$/.test(postId)) throw new Error();
+  return textBody(postId, constants.MAX_STRING_LENGTH);
+}
+
+export function pageInputBody(html) {
+  return unitsBody(html, PAGE_INPUT_UNITS);
+}
+
+export function pageOutputBody(text) {
+  if (text === "") throw new Error();
+  return unitsBody(text, PAGE_OUTPUT_UNITS);
+}
+
+// Counted in units, as the page's own limits are, not in wire bytes.
+function unitsBody(text, limit) {
+  if (typeof text !== "string" || text.length > limit) throw new Error();
+  return textBody(text, 2 * limit);
 }
 
 function textBody(text, limit) {
