@@ -104,7 +104,7 @@ it("reports a shell killed during startup", async ({ onTestFinished }) => {
 // FR-980. One turn of the event loop can end the pipe, let Playwright write to it and only then
 // emit the pipe's close events, with the exit signal a turn later still. Hold both back to force it.
 async function closedByPlaywrightFirst(
-  f: Awaited<ReturnType<typeof fixture>>, script: string, cleanup: (fn: () => void) => void,
+  f: Awaited<ReturnType<typeof fixture>>, script: string, cleanup: (fn: () => void) => void, release = true,
 ) {
   const { chromium } = await import("playwright-core");
   let holding = true;
@@ -144,12 +144,20 @@ async function closedByPlaywrightFirst(
   const pending = f.shell(script);
   void pending.catch(() => {});
   await closedByPlaywright;
-  // The held events arrive a turn after Playwright's close.
+  // The held events arrive a turn after Playwright's close, or never.
   await new Promise(setImmediate);
-  holding = false;
-  for (const deliver of held.splice(0)) deliver();
+  if (release) {
+    holding = false;
+    for (const deliver of held.splice(0)) deliver();
+  }
   return pending;
 }
+
+it("reports a killed shell as killed when Playwright closes the lost pipe first", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  await expect(closedByPlaywrightFirst(f, "kill -KILL $$", onTestFinished)).rejects.toThrow(/^killed$/);
+  f.gone();
+});
 
 it.each(["exit 0", "exit 3", "kill -TERM $$"])("reports a shell that ends by itself (%s) as crashed", async script => {
   const f = await fixture(onTestFinished);
@@ -160,6 +168,12 @@ it.each(["exit 0", "exit 3", "kill -TERM $$"])("reports a shell that ends by its
 it("a shell that exits stays crashed when Playwright closes the lost pipe first", async ({ onTestFinished }) => {
   const f = await fixture(onTestFinished);
   await expect(closedByPlaywrightFirst(f, "exit 3", onTestFinished)).rejects.toThrow(/^crashed$/);
+  f.gone();
+});
+
+it("gives up on an exit signal that never comes after Playwright closes the lost pipe", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  await expect(closedByPlaywrightFirst(f, "kill -KILL $$", onTestFinished, false)).rejects.toThrow(/^crashed$/);
   f.gone();
 });
 

@@ -51,13 +51,15 @@ const MAX_FRAME = 72 * 1024 * 1024;
 // PNG filters, zlib expansion, chunks and JSON before applying the storage limit.
 const MAX_SCREENSHOT_FRAME = 112 * 1024 * 1024;
 
-function pipe(input: Writable, output: Readable, finish: () => void): ConnectOverCDPTransport {
+function pipe(input: Writable, output: Readable, finish: () => void, lost: () => void): ConnectOverCDPTransport {
   let chunks: Buffer[] = [];
   let size = 0;
   let screenshotId: number | undefined;
   const transport: ConnectOverCDPTransport = {
     send(message) {
       if (input.destroyed) {
+        // Node destroys a lost pipe before it emits "close", and Playwright can write in between.
+        lost();
         queueMicrotask(() => transport.onclose?.());
         return;
       }
@@ -176,7 +178,7 @@ export async function startOwnedBrowser({ found, workRoot, proxy, stop, onSpawn 
     writeFileSync(join(work.path, "browser.pid"), String(pid), { flag: "wx", mode: 0o600 });
     onSpawn?.(pid);
     stop.throwIfAborted();
-    transport = pipe(input, output, finish);
+    transport = pipe(input, output, finish, () => { if (!finished) pipeLost = true; });
 
     const connect = async (pipe: ConnectOverCDPTransport, artifactsDir: string, exited: Promise<void>) => {
       const { chromium } = await import("playwright-core");
