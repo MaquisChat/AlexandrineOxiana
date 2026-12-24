@@ -221,6 +221,38 @@ describe("FR-966: a project export that does not finish", () => {
     expect(idOf(all[0])).not.toBe(idOf(all[1]));
   });
 
+  it("a lock asked for while the started entry is written leaves no folder, not even an empty one", async () => {
+    const { p } = await projectWith(true);
+    let locked: Promise<unknown> | undefined;
+    onEntry(STARTED, async (append) => {
+      locked = kit.repo.lockProject(p.id); // it takes the next turn, before the export asks for the key
+      await append();
+    });
+    const err = await run(p).catch((e: unknown) => e);
+    expect(isLockedRefusal(err)).toBe(true);
+    await locked;
+    expect(foldersMade.some((f) => f.endsWith(".partial"))).toBe(true); // it was made, and removed again
+    expect(await foldersIn(dest)).toEqual([]);
+    expect(await actions(p)).toEqual([STARTED]);
+  });
+
+  it("a leftover that could not be removed is removed by a later export of the same run of the app", async () => {
+    const { p } = await projectWith();
+    onCopy(() => Promise.reject(new Error("the drive failed")));
+    const shredPath = shred.shredPath;
+    vi.spyOn(shred, "shredPath").mockImplementation((path, ...rest) =>
+      path.endsWith(".partial") ? Promise.reject(new Error("the drive failed")) : shredPath(path, ...rest),
+    );
+    await expect(run(p)).rejects.toThrow();
+    const [left] = await foldersIn(dest);
+    expect(left).toMatch(/\.partial$/u);
+    vi.restoreAllMocks();
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await utimes(join(dest, left!), old, old);
+    await run(p);
+    await expectWhole();
+  });
+
   it("a lock during the copy is still 'locked', leaves no folder and the started entry alone", async () => {
     const { p } = await projectWith(true);
     onCopy(async (copy) => {

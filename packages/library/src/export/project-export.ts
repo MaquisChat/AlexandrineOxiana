@@ -578,17 +578,10 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
   }
   const finalRoot = join(dest, folder);
   activePartials.add(root);
-  if (process.platform !== "win32") await fsp.chmod(root, 0o700);
-  if (inside(await fsp.realpath(root), libReal)) {
-    await fsp.rm(root, { recursive: true, force: true });
-    throw new ExportDestinationError("Choose a folder outside the library for the export");
-  }
   const mkdir = async (p: string) => {
     await fsp.mkdir(p, { recursive: true, mode: 0o700 });
   };
 
-  const key = projectDataKey(repo, projectId);
-  const getKey = (id: string) => (key && id === key.keyId ? key.key : undefined);
   const notes: string[] = [];
   let omittedLocated = 0;
   // FR-797: left out only because the details could not be read (treated as located, R57): counted apart.
@@ -600,6 +593,14 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
   const workDir = join(lib.root, ".tmp", work);
   activeTemp.add(work);
   try {
+    // In here, so that the folder just made goes too when one of these refuses: a lock can come after the entry above.
+    if (process.platform !== "win32") await fsp.chmod(root, 0o700);
+    if (inside(await fsp.realpath(root), libReal)) {
+      await fsp.rm(root, { recursive: true, force: true });
+      throw new ExportDestinationError("Choose a folder outside the library for the export");
+    }
+    const key = projectDataKey(repo, projectId);
+    const getKey = (id: string) => (key && id === key.keyId ? key.key : undefined);
     const sourcesDir = join(root, "Sources");
     await mkdir(sourcesDir);
     const takenFolders = new Set<string>();
