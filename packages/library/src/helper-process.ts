@@ -53,10 +53,11 @@ const localeKeys = [
   ...(process.platform === "win32" ? ["SYSTEMROOT", "WINDIR"] : []),
 ];
 
+// Each is looked up at its launch, so that a test can put another worker in its place.
 const parts = {
-  cite: { label: CITATION_SANDBOX, workerUrl: sandboxWorkerUrl },
-  strip: { label: HTML_CLEANER, workerUrl: htmlStripWorkerUrl },
-  page: { label: PAGE_TEXT_READER, workerUrl: pageTextWorkerUrl },
+  cite: { label: CITATION_SANDBOX, workerUrl: () => sandboxWorkerUrl() },
+  strip: { label: HTML_CLEANER, workerUrl: () => htmlStripWorkerUrl() },
+  page: { label: PAGE_TEXT_READER, workerUrl: () => pageTextWorkerUrl() },
 };
 
 /** The answers a page helper may give to each request. Those with text are the three named for its method. */
