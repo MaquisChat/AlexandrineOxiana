@@ -337,7 +337,7 @@ describe.skipIf(!bundleAvailable())("imported citation consumers", () => {
     await expect(work).rejects.toBeInstanceOf(stop === "recovery pending in queue" ? RecoveryPendingError : LibraryClosedError);
     expect(atRender).toBeGreaterThan(0);
     expect(helperUsage()).toBe(0);
-    expect((await auditEvents(kit, p)).filter((e) => e.action === "export.bibliography")).toEqual([]);
+    expect((await auditEvents(kit, p)).filter((e) => e.action.startsWith("export."))).toEqual([]);
     expect(atWrite).toBe(0);
     await expect(readdir(dir)).rejects.toMatchObject({ code: "ENOENT" });
   });

@@ -11,8 +11,10 @@ import type { AuditEvent, Project } from "@ao/core";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import * as atomic from "../fs/atomic.js";
 import * as customStyles from "../citation/custom-styles.js";
-import { openLibrary, whileOpen } from "../library.js";
+import * as folders from "../fs/inside-library.js";
+import { markOffline, openLibrary, whileOpen } from "../library.js";
 import { InvalidInputError, LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
+import * as io from "../repo/io.js";
 import { SimulatedCrash, openTestRepo, seams } from "../repo/testing.js";
 import { BIBLIOGRAPHY_UNFINISHED_NOTE, WITHHELD_NOTE, exportBibliography } from "./bibliography.js";
 import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, type Kit } from "./test-kit.js";
@@ -52,6 +54,14 @@ function onEntry(action: string, step: (append: () => Promise<void>) => Promise<
   const core = kit.repo["core"];
   const append = core.auditNow.bind(core);
   vi.spyOn(core, "auditNow").mockImplementation((st, input) => (input.action === action ? step(() => append(st, input)) : append(st, input)));
+}
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
 }
 
 /** The log is intact, and a later opening adds nothing about any save. */
@@ -244,7 +254,50 @@ describe("FR-966: the folder is checked before and after the started entry", () 
     expect(await actions(p)).toEqual([]);
   });
 
-  it.each(["into the project", "to another folder"])("a folder redirected %s while it is written gets no file; started stays", async (where) => {
+  it("a folder replaced while the save waits for another library's save gets no entry and no file", async () => {
+    const other = await makeKit("ao-bib-audit-other-");
+    const written = gate();
+    const resume = gate();
+    try {
+      const p = await makeProject(kit, OPEN_GOV, false, NAME);
+      const q = await makeProject(other, OPEN_GOV, false, NAME);
+      const dir = join(kit.tmp, "shared");
+      const earlier = join(kit.tmp, "earlier");
+      await mkdir(dir);
+      onPublish(dir, async (write) => {
+        await write();
+        written.release();
+        await resume.promise;
+      });
+      const first = exportBibliography(other.repo, q.id, { sourceIds: [] }, "apa", "text", dir);
+      await written.promise;
+
+      // The second save joins the queue as soon as it has read which folder it is to write to.
+      const real = vi.spyOn(folders, "realOrNearest");
+      const id = vi.spyOn(folders, "folderId");
+      const second = save(p, dir).catch((err: unknown) => err);
+      await vi.waitFor(() => {
+        expect(real).toHaveBeenCalledWith(dir);
+        expect(id).toHaveBeenCalledWith(dir);
+      });
+      await Promise.all([...real.mock.results, ...id.mock.results].map((r) => r.value));
+      await new Promise((r) => setImmediate(r));
+      await rename(dir, earlier);
+      await mkdir(dir);
+      resume.release();
+
+      const saved = await first;
+      expect(await second).toMatchObject({ code: "EPERM" });
+      expect(await actions(p)).toEqual([]);
+      expect(await filesIn(dir)).toEqual([]);
+      expect(await filesIn(earlier)).toEqual([basename(saved.path!)]);
+    } finally {
+      resume.release();
+      await other.close();
+    }
+  });
+
+  it.each(["into the project", "to another folder"])("a folder redirected %s while it is written gets no file and is not listed; started stays", async (where) => {
     const p = await makeProject(kit, OPEN_GOV, false, NAME);
     const outside = join(kit.tmp, "outside");
     const alias = join(kit.tmp, "alias");
@@ -253,12 +306,14 @@ describe("FR-966: the folder is checked before and after the started entry", () 
     if (where === "to another folder") await mkdir(target);
     await symlink(outside, alias, "junction");
     const before = await filesIn(target);
+    const list = vi.spyOn(io, "namesIn");
     onEntry(STARTED, async (append) => {
       await append();
       await rename(alias, join(kit.tmp, "earlier"));
       await symlink(target, alias, "junction");
     });
     await expect(save(p, alias)).rejects.toMatchObject(where === "into the project" ? { message: IN_LIBRARY_TEXT.exportFile } : { code: "EPERM" });
+    expect(list).not.toHaveBeenCalledWith(alias);
     expect(await filesIn(outside)).toEqual([]);
     expect(await filesIn(target)).toEqual(before);
     expect(await actions(p)).toEqual([STARTED]);
@@ -312,6 +367,25 @@ describe("FR-966: the states of the library", () => {
     expect(await actions(p)).toEqual([STARTED]);
   });
 
+  it("a library that becomes read-only before the save's turn is refused with no entry, folder or file", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, NAME);
+    const dir = join(kit.tmp, "Elsewhere");
+    const core = kit.repo["core"];
+    const serial = core.serial.bind(core);
+    let offline: Promise<void> | undefined;
+    // The save's own turn is queued after its first check, and begins only in a later microtask.
+    vi.spyOn(core, "serial").mockImplementation((run) => {
+      const work = serial(run);
+      if (/saveBibliography/u.test(new Error().stack ?? "")) offline = markOffline(kit.lib);
+      return work;
+    });
+    await expect(save(p, dir)).rejects.toBeInstanceOf(ReadOnlyLibraryError);
+    expect(offline).toBeDefined();
+    await offline;
+    expect(existsSync(dir)).toBe(false);
+    expect(await actions(p)).toEqual([]);
+  });
+
   it("a locked project refuses a new save with no entry", async () => {
     const p = await makeProject(kit, OPEN_GOV, true, NAME);
     const a = await addSource(kit, p, { title: "Sealed title" });
@@ -340,14 +414,6 @@ describe("FR-966: the states of the library", () => {
 });
 
 describe("FR-966: a stop and a close at each step", () => {
-  function gate() {
-    let release!: () => void;
-    const promise = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    return { promise, release };
-  }
-
   it.each(FOLDERS.flatMap((f) => ["started", "publication", "finished"].map((step) => ({ ...f, step }))))(
     "at the $step in $folder waits for the save, which ends with its file and both entries",
     async ({ folder, step }) => {
