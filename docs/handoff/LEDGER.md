@@ -6118,3 +6118,19 @@ Next ruling R1158. Next list number FR-982.
 **Not tested.** macOS, Windows, the packaged desktop app, and all three helpers under full load together.
 
 Next ruling R1159. Next list number FR-983.
+
+## R1159 — Plan for the other two exports, and wording for the owner (24 December 2026 UTC)
+
+**Plan.** `briefs/fr966-other-exports.md`, from reading only. Both kinds of entry can be built now without new words. Until words are approved, a failed "finished" stays an error, as today, and the audit screen shows the raw names.
+
+**Ruling.** For a whole project, "started" is written before the copying begins, because readable originals appear in the export's folder from that moment. An export that a lock or a close stops therefore leaves a "started" line. Nothing can start this export today except tests (FR-841).
+
+**Waiting for the owner: four sentences.** The approved two speak only of a bibliography.
+1. Reference files, saved but "finished" failed (`ao export` prints it): "The references were exported, but the audit log shows only that the export was started."
+2. Audit screen: "An export of references was started. Without a matching finished entry, the file may or may not have been written." ("Written", as this export can replace an older file.)
+3. Whole project, the same case: "The project was exported, but the audit log shows only that the export was started."
+4. Audit screen: "A project export was started. Without a matching finished entry, its files may or may not exist."
+
+**New.** FR-983, listed and not part of this step.
+
+Next ruling R1160. Next list number FR-984.

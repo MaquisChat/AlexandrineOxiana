@@ -1094,3 +1094,5 @@ R1156 (2026-12-24 UTC) — The join passed every local check that this machine c
 R1157 (2026-12-24 UTC) — The join's repeat on GitHub passed all WebKit tests that ran and failed one Chromium test, the old and unexplained FR-904, not reproduced in 1,129 local captures. Page text in its own process starts from the join. [R1157](LEDGER.md#r1157--the-joins-repeat-on-github-and-fr-904-seen-again-24-december-2026-utc)
 
 R1158 (2026-12-24 UTC) — A saved page's text is made in its own process, the last of the three FR-928 helpers. Reviewed twice, repaired and pushed on `wip/fr928-page-text` at `6b879e28`. [R1158](LEDGER.md#r1158--a-saved-pages-text-in-its-own-process-reviewed-and-pushed-24-december-2026-utc)
+
+R1159 (2026-12-24 UTC) — The plan for "started" and "finished" entries of the other two exports is ready. Four sentences wait for the owner. [R1159](LEDGER.md#r1159--plan-for-the-other-two-exports-and-wording-for-the-owner-24-december-2026-utc)
