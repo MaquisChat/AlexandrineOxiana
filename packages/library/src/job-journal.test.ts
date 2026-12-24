@@ -4,7 +4,7 @@
  */
 import Database from "better-sqlite3";
 import { readdirSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -13,16 +13,16 @@ import type { Deps } from "./deps.js";
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, rebuildIndex, setMeta } from "./index/index.js";
 import {
   JOBS_FILE, LIST_KINDS, MAX_FAILED_KEPT, MAX_SUCCEEDED_KEPT, SUCCEEDED_MAX_AGE_DAYS, appendJobRecords, assertNoSecrets, claimJobRecord, compactJobJournal,
-  isListKind, isPending, journalPath, readJobJournal, refreshJobRows, syncJobRows, updateJobRecords, upgradeLegacyJobs, upsertJobRow, type JobRecord,
+  isListKind, isPending, journalPath, parseJobJournal, readJobJournal, refreshJobRows, syncJobRows, updateJobRecords, upgradeLegacyJobs, upsertJobRow, type JobRecord,
 } from "./job-journal.js";
 import { createLibrary, openLibrary, type Library } from "./library.js";
 import type { Repo } from "./repo/index.js";
-import { encryptBytes } from "./repo/io.js";
+import { decryptBytes, encryptBytes } from "./repo/io.js";
 import { migrationsUrl } from "./resources.js";
 import { projectDataKey } from "./repo/repo.js";
 import { openTestRepo } from "./repo/testing.js";
 import { scanIncompleteLines } from "./repo/incomplete-lines.js";
-import { WorkerClient, WorkerUnavailableError } from "./worker-client.js";
+import { WorkerClient, WorkerUnavailableError, publishSeams, type JobResult } from "./worker-client.js";
 import { stubWorker as sharedStubWorker, type StubWorker } from "./worker-testing.js";
 
 const TOKEN = "stub-token-0123456789";
@@ -117,6 +117,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  publishSeams.afterFile = undefined;
   for (const c of closers.splice(0)) await c();
   handle.close();
   await lib.close();
@@ -637,25 +638,120 @@ describe("R142 fix round 2: a rerun happens once", () => {
     expect(w.jobs.size).toBe(3);
   });
 
-  it("unlock, lock, unlock in quick succession: each job completes once", async () => {
+  /**
+   * FR-970: a run the worker carried through is not a completed job: a lock that lands once the output is written has it
+   * removed, and the job runs again. So the worker's replies are not counted; what is kept is (outputs, journal, finishes).
+   */
+  it.each([
+    { at: "running", unlock: "at once" },
+    { at: "running", unlock: "after the cut run ended" },
+    { at: "published", unlock: "at once" },
+    { at: "published", unlock: "after the cut run ended" },
+  ] as const)("unlock, lock ($at), unlock ($unlock): one output, one done entry and one finish per job", async ({ at, unlock }) => {
     const { project } = await lockCancelled(2);
-    const { w, completed } = await countingWorker([80, 5]);
-    // R850 (A): the reruns carry a finish step (as a transcription's do), so a rerun the lock cuts keeps its job.
-    const prepare = () => ({ finish: async () => {} });
-    const first = client(w).resumePending(project.id, { prepare }); // the first unlock's resubmission
-    while (!(await statuses(project)).includes("running")) await new Promise((r) => setTimeout(r, 2)); // its first job is running
-    repo.lockProject(project.id); // FR-825: the running job is cut and sent back to wait
-    await repo.unlockProject(project.id, "pw");
-    const second = client(w).resumePending(project.id, { prepare }); // the second unlock's
-    await Promise.all([first, second]);
-    await client(w).resumePending(project.id, { prepare }); // a lock may have sent one back to wait: offered again
-    // FR-825 (R857 3): the job the lock cut may be offered again by its own client once it has ended (not awaited here):
-    // wait, with a time-out, until its rerun is recorded (by the stand-in and in the journal) before asserting.
-    for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 5))) {
-      if (completed.sort().includes(0) && (await statuses(project)).every((x) => x === "done")) break;
+    const key = () => projectDataKey(repo, project.id)!.key; // read each time: a lock wipes the one held before
+    const outputs = async (n: number) => (await readdir(join(files, `out-${n}`)).catch(() => [] as string[])).sort();
+    const plain = async (path: string) => (await decryptBytes(key, await readFile(path))).toString("utf8");
+
+    // The worker: each run writes its own text; the first run of job 0 is held while the lock lands ("running").
+    const runs: Array<{ n: number; text: string; before: string[] }> = [];
+    let started!: () => void;
+    let release!: () => void;
+    const running = new Promise<void>((r) => (started = r));
+    const held = new Promise<void>((r) => (release = r));
+    const w = await stubWorker(async (job) => {
+      const n = Number(job.body.params.n);
+      const text = `run ${runs.length + 1} of job ${n}`;
+      runs.push({ n, text, before: await outputs(n) });
+      if (at === "running" && runs.length === 1) {
+        started();
+        await held;
+      }
+      await mkdir(dirname(job.body.output), { recursive: true });
+      await writeFile(job.body.output, text);
+      return { status: "done", result: { output: job.body.output, meta: {} } };
+    });
+
+    // Every offer, the client's own after a cut run too, carries the finish step (R850 (A)), as the app's do.
+    const finishes: Array<{ id: string; text: string }> = [];
+    const prepare = () => ({ finish: async (r: JobResult) => void finishes.push({ id: r.id, text: await plain(r.files[0]!) }) });
+    const offers: Array<ReturnType<WorkerClient["resumePending"]>> = [];
+    const clients = [client(w), client(w)];
+    const offer = (c: WorkerClient) => {
+      const o = c.resumePending(project.id, { prepare });
+      offers.push(o);
+      return o;
+    };
+    for (const c of clients) c.setReoffer(() => void offer(c));
+
+    let first!: ReturnType<typeof offer>;
+    let atLock: string[] | undefined;
+    if (at === "running") {
+      first = offer(clients[0]!);
+      await running;
+      atLock = await outputs(0);
+      void repo.lockProject(project.id); // FR-825: the running job is cut and sent back to wait
+      release();
+      if (unlock === "at once") await repo.unlockProject(project.id, "pw");
+    } else {
+      // The lock lands after the worker's reply, once the output is in place and before the job may finish.
+      const locked = new Promise<void>((resolve, reject) => {
+        publishSeams.afterFile = async () => {
+          publishSeams.afterFile = undefined;
+          try {
+            atLock = await outputs(0);
+            void repo.lockProject(project.id);
+            if (unlock === "at once") await repo.unlockProject(project.id, "pw");
+            resolve();
+          } catch (err) {
+            reject(err as Error);
+          }
+        };
+      });
+      first = offer(clients[0]!);
+      await locked;
     }
-    expect(completed.sort()).toEqual([0, 1]);
+    if (unlock !== "at once") {
+      await first;
+      expect(await outputs(0)).toEqual([]);
+      expect(finishes).toEqual([]);
+      await repo.unlockProject(project.id, "pw");
+    }
+    await offer(clients[1]!); // the second unlock's
+    // Every offer has ended, those made by the clients meanwhile too; then one more finds nothing to do.
+    const settled = async () => {
+      for (let n = -1; n !== offers.length; ) {
+        n = offers.length;
+        await Promise.all(offers);
+        for (const c of clients) await c.tailsEnded();
+      }
+    };
+    await settled();
+    const done = runs.length;
+    expect(await offer(clients[1]!)).toEqual([]);
+    await settled();
+    expect(runs).toHaveLength(done);
+
+    // The lock cut the first run of job 0: cancelled at the worker when it was running, taken back when it was published.
+    expect(atLock).toHaveLength(at === "running" ? 0 : 1);
+    expect(runs.map((r) => r.n).sort()).toEqual([0, 0, 1]);
+    expect([...w.jobs.values()].filter((j) => j.body.params.n === 0).map((j) => j.cancelled)).toEqual([at === "running", false]);
+    expect(runs.map((r) => r.before)).toEqual([[], [], []]); // no run found an earlier one's output
+
+    // One surviving output per job, the last run's.
+    const last = [0, 1].map((n) => runs.filter((r) => r.n === n).at(-1)!.text);
+    for (const n of [0, 1]) {
+      const kept = await outputs(n);
+      expect(kept).toEqual(["p.jpg"]);
+      expect(await plain(join(files, `out-${n}`, kept[0]!))).toBe(last[n]);
+    }
+    // One final done entry per job: its newest record, and no other done line.
     expect(await statuses(project)).toEqual(["done", "done"]);
+    const lines = (await readFile(journalPath(lib.root, project.folder), "utf8")).split("\n").filter(Boolean);
+    const entries = lines.flatMap((l) => [...parseJobJournal(`${l}\n`, project.id, key()).records.values()]);
+    expect(entries.filter((r) => r.status === "done").map((r) => r.id).sort()).toEqual(["job-0", "job-1"]);
+    // One finish per job, given the output that was kept.
+    expect(finishes.sort((x, y) => x.id.localeCompare(y.id))).toEqual([0, 1].map((n) => ({ id: `job-${n}`, text: last[n] })));
   });
 
   it("a crash between the claim and the submission: the next launch runs the job exactly once", async () => {
