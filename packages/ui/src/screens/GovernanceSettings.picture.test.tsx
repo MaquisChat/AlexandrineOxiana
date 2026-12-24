@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { WEB_PAGE_BASIS_LABEL } from "@ao/shared";
 import { ApiClientError } from "../api/client";
 import type { GovernanceApi, GovernanceFile, GovernanceSaved } from "../api/governance";
 import { makeApi } from "../test/msw-governance";
@@ -44,6 +45,9 @@ function stage(box: HTMLInputElement) {
   confirm(screen.getByRole("dialog", { name: title }), "Private review", "Test approver");
 }
 
+/** Whether the fields recorded on leaving them are off: one of a single text, one of a list (FR-956). */
+const entriesOff = () => [WEB_PAGE_BASIS_LABEL, "Platforms"].map((label) => screen.getByLabelText<HTMLInputElement>(label).disabled);
+
 describe("Governance approval for Instagram picture comments", () => {
   it("stages an isolated edit and sends the dedicated fields only on Save changes, then turns off with an ordinary save", async () => {
     const { box, putGovernance, raw, save } = await open();
@@ -70,6 +74,31 @@ describe("Governance approval for Instagram picture comments", () => {
     await screen.findByText("Saved.");
     expect(putGovernance.mock.calls[1]).toEqual(["p", base, saved(true).sha256, undefined]);
     expect(box.checked).toBe(false);
+  });
+
+  it("keeps the fields recorded on leaving them off from ticking the box until the staged approval is withdrawn", async () => {
+    const { box } = await open();
+    expect(entriesOff()).toEqual([false, false]);
+    fireEvent.click(box);
+    expect(entriesOff()).toEqual([true, true]);
+    confirm(screen.getByRole("dialog", { name: title }), "Private review", "Test approver");
+    expect(entriesOff()).toEqual([true, true]);
+    fireEvent.click(box);
+    expect(entriesOff()).toEqual([false, false]);
+  });
+
+  it("keeps the fields recorded on leaving them off while an ordinary save is under way", async () => {
+    const { putGovernance, raw, save } = await open();
+    let finish!: (answer: GovernanceSaved) => void;
+    putGovernance.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    fireEvent.change(raw, { target: { value: base + "# unrelated\n" } });
+    expect(entriesOff()).toEqual([false, false]);
+    fireEvent.click(save);
+    expect(putGovernance).toHaveBeenCalledTimes(1);
+    expect(entriesOff()).toEqual([true, true]);
+    await act(async () => finish(saved(false)));
+    await screen.findByText("Saved.");
+    expect(entriesOff()).toEqual([false, false]);
   });
 
   it("cancels at the dialog or by unticking, restoring the exact file without pooling the private reason", async () => {
