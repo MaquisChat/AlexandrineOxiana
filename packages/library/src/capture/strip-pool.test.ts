@@ -149,7 +149,7 @@ it("drops the backing strings of short active and queued slices before yielding"
   expect(sample.remaining).toBe(0);
 });
 
-it("copies an input of up to 1 Mi units, and sends a longer one from the caller's own string", () => {
+it("copies an input of up to 1 Mi units outside the V8 heap, and sends a longer one from the caller's own string", () => {
   // Collect outside Vitest, with both places taken so that every sample waits in the queue.
   const stub = `
     export const helpersStopped = () => false;
@@ -168,7 +168,7 @@ it("copies an input of up to 1 Mi units, and sends a longer one from the caller'
     const { StripPool } = await import(${JSON.stringify(new URL("./strip-pool.ts", import.meta.url).href)});
     const pool = new StripPool();
     const consumer = new HelperBudget();
-    const heap = () => { global.gc(); return process.memoryUsage().heapUsed; };
+    const memory = () => { global.gc(); const { heapUsed, arrayBuffers } = process.memoryUsage(); return { heapUsed, arrayBuffers }; };
     // All in one turn, before any answer.
     for (const page of ["a", "b"]) void pool.run(page, consumer);
     const limit = 1024 * 1024;
@@ -180,20 +180,24 @@ it("copies an input of up to 1 Mi units, and sends a longer one from the caller'
       () => void pool.run(whole[1], consumer),
       () => void pool.run("c".repeat(16 * limit).slice(1, limit + 1), consumer),
     ]) {
-      const before = heap();
+      const before = memory();
       const charged = helperUsage();
       submit();
-      samples.push({ grown: heap() - before, charge: helperUsage() - charged });
+      const after = memory();
+      samples.push({ grown: after.heapUsed - before.heapUsed, outside: after.arrayBuffers - before.arrayBuffers, charge: helperUsage() - charged });
     }
     console.log(JSON.stringify(samples));
   `], { encoding: "utf8" });
-  const [copied, own, slice] = JSON.parse(result) as { grown: number; charge: number }[];
-  expect.soft(copied!.grown).toBeGreaterThan(1.9 * MiB);
-  expect.soft(own!.grown).toBeLessThan(0.5 * MiB);
+  const [copied, own, slice] = JSON.parse(result) as { grown: number; outside: number; charge: number }[];
+  // The 16 MiB string behind the slice is gone. Only the copy stays, at one byte a unit where its text allows that.
+  for (const { grown } of [copied!, own!, slice!]) expect.soft(grown).toBeLessThan(0.5 * MiB);
+  expect.soft(copied!.outside).toBeGreaterThanOrEqual(2 * MiB);
+  expect.soft(copied!.outside).toBeLessThan(2.1 * MiB);
+  expect.soft(slice!.outside).toBeGreaterThanOrEqual(MiB);
+  expect.soft(slice!.outside).toBeLessThan(1.1 * MiB);
+  expect.soft(own!.outside).toBeLessThan(0.1 * MiB);
   expect.soft(own!.charge).toBe(4096 + 2 * MiB + 2);
-  // The 16 MiB string behind the slice is gone. Only the charged copy stays.
-  expect.soft(slice!.grown).toBeLessThan(slice!.charge + 0.5 * MiB);
-  for (const { charge } of [copied!, slice!]) expect.soft(charge).toBe(4096 + 2 * MiB + 32 * 128);
+  for (const { charge } of [copied!, slice!]) expect.soft(charge).toBe(4096 + 2 * MiB);
 });
 
 it("lets go of an input when it is refused, and otherwise once its process has exited", () => {
@@ -366,7 +370,7 @@ it("frees a settled reply before the helper exits, and the input once it has", (
   ]);
 });
 
-it("reserves bounded scratch and temporary string storage while copying queued input", async () => {
+it("reserves bounded scratch while reading queued input", async () => {
   const calls = [run(""), run("x")];
   const allocate = Buffer.allocUnsafe;
   const observed: { size: number; charge: number }[] = [];
@@ -386,7 +390,7 @@ it("reserves bounded scratch and temporary string storage while copying queued i
     await tick();
   }
   await Promise.all(calls);
-  expect(observed).toEqual([{ size: 65536, charge: queued + 65536 + 200_000 }]);
+  expect(observed).toEqual([{ size: 65536, charge: queued + 65536 }]);
 });
 
 it("preserves split pairs and distinguishes lone surrogates in the wire body and timeout key", async () => {
@@ -463,7 +467,7 @@ it("allows a wide direct import above both 5 Mi units and 10 MiB wire bytes", as
 
 /** What one place reserves: pipe scratch, one slice and the largest wire buffer. */
 const PLACE = MiB + 2 * STRIP_SLICE_LIMIT + STRIP_OUTPUT_LIMIT;
-const SMALL = 4096 + 2 + 128; // The charge of a one-unit page in the queue.
+const SMALL = 4096 + 2; // The charge of a one-unit page in the queue.
 
 it.each([0, 128 * MiB])("starts a page at once however little V8 heap is free: %i bytes, with other work's charge held", async (available) => {
   // The page costs that heap a few MiB at most. Heap that comes free again wakes no waiter, so none may wait for it.
@@ -553,20 +557,20 @@ it("refuses a waiting page once nothing is left that could give memory back, and
 });
 
 it("lets a waiting page leave the queue when its capture ends, and leaves a running one alone", async () => {
-  const stops = Array.from({ length: 4 }, () => new AbortController());
+  const stops = Array.from({ length: 5 }, () => new AbortController());
   const calls = stops.map(({ signal }, i) => run(String(i), signal));
   const reason = new Error("stopped");
   const held = helperUsage();
-  stops[2]!.abort(reason);
-  await expect(calls[2]).rejects.toBe(reason);
-  expect(pool.stats()).toMatchObject({ active: 2, queued: 1 });
+  stops[3]!.abort(reason); // Neither the first nor the last of those waiting.
+  await expect(calls[3]).rejects.toBe(reason);
+  expect(pool.stats()).toMatchObject({ active: 2, queued: 2 });
   expect(helperUsage()).toBe(held - SMALL);
-  await expect(run("late", stops[2]!.signal)).rejects.toBe(reason);
+  await expect(run("late", stops[3]!.signal)).rejects.toBe(reason);
   expect(helperUsage()).toBe(held - SMALL);
   stops[0]!.abort(reason);
   expect(children[0]!.kill).not.toHaveBeenCalled();
-  for (const i of [0, 1, 3]) {
-    const child = children[Math.min(i, 2)]!;
+  for (const [n, i] of [0, 1, 2, 4].entries()) {
+    const child = children[n]!;
     expect(Buffer.concat([...child.body.chunks()]).toString()).toBe(String(i));
     expect(getEventListeners(stops[i]!.signal, "abort")).toHaveLength(0);
     child.answer(String(i));
@@ -574,7 +578,7 @@ it("lets a waiting page leave the queue when its capture ends, and leaves a runn
     await expect(calls[i]).resolves.toMatchObject({ body: String(i) });
     await tick();
   }
-  expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 3 });
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 4 });
 });
 
 it("goes on with the next page when the one that waits for memory leaves", async () => {

@@ -430,7 +430,7 @@ describe("a page also downloaded", () => {
     const other = new HelperBudget();
     onTestFinished(() => other.release());
     const place = 50 * 1024 * 1024;
-    const input = 4096 + 2 * HTML.length + 128;
+    const input = 4096 + 2 * HTML.length;
     for (let rest = 384 * 1024 * 1024 - helperUsage() - place - input + 1; rest > 0; rest -= 16 * 1024 * 1024) other.grow(Math.min(rest, 16 * 1024 * 1024));
     let ended = false;
     const second = save("pasted", p.id).finally(() => { ended = true; });

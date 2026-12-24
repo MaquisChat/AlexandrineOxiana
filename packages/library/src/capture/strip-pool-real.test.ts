@@ -158,6 +158,24 @@ it.each([160, 100, 60])("keeps a small page on an idle service whose heap has %i
   `)).toEqual({ answer: expected("small").body, tight: true, held: true });
 });
 
+it("keeps ten pages of 1 Mi wide units at once on a service whose heap has 60 MiB left", () => {
+  // Their copies, one a page until its process has exited, would fill that heap and end the service.
+  expect(inService(`
+    await import(${JSON.stringify(new URL("../index.ts", import.meta.url).href)});
+    const pages = Array.from({ length: 10 }, (_, i) => JSON.parse(JSON.stringify("<p>" + "漢".repeat(MiB - 8) + i + "</p>")));
+    const kept = [];
+    const free = () => getHeapStatistics().total_available_size;
+    global.gc();
+    global.gc();
+    // From one reading after collection, so that live data fills the heap and not garbage that V8 can still free.
+    for (let left = Math.floor(free() / MiB) - 60; left > 0; left--) kept.push(new Array(MiB / 8).fill(left + 0.5));
+    const before = free();
+    const answers = await Promise.all(pages.map(clean));
+    const whole = answers.map((html, i) => html.endsWith("漢" + i + "</p></body></html>") && html.length > MiB);
+    console.log(JSON.stringify({ whole, full: before < 64 * MiB, held: kept.length > 100 }));
+  `)).toEqual({ whole: Array(10).fill(true), full: true, held: true });
+});
+
 it("ends a page that waits for memory when the service stops helper work", () => {
   expect(inService(`
     const other = new HelperBudget();

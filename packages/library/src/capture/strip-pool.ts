@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { compact, HelperBudget, helperUsage, onHelperRelease } from "../citation/sandbox-input.js";
+import { HelperBudget, helperUsage, onHelperRelease } from "../citation/sandbox-input.js";
 import {
   type Body, type BoundedStripFrame, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, stripInputBody,
 } from "../helper-frames.mjs";
@@ -16,18 +16,17 @@ const ENTRY_BYTES = 4096;
 const CHUNK = 64 * 1024;
 // An input of up to 1 Mi units is copied, so that a small part of a large string never keeps the whole of it alive
 // uncharged (R1145). JavaScript cannot tell such a part from a string of its own, so length alone decides. A longer
-// input is read from the caller's own string, as the service's heap has no room for another copy of each of ten large
-// pages. No capture hands over a part: its page is a whole string of its own from JSON.parse (the request's body, or
+// input is read from the caller's own string. The copy is a buffer, as the service's heap may have no room for another
+// copy of each of ten pages. No capture hands over a part: its page is a whole string of its own from JSON.parse (the request's body, or
 // the browser's answer), which the capture holds until the pool has settled.
 const COPY_UNITS = 1024 * 1024;
-const CHUNK_OVERHEAD = 128; // String header, concatenation node and alignment.
 // FR-928 trial allowances for one active place, in bytes. V8 strings and wire
 // bodies take at most two bytes a unit. No citation-specific limits or browser cap.
 const PIPE_SCRATCH = 1024 * 1024; // Pipe chunks and input encoding.
 // One maximum slice of a bounded reply. A place needs no more of the V8 heap than this: the wire buffer is external,
 // and Node keeps a decoded string longer than about 1 MB outside the heap too (strip-pool-real.test.ts checks).
-// With at most 4 MiB for the copy of an input, that is too little to refuse a page for, or to make it wait, when the
-// heap is short: pages count against the shared allowance alone.
+// That is too little to refuse a page for, or to make it wait, when the heap is short: pages count against the shared
+// allowance alone.
 const SLICE_SCRATCH = 2 * STRIP_SLICE_LIMIT;
 const BOUNDED_REPLY = STRIP_OUTPUT_LIMIT; // Above the threshold only the wire buffer is held.
 const DECODED_REPLY = 2 * (2 * STRIP_STRING_LIMIT); // Otherwise the wire buffer and its string briefly coexist.
@@ -52,23 +51,34 @@ interface Job {
 }
 
 // Charge the input at two bytes a unit until its process has exited, whether or not it is copied: the pool may outlive
-// the caller's use of it. Hash its UTF-16 units through one small buffer. The body only encodes them as the helper
-// pulls bytes.
+// the caller's use of it. Hash its UTF-16 units through one small buffer. The body only encodes them, or hands out the
+// copy, as the helper pulls bytes.
 function snapshot(html: string, budget: HelperBudget) {
   const bytes = 2 * html.length;
-  const copied = html.length <= COPY_UNITS;
-  const overhead = copied ? Math.ceil(bytes / CHUNK) * CHUNK_OVERHEAD : 0;
-  const flattening = copied ? bytes : 0; // The copy's own.
-  const scratch = Math.min(CHUNK, bytes) + flattening;
-  budget.charge(ENTRY_BYTES + bytes + overhead + scratch);
-  const buffer = Buffer.allocUnsafe(Math.min(CHUNK, bytes));
+  const scratch = Math.min(CHUNK, bytes);
+  budget.charge(ENTRY_BYTES + bytes + scratch);
+  const buffer = Buffer.allocUnsafe(scratch);
   const hash = createHash("sha256");
   for (let i = 0; i < html.length; i += CHUNK / 2) {
     hash.update(buffer.subarray(0, buffer.write(html.slice(i, i + CHUNK / 2), "utf16le")));
   }
-  const body = stripInputBody(copied ? compact(html, buffer) : html);
+  const input = stripInputBody(html);
+  const body = html.length > COPY_UNITS ? input : copy(html, input);
   budget.shrink(scratch);
   return { body, hash: hash.digest("hex") };
+}
+
+/** The bytes of `text` in one buffer of their own, outside the V8 heap. */
+function copy(text: string, { encoding, length }: Body): Body {
+  const bytes = Buffer.allocUnsafeSlow(length);
+  bytes.write(text, encoding === "u16" ? "utf16le" : "latin1");
+  return {
+    encoding,
+    length,
+    *chunks() {
+      for (let i = 0; i < length; i += CHUNK) yield bytes.subarray(i, i + CHUNK);
+    },
+  };
 }
 
 /**
