@@ -6181,4 +6181,6 @@ Next ruling R1162. Next list number FR-985.
 
 **Limits.** One Linux machine, synthetic pages, no Mac or Windows result.
 
+**Update, 18:29 UTC: page text's move did not make it worse.** 28 runs, the two commits in turn, one at a time. Hardest mix: `c2e27026` lost captures in 4 of 8 runs (6 captures), `af85a1f8` in 2 of 8 (3). Two cores: 5 of 6 runs each (8 and 9 captures). Next, also on a disposable copy: `57743466`, before the cleaner had its own process, and `af85a1f8` with 20 seconds for cleaning.
+
 Next ruling R1163. Next list number FR-986.
