@@ -6181,6 +6181,10 @@ Next ruling R1162. Next list number FR-985.
 
 **Limits.** One Linux machine, synthetic pages, no Mac or Windows result.
 
-**Update, 18:29 UTC: page text's move did not make it worse.** 28 runs, the two commits in turn, one at a time. Hardest mix: `c2e27026` lost captures in 4 of 8 runs (6 captures), `af85a1f8` in 2 of 8 (3). Two cores: 5 of 6 runs each (8 and 9 captures). Next, also on a disposable copy: `57743466`, before the cleaner had its own process, and `af85a1f8` with 20 seconds for cleaning.
+**Update, 18:29 UTC: page text's move did not make it worse.** 28 runs, the two commits in turn, one at a time. Hardest mix: `c2e27026` lost captures in 4 of 8 runs (6 captures), `af85a1f8` in 2 of 8 (3). Two cores: 5 of 6 runs each (8 and 9 captures).
+
+**Update, 19:19 UTC: it is older than both moves, and 20 seconds stopped it.** 28 more runs, again in turn. `57743466`, with the cleaner still in threads, lost captures in 2 of 8 runs of the hardest mix (2) and 4 of 6 on two cores (6). `af85a1f8` with 20 seconds for cleaning, on a disposable copy, lost none in 14 runs. In 6 of those a page took more than 10 seconds, 11.96 at most. No citation was late. The small differences between the versions prove nothing at these numbers. All runs: `briefs/fr928-cleaner-timeout-runs.txt`.
+
+**For the owner: FR-985.** Recommended: give cleaning 20 seconds. A page made to be slow could then hold one of the two cleaning places twice as long. Not built without an answer.
 
 Next ruling R1163. Next list number FR-986.
