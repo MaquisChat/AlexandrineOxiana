@@ -1102,3 +1102,5 @@ R1160 (2026-12-24 UTC) — Page text passed full local verification at `6b879e28
 R1161 (2026-12-24 UTC) — "Started" and "finished" audit entries for reference files and whole projects, without new words. Reviewed, repaired and pushed on `wip/fr966-other-exports` at `af85a1f8`. Full local verification and GitHub #630 passed. [R1161](LEDGER.md#r1161--started-and-finished-for-reference-files-and-whole-projects-reviewed-and-pushed-24-december-2026-utc)
 
 R1162 (2026-12-24 UTC) — All three helpers measured under full load. 8 Mi of page text is not safe, so the limit stays at 3,145,728 units. The cleaner's 10-second limit can cost a capture under the heaviest load, as it could before FR-928's moves. 20 seconds stopped it in a trial, and waits for the owner (FR-985). [R1162](LEDGER.md#r1162--three-helpers-under-full-load-keep-the-3-mi-text-limit-24-december-2026-utc)
+
+R1163 (2026-12-24 UTC) — The owner approves the four export sentences as written, the repair of FR-980 and 20 seconds for cleaning a page (FR-985). [R1163](LEDGER.md#r1163--the-owner-approves-the-export-sentences-and-the-repairs-of-fr-980-and-fr-985-24-december-2026-utc)

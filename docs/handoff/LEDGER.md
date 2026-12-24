@@ -6188,3 +6188,15 @@ Next ruling R1162. Next list number FR-985.
 **For the owner: FR-985.** Recommended: give cleaning 20 seconds. A page made to be slow could then hold one of the two cleaning places twice as long. Not built without an answer.
 
 Next ruling R1163. Next list number FR-986.
+
+## R1163 — The owner approves the export sentences and the repairs of FR-980 and FR-985 (24 December 2026 UTC)
+
+**Asked** with recommendations first, each as A or B. **Answered** "Approve all three", about 1:25 p.m. Central.
+
+1. **The four sentences of R1159, as written.** Task C of `briefs/fr966-other-exports.md` may be built: success with the sentence in `notes` when only "finished" fails, and a plain line on the audit screen for each "started" entry.
+2. **FR-980:** repair the reason, "killed" instead of "crashed".
+3. **FR-985:** cleaning a page gets 20 seconds instead of 10. No other limit changes.
+
+Each is built on its own branch from `af85a1f8`, tests first, with two independent reviews and full verification: `wip/fr966-export-words`, `wip/fr980-killed-reason`, `wip/fr985-cleaner-time`.
+
+Next ruling R1164. Next list number FR-986.
