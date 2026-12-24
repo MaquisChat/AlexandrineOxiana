@@ -126,6 +126,8 @@ describe("stripHtmlSnapshot", () => {
     // Large but within the pre-scan limits (deeper or bigger pages are refused, below).
     await stripHtmlSnapshot("<p>x <b>y</b></p>".repeat(90_000));
     clearInterval(timer);
+    // The test's own guard that the strip stays fast (linear) on such input, not the product's limit. A page's time is
+    // HTML_STRIP_TIMEOUT_MS: 20 s since FR-985, and 10 s before. This bound did not change with it.
     expect(Date.now() - t0).toBeLessThan(15_000);
     expect(ticks).toBeGreaterThan(0); // the main thread kept running meanwhile
   });
