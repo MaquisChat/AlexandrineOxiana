@@ -610,6 +610,25 @@ describe("FR-973: keys that change while an import runs", () => {
     expect(findDuplicate(key, stored)).toMatchObject({ sourceId: first, reason: "fuzzy" });
   });
 
+  it("a source added with other white space in its ISBN is matched by it, not a later one whose ISBN is stale", async () => {
+    const p = await project();
+    const clean = "9780306406157";
+    const dedupe = new BatchDedupe(
+      handle,
+      { id: p.id, encrypted: false, has: (s) => repo.listSourceIds(p.id).includes(s), ids: () => repo.listSourceIds(p.id), read: (s) => repo.getSourceRecordWithAssets(p.id, s) },
+      (wait) => wait,
+    );
+    const key = { sha256s: [], isbns: [clean], title: "Harbour record number 1", firstCreatorFamily: "Souza", year: "2019" };
+    await dedupe.candidates(key); // the titles are read
+    const right = await add(p, 1, { ...person, identifiers: { isbn: ["978\u00a00\u00a0306\u00a040615\u00a07"] } });
+    const stale = await add(p, 1, { ...person, identifiers: { isbn: [clean] } });
+    for (const { source: s } of [right, stale]) dedupe.add(await repo.getSourceRecordWithAssets(p.id, s.id));
+    await repo.updateSource(p.id, stale.source.id, { identifiers: { isbn: ["9781861972712"] } });
+    dedupe.addPending("pending:1", key); // another queued item, which a check before storing leaves out
+    const stored = (await dedupe.candidates(key)).filter((e) => e.sourceId !== "pending:1");
+    expect(findDuplicate(key, stored)).toMatchObject({ sourceId: right.source.id, reason: "same-isbn" });
+  });
+
   it("a source the batch created whose record cannot be read keeps its keys: the same item is not brought in again", async () => {
     const p = await project();
     const unreadable = () => {

@@ -290,7 +290,7 @@ export class BatchDedupe {
       ...(family ? { firstCreatorFamily: family } : {}),
       ...(s.issued ? { year: s.issued.slice(0, 4) } : {}),
       ...(s.identifiers.doi ? { doi: s.identifiers.doi } : {}),
-      ...(s.identifiers.isbn?.length ? { isbns: s.identifiers.isbn } : {}),
+      ...(s.identifiers.isbn?.length ? { isbns: s.identifiers.isbn.map(normalizeIsbn13).filter((v) => v !== undefined) } : {}),
     };
     if (this.buckets) this.put(e);
     else this.early.push(e);
