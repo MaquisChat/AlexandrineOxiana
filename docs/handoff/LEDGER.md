@@ -6149,7 +6149,7 @@ Next ruling R1161. Next list number FR-984.
 
 ## R1161 — "Started" and "finished" for reference files and whole projects, reviewed and pushed (24 December 2026 UTC)
 
-**Pushed** on `wip/fr966-other-exports` at `af85a1f8`, from `6b879e28`. GitHub [#630](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51588015024). Full local verification was started after the push. Plan: `briefs/fr966-other-exports.md`, tasks A and B.
+**Pushed** on `wip/fr966-other-exports` at `af85a1f8`, from `6b879e28`. GitHub [#630](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51588015024). **Full local verification passed, 14:01 UTC**, alone and offline at the same commit: typecheck, 17,255 unit tests (89 skipped), style checks, all 144 Chromium tests that ran, 9 extension tests, build and relocated smoke. The only failures were the known ones for tools this machine lacks: 123 WebKit tests, one Python test and six Python set-ups. Plan: `briefs/fr966-other-exports.md`, tasks A and B.
 
 **What changed.**
 - A reference file has `export.refman-started` before it can appear and `export.refman` after it, with one random `saveId`, in one write turn. If "started" cannot be written, nothing is written and an earlier file is untouched.
