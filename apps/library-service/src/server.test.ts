@@ -576,6 +576,37 @@ describe("governance, audit, citations", () => {
     expect(await readFile(join(tmp, "refs.ris"), "utf8")).toContain("TY  - ");
   });
 
+  it("FR-966: POST /export/refman with an outputPath, when only the finished entry fails, answers as exported with the one sentence in its notes", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const sid = (await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [await fixturePdf()] } })).json.items[0].sourceId;
+    const outputPath = join(tmp, "refs.ris");
+    const body = { projectId: pid, sourceIds: [sid], format: "ris", outputPath };
+    const SENTENCE = "The references were exported, but the audit log shows only that the export was started.";
+    const finished = await call({ method: "POST", url: "/export/refman", body });
+    expect(finished.status, finished.body).toBe(200);
+    expect(finished.json).toMatchObject({ exported: 1, excluded: [], path: outputPath });
+    expect(finished.json.notes).not.toContain(SENTENCE);
+    const text = await readFile(outputPath, "utf8");
+    expect(text).toContain("TY  - ");
+
+    const { repo } = svc.state.requireSession();
+    const core = repo["core"];
+    const append = core.auditNow.bind(core);
+    const refused = vi.spyOn(core, "auditNow").mockImplementation(async (st, input) => {
+      if (input.action === "export.refman") throw new Error(`the disk said no: ${tmp}`);
+      return append(st, input);
+    });
+    const r = await call({ method: "POST", url: "/export/refman", body });
+    refused.mockRestore();
+    // The answer of a finished export, with the one sentence after its other notes; nothing of the error or its path.
+    expect([r.status, r.json]).toEqual([200, { ...finished.json, notes: [...finished.json.notes, SENTENCE] }]);
+    expect(await readFile(outputPath, "utf8")).toBe(text);
+    expect(text).not.toContain("audit log");
+    const exports = (await repo.readAudit(pid)).events.filter((e) => e.action.startsWith("export.")).map((e) => e.action);
+    expect(exports.reverse()).toEqual(["export.refman-started", "export.refman", "export.refman-started"]); // oldest first
+  });
+
   it("R390 (c): POST /bibliography refuses a dest inside the library (400, the sentence) and makes no folder; one outside works", async () => {
     const libPath = await openNewLibrary();
     const pid = await newProject();

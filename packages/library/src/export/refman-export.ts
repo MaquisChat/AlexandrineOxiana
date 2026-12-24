@@ -43,6 +43,8 @@
  * title, a tag or a source's id. The text handed out without a file (`exportRefman`) has that one entry. A file has
  * `export.refman-started` too, just before it can appear or replace an earlier one, joined to `export.refman` by a random
  * `saveId`, both in the write turn that writes it. "Started" alone means that the file may or may not have been written.
+ * When only `export.refman` cannot be written, the file is whole and stays, and the export succeeds: the last of its
+ * notes says so (REFMAN_UNFINISHED_NOTE). The file itself never holds that note.
  *
  * `writeRefmanExport` writes the file atomically (0600) to the path the user chose — never inside the open library's
  * own folder (R379, FR-A14: by real path, links followed, a path not there yet by its nearest existing parent; an
@@ -94,6 +96,8 @@ export const PARTICIPANT_NO_LIST_NOTE = "This source involves a participant, and
  * code, but no name is recorded to replace, so it fails closed for that reason (not "no participant code").
  */
 export const PARTICIPANT_NO_NAMES_NOTE = "This source involves a participant, and no participant's name is recorded in this project yet, so it cannot be exported.";
+/** FR-966 (the owner's words, word for word): the file is written, and only its "finished" audit entry could not be. */
+export const REFMAN_UNFINISHED_NOTE = "The references were exported, but the audit log shows only that the export was started.";
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const EXPORT_NOTES = {
@@ -577,8 +581,8 @@ async function checkDestination(repo: Repo, outputPath: string): Promise<void> {
 /**
  * The export, its text written atomically (0600) to `outputPath` between its two audit entries (FR-966). Nothing is
  * written when the export or the destination is refused (the destination is checked first, so a refused one is not even
- * evaluated) or when the "started" entry cannot be. When only the "finished" entry fails, the file stays and the error
- * is thrown.
+ * evaluated) or when the "started" entry cannot be. When only the "finished" entry fails, the file stays and the export
+ * succeeds, with REFMAN_UNFINISHED_NOTE as the last of its `notes`; nothing of the error or of the place is in them.
  */
 export async function writeRefmanExport(
   repo: Repo,
@@ -596,6 +600,5 @@ export async function writeRefmanExport(
     await checkDestination(repo, outputPath);
     await writeFileAtomic(outputPath, r.text, { mode: 0o600 });
   });
-  if (!saved.finished) throw saved.error;
-  return r;
+  return saved.finished ? r : { ...r, notes: [...r.notes, REFMAN_UNFINISHED_NOTE] };
 }

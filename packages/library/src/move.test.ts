@@ -2125,7 +2125,7 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
       if (input.action === "export.refman") throw new Error("the disk said no");
       return append(st, input);
     });
-    await expect(writeRefmanExport(f.repo, f.a.id, [], "ris", join(tmp, "refs.ris"))).rejects.toThrow("the disk said no");
+    expect((await writeRefmanExport(f.repo, f.a.id, [], "ris", join(tmp, "refs.ris"))).notes).toHaveLength(1);
     failed.mockRestore();
     const dest = join(tmp, "Dest");
     moveSeams.crashAfter = "close-source";

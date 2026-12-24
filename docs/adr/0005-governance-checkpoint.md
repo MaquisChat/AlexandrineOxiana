@@ -123,7 +123,7 @@ The library holds material governed by IRB, GDPR, HIPAA and funder rules. Every 
   - `export.refman-started` and `export.refman` hold the format, the number exported, the number left out, whether tags were asked for and the shared `saveId`; never a path, a name, a title, a tag or a source's id.
   - The destination is checked again just before and just after "started". If "started" cannot be written, nothing is written and an earlier file at that place is untouched.
   - "Started" without a matching `export.refman` means that the file may or may not have been written. An earlier file may be there either way, because this export replaces one.
-  - When only `export.refman` cannot be written, the file stays and the caller gets the error.
+  - When only `export.refman` cannot be written, the file stays and the export succeeds, and the last of its `notes` says that the audit log shows only that the export was started. That sentence is never written into the file.
   - Text handed out without a file has `export.refman` alone, without a `saveId`, as do entries from before this change. Neither is an unfinished export.
 - A whole project exported in open formats has two entries as well, but its files take long to copy, so they are not in one write turn.
   - `export.project-started` (the number exported, the number withheld, a random `saveId`) is written before the `.partial` folder is made. Readable copies of the originals are in that folder until the export ends, so a crash at any moment of the copying is on record. If it cannot be written, nothing is copied.

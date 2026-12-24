@@ -304,7 +304,7 @@ export type {
 export { SECRET_NAMES, SECRET_SERVICE, SECRET_STORE_UNAVAILABLE, SecretStoreUnavailableError, deleteSecret, getSecret, setSecret } from "./secrets.js";
 export { SECRETS_ENV, secretsBackendFromEnv, useSecretsFromEnv } from "./secrets.js"; // test-only switch (Task Z11, R289)
 export type { SecretName } from "./secrets.js";
-export { DEIDENTIFIED_NOTE, REFMAN_FORMATS, exportRefman, writeRefmanExport } from "./export/refman-export.js";
+export { DEIDENTIFIED_NOTE, REFMAN_FORMATS, REFMAN_UNFINISHED_NOTE, exportRefman, writeRefmanExport } from "./export/refman-export.js";
 export type { RefmanExportOptions, RefmanExportResult, RefmanFormat } from "./export/refman-export.js";
 export { BIBLIOGRAPHY_UNFINISHED_NOTE, WITHHELD_NOTE, citeSources, exportBibliography } from "./export/bibliography.js";
 export type { BibliographyResult, BibliographySelection, CiteOptions, CiteRef } from "./export/bibliography.js";

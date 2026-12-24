@@ -674,7 +674,7 @@ describe("import, export, secrets and maintenance", () => {
     expect(existsSync(join(tmp, "denied.json"))).toBe(false);
   }, 120_000);
 
-  it("FR-966: an export has a started and a finished entry; when only the finished one fails, the file stays and the command still fails", async () => {
+  it("FR-966: an export has a started and a finished entry; when only the finished one fails, the file stays and the command succeeds, with the one sentence among its notes", async () => {
     await projectWith("RefsLog", GOV_NO_LOOKUPS);
     const exportsOf = async () => {
       const dir = join(lib, "Projects", "RefsLog", "audit");
@@ -699,14 +699,20 @@ fs.writeSync = (fd, data, ...rest) => {
 syncBuiltinESMExports();
 `,
     );
+    const SENTENCE = "The references were exported, but the audit log shows only that the export was started.";
     const out = join(tmp, "unfinished.ris");
-    const failed = await run(["export", "--project", "RefsLog", "--format", "ris", "--output", out], { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
-    expect(failed.code).toBe(1);
-    expect(failed.stdout).toBe("");
-    expect(failed.stderr).toContain("EIO");
-    expect(failed.stderr).not.toContain(tmp);
-    expect(existsSync(out)).toBe(true);
+    const unfinished = (args: string[]) => run([...args, "export", "--project", "RefsLog", "--format", "ris", "--output", out], { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
+    const said = await unfinished([]);
+    expect([said.code, said.stdout]).toEqual([0, `Exported 0 source(s) as ris to unfinished.ris.\n  ${SENTENCE}\n`]);
+    expect(said.stderr).toBe(good.stderr);
+    expect(await readFile(out)).toEqual(await readFile(join(tmp, "logged.ris")));
     expect(await exportsOf()).toEqual(["export.refman-started", "export.refman", "export.refman-started"]);
+
+    const asJson = await unfinished(["--json"]);
+    expect(asJson.code, asJson.stderr).toBe(0);
+    expect(json(asJson)).toEqual({ project: "RefsLog", format: "ris", file: "unfinished.ris", exported: 0, excluded: 0, notes: [SENTENCE] });
+    expect(await readFile(out)).toEqual(await readFile(join(tmp, "logged.ris")));
+    expect(await exportsOf()).toEqual(["export.refman-started", "export.refman", "export.refman-started", "export.refman-started"]);
     expect((await run(["verify-audit", "--project", "RefsLog"])).code).toBe(0);
   }, 120_000);
 

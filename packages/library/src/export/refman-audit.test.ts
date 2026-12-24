@@ -1,7 +1,8 @@
 /**
  * FR-966. A reference file written for the user has a "started" audit entry before it can appear or replace anything and
  * a "finished" entry (`export.refman`) after it, both with one random id. "Started" is never taken back, and nothing is
- * added or guessed at the next opening. The text handed out without a file keeps its one entry, with no id.
+ * added or guessed at the next opening. When only the "finished" entry fails, the file stays, the export succeeds and the
+ * last of its notes says so. The text handed out without a file keeps its one entry, with no id.
  */
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -13,7 +14,7 @@ import * as atomic from "../fs/atomic.js";
 import { markOffline } from "../library.js";
 import { LibraryClosedError, ReadOnlyLibraryError } from "../repo/errors.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
-import { EXPORT_FILE_IS_FOLDER, EXPORT_FILE_IS_LINK, exportRefman, writeRefmanExport } from "./refman-export.js";
+import { DEIDENTIFIED_NOTE, EXPORT_FILE_IS_FOLDER, EXPORT_FILE_IS_LINK, REFMAN_UNFINISHED_NOTE, exportRefman, writeRefmanExport } from "./refman-export.js";
 import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, type Kit } from "./test-kit.js";
 
 const STARTED = "export.refman-started";
@@ -22,6 +23,8 @@ const NAME = "Zanzibar Orchard";
 const TITLE = "Harbour ledgers of Lamu";
 const FILE = "Quiet Lagoon.ris";
 const KEYS = ["excluded", "exported", "format", "includeTags", "saveId"];
+/** The export's own note of a source it left out, which comes before the one about the audit log. */
+const LEFT_OUT = "1 source was left out because this project allows only de-identified exports and it holds identifiable data.";
 const publishFile = atomic.writeFileAtomic;
 
 let kit: Kit;
@@ -175,6 +178,15 @@ describe("FR-966: a completed reference export", () => {
     expect(all.map((e) => e.action)).toEqual([FINISHED]);
     expect(all[0]!.details).toEqual({ format: "bibtex", exported: 1, excluded: 0, includeTags: false });
   });
+
+  it("the text handed out without a file gets no sentence about the log: a failure of its one entry is the error, as ever", async () => {
+    const { p, ids } = await projectWith();
+    expect((await exportRefman(kit.repo, p.id, ids, "bibtex")).notes).toEqual([]);
+    seams.failAuditAppendFor = p.id;
+    await expect(exportRefman(kit.repo, p.id, ids, "bibtex")).rejects.toThrow("simulated audit append failure");
+    seams.failAuditAppendFor = undefined;
+    expect(await actions(p)).toEqual([FINISHED]);
+  });
 });
 
 describe.each(FOLDERS)("FR-966: a failure of a reference export in $folder", ({ folder }) => {
@@ -216,23 +228,47 @@ describe.each(FOLDERS)("FR-966: a failure of a reference export in $folder", ({ 
     await unchangedByReopening(p);
   });
 
-  it("of the finished entry is still an error, with the whole file there and the started entry alone", async () => {
-    const { p, ids } = await projectWith();
+  it("of the finished entry leaves a successful export that says so last in its notes and never in the file; a retry has both entries and no such note", async () => {
+    const p = await makeProject(kit, DEID_GOV, false, NAME);
+    const kept = await addSource(kit, p, { title: TITLE });
+    const held = await addSource(kit, p, { title: "Withheld title", identifiable: true });
     const out = join(dirOf(folder), FILE);
-    const failure = new Error("the log said no");
-    const spy = onEntry(FINISHED, async () => {
-      throw failure;
+    const run = () => save(p, [kept.source.id, held.source.id], out);
+    const spy = onPublish(out, async (write) => {
+      await write();
+      seams.failAuditAppendFor = p.id;
     });
-    await expect(save(p, ids, out)).rejects.toBe(failure);
+    const r = await run();
+    seams.failAuditAppendFor = undefined;
     spy.mockRestore();
+    expect(REFMAN_UNFINISHED_NOTE).toBe("The references were exported, but the audit log shows only that the export was started.");
+    expect(r.notes).toEqual([LEFT_OUT, REFMAN_UNFINISHED_NOTE]);
+    expect(r).toMatchObject({ exported: 1, excluded: [{ sourceId: held.source.id, reason: DEIDENTIFIED_NOTE }] });
     expect(await filesIn(dirOf(folder))).toEqual([FILE]);
     const text = await readFile(out, "utf8");
+    expect(text).toBe(r.text);
     expect(text).toContain(TITLE);
     expect(text).not.toContain("audit log");
     expect(await actions(p)).toEqual([STARTED]);
     await unchangedByReopening(p);
-    expect((await save(p, ids, out)).text).toBe(text);
+
+    const again = await run();
+    expect(again).toEqual({ ...r, notes: [LEFT_OUT] });
+    expect(await readFile(out, "utf8")).toBe(text);
     expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
+  });
+
+  it("of the finished entry is told in the one sentence alone: nothing of the error or of the place reaches the notes", async () => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf(folder), FILE);
+    const spy = onEntry(FINISHED, async () => {
+      throw Object.assign(new Error(`the log said no: ${out}`), { code: "EIO", path: out });
+    });
+    const r = await save(p, ids, out);
+    spy.mockRestore();
+    expect(r.notes).toEqual(["The references were exported, but the audit log shows only that the export was started."]);
+    expect(await readFile(out, "utf8")).toBe(r.text);
+    expect(await actions(p)).toEqual([STARTED]);
   });
 });
 
