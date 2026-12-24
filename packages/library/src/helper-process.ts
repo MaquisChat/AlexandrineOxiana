@@ -12,8 +12,8 @@ import {
   type Kind,
 } from "./helper-frames.mjs";
 import {
-  CITATION_SANDBOX, HTML_CLEANER, ResourceMissingError, citeprocRequireFrom, helperFile,
-  helperHostUrl, helperReadRoots, htmlStripWorkerUrl, jobLauncherPath, resourceRoots, sandboxWorkerUrl,
+  CITATION_SANDBOX, HTML_CLEANER, PAGE_TEXT_READER, ResourceMissingError, citeprocRequireFrom, helperFile,
+  helperHostUrl, helperReadRoots, htmlStripWorkerUrl, jobLauncherPath, pageTextWorkerUrl, resourceRoots, sandboxWorkerUrl,
 } from "./resources.js";
 
 /**
@@ -53,12 +53,28 @@ const localeKeys = [
   ...(process.platform === "win32" ? ["SYSTEMROOT", "WINDIR"] : []),
 ];
 
+const parts = {
+  cite: { label: CITATION_SANDBOX, workerUrl: sandboxWorkerUrl },
+  strip: { label: HTML_CLEANER, workerUrl: htmlStripWorkerUrl },
+  page: { label: PAGE_TEXT_READER, workerUrl: pageTextWorkerUrl },
+};
+
+/** The answers a page helper may give to each request. Those with text are the three named for its method. */
+const pageAnswers: Record<PageRequest, readonly string[]> = {
+  start: ["loaded"],
+  post: ["ready"],
+  article: ["readability", "whole-page", "null-whole", "failed"],
+  whole: ["whole-page", "null-whole", "failed"],
+  social: ["social-post", "null-social", "failed"],
+};
+const pageTexts = ["readability", "whole-page", "social-post"];
+
 function helperCommand(heapMb: number, kind: Kind) {
-  if (kind !== "cite" && kind !== "strip") throw new HelperError();
+  if (!Object.hasOwn(parts, kind)) throw new HelperError();
   if (!Number.isFinite(heapMb) || heapMb < 16 || heapMb > Number.MAX_SAFE_INTEGER) throw new HelperError();
-  const label = kind === "strip" ? HTML_CLEANER : CITATION_SANDBOX;
+  const { label, workerUrl } = parts[kind];
   const host = helperFile(fileURLToPath(helperHostUrl(kind)), label);
-  const worker = helperFile(fileURLToPath(kind === "strip" ? htmlStripWorkerUrl() : sandboxWorkerUrl()), label);
+  const worker = helperFile(fileURLToPath(workerUrl()), label);
   const anchor = kind === "cite" ? [citeprocRequireFrom()] : [];
   const roots = helperReadRoots(kind);
   if (roots.some((root) => !isAbsolute(root) || root.includes("*")) || anchor.some((p) => !isAbsolute(p))) {
@@ -79,10 +95,19 @@ function helperCommand(heapMb: number, kind: Kind) {
   const args = [
     ...(launcher ? ["--helper", parent, process.execPath] : []),
     "--permission", ...roots.map((root) => "--allow-fs-read=" + root),
-    "--allow-worker", "--disable-warning=SecurityWarning", "--disallow-code-generation-from-strings",
+    "--allow-worker", "--disable-warning=SecurityWarning",
+    // jsdom's selector engine compiles functions. Without them it quietly turns to another one.
+    ...(kind === "page" ? [] : ["--disallow-code-generation-from-strings"]),
     host, kind, worker, String(heapMb), ...anchor,
   ];
   return { file: launcher ?? process.execPath, args, cwd: dirname(host), env };
+}
+
+/** An answer to a page ends its helper, so a third request can only follow a post. */
+function pageAllows(sent: number, op: Request): boolean {
+  if (sent === 0) return op === "start";
+  if (sent === 1) return op === "post" || op === "article" || op === "whole";
+  return op === "social";
 }
 
 const live = new Set<() => void>();
@@ -138,7 +163,7 @@ export function startHelper(heapMb: number, kind: Kind = "cite"): Helper<Bounded
       request: () => Promise.reject(new HelperError()), kill() {}, ref() {}, unref() {},
     };
   }
-  return kind === "strip" ? supervise(child, child.pid, kind, readStrip) : supervise(child, child.pid, kind, readCite);
+  return kind === "strip" ? supervise(child, child.pid, kind, readStrip) : supervise(child, child.pid, kind, kind === "page" ? readPage : readCite);
 }
 
 type ReadReplies<Reply> = (
@@ -147,6 +172,7 @@ type ReadReplies<Reply> = (
 ) => Promise<void>;
 
 const readCite: ReadReplies<Frame> = (stream, ...calls) => readFrames(stream, "cite", ...calls);
+const readPage: ReadReplies<Frame> = (stream, ...calls) => readFrames(stream, "page", ...calls);
 const readStrip: ReadReplies<BoundedStripFrame> = (stream, ...calls) =>
   readBoundedStripFrames(stream, STRIP_STRING_LIMIT, ...calls);
 
@@ -242,16 +268,18 @@ function supervise<Reply extends BoundedStripFrame>(
   }
 
   function deliver() {
-    // Warm helpers cannot be reused until the send settles. One-shots can
-    // deliver immediately and cancel the send. finish() still waits for it.
-    if ((writing && kind === "cite") || !pending?.response) return;
+    if (!pending?.response) return;
     const { response, resolve } = pending;
+    const last = kind === "strip" || (kind === "page" && response.op !== "loaded" && response.op !== "ready");
+    // A helper cannot be reused until the send settles. A one-shot's last answer can
+    // be delivered immediately and cancel the send. finish() still waits for it.
+    if (writing && !last) return;
     pending = undefined;
     if (response.op === "prepared") prepared = true;
     // Keep this first complete answer, but let a protocol failure in the same
     // read mark the helper dead before the caller can dispatch another request.
     queueMicrotask(() => resolve(response));
-    if (kind === "strip") retire();
+    if (last) retire();
     else if (response.op === "refused") retire(new HelperError("error"));
   }
 
@@ -262,12 +290,12 @@ function supervise<Reply extends BoundedStripFrame>(
       if (unavailable() || stopped || call?.shouldSend?.() === false) throw new HelperError();
     }
     try {
-      if (process.env.NODE_ENV === "test" && helperSeams.beforeSend?.(call.op, pid) === false) return;
+      if (process.env.NODE_ENV === "test" && helperSeams.beforeSend?.(call.op, pid, call.body) === false) return;
       check();
       call.dispatched = true;
-      const body = call.body!;
-      call.offered = body.length === 0;
-      const guarded: Body = {
+      const { body } = call;
+      call.offered = !body?.length;
+      const guarded: Body | undefined = body && {
         encoding: body.encoding, length: body.length,
         *chunks() {
           let remaining = body.length;
@@ -320,7 +348,10 @@ function supervise<Reply extends BoundedStripFrame>(
         // The codec has checked the limit and encoding, but hasn't allocated the body yet.
         pending!.reserveReply?.(bytes, encoding === "u16" ? bytes / 2 : bytes);
         return true;
-      default: return false; // A page helper's requests are not sent yet.
+      default:
+        if (!pageAnswers[expected].includes(op)) return false;
+        if (pageTexts.includes(op)) pending!.reserveReply?.(bytes, encoding === "u16" ? bytes / 2 : bytes);
+        return true;
     }
   }
 
@@ -328,9 +359,9 @@ function supervise<Reply extends BoundedStripFrame>(
     switch (frame.op) {
       case "hello":
         hello = true;
-        // An empty clean request has no body. Check for any unsolicited
-        // header in the hello chunk before offering even its first byte.
-        if (kind === "strip") queueMicrotask(dispatch);
+        // An empty clean request and a page's start have no body. Check for any
+        // unsolicited header in the hello chunk before offering even its first byte.
+        if (kind !== "cite") queueMicrotask(dispatch);
         else dispatch();
         return;
       case "end-error":
@@ -403,6 +434,7 @@ function supervise<Reply extends BoundedStripFrame>(
     request(op, body, shouldSend, reserveReply) {
       if (unavailable() || stopped) return Promise.reject(failure ?? new HelperError());
       const allowed = kind === "strip" ? id === 0 && op === "clean"
+        : kind === "page" ? pageAllows(id, op) && (body === undefined) === (op === "start")
         : id === 0 ? op === "style" : op === "prepare" || (op === "render" && prepared);
       if (pending || id === 0xffffffff || !allowed) {
         fail();

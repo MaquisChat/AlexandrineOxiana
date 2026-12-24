@@ -3,8 +3,9 @@
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { setImmediate as turn } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { stripInputBody, STRIP_STRING_LIMIT } from "./helper-frames.mjs";
+import { pageInputBody, pagePostBody, stripInputBody, STRIP_STRING_LIMIT } from "./helper-frames.mjs";
 import { helperSeams, HelperError, startHelper } from "./helper-process.js";
 import { HelperBudget, helperUsage, reserveHelperBytes } from "./citation/sandbox-input.js";
 import { renderForConsumer, renderInSandbox, shutdownSandbox } from "./citation/sandbox.js";
@@ -154,7 +155,7 @@ it("honors the send seam only in test mode and never commits a withheld request"
   helperSeams.beforeSend = vi.fn(() => false);
   const call = h.request("style", STYLE);
   await child.launch();
-  expect(helperSeams.beforeSend).toHaveBeenCalledWith("style", child.pid);
+  expect(helperSeams.beforeSend).toHaveBeenCalledWith("style", child.pid, STYLE);
   expect(child.input).toBe("");
   h.kill();
   await expect(call).rejects.toMatchObject(RESOURCE_FAILURE);
@@ -599,6 +600,252 @@ it("does not send a clean request to a prepared citation helper", async () => {
   expect(child.input).not.toContain("clean");
   child.finish();
   await h.exited;
+});
+
+const PAGE_HELLO = "1 page 0 hello none 0\n";
+const LOADED = "1 page 1 loaded none 0\n";
+
+async function loadedPage() {
+  const h = startHelper(512, "page");
+  const start = h.request("start");
+  await child.launch(PAGE_HELLO);
+  expect(child.input).toBe("1 page 1 start none 0\n");
+  child.stdout.write(LOADED);
+  expect(await start).toEqual({ id: 1, op: "loaded" });
+  expect(h.dead).toBe(false);
+  return h;
+}
+
+it("launches the page helper with its own worker, roots and heap, and without the code generation flag", async () => {
+  const from = (kind: "cite" | "strip" | "page") => {
+    startHelper(512, kind);
+    return spawn.mock.lastCall![1] as string[];
+  };
+  const args = from("page");
+  const flags = args.filter((a) => a.startsWith("--") && a !== "--helper");
+  const worker = fileURLToPath(sourceResolver().pageTextWorkerUrl());
+  expect(args.slice(-4)).toEqual([fileURLToPath(import.meta.url), "page", worker, "512"]);
+  const roots = sourceResolver().helperReadRoots("page").map((root) => "--allow-fs-read=" + root);
+  expect(flags).toEqual(["--permission", ...roots, "--allow-worker", "--disable-warning=SecurityWarning"]);
+  for (const kind of ["cite", "strip"] as const) expect(from(kind)).toContain("--disallow-code-generation-from-strings");
+});
+
+it("sends the start without a body only once the send is still wanted", async () => {
+  const h = startHelper(512, "page");
+  helperSeams.beforeSend = vi.fn();
+  const allowed = vi.fn(() => false);
+  const call = h.request("start", undefined, allowed).catch((e) => e);
+  await child.launch(PAGE_HELLO);
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  expect(helperSeams.beforeSend).toHaveBeenCalledWith("start", child.pid, undefined);
+  expect(allowed).toHaveBeenCalledOnce();
+  expect(child.input).toBe("");
+  child.finish();
+  await h.exited;
+});
+
+it.each([
+  ["article", "readability l1 2", "ok"], ["article", "whole-page l1 2", "ok"], ["whole", "whole-page l1 2", "ok"],
+  ["article", "null-whole none 0", undefined], ["whole", "null-whole none 0", undefined],
+  ["article", "failed none 0", undefined], ["whole", "failed none 0", undefined],
+] as const)("answers %s with %s, retires at once and holds the place until exit", async (op, head, body) => {
+  const h = await loadedPage();
+  const reserve = vi.fn();
+  const page = pageInputBody("{}");
+  helperSeams.beforeSend = vi.fn();
+  const late = blockLastWrite();
+  const call = h.request(op, page, undefined, reserve);
+  await turn();
+  expect(helperSeams.beforeSend).toHaveBeenCalledWith(op, child.pid, page);
+  expect(child.input).toBe(`1 page 1 start none 0\n1 page 2 ${op} l1 2\n`);
+  child.stdout.write(`1 page 2 ${head}\n${body ?? ""}`);
+  const answer = head.split(" ")[0];
+  expect(await call).toEqual(body ? { id: 2, op: answer, body } : { id: 2, op: answer });
+  expect(reserve.mock.calls).toEqual(body ? [[2, 2]] : []);
+  expect(h.dead).toBe(true);
+  expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+  const exited = vi.fn();
+  void h.exited.then(exited);
+  await expect(h.request("whole", page)).rejects.toMatchObject(RESOURCE_FAILURE);
+  expect(exited).not.toHaveBeenCalled();
+  child.finish();
+  await h.exited;
+  late(new Error("late"));
+  expect(child.stdin.listenerCount("drain")).toBe(0);
+});
+
+it.each([["social-post u16 2\n", "漢"], ["null-social none 0\n", ""], ["failed none 0\n", ""]])(
+  "sends the post before its page and answers %j", async (head, body) => {
+    const h = await loadedPage();
+    const post = h.request("post", pagePostBody("DA_b-9"));
+    await turn();
+    child.stdout.write("1 page 2 ready none 0\n");
+    expect(await post).toEqual({ id: 2, op: "ready" });
+    expect(h.dead).toBe(false);
+    const reserve = vi.fn();
+    const call = h.request("social", pageInputBody("漢"), undefined, reserve);
+    await turn();
+    child.stdout.write("1 page 3 " + head);
+    child.stdout.write(Buffer.from(body, "utf16le"));
+    expect(await call).toEqual({ id: 3, op: head.split(" ")[0], ...(body && { body }) });
+    expect(reserve.mock.calls).toEqual(body ? [[2, 1]] : []);
+    expect(h.dead).toBe(true);
+    expect(child.input).toContain("1 page 1 start none 0\n1 page 2 post l1 6\nDA_b-91 page 3 social u16 2\n");
+    child.finish();
+    await h.exited;
+  },
+);
+
+it("waits for the start to be sent before it reports the worker loaded", async () => {
+  const h = startHelper(512, "page");
+  let sent!: () => void;
+  child.stdin.write = vi.fn((_chunk, callback) => { sent = callback; return true; }) as typeof child.stdin.write;
+  const done = vi.fn();
+  const call = h.request("start").then(done);
+  await child.launch(PAGE_HELLO);
+  child.stdout.write(LOADED);
+  await turn();
+  expect(done).not.toHaveBeenCalled();
+  expect(h.dead).toBe(false);
+  sent();
+  await call;
+  expect(done).toHaveBeenCalledWith({ id: 1, op: "loaded" });
+  h.kill();
+  child.finish();
+  await h.exited;
+});
+
+it("refuses a loaded report coalesced with hello, before the start was sent", async () => {
+  const h = startHelper(512, "page");
+  const call = h.request("start").catch((e) => e);
+  child.emit("spawn");
+  child.status.end();
+  await turn();
+  child.stdout.write(PAGE_HELLO + LOADED);
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  expect(child.input).toBe("");
+  child.finish();
+  await h.exited;
+});
+
+it.each([
+  ["article", "social-post l1 1"], ["article", "null-social none 0"], ["article", "ready none 0"], ["article", "loaded none 0"],
+  ["whole", "readability l1 1"], ["whole", "social-post l1 1"], ["whole", "null-social none 0"],
+  ["social", "whole-page l1 1"], ["social", "null-whole none 0"], ["social", "readability l1 1"],
+  ["post", "loaded none 0"], ["post", "null-social none 0"], ["post", "failed none 0"],
+  ["article", "readability l1 1000001"], ["article", "whole-page u16 2000002"],
+] as const)("rejects the wrong answer to %s (%s) without reserving", async (op, head) => {
+  const h = await loadedPage();
+  if (op === "social") {
+    const post = h.request("post", pagePostBody("a"));
+    await turn();
+    child.stdout.write("1 page 2 ready none 0\n");
+    await post;
+  }
+  const reserve = vi.fn();
+  const call = h.request(op, op === "post" ? pagePostBody("a") : pageInputBody("x"), undefined, reserve).catch((e) => e);
+  await turn();
+  child.stdout.write(`1 page ${op === "social" ? 3 : 2} ${head}\n`);
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  expect(reserve).not.toHaveBeenCalled();
+  child.finish();
+  await h.exited;
+});
+
+it("rejects a page's answer to the start", async () => {
+  const h = startHelper(512, "page");
+  const call = h.request("start").catch((e) => e);
+  await child.launch(PAGE_HELLO);
+  child.stdout.write("1 page 1 failed none 0\n");
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  child.finish();
+  await h.exited;
+});
+
+it("reserves a page's text before allocating any body bytes", async () => {
+  const h = await loadedPage();
+  const reserve = vi.fn(() => { throw new Error(); });
+  const call = h.request("article", pageInputBody("x"), undefined, reserve).catch((e) => e);
+  await turn();
+  const allocate = vi.spyOn(Buffer, "allocUnsafe");
+  try {
+    child.stdout.write("1 page 2 readability u16 8194\n");
+    expect(reserve).toHaveBeenCalledWith(8194, 4097);
+    expect(allocate).not.toHaveBeenCalledWith(8194);
+  } finally {
+    allocate.mockRestore();
+  }
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  child.finish();
+  await h.exited;
+});
+
+it("stops sending the page as soon as it is no longer wanted", async () => {
+  const h = await loadedPage();
+  let wanted = true;
+  const write = child.stdin.write.bind(child.stdin);
+  child.stdin.write = vi.fn((chunk: Buffer, callback) => {
+    if (chunk.toString() === "de") wanted = false;
+    return write(chunk, callback);
+  }) as typeof child.stdin.write;
+  const page = { ...STYLE, chunks: () => [Buffer.from("de"), Buffer.from("mo")] };
+  const call = h.request("article", page, () => wanted).catch((e) => e);
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  expect(child.input).toBe("1 page 1 start none 0\n1 page 2 article l1 4\nde");
+  expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+  child.finish();
+  await h.exited;
+});
+
+it.each([
+  ["article", pageInputBody("x")], ["post", pagePostBody("a")], ["style", STYLE], ["start", STYLE],
+] as const)("refuses %s as a page helper's first request", async (op, body) => {
+  const h = startHelper(512, "page");
+  const call = h.request(op, body).catch((e) => e);
+  expect(h.dead).toBe(true);
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  expect(child.input).toBe("");
+  child.finish();
+  await h.exited;
+});
+
+it.each([
+  ["start", undefined], ["social", pageInputBody("x")], ["article", undefined], ["prepare", JSON_BODY],
+] as const)("refuses %s once the page helper has loaded (%#)", async (op, body) => {
+  const h = await loadedPage();
+  const sent = child.input;
+  const call = h.request(op, body).catch((e) => e);
+  expect(h.dead).toBe(true);
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  expect(child.input).toBe(sent);
+  child.finish();
+  await h.exited;
+});
+
+it("takes nothing but the caption's page after a post", async () => {
+  const h = await loadedPage();
+  const post = h.request("post", pagePostBody("a"));
+  await turn();
+  child.stdout.write("1 page 2 ready none 0\n");
+  await post;
+  const call = h.request("whole", pageInputBody("x")).catch((e) => e);
+  expect(await call).toMatchObject(RESOURCE_FAILURE);
+  expect(child.input).not.toContain("whole");
+  child.finish();
+  await h.exited;
+});
+
+it.each(["start", "article", "post"] as const)("does not take a page helper's %s on a citation or cleaner helper", async (op) => {
+  for (const kind of ["cite", "strip"] as const) {
+    child = new Child();
+    spawn.mockReturnValue(child);
+    const h = startHelper(512, kind);
+    const call = h.request(op, op === "start" ? undefined : pageInputBody("x")).catch((e) => e);
+    expect(h.dead).toBe(true);
+    expect(await call).toMatchObject(RESOURCE_FAILURE);
+    child.finish();
+    await h.exited;
+  }
 });
 
 it("rejects unknown helper kinds before spawn", () => {
