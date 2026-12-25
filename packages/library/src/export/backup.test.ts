@@ -9,7 +9,7 @@ import { decryptBytes } from "../repo/io.js";
 import { appendJobRecords } from "../job-journal.js";
 import { projectDataKey, projectWarnings } from "../repo/repo.js";
 import { restoreSeams } from "../repo/restore.js";
-import { AuditChainInvalidError, BACKUPS_MANIFEST, BACKUPS_STATE, RestoreError, backupIfDue, backupSeams, backupProject, listBackups, restoreBackup, setBackupSettings } from "./backup.js";
+import { AuditChainInvalidError, BACKUPS_MANIFEST, BACKUPS_STATE, RestoreError, backupIfDue, backupSeams, backupProject, listBackups, pruneBackups, restoreBackup, setBackupSettings } from "./backup.js";
 import { OPEN_GOV, PASS, PSEUDO_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "./test-kit.js";
 
 let kit: Kit;
@@ -487,5 +487,91 @@ describe("R94", () => {
     await writeFile(join(backupsDir(), "notes.tmp-abcdef12"), "mine");
     await backupProject(kit.repo, p.id);
     expect(await readFile(join(backupsDir(), "notes.tmp-abcdef12"), "utf8")).toBe("mine");
+  });
+});
+
+describe("FR-1069: a backup made while a file that the records name is not here", () => {
+  /** A project whose source has one original; `file`: that original on disk; `make`: a backup a minute later, keeping `keep`. */
+  async function withOriginal(encrypted = false) {
+    const p = await makeProject(kit, OPEN_GOV, encrypted, "Late");
+    const pdf = await scratchFile(kit, "a.pdf", "%PDF-1.4 the only copy");
+    const asset = (await addSource(kit, p, { title: "Kept", files: [{ path: pdf, role: "original", handling: "copy" }] })).assets[0]!;
+    const make = async (keep: number) => {
+      kit.clock.now = new Date(kit.clock.now.getTime() + 60_000);
+      const r = await backupProject(kit.repo, p.id, { keep });
+      return { ...r, name: r.path.slice(backupsDir().length + 1) };
+    };
+    const kept = async () => (await listBackups(kit.repo, p.id)).map((b) => b.file).reverse();
+    return { p, asset, file: join(kit.lib.root, ...asset.path.split("/")), away: join(kit.tmp, "away.pdf"), make, kept };
+  }
+
+  it.each([false, true])("the file is not in that backup's list, and no older backup goes in that run (encrypted: %s)", async (encrypted) => {
+    const { p, asset, file, away, make, kept } = await withOriginal(encrypted);
+    const whole = [await make(3), await make(3), await make(3)];
+    await rename(file, away);
+    const part = await make(1);
+    expect(part.pruned).toEqual([]);
+    expect(await kept()).toEqual([...whole, part].map((r) => r.name));
+    expect((await listBackups(kit.repo, p.id)).map((b) => b.assets)).toEqual([[], [asset.id], [asset.id], [asset.id]]);
+    // It arrives: the next backup is a whole one, and the older ones go as always.
+    await rename(away, file);
+    const next = await make(1);
+    expect(await kept()).toEqual([next.name]);
+    expect((await listBackups(kit.repo, p.id))[0]!.assets).toEqual([asset.id]);
+  });
+
+  it("a file missing for a long time: the newest backup that holds it stays, however many follow, and the others are not kept beyond their number", async () => {
+    const { file, away, make, kept } = await withOriginal();
+    await make(2);
+    const last = await make(2);
+    await rename(file, away);
+    const later: string[] = [];
+    for (let i = 0; i < 5; i++) later.push((await make(2)).name);
+    expect(await kept()).toEqual([last.name, ...later.slice(-2)]);
+    // Pruned by itself (as after a destruction): the same.
+    expect(await pruneBackups(kit.repo, (await listBackups(kit.repo, kit.repo.listProjects()[0]!.id))[0]!.projectId, 1)).toEqual([later.at(-2)]);
+    expect(await kept()).toEqual([last.name, later.at(-1)]);
+  });
+
+  it("a file never backed up, one linked in place and one the app destroyed do not hold the older backups", async () => {
+    const { p, asset, file, away, make, kept } = await withOriginal();
+    await rename(file, away);
+    await make(1);
+    const linked = await scratchFile(kit, "linked.pdf", "%PDF-1.4 in place");
+    await addSource(kit, p, { title: "Linked", files: [{ path: linked, role: "original", handling: "link" }] });
+    await rm(linked);
+    const never = await make(1);
+    expect(await kept()).toEqual([never.name]);
+    await rename(away, file);
+    await make(1);
+    const source = (await kit.repo.getSource(p.id, asset.sourceId)).source;
+    const rec = join(kit.lib.root, ...source.folder.split("/"), "source.json");
+    // As a destruction leaves it: the record marked, the file gone.
+    const j = JSON.parse(await readFile(rec, "utf8")) as { assets: Array<Record<string, unknown>> };
+    Object.assign(j.assets[0]!, { status: "destroyed", destroyedAt: kit.clock.now.toISOString() });
+    await writeFile(rec, JSON.stringify(j));
+    await rm(file);
+    const after = await make(1);
+    expect(await kept()).toEqual([after.name]);
+  });
+
+  it("files that changed again during the second try: nothing older is removed", async () => {
+    const { p, asset, make, kept } = await withOriginal();
+    const first = await make(1);
+    let n = 0;
+    backupSeams.afterSnapshot = async () => {
+      await kit.repo.updateSource(p.id, asset.sourceId, { publisher: `Port ${++n}` });
+    };
+    let second;
+    try {
+      second = await make(1);
+    } finally {
+      backupSeams.afterSnapshot = undefined;
+    }
+    expect(n).toBe(2);
+    expect(second.warnings).toHaveLength(1);
+    expect(await kept()).toEqual([first.name, second.name]);
+    const third = await make(1);
+    expect(await kept()).toEqual([third.name]);
   });
 });

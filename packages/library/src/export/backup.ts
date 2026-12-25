@@ -841,20 +841,34 @@ interface Snapshot {
   at: string;
   head: { seq: number; hash: string } | null;
   assets: string[];
+  /** FR-1069: ids of the stored assets whose file is not here (never in `assets`: the backup does not hold it). */
+  absent: string[];
   /** A copy of the data key (zeroed after the zip is written), encrypted projects only. */
   key: { key: Buffer; keyId: string } | null;
   keyFile?: ProjectKeyFile;
 }
 
-/** Ids of the stored (not destroyed) assets of every source of the project. */
-async function storedAssetIds(repo: Repo, projectId: string): Promise<string[]> {
-  const out: string[] = [];
+/**
+ * Ids of the stored assets (not destroyed, not linked in place) of every source of the project: those whose file is among
+ * `files`, the project folder's, and (FR-1069) those whose file is `absent`. Names are compared whatever their case and
+ * Unicode form, and a path outside the project's folder counts as held: a file is never called absent by mistake.
+ */
+async function storedAssetIds(repo: Repo, projectId: string, rel: string, files: FileToZip[]): Promise<{ held: string[]; absent: string[] }> {
+  const here = new Set(files.map((f) => foldName(f.rel)));
+  const out = { held: [] as string[], absent: [] as string[] };
   for (const id of repo.listSourceIds(projectId)) {
     const sf = await repo.getSource(projectId, id);
-    for (const a of sf.assets) if (a.status !== "destroyed" && !a.linked) out.push(a.id);
+    for (const a of sf.assets) {
+      if (a.status === "destroyed" || a.linked) continue;
+      const held = !a.path.startsWith(`${rel}/`) || here.has(foldName(a.path.slice(rel.length + 1)));
+      (held ? out.held : out.absent).push(a.id);
+    }
   }
   return out;
 }
+
+/** Whether the files of backup `b` may include one of `ids` (a backup that does not say what it holds may). */
+const mayHold = (b: BackupEntry, ids: readonly string[]): boolean => ids.some((id) => !Array.isArray(b.assets) || b.assets.includes(id));
 
 async function snapshot(repo: Repo, projectId: string): Promise<Snapshot> {
   return withProjectQueue(repo, projectId, async (ctx: ProjectQueueContext) => {
@@ -865,12 +879,15 @@ async function snapshot(repo: Repo, projectId: string): Promise<Snapshot> {
       const raw = await readMaybe(join(projectDir, "keys", "project-key.json"));
       if (raw) keyFile = JSON.parse(raw.toString("utf8")) as ProjectKeyFile;
     }
+    const files = await filesOf(projectDir);
+    const stored = await storedAssetIds(repo, projectId, ctx.rel, files);
     return {
-      files: await filesOf(projectDir),
+      files,
       project: ctx.project,
       at: ctx.at(),
       head: ctx.head(),
-      assets: await storedAssetIds(repo, projectId),
+      assets: stored.held,
+      absent: stored.absent,
       key: k ? { key: Buffer.from(k.key), keyId: k.keyId } : null,
       ...(keyFile ? { keyFile } : {}),
     };
@@ -1277,7 +1294,9 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
   const tz = repoTz(repo);
   const warnings: string[] = [];
   const backupId = newId();
-  let made: { entry: BackupEntry; project: Project };
+  let made: { entry: BackupEntry; project: Project; absent: string[] };
+  /** FR-1069: this backup may not be a whole one, so no older backup is removed in this run. */
+  let doubtful = false;
   /** The pending record exists. */
   let recorded = false;
   /** There was no state file before this backup's pending record (R560 M4). */
@@ -1328,6 +1347,7 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
               activeTemps.delete(tmp);
               continue;
             }
+            doubtful = true;
             warnings.push("Some files changed while the backup was made, twice; this backup may not be one consistent state.");
           }
           result = { snap, tmp, name, wanted, ...r };
@@ -1424,13 +1444,17 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
       activeTemps.delete(result.tmp);
     }
     crashPoint("before-manifest");
-    await withManifest(repo, async (m) => list(m, entry));
+    await withManifest(repo, async (m) => {
+      const last = newestFirst(m.backups.filter((b) => b.projectId === projectId && b.file !== entry.file))[0];
+      if (last && mayHold(last, snap.absent)) doubtful = true;
+      list(m, entry);
+    });
     await withState(repo, (s) => {
       s.owners[entry.file] = projectId;
       delete s.failures[projectId];
       delete s.pending[backupId];
     });
-    made = { project: snap.project, entry };
+    made = { project: snap.project, entry, absent: snap.absent };
   } catch (err) {
     if (err instanceof SimulatedCrash) throw err; // tests: the process "died" here
     if (recorded && !undecided) {
@@ -1456,9 +1480,9 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
   }
   let pruned: string[] = [];
   // R551 I2: the backup is made and recorded; with the library closing, its older backups are left for the next one.
-  if (opts.prune !== false && !cut()) {
+  if (opts.prune !== false && !doubtful && !cut()) {
     try {
-      pruned = await pruneLocked(repo, projectId, opts.keep ?? made.project.backups?.keep ?? DEFAULT_KEEP);
+      pruned = await pruneLocked(repo, projectId, opts.keep ?? made.project.backups?.keep ?? DEFAULT_KEEP, made.absent);
     } catch (err) {
       // The backup itself is made and recorded; a removal that could not be recorded is said, not hidden.
       if (!(err instanceof PruneNotRecordedError)) throw err;
@@ -1501,20 +1525,33 @@ export function pruneBackupsHeld(repo: Repo, hold: MaintenanceHold, projectId: s
   return withProjectMaintenance(repo, projectId, () => pruneLocked(repo, projectId, keep), hold);
 }
 
-async function pruneLocked(repo: Repo, projectId: string, keep: number): Promise<string[]> {
+const newestFirst = (backups: BackupEntry[]): BackupEntry[] => backups.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+
+/** The stored files of the project that are not here now; none when that cannot be told (the project is locked, a record cannot be read). */
+const absentNow = (repo: Repo, projectId: string): Promise<string[]> =>
+  withProjectQueue(repo, projectId, async (ctx) => (await storedAssetIds(repo, projectId, ctx.rel, await filesOf(join(ctx.root, ...ctx.rel.split("/"))))).absent).catch(() => []);
+
+/**
+ * `missing` (FR-1069): the stored files that are not here (as the backup just made found them; else looked for now). For
+ * each of them the newest backup that holds it is never removed, however old it is; the others go as always. So a
+ * project that has lacked a file for a long time keeps `keep` backups and those few.
+ */
+async function pruneLocked(repo: Repo, projectId: string, keep: number, missing?: readonly string[]): Promise<string[]> {
   const dir = backupsDir(repo);
   // Never in a library this computer does not hold for writing (R154 e): nothing is removed or noted.
   const lib = repoLibrary(repo);
   if (lib.mode !== "read-write") throw new ReadOnlyLibraryError(lib.readOnlyReason);
   if (isClosed(lib)) throw new LibraryClosedError(); // R551 I2: nothing removed from a closed library
   await settlePending(repo);
+  const absent = missing ?? (await absentNow(repo, projectId));
   const pruneId = newId();
   activeOps.add(pruneId);
   try {
     const removed = await withManifest(repo, async (m) => {
       const mine = m.backups.filter((b) => b.projectId === projectId && BACKUP_NAME.test(b.file) && b.file === basename(b.file));
-      mine.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
-      const doomed = mine.slice(keep).map((b) => b.file);
+      newestFirst(mine);
+      const last = new Set(absent.map((id) => mine.find((b) => mayHold(b, [id]))));
+      const doomed = mine.slice(keep).filter((b) => !last.has(b)).map((b) => b.file);
       const out: string[] = [];
       if (!doomed.length) return out;
       // Recorded before the first removal, so a crash cannot lose the record of it.
