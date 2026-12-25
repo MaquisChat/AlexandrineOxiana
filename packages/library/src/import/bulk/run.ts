@@ -905,7 +905,8 @@ class Run {
     return this.latest.has(key) && !this.retry.has(key);
   }
   private readonly createdIds: Set<string>;
-  private readonly denies = new Map<string, number>();
+  /** The rules' reasons this run refused an item for. */
+  private readonly denies = new Set<string>();
   /** FR-512: this run was stopped by a rules refusal. */
   private deniedByRules = false;
   private workDir: string | null = null;
@@ -1137,9 +1138,16 @@ class Run {
   private syncRecord(state: BatchState): void {
     this.rec.state = state;
     recordCounts(this.rec, this.latest, this.createdIds);
+    // FR-865: the refused items are counted over the batch's lines, those of an earlier part of a resumed import among
+    // them: each item once, by its newest line (one stored since is no longer refused).
+    const refused = new Map([...this.rec.governance.flatMap((g) => (g.items !== undefined && g.reason !== undefined ? [g.reason] : [])), ...this.denies].map((r) => [r, 0]));
+    for (const e of this.latest.values()) {
+      const n = e.outcome === "failed" && e.reason !== undefined ? refused.get(e.reason) : undefined;
+      if (n !== undefined) refused.set(e.reason!, n + 1);
+    }
     this.rec.governance = [
       ...this.rec.governance.filter((g) => g.items === undefined),
-      ...[...this.denies].map(([reason, items]) => ({ action: "store", result: "deny" as const, reason, items })),
+      ...[...refused].filter(([, items]) => items > 0).map(([reason, items]) => ({ action: "store", result: "deny" as const, reason, items })),
     ];
   }
 
@@ -1588,7 +1596,7 @@ class Run {
     if (err instanceof SourceFolderNotAnsweringError) throw err;
     const failed = (reason: string): JournalEntry => this.queue({ key: item.key, outcome: "failed", reason });
     if (err instanceof PolicyDeniedError) {
-      this.denies.set(err.reason, (this.denies.get(err.reason) ?? 0) + 1);
+      this.denies.add(err.reason);
       return failed(err.reason);
     }
     if (err instanceof UnsafeFileError) return failed(REASONS.unsafe);
