@@ -31,6 +31,10 @@ const h = vi.hoisted(() => {
   const PORT = 48123;
   /** A synthetic page. */
   const PAGE = "https://fieldnotes.example/post/1";
+  /** The page's HTML as the content script gives it: the text itself, or a note in its place. */
+  const HTML: { html?: string; htmlNote?: string } = { html: "<!DOCTYPE html><html><body><p>A synthetic page.</p></body></html>" };
+  /** The stitched screenshot: four made-up bytes stand for the PNG. */
+  const SHOT = { png: new Uint8Array([1, 2, 3, 4]), width: 1, height: 1, truncated: false, scaled: false };
   const answersPlatformInfo = (): Promise<unknown> => Promise.resolve({ os: "linux", arch: "x86-64" });
   const state = {
     /** The worker's listener for messages (runtime.onMessage). */
@@ -63,6 +67,9 @@ const h = vi.hoisted(() => {
     afterRead: undefined as ((tabId: number) => void) | undefined,
     /** Called while the page is photographed. */
     whilePhotographed: undefined as (() => void) | undefined,
+    /** What the page holds as HTML, and its screenshot. */
+    html: HTML,
+    shot: SHOT,
   };
   const area = (items: Record<string, unknown>) => ({
     get: async (key: string) => (key in items ? { [key]: items[key] } : {}),
@@ -105,7 +112,7 @@ const h = vi.hoisted(() => {
           await state.readGate;
           state.whenRead?.(tabId);
           const url = state.shows.get(tabId) ?? PAGE;
-          const value = { url, extracted: { platform: "web", kind: "page", canonicalUrl: url, mediaUrls: [] }, html: "<!DOCTYPE html><html><body><p>A synthetic page.</p></body></html>" };
+          const value = { url, extracted: { platform: "web", kind: "page", canonicalUrl: url, mediaUrls: [] }, ...state.html };
           state.afterRead?.(tabId);
           return [{ result: { ok: true, value } }];
         }
@@ -120,17 +127,17 @@ const h = vi.hoisted(() => {
       onRemoved: { addListener: () => undefined },
     },
   };
-  return { EXT_ID, PORT, PAGE, state, answersPlatformInfo, browser };
+  return { EXT_ID, PORT, PAGE, HTML, SHOT, state, answersPlatformInfo, browser };
 });
 
 vi.mock("webextension-polyfill", () => ({ default: h.browser }));
-// The stitching draws on an OffscreenCanvas, which is not here: four made-up bytes stand for the PNG. The rest of the
+// The stitching draws on an OffscreenCanvas, which is not here: the stand-in's picture takes its place. The rest of the
 // module is the real one.
 vi.mock("./content/screenshot.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./content/screenshot.js")>()),
   captureFullPage: async () => {
     h.state.whilePhotographed?.();
-    return { png: new Uint8Array([1, 2, 3, 4]), width: 1, height: 1, truncated: false, scaled: false };
+    return h.state.shot;
   },
 }));
 
@@ -207,7 +214,7 @@ const ADDED = { ok: true, sourceId: "s1", message: "Captured: added to the downl
 
 beforeEach(async () => {
   posts = [];
-  Object.assign(h.state, { onMessage: undefined, keepAlives: 0, platformInfo: h.answersPlatformInfo, badges: [], timersWhenPageRead: undefined, refusesScripts: undefined, findScriptAfter: undefined, shows: new Map(), withholdsAddress: false, lookupFails: undefined, scripts: [], readGate: undefined, whenRead: undefined, afterRead: undefined, whilePhotographed: undefined });
+  Object.assign(h.state, { onMessage: undefined, keepAlives: 0, platformInfo: h.answersPlatformInfo, badges: [], timersWhenPageRead: undefined, refusesScripts: undefined, findScriptAfter: undefined, shows: new Map(), withholdsAddress: false, lookupFails: undefined, scripts: [], readGate: undefined, whenRead: undefined, afterRead: undefined, whilePhotographed: undefined, html: h.HTML, shot: h.SHOT });
   vi.stubGlobal("fetch", packageAndApp);
   // A worker of its own for each test: nothing is left of the one before.
   vi.resetModules();
@@ -450,6 +457,22 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     expect(h.state.keepAlives).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it.each([
+    { what: "HTML too large to keep", html: { htmlNote: "The page's HTML is larger than 5 MB, so only the screenshot was kept." }, shot: {}, says: "The page's HTML is larger than 5 MB, so only the screenshot was kept." },
+    // 15 MB of HTML and 20 MB of screenshot as they are sent: more than the service's 32 MB.
+    { what: "a capture too large with its HTML", html: { html: "\u6f22".repeat(5_000_000) }, shot: { png: new Uint8Array(15_000_000) }, says: "The page's HTML was left out to keep the capture within the desktop app's size limit." },
+    { what: "a very long page", html: h.HTML, shot: { truncated: true }, says: "The page is very long: the screenshot stops after 30,000 pixels." },
+    { what: "a screenshot made smaller", html: h.HTML, shot: { scaled: true }, says: "The screenshot was made smaller to fit in memory." },
+  ])("what was noted while the page was read is said beside the result: $what", async ({ html, shot, says }) => {
+    h.state.html = html;
+    h.state.shot = { ...h.SHOT, ...shot };
+    const reply = press(7);
+    await settle();
+    expect(posts).toHaveLength(1);
+    posts[0]!.answer(200, CREATED);
+    expect(await reply).toEqual({ ...SAVED, message: `${SAVED.message} ${says}` });
+  });
 });
 
 describe("another page of the same tab while an answer is awaited (FR-986, the follow-up FR-1104)", () => {
@@ -514,6 +537,22 @@ describe("another page of the same tab while an answer is awaited (FR-986, the f
     answer(0);
     expect(await replyNow(reply)).toEqual(SAVED);
     expect(h.state.badges).toEqual([MARKED, CLEARED]);
+  });
+
+  it("while a page is being read in one tab, a press on another tab is taken", async () => {
+    const letGo = holdReads();
+    const first = press(7);
+    await settle();
+    const second = press(8);
+    expect(await replyNow(second)).toBe("no reply yet");
+    expect(reads()).toEqual(["7:collect", "8:collect"]);
+    letGo();
+    await settle();
+    expect(posts).toHaveLength(2);
+    answer(0);
+    expect(await replyNow(first)).toEqual(SAVED);
+    answer(1);
+    expect(await replyNow(second)).toEqual(SAVED);
   });
 
   it("two presses in the same moment make one capture", async () => {
@@ -695,7 +734,7 @@ describe("another page of the same tab while an answer is awaited (FR-986, the f
   it("a jump inside the page is the same page", async () => {
     const first = press(7);
     await settle();
-    for (const place of ["#comments", "#", "#:~:text=tide"]) {
+    for (const place of ["#comments", "#", "#:~:text=tide", "#section/3", "#section!3"]) {
       go(7, A + place);
       expect(await replyNow(press(7)), place).toEqual(ALREADY);
     }
@@ -721,6 +760,20 @@ describe("another page of the same tab while an answer is awaited (FR-986, the f
     expect(sent(0).url).toBe(A);
     expect(await replyNow(press(7))).toEqual(ALREADY);
     expect(posts).toHaveLength(1);
+  });
+
+  it("two addresses that differ only after \"?\" are two pages", async () => {
+    go(7, `${A}?page=1`);
+    void press(7);
+    await settle();
+    go(7, `${A}?page=2`);
+    void press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(sent(0).url).toBe(`${A}?page=1`);
+    expect(sent(1).url).toBe(`${A}?page=2`);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    expect(posts).toHaveLength(2);
   });
 
   it("where the site holds its pages behind \"#/\" or \"#!\", each is a page", async () => {
