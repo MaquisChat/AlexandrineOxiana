@@ -2,6 +2,7 @@
 // Keep scripts/dev.mjs, the token pipe, service entry and product code unchanged.
 import { register } from "node:module";
 import { connect } from "node:net";
+import { startTrace } from "./pasted-bridge-trace.mjs";
 
 const port = Number(process.env.AO_TEST_PAGE_PORT);
 function checkMode() {
@@ -12,10 +13,20 @@ function checkMode() {
 }
 checkMode();
 
+// FR-904: only the end-to-end harness sets this (fixtures.ts pastedService). With it the service says on its
+// error stream how each capture ended; without it nothing is watched (pasted-bridge-trace.mjs).
+const tracing = process.env.AO_TEST_PAGE_TRACE === "1";
+
 // Node runs module.register hooks on a loader thread. Read both links
 // synchronously before allowing capture, even on Node 22 before registerHooks.
-const links = new Uint8Array(new SharedArrayBuffer(2));
-register("./pasted-bridge-hooks.mjs", import.meta.url, { data: links });
+// The third link is the driver's launcher import, made only for the trace.
+const links = new Uint8Array(new SharedArrayBuffer(3));
+register("./pasted-bridge-hooks.mjs", import.meta.url, { data: { links, tracing } });
+
+export function launcherLinked() {
+  return Atomics.load(links, 2) === 1;
+}
+export const trace = startTrace({ on: tracing, linked: launcherLinked });
 
 export function checkFixture(url) {
   checkMode();
@@ -42,5 +53,5 @@ export function proxyOptions({ maxBytes, maxRequests }, dial = connect) {
 
 export async function startFetchProxy(options) {
   const real = await import("../packages/library/src/capture/page-fetch/proxy.ts");
-  return real.startFetchProxy(proxyOptions(options));
+  return trace.proxy(() => real.startFetchProxy(proxyOptions(options)));
 }
