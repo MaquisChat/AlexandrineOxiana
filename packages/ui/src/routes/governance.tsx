@@ -29,12 +29,12 @@ export interface GovernanceRoute {
   render(
     api: GovernanceApi,
     projectId: string,
-    ctx: { libraryIdentityPending?: boolean; requireIdentifiedProjects?: () => void; currentLibraryId?: () => string | null | undefined; libraryRefused?: () => Promise<boolean>; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
+    ctx: { libraryIdentityPending?: boolean; requireIdentifiedProjects?: () => void; currentLibraryId?: () => string | null | undefined; libraryRefused?: () => Promise<boolean>; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; privateCopies?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
   ): ReactNode;
 }
 
 export const governanceRoutes: GovernanceRoute[] = [
-  { path: PATHS.governance, label: "Governance", needsProject: true, render: (api, pid, ctx) => <GovernanceSettings key={pid} libraryIdentityPending={ctx.libraryIdentityPending} requireIdentifiedProjects={ctx.requireIdentifiedProjects} currentLibraryId={ctx.currentLibraryId} libraryRefused={ctx.libraryRefused} api={api} projectId={pid} readOnlyReason={ctx.readOnlyReason} encrypted={ctx.encrypted} background={ctx.background} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
+  { path: PATHS.governance, label: "Governance", needsProject: true, render: (api, pid, ctx) => <GovernanceSettings key={pid} libraryIdentityPending={ctx.libraryIdentityPending} requireIdentifiedProjects={ctx.requireIdentifiedProjects} currentLibraryId={ctx.currentLibraryId} libraryRefused={ctx.libraryRefused} api={api} projectId={pid} readOnlyReason={ctx.readOnlyReason} encrypted={ctx.encrypted} privateCopies={ctx.privateCopies} background={ctx.background} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.audit, label: "Audit log", needsProject: true, render: (api, pid, ctx) => <AuditLog key={pid} api={api} projectId={pid} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.fieldwork, label: "Fieldwork", needsProject: true, render: (api, pid, ctx) => <Fieldwork key={pid} api={api} projectId={pid} encrypted={ctx.encrypted} readOnly={ctx.readOnlyLibrary === true} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
   { path: PATHS.moveLibrary, label: "Move library", needsProject: false, render: (api) => <MoveLibrary api={api} /> },
@@ -387,7 +387,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         </p>
       )}
       <PageReads value={page}>
-        {route ? route.needsProject && !projectId ? <p className="ao-screen">Choose a project first.</p> : route.render(api, projectId, { libraryIdentityPending, requireIdentifiedProjects, currentLibraryId, libraryRefused, readOnlyReason, encrypted: project?.encrypted, readOnlyLibrary: libraryMode === "read-only", firstReadMs, background, projectLocked: isLocked(project) }) : null}
+        {route ? route.needsProject && !projectId ? <p className="ao-screen">Choose a project first.</p> : route.render(api, projectId, { libraryIdentityPending, requireIdentifiedProjects, currentLibraryId, libraryRefused, readOnlyReason, encrypted: project?.encrypted, privateCopies: project?.privateCopies, readOnlyLibrary: libraryMode === "read-only", firstReadMs, background, projectLocked: isLocked(project) }) : null}
       </PageReads>
     </div>
   );

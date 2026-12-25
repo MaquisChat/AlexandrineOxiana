@@ -16,6 +16,7 @@ import { editsNotCheckedText, SCHEDULED_CHECK_TEXT } from "@ao/shared";
 import { itemExplanation, queueCounts, type CaptureQueueState, type ItemState, type ProfileReport } from "../api/capture";
 import { MissingToolNotice } from "./MissingToolNotice";
 import { UserText } from "./UserText";
+import { WorkingCopyNotice } from "./WorkingCopyNotice";
 import "./CaptureQueue.css";
 
 const STATE_LABEL: Record<string, string> = {
@@ -164,7 +165,8 @@ function QueueView({ q }: { q: CaptureQueueState }) {
   );
 }
 
-export function CaptureQueue({ queues }: { queues: CaptureQueueState[] }) {
+/** `privateCopies`: the project's jobs keep their unencrypted copies in the private folder of this computer (decision 38 b). */
+export function CaptureQueue({ queues, privateCopies = false }: { queues: CaptureQueueState[]; privateCopies?: boolean }) {
   const id = useId();
   if (!queues.length) return null;
   return (
@@ -173,6 +175,7 @@ export function CaptureQueue({ queues }: { queues: CaptureQueueState[] }) {
       {[...queues].reverse().map((q) => (
         <QueueView key={q.queueId} q={q} />
       ))}
+      {privateCopies && queues.some((q) => !q.finished && !q.forgotten) && <WorkingCopyNotice />}
     </section>
   );
 }

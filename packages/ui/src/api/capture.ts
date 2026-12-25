@@ -115,6 +115,8 @@ export interface CaptureProject {
   id: string;
   name: string;
   encrypted?: boolean;
+  /** An encrypted project whose helper jobs keep their unencrypted copies in the private folder of this computer (decision 38 b). */
+  privateCopies?: boolean;
   unlocked?: boolean;
   acknowledgements?: string[];
 }

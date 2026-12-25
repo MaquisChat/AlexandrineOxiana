@@ -187,6 +187,15 @@ button:disabled,
   margin: 0;
 }
 
+/* The background jobs, and the notice about the copy one of them keeps (decision 38 b). */
+.ao-library__jobs {
+  max-inline-size: 36rem;
+}
+
+.ao-library__jobs p {
+  margin: var(--space-1) 0 0;
+}
+
 /* As in the review queue (R319), size one cell even while its link is absent.
    Put the count below the label to keep the gap small when nothing waits. */
 .ao-library__review {

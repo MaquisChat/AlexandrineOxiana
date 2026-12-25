@@ -105,6 +105,11 @@ export interface TranscriptionJob {
    * stopping): it runs again when the media helper is ready or the library is next opened.
    */
   waiting?: boolean;
+  /**
+   * Of an encrypted project, while the service holds the job: its unencrypted working copy lies in the private folder of
+   * this computer (decision 38 b), so WORKING_COPY_NOTICE is true of it.
+   */
+  privateCopy?: boolean;
   /** A cancel was asked for and the media helper has not yet confirmed that it stopped. */
   cancelRequested?: boolean;
   /**

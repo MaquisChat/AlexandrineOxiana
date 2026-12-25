@@ -269,6 +269,8 @@ export interface ProjectSummary {
   id: string;
   name: string;
   encrypted?: boolean;
+  /** An encrypted project whose helper jobs keep their unencrypted copies in the private folder of this computer (decision 38 b). */
+  privateCopies?: boolean;
   /** An encrypted project that is not unlocked cannot be changed (PROJECT_LOCKED). */
   unlocked?: boolean;
 }

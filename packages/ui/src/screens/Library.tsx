@@ -29,6 +29,7 @@ import { PendingWritesDialog } from "../components/PendingWritesDialog";
 import { StatusBanner, bannersFor, useNoticeDismiss } from "../components/StatusBanner";
 import { TagList } from "../components/TagList";
 import { UserText } from "../components/UserText";
+import { WorkingCopyNotice } from "../components/WorkingCopyNotice";
 import { ATTACH_CLOSED_TEXT, WEB_PAGE_BASIS_BORROWED_WARNING } from "@ao/shared";
 import { findHref } from "../api/find";
 import { libraryFolderOf } from "../api/sourceWait";
@@ -465,7 +466,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
           const kept = jobs.filter((j) => !j.key.startsWith("transcription:") || listed.has(j.key) || touched(j.key));
           const added = [...listed]
             .filter(([key]) => !touched(key) && !kept.some((j) => j.key === key))
-            .map(([key, t]): Job => ({ key, label: JOB_LABELS.transcription!, done: Math.round(Math.min(1, Math.max(0, t.progress ?? 0)) * 100), total: 100 }));
+            .map(([key, t]): Job => ({ key, label: JOB_LABELS.transcription!, done: Math.round(Math.min(1, Math.max(0, t.progress ?? 0)) * 100), total: 100, privateCopy: t.privateCopy === true }));
           return added.length || kept.length !== jobs.length ? [...kept, ...added] : jobs;
         });
       },
@@ -544,7 +545,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             setZoteroEvents((z) => ({ n: z.n + 1, finished: z.finished + (done ? 1 : 0), ...(done ? {} : { run: { ref: zotero.ref, done: zotero.done ?? 0, total: zotero.total ?? 0 } }) }));
           }
           if (e.type === "job.progress" && e.data && typeof e.data === "object") {
-            const d = e.data as { kind?: string; jobId?: string; done?: number; total?: number; finished?: boolean };
+            const d = e.data as { kind?: string; jobId?: string; done?: number; total?: number; finished?: boolean; job?: { privateCopy?: unknown } };
             if (typeof d.done !== "number" || typeof d.total !== "number") continue;
             if (d.kind === "page-text") continue; // Only the selected project follows this job, through the feed.
             // A project recheck shows its own progress by its button (announced at start and end only, R113).
@@ -558,7 +559,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
               const key = `${d.kind ?? "job"}:${d.jobId ?? ""}`;
               if (d.kind === "transcription") jobEvents.current.set(key, ++jobEventCount.current);
               const finished = d.finished === true || d.done >= d.total;
-              const job: Job = { key, label: JOB_LABELS[d.kind ?? ""] ?? "Working", done: d.done, total: d.total };
+              const job: Job = { key, label: JOB_LABELS[d.kind ?? ""] ?? "Working", done: d.done, total: d.total, privateCopy: d.job?.privateCopy === true };
               setJobs((list) => (finished ? list.filter((j) => j.key !== key) : [...list.filter((j) => j.key !== key), job]));
             }
           }
@@ -995,7 +996,10 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     <div className="ao-library">
       <header className="ao-library__header">
         <UserText as="h1">{state.name ?? current.name}</UserText>
-        <JobsIndicator jobs={jobs} />
+        <div className="ao-library__jobs">
+          <JobsIndicator jobs={jobs} />
+          {jobs.some((j) => j.privateCopy) && <WorkingCopyNotice />}
+        </div>
         <div className="ao-row">
           {project?.encrypted && !locked && (
             <button
@@ -1485,7 +1489,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
                   commentAccess={comments.access !== null && libraryOpen && !closedUnder && !folderGone && state.libraryId === current.libraryId
                     ? JSON.stringify([current.libraryId, comments.access, reload]) : null}
                   openComments={selection.openComments}
-                  projectId={project.id} sourceId={selection.id} readOnly={readOnly} onClose={() => setSelection(undefined)} onChanged={refresh} onLocked={() => markLocked(project.id)} refreshKey={badgesVersion} readAgain={selection.titleClicks} firstReadMs={firstReadMs} />
+                  projectId={project.id} sourceId={selection.id} readOnly={readOnly} privateCopies={project.privateCopies === true} onClose={() => setSelection(undefined)} onChanged={refresh} onLocked={() => markLocked(project.id)} refreshKey={badgesVersion} readAgain={selection.titleClicks} firstReadMs={firstReadMs} />
               </div>
             )}
           </>

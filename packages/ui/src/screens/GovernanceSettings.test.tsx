@@ -2018,3 +2018,27 @@ describe("FR-843 follow-up: a re-read keeps a typed time zone", () => {
     expect((within(card("Retention and destruction")).getByRole("textbox", { name }) as HTMLInputElement).value).toBe("Asia/Tokyo");
   });
 });
+
+describe("Processing location: the unencrypted copies of the helper's jobs (decision 38 b)", () => {
+  const copyNotice = "While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.";
+  const labelOf = (field: HTMLElement) => (field as HTMLInputElement).labels![0]!.textContent;
+
+  it("the notice stands once under the card's first line, as the description of what the helper does", async () => {
+    serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} encrypted privateCopies />);
+    await loaded();
+    const proc = within(card("Processing location"));
+    expect(proc.getByText(copyNotice).previousElementSibling?.textContent).toBe('Per operation: "local" (on this computer) or named vendors, separated by commas.');
+    expect(proc.getAllByRole("textbox", { description: copyNotice }).map(labelOf)).toEqual(["Text recognition (OCR)", "Image viewing copies", "Video viewing copies", "Transcription"]);
+    expect(proc.getAllByRole("textbox")).toHaveLength(7);
+  });
+
+  it("nothing is said for a project whose copies do not lie in the private folder, encrypted or not", async () => {
+    serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} encrypted />);
+    await loaded();
+    const proc = within(card("Processing location"));
+    expect(proc.queryByText(copyNotice)).toBeNull();
+    expect(proc.getAllByRole("textbox").filter((f) => f.hasAttribute("aria-describedby"))).toEqual([]);
+  });
+});

@@ -7,7 +7,7 @@
 import type { FastifyInstance } from "fastify";
 import { effectivePolicy, parseGovernance, type Project } from "@ao/core";
 import { basename } from "node:path";
-import { InvalidRecoveryCodeError, WrongPassphraseError, backupProject, setBackupSettings, type Repo } from "@ao/library";
+import { InvalidRecoveryCodeError, WrongPassphraseError, backupProject, copiesInPrivateFolder, setBackupSettings, type Repo } from "@ao/library";
 import type { AcknowledgeRequest, AcknowledgeResponse } from "@ao/shared";
 import { ApiError, badRequest } from "../errors.js";
 import { bodyAs, bodyOf, optBool, optObj, paramsOf, projectParam, str, strArray, type Ctx } from "./util.js";
@@ -41,6 +41,8 @@ async function projectView(repo: Repo, p: Project) {
     name: p.name,
     folder: p.folder,
     encrypted: p.encryption.enabled,
+    // Decision 38 (b): where the unencrypted copies of its helper jobs lie; the screens' notice about them is true only there.
+    ...((await copiesInPrivateFolder(repo, p.id).catch(() => false)) ? { privateCopies: true } : {}),
     unlocked: repo.isUnlocked(p.id),
     ...(p.backups ? { backups: p.backups } : {}),
     ...(p.captureAcknowledgements ? { acknowledgements: Object.keys(p.captureAcknowledgements) } : {}),

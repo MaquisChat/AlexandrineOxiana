@@ -36,6 +36,7 @@ import { isPlayableRecording } from "../components/TranscriptLink";
 import { DOWNLOAD_FOLDER_UNAVAILABLE, MissingToolNotice, missingToolOf, modelOptionLabel, SpeechModelNotice, useSpeechModelsRead } from "../components/MissingToolNotice";
 import { DEFAULT_SPEECH_MODEL, speechSize, speechTool, type ToolJob, type ToolsApi } from "../api/tools";
 import { UserText } from "../components/UserText";
+import { WorkingCopyNotice } from "../components/WorkingCopyNotice";
 import { blockNavigation } from "../navigation";
 import { buildVtt, flagLabels, formatTime, segmentAt, versionEntries, type VersionEntry } from "./transcriptModel";
 import "../components/library.css";
@@ -1083,6 +1084,7 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
                         : `Transcribing with the ${job.model ?? "chosen"} model. This can take several minutes. You can leave this screen: the transcription goes on, and the new version will appear under Version. Re-transcribe is off for this source until it finishes.`)}
                 {isPending(job) && jobNote && ` ${jobNote}`}
               </div>
+              {isActive(job) && !job.waiting && job.privateCopy && <WorkingCopyNotice />}
               {isPending(job) && (
                 <div className="ao-row">
                   {!isActive(job) || job.waiting ? null : job.progress === undefined ? (

@@ -1,6 +1,7 @@
 /**
  * Decision 38 (b), task 1, through the service: the unencrypted working copies a crash left behind go at the next start,
- * whatever has become of the library; the start does not wait for it, an opening of a library for writing does.
+ * whatever has become of the library; the start does not wait for it, an opening of a library for writing does; and the
+ * screens are told where a project's copies lie, for their notice.
  *
  * The app that crashes is a real second process, killed in the middle of a transcription of an ENCRYPTED project
  * (packages/library/src/working-copies-testing.ts). Every test has a temporary place of its own.
@@ -10,12 +11,13 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { deviceDeps } from "@ao/library";
+import { WorkerClient, deviceDeps } from "@ao/library";
 import type { Project, SourceFile } from "@ao/core";
 import { PASS, addSource, makeKit, makeProject, scratchFile, type Kit } from "../../../packages/library/src/export/test-kit.js";
 import { workingCopySeams } from "../../../packages/library/src/working-copies.js";
 import { heldHelper, ownTempPlace, readable, secondApp, type HeldHelper, type OwnTempPlace, type SecondApp } from "../../../packages/library/src/working-copies-testing.js";
-import { createService, type LibraryService } from "./server.js";
+import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
+import { workerClientFor } from "./state.js";
 
 const fsHooks = vi.hoisted(() => ({
   /** A removal (`fs/promises` rm) of a path it matches is refused (EPERM). */
@@ -32,7 +34,7 @@ vi.mock("node:fs/promises", async (orig) => {
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
-const GOV = `identifiability:
+const GOV = (residency = "") => `identifiability:
   containsIdentifiable: true
   pseudonymizeFileNames: false
   deidentifiedExportsOnly: true
@@ -43,7 +45,7 @@ consent:
 retention:
   rawDataDestroyAfter: 2020-01-01
 captureMethods: [manual_upload]
-`;
+${residency}`;
 const IN_MARK = "FR825S-input-bytes-Lw2Yb6";
 const OUT_MARK = "FR825S-output-words-Gc9Pf4";
 
@@ -65,6 +67,7 @@ afterEach(async () => {
   for (const r of releases.splice(0)) r();
   fsHooks.refuse = undefined;
   workingCopySeams.beforeClearing = undefined;
+  workingCopySeams.locationEnv = undefined;
   await app?.kill();
   app = undefined;
   for (const j of helper.jobs) j.released = true;
@@ -75,9 +78,18 @@ afterEach(async () => {
   await kit.close();
 });
 
-async function start(): Promise<void> {
+const provider = (): WorkerProvider => ({
+  start: async () => ({
+    clientFor: (repo, index) => workerClientFor(WorkerClient, helper.endpoint, repo, index),
+    versions: async () => ({}),
+    updateTools: async () => ({ ytDlp: { old: null, new: null, managed: false }, galleryDl: { version: null, pinned: true } }),
+    stop: async () => {},
+  }),
+});
+
+async function start(over: Partial<ServiceOptions> = {}): Promise<void> {
   const logStream = new Writable({ write: (c, _e, cb) => ((logs += String(c)), cb()) });
-  svc = await createService({ token: TOKEN, deps: { ...deviceDeps(join(kit.tmp, "service-config")), settleMs: 0 }, worker: null, logStream, pairing: { confirmPerMinute: 100 } });
+  svc = await createService({ token: TOKEN, deps: { ...deviceDeps(join(kit.tmp, "service-config")), settleMs: 0 }, worker: null, logStream, pairing: { confirmPerMinute: 100 }, ...over });
 }
 
 async function call(r: { method?: "GET" | "POST"; url: string; body?: unknown }) {
@@ -108,7 +120,7 @@ const everywhere = async () => [...(await readable(temp.dir, [IN_MARK, OUT_MARK]
 
 /** The app was killed in the middle of a transcription of an encrypted project, on the computer called `host`; the library is closed. */
 async function crashed(host = hostname()): Promise<{ project: Project; recording: SourceFile }> {
-  const project = await makeProject(kit, GOV, true);
+  const project = await makeProject(kit, GOV(), true);
   const recording = await addSource(kit, project, {
     type: "interview",
     title: "Interview",
@@ -193,5 +205,48 @@ describe("decision 38 (b), service: who waits for the clearing", () => {
     expect((await call({ method: "POST", url: "/libraries/open", body: { path: library } })).status).toBe(200);
     expect(await everywhere()).toEqual([]);
     for (const place of [temp.dir, "ao-copies-"]) expect(logs).not.toContain(place);
+  }, 120_000);
+});
+
+describe("decision 38 (b), service: the screens are told whose working copies lie in the private folder", () => {
+  it("an encrypted project says so, and each of its transcriptions; a project that is not encrypted, or whose copies stay in the library's folder (design paper, section 6), does not", async () => {
+    library = join(kit.tmp, "Second");
+    await start({ worker: provider(), autoStartWorker: true });
+    expect((await call({ method: "POST", url: "/libraries", body: { path: library, name: "Second" } })).status).toBe(200);
+    // The library is on a drive: that alone changes nothing.
+    workingCopySeams.locationEnv = { homeDir: "/home/person", platform: "linux", mounts: [{ path: "/", removable: false, network: false }, { path: temp.dir.replace(/\/temporary$/, ""), removable: true, network: false }], mountsKnown: true };
+    const make = async (name: string, governanceYaml: string, encrypted: boolean) => {
+      const r = await call({ method: "POST", url: "/projects", body: { name, governanceYaml, encryption: encrypted ? { enabled: true, passphrase: PASS } : { enabled: false } } });
+      expect(r.status, r.body).toBe(200);
+      return r.json.project.id as string;
+    };
+    const ids = {
+      sealed: await make("Sealed", GOV(), true),
+      open: await make("Open", GOV(), false),
+      stays: await make("Stays", GOV("residency:\n  allowed: [removable]\n"), true),
+    };
+    const listed = (await call({ url: "/projects" })).json.projects as Array<{ id: string; privateCopies?: boolean }>;
+    const told = Object.fromEntries(Object.entries(ids).map(([k, id]) => [k, listed.find((p) => p.id === id)!.privateCopies ?? "not said"]));
+    expect(told).toEqual({ sealed: true, open: "not said", stays: "not said" });
+
+    await until(() => !!svc!.state.session?.workerClient, 20_000);
+    kit.repo = svc!.state.session!.repo; // `addSource` stores through the service's own library
+    for (const [k, projectId] of Object.entries(ids)) {
+      const before = helper.jobs.length;
+      const sf = await addSource(kit, { id: projectId } as Project, { type: "interview", title: "Interview", identifiable: true, files: [{ path: await scratchFile(kit, "talk.mp3", `RAW ${IN_MARK}`), role: "original", handling: "copy" }] });
+      const started = await call({ method: "POST", url: `/projects/${projectId}/sources/${sf.source.id}/transcribe`, body: { model: "tiny" } });
+      expect(started.status, started.body).toBe(202);
+      await until(() => (helper.jobs[before]?.polls ?? 0) > 0, 20_000);
+      const expected = k === "sealed" ? { privateCopy: true } : {};
+      const shown = [
+        (await call({ url: `/projects/${projectId}/sources/${sf.source.id}/transcription` })).json.job as Record<string, unknown>,
+        ((await call({ url: "/jobs" })).json.transcriptions as Array<Record<string, unknown>>).find((t) => t.projectId === projectId)!,
+      ];
+      expect([k, ...shown.map((j) => ({ status: j.status, ...("privateCopy" in j ? { privateCopy: j.privateCopy } : {}) }))]).toEqual([k, { status: "running", ...expected }, { status: "running", ...expected }]);
+      // What is said is where the copy lies.
+      expect([k, helper.jobs[before]!.body.output.startsWith(join(temp.dir, "ao-copies-"))]).toEqual([k, k === "sealed"]);
+      helper.jobs[before]!.released = true;
+      await until(async () => ((await call({ url: "/jobs" })).json.transcriptions as unknown[]).length === 0, 20_000);
+    }
   }, 120_000);
 });

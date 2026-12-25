@@ -1610,8 +1610,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
       <p className="ao-capture__hint">
         Captures started earlier or from the browser extension are shown here too, for as long as the library service runs; a finished capture stays listed for up to an hour.
       </p>
-      {!locked && <WorkLines client={client} projectId={projectId} events={feed.events} />}
-      {!locked && <CaptureQueue queues={queues} />}
+      {!locked && <WorkLines client={client} projectId={projectId} events={feed.events} privateCopies={project?.privateCopies === true} />}
+      {!locked && <CaptureQueue queues={queues} privateCopies={project?.privateCopies === true} />}
       {ready && <ScheduledChecks key={projectId} schedules={schedules} policy={policy} checkNow={checkNow} />}
 
       <CaptureTools api={api} />

@@ -13,6 +13,7 @@ import { PAGE_READ_TEXT, PageCaptureOutcomeView } from "./PageCaptureOutcome";
 import { usePageRead } from "./PageReads";
 import { TryAgain } from "./TryAgain";
 import { UserText } from "./UserText";
+import { WorkingCopyNotice } from "./WorkingCopyNotice";
 
 interface Props {
   client: ApiClient;
@@ -26,7 +27,6 @@ interface Props {
   onLock?: () => void;
 }
 
-const notice = "While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.";
 const restart = "The app could not confirm whether the browser change finished. Quit and reopen the app, then check Optional tools.";
 const waiting = "This tool is being changed already. Wait until that has finished.";
 
@@ -350,7 +350,7 @@ function Session({ client, projectId, allowed, needsBasis, encrypted, progress, 
       )}
       <div role="status">
         {running && <p>{running.phase === "saving" ? t.saving : t.opening}</p>}
-        {running && encrypted && <p className="ao-capture__note">{notice}</p>}
+        {running && encrypted && <WorkingCopyNotice className="ao-capture__note" />}
       </div>
       {running && (
         <button type="button" disabled={view.reading || view.stopping} onClick={() => void stop()}>{t.stop}</button>

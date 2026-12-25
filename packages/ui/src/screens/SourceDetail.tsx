@@ -36,6 +36,7 @@ import { TranscriptLink } from "../components/TranscriptLink";
 import { usePageRead } from "../components/PageReads";
 import { TryAgain } from "../components/TryAgain";
 import { UserText } from "../components/UserText";
+import { WorkingCopyNotice } from "../components/WorkingCopyNotice";
 import { FieldCheck } from "../components/VerificationBadge";
 import { valueText } from "../components/FieldEvidencePopover";
 import "../components/library.css";
@@ -47,6 +48,8 @@ export interface SourceDetailProps {
   projectId: string;
   sourceId: string;
   readOnly: boolean;
+  /** The project's helper jobs keep their unencrypted copies in the private folder of this computer (decision 38 b). */
+  privateCopies?: boolean;
   onClose: () => void;
   onChanged?: () => void;
   /** The service said the project is locked (R114 I4): the shell shows UnlockProject. */
@@ -307,7 +310,7 @@ type RetryState = { state: "idle"; error?: string } | { state: "running" } | { s
 /** Reads of the record after "Try again" before the screen stops following the work. */
 const RETRY_READS = 60;
 
-export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0, projectId, sourceId, readOnly, onClose, onChanged, onLocked, refreshKey = 0, readAgain = 0, retryPollMs = 2000, firstReadMs = FIRST_READ_TIMEOUT_MS }: SourceDetailProps) {
+export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0, projectId, sourceId, readOnly, privateCopies = false, onClose, onChanged, onLocked, refreshKey = 0, readAgain = 0, retryPollMs = 2000, firstReadMs = FIRST_READ_TIMEOUT_MS }: SourceDetailProps) {
   const [file, setFile] = useState<VerifiedSource | undefined>();
   const [error, setError] = useState<string | undefined>();
   /** FR-756: the record's last read got no answer (none in time, or none at all): its sentence, with "Try again". */
@@ -940,6 +943,8 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
                   <JobRow key={job.id} job={job} what={what} name={name} />
                 ))}
               </ul>
+              {/* A job that waits cannot be told here from one that runs: said for both. */}
+              {privateCopies && jobs.some(({ job }) => !job.failed) && <WorkingCopyNotice />}
               {anyFailed && (
                 <button type="button" disabled={readOnly || retry.state === "running"} onClick={() => void retryJobs()}>
                   Try again

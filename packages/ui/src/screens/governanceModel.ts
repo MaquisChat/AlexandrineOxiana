@@ -37,6 +37,8 @@ export const PROCESSING_LABEL: Record<(typeof PROCESSING_OPS)[number], string> =
   translation: "Translation",
   agent: "Research agents",
 };
+/** What the media helper does on this computer: for an encrypted project it needs an unencrypted copy (decision 38 b). */
+export const HELPER_OPS: ReadonlySet<(typeof PROCESSING_OPS)[number]> = new Set(["ocr", "image_proxy", "video_proxy", "transcription"] as const);
 /** Every capture method the rules know (the core schema's own list, so the form cannot miss one). */
 export { CAPTURE_METHODS };
 export type CaptureMethod = (typeof CAPTURE_METHODS)[number];
