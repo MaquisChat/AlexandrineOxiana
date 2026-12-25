@@ -8,7 +8,7 @@ Design: `docs/superpowers/specs/2026-11-09-research-workbench-design.md`. Decisi
 
 ## For researchers: trying the Mac app
 
-Alexandrine Oxiana is a desktop app that keeps your sources, notes and the rules that govern them (ethics, data protection) in an ordinary folder on your own computer. A pre-release Mac build, for Apple Silicon Macs only (macOS 15 or later), is made by the **Desktop (macOS)** workflow on GitHub: open the repository's **Actions** tab, then **Desktop (macOS)**, then the newest run with a green tick, and download `alexandrine-oxiana-macos-apple-silicon` from **Artifacts**. The build is unsigned, so macOS asks you to allow it once.
+Alexandrine Oxiana is a desktop app that keeps your sources, notes and the rules that govern them (ethics, data protection) in an ordinary folder on your own computer. A pre-release Mac build, for Apple Silicon Macs only (macOS 15 or later), is made by the **Desktop (macOS)** workflow on GitHub: open the repository's **Actions** tab, then **Desktop (macOS)**, then the newest run with a green tick, and download `alexandrine-oxiana-macos-apple-silicon` from **Artifacts**. The build is not signed with an Apple developer certificate, so macOS asks you to allow it once.
 
 - Installing and opening it: `docs/first-run.md`.
 - Testing it by hand: `docs/owner-checklist.md`.
@@ -35,14 +35,14 @@ Node.js 22.19.0 or later, pnpm 10 (pnpm 9 or later works), Python 3.12+.
 |---|---|
 | `pnpm install` | Install dependencies |
 | `pnpm setup:py` | Set up the Python environment for the media worker |
-| `pnpm fetch-fixtures` | Download the test fixtures (DNG and CR3 sample files) |
+| `pnpm fetch-fixtures` | Download the test fixtures (a short speech recording, and DNG and CR3 sample files) |
 | `pnpm fetch-csl` | Build the citation style bundle (`packages/core/csl/`: pinned CSL styles and locales, CC BY-SA 3.0; not committed, needed by the citation tests and the app) |
 | `pnpm -r typecheck` | Type-check every package |
-| `pnpm test` | Run all TypeScript tests (writes `reports/vitest.json`) |
-| `pnpm test:scripts` | Test the report script itself |
-| `pnpm test:scale` | Run the 10,000-item import test on its own (slow: about two minutes) |
+| `pnpm test` | Run the TypeScript unit tests (writes `reports/vitest.json`) |
+| `pnpm test:scripts` | Test the project's own scripts (the report, the end-to-end runner's arguments, the builds, the licences and more) |
+| `pnpm test:scale` | Run the tests with very many items on their own: a bulk import, a watched folder and a first Zotero sync (slow: several minutes) |
 | `pnpm test:py` | Run the media worker's Python tests |
-| `pnpm e2e` | Run end-to-end tests: the browser-extension suite today; it will also run the app suite once that exists |
+| `pnpm e2e` | Run the end-to-end tests: the browser extension's suite and the app's (`e2e/`). The desktop app's suite runs only when asked, and needs the built app first (see `apps/desktop/README.md`): `pnpm e2e -- --desktop-only` |
 | `pnpm ao` | Run the command-line tool, for example `pnpm ao --help` |
 | `pnpm --filter @ao/ui run build` | Build the user interface |
 | `pnpm --filter @ao/ui run lint:css` and `lint:colours` | Check the interface's styles and colours follow the theme rules |
