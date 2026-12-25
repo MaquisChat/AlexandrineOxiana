@@ -130,16 +130,19 @@ test("a request to anywhere but the app and its service is refused", async ({ pa
   blocked.length = 0; // seen and expected here; any other test fails on a refused request
 });
 
-// FR-981: a failed test's report says what its page showed. (No service is needed: a page of the browser's own.)
+// FR-981: a failed test's report says what its page showed. (The first three need no service: a page of the browser's
+// own. The last one goes through the `page` fixture itself.)
 test.describe("what the page showed when a test failed (FR-981)", () => {
   /** A page shaped like the Capture screen's two forms: a labelled field and a button that is switched off. */
   const CAPTURE_LIKE = '<h1>Capture</h1><label for="l">Links, one per line</label><textarea id="l"></textarea><button disabled>Capture profile</button>';
 
-  test("the page's state is written down: its address, the focused control with its text cursor, each control's name, value and place, and what is switched off; a page that is gone gives a sentence, never an error", async ({ browser }) => {
+  test("the page's state is written down: its address, how far down it is scrolled, the focused control with both ends of its text cursor, each control's name, value and place, and what is switched off; a page that is gone or cannot be asked gives a sentence, never an error", async ({ browser }) => {
     const page = await browser.newPage();
     try {
-      await page.setContent(CAPTURE_LIKE);
-      await page.getByRole("textbox", { name: "Links, one per line" }).fill("https://example.test/a");
+      // (With one more button, named by its aria-label alone, and taller than the window, so that it can be scrolled.)
+      await page.setContent(`${CAPTURE_LIKE}<button aria-label="Clear the links">x</button><div style="height: 3000px"></div>`);
+      const links = page.getByRole("textbox", { name: "Links, one per line" });
+      await links.fill("https://example.test/a");
       const state = await pageAtFailure(page);
       const lines = state.split("\n");
       expect(lines).toContain("address: about:blank");
@@ -158,10 +161,26 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
       expect(button).toContain("[disabled]");
       expect(button).toMatch(/\[box=[^\]]+\]/);
 
+      // Scrolled down, with a part of the text selected: how far down (not sideways), and both ends of the text cursor.
+      await links.evaluate((area: HTMLTextAreaElement) => area.setSelectionRange(3, 9));
+      await page.evaluate(() => window.scrollTo(0, 300));
+      const moved = (await pageAtFailure(page)).split("\n");
+      expect(moved).toContain("scrolled: 300");
+      expect(moved).toContain('focused: textarea#l "Links, one per line", text cursor 3 to 9 of 22');
+
+      // A control that is named by its aria-label alone and takes no text: its name, and nothing about a text cursor.
+      await page.getByRole("button", { name: "Clear the links" }).focus();
+      expect((await pageAtFailure(page)).split("\n")).toContain('focused: button "Clear the links"');
+
+      // The page is gone: each part says for itself why it could not be read, in the order of a page that could.
       await page.close();
       const gone = await pageAtFailure(page);
-      expect(gone).toMatch(/could not be read: \S/);
+      expect(gone).toMatch(/^address: about:blank\nWhere the page is scrolled and what has focus could not be read: \S[^]*\n\nThe page's controls could not be read: \S/);
       expect(gone).not.toContain("textbox");
+
+      // A page that cannot even be asked (the call itself throws): one sentence with the reason.
+      const unusable = { evaluate: () => { throw new Error("this page cannot be asked"); } } as unknown as Page;
+      expect(await pageAtFailure(unusable)).toBe("The page's state could not be read: this page cannot be asked");
     } finally {
       await page.close();
     }
@@ -221,5 +240,49 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
     } finally {
       await page.close();
     }
+  });
+
+  // The call in the `page` fixture itself. A test that really failed would turn the run red, so this one only says that
+  // it will: its last step sets the expected status to "failed", and `page` and `app` are then taken down after a test
+  // that did not end as expected. The fixture below is automatic. The test tool sets such fixtures up before the ones a
+  // test names and takes fixtures down in the opposite order, so this one comes after `page` and `app`. It first sets
+  // the expected status back, so that the report holds the test's true outcome, and then looks at what the two
+  // attached. (This one test therefore passes with a page-at-failure and a service-log in the report.)
+  const LIBRARY_NAME = "Synthetic";
+  const wired = test.extend<{ lookedAtLast: void }>({
+    lookedAtLast: [
+      async ({}, use, testInfo) => {
+        await use();
+        testInfo.expectedStatus = "passed";
+        // A step of the test itself failed, or a fixture could not be taken down: that failure stands alone.
+        if (testInfo.status !== "passed") return;
+        // The page's state comes first: it was read and attached before `app` stopped the service and attached its log.
+        expect(testInfo.attachments.map((a) => a.name).filter((name) => name === "page-at-failure" || name === "service-log")).toEqual(["page-at-failure", "service-log"]);
+        const state = testInfo.attachments.find((a) => a.name === "page-at-failure")?.body?.toString("utf8") ?? "";
+        // The app's page as the test left it, with both of its parts read: first where it stands and what has focus,
+        // line by line, then its controls.
+        const end = LIBRARY_NAME.length;
+        expect(state.split("\n").slice(0, 5)).toEqual([
+          `address: ${APP_ORIGIN}/`,
+          "scrolled: 0",
+          expect.stringMatching(/^the page has focus: (yes|no)$/),
+          expect.stringMatching(new RegExp(`^focused: input#\\S+ "New library name", text cursor ${end} to ${end} of ${end}$`)),
+          "",
+        ]);
+        expect(state).toContain('heading "Choose a library"');
+        expect(state).not.toContain("could not be read");
+      },
+      { auto: true },
+    ],
+  });
+
+  wired("the page fixture attaches its page's state after a test that did not end as expected, before the service is stopped, also when the page is slow to answer", async ({ page }, testInfo) => {
+    await expect(page.getByRole("heading", { level: 1, name: "Choose a library" })).toBeVisible();
+    const name = page.getByRole("textbox", { name: "New library name" });
+    await name.fill(LIBRARY_NAME);
+    await expect(name).toHaveValue(LIBRARY_NAME);
+    // Slow to answer for a while: a read that the fixture did not wait for would be answered after the service stopped.
+    void page.evaluate(() => { const began = Date.now(); while (Date.now() - began < 1_500); }).catch(() => undefined);
+    testInfo.expectedStatus = "failed";
   });
 });
