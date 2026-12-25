@@ -45,7 +45,7 @@ export interface PlaceBlock {
   /** Altitude, time stamp and date stamp too. */
   timeAndAltitude?: boolean;
   /** A place in the photo's XMP too, as its text is written there. */
-  xmp?: { lat: string; lon: string; /** Each in an element of its own instead of an attribute. */ elements?: boolean; /** In UTF-16. */ utf16?: boolean };
+  xmp?: { lat: string; lon: string; /** Each in an element of its own instead of an attribute. */ elements?: boolean; /** In UTF-16. */ utf16?: boolean; /** The rest of the description as it is written, in place of all that. */ written?: string };
 }
 
 /** 51 degrees 25.4903 minutes and 0 degrees 40.4137 minutes, the seconds written as 0/0: the block of the real photo. */
@@ -73,7 +73,9 @@ export function placePhoto(place?: PlaceBlock, word = "photo"): Buffer {
   const text = (tag: number, s: string): Entry => [tag, 2, s.length + 1, ascii(s)];
   const said = !place?.xmp
     ? ""
-    : place.xmp.elements
+    : place.xmp.written !== undefined
+      ? place.xmp.written
+      : place.xmp.elements
       ? `><exif:GPSLatitude>${place.xmp.lat}</exif:GPSLatitude><exif:GPSLongitude>${place.xmp.lon}</exif:GPSLongitude></rdf:Description>`
       : ` exif:GPSLatitude="${place.xmp.lat}" exif:GPSLongitude="${place.xmp.lon}"/>`;
   const xmp = Buffer.from(

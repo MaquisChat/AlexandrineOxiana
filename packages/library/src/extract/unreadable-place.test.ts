@@ -2,7 +2,8 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ExifTool } from "exiftool-vendored";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { locationUnread, mayHaveLocation } from "../import/resolve.js";
 import { setExifReaderForTests } from "./exif.js";
 import { extractMetadata, mediaFromTags, shutdownExtractors } from "./index.js";
@@ -76,6 +77,10 @@ describe("files read by the real tool", () => {
   const GOOD_LON: Dms = [[13, 1], [24, 1], [0, 1]];
   const POINT = "$GPRMC,102030.00,A,5125.4903,N,01324.1234,E,0.0,0.0,140724,,,A*57";
   const POINT_ZERO = "$GPRMC,102030.00,A,0000.0000,N,00000.0000,E,0.0,0.0,140724,,,A*5A";
+  // The same description in other spellings. A drone names its own fields Gps..., not GPS....
+  const drone = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` xmlns:drone-dji="http://www.dji.com/drone-dji/1.0/" drone-dji:GpsLatitude="${lat}" drone-dji:GpsLongitude="${lon}"/>` } });
+  const numbered = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` xmlns:ns1="http://ns.adobe.com/exif/1.0/"><ns1:GPSLatitude>${lat}</ns1:GPSLatitude><ns1:GPSLongitude xmlns:ns2="http://example.org/2/">${lon}</ns1:GPSLongitude></rdf:Description>` } });
+  const quoted = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` exif:GPSLatitude='${lat}' exif:GPSLongitude='${lon}'/>` } });
   const read = async (name: string, place?: PlaceBlock) => {
     const path = join(tmp, `${name.replace(/\W+/gu, "-")}.tif`);
     await writeFile(path, placePhoto(place));
@@ -107,6 +112,11 @@ describe("files read by the real tool", () => {
     ["XMP: degrees and minutes, the seconds inf", { xmp: { lat: "51,25.4903,inf N", lon: "0,40.4137,inf W" } }],
     ["XMP: only the longitude has digits beside undef", { xmp: { lat: "", lon: "0 40.4137 undef" } }],
     ["XMP in elements: the seconds undef", { xmp: { lat: "51 25.4903 undef", lon: "0 40.4137 undef", elements: true } }],
+    ["XMP of a drone: digits beside undef", drone("51 25.4903 undef", "0 40.4137 undef")],
+    ["XMP with a digit in its prefix: digits beside undef", numbered("51 25.4903 undef", "")],
+    ["XMP in single quotes: digits beside undef", quoted("", "0 40.4137 undef")],
+    ["XMP in elements: digits beside undef, in a CDATA section", { xmp: { lat: "<![CDATA[51,25.4903,undef]]>", lon: "", elements: true } }],
+    ["XMP in elements: the digits in an attribute of the element", { xmp: { lat: "", lon: "", written: `><exif:GPSLatitude exif:was="51,25.4903N"></exif:GPSLatitude><exif:GPSLongitude/></rdf:Description>` } }],
     ["XMP: no number, but its text cannot be looked at", { xmp: { lat: "", lon: "", utf16: true } }],
     ["XMP good, the place block 0/0", { lat: ZERO, latRef: "N", lon: ZERO, lonRef: "E", xmp: { lat: "51,25.4903N", lon: "0,40.4137W" } }],
     // The tool's wrapper takes these tags away and leaves only a warning.
@@ -130,6 +140,10 @@ describe("files read by the real tool", () => {
     ["XMP: no number in either", { xmp: { lat: "nan,nanS", lon: "nan,nanW" } }],
     ["XMP: undef alone", { xmp: { lat: "undef", lon: "undef" } }],
     ["XMP in elements: no number in either", { xmp: { lat: "", lon: "undef", elements: true } }],
+    ["XMP of a drone: both empty", drone("", "")],
+    ["XMP with a digit in its prefix: both empty", numbered("", "")],
+    ["XMP in single quotes: both empty", quoted("", "")],
+    ["XMP in elements that close themselves", { xmp: { lat: "", lon: "", written: `><exif:GPSLatitude/><exif:GPSLongitude /></rdf:Description>` } }],
     ["XMP: 0 and 0", { xmp: { lat: "0,0N", lon: "0,0E" } }],
     ["latitude 0 with longitude 0, south west", { lat: ZERO, latRef: "S", lon: ZERO, lonRef: "W" }],
   ])("%s: no place, as before", async (name, place) => {
@@ -189,6 +203,19 @@ describe("files read by the real tool", () => {
       expect(media!.device).toBe("Canon");
     } finally {
       setExifReaderForTests(undefined);
+    }
+  });
+
+  it("the text of the XMP cannot be read again: the place counts as unread", async () => {
+    const readRaw = ExifTool.prototype.readRaw;
+    const spy = vi.spyOn(ExifTool.prototype, "readRaw").mockImplementation(function (this: ExifTool, ...args) {
+      return JSON.stringify(args).includes('"-XMP"') ? Promise.reject(new Error("gone")) : readRaw.apply(this, args);
+    });
+    try {
+      expect(said(await read("xmp empty, not read again", { xmp: { lat: "", lon: "" } }))).toEqual(UNREAD);
+      expect(spy.mock.calls.filter((args) => JSON.stringify(args).includes('"-XMP"'))).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
     }
   });
 
