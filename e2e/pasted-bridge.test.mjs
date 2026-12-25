@@ -410,12 +410,66 @@ test("a line says how long the service's own thread was held", async () => {
   // The hold is said to within the 20 ms step of the measure.
   assert.ok(fieldOf(lines[2], "held") >= 250 && fieldOf(lines[2], "ms") >= 300, lines[2]);
   assert.ok(fieldOf(lines[3], "held-most") >= fieldOf(lines[2], "held"), lines[3]);
-  // Outside a capture nothing is measured, and no timer of the trace's is left behind.
+  // Outside a capture nothing is measured.
   execFile("/bin/ps", [], {}, () => {});
   answer(null, "");
   assert.equal(said()[4], "ps-start n=2");
   assert.match(said()[5], /^ps-end n=2 result=ok ms=\d+ size=0 lines=0 whole=no listing=empty$/);
   assert.equal(said().length, 6);
+});
+
+test("a hold is told once, the next capture starts from nothing, and the measure's timer ends with its capture", async () => {
+  const clock = { t: 5000 };
+  let looks = 0;
+  const { trace, said } = await tracing({ now: () => {
+    looks++;
+    return clock.t;
+  } });
+  const execFile = trace.wrapExecFile((file, args, options, callback) => {
+    callback(null, " 1 0 100\n", "");
+    return {};
+  });
+  let finish;
+  const opens = () => trace.capture(() => new Promise(resolve => {
+    finish = resolve;
+  }));
+  /** Long enough for the measure's own timer to come, which is due every 20 ms. */
+  const pause = () => new Promise(resolve => setTimeout(resolve, 100));
+  /** The timers that keep a process from ending by itself. */
+  const keeping = () => process.getActiveResourcesInfo().filter(kind => kind === "Timeout").length;
+
+  const before = keeping();
+  const first = opens();
+  const during = keeping();
+  // Held for 300 ms beyond the step and let in again, then one reading, then a shorter hold that no line tells.
+  clock.t += 320;
+  await pause();
+  execFile("/bin/ps", [], {}, () => {});
+  clock.t += 120;
+  await pause();
+  finish({});
+  await first;
+  assert.equal(during, before, "the measure's timer would keep the service from ending by itself");
+  // Between two captures nobody looks at the clock.
+  const seen = looks;
+  clock.t += 10_000;
+  await pause();
+  assert.equal(looks, seen, "the measure's timer is still running after its capture");
+
+  const second = opens();
+  execFile("/bin/ps", [], {}, () => {});
+  finish({});
+  await second;
+  assert.deepEqual(said(), [
+    "capture-start n=1 launcher=linked",
+    "ps-start n=1 held=300",
+    "ps-end n=1 result=ok ms=0 size=9 lines=1 whole=yes listing=ok held=0",
+    "capture-end n=1 end=ok ms=440 held-most=300",
+    "capture-start n=2 launcher=linked",
+    "ps-start n=2 held=0",
+    "ps-end n=2 result=ok ms=0 size=9 lines=1 whole=yes listing=ok held=0",
+    "capture-end n=2 end=ok ms=0 held-most=0",
+  ]);
 });
 
 /** One capture, played to the trace in the order in which the product's own calls and events come. */
@@ -433,7 +487,9 @@ async function capture(options) {
     if (removing) throw removing;
   });
   let answer;
+  let refusing;
   const execFile = trace.wrapExecFile((file, args, options, callback) => {
+    if (refusing) throw refusing;
     answer = callback;
     return {};
   });
@@ -458,9 +514,18 @@ async function capture(options) {
       launched(browser);
       return launching;
     },
+    startsReading: () => execFile("/bin/ps", [], {}, () => {}),
     reads(error, listing = " 4242 1 100\n") {
       execFile("/bin/ps", [], {}, () => {});
       answer(error, listing, "");
+    },
+    cannotRead(error) {
+      refusing = error;
+      try {
+        execFile("/bin/ps", [], {}, () => {});
+      } catch {
+        // fetch.ts ends the capture for it.
+      }
     },
     crashes: () => page.emit("crash"),
     closes: () => page.emit("close"),
@@ -521,6 +586,11 @@ test("the capture's last line names the path that ended it as crashed", async ()
       stage.reads(null, "");
       return ["memory-check", "page", await closed(stage)];
     },
+    "a reading that could not even be started": async () => {
+      const stage = await opened();
+      stage.cannotRead(Object.assign(new Error("spawn /bin/ps EAGAIN private-marker"), { code: "EAGAIN" }));
+      return ["memory-check", "page", await closed(stage)];
+    },
     "a reading that failed while the browser was still starting": async () => {
       const stage = await capture();
       await stage.proxyStarts();
@@ -554,6 +624,15 @@ test("the capture's last line names the path that ended it as crashed", async ()
       stage.closesProxy();
       return ["cleanup", "finish", await stage.ends("crashed")];
     },
+    // The driver ends this one at the error itself, but the hooks see only the failed removal (the trace's legend says so).
+    "an error nobody planned for, and then a work folder that could not be removed": async () => {
+      const stage = await opened();
+      stage.stops();
+      stage.removes(Object.assign(new Error(`ENOTEMPTY: directory not empty, rmdir '${WORK}'`), { code: "ENOTEMPTY", path: WORK }));
+      stage.finishes(false);
+      stage.closesProxy();
+      return ["cleanup", "finish", await stage.ends("crashed")];
+    },
     "a good capture whose launcher could not tidy up": async () => {
       const stage = await opened();
       stage.stops();
@@ -576,6 +655,12 @@ test("the capture's last line names the path that ended it as crashed", async ()
     "an error nobody planned for while the page was open": async () => {
       const stage = await opened();
       stage.reads(null);
+      return ["unexpected", "page", await closed(stage)];
+    },
+    // The driver's kill of the reading threw, so it discards the capture. No hook sees that (the trace's legend says so).
+    "a good capture whose last reading could not be stopped": async () => {
+      const stage = await opened();
+      stage.startsReading();
       return ["unexpected", "page", await closed(stage)];
     },
     "a proxy that could not start": async () => {
@@ -737,6 +822,12 @@ test("planted private text never reaches a line", async () => {
     planted({ name: "PageFetchEnded", end: { toString: () => "private-marker" } }),
   ]) await trace.capture(() => Promise.reject(failure)).catch(() => {});
 
+  // The hooks check their values first. The line itself is the last door: it takes a whole number or one plain word.
+  trace.say("made-up", [
+    ["folder", "/home/private"], ["words", "private-marker secret-token"], ["address", "example.invalid"], ["thing", { toString: () => "secret-token" }],
+    ["none", undefined], ["part", 1.5], ["below", -1], ["count", 7], ["word", "page-crash"],
+  ]);
+
   assert.deepEqual(said(), [
     "ps-start n=1",
     "ps-end n=1 result=error killed=no signal=other code=other ms=0 size=28 lines=1 whole=yes",
@@ -758,6 +849,7 @@ test("planted private text never reaches a line", async () => {
     "capture-start n=3 launcher=linked", "capture-end n=3 end=threw name=other ms=0 held-most=0",
     "capture-start n=4 launcher=linked", "capture-end n=4 end=threw name=other ms=0 held-most=0",
     "capture-start n=5 launcher=linked", "capture-end n=5 end=other ms=0 held-most=0",
+    "made-up folder=other words=other address=other thing=other none=other part=other below=other count=7 word=page-crash",
   ]);
 });
 
@@ -787,7 +879,8 @@ test("a hook whose own work throws does not throw outward, and the product's cal
   const note = reason => unhandled.push(reason);
   process.on("unhandledRejection", note);
   try {
-    for (const parts of [{}, { write: boom }, { now: boom }, { linked: boom }, { write: boom, now: boom, linked: boom }]) {
+    /** Every hook, with odd values, over a trace whose own parts fail as `parts` says. */
+    const pass = async parts => {
       const trace = makeTrace({ write: () => {}, linked: () => true, ...parts });
 
       // The memory reading.
@@ -865,6 +958,14 @@ test("a hook whose own work throws does not throw outward, and the product's cal
       const refusing = Promise.reject(refused);
       assert.equal(trace.launch(() => refusing, thorny()), refusing);
       assert.equal(await refusing.catch(error => error), refused);
+      // A start that throws at once, before there is a promise.
+      for (const start of [trace.proxy, trace.launch]) {
+        for (const failure of [new Error("refused"), thorny(), undefined]) {
+          assert.equal(thrownBy(() => start(() => {
+            throw failure;
+          }, {})), failure);
+        }
+      }
 
       // The capture.
       for (const failure of [thorny(), undefined, ended("crashed")]) {
@@ -879,7 +980,40 @@ test("a hook whose own work throws does not throw outward, and the product's cal
       const saved = Promise.resolve(page2);
       assert.equal(trace.capture(() => saved), saved);
       assert.equal(await saved, page2);
+    };
+    for (const parts of [{}, { write: boom }, { now: boom }, { linked: boom }, { write: boom, now: boom, linked: boom }]) await pass(parts);
+    // With a clock that never works most hooks give up before they begin. So the clock fails from its second look on, then
+    // from its third, and so on, until it lasts a whole pass: each place that looks at it is once the first to fail.
+    for (let works = 1, failed = true; failed; works++) {
+      let looks = 0;
+      failed = false;
+      await pass({ now: () => {
+        if (++looks > works) {
+          failed = true;
+          boom();
+        }
+        return looks;
+      } });
     }
+
+    // The measure's timer looks at the clock too. An error of its own would be nobody's to catch, and the service would stop.
+    let broken = false;
+    let failures = 0;
+    const timed = makeTrace({ write: () => {}, linked: () => true, now: () => {
+      if (!broken) return 0;
+      failures++;
+      return boom();
+    } });
+    let finish;
+    const running = timed.capture(() => new Promise(resolve => {
+      finish = resolve;
+    }));
+    broken = true;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const came = failures;
+    finish({});
+    await running;
+    assert.ok(came > 0, "the timer did not come");
     await new Promise(resolve => setImmediate(resolve));
   } finally {
     process.off("unhandledRejection", note);
@@ -974,13 +1108,15 @@ test("the service's own memory reading is traced, and other programs are started
       }, (error, out) => error ? reject(error) : resolve(out));
     });
     console.log("LISTED " + listing.includes(String(process.pid)));
+    // Only a call on the module's object is watched, which is how the driver makes it: a named import keeps Node's own.
+    console.log("NAMED " + (execFile === cp.execFile));
     const run = promisify(execFile);
     console.log("PLAIN " + (await run(process.execPath, ["--version"])).stdout.trim());
     console.log("DEFAULT " + (await promisify(cp.execFile)(process.execPath, ["--version"])).stdout.trim());
     console.log("SYNC " + cp.execFileSync("/bin/ps", ["-o", "pid=", "-p", String(process.pid)], { encoding: "utf8" }).trim());
   `);
   assert.deepEqual(lines, ["trace-on", "ps-start n=1", "ps-end n=1 result=ok ms=N size=N lines=N whole=yes listing=ok"]);
-  assert.match(stdout, new RegExp(`^LISTED true\nPLAIN ${process.version}\nDEFAULT ${process.version}\nSYNC \\d+\n$`));
+  assert.match(stdout, new RegExp(`^LISTED true\nNAMED false\nPLAIN ${process.version}\nDEFAULT ${process.version}\nSYNC \\d+\n$`));
 });
 
 test("a reading taken while the service's thread is held shows the hold", () => {
@@ -1061,7 +1197,7 @@ test("the real proxy's start and close are traced, and a refused start keeps its
 
 test("the real driver and launcher are traced from a capture's start to its end", () => {
   const { lines, stdout } = probe(`
-    import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+    import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
     import { tmpdir } from "node:os";
     import { join } from "node:path";
     (await import("tsx/esm/api")).register();
@@ -1092,15 +1228,23 @@ test("the real driver and launcher are traced from a capture's start to its end"
       await capture("exit 3");
       // One that stays a moment without a word, so that the driver's first memory reading falls into its start.
       await capture("exec /bin/sleep 1.5");
+      // One that the caller stops while it is still starting: it runs, so the launcher is listening for the stop too.
+      const runs = join(config, "runs");
+      const stop = new AbortController();
+      let over = false;
+      const stopped = capture("echo > '" + runs + "'; exec /bin/sleep 30", stop.signal).then(() => { over = true; });
+      while (!over && !existsSync(runs)) await new Promise(resolve => setTimeout(resolve, 20));
+      stop.abort();
+      await stopped;
     } finally {
       rmSync(config, { recursive: true });
     }
   `);
   // The launcher waits a moment for the signal of a browser whose pipe ended first; on a starved machine it gives up.
-  const said = /^LINKED true true\nENDED true locked undefined\nENDED true start-failed (killed|crashed)\n(?:ENDED true start-failed crashed\n){2}$/.exec(stdout);
+  const said = /^LINKED true true\nENDED true locked undefined\nENDED true start-failed (killed|crashed)\n(?:ENDED true start-failed crashed\n){2}ENDED true stopped undefined\n$/.exec(stdout);
   assert.ok(said, stdout);
   const starts = lines.map((line, index) => line.startsWith("capture-start") ? index : -1).filter(index => index >= 0);
-  assert.equal(starts.length, 4, lines.join("\n"));
+  assert.equal(starts.length, 5, lines.join("\n"));
   assert.deepEqual(lines.slice(0, starts[1]), ["trace-on", "capture-start n=1 launcher=linked", "capture-end n=1 end=locked ms=N held-most=N"]);
   const failed = (n, exit, detail) => [
     `capture-start n=${n} launcher=linked`, "proxy-start end=ok ms=N", "launch-start", "browser-spawn", `browser-exit ${exit} ms=N`,
@@ -1109,7 +1253,7 @@ test("the real driver and launcher are traced from a capture's start to its end"
   ];
   const endings = [failed(2, "signal=SIGKILL", said[1]), failed(3, "code=3", "crashed"), failed(4, "code=0", "crashed")];
   for (const [index, expected] of endings.entries()) {
-    const [from, to] = [starts[index + 1], starts[index + 2] ?? lines.length];
+    const [from, to] = [starts[index + 1], starts[index + 2]];
     // A reading falls into the capture only when the machine took a second over the browser's start.
     const told = lines.slice(from, to).filter(line => !line.startsWith("ps-"));
     assert.deepEqual([...told].sort(), [...expected].sort(), told.join("\n"));
@@ -1120,10 +1264,16 @@ test("the real driver and launcher are traced from a capture's start to its end"
       assert.deepEqual(order(chain), [...order(chain)].sort((a, b) => a - b), told.join("\n"));
     }
   }
-  // The driver's own reading, asked for the way fetch.ts asks for it, is seen while the last browser is watched.
-  const watched = lines.slice(starts[3]);
+  // The driver's own reading, asked for the way fetch.ts asks for it, is seen while the browser that stays is watched.
+  const watched = lines.slice(starts[3], starts[4]);
   const reading = watched.findIndex(line => /^ps-start n=\d+ held=N$/.test(line));
   assert.ok(reading > watched.indexOf("browser-spawn") && reading < watched.findIndex(line => line.startsWith("capture-end")), watched.join("\n"));
+  // The trace hears the driver's stop before the launcher does. Otherwise the launcher's own tidying would read as the
+  // browser lost by itself, and a removal that fails at the end as one in the middle of the capture.
+  const halted = lines.slice(starts[4]);
+  const stops = ["browser-spawn", "finishing", "work-removal end=ok", "proxy-close end=ok", "capture-end n=5 end=stopped"]
+    .map(name => halted.findIndex(line => line.startsWith(name)));
+  assert.ok(stops.every((at, index) => at > (stops[index - 1] ?? 0)), halted.join("\n"));
 });
 
 test("without the harness's variable nothing is traced and nothing is put in the service's way", () => {

@@ -40,8 +40,12 @@
 //   page-closed    the page closed (:175, and :188 and :211, which need the same event)
 //   browser-exit   the browser's process ended (:179)
 //   proxy-start    the proxy could not start (:290)
-//   cleanup        nothing before the end, but the clean-up failed and the capture was discarded (:284)
-//   unexpected     none of these: an error nobody planned for (:290)
+//   cleanup        nothing before the end, but the clean-up failed. Either the capture was good and was discarded for
+//                  it (:284), or an error nobody planned for had already ended the capture (:290). The trace cannot
+//                  tell the two apart, so look for such an error as well
+//   unexpected     none of these. Either an error nobody planned for (:290), or the last memory reading could not be
+//                  stopped (:83, noted at :252) and a good capture was discarded for it (:284). The second is very
+//                  unlikely, and possible only where a "ps-start" has no "ps-end" before "finishing"
 //   unsure         the trace could not tell (no launcher link, or two captures at once)
 // and step is how far the capture had come: start, proxy, launch, page, or finish for a clean-up that failed
 // while the capture was being put away.
