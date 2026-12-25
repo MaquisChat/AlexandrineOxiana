@@ -139,8 +139,8 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
   test("the page's state is written down: its address, how far down it is scrolled, the focused control with both ends of its text cursor, each control's name, value and place, and what is switched off; a page that is gone or cannot be asked gives a sentence, never an error", async ({ browser }) => {
     const page = await browser.newPage();
     try {
-      // (With one more button, named by its aria-label alone, and taller than the window, so that it can be scrolled.)
-      await page.setContent(`${CAPTURE_LIKE}<button aria-label="Clear the links">x</button><div style="height: 3000px"></div>`);
+      // (With three more controls, which take no text, and taller than the window, so that it can be scrolled.)
+      await page.setContent(`${CAPTURE_LIKE}<button aria-label="Clear the links">x</button><button> Capture\n<b>links</b> </button><a href="#top">Back to library</a><div style="height: 3000px"></div>`);
       const links = page.getByRole("textbox", { name: "Links, one per line" });
       await links.fill("https://example.test/a");
       const state = await pageAtFailure(page);
@@ -168,9 +168,17 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
       expect(moved).toContain("scrolled: 300");
       expect(moved).toContain('focused: textarea#l "Links, one per line", text cursor 3 to 9 of 22');
 
-      // A control that is named by its aria-label alone and takes no text: its name, and nothing about a text cursor.
+      // A control that takes no text: the name in its aria-label, else a button's or a link's own words, and nothing about
+      // a text cursor. When no control has focus, the page's body, without the words of the whole page.
+      const focusedLine = async () => (await pageAtFailure(page)).split("\n").find((l) => l.startsWith("focused: "));
       await page.getByRole("button", { name: "Clear the links" }).focus();
-      expect((await pageAtFailure(page)).split("\n")).toContain('focused: button "Clear the links"');
+      expect(await focusedLine()).toBe('focused: button "Clear the links"');
+      await page.getByRole("button", { name: "Capture links" }).focus();
+      expect(await focusedLine()).toBe('focused: button "Capture links"');
+      await page.getByRole("link", { name: "Back to library" }).focus();
+      expect(await focusedLine()).toBe('focused: a "Back to library"');
+      await page.getByRole("link", { name: "Back to library" }).blur();
+      expect(await focusedLine()).toBe("focused: body");
 
       // The page is gone: each part says for itself why it could not be read, in the order of a page that could.
       await page.close();

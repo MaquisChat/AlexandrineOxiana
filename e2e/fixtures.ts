@@ -750,7 +750,8 @@ export async function pageAtFailure(page: Page): Promise<string> {
       const a = document.activeElement;
       let focused = "nothing";
       if (a) {
-        const label = (a.getAttribute("aria-label") ?? (a as HTMLInputElement).labels?.[0]?.textContent ?? "").replace(/\s+/g, " ").trim();
+        // A button or a link without a label goes by its own words. (The body's, for one, would be the whole page's.)
+        const label = (a.getAttribute("aria-label") ?? (a as HTMLInputElement).labels?.[0]?.textContent ?? (a.matches("button, a") ? a.textContent : "")).replace(/\s+/g, " ").trim();
         focused = `${a.tagName.toLowerCase()}${a.id ? `#${a.id}` : ""}${label ? ` ${JSON.stringify(label)}` : ""}`;
         try {
           const field = a as HTMLTextAreaElement;
