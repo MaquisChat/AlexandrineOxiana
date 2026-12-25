@@ -15,7 +15,7 @@ import {
   startHeartbeat,
   type LockInfo,
 } from "./lock.js";
-import { movedToFor, staleMoveCopyAt, unfinishedSplitFrom, unmarkedMoveCopyAt, type MovedTo } from "./old-copies.js";
+import { filesMovedFrom, logAsMoved, movedToFor, staleMoveCopyAt, unfinishedSplitFrom, unmarkedMoveCopyAt, type MovedTo } from "./old-copies.js";
 import { registerLibrary } from "./registry.js";
 
 export const FORMAT_VERSION = 1;
@@ -60,6 +60,11 @@ export interface Library {
    * with this computer's record of them. Their chains are still checked.
    */
   anchorsNotCompared?: true;
+  /**
+   * FR-1112, only for a folder that carries MOVED.json: whether the audit log in `dir` (library-relative) is byte for byte
+   * what this computer's own move out of the folder verified. Such a log was not cut short: the record went on at the new place.
+   */
+  logAsMoved?: (dir: string) => Promise<boolean>;
   /**
    * With `locked-by-other-device`: the name of the device holding the lock (its hostname from the
    * lock file), when known and plausible. Only the device's name: the lock records no user name.
@@ -313,7 +318,9 @@ export async function openLibraryInternal(
   // A moved-away copy or an unfinished move: read-only, and not recorded as the library's location.
   if (await exists(join(root, MOVED_MARKER))) {
     const movedTo = await movedToFor(deps, resolve(root), meta.libraryId).catch(() => undefined);
-    return readOnly("moved", movedTo);
+    let files: ReturnType<typeof filesMovedFrom> | undefined;
+    const asMoved = async (dir: string) => logAsMoved(await (files ??= filesMovedFrom(deps, root, meta.libraryId)), root, dir);
+    return Object.assign(readOnly("moved", movedTo), { logAsMoved: asMoved });
   }
   // R590 N1: the old library of this computer's unfinished split (some moved project marked, not all): read-only as moved,
   // the projects that stayed included, until the new place has finished the move. Then no backup and no change can write

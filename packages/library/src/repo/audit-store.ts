@@ -281,6 +281,15 @@ export function checkAnchor(
   return null;
 }
 
+/**
+ * FR-1112: in the old copy of a moved library, a log that ends before this computer's record is no finding while it is
+ * exactly the log the move verified (`Library.logAsMoved`): the record went on with the new place. Every other finding stays.
+ */
+export async function unlessAsMoved<P extends { kind: AnchorProblemKind }>(library: { logAsMoved?: (dir: string) => Promise<boolean> }, dir: string, problem: P | null): Promise<P | null> {
+  if (problem?.kind !== "truncated" && problem?.kind !== "empty") return problem;
+  return (await library.logAsMoved?.(dir)) === true ? null : problem;
+}
+
 interface AnchorsJson {
   formatVersion: 1;
   anchors: Record<string, Head & { at: string; pictureComments?: Head }>;

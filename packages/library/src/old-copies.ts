@@ -10,7 +10,7 @@
  * kept aside as `pending-old-copies.json.corrupt-<stamp>` by the next change, which starts a fresh
  * list (reading never moves anything: a damaged list reads as empty). Changes run one at a time.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { realpath as realpathCb } from "node:fs";
 import { join, resolve } from "node:path";
@@ -18,6 +18,7 @@ import { promisify } from "node:util";
 import type { Deps } from "./deps.js";
 import { raiseDeviceNotice } from "./device-notices.js";
 import { writeFileAtomic } from "./fs/atomic.js";
+import { auditSegments } from "./repo/audit-store.js";
 
 export const OLD_COPY_TTL_MS = 24 * 3600_000;
 
@@ -410,6 +411,49 @@ export async function removePendingOldCopy(deps: CfgDeps, id: string): Promise<v
 
 export async function readVerifiedHashes(rec: PendingOldCopy): Promise<VerifiedHashes> {
   return JSON.parse(await fsp.readFile(rec.verifiedHashesFile, "utf8")) as VerifiedHashes;
+}
+
+/**
+ * FR-1112: the checksums of the files this computer verified when it moved the library `libraryId` out of the folder
+ * `root`. Undefined whenever they are not surely those: the list or the checksums missing, damaged or unreadable; no entry
+ * for the folder; the folder's old copy deleted, or a library moved into the folder since.
+ */
+export async function filesMovedFrom(deps: CfgDeps, root: string, libraryId: string): Promise<Record<string, string> | undefined> {
+  try {
+    const { records, damaged } = await readList(deps);
+    if (damaged) return undefined;
+    // The newest entry that names the folder decides (entries are added at the end).
+    for (const r of records.filter((x) => x.libraryId === libraryId).reverse()) {
+      if (await sameFolder(r.newRoot, root)) return undefined;
+      if (!(await sameFolder(r.oldRoot, root))) continue;
+      const files = r.split || r.deleted ? undefined : (await readVerifiedHashes(r)).files;
+      return typeof files?.["library.json"] === "string" ? files : undefined; // every move takes library.json along
+    }
+  } catch {
+    // Not known.
+  }
+  return undefined;
+}
+
+/**
+ * FR-1112: whether the audit log in the folder `dir` (library-relative) of the old copy at `root` is byte for byte what
+ * the move verified (`files`, see filesMovedFrom). No log then and none now counts for the library's own log only: a
+ * project always has one. An empty file never counts.
+ */
+export async function logAsMoved(files: Record<string, string> | undefined, root: string, dir: string): Promise<boolean> {
+  if (!files) return false;
+  try {
+    const want = Object.keys(files).filter((f) => f.startsWith(`${dir}/`) && f.endsWith(".jsonl"));
+    const have = await auditSegments(join(root, ...dir.split("/")));
+    if (want.length !== have.length || (want.length === 0 && dir !== "audit")) return false;
+    for (const name of have) {
+      const bytes = await fsp.readFile(join(root, ...dir.split("/"), name));
+      if (bytes.length === 0 || createHash("sha256").update(bytes).digest("hex") !== files[`${dir}/${name}`]) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** From when the offer of deletion runs: the switch's finishing (a move finished later, R583), else the record's making. */

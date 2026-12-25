@@ -1233,3 +1233,16 @@ describe("FR-1111: after a split, the library that stayed says nothing of altere
     expect(lastLine(await move(dest, [kept])).done).toBe(true);
   });
 });
+
+describe("FR-1112: the old copy of a moved library, opened on the same computer", () => {
+  it("no warning about its logs, and the check answers that they are intact", async () => {
+    await start();
+    const { path, pid, dest } = await libraryWithSources();
+    expect(lastLine(await move(dest)).done).toBe(true);
+    const opened = await call({ method: "POST", url: "/libraries/open", body: { path } });
+    expect([opened.json.mode, opened.json.readOnlyReason]).toEqual(["read-only", "moved"]);
+    await svc!.state.idle();
+    expect(kindsNow()).toEqual([]);
+    expect((await call({ url: `/projects/${pid}/audit/verify` })).json).toMatchObject({ ok: true, anchored: true, alteredAt: [] });
+  });
+});
