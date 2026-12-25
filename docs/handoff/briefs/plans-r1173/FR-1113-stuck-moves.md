@@ -255,7 +255,7 @@ By the second reader, 25 December 2026 UTC. Where a correction and the text abov
 
 **Not checked by me.** No screen, no browser, no Mac, no Windows. A slow or dead drive only through the built-in switches that make a step fail, not with a real one. A lock lost in the middle of a finishing: only a lock held by another from the start. The way out by hand (section 1) was read, not run again. I ran no planted faults again except p12. The dates of section 3: I confirmed that `25ae9425` and `c5d4980a` are in `origin/main` and `0204501d` is not; nothing about what people have installed. The whole suite and the end-to-end tests were not run.
 
-## Rulings of the coordinator (25 December 2026, 21:25 UTC; they count more than everything above)
+## Rulings of the coordinator (25 December 2026, 21:19 UTC; they count more than everything above)
 
 1. C1 and C2 are part of the build, with the further line C2 names; T6 asserts the number, T4 the sentence "Refusing to append …".
 2. The existing sentences about a removed cut-off last entry, a damaged record set aside and an entry recorded late may show after a move where they are true: nothing is repaired silently (R154 (b), R1168 (5)). No sentence is new or changed.
