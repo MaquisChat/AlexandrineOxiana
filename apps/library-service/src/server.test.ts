@@ -2674,10 +2674,11 @@ describe("review round 2: minors", () => {
 // ---------------------------------------------------------------------------------------------
 // Task 30 review round 3 (R104–R106)
 
-/** A worker whose downloads take `ms` and then fail (each capture is audited, nothing stored). */
-function slowProvider(ms: number): WorkerProvider {
+/** A worker whose downloads take `ms` and then fail (each capture is audited, nothing stored); each waits for `gate` first, when given. */
+function slowProvider(ms: number, gate?: () => Promise<void>): WorkerProvider {
   const client = {
     async submit(): Promise<JobResult> {
+      await gate?.();
       await new Promise((r) => setTimeout(r, ms));
       throw new WorkerJobError("TOOL_FAILED", "the tool failed");
     },
@@ -2709,6 +2710,46 @@ describe("review round 3: move and background work (R106)", () => {
     expect((await auditOps(pid)).filter((o) => o === "capture.link")).toHaveLength(15);
     const last = svc.state.captureQueue(queueId);
     expect(last).toMatchObject({ done: 15, total: 15, finished: true });
+  });
+
+  it("a move refused because an import could not be paused starts again the work it had stopped: a capture queue goes on from where it stopped", async () => {
+    // The fourth link's download is held until the move has asked the queue to stop: the queue stops after that link,
+    // however fast or slow the machine.
+    let reach!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    const released = new Promise<void>((r) => (release = r));
+    let downloads = 0;
+    const holdFourth = async () => {
+      if (++downloads !== 4) return;
+      reach();
+      await released;
+    };
+    await start({ worker: slowProvider(0, holdFourth), autoStartWorker: true });
+    await openNewLibrary();
+    const pid = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, downloader]\n`);
+    const urls = Array.from({ length: 6 }, (_, i) => `https://www.youtube.com/watch?v=aoStop${String(i).padStart(5, "0")}`);
+    const { queueId } = (await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls } })).json;
+    await reached;
+    const drain = svc.state.drainWork.bind(svc.state);
+    vi.spyOn(svc.state, "drainWork").mockImplementationOnce((ms, which) => {
+      const drained = drain(ms, which); // the queue is asked to stop
+      release();
+      return drained;
+    });
+    let atTheImports: unknown[] = [];
+    vi.spyOn(svc.state, "suspendBatches").mockImplementationOnce(async () => {
+      atTheImports = [svc.state.stoppedWorkCount(), svc.state.captureQueue(queueId)?.done];
+      return { paused: [], stuck: [{ projectId: pid, batchId: "b-stuck", handle: { resume() {} } as never, pending: Promise.resolve(undefined) }] };
+    });
+    const refused = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    release(); // also when the move never came to its drain: nothing waits for ever
+    expect([refused.status, refused.json?.error?.message]).toEqual([409, IMPORT_NOT_PAUSED]);
+    expect(atTheImports).toEqual([1, 4]); // the queue had stopped part-way, after its fourth link
+    await svc.state.idle();
+    expect(svc.state.stoppedWorkCount()).toBe(0);
+    expect(svc.state.captureQueue(queueId)).toMatchObject({ done: 6, total: 6, finished: true });
+    expect((await auditOps(pid)).filter((o) => o === "capture.link")).toHaveLength(6); // each link once
   });
 
   it("an attach in flight when a move starts: the move waits for it, then succeeds", async () => {
