@@ -153,6 +153,7 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
       expect(lines).toContain("scrolled: 0");
       // Whether the page itself has focus is the browser's own answer: either one is a line that can be read.
       expect(state).toMatch(/^the page has focus: (yes|no)$/m);
+      expect(state).toMatch(/^the page's selection: (None|(Caret|Range) in \S+)$/m);
       // The focused control by tag, id and label; the text cursor stands after the 22 characters entered.
       expect(lines).toContain('focused: textarea#l "Links, one per line", text cursor 22 to 22 of 22');
       // Every control, one per line: parts of the line, not the whole of it (the marks between them are the test tool's).
@@ -176,6 +177,10 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
       const focusedLine = async () => (await pageAtFailure(page)).split("\n").find((l) => l.startsWith("focused: "));
       await links.evaluate((area: HTMLTextAreaElement) => void (area.value = ""));
       expect(await focusedLine()).toBe('focused: textarea#l "Links, one per line", text cursor 0 to 0 of 0');
+      // The page's text cursor taken away while the field keeps the focus: the field answers as before, the page does not.
+      await page.evaluate(() => window.getSelection()!.removeAllRanges());
+      expect(await focusedLine()).toBe('focused: textarea#l "Links, one per line", text cursor 0 to 0 of 0');
+      expect((await pageAtFailure(page)).split("\n")).toContain("the page's selection: None");
 
       // A control that takes no text: the name in its aria-label, else a button's or a link's own words, and nothing about
       // a text cursor. When no control has focus, the page's body, without the words of the whole page.
@@ -245,9 +250,11 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
 
     const page = await browser.newPage();
     try {
-      // A long page: its state is nearly 70,000 characters. (The Capture screen's has been 10,000 to 22,000.)
+      // A long page: its state is nearly 70,000 characters. (The Capture screen's has been 10,000 to 11,500, the
+      // Governance screen's 22,000.) The last field's value is longer than any line of theirs.
       const ROWS = 1_000;
-      await page.setContent(`${CAPTURE_LIKE}${"<button>Remove from this list</button>".repeat(ROWS)}<input aria-label="The last field" value="the last value">`);
+      const LAST = "the last value ".repeat(30).trim();
+      await page.setContent(`${CAPTURE_LIKE}${"<button>Remove from this list</button>".repeat(ROWS)}<input aria-label="The last field" value="${LAST}">`);
       // Failed or timed out: the page's state, as text (so it travels inside the JSON report, as the service log does).
       await attachPageAtFailure(page, ended("failed", "passed"));
       await attachPageAtFailure(page, ended("timedOut", "passed"));
@@ -255,7 +262,7 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
       for (const a of attached) {
         expect(a.body).toContain('button "Capture profile"');
         expect(a.body.split('button "Remove from this list"').length - 1).toBe(ROWS);
-        expect(a.body).toMatch(/textbox "The last field".*: the last value$/);
+        expect(a.body).toMatch(new RegExp(`textbox "The last field".*: ${LAST}$`));
       }
       // The attachment cannot be made: the test's own failure stands alone.
       const refused: Ended = { ...ended("failed", "passed"), attach: async () => Promise.reject(new Error("no attachment can be made")) };
@@ -290,11 +297,12 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
         // The app's page as the test left it, with both of its parts read: first where it stands and what has focus,
         // line by line, then its controls, the field with its value and the screen's last one among them.
         const end = LIBRARY_NAME.length;
-        expect(state.split("\n").slice(0, 5)).toEqual([
+        expect(state.split("\n").slice(0, 6)).toEqual([
           `address: ${APP_ORIGIN}/`,
           "scrolled: 0",
           expect.stringMatching(/^the page has focus: (yes|no)$/),
           expect.stringMatching(new RegExp(`^focused: input#\\S+ "New library name", text cursor ${end} to ${end} of ${end}$`)),
+          expect.stringMatching(/^the page's selection: (None|(Caret|Range) in \S+)$/),
           "",
         ]);
         expect(state).toContain('heading "Choose a library"');

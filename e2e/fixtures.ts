@@ -734,11 +734,12 @@ const PAGE_AT_FAILURE_MS = 5_000;
 
 /**
  * FR-981: what the page shows, for the report of a test that failed. First its address, how far it is scrolled, whether
- * it has focus, and the focused control with its text cursor: entered text goes to the text cursor of the page that
- * has focus. Then every control with its name, value, place and whether it is switched off, as the test tool lists
- * them: a field's value follows its line's colon (a line break in it shows as a space), "[box=x,y,width,height]" is
- * the control's place in the window, "[disabled]" marks one that is switched off, and "[active]" the focused one, but
- * only while the page has focus.
+ * it has focus, the focused control with its text cursor, and where the page's own selection stands: entered text goes to
+ * the text cursor of the page that has focus. An empty field says "0 to 0 of 0" also when that cursor is gone (the
+ * selection is then "None") or stands elsewhere. Then every control with its name, value, place and whether it is
+ * switched off, as the test tool lists them: a field's value follows its line's colon (a line break in it shows as a
+ * space), "[box=x,y,width,height]" is the control's place in the window, "[disabled]" marks one that is switched off, and
+ * "[active]" the focused one, but only while the page has focus.
  *
  * A screen built again or a page loaded again shows best in the service log attached beside this: one GET of
  * /tools/versions (WebKit logs an OPTIONS too) for each time the Capture screen was built. Here, the number in the
@@ -765,7 +766,9 @@ export async function pageAtFailure(page: Page): Promise<string> {
           // a control that takes no text
         }
       }
-      return `scrolled: ${window.scrollY}\nthe page has focus: ${document.hasFocus() ? "yes" : "no"}\nfocused: ${focused}`;
+      const cursor = window.getSelection();
+      const selection = cursor?.anchorNode ? `${cursor.type} in ${cursor.anchorNode.nodeName.toLowerCase()}` : "None";
+      return `scrolled: ${window.scrollY}\nthe page has focus: ${document.hasFocus() ? "yes" : "no"}\nfocused: ${focused}\nthe page's selection: ${selection}`;
     });
     const [where, controls] = await Promise.all([
       within(focus, PAGE_AT_FAILURE_MS).then(
