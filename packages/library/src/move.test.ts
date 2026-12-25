@@ -4043,6 +4043,94 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
     expect(await listed()).toBe("D");
   });
 
+  /** Seven projects; the first split takes A and B to N1. */
+  async function seven() {
+    const f = await fixture();
+    for (const n of ["C", "C2", "D", "E", "F"]) await addProject(f.repo, n);
+    await take(f, "N1", ["A", "B"]);
+    await later();
+    return { ...f, id1: f.lib.id };
+  }
+  /** The second split takes C and C2 and stops when only C is marked. */
+  async function secondHalfMarked() {
+    const rest = await openAgain(src());
+    moveSeams.fail = { at: "split-mark", afterFolders: 1 };
+    await expect(take(rest, "N2", ["C", "C2"])).rejects.toThrow();
+    moveSeams.fail = undefined;
+    await rest.lib.close();
+  }
+
+  it("a living project hidden by a copy of the last split's mark comes back at the next split, and stays", async () => {
+    await seven();
+    await cp(markOf("Projects/A"), markOf("Projects/E"));
+    const seen = [await listed()];
+    await take(await openAgain(src()), "N2", ["C"]);
+    seen.push(await listed());
+    await take(await openAgain(src()), "N3", ["D"]);
+    seen.push(await listed());
+    expect(seen).toEqual(["C,C2,D,F", "C2,D,E,F", "C2,E,F"]);
+  });
+
+  it("a mark copied into a living project while the second split was stopped half marked does not hide it after the finishing", async () => {
+    await seven();
+    await secondHalfMarked();
+    await cp(markOf("Projects/A"), markOf("Projects/E"));
+    expect((await finishMoveAt(join(tmp, "N2"), mkDeps()))?.verified).toBe(true);
+    expect(await listed()).toBe("D,E,F");
+    await take(await openAgain(src()), "N3", ["D"]);
+    expect(await listed()).toBe("E,F");
+  });
+
+  it("the first split made by an older version (no list), its folder renamed while the second was stopped half marked: its project stays away", async () => {
+    await seven();
+    const { movedAway: _list, ...older } = await metaNow();
+    await writeFile(metaFile(), JSON.stringify(older));
+    await secondHalfMarked();
+    await rename(join(src(), "Projects", "A"), join(src(), "Projects", "Old A"));
+    expect((await finishMoveAt(join(tmp, "N2"), mkDeps()))?.verified).toBe(true);
+    expect(await listed()).toBe("D,E,F");
+  });
+
+  it("a project worked in again between the plan of the second split and its marking is not in the list, and stays visible when its file times are set back", async () => {
+    const f = await seven();
+    const rest = await openAgain(src());
+    const id2 = rest.lib.id;
+    moveSeams.crashAfter = "switching-journal";
+    await expect(take(rest, "N2", ["C"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await rest.lib.close();
+    const meta = join(src(), f.a.folder, "project.json");
+    const before = await stat(meta);
+    await writeFile(meta, await readFile(meta));
+    expect((await completeMove(join(tmp, "N2"), mkDeps(), env)).verified).toBe(true);
+    const c = JSON.parse(await readFile(join(src(), "Projects", "C", "project.json"), "utf8")) as { project: { id: string } };
+    expect([...((await metaNow()).movedAway ?? [])].sort()).toEqual([...keysOf(f.id1, f.b), ...keysOf(id2, { id: c.project.id, folder: "Projects/C" })].sort());
+    await utimes(meta, before.atime, before.mtime);
+    expect(await listed()).toBe("A,C2,D,E,F");
+  });
+
+  it("marks and a list an older version left (no project named, the second split not listed): what went away stays away through a further split", async () => {
+    await seven();
+    const list = (await metaNow()).movedAway;
+    await take(await openAgain(src()), "N2", ["C"]);
+    await writeFile(metaFile(), JSON.stringify({ ...(await metaNow()), movedAway: list }));
+    for (const p of ["A", "B", "C"]) {
+      const { libraryId, movedAt, toHint, moveId } = JSON.parse(await readFile(markOf(`Projects/${p}`), "utf8")) as Record<string, string>;
+      await writeFile(markOf(`Projects/${p}`), JSON.stringify({ libraryId, movedAt, toHint, moveId }));
+    }
+    await take(await openAgain(src()), "N3", ["D"]);
+    expect(await listed()).toBe("C2,E,F");
+  });
+
+  it("a mark that names the library's own id, copied into a living project, hides it until the split after the next, as before FR-1138", async () => {
+    await seven();
+    await secondHalfMarked();
+    await cp(markOf("Projects/C"), markOf("Projects/E"));
+    expect((await finishMoveAt(join(tmp, "N2"), mkDeps()))?.verified).toBe(true);
+    expect(await listed()).toBe("D,F");
+    await take(await openAgain(src()), "N3", ["D"]);
+    expect(await listed()).toBe("E,F");
+  });
+
   // Guards: what the repair must leave as it was.
 
   it("a mark laid into a living project hides nothing when it is an earlier split's, another library's, torn or empty (green before FR-1138 too)", async () => {
