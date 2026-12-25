@@ -1278,13 +1278,13 @@ const IMPORT_NOT_PAUSED = "An import could not be paused in time, so the library
  * Waits until each held batch is at rest (FR-982). `holdBatch` resolves when the pause was ASKED: the run still
  * takes one more item, stores what it has and saves its record as `paused`, and only then waits. Each of those
  * changes is a turn of the library's one write queue, and a move waits for that queue no longer than
- * `suspendTimeoutMs`. A test that sets that limit short waits here before it asks for the move: no registered
- * work runs, each batch's record says `paused`, and the write queue has given a turn since.
+ * `suspendTimeoutMs`. A test that sets that limit short waits here before it asks for the move: each batch's
+ * record says `paused`, and the write queue has given a turn since (a record can be read before the change that
+ * saved it has ended).
  */
 async function importsParked(pid: string, ...batchIds: string[]): Promise<void> {
   await vi.waitFor(
     async () => {
-      expect(svc.state.workKinds()).toEqual([]);
       for (const id of batchIds) expect(await batchState(pid, id)).toBe("paused");
     },
     { timeout: 30_000, interval: 20 },
@@ -2772,6 +2772,7 @@ describe("review round 3: move and background work (R106)", () => {
     const timer = setTimeout(free, 500);
     try {
       await importsParked(pid, id);
+      expect(await batchState(pid, id)).toBe("paused"); // the import's own changes were waited for too, not only the one ahead of them
       const refused = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
       expect([refused.status, refused.json?.error?.message]).toEqual([409, IMPORT_NOT_PAUSED]);
     } finally {
@@ -2779,6 +2780,43 @@ describe("review round 3: move and background work (R106)", () => {
       free();
       await change;
     }
+    await svc.state.idle();
+    expect(await batchState(pid, id)).toBe("finished");
+  });
+
+  it("FR-982: held imports are at rest before a move is asked: a record can be read as `paused` before the change that saved it has ended, so that change is waited for too", async () => {
+    await start({ suspendTimeoutMs: 200 });
+    await openNewLibrary();
+    const pid = await newProject();
+    // The change that saves the import as `paused` goes on for half a second once its record can be read: the change log
+    // and the audit entry come after the record, and take their time on a busy machine. A move asked meanwhile would
+    // wait 200 ms for it and be refused before it comes to the imports.
+    const { repo, bulk } = svc.state.session!;
+    const mutate = repo.mutate.bind(repo);
+    let slowed = 0;
+    vi.spyOn(repo, "mutate").mockImplementation(((p, req, fn, opts) =>
+      mutate(
+        p,
+        req,
+        async (tx) => {
+          const r = await fn(tx);
+          if (opts?.op === "import.batch.save" && (await bulk!.listBatches(pid))[0]?.state === "paused") {
+            slowed++;
+            await new Promise((end) => setTimeout(end, 500));
+          }
+          return r;
+        },
+        opts,
+      )) as typeof repo.mutate);
+    const dir = await pdfFolder(8, "pr");
+    const held = holdBatch((d) => d.done >= 1);
+    const id = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json.batchId;
+    await held;
+    svc.state.session!.batches.get(id)!.handle.suspend = () => new Promise(() => {}); // never lands: refused at the imports
+    await importsParked(pid, id);
+    const refused = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    expect([refused.status, refused.json?.error?.message]).toEqual([409, IMPORT_NOT_PAUSED]);
+    expect(slowed).toBe(1); // the record was read as `paused` inside the change that saved it
     await svc.state.idle();
     expect(await batchState(pid, id)).toBe("finished");
   });
