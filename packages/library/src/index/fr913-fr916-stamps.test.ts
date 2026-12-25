@@ -82,9 +82,9 @@ const files = () => [{ path: pdf, role: "original" as const, handling: "copy" as
 
 type Sink = ReturnType<typeof createIndexSink>;
 
-/** A repo whose writes go to the index through `sink`, or to no index; its clock reads `at`. */
-const repoOver = (sink?: Sink, at = NOW): Promise<Repo> =>
-  openTestRepo(lib, ring, { clock: () => new Date(at), tz: "UTC", actor: "tester", scryptN: 2 ** 10, ...(sink ? { index: sink } : {}) });
+/** A repo whose writes go to the index through `sink`, or to no index; its clock reads `at`; on the library's handle, or on `handle`. */
+const repoOver = (sink?: Sink, at = NOW, handle: Library = lib): Promise<Repo> =>
+  openTestRepo(handle, ring, { clock: () => new Date(at), tz: "UTC", actor: "tester", scryptN: 2 ** 10, ...(sink ? { index: sink } : {}) });
 
 const track = (h: IndexHandle) => (handles.push(h), h);
 
@@ -140,7 +140,8 @@ async function madeElsewhereByAnOlderClock(at = NOW): Promise<void> {
   const log = join(folder, "changes", month);
   const before = await readFile(log, "utf8").catch(() => "");
   const kept = before.split("\n").filter(Boolean).length;
-  await (await repoOver(undefined, at)).createSource(pid, draft("Made elsewhere"), files(), { provenance: prov() });
+  // On a copy of the handle: another program is no later opening of the app's library, whose repository goes on (FR-967).
+  await (await repoOver(undefined, at, { ...lib })).createSource(pid, draft("Made elsewhere"), files(), { provenance: prov() });
   const lines = (await readFile(log, "utf8")).split("\n").filter(Boolean);
   let i = 0;
   const out = lines.map((l, n) => (n < kept ? l : JSON.stringify({ ...(JSON.parse(l) as object), id: olderId(++i) })));
@@ -243,7 +244,8 @@ describe("FR-913: the index file gone, one governed write does not make the near
     try {
       const h = track(new IndexHandle(lib2.root));
       const app = await openTestRepo(lib2, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: createIndexSink(h, { root: lib2.root, keyRing: ring }) });
-      const outside = await openTestRepo(lib2, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10 });
+      // On a copy of the handle: another program is no later opening of the app's library, whose repository goes on (FR-967).
+      const outside = await openTestRepo({ ...lib2 }, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10 });
       const p2 = (await outside.createProject({ name: "Made elsewhere", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project.id;
       await outside.createSource(p2, draft("Unseen"), files(), { provenance: prov() });
       await app.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } });

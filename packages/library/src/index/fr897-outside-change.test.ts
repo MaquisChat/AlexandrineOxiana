@@ -75,9 +75,9 @@ const files = () => [{ path: pdf, role: "original" as const, handling: "copy" as
 
 type Sink = ReturnType<typeof createIndexSink>;
 
-/** A repo whose writes go to the index through `sink`, or to no index. */
-const repoOver = (sink?: Sink): Promise<Repo> =>
-  openTestRepo(lib, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10, ...(sink ? { index: sink } : {}) });
+/** A repo whose writes go to the index through `sink`, or to no index; on the library's handle, or on `handle`. */
+const repoOver = (sink?: Sink, handle: Library = lib): Promise<Repo> =>
+  openTestRepo(handle, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10, ...(sink ? { index: sink } : {}) });
 
 const track = (h: IndexHandle) => (handles.push(h), h);
 
@@ -102,8 +102,12 @@ async function openAsTheCommandLine(): Promise<{ h: IndexHandle; sink: Sink; rep
   return { h, sink, repo: await repoOver(sink) };
 }
 
-/** The change made outside the app: a source made in the project by something that feeds no index. */
-const madeElsewhere = async () => (await repoOver()).createSource(pid, draft("Made elsewhere"), files(), { provenance: prov() });
+/**
+ * The change made outside the app: a source made in the project by something that feeds no index. Its repository is
+ * on a copy of the handle: another program is no later opening of the app's library. A repository opened later on the
+ * handle itself would take the place of the app's, which would then refuse every change (FR-967).
+ */
+const madeElsewhere = async () => (await repoOver(undefined, { ...lib })).createSource(pid, draft("Made elsewhere"), files(), { provenance: prov() });
 /** One ordinary edit in the project. */
 const edit = (repo: Repo) => repo.updateSource(pid, first, { publisher: "Port" });
 /** What the index says of that change: whether it counts as needing a rebuild, and whether search finds the source. */
