@@ -175,6 +175,9 @@ const TRANSCRIBE = "Transcribe each video on this Mac (speech model: medium)";
 /** On the Capture screen: the address pasted and "Capture profile" pressed; the estimate's heading is shown. */
 async function estimate(page: Page, url: string, heading: string): Promise<void> {
   await page.getByRole("textbox", { name: "Profile, channel or playlist link" }).fill(url);
+  // FR-981: which half failed, the text or the press. This only looks: no wait before the fill, no second try. Failing,
+  // the field held the address at no look in 15 s (it never arrived, or was gone again before the first look).
+  await expect(page.getByRole("textbox", { name: "Profile, channel or playlist link" })).toHaveValue(url);
   await page.getByRole("button", { name: "Capture profile" }).click();
   await expect(page.getByRole("heading", { level: 3, name: heading })).toBeVisible({ timeout: 60_000 });
 }

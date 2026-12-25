@@ -217,6 +217,9 @@ test.describe("capture from the web (scenarios 9, 10, 11)", () => {
         await openCapture(page, library);
         await fakes.hold("yt-dlp");
         await page.getByRole("textbox", { name: "Links, one per line" }).fill(`${YT_LINK}\n${IG_LINK}`);
+        // FR-981: which half failed. This only looks: no wait before the fill, no second try. Failing, the field held
+        // the text at no look in 15 s (it never arrived, or was gone again before the first look); passing, it did at one.
+        await expect(page.getByRole("textbox", { name: "Links, one per line" })).toHaveValue(`${YT_LINK}\n${IG_LINK}`);
         await expect(page.getByRole("list", { name: "Link preview" }).getByRole("listitem")).toHaveCount(2);
         await page.getByRole("radio", { name: "Transcribe", exact: true }).check();
         await page.getByRole("combobox", { name: "Transcription model" }).selectOption("tiny");
