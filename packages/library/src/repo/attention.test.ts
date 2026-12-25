@@ -154,6 +154,52 @@ describe("Task 50: attention records", () => {
     await expect(recordOrMark(repo, pid, "library.relink", { files: 1 })).rejects.toBeInstanceOf(SimulatedCrash);
     expect(await records()).toHaveLength(1);
   });
+
+  it("FR-977: an opening made for a move leaves a folder note, an outbox entry and an outbox entry for a missing project as they are; the next ordinary opening settles them", async () => {
+    const inFolder = unrecorded();
+    const inOutbox = unrecorded();
+    const orphan = unrecorded();
+    await writeAttention(lib.root, folder, inFolder);
+    await writeOutbox(join(tmp, "config"), lib.id, pid, inOutbox);
+    await writeOutbox(join(tmp, "config"), lib.id, "no-such-project", orphan);
+    await lib.close();
+    lib = await openLibrary(join(tmp, "Lib"), deps());
+    const quiet = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveWaitingNotes: true });
+    // Before FR-977 the option did not exist, and this opening settled all three.
+    expect(await records()).toEqual([`${inFolder.id}.json`]);
+    expect((await readOutbox(join(tmp, "config"), lib.id)).map((e) => e.record.id).sort()).toEqual([inOutbox.id, orphan.id].sort());
+    expect((await events()).some((e) => e.details?.recordedLate !== undefined)).toBe(false);
+    expect(quiet.integrityWarnings.map((w) => w.kind)).not.toContain("audit-recorded-late");
+    expect(await projectWarnings(quiet, pid)).toContain("audit-unrecorded");
+    // The next ordinary opening settles everything, once.
+    const r = await reopen();
+    expect(await records()).toEqual([]);
+    expect(await readOutbox(join(tmp, "config"), lib.id)).toEqual([]);
+    expect((await events()).filter((e) => e.details?.attentionId === inFolder.id || e.details?.attentionId === inOutbox.id)).toHaveLength(2);
+    expect(r.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: pid, kind: "audit-recorded-late" }));
+  });
+
+  it("FR-977: an opening made for a move leaves the outbox entry of a project that cannot be settled now in the outbox; the next ordinary opening takes it into the project", async () => {
+    const rec = unrecorded();
+    await writeOutbox(join(tmp, "config"), lib.id, pid, rec);
+    // The project's audit log does not verify, so nothing can be recorded in it now.
+    const seg = join(lib.root, folder, "audit", "0001.jsonl");
+    const lines = (await readFile(seg, "utf8")).split("\n");
+    lines[0] = lines[0]!.replace('"actor":"tester"', '"actor":"forged"');
+    await writeFile(seg, lines.join("\n"));
+    await lib.close();
+    lib = await openLibrary(join(tmp, "Lib"), deps());
+    const quiet = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveWaitingNotes: true });
+    expect(quiet.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: pid, kind: "chain-broken" }));
+    // Before FR-977 the option did not exist, and this opening moved the entry into the project's folder.
+    expect((await readOutbox(join(tmp, "config"), lib.id)).map((e) => e.record.id)).toEqual([rec.id]);
+    expect(await records()).toEqual([]);
+    // The next ordinary opening takes it into the project, where it is shown and can be set aside.
+    const r = await reopen();
+    expect(await readOutbox(join(tmp, "config"), lib.id)).toEqual([]);
+    expect(await records()).toEqual([`${rec.id}.json`]);
+    expect(await projectWarnings(r, pid)).toEqual(["audit-unrecorded-blocked"]);
+  });
 });
 
 describe("R154 c: a repair takes no instruction from a record on disk", () => {
