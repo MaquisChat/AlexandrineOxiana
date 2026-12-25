@@ -25,6 +25,8 @@ const FILE = "Quiet Lagoon.ris";
 const KEYS = ["excluded", "exported", "format", "includeTags", "saveId"];
 /** The export's own note of a source it left out, which comes before the one about the audit log. */
 const LEFT_OUT = "1 source was left out because this project allows only de-identified exports and it holds identifiable data.";
+/** Another note of the export's own, which comes after that one: two of its sources had the same citation key. */
+const KEY_CHANGED = "1 citation key was changed to be valid or unique in this export.";
 const publishFile = atomic.writeFileAtomic;
 
 let kit: Kit;
@@ -254,6 +256,35 @@ describe.each(FOLDERS)("FR-966: a failure of a reference export in $folder", ({ 
 
     const again = await run();
     expect(again).toEqual({ ...r, notes: [LEFT_OUT] });
+    expect(await readFile(out, "utf8")).toBe(text);
+    expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
+  });
+
+  // With one note of the export's own, "last" and "second" are the same place. Here it has two.
+  it("of the finished entry is said after every note of the export's own, here two; a retry has those two and no other", async () => {
+    const p = await makeProject(kit, DEID_GOV, false, NAME);
+    const ids: string[] = [];
+    for (const source of [{ title: TITLE, citationKey: "lamu1890" }, { title: "Second title", citationKey: "lamu1890" }, { title: "Withheld title", identifiable: true }]) {
+      ids.push((await addSource(kit, p, source)).source.id);
+    }
+    const out = join(dirOf(folder), FILE);
+    const spy = onPublish(out, async (write) => {
+      await write();
+      seams.failAuditAppendFor = p.id;
+    });
+    const r = await save(p, ids, out);
+    seams.failAuditAppendFor = undefined;
+    spy.mockRestore();
+    expect(r.notes).toEqual([LEFT_OUT, KEY_CHANGED, REFMAN_UNFINISHED_NOTE]);
+    expect(r).toMatchObject({ exported: 2, excluded: [{ sourceId: ids[2], reason: DEIDENTIFIED_NOTE }] });
+    const text = await readFile(out, "utf8");
+    expect(text).toBe(r.text);
+    expect(text).toContain("Second title");
+    expect(text).not.toContain("audit log");
+    expect(await actions(p)).toEqual([STARTED]);
+
+    const again = await save(p, ids, out);
+    expect(again).toEqual({ ...r, notes: [LEFT_OUT, KEY_CHANGED] });
     expect(await readFile(out, "utf8")).toBe(text);
     expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
   });
