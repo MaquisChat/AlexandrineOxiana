@@ -16,7 +16,7 @@ import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symli
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Provenance, type SourceDraft } from "@ao/core";
+import { type Provenance, type Source, type SourceDraft } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -381,13 +381,13 @@ describe("FR-913: the index file gone, one governed write does not make the near
 });
 
 describe("FR-924: a restore whose index was written only in part does not count as complete", () => {
-  /** Restores a backup of P in the app; `before` runs ahead of each source's index write, given its number (1 to 3). */
-  async function restoreP(app: { sink: Sink; repo: Repo }, before: (n: number) => void | Promise<void>): Promise<string> {
-    const b = await backupProject(app.repo, pid, { locationEnv: onDisk() });
+  /** Restores a backup of P (or of `project`) in the app; `before` runs ahead of each source's index write, given its number (from 1) and the source. */
+  async function restoreP(app: { sink: Sink; repo: Repo }, before: (n: number, source: Source) => void | Promise<void>, project = pid): Promise<string> {
+    const b = await backupProject(app.repo, project, { locationEnv: onDisk() });
     const write = app.sink.indexSource;
     let n = 0;
     const spy = vi.spyOn(app.sink, "indexSource").mockImplementation(async (sf, text) => {
-      await before(++n);
+      await before(++n, sf.source);
       await write.call(app.sink, sf, text);
     });
     const copy = (await restoreBackup(app.repo, b.path, { locationEnv: onDisk() })).projectId;
@@ -418,6 +418,49 @@ describe("FR-924: a restore whose index was written only in part does not count 
     expect(app.repo.indexErrors).toEqual([]);
     expect(staleBefore).toEqual([true, true, true]);
     expect({ stale: await isIndexStale(lib.root, app.h.db, ring), listed: listedIn(app.h, copy) }).toEqual({ stale: false, listed: 3 });
+  });
+
+  it("T27: a later source of the copy cannot be read: the error is noted, the index counts as behind, the app's next open lists the two others and is then current", async () => {
+    const app = await openAsTheApp();
+    const copy = await restoreP(app, async (n, source) => {
+      if (n !== 1) return;
+      const sources = join(lib.root, app.repo.getProject(source.projectIds[0]!).folder, "Sources");
+      for (const name of await readdir(sources)) {
+        const file = join(sources, name, "source.json");
+        if ((await readFile(file, "utf8")).includes(source.id)) continue; // the one being written
+        await rm(file);
+        return;
+      }
+    });
+    expect(app.repo.indexErrors.map((e) => e.op)).toEqual(["project.restored"]);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+    app.h.close();
+    const again = await openAsTheApp();
+    expect(listedIn(again.h, copy)).toBe(2);
+    expect(await rebuildIndexIfNeeded(again.h, ring, lib)).toBeUndefined(); // not rebuilt at every opening
+  });
+
+  it("T28: the copy of an unlocked encrypted project, its second source not written into the index: the index counts as behind, and the next open lists all three", async () => {
+    const app = await openAsTheApp();
+    const s = (await app.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    for (const t of ["Sealed notes", "Sealed letters", "Sealed maps"]) await app.repo.createSource(s, draft(t), files(), { provenance: prov() });
+    const copy = await restoreP(app, (n) => {
+      if (n === 2) throw new Error("disk");
+    }, s);
+    expect(app.repo.indexErrors.map((e) => e.op)).toEqual(["project.restored"]);
+    expect({ stale: await isIndexStale(lib.root, app.h.db, ring), listed: listedIn(app.h, copy) }).toEqual({ stale: true, listed: 1 });
+    app.h.close();
+    const again = await openAsTheApp();
+    expect(listedIn(again.h, copy)).toBe(3);
+  });
+
+  it("T29: a restored project without sources: the index is current, and nothing is rebuilt", async () => {
+    const app = await openAsTheApp();
+    const empty = (await app.repo.createProject({ name: "E", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project.id;
+    const copy = await restoreP(app, () => {}, empty);
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(app.repo.listSourceIds(copy)).toEqual([]);
+    expect(await rebuildIndexIfNeeded(app.h, ring, lib)).toBeUndefined();
   });
 
   // Guards: they passed before the repair and must still pass.
