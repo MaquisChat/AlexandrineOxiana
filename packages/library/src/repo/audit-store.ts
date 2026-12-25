@@ -15,7 +15,8 @@ import type { IncompleteRollback } from "@ao/shared";
 import type { UndoCause } from "./txn.js";
 
 export const AUDIT_SEGMENT_SIZE = 10_000;
-const SEGMENT = /^(\d{4,})\.jsonl$/;
+/** The name of a log file; any other file beside the logs is not one. */
+export const SEGMENT = /^(\d{4,})\.jsonl$/;
 
 export type Head = { seq: number; hash: string };
 export type AuditInput = Omit<AuditEvent, "hash" | "prevHash" | "seq">;

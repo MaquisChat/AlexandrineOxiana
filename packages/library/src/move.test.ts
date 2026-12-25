@@ -3841,6 +3841,10 @@ describe("FR-1112: an old copy nobody touched is not said to be cut short", () =
     ["this copy's entry is that of another library", () => editEntry({ libraryId: newId() })],
     ["MOVED.json is empty", () => writeFile(markFile(), "")],
     ["MOVED.json does not say which move wrote it", () => editMark({ moveId: undefined })],
+    ["neither this copy's entry nor MOVED.json says which move it was", async () => {
+      await editEntry({ moveId: undefined });
+      await editMark({ moveId: undefined });
+    }],
     ["MOVED.json is that of another move", () => editMark({ moveId: newId() })],
     ["MOVED.json names another library", () => editMark({ libraryId: newId() })],
   ];
@@ -3917,6 +3921,80 @@ describe("FR-1112: an old copy nobody touched is not said to be cut short", () =
       }
     });
   }
+
+  it("a move that stopped before it marked the folder, and a MOVED.json with that move's own id put in by hand: the logs cut back to that move are said", async () => {
+    const f = await fixture();
+    await ownEntry(f.repo);
+    const logs = [logFile(f.lib.root, f.a.folder), logFile(f.lib.root, ".")];
+    const then = await Promise.all(logs.map((p) => readFile(p)));
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "switching-journal";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    await writeAtNewPlace({ dest: f.lib.root, a: f.a });
+    for (const [i, p] of logs.entries()) await writeFile(p, then[i]!);
+    const { moveId } = (JSON.parse(await readFile(join(dest, ".move-journal.json"), "utf8")) as { switch: { moveId: string } }).switch;
+    expect(moveId).toEqual(expect.any(String));
+    await writeFile(markFile(), JSON.stringify({ libraryId: f.lib.id, movedAt: NOW, moveId }));
+    const old = await openAgain(f.lib.root);
+    expect(warningsOf(old.repo).sort()).toEqual([["*", "truncated"], [f.a.id, "truncated"]].sort());
+    expect((await old.repo.verifyAudit(f.a.id)).ok).toBe(false);
+    expect((await old.repo.verifyLibraryAudit()).ok).toBe(false);
+  });
+
+  // An unfinished move is known to have marked the folder by its own journal at the new place, and by nothing else.
+  type JournalAsRead = { libraryId: string; phase: string; switch: { pendingId: string; done: string[] } };
+  const noMarkKnown: Array<[string, (j: JournalAsRead) => string | undefined]> = [
+    ["is gone", () => undefined],
+    ["is damaged", () => "{ torn"],
+    ["does not have the mark as done", (j) => JSON.stringify({ ...j, switch: { ...j.switch, done: j.switch.done.filter((d) => d !== "mark-old") } })],
+    ["is that of another move", (j) => JSON.stringify({ ...j, switch: { ...j.switch, pendingId: newId() } })],
+  ];
+  for (const [what, change] of noMarkKnown) {
+    it(`an unfinished move whose journal at the new place ${what}: the warning stays as before`, async () => {
+      const f = await fixture();
+      const dest = join(tmp, "Dest");
+      moveSeams.crashAfter = "audit-move";
+      await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      const jp = join(dest, ".move-journal.json");
+      const body = change(JSON.parse(await readFile(jp, "utf8")) as JournalAsRead);
+      if (body === undefined) await rm(jp);
+      else await writeFile(jp, body);
+      const old = await openAgain(f.lib.root);
+      expect(warningsOf(old.repo).map(([id]) => id).sort()).toEqual([f.a.id, f.b.id].sort());
+      expect((await old.repo.verifyAudit(f.a.id)).ok).toBe(false);
+    });
+  }
+
+  for (const name of ["._0001.jsonl", "0001 (conflicted copy).jsonl"]) {
+    it(`another program's file "${name}" lay beside the logs at the move: no warning, and every check is good`, async () => {
+      const f = await fixture();
+      await ownEntry(f.repo);
+      for (const folder of [f.a.folder, "."]) await writeFile(join(dirname(logFile(f.lib.root, folder)), name), "x\n");
+      const dest = join(tmp, "Dest");
+      await executeMove(f.lib, dest, { deps: mkDeps(), env });
+      await writeAtNewPlace({ dest, a: f.a });
+      await assertOldCopyClean({ ...f, dest });
+    });
+  }
+
+  it("one opening of the old copy reads the move's checksums once, not once for each project", async () => {
+    const f = await moved();
+    await writeAtNewPlace(f);
+    const checksums = await hashList();
+    const spy = vi.spyOn(fsp, "readFile");
+    syncBuiltinESMExports();
+    try {
+      const old = await openAgain(f.lib.root);
+      expect(warningsOf(old.repo)).toEqual([]);
+      for (const p of [f.a, f.b]) expect(await old.repo.verifyAudit(p.id)).toMatchObject(INTACT);
+      expect(spy.mock.calls.filter(([p]) => p === checksums)).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
 
   it("the old copy opened through a link to its folder: no warning, and every check is good", async () => {
     const f = await moved();
