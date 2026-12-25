@@ -15,7 +15,7 @@ import {
   startHeartbeat,
   type LockInfo,
 } from "./lock.js";
-import { filesMovedFrom, logAsMoved, movedToFor, staleMoveCopyAt, unfinishedSplitFrom, unmarkedMoveCopyAt, type MovedTo } from "./old-copies.js";
+import { logAsMoved, logsMovedFrom, movedToFor, staleMoveCopyAt, unfinishedSplitFrom, unmarkedMoveCopyAt, type MovedTo } from "./old-copies.js";
 import { registerLibrary } from "./registry.js";
 
 export const FORMAT_VERSION = 1;
@@ -318,8 +318,8 @@ export async function openLibraryInternal(
   // A moved-away copy or an unfinished move: read-only, and not recorded as the library's location.
   if (await exists(join(root, MOVED_MARKER))) {
     const movedTo = await movedToFor(deps, resolve(root), meta.libraryId).catch(() => undefined);
-    let files: ReturnType<typeof filesMovedFrom> | undefined;
-    const asMoved = async (dir: string) => logAsMoved(await (files ??= filesMovedFrom(deps, root, meta.libraryId)), root, dir);
+    let logs: ReturnType<typeof logsMovedFrom> | undefined;
+    const asMoved = async (dir: string) => logAsMoved(await (logs ??= logsMovedFrom(deps, root, meta.libraryId)), root, dir);
     return Object.assign(readOnly("moved", movedTo), { logAsMoved: asMoved });
   }
   // R590 N1: the old library of this computer's unfinished split (some moved project marked, not all): read-only as moved,

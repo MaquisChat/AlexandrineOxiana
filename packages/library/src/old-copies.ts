@@ -413,12 +413,20 @@ export async function readVerifiedHashes(rec: PendingOldCopy): Promise<VerifiedH
   return JSON.parse(await fsp.readFile(rec.verifiedHashesFile, "utf8")) as VerifiedHashes;
 }
 
+/** FR-1112: the audit logs a move verified: the log's folder (library-relative) → its files' names → their SHA-256. */
+export type LogsAsMoved = Map<string, Map<string, string>>;
+
 /**
- * FR-1112: the checksums of the files this computer verified when it moved the library `libraryId` out of the folder
+ * FR-1112: the checksums of the audit logs this computer verified when it moved the library `libraryId` out of the folder
  * `root`. Undefined whenever they are not surely those: the list or the checksums missing, damaged or unreadable; no entry
- * for the folder; the folder's old copy deleted, or a library moved into the folder since.
+ * for the folder; the folder's old copy deleted; or a MOVED.json that is not the one that move wrote. The entry alone is no
+ * proof: it is made before the folder is marked, and it stays when the library comes back into the folder by hand or by
+ * another computer.
+ *
+ * Known limit: a library that came back that way, or whose move back is no longer on the list, together with that move's
+ * own MOVED.json (or its id) put in again: a log cut back to exactly that move is then not said while the mark is there.
  */
-export async function filesMovedFrom(deps: CfgDeps, root: string, libraryId: string): Promise<Record<string, string> | undefined> {
+export async function logsMovedFrom(deps: CfgDeps, root: string, libraryId: string): Promise<LogsAsMoved | undefined> {
   try {
     const { records, damaged } = await readList(deps);
     if (damaged) return undefined;
@@ -426,8 +434,20 @@ export async function filesMovedFrom(deps: CfgDeps, root: string, libraryId: str
     for (const r of records.filter((x) => x.libraryId === libraryId).reverse()) {
       if (await sameFolder(r.newRoot, root)) return undefined;
       if (!(await sameFolder(r.oldRoot, root))) continue;
-      const files = r.split || r.deleted ? undefined : (await readVerifiedHashes(r)).files;
-      return typeof files?.["library.json"] === "string" ? files : undefined; // every move takes library.json along
+      if (r.split || r.deleted) return undefined;
+      const mark = JSON.parse(await fsp.readFile(join(root, "MOVED.json"), "utf8")) as { libraryId?: unknown; moveId?: unknown };
+      if (typeof r.moveId !== "string" || mark.moveId !== r.moveId || mark.libraryId !== libraryId) return undefined;
+      const { files } = await readVerifiedHashes(r);
+      if (typeof files["library.json"] !== "string") return undefined; // every move takes library.json along
+      const logs: LogsAsMoved = new Map();
+      for (const [rel, hash] of Object.entries(files)) {
+        const at = rel.lastIndexOf("/");
+        const dir = rel.slice(0, Math.max(at, 0));
+        if (!rel.endsWith(".jsonl") || (dir !== "audit" && !dir.endsWith("/audit"))) continue;
+        if (!logs.has(dir)) logs.set(dir, new Map());
+        logs.get(dir)!.set(rel.slice(at + 1), hash);
+      }
+      return logs;
     }
   } catch {
     // Not known.
@@ -437,18 +457,18 @@ export async function filesMovedFrom(deps: CfgDeps, root: string, libraryId: str
 
 /**
  * FR-1112: whether the audit log in the folder `dir` (library-relative) of the old copy at `root` is byte for byte what
- * the move verified (`files`, see filesMovedFrom). No log then and none now counts for the library's own log only: a
+ * the move verified (`logs`, see logsMovedFrom). No log then and none now counts for the library's own log only: a
  * project always has one. An empty file never counts.
  */
-export async function logAsMoved(files: Record<string, string> | undefined, root: string, dir: string): Promise<boolean> {
-  if (!files) return false;
+export async function logAsMoved(logs: LogsAsMoved | undefined, root: string, dir: string): Promise<boolean> {
+  if (!logs) return false;
   try {
-    const want = Object.keys(files).filter((f) => f.startsWith(`${dir}/`) && f.endsWith(".jsonl"));
+    const want = logs.get(dir) ?? new Map<string, string>();
     const have = await auditSegments(join(root, ...dir.split("/")));
-    if (want.length !== have.length || (want.length === 0 && dir !== "audit")) return false;
+    if (want.size !== have.length || (want.size === 0 && dir !== "audit")) return false;
     for (const name of have) {
       const bytes = await fsp.readFile(join(root, ...dir.split("/"), name));
-      if (bytes.length === 0 || createHash("sha256").update(bytes).digest("hex") !== files[`${dir}/${name}`]) return false;
+      if (bytes.length === 0 || createHash("sha256").update(bytes).digest("hex") !== want.get(name)) return false;
     }
     return true;
   } catch {
