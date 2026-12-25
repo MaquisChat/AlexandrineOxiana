@@ -191,3 +191,9 @@ Then 22 more, small unless marked: FR-695 (3) · FR-695 (4): the app asks where 
 - Whether FR-1051 is what the owner met in Check A. One new transcription of the same recording, with the repair in, shows it.
 - What the second readers of the media tools and of the saved pages will say; both were still at work at 06:10 UTC. FR-1052, FR-1058 and the extension's points may still change.
 - The sizes are from OI, the briefs and the papers. Where these name none, they are my estimates from reading: most of part C, D5, D12 rows 1 and 8, D13 and E. E2's is from the helper's list (its row 20).
+
+## Part G, added 25 December 2026 UTC (R1171)
+
+- G1: the rule "M-c" of the Governance screen's tests, `packages/ui/src/routes/governance.library-check.test.tsx:1374-1410` on `wip/r1165-line` (text typed and not yet left "never carries over to other rules"); the words of (a) at `packages/ui/src/screens/GovernanceSettings.tsx:121`. Raised by the repairer and by both looks of `wip/r1165-line`.
+- G2: FR-1104 (2) and (3); the two reviews of `wip/fr986-extension-waits` at `925a17e3`. The proposal of 1 (a) is the coordinator's and has no plan yet.
+- "Read this first", long waits: `briefs/long-requests-on-a-mac-r1171.md`, section 1; FR-1071.

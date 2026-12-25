@@ -4,6 +4,8 @@
 
 This is one list of everything that waits for your answer, from November until this morning. What you have answered already, and what became pointless because the app changed, is left out. The app is still being compared with the real tools and services it works with. The new questions from that are not ready yet; the end of part E names them.
 
+**Since this list was written:** you answered part A on 25 December (“Approve all nine”). It is being built. Part G, at the end, holds two new questions.
+
 ## Read this first: until a newer build
 
 Some things can lose or show research data today, and some do not work properly in any build yet. “Under repair” means that nobody waits for your answer.
@@ -26,6 +28,7 @@ Some things can lose or show research data today, and some do not work properly 
 - **The sync with your Zotero account** can stop for good after its first run, for example because a picture or a Word file is attached to an item. It then blames the internet connection every time. Bringing in the Zotero file on this Mac is not affected. Under repair. (FR-1018)
 - **Articles and books added by “Find and acquire”.** Volume, issue and pages are missing, although the app says “Record complete”. The app can also take a review of a book for the book itself. Check the details before you cite them. Under repair. (FR-1038, FR-1047)
 - **Dates and titles.** A film from a phone can get the day on which it was copied, not the day of filming. On sites that change pages without loading them anew, a page saved with the browser extension can get the title, the author or the date of the page you opened first. Load the page anew before you save it. And a PDF that is open in the browser can come in as nothing but a picture of its first screen: download it and add the file. Under repair. (FR-1058)
+- **Long waits on a Mac with macOS 15 or older.** If the app needs more than a minute for one thing, its window gives up and says “The library service could not be reached.”, although the app is running and goes on with the work. Most likely: the list before “Start” for an Instagram profile of more than about ten pictures (“Start” never appears), “Scan” of a large import (“Next” never appears), and many files dropped at once (they still come in). No file is lost. On macOS 26 this is most probably gone. Nobody has tried it on a Mac yet. Under repair. (FR-1071)
 
 ## If you have only a few minutes
 
@@ -34,7 +37,7 @@ Answer these, in this order:
 1. signed consent forms: B2, point 1;
 2. the file with Instagram details on your Mac: C24, point 1;
 3. C1 to C6, and C10;
-4. “Part A as recommended”, if you agree.
+4. part G, which is short.
 
 All the rest is a list to look things up in. As long as you do not answer, the app stays as it is there. The field of B1 is an exception: it is being built already.
 
@@ -53,7 +56,7 @@ All the rest is a list to look things up in. As long as you do not answer, the a
 
 | No. | What it is about | Recommended | The work |
 |---|---|---|---|
-| **A** | **Asked this week (9)** | | |
+| **A** | **Answered on 25 December: (a) for all nine. Being built.** | | |
 | A1 | “The app's browser stopped unexpectedly”, although it had not | Use a late answer of the memory check | small |
 | A2 | The browser extension stops listening too early | It listens on, for ten minutes at most | small |
 | A3 | A library move that can never be finished | The app can finish it, and tells you once | small |
@@ -120,12 +123,15 @@ All the rest is a list to look things up in. As long as you do not answer, the a
 | E7 | Drawing a box around part of a PDF page | Leave it until you miss it | nothing to build |
 | E8 | 32 things that stay as they are, unless you object | No answer needed | nothing to build |
 | **F** | **Not questions, but only you can do it** | | |
+| **G** | **New on 25 December (2)** | | |
+| G1 | Text you are typing into the rules disappears | Say so, with words the app has | small |
+| G2 | The browser extension while it waits: two points | (a) in each | small |
 
 ---
 
 ## Part A. Asked this week
 
-Nothing in this part is built before your answer. New words are needed only where it says so.
+**You answered all nine with (a) on 25 December 2026.** They are being built and reviewed; none is in a build yet. Nothing more is needed from you here. Your answer to A2 brought up two new points: see G2. The questions stay below as you read them.
 
 ### A1. “The app's browser stopped unexpectedly”, although it had not
 
@@ -1050,6 +1056,9 @@ You need not answer. Write a number only if you want something else.
 These will come to you later, each with its own choices.
 
 - What today's comparison with the real tools brought up: telling the app the language of a recording or a scan; which of several accounts in your browser a capture uses; why a scan could not be read; what the app says or asks while files of a cloud folder have not arrived; and a few points about Find and about saved web pages.
+- What the app says when a recording was cut short in copying, or has a second sound track (FR-1107).
+- Removing a whole project, and changing a project's passphrase (FR-1100, FR-1101; C2 and C10 name parts of this).
+- Showing the legal basis that was stored with a source (FR-1099).
 - Collecting comments under Instagram picture posts for real. It stays off until then.
 - Checking profiles while the app is closed.
 - Asking the Internet Archive to keep a copy of a web page. This gives the page's address to an outside service, so a project's rules must allow it first.
@@ -1093,14 +1102,47 @@ These will come to you later, each with its own choices.
 
 **Your word, or something from you**
 
-- Whether more cloud sessions may be opened as helpers, so that the work goes faster.
+- Whether more cloud sessions may be opened as helpers, so that the work goes faster. Advice since 25 December: not before the weekly usage limit starts anew on 29 December at 1 am Central, unless speed matters more to you.
+- Whether unfinished, unreviewed work may be kept on one marked branch at GitHub that starts no test run, so that a lost machine loses nothing. Recommended: yes.
+- Which macOS version your Mac runs (Apple menu, About This Mac), and about how long “Scanning…” stood there on 17 November, when you imported your Zotero library. Both help with the long waits named in “Read this first”.
 - Your word before anything new goes into the approved version. It still holds build 17. On 8 December you agreed to move it to build 27 once its six checks were done.
 - An Apple developer account, before anybody else gets the app.
 - A look at the page with the citations (eight are marked for you) and at the page with the colours.
-- A lawyer's look at the licences, before a release.
+- A lawyer's look at the licences, before a release. One point for it: the app's card for the film tool says that the tool is free software. For the build the app fetches on Linux that is not true. The build for your Mac is not affected. (FR-1107)
 - The name a certificate shows after “by”: your researcher name, or else the name of your computer account. Please check that it is the one you want.
 - Whether your network uses a program that gives out made-up addresses (“fake IP”). Files from your library may then be refused.
 - A free key for the search service OpenAlex, and how your library asks you to sign in.
+
+---
+
+## Part G. New on 25 December
+
+Both came up in the reviews of today's work. Neither is in a build you have.
+
+### G1. Text you are typing into the rules disappears
+
+Should the app say so?
+
+*Today, in the version being prepared:* When you open the Governance screen, the app shows the project's rules at once and then checks that they belong to the library that is open. If that check brings other rules, for example because they were changed in another window meanwhile, the page shows those. Had you ticked or changed something in that moment, you read “The rules could not be saved.” with a button “Reload”. But a text you are just typing into a list or into a legal-basis field, and have not yet left, is emptied without a word. It is a matter of a moment after the page opens.
+
+- **(a) Say it as for other changes (recommended).** You read “The rules could not be saved.” with “Reload”. The app has these words. No new words.
+- **(b) Leave it.** The text goes without a word, and you type it again.
+
+Small. Since 25 December. (R1171)
+
+### G2. The browser extension while it waits for the app: two points
+
+*Today, in the version being prepared:* With your answer to A2 the extension keeps listening for ten minutes at most. Two things follow that A2 did not name. A third is being put right without new words: while one page waits, another page in the same tab can be captured as before.
+
+1. **Six pages waiting at once.** A browser lets the extension hold six connections to the app. While six captures wait for their answers, the extension's little window on any other tab shows no project list and no “Capture this page”, until one of the six is answered. With “Also download media with the downloader” ticked that can now last minutes. Before, it ended after about 30 seconds, because the browser stopped the extension; the six answers were lost then.
+   - **(a) Keep one connection free for the little window (recommended).** Of several captures five are sent at a time, and the others wait their turn. No new words.
+   - **(b) Leave it.**
+2. **After the ten minutes.** If the app has not answered by then, the button goes on showing “…” although nothing waits any more, and a new press saves the page a second time. Before A2 this happened after 30 seconds.
+   - **(a) Take the “…” away when the wait ends (recommended).** No new words. You do not learn whether the page was saved; only (b) of A2 would tell you.
+   - **(b) Choose (b) of A2 after all.** The little window then shows the result when you open it again. It needs new sentences, which you read first.
+   - **(c) Leave it.**
+
+Both small; 2 (b) medium. Since 25 December. (FR-1104)
 
 ---
 
