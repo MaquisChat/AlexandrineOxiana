@@ -695,6 +695,52 @@ it("times out blocked sends, retaining charges and capacity until exit, and excl
   await retry;
 });
 
+it("holds each page's refusal for its own ten minutes", async () => {
+  /** Sends a page: it is taken (its process answers and exits), or refused at once as recent, without a process. */
+  const send = async (html: string) => {
+    const before = children.length;
+    const call = run(html);
+    if (children.length === before) {
+      await expect(call).rejects.toMatchObject({ reason: "recent" });
+      return "refused";
+    }
+    children[before]!.answer();
+    children[before]!.exit();
+    await call;
+    await tick();
+    return "taken";
+  };
+  // Page "a" runs out of time, and one minute after it pages "b" and "c" together.
+  const first = run("a");
+  vi.advanceTimersByTime(20_000);
+  await expect(first).rejects.toMatchObject({ reason: "timeout" });
+  children[0]!.exit();
+  await tick();
+  vi.advanceTimersByTime(40_000);
+  const later = [run("b"), run("c")];
+  vi.advanceTimersByTime(20_000);
+  for (const call of later) await expect(call).rejects.toMatchObject({ reason: "timeout" });
+  children[1]!.exit();
+  children[2]!.exit();
+  await tick();
+  // One millisecond before its ten minutes are over "a" is still refused, though two pages ran out of time since.
+  vi.advanceTimersByTime(600_000 - 60_000 - 1);
+  expect(await send("a")).toBe("refused");
+  // Then "a" is taken again. "b" and "c", sent first, are not: the end of one page's refusal ends no other's.
+  vi.advanceTimersByTime(1);
+  expect(await send("b")).toBe("refused");
+  expect(await send("c")).toBe("refused");
+  expect(await send("a")).toBe("taken");
+  // Theirs end one minute later, and no sooner. "c" goes before "b": a pool that dropped only the oldest ended refusal
+  // at a send would still refuse it.
+  vi.advanceTimersByTime(60_000 - 1);
+  expect(await send("b")).toBe("refused");
+  expect(await send("c")).toBe("refused");
+  vi.advanceTimersByTime(1);
+  expect(await send("c")).toBe("taken");
+  expect(await send("b")).toBe("taken");
+});
+
 it("includes synchronous launch and refuses late replies even before the timer runs", async () => {
   pool = new StripPool({ heapMb: 256, timeoutMs: 20 });
   let now = 0;
