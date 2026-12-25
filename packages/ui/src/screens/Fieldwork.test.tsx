@@ -175,6 +175,57 @@ describe("Fieldwork", () => {
     expect(db.calls.filter((c) => c.method === "PATCH").every((c) => !("code" in c.body) && !("documentAssetId" in c.body))).toBe(true);
   });
 
+  describe("FR-1070: the form of a session sends only what was changed", () => {
+    /** The screen with one session, its form open. `stored`: what the service holds; `shown`: what it answers now. */
+    async function openForm(stored: Record<string, unknown>, shown: Record<string, unknown> = stored) {
+      const s = { id: id(), date: "2026-03-14", participantIds: [], ...stored };
+      const bodies: any[] = [];
+      server.use(
+        http.get(P("/sessions"), () => HttpResponse.json({ sessions: [{ id: s.id, date: s.date, participantIds: [], ...shown }], complete: shown === stored })),
+        http.patch(P("/sessions/:fid"), async ({ request }) => {
+          const b = (await request.json()) as any;
+          bodies.push(b);
+          return HttpResponse.json(Object.assign(s, b));
+        }),
+      );
+      render(<Fieldwork api={makeApi()} projectId={PID} />);
+      await screen.findByRole("region", { name: "Sessions" });
+      const region = () => within(section("Sessions"));
+      fireEvent.click(await region().findByRole("button", { name: "Edit the session of 2026-03-14" }));
+      return {
+        s, bodies,
+        value: (label: string) => (region().getByLabelText(label) as HTMLInputElement).value,
+        type: (label: string, value: string) => void fireEvent.change(region().getByLabelText(label), { target: { value } }),
+        async save() {
+          fireEvent.click(region().getByRole("button", { name: "Save session" }));
+          await waitFor(() => expect(region().queryByRole("button", { name: "Save session" })).toBeNull());
+        },
+      };
+    }
+
+    it("place and notes that were not shown stay when the date is corrected", async () => {
+      const f = await openForm({ place: "Lima", notes: "By the harbour" }, {});
+      expect([f.value("Place of this session"), f.value("Notes on this session")]).toEqual(["", ""]);
+      f.type("Date of this session", "2026-03-15");
+      await f.save();
+      await waitFor(() => expect(f.bodies).toEqual([{ date: "2026-03-15" }]));
+      expect(f.s).toMatchObject({ place: "Lima", notes: "By the harbour" });
+    });
+
+    it("a field that was shown and is emptied is sent as none; the others are not sent", async () => {
+      const f = await openForm({ place: "Lima", notes: "By the harbour" });
+      f.type("Place of this session", " ");
+      await f.save();
+      await waitFor(() => expect(f.bodies).toEqual([{ place: null }]));
+    });
+
+    it("nothing changed: the form closes and nothing is sent", async () => {
+      const f = await openForm({ place: "Lima" });
+      await f.save();
+      expect(f.bodies).toEqual([]);
+    });
+  });
+
   it("says so when several forms are dropped on one consent record", async () => {
     render(<Fieldwork api={makeApi()} projectId={PID} />);
     await screen.findByRole("region", { name: "Participants" });
@@ -642,6 +693,7 @@ describe("one request at a time (R379, I3)", () => {
     await user.click(await within(section("Sessions")).findByRole("button", { name: "Edit the session of 2026-03-14" }));
     const saveS = within(section("Sessions")).getByRole("button", { name: "Save session" });
     const sForm = saveS.closest("form")!;
+    fireEvent.change(within(sForm).getByLabelText("Place of this session"), { target: { value: "Callao" } });
     fireEvent.submit(sForm);
     fireEvent.submit(sForm);
     await waitFor(() => expect(count("PATCH", /^\/sessions\//)).toBe(1));
