@@ -124,6 +124,32 @@ describe("withKeepAlive (FR-986)", () => {
     expect(await done).toBe("a late answer");
   });
 
+  it("each work has the longest time of its own: one that begins nine minutes into another's wait gets ten minutes of its own", async () => {
+    const first = pending<string>();
+    const second = pending<string>();
+    const firstCall = vi.fn();
+    const secondCall = vi.fn();
+    const firstDone = withKeepAlive(() => first.promise, firstCall, WAITS);
+    await vi.advanceTimersByTimeAsync(9 * MINUTE);
+    expect(firstCall).toHaveBeenCalledTimes(27);
+    const secondDone = withKeepAlive(() => second.promise, secondCall, WAITS);
+    await vi.advanceTimersByTimeAsync(1 * MINUTE);
+    // The first's ten minutes are over: its 28th and 29th call were made, none at that moment. The second made its first three.
+    expect(firstCall).toHaveBeenCalledTimes(29);
+    expect(secondCall).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(9 * MINUTE - 20 * SECOND);
+    expect(secondCall).toHaveBeenCalledTimes(29);
+    await vi.advanceTimersByTimeAsync(20 * SECOND);
+    // The second's own ten minutes are over.
+    expect(secondCall).toHaveBeenCalledTimes(29);
+    expect(firstCall).toHaveBeenCalledTimes(29);
+    expect(vi.getTimerCount()).toBe(0);
+    first.resolve("the first answer");
+    second.resolve("the second answer");
+    expect(await firstDone).toBe("the first answer");
+    expect(await secondDone).toBe("the second answer");
+  });
+
   it("a longest time that is no whole number of intervals: the calls before it are made, none after", async () => {
     const work = pending<string>();
     const call = vi.fn();

@@ -12,6 +12,9 @@
  * exactly what a capture uses, the screenshot's drawing is replaced (there is no canvas here), and the app's answer is
  * the test's to give. Time is the test's own (fake timers), so the 20 seconds and the ten minutes are the real numbers.
  *
+ * The last two cases ask the same call of Find's sending ("Send this tab's PDF"): the worker gives a sending and a
+ * capture one function for it, and Find's own tests (find.test.ts) put a stand-in in its place.
+ *
  * What no test of this kind can show is that the browser honours the call. That was seen in the browser itself (FR-986's
  * experiment: with the call the worker lived and the answer arrived; with a timer alone it was stopped), and the
  * end-to-end harness cannot see it either way (DevTools attached to a worker keeps it alive).
@@ -19,6 +22,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { unreachable } from "./api.js";
 import rawSelectors from "./content/selectors.json";
+import { FIND_TEXT } from "./find.js";
 import type { BackgroundRequest } from "./types.js";
 
 const h = vi.hoisted(() => {
@@ -40,6 +44,8 @@ const h = vi.hoisted(() => {
     timersWhenPageRead: undefined as number | undefined,
     /** Set: the browser refuses every script in the tab with this message (a page that cannot be scripted). */
     refusesScripts: undefined as string | undefined,
+    /** Set: the tab takes Find's script only after so many milliseconds (a slow tab). */
+    findScriptAfter: undefined as number | undefined,
   };
   const area = (items: Record<string, unknown>) => ({
     get: async (key: string) => (key in items ? { [key]: items[key] } : {}),
@@ -68,8 +74,12 @@ const h = vi.hoisted(() => {
     scripting: {
       executeScript: async (d: { files?: string[]; args?: unknown[] }) => {
         if (state.refusesScripts !== undefined) throw new Error(state.refusesScripts);
-        // The content script's injection.
-        if (d.files) return [];
+        // An injection: the content script's, or Find's tab script, which a slow tab takes late.
+        if (d.files) {
+          const after = d.files[0] === "find-tab.js" ? state.findScriptAfter : undefined;
+          if (after !== undefined) await new Promise((taken) => setTimeout(taken, after));
+          return [];
+        }
         // The one step a capture runs in the tab once the screenshot's drawing is replaced: what the page holds.
         if (d.args?.[0] === "collect") {
           state.timersWhenPageRead = vi.getTimerCount();
@@ -84,7 +94,7 @@ const h = vi.hoisted(() => {
       onRemoved: { addListener: () => undefined },
     },
   };
-  return { EXT_ID, PORT, state, answersPlatformInfo, browser };
+  return { EXT_ID, PORT, PAGE, state, answersPlatformInfo, browser };
 });
 
 vi.mock("webextension-polyfill", () => ({ default: h.browser }));
@@ -123,8 +133,15 @@ const packageAndApp = ((input: RequestInfo | URL, init: RequestInit = {}) => {
   return Promise.reject(new Error(`the stand-in knows no ${init.method ?? "GET"} ${url}`));
 }) as unknown as typeof fetch;
 
-/** "Capture this page" pressed in the popup that was opened on this tab; resolves with the worker's reply. */
-let press: (tabId: number) => Promise<unknown>;
+/**
+ * "Capture this page" pressed in the popup that was opened on this tab, with "Also download media" ticked or (when
+ * nothing is said) not; resolves with the worker's reply.
+ */
+let press: (tabId: number, alsoDownload?: boolean) => Promise<unknown>;
+/** "Send this tab's PDF" pressed in that popup (Find and acquire); resolves with the worker's reply. */
+let pressSend: (tabId: number) => Promise<unknown>;
+/** A synthetic ticket: the work that waits for its PDF from this browser. */
+const TICKET = "0123456789abcdef0123456789abcdef";
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -134,10 +151,13 @@ const settle = () => vi.advanceTimersByTimeAsync(0);
 const CREATED = { sourceId: "s1", status: "created" };
 const SAVED = { ok: true, sourceId: "s1", message: "Captured: saved to your library." };
 const ALREADY = { ok: false, message: "This tab is already being captured." };
+/** The app's answer when the downloader saved the post: the page went to that source (the library's browser-capture.ts). */
+const MERGED = { sourceId: "s1", status: "merged", download: { url: h.PAGE, status: "created", sourceId: "s1" } };
+const ADDED = { ok: true, sourceId: "s1", message: "Captured: added to the downloaded source." };
 
 beforeEach(async () => {
   posts = [];
-  Object.assign(h.state, { onMessage: undefined, keepAlives: 0, platformInfo: h.answersPlatformInfo, badges: [], timersWhenPageRead: undefined, refusesScripts: undefined });
+  Object.assign(h.state, { onMessage: undefined, keepAlives: 0, platformInfo: h.answersPlatformInfo, badges: [], timersWhenPageRead: undefined, refusesScripts: undefined, findScriptAfter: undefined });
   vi.stubGlobal("fetch", packageAndApp);
   // A worker of its own for each test: nothing is left of the one before.
   vi.resetModules();
@@ -145,7 +165,8 @@ beforeEach(async () => {
   const listener = h.state.onMessage;
   if (!listener) throw new Error("the worker listens to no messages");
   const popup = { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/popup.html` };
-  press = (tabId) => Promise.resolve(listener({ type: "capture-page", tabId, projectId: "p1", alsoDownload: false } satisfies BackgroundRequest, popup));
+  press = (tabId, alsoDownload = false) => Promise.resolve(listener({ type: "capture-page", tabId, projectId: "p1", alsoDownload } satisfies BackgroundRequest, popup));
+  pressSend = (tabId) => Promise.resolve(listener({ type: "find-send", tabId, ticket: TICKET } satisfies BackgroundRequest, popup));
   vi.useFakeTimers();
 });
 
@@ -216,6 +237,29 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     expect(h.state.badges).toEqual([{ tabId: 7, text: "…" }, { tabId: 7, text: "" }]);
   });
 
+  it("with \"Also download media\" ticked, the capture whose answer takes minutes, the calls are the same: every 20 seconds, ten minutes at most", async () => {
+    const reply = press(7, true);
+    await settle();
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(String(posts[0]!.init.body))).toMatchObject({ alsoDownload: true });
+    await vi.advanceTimersByTimeAsync(20 * SECOND - 1);
+    expect(h.state.keepAlives).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.state.keepAlives).toBe(1);
+    await vi.advanceTimersByTimeAsync(20 * SECOND);
+    expect(h.state.keepAlives).toBe(2);
+    await vi.advanceTimersByTimeAsync(10 * MINUTE - 60 * SECOND);
+    expect(h.state.keepAlives).toBe(29); // the last one, 9 minutes 40 seconds after the POST
+    await vi.advanceTimersByTimeAsync(20 * SECOND);
+    expect(h.state.keepAlives).toBe(29);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.state.badges).toEqual([{ tabId: 7, text: "…" }]);
+
+    posts[0]!.answer(200, MERGED);
+    expect(await reply).toEqual(ADDED);
+    expect(h.state.badges).toEqual([{ tabId: 7, text: "…" }, { tabId: 7, text: "" }]);
+  });
+
   it("a second press on that tab meanwhile reads \"This tab is already being captured.\" and sends nothing", async () => {
     const reply = press(7);
     await settle();
@@ -260,6 +304,30 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     await vi.advanceTimersByTimeAsync(5 * MINUTE);
     expect(h.state.keepAlives).toBe(3);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("each capture has ten minutes of its own: one that begins nine minutes into another's wait is kept awake until its own ten minutes are over", async () => {
+    const first = press(7);
+    await settle();
+    await vi.advanceTimersByTimeAsync(9 * MINUTE);
+    expect(h.state.keepAlives).toBe(27);
+    const second = press(8);
+    await settle();
+    expect(posts).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1 * MINUTE);
+    // Tab 7: its 28th and 29th call, and none at its ten minutes. Tab 8: its first three.
+    expect(h.state.keepAlives).toBe(27 + 2 + 3);
+    await vi.advanceTimersByTimeAsync(9 * MINUTE - 20 * SECOND);
+    // Tab 8's 29th and last: 9 minutes 40 seconds after its own POST.
+    expect(h.state.keepAlives).toBe(29 + 29);
+    await vi.advanceTimersByTimeAsync(20 * SECOND);
+    expect(h.state.keepAlives).toBe(29 + 29);
+    expect(vi.getTimerCount()).toBe(0);
+
+    posts[1]!.answer(200, CREATED);
+    expect(await second).toEqual(SAVED);
+    posts[0]!.answer(200, CREATED);
+    expect(await first).toEqual(SAVED);
   });
 
   it("an answer that refuses the capture ends the calls too, and reads as before", async () => {
@@ -315,5 +383,46 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     await vi.advanceTimersByTimeAsync(5 * MINUTE);
     expect(h.state.keepAlives).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("Find's sending in the same worker (FR-986: one function makes the call for a capture and for a sending)", () => {
+  /**
+   * A sending that lasts longer than 20 seconds inside Find's own waits: the tab takes the script after 14 seconds (it
+   * has 15), and the script then never connects (it has 10). So the sending ends 24 seconds after the press, with
+   * Find's own sentence for a tab it could not read.
+   */
+  const SLOW_TAB = 14 * SECOND;
+
+  it("a sending that lasts longer than 20 seconds calls the browser too, and no more once it has ended", async () => {
+    h.state.findScriptAfter = SLOW_TAB;
+    const reply = pressSend(7);
+    await vi.advanceTimersByTimeAsync(20 * SECOND - 1);
+    expect(h.state.keepAlives).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.state.keepAlives).toBe(1);
+    await vi.advanceTimersByTimeAsync(4 * SECOND);
+    expect(await reply).toEqual({ sentence: FIND_TEXT.notAllowed });
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(h.state.keepAlives).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a call that the browser refuses disturbs a sending as little as a capture", async () => {
+    const unhandled: unknown[] = [];
+    const note = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", note);
+    try {
+      h.state.platformInfo = () => Promise.reject(new Error("The browser refused the call."));
+      h.state.findScriptAfter = SLOW_TAB;
+      const reply = pressSend(7);
+      await vi.advanceTimersByTimeAsync(24 * SECOND);
+      expect(h.state.keepAlives).toBe(1);
+      expect(await reply).toEqual({ sentence: FIND_TEXT.notAllowed });
+      await settle();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", note);
+    }
   });
 });
