@@ -740,6 +740,11 @@ const PAGE_AT_FAILURE_MS = 5_000;
  * the control's place in the window, "[disabled]" marks one that is switched off, and "[active]" the focused one, but
  * only while the page has focus.
  *
+ * A screen built again or a page loaded again shows best in the service log attached beside this: one GET of
+ * /tools/versions (WebKit logs an OPTIONS too) for each time the Capture screen was built. Here, the number in the
+ * focused control's id ("_r_23_-links", base 32) goes up when a screen is built again and starts over after a load; the
+ * "1" in "[ref=f1e15]" goes up with each load after the page's first (`libraryWithProject` makes one).
+ *
  * The two reads are made together and each may take five seconds. Never throws: a part that cannot be read is a
  * sentence that says why, and the other part is still given.
  */
