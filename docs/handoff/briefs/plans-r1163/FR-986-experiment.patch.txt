@@ -1,0 +1,1008 @@
+diff --git a/apps/browser-extension/e2e/experiment-cdp.ts b/apps/browser-extension/e2e/experiment-cdp.ts
+new file mode 100644
+index 00000000..c1f08f3e
+--- /dev/null
++++ b/apps/browser-extension/e2e/experiment-cdp.ts
+@@ -0,0 +1,210 @@
++/**
++ * EXPERIMENT ONLY (FR-986). Not part of the product or of its test suite.
++ *
++ * Two ways to speak the DevTools protocol to the browser at its top level:
++ *  - `launchRaw` starts the browser itself — the same program with the same switches as Playwright starts for the
++ *    extension's end-to-end tests — and speaks over the browser's own pipe (`--remote-debugging-pipe`, file
++ *    descriptors 3 and 4, each message ended by a NUL). NOTHING is attached automatically: a DevTools session exists
++ *    only on the targets the experiment attaches to itself, and never on the extension's worker unless a scenario asks
++ *    for it. That matters: Chromium does not stop a worker by its timers while DevTools is attached to it.
++ *  - `overPlaywright` reaches the browser the way the extension's end-to-end tests do (Playwright started it and has
++ *    attached itself to every target, the extension's worker included).
++ * `TargetSession` is a session on one target (a page), in the protocol's nested form, as the end-to-end tests use it.
++ */
++import { spawn, type ChildProcess } from "node:child_process";
++import { readFileSync } from "node:fs";
++import type { Readable, Writable } from "node:stream";
++import type { CDPSession } from "@playwright/test";
++
++/* eslint-disable @typescript-eslint/no-explicit-any */
++export type Listener = (method: string, params: any) => void;
++
++export interface Cdp {
++  send(method: string, params?: Record<string, unknown>): Promise<any>;
++  /** Hears every event of the top-level session; returns the function that stops it. */
++  on(listener: Listener): () => void;
++}
++
++export interface RawBrowser extends Cdp {
++  pid: number;
++  /** What the browser wrote to its standard error. */
++  stderr: string[];
++  exited: Promise<void>;
++  close(): Promise<void>;
++}
++
++export function launchRaw(executable: string, args: string[]): RawBrowser {
++  const proc: ChildProcess = spawn(executable, args, { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] });
++  const toBrowser = proc.stdio[3] as Writable;
++  const fromBrowser = proc.stdio[4] as Readable;
++  const stderr: string[] = [];
++  proc.stderr?.setEncoding("utf8");
++  proc.stderr?.on("data", (s: string) => stderr.push(s));
++  const waiting = new Map<number, { method: string; resolve(v: unknown): void; reject(e: Error): void }>();
++  const listeners = new Set<Listener>();
++  let nextId = 1;
++  let gone = false;
++  let rest: Buffer[] = [];
++
++  const take = (text: string) => {
++    let m: { id?: number; method?: string; params?: unknown; result?: unknown; error?: { message: string } };
++    try {
++      m = JSON.parse(text);
++    } catch {
++      return;
++    }
++    if (typeof m.id === "number") {
++      const w = waiting.get(m.id);
++      if (!w) return;
++      waiting.delete(m.id);
++      if (m.error) w.reject(new Error(`${w.method}: ${m.error.message}`));
++      else w.resolve(m.result);
++    } else if (typeof m.method === "string") {
++      for (const l of [...listeners]) l(m.method, m.params);
++    }
++  };
++  fromBrowser.on("data", (chunk: Buffer) => {
++    let from = 0;
++    for (;;) {
++      const end = chunk.indexOf(0, from);
++      if (end === -1) break;
++      rest.push(chunk.subarray(from, end));
++      take(Buffer.concat(rest).toString("utf8"));
++      rest = [];
++      from = end + 1;
++    }
++    if (from < chunk.length) rest.push(chunk.subarray(from));
++  });
++  toBrowser.on("error", () => undefined);
++  const exited = new Promise<void>((resolve) => {
++    proc.on("exit", () => {
++      gone = true;
++      for (const w of waiting.values()) w.reject(new Error(`${w.method}: the browser has gone`));
++      waiting.clear();
++      resolve();
++    });
++  });
++
++  const send = (method: string, params: Record<string, unknown> = {}): Promise<any> =>
++    new Promise((resolve, reject) => {
++      if (gone) return reject(new Error(`${method}: the browser has gone`));
++      const id = nextId++;
++      waiting.set(id, { method, resolve, reject });
++      toBrowser.write(`${JSON.stringify({ id, method, params })}\0`);
++    });
++
++  return {
++    pid: proc.pid ?? -1,
++    stderr,
++    exited,
++    send,
++    on(listener) {
++      listeners.add(listener);
++      return () => listeners.delete(listener);
++    },
++    async close() {
++      if (!gone) {
++        void send("Browser.close").catch(() => undefined);
++        await Promise.race([exited, new Promise((r) => setTimeout(r, 8_000))]);
++      }
++      // Only the browser this experiment started, by its own process id.
++      if (!gone) proc.kill("SIGKILL");
++      await exited;
++    },
++  };
++}
++
++const EVENTS = ["Target.receivedMessageFromTarget", "Target.targetCreated", "Target.targetDestroyed", "Target.targetInfoChanged", "Target.detachedFromTarget"];
++
++/** Playwright's own session on the browser, as the end-to-end tests use it (`newBrowserCDPSession`). */
++export function overPlaywright(session: CDPSession): Cdp {
++  const listeners = new Set<Listener>();
++  const any = session as unknown as { on(name: string, fn: (params: unknown) => void): void; send(method: string, params?: unknown): Promise<unknown> };
++  for (const name of EVENTS) any.on(name, (params) => { for (const l of [...listeners]) l(name, params); });
++  return {
++    send: (method, params = {}) => any.send(method, params),
++    on(listener) {
++      listeners.add(listener);
++      return () => listeners.delete(listener);
++    },
++  };
++}
++
++/** A session on one target, nested in the top-level one (Target.sendMessageToTarget), as the end-to-end tests do it. */
++export class TargetSession {
++  private nextId = 1;
++  private readonly waiting = new Map<number, { resolve(v: any): void; reject(e: Error): void }>();
++  private stop: () => void = () => undefined;
++  private constructor(
++    private readonly cdp: Cdp,
++    readonly targetId: string,
++    readonly sessionId: string,
++  ) {}
++
++  static async attach(cdp: Cdp, targetId: string): Promise<TargetSession> {
++    const { sessionId } = (await cdp.send("Target.attachToTarget", { targetId, flatten: false })) as { sessionId: string };
++    const s = new TargetSession(cdp, targetId, sessionId);
++    s.stop = cdp.on((method, params) => {
++      if (method !== "Target.receivedMessageFromTarget" || params.sessionId !== sessionId) return;
++      const m = JSON.parse(params.message) as { id?: number; result?: unknown; error?: { message: string } };
++      if (typeof m.id !== "number") return;
++      const w = s.waiting.get(m.id);
++      if (!w) return;
++      s.waiting.delete(m.id);
++      if (m.error) w.reject(new Error(m.error.message));
++      else w.resolve(m.result);
++    });
++    return s;
++  }
++
++  send(method: string, params: Record<string, unknown> = {}, timeoutMs = 20_000): Promise<any> {
++    const id = this.nextId++;
++    return new Promise((resolve, reject) => {
++      const t = setTimeout(() => {
++        this.waiting.delete(id);
++        reject(new Error(`${method}: no answer from the target in ${timeoutMs} ms`));
++      }, timeoutMs);
++      this.waiting.set(id, {
++        resolve: (v) => {
++          clearTimeout(t);
++          resolve(v);
++        },
++        reject: (e) => {
++          clearTimeout(t);
++          reject(e);
++        },
++      });
++      this.cdp.send("Target.sendMessageToTarget", { sessionId: this.sessionId, message: JSON.stringify({ id, method, params }) }).catch((e: Error) => {
++        clearTimeout(t);
++        this.waiting.delete(id);
++        reject(e);
++      });
++    });
++  }
++
++  /** Evaluates in the target's page; a promise is awaited; the value comes back by value. */
++  async evaluate(expression: string, timeoutMs = 20_000): Promise<any> {
++    const r = (await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, userGesture: true }, timeoutMs)) as {
++      result?: { value?: unknown };
++      exceptionDetails?: { text: string; exception?: { description?: string } };
++    };
++    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
++    return r.result?.value;
++  }
++
++  async detach(): Promise<void> {
++    this.stop();
++    await this.cdp.send("Target.detachFromTarget", { sessionId: this.sessionId }).catch(() => undefined);
++  }
++}
++
++/** A process's command line as the kernel has it (after every wrapper has run), and the program it runs. */
++export function commandLineOf(pid: number): { exe: string; args: string[] } | undefined {
++  try {
++    const args = readFileSync(`/proc/${pid}/cmdline`).toString("utf8").split("\0");
++    if (args.at(-1) === "") args.pop();
++    return { exe: args[0] ?? "", args: args.slice(1) };
++  } catch {
++    return undefined;
++  }
++}
+diff --git a/apps/browser-extension/e2e/experiment-proxy.ts b/apps/browser-extension/e2e/experiment-proxy.ts
+new file mode 100644
+index 00000000..2d971327
+--- /dev/null
++++ b/apps/browser-extension/e2e/experiment-proxy.ts
+@@ -0,0 +1,178 @@
++/**
++ * EXPERIMENT ONLY (FR-986). Not part of the product or of its test suite.
++ *
++ * A delaying stand-in for the app's capture route: it stands in front of the stub service (stub-service.ts, unchanged)
++ * and passes every request on to it, with one difference — the answer to `POST /capture/browser` is held. The stand-in
++ * app "works" for the hold and "finishes the save" at its end (the request reaches the stub then), whether or not the
++ * browser's connection is still open, as the real route does (apps/library-service/src/routes/capture.ts: "A lost
++ * connection ends neither this work …"). What the browser did meanwhile is written down with its times:
++ *  - when the request arrived, and when its whole body had;
++ *  - when the browser closed the connection, if it did before the answer;
++ *  - when the answer was written, and whether the connection was still there to take it.
++ *
++ * `hold` is the wait from the body's arrival to the answer, in milliseconds: one number for every capture, or a
++ * function of the capture's number (1, 2, …) and arrival time — `queueOf` models the app's cleaner (two pages at a
++ * time, a fixed time each).
++ */
++import http from "node:http";
++import type { AddressInfo } from "node:net";
++
++export interface CaptureTrace {
++  n: number;
++  /** The request's first line and headers had arrived. */
++  startedAt: number;
++  /** Its whole body had arrived. */
++  receivedAt: number;
++  bytes: number;
++  holdMs: number;
++  /** The browser closed the connection before an answer was written. */
++  clientClosedAt?: number;
++  /** The stand-in app finished (the stub had the request and answered). */
++  savedAt?: number;
++  savedStatus?: number;
++  /** The answer was written to the browser's connection … */
++  answeredAt?: number;
++  /** … and the connection took all of it. False: there was no connection left to write to. */
++  delivered?: boolean;
++}
++
++export interface SeenRequest {
++  at: number;
++  method: string;
++  path: string;
++}
++
++export type Hold = number | ((n: number, receivedAt: number) => number);
++
++export interface HoldingProxy {
++  port: number;
++  hold: Hold;
++  captures: CaptureTrace[];
++  /** Every request, in order, with its time. */
++  requests: SeenRequest[];
++  close(): Promise<void>;
++}
++
++/** The app's cleaner as a queue: `places` pages at a time, `serviceMs` each; the hold is the wait for a place plus that. */
++export function queueOf(places: number, serviceMs: number): Hold {
++  const free: number[] = Array.from({ length: places }, () => 0);
++  return (_n, receivedAt) => {
++    let i = 0;
++    for (let k = 1; k < free.length; k++) if (free[k]! < free[i]!) i = k;
++    const start = Math.max(receivedAt, free[i]!);
++    free[i] = start + serviceMs;
++    return free[i]! - receivedAt;
++  };
++}
++
++export async function startHoldingProxy(upstreamPort: number, hold: Hold, onEvent: (what: string, at: number) => void = () => {}): Promise<HoldingProxy> {
++  const captures: CaptureTrace[] = [];
++  const requests: SeenRequest[] = [];
++  const timers = new Set<NodeJS.Timeout>();
++  const self = { hold };
++
++  /** Passes the request on to the stub and gives back its answer. */
++  const forward = (req: http.IncomingMessage, body: Buffer): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> =>
++    new Promise((resolve, reject) => {
++      const up = http.request(
++        { host: "127.0.0.1", port: upstreamPort, method: req.method, path: req.url, headers: { ...req.headers, host: `127.0.0.1:${upstreamPort}`, connection: "close" } },
++        (res) => {
++          const chunks: Buffer[] = [];
++          res.on("data", (c: Buffer) => chunks.push(c));
++          res.on("end", () => resolve({ status: res.statusCode ?? 502, headers: res.headers, body: Buffer.concat(chunks) }));
++          res.on("error", reject);
++        },
++      );
++      up.on("error", reject);
++      up.end(body);
++    });
++
++  const answer = (res: http.ServerResponse, a: { status: number; headers: http.IncomingHttpHeaders; body: Buffer }): Promise<boolean> =>
++    new Promise((resolve) => {
++      if (res.destroyed || res.socket?.destroyed) return resolve(false);
++      res.statusCode = a.status;
++      for (const name of ["content-type", "access-control-allow-origin", "access-control-allow-methods", "access-control-allow-headers", "vary"]) {
++        const v = a.headers[name];
++        if (v !== undefined) res.setHeader(name, v);
++      }
++      res.on("error", () => resolve(false));
++      res.end(a.body, () => resolve(res.writableFinished && !res.destroyed));
++    });
++
++  const server = http.createServer((req, res) => {
++    const startedAt = Date.now();
++    const path = (req.url ?? "").split("?")[0] ?? "";
++    requests.push({ at: startedAt, method: req.method ?? "", path });
++    const isCapture = req.method === "POST" && path === "/capture/browser";
++    const chunks: Buffer[] = [];
++    let trace: CaptureTrace | undefined;
++    if (isCapture) {
++      trace = { n: captures.length + 1, startedAt, receivedAt: 0, bytes: 0, holdMs: 0 };
++      captures.push(trace);
++      onEvent(`capture ${trace.n}: the request arrived`, startedAt);
++      res.on("close", () => {
++        // "close" also follows an answer that went out whole; only a connection that ends before that is the browser's doing.
++        if (!res.writableFinished) {
++          trace!.clientClosedAt = Date.now();
++          onEvent(`capture ${trace!.n}: THE BROWSER CLOSED THE CONNECTION before any answer`, trace!.clientClosedAt);
++        }
++      });
++    }
++    req.on("data", (c: Buffer) => chunks.push(c));
++    req.on("error", () => undefined);
++    req.on("end", () => {
++      const body = Buffer.concat(chunks);
++      if (!trace) {
++        forward(req, body).then(
++          (a) => void answer(res, a),
++          () => {
++            res.statusCode = 502;
++            res.end();
++          },
++        );
++        return;
++      }
++      const t = trace;
++      t.receivedAt = Date.now();
++      t.bytes = body.length;
++      t.holdMs = typeof self.hold === "function" ? self.hold(t.n, t.receivedAt) : self.hold;
++      onEvent(`capture ${t.n}: its whole body had arrived (${body.length} bytes); the answer is held ${t.holdMs} ms`, t.receivedAt);
++      const timer = setTimeout(() => {
++        timers.delete(timer);
++        // The stand-in app finishes its work now, whatever became of the browser's connection.
++        forward(req, body).then(
++          async (a) => {
++            t.savedAt = Date.now();
++            t.savedStatus = a.status;
++            onEvent(`capture ${t.n}: the stand-in app finished the save (the stub answered ${a.status})${t.clientClosedAt !== undefined ? " — the browser's connection had already closed" : ""}`, t.savedAt);
++            t.delivered = await answer(res, a);
++            t.answeredAt = Date.now();
++            onEvent(`capture ${t.n}: the answer ${t.delivered ? "was written to the browser's connection" : "COULD NOT BE DELIVERED (no connection left)"}`, t.answeredAt);
++          },
++          () => {
++            res.statusCode = 502;
++            res.end();
++          },
++        );
++      }, t.holdMs);
++      timers.add(timer);
++    });
++  });
++  // No limit of the stand-in's own may end a held request.
++  server.requestTimeout = 0;
++  server.headersTimeout = 0;
++  server.keepAliveTimeout = 0;
++  server.timeout = 0;
++  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
++  return Object.assign(self, {
++    port: (server.address() as AddressInfo).port,
++    captures,
++    requests,
++    close: () =>
++      new Promise<void>((resolve) => {
++        for (const t of timers) clearTimeout(t);
++        server.close(() => resolve());
++        server.closeAllConnections();
++      }),
++  });
++}
+diff --git a/apps/browser-extension/e2e/keepalive-experiment.spec.ts b/apps/browser-extension/e2e/keepalive-experiment.spec.ts
+new file mode 100644
+index 00000000..3b68a6b2
+--- /dev/null
++++ b/apps/browser-extension/e2e/keepalive-experiment.spec.ts
+@@ -0,0 +1,602 @@
++/**
++ * EXPERIMENT ONLY (FR-986). Not part of the product or of its test suite; nothing here is meant to stay in the
++ * repository. It records what happens; it does not judge it (a scenario "passes" when it could be carried out).
++ *
++ * The question: what does the browser extension do when the app takes a long time to answer a capture
++ * (`POST /capture/browser`, sent from the extension's background worker with no time limit and no keep-alive)?
++ *
++ * How it is asked:
++ *  - the unpacked build (dist/, as `pnpm e2e -- --extension-only` builds it) in the Chromium those end-to-end tests
++ *    use, with the same switches, paired with the stub service through a delaying stand-in (experiment-proxy.ts) that
++ *    holds the capture's answer;
++ *  - "plain" is the build as it is; "keepalive" is a copy whose built background.js has ONE statement changed: the
++ *    capture's POST is wrapped in the same keep-alive Find uses (a call to the browser every 20 seconds);
++ *  - driver "raw": the experiment starts the browser itself and attaches DevTools to nothing but the pages it has to
++ *    press buttons in — never to the extension's worker. Driver "playwright": the browser as the end-to-end tests
++ *    start it (Playwright attaches DevTools to every target, the worker included). Driver "raw-attached": as "raw",
++ *    but the experiment attaches one idle DevTools session to the worker before the capture.
++ *
++ * Which scenarios run: AO_EXPERIMENT_ONLY, a comma-separated list of their codes (none: all of them).
++ * Where the records go: AO_EXPERIMENT_OUT/results/<code>.json (not given: a folder under the system's temporary
++ * folder), and the same lines on standard output. The two builds are copied to AO_EXPERIMENT_OUT/build.
++ */
++import { execFileSync } from "node:child_process";
++import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { fileURLToPath } from "node:url";
++import { chromium, expect, test, type BrowserContext } from "@playwright/test";
++import { TargetSession, commandLineOf, launchRaw, overPlaywright, type Cdp, type RawBrowser } from "./experiment-cdp.js";
++import { queueOf, startHoldingProxy, type Hold } from "./experiment-proxy.js";
++import { startFixtureServer } from "./fixture-server.js";
++import { startStubService } from "./stub-service.js";
++
++test.describe.configure({ mode: "parallel" });
++
++const DIST = fileURLToPath(new URL("../dist", import.meta.url));
++const OUT = process.env.AO_EXPERIMENT_OUT ?? join(tmpdir(), "ao-fr986-experiment");
++const ONLY = (process.env.AO_EXPERIMENT_ONLY ?? "")
++  .split(",")
++  .map((s) => s.trim())
++  .filter(Boolean);
++const HOST = "www.instagram.com";
++/** Synthetic fixture pages (tests/fixtures/pages), served on this machine under a mapped host name. */
++const PAGES = [`https://${HOST}/p/C0FAKEPOST1/`, `https://${HOST}/fieldnotes.example/`, `https://${HOST}/probe/media/`] as const;
++const PORT_MARK = 59999;
++
++/** The launch options of the extension's end-to-end tests (extension.spec.ts), word for word. */
++const e2eOptions = (ext: string, fixturesPort: number) => ({
++  channel: "chromium" as const, // full Chromium in the new headless mode (the headless shell cannot load extensions)
++  headless: true,
++  ignoreHTTPSErrors: true,
++  viewport: { width: 1280, height: 720 },
++  deviceScaleFactor: 1,
++  args: [
++    `--disable-extensions-except=${ext}`,
++    `--load-extension=${ext}`,
++    "--enable-unsafe-extension-debugging",
++    "--no-proxy-server",
++    `--host-resolver-rules=MAP ${HOST} 127.0.0.1:${fixturesPort}, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`,
++  ],
++});
++
++// ---- the two builds ----
++
++const POST_AS_BUILT = "      const r = await api.captureBrowser(body);\n";
++const FIND_KEEPALIVE_AS_BUILT = "keepAlive: () => void browser.runtime.getPlatformInfo().catch(() => void 0)";
++const POST_WITH_KEEPALIVE = [
++  "      // EXPERIMENT ONLY (FR-986): a keep-alive like Find's (find.ts FIND_WAITS.keepAlive = 20 s; background.ts keepAlive) while the POST waits for its answer.",
++  "      const experimentKeep = setInterval(() => void browser.runtime.getPlatformInfo().catch(() => void 0), 2e4);",
++  "      let r;",
++  "      try {",
++  "        r = await api.captureBrowser(body);",
++  "      } finally {",
++  "        clearInterval(experimentKeep);",
++  "      }",
++  "",
++].join("\n");
++
++interface Prepared {
++  plain: string;
++  keepalive: string;
++  executable: string;
++  argsFor(profile: string, ext: string, fixturesPort: number): string[];
++}
++const prepared = new Map<number, Promise<Prepared>>();
++
++/** Once per worker process: the two unpacked builds in a folder of their own, and Playwright's own launch line. */
++function prepare(workerIndex: number): Promise<Prepared> {
++  let p = prepared.get(workerIndex);
++  if (!p) {
++    p = (async () => {
++      const root = join(OUT, "build", `w${workerIndex}`);
++      rmSync(root, { recursive: true, force: true });
++      mkdirSync(root, { recursive: true });
++      mkdirSync(join(OUT, "results"), { recursive: true });
++      const plain = join(root, "ext-plain");
++      const keepalive = join(root, "ext-keepalive");
++      cpSync(DIST, plain, { recursive: true });
++      cpSync(DIST, keepalive, { recursive: true });
++      const built = readFileSync(join(DIST, "background.js"), "utf8");
++      if (built.split(POST_AS_BUILT).length !== 2) throw new Error("the built background.js does not hold the capture's POST exactly once, as this experiment expects");
++      if (!built.includes(FIND_KEEPALIVE_AS_BUILT)) throw new Error("the built background.js does not hold Find's keep-alive as this experiment expects");
++      writeFileSync(join(keepalive, "background.js"), built.replace(POST_AS_BUILT, POST_WITH_KEEPALIVE));
++      if (readFileSync(join(plain, "background.js"), "utf8") !== built) throw new Error("the plain copy differs from dist/");
++      let diff = "";
++      try {
++        execFileSync("diff", ["-u", join(plain, "background.js"), join(keepalive, "background.js")]);
++      } catch (e) {
++        diff = String((e as { stdout?: Buffer }).stdout ?? "");
++      }
++      writeFileSync(join(OUT, "keepalive-variant.diff"), diff);
++
++      // Playwright's own launch line for the end-to-end tests' options: a small script in the browser's place writes
++      // down the arguments it is given, then starts the real program with them.
++      const dir = mkdtempSync(join(tmpdir(), "ao-exp-shim-"));
++      const executable = chromium.executablePath();
++      const argsFile = join(dir, "args");
++      const shim = join(dir, "chrome-shim.sh");
++      writeFileSync(shim, `#!/bin/sh\nfor a in "$@"; do printf '%s\\0' "$a"; done > '${argsFile}'\nexec '${executable}' "$@"\n`);
++      chmodSync(shim, 0o755);
++      const shimProfile = mkdtempSync(join(tmpdir(), "ao-exp-shim-profile-"));
++      const ctx = await chromium.launchPersistentContext(shimProfile, { ...e2eOptions(plain, PORT_MARK), executablePath: shim });
++      await ctx.close();
++      const given = readFileSync(argsFile).toString("utf8").split("\0");
++      if (given.at(-1) === "") given.pop();
++      rmSync(dir, { recursive: true, force: true });
++      rmSync(shimProfile, { recursive: true, force: true });
++      if (!given.includes(`--user-data-dir=${shimProfile}`) || !given.includes("--remote-debugging-pipe")) throw new Error(`Playwright's launch line is not as expected: ${JSON.stringify(given)}`);
++      console.log(`[exp] the program Playwright starts for channel "chromium": ${executable}`);
++      console.log(`[exp] Playwright's launch line for the end-to-end tests' options: ${JSON.stringify(given)}`);
++      const argsFor = (profile: string, ext: string, fixturesPort: number) =>
++        given.map((a) => a.split(shimProfile).join(profile).split(plain).join(ext).split(`127.0.0.1:${PORT_MARK}`).join(`127.0.0.1:${fixturesPort}`));
++      return { plain, keepalive, executable, argsFor };
++    })();
++    prepared.set(workerIndex, p);
++  }
++  return p;
++}
++
++// ---- small helpers ----
++
++/** An evaluation whose failure (a page still loading, a popup gone) is "not yet", not an error. */
++async function tryEval(s: TargetSession, expression: string): Promise<any> {
++  try {
++    return await s.evaluate(expression, 5_000);
++  } catch {
++    return undefined;
++  }
++}
++
++const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
++
++async function waitFor<T>(what: string, ms: number, probe: () => Promise<T | undefined | false | null>): Promise<T> {
++  const end = Date.now() + ms;
++  for (;;) {
++    const v = await probe();
++    if (v) return v;
++    if (Date.now() > end) throw new Error(`waited ${ms} ms in vain for ${what}`);
++    await sleep(100);
++  }
++}
++
++class Timeline {
++  readonly marks: Array<{ at: number; what: string }> = [];
++  /** The first capture's whole body had arrived at the stand-in app. */
++  t0: number | undefined;
++  constructor(readonly name: string) {}
++  mark(what: string, at = Date.now()): void {
++    this.marks.push({ at, what });
++    console.log(`[exp ${this.name}] ${this.stamp(at)} ${what}`);
++  }
++  rel(at: number): number {
++    return Math.round(at - (this.t0 ?? at)) / 1000;
++  }
++  stamp(at: number): string {
++    if (this.t0 === undefined) return `(${new Date(at).toISOString().slice(11, 23)}Z)`;
++    const s = this.rel(at);
++    return `${s < 0 ? "-" : "+"}${Math.abs(s).toFixed(2)}s`;
++  }
++}
++
++type TargetInfo = { targetId: string; type: string; url: string; attached: boolean };
++const isOurWorker = (t: { type: string; url: string }) => t.type === "service_worker" && /^chrome-extension:\/\/[a-p]{32}\/background\.js$/.test(t.url);
++const short = (id: string) => id.slice(0, 6);
++
++const button = (label: string) => `[...document.querySelectorAll("button")].find((b) => b.textContent === ${JSON.stringify(label)})`;
++const POPUP_STATE = `(() => { const b = ${button("Capture this page")}; return { status: document.querySelector('[role="status"]')?.textContent ?? null, capture: b ? (b.disabled ? "disabled" : "enabled") : "absent" }; })()`;
++/** Read in the popup's own page, and only after the watch: the badge of every tab, and the names of what is kept. */
++const EXTENSION_STATE = `(async () => {
++  const tabs = await chrome.tabs.query({});
++  const out = [];
++  for (const t of tabs) out.push({ id: t.id, active: t.active, url: t.url ?? "(not given to the extension)", badge: await chrome.action.getBadgeText({ tabId: t.id }) });
++  return { tabs: out, sessionKeys: Object.keys(await chrome.storage.session.get(null)), localKeys: Object.keys(await chrome.storage.local.get(null)), brands: (navigator.userAgentData?.brands ?? []).map((b) => b.brand + " " + b.version) };
++})()`;
++
++/** The browser's main process started for this profile (Playwright does not give its process id). */
++function browserPidOf(profile: string): number | undefined {
++  for (const name of readdirSync("/proc")) {
++    if (!/^\d+$/.test(name)) continue;
++    const c = commandLineOf(Number(name));
++    if (c && c.exe.endsWith("/chrome") && c.args.includes(`--user-data-dir=${profile}`) && !c.args.some((a) => a.startsWith("--type="))) return Number(name);
++  }
++  return undefined;
++}
++
++// ---- a scenario ----
++
++interface Extra {
++  /** Milliseconds after the first capture's body arrived. */
++  atMs: number;
++  /** "same-tab": the popup is opened again on the first tab and Capture pressed; "other-tab": another page in a new tab. */
++  where: "same-tab" | "other-tab";
++  /** This capture's popup is closed so long after its Capture was pressed (not given: it stays open). */
++  closeAfterMs?: number;
++}
++
++interface Scenario {
++  code: string;
++  title: string;
++  variant: "plain" | "keepalive";
++  driver: "raw" | "playwright" | "raw-attached";
++  hold: () => Hold;
++  /** "open": the first popup stays open (until another capture's turn closes it); "closed": it is closed 3 s after the capture reached the app, or at `firstCloseAtMs`. */
++  popup: "open" | "closed";
++  firstCloseAtMs?: number;
++  /** The first popup is closed so long after Capture was pressed in it — before the capture has been sent to the app (the page is still being read and photographed). */
++  closeFirstAfterPressMs?: number;
++  /** Every other tab shows the second fixture page, each under an address of its own (a query, which the fixture server ignores): for more tabs than there are fixture pages. */
++  samePageInOtherTabs?: boolean;
++  /** Another tab comes to the front at the latest so long after Capture was pressed in the tab before it, even if that capture has not reached the stand-in app by then. */
++  moveOnAfterMs?: number;
++  /** The popup stays open, but the experiment lets go of it (no DevTools session on it) from the capture's arrival until the watch has ended. */
++  unwatched?: boolean;
++  /** The experiment itself stops the worker at this time (through DevTools): what an open popup shows when its worker ends under it. */
++  stopWorkerAtMs?: number;
++  /** Watched this long after the first capture's body arrived. */
++  watchMs: number;
++  extras?: Extra[];
++  /** At the end, the first tab is reloaded and its badge read again. */
++  reloadAtEnd?: boolean;
++}
++
++async function runScenario(sc: Scenario, workerIndex: number): Promise<void> {
++  const tl = new Timeline(sc.code);
++  const prep = await prepare(workerIndex);
++  const ext = prep[sc.variant];
++  const stub = await startStubService();
++  const proxy = await startHoldingProxy(stub.port, sc.hold(), (what, at) => tl.mark(`stand-in app: ${what}`, at));
++  const fixtures = await startFixtureServer(HOST);
++  const profile = mkdtempSync(join(tmpdir(), "ao-exp-profile-"));
++  let raw: RawBrowser | undefined;
++  let ctx: BrowserContext | undefined;
++  const result: Record<string, unknown> = { code: sc.code, title: sc.title, variant: sc.variant, driver: sc.driver, popup: sc.popup, watchMs: sc.watchMs, extras: sc.extras ?? [] };
++  try {
++    let cdp: Cdp;
++    if (sc.driver === "playwright") {
++      ctx = await chromium.launchPersistentContext(profile, e2eOptions(ext, fixtures.port));
++      cdp = overPlaywright(await ctx.browser()!.newBrowserCDPSession());
++    } else {
++      raw = launchRaw(prep.executable, prep.argsFor(profile, ext, fixtures.port));
++      cdp = raw;
++    }
++    const version = (await cdp.send("Browser.getVersion")) as { product: string; revision: string; userAgent: string };
++    result.browser = version;
++    tl.mark(`browser: ${version.product}; ${version.userAgent}; started by ${sc.driver === "playwright" ? "Playwright, as the end-to-end tests do" : "the experiment itself (same program, same switches, nothing attached automatically)"}; build: ${sc.variant}`);
++    const pid = raw?.pid ?? browserPidOf(profile);
++    const line = pid === undefined ? undefined : commandLineOf(pid);
++    if (line) {
++      const norm = (a: string) => a.split(profile).join("<PROFILE>").split(ext).join("<EXTENSION>").split(`127.0.0.1:${fixtures.port}`).join("127.0.0.1:<FIXTURES>");
++      result.commandLine = { exe: line.exe, args: line.args.map(norm) };
++    }
++
++    // The worker's life, as the browser itself reports it (no session is attached for this).
++    const workers = new Set<string>();
++    cdp.on((method, params) => {
++      if (method === "Target.targetCreated" && isOurWorker(params.targetInfo)) {
++        workers.add(params.targetInfo.targetId);
++        tl.mark(`browser's event: the extension's worker is running (target ${short(params.targetInfo.targetId)})`);
++      } else if (method === "Target.targetDestroyed" && workers.has(params.targetId)) {
++        workers.delete(params.targetId);
++        tl.mark(`browser's event: THE EXTENSION'S WORKER WAS STOPPED (target ${short(params.targetId)} destroyed)`);
++      }
++    });
++    await cdp.send("Target.setDiscoverTargets", { discover: true });
++    const targets = async (): Promise<TargetInfo[]> => ((await cdp.send("Target.getTargets", { filter: [{}] })) as { targetInfos: TargetInfo[] }).targetInfos;
++    const worker = await waitFor("the extension's worker", 30_000, async () => (await targets()).find(isOurWorker));
++    const extensionId = new URL(worker.url).host;
++    const popupUrl = `chrome-extension://${extensionId}/popup.html`;
++
++    // 1. Pairing, as the researcher does it: the port and the code typed into the popup's form.
++    {
++      const { targetId } = (await cdp.send("Target.createTarget", { url: popupUrl })) as { targetId: string };
++      const s = await TargetSession.attach(cdp, targetId);
++      await waitFor("the pairing form", 30_000, () => tryEval(s, `location.href === ${JSON.stringify(popupUrl)} && document.readyState === "complete" && document.querySelectorAll("input").length >= 2`));
++      await s.evaluate(`(() => {
++        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
++        const type = (el, v) => { set.call(el, v); el.dispatchEvent(new Event("input", { bubbles: true })); };
++        const inputs = document.querySelectorAll("input");
++        type(inputs[0], ${JSON.stringify(String(proxy.port))});
++        type(inputs[1], ${JSON.stringify(stub.code)});
++      })()`);
++      await sleep(200);
++      await s.evaluate(`${button("Pair")}.click()`);
++      await waitFor("the pairing to be confirmed", 30_000, () => tryEval(s, `document.body.textContent.includes("Paired with the desktop app")`));
++      await s.detach();
++      await cdp.send("Target.closeTarget", { targetId });
++      tl.mark(`paired with the stand-in app on port ${proxy.port} (which passes everything on to the stub service)`);
++    }
++
++    // 2. A page in a tab, in front. The session is dropped once the page has loaded.
++    const openPage = async (url: string): Promise<string> => {
++      const { targetId } = (await cdp.send("Target.createTarget", { url: "about:blank" })) as { targetId: string };
++      const s = await TargetSession.attach(cdp, targetId);
++      await s.send("Page.enable");
++      await s.send("Security.setIgnoreCertificateErrors", { ignore: true });
++      const nav = (await s.send("Page.navigate", { url })) as { errorText?: string };
++      if (nav.errorText) throw new Error(`${url}: ${nav.errorText}`);
++      await waitFor(`${url} to load`, 30_000, async () => (await tryEval(s, "document.readyState + ' ' + location.href")) === `complete ${url}`);
++      await s.send("Page.bringToFront");
++      await s.detach();
++      return targetId;
++    };
++    const firstPage = await openPage(PAGES[0]);
++
++    // 3. The toolbar button on that tab: grants activeTab and opens the popup.
++    interface OpenPopup {
++      label: string;
++      targetId: string;
++      s: TargetSession;
++      open: boolean;
++      /** The experiment has let go of it for now (it is still open). */
++      letGo?: boolean;
++      last?: string;
++    }
++    const popups: OpenPopup[] = [];
++    const openPopup = async (label: string, pageUrl: string): Promise<OpenPopup> => {
++      const before = new Set((await targets()).map((t) => t.targetId));
++      const tab = (await targets()).find((t) => t.type === "tab" && t.url === pageUrl);
++      if (!tab) throw new Error(`no tab shows ${pageUrl}`);
++      await cdp.send("Extensions.triggerAction", { id: extensionId, targetId: tab.targetId });
++      const t = await waitFor("the popup", 20_000, async () => (await targets()).find((x) => !before.has(x.targetId) && x.type === "page" && x.url === popupUrl));
++      const p: OpenPopup = { label, targetId: t.targetId, s: await TargetSession.attach(cdp, t.targetId), open: true };
++      popups.push(p);
++      return p;
++    };
++    const closePopup = async (p: OpenPopup): Promise<void> => {
++      if (!p.open) return;
++      p.open = false;
++      if (!p.letGo) await p.s.detach();
++      await cdp.send("Target.closeTarget", { targetId: p.targetId }).catch(() => undefined);
++      tl.mark(`${p.label}: closed (as when the researcher clicks elsewhere)`);
++    };
++    const look = async (p: OpenPopup): Promise<void> => {
++      if (!p.open || p.letGo) return;
++      let now: string;
++      try {
++        const st = (await p.s.evaluate(POPUP_STATE, 5_000)) as { status: string | null; capture: string };
++        now = `status line ${JSON.stringify(st.status)}; "Capture this page" ${st.capture}`;
++      } catch (e) {
++        now = `could not be read (${e instanceof Error ? e.message : String(e)})`;
++        // A popup the browser itself closed is not asked again.
++        if (!(await targets()).some((t) => t.targetId === p.targetId)) {
++          p.open = false;
++          now = "GONE (the browser closed it; the experiment did not)";
++        }
++      }
++      if (now !== p.last) {
++        p.last = now;
++        tl.mark(`${p.label}: ${now}`);
++      }
++    };
++    const press = async (p: OpenPopup, waitMs = 30_000): Promise<void> => {
++      await waitFor(`"Capture this page" to be offered in ${p.label}`, waitMs, async () => ((await tryEval(p.s, POPUP_STATE)) as { capture: string } | undefined)?.capture === "enabled");
++      await p.s.evaluate(`${button("Capture this page")}.click()`);
++      tl.mark(`${p.label}: "Capture this page" pressed`);
++    };
++
++    const first = await openPopup("popup 1 (first tab)", PAGES[0]);
++    if (sc.driver === "raw-attached") {
++      const w = (await targets()).find(isOurWorker);
++      if (!w) throw new Error("the worker is not running, so nothing can be attached to it");
++      await cdp.send("Target.attachToTarget", { targetId: w.targetId, flatten: false });
++      tl.mark("the experiment attached one idle DevTools session to the extension's worker");
++    }
++    await press(first);
++    if (sc.closeFirstAfterPressMs !== undefined) {
++      await sleep(sc.closeFirstAfterPressMs);
++      if (proxy.captures.length > 0) throw new Error("the capture had already been sent when the popup was to be closed; this scenario wants it closed before");
++      await closePopup(first);
++    }
++    await waitFor("the capture to reach the stand-in app", 120_000, async () => (proxy.captures[0]?.receivedAt ?? 0) > 0);
++    tl.t0 = proxy.captures[0]!.receivedAt;
++    if (sc.unwatched) {
++      await look(first);
++      await first.s.detach();
++      first.letGo = true;
++      tl.mark("the experiment let go of the popup: it stays open, and no DevTools session is attached to any page or worker of the extension until the watch has ended");
++    }
++
++    // 4. The watch.
++    const todo: Array<{ atMs: number; done: boolean; run(): Promise<void> }> = [];
++    if (sc.popup === "closed") todo.push({ atMs: sc.firstCloseAtMs ?? 3_000, done: false, run: () => closePopup(first) });
++    if (sc.stopWorkerAtMs !== undefined) {
++      todo.push({
++        atMs: sc.stopWorkerAtMs,
++        done: false,
++        run: async () => {
++          const w = (await targets()).find(isOurWorker);
++          if (!w) return tl.mark("the worker was not running when the experiment went to stop it");
++          const r = await cdp.send("Target.closeTarget", { targetId: w.targetId }).then(
++            (x) => JSON.stringify(x),
++            (e: unknown) => `refused: ${e instanceof Error ? e.message : String(e)}`,
++          );
++          tl.mark(`THE EXPERIMENT ITSELF stopped the extension's worker through DevTools (Target.closeTarget answered ${r})`);
++        },
++      });
++    }
++    let otherTabs = 0;
++    /** How many captures must have reached the stand-in app before another tab may come to the front (a capture stops if its tab leaves the front while its screenshot is taken). */
++    let mustArrive = 1;
++    let lastPressAt = Date.now();
++    for (const x of sc.extras ?? []) {
++      todo.push({
++        atMs: x.atMs,
++        done: false,
++        run: async () => {
++          for (const p of popups) await closePopup(p);
++          let mine: OpenPopup;
++          if (x.where === "same-tab") {
++            mine = await openPopup(`popup ${popups.length + 1} (first tab, opened again)`, PAGES[0]);
++            await look(mine);
++            await press(mine);
++          } else {
++            const arrived = () => proxy.captures.filter((c) => c.receivedAt > 0).length >= mustArrive;
++            if (sc.moveOnAfterMs === undefined) {
++              await waitFor("the capture before this one to reach the stand-in app", 120_000, async () => arrived());
++            } else {
++              while (!arrived() && Date.now() < lastPressAt + sc.moveOnAfterMs) await sleep(100);
++              if (!arrived()) tl.mark(`the capture pressed before this one had not reached the stand-in app ${sc.moveOnAfterMs / 1000} s after it was pressed (${proxy.captures.filter((c) => c.receivedAt > 0).length} had); the next tab is opened all the same`);
++            }
++            const n = ++otherTabs;
++            const url = sc.samePageInOtherTabs ? `${PAGES[1]}?tab=${n + 1}` : PAGES[n]!;
++            await openPage(url);
++            tl.mark(`another tab was opened in front: ${url}`);
++            const sent = proxy.captures.length;
++            mine = await openPopup(`popup ${popups.length + 1} (tab ${otherTabs + 1})`, url);
++            if (sc.samePageInOtherTabs) {
++              // With many captures under way the popup itself may have to wait for the app: say what it shows meanwhile.
++              await look(mine);
++              await press(mine, 120_000);
++            } else {
++              await press(mine);
++            }
++            lastPressAt = Date.now();
++            mustArrive = sent + 1;
++          }
++          if (x.closeAfterMs !== undefined) todo.push({ atMs: Date.now() - tl.t0! + x.closeAfterMs, done: false, run: () => closePopup(mine) });
++        },
++      });
++    }
++    let lastWorker = "";
++    const end = tl.t0 + sc.watchMs;
++    while (Date.now() < end) {
++      for (const t of todo) {
++        if (!t.done && Date.now() >= tl.t0 + t.atMs) {
++          t.done = true;
++          await t.run();
++        }
++      }
++      const w = (await targets()).filter(isOurWorker);
++      const state = w.length ? `running (DevTools attached to it: ${w.map((x) => x.attached).join(", ")})` : "NOT RUNNING";
++      if (state !== lastWorker) {
++        lastWorker = state;
++        tl.mark(`target list: the extension's worker is ${state}`);
++      }
++      for (const p of popups) await look(p);
++      await sleep(250);
++    }
++    tl.mark("the watch ended");
++    if (first.letGo && first.open) {
++      if ((await targets()).some((t) => t.targetId === first.targetId)) {
++        first.s = await TargetSession.attach(cdp, first.targetId);
++        first.letGo = false;
++        tl.mark("the experiment looked at the popup again");
++      } else {
++        first.open = false;
++        tl.mark("popup 1 (first tab): GONE (the browser closed it; the experiment did not)");
++      }
++    }
++
++    // 5. What a person finds afterwards.
++    for (const p of popups) await look(p);
++    const openOnFirst = popups.find((p) => p.open);
++    const state = async (label: string, p: OpenPopup) => {
++      const s = (await p.s.evaluate(EXTENSION_STATE, 20_000)) as { tabs: Array<{ id: number; active: boolean; url: string; badge: string }>; sessionKeys: string[]; localKeys: string[]; brands: string[] };
++      tl.mark(`${label}: badges ${JSON.stringify(s.tabs.map((t) => ({ tab: t.url, active: t.active, badge: t.badge })))}; kept in storage.session: ${JSON.stringify(s.sessionKeys)}; in storage.local: ${JSON.stringify(s.localKeys)}; the browser names itself ${JSON.stringify(s.brands)}`);
++      return s;
++    };
++    if (openOnFirst) result.stateWithPopupStillOpen = await state("read in the popup that stayed open", openOnFirst);
++    for (const p of popups) await closePopup(p);
++    // The first tab in front again, and the toolbar button once more: the next opening.
++    {
++      const s = await TargetSession.attach(cdp, firstPage);
++      await s.send("Page.bringToFront");
++      await s.detach();
++    }
++    const next = await openPopup("the NEXT opening of the popup (first tab)", PAGES[0]);
++    await waitFor("the next opening to settle", 30_000, async () => { const c = ((await tryEval(next.s, POPUP_STATE)) as { capture: string } | undefined)?.capture; return c !== undefined && c !== "absent"; });
++    await sleep(1_500);
++    await look(next);
++    result.stateAtNextOpening = await state("read at the next opening", next);
++    if (sc.reloadAtEnd) {
++      await closePopup(next);
++      const s = await TargetSession.attach(cdp, firstPage);
++      await s.send("Page.enable");
++      await s.send("Security.setIgnoreCertificateErrors", { ignore: true });
++      await s.send("Page.reload");
++      await sleep(500);
++      await waitFor("the reload", 30_000, async () => (await tryEval(s, "document.readyState + ' ' + location.href")) === `complete ${PAGES[0]}`);
++      await s.detach();
++      tl.mark("the first tab was reloaded");
++      const again = await openPopup("the opening after the reload (first tab)", PAGES[0]);
++      await waitFor("the popup after the reload", 30_000, async () => { const c = ((await tryEval(again.s, POPUP_STATE)) as { capture: string } | undefined)?.capture; return c !== undefined && c !== "absent"; });
++      await look(again);
++      result.stateAfterReload = await state("read after the reload", again);
++    }
++    tl.mark(`the stand-in app finished ${stub.captures.length} save(s) in all; requests refused by the stub: ${JSON.stringify(stub.refusals)}`);
++  } finally {
++    // The record first, then the tidying.
++    const t0 = tl.t0;
++    const rel = (at: number | undefined) => (at === undefined || t0 === undefined ? null : Math.round(at - t0) / 1000);
++    result.captures = proxy.captures.map((c) => ({ n: c.n, bytes: c.bytes, holdMs: c.holdMs, arrived: rel(c.startedAt), bodyArrived: rel(c.receivedAt), browserClosedConnection: rel(c.clientClosedAt), saved: rel(c.savedAt), answered: rel(c.answeredAt), delivered: c.delivered ?? null }));
++    result.requestsAfterTheFirstCapture = t0 === undefined ? [] : proxy.requests.filter((r) => r.at >= t0).map((r) => ({ t: rel(r.at), method: r.method, path: r.path }));
++    result.timeline = [...tl.marks].sort((a, b) => a.at - b.at).map((m) => ({ t: rel(m.at), at: new Date(m.at).toISOString(), what: m.what }));
++    result.savesAtTheStandInApp = stub.captures.length;
++    if (raw) result.browserStderrTail = raw.stderr.join("").slice(-3000);
++    mkdirSync(join(OUT, "results"), { recursive: true });
++    writeFileSync(join(OUT, "results", `${sc.code}.json`), JSON.stringify(result, null, 2));
++    console.log(`\n===== TIMELINE ${sc.code} — ${sc.title}`);
++    console.log(`===== seconds counted from the moment the first capture's whole body had arrived at the stand-in app`);
++    for (const m of [...tl.marks].sort((a, b) => a.at - b.at)) console.log(`  ${tl.stamp(m.at).padStart(9)}  ${m.what}`);
++    console.log(`===== requests seen by the stand-in app from then on: ${JSON.stringify(result.requestsAfterTheFirstCapture)}`);
++    console.log(`===== captures: ${JSON.stringify(result.captures)}`);
++    console.log(`===== END ${sc.code}\n`);
++    await raw?.close().catch(() => undefined);
++    await ctx?.close().catch(() => undefined);
++    await proxy.close().catch(() => undefined);
++    await stub.close().catch(() => undefined);
++    await fixtures.close().catch(() => undefined);
++    rmSync(profile, { recursive: true, force: true });
++  }
++}
++
++// ---- the scenarios ----
++
++const S = 1000;
++const fixed = (seconds: number) => () => seconds * S;
++const perCapture = (...seconds: number[]) => () => (n: number) => (seconds[n - 1] ?? seconds.at(-1)!) * S;
++const scenarios: Scenario[] = [
++  // Step 1: the build as it is, the answer held; the popup left open.
++  ...[15, 35, 45, 100].map((n): Scenario => ({ code: `P-${n}-open`, title: `the build as it is; the answer held ${n} s; the popup left open`, variant: "plain", driver: "raw", hold: fixed(n), popup: "open", watchMs: (n + 12) * S })),
++  // … and with the popup closed meanwhile (3 s after the capture reached the app).
++  ...[15, 35, 45, 100].map((n): Scenario => ({ code: `P-${n}-closed`, title: `the build as it is; the answer held ${n} s; the popup closed 3 s after the capture was sent`, variant: "plain", driver: "raw", hold: fixed(n), popup: "closed", watchMs: (n + 12) * S, reloadAtEnd: n === 45 })),
++  // Is it the open popup's waiting message that keeps the worker, or the experiment's own DevTools session on the popup?
++  { code: "P-45-open-unwatched", title: "the build as it is; the answer held 45 s; the popup left open and NOT watched by the experiment during the wait", variant: "plain", driver: "raw", hold: fixed(45), popup: "open", unwatched: true, watchMs: 57 * S },
++  // From when do the 30 seconds count: from the capture being sent, or from the popup's closing?
++  { code: "P-70-closed-at-20", title: "the build as it is; the answer held 70 s; the popup closed 20 s after the capture was sent", variant: "plain", driver: "raw", hold: fixed(70), popup: "closed", firstCloseAtMs: 20 * S, watchMs: 82 * S },
++  // Step 2: the same with Find's keep-alive around the POST.
++  ...[15, 35, 45, 100].map((n): Scenario => ({ code: `K-${n}-closed`, title: `with a keep-alive like Find's; the answer held ${n} s; the popup closed 3 s after the capture was sent`, variant: "keepalive", driver: "raw", hold: fixed(n), popup: "closed", watchMs: (n + 12) * S })),
++  ...[45, 100].map((n): Scenario => ({ code: `K-${n}-open`, title: `with a keep-alive like Find's; the answer held ${n} s; the popup left open`, variant: "keepalive", driver: "raw", hold: fixed(n), popup: "open", watchMs: (n + 12) * S })),
++  // Step 3: a second capture during the wait.
++  { code: "S-same-early", title: "the build as it is; the answer held 60 s; the popup closed after 3 s, opened again on the same tab 10 s in and Capture pressed again; that popup left open", variant: "plain", driver: "raw", hold: fixed(60), popup: "closed", watchMs: 72 * S, extras: [{ atMs: 10 * S, where: "same-tab" }] },
++  { code: "S-same-late", title: "the build as it is; the first answer held 70 s (a second one 15 s); the popup closed after 3 s, opened again on the same tab 45 s in and Capture pressed again; that popup left open", variant: "plain", driver: "raw", hold: perCapture(70, 15), popup: "closed", watchMs: 82 * S, extras: [{ atMs: 45 * S, where: "same-tab" }] },
++  { code: "S-other-tab", title: "the build as it is; the first answer held 45 s; another tab captured 10 s in (its answer held 15 s), each popup closed", variant: "plain", driver: "raw", hold: perCapture(45, 15), popup: "open", watchMs: 60 * S, extras: [{ atMs: 10 * S, where: "other-tab", closeAfterMs: 3 * S }] },
++  { code: "S-other-tab-late", title: "the build as it is; the first answer held 70 s; another tab captured 10 s in (its answer held 55 s), each popup closed", variant: "plain", driver: "raw", hold: perCapture(70, 55), popup: "open", watchMs: 82 * S, extras: [{ atMs: 10 * S, where: "other-tab", closeAfterMs: 3 * S }] },
++  // The first answer comes after 25 s, the second tab's (sent a few seconds later) 40 s after it was sent: does the first answer's arrival keep the worker for the second?
++  { code: "S-staggered", title: "the build as it is; the first answer held 25 s; a second tab captured at once (its answer held 40 s), each popup closed", variant: "plain", driver: "raw", hold: perCapture(25, 40), popup: "open", watchMs: 62 * S, extras: [{ atMs: 1 * S, where: "other-tab", closeAfterMs: 3 * S }] },
++  // The app's cleaner as a queue: two pages at a time, 20 s each; three tabs captured one after another.
++  { code: "S-queue-3", title: "the build as it is; the stand-in cleans two pages at a time, 20 s each; three tabs captured one after another, each popup closed", variant: "plain", driver: "raw", hold: () => queueOf(2, 20 * S), popup: "open", watchMs: 62 * S, extras: [{ atMs: 1 * S, where: "other-tab", closeAfterMs: 3 * S }, { atMs: 2 * S, where: "other-tab", closeAfterMs: 3 * S }] },
++  // Ten pages sent together, the last of them answered after about 100 s: do the answers that arrive in between keep the worker?
++  { code: "S-queue-10", title: "the build as it is; the stand-in cleans two pages at a time, 20 s each; ten tabs captured one after another, each popup closed", variant: "plain", driver: "raw", hold: () => queueOf(2, 20 * S), popup: "open", watchMs: 124 * S, samePageInOtherTabs: true, moveOnAfterMs: 4 * S, extras: Array.from({ length: 9 }, (_, i): Extra => ({ atMs: (i + 1) * S, where: "other-tab", closeAfterMs: 3 * S })) },
++  // The popup closed before the capture is even sent: from when do the 30 seconds count then?
++  { code: "P-45-closed-before-sending", title: "the build as it is; the answer held 45 s; the popup closed half a second after Capture was pressed, before the capture was sent", variant: "plain", driver: "raw", hold: fixed(45), popup: "open", closeFirstAfterPressMs: 500, watchMs: 57 * S },
++  { code: "KS-same-late", title: "with a keep-alive like Find's; the first answer held 70 s; the popup closed after 3 s, opened again on the same tab 45 s in and Capture pressed again; that popup left open", variant: "keepalive", driver: "raw", hold: perCapture(70, 15), popup: "closed", watchMs: 82 * S, extras: [{ atMs: 45 * S, where: "same-tab" }] },
++  { code: "KS-other-tab-late", title: "with a keep-alive like Find's; the first answer held 70 s; another tab captured 10 s in (its answer held 55 s), each popup closed", variant: "keepalive", driver: "raw", hold: perCapture(70, 55), popup: "open", watchMs: 82 * S, extras: [{ atMs: 10 * S, where: "other-tab", closeAfterMs: 3 * S }] },
++  // What an open popup shows when its worker ends under it (here the experiment ends it; the browser did not within 100 s).
++  { code: "F-stopped-under-popup", title: "the build as it is; the answer held 30 s; the popup left open; 5 s in, THE EXPERIMENT stops the worker through DevTools", variant: "plain", driver: "raw", hold: fixed(30), popup: "open", stopWorkerAtMs: 5 * S, watchMs: 42 * S },
++  // Beyond the brief's 100 s: is there a limit with the popup open? (Chrome's documentation names five minutes for one event.)
++  { code: "P-330-open", title: "the build as it is; the answer held 330 s; the popup left open", variant: "plain", driver: "raw", hold: fixed(330), popup: "open", watchMs: 342 * S },
++  { code: "K-330-closed", title: "with a keep-alive like Find's; the answer held 330 s; the popup closed 3 s after the capture was sent", variant: "keepalive", driver: "raw", hold: fixed(330), popup: "closed", watchMs: 342 * S },
++  // Controls: what DevTools attached to the worker does to the wait that stopped the worker in P-45-closed.
++  { code: "C-playwright-45-closed", title: "CONTROL — the build as it is, the browser as the end-to-end tests start it (Playwright attached to the worker); the answer held 45 s; the popup closed 3 s after the capture was sent", variant: "plain", driver: "playwright", hold: fixed(45), popup: "closed", watchMs: 57 * S },
++  { code: "C-attached-45-closed", title: "CONTROL — the build as it is, started by the experiment, with one DevTools session attached to the worker; the answer held 45 s; the popup closed 3 s after the capture was sent", variant: "plain", driver: "raw-attached", hold: fixed(45), popup: "closed", watchMs: 57 * S },
++];
++
++for (const sc of scenarios) {
++  test(`${sc.code}: ${sc.title}`, async ({}, testInfo) => {
++    test.skip(ONLY.length > 0 && !ONLY.includes(sc.code), "not asked for in AO_EXPERIMENT_ONLY");
++    test.setTimeout(sc.watchMs + 240_000);
++    await runScenario(sc, testInfo.workerIndex);
++  });
++}

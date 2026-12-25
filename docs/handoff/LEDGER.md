@@ -6233,3 +6233,23 @@ Next ruling R1164. Next list number FR-986.
 4. FR-967, FR-977, FR-978, FR-979, FR-983, FR-987 and FR-988 go to the owner in one batch, with recommendations. Nothing of them is built before an answer.
 
 Next ruling R1165. Next list number FR-989.
+
+## R1165 — Work resumed after the helpers' limit; FR-985 finished; FR-904's cause found; FR-980 designed again (25 December 2026 UTC)
+
+**Stop and resume.** About 02:21 UTC the helpers' model reached its usage limit and six helpers stopped. Nothing was lost. The owner changed the model and wrote "Continue". That lifts the usage stop. It answers none of the decisions that wait.
+
+**FR-985 is finished** at `5bcc7f48` on `wip/fr985-cleaner-time`: two reviews and two second looks. The last one found no fault in the change, only two older gaps in the tests of the ten-minute refusal. Both are closed, and the four faults that slipped through before are now caught. 306 focused tests and the typecheck passed. Pushed. GitHub [#631](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51710101152) is running. Not joined yet.
+
+**FR-904: the cause is found, and it is a fault in the product.** With the tests held to three processors, 2 of 40 runs failed with the trace on and 1 of 40 with it off. The trace named the same path both times, and a third time in a variant of the test. The browser had not stopped. A guard asks `/bin/ps` every second how much memory the capture browser uses, and allows 900 ms for the answer. The first capture after the app starts also loads the PDF page counter, which held the service's thread for 0.9 to 1.3 seconds. If a reading is under way then, it comes back late and empty, and the guard takes that for a crash. The person sees "The app's browser stopped unexpectedly while opening the page…". Later captures are not exposed to this hold. Whether #628 and the case of 14 December took the same path cannot be shown any more; the timing fits. A repair touches a protective check, so it goes to the owner with a plan. The plan is being written.
+
+**FR-980: not accepted as built** (`d6a75212`). Both reviewers found that a browser the start itself ended, because its pipe had closed, is now called "killed" more often than before. That answer blames macOS and the browser's signature. **Ruling:** the start first waits, up to the same 100 ms, for the browser's own exit, and cleans up after that. Only an exit by kill before the clean-up counts as "killed". Being built, then two fresh reviews.
+
+**FR-986: confirmed in the test browser,** in two independent rounds. The browser stops the extension's worker 30 seconds after its last activity, and waiting for the app does not count. With the popup closed, any later answer is lost: the app saves the page, the badge stays at "…", and a second press saves the page twice. The popup closes by itself when another tab comes to the front. With the popup open nothing was lost, up to 330 seconds. The likely real case today is "Also download media", which is ticked by default. The keep-alive that Find uses cured it. `briefs/plans-r1163/FR-986.md`, experiment in `FR-986-experiment.patch.txt`.
+
+**FR-987: plan written and checked,** `briefs/plans-r1163/FR-987.md`. A running cleaning ends at the lock, as a waiting one does. About twelve lines, on top of FR-985.
+
+**Rulings.**
+1. The repair of FR-904 and the keep-alive of FR-986 join the seven items of R1164 for the owner. Nine in all. None is built before an answer.
+2. FR-982, FR-981's evidence step, FR-904's trace and FR-984 go on as ruled in R1164.
+
+Next ruling R1166. Next list number FR-989.
