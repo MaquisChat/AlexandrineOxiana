@@ -16,6 +16,14 @@
  * asked while a change of another project is running (so the key is not yet wiped, and a reader that looks the key up
  * lazily gets nothing). After every lock the kept copies (the Find queue's, the watched folders' register's) must be
  * empty. Rows for reading sealed backups: a restore, a listing with the manifest rebuilt, and `backupFilesNow`.
+ *
+ * FR-912: the whole file takes 10 to 15 minutes and ends green. It is long, not hung (a reading that hangs is reported
+ * with its row, READ_MS), so a tool that stops a run after ten minutes stops it too early. To run one row, give `-t` a
+ * part of its name:
+ *   pnpm exec vitest run packages/library/src/repo/lock-mid-read.test.ts -t exportProjectOpenFormats
+ * The longest row is restoreBackup, with 3.5 to 5 of those minutes. The backup rows depend on their order, so the file
+ * is not split: listBackups takes its lock points from the backups that backupProject before it leaves behind (45
+ * points; run alone, with the one backup `build` makes, only 4). `-t export/backup.ts` runs the four backup rows together.
  */
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
