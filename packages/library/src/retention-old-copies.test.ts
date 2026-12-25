@@ -1164,9 +1164,13 @@ describe("FR-1152: after a split, the place given is the moved project's own fol
     const say = (projectId: string, path: string) => writeFile(s.d.certificatePath, JSON.stringify({ ...cert, projectId, assets: [{ ...cert.assets[0], path }] }));
     // Even with a damaged list that says the move took such a folder.
     await editList((r) => r.movedFolders.push("Projects/..", "Projects/.", "Projects/", "Projects/../.."));
-    for (const path of ["Projects/../Projects/x", "Projects/./x/y", "Projects//x", "../Projects/x"]) {
-      await say("no-such-project", path);
-      expect(await placesFor(s.repo, s.goes.id), path).toEqual([undefined]);
+    // Connected, and unplugged (then the list and the certificate are all there is).
+    for (const oldRoot of [join(kit.tmp, "Volumes", "Off", "Lib"), s.old]) {
+      await editList((r) => void (r.oldRoot = oldRoot));
+      for (const path of ["Projects/../Projects/x", "Projects/./x/y", "Projects//x", "../Projects/x"]) {
+        await say("no-such-project", path);
+        expect(await placesFor(s.repo, s.goes.id), path).toEqual([undefined]);
+      }
     }
     await say(s.stays.id, s.c.path);
     expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
@@ -1194,7 +1198,8 @@ describe("FR-1152: after a split, the place given is the moved project's own fol
     await symlink(kit.lib.root, link);
     let answer: () => void = () => {};
     for (const oldRoot of [link, kit.lib.root]) {
-      await editList((r) => void (r.oldRoot = oldRoot));
+      // By its own path, not even for a move that has finished.
+      await editList((r) => void Object.assign(r, { oldRoot, complete: oldRoot === kit.lib.root }));
       expect(await placesFor(kit.repo, p.id), oldRoot).toEqual([undefined]);
       oldCopyLookSeams.hangRead = () => new Promise<void>((done) => (answer = done));
       try {
