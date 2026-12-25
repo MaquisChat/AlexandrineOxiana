@@ -454,7 +454,7 @@ export async function exportBibliography(
     consumer.output(content, true);
 
     const details = { style: styleId, format, exported: items.length, withheld: prep.withheld };
-    const { path, finished } = await saveBibliography(repo, projectId, details, async (clock, tz, started) => {
+    const { path, finished } = await saveBibliography(repo, projectId, details, async (clock, tz, started, stillWritable) => {
       await checkDestination();
       await fsp.mkdir(dir, { recursive: true });
       return publishIn(dir, async (sameFolder) => {
@@ -477,6 +477,7 @@ export async function exportBibliography(
         const file = join(dir, name);
         const write = async (path: string, failure?: unknown) => {
           await recheck(failure);
+          stillWritable(); // FR-979, A5: a library lost during those looks gets no file
           await writeFileAtomic(path, content, { mode: 0o600 });
           return path;
         };

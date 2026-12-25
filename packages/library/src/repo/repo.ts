@@ -989,7 +989,8 @@ export function newSaveId(): string {
  * lock or went offline meanwhile) gets no further entry. Before "started" that refuses the export as read-only: no entry
  * and no file. Before the second entry it counts as a failure of that entry, as below: what was published stays and
  * `finished` is false. It is asked once more as soon as "started" is written: a library lost by then refuses the export as
- * read-only, with "started" alone and no file. A close is no reason for any of these: an admitted turn finishes (R247 d).
+ * read-only, with "started" alone and no file. `publish` asks the same once more with `stillWritable`, directly before it
+ * writes a file, because its last looks at the destination can wait too. A close is no reason for any of these: an admitted turn finishes (R247 d).
  * This narrows the gap and does not close it. Only the library's mode is asked, so a lock that is lost and not yet noticed
  * is not seen, and the mode can still change between a question and the append or the write that follows it.
  *
@@ -1006,7 +1007,7 @@ export async function publishRecorded<T>(
   projectId: string,
   action: "export.bibliography" | "export.refman" | "export.project",
   details: Record<string, string | number | boolean>,
-  publish: (clock: () => Date, tz: string, started: () => Promise<void>) => Promise<T>,
+  publish: (clock: () => Date, tz: string, started: () => Promise<void>, stillWritable: () => void) => Promise<T>,
   saveId = newSaveId(),
 ): Promise<{ result: T; finished: true } | { result: T; finished: false; error: unknown }> {
   const core = cores.get(repo)!;
@@ -1032,7 +1033,7 @@ export async function publishRecorded<T>(
       await record(`${action}-started`);
       // FR-979, owner's decision A5: a library lost by now gets no file. "Started" stays, which is true.
       core.assertWritable();
-    });
+    }, () => core.assertWritable());
     try {
       await record(action);
       return { result, finished: true };
@@ -1052,7 +1053,7 @@ export async function saveBibliography(
   repo: Repo,
   projectId: string,
   details: { style: string; format: CitationFormat; exported: number; withheld: number },
-  publish: (clock: () => Date, tz: string, started: () => Promise<void>) => Promise<string>,
+  publish: (clock: () => Date, tz: string, started: () => Promise<void>, stillWritable: () => void) => Promise<string>,
 ): Promise<{ path: string; finished: boolean }> {
   const { result, finished } = await publishRecorded(repo, projectId, "export.bibliography", details, publish);
   return { path: result, finished };

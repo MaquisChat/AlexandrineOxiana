@@ -594,10 +594,11 @@ export async function writeRefmanExport(
 ): Promise<RefmanExportResult> {
   await checkDestination(repo, outputPath);
   const r = await buildExport(repo, projectId, sourceIds, format, opts);
-  const saved = await publishRecorded(repo, projectId, "export.refman", auditDetails(format, r, opts), async (_clock, _tz, started) => {
+  const saved = await publishRecorded(repo, projectId, "export.refman", auditDetails(format, r, opts), async (_clock, _tz, started, stillWritable) => {
     await checkDestination(repo, outputPath); // again: it may have changed since the reading, or while this waited its turn
     await started();
     await checkDestination(repo, outputPath);
+    stillWritable(); // FR-979, A5: a library lost during that look gets no file
     await writeFileAtomic(outputPath, r.text, { mode: 0o600 });
   });
   return saved.finished ? r : { ...r, notes: [...r.notes, REFMAN_UNFINISHED_NOTE] };
