@@ -13,8 +13,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { HttpClient, IndexHandle, KeyRing, LookupCancelledError, createBulkImport, createIndexSink, deviceDeps, openLibrary, openRepo, readZoteroSyncHistory, writeZoteroSyncSettings } from "@ao/library";
+import { ZOTERO_SYNC_REASON_TEXT } from "@ao/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MockAgent, getGlobalDispatcher, setGlobalDispatcher, type Dispatcher } from "../../../packages/library/node_modules/undici/index.js";
+import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
 import { setSecret } from "../../../packages/library/src/secrets.js";
 import { useMemorySecrets } from "../../../packages/library/src/secrets-testing.js";
 import { FakeZotero } from "../../../packages/library/tests/zotero/fake-zotero.js";
@@ -294,10 +295,77 @@ describe("ao import", () => {
   });
 });
 
+/**
+ * FR-978: takes the first request `pred` picks and never answers it: a server that took the request and went quiet.
+ * Only the caller's stop ends it, at once, as undici ends a request already written to a socket (and as its own mock
+ * ends one). `release` ends it with an ordinary network error, so that a failing test can still finish.
+ */
+class Quiet extends Dispatcher {
+  private pred: ((origin: string, path: string) => boolean) | undefined;
+  private arrived!: () => void;
+  private cutWith!: (reason: unknown) => void;
+  private letGo: (() => void) | undefined;
+  /** Settles once the picked request is with the server, unanswered. */
+  atGate!: Promise<void>;
+  /** Settles with the stop's reason when the caller cuts the held request. */
+  cut!: Promise<unknown>;
+  constructor(private readonly inner: Dispatcher) {
+    super();
+  }
+  arm(pred: (origin: string, path: string) => boolean): void {
+    this.pred = pred;
+    this.atGate = new Promise<void>((r) => (this.arrived = r));
+    this.cut = new Promise<unknown>((r) => (this.cutWith = r));
+  }
+  release(): void {
+    this.letGo?.();
+  }
+  override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler): boolean {
+    if (!this.pred || !this.pred(String(opts.origin), String(opts.path))) return this.inner.dispatch(opts, handler);
+    this.pred = undefined; // the first one only
+    let over = false;
+    const controller = {
+      paused: false,
+      rawHeaders: null,
+      rawTrailers: null,
+      pause() {},
+      resume() {},
+      abort: (reason: unknown) => {
+        if (over) return;
+        over = true;
+        this.cutWith(reason);
+        handler.onResponseError?.(controller as never, reason as Error);
+      },
+    };
+    this.letGo = () => {
+      if (over) return;
+      over = true;
+      handler.onResponseError?.(controller as never, new Error("the held request was let go"));
+    };
+    handler.onRequestStart?.(controller as never, null);
+    this.arrived();
+    return true;
+  }
+  override close(): Promise<void> {
+    return this.inner.close();
+  }
+  override destroy(): Promise<void> {
+    return this.inner.destroy();
+  }
+}
+
+const ZOTERO_API = "https://api.zotero.org";
+const STORAGE = "https://zoterofilestorage.s3.amazonaws.com";
+/** A page of the library's listing, the file host, and the question what the key may read. */
+const isListing = (origin: string, path: string) => origin.startsWith(ZOTERO_API) && /^\/users\/42\/items(\/top)?\?/u.test(path) && path.includes("format=json");
+const isStorage = (origin: string) => origin.startsWith(STORAGE);
+const isKeyCheck = (origin: string, path: string) => origin.startsWith(ZOTERO_API) && path.startsWith("/keys/");
+
 describe("ao zotero sync", () => {
   let z: FakeZotero;
   let secrets: { restore(): void };
   let libraryId: string;
+  let projectId: string;
   beforeEach(async () => {
     z = new FakeZotero({ key: "Zk3yRecognisableAbCdEf12" });
     // A PDF of its own, without a title in Zotero: the title it holds is looked up.
@@ -306,7 +374,7 @@ describe("ao zotero sync", () => {
     await setSecret("zotero-api-key", z.key);
     setGlobalDispatcher(z.agent);
     const s = await openSession({ write: true });
-    const projectId = s.repo.listProjects()[0]!.id;
+    projectId = s.repo.listProjects()[0]!.id;
     await writeZoteroSyncSettings(join(tmp, "config"), s.lib.id, { automatic: false, everyMinutes: 60, links: [{ ref: "user:42", projectId, fullDone: false, options: { structure: "collections", duplicates: "merge" } }] });
     libraryId = s.lib.id;
     await s.close();
@@ -316,6 +384,49 @@ describe("ao zotero sync", () => {
     await z.agent.close();
   });
   const lastRun = async () => (await readZoteroSyncHistory(join(tmp, "config"), libraryId))[0];
+  /** The project's import batches and the number of its sources, as they are on disk once the command has ended. */
+  const onDisk = async () => {
+    const s = await openSession({ write: true });
+    try {
+      const batches = await createBulkImport({ repo: s.repo, http: s.needHttp(), index: s.index! }).listBatches(projectId);
+      return { batches: batches.map((b) => ({ batchId: b.batchId, state: b.state })), sources: s.repo.listSourceIds(projectId).length };
+    } finally {
+      await s.close();
+    }
+  };
+  /** `ao zotero sync`, with the first request `pred` picks taken by a Zotero that never answers it (FR-978). */
+  const syncHeldAt = (pred: (origin: string, path: string) => boolean): { quiet: Quiet; command: Promise<Result> } => {
+    const quiet = new Quiet(z.agent);
+    quiet.arm(pred);
+    setGlobalDispatcher(quiet);
+    return { quiet, command: ao("zotero", "sync") };
+  };
+  /**
+   * FR-978: Ctrl+C while the held request to Zotero is in the air. The close does not wait for Zotero: the request is
+   * cut by the stop, the lock is released, the run is recorded as stopped by the person in the usual words, nothing more
+   * is asked of Zotero, and the project holds the run's one batch, cancelled, and no source. Returns that batch.
+   */
+  const stopsAtOnce = async (quiet: Quiet, command: Promise<Result>): Promise<string> => {
+    const served = z.requests.length;
+    expect(await within(ctrlC())).toBeUndefined();
+    expect(((await within(quiet.cut, 1000)) as Error).name).toBe("AbortError"); // cut by the stop, not answered
+    expect(existsSync(lockFile)).toBe(false);
+    expect((await command).stdout).toContain(ZOTERO_SYNC_REASON_TEXT["stopped-by-you"]);
+    expect(z.requests.length).toBe(served);
+    const stopped = await lastRun();
+    expect(stopped).toMatchObject({ outcome: "stopped", reason: "stopped-by-you" });
+    const batchId = stopped?.batchId;
+    expect(batchId).toBeTypeOf("string");
+    expect(await onDisk()).toEqual({ batches: [{ batchId, state: "cancelled" }], sources: 0 });
+    return batchId!;
+  };
+  /** FR-978: the next sync continues that batch and finishes it; the item is in the project, once. */
+  const nextSyncFinishes = async (batchId: string): Promise<void> => {
+    const again = await ao("zotero", "sync");
+    expect(again.code, again.stderr + again.stdout).toBe(0);
+    expect(await lastRun()).toMatchObject({ outcome: "finished", batchId });
+    expect(await onDisk()).toEqual({ batches: [{ batchId, state: "finished" }], sources: 1 });
+  };
 
   it("Ctrl+C keeps the lock until the cache write in progress has ended; the run is recorded as stopped", async () => {
     answers(z.agent, 1);
@@ -352,6 +463,53 @@ describe("ao zotero sync", () => {
     expect((await cached()).length).toBeGreaterThan(0);
     expect(existsSync(lockFile)).toBe(false);
     expect(await lastRun()).toMatchObject({ outcome: "finished" });
+  });
+
+  it("FR-978: Ctrl+C cuts a Zotero page request in the air; the run is recorded as stopped and the next sync continues its batch", async () => {
+    answers(z.agent, 1);
+    const { quiet, command } = syncHeldAt(isListing);
+    try {
+      await quiet.atGate; // the batch has started; the first page of its listing is with Zotero, unanswered
+      const batchId = await stopsAtOnce(quiet, command);
+      await nextSyncFinishes(batchId);
+    } finally {
+      quiet.release();
+      await command.catch(() => undefined);
+    }
+  });
+
+  it("FR-978: Ctrl+C cuts a file download in the air; nothing of the item is kept and the next sync brings it in once", async () => {
+    answers(z.agent, 1);
+    const { quiet, command } = syncHeldAt(isStorage);
+    try {
+      await quiet.atGate; // the listing is read; the item's file is asked of Zotero's storage, unanswered
+      // The batch's work folder, where the file would land: there now, gone once the batch is cancelled.
+      const work = (await readdir(join(root, ".tmp"))).filter((n) => n.startsWith("batch-"));
+      expect(work).toHaveLength(1);
+      const batchId = await stopsAtOnce(quiet, command);
+      expect(work).toEqual([`batch-${batchId}`]);
+      expect(existsSync(join(root, ".tmp", `batch-${batchId}`))).toBe(false);
+      await nextSyncFinishes(batchId);
+    } finally {
+      quiet.release();
+      await command.catch(() => undefined);
+    }
+  });
+
+  it("FR-978: Ctrl+C before the batch exists ends at the key check, as before", async () => {
+    const { quiet, command } = syncHeldAt(isKeyCheck);
+    try {
+      await quiet.atGate; // the run has started and asks what the key may read; there is no batch yet
+      expect(await within(ctrlC())).toBeUndefined();
+      await command;
+      const stopped = await lastRun();
+      expect(stopped).toMatchObject({ outcome: "stopped", reason: "stopped-by-you" });
+      expect(stopped).not.toHaveProperty("batchId");
+      expect(await onDisk()).toEqual({ batches: [], sources: 0 });
+    } finally {
+      quiet.release();
+      await command.catch(() => undefined);
+    }
   });
 });
 
