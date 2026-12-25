@@ -370,12 +370,13 @@ export async function getPendingOldCopy(deps: CfgDeps, id: string): Promise<Pend
  * Every old copy this computer lists for the library `libraryId`, finished or not, its offer expired
  * or not, deleted with remains or not (a destruction under the retention rule must know them all,
  * R379), and whether the list is `damaged` (unparsable, or a record without a usable place: which
- * library it was cannot be told, so the list is not the whole truth, R409 a, b). Throws
+ * library it was cannot be told, so the list is not the whole truth, R409 a, b). `all`: the whole
+ * list, other libraries' records too, in the order the moves were recorded. Throws
  * OldCopiesUnreadableError when the list cannot be read.
  */
-export async function oldCopiesOfLibrary(deps: CfgDeps, libraryId: string): Promise<{ records: PendingOldCopy[]; damaged: boolean }> {
-  const { records, damaged } = await readList(deps);
-  return { records: records.filter((r) => r.libraryId === libraryId), damaged };
+export async function oldCopiesOfLibrary(deps: CfgDeps, libraryId: string): Promise<{ records: PendingOldCopy[]; all: PendingOldCopy[]; damaged: boolean }> {
+  const { records: all, damaged } = await readList(deps);
+  return { records: all.filter((r) => r.libraryId === libraryId), all, damaged };
 }
 
 /**

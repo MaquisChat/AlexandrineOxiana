@@ -6,7 +6,7 @@
  * built as the pending backups' mechanism is (R147).
  */
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AuditEvent, Project, SourceFile } from "@ao/core";
@@ -17,7 +17,7 @@ import { backupProject, restoreBackup } from "./export/backup.js";
 import { addSource, makeKit, makeProject, PASS, scratchFile, type Kit } from "./export/test-kit.js";
 import { openLibrary, type Library } from "./library.js";
 import type { LocationEnv } from "./location.js";
-import { deleteOldCopy, executeMove } from "./move.js";
+import { deleteOldCopy, executeMove, moveSeams } from "./move.js";
 import { addPendingOldCopy, listPendingOldCopies, markPendingComplete, markPendingDeleted, type PendingOldCopy } from "./old-copies.js";
 import { projectWarnings, type Repo } from "./repo/index.js";
 import { openTestRepo } from "./repo/testing.js";
@@ -595,6 +595,8 @@ describe("R409 (e): the minor points", () => {
     const r = await destroyRaw(kit.repo, p.id, [asset.id], "tester");
     expect(r.original.oldCopies).toMatchObject({ status: "pending" });
     expect(await projectWarnings(kit.repo, p.id)).toContain(WARNING);
+    // FR-1152: the library that is open is not the folder to delete.
+    expect((await oldCopiesBehindWarning(kit.repo, p.id)).oldCopies.map((c) => c.place)).toEqual([undefined]);
     // Its destination unreachable (its disk unplugged): still named, and the pass records nothing.
     await rm(destination, { recursive: true, force: true });
     await editList((x) => {
@@ -857,4 +859,470 @@ describe("R429: old copies of a moved library and a destruction's certificate (r
     expect(rec.amendments[0]!.content).toMatchObject({ oldCopies: { found: [{ movedAt: MOVED_AT }], outstanding: [{ movedAt: MOVED_AT }], status: "pending" } });
     expect(await oldCopiesAwaitingDeletion(repo, p.id)).toEqual([{ certificateFile: expect.any(String), oldCopies: [{ movedAt: MOVED_AT }] }]);
   });
+});
+
+describe("FR-1152: after a split, the place given is the moved project's own folder, never the library that stayed", () => {
+  const listFile = () => join(kit.lib.appConfigDir, "pending-old-copies.json");
+  const editList = async (fn: (r: PendingOldCopy) => void): Promise<void> => {
+    const list = JSON.parse(await readFile(listFile(), "utf8")) as { records: PendingOldCopy[] };
+    list.records.forEach(fn);
+    await writeFile(listFile(), JSON.stringify(list));
+  };
+  const at = (root: string, rel: string) => join(root, ...rel.split("/"));
+  const placesFor = async (repo: Repo, id: string) => (await oldCopiesBehindWarning(repo, id)).oldCopies.map((c) => c.place);
+  const split = (lib: Library, repo: Repo, to: string, stay: Project[]) => executeMove(lib, to, { deps: deps(), env: env(), sourceRepo: repo, excludeProjectIds: stay.map((x) => x.id) });
+
+  /** A library with "Goes" and "Goes too" split out of it (to N) and "Stays" left in it; `encrypted`: "Goes" is. */
+  async function afterSplit(encrypted = false, backup = false) {
+    const goes = await makeProject(kit, GOV, encrypted, "Goes");
+    const too = await makeProject(kit, GOV, false, "Goes too");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    const [a, b, c] = [(await rawSource(goes)).assets[0]!, (await rawSource(too)).assets[0]!, (await rawSource(stays)).assets[0]!];
+    if (backup) await backupProject(kit.repo, goes.id);
+    const old = kit.lib.root;
+    const N = join(kit.tmp, "N");
+    await split(kit.lib, kit.repo, N, [stays]);
+    const repo = await openAt(N);
+    if (encrypted && !repo.isUnlocked(goes.id)) await repo.unlockProject(goes.id, PASS);
+    kit.clock.now = DUE;
+    return { goes, too, stays, a, b, c, old, N, repo };
+  }
+  /** The same, the raw data of "Goes" destroyed at the new place; `backup`: one of "Goes", made before the split, is in the old place still. */
+  async function destroyedAfterSplit(backup = false) {
+    const s = await afterSplit(false, backup);
+    const d = await destroyRaw(s.repo, s.goes.id, [s.a.id], "tester");
+    expect(await placesFor(s.repo, s.goes.id)).toHaveLength(1);
+    return { ...s, d };
+  }
+
+  it("two moved projects: each is given its own folder in the old place; the library that stayed is in use there", async () => {
+    const s = await afterSplit();
+    await destroyRaw(s.repo, s.goes.id, [s.a.id], "tester");
+    await destroyRaw(s.repo, s.too.id, [s.b.id], "tester");
+    expect(existsSync(at(s.old, s.c.path))).toBe(true);
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+    expect(await placesFor(s.repo, s.too.id)).toEqual([at(s.old, s.too.folder)]);
+    // Followed: the warning ends, and the library that stayed is whole.
+    await rm((await placesFor(s.repo, s.goes.id))[0]!, { recursive: true });
+    await resumeDestruction(s.repo, s.goes.id);
+    expect(await projectWarnings(s.repo, s.goes.id)).not.toContain(WARNING);
+    expect((await openAt(s.old)).listProjects().map((p) => p.id)).toEqual([s.stays.id]);
+    expect(existsSync(at(s.old, s.c.path))).toBe(true);
+  });
+
+  it("a folder that has another name than the project had is found by the project's id", async () => {
+    const s = await destroyedAfterSplit();
+    await rename(at(s.old, s.goes.folder), join(s.old, "Projects", "Another name"));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([join(s.old, "Projects", "Another name")]);
+  });
+
+  it("an encrypted project, unlocked and locked", async () => {
+    const s = await afterSplit(true);
+    await destroyRaw(s.repo, s.goes.id, [s.a.id], "tester");
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+    s.repo.lockProject(s.goes.id);
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+    // Locked, and the old place unplugged: by the project's own folder name.
+    const off = join(kit.tmp, "Volumes", "Off", "Lib");
+    await editList((r) => void (r.oldRoot = off));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([at(off, s.goes.folder)]);
+  });
+
+  it("a copy restored from a backup: its certificate names the project the move took; locked, that cannot be read, and no place is given", async () => {
+    const goes = await makeProject(kit, GOV, true, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    const a = (await rawSource(goes)).assets[0]!;
+    const old = kit.lib.root;
+    await split(kit.lib, kit.repo, join(kit.tmp, "N"), [stays]);
+    const repo = await openAt(join(kit.tmp, "N"));
+    if (!repo.isUnlocked(goes.id)) await repo.unlockProject(goes.id, PASS);
+    kit.clock.now = DUE;
+    await destroyRaw(repo, goes.id, [a.id], "tester");
+    const copy = await restoreBackup(repo, (await backupProject(repo, goes.id)).path);
+    if (!repo.isUnlocked(copy.projectId)) await repo.unlockProject(copy.projectId, PASS);
+    expect(await placesFor(repo, copy.projectId)).toEqual([at(old, goes.folder)]);
+    repo.lockProject(copy.projectId);
+    expect(await placesFor(repo, copy.projectId)).toEqual([undefined]);
+  });
+
+  it("a project made in the new library after the split is never given the moved project's folder, unlocked or locked", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    await rawSource(goes);
+    await split(kit.lib, kit.repo, join(kit.tmp, "N"), [stays]);
+    const repo = await openAt(join(kit.tmp, "N"));
+    const there: Kit = { ...kit, repo, lib: opened.at(-1)! };
+    const fresh = await makeProject(there, GOV, true, "Fresh");
+    const path = await scratchFile(kit, "fresh.mp3", "FRESH bytes");
+    const sf = await addSource(there, fresh, { type: "interview", title: "Interview", identifiable: true, files: [{ path, role: "original", handling: "copy" }] });
+    kit.clock.now = DUE;
+    // The old place cannot be looked at when its raw data is destroyed, so its certificate names the old copy.
+    oldCopyLookSeams.hang = async () => "cannot-tell";
+    try {
+      await destroyRaw(repo, fresh.id, [sf.assets[0]!.id], "tester");
+    } finally {
+      delete oldCopyLookSeams.hang;
+    }
+    expect(await placesFor(repo, fresh.id)).toEqual([undefined]);
+    repo.lockProject(fresh.id);
+    expect(await placesFor(repo, fresh.id)).toEqual([undefined]);
+    // Nor while the old place is unplugged and the moved project's folder had the same name.
+    await editList((r) => void Object.assign(r, { oldRoot: join(kit.tmp, "Volumes", "Off", "Lib"), movedFolders: [fresh.folder] }));
+    expect(await placesFor(repo, fresh.id)).toEqual([undefined]);
+  });
+
+  it("a copy restored from a backup, whose certificate carries the first project's id", async () => {
+    const s = await destroyedAfterSplit();
+    const copy = await restoreBackup(s.repo, (await backupProject(s.repo, s.goes.id)).path);
+    expect(copy.projectId).not.toBe(s.goes.id);
+    expect(await placesFor(s.repo, copy.projectId)).toEqual([at(s.old, s.goes.folder)]);
+  });
+
+  it("split off twice: the project's folder in each old place", async () => {
+    const s = await afterSplit();
+    const M = join(kit.tmp, "M");
+    await split(opened.at(-1)!, s.repo, M, [s.too]);
+    const repo = await openAt(M);
+    await destroyRaw(repo, s.goes.id, [s.a.id], "tester");
+    expect((await placesFor(repo, s.goes.id)).sort()).toEqual([at(s.old, s.goes.folder), at(s.N, s.goes.folder)].sort());
+  });
+
+  it("the old place unplugged: the folder's name is taken from the destroyed files' paths; one the move did not take is not given", async () => {
+    const s = await destroyedAfterSplit();
+    const off = join(kit.tmp, "Volumes", "Off", "Lib");
+    await editList((r) => void (r.oldRoot = off));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([at(off, s.goes.folder)]);
+    // The move took no folder of that name: it may be another project's there now.
+    await editList((r) => void (r.movedFolders = [s.too.folder]));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+  });
+
+  it("the old place unplugged, and this computer's list shows that the folder came into use again: nothing there is given", async () => {
+    const s = await destroyedAfterSplit();
+    const off = join(kit.tmp, "Volumes", "Off", "Lib");
+    const [r] = (JSON.parse(await readFile(listFile(), "utf8")) as { records: PendingOldCopy[] }).records as [PendingOldCopy];
+    const first = { ...r, oldRoot: off };
+    const later = (x: object) => writeFile(listFile(), JSON.stringify({ formatVersion: 1, records: [first, { ...first, id: "later", libraryId: "another-library", split: false, oldRoot: join(kit.tmp, "Q"), newRoot: join(kit.tmp, "R"), ...x }] }));
+    const given = at(off, s.goes.folder);
+    await later({});
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([given]);
+    // Another library was moved into the folder, also when its path is written another way; or the library there was split once more.
+    for (const x of [{ newRoot: off }, { newRoot: join(kit.tmp, "volumes", "OFF", "lib") }, { oldRoot: off, split: true }]) {
+      await later(x);
+      expect(await placesFor(s.repo, s.goes.id), JSON.stringify(x)).toEqual([undefined]);
+    }
+    // A record that names no new place shows nothing, and breaks nothing.
+    await later({ newRoot: 5 });
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([given]);
+  });
+
+  it("an old place that never answers holds the answer up two seconds at most, and the next one not at all", async () => {
+    const s = await destroyedAfterSplit();
+    let answer: () => void = () => {};
+    let reads = 0;
+    oldCopyLookSeams.hangRead = () => {
+      reads++;
+      return new Promise<void>((done) => (answer = done));
+    };
+    try {
+      let t = Date.now();
+      expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+      expect(Date.now() - t).toBeLessThan(OLD_PLACE_LOOK_MS + 1500);
+      t = Date.now();
+      expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+      expect(Date.now() - t).toBeLessThan(OLD_PLACE_LOOK_MS - 500);
+      expect(reads).toBe(1);
+    } finally {
+      delete oldCopyLookSeams.hangRead;
+      answer();
+    }
+  }, 20_000);
+
+  it("two old places that never answer hold it up once, not one after the other", async () => {
+    const s = await afterSplit();
+    const M = join(kit.tmp, "M");
+    await split(opened.at(-1)!, s.repo, M, [s.too]);
+    const repo = await openAt(M);
+    await destroyRaw(repo, s.goes.id, [s.a.id], "tester");
+    const answers: Array<() => void> = [];
+    oldCopyLookSeams.hangRead = () => new Promise<void>((done) => void answers.push(done));
+    try {
+      const t = Date.now();
+      expect((await placesFor(repo, s.goes.id)).sort()).toEqual([at(s.old, s.goes.folder), at(s.N, s.goes.folder)].sort());
+      expect(Date.now() - t).toBeLessThan(2 * OLD_PLACE_LOOK_MS - 300);
+      expect(answers).toHaveLength(2);
+    } finally {
+      delete oldCopyLookSeams.hangRead;
+      for (const done of answers) done();
+    }
+  }, 20_000);
+
+  it("an old place that never answers does not keep another one from being read", async () => {
+    const s = await afterSplit();
+    const M = join(kit.tmp, "M");
+    await split(opened.at(-1)!, s.repo, M, [s.too]);
+    const repo = await openAt(M);
+    await destroyRaw(repo, s.goes.id, [s.a.id], "tester");
+    // Renamed there, so that only a reading of the place finds it.
+    await rename(at(s.N, s.goes.folder), join(s.N, "Projects", "Another name"));
+    let answer: () => void = () => {};
+    oldCopyLookSeams.hangRead = (root) => (root === s.old ? new Promise<void>((done) => (answer = done)) : Promise.resolve());
+    try {
+      for (const time of ["first", "second"]) expect((await placesFor(repo, s.goes.id)).sort(), time).toEqual([at(s.old, s.goes.folder), join(s.N, "Projects", "Another name")].sort());
+    } finally {
+      delete oldCopyLookSeams.hangRead;
+      answer();
+    }
+  }, 20_000);
+
+  it("while a look at the old place that was given up on still runs, no reading is started there", async () => {
+    const s = await afterSplit();
+    let reads = 0;
+    let answer: (l: OldPlaceLook) => void = () => {};
+    oldCopyLookSeams.hang = () => new Promise<OldPlaceLook>((done) => (answer = done));
+    oldCopyLookSeams.hangRead = async () => void reads++;
+    try {
+      await destroyRaw(s.repo, s.goes.id, [s.a.id], "tester");
+      expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+      expect(reads).toBe(0);
+      answer("holds");
+      await new Promise((done) => setTimeout(done, 20));
+      expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+      expect(reads).toBe(1);
+    } finally {
+      delete oldCopyLookSeams.hang;
+      delete oldCopyLookSeams.hangRead;
+      answer("holds");
+    }
+  }, 20_000);
+
+  it("a folder that is a symbolic link, or is reached through one, is not given", async () => {
+    const s = await destroyedAfterSplit();
+    const projects = join(s.old, "Projects");
+    const elsewhere = join(kit.tmp, "Elsewhere");
+    await rename(projects, elsewhere);
+    await symlink(elsewhere, projects);
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+    await rm(projects);
+    await rename(elsewhere, projects);
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+    // The project's own folder is the link, to the very copy the move left (its mark and its id are in it).
+    await rename(at(s.old, s.goes.folder), elsewhere);
+    await symlink(elsewhere, at(s.old, s.goes.folder));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+  });
+
+  it("another project's folder under the old name is not given", async () => {
+    const s = await destroyedAfterSplit();
+    await rm(at(s.old, s.goes.folder), { recursive: true });
+    await rename(at(s.old, s.stays.folder), at(s.old, s.goes.folder));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+    // Its project.json damaged: whose it is cannot be read, but it carries no mark of a move, so it is not named.
+    await writeFile(join(at(s.old, s.goes.folder), "project.json"), "{ damaged");
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+    // Nor is the other moved project's.
+    await rm(at(s.old, s.goes.folder), { recursive: true });
+    await rename(at(s.old, s.too.folder), at(s.old, s.goes.folder));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+  });
+
+  it("the project's id cannot be read there: the marked folder is found by the name in the destroyed files' paths", async () => {
+    const s = await destroyedAfterSplit();
+    await rm(join(at(s.old, s.goes.folder), "project.json"));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+  });
+
+  it("a marked folder whose id cannot be read and that the move did not take is not given, even when the certificate names it", async () => {
+    const s = await destroyedAfterSplit();
+    await rename(at(s.old, s.goes.folder), join(s.old, "Projects", "Not taken"));
+    await rm(join(s.old, "Projects", "Not taken", "project.json"));
+    const cert = JSON.parse(await readFile(s.d.certificatePath, "utf8")) as { assets: object[] };
+    await writeFile(s.d.certificatePath, JSON.stringify({ ...cert, assets: [{ ...cert.assets[0], path: "Projects/Not taken/x" }] }));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+  });
+
+  it("a whole move's folder is given only while its mark names this library", async () => {
+    const { p, asset, repo } = await movedLibrary();
+    kit.clock.now = DUE;
+    await destroyRaw(repo, p.id, [asset.id], "tester");
+    expect(await placesFor(repo, p.id)).toEqual([kit.lib.root]);
+    const mark = join(kit.lib.root, "MOVED.json");
+    await writeFile(mark, JSON.stringify({ ...(JSON.parse(await readFile(mark, "utf8")) as object), libraryId: "another-library" }));
+    expect(await placesFor(repo, p.id)).toEqual([undefined]);
+  });
+
+  it("deleted by hand while a backup in the old place still holds the data: the folder that is gone is not named again", async () => {
+    const s = await destroyedAfterSplit(true);
+    const [place] = await placesFor(s.repo, s.goes.id);
+    expect(place).toBe(at(s.old, s.goes.folder));
+    await rm(place!, { recursive: true });
+    await resumeDestruction(s.repo, s.goes.id);
+    expect(await projectWarnings(s.repo, s.goes.id)).toContain(WARNING);
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+  });
+
+  it("the project in use again in the library that stayed, under the same id, is not given", async () => {
+    const s = await destroyedAfterSplit(true);
+    await rm(at(s.old, s.goes.folder), { recursive: true });
+    for (const folder of ["Projects/Goes back", s.goes.folder]) {
+      await cp(at(s.N, s.goes.folder), at(s.old, folder), { recursive: true });
+      const x = await openAt(s.old);
+      expect(x.listProjects().map((p) => p.folder)).toContain(folder);
+      expect(await placesFor(s.repo, s.goes.id), folder).toEqual([undefined]);
+      await opened.pop()!.close();
+      await rm(at(s.old, folder), { recursive: true });
+    }
+  });
+
+  it("an older whole move out of the same folder, cut before the old copy was marked: the library that stayed is not given for it", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    const a = (await rawSource(goes)).assets[0]!;
+    const old = kit.lib.root;
+    const X = join(kit.tmp, "X");
+    moveSeams.crashAfter = "switching-journal";
+    try {
+      await expect(executeMove(kit.lib, X, { deps: deps(), env: env(), sourceRepo: kit.repo })).rejects.toThrow();
+    } finally {
+      moveSeams.crashAfter = undefined;
+    }
+    await rm(X, { recursive: true });
+    await kit.lib.close();
+    const again = await openAt(old);
+    await split(opened.at(-1)!, again, join(kit.tmp, "C"), [stays]);
+    const repo = await openAt(join(kit.tmp, "C"));
+    kit.clock.now = DUE;
+    await destroyRaw(repo, goes.id, [a.id], "tester");
+    const places = await placesFor(repo, goes.id);
+    expect(places).toHaveLength(2);
+    expect(places.filter((x) => x !== undefined)).toEqual([at(old, goes.folder)]);
+  });
+
+  it("moved away and back, then split: the old copy of a whole move is given, the folder that is a library again is not", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    const a = (await rawSource(goes)).assets[0]!;
+    const old = kit.lib.root;
+    const [P, C] = [join(kit.tmp, "P"), join(kit.tmp, "C")];
+    await executeMove(kit.lib, P, { deps: deps(), env: env(), sourceRepo: kit.repo });
+    const there = await openAt(P);
+    await rm(old, { recursive: true });
+    await executeMove(opened.at(-1)!, old, { deps: deps(), env: env(), sourceRepo: there });
+    const back = await openAt(old);
+    await split(opened.at(-1)!, back, C, [stays]);
+    const repo = await openAt(C);
+    kit.clock.now = DUE;
+    await destroyRaw(repo, goes.id, [a.id], "tester");
+    const places = await placesFor(repo, goes.id);
+    expect(places).toHaveLength(3);
+    expect(places.filter((x) => x !== undefined).sort()).toEqual([at(old, goes.folder), P].sort());
+
+    // The same while no place answers: this computer's list shows that the folder came into use again. Each place is asked once.
+    const given = async () => (await placesFor(repo, goes.id)).filter((x) => x !== undefined).sort();
+    const answers: Array<() => void> = [];
+    oldCopyLookSeams.hangRead = () => new Promise<void>((done) => void answers.push(done));
+    try {
+      const t = Date.now();
+      expect(await given()).toEqual([at(old, goes.folder), P].sort());
+      expect(Date.now() - t).toBeLessThan(2 * OLD_PLACE_LOOK_MS - 300);
+      expect(answers).toHaveLength(2);
+    } finally {
+      delete oldCopyLookSeams.hangRead;
+      for (const done of answers) done();
+    }
+    // And while its drive is not connected, whichever later record shows it.
+    const off = join(kit.tmp, "Volumes", "Off", "Lib");
+    await editList((r) => void Object.assign(r, { oldRoot: r.oldRoot === old ? off : r.oldRoot, newRoot: r.newRoot === old ? off : r.newRoot }));
+    const [away, home, splitOff] = (JSON.parse(await readFile(listFile(), "utf8")) as { records: PendingOldCopy[] }).records as [PendingOldCopy, PendingOldCopy, PendingOldCopy];
+    const records = (...list: PendingOldCopy[]) => writeFile(listFile(), JSON.stringify({ formatVersion: 1, records: list }));
+    expect(await given()).toEqual([at(off, goes.folder), P].sort());
+    await records(away, home);
+    expect(await given()).toEqual([P]);
+    // The library that stayed, which has its own id, moved on from there.
+    await records(away, { ...splitOff, id: "later", libraryId: "the-library-that-stayed", split: false });
+    expect(await given()).toEqual([]);
+    // Only an earlier record names it, or none: the old folder, as before.
+    await records({ ...home, id: "earlier" }, away);
+    expect(await given()).toEqual([off]);
+    await records(away);
+    expect(await given()).toEqual([off]);
+  }, 20_000);
+
+  it("two destructions that name different old copies: each copy's folder is told from the certificates that name it", async () => {
+    const p = await makeProject(kit, GOV, false, "Goes");
+    const [a, b] = [(await rawSource(p, "RAW one")).assets[0]!, (await rawSource(p, "RAW two")).assets[0]!];
+    const [one, two] = [join(kit.tmp, "One"), join(kit.tmp, "Two")];
+    for (const [root, x, moveId] of [[one, a, "m1"], [two, b, "m2"]] as const) {
+      await mkdir(join(at(root, x.path), ".."), { recursive: true });
+      await writeFile(at(root, x.path), "RAW");
+      await addPendingOldCopy(deps(), { oldRoot: root, newRoot: kit.lib.root, libraryId: kit.lib.id, split: true, movedFolders: [p.folder, "Projects/Other"], movedProjectIds: [p.id], moveId }, { files: {}, dirs: [] });
+    }
+    kit.clock.now = DUE;
+    const say = async (file: string, path: string) => {
+      const cert = JSON.parse(await readFile(file, "utf8")) as { assets: object[] };
+      await writeFile(file, JSON.stringify({ ...cert, assets: [{ ...cert.assets[0], path }] }));
+    };
+    const first = await destroyRaw(kit.repo, p.id, [a.id], "tester");
+    const second = await destroyRaw(kit.repo, p.id, [b.id], "tester");
+    expect((await oldCopiesAwaitingDeletion(kit.repo, p.id)).map((d) => d.oldCopies.length)).toEqual([1, 1]);
+    await say(first.certificatePath, "Projects/Not taken/x");
+    await say(second.certificatePath, "Projects/Other/x");
+    await rm(one, { recursive: true });
+    await rm(two, { recursive: true });
+    expect(await placesFor(kit.repo, p.id)).toEqual([undefined, join(two, "Projects", "Other")]);
+  });
+
+  it("a certificate that names a path out of the library, or a project that stayed, leads to neither", async () => {
+    const s = await destroyedAfterSplit();
+    const cert = JSON.parse(await readFile(s.d.certificatePath, "utf8")) as { projectId: string; assets: Array<{ path: string }> };
+    const say = (projectId: string, path: string) => writeFile(s.d.certificatePath, JSON.stringify({ ...cert, projectId, assets: [{ ...cert.assets[0], path }] }));
+    // Even with a damaged list that says the move took such a folder.
+    await editList((r) => r.movedFolders.push("Projects/..", "Projects/.", "Projects/", "Projects/../.."));
+    // Connected, and unplugged (then the list and the certificate are all there is).
+    for (const oldRoot of [join(kit.tmp, "Volumes", "Off", "Lib"), s.old]) {
+      await editList((r) => void (r.oldRoot = oldRoot));
+      for (const path of ["Projects/../Projects/x", "Projects/./x/y", "Projects//x", "../Projects/x"]) {
+        await say("no-such-project", path);
+        expect(await placesFor(s.repo, s.goes.id), path).toEqual([undefined]);
+      }
+    }
+    await say(s.stays.id, s.c.path);
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+    // Even one that carries a move's mark, in a list that says the move took its folder: the move did not take its id.
+    await cp(join(at(s.old, s.goes.folder), "MOVED.json"), join(at(s.old, s.stays.folder), "MOVED.json"));
+    await editList((r) => r.movedFolders.push(s.stays.folder));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+    // A restored copy in which data was destroyed again has an id the move never knew: by the folder's name.
+    await say("the-restored-copy", s.a.path);
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+  });
+
+  it("a split that has not finished: the project in the library that is open is not given as its own old copy", async () => {
+    const p = await makeProject(kit, GOV, false, "Goes");
+    const asset = (await rawSource(p)).assets[0]!;
+    const newRoot = join(kit.tmp, "Copy");
+    await mkdir(join(at(newRoot, asset.path), ".."), { recursive: true });
+    await writeFile(at(newRoot, asset.path), "RAW interview audio bytes");
+    await addPendingOldCopy(deps(), { oldRoot: kit.lib.root, newRoot, libraryId: kit.lib.id, split: true, movedFolders: [p.folder], movedProjectIds: [p.id], moveId: "m1" }, { files: {}, dirs: [] });
+    kit.clock.now = DUE;
+    await destroyRaw(kit.repo, p.id, [asset.id], "tester");
+    expect(await placesFor(kit.repo, p.id)).toEqual([undefined]);
+    // The same library reached through a link: nor then, and not while the place gives no answer.
+    const link = join(kit.tmp, "Link");
+    await symlink(kit.lib.root, link);
+    let answer: () => void = () => {};
+    for (const oldRoot of [link, kit.lib.root]) {
+      // By its own path, not even for a move that has finished.
+      await editList((r) => void Object.assign(r, { oldRoot, complete: oldRoot === kit.lib.root }));
+      expect(await placesFor(kit.repo, p.id), oldRoot).toEqual([undefined]);
+      oldCopyLookSeams.hangRead = () => new Promise<void>((done) => (answer = done));
+      try {
+        expect(await placesFor(kit.repo, p.id), oldRoot).toEqual([undefined]);
+      } finally {
+        delete oldCopyLookSeams.hangRead;
+        answer();
+        await new Promise((done) => setTimeout(done, 50));
+      }
+    }
+  }, 20_000);
 });

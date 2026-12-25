@@ -62,17 +62,18 @@ export interface DestructionOldCopiesState {
 /**
  * Every sentence that applies (R409 d, R429 f), in this order: the list could not be checked; else
  * (only when it could) this computer has no record of an old copy; and, for the old copies whose
- * place is known, what to do with the folders named below: delete them on the Move library screen
- * when the app can still delete every one, else by hand. With no copy known at all (and the list
+ * place is known or which the app can still delete (FR-1152: also with no place to name), what to do:
+ * delete them on the Move library screen when the app can still delete every one, else the folders
+ * named below by hand. With no copy known at all (and the list
  * checked), the by-hand sentence.
  */
 export function oldCopiesPendingText(s: Pick<DestructionOldCopiesState, "oldCopies" | "unchecked">): string {
   const out: string[] = [];
   if (s.unchecked) out.push(OLD_COPIES_UNCHECKED_TEXT);
-  const unknown = s.oldCopies.filter((c) => c.place === undefined);
+  const unknown = s.oldCopies.filter((c) => c.place === undefined && !c.canDelete);
   // A list that could not be read does not say "no record": its own sentence covers those copies.
   if (!s.unchecked && unknown.length) out.push(oldCopiesNoRecordText(unknown.flatMap((c) => (c.movedOn ? [c.movedOn] : []))));
-  const known = s.oldCopies.filter((c) => c.place !== undefined);
+  const known = s.oldCopies.filter((c) => c.place !== undefined || c.canDelete);
   if (known.length) out.push(known.every((c) => c.canDelete) ? OLD_COPIES_DELETE_IN_APP_TEXT : OLD_COPIES_DELETE_BY_HAND_TEXT);
   return out.length ? out.join(" ") : OLD_COPIES_DELETE_BY_HAND_TEXT;
 }
