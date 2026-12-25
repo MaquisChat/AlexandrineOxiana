@@ -113,6 +113,18 @@ async function projectWith(encrypted = false, sources = 1): Promise<{ p: Project
   return { p, last };
 }
 
+/** Adds a text made from the source's original, as text recognition does. */
+async function addText(p: Project, of: SourceFile, lang: string): Promise<void> {
+  await kit.repo.addDerivedAsset(p.id, of.source.id, {
+    fromPath: await scratchFile(kit, `${lang}.txt`, `the text in ${lang}`),
+    kind: "ocr-text",
+    tool: "test",
+    ext: "txt",
+    lang,
+    derivation: { parents: [of.assets[0]!.id], operation: "ocr", provider: "test", ranAt: "local", params: {}, at: kit.clock.now.toISOString(), triggeredBy: "tester" },
+  });
+}
+
 /** Another library takes the kit's place, in a temporary folder behind a link, as on a Mac: its path is not where it really is. */
 async function libraryBehindLink(): Promise<void> {
   outer = kit;
@@ -437,6 +449,19 @@ describe("FR-984: a project export whose folder is gone between two sources stop
     expect(await foldersIn(dest)).toEqual([]);
   });
 
+  it("its folder moved away between a source's original and the text made from it", async () => {
+    const { p, last } = await projectWith(true);
+    await addText(p, last, "en");
+    let copies = 0;
+    onCopy(async (copy) => {
+      await copy();
+      if (++copies === 1) await rename(join(dest, await workingName()), moved);
+    });
+    await expect(run(p)).rejects.toMatchObject(GONE);
+    expect(await foldersIn(dest)).toEqual([]);
+    expect(copies).toBe(1);
+  });
+
   it("its folder given the finished name by hand: only that folder stays", async () => {
     const { p } = await projectWith(true, 2);
     let finished = "";
@@ -462,16 +487,7 @@ describe("FR-984: a project export whose folder is gone between two sources stop
 describe("FR-984: a project export makes its folders one by one", () => {
   it("one that is there already is used, for a source's second derived text, and each is closed to others", async () => {
     const { p, last } = await projectWith();
-    for (const lang of ["en", "sw"]) {
-      await kit.repo.addDerivedAsset(p.id, last.source.id, {
-        fromPath: await scratchFile(kit, `${lang}.txt`, `the text in ${lang}`),
-        kind: "ocr-text",
-        tool: "test",
-        ext: "txt",
-        lang,
-        derivation: { parents: [last.assets[0]!.id], operation: "ocr", provider: "test", ranAt: "local", params: {}, at: kit.clock.now.toISOString(), triggeredBy: "tester" },
-      });
-    }
+    for (const lang of ["en", "sw"]) await addText(p, last, lang);
     const { path } = await run(p);
     const texts = (await walk(path)).filter((n) => n.includes("/files/derived/"));
     expect((await Promise.all(texts.map((n) => readFile(join(path, n), "utf8")))).sort()).toEqual(["the text in en", "the text in sw"]);
