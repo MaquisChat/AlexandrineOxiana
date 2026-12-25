@@ -3156,7 +3156,8 @@ export class ServiceState {
     const oldCopies: DestructionOldCopy[] = behind.oldCopies.map((c) => ({
       ...(c.movedOn ? { movedOn: c.movedOn } : {}),
       ...(c.place ? { place: c.place } : {}),
-      canDelete: !!c.place && c.offerOpen && !!move && resolvePath(move.oldRoot) === c.place,
+      // FR-1152: after a split the place is the project's folder; the app's deletion is of the whole old folder's move.
+      canDelete: c.offerOpen && !!move && resolvePath(move.oldRoot) === (c.root ?? c.place),
     }));
     const unchecked = behind.unchecked;
     return { message: oldCopiesPendingText({ oldCopies, ...(unchecked ? { unchecked: true } : {}) }), destructions: behind.destructions, oldCopies, ...(unchecked ? { unchecked: true as const } : {}) };

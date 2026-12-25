@@ -118,7 +118,7 @@ import {
   type OldCopyRef,
 } from "./destruction-record.js";
 import { defaultLocationEnv, type LocationEnv } from "./location.js";
-import { isExpired, oldCopiesOfLibrary, removePendingOldCopy, type PendingOldCopy } from "./old-copies.js";
+import { isExpired, oldCopiesOfLibrary, removePendingOldCopy, sameFolder, type PendingOldCopy } from "./old-copies.js";
 import {
   backupCrashPoint,
   backupFailureReason,
@@ -1464,9 +1464,10 @@ export const OLD_PLACE_LOOK_MS = 2000;
 /**
  * Test seams (honoured only when NODE_ENV is "test", R47): `hang` replaces every look at an old
  * place, e.g. by one that never answers; `locationEnv` is this computer's location environment (its
- * mounts) in place of the probed one.
+ * mounts) in place of the probed one; `hangRead` is waited for before a split's old place is read for its moved
+ * projects' folders (FR-1152).
  */
-export const oldCopyLookSeams: { hang?: (root: string) => Promise<OldPlaceLook>; locationEnv?: LocationEnv } = {};
+export const oldCopyLookSeams: { hang?: (root: string) => Promise<OldPlaceLook>; locationEnv?: LocationEnv; hangRead?: () => Promise<void> } = {};
 
 /** The places (resolved) whose look is still running in this process, given up on or not (R429 e). */
 const placesBeingLookedAt = new Set<string>();
@@ -1873,6 +1874,101 @@ export async function oldCopiesAwaitingDeletion(repo: Repo, projectId: string): 
     .map((rel) => ({ certificateFile: rel, oldCopies: notes[rel]!.copies.map((c) => ({ movedAt: c.movedAt })), ...(notes[rel]!.unchecked ? { unchecked: true as const } : {}) }));
 }
 
+/** A moved project's folder in the old place of a split: the project's id read there; `other`: a link, or no folder at all. */
+interface MovedFolder {
+  folder: string;
+  id?: string;
+  other?: true;
+}
+
+/** `Projects/<name>`, and nothing that leads elsewhere. */
+const isProjectFolder = (f: unknown): f is string => typeof f === "string" && /^Projects\/[^/\\]+$/u.test(f) && !/\/\.{1,2}$/u.test(f);
+
+/** The `Projects/<name>` folders the move of `r` took, by this computer's list. */
+const takenFolders = (r: PendingOldCopy): string[] => (Array.isArray(r.movedFolders) ? r.movedFolders.filter(isProjectFolder) : []);
+
+/** Reads the moved projects' folders at a split's old place: those the move took, and, when one of its projects is in none of them, any other folder that holds it now (renamed since). */
+async function readMovedFolders(r: PendingOldCopy): Promise<MovedFolder[]> {
+  if (process.env.NODE_ENV === "test") await oldCopyLookSeams.hangRead?.();
+  const root = resolve(r.oldRoot);
+  const taken = takenFolders(r);
+  if ((await fsp.lstat(join(root, "Projects")).catch(() => null))?.isSymbolicLink()) return taken.map((folder) => ({ folder, other: true }));
+  const read = async (folder: string): Promise<MovedFolder> => {
+    const dir = join(root, ...folder.split("/"));
+    const st = await fsp.lstat(dir).catch(() => null);
+    if (st && !st.isDirectory()) return { folder, other: true };
+    const id = ((await readJson(join(dir, "project.json")))?.project as { id?: unknown } | undefined)?.id;
+    return { folder, ...(typeof id === "string" ? { id } : {}) };
+  };
+  const out: MovedFolder[] = [];
+  for (const f of taken) out.push(await read(f));
+  const ids = Array.isArray(r.movedProjectIds) ? r.movedProjectIds : [];
+  if (ids.some((id) => !out.some((x) => x.id === id))) {
+    for (const n of await fsp.readdir(join(root, "Projects")).catch(() => [] as string[])) {
+      if (taken.includes(`Projects/${n}`)) continue;
+      const x = await read(`Projects/${n}`);
+      if (x.id !== undefined && ids.includes(x.id)) out.push(x);
+    }
+  }
+  return out;
+}
+
+/** The splits' old places being read in this process, by record: `late` once a read was given up on. */
+const movedFoldersBeingRead = new Map<string, { run: Promise<MovedFolder[] | undefined>; late: boolean }>();
+
+/**
+ * readMovedFolders, bounded in time as a look is (OLD_PLACE_LOOK_MS): undefined when there is no answer by then, and at
+ * once while an earlier read that was given up on still runs. Kept apart from the looks, so that a reading for the
+ * screen never makes a look answer `cannot-tell`.
+ */
+async function movedFoldersOf(r: PendingOldCopy): Promise<MovedFolder[] | undefined> {
+  let b = movedFoldersBeingRead.get(r.id);
+  if (b?.late) return undefined;
+  if (!b) {
+    const run = readMovedFolders(r)
+      .catch(() => undefined)
+      .finally(() => movedFoldersBeingRead.delete(r.id));
+    b = { run, late: false };
+    movedFoldersBeingRead.set(r.id, b);
+  }
+  const reading = b;
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<undefined>((done) => {
+    timer = setTimeout(() => {
+      reading.late = true;
+      done(undefined);
+    }, OLD_PLACE_LOOK_MS);
+  });
+  return Promise.race([reading.run, limit]).finally(() => clearTimeout(timer));
+}
+
+/** What a destruction's certificate says of where its files were: the project it was made in, and the `Projects/<name>` folders of their paths. */
+interface DestroyedIn {
+  projectId: string;
+  folders: ReadonlySet<string>;
+}
+
+/**
+ * FR-1152: the folder to name for the old copy a split left: the project's own folder in the old place, never the
+ * whole of it, which is the library that stayed and is in use. Found by the project's id there; when that cannot be
+ * read, by the folder name in the destroyed files' own paths. Only a folder of a project the move took, reached
+ * through no link, and never a project of the library that is open (a split that has not finished). Undefined when
+ * there is none.
+ */
+async function splitPlaceOf(repo: Repo, r: PendingOldCopy, destroyed: readonly DestroyedIn[]): Promise<string | undefined> {
+  const ids = Array.isArray(r.movedProjectIds) ? r.movedProjectIds : [];
+  const taken = takenFolders(r);
+  const read = await movedFoldersOf(r);
+  const root = repoLibrary(repo).root;
+  // By real path only when the place answered: one that does not is not this library's own folder, which is open.
+  const isOwn = read ? await sameFolder(r.oldRoot, root) : resolve(r.oldRoot) === resolve(root);
+  const own = isOwn ? repo.listProjects().map((p) => p.folder) : [];
+  const there = (read ?? taken.map((folder): MovedFolder => ({ folder }))).filter((x) => !x.other && !own.includes(x.folder));
+  const byId = there.find((x) => x.id !== undefined && ids.includes(x.id) && destroyed.some((d) => d.projectId === x.id));
+  const found = byId ?? there.find((x) => (x.id === undefined || ids.includes(x.id)) && destroyed.some((d) => d.folders.has(x.folder)));
+  return found && resolve(r.oldRoot, ...found.folder.split("/"));
+}
+
 /**
  * The old copies behind the project's `destruction-old-copies-pending` warning, as the researcher's
  * own screen is told of them (R409 d): each once, by the date of its move (in the project's zone),
@@ -1881,11 +1977,13 @@ export async function oldCopiesAwaitingDeletion(repo: Repo, projectId: string): 
  * deleted, not expired: the service adds whether it still holds the token). `unchecked` when a
  * destruction could not check the list, or the list cannot be read now (no place is given then: a
  * destruction that could not check it does not hide the places the list now knows, R429 f).
+ * For a copy left by a split, `place` is the project's own folder there (splitPlaceOf, FR-1152), and
+ * `root` the whole old folder: only to tell which move it was, never to be shown as something to delete.
  */
 export async function oldCopiesBehindWarning(
   repo: Repo,
   projectId: string,
-): Promise<{ destructions: DestructionOldCopiesPending[]; unchecked: boolean; oldCopies: Array<{ movedOn?: string; place?: string; offerOpen: boolean }> }> {
+): Promise<{ destructions: DestructionOldCopiesPending[]; unchecked: boolean; oldCopies: Array<{ movedOn?: string; place?: string; root?: string; offerOpen: boolean }> }> {
   const destructions = await oldCopiesAwaitingDeletion(repo, projectId);
   const notes = await oldCopiesNotes(repo, projectId);
   const byId = new Map<string, string>();
@@ -1902,13 +2000,31 @@ export async function oldCopiesBehindWarning(
   } catch {
     unchecked = true;
   }
+  const splitPlaces = new Map<string, string | undefined>();
+  for (const r of records) {
+    if (!r.split || !byId.has(r.id)) continue;
+    const destroyed: DestroyedIn[] = [];
+    for (const [rel, n] of Object.entries(notes)) {
+      if (!n.copies.some((c) => c.id === r.id)) continue;
+      // A certificate that cannot be read (the project is locked): the project itself is all that is known.
+      const buf = await readPlain(repo, projectId, rel).catch(() => null);
+      const certificate = Buffer.isBuffer(buf) ? parseObject(buf) : undefined;
+      destroyed.push({
+        projectId: typeof certificate?.projectId === "string" ? certificate.projectId : projectId,
+        folders: new Set(destroyedPaths(certificate).map((p) => p.split("/").slice(0, 2).join("/"))),
+      });
+    }
+    splitPlaces.set(r.id, await splitPlaceOf(repo, r, destroyed));
+  }
   const tz = projectTimeZone(repo, projectId);
   const oldCopies = [...byId].map(([id, movedAt]) => {
     const r = records.find((x) => x.id === id);
     const movedOn = moveDate(movedAt, tz);
+    const place = r?.split ? splitPlaces.get(id) : r && resolve(r.oldRoot);
     return {
       ...(movedOn ? { movedOn } : {}),
-      ...(r ? { place: resolve(r.oldRoot) } : {}),
+      ...(place ? { place } : {}),
+      ...(r?.split ? { root: resolve(r.oldRoot) } : {}),
       offerOpen: !!r && r.complete && !r.deleted && !Number.isNaN(Date.parse(r.createdAt)) && !isExpired(r, cfg),
     };
   });

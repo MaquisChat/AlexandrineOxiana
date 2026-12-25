@@ -2318,7 +2318,23 @@ processing:
       message: "Old copies of this library, left by a move, still hold data that was destroyed here. Delete them on the Move library screen to complete the destruction.",
       oldCopies: [{ movedOn: "2026-12-02", place: oldRoot, canDelete: true }],
     });
+    // FR-1152: the same as a record of a split: the project's own folder in the old place, and the app can still delete it as before.
+    const list = join(deps.appConfigDir, "pending-old-copies.json");
+    const folder = asset.path.split("/").slice(0, 2);
+    await writeFile(list, JSON.stringify({ formatVersion: 1, records: [{ ...record, split: true, movedFolders: [folder.join("/")] }] }));
+    expect(await entry()).toMatchObject({
+      message: "Old copies of this library, left by a move, still hold data that was destroyed here. Delete them on the Move library screen to complete the destruction.",
+      oldCopies: [{ movedOn: "2026-12-02", place: join(oldRoot, ...folder), canDelete: true }],
+    });
+    // Its folder there not known: no place, and what the app can delete is still answered.
+    await writeFile(list, JSON.stringify({ formatVersion: 1, records: [{ ...record, split: true, movedFolders: [] }] }));
+    expect((await entry()).oldCopies).toEqual([{ movedOn: "2026-12-02", canDelete: true }]);
+    await writeFile(list, JSON.stringify({ formatVersion: 1, records: [{ ...record, split: true, movedFolders: [folder.join("/")] }] }));
     svc.state.forgetMove();
+    expect(await entry()).toMatchObject({
+      message: "Old copies of this library, left by a move, still hold data that was destroyed here. Delete the folder named below by hand to complete the destruction; the app will notice when it is gone.",
+      oldCopies: [{ movedOn: "2026-12-02", place: join(oldRoot, ...folder), canDelete: false }],
+    });
     // This computer has no record of it.
     await rm(join(deps.appConfigDir, "pending-old-copies.json"));
     expect(await entry()).toEqual({
