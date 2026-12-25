@@ -1266,6 +1266,8 @@ Reported 16 December 2026 UTC (found in the second look at the FR-917 repair). W
 
 Reported 16 December 2026 UTC (found in the repair of CI #536). `packages/library/src/capture/html-strip.test.ts` (~237) and `packages/library/src/import/refman.test.ts` (~821) bound a ratio of CPU times taken with `process.cpuUsage()`, which counts every thread of the process, garbage collection included, as the annotation cost test did before its repair. They have not failed on GitHub recently. Before changing them to the calling thread's time, check that the work they measure runs on that thread alone. Test only.
 
+**Ruling of the coordinator, 25 December 2026, 20:15 UTC (for the repair that is running):** `refman.test.ts` keeps the new clock. The row whose planted fault does not stay above 8 (Zotero RDF) gets a limit of its own that lies clearly between the two: above every value seen without the fault, below every value seen with it, in at least ten runs of each, some of them while the machine is busy; the numbers go into a comment. If no such gap exists, the file goes back to what it was before this branch and the report says so. Nothing in a commit message or comment claims more than those runs showed.
+
 ### FR-932 — The rules page can offer an unanswered read's "Try again" while it checks which library is open
 
 Reported 16 December 2026 UTC (both reviewers of the FR-919 repair; already so before it). While the route's read of the libraries is out, a newer rules read that gets no answer offers its own "Try again" (FR-756). It is safe: a press makes one rules read, and a refusal joins the read already out. It is listed because R1096 says "Try again" is not offered while that read is out.
@@ -1649,6 +1651,8 @@ Found 25 December 2026 UTC when the list was compared with the code (R1166). The
 ### FR-997 — "Edit details" can write an old value back
 
 Found 25 December 2026 UTC by reading; the coordinator read it again. The form is filled when it opens, but Save compares it with the record that is on the screen at that moment (`packages/ui/src/screens/SourceDetail.tsx`, `startEdit` and `save`). If the record changes under the open form, because the person confirms another title or date in a badge's box or a check ends and the page reads again, Save sends the old text of a field nobody touched. The newer value is overwritten. FR-853 guards the click on the title, not these two ways. Being repaired on `wip/r1166-screens`.
+
+**Ruling of the coordinator, 25 December 2026, 20:15 UTC (for the repair that is running):** a field that the person has touched since the form was opened is sent whenever its text differs from the record as it stands now, also when the person has typed the first text back. A field that was not touched is never sent. So a value typed on purpose is never dropped silently, and an untouched old value is never written back.
 
 ### FR-998 — A Mac's companion file could be taken for a helper's result
 
