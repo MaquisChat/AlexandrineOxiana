@@ -372,8 +372,14 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     setSelection(undefined);
     setOutcomes(undefined);
   }, [staleMore]);
+  /**
+   * FR-884: each time this screen learned that a project is locked, in order (null: every encrypted project at once). A
+   * list of projects asked for before that may still call the project unlocked (`reloadProjects`).
+   */
+  const locksLearned = useRef<Array<string | null>>([]);
   const markLocked = useCallback(
     (id: string) => {
+      locksLearned.current.push(id);
       setPageNotices(before => {
         if (!before?.ids.includes(id)) return before;
         const ids = before.ids.filter(pid => pid !== id);
@@ -393,6 +399,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
    */
   const markGoneLocked = useCallback(() => {
     const selected = projectsRef.current?.find((p) => p.id === projectIdRef.current);
+    locksLearned.current.push(null);
     setUnlockedHere(new Set());
     setProjects((list) => list?.map((p) => (p.encrypted && p.unlocked ? { ...p, unlocked: false } : p)));
     if (selected?.encrypted) forgetDecrypted();
@@ -581,8 +588,17 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   }, [api, current.libraryId, noteUnknownCreates, streamOpenMs, streamQuietMs, feed]);
 
   // ---- projects and their profile badges ----
-  const showProjects = useCallback((list: ProjectSummary[]) => {
-    setProjects(list);
+  /**
+   * `lockedSince` (FR-884): the locks learned since this list was asked for. Whether such a project is locked is not
+   * taken from the list but stays as the screen holds it now: locked, or open again if it was unlocked meanwhile.
+   */
+  const showProjects = useCallback((list: ProjectSummary[], lockedSince: Array<string | null> = []) => {
+    setProjects((now) =>
+      list.map((p) => {
+        const held = lockedSince.includes(p.id) || lockedSince.includes(null) ? now?.find((x) => x.id === p.id) : undefined;
+        return held ? { ...p, encrypted: held.encrypted, unlocked: held.unlocked } : p;
+      }),
+    );
     // The badges are the profiles the service reads from each project's rules (R118).
     setProfiles(Object.fromEntries(list.map((p) => [p.id, knownProfiles(p.profiles)])));
   }, []);
@@ -617,10 +633,11 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   }, []);
   /** Reads the project list again (after the new-project dialog closes, whatever the reason). */
   const reloadProjects = useCallback(async (keep?: ProjectSummary) => {
+    const learned = locksLearned.current.length;
     const { projects: read } = await api.projects.list();
     // The project just created stays listed even if a read made before it was answered says otherwise.
     const list = keep && !read.some((p) => p.id === keep.id) ? [...read, keep] : read;
-    if (mounted.current) showProjects(list);
+    if (mounted.current) showProjects(list, locksLearned.current.slice(learned));
     return list;
   }, [api, showProjects]);
 

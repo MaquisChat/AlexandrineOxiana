@@ -4,8 +4,11 @@
  * at once and the unlock form is shown, and an unlock made while the answer is still out is not undone when it arrives.
  * The stand-in service HOLDS the lock's answer until the test lets it go. After a lock that fails, the screen reads the
  * project list again and shows what the service holds.
+ *
+ * FR-884: a project list asked for before a lock (as the new-project dialog closes) and answered after it still calls
+ * the project unlocked; the screen takes the list, but not that.
  */
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, onTestFinished } from "vitest";
@@ -31,8 +34,13 @@ function serve(o: { failure?: (n: number) => Response | undefined; lockedOnFailu
     release();
     releaseList();
   });
-  const seen = { locks: 0, unlocks: 0, reads: 0, failed: false, listsAfterFailure: 0, unlocked: false };
+  /** `sources`: how many times the list of "Clinic interviews"'s sources was asked for. */
+  const seen = { locks: 0, unlocks: 0, reads: 0, failed: false, listsAfterFailure: 0, unlocked: false, sources: 0 };
   server.use(
+    http.get(url("/projects/p2/sources"), () => {
+      seen.sources++;
+      return undefined;
+    }),
     http.get(url("/jobs"), () => {
       seen.reads++;
       return HttpResponse.json({ workerReady: true, imports: [], proxyFailures: [], ocrFailures: [], transcriptions: [] });
@@ -272,4 +280,196 @@ describe("FR-828 point 4: Lock project while the service's answer is still out",
     await flush();
     expect(screen.queryByText(/Transcribing recordings/), "no line from the earlier read after the answer").toBeNull();
   });
+});
+
+type ListedProject = (typeof PROJECTS.projects)[number];
+
+/** The projects as the service holds them now: "Clinic interviews" unlocked or not (`serve`). */
+const projectsNow = (svc: ReturnType<typeof serve>): ListedProject[] => PROJECTS.projects.map((p) => (p.id === "p2" ? { ...p, unlocked: svc.seen.unlocked } : p));
+
+const listed = (name: RegExp) => within(screen.getByRole("navigation", { name: "Projects" })).queryByRole("button", { name });
+
+/** A project made in another window: only a held list tells of it. */
+const HARBOUR: ListedProject = { id: "p3", name: "Harbour survey", folder: "Harbour survey", encrypted: false, unlocked: true, profiles: [] };
+
+/** The next read of the project list takes the projects as they are when it arrives, and HARBOUR, and is held until `arrive()`. */
+function holdNextList(projects: () => ListedProject[]) {
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  onTestFinished(() => release());
+  const list = {
+    asked: 0,
+    /** Lets the answer go and waits until the screen has taken it: HARBOUR is listed. */
+    async arrive() {
+      expect(listed(/Harbour survey/)).toBeNull();
+      release();
+      await waitFor(() => expect(listed(/Harbour survey/), "the project made in another window is listed").not.toBeNull());
+      await flush();
+    },
+  };
+  server.use(
+    http.get(
+      url("/projects"),
+      async () => {
+        list.asked++;
+        const now = [...projects(), HARBOUR];
+        await held;
+        return HttpResponse.json({ projects: now });
+      },
+      { once: true },
+    ),
+  );
+  return list;
+}
+
+/** "New project" opened and cancelled, so that the screen reads the project list again; that read's answer is held. */
+async function listOut(user: ReturnType<typeof userEvent.setup>, projects: () => ListedProject[]) {
+  const list = holdNextList(projects);
+  await user.click(screen.getByRole("button", { name: "New project" }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(list.asked).toBe(1));
+  return list;
+}
+
+const field = () => screen.queryByLabelText(PASSPHRASE_FIELD) as HTMLInputElement | null;
+
+describe("FR-884: a project list asked for before a lock and answered after it", () => {
+  it("(1) Lock project is pressed while the list is out: the unlock form and the letters typed into it stay, Lock project does not come back, and nothing of the project is asked for", async () => {
+    const svc = serve();
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await unlockClinic(user);
+    const list = await listOut(user, () => projectsNow(svc));
+    await user.click(screen.getByRole("button", { name: "Lock project" }));
+    await user.type(await screen.findByLabelText(PASSPHRASE_FIELD), "half a pass");
+    const asked = svc.seen.sources;
+    await list.arrive();
+    expect(field()?.value, "the unlock form, as the person left it").toBe("half a pass");
+    expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
+    expect(listed(/Clinic interviews/)?.textContent).toMatch(/Locked/);
+    expect(svc.seen.sources, "the locked project's sources are not asked for").toBe(asked);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  for (const open of [true, false]) {
+    it(`(2) locked and unlocked again before the list arrives, which holds the project from while it was ${open ? "open" : "locked"}: the project stays open`, async () => {
+      const svc = serve();
+      const user = userEvent.setup();
+      render(<Library api={testApi()} current={CURRENT_RW as never} />);
+      await user.click(await screen.findByRole("button", { name: /Clinic interviews/ }));
+      await screen.findByLabelText(PASSPHRASE_FIELD);
+      if (open) await unlockClinic(user, false);
+      const list = await listOut(user, () => projectsNow(svc));
+      if (!open) await unlockClinic(user, false);
+      await user.click(screen.getByRole("button", { name: "Lock project" }));
+      await waitFor(() => expect(svc.seen.locks).toBe(1));
+      await unlockClinic(user, false);
+      await list.arrive();
+      expect(field()).toBeNull();
+      expect(screen.getByText("Ethnography at Work")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Lock project" })).toBeTruthy();
+      expect(listed(/Clinic interviews/)?.textContent).not.toMatch(/Locked/);
+    });
+  }
+
+  it("(3) the lock is learned from a refusal while the list is out: the unlock form and the letters typed into it stay", async () => {
+    const svc = serve();
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await unlockClinic(user);
+    const list = await listOut(user, () => projectsNow(svc));
+    // Locked elsewhere (another window): the next read of its sources is refused.
+    let refused = 0;
+    server.use(
+      http.get(url("/projects/p2/sources"), () => {
+        refused++;
+        return serviceError(423, "PROJECT_LOCKED", "This project is locked.");
+      }),
+    );
+    await user.type(screen.getByLabelText("Search sources"), "x");
+    await user.type(await screen.findByLabelText(PASSPHRASE_FIELD), "half a pass");
+    const asked = refused;
+    expect(asked).toBeGreaterThan(0);
+    await list.arrive();
+    expect(field()?.value, "the unlock form, as the person left it").toBe("half a pass");
+    expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
+    expect(refused, "the locked project's sources are not asked for").toBe(asked);
+  });
+
+  it("(3) the lock is learned from the frame that says the projects were locked while the library's folder was gone: the unlock form stays", async () => {
+    const svc = serve();
+    const enc = new TextEncoder();
+    let events!: ReadableStreamDefaultController<Uint8Array>;
+    const send = (type: string, data: unknown) => events.enqueue(enc.encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`));
+    server.use(
+      http.get(url("/events"), () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(c) {
+            events = c;
+            send("library.state", { open: true, ...CURRENT_RW, integrityWarnings: [], projectWarnings: {} });
+          },
+        });
+        return new HttpResponse(stream, { headers: { "content-type": "text/event-stream" } });
+      }),
+    );
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await unlockClinic(user);
+    const list = await listOut(user, () => projectsNow(svc));
+    send("source.wait", { libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } });
+    await user.type(await screen.findByLabelText(PASSPHRASE_FIELD), "half a pass");
+    const asked = svc.seen.sources;
+    await list.arrive();
+    expect(field()?.value, "the unlock form, as the person left it").toBe("half a pass");
+    expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
+    expect(svc.seen.sources, "the locked project's sources are not asked for").toBe(asked);
+  });
+
+  it("(4) the list is not dropped for the lock: a project made meanwhile is listed, and another project's lock that it tells of is shown", async () => {
+    const svc = serve();
+    const tide = { id: "p4", name: "Tide-line interviews", folder: "Tide-line interviews", encrypted: true, unlocked: true, profiles: ["gdpr"] };
+    // Two encrypted projects are open when the screen opens; one of them is then locked in another window.
+    svc.seen.unlocked = true;
+    server.use(http.get(url("/projects"), () => HttpResponse.json({ projects: [...projectsNow(svc), tide] }), { once: true }));
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await user.click(await screen.findByRole("button", { name: /Clinic interviews/ }));
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    expect(listed(/Tide-line interviews/)?.textContent).not.toMatch(/Locked/);
+    const list = await listOut(user, () => [...projectsNow(svc), { ...tide, unlocked: false }]);
+    await user.click(screen.getByRole("button", { name: "Lock project" }));
+    await screen.findByLabelText(PASSPHRASE_FIELD);
+    await list.arrive();
+    expect(listed(/Tide-line interviews/)?.textContent, "locked in the other window").toMatch(/Locked/);
+    expect(field(), "the project locked here stays locked").not.toBeNull();
+    expect(listed(/Clinic interviews/)?.textContent).toMatch(/Locked/);
+  });
+
+  for (const has of [true, false]) {
+    it(`(4) an encrypted project just made and locked at once, before the list read as the dialog closed (${has ? "which holds it, unlocked" : "which does not hold it yet"}) arrives: it stays listed, and locked`, async () => {
+      const svc = serve();
+      const made = { id: "p4", name: "Clinic follow-up", folder: "Clinic follow-up", encrypted: true, unlocked: true, profiles: ["hipaa"] };
+      server.use(http.post(url("/projects"), () => HttpResponse.json({ project: made, recoveryCode: "R7QX-2M9P-KD4T-8HWN-C3VB-Y6FJ" })));
+      const user = userEvent.setup();
+      render(<Library api={testApi()} current={CURRENT_RW as never} />);
+      await screen.findByRole("button", { name: /Clinic interviews/ });
+      await user.click(screen.getByRole("button", { name: "New project" }));
+      const dialog = await screen.findByRole("dialog");
+      await user.type(within(dialog).getByRole("textbox", { name: "Project name" }), made.name);
+      await user.type(within(dialog).getByLabelText("Passphrase"), "correct horse battery");
+      await user.type(within(dialog).getByLabelText("Passphrase again"), "correct horse battery");
+      await user.click(within(dialog).getByRole("button", { name: "Create project" }));
+      const step = await screen.findByRole("dialog", { name: "Save the recovery code" });
+      const list = holdNextList(() => [...projectsNow(svc), ...(has ? [made] : [])]);
+      await user.click(within(step).getByRole("checkbox", { name: "I have saved the recovery code" }));
+      await user.click(within(step).getByRole("button", { name: "Done" }));
+      await waitFor(() => expect(list.asked).toBe(1));
+      await user.click(await screen.findByRole("button", { name: "Lock project" }));
+      await user.type(await screen.findByLabelText(PASSPHRASE_FIELD), "half a pass");
+      await list.arrive();
+      expect(listed(/Clinic follow-up/)?.textContent).toMatch(/Locked/);
+      expect(field()?.value, "the unlock form, as the person left it").toBe("half a pass");
+      expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
+    });
+  }
 });
