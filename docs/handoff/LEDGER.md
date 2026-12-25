@@ -6451,4 +6451,4 @@ Next ruling R1173. Next list number FR-1130.
 10. **A rule for helpers:** stop only processes that you started, by their number. A helper stopped its own search by a file name on 25 December at 16:56 UTC, which could have hit others. No damage is known; the owner was told.
 11. **Listed:** FR-1130 to FR-1150. **For the owner:** G5 and G6. 58 questions wait. The question whether unfinished work may be kept on a backup branch is still open.
 
-Next ruling R1174. Next list number FR-1155.
+Next ruling R1174. Next list number FR-1157.
