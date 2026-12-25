@@ -3,7 +3,7 @@ import fsp, { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { newId, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
+import { newId, sealEvent, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
@@ -35,7 +35,7 @@ import { OldCopiesUnreadableError, addPendingOldCopy, markPendingComplete } from
 import { reconnect } from "./reconnect.js";
 import { listLibraries } from "./registry.js";
 import { attentionSeams, newAttentionId, readOutbox, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
-import { projectWarnings, type Repo } from "./repo/index.js";
+import { AUDIT_SEGMENT_SIZE, projectWarnings, type Repo } from "./repo/index.js";
 import { SimulatedCrash, openTestRepo, seams } from "./repo/testing.js";
 
 const FAST = 2 ** 10;
@@ -3620,6 +3620,46 @@ describe("FR-1113: the opening a move makes of its own new place tidies nothing"
     await repo.createSource(f.a.id, draft("Late paper"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
     const events = await auditOf(dest, f.a.folder);
     for (const once of [action, "audit.trimmed-incomplete-line", "library.move"]) expect(events.filter((e) => e.action === once)).toHaveLength(1);
+  });
+
+  it("T4: a cut-off line in the change log only, the record of the heads gone: the whole audit log takes that finding in the move's own opening, before the move's entry", async () => {
+    const f = await fixture();
+    await append(await lastLog(join(f.lib.root, f.a.folder, "changes")), TORN);
+    await rm(join(tmp, "config", "audit-anchors.json"));
+    const dest = join(tmp, "Dest");
+    expect((await executeMove(f.lib, dest, { deps: mkDeps(), env })).warnings).toEqual([]);
+    await ordinaryOpening(dest);
+    const actions = (await auditOf(dest, f.a.folder)).map((e) => e.action);
+    expect(actions.slice(-3)).toEqual(["audit.anchor-missing", "library.move", "audit.trimmed-incomplete-line"]);
+    for (const once of actions.slice(-3)) expect(actions.filter((x) => x === once)).toHaveLength(1);
+  });
+
+  // The next entry would go into a new file, where the cut-off line does not stand in its way: it would stay in the log for good.
+  it.each([false, true])("T4: a cut-off line after a full file of the audit log (10,000 entries), the move cut: %s: the entry waits, and the first ordinary opening trims the line and records both", async (cut) => {
+    const f = await fixture();
+    const log = await lastLog(join(f.lib.root, f.a.folder, "audit"));
+    let last = JSON.parse((await readFile(log, "utf8")).trim().split("\n").at(-1)!) as AuditEvent;
+    let more = "";
+    while (last.seq < AUDIT_SEGMENT_SIZE) {
+      const { seq, hash, prevHash: _prevHash, ...rest } = last;
+      last = sealEvent({ ...rest, action: "test.fill" }, { seq, hash });
+      more += `${JSON.stringify(last)}\n`;
+    }
+    await append(log, more + TORN);
+    let dest = join(tmp, "Dest");
+    if (cut) {
+      dest = await cutAfterAudit(f);
+      expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    } else {
+      const r = await executeMove(f.lib, dest, { deps: mkDeps(), env });
+      expect(r.warnings).toEqual([expect.stringContaining(`(Refusing to append to ${join(dest, f.a.folder, "audit", "0001.jsonl")}: its last line is incomplete`)]);
+    }
+    expect(await readdir(join(dest, f.a.folder, "audit"))).toEqual(["0001.jsonl"]);
+    await ordinaryOpening(dest);
+    const events = await auditOf(dest, f.a.folder);
+    for (const once of ["audit.trimmed-incomplete-line", "library.move"]) expect(events.filter((e) => e.action === once)).toHaveLength(1);
+    await open.at(-1)!.close();
+    expect((await ordinaryOpening(dest)).integrityWarnings).toEqual([]);
   });
 
   /** The move's own entry in A's log was cut off while it was written, and two finishings were cut after their audit step; the third finished. */

@@ -10,7 +10,8 @@ import { dirname, join } from "node:path";
 import { sealEvent, verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
 import { readMaybeWithRetry, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { SimulatedCrash, seams } from "./seams.js";
-import { appendDurable, assertContained, stripUndefined, undoAppend, type AppendUndo } from "./io.js";
+import { TornFileError } from "./errors.js";
+import { appendDurable, assertContained, incompleteTail, stripUndefined, undoAppend, type AppendUndo } from "./io.js";
 import type { IncompleteRollback } from "@ao/shared";
 import type { UndoCause } from "./txn.js";
 
@@ -219,6 +220,12 @@ export class AuditStore {
     // be written through a symbolic link, whether or not a transaction is running.
     const path = join(this.dir, this.segmentName(event.seq));
     await assertContained(dirname(this.dir), path);
+    // A line cut off after the last entry of a full segment refuses the next entry too (FR-1113): the entry would start a
+    // new segment, and the cut-off line, no longer in the last one, would never be trimmed and would break the chain.
+    if (event.seq > 1 && (event.seq - 1) % this.segmentSize === 0) {
+      const full = join(this.dir, this.segmentName(event.seq - 1));
+      if (await incompleteTail(full)) throw new TornFileError(full);
+    }
     await fsp.mkdir(this.dir, { recursive: true });
     const prevHead = this.head;
     if (seams.crashAt === "torn-audit") {
