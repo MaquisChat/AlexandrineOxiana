@@ -6312,3 +6312,24 @@ Next ruling R1167. Next list number FR-997.
 6. FR-997 to FR-1016 are listed. Those that say so are being repaired. The others wait.
 
 Next ruling R1168. Next list number FR-1017.
+
+## R1168 — The tests' stand-ins were friendlier than the real tools: a YouTube video with automatic captions cannot be saved, and other captures and imports go wrong (25 December 2026 UTC)
+
+**The comparison (R1167, ruling 3).** Four of six readers are done. They ran the real yt-dlp 2026.11.23, the real gallery-dl 1.32.19, a Zotero 10 file and a real Calibre offline, or read the services' own sources and documentation. Their reports are in `briefs/real-tools-r1168/`: `zotero-calibre.md` (25 differences), `gallery-dl.md` (26), `find-services.md` (27), `yt-dlp-single.md` (29). No live site or service was asked. Other readers are trying to refute them. The media tools and the browser's pages are still being compared.
+
+**What matters most.** FR-1025: a YouTube video with automatic captions cannot be saved at all. The app asks for every machine translation of the captions, YouTube refuses, and the job ends before the video is fetched. The owner's check O1, one real YouTube video, is still open, so nobody has met it. FR-1006 and FR-1025 must reach the owner together, or a whole channel stops at its first such video. FR-1033: the picture tool writes an Instagram person's details into a plain file outside the library and uses them again at every later capture, so later copies are old and posts that exist can be marked as removed. FR-1034: the place of a post goes out in shared copies although the rules remove places. FR-1018: one attached Word file or picture stops the sync with Zotero's online service for good. FR-1038: articles added by Find have no volume, issue or pages.
+
+**Files that arrive late (R1167, ruling 2).** Six readers looked, six others tried to refute them. About 135 findings, many of them the same one seen twice; all but two or three stand. If a library lies in a folder that a sync program fills, the app takes a file that is not there yet for "there is none", writes a new one with only the newest entry, or writes its own older copy over a newer one. After a sleep it goes on writing although another computer has worked in the library. The list of what stands is being written, then a design of the few guards in the middle that would end most of them.
+
+**Finished and pushed.** FR-981 (`b61d4422`: the report of a failed test also says where the page's own text cursor stands; the coordinator wrote the last step, 12 tests and all nine typechecks passed) and FR-982 (`92f07de9`, tests only). GitHub [#632](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51713482310) on the export sentences passed. FR-924's first reviewer found nothing to repair.
+
+**Rulings.**
+1. The repairs that need no word start at once, tests first, from `bf87010e`: `wip/fr1018-zotero-online` (FR-1018 to FR-1021), `wip/fr1022-zotero-fields`, `wip/fr1024-calibre`, `wip/fr1025-video-tool` (FR-1025 to FR-1028, FR-1030, FR-1031), `wip/fr1029-tool-words` (FR-1029, FR-1032), `wip/fr1033-picture-tool` (FR-1033 to FR-1036). Two adversarial reviewers for the three that touch private data or the loss of data, one for the others. Find and the lookups (FR-1038 to FR-1041) follow.
+2. Captions: the app keeps the captions the author gave, in every language, and the automatic caption in the video's own language. It no longer asks for machine translations. The specification promises captions; nobody asked for the translations. A caption that is refused never costs the video.
+3. The place of a post follows the rule for photos. Where the project's rules do not keep places, no shared copy holds it. A project without encryption that hides places stores the post without its place; the post is not refused. Whether the signed-in person liked or saved a post is never stored.
+4. A list proves that a post is gone only for what the list would have shown. An item beyond the end of a list is left as it is.
+5. R1166, ruling 2, was narrower than the owner's own words in R1089. Repairs that make a function do what its approved design or its own screen already says are built without a new question, as long as no word on a screen is added, removed or changed. What changes a person's work in a way nobody has approved goes to the owner.
+6. The eight design choices at the start of section 7 of the paper on earlier comments, and those of the paper on decision 38 (b) that are not among its questions, are accepted. Decision 38 (b), task 1 (private folder, clearing at every start, the approved notice) is being built on `wip/fr825-private-copies`.
+7. FR-1017 to FR-1042 are listed. FR-1017, FR-1023 and FR-1037 need words or a decision.
+
+Next ruling R1169. Next list number FR-1043.

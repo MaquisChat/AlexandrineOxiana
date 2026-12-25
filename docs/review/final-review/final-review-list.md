@@ -1695,3 +1695,107 @@ Found 25 December 2026 UTC while FR-840 was planned; the first was run with inve
 ### FR-1016 — Small points found while the four design papers were written again
 
 Found 25 December 2026 UTC, by reading. (1) `ao project create --default-legal-basis` fills only the line for social media, so `ao import` still refuses (`apps/cli/src/commands/project.ts:37, 50`). (2) The three default fields the Governance screen has today do not say that their text can be read in an encrypted project; the sentence for it exists. (3) An old error on the destruction card stays after a later try succeeds (FR-655, WB6 M3, second half; being repaired on `wip/fr839-destroy-texts`). (4) Subtitles saved when only the platform's data file came along name no origin, so a destruction with its texts would miss them (being repaired there too). (5) Opening the library with an older version after comments were made searchable can leave their words in the search file after a destruction. Not repaired, except where it says so.
+
+### FR-1017 — Damaged files are found, but the screen says "No files are missing."
+
+Found 25 December 2026 UTC, by reading, by two readers. The check behind "Missing files" also finds files whose content is no longer the stored one, and sources whose record it could not read (`packages/library/src/reconnect.ts:552-582`). The page shows neither (`packages/ui/src/screens/MissingFiles.tsx:159-176`, `packages/ui/src/api/governance.ts:443-451`): it can say "No files are missing." A source's folder whose record has not arrived is passed by without any entry (`reconnect.ts:465-466`). Needs words. Not repaired.
+
+### FR-1018 — Zotero online: one attachment that is not a PDF, a book or a web page stops the sync for good
+
+Found 25 December 2026 UTC by comparing the tests' stand-in with Zotero's own server; the coordinator read both sides. The sync asks for the notes of every attachment (`packages/library/src/import/zotero-web.ts:823-829`). The server answers 400 unless the attachment is a stored PDF, EPUB or web page. The app takes any other refusal for "not reachable" (`:455-463`) and says that the internet connection is missing. The remembered version is not moved on, so every later sync ends the same way. Being repaired on `wip/fr1018-zotero-online`, with FR-1019 to FR-1021.
+
+### FR-1019 — Zotero online: the attached files are refused when Zotero's storage answers under its regional name
+
+Found 25 December 2026 UTC in Amazon's documentation. The app allows one host name for the files (`zotero-web.ts:122-128`); the storage is very likely to send it to the same place under a name with its region. Only a real sync can show it (open since R79 and R206 (3)). Being repaired.
+
+### FR-1020 — Zotero online: a library with more than 50,000 entries cannot be read
+
+Found 25 December 2026 UTC in the server's source. The server refuses a list that begins beyond 50,000. Being repaired: first the keys, then the entries by key.
+
+### FR-1021 — Zotero online: six smaller differences
+
+Found 25 December 2026 UTC. (1) A typed date is cut to its year or dropped, though the server gives the date it understood. (2) Text files are called web pages. (3) After several wrong keys the app blames the internet connection. (4) A waiting time that is not a whole number is not kept. (5) Every file is asked for although the first answer said that the key may not read files. (6) A page of the list that is too large to read ends the sync. Being repaired.
+
+### FR-1022 — Zotero, both ways: dates, authors, numbers and colleagues' names are lost without a word
+
+Found 25 December 2026 UTC with a file made by the real Zotero 10. The dates of court cases, laws and patents; the author of videos and radio programmes; most number fields and the date of access; the name of the colleague who made a highlight in a group library; the line breaks of comments. An old Better BibTeX file wins over the citation key that Zotero shows. Being repaired on `wip/fr1022-zotero-fields`.
+
+### FR-1023 — Zotero: four things stay out, and nothing says so
+
+Found 25 December 2026 UTC. (1) Tags on highlights, which many people use as codes. (2) The items of group libraries when the import reads the file on this computer. (3) The second half of a highlight that runs over two pages, and the place of a highlight on a kept web page. (4) Highlights written by other programs. They need words, a place in the app or a design. Not repaired.
+
+### FR-1024 — Calibre: wrong dates, names with a bar, an author called "Unknown"
+
+Found 25 December 2026 UTC with a library made by the real Calibre. East of Greenwich a publication date comes in as the day before, and 1 January as the year before (`packages/library/src/import/calibre.ts:129-132`). A name with a comma keeps the bar that Calibre stores for it. A book without an author gets the author "Unknown". The series is left out. Being repaired on `wip/fr1024-calibre`.
+
+### FR-1025 — A YouTube video with automatic captions cannot be saved
+
+Found 25 December 2026 UTC by running the real yt-dlp offline with made-up answers; the coordinator read the command. **Severe.** The app asks for the captions in all languages, automatic ones too (`services/media-worker/ao_worker/download.py:410`). That includes every machine translation: up to 157 files for one video. YouTube refuses such requests; yt-dlp's own open reports say so. The first refusal ends the job before the video is fetched. The person reads "The platform is limiting requests right now. Wait a while, then try again.", nothing is saved, and the next try ends the same way. A whole channel stops at its first such video. No live site was asked, and the owner's check O1 (one real YouTube video) is still open. The stand-in wrote one caption, after the video. Being repaired on `wip/fr1025-video-tool`, with FR-1026 to FR-1028, FR-1030 and FR-1031.
+
+### FR-1026 — One link can bring a whole list as one source
+
+Found 25 December 2026 UTC, run offline. A link to one video that carries `list=`, as every link copied while a list plays, stores all videos of the list in one source under the first one's title. The same happens with a link to search results, a feed or a hashtag. Being repaired.
+
+### FR-1027 — TikTok: pictures missing, the song in place of the sound, short links
+
+Found 25 December 2026 UTC, run offline. (1) A picture post behind a `/video/` address is saved as a song only and counts as complete; the pictures cannot be fetched later, because the post is "already there". (2) A video can be saved with the song in place of its own sound. (3) A short link to a picture post fails, and TikTok's Share button gives such links. (4) The thumbnail is dropped. Being repaired.
+
+### FR-1028 — "Details only" can leave an empty source that is never mended
+
+Found 25 December 2026 UTC, run offline. A job that brought a caption but no details counts as partly saved: a source without title, author and date. Later runs take the post as known. Being repaired.
+
+### FR-1029 — What the download tools say is read wrongly in many cases
+
+Found 25 December 2026 UTC, both tools run offline. A lost connection and a slow-down of Instagram are not recognised, so a run gives up or fails every post instead of waiting. "Not signed in" is shown as "The platform may have changed; updating the capture tools may help." TikTok's refusals end as "saved no media". A picture without an address is missing and the post counts as whole. A full disk is shown as the platform's fault, or as "only part was saved". A video tool that cannot start gives a silent video that counts as saved. Being repaired on `wip/fr1029-tool-words`.
+
+### FR-1030 — Four untrue records of captured videos
+
+Found 25 December 2026 UTC, run offline. (1) The author of an Instagram reel is stored with the account number as the handle, marked "verified". (2) A reel link whose post holds two videos gets the number of a part, and the same link is stored twice. (3) A video that came much smaller than asked for is recorded with the size that was asked for. (4) For a film that must be paid the trailer is stored as if it were the film. Being repaired.
+
+### FR-1031 — An Instagram "share" link leads to a post that does not exist
+
+Found 25 December 2026 UTC, run offline. `/share/p/<code>` is read as a person named "share" with a post `<code>` (`packages/core/src/capture/platforms.ts:199-203`). The app says the post could not be found. Being repaired.
+
+### FR-1032 — A capture is recorded as signed in although the sign-in could not be read
+
+Found 25 December 2026 UTC, run offline. When the browser's sign-in cannot be read, for example because the Mac's password store refuses it, both tools go on signed out with a warning. The record says `signed-in-session` (`packages/library/src/capture/link-capture.ts:633`). That is an untrue statement about how the data was obtained. The record is being repaired with FR-1029. Telling the person needs a sentence.
+
+### FR-1033 — The picture tool keeps an Instagram person's details in a plain file outside the library, and uses them again
+
+Found 25 December 2026 UTC by running the real gallery-dl 1.32.19 offline. **Private data, and wrong records.** The tool writes handle, number, name, text, links and counts of each profile into `~/.cache/gallery-dl/cache.sqlite3`, without an end date. Encryption, locking and destruction do not reach that file. At every later capture the tool takes the profile's details from there, not from Instagram. So dated copies repeat the first one, a deleted post can go unnoticed, and posts that still exist can be marked as removed. Being repaired on `wip/fr1033-picture-tool`, with FR-1034 to FR-1036. Rows already written stay until somebody clears them; copies already stored can hold old values, and nothing can tell which.
+
+### FR-1034 — The place of a post goes out in shared copies although the project's rules remove places
+
+Found 25 December 2026 UTC, run through the app's own export with a made-up post. **Private data.** The app tells its rules that a post has no place (`link-capture.ts:519`, `profile-capture.ts:452, 465`). The details file and `source.json` hold the place's name, number and address, and also whether the signed-in researcher liked the post. An export carries them, without a note. Being repaired.
+
+### FR-1035 — Lists of an Instagram profile: long waits, false removals, an empty list taken for a whole one
+
+Found 25 December 2026 UTC, run offline. (1) Listing waits 3 to 8 seconds for every picture, though nothing is downloaded: 83 minutes for 300 posts of three pictures. (2) A list of reels that ends early marks the missing reels as removed. (3) A private profile, or an empty answer, is reported as "The whole profile was listed". (4) "Maximum number of items" counts pictures, not posts. Being repaired. A date range does not shorten the reading; that stays.
+
+### FR-1036 — Instagram highlights, the order of pictures, and a profile's links
+
+Found 25 December 2026 UTC, run offline. (1) Highlights are listed, but none can be saved. (2) The same highlight is stored again each time, without a title. (3) The pictures of a post are stored in the order of their file names, and only one picture's details are kept. (4) A profile with several links keeps one. Being repaired.
+
+### FR-1037 — Captures: ten things that need the owner's word
+
+Found 25 December 2026 UTC with FR-1025 to FR-1036. (1) A live stream runs until it ends and blocks other captures. (2) YouTube comments have no limit: 100,000 take half a day or more. (3) YouTube gives a comment's age only ("2 years ago"); the app shows an invented day and minute. (4) Nothing says that a video or picture came smaller than asked for. (5) Nothing says that the browser's sign-in could not be read, or that a Mac asks for permission. (6) The sentence for a private profile speaks of a post. (7) Tagged people and co-authors are stored with a post. (8) "Update capture tools" updates only the video tool; the picture tool is fixed to 1.32.19, four releases behind, and changes with a build only. (9) The old rows of FR-1033 on the owner's Mac. (10) Members-only videos, premieres and coming streams have no sentence of their own. Not repaired.
+
+### FR-1038 — Find and the lookups store incomplete or wrong details
+
+Found 25 December 2026 UTC by comparing the stand-ins with the services' documentation and recorded answers; most points were run. (1) An article added by Find has no volume, issue, pages or ISSN, while the screen says "Record complete". (2) Titles with italics or small capitals keep their tags, and the right DOI is then distrusted. (3) A website that hosts a book is stored as the book or journal it appeared in. (4) An invented 1 January, and the online year in place of the printed one. (5) The people a book is about are stored as its authors (Library of Congress). (6) A subtitle is written twice. (7) A book added by hand comes without its author (Open Library). (8) Newer kinds of work become "other". (9) A publisher's place is glued to its name. Citations made from such records are wrong. The repair is being planned.
+
+### FR-1039 — Find and the lookups misread the services' limits
+
+Found 25 December 2026 UTC, mostly run. (1) OpenAlex's short "wait one second" is taken for "today's free allowance is used up", so OpenAlex stays off for the day. (2) Once the day is really used up, a Bulk Import waits three minutes for each file and looks hung. (3) The allowance no longer comes back at midnight UTC. (4) Crossref now allows one search a second. (5) "Your plan has no access" is shown as "Elicit did not accept the key." (6) An author's list with very long author lines is too large to read. Being planned; (3) and part of (5) need words.
+
+### FR-1040 — Find misses works and free copies that are there
+
+Found 25 December 2026 UTC, mostly run. (1) A DOI or an ISBN typed into Find always ends as "Not found". (2) A title is looked up together with the author's name, which OpenAlex's search does not know. (3) The Directory of Open Access Books never finds a book that has a subtitle. (4) The Internet Archive now sends downloads to hosts that the app refuses. (5) One 404 of Europe PMC is final. (6) PubMed Central gives programs a web page in place of the PDF. (7) The Library of Congress has a secure address now. (8) A reference in a usual style always asks "Choose". Being planned.
+
+### FR-1041 — Library links: the name of the library is lost for one library in six
+
+Found 25 December 2026 UTC with a public list of library links. (1) A link that names the library after the question mark loses that name; 17 per cent of the list are of this kind. (2) A library's own search is told only the DOI or ISBN, which many ignore. (3) Two more forms of sign-in address are read wrongly. Being planned.
+
+### FR-1042 — A restored copy of an encrypted project shares its lock with the original
+
+Found 25 December 2026 UTC in the review of FR-924, run in a scratch copy; older than that change. The copy has the original's key, but a lock clears the search index of the one project that was named (`packages/library/src/repo/projects.ts:669, 683`). A search in the copy then still finds its titles, against R30. Nothing starts a restore yet. To be repaired before a screen offers one (question C1 of the owner's list). Not repaired.
