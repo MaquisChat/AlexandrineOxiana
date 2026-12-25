@@ -2,7 +2,8 @@
  * FR-979. An export asks again whether its library may still be changed, just before each of its two audit entries: its
  * write turn may have waited since the turn's own check (another library's save into the same folder, a slow
  * destination). A library that lost its lock or went offline meanwhile gets no "started" entry and no file: the export is
- * refused as read-only. One that goes read-only after the file was written keeps the file, with "started" alone and the
+ * refused as read-only. So is one whose library is lost by the time its "started" entry is written: that entry stays, and
+ * no file is written. One that goes read-only after the file was written keeps the file, with "started" alone and the
  * approved sentence. A close is no reason: an export in its turn still ends with its file and both entries (R247 d).
  */
 import { existsSync } from "node:fs";
@@ -16,7 +17,7 @@ import * as folders from "../fs/inside-library.js";
 import { markOffline, whileOpen } from "../library.js";
 import { ReadOnlyLibraryError } from "../repo/errors.js";
 import { exportBibliography } from "./bibliography.js";
-import { exportProjectOpenFormats } from "./project-export.js";
+import { ExportFailedError, exportProjectOpenFormats } from "./project-export.js";
 import { writeRefmanExport } from "./refman-export.js";
 import { OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "./test-kit.js";
 
@@ -76,6 +77,16 @@ async function loseLock() {
   const at = kit.clock.now.toISOString();
   await writeFile(join(kit.lib.root, ".lock"), JSON.stringify({ deviceId: "dev-B", hostname: "host-B", pid: 4242, openedAt: at, heartbeatAt: at }));
   await beats.at(-1)!();
+}
+
+/** Runs `step` once, inside the export's own turn, when its "started" entry is in the log and nothing else has happened. */
+function afterStarted(step: () => Promise<unknown>) {
+  const core = kit.repo["core"];
+  const append = core.auditNow.bind(core);
+  vi.spyOn(core, "auditNow").mockImplementation(async (st, event) => {
+    await append(st, event);
+    if (event.action.endsWith("-started")) await step();
+  });
 }
 
 /** The two ways an open library stops being changeable from this program, with the reason its refusal then gives. */
@@ -208,6 +219,17 @@ describe("FR-979: a bibliography whose library can no longer be changed", () => 
     expect(await filesIn(dirOf(folder))).toEqual([]);
   });
 
+  it.each(CAUSES.flatMap((c) => FOLDERS.map((f) => ({ ...c, ...f }))))("is refused when $cause just after its started entry, in $folder: that entry alone, no file", async ({ reason, strike, folder }) => {
+    const p = await makeProject(kit, OPEN_GOV, false, NAME);
+    afterStarted(strike);
+    const refused = await save(p, destOf(folder)).catch((err: Error) => err);
+    expect(kit.lib.readOnlyReason).toBe(reason);
+    expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
+    expect.soft(refused).toMatchObject({ reason });
+    expect.soft(await actions(p)).toEqual(["export.bibliography-started"]);
+    expect(await filesIn(dirOf(folder))).toEqual([]);
+  });
+
   it.each(FOLDERS)("stands when its library goes read-only after the file was published, in $folder: the file, the started entry alone and the one sentence", async ({ folder }) => {
     const p = await makeProject(kit, OPEN_GOV, false, NAME);
     onPublish(dirOf(folder), async (write) => {
@@ -275,6 +297,19 @@ describe("FR-979: a reference file whose library can no longer be changed", () =
     if (existing) expect(await readFile(out, "utf8")).toBe("an earlier file");
   });
 
+  it.each(CAUSES.flatMap((c) => [false, true].map((existing) => ({ ...c, existing }))))("is refused when $cause just after its started entry: that entry alone, nothing written, an earlier file as it was (there: $existing)", async ({ reason, strike, existing }) => {
+    const { p, ids, out } = await projectWith();
+    if (existing) await writeFile(out, "an earlier file");
+    afterStarted(strike);
+    const refused = await writeRefmanExport(kit.repo, p.id, ids, "ris", out).catch((err: Error) => err);
+    expect(kit.lib.readOnlyReason).toBe(reason);
+    expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
+    expect.soft(refused).toMatchObject({ reason });
+    expect.soft(await actions(p)).toEqual(["export.refman-started"]);
+    expect.soft(await filesIn(dirname(out))).toEqual(existing ? [FILE] : []);
+    if (existing) expect(await readFile(out, "utf8")).toBe("an earlier file");
+  });
+
   it("stands when its library goes read-only after the file was written: the file whole, the started entry alone and the one sentence", async () => {
     const { p, ids, out } = await projectWith();
     onPublish(dirname(out), async (write) => {
@@ -293,6 +328,20 @@ describe("FR-979: a reference file whose library can no longer be changed", () =
 });
 
 describe("FR-979: a whole project whose library can no longer be changed", () => {
+  // Refused after the copies, when its reference files are to be made: that answer is older than FR-979 and stays as it is.
+  it.each(CAUSES)("is not made when $cause just after its started entry: that entry alone, no folder and no leftover", async ({ reason, strike }) => {
+    const p = await makeProject(kit, OPEN_GOV, false, NAME);
+    const file = await scratchFile(kit, "Quiet Lagoon.pdf", "%PDF-1.7\nledger\n%%EOF\n");
+    await addSource(kit, p, { title: TITLE, files: [{ path: file, role: "original", handling: "copy" }] });
+    const dest = join(kit.tmp, "Chosen Place");
+    afterStarted(strike);
+    const refused = await exportProjectOpenFormats(kit.repo, p.id, dest).catch((err: Error) => err);
+    expect(kit.lib.readOnlyReason).toBe(reason);
+    expect.soft(refused).toBeInstanceOf(ExportFailedError);
+    expect.soft(await actions(p)).toEqual(["export.project-started"]);
+    expect(await filesIn(dest)).toEqual([]);
+  });
+
   it("stands when its library goes read-only as the folder gets its name: the folder whole, the started entry alone and the one sentence", async () => {
     const p = await makeProject(kit, OPEN_GOV, false, NAME);
     const file = await scratchFile(kit, "Quiet Lagoon.pdf", "%PDF-1.7\nledger\n%%EOF\n");

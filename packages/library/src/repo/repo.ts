@@ -988,10 +988,10 @@ export function newSaveId(): string {
  * another library's save into the same folder, or on a slow destination. A library that is read-only by then (it lost its
  * lock or went offline meanwhile) gets no further entry. Before "started" that refuses the export as read-only: no entry
  * and no file. Before the second entry it counts as a failure of that entry, as below: what was published stays and
- * `finished` is false. Between "started" and the file nothing is asked: a library that goes read-only there still gets
- * its file, with "started" alone. A close is no reason for either: an admitted turn finishes (R247 d). This narrows the
- * gap and does not close it. Only the library's mode is asked, so a lock that is lost and not yet noticed is not seen,
- * and the mode can still change between the question and the append.
+ * `finished` is false. It is asked once more as soon as "started" is written: a library lost by then refuses the export as
+ * read-only, with "started" alone and no file. A close is no reason for any of these: an admitted turn finishes (R247 d).
+ * This narrows the gap and does not close it. Only the library's mode is asked, so a lock that is lost and not yet noticed
+ * is not seen, and the mode can still change between a question and the append or the write that follows it.
  *
  * `publish` calls `started` after it has checked the destination and before anything can appear there: it adds
  * `<action>-started`, and a failure there stops the export. (A caller whose "started" entry had to come earlier, before a
@@ -1028,7 +1028,11 @@ export async function publishRecorded<T>(
         details: { ...details, saveId },
       });
     };
-    const result = await publish(core.clock, core.zoneOf(st.project), () => record(`${action}-started`));
+    const result = await publish(core.clock, core.zoneOf(st.project), async () => {
+      await record(`${action}-started`);
+      // FR-979, owner's decision A5: a library lost by now gets no file. "Started" stays, which is true.
+      core.assertWritable();
+    });
     try {
       await record(action);
       return { result, finished: true };
