@@ -7,9 +7,11 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, stat, symlink, utimes } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AuditEvent, Project } from "@ao/core";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuditEvent, Project, SourceDraft } from "@ao/core";
 import { exportClosedSentence } from "@ao/shared";
+import { setExifReaderForTests } from "../extract/exif.js";
+import { shutdownExtractors } from "../extract/index.js";
 import * as atomic from "../fs/atomic.js";
 import * as shred from "../fs/shred.js";
 import { markOffline } from "../library.js";
@@ -55,7 +57,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
   seams.failAuditAppendFor = undefined;
   seams.crashAt = undefined;
+  setExifReaderForTests(undefined);
   await kit.close();
+});
+afterAll(async () => {
+  await shutdownExtractors();
 });
 
 const entries = async (p: Project) => (await auditEvents(kit, p)).filter((e) => e.action.startsWith("export."));
@@ -77,6 +83,56 @@ async function projectWithholding(): Promise<Project> {
   const file = await scratchFile(kit, "Quiet Lagoon.pdf", "%PDF-1.7\nledger\n%%EOF\n");
   await addSource(kit, p, { title: TITLE, files: [{ path: file, role: "original", handling: "copy" }] });
   await addSource(kit, p, { title: "Withheld title", identifiable: true });
+  return p;
+}
+
+/** Rules that hide locations: an export leaves out a photo that has one, and a photo whose details cannot be read. */
+const HIDES_LOCATIONS = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: required
+sharing:
+  locationMetadata: strip
+consent:
+  requireLegalBasis: false
+captureMethods: [manual_upload]
+`;
+const LOCATED_LEFT_OUT = "1 file with a location was left out: this project hides locations and no viewing copy without the location exists yet.";
+const UNREAD_LEFT_OUT = "1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations.";
+
+/**
+ * A project that hides locations and holds three photos: one with a location, one whose details cannot be read and a
+ * plain one. Its exports leave the first two out, each with a note of its own, in that order. What the export reads of
+ * a photo's details is answered from the word in the photo.
+ */
+async function projectLeavingTwoPhotosOut(): Promise<Project> {
+  const p = await makeProject(kit, HIDES_LOCATIONS, true, NAME);
+  let n = 0;
+  for (const word of ["LOCATED", "UNREAD", "PLAIN"]) {
+    const png = await scratchFile(kit, `IMG_${++n}.png`, `png ${word} ${n}`);
+    const draft: SourceDraft = {
+      projectIds: [p.id],
+      type: "field-photo",
+      title: { variants: [{ lang: "en", kind: "original", value: `Photo ${n}` }] },
+      creators: [],
+      identifiers: {},
+      caseAttributes: {},
+      availability: { status: "available" },
+      collectionIds: [],
+      tagIds: [],
+      participantIds: [],
+    };
+    await kit.repo.createSource(p.id, draft, [{ path: png, role: "original", handling: "copy", mime: "image/png" }], {
+      provenance: { captureMethod: "manual_upload", capturedAt: kit.clock.now.toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false },
+      ...(word === "PLAIN" ? {} : { hasLocation: true }),
+    });
+  }
+  setExifReaderForTests(async (path) => {
+    const body = await readFile(path, "utf8").catch(() => "");
+    if (body.includes("UNREAD")) return { Error: "File format error" };
+    if (body.includes("LOCATED")) return { GPSLatitude: 51.5, GPSLongitude: -0.12 };
+    return { ImageWidth: 4 };
+  });
   return p;
 }
 
@@ -360,6 +416,36 @@ describe("FR-966: a project export that does not finish", () => {
     const finished = await filesOf(again.path);
     expect(unfinished).toEqual(finished);
     expect(unfinished.get("notes.txt")?.toString("utf8")).toBe(withheld ? `${WITHHELD_NOTE(1)}\n` : undefined);
+    expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
+  });
+
+  // With one note of the export's own, "last" and "second" are the same place, and with no file left out a count that is
+  // always 0 is right. Here the export has two notes of its own and leaves two files out.
+  it("without its finished entry, an export that leaves two files out still counts them and says the one sentence after both of its own notes; notes.txt holds those two alone", async () => {
+    const p = await projectLeavingTwoPhotosOut();
+    const own = [LOCATED_LEFT_OUT, UNREAD_LEFT_OUT];
+    const spy = onRename(async (go) => {
+      await go();
+      seams.failAuditAppendFor = p.id;
+    });
+    const r = await run(p);
+    seams.failAuditAppendFor = undefined;
+    spy.mockRestore();
+    expect(r.notes).toEqual([...own, PROJECT_EXPORT_UNFINISHED_NOTE]);
+    expect(r).toMatchObject({ exported: 3, withheld: 0, omittedFiles: 2 });
+    expect(await foldersIn(dest)).toEqual([basename(r.path)]);
+    const unfinished = await filesOf(r.path);
+    const photos = [...unfinished].filter(([name]) => name.endsWith(".png")).map(([, bytes]) => bytes.toString("utf8"));
+    expect(photos).toEqual(["png PLAIN 3"]);
+    expect(unfinished.get("notes.txt")?.toString("utf8")).toBe(`${own.join("\n")}\n`);
+    for (const [, bytes] of unfinished) expect(bytes.toString("utf8")).not.toContain("audit log");
+    expect(await actions(p)).toEqual([STARTED]);
+
+    // A finished export of the same project: the same answer but for the sentence, and the same files, byte for byte.
+    const again = await run(p);
+    expect(again.path).not.toBe(r.path);
+    expect(again).toEqual({ ...r, path: again.path, notes: own });
+    expect(await filesOf(again.path)).toEqual(unfinished);
     expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
   });
 
