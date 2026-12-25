@@ -1568,6 +1568,8 @@ Found 24 December 2026 UTC ([#628](https://github.com/MaquisChat/AlexandrineOxia
 
 The owner approved the repair (R1163). A first version (`d6a75212`) called more browsers "killed" that the start itself had ended, so it is being built again in another order (R1165, `wip/fr980-killed-reason`).
 
+**25 December 2026 UTC.** `wip/fr980-killed-reason` `121a310e`: reviewed twice, repaired, looked at again: ready.
+
 ### FR-981 — On the capture screen in WebKit, what is entered just after it opens can have no effect
 
 Found 24 December 2026 UTC on two runs, WebKit only. [#625](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51490723722), `capture.spec.ts:203`: two links were put into "Links, one per line" and no preview appeared. [#626](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51490731458), `whole-channel.spec.ts:444`: a channel link was put in, "Capture profile" was pressed, and no request reached the service. Neither branch changes the capture screen. The runs' reports hold no picture of the page, so whether the text was missing is not known. Not reproduced in Chromium: 0 of 60 tries with both fields, half of them with the processor slowed six times, and the field was neither rebuilt nor emptied when the first answers were held back. WebKit is not available on this machine. Not diagnosed. A person who types within the first moments in Safari's engine, which the Mac app uses, could meet it. It did not show in the full WebKit run of the join ([#628](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51490958118), second attempt, R1157).
@@ -2268,6 +2270,8 @@ Found 25 December 2026 UTC. `packages/library/src/capture/page-captures-browser.
 
 Found 25 December 2026 UTC. By two reviewers of FR-967, reproduced. Older. **It touches data.** An opening decides at its start that it may write and does not ask again (`packages/library/src/repo/repo.ts`, recovery and tidying). If the lock is lost meanwhile, for example because the computer slept, it goes on writing while another computer may have the library. If the handle is closed meanwhile, the same can happen; no call in the product does that today. Plan written, check running: closing waits for a running opening, a first opening on a closed handle is refused, and an opening asks before each writing step and goes on read-only when the lock is lost. No new word. Not repaired.
 
+**25 December 2026 UTC.** The plan is checked (`docs/handoff/briefs/plans-r1173/FR-1131-opening.md`). The fault was run with two simulated computers: the first one wrote entry 2 a second time, and the log no longer verified. The repair holds when the library was closed, and when a check of the lock has already seen the loss. It does NOT cure the first half minute after a computer wakes up: that is FR-1151. If the lock is lost after an undone change and before the warnings are kept, that warning is said in this session only. FR-1137 is built in the same change; the build follows FR-1113, because both change the same lines.
+
 ### FR-1132 — After a split, older old copies are forgotten when raw data is destroyed
 
 Found 25 December 2026 UTC. By the planner of FR-1111; run through the library and the service. **Private data.** This computer's list of old copies stands under the library's old number. After a split the part that stays has a new one. When raw data of a project there is destroyed, an old copy of an earlier move still holds it, while the certificate says that no such copy is known. Plan written, check running. It also looks once more at destructions already made in such a library. No new word. Not repaired.
@@ -2291,6 +2295,8 @@ Found 25 December 2026 UTC. By the reviewers of FR-1106; older. **Private data.*
 ### FR-1137 — A cut-off last line can be removed without its entry in the audit log
 
 Found 25 December 2026 UTC. By the planner of FR-1131. An opening cuts a damaged last line first and writes the entry about it only after all projects (`packages/library/src/repo/repo.ts`). If the app ends in between, the entry is missing. Repair: write it directly after each cut. Not repaired.
+
+**25 December 2026 UTC.** Built together with FR-1131. Otherwise "The removal is recorded." could be shown when it is not.
 
 ### FR-1138 — A second split brings the projects of the first split back, open for changes
 
@@ -2343,3 +2349,7 @@ Found 25 December 2026 UTC. By the reviewers of FR-884 and FR-997. (1) A list th
 ### FR-1150 — When an earlier split is finished after a later one, its entry misses the projects that stayed
 
 Found 25 December 2026 UTC. By the second reader of FR-1138's plan. The entry about the split does not reach the audit logs of the projects that stayed in the old library. It is so today. Goes with it: after two splits and a move of the rest, "Delete the old copy" leaves the folders of the projects that went first on the disk, and nothing says so (FR-655, WB6 M5). Not repaired.
+
+### FR-1151 — After sleep, a computer can write into a library that another one has taken over
+
+Found 25 December 2026 UTC by the second reader of FR-1131's plan; run for an opening. The app checks its lock every 30 seconds. A computer that slept while another one took the library over still believes, until the first check after waking, that it holds the lock. An opening in that time writes a second entry with the same number, and the audit log no longer verifies. By reading, every other change has the same gap; R21 calls the check "best effort". Possible repair: when the last good check is more than a minute old, check before writing. **It touches the lock and the audit log**, so it needs a plan. Not repaired.

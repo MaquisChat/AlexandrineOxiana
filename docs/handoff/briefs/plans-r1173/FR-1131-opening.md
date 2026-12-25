@@ -1,6 +1,6 @@
 # FR-1131 — an opening goes on writing after its library was closed, or after its lock was lost
 
-> Written 25 December 2026 UTC by a planner; FR-1131 (R1173). A second reader was still checking it when this copy was made: do not build from it before the checked text has replaced it. "(session folder)" was a folder on that session's machine and is gone.
+> Written 25 December 2026 UTC by a planner and corrected by a second reader; FR-1131 (R1173). The corrections and the rulings at the end count more than the text above them. "(session folder)" was a folder on that session's machine and is gone.
 
 Written 25 December 2026 UTC. Code read and tried at `fe40e5d0` (worktree `p-open`, detached). Line numbers are of that commit.
 Marks: **[ran]** I ran it and saw it. **[read]** I read it in the code. **[think]** I infer it.
@@ -252,3 +252,56 @@ For the coordinator. Nothing here needs the owner: no word changes, and no perso
 - The list entry of FR-1131: it is not in `docs/` on `work` yet, so I worked from the brief and the two reports.
 
 Files beside this paper: `repair.patch`, `opening-close.test.ts`, `red.sh`/`red.log` (red, green, typecheck, surrounding files), `around.sh`/`around.log` (plants), `last.sh`/`last.log` (the last two tests and plants).
+
+---
+
+## Corrections from the check
+
+Written by a second reader, 25 December 2026 UTC. Same marks. These corrections count more than the text above. My files are in `check/` beside this paper: `check-open.test.ts` (scratch tests), `run1.log` to `run5.log`, `extra.patch` (C2, C4), `on-join.patch` (C7), `opening-close-fixed.test.ts` (C5).
+
+**Verdict.** The fault, the cause and the main design hold. The close half held against everything I tried. The lost-lock half needs C2 to C4, and it helps in fewer real cases than section 1 says (C1).
+
+**What I ran, in my own way.** Computer A is held in the middle of its opening. Computer B takes the library and saves a change. Then A goes on. [ran: `run4.log`]
+
+| Case | Today | With the repair |
+|---|---|---|
+| A was closed | A writes entry 2 a second time (numbers 1, 2, 2); the log no longer verifies | B is not let in before A's opening has ended; the log verifies |
+| A lost the lock and its heartbeat saw it | the same broken log | A writes nothing; the log verifies |
+| A lost the lock and no heartbeat has run yet (A has just woken) | the same broken log | **still the same broken log** |
+
+I also closed the library, and in a second round took write access away, after each of the 12 writes of one opening (an interrupted change, three cut logs, one of them in an encrypted project that stayed locked). After a close nothing changed in any of the 12 cases, the library opened whole again, and every cut had exactly one entry. After a loss no log was broken, but see C2 and C3. [ran: `run4.log`]
+
+**C1. The sleeping computer is not cured by this repair; section 1 and the summary say too much.** The opening looks at the handle, and the handle changes only at a heartbeat, up to 30 seconds after waking. A usual opening ends long before that. Case 3 above shows the damage with the repair in. [ran] "A slow opening" does not lose the lock by itself either: the heartbeat goes on beside it (lock.ts:215-250), and another computer takes a lock over only if the file system's clock also calls it old (FR-815, lock.ts:81-118). [read] What is cured: a loss that a heartbeat has seen while the opening still runs, for example two computers on a synchronised folder, or a drive that did not answer for two minutes. Every other change in the app has the same gap after a sleep [think]; R21 calls this detection best effort. *This does not change the build. It changes what may be said of it: do not record the sleeping computer as repaired, and list it as an item of its own for all changes.* A possible cure there: when the last good heartbeat is more than a minute old by the clock, run one heartbeat before writing. [think]
+
+**C2. A sentence on the screen becomes untrue; section 4.5 missed it.** Section 4.5 quotes the engine's texts. The screen shows others (`packages/ui/src/components/StatusBanner.tsx:130-137`). For a cut line it says: "The last entry of an audit log in {project} was cut off by a crash and has been removed. The removal is recorded." With the repair, when the lock is lost between the cut (839) and the entry (885), the first half is true and "The removal is recorded" is not. It happened after 7 of the 12 writes. [ran] Risk 1 is also larger than it reads: all projects are cut first and get their entries later, so one loss can leave **every** cut log without its entry, for good (3 of 3 in my run), not only one. [ran] That goes against R28 (LEDGER.md:93: the trim comes with an audit event), which the paper does not name.
+*This changes the plan: build FR-1137 (each project's entry directly after its cut, with no asking in between) in the same change, or before it.* Then the sentence is true again without a new word. If FR-1137 has to wait, the builder leaves this warning out for a cut whose entry was not written, and says so in the list; no sentence is changed.
+The same for the library's own log: ask once for the scan, the report and `checkLibraryAudit` (827-836), not three times as in 4.2. It is in `extra.patch`. [ran]
+The other sentences that can appear (lines 130, 132, 137) are true at the new moment. [read] Older and not from this repair: the sentence is also untrue for a cut line of the workspace change log, and for a log that does not verify, because neither gets an entry (repo.ts:822-828, 884). [read]
+
+**C3. A roll-back can be said once and never again; the paper does not list it.** If the lock is lost after a roll-back and before the kept warnings are written (803), the roll-back is shown for that session only. The next opening does not say it (cases 1 to 3 of the 12). [ran] FR-729 (R503 e, LEDGER.md:2216) wants such a warning kept until it is dismissed, and also says that a library open read-only writes nothing. The second rule must win here. *The plan stays; add it to the risks and to the list entry.*
+
+**C4. A handle that comes back during or after the opening may write into a project that was not made whole.** The paper left this open in section 10. I tried it: the handle goes offline before the first interrupted change is undone, the opening ends, the handle is read-write again (`markOnline`). A change in that project is accepted, and the interrupted change under it can then never be undone ("txn-recovery-skipped-audit-unverifiable" at the next opening). On today's code the same steps end well. So the repair makes this case worse. [ran] No screen reaches it: only `watchAvailability` calls `markOnline`, the package exports it, and no app uses it. [read]
+*This changes the plan: add the field `openedInPart` to `RepoCore`, set at the end of an opening that began writable and lost it, and refuse in `assertWritable` with the existing `ReadOnlyLibraryError`.* Five lines, in `extra.patch`; with it the change is refused. [ran: `run5.log`; two of my own tests are red there because the refusal is thrown before my test catches it, which is the wanted refusal.] No new word.
+
+**C5. Test 11 is not reliable.** It failed in 2 of my 14 runs with the repair in. [ran: `run1.log`, `run2.log`, `run4.log`] The project names are random, so the order of the projects changes with each round. The claim "all 11 pass" is therefore true only most of the time. *This changes the plan: give the three projects fixed names (`opening-close-fixed.test.ts`, one line).* So changed it passed 6 of 6 times and caught plant 12 in 3 of 3. [ran: `run5.log`]
+
+**C6. "The one step under way" is a whole project.** Between two projects nothing is asked again: the anchor entry, the trims, the new recovery code and all waiting notes of one project run to their end after a loss. [read: repo.ts:842-923] That is right, because stopping inside would make more cuts without entries. The builder should say it in the comment.
+
+**C7. The branches have moved.** At 20:15 UTC `wip/fr977-finish-cut-move` stood at `6f6d4094` and `wip/r1166-join` at `97bc290f`; the join holds FR-967 and FR-977. *Build on the join.* `on-join.patch` is the repair carried over to it, with `deliver` as a function asked in all three places, as section 7 asks. With it 24 of 25 library test files passed, among them moves, backups, restore, key locks and the 11 tests; the one red test is case 3 of C1. 15 test files of the service and the command line passed (471 passed, 17 skipped), and the typechecks of `@ao/library` and `@ao/library-service` passed. [ran: `run2.log`, `run3.log`] `on-join.patch` does not hold `extra.patch`.
+
+**C8. A second plan changes the same lines: FR-1113 (`plans3/stuck`).** The paper does not name it. Its patch replaces `deliver` by `const tidy = writable && !opts.leaveAsCopied`, fixed at the start, and uses it for the sweep, the trims, the entries, the recovery code and the hooks. [read] Joined as it is, it would undo nearly the whole lost-lock half. *Whichever is built second must make it `const tidy = () => mayWrite() && !opts.leaveAsCopied` and ask it at every one of those places.* The two plans should not be built side by side.
+
+**C9. Rulings.** Those the paper names say what it says. [read] It leaves out R21 (LEDGER.md:80: a lost lock turns the handle read-only; best effort across a sync), R28 (C2), FR-729 in R503 (C3) and FR-815 (C1). R21 supports the design: the opening should follow the handle. The coordinator has answered the three questions of section 9: R1171 (7) about A7 is withdrawn, the cut line is FR-1137, both halves are built together. The withdrawal stood only in the coordinator's notes when I looked, not yet in the ledger.
+
+**What held.** The table of callers in 2.3: I read the calls of `close()` in the apps and the library again and found none that reaches a handle while it opens. The close with an encrypted project that is locked. A library already left by a crash. A hook that closes its library. An opening that waits for another. [ran or read]
+
+**Not checked.** A drive that really hangs, two real computers, a real sleep, macOS and Windows, lint, the end-to-end tests, the whole suite. FR-1137 itself: I did not build it. `extra.patch` on the join: I ran it only at `fe40e5d0`, with eight neighbouring test files, which passed; the only error its typecheck named was in my own scratch test, so no clean typecheck of it exists yet. The colleague's plants 1 to 11 I did not run again.
+
+## Rulings of the coordinator (25 December 2026, 21:50 UTC; they count more than everything above)
+
+1. FR-1137 is built in the same change: each project's entry directly after its cut, with no asking in between. The library's own log asks once (C2).
+2. C4, C5 and C6 are part of the build. No sentence is new or changed.
+3. C1: the sleeping computer is NOT recorded as repaired. It is FR-1151 in the list, for every change and not only for openings, and needs a plan of its own.
+4. C3 goes into the risks and into the list entry; the second rule (read-only writes nothing) wins.
+5. Order: FR-1113 first, then this one on its finished tip, with `tidy` as a function asked at every place (C8). Never side by side.
+6. The sentence of R1171 (7) is withdrawn in R1173 (4).
