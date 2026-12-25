@@ -59,27 +59,53 @@ function treeBytes(pid: number, listing: string): number {
   return total;
 }
 
+const PS_EVERY_MS = 1_000;
+const PS_LIMIT_MS = 900;
+const PS_STEP_MS = 300;
+
 function watchMemory(pid: number, end: End) {
   let pending: cp.ChildProcess | undefined;
+  let limit: NodeJS.Timeout | undefined;
+  let due = false;
   let done = false;
-  const timer = setInterval(() => {
+  function read() {
+    due = true;
     if (pending || done) return;
+    due = false;
+    let left = PS_LIMIT_MS;
     try {
-      pending = cp.execFile("/bin/ps", ["-A", "-o", "pid=,ppid=,rss="], {
-        timeout: 900, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8",
+      // Not execFile's own `timeout` (FR-904): at that limit Node closes the output unread. A ps that had
+      // finished while this thread was held then came back empty, or cut short, and without an error.
+      const ps = pending = cp.execFile("/bin/ps", ["-A", "-o", "pid=,ppid=,rss="], {
+        killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8",
       }, (error, listing) => {
+        clearInterval(limit);
         pending = undefined;
         if (done) return;
         try {
           if (error) throw error;
           if (treeBytes(pid, listing) > PAGE_MAX_RSS_BYTES) end("memory");
         } catch { end("crashed"); }
+        // A second that fell due while ps ran was skipped, so ask now.
+        if (due) read();
       });
+      // One hold of this thread costs one step at most. So a ps that only waits for its output to be read keeps
+      // the rest of its time, and killing one that has already finished loses nothing it wrote.
+      limit = setInterval(() => {
+        left -= PS_STEP_MS;
+        try {
+          if (left === 0) ps.kill("SIGKILL");
+          // No answer two steps after that: ps cannot be stopped, or something else keeps its output open.
+          if (left === -2 * PS_STEP_MS) end("crashed");
+        } catch { end("crashed"); }
+      }, PS_STEP_MS);
     } catch { end("crashed"); }
-  }, 1000);
+  }
+  const timer = setInterval(read, PS_EVERY_MS);
   return () => {
     done = true;
     clearInterval(timer);
+    clearInterval(limit);
     pending?.kill("SIGKILL");
   };
 }
