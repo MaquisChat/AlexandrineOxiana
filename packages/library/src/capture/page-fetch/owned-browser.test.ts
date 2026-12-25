@@ -230,6 +230,20 @@ it.each(orders)("reports a killed shell as killed when %s first", async first =>
   f.gone();
 });
 
+it.each(orders)("ends the wait as soon as the exit signal comes when %s first", async first => {
+  const f = await fixture(onTestFinished);
+  const turned = vi.fn();
+  await expect(forced(first, f, "kill -KILL $$", onTestFinished, {
+    // The exit signal is let go right after this. The start then ends in promise jobs, before the event loop turns.
+    afterwards: ended => {
+      expect(ended).toBe(false);
+      setImmediate(turned);
+    },
+  })).rejects.toThrow(/^killed$/);
+  expect(turned).not.toHaveBeenCalled();
+  f.gone();
+});
+
 it.each(["exit 0", "exit 3", "kill -TERM $$"])("reports a shell that ends by itself (%s) as crashed", async script => {
   const f = await fixture(onTestFinished);
   await expect(f.shell(script)).rejects.toThrow(/^crashed$/);
@@ -248,10 +262,10 @@ it("gives up on an exit signal that never comes after Playwright closes the lost
   const overdue = vi.fn();
   await expect(forced(orders[0], f, "kill -KILL $$", onTestFinished, {
     release: false, before: () => { lostAt = performance.now(); },
-    afterwards: () => { setTimeout(overdue, 150); },
+    afterwards: () => { setTimeout(overdue, 101); },
   })).rejects.toThrow(/^crashed$/);
-  // The wait is the 100 ms of owned-browser.ts, and no shorter. It is also over before a timer of 150 ms
-  // that was set after it began: timers end in the order of their times, however busy the machine is.
+  // The wait is the 100 ms of owned-browser.ts, and no shorter. It is also no longer: it is over before a timer of
+  // 101 ms that was set after it began. Timers end in the order of their times, however busy the machine is.
   expect(performance.now() - lostAt).toBeGreaterThanOrEqual(90);
   expect(overdue).not.toHaveBeenCalled();
   f.gone();
