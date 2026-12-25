@@ -1,5 +1,5 @@
 /**
- * Test-only (imported by tests alone): made-up photos whose place block has the forms real cameras write (FR-1106).
+ * Test-only (imported by tests alone): made-up photos, films and recordings whose place has the forms real devices write (FR-1106).
  * No foreign photo is kept: a 4x4 grey TIFF is built with the given entries of the EXIF GPS block.
  */
 const u16 = (n: number) => Buffer.from([n & 0xff, (n >> 8) & 0xff]);
@@ -34,18 +34,25 @@ function directory(entries: Entry[], offset: number): Buffer {
 export type Dms = Array<[number, number]>;
 const rationals = (parts: Dms) => Buffer.concat(parts.flat().map(u32));
 
+const coordinate = (tag: number, v: Dms | string): Entry => (typeof v === "string" ? [tag, 2, v.length + 1, ascii(v)] : [tag, 5, v.length, rationals(v)]);
+
 export interface PlaceBlock {
-  lat?: Dms;
-  latRef?: "N" | "S";
-  lon?: Dms;
-  lonRef?: "E" | "W";
+  /** Text: written as text instead of fractions. */
+  lat?: Dms | string;
+  latRef?: "N" | "S" | "";
+  lon?: Dms | string;
+  lonRef?: "E" | "W" | "";
   /** Altitude, time stamp and date stamp too. */
   timeAndAltitude?: boolean;
+  /** A place in the photo's XMP too, as its text is written there. */
+  xmp?: { lat: string; lon: string };
 }
 
 /** 51 degrees 25.4903 minutes and 0 degrees 40.4137 minutes, the seconds written as 0/0: the block of the real photo. */
 export const HALF_LAT: Dms = [[51, 1], [254903, 10000], [0, 0]];
 export const HALF_LON: Dms = [[0, 1], [404137, 10000], [0, 0]];
+/** All parts 0/0, as a camera or phone without a position fix writes it. */
+export const NOTHING: Dms = [[0, 0], [0, 0], [0, 0]];
 export const HALF_PLACE: PlaceBlock = { lat: HALF_LAT, latRef: "N", lon: HALF_LON, lonRef: "W" };
 
 /** The photo's bytes; without `place`, a photo with no place block. `word` makes the bytes differ. */
@@ -53,10 +60,10 @@ export function placePhoto(place?: PlaceBlock, word = "photo"): Buffer {
   const pixels = Buffer.alloc(16, 128);
   const placeAt = 8 + pixels.length;
   const gps: Entry[] = [[0, 1, 4, Buffer.from([2, 2, 0, 0])]];
-  if (place?.latRef) gps.push([1, 2, 2, ascii(place.latRef)]);
-  if (place?.lat) gps.push([2, 5, place.lat.length, rationals(place.lat)]);
-  if (place?.lonRef) gps.push([3, 2, 2, ascii(place.lonRef)]);
-  if (place?.lon) gps.push([4, 5, place.lon.length, rationals(place.lon)]);
+  if (place?.latRef !== undefined) gps.push([1, 2, place.latRef.length + 1, ascii(place.latRef)]);
+  if (place?.lat) gps.push(coordinate(2, place.lat));
+  if (place?.lonRef !== undefined) gps.push([3, 2, place.lonRef.length + 1, ascii(place.lonRef)]);
+  if (place?.lon) gps.push(coordinate(4, place.lon));
   if (place?.timeAndAltitude) {
     gps.push([5, 1, 1, Buffer.from([0])], [6, 5, 1, rationals([[120, 1]])]);
     gps.push([7, 5, 3, rationals([[10, 1], [20, 1], [30, 1]])], [29, 2, 11, ascii("2024:07:14")]);
@@ -64,6 +71,11 @@ export function placePhoto(place?: PlaceBlock, word = "photo"): Buffer {
   const block = place ? directory(gps, placeAt) : Buffer.alloc(0);
   const mainAt = placeAt + block.length;
   const text = (tag: number, s: string): Entry => [tag, 2, s.length + 1, ascii(s)];
+  const xmp = Buffer.from(
+    place?.xmp
+      ? `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="${place.xmp.lat}" exif:GPSLongitude="${place.xmp.lon}"/></rdf:RDF></x:xmpmeta>`
+      : "",
+  );
   const main = directory(
     [
       [256, 3, 1, u16(4)],
@@ -79,9 +91,46 @@ export function placePhoto(place?: PlaceBlock, word = "photo"): Buffer {
       [278, 3, 1, u16(4)],
       [279, 4, 1, u32(pixels.length)],
       text(306, "2012:06:23 16:19:48"),
+      ...(place?.xmp ? [[700, 1, xmp.length, xmp] as Entry] : []),
       ...(place ? [[0x8825, 4, 1, u32(placeAt)] as Entry] : []),
     ],
     mainAt,
   );
   return Buffer.concat([Buffer.from("II*\0", "latin1"), u32(mainAt), pixels, block, main]);
+}
+
+const box = (type: string, ...parts: Buffer[]) => {
+  const body = Buffer.concat(parts);
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(body.length + 8);
+  head.write(type, 4, "latin1");
+  return Buffer.concat([head, body]);
+};
+const be32 = (...ns: number[]) => {
+  const b = Buffer.alloc(ns.length * 4);
+  ns.forEach((n, i) => b.writeUInt32BE(n, i * 4));
+  return b;
+};
+
+/** A film (.mov) or a recording (.m4a) that states its position in one or both of the two usual places (`userData` can hold several); there is no picture and no sound in it. */
+export function placeFilm(kind: "mov" | "m4a", place: { keys?: string; userData?: string | string[] }): Buffer {
+  const name = Buffer.from("com.apple.quicktime.location.ISO6709", "latin1");
+  return Buffer.concat([
+    box("ftyp", Buffer.from(kind === "mov" ? "qt  " : "M4A ", "latin1"), be32(0), Buffer.from(kind === "mov" ? "qt  " : "M4A ", "latin1")),
+    box(
+      "moov",
+      box("mvhd", be32(0, 0, 0, 600, 600, 0x10000), Buffer.alloc(76)),
+      ...(place.userData === undefined ? [] : [box("udta", ...[place.userData].flat().map((said) => box("\u00a9xyz", Buffer.from([0, said.length, 0x15, 0xc7]), Buffer.from(said, "latin1"))))]),
+      ...(place.keys === undefined
+        ? []
+        : [
+            box(
+              "meta",
+              box("hdlr", be32(0, 0), Buffer.from("mdta", "latin1"), Buffer.alloc(13)),
+              box("keys", be32(0, 1), box("mdta", name)),
+              box("ilst", box("\0\0\0\u0001", box("data", be32(1, 0), Buffer.from(place.keys, "latin1")))),
+            ),
+          ]),
+    ),
+  ]);
 }

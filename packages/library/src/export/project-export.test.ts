@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { newId, type Annotation, type Project, type SourceDraft, type SourceFile } from "@ao/core";
 import { buildCameraTiff } from "../../../../tests/fixtures/generate.mjs";
 import { setExifReaderForTests } from "../extract/exif.js";
-import { HALF_PLACE, placePhoto } from "../extract/place-testing.js";
+import { HALF_PLACE, NOTHING, placeFilm, placePhoto } from "../extract/place-testing.js";
 import { shutdownExtractors } from "../extract/index.js";
 import type { ScanItem } from "../import/bulk/scan.js";
 import { ProxyQueue } from "../import/proxies.js";
@@ -380,6 +380,33 @@ captureMethods: [manual_upload]
           expect(r.omittedFiles).toBe(1);
           expect(r.notes).toEqual(["1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations."]);
         });
+
+    for (const mode of ["coarsen", "strip"] as const) {
+      for (const [ext, mime] of [["mov", "video/quicktime"], ["m4a", "audio/mp4"]] as const)
+        it.each([["broken", { keys: "+40.6892-nan.0000/" }], ["0/0 first, a good one second", { keys: "+00.0000+000.0000/", userData: "+40.6892-074.0445/" }]])(
+          `${mode}, ${ext} with a position that is %s: left out and counted the same`,
+          async (_name, place) => {
+            const p = await makeProject(kit, gov(mode), true, "Half film");
+            const path = join(kit.tmp, `half.${ext}`);
+            await writeFile(path, placeFilm(ext, place));
+            await addSource(kit, p, { title: "Harbour film", files: [{ path, role: "original", handling: "copy", mime }] });
+            const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+            expect((await walk(r.path)).filter((n) => n.endsWith(`.${ext}`))).toEqual([]);
+            expect(r.omittedFiles).toBe(1);
+            expect(r.notes).toEqual(["1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations."]);
+          },
+        );
+
+      it(`${mode}: a photo of a camera without a position fix (all parts 0/0) is copied out, as before`, async () => {
+        const p = await makeProject(kit, gov(mode), true, "No fix");
+        const tif = join(kit.tmp, "nofix.tif");
+        await writeFile(tif, placePhoto({ lat: NOTHING, latRef: "", lon: NOTHING, lonRef: "" }));
+        await addSource(kit, p, { title: "Harbour photo", files: [{ path: tif, role: "original", handling: "copy", mime: "image/tiff" }] });
+        const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+        expect(await photosIn(r.path)).toHaveLength(1);
+        expect(r).toMatchObject({ omittedFiles: 0, notes: [] });
+      });
+    }
 
     it("keep: the original is copied out as it is", async () => {
       const p = await makeProject(kit, gov("keep"), true, "Half");

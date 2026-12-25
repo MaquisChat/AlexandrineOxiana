@@ -24,7 +24,7 @@ export interface MediaMetadata {
   locationText?: boolean;
   /** Raw coordinates as stored; coarsening/stripping is governed elsewhere (spec 5.3). */
   gps?: { lat: number; lon: number; alt?: number };
-  /** The file names a latitude, a longitude or a position, but not one that can be read as a place (FR-1106): possibly located, like `readFailed`. */
+  /** The file names a latitude, a longitude or a position, but not one that can be read as a place, and it is not a block of nothing, all parts 0/0 (FR-1106): possibly located, like `readFailed`. */
   placeUnread?: boolean;
   durationSec?: number;
   width?: number;

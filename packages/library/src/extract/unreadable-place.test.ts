@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { locationUnread, mayHaveLocation } from "../import/resolve.js";
+import { setExifReaderForTests } from "./exif.js";
 import { extractMetadata, mediaFromTags, shutdownExtractors } from "./index.js";
-import { HALF_LAT, HALF_LON, HALF_PLACE, placePhoto, type Dms, type PlaceBlock } from "./place-testing.js";
+import { HALF_LAT, HALF_LON, HALF_PLACE, NOTHING, placeFilm, placePhoto, type Dms, type PlaceBlock } from "./place-testing.js";
 
 let tmp: string;
 beforeAll(async () => {
@@ -16,7 +17,7 @@ afterAll(async () => {
   await rm(tmp, { recursive: true, force: true });
 });
 
-const said = (media: ReturnType<typeof mediaFromTags>) => ({ located: mayHaveLocation("image/jpeg", { media }), unread: locationUnread("image/jpeg", { media }) });
+const said = (media: ReturnType<typeof mediaFromTags>, mime = "image/jpeg") => ({ located: mayHaveLocation(mime, { media }), unread: locationUnread(mime, { media }) });
 const UNREAD = { located: true, unread: true };
 const LOCATED = { located: true, unread: false };
 const NO_PLACE = { located: false, unread: false };
@@ -64,8 +65,12 @@ describe("the tags as the reading tool gives them", () => {
   });
 });
 
+it("the mark counts for photos, films and recordings, and for no other kind of file", () => {
+  for (const mime of ["image/heic", "video/quicktime", "audio/mp4"]) expect(said({ placeUnread: true }, mime)).toEqual(UNREAD);
+  expect(said({ placeUnread: true }, "application/pdf")).toEqual(NO_PLACE);
+});
+
 describe("files read by the real tool", () => {
-  const NOTHING: Dms = [[0, 0], [0, 0], [0, 0]];
   const ZERO: Dms = [[0, 1], [0, 1], [0, 1]];
   const GOOD_LAT: Dms = [[51, 1], [30, 1], [0, 1]];
   const GOOD_LON: Dms = [[13, 1], [24, 1], [0, 1]];
@@ -85,6 +90,17 @@ describe("files read by the real tool", () => {
     ["longitude not readable", { lat: GOOD_LAT, latRef: "N", lon: NOTHING, lonRef: "E" }],
     ["latitude not readable", { lat: NOTHING, latRef: "N", lon: GOOD_LON, lonRef: "E" }],
     ["longitude alone half readable", { lon: HALF_LON, lonRef: "E" }],
+    ["half readable, no references", { lat: HALF_LAT, lon: HALF_LON }],
+    ["only the degrees missing", { lat: [[0, 0], [25, 1], [0, 1]], latRef: "S", lon: [[0, 0], [40, 1], [0, 1]], lonRef: "W" }],
+    ["only one part of all six is a number", { lat: NOTHING, latRef: "S", lon: [[0, 0], [40, 1], [0, 0]], lonRef: "W" }],
+    ["on the equator, longitude half readable, west", { lat: ZERO, latRef: "N", lon: HALF_LON, lonRef: "W" }],
+    ["on the zero meridian, latitude half readable, south", { lat: HALF_LAT, latRef: "S", lon: ZERO, lonRef: "E" }],
+    ["on the equator, longitude nothing, west", { lat: ZERO, latRef: "N", lon: NOTHING, lonRef: "W" }],
+    ["a latitude of 0 alone", { lat: ZERO, latRef: "N" }],
+    ["not written as fractions, so they cannot be looked at", { lat: "51 25.4903 undef", latRef: "N", lon: "0 40.4137 undef", lonRef: "E" }],
+    ["XMP: only the latitude is a number", { xmp: { lat: "51,25.4903N", lon: "" } }],
+    ["XMP: out of range", { xmp: { lat: "123,0N", lon: "13,24E" } }],
+    ["XMP good, the place block 0/0", { lat: ZERO, latRef: "N", lon: ZERO, lonRef: "E", xmp: { lat: "51,25.4903N", lon: "0,40.4137W" } }],
     // The tool's wrapper takes these tags away and leaves only a warning.
     ["latitude out of range", { lat: [[123, 1], [0, 1], [0, 1]], latRef: "N", lon: GOOD_LON, lonRef: "E" }],
     ["longitude out of range", { lat: GOOD_LAT, latRef: "N", lon: [[200, 1], [0, 1], [0, 1]], lonRef: "E" }],
@@ -99,9 +115,54 @@ describe("files read by the real tool", () => {
     ["a version only", {}],
     ["a version, a time stamp and an altitude", { timeAndAltitude: true }],
     ["latitude 0 with longitude 0", { lat: ZERO, latRef: "N", lon: ZERO, lonRef: "E" }],
+    // A camera without a position fix: a block of nothing, whatever the references.
+    ...(["N", "S", ""] as const).flatMap((latRef) => (["E", "W", ""] as const).map((lonRef): [string, PlaceBlock] => [`all parts 0/0, ${latRef || "-"} ${lonRef || "-"}`, { lat: NOTHING, latRef, lon: NOTHING, lonRef }])),
+    ["all parts 0/0, no references", { lat: NOTHING, lon: NOTHING }],
+    ["XMP: both empty", { xmp: { lat: "", lon: "" } }],
+    ["XMP: no number in either", { xmp: { lat: "nan,nanS", lon: "nan,nanW" } }],
+    ["XMP: 0 and 0", { xmp: { lat: "0,0N", lon: "0,0E" } }],
     ["latitude 0 with longitude 0, south west", { lat: ZERO, latRef: "S", lon: ZERO, lonRef: "W" }],
   ])("%s: no place, as before", async (name, place) => {
     expect(said(await read(`none ${name}`, place))).toEqual(NO_PLACE);
+  });
+
+  describe.each([["mov", "video/quicktime"], ["m4a", "audio/mp4"]] as const)("%s", (kind, mime) => {
+    const GOOD = "+40.6892-074.0445/";
+    const BROKEN = "+40.6892-nan.0000/";
+    const ZEROS = "+00.0000+000.0000/";
+    it.each<[string, { keys?: string; userData?: string | string[] }, object]>([
+      ["one good position", { keys: GOOD }, LOCATED],
+      ["the other good position", { userData: GOOD }, LOCATED],
+      ["a broken position", { keys: BROKEN }, UNREAD],
+      ["both broken", { keys: BROKEN, userData: BROKEN }, UNREAD],
+      ["0/0 first, a good one second", { keys: ZEROS, userData: GOOD }, UNREAD],
+      ["0/0 first, a broken one second", { keys: ZEROS, userData: BROKEN }, UNREAD],
+      ["the same tag twice, a good position and then 0/0", { userData: [GOOD, ZEROS] }, UNREAD],
+      ["out of range", { keys: "+95.0000+000.0000/" }, UNREAD],
+      ["0/0", { keys: ZEROS }, NO_PLACE],
+      ["both 0/0", { keys: ZEROS, userData: ZEROS }, NO_PLACE],
+      ["0/0 with a height", { keys: "+00.0000+000.0000+035.000/" }, NO_PLACE],
+      ["no number at all", { keys: "XXXXXXXXXXXXXXXXXX" }, NO_PLACE],
+      ["no position", {}, NO_PLACE],
+    ])("%s", async (name, place, expected) => {
+      const path = join(tmp, `${name.replace(/\W+/gu, "-")}.${kind}`);
+      await writeFile(path, placeFilm(kind, place));
+      expect(said((await extractMetadata(path, mime)).media!, mime)).toEqual(expected);
+    });
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["the tags were taken away", { warnings: ["Ignoring zero coordinates from GPSLatitude/GPSLongitude"] }],
+    ["the values are empty", { GPSLatitude: "", GPSLongitude: "", warnings: [] }],
+  ])("%s and the second look at the file fails: the place counts as unread, the other details stay", async (_name, tags) => {
+    setExifReaderForTests(async () => ({ Make: "Canon", errors: [], ...tags }));
+    try {
+      const { media } = await extractMetadata(join(tmp, "gone.tif"), "image/tiff");
+      expect(said(media!)).toEqual(UNREAD);
+      expect(media!.device).toBe("Canon");
+    } finally {
+      setExifReaderForTests(undefined);
+    }
   });
 
   it("a readable place stays one", async () => {
