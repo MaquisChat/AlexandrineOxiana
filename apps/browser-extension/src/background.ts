@@ -16,10 +16,18 @@ import { bytesToBase64, captureFullPage, createCaptureLimiter } from "./content/
 import { validateSelectors, type SelectorsConfig } from "./content/selectors-schema.js";
 import { FIND_WAITS, createFinder, createResultStore, parseFindSend, parseResultForget, readWaitingWith, type WaitingRead } from "./find.js";
 import type { PortLike } from "./find-protocol.js";
+import { withKeepAlive } from "./keep-alive.js";
 import { afterSend, parsePending, removePending, sendInChunks } from "./pending.js";
 import type { BackgroundRequest, CaptureReply, ProfileStatus } from "./types.js";
 
 const api = createApi({ fetch: (input, init) => fetch(input, init), storage: browser.storage.local });
+
+/**
+ * A cheap call to the browser, for a worker that waits: it starts afresh the 30 seconds after which the browser stops
+ * an idle worker. A request that waits for its answer does not, and a timer alone does not either (FR-986). Find's
+ * sending and a capture's POST both make it.
+ */
+const keepAlive = (): void => void browser.runtime.getPlatformInfo().catch(() => undefined);
 
 // ---- Find and acquire: a tab's PDF for the work waiting in this browser (R348 i; find.ts) ----
 
@@ -43,7 +51,7 @@ const finder = createFinder({
   // For the popup's next opening, if it was closed meanwhile: the sentence, its time and its ticket's hash, nothing else.
   saveResult: (result) => results.save(result),
   // A call to the browser resets the idle worker's timer while a sending runs.
-  keepAlive: () => void browser.runtime.getPlatformInfo().catch(() => undefined),
+  keepAlive,
 });
 
 /** captureVisibleTab allows two calls a second for the whole extension: one limiter for all captures. */
@@ -110,6 +118,13 @@ export function errorText(e: unknown): string {
 
 // ---- capture this page ----
 const busy = new Set<number>();
+/**
+ * How long at most the worker keeps itself awake for the app's answer to one capture: ten minutes (FR-986; the owner's
+ * answer of 25 December 2026, R1170). The app may answer late — after a download, for one — and the popup is usually
+ * closed by then. When this time is over the calls end, the request is left alone, and the browser does what it did
+ * before: it stops the worker once it has been idle for 30 seconds, and an answer that comes after that is lost.
+ */
+const CAPTURE_ANSWER_LONGEST = 10 * 60_000;
 
 async function capturePage(tabId: number, projectId: string, alsoDownload: boolean): Promise<CaptureReply> {
   if (busy.has(tabId)) return { ok: false, message: "This tab is already being captured." };
@@ -150,7 +165,8 @@ async function capturePage(tabId: number, projectId: string, alsoDownload: boole
     notes.push(...fitted.notes);
     if (shot.truncated) notes.push("The page is very long: the screenshot stops after 30,000 pixels.");
     else if (shot.scaled) notes.push("The screenshot was made smaller to fit in memory.");
-    const r = await api.captureBrowser(body);
+    // Kept awake for the answer, the popup open or not (keep-alive.ts): the calls are under way before the POST is sent.
+    const r = await withKeepAlive(() => api.captureBrowser(body), keepAlive, { every: FIND_WAITS.keepAlive, longest: CAPTURE_ANSWER_LONGEST });
     return { ok: true, sourceId: r.sourceId, message: captureMessage(r, notes) };
   } catch (e) {
     return { ok: false, message: errorText(e) };
