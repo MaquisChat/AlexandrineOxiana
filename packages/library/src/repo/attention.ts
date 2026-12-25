@@ -26,6 +26,10 @@
  * `audit-recorded-late`. What cannot be repaired keeps its record; the researcher can set it aside
  * (R154 d, `setAsideMark` in repo.ts).
  *
+ * One exception (FR-977, `openRepoForMove` in repo.ts): the opening a library move makes of its own
+ * new place while the move's journal is still there settles nothing and moves no outbox entry; every
+ * record stays as it is, and the first ordinary writable open after the move settles it.
+ *
  * Device-local outbox (R154 e): a mark that belongs in a library this device does not hold the lock
  * for (or whose project folder cannot take it) is written to
  * `<appConfigDir>/attention-outbox/<libraryId>/<id>.json`, shown on this device (`audit-waiting`), and

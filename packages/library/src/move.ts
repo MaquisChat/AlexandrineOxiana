@@ -48,7 +48,7 @@ import { PathEscapeError } from "./repo/errors.js";
 import { assertContained } from "./repo/io.js";
 import { holdsLock, newAttentionId, projectFolderOf, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import { KEPT_WARNINGS_FILE, readKeptWarnings } from "./repo/kept-warnings.js";
-import { openRepo, recordOrMark, recoveryPendingProjects, repoLibrary, type Repo } from "./repo/repo.js";
+import { openRepo, openRepoForMove, recordOrMark, recoveryPendingProjects, repoLibrary, type Repo } from "./repo/repo.js";
 import { parseProjectJson } from "./repo/state.js";
 
 export { MOVE_JOURNAL, MOVED_MARKER };
@@ -1187,6 +1187,10 @@ export class MoveFinishRefusedError extends Error {
  * It holds the destination's lock for every step (the destination is opened read-write, ignoring the journal; held by
  * another, it refuses) and, when the old copy must be marked again, that copy's own lock for that step. A step that fails
  * throws; the journal then records only the steps that completed, and the next opening tries again.
+ *
+ * FR-977: its own opening of the destination delivers no waiting note (openRepoForMove). A finishing cut short after such
+ * a delivery would be refused at every later opening: the late entry is not one of the lines the check allows, and the
+ * note's file, which the move verified, would be gone.
  */
 export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: string; actor?: string } = {}): Promise<MoveResult | undefined> {
   const dest = resolve(destRoot);
@@ -1255,7 +1259,7 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
     if (lib.mode !== "read-write" || lib.id !== j.libraryId) {
       throw new MoveNotAllowedError("read-only", `The library's new place could not be opened for writing (${lib.readOnlyReason ?? "another library"})`);
     }
-    const repo = await openRepo(lib, new KeyRing(), { clock: deps.clock, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
+    const repo = await openRepoForMove(lib, new KeyRing(), { clock: deps.clock, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
     return await runSwitch(dest, j, rec, deps, { destRepo: repo, oldLockHeld: markAgain, afterMarkOld: releaseOld, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
   } finally {
     await lib?.close();
@@ -1628,7 +1632,9 @@ async function auditIn(
       lib = await openLibraryInternal(root, deps, {}, { ignoreMoveJournal: check.ignoreMoveJournal });
       if (lib.id !== check.expectId) throw new Error("the folder holds a different library");
       if (lib.mode !== "read-write") throw new Error(`the library opened read-only (${lib.readOnlyReason ?? "unknown"}); pass its open repo`);
-      repo = await openRepo(lib, new KeyRing(), { clock: deps.clock, ...(ctx.tz ? { tz: ctx.tz } : {}), ...(ctx.actor ? { actor: ctx.actor } : {}) });
+      const o = { clock: deps.clock, ...(ctx.tz ? { tz: ctx.tz } : {}), ...(ctx.actor ? { actor: ctx.actor } : {}) };
+      // FR-977: at a new place whose move has not finished, no waiting note is delivered.
+      repo = check.ignoreMoveJournal ? await openRepoForMove(lib, new KeyRing(), o) : await openRepo(lib, new KeyRing(), o);
     }
   } catch (err) {
     repo = undefined;

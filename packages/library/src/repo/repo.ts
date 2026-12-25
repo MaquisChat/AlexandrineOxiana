@@ -696,14 +696,34 @@ export function openRepo(library: Library, keyRing: KeyRing, opts: RepoOptions =
   return openRepoInternal(library, keyRing, { index, tz, clock, actor, device, ...(noHeal ? { noHeal } : {}) });
 }
 
-/** openRepo plus internal (test-only) options; reached from tests through testing.ts. */
+/**
+ * Package-internal (library move, FR-977): the opening a move makes of its own new place while the move's journal is
+ * still there (the audit step, and a finishing at a later opening). It delivers no waiting note: every attention note
+ * and every outbox entry stays exactly as it is, and the first ordinary opening after the move delivers them. The
+ * finishing's check (finishMoveAt) allows only the move's own lines after what was verified and wants every verified
+ * file still there; an opening that recorded a waiting note late and removed its file would fail that check for good.
+ * Not exported from the package.
+ */
+export function openRepoForMove(library: Library, keyRing: KeyRing, opts: Pick<RepoOptions, "clock" | "tz" | "actor"> = {}): Promise<Repo> {
+  return openRepoInternal(library, keyRing, { ...opts, leaveWaitingNotes: true });
+}
+
+/** Package-internal: what a move asks of the opening of its own new place (FR-977). Not re-exported from the package. */
+export interface MoveOpening {
+  /** Deliver no waiting attention note and no outbox entry; leave each exactly as it is. */
+  leaveWaitingNotes?: boolean;
+}
+
+/** openRepo plus internal options: the test-only ones (reached from tests through testing.ts) and the move's (openRepoForMove). */
 export async function openRepoInternal(
   library: Library,
   keyRing: KeyRing,
-  opts: RepoOptions & InternalOptions,
+  opts: RepoOptions & InternalOptions & MoveOpening,
 ): Promise<Repo> {
   const core = new RepoCore(library, keyRing, opts);
   const writable = library.mode === "read-write" && !opts.noHeal;
+  // FR-977: the opening a move makes of its own new place delivers no waiting note (see openRepoForMove).
+  const deliver = writable && !opts.leaveWaitingNotes;
   // FR-068 (R607 c): the stale copy of a move that stopped before its old copy was marked (read-only; the library still
   // at its old place) is not compared with this computer's record of the audit logs' heads: its logs are only older than
   // the living library's. Their chains are still checked.
@@ -824,7 +844,7 @@ export async function openRepoInternal(
     if (problem) core.integrityWarnings.push({ projectId: st.project.id, ...problem });
     if (!verify.ok) st.auditUnverified = true;
     // Marks this device kept for this library (R154 e): a project that cannot be settled now takes them into its folder.
-    if (writable && (blocked || !verify.ok)) {
+    if (deliver && (blocked || !verify.ok)) {
       await moveOutboxIntoProject(core, st).catch((err: unknown) => {
         if (err instanceof SimulatedCrash) throw err;
       });
@@ -862,7 +882,7 @@ export async function openRepoInternal(
         if (st.audit.head?.seq !== headBefore) appended = true;
       }
       // Audit events an action could not write, and permissions a restore could not set (Task 50).
-      if (verify.ok) {
+      if (deliver && verify.ok) {
         const settled = await settleAttention(core, st, events, at);
         if (settled > 0) {
           appended = true;
@@ -888,7 +908,7 @@ export async function openRepoInternal(
     }
   }
   // This device's outbox entries for projects the library no longer has (N9).
-  if (writable) {
+  if (deliver) {
     await settleOrphanOutbox(core).catch((err: unknown) => {
       if (err instanceof SimulatedCrash) throw err;
     });

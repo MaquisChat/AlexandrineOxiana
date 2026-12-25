@@ -14,7 +14,7 @@ import { pageTextOf } from "./capture/page-text.js";
 import { addSource, makeKit, makeProject, type Kit } from "./export/test-kit.js";
 import { helperSeams } from "./helper-process.js";
 import * as entry from "./index.js";
-import { importChange } from "./repo/repo.js";
+import { importChange, openRepoForMove, openRepoInternal } from "./repo/repo.js";
 import { seams } from "./repo/seams.js";
 import { confirmationSeams } from "./repo/sources.js";
 import { fromRel, identityOf, lookNow, undoEntries } from "./repo/txn.js";
@@ -154,6 +154,12 @@ describe("R526 M5: the roll-back's look seams are inert outside NODE_ENV=test", 
 
   it("FR-068 (R612 m-C): completeMove (which resumes any switching journal without the move's judgement) is not exported from the package's entry", () => {
     expect(Object.keys(entry)).not.toContain("completeMove");
+  });
+
+  it("FR-977: the opening a move makes of its own new place (openRepoForMove, which delivers no waiting note) and the opening that takes its option (openRepoInternal) are not exported from the package's entry, under any name", () => {
+    for (const name of ["openRepoForMove", "openRepoInternal"]) expect(Object.keys(entry)).not.toContain(name);
+    expect(Object.values(entry)).not.toContain(openRepoForMove);
+    expect(Object.values(entry)).not.toContain(openRepoInternal);
   });
 });
 

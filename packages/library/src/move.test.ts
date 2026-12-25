@@ -31,7 +31,9 @@ import { backupProject, backupSeams, listBackups, pruneBackups, restoreBackup } 
 import { exportBibliography } from "./export/bibliography.js";
 import { writeRefmanExport } from "./export/refman-export.js";
 import { OldCopiesUnreadableError, addPendingOldCopy, markPendingComplete } from "./old-copies.js";
+import { reconnect } from "./reconnect.js";
 import { listLibraries } from "./registry.js";
+import { newAttentionId, readOutbox, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import { projectWarnings, type Repo } from "./repo/index.js";
 import { SimulatedCrash, openTestRepo, seams } from "./repo/testing.js";
 
@@ -3240,5 +3242,230 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
     const dest = join(tmp, "Dest");
     await executeMove(f.lib, dest, { deps: mkDeps(), env });
     expect(await hashes(join(dest, "Backups"))).toEqual(before);
+  });
+});
+
+describe("FR-977: a waiting note does not stop an interrupted move from being finished", () => {
+  /** A well-formed waiting note (attention.ts parseRecord accepts it). */
+  const waiting = (over: Partial<UnrecordedAudit> = {}): UnrecordedAudit => ({
+    formatVersion: 1,
+    id: newAttentionId(),
+    kind: "audit-unrecorded",
+    occurredAt: "2026-11-08T10:00:00.000Z",
+    actor: "tester",
+    device: "dev-A",
+    action: "library.relink",
+    details: { files: 1 },
+    state: "ready",
+    reason: "ENOSPC",
+    ...over,
+  });
+  const notesAt = (root: string, folder: string) => readdir(join(root, folder, "attention")).catch(() => [] as string[]);
+  const relinks = async (root: string, folder: string) => (await auditOf(root, folder)).filter((e) => e.action === "library.relink");
+  /** An ordinary opening for writing, as the app makes after a move. */
+  async function ordinaryOpening(root: string) {
+    const lib = await openLibrary(root, mkDeps());
+    open.push(lib);
+    expect(lib.mode).toBe("read-write");
+    return openTestRepo(lib, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+  }
+
+  it("T1: stopped after the audit step with a relink note waiting: the next opening finishes the move, and the first ordinary opening delivers the note, once", async () => {
+    const f = await fixture();
+    const rec = waiting();
+    await writeAttention(f.lib.root, f.a.folder, rec);
+    // A real, readable note: without this line a malformed note could make the test pass for the wrong reason.
+    expect(await projectWarnings(f.repo, f.a.id)).toContain("audit-unrecorded");
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "audit-move";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+
+    // Before FR-977 the finishing refused here, at every opening: files differ, count 2 (the audit step's own opening
+    // had recorded the note late, a line the finishing does not allow, and removed the note's file, which it expects).
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    expect(await readdir(dest)).not.toContain(".move-journal.json");
+
+    // The move delivered nothing: the note is where it was copied, and no late line was written.
+    expect(await notesAt(dest, f.a.folder)).toEqual([`${rec.id}.json`]);
+    expect(await relinks(dest, f.a.folder)).toEqual([]);
+    for (const fo of [f.a.folder, f.b.folder]) expect((await auditOf(dest, fo)).filter((e) => e.action === "library.move")).toHaveLength(1);
+
+    // The first ordinary opening delivers it: one late entry, the warning, the note gone.
+    const r = await ordinaryOpening(dest);
+    const late = await relinks(dest, f.a.folder);
+    expect(late).toHaveLength(1);
+    expect(late[0]!.details).toMatchObject({ files: 1, attentionId: rec.id, recordedLate: { occurredAt: "2026-11-08T10:00:00.000Z", reason: "ENOSPC", by: "dev-A" } });
+    expect(r.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: f.a.id, kind: "audit-recorded-late" }));
+    expect(await notesAt(dest, f.a.folder)).toEqual([]);
+    expect(await projectWarnings(r, f.a.id)).toEqual([]);
+  });
+
+  it("T2: a finishing that was itself cut short after it opened the new place: the next opening still finishes", async () => {
+    const f = await fixture();
+    const rec = waiting();
+    await writeAttention(f.lib.root, f.a.folder, rec);
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "mark-old";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    moveSeams.fail = { at: "mark-complete" };
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ code: "ENOSPC" });
+    // Before FR-977: refused, files differ, count 2 (the first finishing's own opening had delivered the note).
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    expect(await notesAt(dest, f.a.folder)).toEqual([`${rec.id}.json`]);
+    expect(await relinks(dest, f.a.folder)).toEqual([]);
+  });
+
+  it("T3: a permissions note: the move changes nothing; the first ordinary opening restricts the file and records it, once", async () => {
+    const f = await fixture();
+    const sf = await f.repo.createSource(f.a.id, draft("Restored"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+    const rel = sf.assets[0]!.path;
+    await chmod(join(f.lib.root, rel), 0o644);
+    const id = newAttentionId();
+    await writeAttention(f.lib.root, f.a.folder, { formatVersion: 1, id, kind: "permissions-not-set", occurredAt: NOW, actor: "tester", device: "dev-A", sourceIds: [sf.source.id], action: "library.relink" });
+    expect(await projectWarnings(f.repo, f.a.id)).toContain("permissions-not-set");
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "audit-move";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    // Before FR-977: refused, files differ, count 2.
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    expect((await stat(join(dest, rel))).mode & 0o777).toBe(0o644);
+    expect(await notesAt(dest, f.a.folder)).toEqual([`${id}.json`]);
+    const r = await ordinaryOpening(dest);
+    expect((await stat(join(dest, rel))).mode & 0o777).toBe(0o600);
+    expect((await auditOf(dest, f.a.folder)).filter((e) => e.action === "library.permissions-restricted")).toHaveLength(1);
+    expect(await notesAt(dest, f.a.folder)).toEqual([]);
+    expect(r.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: f.a.id, kind: "audit-recorded-late" }));
+  });
+
+  it("T4: an entry waiting in this computer's outbox for a moved project stays there through the move and is delivered by the first ordinary opening, once", async () => {
+    const f = await fixture();
+    const rec = waiting({ action: "library.reconnect", details: { hint: "host-A:Src" } });
+    await writeOutbox(join(tmp, "config"), f.lib.id, f.a.id, rec);
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "audit-move";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    // Before FR-977: refused, files differ, count 1 (project A's audit log held the late line).
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    expect((await readOutbox(join(tmp, "config"), f.lib.id)).map((e) => e.record.id)).toEqual([rec.id]);
+    await ordinaryOpening(dest);
+    expect((await auditOf(dest, f.a.folder)).filter((e) => e.details?.attentionId === rec.id)).toHaveLength(1);
+    expect(await readOutbox(join(tmp, "config"), f.lib.id)).toEqual([]);
+  });
+
+  it("T5: a move that is not interrupted leaves the note for the first ordinary opening too, where it is shown (R154 b)", async () => {
+    const f = await fixture();
+    const rec = waiting();
+    await writeAttention(f.lib.root, f.a.folder, rec);
+    const dest = join(tmp, "Dest");
+    expect((await executeMove(f.lib, dest, { deps: mkDeps(), env })).verified).toBe(true);
+    // Before FR-977 the move's own opening delivered the note here, and its warning was dropped: nobody was told.
+    expect(await notesAt(dest, f.a.folder)).toEqual([`${rec.id}.json`]);
+    expect(await relinks(dest, f.a.folder)).toEqual([]);
+    const r = await ordinaryOpening(dest);
+    expect(await relinks(dest, f.a.folder)).toHaveLength(1);
+    expect(r.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: f.a.id, kind: "audit-recorded-late" }));
+    expect(await notesAt(dest, f.a.folder)).toEqual([]);
+  });
+
+  it("T7: a reconnect at the new place while the move is unfinished keeps its entry on this computer; a finishing cut short after that is still finished at the next opening", async () => {
+    const f = await fixture();
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "close-source";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    // What the reconnect route does after a finishing that could not finish: the folder opens read-only, and the
+    // reconnect is kept on this computer, one entry for each project.
+    const r = await reconnect(dest, f.lib.id, mkDeps(), { keyRing: ring });
+    expect(r.library.readOnlyReason).toBe("move-incomplete");
+    await r.library.close();
+    expect((await readOutbox(join(tmp, "config"), f.lib.id)).map((e) => e.projectId).sort()).toEqual([f.a.id, f.b.id].sort());
+    moveSeams.fail = { at: "mark-complete" };
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ code: "ENOSPC" });
+    // Before FR-977: refused, files differ, count 2 (the first finishing's own opening had written a late
+    // library.reconnect line into each project's audit log).
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    expect(await readOutbox(join(tmp, "config"), f.lib.id)).toHaveLength(2);
+    for (const fo of [f.a.folder, f.b.folder]) expect((await auditOf(dest, fo)).filter((e) => e.action === "library.reconnect")).toEqual([]);
+  });
+
+  // What FR-977 must leave as it was. The opening a move makes of its own new place differs from an ordinary one in the
+  // waiting notes alone, and the other openings a move makes by itself are ordinary ones.
+
+  it("the move's own entry, written through the opening the move makes of its new place, names who moved the library and carries the move's time", async () => {
+    const f = await fixture();
+    const dest = join(tmp, "Dest");
+    expect((await executeMove(f.lib, dest, { deps: mkDeps(), env, actor: "mover", tz: "UTC" })).verified).toBe(true);
+    for (const fo of [f.a.folder, f.b.folder]) {
+      const moves = (await auditOf(dest, fo)).filter((e) => e.action === "library.move");
+      expect(moves).toHaveLength(1);
+      expect(moves[0]).toMatchObject({ actor: "mover", at: now.toISOString() });
+    }
+  });
+
+  it("the same at a finishing: the move's entry names who opened the library there and carries the time of that opening", async () => {
+    const f = await fixture();
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "close-source";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env, actor: "mover", tz: "UTC" })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    now = new Date(now.getTime() + 3_600_000);
+    expect((await finishMoveAt(dest, mkDeps(), { actor: "finisher", tz: "UTC" }))?.verified).toBe(true);
+    for (const fo of [f.a.folder, f.b.folder]) {
+      const moves = (await auditOf(dest, fo)).filter((e) => e.action === "library.move");
+      expect(moves).toHaveLength(1);
+      expect(moves[0]).toMatchObject({ actor: "finisher", at: now.toISOString() });
+    }
+  });
+
+  // Not a promise, only where things stand, in this test and the next: the entry is recorded late inside the move or the
+  // deletion, in a repo whose warnings nobody reads, so nothing is said of it. Older than FR-977, which leaves both alone.
+  it("a split: the opening the move makes of the library that stays behind is an ordinary one and records that library's waiting note late, as before; the moved project's note waits at the new place", async () => {
+    const f = await fixture();
+    const moved = waiting();
+    const staying = waiting();
+    await writeAttention(f.lib.root, f.a.folder, moved);
+    await writeAttention(f.lib.root, f.b.folder, staying);
+    const dest = join(tmp, "Dest");
+    expect((await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] })).verified).toBe(true);
+    const late = await relinks(f.lib.root, f.b.folder);
+    expect(late).toHaveLength(1);
+    expect(late[0]!.details).toMatchObject({ attentionId: staying.id, recordedLate: { occurredAt: "2026-11-08T10:00:00.000Z" } });
+    expect(await notesAt(f.lib.root, f.b.folder)).toEqual([]);
+    // The new place is the move's own: nothing was delivered there.
+    expect(await notesAt(dest, f.a.folder)).toEqual([`${moved.id}.json`]);
+    expect((await auditOf(dest, f.a.folder)).filter((e) => e.details?.attentionId === moved.id)).toEqual([]);
+  });
+
+  it("'Delete the old copy' while the new place is not open: its own opening of the new place is an ordinary one and records a note still waiting there late, as before", async () => {
+    const f = await fixture();
+    const rec = waiting();
+    await writeAttention(f.lib.root, f.a.folder, rec);
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    expect(await notesAt(dest, f.a.folder)).toEqual([`${rec.id}.json`]);
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    const late = await relinks(dest, f.a.folder);
+    expect(late).toHaveLength(1);
+    expect(late[0]!.details).toMatchObject({ attentionId: rec.id, recordedLate: { occurredAt: "2026-11-08T10:00:00.000Z" } });
+    expect(await notesAt(dest, f.a.folder)).toEqual([]);
+    expect((await auditOf(dest, f.a.folder)).filter((e) => e.action === "library.old-copy-deleted")).toHaveLength(1);
+  });
+
+  // Where things stand again, not a promise: FR-977 leaves only the waiting notes out of the move's own opening. What
+  // an opening tidies by itself is still tidied there, as before. Such tidying changes a file the move has checked;
+  // the plan of FR-977 names that as a neighbour it does not touch, and a repair of it changes this test on purpose.
+  it("the opening a move makes of its new place still tidies what any writable opening tidies by itself: a torn record of moved-away backups is removed there during the move", async () => {
+    const f = await fixture();
+    const record = (root: string) => join(root, "Backups", "backups-moved-away.json");
+    await writeFile(record(f.lib.root), "{ torn");
+    const dest = join(tmp, "Dest");
+    expect((await executeMove(f.lib, dest, { deps: mkDeps(), env })).verified).toBe(true);
+    // It was copied (the old copy still holds it) and is gone at the new place before any ordinary opening.
+    expect(await readFile(record(f.lib.root), "utf8")).toBe("{ torn");
+    expect(await stat(record(dest)).catch(() => null)).toBeNull();
   });
 });
