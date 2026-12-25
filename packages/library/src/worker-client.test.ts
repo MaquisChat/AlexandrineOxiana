@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AuditEvent } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -229,6 +229,41 @@ describe("WorkerClient.submit", () => {
     expect(r.meta.infoJson).toEqual([join(output, "abc.info.json")]);
     expect(await workerTempDirs()).toEqual([]);
   });
+
+  for (const encrypted of [false, true]) {
+    it(`FR-655 (WB7 M1): a download's lists name only files of its own folder (${encrypted ? "encrypted" : "plain"} project): a path outside it is dropped, a name with accents stays`, async () => {
+      const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: encrypted ? { enabled: true, passphrase: "pw" } : { enabled: false } });
+      const outside = join(tmp, "private.mp4"); // a file of the computer, outside the library
+      await writeFile(outside, "private");
+      const output = join(files, "capture");
+      const worker = await stubWorker(async (job) => {
+        const out = job.body.output;
+        // One accented name composed, one decomposed (as HFS+ keeps them); listed as the folder gives them, as the worker does.
+        for (const n of ["abc.mp4", "Caf\u00e9 M\u00fcller.mp4", "Zu\u0308rich.jpg", "abc.info.json", "abc.comments.json"]) await writeFile(join(out, n), n);
+        const own = async (end: RegExp) => (await readdir(out)).filter((n) => end.test(n)).sort().map((n) => join(out, n));
+        // The second names the same file by a path that begins in the job's folder and climbs out of it.
+        const others = [outside, [out, ...relative(output, outside).split(sep)].join(sep)];
+        const meta = {
+          files: [...others, ...(await own(/\.(mp4|jpg)$/)), join(out, "gone.mp4")],
+          infoJson: [...others, ...(await own(/\.info\.json$/))],
+          comments: [...others, ...(await own(/\.comments\.json$/))],
+          tool: "yt-dlp", toolVersion: "1", partial: true, errorCode: "RATE_LIMITED",
+        };
+        return { status: "done", result: { output: out, meta } };
+      });
+      const r = await new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type: "capture.download", input: "https://www.youtube.com/watch?v=abc", output, params: { tool: "yt-dlp" } });
+      expect(r.encrypted).toBe(encrypted);
+      expect(r.meta).toEqual({
+        // The last was never there: it stays listed, so that the capture fails on it as before and does not save the rest without a word.
+        files: ["Caf\u00e9 M\u00fcller.mp4", "Zu\u0308rich.jpg", "abc.mp4", "gone.mp4"].map((n) => join(output, n)),
+        infoJson: [join(output, "abc.info.json")],
+        comments: [join(output, "abc.comments.json")],
+        tool: "yt-dlp", toolVersion: "1", partial: true, errorCode: "RATE_LIMITED",
+      });
+      expect(r.files).toHaveLength(5);
+      expect(await readFile(outside, "utf8")).toBe("private");
+    });
+  }
 
   it("cancels the worker job when the signal aborts", async () => {
     const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
