@@ -1,7 +1,7 @@
 // Only the page route imports this facade. Preserve the library's error
 // identities, preflight, storage, and the signal and folder supplied by the service.
 import { createRequire } from "node:module";
-import { checkFixture } from "./pasted-bridge.mjs";
+import { checkFixture, trace } from "./pasted-bridge.mjs";
 import * as library from "../packages/library/src/index.ts";
 export * from "../packages/library/src/index.ts";
 
@@ -19,5 +19,5 @@ export async function checkBrowserBeforeStart(toolsDir) {
 
 export async function fetchPage(url, options) {
   checkFixture(url);
-  return library.fetchPage(url, { ...options, allowLoopback: true });
+  return trace.capture(() => library.fetchPage(url, { ...options, allowLoopback: true }));
 }

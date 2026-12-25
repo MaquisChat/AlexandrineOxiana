@@ -81,6 +81,57 @@ test("the media worker would run the fake capture tools, never the real ones", a
   expect(r.body.versions).toMatchObject({ yt_dlp: "2026.10.22", gallery_dl: "1.30.10" });
 });
 
+// FR-904: a failed pasted-page test is given the trace of its captures. A test that really failed would turn the run red,
+// so this one only says that it will: its last step sets the expected status to "failed", and `app` is then taken down
+// after a test that did not end as expected. The fixture below is automatic and does not use `app`, so the test tool takes
+// it down after `app`. It first sets the expected status back, so that the report holds the test's true outcome, and then
+// looks at what `app` attached. (This one test therefore passes with a service-log and a page-trace in the report.)
+test.describe("the pasted-page trace of a failed test (FR-904)", () => {
+  const failing = test.extend<{ lookedAtLast: void }>({
+    lookedAtLast: [
+      async ({}, use, testInfo) => {
+        await use();
+        testInfo.expectedStatus = "passed";
+        // A step of the test itself failed, or a fixture could not be taken down: that failure stands alone.
+        if (testInfo.status !== "passed") return;
+        expect(testInfo.attachments.map((a) => a.name)).toEqual(["service-log", "page-trace"]);
+        expect(testInfo.attachments[1]!.body?.toString("utf8")).toMatch(/^\[page-trace\] at=\d+ trace-on$/);
+      },
+      { auto: true },
+    ],
+    // The service of a pasted-page test says at its start that it traces. Nothing is captured, so no page has to be served.
+    pastedPagePort: async ({}, use) => use(42231),
+  });
+
+  failing("a pasted-page test that did not end as expected is given the trace, after the service log", async ({ app }, testInfo) => {
+    expect((await app.api("GET", "/libraries")).status).toBe(200);
+    testInfo.expectedStatus = "failed";
+  });
+});
+
+// FR-904, the other half of "like the service log": a pasted-page test that passed is given nothing, though its service
+// traced. As above, the automatic fixture does not use `app`, so it looks after `app` has been taken down.
+test.describe("the pasted-page trace of a test that passed (FR-904)", () => {
+  const passing = test.extend<{ lookedAtLast: void }>({
+    lookedAtLast: [
+      async ({}, use, testInfo) => {
+        await use();
+        // A step of the test itself failed, or a fixture could not be taken down: then the attachments are due.
+        if (testInfo.status !== "passed") return;
+        expect(testInfo.attachments.map((a) => a.name)).toEqual([]);
+      },
+      { auto: true },
+    ],
+    pastedPagePort: async ({}, use) => use(42231),
+  });
+
+  passing("a pasted-page test that passed is given neither the service log nor the trace", async ({ app }) => {
+    expect((await app.api("GET", "/libraries")).status).toBe(200);
+    // The trace was on, so there was something to give.
+    expect(app.log()).toMatch(/^\[stderr\] \[page-trace\] at=\d+ trace-on$/m);
+  });
+});
+
 test("a restart relaunches the service on the same settings: a new token, the page handed the new connection, the old one refused", async ({ page, app, blocked }) => {
   const created = await app.api("POST", "/libraries", { path: join(app.librariesDir, "Restart library"), name: "Restart library" });
   expect(created.status).toBe(200);

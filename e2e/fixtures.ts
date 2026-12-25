@@ -323,10 +323,26 @@ export function pastedService(port: number | undefined): StartOptions {
     env: {
       AO_TEST_PAGE_PORT: String(port),
       AO_TEST_PAGE_LOOPBACK: "1",
+      // FR-904: the bridge says on the service's error stream how each capture ended (pasted-bridge-trace.mjs).
+      AO_TEST_PAGE_TRACE: "1",
       ...(process.platform === "linux" ? { AO_TEST_PAGE_NO_SANDBOX: "1" } : {}),
       ...(browsers ? { PLAYWRIGHT_BROWSERS_PATH: browsers } : {}),
     },
   };
+}
+
+/**
+ * The pasted-page trace's lines out of the services' output (FR-904): what a failed test is given, next to the
+ * service log. Each capture's last line comes first, because a terminal report shows only how an attachment begins.
+ */
+export function pageTraceOf(logs: string[][]): string {
+  const stream = "[stderr] ";
+  const services = logs
+    .map((log) => log.filter((l) => l.startsWith(`${stream}[page-trace] `)).map((l) => l.slice(stream.length)))
+    .filter((lines) => lines.length);
+  const endings = services.flat().filter((l) => /^\[page-trace\] at=\d+ capture-end /.test(l));
+  const all = services.map((lines) => lines.join("\n")).join("\n--- the service was restarted ---\n");
+  return endings.length ? `${endings.join("\n")}\n\n${all}` : all;
 }
 
 /** The wrapper a `fakeControl` test's service runs as `tool` (CommonJS: the test folder has no package.json). */
@@ -627,6 +643,9 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
         problems.push(...(await spawned.close()));
         if (logs.length && (problems.length || testInfo.status !== testInfo.expectedStatus)) {
           await testInfo.attach("service-log", { body: logs.map((l) => l.join("\n")).join("\n--- the service was restarted ---\n"), contentType: "text/plain" });
+          // FR-904: how each pasted-page capture ended, as the service's own bridge saw it.
+          const trace = pageTraceOf(logs);
+          if (trace) await testInfo.attach("page-trace", { body: trace, contentType: "text/plain" });
         }
       } finally {
         await rm(root, { recursive: true, force: true });
