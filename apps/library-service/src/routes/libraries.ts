@@ -4,7 +4,7 @@
  * Paths the researcher chose come back as given (R96: their own chosen path); everything else is
  * library-relative.
  */
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   checkIntegrity,
@@ -224,7 +224,8 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       await check();
       // FR-755 (R578): this computer's own unfinished move into this folder is finished first.
       const note = await state.finishUnfinishedMove(path);
-      const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState(), signal, onRecordedLate: (late) => state.recordedLate(libraryId, late) });
+      const folder = await state.realFolder(basename(path) === "library.json" ? dirname(path) : path);
+      const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState(), signal, onRecordedLate: (late) => state.recordedLate(libraryId, folder, late) });
       await check(r.library);
       if (note) state.noteOpening(r.library, note);
       await state.adopt(r.library, { stillWanted });

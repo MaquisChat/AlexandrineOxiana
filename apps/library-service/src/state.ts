@@ -621,13 +621,25 @@ export class ServiceState {
   private readonly openingNotes = new WeakMap<Library, OpeningNote>();
   /** The finishing of an unfinished move under way, by folder: a second opening of the same folder waits for it. */
   private readonly finishing = new Map<string, Promise<OpeningNote | undefined>>();
-  /** Moves finished here and not yet said: by library id, what was recorded late since. In memory only; used up by the adoption that says it. */
-  private readonly finishedUnsaid = new Map<string, OpeningNote[]>();
+  /**
+   * Moves finished here and not yet said: by library id, the folder finished (its real path: another copy of the library
+   * elsewhere has the same id) and what was recorded late there since. In memory only; used up by the adoption that says it.
+   */
+  private readonly finishedUnsaid = new Map<string, { folder: string; late: OpeningNote[] }>();
 
-  /** What an opening that may yet be dropped recorded late: kept only while a finished move waits to be said, once for each project. */
-  recordedLate(libraryId: string, warnings: ReadonlyArray<{ projectId: string; kind: string; detail: string }>): void {
-    const waiting = this.finishedUnsaid.get(libraryId);
-    if (!waiting) return;
+  /** What a folder is, whatever path or link leads to it. */
+  realFolder(root: string): Promise<string> {
+    return realpath(root).catch(() => resolvePath(root));
+  }
+
+  /**
+   * What an opening of `folder` (its real path) that may yet be dropped recorded late: kept only while a move finished
+   * there waits to be said, once for each project.
+   */
+  recordedLate(libraryId: string, folder: string, warnings: ReadonlyArray<{ projectId: string; kind: string; detail: string }>): void {
+    const unsaid = this.finishedUnsaid.get(libraryId);
+    if (unsaid?.folder !== folder) return;
+    const waiting = unsaid.late;
     for (const w of warnings) {
       if (w.kind === "audit-recorded-late" && !waiting.some((n) => n.projectId === w.projectId)) waiting.push({ projectId: w.projectId, kind: w.kind, detail: w.detail });
     }
@@ -642,14 +654,14 @@ export class ServiceState {
    * FR-755 (R578): before a folder is opened (the open route, reconnect, the reopening at start), finishes this computer's
    * own move into it whose switch did not finish (the engine's finishMoveAt: only at the place its record names, once the
    * old copy is marked; otherwise it writes nothing). A move finished here is remembered (`finishedUnsaid`) and told by
-   * the next adoption for writing, whichever opening that is. The note returned says that the move is not finished yet and
+   * the next adoption of that folder for writing, whichever opening that is. The note returned says that the move is not finished yet and
    * why (or, when the library's id cannot be read, that it is finished); nothing when there was no such move. Never
    * throws: a failed finishing leaves the folder to open read-only as before. Two openings of one folder at once share one
    * finishing; the second gets no note.
    */
   async finishUnfinishedMove(root: string): Promise<OpeningNote | undefined> {
     // By what the folder is (R583 M1): an opening through a link and one by the real path share the finishing.
-    const key = await realpath(root).catch(() => resolvePath(root));
+    const key = await this.realFolder(root);
     const running = this.finishing.get(key);
     if (running) {
       await running;
@@ -663,8 +675,8 @@ export class ServiceState {
         this.opts.log.info({}, "an unfinished move was finished at the library's new place");
         const id = await readFile(joinPath(key, "library.json"), "utf8").then((x) => (JSON.parse(x) as { libraryId?: unknown }).libraryId).catch(() => undefined);
         if (typeof id !== "string") return { kind: MOVE_FINISHED_AT_OPENING, detail: "" };
-        this.finishedUnsaid.set(id, []);
-        return undefined; // said by the next adoption for writing (`adopt`), whichever opening that is
+        this.finishedUnsaid.set(id, { folder: key, late: [] });
+        return undefined; // said by the next adoption of this folder for writing (`adopt`), whichever opening that is
       } catch (err) {
         this.opts.log.warn(errorLogFields(err), "an unfinished move could not be finished at the library's new place");
         // FR-793: the note's detail is the sentence a route would answer for this failure, never its raw text (the
@@ -1122,11 +1134,13 @@ export class ServiceState {
     if (!index) s.indexStatus = { state: "unavailable", reason: lib.readOnlyReason ?? "read-only" };
     // Never shown as an empty library while the index is rebuilt (D8).
     else if (needsRebuild) s.indexStatus = { state: "rebuilding", done: 0, total: 0, ...(partial ? { partial: true as const } : {}) };
+    // Asked before the last look at `stillWanted`: nothing may wait between that look and the session.
+    const folder = await this.realFolder(lib.root);
     // R796 (ruling 26): the keys carried over the reopen of a library whose folder was gone are handed over BEFORE the
     // library is said open, so that the first state, and every answer from then on, find those projects unlocked.
     if (opts.unlockCarried) await opts.unlockCarried(repo);
     if (opts.stillWanted && !opts.stillWanted()) {
-      this.recordedLate(lib.id, repo.integrityWarnings);
+      this.recordedLate(lib.id, folder, repo.integrityWarnings);
       index?.close();
       ring.clear(); // a key handed over to a library no longer wanted goes with it
       return unwanted();
@@ -1138,11 +1152,11 @@ export class ServiceState {
     }
     // Not for a read-only library: an opening being dropped can still be recording at that moment.
     const unsaid = lib.mode === "read-write" ? this.finishedUnsaid.get(lib.id) : undefined;
-    if (unsaid) {
+    if (unsaid?.folder === folder) {
       this.finishedUnsaid.delete(lib.id);
       // Said once: what this session's own opening says of a project is not said again for it.
       const said = (n: OpeningNote) => repo.integrityWarnings.some((w) => w.kind === n.kind && w.projectId === n.projectId);
-      s.sessionWarnings = [...(s.sessionWarnings ?? []), ...unsaid.filter((n) => !said(n)), { kind: MOVE_FINISHED_AT_OPENING, detail: "" }];
+      s.sessionWarnings = [...(s.sessionWarnings ?? []), ...unsaid.late.filter((n) => !said(n)), { kind: MOVE_FINISHED_AT_OPENING, detail: "" }];
     }
     this.session?.browserSaves.stop.abort(new LibraryClosedError());
     this.session?.bibliographies?.writes.abort();
