@@ -147,7 +147,7 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
     return { content: r.content, ...(path ? { path } : {}), withheld: r.withheld, notes: r.notes };
   });
 
-  app.post("/export/refman", async (req) => {
+  app.post("/export/refman", async (req, reply) => {
     const s = state.requireSession();
     const b = bodyOf(req);
     const projectId = project(ctx, b);
@@ -156,11 +156,21 @@ export function registerCitations(app: FastifyInstance, ctx: Ctx): void {
     const sourceIds = b.sourceIds === undefined ? s.repo.listSourceIds(projectId) : strArray(b, "sourceIds", { max: 100_000, itemMax: 64 });
     const includeTags = optBool(b, "includeTags") === true;
     const outputPath = optStr(b, "outputPath", 4096);
+    if (outputPath !== undefined && !isLocalAbsolutePath(outputPath)) throw badRequest('"outputPath" must be an absolute path.');
+    // FR-983: guarded as a bibliography is (FR-962). A move waits while this caller is connected. Once the session is
+    // removed or a move is accepted, the export begins no further write turn in the library it started with.
+    const response = responseLifetime(reply);
+    const pending = bibliographiesFor(s);
+    pending.connected++;
+    void response.responseDone.then(() => { pending.connected--; });
+    const guarded = <T>(work: () => Promise<T>) => whileOpen(s.lib, pending.writes.signal, work);
     if (outputPath !== undefined) {
-      if (!isLocalAbsolutePath(outputPath)) throw badRequest('"outputPath" must be an absolute path.');
-      const r = await writeRefmanExport(s.repo, projectId, sourceIds, fmt as RefmanFormat, outputPath, { includeTags });
+      const r = await guarded(() => writeRefmanExport(s.repo, projectId, sourceIds, fmt as RefmanFormat, outputPath, { includeTags }));
+      if (response.closed()) return; // Fastify serializes a returned object even after disconnect.
       return { exported: r.exported, excluded: r.excluded, notes: r.notes, path: outputPath };
     }
-    return exportRefman(s.repo, projectId, sourceIds, fmt as RefmanFormat, { includeTags });
+    const r = await guarded(() => exportRefman(s.repo, projectId, sourceIds, fmt as RefmanFormat, { includeTags }));
+    if (response.closed()) return;
+    return r;
   });
 }

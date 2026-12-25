@@ -3,9 +3,10 @@
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { deviceDeps, isClosed, LibraryClosedError } from "@ao/library";
+import { deviceDeps, isClosed, LibraryClosedError, markOffline } from "@ao/library";
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 import * as engine from "../../../packages/library/src/export/bibliography.js";
+import * as folders from "../../../packages/library/src/fs/inside-library.js";
 import * as copies from "../../../packages/library/src/old-copies.js";
 import { auditEvents, makeKit, makeProject, OPEN_GOV, type Kit } from "../../../packages/library/src/export/test-kit.js";
 import { createService, type LibraryService, type ServiceOptions } from "./server.js";
@@ -116,6 +117,36 @@ it("a saved file whose finished entry fails is answered as saved, with its place
     notes: ["The bibliography was saved, but the audit log shows only that the save was started."],
   });
   expect(await h.events()).toMatchObject([{ action: "export.bibliography-started" }]);
+});
+
+// FR-979. The save is held at a look at its folder made inside its own write turn: after the turn's check of the
+// library, before the started entry.
+it("a save in its turn whose library is then read-only is answered as read-only, with no entry and no file", async () => {
+  const h = await heldExport();
+  const core = h.session.repo["core"];
+  const realId = folders.folderId;
+  const held = gate(), resume = gate();
+  let once = false;
+  vi.spyOn(folders, "folderId").mockImplementation(async (...args) => {
+    if (!once && core.holdsTurn()) {
+      once = true;
+      held.release();
+      await resume.promise;
+    }
+    return realId(...args);
+  });
+  h.release();
+  try {
+    await Promise.race([held.promise, h.request.then(() => { throw new Error("The save ended before it was held in its turn"); })]);
+    await markOffline(h.session.lib);
+  } finally {
+    resume.release();
+  }
+  const response = await h.request;
+  expect.soft(response.statusCode).toBe(409);
+  expect.soft(response.json()).toEqual({ error: { code: "READ_ONLY", message: "This library is open read-only, so nothing can be changed." } });
+  expect.soft(await h.events()).toEqual([]);
+  expect(await readdir(join(kit.lib.root, "Exports"))).toEqual([]);
 });
 
 it("a connected export still has the service shutdown grace period", async () => {

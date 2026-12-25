@@ -1040,6 +1040,16 @@ export function newSaveId(): string {
  * with its audit entries. The library must still accept a write when the turn starts; once admitted, a close and a move
  * wait for the publication and its entries. The project's key is not needed, so a lock does not refuse it.
  *
+ * The library is asked again before each of the two entries (FR-979), because the turn can wait in between: behind
+ * another library's save into the same folder, or on a slow destination. A library that is read-only by then (it lost its
+ * lock or went offline meanwhile) gets no further entry. Before "started" that refuses the export as read-only: no entry
+ * and no file. Before the second entry it counts as a failure of that entry, as below: what was published stays and
+ * `finished` is false. It is asked once more as soon as "started" is written: a library lost by then refuses the export as
+ * read-only, with "started" alone and no file. `publish` asks the same once more with `stillWritable`, directly before it
+ * writes a file, because its last looks at the destination can wait too. A close is no reason for any of these: an admitted turn finishes (R247 d).
+ * This narrows the gap and does not close it. Only the library's mode is asked, so a lock that is lost and not yet noticed
+ * is not seen, and the mode can still change between a question and the append or the write that follows it.
+ *
  * `publish` calls `started` after it has checked the destination and before anything can appear there: it adds
  * `<action>-started`, and a failure there stops the export. (A caller whose "started" entry had to come earlier, before a
  * long copy, wrote it itself with `saveId` and does not call it.) `<action>` follows the publication with the same
@@ -1053,7 +1063,7 @@ export async function publishRecorded<T>(
   projectId: string,
   action: "export.bibliography" | "export.refman" | "export.project",
   details: Record<string, string | number | boolean>,
-  publish: (clock: () => Date, tz: string, started: () => Promise<void>) => Promise<T>,
+  publish: (clock: () => Date, tz: string, started: () => Promise<void>, stillWritable: () => void) => Promise<T>,
   saveId = newSaveId(),
 ): Promise<{ result: T; finished: true } | { result: T; finished: false; error: unknown }> {
   const core = cores.get(repo)!;
@@ -1062,15 +1072,24 @@ export async function publishRecorded<T>(
     core.assertWritable();
     const st = core.state(projectId);
     if (st.recoveryPending) throw new RecoveryPendingError(projectId, pendingReason(st));
-    const record = (name: string) =>
-      core.auditNow(st, {
+    const record = async (name: string): Promise<void> => {
+      // FR-979: this turn may have waited since its first check (another library's save into the same folder, a slow
+      // destination). Ask again before a line goes into the log: a library that lost its lock or went offline meanwhile
+      // gets none. A close is no reason here: this code runs in its own turn, and an admitted turn finishes (R247 d).
+      core.assertWritable();
+      await core.auditNow(st, {
         ...core.auditBase(st, core.clock().toISOString()),
         action: name,
         entity: { type: "project", id: projectId },
         decision: { result: "allow" },
         details: { ...details, saveId },
       });
-    const result = await publish(core.clock, core.zoneOf(st.project), () => record(`${action}-started`));
+    };
+    const result = await publish(core.clock, core.zoneOf(st.project), async () => {
+      await record(`${action}-started`);
+      // FR-979, owner's decision A5: a library lost by now gets no file. "Started" stays, which is true.
+      core.assertWritable();
+    }, () => core.assertWritable());
     try {
       await record(action);
       return { result, finished: true };
@@ -1090,7 +1109,7 @@ export async function saveBibliography(
   repo: Repo,
   projectId: string,
   details: { style: string; format: CitationFormat; exported: number; withheld: number },
-  publish: (clock: () => Date, tz: string, started: () => Promise<void>) => Promise<string>,
+  publish: (clock: () => Date, tz: string, started: () => Promise<void>, stillWritable: () => void) => Promise<string>,
 ): Promise<{ path: string; finished: boolean }> {
   const { result, finished } = await publishRecorded(repo, projectId, "export.bibliography", details, publish);
   return { path: result, finished };
