@@ -177,22 +177,23 @@ export const FIND_SOURCE_WATCH_MS = 2_000;
  * (a session token or a key in a query never survives), at most 2,000 characters. "" when it does not parse.
  * FR-655 (WB4 M1): nor does a session's key in the path survive: a secret path parameter (`;jsessionid=…`, by core's
  * `cleanAddress`), and a segment that is ASP.NET's session (`(S(…))`, core's ASPNET_KEY; its parentheses may be
- * escaped). The rest of the path stays: old DOIs hold a `;…`, and repositories' ids can look like a key.
+ * escaped). The rest of the path stays: old DOIs hold a `;…`, and repositories' ids can look like a key. The bound counts
+ * the address with such a key still in it, so that the same addresses are "" as before.
  */
 export function cleanAcquiredAddress(raw: string): string {
-  let u: URL;
   try {
-    u = new URL(cleanAddress(new URL(raw).href));
+    const u = new URL(raw);
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    if (u.href.length > 2000) return "";
+    const kept = new URL(cleanAddress(u.href));
+    kept.pathname = kept.pathname.split("/").filter((seg) => !ASPNET_KEY.test(seg.replaceAll("%28", "(").replaceAll("%29", ")"))).join("/");
+    return kept.href;
   } catch {
     return "";
   }
-  u.username = "";
-  u.password = "";
-  u.search = "";
-  u.hash = "";
-  u.pathname = u.pathname.split("/").filter((seg) => !ASPNET_KEY.test(seg.replaceAll("%28", "(").replaceAll("%29", ")"))).join("/");
-  const out = u.href;
-  return out.length <= 2000 ? out : "";
 }
 
 /** R503 g: the reasons of a "no open copy" entry that rests for want of a copy (none: no copy was found). */

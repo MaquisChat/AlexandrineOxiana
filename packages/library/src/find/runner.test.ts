@@ -3907,8 +3907,10 @@ describe("F11: the free copy of a record the queue completed", () => {
       ].map((same): [string, string] => [same, same]),
     ];
     expect(rows.map(([raw]) => cleanAcquiredAddress(raw))).toEqual(rows.map(([, kept]) => kept));
-    // Still "" for what cannot be read as an address, though what stands before its ";" could be.
+    // Still "" for what cannot be read as an address, though what stands before its ";" could be, and for an address
+    // that is too long only with the key in it: a screen names the site of the same addresses as before.
     expect(cleanAcquiredAddress("https://pub.example.org;%zz/a")).toBe("");
+    expect(cleanAcquiredAddress(`https://pub.example.org/${"a".repeat(1960)};jsessionid=MADEUP0SESSION`)).toBe("");
   });
 
   it("FR-709: every copy service switched off AND the rules not allowing free_copy: the rules' reason (the rules first, as in the record part)", async () => {
