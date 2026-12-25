@@ -180,6 +180,37 @@ test("pair, then Capture this page sends the screenshot, the stripped HTML and t
   await page.close();
 });
 
+test("the extension's own script inside a web page cannot read the store that holds the pairing (FR-655)", async () => {
+  const page = await view(POST_URL);
+  await openPopupOn(POST_URL); // grants activeTab
+  const read = (await worker.evaluate(async () => {
+    type Chrome = {
+      tabs: { query(q: object): Promise<Array<{ id: number }>> };
+      scripting: { executeScript(o: object): Promise<Array<{ result: unknown }>> };
+      storage: { local: { get(k: string | null): Promise<Record<string, unknown>> } };
+    };
+    const c = (globalThis as unknown as { chrome: Chrome }).chrome;
+    const tabId = (await c.tabs.query({ active: true, lastFocusedWindow: true }))[0]!.id;
+    // Put into the tab as content.js is: the top frame, the extension's isolated world.
+    const [r] = await c.scripting.executeScript({
+      target: { tabId },
+      func: async () => {
+        try {
+          return { at: location.href, held: await (globalThis as unknown as { chrome: Chrome }).chrome.storage.local.get(null) };
+        } catch (e) {
+          return { at: location.href, refused: String(e) };
+        }
+      },
+    });
+    return { inPage: r!.result, inBackground: await c.storage.local.get("pairing") };
+  })) as { inPage: { at: string; held?: Record<string, unknown>; refused?: string }; inBackground: { pairing?: { token?: string } } };
+  expect(read.inBackground.pairing?.token).toBe(stub.token()); // it is there, and the extension itself reads it
+  expect(read.inPage.at).toBe(POST_URL); // the script did run in the page
+  expect(read.inPage.held ?? {}).toEqual({});
+  expect(JSON.stringify(read.inPage)).not.toContain(stub.token()!);
+  await page.close();
+});
+
 test("profile as I scroll: the noted links go to POST /capture/browser/links on Finish", async () => {
   const page = await view(PROFILE_URL);
   const inPopup = await openPopupOn(PROFILE_URL);
