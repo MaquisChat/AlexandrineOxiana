@@ -278,8 +278,9 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
    * dialog or picture draft), and it is taken as a fresh read; something, and it keeps all of it when it answers the same
    * revision of the same library, else (other rules, another library's, or no answer) the recheck stands, with the dialog
    * closed and the picture draft dropped, so nothing done on these rules is applied to or saved into others. Either way,
-   * text typed in a list or legal-basis field and not yet left goes when it answers other rules. It changes the status
-   * only to set the recheck: "Saved." or the error of a save made while it was out stays.
+   * text typed in a list or legal-basis field and not yet left goes when it answers other rules, and when it fails (the
+   * field is turned off then, and would show the text as if it had been taken: FR-956). It changes the status only to set
+   * the recheck: "Saved." or the error of a save made while it was out stays.
    *
    * Its answer is judged and rendered in one step (`flushSync`): its controls stay on while it is out, so an input handled
    * between the judgement and React's render of it would run on the handlers of the render before (the rules shown before,
@@ -361,6 +362,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       end(() => {
         setRefreshing(false);
         setConfirmingRead(false);
+        if (confirming) resetFields();
         const kept = confirming && acted();
         const base = confirming && !kept ? undefined : draftBase;
         // Another library is open: the route finds out which. Its sentence speaks of a change nobody made, so a read says its own.
@@ -425,13 +427,15 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       setBusy(false);
       setPicture(null);
       if (pending) cancelReason();
+      // FR-956: text typed and not yet left while the confirming read is out goes too, for good.
+      else if (confirmingRead) resetFields();
       setStatus((current) => current?.kind === "recheck" ? current : null);
     }
     if (access === "editable" || previous === "locked") {
       // Approval can change without any change to the saved YAML (e.g. on unlock).
       void load(saved && text !== saved.yaml ? saved : undefined);
     }
-  }, [access, load, saved, text, pending, cancelReason]);
+  }, [access, load, saved, text, pending, cancelReason, confirmingRead, resetFields]);
   // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects). A refused read's sentence
   // (R1088) yields to the route's while the list is unanswered, as an unanswered read's does.
   const { yields, retryAll, handFocus } = usePageRead("rules", {
