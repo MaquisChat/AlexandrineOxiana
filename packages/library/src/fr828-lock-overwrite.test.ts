@@ -28,6 +28,7 @@ import { DestroyPlanStaleError } from "./repo/errors.js";
 import { projectDataKey } from "./repo/repo.js";
 import { destroyRaw, listDestructions, retentionSeams } from "./retention.js";
 import { LOCK_CANCEL_BOUND_MS, WorkerClient, WorkerJobError, type WorkerJob } from "./worker-client.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 let scratch: string;
 const opened: number[] = [];
@@ -553,7 +554,11 @@ function newClient(launcher: JobProcessLauncher) {
 /** A run's outcome, never rejecting. */
 const track = <T>(p: Promise<T>) => ({ run: p.then((v) => v as T | unknown, (e: unknown) => e) });
 
-const workDirs = async () => (await readdir(join(kit.lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("worker-")).sort();
+/** The test's own temporary place, with the app's private folder in it, where an encrypted project's copies lie (decision 38 b). */
+let temp: OwnTempPlace;
+
+/** The helper jobs' work folders: a plain project's in `.tmp`, an encrypted project's in the private folder. */
+const workDirs = async () => (await Promise.all([join(kit.lib.root, ".tmp"), temp.copies()].map((d) => readdir(d).catch(() => [] as string[])))).flat().filter((n) => n.startsWith("worker-")).sort();
 
 async function walk(dir: string, base = ""): Promise<string[]> {
   const out: string[] = [];
@@ -570,12 +575,14 @@ async function walk(dir: string, base = ""): Promise<string[]> {
   }
   return out;
 }
-/** Every file a name under the library's folder reaches that holds the recording's bytes in the clear. */
+/** Every file a name under the library's folder, or in the private folder, reaches that holds the recording's bytes in the clear. */
 async function plainFiles(): Promise<string[]> {
   const found: string[] = [];
-  for (const rel of await walk(kit.lib.root)) {
-    const raw = await readFile(join(kit.lib.root, rel)).catch(() => Buffer.alloc(0));
-    if (raw.includes(IN_MARK)) found.push(rel);
+  for (const place of [kit.lib.root, temp.copies()]) {
+    for (const rel of await walk(place)) {
+      const raw = await readFile(join(place, rel)).catch(() => Buffer.alloc(0));
+      if (raw.includes(IN_MARK)) found.push(rel);
+    }
   }
   return found.sort();
 }
@@ -589,7 +596,7 @@ async function runningJob(opts: { exitAfterKillMs?: number; pad?: number; gov?: 
   const t = track(c.submit(p.id, tjob(input)));
   await until(() => launcher.procs.length === 1);
   const [name] = await workDirs();
-  const dir = join(kit.lib.root, ".tmp", name!);
+  const dir = join(temp.copies(), name!);
   const copy = join(dir, "in", readdirSync(join(dir, "in"))[0]!);
   return { p, c, t, launcher, dir, copy };
 }
@@ -635,6 +642,7 @@ describe("FR-828 Part 0: the lock of an encrypted project zeroes its job's worki
   beforeEach(async () => {
     events.length = 0;
     kit = await makeKit("ao-fr828-p0-");
+    temp = ownTempPlace(kit.tmp);
     files = join(kit.lib.root, ".tmp", "test-files");
     await mkdir(files, { recursive: true });
     const server = createServer((req, res) => {
@@ -656,6 +664,7 @@ describe("FR-828 Part 0: the lock of an encrypted project zeroes its job's worki
     for (const r of holds.splice(0)) r();
     retentionSeams.betweenPlanAndChange = undefined;
     for (const c of cleanups.splice(0)) await c();
+    temp.restore();
     await kit.close();
     // The one transcription slot is shared by every test: a test that leaves it taken fails here, loudly.
     let free = await slotFree();

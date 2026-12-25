@@ -10,7 +10,7 @@
  * `application/pdf`, streamed to a file — that type is parsed by that route only).
  */
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
-import { appConfigDir, deviceDeps, deviceNoticesIdle, pageWorkRoot, sweepPageWork, type Deps, type LocationEnv, type openLibrary, type rebuildIndexIfNeeded, type watchLibraryFolder } from "@ao/library";
+import { appConfigDir, clearWorkingCopies, deviceDeps, deviceNoticesIdle, onCopiesLeft, pageWorkRoot, sweepPageWork, type Deps, type LocationEnv, type openLibrary, type rebuildIndexIfNeeded, type watchLibraryFolder } from "@ao/library";
 import { Pairing, SHELL_ORIGINS, bearerOf, hostAllowed, isExtensionOrigin, queryCarriesToken, sameSecret, type PairingOptions } from "./auth.js";
 import { ApiError, errorBody, errorLogFields, toApiError } from "./errors.js";
 import { FolderGrants } from "./folder-grants.js";
@@ -229,6 +229,11 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     // Open event streams must not keep a shutdown waiting.
     forceCloseConnections: true,
   });
+  // Decision 38 (b): the working copies a crash left in the private folder of this computer go at the start too,
+  // whichever library they came from. Not waited for (an interrupted import can leave very many files); every opening of
+  // a library for writing waits for it (the library's repo.ts, `sweep`).
+  onCopiesLeft((leftovers) => app.log.warn({ leftovers }, "working copies in the private folder could not be removed; the next clearing tries again"));
+  void clearWorkingCopies();
   const workerProvider = opts.worker === undefined ? defaultWorkerProvider() : opts.worker;
   const state = new ServiceState({
     deps,

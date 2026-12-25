@@ -16,6 +16,7 @@ import { WorkerClient, publishSeams } from "../worker-client.js";
 import { captureBrowserPage, htmlStripStats } from "./browser-capture.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
 import { pageTextIdle, pageTextStats } from "./page-text.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 
 const { readdir, writeFile } = fs;
 const GOV = OPEN_GOV.replace("downloader]", "downloader, browser_capture]");
@@ -41,8 +42,12 @@ vi.mock("node:fs/promises", async orig => {
   };
 });
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   kit = await makeKit("ao-browser-closing-");
+  temp = ownTempPlace(kit.tmp);
   closing = new AbortController();
   staged.length = 0;
 });
@@ -55,6 +60,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   await kit.lib.close();
   await pageTextIdle(kit.repo);
+  temp.restore();
   await kit.close();
 });
 

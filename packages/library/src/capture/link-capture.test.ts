@@ -22,6 +22,7 @@ import { createLinkCapture, type LinkCapture } from "./link-capture.js";
 import { classifyUrl } from "./platforms.js";
 import { stripSnapshot } from "./snapshot.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 
 const FAST = 2 ** 10;
 const GOV = `identifiability:
@@ -90,8 +91,12 @@ async function project(gov = GOV, encrypted = false) {
 const fileOf = (sf: SourceFile, kind: string) => sf.assets.filter((a) => a.kind === kind);
 const base = (p: string) => p.slice(p.lastIndexOf("/") + 1);
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-capture-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   handle = new IndexHandle(lib.root);
@@ -115,6 +120,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

@@ -15,14 +15,21 @@ import { parseVtt, readTranscript } from "./transcript-segments.js";
 import { transcriptionJob, transcriptionRecords, transcriptionRerun } from "./transcription-jobs.js";
 import { JobInterruptedError, WorkerClient, WorkerUnavailableError } from "./worker-client.js";
 import { stubWorker, type StubJob } from "./worker-testing.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 let kit: Kit;
 const closers: Array<() => Promise<void> | void> = [];
+
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   kit = await makeKit("ao-transcription-jobs-");
+  temp = ownTempPlace(kit.tmp);
 });
 afterEach(async () => {
   for (const c of closers.splice(0)) await c();
+  temp.restore();
   await kit.close();
 });
 

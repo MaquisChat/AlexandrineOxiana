@@ -102,7 +102,7 @@ import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
 import { withSourceWaitReport } from "../fs/source-stop.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
-import { clearWorkingCopies } from "../working-copies.js";
+import { clearWorkingCopies, copiesArePrivate } from "../working-copies.js";
 import { removeStaleEntry } from "../destroy-jobs.js";
 import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
@@ -1206,6 +1206,16 @@ export async function projectPolicy(repo: Repo, projectId: string): Promise<Gove
   } catch {
     return null;
   }
+}
+
+/**
+ * Decision 38 (b): whether the unencrypted working copies of this project's helper jobs lie in the private folder of this
+ * computer (working-copies.ts), which is also when the notice about them is true. False for a project that is not
+ * encrypted, whose jobs work in the library's folder as before, and for the one case `copiesArePrivate` leaves there.
+ */
+export async function copiesInPrivateFolder(repo: Repo, projectId: string): Promise<boolean> {
+  if (!projectEncrypted(repo, projectId)) return false;
+  return copiesArePrivate(cores.get(repo)!.root, (await projectPolicy(repo, projectId))?.residency.allowed);
 }
 
 /**

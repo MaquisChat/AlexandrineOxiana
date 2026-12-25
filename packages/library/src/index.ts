@@ -155,6 +155,7 @@ export type {
   WorkerJob,
   WorkerJobType,
 } from "./worker-client.js";
+export { clearWorkingCopies, onCopiesLeft } from "./working-copies.js";
 export { TRANSCRIPTION_SLOTS, defaultJobProcessLauncher } from "./job-process.js";
 export type { JobProcess, JobProcessExit, JobProcessLauncher, JobProcessRequest, OneJobEvent } from "./job-process.js";
 export { ResourceMissingError } from "./resources.js";

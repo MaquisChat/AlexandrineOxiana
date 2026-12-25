@@ -30,6 +30,7 @@ import { ProxyQueue } from "./proxies.js";
 import { proxyStub } from "./proxy-testing.js";
 import { WorkerClient } from "../worker-client.js";
 import { stubWorker } from "../worker-testing.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 
 const GOV = `identifiability:
   containsIdentifiable: false
@@ -59,8 +60,12 @@ const deps = (): Deps => ({
   clearInterval: () => {},
 });
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-attach-closing-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   repo = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester" });
@@ -71,6 +76,7 @@ afterEach(async () => {
   await agent.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 afterAll(async () => {

@@ -19,7 +19,10 @@
  *      gone): it is marked failed `INTERRUPTED`, and leftover `.tmp/capture-*` / `worker-*` /
  *      `batch-*` folders are swept. A read-only library records nothing (and resumes nothing).
  *   3. a private temp folder `<Library>/.tmp/worker-<id>/` (0700): an encrypted input is decrypted
- *      into it (0600), and the worker writes its outputs there.
+ *      into it (0600), and the worker writes its outputs there. Decision 38 (b): for an encrypted project this folder is
+ *      `worker-<id>/` in the private folder of this computer (working-copies.ts), never under the library's folder, but
+ *      for the one case `copiesArePrivate` leaves there; a result that goes into the job's own folder of the library (a
+ *      transcription's) goes, sealed, into `<Library>/.tmp/worker-sealed-<id>/`.
  *   4. polling every 500 ms, progress forwarded; an aborted signal cancels the worker job.
  *   5. outputs are moved to the caller's `output` (encrypted with the project key when the project
  *      is encrypted or the decision requires it); the temp folder is removed in `finally`.
@@ -35,12 +38,13 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import * as fsp from "node:fs/promises";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import type { Asset, EntityType, PolicyDecision, ProcessingOp } from "@ao/core";
 import { decryptStream, encryptStream } from "./crypto/format.js";
 import { checkWrite, copyFileAtomic, renameWithRetry, writeFileAtomic } from "./fs/atomic.js";
+import { isDiskFull } from "./fs/disk-full.js";
 import { insideFolder, insideLibrary, libraryRealRoot, realOrNearest } from "./fs/inside-library.js";
 import type { IndexDb } from "./index/db.js";
 import {
@@ -55,7 +59,8 @@ import { closingSignal, isClosed, onClose, type Library } from "./library.js";
 import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
 import { shredPath } from "./fs/shred.js";
 import { encryptBytes } from "./repo/io.js";
-import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
+import { authorizeProcessing, copiesInPrivateFolder, projectDataKey, projectEncrypted, repoLibrary, type Repo } from "./repo/repo.js";
+import { clearWorkingCopies, leaveOutPlaces, privateFolder, withoutPrivatePlaces } from "./working-copies.js";
 import { acquireSlot, devWorkerPython, jobProcessSeams, withTelemetryOff, workerArgv, type JobProcess, type JobProcessLauncher, type JobProcessRequest } from "./job-process.js";
 
 export type { JobAbout, JobInputAsset, JobRecord, WorkerJobType } from "./job-journal.js";
@@ -161,7 +166,7 @@ export interface JobResult {
   /** The client's job id (the `jobs` row). */
   id: string;
   type: WorkerJobType;
-  /** The caller's `output`. */
+  /** Where its files are: the caller's `output`, or its place among the sealed results (`sealedPlace`). */
   output: string;
   /** Every file written under the destination. */
   files: string[];
@@ -673,8 +678,15 @@ export class WorkerClient {
     // FR-834 (ruling 2): a job on a file a destruction is destroying is refused before anything of the file is read; else
     // it is registered (in the same step) so that such a destruction can end it.
     const root = repoLibrary(this.repo).root;
-    const ending = enterJob({ root, projectId, ...(job.inputAsset ? { inputAsset: job.inputAsset } : job.type === "capture.download" ? {} : { input: job.input }) });
+    const sealed = projectEncrypted(this.repo, projectId) ? sealedPlace(root, id, job) : undefined;
+    // Decision 38 (b): nor before the place of its sealed result is free (a destruction that failed lets it go in the end).
+    if (sealed !== undefined && heldTemp.has(basename(sealed.folder))) throw new WorkerJobError("ALREADY_RUNNING", "the job is already running");
+    const on = { root, projectId, ...(job.inputAsset ? { inputAsset: job.inputAsset } : job.type === "capture.download" ? {} : { input: job.input }) };
+    const ending = enterJob(on);
     if (!ending) throw new DestructionInProgressError();
+    // Decision 38 (b): the folder of its sealed result is the job's second one: such a destruction sets it aside too, and
+    // frees its place once the job has left (as a queue's own folder). Given up again when the job turns out not to use one.
+    const sealing = sealed === undefined ? undefined : enterJob({ ...on, folder: sealed.folder });
     // FR-834 (ruling 5): after the destruction that ended it, the job is ended for good in its journal (it went through),
     // or offered again (it failed: the job is pending, as after a lock).
     // FR-837 (R892): how it went is kept (`life.destroyed`) for a folder left in place, whose place is released later.
@@ -684,17 +696,24 @@ export class WorkerClient {
       if (destroyed) await this.cancelPending(projectId, id).catch(() => false);
       else this.reofferIfFree(projectId);
     });
+    sealing?.onAfter((destroyed) => {
+      if (!destroyed) void sealing.shredded.then(() => this.reofferIfFree(projectId));
+    });
     claimed.add(id);
     // FR-828 point 4: the run in hand, until the very end of its `finally` (`settledFor`).
     let settle!: () => void;
     const run = { projectId, settled: new Promise<void>((r) => (settle = r)) };
     this.runs.add(run);
     try {
-      return await this.runClaimed(id, projectId, job, resumed, chosenId, life, ending);
+      return await this.runClaimed(id, projectId, job, resumed, chosenId, life, ending, sealed && { ...sealed, unused: () => sealing?.leave() });
+    } catch (err) {
+      leaveOutPlaces(err); // decision 38 (b): no error of a job names the private folder
+      throw err;
     } finally {
       if (runSeams.beforeEnd && process.env.NODE_ENV === "test") await runSeams.beforeEnd().catch(() => {});
       claimed.delete(id);
       ending.leave();
+      sealing?.leave();
       // FR-825 (R857 3): a job a lock cut, ended with its place freed: its project's pending jobs are offered again (an
       // unlock meanwhile found it still running here and passed it over).
       if (life.cutEnded) this.reofferIfFree(projectId);
@@ -711,6 +730,7 @@ export class WorkerClient {
     chosenId: boolean,
     life: { cutEnded: boolean; destroyed?: boolean },
     ending: JobHandle,
+    sealed: (SealedPlace & { unused(): void }) | undefined,
   ): Promise<JobResult> {
     // FR-969: link downloads, profile listings and their transcripts stage outside a repository turn.
     // Keep the submitting session separate from job.signal (an ordinary cancel can race a completed job).
@@ -805,7 +825,10 @@ export class WorkerClient {
     }
 
     const root = lib.root;
-    const tmp = join(root, ".tmp", `worker-${id}`);
+    let tmp = join(root, ".tmp", `worker-${id}`);
+    let output = job.output;
+    // Decision 38 (b): the library's folder of a job that works in the private one (a transcription's), once it has it.
+    let sealedDir: string | undefined;
     // FR-828 point 4: the job's own process, once started (killed by the lock and a destruction, below); `release`: its
     // transcription slot, when a lock's bound passed before its exit (given back by the exit tail, at the exit).
     const ownRef: { proc?: JobProcess; release?: () => void } = {};
@@ -816,6 +839,7 @@ export class WorkerClient {
       ownRef.proc?.kill(); // FR-828 point 4: SIGKILL is sent before lockProject returns, before the folder's name goes
       // FR-828 Part 0 (R882): its files are opened, then the names go (as before), then they are zeroed at the bound.
       holdRemoveAndOwn(tmp, () => holdPlace(tmp), { root, projectId, at: cut.at, boundMs: LOCK_CANCEL_BOUND_MS, watchClose: this.watchClose });
+      if (sealedDir !== undefined) holdPlace(sealedDir); // sealed: nothing to zero; it goes, as it did inside that folder
     };
     // FR-834 (ruling 4): a destruction of the input moves the work folder aside at once (the destruction overwrites and
     // removes it) and holds its place with an empty file, as the lock does.
@@ -837,6 +861,17 @@ export class WorkerClient {
     activeTemp.add(`worker-${id}`);
     try {
       await fsp.mkdir(join(root, ".tmp"), { recursive: true });
+      // Decision 38 (b): asked once, here; every step below works with what was answered.
+      if (dataKey && (await copiesInPrivateFolder(this.repo, projectId))) {
+        tmp = await privatePlace(root, `worker-${id}`);
+        if (sealed !== undefined) {
+          sealedDir = sealed.folder;
+          output = sealed.output;
+          activeTemp.add(basename(sealedDir));
+          await fsp.rm(sealedDir, { recursive: true, force: true });
+          await privateDir(sealedDir);
+        }
+      } else sealed?.unused();
       await fsp.rm(tmp, { recursive: true, force: true });
       await privateDir(tmp);
       // FR-825: from here on the lock removes the folder itself, at once (a lock before this is seen just below).
@@ -863,8 +898,8 @@ export class WorkerClient {
       const outDir = join(tmp, "out");
       await privateDir(outDir);
       const isDir = DIR_OUTPUTS.has(job.type);
-      const workerOutput = isDir ? outDir : join(outDir, basename(job.output));
-      const finalBase = isDir ? job.output : dirname(job.output);
+      const workerOutput = isDir ? outDir : join(outDir, basename(output));
+      const finalBase = isDir ? output : dirname(output);
 
       if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
       await endIfCut();
@@ -951,7 +986,7 @@ export class WorkerClient {
       ending.busy(true);
       return await this.write(async () => {
         // R400 (b): checked again just before publishing (a link planted while the job ran).
-        if (!(await outputInWork(root, job))) throw inputNotFound();
+        if (!(await outputInWork(root, { type: job.type, output }))) throw inputNotFound();
         // FR-825: a lock while the outputs are sealed (it removes the folder they are read from) publishes nothing:
         // what was written of them is removed again, and the job is cancelled-locked.
         const written: string[] = [];
@@ -978,7 +1013,7 @@ export class WorkerClient {
         // FR-834 (R891 1): the check before the finish step: a job cut (by a destruction or a lock) does not call it.
         if (endedBy()) await unpublish();
         const meta = rewritePaths(state.result?.meta ?? {}, outDir, finalBase) as Record<string, unknown>;
-        const result: JobResult = { id, type: job.type, output: job.output, files, meta, encrypted: dataKey !== null };
+        const result: JobResult = { id, type: job.type, output, files, meta, encrypted: dataKey !== null };
         if (job.finish) {
           try {
             await job.finish(result);
@@ -1046,6 +1081,16 @@ export class WorkerClient {
         if (cut.at && cut.by !== "destroy") life.cutEnded = true;
       }
       activeTemp.delete(`worker-${id}`);
+      if (sealedDir !== undefined) {
+        // Only the app writes there, and it is done: the folder goes, or a lock's empty file. A destruction's empty file is
+        // the destruction's (it frees the place once the job has left); a folder made after it is empty, and goes here.
+        if (destroyStop.aborted) await fsp.rmdir(sealedDir).catch(() => {});
+        else {
+          await fsp.rm(sealedDir, { recursive: true, force: true }).catch(() => {});
+          heldTemp.delete(basename(sealedDir));
+        }
+        activeTemp.delete(basename(sealedDir));
+      }
     }
   }
 
@@ -1602,6 +1647,7 @@ export class WorkerClient {
   }
 
   private async removeStaleTemp(): Promise<void> {
+    await clearWorkingCopies(); // decision 38 (b): the private folder too, whatever can be read of the library's
     const dir = join(repoLibrary(this.repo).root, ".tmp");
     let names: string[] = [];
     try {
@@ -1676,6 +1722,39 @@ function pathless(error: unknown, root: string): unknown {
   if (!(error instanceof Error)) return error;
   const quoted = typeof (error as { path?: unknown }).path === "string" || error.message.includes(root) || /(^|[\s'"(])(\/|[A-Za-z]:\\)/.test(error.message);
   return quoted ? new WorkerJobError(error instanceof WorkerJobError ? error.code : "FAILED", "the job failed") : error;
+}
+
+/** Decision 38 (b): the library's folder of a job whose result goes into the job's own folder, and the result's place in it. */
+interface SealedPlace {
+  folder: string;
+  output: string;
+}
+
+/**
+ * Decision 38 (b): a job whose working copy lies in the private folder has a second folder, in the library's `.tmp`, when
+ * its result goes into a folder named after the job itself (a transcription's: `outputFor`, transcription-jobs.ts). Only
+ * sealed files are written there. It has a name of its own, because the lists of folders in use and held know only names
+ * (tmp-registry.ts). Worked out here, for each run, and never recorded: a record written before (or by an older version)
+ * runs the same way. Undefined for any other job: its result goes into a folder of its caller's.
+ */
+function sealedPlace(root: string, id: string, job: Pick<WorkerJob, "output">): SealedPlace | undefined {
+  const own = join(root, ".tmp", `worker-${id}`);
+  const rel = relative(own, job.output);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+  const folder = join(root, ".tmp", `worker-sealed-${id}`);
+  return { folder, output: join(folder, rel) };
+}
+
+/**
+ * Decision 38 (b): a job's own folder in the private folder of this computer (not made yet). When no safe private folder
+ * can be made, the job fails as any failed job does (a full disk is told as one); never the library's folder instead.
+ */
+async function privatePlace(root: string, name: string): Promise<string> {
+  try {
+    return join(await privateFolder(root), name);
+  } catch (err) {
+    throw isDiskFull(err) ? err : new WorkerJobError("FAILED", "the job failed");
+  }
 }
 
 /**
@@ -1768,7 +1847,7 @@ function rewritePaths(value: unknown, from: string, to: string): unknown {
   if (typeof value === "string") {
     if (value === from) return to;
     if (value.startsWith(from + sep)) return join(to, value.slice(from.length + 1));
-    return value;
+    return withoutPrivatePlaces(value); // decision 38 (b): a tool's words may name another place in the work folder
   }
   if (Array.isArray(value)) return value.map((v) => rewritePaths(v, from, to));
   if (value && typeof value === "object") {

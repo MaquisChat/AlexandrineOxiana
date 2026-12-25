@@ -11,12 +11,13 @@
  *   `automatic_captions`, `thumbnail(s)`, `manifest_url`, `fragment_base_url`, `fragments`,
  *   gallery-dl's `display_url`/`video_url`;
  * - the tool's local file paths (`filepath`, `*_filename`, `__*`, and any string value that starts
- *   with the home folder, a temp folder or the library);
+ *   with the home folder, a temp folder, the app's private folder for working copies or the library);
  * and every remaining string that is an http(s) URL loses its query and fragment (a platform page
  * link becomes its canonical form, which keeps only YouTube's `v`/`list`).
  */
 import { homedir, tmpdir } from "node:os";
 import type { FieldEvidence, SourceDraft } from "@ao/core";
+import { privateFolders } from "../working-copies.js";
 import type { ClassifiedUrl } from "./platforms.js";
 import { classifyUrl } from "./platforms.js";
 
@@ -77,7 +78,7 @@ export interface StripOptions {
 
 /** A deep copy without anything that must never be stored (see the module comment). */
 export function stripSnapshot<T>(value: T, opts: StripOptions = {}): T {
-  const prefixes = [homedir(), tmpdir(), ...(opts.localPrefixes ?? [])].filter((p) => p && p.length > 1);
+  const prefixes = [homedir(), tmpdir(), ...privateFolders(), ...(opts.localPrefixes ?? [])].filter((p) => p && p.length > 1);
   const local = (s: string) => LOCAL_PATH.test(s) || prefixes.some((p) => s.startsWith(p));
   const DROP = Symbol("drop");
   const walk = (v: unknown): unknown => {

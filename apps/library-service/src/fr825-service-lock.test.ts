@@ -3,10 +3,11 @@
  * files ends the job, for each kind of job the service starts on such a file: a single transcription started from a
  * source, a transcription from the project's transcription list, OCR of a scanned PDF, a viewing copy of a photo and of
  * a video, and a link capture's download. When the lock route has answered, nothing of the project is left in the clear
- * under the library's folder, and the worker has been (or is being) asked once to cancel. The real worker client runs
+ * under the library's folder or in the app's private folder, where the working copies lie (decision 38 b), and the worker
+ * has been (or is being) asked once to cancel. The real worker client runs
  * against an in-process stand-in that HOLDS each job (it answers "running" until released, "cancelled" once asked to
  * cancel) and writes its outputs in the clear into the `out` folder it is given, as the real worker does. Every file
- * under the library's folder is read: during the job, when the lock's answer has come back, a few polls later, and once
+ * under both folders is read: during the job, when the lock's answer has come back, a few polls later, and once
  * the held job is released.
  */
 import { createServer, type Server } from "node:http";
@@ -38,6 +39,7 @@ import { heldTemp } from "../../../packages/library/src/tmp-registry.js";
 import { LOCK_CANCEL_BOUND_MS, runSeams } from "../../../packages/library/src/worker-client.js";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 import { makeKit, makeProject } from "../../../packages/library/src/export/test-kit.js";
+import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
 import { LOCK_SETTLE_BOUND_MS, defaultWorkerProvider, workerClientFor } from "./state.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
@@ -60,6 +62,8 @@ const IN_MARK = "FR825-input-bytes-Hq3Lm8";
 const OUT_MARK = "FR825-output-bytes-Vd6Tp2";
 
 let tmp: string;
+/** The test's own temporary place, with the app's private folder in it (decision 38 b). */
+let temp: OwnTempPlace;
 let deps: Deps;
 let svc: LibraryService | undefined;
 let worker: HeldWorker | undefined;
@@ -205,26 +209,33 @@ async function walk(dir: string, base = ""): Promise<string[]> {
 }
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 
-/** Every file under the library's folder holding an input's bytes or an output's bytes in the clear (path patterns). */
+/**
+ * Every file under the library's folder, and under the app's private folder (shown as "private/…"), holding an input's
+ * bytes or an output's bytes in the clear (path patterns).
+ */
 async function plainFiles(): Promise<string[]> {
   const found: string[] = [];
-  for (const rel of await walk(libRoot())) {
-    let raw: Buffer;
-    try {
-      raw = await readFile(join(libRoot(), rel));
-    } catch {
-      continue;
+  for (const [place, shown] of [[libRoot(), ""], [temp.copies(), "private/"]] as const) {
+    for (const rel of await walk(place)) {
+      let raw: Buffer;
+      try {
+        raw = await readFile(join(place, rel));
+      } catch {
+        continue;
+      }
+      if (raw.includes(IN_MARK) || raw.includes(OUT_MARK)) found.push(shown + rel.replace(UUID, "<id>").replace(/\/in\/[^/]+$/, "/in/<stored name>"));
     }
-    if (raw.includes(IN_MARK) || raw.includes(OUT_MARK)) found.push(rel.replace(UUID, "<id>").replace(/\/in\/[^/]+$/, "/in/<stored name>"));
   }
   return found.sort();
 }
 
-/** The work folders in `.tmp` (the worker client's and its callers'). */
-const workDirs = async () => (await readdir(join(libRoot(), ".tmp")).catch(() => [] as string[])).filter((n) => /^(worker|capture)-/.test(n)).sort();
+/** The work folders (the worker client's and its callers') in `.tmp` and in the private folder. */
+const workDirs = async () =>
+  (await Promise.all([join(libRoot(), ".tmp"), temp.copies()].map((d) => readdir(d).catch(() => [] as string[])))).flat().filter((n) => /^(worker|capture)-/.test(n)).sort();
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr825-service-"));
+  temp = ownTempPlace(tmp);
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
 });
 afterEach(async () => {
@@ -236,6 +247,7 @@ afterEach(async () => {
   svc = undefined;
   await worker?.close();
   worker = undefined;
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
   // The one transcription slot is shared by every test of the file: a test that leaves it taken fails here, loudly,
   // and the slot is freed so that the tests after it do not wait on it.
@@ -285,7 +297,7 @@ interface Seen {
   afterRelease: string[];
 }
 
-/** Starts a job, waits until the worker holds it, locks through the route, and reads the library's folder at each step. */
+/** Starts a job, waits until the worker holds it, locks through the route, and reads both folders at each step. */
 async function lockDuringHeldJob(pid: string, type: string, startJob: () => Promise<void>): Promise<Seen> {
   await startJob();
   await until(() => worker!.jobs.some((j) => j.body.type === type && j.polls > 0));
@@ -306,7 +318,7 @@ async function lockDuringHeldJob(pid: string, type: string, startJob: () => Prom
 }
 
 /** The decrypted input: named as the stored original without `.enc` (e.g. "2026-12-03 Unknown - talk.mp3.mp3"). */
-const IN = (_name: string) => ".tmp/worker-<id>/in/<stored name>";
+const IN = (_name: string) => "private/worker-<id>/in/<stored name>";
 
 describe("FR-825, service: the lock route while the worker holds a job of an encrypted project", () => {
   it("3a. a single transcription started from a source: nothing plain when the lock has answered; the worker is asked once to cancel", async () => {
@@ -315,7 +327,7 @@ describe("FR-825, service: the lock route while the worker holds a job of an enc
     const seen = await lockDuringHeldJob(pid, "audio.transcribe", async () => {
       expect((await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: { model: "small" } })).status).toBe(202);
     });
-    const plain = [IN("talk.mp3"), ".tmp/worker-<id>/out/segments.json", ".tmp/worker-<id>/out/transcript.vtt"];
+    const plain = [IN("talk.mp3"), "private/worker-<id>/out/segments.json", "private/worker-<id>/out/transcript.vtt"];
     expect(seen.during).toEqual(plain);
     // FR-825: nothing plain once the lock has answered, nor later; the job is asked once to stop.
     expect(seen.atAnswer).toEqual([]);
@@ -331,7 +343,7 @@ describe("FR-825, service: the lock route while the worker holds a job of an enc
       const r = await call({ method: "POST", url: `/projects/${pid}/transcription-list`, body: { model: "small" } });
       expect(r.status, r.body).toBeLessThan(300);
     });
-    const plain = [IN("talk.mp3"), ".tmp/worker-<id>/out/segments.json", ".tmp/worker-<id>/out/transcript.vtt"];
+    const plain = [IN("talk.mp3"), "private/worker-<id>/out/segments.json", "private/worker-<id>/out/transcript.vtt"];
     expect(seen.during).toEqual(plain);
     // FR-825: the worker's job ends with the list's loop.
     expect(seen.atAnswer).toEqual([]);
@@ -346,7 +358,7 @@ describe("FR-825, service: the lock route while the worker holds a job of an enc
     const seen = await lockDuringHeldJob(pid, "pdf.ocr", async () => {
       expect(await ocrQueueFor(svc!.state.session!.repo).enqueue(pid, sid)).toBe(1);
     });
-    const plain = [IN("scan.pdf"), ".tmp/worker-<id>/out/ocr.pdf", ".tmp/worker-<id>/out/ocr.pdf.txt"];
+    const plain = [IN("scan.pdf"), "private/worker-<id>/out/ocr.pdf", "private/worker-<id>/out/ocr.pdf.txt"];
     expect(seen.during).toEqual(plain);
     // FR-825: ended at the lock.
     expect(seen.atAnswer).toEqual([]);
@@ -368,7 +380,7 @@ describe("FR-825, service: the lock route while the worker holds a job of an enc
       const seen = await lockDuringHeldJob(pid, type, async () => {
         proxyQueueFor(repo).enqueue(pid, sid);
       });
-      const plain = [IN(name), `.tmp/worker-<id>/out/${out}`];
+      const plain = [IN(name), `private/worker-<id>/out/${out}`];
       expect(seen.during).toEqual(plain);
       // FR-825: ended at the lock.
       expect(seen.atAnswer).toEqual([]);
@@ -406,7 +418,7 @@ describe("FR-825, service: the lock route while the worker holds a job of an enc
     await proxyQueueFor(repo).idle();
     expect(jobsOf("pdf.ocr")).toHaveLength(2); // the cut one and the queue's: nothing more
     expect(jobsOf("image.proxy")).toHaveLength(2);
-    expect(await workDirs()).toEqual([]); // no leftover of a journal rerun in `.tmp`
+    expect(await workDirs()).toEqual([]); // no leftover of a journal rerun
     const sfPdf = await repo.getSource(pid, pdf.sid);
     expect(sfPdf.assets.filter((a) => a.kind === "ocr-text")).toHaveLength(1);
     expect(sfPdf.pendingOcr ?? []).toEqual([]);
@@ -448,7 +460,7 @@ describe("FR-825, service: the lock route while the worker holds a job of an enc
       const r = await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls: [YT] } });
       expect(r.status, r.body).toBeLessThan(300);
     });
-    const plain = [".tmp/worker-<id>/out/dQw4w9WgXcQ.info.json", ".tmp/worker-<id>/out/dQw4w9WgXcQ.mp4"];
+    const plain = ["private/worker-<id>/out/dQw4w9WgXcQ.info.json", "private/worker-<id>/out/dQw4w9WgXcQ.mp4"];
     expect(seen.during).toEqual(plain);
     // FR-825: gone when the lock has answered.
     expect(seen.atAnswer).toEqual([]);
@@ -674,7 +686,7 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     const pid = await encryptedService({ launcher });
     const { sid } = await source(pid, "audio", "talk.mp3");
     const proc = await transcribe(launcher, pid, sid);
-    expect(await plainFiles()).toEqual([IN("talk.mp3"), ".tmp/worker-<id>/out/partial.txt"]);
+    expect(await plainFiles()).toEqual([IN("talk.mp3"), "private/worker-<id>/out/partial.txt"]);
     const lock = await timedLock(pid);
     const plainAtAnswer = await plainFiles();
     console.log(`K21: the lock answered ${lock.took} ms after the request (the process exited ${proc.exitedAt ? lock.answeredAt - proc.exitedAt : "-"} ms before the answer)`);
@@ -718,7 +730,8 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     expect(proc.kills).toBe(1);
     expect(proc.exitedAt).toBe(0);
     const held = await workerDirsHeld();
-    expect(held, "the job's place is still held").toHaveLength(1);
+    // Both of them (decision 38 b): the working copy's in the private folder, its sealed result's in the library.
+    expect(held.map((n) => n.replace(UUID, "<id>")), "the job's place is still held").toEqual(["worker-<id>", "worker-sealed-<id>"]);
     expect(await plainFiles()).toEqual([]);
     expect(await slotFree()).toBe(false);
     // The test ends its process: the place and the slot are given back at its exit.
