@@ -12,6 +12,7 @@ import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  DEIDENTIFIED_NOTE,
   KeyRing,
   OcrQueue,
   WorkerJobError,
@@ -578,6 +579,49 @@ describe("governance, audit, citations", () => {
     const ok = await call({ method: "POST", url: "/export/refman", body: { projectId: pid, sourceIds: [sid], format: "ris", outputPath: join(tmp, "refs.ris") } });
     expect(ok.status, ok.body).toBe(200);
     expect(await readFile(join(tmp, "refs.ris"), "utf8")).toContain("TY  - ");
+  });
+
+  it("FR-966: POST /export/refman with an outputPath, when only the finished entry fails, answers as exported with the one sentence last in its notes, after the export's own", async () => {
+    await openNewLibrary();
+    // One source that is exported and one that the rules leave out: the export has a note of its own, which comes first.
+    const pid = await newProject(OPEN_GOV.replace("containsIdentifiable: false", "containsIdentifiable: true\n  pseudonymizeFileNames: false\n  deidentifiedExportsOnly: true"));
+    const { repo } = svc.state.requireSession();
+    const add = async (title: string, identifiable: boolean) =>
+      (
+        await repo.createSource(
+          pid,
+          { projectIds: [pid], type: "article-journal", title: { variants: [{ lang: "en", kind: "original", value: title }] }, creators: [{ family: "Souza", given: "Ana", role: "author" }], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+          [],
+          { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: identifiable ? "consented" : "public", basis: "test" }, identifiable } },
+        )
+      ).source.id;
+    const kept = await add("Coastal Fisheries and Kinship", false);
+    const held = await add("Withheld title", true);
+    const outputPath = join(tmp, "refs.ris");
+    const body = { projectId: pid, sourceIds: [kept, held], format: "ris", outputPath };
+    const SENTENCE = "The references were exported, but the audit log shows only that the export was started.";
+    const LEFT_OUT = "1 source was left out because this project allows only de-identified exports and it holds identifiable data.";
+    const finished = await call({ method: "POST", url: "/export/refman", body });
+    expect(finished.status, finished.body).toBe(200);
+    expect(finished.json).toEqual({ exported: 1, excluded: [{ sourceId: held, reason: DEIDENTIFIED_NOTE }], notes: [LEFT_OUT], path: outputPath });
+    const text = await readFile(outputPath, "utf8");
+    expect(text).toContain("TY  - ");
+    expect(text).toContain("Coastal Fisheries and Kinship");
+
+    const core = repo["core"];
+    const append = core.auditNow.bind(core);
+    const refused = vi.spyOn(core, "auditNow").mockImplementation(async (st, input) => {
+      if (input.action === "export.refman") throw new Error(`the disk said no: ${tmp}`);
+      return append(st, input);
+    });
+    const r = await call({ method: "POST", url: "/export/refman", body });
+    refused.mockRestore();
+    // The answer of a finished export, with the one sentence after the export's own note; nothing of the error or its path.
+    expect([r.status, r.json]).toEqual([200, { ...finished.json, notes: [LEFT_OUT, SENTENCE] }]);
+    expect(await readFile(outputPath, "utf8")).toBe(text);
+    expect(text).not.toContain("audit log");
+    const exports = (await repo.readAudit(pid)).events.filter((e) => e.action.startsWith("export.")).map((e) => e.action);
+    expect(exports.reverse()).toEqual(["export.refman-started", "export.refman", "export.refman-started"]); // oldest first
   });
 
   it("R390 (c): POST /bibliography refuses a dest inside the library (400, the sentence) and makes no folder; one outside works", async () => {
