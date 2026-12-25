@@ -45,7 +45,7 @@ export interface PlaceBlock {
   /** Altitude, time stamp and date stamp too. */
   timeAndAltitude?: boolean;
   /** A place in the photo's XMP too, as its text is written there. */
-  xmp?: { lat: string; lon: string };
+  xmp?: { lat: string; lon: string; /** Each in an element of its own instead of an attribute. */ elements?: boolean; /** In UTF-16. */ utf16?: boolean };
 }
 
 /** 51 degrees 25.4903 minutes and 0 degrees 40.4137 minutes, the seconds written as 0/0: the block of the real photo. */
@@ -71,10 +71,16 @@ export function placePhoto(place?: PlaceBlock, word = "photo"): Buffer {
   const block = place ? directory(gps, placeAt) : Buffer.alloc(0);
   const mainAt = placeAt + block.length;
   const text = (tag: number, s: string): Entry => [tag, 2, s.length + 1, ascii(s)];
+  const said = !place?.xmp
+    ? ""
+    : place.xmp.elements
+      ? `><exif:GPSLatitude>${place.xmp.lat}</exif:GPSLatitude><exif:GPSLongitude>${place.xmp.lon}</exif:GPSLongitude></rdf:Description>`
+      : ` exif:GPSLatitude="${place.xmp.lat}" exif:GPSLongitude="${place.xmp.lon}"/>`;
   const xmp = Buffer.from(
     place?.xmp
-      ? `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="${place.xmp.lat}" exif:GPSLongitude="${place.xmp.lon}"/></rdf:RDF></x:xmpmeta>`
+      ? `${place.xmp.utf16 ? `<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>` : ""}<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/"${said}</rdf:RDF></x:xmpmeta>`
       : "",
+    place?.xmp?.utf16 ? "utf16le" : "utf8",
   );
   const main = directory(
     [
@@ -112,14 +118,47 @@ const be32 = (...ns: number[]) => {
   return b;
 };
 
-/** A film (.mov) or a recording (.m4a) that states its position in one or both of the two usual places (`userData` can hold several); there is no picture and no sound in it. */
-export function placeFilm(kind: "mov" | "m4a", place: { keys?: string; userData?: string | string[] }): Buffer {
+/** A text track with one sample for each line, as a dash camera writes its positions; the samples stand from `at` on. */
+function textTrack(lines: string[], at: number): Buffer {
+  const n = lines.length;
+  return box(
+    "trak",
+    box("tkhd", be32(3, 0, 0, 1, 0, n * 600), Buffer.alloc(60)),
+    box(
+      "mdia",
+      box("mdhd", be32(0, 0, 0, 600, n * 600, 0)),
+      box("hdlr", be32(0), Buffer.from("mhlrtext", "latin1"), Buffer.alloc(13)),
+      box(
+        "minf",
+        box(
+          "stbl",
+          box("stsd", be32(0, 1), box("text", be32(0, 1), Buffer.alloc(43))),
+          box("stts", be32(0, 1, n, 600)),
+          box("stsc", be32(0, 1, 1, n, 1)),
+          box("stsz", be32(0, 0, n, ...lines.map((l) => l.length + 2))),
+          box("stco", be32(0, 1, at)),
+        ),
+      ),
+    ),
+  );
+}
+
+/**
+ * A film (.mov) or a recording (.m4a) that states its position in one or more of the usual places: `keys`, `userData` (can hold several),
+ * a `loci` box (latitude, longitude) and the points of a text `track` (NMEA lines); there is no picture and no sound in it.
+ */
+export function placeFilm(kind: "mov" | "m4a", place: { keys?: string; userData?: string | string[]; loci?: [number, number]; track?: string[] }): Buffer {
+  const fixed = (v: number) => Math.round(v * 65536) >>> 0;
+  const samples = place.track ? [box("mdat", ...place.track.map((l) => Buffer.from(`\0${String.fromCharCode(l.length)}${l}`, "latin1")))] : [];
   const name = Buffer.from("com.apple.quicktime.location.ISO6709", "latin1");
   return Buffer.concat([
     box("ftyp", Buffer.from(kind === "mov" ? "qt  " : "M4A ", "latin1"), be32(0), Buffer.from(kind === "mov" ? "qt  " : "M4A ", "latin1")),
+    ...samples,
     box(
       "moov",
       box("mvhd", be32(0, 0, 0, 600, 600, 0x10000), Buffer.alloc(76)),
+      ...(place.track ? [textTrack(place.track, 20 + 8)] : []), // after ftyp and the head of mdat
+      ...(place.loci ? [box("udta", box("loci", be32(0), Buffer.from([0x15, 0xc7, 0, 0]), be32(fixed(place.loci[1]), fixed(place.loci[0]), 0), Buffer.from("earth\0\0", "latin1")))] : []),
       ...(place.userData === undefined ? [] : [box("udta", ...[place.userData].flat().map((said) => box("\u00a9xyz", Buffer.from([0, said.length, 0x15, 0xc7]), Buffer.from(said, "latin1"))))]),
       ...(place.keys === undefined
         ? []

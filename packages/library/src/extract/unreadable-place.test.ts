@@ -74,6 +74,8 @@ describe("files read by the real tool", () => {
   const ZERO: Dms = [[0, 1], [0, 1], [0, 1]];
   const GOOD_LAT: Dms = [[51, 1], [30, 1], [0, 1]];
   const GOOD_LON: Dms = [[13, 1], [24, 1], [0, 1]];
+  const POINT = "$GPRMC,102030.00,A,5125.4903,N,01324.1234,E,0.0,0.0,140724,,,A*57";
+  const POINT_ZERO = "$GPRMC,102030.00,A,0000.0000,N,00000.0000,E,0.0,0.0,140724,,,A*5A";
   const read = async (name: string, place?: PlaceBlock) => {
     const path = join(tmp, `${name.replace(/\W+/gu, "-")}.tif`);
     await writeFile(path, placePhoto(place));
@@ -100,6 +102,12 @@ describe("files read by the real tool", () => {
     ["not written as fractions, so they cannot be looked at", { lat: "51 25.4903 undef", latRef: "N", lon: "0 40.4137 undef", lonRef: "E" }],
     ["XMP: only the latitude is a number", { xmp: { lat: "51,25.4903N", lon: "" } }],
     ["XMP: out of range", { xmp: { lat: "123,0N", lon: "13,24E" } }],
+    // The tool gives an empty value for these too, whatever digits stand beside the word.
+    ["XMP: degrees and minutes, the seconds undef", { xmp: { lat: "51 25.4903 undef", lon: "0 40.4137 undef" } }],
+    ["XMP: degrees and minutes, the seconds inf", { xmp: { lat: "51,25.4903,inf N", lon: "0,40.4137,inf W" } }],
+    ["XMP: only the longitude has digits beside undef", { xmp: { lat: "", lon: "0 40.4137 undef" } }],
+    ["XMP in elements: the seconds undef", { xmp: { lat: "51 25.4903 undef", lon: "0 40.4137 undef", elements: true } }],
+    ["XMP: no number, but its text cannot be looked at", { xmp: { lat: "", lon: "", utf16: true } }],
     ["XMP good, the place block 0/0", { lat: ZERO, latRef: "N", lon: ZERO, lonRef: "E", xmp: { lat: "51,25.4903N", lon: "0,40.4137W" } }],
     // The tool's wrapper takes these tags away and leaves only a warning.
     ["latitude out of range", { lat: [[123, 1], [0, 1], [0, 1]], latRef: "N", lon: GOOD_LON, lonRef: "E" }],
@@ -120,6 +128,8 @@ describe("files read by the real tool", () => {
     ["all parts 0/0, no references", { lat: NOTHING, lon: NOTHING }],
     ["XMP: both empty", { xmp: { lat: "", lon: "" } }],
     ["XMP: no number in either", { xmp: { lat: "nan,nanS", lon: "nan,nanW" } }],
+    ["XMP: undef alone", { xmp: { lat: "undef", lon: "undef" } }],
+    ["XMP in elements: no number in either", { xmp: { lat: "", lon: "undef", elements: true } }],
     ["XMP: 0 and 0", { xmp: { lat: "0,0N", lon: "0,0E" } }],
     ["latitude 0 with longitude 0, south west", { lat: ZERO, latRef: "S", lon: ZERO, lonRef: "W" }],
   ])("%s: no place, as before", async (name, place) => {
@@ -130,7 +140,7 @@ describe("files read by the real tool", () => {
     const GOOD = "+40.6892-074.0445/";
     const BROKEN = "+40.6892-nan.0000/";
     const ZEROS = "+00.0000+000.0000/";
-    it.each<[string, { keys?: string; userData?: string | string[] }, object]>([
+    it.each<[string, Parameters<typeof placeFilm>[1], object]>([
       ["one good position", { keys: GOOD }, LOCATED],
       ["the other good position", { userData: GOOD }, LOCATED],
       ["a broken position", { keys: BROKEN }, UNREAD],
@@ -138,6 +148,11 @@ describe("files read by the real tool", () => {
       ["0/0 first, a good one second", { keys: ZEROS, userData: GOOD }, UNREAD],
       ["0/0 first, a broken one second", { keys: ZEROS, userData: BROKEN }, UNREAD],
       ["the same tag twice, a good position and then 0/0", { userData: [GOOD, ZEROS] }, UNREAD],
+      ["on the equator, and then 0/0", { userData: ["+00.0000-074.0445/", ZEROS] }, UNREAD],
+      // The tool gives a loci box only through its own Composite values.
+      ["only a loci box, a good one", { loci: [40.6892, -74.0445] }, LOCATED],
+      ["only a loci box, out of range", { loci: [123, 20] }, UNREAD],
+      ["only a loci box, 0/0", { loci: [0, 0] }, NO_PLACE],
       ["out of range", { keys: "+95.0000+000.0000/" }, UNREAD],
       ["0/0", { keys: ZEROS }, NO_PLACE],
       ["both 0/0", { keys: ZEROS, userData: ZEROS }, NO_PLACE],
@@ -149,6 +164,18 @@ describe("files read by the real tool", () => {
       await writeFile(path, placeFilm(kind, place));
       expect(said((await extractMetadata(path, mime)).media!, mime)).toEqual(expected);
     });
+  });
+
+  // The points of a track are seen only when the embedded data is read too.
+  it.each<[string, Parameters<typeof placeFilm>[1], object]>([
+    ["a good point last", { track: [POINT_ZERO, POINT] }, LOCATED],
+    ["a good point and then 0/0", { track: [POINT, POINT_ZERO] }, UNREAD],
+    ["the same, and the film's own position 0/0", { keys: "+00.0000+000.0000/", track: [POINT, POINT_ZERO] }, UNREAD],
+    ["only 0/0", { track: [POINT_ZERO, POINT_ZERO] }, NO_PLACE],
+  ])("a film with a track of points, %s", async (name, place, expected) => {
+    const path = join(tmp, `track-${name.replace(/\W+/gu, "-")}.mov`);
+    await writeFile(path, placeFilm("mov", place));
+    expect(said((await extractMetadata(path, "video/quicktime")).media!, "video/quicktime")).toEqual(expected);
   });
 
   it.each<[string, Record<string, unknown>]>([

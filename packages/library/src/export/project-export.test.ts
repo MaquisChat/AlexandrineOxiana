@@ -397,6 +397,17 @@ captureMethods: [manual_upload]
           },
         );
 
+      it(`${mode}: a photo whose XMP holds degrees and minutes beside the word undef is left out and counted the same`, async () => {
+        const p = await makeProject(kit, gov(mode), true, "Half XMP");
+        const tif = join(kit.tmp, "half-xmp.tif");
+        await writeFile(tif, placePhoto({ xmp: { lat: "51 25.4903 undef", lon: "0 40.4137 undef" } }));
+        await addSource(kit, p, { title: "Harbour photo", files: [{ path: tif, role: "original", handling: "copy", mime: "image/tiff" }] });
+        const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+        expect(await photosIn(r.path)).toEqual([]);
+        expect(r.omittedFiles).toBe(1);
+        expect(r.notes).toEqual(["1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations."]);
+      });
+
       it(`${mode}: a photo of a camera without a position fix (all parts 0/0) is copied out, as before`, async () => {
         const p = await makeProject(kit, gov(mode), true, "No fix");
         const tif = join(kit.tmp, "nofix.tif");

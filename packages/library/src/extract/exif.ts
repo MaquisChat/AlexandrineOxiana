@@ -154,7 +154,7 @@ function coordinateState(key: string, { val, rat }: { val?: unknown; rat?: unkno
   if (num(said) === 0) return "zero";
   // The fractions as they stand in the file, "51/1 254903/10000 0/0": one with a denominator of 0 holds no number.
   if (typeof rat === "string") return rat.split(" ").every((r) => r.endsWith("/0")) ? "nothing" : "place";
-  // XMP holds the place as text, and the tool gives an empty value where it finds no number in it.
+  // XMP holds the place as text; an empty value counts as no number once that text was looked at (`xmpHoldsNoNumber`).
   return said === "" && key.startsWith("XMP") ? "nothing" : "place";
 }
 
@@ -172,6 +172,8 @@ async function placeUnreadIn(path: string, tags: Record<string, unknown>, placeU
   const found = Object.entries((await readCoordinates(path)) ?? {});
   // The tool's own Composite values are made from the others: their 0 or empty value says nothing, any other number does.
   if (found.some(([k, t]) => k.startsWith("Composite:") && numbersIn(String(t.val ?? "")).some((n) => n !== 0))) return true;
+  const emptyXmp = found.filter(([k, t]) => k.startsWith("XMP") && String(t.val ?? "").trim() === "").length;
+  if (emptyXmp > 0 && !(await xmpHoldsNoNumber(path, emptyXmp))) return true;
   const states = new Set(found.filter(([k]) => !k.startsWith("Composite:")).map(([k, t]) => coordinateState(k, t)));
   if (states.size === 0) return !dropped || found.length === 0;
   if (states.size > 1) return true;
@@ -251,6 +253,23 @@ async function readCoordinates(path: string): Promise<Record<string, { val?: unk
     return Object.fromEntries(Object.entries(tags).filter(([k]) => COORDINATE_TAGS.some((t) => k.endsWith(`:${t}`)))) as Record<string, { val?: unknown; rat?: unknown }>;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Whether the file's XMP, as it is written there, holds no digit in any latitude or longitude. The tool gives an empty value
+ * also for "51 25.4903 undef": it drops the whole text for the word undef or inf. `empty` is how many empty values it gave;
+ * XMP that cannot be read as text, or shows fewer coordinates than that, may hold a number (fail closed).
+ */
+async function xmpHoldsNoNumber(path: string, empty: number): Promise<boolean> {
+  try {
+    const tags = (await exiftool().readRaw(path, { readArgs: ["-G1:3:4", "-a", "-ee", "-b", "-XMP"] })) as unknown as Record<string, unknown>;
+    const xmp = Object.entries(tags).filter(([k]) => k.endsWith(":XMP")).map(([, v]) => String(v)).join("\n");
+    // As an attribute (exif:GPSLatitude="...") or as an element (<exif:GPSLatitude>...</exif:GPSLatitude>).
+    const said = [...xmp.matchAll(/:GPSL(?:at|ong)itude\s*=\s*(?:"([^"]*)"|'([^']*)')|<([^\s<>/]*:GPSL(?:at|ong)itude)(?:\s[^>]*)?(?:\/>|>([\s\S]*?)<\/\3\s*>)/gu)];
+    return said.length >= empty && !said.some((m) => /\d/u.test(m[1] ?? m[2] ?? m[0]));
+  } catch {
+    return false;
   }
 }
 
