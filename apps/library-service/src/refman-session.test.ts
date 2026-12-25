@@ -38,6 +38,11 @@ async function heldExport(kind: Kind, opts: Partial<ServiceOptions> = {}, withSo
     token, deps: { ...deviceDeps(join(kit.tmp, "config")), settleMs: 0 }, worker: null, logLevel: "silent", ...opts,
   });
   let dropExport!: () => void, dropMove!: () => void;
+  const serialized = vi.fn();
+  service.app.addHook("preSerialization", async (req, _reply, data) => {
+    if (req.url === "/export/refman") serialized();
+    return data;
+  });
   service.app.addHook("preHandler", async (req, reply) => {
     if (req.url === "/export/refman") dropExport = () => reply.raw.destroy();
     if (req.url === "/libraries/move") dropMove = () => reply.raw.destroy();
@@ -61,7 +66,7 @@ async function heldExport(kind: Kind, opts: Partial<ServiceOptions> = {}, withSo
   const events = async () => (await auditEvents(kit, project)).filter(e => e.action.startsWith("export"));
   const dest = join(kit.tmp, "Moved");
   return {
-    session, project, events, submit, dest, request, release: resume.release,
+    session, project, events, submit, dest, request, serialized, release: resume.release,
     written: () => access(outputPath).then(() => true, () => false),
     move: () => post("/libraries/move", { dest }), disconnectMove: () => dropMove(),
     async disconnect() {
@@ -185,10 +190,10 @@ it("an earlier disconnected reference export cannot write a denial at move accep
   expect(service.state.session).toBe(h.session);
 });
 
-it("the move still waits for a connected reference export when the move client disconnects", async () => {
+it.each(KINDS)("the move still waits for a connected reference export (%s) when the move client disconnects", async kind => {
   const draining = gate(), checked = gate(), allowPlan = gate(), done = gate();
   const plan = vi.fn(async () => { checked.release(); await allowPlan.promise; });
-  const h = await heldExport("text", { beforeMovePlan: plan });
+  const h = await heldExport(kind, { beforeMovePlan: plan });
   const { state } = service;
   const count = state.inFlightMutating;
   let polls = 0;
@@ -218,7 +223,10 @@ it("the move still waits for a connected reference export when the move client d
   }
   const { repo, lib } = state.requireSession();
   expect(lib.root).toBe(h.dest);
-  expect((await repo.readAudit(h.project.id)).events.filter(e => e.action.startsWith("export"))).toMatchObject(entries("text"));
+  // `readAudit` gives the newest entry first.
+  const exported = (await repo.readAudit(h.project.id)).events.filter(e => e.action.startsWith("export")).reverse();
+  expect(exported).toMatchObject(entries(kind));
+  expect(await readdir(join(h.dest, "Exports"))).toEqual(kind === "file" ? ["refs.ris"] : []);
   expect((await repo.verifyAudit(h.project.id)).ok).toBe(true);
   expect(h.session.bibliographies?.connected).toBe(0);
 });
@@ -264,6 +272,19 @@ it("a connected reference export still has the service shutdown grace period", a
   expect((await h.request).statusCode).toBe(200);
   expect(await h.events()).toMatchObject(entries("file"));
   expect(await h.written()).toBe(true);
+});
+
+it.each(KINDS)("no answer is built for a reference export (%s) whose caller has gone", async kind => {
+  const h = await heldExport(kind);
+  const { result } = await h.disconnect();
+  h.release();
+  await result;
+  await new Promise(resolve => setImmediate(resolve)); // the route goes on after the engine's own function
+  expect(h.serialized).not.toHaveBeenCalled();
+  expect(await h.events()).toMatchObject(entries(kind));
+  // The same request with its caller still there is answered: the check above does see an answer being built.
+  expect((await h.submit()).statusCode).toBe(200);
+  expect(h.serialized).toHaveBeenCalledOnce();
 });
 
 it("a refused plan leaves a disconnected reference export alone", async () => {
