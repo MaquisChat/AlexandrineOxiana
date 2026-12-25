@@ -130,7 +130,22 @@ export interface CaptureRunData {
   tool?: string;
   errorCode?: string;
   reason?: string;
+  /**
+   * A finished run that a researcher did not resume (its last part would not count for the whole): what its capture
+   * counted, whole numbers only (FR-939: a scheduled check whose outcome was not written takes it from here). Absent in
+   * lines of older builds.
+   */
+  counts?: CaptureRunCounts;
   startedBy: "desktop";
+}
+
+/** What a finished run's capture counted, named as a scheduled check's outcome names it. */
+export interface CaptureRunCounts {
+  created: number;
+  removed: number;
+  back: number;
+  edited: number;
+  notSaved: number;
 }
 
 /** One video (or post) of a run. Its record's status is queued (not reached, or to retry), running, done or failed. */

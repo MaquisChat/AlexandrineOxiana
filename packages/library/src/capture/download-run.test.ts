@@ -248,6 +248,8 @@ describe("download runs", { timeout: 120_000 }, () => {
     expect(c.changes.filter((ch) => ch.state === "downloading").map((ch) => ch.done)).toEqual(expect.arrayContaining([0, 1, 2]));
     expect(await runs.get(p.id, id, () => false)).toEqual({ ...run, updatedAt: expect.any(String) });
     expect(await runs.list(p.id, () => false)).toHaveLength(1);
+    // FR-939: the finished line carries the counts a scheduled check's outcome needs, numbers only.
+    expect((await readRun(repo, p.id, id))!.record.run.counts).toEqual({ created: 3, removed: 0, back: 0, edited: 0, notSaved: 0 });
   });
 
   it("FR-665: a run whose address held a secret remembers only that: its failure says so, on Resume too; the secret is in no file", async () => {
@@ -400,6 +402,8 @@ describe("download runs", { timeout: 120_000 }, () => {
     // the free space cannot be read: never a pause
     free = null;
     expect(await runs.resume(p.id, id, "researcher", control().ctl)).toMatchObject({ state: "finished", done: 3 });
+    // FR-939: this part stored two of the three: its counts are not the run's, so none are kept.
+    expect((await readRun(repo, p.id, id))!.record.run.counts).toBeUndefined();
   });
 
   it("a download that fails for lack of space pauses the run and leaves the video to do", async () => {

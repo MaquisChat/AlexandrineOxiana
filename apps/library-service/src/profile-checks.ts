@@ -22,7 +22,9 @@
  *   guard is freed, recording it is the service's background work (`state.track`), as no core follows a Check now or a
  *   check whose core was stopped (a library move) (CI #545). The attempt's write is tracked too, until it is written
  *   (FR-942). A run cut by a lock
- *   or a close records nothing more. A run halted by a library move has not ended: the check stays going (no other
+ *   or a close records nothing more. At the next opening, and at the unlock, an attempt without an outcome whose run's
+ *   journal says how it ended takes its outcome from there, without the profile's flags (FR-939, `recoverOutcomes`). A
+ *   run halted by a library move has not ended: the check stays going (no other
  *   unattended start in any project) until its continuation's end is told, which is recorded in the same library open
  *   where it was moved; one left interrupted waits for "Resume downloads" and records nothing (Ruling R837 (3)).
  * - **A library move** (FR-942, Ruling R1101): a check's last writes are not registered work, so the move's drain does
@@ -58,12 +60,15 @@ import {
   PolicyDeniedError,
   ProjectLockedError,
   WorkerUnavailableError,
+  awaitsOutcome,
   listSchedules,
   plainReason,
   projectPolicy,
   profileFieldsChanged,
+  readRuns,
   recordScheduleAttempt,
   recordScheduleOutcome,
+  type CaptureRunData,
   type ProfileSchedule,
   type RunOptions,
 } from "@ao/library";
@@ -96,9 +101,10 @@ export interface ProfileCheckDeps {
   projectPolicy: typeof projectPolicy;
   profileFieldsChanged: typeof profileFieldsChanged;
   startProfileRun: typeof startProfileRun;
+  readRuns: typeof readRuns;
 }
 
-const LIBRARY_DEPS: ProfileCheckDeps = { listSchedules, recordScheduleAttempt, recordScheduleOutcome, projectPolicy, profileFieldsChanged, startProfileRun };
+const LIBRARY_DEPS: ProfileCheckDeps = { listSchedules, recordScheduleAttempt, recordScheduleOutcome, projectPolicy, profileFieldsChanged, startProfileRun, readRuns };
 
 /** A schedule as the core sees it: keyed by project and schedule, grouped by project. */
 interface CheckItem extends DueItem {
@@ -195,6 +201,24 @@ function outcomeOfEnd(end: RunEnd): { kind: "completed"; created: number; remove
   return { kind: "failed", code: code ?? "CAPTURE_FAILED" };
 }
 
+/**
+ * FR-939: the outcome of the check whose run's journal reads `run` (written last at `endedAt`), for an attempt made at
+ * `attemptAt`; undefined when the journal does not say how it ended: a run not ended (it waits for "Resume downloads"),
+ * or a finished one without its counts (an older build's, or one a researcher resumed).
+ */
+function outcomeOfJournal(run: CaptureRunData, runId: string, endedAt: string, attemptAt: string): ScheduledCheckOutcome | undefined {
+  if (run.state === "queued" || run.state === "downloading" || run.state === "waiting") return undefined;
+  // Never before its attempt (the clock set back meanwhile): it would still read as unfinished.
+  const at = Date.parse(endedAt) > Date.parse(attemptAt) ? endedAt : attemptAt;
+  if (run.state === "finished") {
+    const n = run.counts;
+    if (!n) return undefined;
+    return { kind: "completed", at, runId, created: n.created, removed: n.removed, back: n.back, edited: n.edited, notSaved: n.notSaved };
+  }
+  const o = outcomeOfEnd({ runId, state: run.state, cut: false, ...(run.errorCode !== undefined ? { errorCode: run.errorCode } : {}), ...(run.reason !== undefined ? { reason: run.reason } : {}) });
+  return (o.kind === "paused" || o.kind === "stopped" ? { ...o, at, runId } : { ...o, at }) as ScheduledCheckOutcome;
+}
+
 export class ProfileChecks {
   private core: DueCore<CheckItem> | undefined;
   /** Each schedule has its own revision. A lock forgets the whole project. */
@@ -248,6 +272,48 @@ export class ProfileChecks {
     });
     this.core = core;
     if (state.session === s) core.start();
+    this.recoverOutcomes(state, s, () => s.repo.listProjects().map((p) => p.id));
+  }
+
+  /**
+   * FR-939: the attempts of these projects that have no outcome although their run's journal says how it ended (the
+   * service quit, or the project was locked, between the two) take it from there, once. In the background: the opening
+   * or the unlock does not wait for it.
+   */
+  private recoverOutcomes(state: ServiceState, s: Session, projects: () => string[]): void {
+    if (s.lib.mode !== "read-write") return;
+    const all = async () => {
+      for (const id of projects()) await this.recoverIn(state, s, id);
+    };
+    state.track(all().catch(() => {}), "recovering scheduled checks' outcomes");
+  }
+
+  private async recoverIn(state: ServiceState, s: Session, projectId: string): Promise<void> {
+    if (state.session !== s || s.closing.signal.aborted || this.lockedNow(s, projectId)) return;
+    try {
+      const waiting = (await this.deps.listSchedules(s.repo, projectId)).filter(awaitsOutcome);
+      if (waiting.length === 0) return;
+      const runs = new Map((await this.deps.readRuns(s.repo, projectId)).map((r) => [r.runId, r.record]));
+      const found: Array<{ scheduleId: string; runId: string; outcome: ScheduledCheckOutcome }> = [];
+      for (const sch of waiting) {
+        const { runId, at } = sch.lastAttempt!;
+        const rec = runs.get(runId!);
+        const outcome = rec && outcomeOfJournal(rec.run, runId!, rec.updatedAt, at);
+        if (outcome) found.push({ scheduleId: sch.id, runId: runId!, outcome });
+      }
+      // Rules that cannot be read refuse the write: not asked (a refusal would be audited at every opening).
+      if (found.length === 0 || (await this.deps.projectPolicy(s.repo, projectId)) === null) return;
+      for (const { scheduleId, runId, outcome } of found) {
+        // A check still going (continued after a move, or its end being recorded) writes its own outcome.
+        if (this.running(projectId, scheduleId)) continue;
+        // A library move waits for it, as for a check's other writes (FR-942).
+        const saved = this.saveOutcome(state, s, projectId, scheduleId, outcome, undefined, runId);
+        this.underWay(saved, s);
+        await saved;
+      }
+    } catch {
+      // Locked meanwhile, or a file that cannot be read (the next pass says so): as before.
+    }
   }
 
   /** Stopped (close, switch, before a move, shutdown): no timer left, nothing started after; a run going is not waited for. */
@@ -320,6 +386,9 @@ export class ProfileChecks {
   /** An unlock: the project's first check no sooner than 2 minutes from now. */
   projectOpened(projectId: string): void {
     this.core?.activate(projectId);
+    const state = this.stateOf;
+    const s = state?.session;
+    if (state && s) this.recoverOutcomes(state, s, () => [projectId]);
   }
 
   /**
@@ -599,8 +668,8 @@ export class ProfileChecks {
     return { runId, ended };
   }
 
-  private async saveOutcome(state: ServiceState, s: Session, id: string, scheduleId: string, outcome: ScheduledCheckOutcome, attempt?: { trigger: "scheduled" | "now" }): Promise<void> {
-    const saved = await this.record(state, s, id, () => this.deps.recordScheduleOutcome(s.repo, id, scheduleId, outcome, attempt));
+  private async saveOutcome(state: ServiceState, s: Session, id: string, scheduleId: string, outcome: ScheduledCheckOutcome, attempt?: { trigger: "scheduled" | "now" }, onlyForRun?: string): Promise<void> {
+    const saved = await this.record(state, s, id, () => this.deps.recordScheduleOutcome(s.repo, id, scheduleId, outcome, attempt, onlyForRun));
     if (saved === "kept" && state.session === s && !s.closing.signal.aborted) state.publishState();
   }
 

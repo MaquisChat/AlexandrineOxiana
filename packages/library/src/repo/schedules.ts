@@ -417,8 +417,21 @@ export async function recordScheduleAttempt(core: RepoCore, projectId: string, i
 }
 
 /**
+ * Whether the schedule's last attempt has a run but no outcome: none at all, or only an older attempt's (as the list
+ * shows a check that is unfinished).
+ */
+export function awaitsOutcome(s: ProfileSchedule): boolean {
+  const { lastAttempt: a, lastOutcome: o } = s;
+  if (a?.runId === undefined) return false;
+  if (o && "runId" in o && o.runId === a.runId) return false;
+  return !o || Date.parse(a.at) > Date.parse(o.at);
+}
+
+/**
  * How a check ended. With `attempt`, the attempt is recorded in the same change (`lastAttempt = { at: o.at, trigger }`):
  * a check refused at the door is an attempt and its outcome at once. The audit entry names the outcome's kind only.
+ * With `onlyForRun` (FR-939, an outcome recovered from the run's journal): only while that run is the last attempt's and
+ * has no outcome yet, asked inside the change; otherwise NotFoundError and nothing is written or audited.
  */
 export async function recordScheduleOutcome(
   core: RepoCore,
@@ -426,6 +439,7 @@ export async function recordScheduleOutcome(
   id: string,
   o: ScheduledCheckOutcome,
   attempt?: { trigger: "scheduled" | "now" },
+  onlyForRun?: string,
 ): Promise<ProfileSchedule> {
   const outcome = outcomeOf(o);
   if (attempt !== undefined && !isObj(attempt)) throw new TypeError("an attempt must be an object");
@@ -435,7 +449,10 @@ export async function recordScheduleOutcome(
     projectId,
     id,
     "schedule.outcome",
-    (s) => ({ ...s, ...(how ? { lastAttempt: { at: outcome.at, trigger: how } } : {}), lastOutcome: outcome }),
+    (s) => {
+      if (onlyForRun !== undefined && !(s.lastAttempt?.runId === onlyForRun && awaitsOutcome(s))) throw new NotFoundError("Scheduled check's attempt", String(id));
+      return { ...s, ...(how ? { lastAttempt: { at: outcome.at, trigger: how } } : {}), lastOutcome: outcome };
+    },
     theSchedule,
     { outcome: outcome.kind },
   );

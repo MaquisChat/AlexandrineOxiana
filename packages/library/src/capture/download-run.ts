@@ -425,14 +425,22 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
     // The segment's end.
     await putBackInHand();
     let state: Exclude<DownloadRunState, "interrupted">;
-    let extra: { tool?: string; errorCode?: string; reason?: string } = {};
+    let extra: Parameters<typeof setRunState>[4] = {};
     if (report.status === "completed") {
       const items = await readRunItems(repo, projectId, runId);
       // Every video is done or failed, and every one this Resume was to look for was told (a failure the
       // listing did not reach is kept, but the run is not finished: R678).
       const allTold = onlyIds === undefined || onlyIds.every((id) => told.has(id));
-      if (allTold && items.every((i) => i.status === "done" || i.status === "failed")) state = "finished";
-      else if (diskPause) {
+      if (allTold && items.every((i) => i.status === "done" || i.status === "failed")) {
+        state = "finished";
+        // FR-939: numbers only, for a scheduled check whose outcome is lost with a quit or a lock right after this. Not
+        // for a run a researcher resumed: this part's counts are not the whole run's.
+        if (resume !== "researcher") {
+          extra = {
+            counts: { created: report.created, removed: report.newlyUnavailable, back: report.reappeared, edited: report.edited, notSaved: report.failed + report.incomplete },
+          };
+        }
+      } else if (diskPause) {
         state = "paused-disk";
         extra = { reason: plainReason("DISK_NEARLY_FULL") };
       } else {

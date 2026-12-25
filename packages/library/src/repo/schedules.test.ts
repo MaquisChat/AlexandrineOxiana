@@ -140,6 +140,27 @@ describe("schedules inside the project", () => {
     expect(await since(p, n)).toEqual([]);
   });
 
+  it("FR-939: an outcome recovered from a run's journal is written only while that run is the last attempt's and has none; otherwise nothing is written, no event", async () => {
+    const p = await makeProject(kit);
+    const s = await setSchedule(kit.repo, p.id, input());
+    await recordScheduleAttempt(kit.repo, p.id, s.id, { trigger: "scheduled", runId: "run-1" });
+    const o = (runId: string) => ({ kind: "completed", at: kit.clock.now.toISOString(), runId, created: 1, removed: 0, back: 0, edited: 0, notSaved: 0 }) as const;
+    const refused = async (runId: string) => {
+      const n = (await auditEvents(kit, p)).length;
+      const bytes = await readFile(fileOf(p));
+      await expect(recordScheduleOutcome(kit.repo, p.id, s.id, o(runId), undefined, runId)).rejects.toBeInstanceOf(NotFoundError);
+      expect(await readFile(fileOf(p))).toEqual(bytes);
+      expect(await since(p, n)).toEqual([]);
+    };
+    // A newer check's attempt meanwhile, then its outcome: neither is written over.
+    kit.clock.now = new Date(kit.clock.now.getTime() + 60_000);
+    await recordScheduleAttempt(kit.repo, p.id, s.id, { trigger: "now", runId: "run-2" });
+    await refused("run-1");
+    expect((await recordScheduleOutcome(kit.repo, p.id, s.id, o("run-2"), undefined, "run-2")).lastOutcome).toEqual(o("run-2"));
+    await refused("run-1");
+    await refused("run-2");
+  });
+
   it("an attempt or an outcome of the wrong shape is refused; nothing written, no event", async () => {
     const p = await makeProject(kit);
     const s = await setSchedule(kit.repo, p.id, input());

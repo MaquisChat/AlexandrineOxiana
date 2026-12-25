@@ -20,7 +20,7 @@
  */
 import {
   DISCARDED_CODE, assertNoSecrets, claimedByOlderBuild, errorCode, readJobJournal, updateJobRecords,
-  type CaptureItemData, type CaptureRunData, type JobRecord, type JobStatus, type ProjectKey,
+  type CaptureItemData, type CaptureRunCounts, type CaptureRunData, type JobRecord, type JobStatus, type ProjectKey,
 } from "../job-journal.js";
 import { NotFoundError, ReadOnlyLibraryError } from "../repo/errors.js";
 import { projectDataKey, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
@@ -216,7 +216,7 @@ export async function requeueFailedItems(repo: Repo, projectId: string, runId: s
 }
 
 /**
- * Sets the run's state. `wait`, `tool`, `errorCode` and `reason` are those given now: one not given is
+ * Sets the run's state. `wait`, `tool`, `errorCode`, `reason` and `counts` are those given now: one not given is
  * cleared (a run downloading again has no wait).
  */
 export async function setRunState(
@@ -224,14 +224,14 @@ export async function setRunState(
   projectId: string,
   runId: string,
   state: CaptureRunData["state"],
-  extra: { wait?: CaptureRunData["wait"]; tool?: string; errorCode?: string; reason?: string } = {},
+  extra: { wait?: CaptureRunData["wait"]; tool?: string; errorCode?: string; reason?: string; counts?: CaptureRunCounts } = {},
 ): Promise<RunView> {
   const p = writable(repo, projectId);
   const records = await updateJobRecords(p.root, p.folder, projectId, p.key, (raw) => {
     const records = repaired(raw);
     const run = liveRun(records, runId);
     const at = repoClock(repo)().toISOString();
-    const { wait: _w, tool: _t, errorCode: _c, reason: _r, ...rest } = run.run;
+    const { wait: _w, tool: _t, errorCode: _c, reason: _r, counts: _n, ...rest } = run.run;
     // The counters are worked out from the items here too (R672: a torn final append leaves them stale).
     const data: CaptureRunData = {
       ...rest,
@@ -240,6 +240,7 @@ export async function setRunState(
       ...(extra.tool !== undefined ? { tool: extra.tool } : {}),
       ...(extra.errorCode !== undefined ? { errorCode: errorCode(extra.errorCode) } : {}),
       ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
+      ...(extra.counts !== undefined ? { counts: extra.counts } : {}),
     };
     return [recount({ ...run, run: data }, itemsOf(records, runId), at)];
   });
