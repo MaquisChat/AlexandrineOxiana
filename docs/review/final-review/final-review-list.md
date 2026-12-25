@@ -1676,6 +1676,8 @@ Found 25 December 2026 UTC by reading; the coordinator read it again. The form i
 
 **Ruling of the coordinator, 25 December 2026, 20:15 UTC (for the repair that is running):** a field that the person has touched since the form was opened is sent whenever its text differs from the record as it stands now, also when the person has typed the first text back. A field that was not touched is never sent. So a value typed on purpose is never dropped silently, and an untouched old value is never written back.
 
+**25 December 2026 UTC.** Left as it is (older): when a save was stored but its answer was lost, and the page has not read the record again, the first text typed back equals the old record on the screen and is not sent. A repair would send a field once more after a failed save. Next small repair for this screen.
+
 ### FR-998 — A Mac's companion file could be taken for a helper's result
 
 Found 25 December 2026 UTC by reading. On a disk without the Mac's own file system the Mac keeps extra details in a file `._<name>` beside the real one. `walkFiles` (`packages/library/src/worker-client.ts`, about 1660) would take it over, and it sorts first, so a few bytes of the Mac's own data could be stored as a viewing copy or as recognised text. Never seen; it needs a Mac with such a disk. R778 dealt with these files inside the library's folders only. Being repaired on `wip/r1166-files`.
@@ -2344,6 +2346,8 @@ Found 25 December 2026 UTC. `packages/library/src/capture/html-strip.test.ts:237
 
 Found 25 December 2026 UTC. By the planner of FR-1138; run. A `MOVED.json` that names the library's own number, or the one before, and lies in a living project's folder makes that project disappear without a word. The other way round, a copying tool that does not keep the files' times brings back every project that left (FR-071 calls that minor; its grade is to be looked at again). Not repaired.
 
+**25 December 2026 UTC.** With FR-1138, a living project that a copied mark of the last split hides may also stay hidden after a later split, where it came back before; the builder was asked to avoid it.
+
 ### FR-1147 — "Delete the old copy" of a first split, asked for after the second, damages a project that is listed again
 
 Found 25 December 2026 UTC. By the same planner. It removes the project's main file and leaves the person's own files loose in the folder. No screen reaches this today. Goes away with FR-1138 for new splits. Not repaired.
@@ -2385,3 +2389,7 @@ By the first reviewer of FR-1005, by reading. With that repair, a new highlight 
 ### FR-1156 — Details of a deleted participant can come back with an older sealed file
 
 By the builder of FR-1066, by reading. **Private data.** If an older sealed file of participants arrives after a participant or a session was deleted, the deleted details stand in the file again. After that repair nothing removes them, because no record names them; before it, the next change dropped them, together with details that had only come late. It belongs to the design for files that arrive late (part (c)). Not repaired.
+
+### FR-1157 — Tests: the lock scenario asks the service too early
+
+Found 25 December 2026 UTC on GitHub: [the run of `wip/fr984-partial-folder`](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51846781939) failed once, in WebKit only (`e2e/library.spec.ts:226`; 263 others passed). The screen shows a project as locked at the press, by design (FR-828), and the test asked the service before the request had arrived. Not a fault of the app. Repaired in the joined line: the test waits for the service's answer.
