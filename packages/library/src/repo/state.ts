@@ -223,6 +223,40 @@ export function projectsAsOpened(library: object | undefined): ProjectsAsOpened 
 }
 
 /**
+ * FR-967: the repository that makes changes through each handle — its latest opening that is not for checking only
+ * (`noHeal`) — and a promise that settles when that opening has ended, opened or failed. A repository reads the heads
+ * of the audit logs and the projects' records once, at its opening, and gives changes their turn in its own queue: two
+ * of them changing things through one handle would number audit events alike and write over each other's changes.
+ */
+const writers = new WeakMap<Library, { core: RepoCore; opened: Promise<void> }>();
+
+/**
+ * FR-967: refuses (TypeError) an opening that would take over, asked from inside a change of a repository on the same
+ * handle: the opening would wait for that change — at once, or behind the openings already waiting for it — and the
+ * change for the opening. As `close()` refuses a change that closes its own library (R551 M2). A callback that only
+ * carries the context of a turn that has ended is not inside a change; a check-only repository is never waited for.
+ */
+export function assertOpeningOutsideChange(library: Library): void {
+  const turn = inTurn.getStore();
+  if (turn !== undefined && turn.core.library === library && !turn.core.noHeal && turn.core.inRunningTurn()) {
+    throw new TypeError("openRepo: a change cannot open another repository on its own library");
+  }
+}
+
+/**
+ * FR-967: `core` takes over as the repository that makes changes through its handle. The one before it, if any, begins
+ * no further change from now on (`RepoCore.giveWay`). `earlier`, when there was one, resolves once that repository's
+ * opening has ended and its queue is empty: the opening of `core` reads and writes nothing before. `opened` is to be
+ * called when the opening of `core` has ended, whatever its outcome.
+ */
+export function takeOverWriting(core: RepoCore): { earlier: Promise<void> | undefined; opened: () => void } {
+  const before = writers.get(core.library);
+  let opened!: () => void;
+  writers.set(core.library, { core, opened: new Promise<void>((resolve) => (opened = resolve)) });
+  return { earlier: before?.core.giveWay(before.opened), opened };
+}
+
+/**
  * FR-803: the folders of `Projects/` (by name) whose record file is damaged or cannot be opened (R798 3), found before the opening acts on anything,
  * so that nothing is done in them (no roll-back of an interrupted change there). Hidden folders and projects moved away
  * are not projects of this library. A folder that cannot be read now is left to the loading, which says it as before.
@@ -387,6 +421,8 @@ export class RepoCore {
   /** FR-783: the wait of the running turn, if one of its reads is silent (at most one is shown). */
   private wait: { readonly turn: Turn; readonly silent: SilentRead; view: SourceWait } | undefined;
   private readonly waitListeners = new Set<(wait: SourceWait | undefined, ended?: "given-up") => void>();
+  /** FR-967: a later repository was opened on this handle and took this one's place; this one begins no further change. */
+  private replaced = false;
 
   constructor(
     readonly library: Library,
@@ -512,12 +548,24 @@ export class RepoCore {
   }
 
   /**
+   * FR-967: a later repository takes this one's place (`takeOverWriting`). From now on this one begins no change: it
+   * refuses as after a close (`refusesNewChanges`). The change in its turn is asked to end as a close asks it (FR-780)
+   * and finishes. Resolves once this repository's own opening (`opened`) has ended and its queue is empty.
+   */
+  giveWay(opened: Promise<void>): Promise<void> {
+    this.replaced = true;
+    this.askRunningTurnToEnd(new LibraryClosedError());
+    return opened.then(() => this.whenIdle());
+  }
+
+  /**
    * FR-749 (R546 1, 2): true when a change may not begin now — the library's handle has been closed, or the session the
    * asking work runs for has begun to close it (`whileOpen`). Only a change already in its turn (begun before) goes on;
-   * every other is refused with LibraryClosedError.
+   * every other is refused with LibraryClosedError. FR-967: so it is once a later repository on the handle has taken
+   * this one's place (`giveWay`).
    */
   private refusesNewChanges(): boolean {
-    return isClosed(this.library) || closingSignal(this.library)?.aborted === true;
+    return this.replaced || isClosed(this.library) || closingSignal(this.library)?.aborted === true;
   }
 
   get root(): string {

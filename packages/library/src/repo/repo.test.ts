@@ -661,9 +661,12 @@ describe("sources", () => {
     await rm(join(dir, "audit/0002.jsonl"), { recursive: true });
     const events = await auditEvents(dir);
     expect(events).toHaveLength(1);
-    expect((await repoFor({ auditSegmentSize: 2 })).integrityWarnings).toEqual([]);
+    // An opening for checking only finds nothing to report, and takes nothing over (FR-967): `r` goes on.
+    expect((await repoFor({ auditSegmentSize: 2, noHeal: true })).integrityWarnings).toEqual([]);
     await expect(r.createSource(project.id, draft(), pdfFile(), { provenance: provenance() })).resolves.toBeDefined();
     expect(verifyChain(await auditEvents(dir)).ok).toBe(true);
+    // A full opening takes the place of `r`, so it comes after the last change through `r`.
+    expect((await repoFor({ auditSegmentSize: 2 })).integrityWarnings).toEqual([]);
   });
 
   it("read-only library: createSource throws ReadOnlyLibraryError and writes nothing", async () => {
