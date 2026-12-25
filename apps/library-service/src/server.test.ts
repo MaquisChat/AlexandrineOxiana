@@ -4,13 +4,14 @@
  * service's entry point.
  */
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { newId } from "@ao/core";
 import {
   KeyRing,
   OcrQueue,
@@ -2937,7 +2938,20 @@ describe("review round 4: stopped work, in-flight changes, refusals, resumes (R1
     expect((await call({ url: `/imports/${batchId}/report` })).json.counts.failed).toBe(0);
   }, 60_000);
 
+  /**
+   * A change made outside the app, as another computer's copy of the library writes one into a synced folder: one more
+   * line in the project's change log. The index has not seen it, and no change made here hides it (FR-897, FR-916), so
+   * the library's next open finds the index behind the files and rebuilds it.
+   */
+  async function changeFromOutside(library: string, projectId: string): Promise<void> {
+    const at = new Date().toISOString();
+    const line = { at, author: "elsewhere", device: "another-computer", projectId, entity: { type: "project", id: projectId }, id: newId(), op: "update", field: "/timeZone", value: "UTC" };
+    await appendFile(join(library, "Projects", "Study", "changes", `${at.slice(0, 7)}.jsonl`), `${JSON.stringify(line)}\n`);
+  }
+
   // FR-973: the index's rebuild swaps its connection under an import. `closed`: held while the index is closed.
+  // The rebuild is due where the library is moved to because of a change from outside the app: the app's own changes
+  // keep the index current (FR-897), so a move alone takes a current index along and rebuilds nothing.
   for (const closed of [false, true])
     it(`FR-973: a move's rebuild swaps the index just after the resumed import began${closed ? ", and holds it closed until a duplicate check waits" : ""}: all 20 come in, none fails`, async () => {
       const { rebuildIndexIfNeeded: real } = await import("@ao/library");
@@ -2964,8 +2978,9 @@ describe("review round 4: stopped work, in-flight changes, refusals, resumes (R1
             },
           }),
       });
-      await openNewLibrary();
+      const lib = await openNewLibrary();
       const pid = await newProject();
+      await changeFromOutside(lib, pid);
       const dir = await pdfFolder(20, "rs");
       const p = holdBatch((d) => d.done >= 2);
       const { batchId } = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json;
