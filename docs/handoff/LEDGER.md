@@ -6282,3 +6282,33 @@ Of the 177, a person would see the repair of 96. Nobody would see the repair of 
 3. FR-989 to FR-996 are listed and not repaired.
 
 Next ruling R1167. Next list number FR-997.
+
+## R1167 — Whole channels come back empty with the real downloader, highlights can be lost when a file comes late, and the approved designs are started (25 December 2026 UTC)
+
+**FR-1006, severe.** "Capture profile" reads the posts of a YouTube channel, a playlist or a TikTok profile from a list that the real yt-dlp never writes. The run ends "Finished." with 0 posts. A planner of FR-840 found it, and the coordinator ran it with yt-dlp 2026.11.23, offline, on a made-up channel of three videos: the file says 3 and holds none. With the option `--no-clean-info-json` it holds three. The tests' stand-in writes the list itself, so for a month every test passed. The owner's check with a small real channel was still open. **FR-1007** came with it: comments of an Instagram reel can be stored although nobody asked.
+
+**FR-1005, loss of data.** When a source's file of highlights is missing or cannot be read at that moment, an edit makes the record forget them, and the next edit deletes their file. The coordinator read it in the code.
+
+**What stands of the fifteen small repairs (R1166).** Thirteen. FR-655 (WB4 M5) works as it was planned and ruled, and is closed. FR-912 needs only a comment at the head of its test. They are being built in six groups from the joining line, with FR-997 and FR-998: `wip/r1166-find`, `-restore`, `-files`, `-tokens`, `-screens`, `-tests`. FR-924 (`19e304ca`) is built, and the coordinator has no objection; two reviewers have it.
+
+**The seven changes of R1163 and R1164.** The export sentences are finished (`f9f30d3e`). FR-980's second design is built (`35438bd2`): with the real browser and 80 early ends, the old code said "killed" 36 times and left 9 folders, the new code neither. Two fresh reviewers have it. FR-981 (`0c2850f5`), FR-982 and FR-984 (`e96a4b11`) changed tests only since their reviews and are in their last looks. FR-904's trace is in repair.
+
+**The joining line.** `wip/r1165-line` is built (`7a5e16ac`, six held branches, one mechanism on the rules page) and has three reviewers. `wip/r1166-join` (`bf87010e`) adds FR-985, FR-929, FR-958 and the export sentences. All nine packages typecheck. New work starts from it.
+
+**GitHub.** [#631](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51710101152) on `5bcc7f48` failed one test out of all, "a short 403 page", with the sentence "stopped unexpectedly". That is FR-904, as in #628: two of the last four finished runs. Everything else passed, WebKit too.
+
+**FR-904, corrected again.** A second reader found eight corrections to the plan; they are at its end (C1 to C8). R1166 said that the browser never goes unmeasured for longer than today. That holds only for the corrected form.
+
+**The four lost papers.** All are written again and checked by fresh readers. FR-845 and FR-839 are final (`briefs/designs-r1166/`). The two others are being corrected.
+
+**The test places.** Helpers waited for a free test place in no order, and some waited in vain. They now wait in a queue. The limits are unchanged: three at once, the full verification alone.
+
+**Rulings.**
+1. FR-1006, FR-1007 and FR-840 (approved words of 8 December) go on one branch, in this order, each with its tests. The stand-ins must do what the real tool does. A test that runs the real yt-dlp offline against made-up answers comes with it. Full process.
+2. FR-1005 gets the full process on `wip/fr1005-kept-highlights`. Six readers look for the same fault elsewhere: a file that has not arrived is taken for empty.
+3. Because one stand-in hid FR-1006 for a month, every other stand-in is compared with the real tool or service behind it.
+4. Of the four designs only the parts that need no new word are built now. FR-845: the field with the decided label, and watched folders that look again at refused files after a save of the rules. The second changes when files come in, so it stays in commits of its own, and the owner is told. FR-839: the destruction request names its library, a proof that every kind of text goes, and two small repairs. The tick box waits for its sentences.
+5. FR-1000 goes to the owner early: today a destruction takes signed consent forms, articles and Word transcripts too.
+6. FR-997 to FR-1016 are listed. Those that say so are being repaired. The others wait.
+
+Next ruling R1168. Next list number FR-1017.

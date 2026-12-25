@@ -1615,3 +1615,83 @@ Found 25 December 2026 UTC when the list was compared with the code (R1166). The
 - FR-158: with a library or project name in Hebrew or Arabic, the status banner's sentence keeps its order.
 - FR-162: the small triangle that opens a collection is easy to hit, and the hand pointer shows over it.
 - FR-316: with VoiceOver, the first-use question is read out without the labels of its buttons.
+
+### FR-997 — "Edit details" can write an old value back
+
+Found 25 December 2026 UTC by reading; the coordinator read it again. The form is filled when it opens, but Save compares it with the record that is on the screen at that moment (`packages/ui/src/screens/SourceDetail.tsx`, `startEdit` and `save`). If the record changes under the open form, because the person confirms another title or date in a badge's box or a check ends and the page reads again, Save sends the old text of a field nobody touched. The newer value is overwritten. FR-853 guards the click on the title, not these two ways. Being repaired on `wip/r1166-screens`.
+
+### FR-998 — A Mac's companion file could be taken for a helper's result
+
+Found 25 December 2026 UTC by reading. On a disk without the Mac's own file system the Mac keeps extra details in a file `._<name>` beside the real one. `walkFiles` (`packages/library/src/worker-client.ts`, about 1660) would take it over, and it sorts first, so a few bytes of the Mac's own data could be stored as a viewing copy or as recognised text. Never seen; it needs a Mac with such a disk. R778 dealt with these files inside the library's folders only. Being repaired on `wip/r1166-files`.
+
+### FR-999 — A page's working folder whose removal stops half-way is never cleared
+
+Found 25 December 2026 UTC in the review of FR-984, by reading. The removal of a page capture's private folder (`packages/library/src/capture/page-fetch/work.ts:71-73`) can take the marker file `.ao-page-work` first and then fail. The clearing at the next start looks for that marker and leaves a folder without it alone. What is left of the page's private files then stays in the app's settings folder. FR-984 mends the same thing for the project export. The clearing also passes by a folder whose process number belongs to another program by now (`work.ts:148`). Not repaired; the design for decision 38 (b) touches the same place.
+
+### FR-1000 — Consent forms, articles and typed transcripts count as raw data and are destroyed with it
+
+Found 25 December 2026 UTC while the paper for FR-839 was written, by reading. "Destroy raw data" takes every stored original of a source marked as identifiable (`packages/library/src/retention.ts:185-200`). That includes each signed consent form (`consent-docs.ts:141-168`), which is the proof that a person agreed. In a project that holds identifiable information it also includes every added file: an article, a book, a transcript as Word or PDF (`import/common.ts:93`, `import/attach.ts:156, 384-388`, `import/bulk/run.ts:2090-2096`). The window shows a title and a number of files, no kind, and nothing on it can be left out. It says "Transcripts and other text made from them are kept.", which a person with a Word transcript on the list can easily misread. Needs the owner: may signed consent forms be destroyed with the raw data? Not repaired.
+
+### FR-1001 — Highlights and notes of a source without a PDF can be neither seen nor deleted
+
+Found 25 December 2026 UTC, by reading. Only the reader lists highlights and notes, and it opens only a stored PDF (`ReaderLink.tsx:13-28`, `Reader.tsx:1008`). Once a source has no PDF left, for example after a destruction, they stay in the library and in the search, but no screen shows them, none can delete them, and no export carries them. The source's page could list them. Needs words and a decision. Not repaired.
+
+### FR-1002 — Requiring a legal basis again closes every source that was stored without one
+
+Found 25 December 2026 UTC while the paper for FR-845 was written, by reading. If a project first does not ask for a legal basis and later does, every source stored meanwhile without one refuses each later change: an edit, a tag, an attached file. The refusal does not say how to get out of it, and nothing in the app can add the basis to a stored source. Unticking the rule again, with a reason, opens them. Needs the owner. Not repaired.
+
+### FR-1003 — "Add session" with a place or notes is refused in a usual project
+
+Found 25 December 2026 UTC, by reading; an existing test holds the refusal (`packages/library/src/repo/fieldwork.ts:62-66`, `repo.test.ts:436`). A session's place and notes need a legal basis of their own, the screen has no field for it, and the person reads only "This project's rules do not allow that." Needs a decision of its own, because the label decided for FR-845 speaks of files. Not repaired.
+
+### FR-1004 — After a lock, typed text stays in a rules field that is switched off
+
+Found 25 December 2026 UTC in the join of FR-937 and FR-956, by reading (`packages/ui/src/screens/GovernanceSettings.tsx`, about 426-433). When a project locks, text that was typed but not saved can stay visible in a field that can no longer be used. It is the person's own text about the project's rules, not research data. Not repaired.
+
+### FR-1005 — An edit forgets, and the next one deletes, highlights whose file could not be read
+
+Found 25 December 2026 UTC by a reader; the coordinator read it in the code. **Loss of data.** A source's highlights lie in a file of their own beside its record. If that file is missing or cannot be read just then, for example because a synced folder has not brought it yet, `readSourcePair` (`packages/library/src/repo/sources.ts:270-302`) gives the source with an empty list. Any edit then writes the record without the count and the checksum of the highlights (`:367-409`), so the record forgets them. When the file arrives it is not read, and the next edit moves it to the trash (`:390-392`). A highlight made meanwhile replaces the whole file. Being repaired on `wip/fr1005-kept-highlights`: a record that counts highlights and a list that is empty mean "not read", not "none". A search for the same kind of fault elsewhere is running.
+
+### FR-1006 — With the real downloader a whole channel, a playlist or a TikTok profile is listed as empty
+
+Found 25 December 2026 UTC while FR-840 was planned; the coordinator ran it. **So "Capture profile" cannot work for YouTube and TikTok in any build so far.** The app asks yt-dlp for a list and reads the posts from `entries` in the list's information file (`packages/library/src/capture/profile-snapshot.ts:108-160`). The real yt-dlp (2026.11.23) takes `entries` out of every information file it writes (`YoutubeDL.py:3751-3756`). For a made-up channel of three videos the file says 3 and holds none. The run ends "Finished." with 0 new posts, and nothing says that the list came back empty by mistake. The tests' stand-in writes the posts into the file, so every test passed. Instagram is not affected, because its lists come from gallery-dl. No live site was asked. The repair is being planned, with a test that runs the real yt-dlp against made-up answers.
+
+### FR-1007 — An Instagram reel's comments are stored although nobody asked for them
+
+Found 25 December 2026 UTC with FR-1006, run offline with invented answers. **Private data.** Without a sign-in, Instagram's answer for a reel already carries comments, and yt-dlp writes them into the post's information file. The helper takes them out only when comments were asked for (`services/media-worker/ao_worker/download.py:618-620`). So the commenters' names, account numbers and texts are stored in the post's data file and in its record, for a single link too, without "Include comments" and without the question for a legal basis that comments always need (`profile-capture.ts:459-463`). How often Instagram still shows a reel without a sign-in is not known. Records made so far may hold such comments. The repair is being planned with FR-1006.
+
+### FR-1008 — A restored project's list lacks the "Needs review" marks
+
+Found 25 December 2026 UTC while FR-924 was repaired, checked once in a scratch run. A restore writes the copy's sources into the search file but not its open review entries, and the search file still counts as current. After a rebuild they are there. Nobody can meet it while no screen starts a restore. Not repaired.
+
+### FR-1009 — A destruction calls a file "overwritten" that was not on the disk
+
+Found 25 December 2026 UTC, by reading (`packages/library/src/repo/destroy.ts:180-181`, `retention.ts:177-178`). A file that is missing at that moment, moved by hand or not yet brought by a synced folder, is marked as destroyed and stands on the certificate as overwritten. If it arrives later, it simply lies in the folder. The certificate should say which files were not found. That needs words. Not repaired.
+
+### FR-1010 — The dated copies of a captured profile are never destroyed
+
+Found 25 December 2026 UTC, by reading. Each check of a profile stores a dated copy: name, description, links, number of followers (`packages/library/src/capture/profile-capture.ts:722, 1094, 1109-1117`). It names no origin, so neither the project's date for raw data nor a destruction with its texts reaches it. Whether the date should cover them is the owner's to say. Not repaired.
+
+### FR-1011 — "Merge" in the review queue drops a transcript made meanwhile
+
+Found 25 December 2026 UTC, by reading (`packages/library/src/import/bulk/review.ts:193-210`). When a source that waits for review is merged into another, only its raw files are carried over. A transcript or a scan's text that was made while it waited is deleted. "Skip" deletes the whole source with its texts. Not repaired.
+
+### FR-1012 — A restore leaves out a file that equals any file destroyed earlier
+
+Found 25 December 2026 UTC, by reading (`packages/library/src/repo/restore.ts:669, 688`; R92). A restore must not bring destroyed files back. It compares contents, so it also leaves out another project's file that happens to be the same, and calls it "destroyed earlier under a retention rule". For texts that can be wrong: two recordings without speech have identical transcripts. Nobody can meet it while no screen starts a restore. Not repaired.
+
+### FR-1013 — Requests of the Governance page do not say which library they mean
+
+Found with R1088 (point 5) and listed only now, 25 December 2026 UTC. If another library is opened in another window, a press on the page can reach a copy of the same project there. The rules are guarded since R1088. The destruction of raw data is being guarded on `wip/fr839-destroy-texts`. Left: the time zone, the protocol documents, "Back up now" and the certificates. Not repaired.
+
+### FR-1014 — A lock misses three places where a readable copy can lie
+
+Found 25 December 2026 UTC while the paper for decision 38 (b) was written; the coordinator read the first one in the code. (1) Before a viewing copy is made, the file is checked in `.tmp/worker-proxy-<id>/check.<ext>` (`packages/library/src/import/proxies.ts:344`), and a lock at that moment leaves it. (2) Find's working folder. (3) The two inboxes for files from the browser. All three are cleared later, at the next opening at the latest. Part of the work for decision 38 (b).
+
+### FR-1015 — Instagram and TikTok: four things a person is not told
+
+Found 25 December 2026 UTC while FR-840 was planned; the first was run with invented lists, the others read. (1) A reel that carries its own sound record is listed as a picture post, so its comments are not saved. Its line says "Comments cannot be saved for this kind of post, so none were saved.", which is not the reason. (2) When Instagram refuses a reel's comments, nothing says so. (3) A run that goes on with "Resume downloads" shows no line for any post, so no note either. (4) yt-dlp cannot save TikTok comments; a TikTok run with "Include comments" saves none and says nothing. The tests' stand-in gives two. Points 1, 2 and 4 need words. Not repaired.
+
+### FR-1016 — Small points found while the four design papers were written again
+
+Found 25 December 2026 UTC, by reading. (1) `ao project create --default-legal-basis` fills only the line for social media, so `ao import` still refuses (`apps/cli/src/commands/project.ts:37, 50`). (2) The three default fields the Governance screen has today do not say that their text can be read in an encrypted project; the sentence for it exists. (3) An old error on the destruction card stays after a later try succeeds (FR-655, WB6 M3, second half; being repaired on `wip/fr839-destroy-texts`). (4) Subtitles saved when only the platform's data file came along name no origin, so a destruction with its texts would miss them (being repaired there too). (5) Opening the library with an older version after comments were made searchable can leave their words in the search file after a destruction. Not repaired, except where it says so.

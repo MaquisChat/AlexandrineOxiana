@@ -14,7 +14,7 @@ Signs: ✅ done · 🔄 in work now · ⬜ not started · ⏸ waits for the owne
 
 ## 1. Phase 1: the core app on the Mac
 
-- ✅ Library, projects, encryption and lock, rules (governance), audit log, backups and restore
+- ✅ Library, projects, encryption and lock, rules (governance), audit log, backups (bringing one back has no screen or command yet; corrected 24 December)
 - ✅ Adding files, the Zotero import, citations in five styles, search
 - ✅ Capture screen (links, profiles, whole channels), transcription on the Mac, transcript viewer, verification badges
 - ✅ Browser extension and its pairing
