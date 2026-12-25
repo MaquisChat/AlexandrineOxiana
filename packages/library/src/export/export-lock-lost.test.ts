@@ -2,8 +2,8 @@
  * FR-979. An export asks again whether its library may still be changed, just before each of its two audit entries: its
  * write turn may have waited since the turn's own check (another library's save into the same folder, a slow
  * destination). A library that lost its lock or went offline meanwhile gets no "started" entry and no file: the export is
- * refused as read-only. So is one whose library is lost by the time its "started" entry is written: that entry stays, and
- * no file is written. One that goes read-only after the file was written keeps the file, with "started" alone and the
+ * refused as read-only. So is one whose library is lost after its "started" entry, up to the write itself (the owner's
+ * answer A5): that entry stays, and no file is written. One that goes read-only after the file was written keeps the file, with "started" alone and the
  * approved sentence. A close is no reason: an export in its turn still ends with its file and both entries (R247 d).
  */
 import { existsSync } from "node:fs";
@@ -87,6 +87,25 @@ function afterStarted(step: () => Promise<unknown>) {
     await append(st, event);
     if (event.action.endsWith("-started")) await step();
   });
+}
+
+/**
+ * Runs `step` once, inside the export's own turn, at the `nth` look at its destination after its "started" entry, once
+ * that look has answered. Gives back how many such looks there were.
+ */
+function atLookAfterStarted(nth: number, step: () => Promise<unknown>): () => number {
+  let started = false;
+  let looks = 0;
+  afterStarted(async () => {
+    started = true;
+  });
+  const real = folders.exportDestinationInsideLibrary;
+  vi.spyOn(folders, "exportDestinationInsideLibrary").mockImplementation(async (...args) => {
+    const inside = await real(...args);
+    if (started && ++looks === nth) await step();
+    return inside;
+  });
+  return () => looks;
 }
 
 /** The two ways an open library stops being changeable from this program, with the reason its refusal then gives. */
@@ -230,6 +249,37 @@ describe("FR-979: a bibliography whose library can no longer be changed", () => 
     expect(await filesIn(dirOf(folder))).toEqual([]);
   });
 
+  it.each(CAUSES.flatMap((c) => FOLDERS.flatMap((f) => [1, 2].map((nth) => ({ ...c, ...f, nth })))))("is refused when $cause at look $nth at its folder after the started entry, in $folder: that entry alone, no file", async ({ reason, strike, folder, nth }) => {
+    const p = await makeProject(kit, OPEN_GOV, false, NAME);
+    const looks = atLookAfterStarted(nth, strike);
+    const refused = await save(p, destOf(folder)).catch((err: Error) => err);
+    expect(kit.lib.readOnlyReason).toBe(reason);
+    expect(looks()).toBe(2); // the second look is the last thing before the write
+    expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
+    expect.soft(refused).toMatchObject({ reason });
+    expect.soft(await actions(p)).toEqual(["export.bibliography-started"]);
+    expect(await filesIn(dirOf(folder))).toEqual([]);
+  });
+
+  it("is refused when its library goes read-only before the second try under a shorter name: the started entry alone, no file", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Zanzibar Orchard ".repeat(12).trim());
+    const dir = join(kit.tmp, "Chosen Place");
+    let tries = 0;
+    onPublish(dir, async (write) => {
+      tries++;
+      await write().catch(async (err: Error) => {
+        await markOffline(kit.lib);
+        throw err;
+      });
+    });
+    const refused = await save(p, dir).catch((err: Error) => err);
+    expect(tries).toBe(1); // the first name was too long for the disk, and the second was never tried
+    expect(kit.lib.readOnlyReason).toBe("offline");
+    expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
+    expect.soft(await actions(p)).toEqual(["export.bibliography-started"]);
+    expect(await filesIn(dir)).toEqual([]);
+  });
+
   it.each(FOLDERS)("stands when its library goes read-only after the file was published, in $folder: the file, the started entry alone and the one sentence", async ({ folder }) => {
     const p = await makeProject(kit, OPEN_GOV, false, NAME);
     onPublish(dirOf(folder), async (write) => {
@@ -303,6 +353,20 @@ describe("FR-979: a reference file whose library can no longer be changed", () =
     afterStarted(strike);
     const refused = await writeRefmanExport(kit.repo, p.id, ids, "ris", out).catch((err: Error) => err);
     expect(kit.lib.readOnlyReason).toBe(reason);
+    expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
+    expect.soft(refused).toMatchObject({ reason });
+    expect.soft(await actions(p)).toEqual(["export.refman-started"]);
+    expect.soft(await filesIn(dirname(out))).toEqual(existing ? [FILE] : []);
+    if (existing) expect(await readFile(out, "utf8")).toBe("an earlier file");
+  });
+
+  it.each(CAUSES.flatMap((c) => [false, true].map((existing) => ({ ...c, existing }))))("is refused when $cause at the last look at its destination: the started entry alone, nothing written, an earlier file as it was (there: $existing)", async ({ reason, strike, existing }) => {
+    const { p, ids, out } = await projectWith();
+    if (existing) await writeFile(out, "an earlier file");
+    const looks = atLookAfterStarted(1, strike);
+    const refused = await writeRefmanExport(kit.repo, p.id, ids, "ris", out).catch((err: Error) => err);
+    expect(kit.lib.readOnlyReason).toBe(reason);
+    expect(looks()).toBe(1);
     expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
     expect.soft(refused).toMatchObject({ reason });
     expect.soft(await actions(p)).toEqual(["export.refman-started"]);
