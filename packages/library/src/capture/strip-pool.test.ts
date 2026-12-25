@@ -695,21 +695,22 @@ it("times out blocked sends, retaining charges and capacity until exit, and excl
   await retry;
 });
 
+/** Sends a page: it is taken (its process answers and exits), or refused at once as recent, without a process. */
+async function send(html: string) {
+  const before = children.length;
+  const call = run(html);
+  if (children.length === before) {
+    await expect(call).rejects.toMatchObject({ reason: "recent" });
+    return "refused";
+  }
+  children[before]!.answer();
+  children[before]!.exit();
+  await call;
+  await tick();
+  return "taken";
+}
+
 it("holds each page's refusal for its own ten minutes", async () => {
-  /** Sends a page: it is taken (its process answers and exits), or refused at once as recent, without a process. */
-  const send = async (html: string) => {
-    const before = children.length;
-    const call = run(html);
-    if (children.length === before) {
-      await expect(call).rejects.toMatchObject({ reason: "recent" });
-      return "refused";
-    }
-    children[before]!.answer();
-    children[before]!.exit();
-    await call;
-    await tick();
-    return "taken";
-  };
   // Page "a" runs out of time, and one minute after it pages "b" and "c" together.
   const first = run("a");
   vi.advanceTimersByTime(20_000);
@@ -739,6 +740,65 @@ it("holds each page's refusal for its own ten minutes", async () => {
   vi.advanceTimersByTime(1);
   expect(await send("c")).toBe("taken");
   expect(await send("b")).toBe("taken");
+});
+
+it("counts a page's ten minutes from its last time-out, and ends another page's on time meanwhile", async () => {
+  // The same page twice at once, and another page: the second copy of "a" waits for a place.
+  const calls = [run("a"), run("b"), run("a")];
+  expect(children).toHaveLength(2);
+  vi.advanceTimersByTime(20_000);
+  for (const call of calls.slice(0, 2)) await expect(call).rejects.toMatchObject({ reason: "timeout" });
+  children[0]!.exit();
+  children[1]!.exit();
+  await tick();
+  // The second copy starts at 20 000 ms and runs out of time at 40 000 ms.
+  expect(children).toHaveLength(3);
+  vi.advanceTimersByTime(20_000);
+  await expect(calls[2]).rejects.toMatchObject({ reason: "timeout" });
+  children[2]!.exit();
+  await tick();
+  // Ten minutes after the first two time-outs "b" is taken again, and no sooner. "a" is not: it ran out of time again.
+  vi.advanceTimersByTime(600_000 - 20_000 - 1);
+  expect(await send("b")).toBe("refused");
+  vi.advanceTimersByTime(1);
+  expect(await send("b")).toBe("taken");
+  expect(await send("a")).toBe("refused");
+  // Its ten minutes end 20 s later: ten minutes after its last time-out.
+  vi.advanceTimersByTime(20_000 - 1);
+  expect(await send("a")).toBe("refused");
+  vi.advanceTimersByTime(1);
+  expect(await send("a")).toBe("taken");
+});
+
+it("ends a page's refusal on time while two pages are being cleaned and a third waits", async () => {
+  const first = run("a");
+  vi.advanceTimersByTime(20_000);
+  await expect(first).rejects.toMatchObject({ reason: "timeout" });
+  children[0]!.exit();
+  await tick();
+  // Sent at 610 000 ms: when the ten minutes of "a" are over, both places are taken and one page waits.
+  vi.advanceTimersByTime(600_000 - 10_000);
+  const busy = [run("b"), run("c"), run("d")];
+  expect(pool.stats()).toMatchObject({ active: 2, queued: 1 });
+  vi.advanceTimersByTime(10_000 - 1);
+  await expect(run("a")).rejects.toMatchObject({ reason: "recent" });
+  expect(pool.stats()).toMatchObject({ active: 2, queued: 1 });
+  vi.advanceTimersByTime(1);
+  const again = run("a");
+  again.catch(() => {}); // If it is refused, the next line says so.
+  expect(pool.stats()).toMatchObject({ active: 2, queued: 2 });
+  for (const i of [1, 2]) {
+    children[i]!.answer();
+    children[i]!.exit();
+  }
+  await tick();
+  expect(children).toHaveLength(5);
+  for (const i of [3, 4]) {
+    children[i]!.answer();
+    children[i]!.exit();
+  }
+  await Promise.all([...busy, again]);
+  await tick();
 });
 
 it("includes synchronous launch and refuses late replies even before the timer runs", async () => {
