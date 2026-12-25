@@ -888,3 +888,73 @@ describe("FR-068 (R607 d): the move's answer after it stopped before the library
     expect(lastLine(await move(dest)).error).toEqual({ code: "UNAVAILABLE", message: moveNotFinishedText(), reason: MOVE_NOT_FINISHED_REASON });
   });
 });
+
+describe("FR-977: a note waiting in a project when a move fails late", () => {
+  const id = "0123456789abcdef0123456789abcdef";
+  /** A change of project "Study" whose audit entry is still owed: a readable note in its folder, as a relink leaves one. */
+  async function waitingNote(path: string, pid: string) {
+    const dir = join(path, "Projects", "Study", "attention");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, `${id}.json`), JSON.stringify({ formatVersion: 1, id, kind: "audit-unrecorded", occurredAt: "2026-11-08T10:00:00.000Z", actor: "local-user", device: "dev-A", action: "library.relink", details: { files: 1 }, state: "ready", reason: "ENOSPC" }));
+    // A real, readable note.
+    expect((await call({ url: `/projects/${pid}/attention` })).json.marks).toEqual([expect.objectContaining({ id, kind: "audit-unrecorded" })]);
+  }
+  /** How many audit entries under `root` record that note. */
+  const lateEntries = async (root: string) => {
+    let n = 0;
+    for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
+      if (!e.isFile() || !/\/audit\/[^/]+\.jsonl$/u.test(join(e.parentPath, e.name).split(sep).join("/"))) continue;
+      for (const line of (await readFile(join(e.parentPath, e.name), "utf8")).split("\n")) if (line.includes(id)) n++;
+    }
+    return n;
+  };
+
+  it("the next opening of the new place finishes the move and says that the waiting change was recorded late", async () => {
+    await start();
+    const { path, pid, dest } = await libraryWithSources();
+    await waitingNote(path, pid);
+    moveSeams.fail = { at: "mark-complete" };
+    expect(lastLine(await move(dest)).error.reason).toBe(MOVE_NOT_FINISHED_REASON);
+    const opened = await call({ method: "POST", url: "/libraries/open", body: { path: dest } });
+    // Before FR-977: read-only (move-incomplete) with the note "move-not-finished-files-differ", count 2, at every opening.
+    expect([opened.status, opened.json.mode]).toEqual([200, "read-write"]);
+    expect(kindsNow().sort()).toEqual(["audit-recorded-late", "move-finished-at-opening"]);
+    await assertWholeAtNewPlace(path, pid, dest);
+    expect((await call({ url: `/projects/${pid}/attention` })).json.marks).toEqual([]);
+  });
+
+  it("a move that does not fail leaves the note to the opening it makes at its own end, which says so, once", async () => {
+    await start();
+    const { path, pid, dest } = await libraryWithSources();
+    await waitingNote(path, pid);
+    expect(lastLine(await move(dest)).done).toBe(true);
+    // Before FR-977: nothing (the move's own opening had recorded the change late and told nobody).
+    expect(kindsNow()).toEqual(["audit-recorded-late"]);
+    await assertWholeAtNewPlace(path, pid, dest);
+    expect(await lateEntries(dest)).toBe(1);
+    expect((await call({ url: `/projects/${pid}/attention` })).json.marks).toEqual([]);
+    // Once: the next opening says nothing of it and records nothing more.
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: dest } })).json.mode).toBe("read-write");
+    expect(kindsNow()).toEqual([]);
+    expect(await lateEntries(dest)).toBe(1);
+  });
+
+  // Not a promise, only where things stand: the reconnect opens the library itself before the service does, records the
+  // waiting change late there, and passes on no warning of it. That silence is older than FR-977 and is true of any
+  // library with a waiting note that is opened through "Reconnect".
+  it("through Reconnect the move is finished too; the waiting change is recorded late, once, and only the finishing is said", async () => {
+    await start();
+    const { path, pid, dest } = await libraryWithSources();
+    await waitingNote(path, pid);
+    moveSeams.fail = { at: "mark-complete" };
+    expect(lastLine(await move(dest)).error.reason).toBe(MOVE_NOT_FINISHED_REASON);
+    const libraryId = (await call({ url: "/libraries" })).json.libraries[0].libraryId;
+    const r = await call({ method: "POST", url: "/libraries/reconnect", body: { path: dest, libraryId } });
+    expect([r.status, r.json.mode, r.json.moveIncomplete]).toEqual([200, "read-write", undefined]);
+    expect(kindsNow()).toEqual(["move-finished-at-opening"]);
+    await assertWholeAtNewPlace(path, pid, dest);
+    expect(await lateEntries(dest)).toBe(1);
+    expect((await call({ url: `/projects/${pid}/attention` })).json.marks).toEqual([]);
+  });
+});
