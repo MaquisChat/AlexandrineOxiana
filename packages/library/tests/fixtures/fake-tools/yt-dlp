@@ -18,6 +18,14 @@ const out = dirname(template);
 mkdirSync(out, { recursive: true });
 const url = args[args.length - 1];
 const mode = process.env.FAKE_TOOL_MODE || "ok";
+// As the real tool (YoutubeDL.sanitize_info, 2024.12.23 to 2026.11.23): these leave every info JSON, the posts of a list
+// (`entries`) among them, unless --no-clean-info-json is given.
+const PRIVATE = new Set(["requested_downloads", "requested_formats", "requested_subtitles", "requested_entries", "entries", "filepath", "_filename", "filename", "infojson_filename", "original_url", "playlist_autonumber"]);
+const cleaned = (v) =>
+  Array.isArray(v) ? v.map(cleaned)
+  : v !== null && typeof v === "object" ? Object.fromEntries(Object.entries(v).filter(([k, x]) => x !== null && !k.startsWith("__") && !PRIVATE.has(k)).map(([k, x]) => [k, cleaned(x)]))
+  : v;
+const writeInfo = (id, info) => writeFileSync(join(out, `${id}.info.json`), JSON.stringify(args.includes("--no-clean-info-json") ? info : cleaned(info)));
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "..", "capture");
 
 if (mode === "login") {
@@ -30,30 +38,55 @@ if (mode === "notfound") {
   process.exit(1);
 }
 // A synthetic profile (FAKE_PROFILE_FILE, JSON; tests change it between runs): the profile link is
-// enumerated (--flat-playlist: one playlist info JSON with the entries), an item link is downloaded.
+// enumerated (--flat-playlist: one playlist info JSON, with the entries under --no-clean-info-json), an item link is downloaded.
+// What a list carries is what the real tool gives (2026.11.23, seen offline; services/media-worker/tests/test_real_ytdlp.py
+// compares the two): a YouTube video has a rough date, only when asked for it (`youtubetab:approximate_date`), and a Short
+// neither date nor length; no post has a description (`snippets`: YouTube's older page, with the first words of it); a TikTok
+// list has the user's name and nothing else about the profile; `playlist_count` is the number of entries the tool got itself,
+// and none when --playlist-end cut the list. TikTok's posts say nothing about "public" and give no comments (FR-1129).
 // Modes: ratelimit (items from position `rateLimitAfter`, default 3, fail with 429), enumpartial
 // (only the first `cutAfter` entries, default 7, then 429), enumbroken (the same, then an extractor
-// error), enumshort (the same, but no error: a list silently shorter than the profile), enumratelimit
+// error), enumnetpart (the same, then a lost connection), enumshort (the same, but no error: a list silently shorter than the
+// profile; YouTube's is told by a warning), enumratelimit
 // (the enumeration fails with 429), enumnetwork (the enumeration fails with a lost connection). Items may have `listing` (YouTube: videos | shorts) and `noMedia`,
-// `duration` (seconds, carried on the flat entry) and `error` (private | removed | network | disk:
-// the item's download prints the matching ERROR line and exits 1). With `-x` (audio only) an item
+// `duration` (seconds, carried on the flat entry), `dayOnly` (its details say the day and no time) and `error` (private | removed |
+// network | disk: the item's download prints the matching ERROR line and exits 1; `limited`: 429 as the real tool tells it for
+// one video, in a warning, with other words in the ERROR line). With `-x` (audio only) an item
 // writes `<id>.m4a` instead of `<id>.mp4`.
-// YouTube: `<channel>/videos` and `/shorts` list their tab (flat entries carry a truncated
-// description, as YouTube's listings do); the bare channel lists its tabs as nested playlists.
+// YouTube: `<channel>/videos` and `/shorts` list their tab; a tab without a post is no tab (`tabs` names others); the bare channel lists its
+// tabs as nested playlists. A profile with `playlist` (the id) is a playlist: its own `title`, the owner's name and handle, and
+// YouTube's own count (`count`); `makerless`: YouTube names no maker. A channel answers at `/channel/UCfakeProfile0000000001` too.
+// A post that no profile has is told as the real tool tells it.
 // The file may hold one profile or a list of them (two channels at once); the first that knows the link answers.
 if (process.env.FAKE_PROFILE_FILE) {
   const read = JSON.parse(readFileSync(process.env.FAKE_PROFILE_FILE, "utf8"));
   for (const prof of Array.isArray(read) ? read : [read]) if (prof.platform !== "instagram") profileRun(prof);
 }
 
+/** What the tool makes of YouTube's "3 weeks ago" (utils/_utils.py, datetime_from_str): now minus that, days and longer rounded to the nearest midnight UTC. */
+function roughDate(ts) {
+  const now = new Date();
+  const days = Math.floor((now.getTime() / 1000 - ts) / 86400);
+  if (days < 1) return Math.round((now.getTime() / 1000 - 3 * 3600) / 3600) * 3600; // "3 hours ago"
+  const [n, size] = [365, 30, 7, 1].filter((x) => days >= x).map((x) => [Math.floor(days / x), x])[0];
+  const at = new Date(now);
+  if (size < 30) at.setUTCDate(at.getUTCDate() - n * size);
+  else {
+    at.setUTCDate(1);
+    at.setUTCMonth(at.getUTCMonth() - n * (size === 365 ? 12 : 1));
+    at.setUTCDate(Math.min(now.getUTCDate(), new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 0)).getUTCDate()));
+  }
+  return Math.round(at.getTime() / 86_400_000) * 86400;
+}
+
 function profileRun(prof) {
   const yt = prof.platform === "youtube";
   const itemUrl = (it) => (yt ? `https://www.youtube.com/watch?v=${it.id}` : `https://www.tiktok.com/@${prof.handle}/video/${it.id}`);
-  const idOf = (u) => (yt ? /[?&]v=([\w-]+)/.exec(u)?.[1] : /\/video\/(\d+)/.exec(u)?.[1]);
+  const idOf = (u) => (yt ? /(?:[?&]v=|\/shorts\/)([\w-]+)/.exec(u)?.[1] : /\/video\/(\d+)/.exec(u)?.[1]);
   const id = idOf(url);
   const pos = id === undefined ? -1 : prof.items.findIndex((it) => it.id === id);
   if (id !== undefined && pos < 0) return; // not one of the profile's posts: the fixtures below
-  if (id === undefined && !url.toLowerCase().includes(`@${prof.handle}`.toLowerCase())) return;
+  if (id === undefined && (prof.playlist ? !url.includes(`list=${prof.playlist}`) : url.includes("list=") || (!url.toLowerCase().includes(`@${prof.handle}`.toLowerCase()) && !(yt && url.includes("/channel/UCfakeProfile0000000001"))))) return;
   if (pos >= 0) {
     if (mode === "ratelimit" && pos >= (prof.rateLimitAfter ?? 3)) {
       console.error(`ERROR: [${yt ? "youtube" : "TikTok"}] ${id}: HTTP Error 429: Too Many Requests`);
@@ -67,6 +100,7 @@ function profileRun(prof) {
         removed: `ERROR: ${tag} Video unavailable. This video has been removed by the uploader`,
         network: `ERROR: ${tag} Unable to download webpage: <urlopen error timed out> (caused by URLError(TimeoutError('timed out')))`,
         disk: `ERROR: unable to write data: [Errno 28] No space left on device`,
+        limited: `WARNING: ${tag} Unable to download API page: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)\nERROR: ${tag} Failed to extract any player response`,
       };
       console.error(lines[it.error] ?? `ERROR: ${tag} ${it.error}`);
       process.exit(1);
@@ -74,18 +108,19 @@ function profileRun(prof) {
     const info = {
       id: it.id, title: yt ? it.caption.split("\n")[0] : `TikTok video #${it.id}`, description: it.caption,
       channel: prof.displayName, uploader: yt ? prof.displayName : prof.handle, uploader_id: yt ? `@${prof.handle}` : "7000000000000000999",
-      timestamp: it.timestamp, webpage_url: itemUrl(it), original_url: `${itemUrl(it)}?is_from_webapp=1`, availability: "public",
+      timestamp: it.timestamp, webpage_url: itemUrl(it), original_url: `${itemUrl(it)}?is_from_webapp=1`, availability: yt ? "public" : null,
       extractor: yt ? "youtube" : "TikTok", extractor_key: yt ? "Youtube" : "TikTok", language: "en",
       http_headers: { Cookie: "sessionid=FAKECOOKIE" }, formats: [{ url: "https://v16.example/v.mp4?x-expires=1&signature=SECRET" }],
     };
-    if (args.includes("--write-comments")) {
+    if (it.dayOnly) Object.assign(info, { timestamp: null, upload_date: new Date(it.timestamp * 1000).toISOString().slice(0, 10).replaceAll("-", "") });
+    if (yt && args.includes("--write-comments")) {
       info.comment_count = 2;
       info.comments = [
         { id: "c1", author: "commenter_one", author_id: "111", text: "Lovely!", timestamp: it.timestamp + 60, author_thumbnail: "https://p16.example/a.jpg?x-expires=1&signature=SECRET" },
         { id: "c2", author: "commenter_two", author_id: "222", text: "Where is this?", timestamp: it.timestamp + 120 },
       ];
     }
-    writeFileSync(join(out, `${it.id}.info.json`), JSON.stringify(info));
+    writeInfo(it.id, info);
     if (it.noMedia) process.exit(0);
     if (!args.includes("--skip-download")) writeFileSync(join(out, `${it.id}.${args.includes("-x") ? "m4a" : "mp4"}`), Buffer.from("\0\0\0\x18ftypmp42 fake profile video " + it.id));
     process.exit(0);
@@ -98,35 +133,64 @@ function profileRun(prof) {
     console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: Unable to download webpage: <urlopen error timed out>`);
     process.exit(1);
   }
-  const base = url.replace(/\/(videos|shorts)\/?$/, "");
-  const tab = yt ? /\/(videos|shorts)\/?$/.exec(url)?.[1] : undefined;
-  if (yt && !tab) {
+  const tab = yt && !prof.playlist ? /\/(videos|shorts)\/?$/.exec(url)?.[1] : undefined;
+  const of = (t) => prof.items.filter((it) => (it.listing ?? "videos") === t);
+  const tabs = prof.tabs ?? ["videos", "shorts"].filter((t) => t === "videos" || of(t).length);
+  const named = { channel: prof.displayName, channel_id: "UCfakeProfile0000000001", channel_url: "https://www.youtube.com/channel/UCfakeProfile0000000001", uploader: prof.displayName, uploader_id: `@${prof.handle}`, uploader_url: `https://www.youtube.com/@${prof.handle}` };
+  const nobody = Object.fromEntries(Object.keys(named).map((k) => [k, null]));
+  const channel = prof.makerless ? nobody : named;
+  const maker = (it) => (/^\[(Deleted|Private) video\]$/.test(it.caption) ? nobody : channel);
+  const entry = (it) => {
+    const short = it.listing === "shorts";
+    return {
+      _type: "url", ie_key: yt ? "Youtube" : "TikTok", id: it.id, url: yt && short ? `https://www.youtube.com/shorts/${it.id}` : itemUrl(it), title: it.caption.split("\n")[0], __x_forwarded_for_ip: null, view_count: 1200,
+      thumbnails: [{ url: yt ? `https://i.ytimg.example/${it.id}.jpg?sqp=SIGNED` : `https://p16.example/${it.id}.jpg?x-expires=1&signature=SECRET` }],
+      ...(yt && short ? {} : { duration: it.duration ?? null }),
+      ...(yt && !short ? { timestamp: args.includes("youtubetab:approximate_date") && !/^\[(Deleted|Private) video\]$/.test(it.caption) ? roughDate(it.timestamp) : null, availability: null, live_status: null, channel_url: null, uploader_url: null } : {}),
+      ...(prof.playlist ? { ...maker(it), description: null, release_timestamp: null, channel_is_verified: null } : yt && !short ? { creators: null } : {}),
+      ...(yt && prof.snippets && !short ? { description: `${it.caption.slice(0, 12)}…` } : {}),
+      ...(yt ? {} : {
+        description: it.caption, timestamp: it.timestamp, channel: prof.displayName, channel_id: "MS4wLjABAAAAfakeProfile", channel_url: "https://www.tiktok.com/@MS4wLjABAAAAfakeProfile", uploader: prof.handle, uploader_id: "7000000000000000999",
+        uploader_url: `https://www.tiktok.com/@${prof.handle}`, comment_count: 2, formats: null, subtitles: null, http_headers: { Referer: itemUrl(it) },
+      }),
+    };
+  };
+  const about = (extractor, key) => ({
+    _type: "playlist", webpage_url: url, original_url: url, webpage_url_basename: url.split("/").at(-1), webpage_url_domain: new URL(url).hostname.replace("www.", ""), extractor, extractor_key: key, release_year: null, epoch: Math.floor(Date.now() / 1000),
+    _version: { version: "2026.10.22", current_git_head: null, repository: "yt-dlp/yt-dlp" },
+  });
+  const list = (posts, name, more) => ({
+    ...about("youtube:tab", "YoutubeTab"), id: "UCfakeProfile0000000001", title: name, ...channel, description: prof.bio, channel_follower_count: prof.followers, availability: null, tags: [], modified_date: null, view_count: null,
+    thumbnails: [{ id: "avatar_uncropped", url: prof.avatar, filepath: join(out, "UCfakeProfile0000000001.jpg") }],
+    playlist_count: posts.filter((it) => it !== null).length, entries: posts.map((it) => it && entry(it)), ...more,
+  });
+  if (yt && !prof.playlist && !tab) {
     // the bare channel: its tabs, as nested playlists
-    const tabs = { _type: "playlist", id: "UCfakeProfile0000000001", title: prof.displayName, channel: prof.displayName, uploader_id: `@${prof.handle}`, webpage_url: url,
-      entries: ["videos", "shorts"].map((t) => ({ _type: "url", ie_key: "YoutubeTab", id: `UCfakeProfile0000000001-${t}`, url: `${base}/${t}`, title: `${prof.displayName} - ${t}` })) };
-    writeFileSync(join(out, `${tabs.id}.info.json`), JSON.stringify(tabs));
+    writeInfo("UCfakeProfile0000000001", { ...list([], prof.displayName), playlist_count: tabs.length, entries: tabs.map((t) => list(of(t), `${prof.displayName} - ${t}`)) });
     process.exit(0);
   }
-  let items = yt ? prof.items.filter((it) => (it.listing ?? "videos") === tab) : prof.items;
-  const total = items.length;
-  const end = args.indexOf("--playlist-end");
-  if (end >= 0) items = items.slice(0, Number(args[end + 1]));
-  if (mode === "enumpartial" || mode === "enumbroken" || mode === "enumshort") items = items.slice(0, prof.cutAfter ?? 7);
-  const playlist = {
-    _type: "playlist", id: yt ? "UCfakeProfile0000000001" : prof.handle, title: yt ? `${prof.displayName} - Videos` : prof.handle,
-    channel: prof.displayName, uploader: yt ? prof.displayName : prof.handle, uploader_id: yt ? `@${prof.handle}` : "7000000000000000999",
-    description: prof.bio, channel_follower_count: prof.followers, playlist_count: total, channel_is_verified: prof.verified ?? false,
-    webpage_url: url, original_url: `${url}?lang=en`, extractor_key: yt ? "YoutubeTab" : "TikTokUser",
-    thumbnails: [{ id: "avatar_uncropped", url: prof.avatar }], links: prof.links ?? [],
-    entries: items.map((it) => ({ _type: "url", ie_key: yt ? "Youtube" : "TikTok", id: it.id, url: `${itemUrl(it)}?si=track`, title: it.caption.split("\n")[0], description: yt ? `${it.caption.slice(0, 12)}…` : it.caption, timestamp: it.timestamp, ...(it.duration !== undefined ? { duration: it.duration } : {}) })),
-  };
-  writeFileSync(join(out, `${playlist.id}.info.json`), JSON.stringify(playlist));
-  if (mode === "enumbroken") {
-    console.error(`ERROR: [tiktok:user] ${prof.handle}: Unable to extract secondary user info`);
+  if (tab && !tabs.includes(tab)) {
+    console.error(`ERROR: [youtube:tab] @${prof.handle}: This channel does not have a ${tab} tab`);
     process.exit(1);
   }
-  if (mode === "enumpartial") {
-    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: HTTP Error 429: Too Many Requests`);
+  const all = tab ? of(tab) : prof.items;
+  const end = args.indexOf("--playlist-end");
+  let items = end >= 0 ? all.slice(0, Number(args[end + 1])) : all;
+  const cut = items.length < all.length;
+  const breaks = { enumpartial: "HTTP Error 429: Too Many Requests", enumbroken: "Unable to extract secondary user info", enumnetpart: "Unable to download API page: [Errno 104] Connection reset by peer" }[mode];
+  if (breaks || mode === "enumshort") items = items.slice(0, prof.cutAfter ?? 7);
+  // A page that failed leaves an empty place in the list; the entries before it are kept.
+  const posts = breaks ? [...items, null] : items;
+  const more = { ...(cut ? { playlist_count: null } : {}), ...(posts.length > items.length || cut ? { requested_entries: posts.map((_, i) => i + 1) } : {}) };
+  const got = prof.playlist
+    ? list(posts, prof.title, { id: prof.playlist, description: prof.bio, channel_follower_count: null, availability: "public", thumbnails: [], ...more, playlist_count: prof.count ?? all.length })
+    : yt
+      ? list(posts, `${prof.displayName} - ${tab === "shorts" ? "Shorts" : "Videos"}`, more)
+      : { ...about("tiktok:user", "TikTokUser"), id: "MS4wLjABAAAAfakeProfile", title: prof.handle, playlist_count: items.length, entries: posts.map((it) => it && entry(it)), ...more };
+  writeInfo(got.id, got);
+  if (mode === "enumshort" && yt) console.error("WARNING: [youtube:tab] Incomplete data received. Giving up after 3 retries");
+  if (breaks) {
+    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: ${breaks}`);
     process.exit(1);
   }
   process.exit(0);
@@ -138,12 +202,18 @@ for (const f of readdirSync(fixtures).filter((n) => n.endsWith(".info.json"))) {
   if (url.includes(String(j.id))) info = j;
 }
 if (!info && process.env.FAKE_FIXTURE) info = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8")); // short links
+const goneYt = /[?&]v=([\w-]+)/.exec(url)?.[1];
+const goneTt = /tiktok\.com\/@[^/]+\/video\/(\d+)/.exec(url)?.[1];
+if (!info && process.env.FAKE_PROFILE_FILE && (goneYt || goneTt)) {
+  console.error(goneYt ? `ERROR: [youtube] ${goneYt}: Video unavailable` : `ERROR: [TikTok] ${goneTt}: Your IP address is blocked from accessing this post`);
+  process.exit(1);
+}
 if (!info) {
   console.error("ERROR: Unsupported URL: no fake fixture for this link");
   process.exit(1);
 }
 const id = info.id;
-writeFileSync(join(out, `${id}.info.json`), JSON.stringify(info));
+writeInfo(id, info);
 if (args.includes("--skip-download")) process.exit(0);
 if (mode === "infoonly") process.exit(0); // the post's data but no media file
 writeFileSync(join(out, `${id}.${args.includes("-x") ? "m4a" : "mp4"}`), Buffer.from("\0\0\0\x18ftypmp42 fake video bytes " + id));

@@ -258,12 +258,10 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     const archive = (await readFile(join(dir, "archive.txt"), "utf8")).trim().split("\n").sort();
     expect(archive).toEqual(Array.from({ length: 12 }, (_, i) => `tiktok ${ttId(i + 1)}`).sort());
 
-    // the snapshot: bio, links, avatar, counts — no query strings, no secrets
+    // the snapshot: all that TikTok's list says of a profile (FR-1006) — no query strings, no secrets
     const snapText = await readFile(join(dir, files.find((f) => f.startsWith("snapshots/"))!), "utf8");
     const snap = JSON.parse(snapText) as Record<string, unknown>;
-    expect(snap).toMatchObject({ platform: "tiktok", handle: "@fake.dancer", displayName: "Fake Dancer", bio: "Synthetic test profile. Nothing here is real.", followers: 1200, posts: 12 });
-    expect(snap.links).toEqual(["https://example.org/links"]);
-    expect(snap.avatar).toBe("https://p16.example/avatar.jpeg");
+    expect(snap).toEqual({ platform: "tiktok", capturedAt: expect.any(String), handle: "@fake.dancer", displayName: "Fake Dancer", links: [] });
     expect(snapText).not.toMatch(/SECRET|\?/);
 
     // the batch record lists every source it created
@@ -502,7 +500,8 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     delete process.env.FAKE_TOOL_MODE;
     const since = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false, since: "2026-01-10" });
     expect(since).toMatchObject({ listComplete: false, newlyUnavailable: 0 });
-    expect(worker.submitted.at(-1)!.params).toMatchObject({ dateAfter: "20260110" });
+    // yt-dlp does not cut a list by date (FR-1006): the app does, by TikTok's own dates
+    expect(worker.submitted.at(-1)!.params).not.toHaveProperty("dateAfter");
     for (const sf of await posts(p.id)) expect(sf.source.availability.status).toBe("available");
   });
 
@@ -571,8 +570,10 @@ describe("captureProfile", { timeout: 120_000 }, () => {
   });
 
   it("includeComments: comments are a separate, stripped platform-comments original; the posts are identifiable", async () => {
+    // a YouTube channel: TikTok gives no comments (FR-1129)
+    await setProfile({ ...synthetic("youtube"), items: synthetic("youtube").items.map((it) => ({ ...it, id: `aoProf${it.id.slice(-5)}` })) });
     const p = await project(COMMENTS_GOV);
-    const r = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false, includeComments: true, maxItems: 2 });
+    const r = await capture.captureProfile(p.id, "https://www.youtube.com/@fake.dancer", { transcribe: false, includeComments: true, maxItems: 2 });
     expect(r.created).toBe(2);
     for (const j of worker.submitted.filter((x) => x.type === "capture.download" && !x.params.flatList)) expect(j.params.includeComments).toBe(true);
     expect(worker.submitted[0]!.params.includeComments).toBeUndefined();
@@ -920,7 +921,7 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
   });
 
   it("I2: YouTube's truncated listing descriptions are no edit; a title change fetches and stores the full metadata", async () => {
-    const yt = { ...synthetic("youtube"), handle: "amatest_fake", displayName: "Ama Test Channel", items: synthetic("youtube").items.map((it) => ({ ...it, id: `aoProf${it.id.slice(-6)}` })) };
+    const yt = { ...synthetic("youtube"), snippets: true, handle: "amatest_fake", displayName: "Ama Test Channel", items: synthetic("youtube").items.map((it) => ({ ...it, id: `aoProf${it.id.slice(-6)}` })) };
     await setProfile(yt);
     const p = await project();
     await capture.captureProfile(p.id, "https://www.youtube.com/@amatest_fake", { transcribe: false });
@@ -1231,13 +1232,13 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
     expect((await byPost(p.id, gone)).source.availability.status).toBe("unavailable-on-platform");
   });
 
-  it("a Resume reports every id it was given: a known one as a duplicate, one no longer listed as failed (R674 A)", async () => {
+  it("a Resume reports every id it was given: a known one as a duplicate, one no longer listed is asked for by its own address, and failed with that answer (R674 A, FR-1006)", async () => {
     const prof = synthetic();
     const p = await project();
     expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false, maxItems: 2 })).toMatchObject({ status: "completed", created: 2 });
     const known = prof.items[0]!.id;
     const fresh = prof.items[5]!.id;
-    const gone = ttId(99); // not in the listing
+    const gone = ttId(99); // not in the listing, and not on the platform
     const asked: string[] = [];
     const told: Array<[string, ProfileEntry, CaptureOutcome]> = [];
     const before = itemDownloads().length;
@@ -1247,16 +1248,16 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
         afterItem: async (e, out) => void told.push([e.id, e, out]),
       },
     });
-    expect(asked).toEqual([known, fresh]);
+    expect(asked).toEqual([known, fresh, gone]);
     expect(told.map(([id, , o]) => [id, o.status, o.errorCode])).toEqual([
       [known, "duplicate", undefined],
       [fresh, "created", undefined],
-      [gone, "failed", "NOT_FOUND_OR_REMOVED"],
+      [gone, "failed", "EXTRACTOR_ERROR"], // what the real downloader makes of TikTok's answer
     ]);
     expect(told[2]![1].id).toBe(gone);
-    expect(told[2]![2].reason).toBe(plainReason("NOT_FOUND_OR_REMOVED"));
-    // nothing was asked of the platform for the id no longer listed
-    expect(itemDownloads().slice(before).map((j) => idOfUrl(j.input))).toEqual([fresh]);
+    expect(told[2]![2].reason).toBe(plainReason("EXTRACTOR_ERROR"));
+    // TikTok's list proves nothing (R1168, ruling 4): the platform was asked about the post itself, after the listed ones
+    expect(itemDownloads().slice(before).map((j) => idOfUrl(j.input))).toEqual([fresh, gone]);
     expect(r).toMatchObject({ status: "completed", created: 1, duplicates: 1, failed: 1 });
   });
 
@@ -1282,10 +1283,10 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
     ]);
     expect(itemDownloads().map((j) => idOfUrl(j.input))).toContain(old);
     expect(r).toMatchObject({ status: "completed", created: 1, duplicates: 1, failed: 0 });
-    // the listing is cut by the platform only without onlyIds
+    // the downloader is asked for the whole listing: with a date it cannot cut (FR-1006), and with onlyIds
     const listings = worker.submitted.filter((j) => j.params.flatList).map((j) => [j.params.dateAfter, j.params.maxItems]);
     expect(listings).toEqual([
-      ["20260108", undefined],
+      [undefined, undefined],
       [undefined, undefined],
     ]);
   });
@@ -1567,8 +1568,10 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
     expect(worker.submitted.slice(before).map((j) => j.params.flatList)).toEqual([true]);
     expect(repo.listSourceIds(p.id)).toHaveLength(sourcesBefore);
 
-    // a limit makes it incomplete; a slowed-down listing waits for nothing
-    expect(await capture.listProfile(p.id, TT_PROFILE, { transcribe: false, maxItems: 3 })).toMatchObject({ status: "listed", listComplete: false });
+    // the person's own maximum is no list that TikTok cut short (FR-1006); a slowed-down listing waits for nothing
+    const limited = await capture.listProfile(p.id, TT_PROFILE, { transcribe: false, maxItems: 3 });
+    expect(limited).toMatchObject({ status: "listed", listComplete: true });
+    expect(limited.entries).toHaveLength(3);
     process.env.FAKE_TOOL_MODE = "enumratelimit";
     expect(await capture.listProfile(p.id, TT_PROFILE, { transcribe: false })).toMatchObject({ status: "rate-limited", entries: [] });
     expect(waits).toEqual([]);

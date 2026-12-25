@@ -601,7 +601,7 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     }
     const yt = await repo.getSource(p.id, (await capture.captureUrl(p.id, YT, { transcribe: false })).sourceId!);
     const snap = yt.source.provenance.platformSnapshot as Record<string, unknown>;
-    expect(snap.original_url).toBe("https://www.youtube.com/watch?v=aoTest00001");
+    expect(snap).not.toHaveProperty("original_url"); // the tool itself leaves it out
     expect(snap.webpage_url).toBe("https://www.youtube.com/watch?v=aoTest00001");
     expect(snap.uploader_url).toBe("https://www.youtube.com/@amatest_fake");
     for (const k of ["url", "manifest_url", "fragment_base_url", "fragments", "subtitles", "automatic_captions", "thumbnail", "thumbnails", "download_dir"]) expect(snap).not.toHaveProperty(k);

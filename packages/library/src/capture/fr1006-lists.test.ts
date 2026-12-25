@@ -1,0 +1,381 @@
+/**
+ * The list of a channel or profile as the real yt-dlp gives it (FR-1006), with the stand-in tools; real-downloader.test.ts
+ * runs the tool itself. What a list can prove, and what it cannot (R1168, ruling 4).
+ */
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import type { SourceFile } from "@ao/core";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { KeyRing } from "../crypto/keys.js";
+import { IndexHandle } from "../index/db.js";
+import { createIndexSink } from "../index/sink.js";
+import { createLibrary, type Library } from "../library.js";
+import type { Repo } from "../repo/index.js";
+import { openTestRepo } from "../repo/testing.js";
+import { WorkerClient } from "../worker-client.js";
+import { createLinkCapture, type LinkCapture } from "./link-capture.js";
+import type { ProfileCaptureOptions } from "./profile-capture.js";
+import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
+
+const GOV = "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\ncaptureMethods: [downloader]\n";
+/** Names of people never stand in a file name here (and so the project is encrypted). */
+const CODED_GOV = `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: true
+encryption:
+  atRest: required
+captureMethods: [downloader]
+consent:
+  requireLegalBasis: true
+  defaultLegalBasis:
+    social-media: "public task (Art. 6(1)(e))"
+`;
+const CHANNEL = "https://www.youtube.com/@fakechannel";
+const list = (id: string) => `https://www.youtube.com/playlist?list=${id}`;
+const DAY = 86_400;
+
+interface Item { id: string; caption: string; timestamp: number; listing?: "videos" | "shorts"; error?: string; dayOnly?: boolean }
+/** Video n is one day younger than video n - 1; the newest stands first, as on YouTube. */
+const video = (n: number, more: Partial<Item> = {}): Item => ({ id: `fakevid${String(n).padStart(4, "0")}`, caption: `Invented video ${n}`, timestamp: 1_767_312_000 + n * DAY, ...more });
+const videos = (...ns: number[]) => ns.map((n) => video(n));
+/** The place that a playlist keeps for a video that is gone. */
+const gone = (n: number, word: "Deleted" | "Private") => video(n, { caption: `[${word} video]` });
+const channel = (items: Item[], more: object = {}) => ({ platform: "youtube", handle: "fakechannel", displayName: "Fake Channel", bio: "Synthetic.", links: [], avatar: "https://yt.example/a.jpg?sqp=SECRET", followers: 10, following: 0, items, ...more });
+
+/** A playlist of the same channel: a title of its own; name and handle are its maker's. */
+const playlist = (id: string, title: string, items: Item[]) => channel(items, { playlist: id, title });
+
+let tmp: string;
+let lib: Library;
+let handle: IndexHandle;
+let repo: Repo;
+let worker: ToolWorker;
+let capture: LinkCapture;
+let project: string;
+const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_PROFILE_FILE: process.env.FAKE_PROFILE_FILE };
+
+beforeEach(async () => {
+  tmp = await mkdtemp(join(tmpdir(), "ao-fr1006-"));
+  const ring = new KeyRing();
+  const deps = { clock: () => new Date(), deviceId: "dev-A", hostname: "host-A", pid: process.pid, isPidAlive: () => true, appConfigDir: join(tmp, "config"), settleMs: 0, setInterval: () => ({}), clearInterval: () => {} };
+  lib = await createLibrary(join(tmp, "Lib"), "Lib", deps);
+  handle = new IndexHandle(lib.root);
+  repo = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", tz: "UTC", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+  process.env.PATH = `${FAKE_TOOLS_DIR}${delimiter}${savedEnv.PATH ?? ""}`;
+  delete process.env.FAKE_TOOL_MODE;
+  process.env.FAKE_PROFILE_FILE = join(tmp, "profile.json");
+  worker = await startToolWorker();
+  capture = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 }), index: handle, sleep: async () => {} });
+  project = (await repo.createProject({ name: "P", governanceYaml: GOV, encryption: { enabled: false } })).project.id;
+});
+afterEach(async () => {
+  await worker.close();
+  for (const [k, v] of Object.entries(savedEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    // A list carries signed addresses, request headers and this computer's paths: none may reach the library.
+    for (const f of await files(lib.root)) {
+      const text = (await readFile(f)).toString("latin1");
+      for (const word of ["SECRET", "SIGNED", "FAKECOOKIE", "Referer", "requested_entries", "__files_to_move", lib.root]) expect([f.slice(lib.root.length), word, text.includes(word)]).toEqual([f.slice(lib.root.length), word, false]);
+    }
+  } finally {
+    handle.close();
+    await lib.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+async function files(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const e of await readdir(dir, { withFileTypes: true })) out.push(...(e.isDirectory() ? await files(join(dir, e.name)) : [join(dir, e.name)]));
+  return out;
+}
+
+const site = (...profiles: object[]) => writeFile(process.env.FAKE_PROFILE_FILE!, JSON.stringify(profiles.length === 1 ? profiles[0] : profiles)); // the picture tool's stand-in reads one profile
+async function run(url = CHANNEL, opts: Partial<ProfileCaptureOptions> = {}) {
+  const { status, created, failed, newlyUnavailable, reappeared, listComplete, ...rest } = await capture.captureProfile(project, url, { transcribe: false, ...opts });
+  return { said: { status, created, failed, newlyUnavailable, reappeared, listComplete }, ...rest };
+}
+const done = { status: "completed", created: 0, failed: 0, newlyUnavailable: 0, reappeared: 0, listComplete: true };
+const sources = (): Promise<SourceFile[]> => Promise.all(repo.listSourceIds(project).map((id) => repo.getSource(project, id)));
+/** The posts that are marked as no longer at their source. */
+const marked = async () => (await sources()).filter((sf) => sf.source.availability.status === "unavailable-on-platform").map((sf) => sf.source.identifiers.platformPostId).sort();
+/** The newest dated copy of the profile, or the newest report. */
+async function newest(folder: string, kind: "snapshots" | "reports"): Promise<string> {
+  const dir = join(lib.root, repo.getProject(project).folder, "profiles", folder, kind);
+  const all = await Promise.all((await readdir(dir)).map(async (n) => ({ path: join(dir, n), at: (await stat(join(dir, n))).mtimeMs })));
+  return readFile(all.sort((a, b) => b.at - a.at)[0]!.path, "utf8");
+}
+
+describe("what a list proves (R1168, ruling 4)", { timeout: 60_000 }, () => {
+  it("a video missing from the middle of the list is marked; one that may lie beyond its end is left as it is, and the run says the list was not whole", async () => {
+    await site(channel(videos(5, 4, 3, 2, 1)));
+    expect((await run()).said).toEqual({ ...done, created: 5 });
+    await site(channel(videos(5, 4, 2, 1)));
+    expect((await run()).said).toEqual({ ...done, newlyUnavailable: 1 });
+    expect(await marked()).toEqual([video(3).id]);
+    // Back again; now the oldest two are missing: YouTube may have stopped there without a word.
+    await site(channel(videos(5, 4, 3)));
+    expect((await run()).said).toEqual({ ...done, reappeared: 1, listComplete: false });
+    expect(await marked()).toEqual([]);
+    expect(await newest("youtube-fakechannel", "reports")).toContain("The profile was not listed completely (cut short, or limited by date, type or number), so no post was marked as no longer available.");
+    // One in the middle and the oldest at once: the one is marked, and the report does not deny it.
+    await site(channel(videos(5, 3, 2)));
+    expect((await run()).said).toEqual({ ...done, newlyUnavailable: 1 });
+    expect(await marked()).toEqual([video(4).id]);
+    expect(await newest("youtube-fakechannel", "reports")).toContain("The whole profile was listed, so posts missing from it were checked.");
+  });
+
+  it("the number of posts that yt-dlp counted is not kept as the profile's", async () => {
+    await site(channel(videos(5, 4, 3, 2, 1), { cutAfter: 2 }));
+    process.env.FAKE_TOOL_MODE = "enumbroken";
+    expect((await run()).said).toEqual({ ...done, created: 2, listComplete: false });
+    expect(JSON.parse(await newest("youtube-fakechannel", "snapshots"))).not.toHaveProperty("posts");
+    delete process.env.FAKE_TOOL_MODE;
+    expect((await run()).said).toEqual({ ...done, created: 3 });
+    expect(JSON.parse(await newest("youtube-fakechannel", "snapshots"))).not.toHaveProperty("posts");
+  });
+
+  it("a list that ends on a rough date: a known post that may be older than its last one is left", async () => {
+    // Shown as "2 weeks ago", the last video can be of any day of that week; its own date is not known, because it was never saved.
+    const ago = (n: number, days: number, more: object = {}) => ({ ...video(n), timestamp: Date.now() / 1000 - days * DAY, ...more });
+    const last = ago(1, 14.5, { error: "private" });
+    await site(channel([ago(4, 2), ago(3, 5), ago(2, 13), last]));
+    expect((await run()).said).toEqual({ ...done, created: 3, failed: 1 });
+    await site(channel([ago(4, 2), ago(3, 5), last]));
+    expect((await run()).said).toEqual({ ...done, failed: 1, listComplete: false });
+    expect(await marked()).toEqual([]);
+    await site(channel([ago(4, 2), ago(2, 13), last]));
+    expect((await run()).said).toEqual({ ...done, failed: 1, newlyUnavailable: 1 });
+    expect(await marked()).toEqual([video(3).id]);
+  });
+
+  it("a post saved with a day and no time: a day of room counts before it is marked", async () => {
+    await site(channel([video(4), { ...video(3), dayOnly: true }, video(2), video(1)]));
+    expect((await run()).said).toEqual({ ...done, created: 4 });
+    await site(channel([video(4), video(2)]));
+    expect((await run()).said).toEqual({ ...done, listComplete: false }); // one day younger than the last one: not surely
+    expect(await marked()).toEqual([]);
+    await site(channel([video(4), video(1)]));
+    expect((await run()).said).toEqual({ ...done, newlyUnavailable: 2 });
+    expect(await marked()).toEqual([video(2).id, video(3).id]);
+  });
+});
+
+describe("a playlist is captured as itself, not as its maker's channel", { timeout: 60_000 }, () => {
+  const A = playlist("PLfakeCooking01", "Cooking", videos(1, 2));
+  const B = playlist("PLfakeWalks0001", "Walks", videos(4, 3));
+  const profiles = async () => (await sources()).filter((sf) => sf.source.caseAttributes.genre === "profile");
+
+  it("two playlists beside their maker's channel: each keeps its own title, folder and source, and none makes another's videos look removed", async () => {
+    await site(A, B, channel(videos(5, 4, 3, 2, 1)));
+    const runs = [];
+    for (const url of [list("PLfakeCooking01"), list("PLfakeWalks0001"), CHANNEL, list("PLfakeCooking01"), CHANNEL]) runs.push((await run(url)).said);
+    expect(runs).toEqual([{ ...done, created: 2 }, { ...done, created: 2 }, { ...done, created: 1 }, done, done]);
+    const maker = { literal: "Fake Channel", role: "channel", handle: "@fakechannel" };
+    expect((await profiles()).map((sf) => [sf.source.title.variants[0]!.value, sf.source.creators, sf.source.identifiers.url]).sort()).toEqual([
+      ["Cooking", [maker], list("PLfakeCooking01")],
+      ["Fake Channel", [maker], CHANNEL],
+      ["Walks", [maker], list("PLfakeWalks0001")],
+    ]);
+    const { folder } = repo.getProject(project);
+    expect((await readdir(join(lib.root, folder, "profiles"))).sort()).toEqual(["youtube-fakechannel", "youtube-plfakecooking01", "youtube-plfakewalks0001"]);
+    expect((await repo.listCollectionsAndTags(project)).collections.map((c) => c.name).sort()).toEqual(["Profile: @fakechannel", "Profile: Cooking", "Profile: Walks"]);
+    expect(await marked()).toEqual([]);
+  });
+
+  it("a video taken out of a playlist is left as it is; one whose place says deleted or private is marked, its title kept, and unmarked when it is back", async () => {
+    const url = list("PLfakeCooking01");
+    await site(playlist("PLfakeCooking01", "Cooking", videos(1, 2, 3, 4)));
+    expect((await run(url)).said).toEqual({ ...done, created: 4 });
+    await site(playlist("PLfakeCooking01", "Cooking", [gone(1, "Deleted"), gone(2, "Private"), video(3)]));
+    expect(await run(url)).toMatchObject({ said: { ...done, newlyUnavailable: 2 }, edited: 0 });
+    expect(await marked()).toEqual([video(1).id, video(2).id]);
+    await site(playlist("PLfakeCooking01", "Cooking", [gone(1, "Deleted"), video(2), video(3)]));
+    expect((await run(url)).said).toEqual({ ...done, reappeared: 1 });
+    expect(await marked()).toEqual([video(1).id]);
+    // All of it exchanged by its maker: nothing is taken for removed.
+    await site(playlist("PLfakeCooking01", "Cooking", videos(7, 8)));
+    expect((await run(url)).said).toEqual({ ...done, created: 2 });
+    expect(await marked()).toEqual([video(1).id]);
+  });
+
+  it("with codes in place of names, no name of a file, a folder or a collection holds the maker's name or the playlist's id; its title names only its own source, as a video's does", async () => {
+    project = (await repo.createProject({ name: "Coded", governanceYaml: CODED_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    await site(A, B, channel(videos(5, 4, 3, 2, 1)));
+    const runs = [];
+    for (const url of [list("PLfakeCooking01"), list("PLfakeWalks0001"), CHANNEL, list("PLfakeCooking01")]) runs.push((await run(url)).said.created);
+    expect(runs).toEqual([2, 2, 1, 0]);
+    const { folder } = repo.getProject(project);
+    const byUrl = new Map((await profiles()).map((sf) => [sf.source.identifiers.url, sf.source.id]));
+    expect((await readdir(join(lib.root, folder, "profiles"))).sort()).toEqual(["youtube-P-001", ...[list("PLfakeCooking01"), list("PLfakeWalks0001")].map((u) => `youtube-P-001-${byUrl.get(u)!}`).sort()]);
+    expect([...new Set((await repo.listCollectionsAndTags(project)).collections.map((c) => c.name))]).toEqual(["Profile: P-001"]);
+    const names = (await files(join(lib.root, folder))).map((f) => f.slice(lib.root.length)).join("\n");
+    expect(names).not.toMatch(/fakechannel|fake.channel|PLfake/i);
+    expect(names.split("\n").filter((n) => /cooking|walks/i.test(n) && !n.startsWith(`/${folder}/Sources/`))).toEqual([]);
+  });
+});
+
+describe("the names of collections, and folders that are there already", { timeout: 60_000 }, () => {
+  const collections = async () => (await repo.listCollectionsAndTags(project)).collections.map((c) => c.name).sort();
+  const coded = async () => (project = (await repo.createProject({ name: "Coded", governanceYaml: CODED_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id);
+
+  it("the playlist's title; with codes the maker's code for all three; with codes and no maker known the source's id, and never the word playlist", async () => {
+    const list1 = playlist("PLfakeCooking01", "Cooking", videos(1, 2));
+    const nameless = { ...playlist("PLfakeNobody001", "Nobody's", videos(6)), makerless: true };
+    await site(list1, nameless, channel(videos(2, 1)));
+    for (const url of [list("PLfakeCooking01"), CHANNEL, list("PLfakeNobody001")]) expect((await run(url)).said.status).toBe("completed");
+    expect(await collections()).toEqual(["Profile: @fakechannel", "Profile: Cooking", "Profile: Nobody's"]);
+    await coded();
+    const ids: string[] = [];
+    for (const url of [list("PLfakeCooking01"), CHANNEL, list("PLfakeNobody001"), list("PLfakeNobody001")]) ids.push((await run(url)).profileSourceId!);
+    expect(ids[3]).toBe(ids[2]);
+    expect(await collections()).toEqual(["Profile: P-001", "Profile: P-001", `Profile: ${ids[2]!}`].sort());
+    const folders = await readdir(join(lib.root, repo.getProject(project).folder, "profiles"));
+    expect(folders.sort()).toEqual(["youtube-P-001", `youtube-P-001-${ids[0]!}`, `youtube-${ids[2]!}`].sort());
+    expect([...(await collections()), ...folders].join()).not.toMatch(/playlist/i);
+  });
+
+  it.each([false, true])("a folder that an older build wrote for a playlist under its maker's name (codes: %s): the channel gets a source of its own, the playlist finds its own again, no post is lost", async (withCodes) => {
+    if (withCodes) await coded();
+    const url = list("PLfakeCooking01");
+    // As that build did it: the maker's name everywhere, the playlist's address, and no post, because every list was empty.
+    const sf = await repo.createSource(
+      project,
+      {
+        projectIds: [project], type: "social-post", title: { variants: [{ lang: "und", kind: "original", value: "Fake Channel" }] },
+        creators: [{ literal: "Fake Channel", role: "channel", handle: "@fakechannel" }], identifiers: { platform: "youtube", url },
+        caseAttributes: { genre: "profile" }, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+      },
+      [],
+      { provenance: { captureMethod: "downloader", capturedAt: "2026-12-01T10:00:00.000Z", originalUrl: url, tool: { name: "yt-dlp", version: "2026.11.23" }, fileHashes: {}, legal: { status: "unknown", basis: "public task" }, identifiable: withCodes } },
+    );
+    const old = sf.source.id;
+    const code = withCodes ? "P-001" : undefined;
+    const collection = await repo.createCollection(project, `Profile: ${code ?? "@fakechannel"}`);
+    await repo.setMembership(project, old, { collectionIds: [collection.id] });
+    const folder = `${repo.getProject(project).folder}/profiles/youtube-${code ?? "fakechannel"}`;
+    const record = { platform: "youtube", handle: "@fakechannel", profileSourceId: old, collectionId: collection.id, firstCapturedAt: "2026-12-01T10:00:00.000Z", lastCapturedAt: "2026-12-01T10:00:00.000Z", knownPostIds: [], knownPosts: {} };
+    await repo.mutate(project, { action: "store", store: { identifiable: withCodes, hasLocation: false, legalBasis: "public task" } }, async (tx) => {
+      await tx.mkdir(folder);
+      await tx.writeFile(`${folder}/profile.json${tx.encrypted ? ".enc" : ""}`, JSON.stringify(record), { encrypt: tx.encrypted });
+    }, { op: "test.old-record" });
+
+    await site(playlist("PLfakeCooking01", "Cooking", videos(1, 2)), channel(videos(5, 4, 3, 2, 1)));
+    const own = await run(CHANNEL);
+    expect(own.said).toEqual({ ...done, created: 5 });
+    expect(own.profileSourceId).not.toBe(old);
+    const again = await run(url);
+    expect([again.said, again.duplicates, again.profileSourceId]).toEqual([done, 2, old]);
+    // From here on nothing is new to either, and neither takes the other's posts for removed.
+    for (const [address, id] of [[CHANNEL, own.profileSourceId], [url, old]] as const) {
+      const r = await run(address);
+      expect([r.said, r.duplicates, r.profileSourceId]).toEqual([done, 0, id]);
+    }
+    expect(await marked()).toEqual([]);
+    expect((await repo.getSource(project, old)).source.title.variants[0]!.value).toBe("Fake Channel"); // nothing is renamed
+  });
+
+  it("two addresses of one channel share the record", async () => {
+    await site(channel(videos(3, 2, 1)));
+    const first = await run();
+    expect(first.said).toEqual({ ...done, created: 3 });
+    const second = await run("https://www.youtube.com/channel/UCfakeProfile0000000001");
+    expect([second.said, second.duplicates, second.profileSourceId]).toEqual([done, 0, first.profileSourceId]);
+    expect(await collections()).toEqual(["Profile: @fakechannel"]);
+  });
+});
+
+describe("a Resume and the posts that no list shows (R1168, ruling 4)", { timeout: 60_000 }, () => {
+  /** The posts asked for by their own address. */
+  const askedFor = () => worker.submitted.filter((j) => j.type === "capture.download" && !j.params.flatList && j.params.tool !== "gallery-dl").map((j) => /(?:v=|video\/)([\w-]+)$/.exec(j.input)?.[1]);
+  const listingOf = async (folder: string, id: string) =>
+    (JSON.parse(await readFile(join(lib.root, repo.getProject(project).folder, "profiles", folder, "profile.json"), "utf8")) as { knownPosts: Record<string, { listing: string }> }).knownPosts[id]?.listing;
+
+  it("a video taken out of a playlist is tried by its own address, and saved when YouTube still has it; one that is gone is told so by its own answer; what was saved so is not marked when the lists do not show it", async () => {
+    const url = list("PLfakeCooking01");
+    const all = channel(videos(3, 2, 1));
+    await site(playlist("PLfakeCooking01", "Cooking", videos(1)), all);
+    const r = await run(url, { onlyIds: [video(9).id, video(2).id, video(1).id] });
+    expect(r.said).toEqual({ ...done, created: 2, failed: 1 });
+    expect(askedFor()).toEqual([video(1).id, video(9).id, video(2).id]); // after the listed ones
+    expect(r.items.map((o) => o.errorCode)).toEqual([undefined, "NOT_FOUND_OR_REMOVED", undefined]);
+    expect(await listingOf("youtube-plfakecooking01", video(2).id)).toBe("not-listed");
+    expect((await run(url)).said).toEqual(done);
+    expect(await marked()).toEqual([]);
+    // Back in the playlist, it counts as one of its videos.
+    await site(playlist("PLfakeCooking01", "Cooking", videos(1, 2)), all);
+    expect((await run(url)).said).toEqual(done);
+    expect(await listingOf("youtube-plfakecooking01", video(2).id)).toBe("playlist");
+  });
+
+  it("a video of a tab that is gone, and a TikTok post beyond a silent end, are saved when the platform still has them, and not marked by the next run", async () => {
+    await site(channel([...videos(5, 4, 3, 1), video(2, { listing: "shorts" })], { tabs: ["videos"] }));
+    expect((await run(CHANNEL, { contentTypes: ["videos", "shorts"], onlyIds: [video(2).id] })).said).toEqual({ ...done, created: 1 });
+    expect((await run()).said).toEqual({ ...done, created: 4 });
+    expect(await marked()).toEqual([]);
+
+    const clips = [5, 4, 3, 2, 1].map((n) => ({ id: `71000000000000000${n}0`, caption: `Clip ${n}`, timestamp: 1_767_312_000 + n * DAY }));
+    await site({ platform: "tiktok", handle: "fake.dancer", displayName: "Fake Dancer", items: clips, cutAfter: 2 });
+    process.env.FAKE_TOOL_MODE = "enumshort"; // the list ends after two, and the tool says nothing
+    const dancer = "https://www.tiktok.com/@fake.dancer";
+    expect((await run(dancer, { onlyIds: [clips[3]!.id] })).said).toEqual({ ...done, created: 1 });
+    expect((await run(dancer)).said).toEqual({ ...done, created: 2 });
+    expect(await marked()).toEqual([]);
+  });
+
+  it("a list whose number is Instagram's own still tells a missing post as gone, without a question", async () => {
+    const shots = [3, 2, 1].map((n) => ({ id: `CfAkEpRoF0${n}`, caption: `Photo ${n}`, timestamp: 1_767_312_000 + n * DAY }));
+    await site({ platform: "instagram", handle: "fake_photographer", displayName: "Fake Photographer", bio: "", links: [], avatar: "https://p16.example/a.jpg", followers: 1, following: 1, items: shots });
+    const r = await run("https://www.instagram.com/fake_photographer/", { onlyIds: [shots[0]!.id, "CfAkEpRoF99"] });
+    expect(r.said).toEqual({ ...done, created: 1, failed: 1 });
+    expect(r.items[1]).toMatchObject({ status: "failed", errorCode: "NOT_FOUND_OR_REMOVED" });
+    expect(worker.submitted.filter((j) => j.input.includes("CfAkEpRoF99"))).toEqual([]);
+  });
+});
+
+describe("a person's own limits (FR-1006)", { timeout: 60_000 }, () => {
+  const estimate = async (url: string, opts: Partial<ProfileCaptureOptions> = {}) => {
+    const l = await capture.listProfile(project, url, { transcribe: false, ...opts });
+    return [l.status, l.entries.length, l.listComplete];
+  };
+  const DANCER = "https://www.tiktok.com/@fake.dancer";
+  const dancer = { platform: "tiktok", handle: "fake.dancer", displayName: "Fake Dancer", items: [5, 4, 3, 2, 1].map((n) => ({ id: `71000000000000000${n}0`, caption: `Clip ${n}`, timestamp: 1_767_312_000 + n * DAY })), cutAfter: 2 };
+
+  it("the estimate says that the list was cut short only when the platform cut it: not under a person's own dates or maximum", async () => {
+    await site(channel(videos(5, 4, 3, 2, 1), { cutAfter: 2 }), playlist("PLfakeCooking01", "Cooking", videos(1, 2)), { ...playlist("PLfakeWalks0001", "Walks", videos(1, 2)), count: 9 }, dancer);
+    expect(await estimate(CHANNEL)).toEqual(["listed", 5, true]);
+    expect(await estimate(CHANNEL, { maxItems: 3 })).toEqual(["listed", 3, true]);
+    expect(await estimate(list("PLfakeCooking01"), { maxItems: 1 })).toEqual(["listed", 1, true]);
+    expect(await estimate(list("PLfakeWalks0001"))).toEqual(["listed", 2, false]); // YouTube says nine
+    expect(await estimate(DANCER, { since: "2026-01-05", maxItems: 2 })).toEqual(["listed", 2, true]);
+    process.env.FAKE_TOOL_MODE = "enumshort"; // YouTube's page stayed empty: a warning only
+    expect(await estimate(CHANNEL)).toEqual(["listed", 2, false]);
+    process.env.FAKE_TOOL_MODE = "enumbroken";
+    expect(await estimate(CHANNEL, { maxItems: 3 })).toEqual(["listed", 2, false]);
+    expect(await estimate(DANCER, { since: "2026-01-05" })).toEqual(["listed", 2, false]);
+  });
+
+  it("a YouTube link with dates is refused before anything is asked, a TikTok profile is not", async () => {
+    await site(channel(videos(5, 4, 3, 2, 1)), playlist("PLfakeCooking01", "Cooking", videos(1, 2)), dancer);
+    const reason = "Some profile capture options are not valid. Check the dates (YYYY-MM-DD) and the maximum number of items.";
+    for (const [url, dates] of [[CHANNEL, { since: "2026-01-05" }], [CHANNEL, { until: "2026-01-05" }], [list("PLfakeCooking01"), { since: "2026-01-05" }]] as const) {
+      expect(await run(url, dates)).toMatchObject({ said: { status: "failed", created: 0 }, errorCode: "INVALID_OPTIONS", reason });
+      expect(await capture.listProfile(project, url, { transcribe: false, ...dates })).toMatchObject({ status: "failed", entries: [], errorCode: "INVALID_OPTIONS" });
+    }
+    expect(worker.submitted).toEqual([]);
+    expect((await run(DANCER, { since: "2026-01-06" })).said).toEqual({ ...done, created: 2, listComplete: false });
+  });
+});
+
+describe("a channel without the type of video that is asked for", { timeout: 60_000 }, () => {
+  it("its other types are captured; without any of them the run fails as before", async () => {
+    await site(channel([video(2, { listing: "shorts" }), video(1, { listing: "shorts" })], { tabs: ["shorts"] }));
+    expect((await run(CHANNEL, { contentTypes: ["videos", "shorts"] })).said).toEqual({ ...done, created: 2 });
+    const none = await run(CHANNEL, { contentTypes: ["videos"] });
+    expect(none).toMatchObject({ said: { status: "failed", created: 0, listComplete: false }, errorCode: "EXTRACTOR_ERROR" });
+  });
+});

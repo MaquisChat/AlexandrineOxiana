@@ -57,8 +57,9 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(downloadKept("yt-dlp", {}, "RATE_LIMITED", ["/o/abc123.info.json", "/o/abc.mp4"], [])).toBe(true);
     expect(downloadKept("yt-dlp", {}, "RATE_LIMITED", ["/o/my-video.mp4"], [])).toBe(true);
     expect(downloadKept("yt-dlp", {}, "RATE_LIMITED", ["/o/abc.m4a"], [])).toBe(true);
-    // an enumeration keeps what it listed; gallery-dl keeps any file
-    expect(downloadKept("yt-dlp", { flatList: true }, "RATE_LIMITED", [], ["/o/p.info.json"])).toBe(true);
+    // an enumeration keeps what it listed, a yt-dlp list only with a post in it (FR-1006); gallery-dl keeps any file
+    expect(downloadKept("yt-dlp", { flatList: true }, "RATE_LIMITED", [], ["/o/p.info.json"], 1)).toBe(true);
+    expect(downloadKept("yt-dlp", { flatList: true }, "RATE_LIMITED", [], ["/o/p.info.json"], 0)).toBe(false);
     expect(downloadKept("gallery-dl", {}, "NETWORK_LOST", ["/o/1.jpg"], [])).toBe(true);
   });
 

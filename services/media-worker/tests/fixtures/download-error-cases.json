@@ -1,4 +1,6 @@
 [
+  {"stderr": "ERROR: [youtube:tab] @invented: This channel does not have a shorts tab", "code": "NO_SUCH_TAB", "why": "a YouTube channel without the type of video asked for: its other lists stand (FR-1006)"},
+
   {"stderr": "ERROR: Postprocessing: ffprobe and ffmpeg not found. Please install or provide the path using --ffmpeg-location", "code": "TOOL_NOT_INSTALLED", "why": "ffmpeg missing during the job: a missing tool, not a removed video and not a sign-in (--ffmpeg-location)"},
 
   {"stderr": "ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video", "code": "PRIVATE", "why": "ordering trap: a private video asks to sign in, and is still PRIVATE, not LOGIN_REQUIRED"},
