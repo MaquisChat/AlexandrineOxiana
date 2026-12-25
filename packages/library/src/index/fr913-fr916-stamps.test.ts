@@ -1,5 +1,5 @@
 /**
- * FR-913 and FR-916: what the index's recorded stamps vouch for.
+ * FR-913, FR-916 and FR-924: what the index's recorded stamps vouch for.
  * FR-913: an index with no stamps recorded (its file lost, or left unstamped by an earlier session) is not made to count
  * as current by one write through the sink: it stays stale until a rebuild records every project. Only a sink that began
  * on a library with no project folder records a stamp, and then only for the project it wrote.
@@ -8,6 +8,7 @@
  * change in the project does not vouch for it.
  * FR-916 also: an entry in a project's `changes/` folder that is not a regular file (a folder, a symbolic link) is not a
  * change log, and a month file that cannot be read counts nothing until it can be.
+ * FR-924: a restored copy gets its stamp once the last of its sources is in the index, never while only some of them are.
  * Helpers as in `fr897-outside-change.test.ts`.
  */
 import * as fs from "node:fs";
@@ -376,6 +377,68 @@ describe("FR-913: the index file gone, one governed write does not make the near
     } finally {
       await lib2.close();
     }
+  });
+});
+
+describe("FR-924: a restore whose index was written only in part does not count as complete", () => {
+  /** Restores a backup of P in the app; `before` runs ahead of each source's index write, given its number (1 to 3). */
+  async function restoreP(app: { sink: Sink; repo: Repo }, before: (n: number) => void | Promise<void>): Promise<string> {
+    const b = await backupProject(app.repo, pid, { locationEnv: onDisk() });
+    const write = app.sink.indexSource;
+    let n = 0;
+    const spy = vi.spyOn(app.sink, "indexSource").mockImplementation(async (sf, text) => {
+      await before(++n);
+      await write.call(app.sink, sf, text);
+    });
+    const copy = (await restoreBackup(app.repo, b.path, { locationEnv: onDisk() })).projectId;
+    spy.mockRestore();
+    return copy;
+  }
+
+  it("T25: the second source cannot be written into the index: the index counts as behind, a later edit in the copy does not vouch for it, and the app's next open lists all three", async () => {
+    const app = await openAsTheApp();
+    const copy = await restoreP(app, (n) => {
+      if (n === 2) throw new Error("disk");
+    });
+    expect(app.repo.indexErrors.map((e) => e.op)).toEqual(["project.restored"]);
+    const { items } = search(app.h.db, { projectId: copy });
+    expect(items).toHaveLength(1); // the first source is in the index, the others are not
+    const stale = await isIndexStale(lib.root, app.h.db, ring);
+    await app.repo.updateSource(copy, items[0]!.id, { publisher: "Port" });
+    const staleAfterAnEdit = await isIndexStale(lib.root, app.h.db, ring);
+    app.h.close();
+    const again = await openAsTheApp();
+    expect({ stale, staleAfterAnEdit, listed: listedIn(again.h, copy) }).toEqual({ stale: true, staleAfterAnEdit: true, listed: 3 });
+  });
+
+  it("T26: before each source's write the index counts as behind, so an app that stops there finds it so at its next open; once all three are written it is current", async () => {
+    const app = await openAsTheApp();
+    const staleBefore: boolean[] = [];
+    const copy = await restoreP(app, async () => void staleBefore.push(await isIndexStale(lib.root, app.h.db, ring)));
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(staleBefore).toEqual([true, true, true]);
+    expect({ stale: await isIndexStale(lib.root, app.h.db, ring), listed: listedIn(app.h, copy) }).toEqual({ stale: false, listed: 3 });
+  });
+
+  // Guards: they passed before the repair and must still pass.
+  it("G4: the copy of an unlocked encrypted project: the restore leaves the index current, with the copy's source in it", async () => {
+    const app = await openAsTheApp();
+    const s = (await app.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    await app.repo.createSource(s, draft("Sealed notes"), files(), { provenance: prov() });
+    const b = await backupProject(app.repo, s, { locationEnv: onDisk() });
+    const copy = (await restoreBackup(app.repo, b.path, { locationEnv: onDisk() })).projectId;
+    expect(app.repo.indexErrors).toEqual([]);
+    expect({ stale: await isIndexStale(lib.root, app.h.db, ring), found: search(app.h.db, { text: "sealed", projectId: copy }).total }).toEqual({ stale: false, found: 1 });
+  });
+
+  it("G5: an index sink with no per-change view (`forChange` is optional) is given the copy and each of its sources", async () => {
+    const given: string[] = [];
+    const repo = await repoOver({ indexProject: (p) => void given.push(p.id), indexSource: (sf) => void given.push(sf.source.id), removeSource() {} });
+    const b = await backupProject(repo, pid, { locationEnv: onDisk() });
+    const copy = (await restoreBackup(repo, b.path, { locationEnv: onDisk() })).projectId;
+    expect(repo.indexErrors).toEqual([]);
+    expect(repo.listSourceIds(copy)).toHaveLength(3);
+    expect(new Set(given)).toEqual(new Set([copy, ...repo.listSourceIds(copy)]));
   });
 });
 
