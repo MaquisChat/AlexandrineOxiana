@@ -133,10 +133,14 @@ test("a request to anywhere but the app and its service is refused", async ({ pa
 // FR-981: a failed test's report says what its page showed. (The first three need no service: a page of the browser's
 // own. The last one goes through the `page` fixture itself.)
 test.describe("what the page showed when a test failed (FR-981)", () => {
-  /** A page shaped like the Capture screen's two forms: a labelled field and a button that is switched off. */
-  const CAPTURE_LIKE = '<h1>Capture</h1><label for="l">Links, one per line</label><textarea id="l"></textarea><button disabled>Capture profile</button>';
+  /**
+   * A page shaped like the Capture screen's two forms: a labelled field and a button that is switched off. It has a
+   * doctype, as the app's page has. (Without one, how far down the page is scrolled could also be asked of its body, which
+   * says 0 on the app's page.)
+   */
+  const CAPTURE_LIKE = '<!doctype html><h1>Capture</h1><label for="l">Links, one per line</label><textarea id="l"></textarea><button disabled>Capture profile</button>';
 
-  test("the page's state is written down: its address, how far down it is scrolled, the focused control with both ends of its text cursor, each control's name, value and place, and what is switched off; a page that is gone or cannot be asked gives a sentence, never an error", async ({ browser }) => {
+  test("the page's state is written down: its address, how far down it is scrolled, whether it has focus, the focused control with both ends of its text cursor, each control's name, value and place, and what is switched off; a page that is gone or cannot be asked gives a sentence, never an error", async ({ browser }) => {
     const page = await browser.newPage();
     try {
       // (With three more controls, which take no text, and taller than the window, so that it can be scrolled.)
@@ -168,9 +172,13 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
       expect(moved).toContain("scrolled: 300");
       expect(moved).toContain('focused: textarea#l "Links, one per line", text cursor 3 to 9 of 22');
 
+      // The field empty, as it is when entered text has no effect: its text cursor is written down too.
+      const focusedLine = async () => (await pageAtFailure(page)).split("\n").find((l) => l.startsWith("focused: "));
+      await links.evaluate((area: HTMLTextAreaElement) => void (area.value = ""));
+      expect(await focusedLine()).toBe('focused: textarea#l "Links, one per line", text cursor 0 to 0 of 0');
+
       // A control that takes no text: the name in its aria-label, else a button's or a link's own words, and nothing about
       // a text cursor. When no control has focus, the page's body, without the words of the whole page.
-      const focusedLine = async () => (await pageAtFailure(page)).split("\n").find((l) => l.startsWith("focused: "));
       await page.getByRole("button", { name: "Clear the links" }).focus();
       expect(await focusedLine()).toBe('focused: button "Clear the links"');
       await page.getByRole("button", { name: "Capture links" }).focus();
@@ -180,10 +188,15 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
       await page.getByRole("link", { name: "Back to library" }).blur();
       expect(await focusedLine()).toBe("focused: body");
 
+      // A page without focus is written down as one. (The test tool has both engines act as if a page always had it, so
+      // this page is made to say "no".)
+      await page.evaluate(() => void (document.hasFocus = () => false));
+      expect((await pageAtFailure(page)).split("\n")).toContain("the page has focus: no");
+
       // The page is gone: each part says for itself why it could not be read, in the order of a page that could.
       await page.close();
       const gone = await pageAtFailure(page);
-      expect(gone).toMatch(/^address: about:blank\nWhere the page is scrolled and what has focus could not be read: \S[^]*\n\nThe page's controls could not be read: \S/);
+      expect(gone).toMatch(/^address: about:blank\nWhere the page is scrolled and what has focus could not be read: .*has been closed[^]*\n\nThe page's controls could not be read: .*has been closed/);
       expect(gone).not.toContain("textbox");
 
       // A page that cannot even be asked (the call itself throws): one sentence with the reason.
@@ -194,7 +207,7 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
     }
   });
 
-  test("a page that no longer answers is not waited for: each read is given up after five seconds, and the report says so", async ({ browser, browserName }) => {
+  test("a page that no longer answers is not waited for: both reads are given up after the same five seconds, and the report says so", async ({ browser, browserName }) => {
     test.skip(browserName !== "chromium", "The page is kept busy by a script that never ends; that such a page can still be closed was seen in Chromium only.");
     test.setTimeout(30_000);
     const page = await browser.newPage();
@@ -204,14 +217,15 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
       void page.evaluate(() => { for (;;); }).catch(() => undefined);
       const began = Date.now();
       const state = await pageAtFailure(page);
-      expect(Date.now() - began).toBeLessThan(15_000);
-      expect(state).toMatch(/^address: about:blank\nWhere the page is scrolled and what has focus could not be read: no answer in 5000 ms\n\nThe page's controls could not be read: \S/);
+      // (One after the other, the two would take ten seconds.)
+      expect(Date.now() - began).toBeLessThan(9_000);
+      expect(state).toMatch(/^address: about:blank\nWhere the page is scrolled and what has focus could not be read: no answer in 5000 ms\n\nThe page's controls could not be read: .*5000 ?ms/);
     } finally {
       await page.close();
     }
   });
 
-  test("only a test that did not end as expected has its page's state attached, as text named page-at-failure; one that did is not touched; an attachment that cannot be made is not a second failure", async ({ browser }) => {
+  test("only a test that did not end as expected has its page's state attached, the whole of it, as text named page-at-failure; one that did is not touched; an attachment that cannot be made is not a second failure", async ({ browser }) => {
     const attached: Array<{ name: string; contentType: string | undefined; body: string }> = [];
     type Ended = Parameters<typeof attachPageAtFailure>[1];
     const ended = (status: Ended["status"], expectedStatus: Ended["expectedStatus"]): Ended => ({
@@ -231,12 +245,18 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
 
     const page = await browser.newPage();
     try {
-      await page.setContent(CAPTURE_LIKE);
+      // A long page: its state is nearly 70,000 characters. (The Capture screen's has been 10,000 to 22,000.)
+      const ROWS = 1_000;
+      await page.setContent(`${CAPTURE_LIKE}${"<button>Remove from this list</button>".repeat(ROWS)}<input aria-label="The last field" value="the last value">`);
       // Failed or timed out: the page's state, as text (so it travels inside the JSON report, as the service log does).
       await attachPageAtFailure(page, ended("failed", "passed"));
       await attachPageAtFailure(page, ended("timedOut", "passed"));
       expect(attached.map((a) => [a.name, a.contentType])).toEqual([["page-at-failure", "text/plain"], ["page-at-failure", "text/plain"]]);
-      for (const a of attached) expect(a.body).toContain('button "Capture profile"');
+      for (const a of attached) {
+        expect(a.body).toContain('button "Capture profile"');
+        expect(a.body.split('button "Remove from this list"').length - 1).toBe(ROWS);
+        expect(a.body).toMatch(/textbox "The last field".*: the last value$/);
+      }
       // The attachment cannot be made: the test's own failure stands alone.
       const refused: Ended = { ...ended("failed", "passed"), attach: async () => Promise.reject(new Error("no attachment can be made")) };
       await expect(attachPageAtFailure(page, refused)).resolves.toBeUndefined();
@@ -268,7 +288,7 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
         expect(testInfo.attachments.map((a) => a.name).filter((name) => name === "page-at-failure" || name === "service-log")).toEqual(["page-at-failure", "service-log"]);
         const state = testInfo.attachments.find((a) => a.name === "page-at-failure")?.body?.toString("utf8") ?? "";
         // The app's page as the test left it, with both of its parts read: first where it stands and what has focus,
-        // line by line, then its controls.
+        // line by line, then its controls, the field with its value and the screen's last one among them.
         const end = LIBRARY_NAME.length;
         expect(state.split("\n").slice(0, 5)).toEqual([
           `address: ${APP_ORIGIN}/`,
@@ -278,6 +298,8 @@ test.describe("what the page showed when a test failed (FR-981)", () => {
           "",
         ]);
         expect(state).toContain('heading "Choose a library"');
+        expect(state).toMatch(new RegExp(`textbox "New library name".*: ${LIBRARY_NAME}$`, "m"));
+        expect(state).toContain('link "About and third-party notices"');
         expect(state).not.toContain("could not be read");
       },
       { auto: true },
