@@ -656,3 +656,256 @@ Only after the owner's answer and the coordinator's word. Common rules: `docs/ha
    records say.
 3. **On a Mac the fault probably looks different in a trace:** `result=error killed=yes signal=SIGKILL` with a large
    `held`, not `result=ok listing=empty` (section 2.3).
+
+## Corrections from the check
+
+Checked by another reader on 25 December 2026 UTC, read-only, at `af85a1f8`. No tests, builds or typecheck were run. "Run"
+means plain Node v22.24.0 outside the repository, with the product's own functions read from the checkout and stand-ins for
+`ps`. Marks and H as above.
+
+### C1. In short
+
+- The cause is right and the repair cures it. Both were reproduced [V].
+- **One promise is not true for the code as written:** that the browser never goes unmeasured for longer than today
+  (sections 4, 5 and 12; R1166 repeats it). It can be up to 2.8 s + H. That is as long as way (a), which section 6 turns
+  down for this very reason. C3, points 1 and 2.
+- Two things are not said. Every hold during a reading now makes it longer (point 3). A guarantee of Node's own limit is
+  lost (point 4).
+- Three small changes put this right: C4. Two more tests: C5.
+- The question for the owner leaves things out. A better one: C6.
+- **Advice: build it in the form of C4, after the owner's yes to C6.** The size is still small.
+
+### C2. What holds
+
+- **Today's behaviour** (2.2, 2.3) [V: Node's `lib/child_process.js`, and runs]. v22.24.0, which the brief read, and
+  v22.23.4, which the Mac app ships (`apps/desktop/macos/pins.json`), have the same text there.
+- **The long hold belongs to the start from source** (2.4). In plain Node, with the app's memory setting
+  (`service.rs:116`), the counter's first load was one hold of 114 to 131 ms [V: run].
+- **3 of 80, and 0 of 46** [V: the builder's logs]. Build 30 and `main` do not hold `fetch.ts` [V: git].
+- **Where `/bin/ps` cannot be run**, the capture still ends at once, after one reading [V: run].
+- **The tests** of section 7, with my own stand-ins for Vitest [V: run]. Today's code: 7 fail, 7 pass, T1 with the message
+  given. The brief's code: 14 pass. No busy computer is needed.
+- **Only `fetch-endings.test.ts:119` breaks** among today's tests [V: search]. What 7.2 says about the rows "valid" and
+  "malformed" is right.
+- **A harder try** [V: run]. 250 readings for each form, all times a tenth, and in 7 of 10 readings one to three holds at
+  random moments. False ends: today 67, the brief 0, the form of C4 0.
+
+### C3. What is wrong or missing
+
+1. **The longest time is not the same** (section 5, the table). After a late answer the next reading is asked for between
+   two beats of the one-second timer. If that reading is slow too, a second falls due while it runs and is skipped. It took
+   less than a second itself, so `if (performance.now() - asked >= PS_EVERY_MS) read();` does not ask again. The next
+   question waits up to a second more. Run: asked at 1.0, 2.1 and 4.0 s, **2.76 s unmeasured with nothing held in that
+   time** [V]. By hand the most is 2.8 s + H. It needs a `ps` that is slow by itself twice in a row, which was never seen.
+   But the promise has to be true, and the cure is simple: remember that a second fell due. Same run with it: 1.77 s [V].
+2. **"Smaller still" at the end of section 4 is wrong.** Without that line a run gave 2.89 s unmeasured with 0.53 s held.
+   Section 5 would allow 2.43 s [V]. Do not take the line out.
+3. **H is not the same H.** Today one hold at most makes a reading longer: the one under way when the 900 ms run out. With
+   nine steps every hold does, up to nine. A computer that is short of memory stutters, and just then the guard is needed.
+   Seconds from the guard's start to the end of the capture, with a `ps` that hangs [V: runs]:
+
+   | The service is held | Today | Nine steps of 100 ms | Three steps of 300 ms |
+   |---|---|---|---|
+   | not at all | 1.9 | 1.9 | 1.9 |
+   | once for 1.1 s | 2.1 | 2.9 | 2.7 |
+   | 12 times for 150 ms | 2.1 | 2.7 | 2.2 |
+   | 12 times for 300 ms | 2.2 | 4.3 | 2.5 |
+   | 9 times for 700 ms | 3.1 | **7.3** | 4.5 |
+
+   So "a second or so later" in the question is too small. I would take three steps. Their price: three long holds in a row
+   still end the capture falsely if the listing needs more than three fillings of the pipe [V: run]. On a Mac that would be
+   about 1,300 processes [I]. With nine steps it takes nine holds. **This is a judgement.** With 100 ms kept, sections 5
+   and 9 must say what it costs.
+4. **A guarantee is lost.** At its limit Node also closes the output. So today an answer always comes once `ps` is gone. The
+   new limit only kills. If something else keeps the output open, no answer comes. Run, output kept open for 4 s: today the
+   capture ends 0.9 s after the question, with the brief 4.0 s after it [V]. `/bin/ps` starts no other program, so this is
+   theory [I]. The gap in section 11, a `ps` that cannot be killed, is of the same kind. One line closes both: end the
+   capture two steps after the kill. One step, as section 11 has it, is too tight: after a hold it could pass before Node
+   has read the end of a complete listing [I]. **A person can see this line** (C6).
+5. **Section 5 is too kind to today's code.** Today a cut listing counts as a good reading. In a run a helper process above
+   the limit stayed unseen for 4.34 s with 0.6 s held, so for 3.74 s + H. With the repair it was 1.87 s + H [V]. Here the
+   repair makes the guard stronger. The owner should know that.
+6. **Against way (a)** (section 6). "It throws away a complete answer" weighs little: asking again takes about 25 ms, and
+   the new answer is fresher. What counts is the longer time unmeasured, and the false message after two busy moments.
+7. **Small points.**
+   - Section 2.3, third row: in my run Node named `SIGPIPE`, not `SIGKILL` [V]. The row for T2 in 7.1 has both.
+   - Sections 1 and 9: not "the page is saved" but "the saving goes on". It can still end in any usual way.
+   - Section 3 (1): the accepted plan is on the branch `work` only (its lines 20 and 268), not at `af85a1f8` [V].
+   - Section 8.3: the trace's branch is being changed. In its work folder the two copies now stand at
+     `e2e/pasted-bridge.test.mjs:1062` and `:1078`. A third `timeout: 900` at `:182` only tests that a call is passed on.
+     It can stay [V].
+
+### C4. The repair in the corrected form
+
+In place of the block in section 4. 50 lines, six more than there. Not typechecked.
+
+<!-- block: product, corrected -->
+```ts
+const PS_EVERY_MS = 1_000;
+const PS_LIMIT_MS = 900;
+const PS_STEP_MS = 300;
+
+function watchMemory(pid: number, end: End) {
+  let pending: cp.ChildProcess | undefined;
+  let limit: NodeJS.Timeout | undefined;
+  let due = false;
+  let done = false;
+  function read() {
+    due = true;
+    if (pending || done) return;
+    due = false;
+    let left = PS_LIMIT_MS;
+    try {
+      // Not execFile's own `timeout` (FR-904): at that limit Node closes the output unread. A ps that had
+      // finished while this thread was held then came back empty, or cut short, and without an error.
+      const ps = pending = cp.execFile("/bin/ps", ["-A", "-o", "pid=,ppid=,rss="], {
+        killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8",
+      }, (error, listing) => {
+        clearInterval(limit);
+        pending = undefined;
+        if (done) return;
+        try {
+          if (error) throw error;
+          if (treeBytes(pid, listing) > PAGE_MAX_RSS_BYTES) end("memory");
+        } catch { end("crashed"); }
+        // A second that fell due while ps ran was skipped, so ask now.
+        if (due) read();
+      });
+      // One hold of this thread costs one step at most. So a ps that only waits for its output to be read keeps
+      // the rest of its time, and killing one that has already finished loses nothing it wrote.
+      limit = setInterval(() => {
+        left -= PS_STEP_MS;
+        try {
+          if (left === 0) ps.kill("SIGKILL");
+          // No answer two steps after that: ps cannot be stopped, or something else keeps its output open.
+          if (left === -2 * PS_STEP_MS) end("crashed");
+        } catch { end("crashed"); }
+      }, PS_STEP_MS);
+    } catch { end("crashed"); }
+  }
+  const timer = setInterval(read, PS_EVERY_MS);
+  return () => {
+    done = true;
+    clearInterval(timer);
+    clearInterval(limit);
+    pending?.kill("SIGKILL");
+  };
+}
+```
+
+What differs from section 4:
+
+- `due` takes the place of `asked` (points 1 and 2). There are never more readings than seconds.
+- Three steps in place of nine (point 3).
+- The line with `end("crashed")` inside the limit (point 4).
+
+The longest time, as in section 5:
+
+| Code | Longest time |
+|---|---|
+| today | 1.9 s + H. For a helper process 3.8 s + H when one listing comes cut. No end before the 90 s if `ps` cannot be killed |
+| section 4 | 2.8 s + H, and H counts every hold during a reading. No end before the 90 s if `ps` cannot be killed |
+| this form | 1.9 s + H, and H counts every hold during a reading. 2.5 s + H if `ps` cannot be killed |
+
+### C5. Two more tests
+
+They go at the end of the block in section 7, after T9. T1 to T9 stay as they are. The change of `:119` (7.2) stays too.
+
+<!-- block: tests, added -->
+```ts
+  // T10. A second that falls due while ps runs is not lost, also when it happens twice in a row.
+  it("asks at once when a second fell due while ps was running", async () => {
+    const { controller, result, ask, answer } = await inFakeTime(() => {});
+    await vi.advanceTimersByTimeAsync(1_050); // a second fell due 50 ms ago
+    answer(`${PID} 1 1000\n`);
+    expect(ask).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(960); // and another 10 ms ago, while the second reading ran
+    answer(`${PID} 1 1000\n`);
+    expect(ask).toHaveBeenCalledTimes(3);
+    controller.abort("stopped");
+    expect(await result).toBe("stopped");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // T11. Node's own limit closed the output, so an answer always came. The watch now has to end by itself.
+  it("ends the capture when no answer comes even after ps was stopped", async () => {
+    const { result } = await inFakeTime(() => {});
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(await Promise.race([result, "pending"])).toBe("pending");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await result).toBe("crashed");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+```
+
+With the form of C4 all 16 tests pass, in 22 s. T10 and T11 fail with today's code and with the code of section 4 [V: run].
+With steps of 100 ms T11 needs 1,099 in place of 1,499.
+
+Ten faults were planted in the form of C4 and run against T2 and T8 to T11. All were caught [V: run].
+
+| Planted fault | Caught by |
+|---|---|
+| no `read()` for a second that fell due | T10 |
+| the flag is never put down | T8 |
+| the flag is put up only when nothing runs | T10 |
+| no end of its own | T11 |
+| its own end already at the kill | T8, T10, T11 |
+| its own end one step after the kill | T11 |
+| one step of 900 ms | T2, T11 |
+| an answer does not clear the limit | T8, T10 |
+| asked again after every answer | T8 |
+| no kill at the limit | T8, T9 |
+
+### C6. What a person sees, and a better question
+
+The list in section 9 stands, with these changes:
+
+- Its point 1: the saving goes on.
+- Its point 2 has two halves. P52 comes in place of P63. **And P52 can now stop a page that today may be saved,** because the
+  listing came cut. The brief says it in section 9, but not in the question.
+- Its point 3: P63 comes later by up to all the time the app was busy during the check, not by about a second.
+- **New, only with the line of C3 point 4:** P63 within about 2.5 s where today the capture goes on without a guard until it
+  ends or its 90 s are over. If the owner is not to be asked this, leave out that line, T11 and the third point below.
+
+Also missing in the question: no build has this function yet, the end of the message ("the page may be too heavy for it"),
+and that the guard can miss a browser above the limit today. A second try "usually" works.
+
+> When you save a web page by its address, the app opens the page in its own small browser. Once a second a guard asks the
+> computer how much memory that browser uses, and ends the saving above 1.5 GB. If the app itself is busy for about a second
+> at that moment, the guard throws the answer away unread and takes that for a crash. You then read: "The app's browser
+> stopped unexpectedly while opening the page, so nothing was saved. Try again; if it happens again, the page may be too
+> heavy for it." In truth nothing had stopped. A second try usually works. We saw it in 3 of 80 test runs on a busy
+> computer. In the app itself it should be rarer. No build you have contains this function yet. May we mend it?
+>
+> 1. **Yes: read the answer even when it comes late.** Recommended. The saving then goes on. The limit stays 1.5 GB, the
+>    check stays once a second, and a check that fails still ends the saving. No new words. In three rare cases you would see
+>    something else than today:
+>    - The browser really was above the limit just then. The saving ends with the message about memory that the app already
+>      has. Today you read the false message, or the guard does not notice and the page may be saved.
+>    - The check hangs while the app is busy. The saving ends later than today, by up to as long as the app was busy.
+>    - The check never answers. The saving ends within about three seconds, with the message above. Today it goes on without
+>      a guard, for up to 90 seconds.
+>
+> 2. **Yes, but in another way:** let one failed check pass, and end the saving only after two in a row. This helps in most
+>    cases too. But a browser that uses too much memory could run about a second longer, and two busy moments in a row would
+>    still show the false message.
+>
+> 3. **Leave it as it is.** The false message stays possible now and then, and in rare cases the guard does not notice a
+>    browser above the limit.
+
+### C7. What the check could not establish
+
+- Nothing was run under Vitest, typechecked, built or run end to end. By reading, nothing speaks against either block. The
+  recipe in 8.1 was only read. Its line numbers fit [V].
+- Nothing was run on a Mac.
+- How often the service is held for 0.9 s in real use, and whether a real `ps` is ever slow by itself, hangs or cannot be
+  stopped.
+- The 0.3 s for the largest picture (2.4) was not measured again.
+
+### C8. For the records
+
+1. R1166 says that with this plan "the browser never goes unmeasured for longer than today". That is true for C4, not for
+   section 4.
+2. R1166 also says that the plan "stays within the question asked". I could not see that question. The three points under
+   the first answer in C6 go beyond the false message. I would not count an earlier yes for them [I].
+3. The copy on `work` (`docs/handoff/briefs/plans-r1163/FR-904-repair.md`) does not have this section yet.
