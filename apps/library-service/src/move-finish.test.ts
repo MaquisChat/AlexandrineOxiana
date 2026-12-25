@@ -1154,8 +1154,10 @@ describe("FR-977: a note waiting in a project when a move fails late", () => {
     await bothSaidOnce(pid, dest);
   });
 
-  it("an open dropped after its own opening, then Reconnect: both are said, once", async () => {
+  it("an open through a link that is dropped after its own opening, then Reconnect at the folder itself: both are said, once", async () => {
     const { pid, dest } = await cutMoveWithNote();
+    const link = join(tmp, "link");
+    await symlink(dirname(dest), link, "junction");
     const state = svc!.state;
     const adopt = state.adopt.bind(state);
     state.adopt = async (lib) => {
@@ -1165,7 +1167,7 @@ describe("FR-977: a note waiting in a project when a move fails late", () => {
       let asked = 0;
       return adopt(lib, { stillWanted: () => ++asked === 1 });
     };
-    expect((await call({ method: "POST", url: "/libraries/open", body: { path: dest } })).status).toBe(500);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(link, "Lib") } })).status).toBe(500);
     expect(await lateEntries(dest)).toBe(1); // recorded by the opening that was dropped
     expect(await anchorMissingEntries(dest)).toBeGreaterThan(0);
     expect((await reconnectAt(dest)).status).toBe(200);
