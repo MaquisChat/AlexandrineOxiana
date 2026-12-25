@@ -472,4 +472,37 @@ describe("FR-884: a project list asked for before a lock and answered after it",
       expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
     });
   }
+
+  it("(5) a list asked for after a lock is believed: the project unlocked in another window since is shown open", async () => {
+    const svc = serve();
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await unlockClinic(user);
+    await user.click(screen.getByRole("button", { name: "Lock project" }));
+    await screen.findByLabelText(PASSPHRASE_FIELD);
+    svc.release();
+    await flush();
+    svc.seen.unlocked = true;
+    const list = await listOut(user, () => projectsNow(svc));
+    await list.arrive();
+    expect(field()).toBeNull();
+    expect(screen.getByRole("button", { name: "Lock project" })).toBeTruthy();
+    expect(listed(/Clinic interviews/)?.textContent).not.toMatch(/Locked/);
+  });
+
+  it("(6) a refusal shows a project to be locked that the lists call not encrypted: the older list does not take the unlock form away", async () => {
+    const svc = serve();
+    const notEncrypted = () => projectsNow(svc).map((p) => (p.id === "p2" ? { ...p, encrypted: false, unlocked: true } : p));
+    server.use(http.get(url("/projects"), () => HttpResponse.json({ projects: notEncrypted() }), { once: true }));
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await user.click(await screen.findByRole("button", { name: /Clinic interviews/ }));
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    const list = await listOut(user, notEncrypted);
+    server.use(http.get(url("/projects/p2/sources"), () => serviceError(423, "PROJECT_LOCKED", "This project is locked.")));
+    await user.type(screen.getByLabelText("Search sources"), "x");
+    await user.type(await screen.findByLabelText(PASSPHRASE_FIELD), "half a pass");
+    await list.arrive();
+    expect(field()?.value, "the unlock form, as the person left it").toBe("half a pass");
+  });
 });
