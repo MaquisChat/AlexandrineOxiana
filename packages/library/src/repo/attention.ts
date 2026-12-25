@@ -27,8 +27,8 @@
  * (R154 d, `setAsideMark` in repo.ts).
  *
  * One exception (FR-977, `openRepoForMove` in repo.ts): the opening a library move makes of its own
- * new place while the move's journal is still there settles nothing and moves no outbox entry; every
- * record stays as it is, and the first ordinary writable open after the move settles it.
+ * new place while the move's journal is still there settles nothing and moves no outbox entry (and tidies
+ * nothing else, FR-1113); every record stays as it is, and the first ordinary writable open after the move settles it.
  *
  * Device-local outbox (R154 e): a mark that belongs in a library this device does not hold the lock
  * for (or whose project folder cannot take it) is written to
@@ -385,14 +385,18 @@ function crashPoint(at: AttentionCrashPoint): void {
 }
 
 /**
- * Appends one record's event (once) or repairs its permissions; true when settled. `recorded` holds
+ * Appends one record's event (once) or repairs its permissions; true when settled, "same-step" when it is a further
+ * note of a move step settled in this pass already (to be removed, not counted, FR-1113). `recorded` holds
  * every attention id the project's log already has, including what this pass appended (N4), so a
  * record delivered from two places in one pass, or after a crash, is recorded exactly once.
  */
-async function settleOne(core: RepoCore, st: ProjectState, rec: AttentionRecord, events: Array<AuditEvent | null>, recorded: Set<string>, at: string): Promise<boolean> {
+async function settleOne(core: RepoCore, st: ProjectState, rec: AttentionRecord, events: Array<AuditEvent | null>, recorded: Set<string>, at: string): Promise<boolean | "same-step"> {
   if (rec.kind === "audit-unrecorded") {
     const moveId = rec.details.moveId;
     // Recorded already: by an earlier repair, or (a move step run again) by the action itself.
+    // FR-1113: two notes of one move step (a step run again) are one entry, also when both are settled in one pass.
+    const ofMove = moveId === undefined ? undefined : `${rec.action} ${String(moveId)}`;
+    if (ofMove !== undefined && recorded.has(ofMove)) return "same-step";
     const already = recorded.has(rec.id) || (moveId !== undefined && events.some((e) => e?.action === rec.action && e.details?.moveId === moveId));
     if (!already) {
       crashPoint("before-late-append");
@@ -416,7 +420,10 @@ async function settleOne(core: RepoCore, st: ProjectState, rec: AttentionRecord,
         },
       });
       recorded.add(rec.id);
+      if (ofMove !== undefined) recorded.add(ofMove);
       crashPoint("after-late-append");
+    } else if (ofMove !== undefined) {
+      recorded.add(ofMove); // the log held it already: a further note of the step is not counted either
     }
     return true;
   }
@@ -464,15 +471,17 @@ export async function settleAttention(core: RepoCore, st: ProjectState, events: 
       await removeOutbox(core.library.appConfigDir, core.library.id, e.record.id);
       continue;
     }
-    if (await settleOne(core, st, e.record, events, recorded, at)) settled++;
-    else await writeAttention(core.root, st.rel, e.record); // kept with the project from now on
+    const r = await settleOne(core, st, e.record, events, recorded, at);
+    if (r === true) settled++;
+    else if (r === false) await writeAttention(core.root, st.rel, e.record); // kept with the project from now on
     await removeOutbox(core.library.appConfigDir, core.library.id, e.record.id);
   }
   const { records } = await readAttention(core.root, st.rel);
   for (const rec of records) {
-    if (!(await settleOne(core, st, rec, events, recorded, at))) continue;
+    const r = await settleOne(core, st, rec, events, recorded, at);
+    if (r === false) continue;
     await removeAttention(core.root, st.rel, rec.id);
-    settled++;
+    if (r === true) settled++;
   }
   return settled;
 }

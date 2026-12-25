@@ -27,13 +27,14 @@ import {
   planMove,
 } from "./move.js";
 import { acquireLock, releaseLock } from "./lock.js";
+import "./consent-docs.js"; // its hook of an opening (R117 I5) is registered only when the module is loaded
 import { backupProject, backupSeams, listBackups, pruneBackups, restoreBackup } from "./export/backup.js";
 import { exportBibliography } from "./export/bibliography.js";
 import { writeRefmanExport } from "./export/refman-export.js";
 import { OldCopiesUnreadableError, addPendingOldCopy, markPendingComplete } from "./old-copies.js";
 import { reconnect } from "./reconnect.js";
 import { listLibraries } from "./registry.js";
-import { newAttentionId, readOutbox, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
+import { attentionSeams, newAttentionId, readOutbox, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import { projectWarnings, type Repo } from "./repo/index.js";
 import { SimulatedCrash, openTestRepo, seams } from "./repo/testing.js";
 
@@ -183,6 +184,7 @@ afterEach(async () => {
   moveSeams.fail = undefined;
   moveSeams.crashInDelete = undefined;
   backupSeams.crashAt = undefined;
+  attentionSeams.crashAt = undefined;
   for (const l of open) await l.close();
   ring.clear();
   await rm(tmp, { recursive: true, force: true });
@@ -3454,18 +3456,213 @@ describe("FR-977: a waiting note does not stop an interrupted move from being fi
     expect(await notesAt(dest, f.a.folder)).toEqual([]);
     expect((await auditOf(dest, f.a.folder)).filter((e) => e.action === "library.old-copy-deleted")).toHaveLength(1);
   });
+});
 
-  // Where things stand again, not a promise: FR-977 leaves only the waiting notes out of the move's own opening. What
-  // an opening tidies by itself is still tidied there, as before. Such tidying changes a file the move has checked;
-  // the plan of FR-977 names that as a neighbour it does not touch, and a repair of it changes this test on purpose.
-  it("the opening a move makes of its new place still tidies what any writable opening tidies by itself: a torn record of moved-away backups is removed there during the move", async () => {
+describe("FR-1113: the opening a move makes of its own new place tidies nothing", () => {
+  const TORN = '{"torn":"cut o';
+  const lastLog = async (dir: string) => join(dir, (await readdir(dir)).filter((n) => n.endsWith(".jsonl")).sort().at(-1)!);
+  const removals = async (root: string, folder: string) => (await auditOf(root, folder)).filter((e) => e.action === "backup.prune");
+  const append = async (path: string, text: string) => writeFile(path, (await readFile(path, "utf8")) + text);
+  async function ordinaryOpening(root: string) {
+    const lib = await openLibrary(root, mkDeps());
+    open.push(lib);
+    expect(lib.mode).toBe("read-write");
+    return openTestRepo(lib, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+  }
+  /** Two backups of A, and the removal of the older one whose audit entry could not be written. */
+  async function removalNotRecorded(f: Fixture) {
+    for (let i = 0; i < 2; i++) {
+      now = new Date(now.getTime() + 3_600_000);
+      await backupProject(f.repo, f.a.id, { locationEnv: env });
+    }
+    seams.failAuditAppendFor = f.a.id;
+    await expect(pruneBackups(f.repo, f.a.id, 1)).rejects.toMatchObject({ name: "PruneNotRecordedError" });
+    seams.failAuditAppendFor = undefined;
+  }
+  /** The move stopped after its audit step; every copied file but library.json and the audit logs is as in the old copy. */
+  async function cutAfterAudit(f: Fixture) {
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "audit-move";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env, sourceRepo: f.repo })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    moveSeams.crashAfter = undefined;
+    await f.lib.close();
+    return dest;
+  }
+  const own = (rel: string) => rel === ".lock" || rel.startsWith(".tmp/") || rel === ".move-journal.json" || rel === "MOVED.json" || rel === "library.json" || /(^|\/)audit\/[^/]+\.jsonl$/u.test(rel);
+  async function expectAsCopied(f: Fixture, dest: string) {
+    expect(await hashes(dest, own)).toEqual(await hashes(f.lib.root, own));
+  }
+
+  it("T1: a removal of old backups whose audit entry still waits: the move is finished at the next opening, and the first ordinary opening records the removal, once", async () => {
+    const f = await fixture();
+    await removalNotRecorded(f);
+    const dest = await cutAfterAudit(f);
+    await expectAsCopied(f, dest);
+    expect(await removals(dest, f.a.folder)).toEqual([]);
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    expect(await removals(dest, f.a.folder)).toEqual([]);
+    await ordinaryOpening(dest);
+    const late = await removals(dest, f.a.folder);
+    expect(late).toHaveLength(1);
+    expect(late[0]!.details).toMatchObject({ recovered: true });
+    await open.at(-1)!.close();
+    await ordinaryOpening(dest);
+    expect(await removals(dest, f.a.folder)).toHaveLength(1);
+  });
+
+  it("T2: a cut-off record of moved-away backups is copied, does not stop the finishing, and is removed at the first ordinary opening", async () => {
     const f = await fixture();
     const record = (root: string) => join(root, "Backups", "backups-moved-away.json");
     await writeFile(record(f.lib.root), "{ torn");
-    const dest = join(tmp, "Dest");
-    expect((await executeMove(f.lib, dest, { deps: mkDeps(), env })).verified).toBe(true);
-    // It was copied (the old copy still holds it) and is gone at the new place before any ordinary opening.
-    expect(await readFile(record(f.lib.root), "utf8")).toBe("{ torn");
+    const dest = await cutAfterAudit(f);
+    expect(await readFile(record(dest), "utf8")).toBe("{ torn");
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    expect(await readFile(record(dest), "utf8")).toBe("{ torn");
+    await ordinaryOpening(dest);
     expect(await stat(record(dest)).catch(() => null)).toBeNull();
+  });
+
+  it("T3: everything else an opening tidies stays as it was copied: the finishing succeeds, also when it is itself cut once, and the first ordinary opening tidies all of it", async () => {
+    const f = await fixture(CLOUD_OK_GOV, true);
+    const root = f.lib.root;
+    // A consent form whose link to its consent was interrupted.
+    const p = await f.repo.createParticipant(f.a.id, {});
+    const c = await f.repo.createConsent(f.a.id, { participantId: p.id, scope: "audio", date: "2026-03-14" });
+    await f.repo.createSource(f.a.id, { ...draft("Form"), participantIds: [p.id] }, [{ path: pdf, role: "original", handling: "copy" }], { provenance: { ...provenance(), externalKeys: { consentId: c.id } } });
+    // A new recovery code saved and not yet put in place.
+    seams.crashAt = "recovery-before-activate";
+    await expect(f.repo.issueRecoveryCode(f.b.id, "correct horse battery")).rejects.toBeInstanceOf(SimulatedCrash);
+    // The library's own audit log has an entry (a refused project), then cut-off lines everywhere but in the projects' audit logs.
+    await expect(f.repo.createProject({ name: "No", governanceYaml: NEEDS_ENCRYPTION, encryption: { enabled: false } })).rejects.toThrow();
+    await append(await lastLog(join(root, "audit")), TORN);
+    await append(await lastLog(join(root, f.a.folder, "changes")), TORN);
+    for (const [dir, name] of [["review", "pending.jsonl"], ["jobs", "journal.jsonl"]] as const) {
+      await mkdir(join(root, f.a.folder, dir), { recursive: true });
+      await writeFile(join(root, f.a.folder, dir, name), TORN);
+    }
+    await mkdir(join(root, "changes"), { recursive: true });
+    await writeFile(join(root, "changes", "2026-11.jsonl"), TORN);
+    await writeFile(join(root, "audit-reasons.jsonl"), `${JSON.stringify({ seq: 99, hash: "x" })}\n`);
+    // Left-overs and a damaged record of earlier warnings.
+    await mkdir(join(root, "Projects", ".creating-abc"));
+    await writeFile(join(root, "Projects", ".creating-abc", "x.txt"), "left");
+    await writeFile(join(root, "tags.json.tmp-0123456789abcdef"), "left");
+    await writeFile(join(root, "recovery-warnings.json"), "{ torn");
+
+    const dest = await cutAfterAudit(f);
+    await expectAsCopied(f, dest);
+    expect(await readFile(await lastLog(join(dest, "audit")), "utf8")).toBe(await readFile(await lastLog(join(root, "audit")), "utf8"));
+    moveSeams.fail = { at: "mark-complete" };
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toThrow(/simulated/u);
+    moveSeams.fail = undefined;
+    await expectAsCopied(f, dest);
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+
+    const r = await ordinaryOpening(dest);
+    expect(r.integrityWarnings.map((w) => w.kind)).toEqual(expect.arrayContaining(["recovery-warnings-set-aside", "trimmed-incomplete-audit-line"]));
+    expect((await r.getFieldwork(f.a.id)).consents[0]!.documentAssetId).toBeDefined();
+    expect((await auditOf(dest, f.b.folder)).filter((e) => e.action === "key.recovery-activated")).toHaveLength(1);
+    expect(await readdir(join(dest, "Projects"))).not.toContain(".creating-abc");
+    expect(await readdir(dest)).not.toContain("tags.json.tmp-0123456789abcdef");
+    expect(await readFile(join(dest, "audit-reasons.jsonl"), "utf8")).toBe("");
+    for (const file of [await lastLog(join(dest, "audit")), await lastLog(join(dest, f.a.folder, "changes")), join(dest, f.a.folder, "review", "pending.jsonl"), join(dest, f.a.folder, "jobs", "journal.jsonl"), join(dest, "changes", "2026-11.jsonl")]) {
+      expect(await readFile(file, "utf8")).not.toContain("cut o");
+    }
+  });
+
+  it("T4: a cut-off last line in a project's audit log: the move is finished, its own entry is recorded once, late, at the first ordinary opening", async () => {
+    const f = await fixture();
+    await append(await lastLog(join(f.lib.root, f.a.folder, "audit")), TORN);
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "audit-move";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    moveSeams.crashAfter = undefined;
+    await f.lib.close();
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    await ordinaryOpening(dest);
+    const log = await auditOf(dest, f.a.folder);
+    expect(log.filter((e) => e.action === "audit.trimmed-incomplete-line")).toHaveLength(1);
+    expect(log.filter((e) => e.action === "library.move")).toHaveLength(1);
+  });
+
+  it("T4: the same in a move that is not cut: its warning says why the entry could not be written, and never that the project refuses changes, which it does not", async () => {
+    const f = await fixture();
+    await append(await lastLog(join(f.lib.root, f.a.folder, "audit")), TORN);
+    const dest = join(tmp, "Dest");
+    const r = await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    expect(r.verified).toBe(true);
+    expect(r.warnings).toEqual([expect.stringContaining(`(Refusing to append to ${await lastLog(join(dest, f.a.folder, "audit"))}: its last line is incomplete (interrupted write) and the file was left unchanged.`)]);
+    expect(r.warnings.join()).not.toContain("refuses changes");
+    const repo = await ordinaryOpening(dest);
+    await repo.createSource(f.a.id, draft("Late paper"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+    const log = await auditOf(dest, f.a.folder);
+    for (const action of ["audit.trimmed-incomplete-line", "library.move"]) expect(log.filter((e) => e.action === action)).toHaveLength(1);
+  });
+
+  /** The move's own entry in A's log was cut off while it was written, and two finishings were cut after their audit step; the third finished. */
+  async function threeNotesOfOneStep(f: Fixture) {
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "close-source";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    moveSeams.crashAfter = undefined;
+    await f.lib.close();
+    await append(await lastLog(join(dest, f.a.folder, "audit")), TORN);
+    for (let i = 0; i < 2; i++) {
+      moveSeams.fail = { at: "journal", after: "audit-move" };
+      await expect(finishMoveAt(dest, mkDeps())).rejects.toThrow(/simulated/u);
+    }
+    moveSeams.fail = undefined;
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    expect(await readdir(join(dest, f.a.folder, "attention"))).toHaveLength(3);
+    return dest;
+  }
+  const lateSaid = (r: Repo) => r.integrityWarnings.filter((w) => w.kind === "audit-recorded-late").map((w) => w.detail);
+  const ONE_LATE = [expect.stringMatching(/^1 action\(s\) /u)];
+
+  it("T6: the move's own entry cut off while it was written, and the finishing cut twice: finished at the third opening; the entry stands once and is counted once", async () => {
+    const f = await fixture();
+    const dest = await threeNotesOfOneStep(f);
+    const r = await ordinaryOpening(dest);
+    expect((await auditOf(dest, f.a.folder)).filter((e) => e.action === "library.move")).toHaveLength(1);
+    expect(await readdir(join(dest, f.a.folder, "attention"))).toEqual([]);
+    expect(lateSaid(r)).toEqual(ONE_LATE);
+  });
+
+  it("T6: the first ordinary opening cut in the middle, the entry written and its notes still there: the next one adds no entry, removes the notes and counts one", async () => {
+    const f = await fixture();
+    const dest = await threeNotesOfOneStep(f);
+    attentionSeams.crashAt = "after-late-append";
+    await expect(ordinaryOpening(dest)).rejects.toBeInstanceOf(SimulatedCrash);
+    await open.at(-1)!.close();
+    expect(await readdir(join(dest, f.a.folder, "attention"))).toHaveLength(3);
+    const r = await ordinaryOpening(dest);
+    expect((await auditOf(dest, f.a.folder)).filter((e) => e.action === "library.move")).toHaveLength(1);
+    expect(await readdir(join(dest, f.a.folder, "attention"))).toEqual([]);
+    expect(lateSaid(r)).toEqual(ONE_LATE);
+  });
+
+  it("T7: a split stopped after its audit step, with a cut-off change line in a project that moves: finished, and tidied by the first ordinary opening", async () => {
+    const f = await fixture();
+    await append(await lastLog(join(f.lib.root, f.a.folder, "changes")), TORN);
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "audit-move";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    moveSeams.crashAfter = undefined;
+    await f.lib.close();
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    const log = async () => readFile(await lastLog(join(dest, f.a.folder, "changes")), "utf8");
+    expect(await log()).toContain("cut o");
+    await ordinaryOpening(dest);
+    expect(await log()).not.toContain("cut o");
+  });
+
+  it("T5: a move that is not cut leaves the tidying to the first ordinary opening as well", async () => {
+    const f = await fixture();
+    await removalNotRecorded(f);
+    const dest = join(tmp, "Dest");
+    expect((await executeMove(f.lib, dest, { deps: mkDeps(), env, sourceRepo: f.repo })).verified).toBe(true);
+    await expectAsCopied(f, dest);
+    await ordinaryOpening(dest);
+    expect(await removals(dest, f.a.folder)).toHaveLength(1);
   });
 });

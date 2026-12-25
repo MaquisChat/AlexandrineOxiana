@@ -11,8 +11,9 @@ import { dirname, join, relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acquireLock, deviceDeps, openLibrary, releaseLock, type Deps } from "@ao/library";
 import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT, MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, MOVE_STOPPED_BEFORE_SWITCH_REASON, moveNotFinishedSplitText, moveNotFinishedText, moveStoppedBeforeSwitchText } from "@ao/shared";
-import { backupSeams } from "../../../packages/library/src/export/backup.js";
+import { backupProject, backupSeams, pruneBackups } from "../../../packages/library/src/export/backup.js";
 import { moveSeams } from "../../../packages/library/src/move.js";
+import { seams } from "../../../packages/library/src/repo/seams.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
 import { createService, type LibraryService, type ServiceOptions } from "./server.js";
 
@@ -158,6 +159,7 @@ afterEach(async () => {
   moveSeams.beforeReaddir = undefined;
   moveSeams.afterReaddir = undefined;
   backupSeams.beforeCommit = undefined;
+  seams.failAuditAppendFor = undefined;
   await svc?.close();
   svc = undefined;
   await rm(tmp, { recursive: true, force: true });
@@ -1189,4 +1191,60 @@ describe("FR-977: a note waiting in a project when a move fails late", () => {
     expect((await reconnectAt(dest)).json.mode).toBe("read-write");
     await bothSaidOnce(pid, dest);
   });
+});
+
+describe("FR-1113: a library that still had something to tidy when its move failed late", () => {
+  const record = (root: string) => join(root, "Backups", "backups-moved-away.json");
+  const removals = async (root: string) => {
+    const dir = join(root, "Projects", "Study", "audit");
+    let n = 0;
+    for (const name of await readdir(dir)) for (const line of (await readFile(join(dir, name), "utf8")).split("\n")) if (line.includes('"backup.prune"')) n++;
+    return n;
+  };
+  const states = [
+    {
+      what: "a removal of old backups whose audit entry still waits",
+      recorded: 1,
+      make: async (_path: string, pid: string) => {
+        const repo = svc!.state.session!.repo;
+        for (let i = 0; i < 2; i++) await backupProject(repo, pid);
+        seams.failAuditAppendFor = pid;
+        await expect(pruneBackups(repo, pid, 1)).rejects.toMatchObject({ name: "PruneNotRecordedError" });
+        seams.failAuditAppendFor = undefined;
+      },
+    },
+    {
+      what: "a cut-off record of moved-away backups",
+      recorded: 0,
+      make: async (path: string) => {
+        await mkdir(dirname(record(path)), { recursive: true });
+        await writeFile(record(path), "{ torn");
+      },
+    },
+  ];
+  for (const { what, recorded, make } of states) {
+    for (const how of ["open", "reconnect"] as const) {
+      it(`${what}: ${how === "open" ? "opening the new place" : "Reconnect"} finishes the move, says only that, and the library takes changes; the next opening says nothing`, async () => {
+        await start();
+        const { path, pid, dest } = await libraryWithSources();
+        await svc!.state.idle();
+        await make(path, pid);
+        moveSeams.fail = { at: "mark-complete" };
+        expect(lastLine(await move(dest)).error.reason).toBe(MOVE_NOT_FINISHED_REASON);
+        const openNew = () => call({ method: "POST", url: "/libraries/open", body: { path: dest } });
+        const libraryId = (await call({ url: "/libraries" })).json.libraries[0].libraryId;
+        const r = how === "open" ? await openNew() : await call({ method: "POST", url: "/libraries/reconnect", body: { path: dest, libraryId } });
+        // Before FR-1113: read-only (move-incomplete) with the note "move-not-finished-files-differ", at every opening.
+        expect([r.status, r.json.mode]).toEqual([200, "read-write"]);
+        expect(kindsNow()).toEqual(["move-finished-at-opening"]);
+        await assertWholeAtNewPlace(path, pid, dest);
+        expect([await removals(dest), existsSync(record(dest))]).toEqual([recorded, false]);
+        expect((await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [await pdf("c.pdf", "Late paper")] } })).status).toBe(200);
+        await svc!.state.idle();
+        expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+        expect((await openNew()).json.mode).toBe("read-write");
+        expect([kindsNow(), await removals(dest)]).toEqual([[], recorded]);
+      });
+    }
+  }
 });

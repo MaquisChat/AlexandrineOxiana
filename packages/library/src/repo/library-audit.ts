@@ -153,7 +153,7 @@ export async function readLibraryAudit(root: string): Promise<{ events: AuditEve
  * At open: compares the log with its anchor, reports what is wrong library-wide and, when
  * writable, records it (and trims of the log's last line) in the log, then anchors it again.
  */
-export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined, writable: boolean, trimmed: IncompleteLine[], compareAnchors = true): Promise<void> {
+export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined, writable: boolean, trimmed: IncompleteLine[], compareAnchors = true, tidy = writable): Promise<void> {
   const { store: s, events, verify } = await AuditStore.load(dirOf(core.root), core.auditSegmentSize);
   core.libraryAudit = s;
   core.libraryAuditLast = [...events].reverse().find((e): e is AuditEvent => e !== null) ?? null;
@@ -164,7 +164,8 @@ export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined
   if (problem) core.integrityWarnings.push({ projectId: "*", kind: problem.kind, detail: `the library's audit log: ${problem.detail}` });
   if (!writable) return;
   // Only against a log whose chain verifies: otherwise its entries cannot say which reason is whose.
-  if (verify.ok) await trimOrphanReasons(core, events).catch(() => {});
+  // `tidy` false (FR-1113, the opening a move makes of its own new place): they stay for the next ordinary opening.
+  if (tidy && verify.ok) await trimOrphanReasons(core, events).catch(() => {});
   const at = core.clock().toISOString();
   const base = { at, actor: core.actor, device: core.device };
   try {

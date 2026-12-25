@@ -164,7 +164,7 @@ describe("Task 50: attention records", () => {
     await writeOutbox(join(tmp, "config"), lib.id, "no-such-project", orphan);
     await lib.close();
     lib = await openLibrary(join(tmp, "Lib"), deps());
-    const quiet = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveWaitingNotes: true });
+    const quiet = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveAsCopied: true });
     // Before FR-977 the option did not exist, and this opening settled all three.
     expect(await records()).toEqual([`${inFolder.id}.json`]);
     expect((await readOutbox(join(tmp, "config"), lib.id)).map((e) => e.record.id).sort()).toEqual([inOutbox.id, orphan.id].sort());
@@ -189,7 +189,7 @@ describe("Task 50: attention records", () => {
     await writeFile(seg, lines.join("\n"));
     await lib.close();
     lib = await openLibrary(join(tmp, "Lib"), deps());
-    const quiet = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveWaitingNotes: true });
+    const quiet = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveAsCopied: true });
     expect(quiet.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: pid, kind: "chain-broken" }));
     // Before FR-977 the option did not exist, and this opening moved the entry into the project's folder.
     expect((await readOutbox(join(tmp, "config"), lib.id)).map((e) => e.record.id)).toEqual([rec.id]);
@@ -266,7 +266,7 @@ describe("Task 50: attention records", () => {
     lib = await openLibrary(join(tmp, "Lib"), deps());
     // The option is not in RepoOptions, so only an object made elsewhere gets it past the compiler. openRepo passes on
     // a fixed list of options, and this one is not on it.
-    const asked = { actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveWaitingNotes: true };
+    const asked = { actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveAsCopied: true };
     const r = await openRepo(lib, ring, asked);
     expect(await records()).toEqual([]);
     expect((await events()).filter((e) => e.details?.attentionId === rec.id)).toHaveLength(1);
