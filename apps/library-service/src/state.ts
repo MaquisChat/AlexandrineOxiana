@@ -394,6 +394,8 @@ export interface FailedMove {
 }
 /** How long a running batch may take to reach a safe point when it is paused for shutdown or a move. */
 export const SUSPEND_TIMEOUT_MS = 60_000;
+/** How long the move dialog's plan waits for the change being written as it is taken (FR-947). */
+const PLAN_TURN_MS = 2_000;
 
 /** Lets registered background work stop between its items (R106). */
 export interface WorkControl {
@@ -3137,6 +3139,11 @@ export class ServiceState {
     } catch {
       return false;
     }
+  }
+
+  /** FR-947: what `look` finds in a turn of the library's write queue; undefined when none comes in time (or the library was closed). */
+  async lookInWriteTurn<T>(s: Session, look: () => Promise<T>): Promise<T | undefined> {
+    return withTimeout(this.writeQueueTurn(s)(look), PLAN_TURN_MS).catch(() => undefined);
   }
 
   integrityWarnings(

@@ -32,7 +32,7 @@ import { exportBibliography } from "./export/bibliography.js";
 import { writeRefmanExport } from "./export/refman-export.js";
 import { OldCopiesUnreadableError, addPendingOldCopy, markPendingComplete } from "./old-copies.js";
 import { listLibraries } from "./registry.js";
-import { projectWarnings, type Repo } from "./repo/index.js";
+import { projectWarnings, writeQueueTurn, type Repo } from "./repo/index.js";
 import { SimulatedCrash, openTestRepo, seams } from "./repo/testing.js";
 
 const FAST = 2 ** 10;
@@ -360,6 +360,99 @@ describe("planMove", () => {
     for (const n of await readdir(join(lib.root, ".tmp"))) await rm(join(lib.root, ".tmp", n), { recursive: true });
     await expect(planMove(lib, join(tmp, "Dest"), env)).resolves.toBeDefined();
     await expect(planMove(lib, join(tmp, "Dest"), env, { sourceRepo: repo })).rejects.toMatchObject({ code: "pending-writes" });
+  });
+
+  // FR-947: the dialog's plan is taken while the library is in use, so the marker it meets is often that of a change being
+  // written at that instant. The plan then looks again in a turn of the library's write queue, where none is being written.
+  describe("FR-947: a change is being written as the dialog's plan is taken", () => {
+    /** A change held once its write-ahead marker is written (its file is made), until `end`. */
+    function heldChange(repo: Repo, p: { id: string; folder: string }, name: string): { written: Promise<void>; end: () => void; done: Promise<unknown> } {
+      let wrote!: () => void;
+      const written = new Promise<void>((r) => (wrote = r));
+      let end!: () => void;
+      const gate = new Promise<void>((r) => (end = r));
+      const done = repo.mutate(p.id, { action: "store", store: { identifiable: false, hasLocation: false } }, async (tx) => {
+        await tx.writeFile(`${p.folder}/${name}`, "synthetic");
+        wrote();
+        await gate;
+      });
+      return { written, end, done };
+    }
+    const markers = async (lib: Library) => (await readdir(join(lib.root, ".tmp"))).filter((n) => /^txn-.*\.json$/u.test(n));
+
+    it("it waits for that change and looks again in its own turn of the write queue: the plan is given, also while the next change is being written by then", async () => {
+      const { lib, repo, a } = await fixture();
+      const one = heldChange(repo, a, "one.txt");
+      await one.written;
+      expect(await markers(lib)).toHaveLength(1);
+      let two: ReturnType<typeof heldChange> | undefined;
+      let turns = 0;
+      const plan = planMove(lib, join(tmp, "Dest"), env, {
+        sourceRepo: repo,
+        inWriteTurn: async (look) => {
+          turns++;
+          const turn = writeQueueTurn(repo)(look);
+          // An import's next change is queued behind it; the one being written ends.
+          two = heldChange(repo, a, "two.txt");
+          one.end();
+          const found = await turn;
+          await two.written;
+          return found;
+        },
+      }).finally(() => {
+        one.end();
+        two?.end();
+      });
+      await expect(plan).resolves.toMatchObject({ destination: { kind: "device" }, fileCount: expect.any(Number) });
+      expect(turns).toBe(1);
+      await Promise.all([one.done, two!.done]);
+    });
+
+    it("no turn comes in time: refused as before when the change is still being written, given when it has ended by then", async () => {
+      const { lib, repo, a } = await fixture();
+      const one = heldChange(repo, a, "one.txt");
+      await one.written;
+      await expect(planMove(lib, join(tmp, "Dest"), env, { sourceRepo: repo, inWriteTurn: async () => undefined })).rejects.toMatchObject({ name: "MoveNotAllowedError", code: "pending-writes" });
+      await expect(
+        planMove(lib, join(tmp, "Dest"), env, {
+          sourceRepo: repo,
+          inWriteTurn: async () => {
+            one.end();
+            await one.done;
+            return undefined;
+          },
+        }),
+      ).resolves.toMatchObject({ fileCount: expect.any(Number) });
+    });
+
+    it("the marker of an interrupted change that the open repo knows refuses at once, without the wait", async () => {
+      const { lib, repo, a } = await fixture();
+      const dir = join(lib.root, a.folder);
+      const month = (await readdir(join(dir, "changes")))[0]!;
+      await rm(join(dir, "changes", month));
+      await mkdir(join(dir, "changes", month));
+      seams.failUndo = "dir";
+      await expect(repo.createSource(a.id, draft("X"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() })).rejects.toThrow();
+      seams.failUndo = undefined;
+      expect(await markers(lib)).toHaveLength(1);
+      let asked = 0;
+      await expect(planMove(lib, join(tmp, "Dest"), env, { sourceRepo: repo, inWriteTurn: async (look) => (asked++, look()) })).rejects.toMatchObject({ code: "pending-writes" });
+      expect(asked).toBe(0);
+    });
+
+    it("a marker that no change is writing is still refused, in the order of R513 M2: before the destination is looked at", async () => {
+      const { lib, repo } = await fixture();
+      await writeFile(join(lib.root, ".tmp", "txn-01JX0000000000000000000000.json"), "{}");
+      const full = join(tmp, "Full");
+      await mkdir(full);
+      await writeFile(join(full, "notes.txt"), "someone else's file");
+      let asked = 0;
+      const inWriteTurn = async (look: () => Promise<number>) => (asked++, writeQueueTurn(repo)(look));
+      for (const dest of [full, lib.root, join(tmp, "Dest")]) {
+        await expect(planMove(lib, dest, env, { sourceRepo: repo, inWriteTurn })).rejects.toMatchObject({ code: "pending-writes" });
+      }
+      expect(asked).toBe(3);
+    });
   });
 
   it("refuses a destination inside the source, or a source inside the destination", async () => {
