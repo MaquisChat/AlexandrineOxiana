@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { newId, type Annotation, type Project, type SourceDraft, type SourceFile } from "@ao/core";
 import { buildCameraTiff } from "../../../../tests/fixtures/generate.mjs";
 import { setExifReaderForTests } from "../extract/exif.js";
+import { HALF_PLACE, placePhoto } from "../extract/place-testing.js";
 import { shutdownExtractors } from "../extract/index.js";
 import type { ScanItem } from "../import/bulk/scan.js";
 import { ProxyQueue } from "../import/proxies.js";
@@ -357,6 +358,37 @@ captureMethods: [manual_upload]
       expect(r.omittedFiles).toBe(markers.filter((m) => m !== "PLAIN").length);
       const finished = (await auditEvents(kit, p)).filter((e) => e.action === "export.project");
       expect(finished.map((e) => e.details?.omittedFiles)).toEqual([r.omittedFiles]);
+    });
+  });
+
+  describe("FR-1106: a photo whose place is there but cannot be read, with no viewing copy", () => {
+    async function halfPlaced(p: Project, latRef: "N" | "S"): Promise<SourceFile> {
+      const tif = join(kit.tmp, `half-${latRef}.tif`);
+      await writeFile(tif, placePhoto({ ...HALF_PLACE, latRef }));
+      // As stored before the repair: nothing marks it as a file with a place.
+      return addSource(kit, p, { title: "Harbour photo", files: [{ path: tif, role: "original", handling: "copy", mime: "image/tiff" }] });
+    }
+    const photosIn = async (path: string) => (await walk(path)).filter((n) => n.includes("/files/") && /\.tiff?$/iu.test(n));
+
+    for (const mode of ["coarsen", "strip"] as const)
+      for (const latRef of ["N", "S"] as const)
+        it(`${mode}, ${latRef}: the original is left out and counted with the files whose details could not be read`, async () => {
+          const p = await makeProject(kit, gov(mode), true, "Half");
+          await halfPlaced(p, latRef);
+          const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+          expect(await photosIn(r.path)).toEqual([]);
+          expect(r.omittedFiles).toBe(1);
+          expect(r.notes).toEqual(["1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations."]);
+        });
+
+    it("keep: the original is copied out as it is", async () => {
+      const p = await makeProject(kit, gov("keep"), true, "Half");
+      const sf = await halfPlaced(p, "N");
+      const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      const out = await photosIn(r.path);
+      expect(out).toHaveLength(1);
+      expect(sha(await readFile(join(r.path, out[0]!)))).toBe(sf.assets[0]!.sha256);
+      expect(r).toMatchObject({ omittedFiles: 0, notes: [] });
     });
   });
 

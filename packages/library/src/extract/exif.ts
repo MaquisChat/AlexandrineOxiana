@@ -72,6 +72,9 @@ const text = (v: unknown): string | undefined => (typeof v === "string" && clean
 /** Tags (as exiftool-vendored names them, without group) that name a place without coordinates (R85). */
 const PLACE_TAG = /^(?:City|Sub-?location|Province-?State|State|Country|Country-PrimaryLocationName|CountryCode|Location|LocationName|LocationCreated\w*|LocationShown\w*)$/u;
 
+/** The tags that name the file's own place in numbers: latitude, longitude, or both in one position (FR-1106). */
+const COORDINATE_TAGS = ["GPSLatitude", "GPSLongitude", "GPSPosition", "GPSCoordinates"] as const;
+
 /** Maps ExifTool tags to MediaMetadata (pure; exported for tests). */
 export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): MediaMetadata {
   const m: MediaMetadata = {};
@@ -112,7 +115,10 @@ export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): Media
 
   let lat = num(t.GPSLatitude);
   let lon = num(t.GPSLongitude);
-  if (lat !== undefined && lon !== undefined && !(lat === 0 && lon === 0)) {
+  const inRange = lat !== undefined && lon !== undefined && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+  // A place that is named but gives no two numbers in their ranges is unread, never "no place" (FR-1106).
+  if (!inRange && COORDINATE_TAGS.some((k) => t[k] !== undefined && t[k] !== null)) m.placeUnread = true;
+  if (inRange && lat !== undefined && lon !== undefined && !(lat === 0 && lon === 0)) {
     if (lat > 0 && /^S/iu.test(String(t.GPSLatitudeRef ?? ""))) lat = -lat;
     if (lon > 0 && /^W/iu.test(String(t.GPSLongitudeRef ?? ""))) lon = -lon;
     const alt = num(t.GPSAltitude);
@@ -137,6 +143,18 @@ export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): Media
   return m;
 }
 
+/**
+ * exiftool-vendored takes every GPS tag away when it finds the place out of range or 0/0, and leaves only a warning.
+ * ExifTool gives 0 for an unreadable value with a reference S or W, so a half-readable place there looks like 0/0 too:
+ * the tags as they are in the file decide (FR-1106). True: some coordinate is anything but 0, or they cannot be read.
+ */
+async function droppedPlaceUnread(path: string, tags: Record<string, unknown>): Promise<boolean> {
+  if (COORDINATE_TAGS.some((k) => tags[k] !== undefined) || !Array.isArray(tags.warnings)) return false;
+  if (!tags.warnings.some((w) => /GPSL(?:atitude|ongitude)/u.test(String(w)))) return false;
+  const raw = await readLocationTags(path);
+  return !raw || Object.entries(raw).some(([k, v]) => /:GPSL(?:atitude|ongitude)$/u.test(k) && num(v) !== 0);
+}
+
 type ExifReader = (path: string) => Promise<unknown>;
 let readerOverride: ExifReader | undefined;
 
@@ -157,7 +175,8 @@ export async function extractExif(path: string, opts: { embedded?: boolean } = {
     const tags = (await (readerOverride ?? read)(path)) as Partial<Tags> & Record<string, unknown>;
     const errors = tags.errors;
     if ((tags.Error != null && String(tags.Error).trim() !== "") || (Array.isArray(errors) && errors.length > 0)) return { media: { readFailed: true } };
-    return { media: mediaFromTags(tags) };
+    const media = mediaFromTags(tags);
+    return { media: (await droppedPlaceUnread(path, tags)) ? { ...media, placeUnread: true } : media };
   } catch {
     return { media: { readFailed: true } };
   }
