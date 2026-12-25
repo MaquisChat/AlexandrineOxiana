@@ -33,7 +33,7 @@ import { exportBibliography } from "./export/bibliography.js";
 import { writeRefmanExport } from "./export/refman-export.js";
 import { OldCopiesUnreadableError, addPendingOldCopy, logsMovedFrom, markPendingComplete } from "./old-copies.js";
 import { reconnect } from "./reconnect.js";
-import { listLibraries } from "./registry.js";
+import { forgetLibrary, listLibraries } from "./registry.js";
 import { newAttentionId, readOutbox, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import { unlessAsMoved } from "./repo/audit-store.js";
 import { projectWarnings, type Repo } from "./repo/index.js";
@@ -3908,6 +3908,75 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
     await rm(markOf(f.a.folder), { recursive: true });
     await writeFile(markOf(f.a.folder), mark);
     expect(await listed()).toBe("D");
+  });
+
+  it("the first split's mark that cannot be read while a third split writes counts again once it can be read", async () => {
+    const f = await fixture();
+    for (const n of ["C", "D", "E"]) await addProject(f.repo, n);
+    await take(f, "N1", ["A", "B"]);
+    await take(await openAgain(src()), "N2", ["C"]);
+    const rest = await openAgain(src());
+    const mark = await readFile(markOf(f.a.folder), "utf8");
+    moveSeams.crashAfter = "switching-journal";
+    await expect(take(rest, "N3", ["E"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await rest.lib.close();
+    await rm(markOf(f.a.folder));
+    await mkdir(markOf(f.a.folder));
+    expect((await completeMove(join(tmp, "N3"), mkDeps(), env)).verified).toBe(true);
+    await rm(markOf(f.a.folder), { recursive: true });
+    await writeFile(markOf(f.a.folder), mark);
+    expect(await listed()).toBe("D");
+  });
+
+  it("a folder of the first split renamed by hand between a second split that stopped half marked and its finishing: its project stays away", async () => {
+    const f = await one();
+    const rest = await openAgain(src());
+    await addProject(rest.repo, "C2");
+    moveSeams.fail = { at: "split-mark", afterFolders: 1 };
+    await expect(take(rest, "N2", ["C", "C2"])).rejects.toThrow();
+    moveSeams.fail = undefined;
+    await rest.lib.close();
+    await rename(join(src(), f.a.folder), join(src(), "Projects", "Old A"));
+    expect((await finishMoveAt(join(tmp, "N2"), mkDeps()))?.verified).toBe(true);
+    const after = await openAgain(src());
+    expect([after.lib.mode, names(after.repo)]).toEqual(["read-write", "D"]);
+  });
+
+  it("the old place's new id and the list of what went away reach library.json in one single write", async () => {
+    await one();
+    const rest = await openAgain(src());
+    const written: Array<{ libraryId: string; movedAway?: string[] }> = [];
+    const real = fsp.rename;
+    const spy = vi.spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+      if (String(to) === metaFile()) written.push(JSON.parse(await readFile(String(from), "utf8")) as (typeof written)[number]);
+      await real(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      await take(rest, "N2", ["C"]);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+    // Every version that was on the disk under the new id: a crash can leave any of them.
+    expect(written.filter((m) => m.libraryId !== rest.lib.id).map((m) => m.movedAway?.length)).toEqual([6]);
+  });
+
+  it("a split whose marking was written but not recorded is marked again: this computer knows the old place by its new id again", async () => {
+    const f = await fixture();
+    await addProject(f.repo, "C");
+    moveSeams.fail = { at: "journal", after: "mark-old" };
+    await expect(take(f, "N1", ["A", "B"])).rejects.toThrow();
+    moveSeams.fail = undefined;
+    await f.lib.close();
+    const id = (await metaNow()).libraryId;
+    expect(id).not.toBe(f.lib.id);
+    await forgetLibrary(id, mkDeps()); // as after a crash between the write of library.json and the registering
+    // Stopped right after the marking: the later step that opens the old place would register it too.
+    moveSeams.crashAfter = "mark-old";
+    await expect(finishMoveAt(join(tmp, "N1"), mkDeps())).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    expect((await listLibraries(mkDeps())).find((e) => e.libraryId === id)?.lastKnownPaths).toEqual([src()]);
+    expect((await finishMoveAt(join(tmp, "N1"), mkDeps()))?.verified).toBe(true);
   });
 
   it("the second split made by an older version of the app, which keeps the list it finds and adds nothing: the first split's projects stay away", async () => {

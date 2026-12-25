@@ -1559,8 +1559,10 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
 
 /**
  * FR-1138: the projects that are not of the old library any more once this split is done (LibraryJson.movedAway): the ones
- * this split moved, and the ones already moved away when it was planned. Their marks are read, never written: each still
- * belongs to its own move. A mark that cannot be read now is listed under the split before.
+ * this split moved, and the ones already moved away, by the folders as they are now (one may have been renamed by hand since
+ * the split was planned) and as they were then. Their marks are read, never written: each still belongs to its own move.
+ * For a mark that cannot be read now, the older list is kept as it is, and the folder is listed under the split before.
+ * Called while library.json still has the id of the library that is split.
  */
 async function movedAwayKeys(oldRoot: string, meta: LibraryJson, sw: SwitchPlan, libraryId: string): Promise<string[]> {
   const keys = new Set<string>();
@@ -1570,11 +1572,14 @@ async function movedAwayKeys(oldRoot: string, meta: LibraryJson, sw: SwitchPlan,
     if (id !== undefined) keys.add(movedAwayKey(from, { project: id }));
   };
   for (const f of sw.movedFolders) await add(f, libraryId);
-  for (const f of sw.projectsMovedAway ?? []) {
+  const away = new Set(sw.projectsMovedAway ?? []);
+  for (const n of await fsp.readdir(join(oldRoot, "Projects"))) if (await projectMovedAway(oldRoot, n)) away.add(`Projects/${n}`);
+  for (const f of away) {
     const id = await fsp
       .readFile(join(oldRoot, ...f.split("/"), MOVED_MARKER), "utf8")
       .then((t) => (JSON.parse(t) as { libraryId?: unknown }).libraryId)
       .catch(() => undefined);
+    if (typeof id !== "string" && Array.isArray(meta.movedAway)) for (const k of meta.movedAway) keys.add(k);
     const from = typeof id === "string" ? id : meta.splitFrom;
     if (from !== undefined) await add(f, from);
   }
