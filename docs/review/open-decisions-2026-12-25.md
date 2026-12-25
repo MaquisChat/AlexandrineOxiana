@@ -1,0 +1,1107 @@
+# Every decision that waits for the owner
+
+25 December 2026
+
+This is one list of everything that waits for your answer, from November until this morning. What you have answered already, and what became pointless because the app changed, is left out. The app is still being compared with the real tools and services it works with. The new questions from that are not ready yet; the end of part E names them.
+
+## Read this first: until a newer build
+
+Some things can lose or show research data today, and some do not work properly in any build yet. “Under repair” means that nobody waits for your answer.
+
+**Your data**
+
+- **A library in a cloud folder,** or in any folder that another computer fills too: use it on one computer at a time. Close it there, and wait until every file has arrived before you open it on another. Otherwise the app can take a missing file for an empty one, or write its older state over newer files. Highlights, people, consents and collections from the other computer can then be lost, and in an encrypted project sources can drop out of the list. Under repair. (FR-1005, FR-1065)
+- **“Destroy raw data” takes more than recordings.** In a project about people it takes every file you added or captured: signed consent forms, articles and books, and transcripts that came as PDF or Word files. Only files that stay outside the library are left alone. Keep a copy of what you must keep (B2, C3, C4).
+- **Names in file names.** Before you add a file, take people's names out of its name. The app makes the title and the folder's name from it, and a folder's name can be read without the passphrase (C5, C12).
+- **Articles and books** belong in a project of their own, without the tick “This project holds identifiable information about people” (C4).
+- **Instagram.** When you save a profile, the app's picture tool also writes the person's name, text and numbers into a file on your Mac outside the library. Encryption, a lock and “Destroy raw data” do not reach that file (C24). Later captures take these details from the file, not from Instagram. So a newer copy of a profile can hold old details, and “No longer available at its source” can stand beside a post that still exists. The app also keeps the place of a post and, if you were signed in, whether you had liked it, even where the project's rules hide places. In a project without encryption, anybody who has the folder can read both. And a reel that you save by its link, without your browser's sign-in, can bring comments along that you did not ask for (C6). Under repair. (FR-1007, FR-1033, FR-1034)
+- **“Use my browser session”.** While such a capture runs, the app's video tool can put a copy of your browser's sign-ins into the library's folder, in an encrypted project too. After the capture the copy is gone. After a crash it stays until you open the library again. So do not use this while the library lies in a cloud folder. Under repair. (FR-1074)
+- **“Every identifiable source records its legal basis”:** did you untick this box in a project so that you could add files? Then leave it unticked there for now. If you tick it again, the app refuses later changes to those files (C15).
+- **Saving with the browser extension.** Stay on the page until the little window says that it is saved. If the saving fails after the window has closed, nothing tells you (A2). Wait for it, too, before you move or close a library.
+
+**Does not work properly yet**
+
+- **Transcripts can end too early** and still look finished. If a recording has a damaged spot, or was joined from several parts, the text stops there, and a new try stops at the same place. This is probably what you saw in the first check of build 30. In a recording with two languages, whole passages can be missing. So check each transcript against its recording. Under repair. (FR-1051, FR-1052)
+- **YouTube and TikTok.** Saving a whole channel, a playlist or a TikTok profile brings in no post, although the app says “Finished.” And a single YouTube video that has automatic captions can very probably not be saved. You then read “The platform is limiting requests right now. Wait a while, then try again.”, but waiting does not help. Both are under repair. After that, please try one real video and one small real channel from start to end. (FR-1006, FR-1025)
+- **The sync with your Zotero account** can stop for good after its first run, for example because a picture or a Word file is attached to an item. It then blames the internet connection every time. Bringing in the Zotero file on this Mac is not affected. Under repair. (FR-1018)
+- **Articles and books added by “Find and acquire”.** Volume, issue and pages are missing, although the app says “Record complete”. The app can also take a review of a book for the book itself. Check the details before you cite them. Under repair. (FR-1038, FR-1047)
+- **Dates and titles.** A film from a phone can get the day on which it was copied, not the day of filming. On sites that change pages without loading them anew, a page saved with the browser extension can get the title, the author or the date of the page you opened first. Load the page anew before you save it. And a PDF that is open in the browser can come in as nothing but a picture of its first screen: download it and add the file. Under repair. (FR-1058)
+
+## If you have only a few minutes
+
+Answer these, in this order:
+
+1. signed consent forms: B2, point 1;
+2. the file with Instagram details on your Mac: C24, point 1;
+3. C1 to C6, and C10;
+4. “Part A as recommended”, if you agree.
+
+All the rest is a list to look things up in. As long as you do not answer, the app stays as it is there. The field of B1 is an exception: it is being built already.
+
+## How to answer
+
+- Write the number and the letter, for example “C11 b”. Where a question has several points, name the point too: “C3, 1 a, 2 b”.
+- (a) is always the recommended choice. So “as recommended” is a full answer, for one question or for a whole part.
+- “Later” is an answer too.
+- A sentence marked *Draft* is only a proposal. It appears on no screen before you have approved it. Change any word you like.
+
+**The work.** *Only a word:* nothing is built; your answer is enough. *Small:* a few lines of the app, with their tests. *Medium:* several places in the app. *Large:* a piece of its own; you see a short design first.
+
+**“The usual settings”** are those of a new project in which you left “This project holds identifiable information about people” ticked and changed none of its rules.
+
+## All questions at a glance
+
+| No. | What it is about | Recommended | The work |
+|---|---|---|---|
+| **A** | **Asked this week (9)** | | |
+| A1 | “The app's browser stopped unexpectedly”, although it had not | Use a late answer of the memory check | small |
+| A2 | The browser extension stops listening too early | It listens on, for ten minutes at most | small |
+| A3 | A library move that can never be finished | The app can finish it, and tells you once | small |
+| A4 | Ctrl+C during a Zotero sync started as a typed command | Stop at once | small |
+| A5 | A list of references while the library is taken away | Refuse to write it | small |
+| A6 | A reference file while its library is closed or moved | It may be stopped | small |
+| A7 | One library opened twice inside the app | The latest opening counts | medium |
+| A8 | Locking a project while one of its web pages is being prepared | End the preparation at once | small |
+| A9 | Two waiting times of one minute | Leave both | only a word |
+| **B** | **From the four papers of today (4)** | | |
+| B1 | The legal basis for files you add yourself | One field for everything | small |
+| B2 | “Destroy raw data”: consent forms, and the words of the new box | The forms are kept | small |
+| B3 | Unencrypted working copies when the rules leave out this computer | On the drive with the library, as today | small |
+| B4 | Names that people write inside comments | Names with an “@” are not searched | small to medium |
+| **C** | **Protects research data, or stops people from working (27)** | | |
+| C1 | Bringing a project back from a backup | Build a screen for it | medium |
+| C2 | Removing, destroying or leaving out one single source | Plan all three together | medium to large |
+| C3 | “Destroy raw data”: four points | (a) in each | medium |
+| C4 | An article or a book in a project about people | You can mark it as a published work | medium to large |
+| C5 | Participants: their names, and which recordings are theirs | A field for the name, and a place on the source's page | small and medium |
+| C6 | Comments that were saved although you did not ask for them | The app takes them out, once | medium |
+| C7 | A file that was changed without you | Name such files, and offer a full check | small to medium |
+| C8 | Messages that send you to a report that does not exist | Change their words | small |
+| C9 | A fieldwork session with a place or notes is refused | The legal basis of B1 counts there too | small to medium |
+| C10 | What a new recovery code does about old copies | Lock the app's own backups under the new code too | medium |
+| C11 | A library inside a cloud folder | Say it at every opening | small |
+| C12 | What stays readable in an encrypted project | Leave it, and complete the guide | small |
+| C13 | The shortest passphrase | 12 characters for new projects | small |
+| C14 | How long projects stay unlocked when the drive is gone | Ten minutes, as today | only a word |
+| C15 | Files you added while the rules did not ask for a legal basis | The app offers to add it | medium |
+| C16 | A project that cannot keep its own rules | Allow the one change that ends this | medium |
+| C17 | Profiles saved before 17 November, under the wrong participant | Look once, and tell you | medium |
+| C18 | What the app looks up on the internet | Two tick boxes | small, each |
+| C19 | Taking a destruction certificate out of the app | Yes, under the same rules as an export | medium |
+| C20 | A warning that never ends | A button for “The old copy is gone” | medium |
+| C21 | When a project was locked | Write it into the audit log | medium |
+| C22 | Approved profiles, and profiles of minors | The rules should know both | large |
+| C23 | Comments under picture posts: the switch | Three sentences | small |
+| C24 | Files that other tools left on your Mac | The app removes them | small |
+| C25 | When the app fails | Keep a file with the errors, and start again once | medium |
+| C26 | A blank window when you sign in to your university library | Wait for a set time, then say so | medium |
+| C27 | What does not come along from Zotero | A field for the base folder; name the rest | medium |
+| **D** | **What you meet often on the screens (13)** | | |
+| D1 | Every recording you add is marked “Needs review” | Only when something was guessed, and say what | small |
+| D2 | Readable names for the kinds of files | The names in the list there | small |
+| D3 | Two lines about work in the background that never appear | Show them | small |
+| D4 | “Include comments” in a project that cannot take them | Say it beside the box | small |
+| D5 | Saving videos and posts, and searching: eleven short points | (a) in each | small to medium |
+| D6 | A transcript that is ready just as you open its screen | Show it by itself | small |
+| D7 | Two switches in the project's rules that change nothing | Show them as facts | small |
+| D8 | “Copy citation” | Offer the full entry too | small |
+| D9 | Zotero: names instead of numbers | Show both | small |
+| D10 | The Fieldwork screen in a library you can only read | Buttons off, the reason said once | medium |
+| D11 | 35 small sentences | All as drafted | small, each |
+| D12 | Nine places where words the app already has appear or go away | All | small, one medium |
+| D13 | 15 things the app offers on no screen | First 1, 2 and 3 | differs |
+| **E** | **The rest (8)** | | |
+| E1 | Which large piece comes next | The private web page | large |
+| E2 | Reading scanned pages on the Mac | Later, unless you work with scans now | large |
+| E3 | Six short questions about the rest of the capture work | (a) in each | only a word |
+| E4 | A button for exporting a whole project | Yes, with a plain sentence | medium |
+| E5 | Zotero files that are not kept at Zotero | Leave it | nothing to build |
+| E6 | The web address the app gives for itself | The project's present address | small |
+| E7 | Drawing a box around part of a PDF page | Leave it until you miss it | nothing to build |
+| E8 | 32 things that stay as they are, unless you object | No answer needed | nothing to build |
+| **F** | **Not questions, but only you can do it** | | |
+
+---
+
+## Part A. Asked this week
+
+Nothing in this part is built before your answer. New words are needed only where it says so.
+
+### A1. “The app's browser stopped unexpectedly”, although it had not
+
+May the app use the answer of its own memory check when that answer comes late?
+
+*Today:* When you save a web page by its address, the app opens it in a small browser of its own. Once a second it checks how much memory that browser uses, and it ends the saving above 1.5 GB. If the app is busy for about a second just then, it throws the answer away and takes that for a crash. You read: “The app's browser stopped unexpectedly while opening the page, so nothing was saved. Try again; if it happens again, the page may be too heavy for it.” Nothing had stopped, and a second try usually works. It came in 3 of 80 test runs on a busy computer; in the app it should be rarer. No build you have contains this function yet.
+
+- **(a) Yes (recommended).** The saving then goes on. The limit and the check stay. No new words. Three rare cases differ from today. A page that really is above the limit ends with the message about memory that the app already has; today the check sometimes does not notice, and the page may be saved. A check that hangs ends the saving a little later. A check that never answers ends it within about three seconds; today it goes on without a check for up to 90 seconds.
+- **(b) Let one failed check pass, and end the saving after two in a row.** The browser could then use too much memory for about a second longer. Two busy moments in a row would still show the false message.
+- **(c) Leave it.**
+
+Small. Since 25 December. (FR-904)
+
+### A2. The browser extension stops listening too early
+
+Should the extension keep listening until the app has answered, also when its little window is closed?
+
+*Today:* The window closes by itself when you bring another tab to the front, and the browser stops the extension after 30 quiet seconds. If the app needs longer, for example with “Also download media with the downloader”, which is ticked by default, the page is saved, but the button goes on showing “…”. If you press again, the page can be saved a second time. And if the saving fails after the window has closed, nothing says so. As long as the window stays open, nothing is lost.
+
+- **(a) Yes, for ten minutes at most (recommended).** No new words. If you press again meanwhile, you read “This tab is already being captured.”
+- **(b) As (a), and the window also shows the result when you open it again.** Only this tells you about a saving that failed meanwhile. It needs new sentences, which you read first.
+- **(c) Leave it.**
+
+(a) small, (b) medium. Since 25 December. (FR-986)
+
+### A3. A library move that was cut short and can never be finished
+
+Should the app be able to finish such a move, and tell you once what it did?
+
+*Today:* Sometimes the app must write a change into the audit log a little later. If the library is moved at that moment and the move is cut short, the move can never be finished. You can read the library but not change it, at the old place and at the new one. No file is lost. Several rare things must come together for this.
+
+- **(a) Yes (recommended).** After such a move you read once: “Changes to {project} that could not be recorded at the time were recorded in the audit log of {project} now. They are marked as recorded late.” That sentence exists. The notice that a change is not recorded yet can stand a little longer.
+- **(b) Yes, but without the sentence.**
+- **(c) Leave it.**
+
+Small. Since 24 December. (FR-977)
+
+### A4. Ctrl+C during a Zotero sync that was started as a typed command
+
+Should the sync stop at once?
+
+*Today:* After Ctrl+C the command goes on waiting for Zotero, for up to about six and a half minutes. Until then the app can open the library only for reading. The screens are not affected.
+
+- **(a) Yes (recommended).** Nothing is lost and nothing comes in twice. The list of imports then shows the sync as “cancelled”, not “paused”, until the next sync finishes it, and offers “Undo import” instead of “Resume” and “Cancel import”. The one item it was fetching is fetched again. If it was still reading Zotero's list, a later sync reads the whole list once more.
+- **(b) Give Zotero five more seconds, then stop.**
+- **(c) Leave it.**
+
+Small. Since 24 December. (FR-978)
+
+### A5. A list of references that is being written while the library is taken away
+
+Should the app refuse to write a bibliography or a reference file once the library can no longer be changed from this computer?
+
+*Today:* If another computer takes the library over while such a file is being written, the app still finishes the file and writes it into the audit log. Two computers could then write into the same log. If the drive with the library is really gone, the app writes nothing already today, but its message does not say why. No screen can lead there. A typed export command could, rarely.
+
+- **(a) Refuse it, with the usual message that the library is open read-only (recommended).** You then read this message in both cases. If the file was already written, it counts as saved, and you read the sentence you approved: that the audit log shows only the start.
+- **(b) Refuse it, but let a file that is already written be finished as today.**
+- **(c) Leave it until these exports have a screen.**
+
+Small. Since 24 December. (FR-979)
+
+### A6. A reference file that is being written when its library is closed or moved
+
+May it be stopped, as a bibliography is?
+
+*Today:* A bibliography that is still being written is stopped when its library is closed or moved. A reference file (BibTeX or RIS) is not. No screen uses this yet.
+
+- **(a) Yes, the same rule for both (recommended).** It is stopped with “That library has been closed, so nothing was changed.” A move waits for it as long as the program that asked for it is still there. Two things to know: a file that is stopped because of a move is not written, even if the move then fails. And while the app is busy with other work, a file can be refused more than a minute earlier than today.
+- **(b) Stop it only at a move, not at a close.**
+- **(c) Leave it until this export has a screen.**
+
+Small. Since 24 December. (FR-983)
+
+### A7. One library opened twice inside the app
+
+If the app ever opened the same library twice at once, which opening should count?
+
+*Today:* Two entries of an audit log could then get the same number, and the log would count as damaged. Nothing in the app leads there; only tests did. In December you asked for a proposal before any repair. This is it.
+
+- **(a) The latest opening counts (recommended).** The earlier one stops working, as if its library had been closed. No new words. If you ever met this, you would read that the library “has been closed”. That is not quite true, because it is open a second time.
+- **(b) The second opening is refused.** This is much larger.
+- **(c) Change nothing in the app, and only mend the two tests.**
+
+Medium. Since 24 December. (FR-967)
+
+### A8. Locking a project while one of its web pages is being prepared
+
+Should “Lock project” also end the preparation of a page that has already begun?
+
+*Today:* The preparation runs to its end, and the app then throws the result away. This takes at most 10 seconds; it will be 20 with the longer time you approved. Nothing is saved, but the page stays in the computer's memory for those seconds. In December you decided that work already begun may finish. So this needs your word.
+
+- **(a) End it at once, also when you close the library or stop the saving yourself (recommended).** You read the same sentences as today, only sooner.
+- **(b) End it at once only at a lock.**
+- **(c) Leave it.**
+
+Small. Since 24 December. (FR-987)
+
+### A9. Two waiting times of one minute
+
+Are these two limits right for you?
+
+*Today:* Ten of the slowest web pages saved at the same moment can take about 100 seconds together. A move of the library waits one minute for such work and then says “Some changes are still being made. Try the move again in a moment.” When you quit the app, pages that still wait after one minute are not saved. The extension then says “The app could not confirm whether the page was saved. Check the library before trying again.” The longest saving measured so far took 43 seconds.
+
+- **(a) Leave both limits (recommended).**
+- **(b) Wait longer before a move only.** Small.
+- **(c) Wait longer when you quit too.** This runs into another limit of the app, one and a half minutes, and into its sentence about that.
+
+Only a word. Since 24 December. (FR-988)
+
+---
+
+## Part B. From the four papers written today
+
+Each of these goes back to something you decided on 8 December. You can answer all of it here. The papers are in the folder `docs/handoff/briefs/designs-r1166` and hold the details. Most of the work has begun, because it needs no answer.
+
+### B1. The legal basis for files you add yourself
+
+*Today:* In a new project with the usual settings the app refuses every file you add yourself, because no screen takes a legal basis for it. The field you decided on, “Default legal basis for files you add yourself”, is being built now, on the Governance screen and in the “New project” box. Three points are open.
+
+1. *What does the one field count for?* The usual settings also refuse everything you import from Zotero, from a reference file, from Calibre, or from a camera or phone folder. No screen has a field for these either. The text you type is written into every source it counts for, and cannot be changed there later.
+   - **(a) For all of these too (recommended).** If you typed a line for your own files into a project's rules by hand, that text then counts for these imports too, also for a Zotero sync that runs by itself.
+   - **(b) Only for files you drop, add by path, or import from a folder or a ZIP archive.** The others stay refused until somebody types a line into the rules by hand.
+   - **(c) A field for each kind.** Five fields instead of one, and at least four more labels for you to read.
+2. *Have you ever typed a legal basis for your own files into a project's rules by hand?* The line is called `manual-upload`. If you have, tell us in which project; it should be looked at before the new version opens it.
+3. *The new sentences.* **(a) As drafted (recommended). (b) With your changes.**
+   - Under the field, with 1 (a): “Recorded with each new source you add or import, also from Zotero, a reference file, Calibre, or a camera or phone folder.”
+   - In the “New project” box: “If you leave this empty, the project refuses files you add or import until you set it under Governance.”
+   - When you set or change it: “Setting the default legal basis for files you add yourself to “{text}” loosens the project's rules, so it needs a reason.”
+   - When a file is refused: “This project's rules need a legal basis for this. Set “Default legal basis for files you add yourself” on the project's Governance screen, under “Capture methods”.” A typed command says “Governance screen in the app”.
+
+Good to know: files that a watched folder refused will come in by themselves as soon as the project's rules allow them. C4 and C9 belong to this question too.
+
+Small. Since 8 December. (FR-845)
+
+### B2. “Destroy raw data”: consent forms, and the words of the new box
+
+*Today:* “Destroy raw data” takes signed consent forms with the recordings. The transcripts the app made stay. On 8 December you decided on a box, off by default, that destroys them too. Two points are open.
+
+1. *May signed consent forms be destroyed together with the raw data?* They are the proof that a person agreed. An ethics board may want them kept longer than the recordings.
+   - **(a) No, they are kept (recommended).** You can change this later. A destroyed form never comes back.
+   - **(b) Yes, as today.**
+2. *The new words.*
+   - The box: “Also destroy the texts made from these files: transcripts (corrected ones too), subtitles, and the text of scanned pages and saved web pages.”
+   - Above it, once it is ticked: “Each source's details, highlights and notes are kept, and so is the text of a post. Once a source has no PDF left, its highlights and notes can no longer be shown or deleted.”
+   - On the certificate, if texts were among the files: “Among these files are the texts made from the raw originals.” It explains why one interview can give “3 files destroyed”.
+   - **(a) All three (recommended).**
+   - **(b) Only the first.** The box needs no more.
+
+Destroying the files of one single source is question C2.
+
+Small. Since 8 December. (FR-839, FR-1000)
+
+### B3. Unencrypted working copies when the rules leave out this computer
+
+Where may such a copy lie then?
+
+*Today:* To transcribe a recording of an encrypted project, the app needs an unencrypted copy of it for a while. You decided that such copies lie in a private folder on this computer. But a project's rules can say that its data must not lie on this computer, for example because the library must stay on an external drive. A new project allows this computer. So the case is rare, and where it exists, somebody chose it.
+
+- **(a) On the drive, in the library's folder, as today (recommended).** The recording does not leave the drive. The price: after a crash, or if the drive is pulled out during the work, the copy stays on the drive until the library is opened again. The app would say: “While this job runs, the app keeps a temporary, unencrypted copy in the library's folder. It removes the copy when the job ends or you lock the project.”
+- **(b) In the private folder on this computer.** While such work runs, an unencrypted recording then lies on a computer that the rules leave out.
+- **(c) Nowhere.** For such a project the app then makes no transcripts and no viewing copies, recognises no text and downloads no links. It would say: “This project's rules do not allow its data on this computer. This job needs a temporary, unencrypted copy here, so the app does not do it.”
+
+If the library lies in a cloud or shared folder, (a) is not possible: you decided that no unencrypted copy ever lies there. The app then uses the private folder, unless you choose (c). Please answer this together with C11; both ask how far this rule reaches.
+
+*Five clearer sentences for a full disk.* Today the app says only that “the disk” is full, not which one. These go with your answer, unless you change them:
+
+- “There is not enough free space on this computer's disk for this job. Free some space and try again.”
+- beside a file that waits: “It waits until there is enough free space on this computer's disk.”
+- “Paused: there is not enough free space on this computer's disk for the recordings that are left. Free some space, then press Continue.”
+- “Paused: this computer's disk is nearly full. Free some space, then press Resume downloads.”
+- “The import stopped because there is not enough free space on this computer's disk. Free some space, then resume the import.”
+
+Small. New today. (FR-825)
+
+### B4. Names that people write inside comments
+
+May the search find them, and may the screen show them?
+
+*Today:* You decided that the names of people who write comments are never searchable, and that a project whose rules replace names shows “Commenter 1” instead. But people also write names inside a comment, for example “@maria look at this”. The search finds such a name, and the screen shows it, also in a project that replaces names.
+
+- **(a) Treat names that begin with “@” like the name beside a comment (recommended).** The search does not find them. A project that replaces names shows “@Commenter 3”, or “@…” for somebody who wrote no comment there. The saved file stays as it is. The price: you cannot search for whom people mention with “@”, not even for an organisation or a public person. A name without “@” cannot be recognised and stays.
+- **(b) Leave the comments as people wrote them.**
+
+This counts for videos you save from now on too. The button that makes comments saved earlier searchable comes after it. Its name (“Make saved comments searchable” or “Make earlier comments searchable”) and its sentences come to you once it is measured how much longer a project then takes to unlock. Did you never save an Instagram profile with “Include comments”? Then say so now, and that button can wait.
+
+Small to medium. New today.
+
+---
+
+## Part C. Protects research data, or stops people from working
+
+### C1. Bringing a project back from a backup
+
+Should the app get a screen for this?
+
+*Today:* The app backs up every project once a day, and “Back up now” does it at any time. But no screen and no typed command can bring a project back from a backup. Several of the app's own messages still send people there, for example: “To get the project back, restore it from a backup”. The backup of a project without encryption is a ZIP file, which you can open yourself. The backup of an encrypted project cannot be opened by hand.
+
+- **(a) Build it (recommended).** You choose a backup, and the app makes a new project from it. The old one stays as it is. Files that were destroyed in the meantime do not come back. Scheduled checks of the new project are paused, and the screen would say so. *Draft:* “The scheduled checks of the restored project are paused.” You see a short design with all its words first.
+- **(b) For now, only change those messages,** and the guide to the rules, which explains at length how a backup is brought back. They then promise nothing the app cannot do. The new words come to you first.
+- **(c) Leave it.**
+
+(a) medium, (b) small. Noted as a question for you on 12 November; it then dropped out. (FR-820)
+
+### C2. A participant withdraws: removing, destroying or leaving out one source
+
+Should the app be able to do these three things with one single source?
+
+*Today:* After a withdrawal the review queue says: “To remove the source, destroy its files or leave it out of an export, use the tools for those: they are not part of this decision.” No screen has any of these tools. “Destroy raw data” always takes every file that is due by the date in the project's rules. A source can be removed only while it waits in the review queue, by merging it with another or with “Skip”, which also deletes its transcripts; or you undo the whole import that brought it in. No export looks at a withdrawal. On 8 December you put “destroying one source with its texts” on the list for later in one answer, and left it out in another. So your word decides.
+
+- **(a) Plan all three together (recommended):** remove a source, destroy the files and texts of one source, and leave a source out of an export. Each is written into the audit log, and the first two ask you to confirm. You see a short design first.
+- **(b) For now, only correct that message.** *Draft:* “The app has no tool yet to remove one source, to destroy its files before the date in the project's rules, or to leave it out of an export.”
+- **(c) Leave it.**
+
+(a) medium to large, (b) small. Since 12 November, and again since 3 December. This question had dropped out.
+
+### C3. “Destroy raw data”: four points about what it takes and what it says
+
+You can answer them one by one, or “C3 as recommended”.
+
+1. *Choosing.* Today the list before a destruction names only titles and the number of files. It does not say what each file is, and you cannot leave one out. (a) Say what each file is, and let you leave files out (recommended). (b) Only say what each file is. (c) Leave it.
+2. *A file that is not on the disk,* because your cloud service has not brought it yet, or somebody moved it. Today the app marks it as destroyed all the same, and the certificate says that each file was overwritten. If the file comes back later, it lies there and can be read, and nothing says so. (a) Name such files, and do not call them overwritten. If one comes back, destroy it without asking again, but only if its content is exactly the one you had confirmed; leave anything else alone and name it (recommended). *Draft:* “These files were not on the disk, so nothing was overwritten: {files}.” (b) Only the sentence. (c) Leave it.
+3. *The dated copies of a saved social media profile:* name, description, links and number of followers, one copy from each check. Today the date in the project's rules does not reach them. (a) The date covers them too, because they are data about a person (recommended). (b) They are kept, and the window before the destruction says so.
+4. *Highlights and notes.* Once a source has no PDF left, the app still keeps its highlights and notes, and the search still finds them. But no screen can show or delete them. (a) List them on the page of the source, where you can also delete them (recommended). (b) Only say it before the destruction. One of B2's new sentences does that.
+
+Medium together; the words that are not drafted here come to you first. New today; found by reading. (FR-1000, FR-1001, FR-1009, FR-1010)
+
+### C4. An article or a book in a project about people
+
+Should the app treat published works differently from data about people?
+
+*Today:* In a project about people, every file you add or import counts as data about people, an article or a book too. No screen lets you say otherwise. With the usual settings this means:
+
+- The app takes the authors for participants. Each author gets a code such as “P-001”. These codes fill your list of participants, and the folder of the work carries the code, not the name.
+- “Copy citation” copies “[1 source withheld by project policy]” instead of a citation. If you untick “Export de-identified copies only” on the Governance screen, you get a citation, but with the code in place of the author. And the rule is then off for your data about people too.
+- The app wants a legal basis before it stores the work.
+- “Destroy raw data” destroys the work with the rest.
+
+In a project without the tick “This project holds identifiable information about people” you can cite articles and books as usual.
+
+- **(a) You can mark a source as a published work (recommended):** when you import it, and later on its own page. Its authors then keep their names and are not participants. It can be cited, it needs no legal basis, and it is not destroyed with the raw data. Until now the app never changes what was noted when a source came in. That stays so: a mark you set later is written beside it, with its date, and into the audit log. The app then follows the newer note. The new words come to you first.
+- **(b) For now, only say why nothing was copied.** *Draft:* “Nothing was copied. This source counts as data about people, and this project's rules allow only de-identified exports. To cite articles and books, keep them in a project that holds no identifiable information about people.”
+- **(c) Leave it.**
+
+(a) medium to large, (b) small. Noted as a question for you on 13 November; it then dropped out. What it means for authors and citations is new today; found by reading, nobody has tried it on a screen yet.
+
+### C5. Participants: their names, and which recordings are theirs
+
+You can answer both points, or “C5 as recommended”.
+
+1. *The name.* Should the Fieldwork screen have a field for a participant's name?
+
+   *Today:* “Add participant” makes only a code, and no screen takes the name. So the app does not know which name to replace by this code. If you add a recording whose file is named after the person, the name can stand in the title and in the name of its folder. A folder's name can be read without the passphrase, also in an encrypted project. Yet the screen says that names “are replaced by codes in citations, exports and file names”.
+
+   - **(a) Yes, a field that is encrypted together with the project (recommended).** From then on the app replaces the name in citations and reference files and, if the rules replace names, in the names of new folders. Folders that exist already keep their names. It needs a legal basis, like the sessions in C9.
+   - **(b) For now, only correct what that screen says.** *Draft:* “The app does not know the names of participants you add here, so it cannot replace them by their codes.”
+   - **(c) Leave it.**
+
+2. *The recordings.* Should you be able to say, on the page of a source, which participant or session it belongs to?
+
+   *Today:* When you withdraw a participant's consent, the app puts every source linked to this participant into the review queue. But it makes such a link in three cases only:
+
+   - files you bring in through “Camera or phone folder” and assign to a session or a participant there;
+   - signed consent forms;
+   - in a project whose rules replace names, as the usual settings do: the author of a source, or the account that posted it. Each of them becomes a participant with a code (C4).
+
+   A recording that you drop in or import from another folder is usually not linked. A captured post is linked to the account that posted it, not to the people in it. No screen lets you add a link later. After a withdrawal the app can then say “Consent withdrawn. 0 sources were flagged for review; nothing was deleted.”, although there are recordings of this person.
+
+   - **(a) Yes, on the source's page (recommended).**
+   - **(b) For now, only say it in the window “Withdraw consent”.** *Draft:* “A recording you dropped in or imported from a folder is usually not linked.”
+   - **(c) Leave it.**
+
+The first is small, the second medium; (b) is small in both. The new words of (a) come to you first. New today; found by reading, nobody has tried it on a screen yet.
+
+### C6. Comments that were saved although you did not ask for them
+
+What should happen to the ones your library may already hold?
+
+*Today:* You save an Instagram reel by its link, without your browser's sign-in. Instagram can then send some of its comments along. The app kept them, also when you had not ticked “Include comments” and the project had no legal basis for them: user names, account numbers and texts, inside the file with the reel's details and in the source's record. No screen shows them, and the search does not find them. A newer build will no longer keep them; that repair needs no answer from you. The question is only about what was saved before.
+
+- **(a) The app looks for them once and takes them out (recommended),** and tells you in how many sources it found some. The same look can take out the place of a post, where a project's rules hide places, and whether you had liked it. Until now the app never changes a file it has stored. This would be an exception, for these things only. The audit log keeps that it was done and when, but not what was taken out. Backups made before still hold them until newer backups have taken their place. The words come to you first.
+- **(b) The app only tells you which sources hold some,** and you decide.
+- **(c) Leave them.**
+
+Medium. New today. A trial with made-up comments showed it. How often Instagram really sends them this way is not known. (FR-1007, FR-1034)
+
+### C7. A file that was changed without you
+
+Should the app tell you when a file in your library is no longer what it was?
+
+*Today:* “Missing files” looks whether every file is there and has its right size. It reads the content of only one file in twenty, and always the same ones. If it finds a file that was changed outside the app or is damaged, the screen does not say so. It can even say “No files are missing.” It is silent, too, when it could not read a source's record at all. And you cannot ask it to check the content of every file.
+
+- **(a) Name these files, and offer a full check (recommended).** The other words come to you first. *Drafts:*
+  - “{n} files are no longer as they were when the app took them in: they were changed outside the app, or they are damaged.”
+  - “{n} files could not be read.”
+  - “{n} files could not be checked, because their project is locked or they are kept online only.”
+  - The button: “Check the content of every file”
+- **(b) Only name what today's check finds.**
+- **(c) Leave it.**
+
+Small to medium. New today; found by reading. (FR-1017)
+
+### C8. Messages that send you to a report that does not exist
+
+May their words be changed?
+
+*Today:* Seven messages end with “check the verification report” or “Open the verification report for details.” The app has no such report. It is planned for a later phase. Two of them also say that your sources or documents are unchanged, which the app has not checked. You could meet these messages when an audit log was changed outside the app, when a recording's file is damaged, or when folders cannot be read while the search index is made again.
+
+- **(a) Change the words (recommended).** *Drafts:*
+  1. “The audit log of {project} does not hold together: an entry was changed or removed outside the app. The app has changed nothing; check the log on the audit screen.”
+  2. “The audit log of {project} does not match the record this computer keeps of it. It may have been changed outside the app; check the log on the audit screen.”
+  3. “The sealed list of protocol document names in {project} could not be read. The app has changed nothing. Until the list can be read, protocol documents can be neither shown nor added.”
+  4. “A new recovery code for {project} is waiting to be put in place, but {project}'s audit log does not verify, so the app cannot tell whether it was really issued. Nothing was changed: the current recovery code and the passphrase still work. Check the log on the audit screen.”
+  5. “Something in {project} needs attention, and this version of the app cannot say what. Please tell the developer.”
+  6. “{n} folders could not be read and were left out. Check that they can be read, then press “Rebuild library from folder” again.”
+  7. “The recording stopped: its file is no longer as the app stored it — it was changed outside the app, or it is damaged — so it cannot be played from here.”
+- **(b) Build the report now.** Large.
+- **(c) Leave it.**
+
+(a) small. New today; found by reading.
+
+### C9. A fieldwork session with a place or notes is refused
+
+May the default legal basis of B1 also count for fieldwork sessions, and for the names of participants in C5?
+
+*Today:* In a new project with the usual settings you can add a session that has only a date. If you type a place or notes, the app refuses with “This project's rules do not allow that.” It wants a legal basis, because a place or notes can identify people. But the form has no field for one, and the message does not say so.
+
+- **(a) Yes, one default for all of it (recommended).** You set it in one place. Its label speaks only of files, so one more sentence would stand under it. *Draft:* “It also counts for fieldwork sessions and for the names of participants.” The app would also write the legal basis beside each session and each name. Today it writes it down nowhere.
+- **(b) A field of its own beside the session and beside the name.** New words.
+- **(c) Leave it.**
+
+Small to medium. New today; found by reading, nobody has tried it on a screen yet. (FR-1003)
+
+### C10. What a new recovery code does about old copies
+
+When you make a new recovery code, should the old code open less than today?
+
+*Today:* The old code no longer unlocks the project in the app. But whoever has the old code and a copy of the library's folder can still read the project, also what you add later. The app's own backups are such copies. The screen says so. There is also no way to change a passphrase.
+
+- **(a) Lock the app's own backups under the new code too (recommended).** The old code then opens nothing in your library's folder. The older backups need the new code or the passphrase. A copy that somebody took away earlier still opens with the old code. With it they could also read what you add later, if they can reach your library's folder.
+- **(b) Give the project a new inner key and write every encrypted file again.** This is the only complete answer. It is slow for a large project, so it would be a piece of its own, later.
+- **(c) Leave it.** The screen says it plainly.
+
+(a) medium, (b) large. If you also want to be able to change a passphrase, please say so; it belongs to the same work. Since 1 December. (FR-788, decision 32)
+
+### C11. A library inside a cloud folder
+
+Should the app say so every time you open a library that lies in iCloud Drive, Dropbox or a similar folder?
+
+*Today:* It says so only when you choose a folder for a library. After that it takes in files without a word, although by default a project's rules do not allow its data in such a place. Only the backups are refused.
+
+- **(a) Say it at every opening, and refuse nothing new (recommended).** *Draft:* “This library is in a cloud-synced folder: what is kept in it is copied to the cloud service. By default, a project's rules do not allow its data in such a place, and its backups there are refused.”
+- **(b) Also refuse new files there until the project's rules allow the place.**
+- **(c) Leave it.**
+
+(a) small, (b) medium. Since 1 December. It goes together with B3. (FR-790, decision 33)
+
+### C12. What stays readable in an encrypted project
+
+Should more of it be hidden than today?
+
+*Today:* The files and their details are encrypted. But somebody who has the library's folder can read, without the passphrase, among other things:
+
+- the project's name, the names of its collections and tags, and the names you gave to watched folders;
+- what a consent covers;
+- all the project's rules: the legal bases you typed, the number and the dates of your protocol, the platforms, groups of people and languages in it, and each exception with its reason and who approved it;
+- the audit log: who did what, when, and on which computer, and some reasons from older versions of the app;
+- the names of folders and files, which hold the year, the first author and a short title. If the rules replace names, as the usual settings do, a code stands in place of the author.
+
+Two more things lie outside the encryption for now: the file with Instagram details (C24), and working copies that a lock can leave in three places until the library is opened the next time. Both are under repair.
+
+Beside the fields for collections, tags, consents and exceptions a note says so, and the guide names most of the rest. Nothing says it about the names of folders and files.
+
+- **(a) Leave it, and add the missing sentence to the guide (recommended until you have used an encrypted project for real).** *Draft:* “The names of a source's folder and files can be read without the passphrase too. They hold the year, the first author (or a code, if the project's rules replace names) and a short title.”
+- **(b) Encrypt the names, the consent texts and the reasons as well.** A locked project can then show less.
+- **(c) Also give the folders neutral names.** You can then no longer tell your own folders apart in the Finder.
+
+(a) small, (b) and (c) large. Since 15 November. (FR-053, FR-238, FR-752; decisions 2 and 3)
+
+### C13. The shortest passphrase
+
+Should the app ask for at least 12 characters?
+
+*Today:* It accepts any passphrase, even a single letter.
+
+- **(a) At least 12 characters for new projects (recommended).** *Draft:* “Use at least 12 characters.” Projects you already have keep their passphrase.
+- **(b) Only a hint, no refusal.**
+- **(c) Leave it.**
+
+Small. Since 15 November. (FR-197, decision 4)
+
+### C14. The library's drive is gone: how long do projects stay unlocked?
+
+Is ten minutes right?
+
+*Today:* If the drive with your library goes away, projects you had unlocked stay unlocked for ten minutes. A loose cable then costs you nothing. After that they are locked, and text you had not saved in them is lost. The screen says so while it happens.
+
+- **(a) Yes, ten minutes (recommended).**
+- **(b) Another number of minutes.** Small.
+- **(c) Lock at once, or never.** Two messages then need new words.
+
+Only a word. Since 1 December. (FR-795, decision 35)
+
+### C15. Files you added while the rules did not ask for a legal basis
+
+What should the app do with them when the rules ask for one again?
+
+*Today:* The test pages of builds 25 to 29 told you to untick “Every identifiable source records its legal basis” in a new project, because no file could be added otherwise. The files you added in such a project have no legal basis. If you tick the box again, the app refuses every later change to them: a correction, a note, a tag. The message does not say what to do, and no screen can add what is missing. Once you untick the box again, with a reason, the files can be changed again.
+
+- **(a) When you tick the box, the app offers to add the project's legal basis to these files (recommended).** You first see how many there are, and which text they would get. As in C4, the text is written beside what was noted when the file came in, with its date, and into the audit log. The new words come to you first.
+- **(b) The app only says it before you tick the box.** *Draft:* “{n} sources have no legal basis. While this box is ticked, they cannot be changed.”
+- **(c) Leave it.** The box then has to stay unticked in such a project.
+
+(a) medium, (b) small. New today. (FR-1002)
+
+### C16. A project that cannot keep its own rules
+
+Should the app allow the one change of the rules that ends this?
+
+*Today:* If a project is not encrypted but its rules ask for encryption, the app refuses captures, imports and backups there, and even a change of these rules. The Governance screen says so and sends you to a new project. This happens when somebody emptied or changed the rules file by hand.
+
+- **(a) Yes, with a reason and an entry in the audit log (recommended).** The rule that asks for encryption is then taken out. The project stays without encryption, because a project cannot be encrypted later. The Governance screen says today that such a change is refused; you read its new sentence first.
+- **(b) Leave it.** You make a new project.
+
+Medium. Since 1 December. (FR-791, decision 34)
+
+### C17. Profiles saved before 17 November, filed under the wrong participant
+
+Should the app look for them once?
+
+*Today:* A social media profile saved before 17 November can stand under another participant's code than its own posts. Nothing corrects this and nothing says so. Your own library may hold some.
+
+- **(a) Look once, and tell you which ones (recommended).** The new words come to you first.
+- **(b) Also move them to the right participant,** with an entry in the audit log.
+- **(c) Leave it.**
+
+Medium. Since 17 November. (FR-702)
+
+### C18. What the app looks up on the internet
+
+May the app look up the titles of published works when you import them?
+
+*Today:* The app asks services such as Crossref by number only (DOI, ISBN, arXiv). It does this without a click, for every file that comes in. It searches by title only in a project that holds no information about people, and never for recordings, videos and pictures. So a paper without such a number is often not recognised. A line in the project's rules can switch the numbers off, but no screen has a tick box for either kind of look-up. A later note says that you decided this already. Your answer is written down nowhere, so please confirm it here.
+
+- **(a) Two tick boxes (recommended).** One at each import, off until you tick it. *Draft:* “These are published works: look their titles up online”. One on the Governance screen for the numbers. *Draft:* “Look up the DOI, ISBN or arXiv number of new files online”. If you choose (a) in C4, the first box can set that mark too.
+- **(b) Leave both as they are.**
+- **(c) One setting for the whole project instead of a tick box at each import.**
+
+Small, each of the two. Since 17 November; the numbers since 8 December. (FR-643, decision 22)
+
+### C19. Taking a destruction certificate out of the app
+
+Should there be a button that saves a copy of a certificate, for example for an ethics board?
+
+*Today:* You can read a certificate and copy its text. You cannot take the file itself out.
+
+- **(a) Yes, under the same rules as an export (recommended).** *Draft:* “Save a copy…”. A certificate names the destroyed files, and such names can hold titles and people's names. So the button refuses where the rules allow only de-identified exports. With the usual settings they do. There you would first untick “Export de-identified copies only”, with a reason. The board then holds your statement. The full proof needs the audit log, which stays with you.
+- **(b) Leave it.** The copied text may be enough for your board.
+
+Medium. Since 1 December. (FR-778)
+
+### C20. A warning that never ends
+
+May you tell the app that an old copy of the library is gone?
+
+*Today:* After a destruction the app can warn that an old copy of the library “may still hold data that was destroyed here”, and ask you to open the library on the computer that moved it. If that computer no longer exists and the copy was deleted long ago, the warning stays for ever.
+
+- **(a) Yes, with a button (recommended).** *Draft:* “The old copy is gone”. The certificate and the audit log then record it as your statement, not as something the app has checked.
+- **(b) Leave it.**
+
+Medium. Since 17 November. (FR-681)
+
+### C21. When was a project locked?
+
+Should the audit log record this?
+
+*Today:* The log says when an encrypted project was unlocked, but never when it was locked. So it cannot show how long a project was open.
+
+- **(a) Yes (recommended).** *Draft* for the line in the log: “The project was locked”. When you quit, the app does not wait for this line.
+- **(b) Leave it.**
+
+Medium. Since 17 November. (FR-705)
+
+### C22. Approved profiles, and profiles of minors
+
+Should a project's rules know which social media profiles your protocol approves, and which profiles may belong to minors?
+
+*Today:* The specification asks for both. The rules know neither. So nothing asks about it before a capture or a scheduled check.
+
+- **(a) Yes, both (recommended).** You see a design first.
+- **(b) Only the list of approved profiles.**
+- **(c) Leave it out.** You watch over it yourself.
+
+Large. Since 3 December. (FR-816)
+
+### C23. Comments under picture posts: three points about the switch
+
+The switch in the project's rules is built but in no build yet. Collecting such comments from Instagram stays off.
+
+1. *Older versions of the app.* Once the switch is on, an older version can still open the project but cannot change it. (a) Accept this and say it beside the switch (recommended). *Draft:* “Once this is on, older versions of the app can open this project but cannot change it.” (b) Accept it without a sentence.
+2. *The permission is lost,* because the app keeps the proof of it only on the computer where you gave it. If you open the library on another computer, or the rules were changed outside the app, the box is off and grey, and nothing says why. (a) Say why, and let you give the permission again (recommended). *Draft:* “The app could not confirm the permission given earlier, for example because the library was opened on another computer. Give it again with a new reason.” (b) Leave it so. The only way on is then to take the line out of the text of the rules.
+3. *Other changes of the rules are not saved yet.* The switch then cannot be turned on. (a) Say so (recommended). *Draft:* “Save your other changes first. Then you can turn this on.” (b) Say nothing.
+
+Small. Since 15 December.
+
+### C24. Files that other tools left on your Mac
+
+You can answer both points, or “C24 as recommended”.
+
+1. *Details of people on Instagram.* The app's picture tool keeps the user name, name, text, links and numbers of every profile it has captured in a plain file in your own user folder, outside every library. Encryption, a lock and a destruction do not reach it. A newer build will no longer write there. The question is what happens to what is there already.
+   - **(a) The app takes the Instagram entries out once (recommended).** It leaves everything else in that file alone, because you may use the same tool yourself.
+   - **(b) You are told where the file is,** and remove it yourself.
+   - **(c) Leave it.**
+
+   With each answer, copies of a profile that you saved a second time or later can hold old details. Nothing can tell which. If you study how profiles change, save them again with the newer build.
+2. *Three small files of a Microsoft library.* Builds up to 28 used it, and it sent one small report when a recording was transcribed. Nothing of your material was in it. This is switched off since build 29. But the three files are still there, and one holds a number for your computer. (a) The app removes them once (recommended), after a Mac build has shown where they are. (b) You are told where they are, and remove them yourself. (c) Leave them.
+
+Small. The first is new today, the second since 9 December. (FR-1033, FR-872)
+
+### C25. When the app fails: a file with its errors, and starting again
+
+Should the app write down its own errors, and should its background part start again by itself?
+
+*Today:* The Mac app keeps no file of its errors, so the cause of a failure is lost. If the background part stops because of an unforeseen error, the app says so and closes.
+
+- **(a) Both (recommended).** The file is small and limited in size. It holds errors only, with no titles, names or folder names, and the app says where it is. After a stop the background part is started once more. The new words come to you first.
+- **(b) Only the file.**
+- **(c) Neither.**
+
+Medium. Since 17 November. (FR-686, FR-711; decisions 26 and 27)
+
+### C26. A blank window when you sign in to your university library
+
+What should the app say when the library's page does not load?
+
+*Today:* On a Mac the window behind “Get through my library” stays blank if there is no network, the address is wrong or the site is down. Nothing says why.
+
+- **(a) Wait for a set time, then say so (recommended).** *Draft:* “Nothing has loaded. Check the address in Settings, or try again.” The same work gives a time limit to the clearing of old sign-in data. Without one, the app could hang when it starts or closes.
+- **(b) Leave it.**
+
+Medium; it needs a trial on a Mac. Since 18 November. (FR-714, FR-715)
+
+### C27. What does not come along from Zotero
+
+You can answer both points, or “C27 as recommended”.
+
+1. *Linked files under a “base folder”.* Zotero can keep files that way. The app does not bring them in. The report counts them as “linked files relative to Zotero's base folder (not given)”, but there is no place to give it.
+   - **(a) Add a field for the folder (recommended).** The new words come to you first.
+   - **(b) Only change the words of the report.**
+   - **(c) Leave it.** If you do not use a base folder, this does not touch you.
+2. *Four more things stay out, and nothing says so:* the tags on highlights, which many people use as codes; the items of group libraries, when the app reads the Zotero file on this Mac; the second half of a highlight that runs over two pages, and the place of a highlight on a kept web page; and highlights made by other programs.
+   - **(a) The report names them now, in the line that already says “Not imported from Zotero: …” (recommended).** The tags on highlights come in later, as a piece of its own. You read all words first.
+   - **(b) Bring in all four.** Large.
+   - **(c) Leave it.**
+
+(a) medium in the first point, small in the second. The first since November, the second new today. (FR-132, FR-1023)
+
+---
+
+## Part D. What you meet often on the screens
+
+### D1. Every recording you add is marked “Needs review”
+
+Should a recording be marked only when the app had to guess something, and should the app then say what?
+
+*Today:* Every recording you add gets the mark, with “Some details could not be confirmed, so the source is in the review queue.” Usually nothing is wrong with it, and the sentence does not say what to look at.
+
+- **(a) Yes (recommended).** Where a project's rules do not replace names, the mark goes. With the usual settings every recording still waits for your look: the app takes the title from the file's name, and that can hold a person's name. But then the app says so. *Draft:* “Its title comes from the file's name. Check that it holds no person's name.”
+- **(b) Leave it.**
+
+Small. Since 7 December. (FR-847)
+
+### D2. Readable names for the kinds of files
+
+Are these names right for the list “Files” of a source?
+
+*Today:* The list shows the app's inner words, for example “page-text” or “ocr-text”. A destroyed recording reads “audio · destroyed on …”. The example you approved read “Recording · destroyed on Dec 7, 2026”.
+
+- **(a) Use these names (recommended).** *Draft:* PDF, EPUB book, E-book, Picture, Video, Recording, Text, Saved page, Page screenshot, Thumbnail, Viewing copy, Transcript, Subtitles, Comments, Text of the page, Recognised text, Details from the platform; and File for anything else.
+- **(b) Other names,** in your words.
+- **(c) Leave it.**
+
+Small. Since 3 December. (FR-827)
+
+### D3. Two lines about work in the background that never appear
+
+Should the Library screen also show “Recognising text” and “Making viewing copies” while that work runs?
+
+*Today:* The two lines exist, but the app never shows them. So you cannot see that this work is still going on.
+
+- **(a) Show them (recommended).** No new words.
+- **(b) Leave it.**
+
+Small. Since 4 December. (FR-844)
+
+### D4. “Include comments” in a project that cannot take them
+
+Should the app say so beside the box, before you start?
+
+*Today:* If a project is not encrypted and its rules replace names, comments cannot be saved in it. You can still tick “Include comments” and start. The refusal comes only then.
+
+- **(a) Say it beside the box (recommended).** *Draft:* “This project is not encrypted, and its rules replace names, so comments cannot be saved in it. To save them, change “Pseudonymise file and folder names” on the Governance screen, or use a project that is encrypted.”
+- **(b) Leave it.**
+
+Small. Since 8 December. (FR-860)
+
+### D5. Saving videos and posts, and searching: eleven short points
+
+In each, (a) is recommended, so “D5 as recommended” answers all. Where no (b) stands, (b) is: leave it.
+
+1. *A live stream.* Today the app waits until the stream ends. If viewers could chat, it then has only the last seconds. All other YouTube videos wait as long, and there is no “Stop”. (a) Refuse it, and say so. *Draft:* “This stream is still running. Capture it after it has ended.”
+2. *A video for paying members, or one that is not out yet.* Today the app advises you to update the capture tools, which does not help. (a) Show what the platform itself says; the screen has a line for that.
+3. *The comments of a whole YouTube channel* have no limit. A video with 10,000 comments takes more than an hour, one with 100,000 half a day or more. The video is saved only after them, and if YouTube refuses in between, nothing of it is saved. (a) First the video, then at most the newest 10,000 comments. The app could show and search hardly more in any case. *Draft:* “Only the newest 10,000 comments were saved.”
+4. *The date of a YouTube comment.* YouTube only gives words such as “2 years ago”. The app makes an exact day and minute out of them, which are invented. (a) Show YouTube's words, with the day on which the comment was saved.
+5. *A smaller video or picture than you asked for.* Nothing says so. (a) Say it. *Draft:* “The platform gave only a smaller version: {size}.”
+6. *Your browser's sign-in could not be read,* or your Mac asks you whether the app may read it. Nothing says so, and the app goes on without the sign-in. (a) Say it. *Drafts:* “Your browser's sign-in could not be read, so this was saved without it.” and “Your Mac may be asking whether the app may read your browser's sign-in. Look for its question.”
+7. *A private profile.* The app says “This post is private.”, although you asked for a whole profile. (a) *Draft:* “This profile is private. It can only be saved through a signed-in session that is allowed to see it.”
+8. *Tagged people and co-authors* are stored with a post. (a) Keep them, because the specification asks for the mentions in a post. (b) Do not store them.
+9. *“Update capture tools”* updates only the video tool. The picture tool changes only with a new build of the app and is four releases behind. (a) The button updates both. A version that nobody has tried with the app can then come in, as with the video tool today. (b) Only say it beside the button.
+10. *A TikTok post* always gets the legal status “unknown”, because TikTok says nothing about it. (a) Leave it so. (b) Count it as public when it was saved without a sign-in.
+11. *The search services.* When OpenAlex's free allowance is used up, the app says “until tomorrow”, but each account now has its own hour. For Elicit it says “Elicit did not accept the key” when only your plan has no access, and nothing when your month is used up. (a) Say what is true: *Draft* “OpenAlex's free daily allowance is used up; searching Crossref only until {time}.”; for your plan the words “Needs your Elicit API key (Pro plan or higher)”, which the app has; *Draft* “Your Elicit allowance for this month is used up.”
+
+Small, each; 3 and 9 medium. New today; found by trying the real tools with made-up answers. (FR-1037, FR-1039)
+
+### D6. A transcript that is ready just as you open its screen
+
+Should the screen then show the new version by itself?
+
+*Today:* It can go on showing the older transcript until you leave the screen and open it again. (The transcript that ended at about 48 seconds in build 30 probably has another cause; see “Read this first”.)
+
+- **(a) Yes (recommended).** Text you are correcting stays, and so does a version you have chosen yourself. No new words.
+- **(b) Leave it.**
+
+Small. Since 10 December. (FR-900)
+
+### D7. Two switches in the project's rules that change nothing
+
+Should they be shown as facts instead of switches?
+
+*Today:* “Every source records its consent status” and “Keep an append-only, hash-chained audit log” look like switches. The app does both always. If you untick the second, it looks as if the log stops. It never stops.
+
+- **(a) Show both as facts (recommended).** *Draft:* “always on”.
+- **(b) As (a), and the app also refuses a source about people while its consent status is “unknown”.** This cannot come yet. Today the app itself writes “unknown” for almost every file, and no screen can change that, so it would refuse almost everything. It has to wait for point 4 of D13. Choose it if your ethics board expects it.
+- **(c) Leave them.**
+
+(a) small, (b) medium. Since 17 November. (FR-634, FR-635, decision 23)
+
+### D8. “Copy citation”
+
+What should the button copy?
+
+*Today:* It copies the short form for your running text, for example “(Author, 2021)”. The full entry for a list of references cannot be copied there. In a project about people with the usual settings it copies no citation at all (C4).
+
+- **(a) Offer both, with a second button (recommended).** *Draft:* “Copy reference”.
+- **(b) Copy the full entry instead.**
+- **(c) Leave it.**
+
+Small. Since 15 November. (FR-236, decision 9)
+
+### D9. Zotero: names instead of numbers
+
+Should the Library screen show the name of a linked Zotero library, and the history say which syncs ran by themselves?
+
+*Today:* The Library screen says “Zotero library user:42”. The history does not tell a sync you started from one that ran by itself.
+
+- **(a) Both (recommended).** *Draft:* “automatic” beside the syncs that ran by themselves.
+- **(b) Leave both.**
+
+Small. Since 15 November. (FR-506, FR-520; decisions 10 and 11)
+
+### D10. The Fieldwork screen in a library you can only read
+
+Should its buttons be off, with the reason said once?
+
+*Today:* In a library that is open only for reading, and in a locked project, almost every button on this screen can still be pressed. Each press is then refused.
+
+- **(a) Yes, with the words the app already has for this (recommended).**
+- **(b) Leave it.**
+
+Medium. Since 17 November. (FR-655)
+
+### D11. Small sentences
+
+These sentences are missing, or say something that is not right. “D11 as drafted” approves them all. Or name the numbers you want to change.
+
+- **(a) All as drafted (recommended).**
+- **(b) All but the ones you name.**
+- **(c) Leave them all.**
+
+Each is small. They were written down between November and today.
+
+| No. | When you meet it | What the app says today | *Draft* |
+|---|---|---|---|
+| 1 | You transcribe a recording for the first time | “Transcribe again” and “Re-transcribe” | “Transcribe” for both. Under it: “Runs speech recognition on this computer and adds the result as a version. This can take several minutes for a long recording. Leaving this screen does not stop it: the version appears under Version when it finishes.” |
+| 2 | That button is grey for up to 20 seconds | nothing | “Looking up which speech models are installed…” |
+| 3 | A destruction is running | nothing; the buttons only turn grey | “Destroying…” |
+| 4 | Before a destruction, when viewing copies go too | it counts only the raw originals | “1 raw original and the viewing copies made from it will be overwritten and deleted, with the copies in this app's backups.” |
+| 5 | The heading of a destruction certificate | “Destruction certificate” and a long file name | “Destruction certificate of 2026-12-08 UTC” |
+| 6 | You typed a time zone under the retention rules but did not save it | nothing | “Not saved yet.” |
+| 7 | You lock a project while a captured video is being transcribed | “The source was saved, but the transcript could not be stored.” | “The source was saved, but the project was locked before its transcript was ready.” |
+| 8 | A recording is destroyed while it is being transcribed | nothing, or that “the media helper is not running” | “No transcript was made, because the recording was destroyed.” |
+| 9 | You lock a project while an import looks through your files | twice in a row that the project is locked | only once: “This project is locked. Its passphrase is needed.” (the app has this sentence) |
+| 10 | The file with a project's scheduled checks is lost | nothing; there seem to be no checks | “The file with this project's scheduled checks is missing, so none of them runs. Nothing else in the project is affected.” (First the app must learn to tell a lost file from a project that never had checks.) |
+| 11 | The folder with the speech models cannot be read | it tells you to remove the model and install it again, which does not help | “The folder that holds the speech models could not be read. Check that the folder can be read, then try again.” |
+| 12 | The check of a found PDF took too long | “The file has no text that could be read (a scan, or a damaged file).” | “The check of this file did not finish.” |
+| 13 | The connection breaks while you bring in a new version of a watched file, or undo an import | “Nothing was changed.” or “The import was not undone.”, though it may have been done | “The library service did not answer, so the app cannot say whether this was done. Look again before you repeat it.” |
+| 14 | You move a library from which projects were moved out earlier | nothing | “These folders belong to projects that were moved to another library earlier, so they are not moved: {folders}.” |
+| 15 | You have used very many library addresses for signing in | no window opens, and nothing says why | “The app's list of library addresses is full, so no sign-in window was opened. Press “Sign out of my library”, then try again.” |
+| 16 | A shortcut or a folder stands where a linked file was | “Its linked file cannot be found at the moment; the drive it is on may not be connected.” | “There is now a shortcut or a folder where this linked file was, so it was not used.” |
+| 17 | An older app opens a project that a newer one has saved | that the project is damaged | “This project was saved by a newer version of the app, so this version cannot open it. Nothing in its folder has been changed. Update the app to open it.” |
+| 18 | The library is closed while you are on the Capture screen | the buttons are off, and nothing says why | “The library is closed, so nothing can be captured now.” |
+| 19 | The library closes just as you start to save a profile with “Check again” | nothing; the choice goes back to “never” | “The library closed before “Check again” was set, so this profile is not checked by itself.” |
+| 20 | The audit log, after you hid a destroyed file or listed it again | two inner code words | “A destroyed file was hidden from its source's list” and “Hidden files were listed again” |
+| 21 | The list “Files”: how to hide a destroyed file. On 8 December you chose that only a right click does it | nothing | “Right-click a destroyed file to hide it from this list.” |
+| 22 | The project's rules arrive in a form the app does not understand | the error text of a program | “The rules could not be loaded.” (the app has this sentence) |
+| 23 | You paired a browser, and it is not in the list yet | “Reload this page to see it”, which you cannot do in the Mac app | “The code was used, but the paired browser is not in the list yet. Open this screen again to see it; if it is still missing, pair the browser again with a new code.” |
+| 24 | The same, when the list cannot be read | “Reload this page to read the list again.” | “The code was used, but the list of paired browsers could not be read just now, so the browser just paired is not shown. Open this screen again to read the list.” |
+| 25 | An answer inside the app breaks off half-way | “The library service answered with something unexpected (HTTP 200).” | “The library service's answer was cut off before it finished.” (the app has this sentence) |
+| 26 | A backup is refused because the library lies in a cloud folder that is not on the project's list | “…, which is in cloud folder dropbox; it is not on this project's approved list” | “Backups are kept in the library's folder, which is in a cloud-synced folder (“{folder}”) that is not on this project's list of approved cloud folders.” The short name stays in it, because you must type exactly this name into the rules, until row 11 of D13 is built. |
+| 27 | The same when a project would be restored there (only once C1 is built) | “… in cloud folder dropbox. …” and then whose rules refuse it, and what you can do | Only these words change: “in a cloud-synced folder (“{folder}”)”. The rest stays. |
+| 28 | The guide to destroying data | does not name one limit | “If another program gave a working file a second name, the app deletes the file but cannot overwrite it.” |
+| 29 | A typed command is refused | an inner code word in brackets | the app's plain sentence for the same case, without the code word |
+| 30 | You save a web page by its address, and its text could not be kept (this function is in no build yet) | “Picture saved.” and “PDF saved.”, without a reason | “The page's HTML was not kept: it was too large, or the app could not make it safe to store. So the search will not find the words of the page.” |
+| 31 | You save a web page by its address, and its PDF or its picture was too large to keep (in no build yet either) | nothing about it | “The page's PDF was larger than 50 MB, so it was not kept.” and “The page's picture was larger than 25 MB, so it was not kept.” (You approved these two with a second half, which says that the text was kept. At that moment the app cannot know this yet.) |
+| 32 | You save an Instagram profile with “Include comments”, and Instagram refuses the comments of a reel | nothing | “The post was saved without its comments: Instagram refused them.” (you approved this sentence for picture posts) |
+| 33 | You save an Instagram profile with “Include comments”, and a reel in it is listed as a picture post | “Comments cannot be saved for this kind of post, so none were saved.”, which is not the reason | “No comments were saved, because this post was listed as a picture post.” |
+| 34 | You save a TikTok profile with “Include comments” | nothing, though no comment is saved | “Comments cannot be saved for this kind of post, so none were saved.” (the app has this sentence) |
+| 35 | You tick “Use my browser session” | “The downloader reads your signed-in session from that browser; it is never copied or stored.” But the video tool makes a copy for a moment | “The downloader reads your signed-in session from that browser; it is never kept.” (Together with the repair that keeps this copy out of the library's folder.) |
+
+### D12. Nine places where words the app already has appear or go away
+
+May these nine be built? No new word is needed, but on each screen something you can read changes.
+
+- **(a) Yes, all (recommended).**
+- **(b) All but the ones you name.**
+
+Small; the first is medium. They were written down between November and today.
+
+| No. | Today | Afterwards |
+|---|---|---|
+| 1 | After “Resume downloads”, “Capture queue” shows no line for any post | It shows the posts, as at the first start |
+| 2 | The Governance screen says “Nothing else under these rules.” although it cannot read the rules | It says nothing about it |
+| 3 | A time typed into the audit log by hand, without a time zone, is shown as UTC | It is shown as it was written |
+| 4 | When a cloud drive signs out, the app may say that a number of files are gone, as if somebody had removed them | You read the right sentence, about most files at once |
+| 5 | In a very large project the button “Make saved pages searchable” can be missing | It is there, without a number |
+| 6 | The Governance screen can show two error sentences at once, and its “Try again” repairs only half | One sentence, and “Try again” repairs all |
+| 7 | “Try again” is missing when the Governance screen never learns which library is open | It appears after the usual time |
+| 8 | In an encrypted project, three fields of the rules for a legal basis do not say that their text can be read without the passphrase | The note stands there that the app already shows beside other such fields |
+| 9 | In the review queue a destroyed file looks like any other | It says “destroyed on” and the date, as you approved it for a source's own list |
+
+**Built without a question.** On 16 December you allowed repairs that change no word on a screen. 26 of them are listed. The ones you may notice:
+
+- *Nothing is lost:* merging a source that waits for review into another one keeps the transcript made in the meantime. A project you moved out cannot come back to life in the old library. A destruction takes only leftovers of its own project. Text you typed into the rules but did not save goes from the screen at a lock.
+- *Imports and captures:* two volumes of one work are no longer held for you as a duplicate. An import you stopped and resumed counts everything in its report. Videos of four rare kinds are kept as recordings. A profile typed once with capitals and once without counts as one. “Stop” on a profile that waits for its turn acts at once.
+- *The rest:* after a very long import the app makes its search index again by itself. Several “Try again” buttons, menus and forms behave as they should. A title in Arabic or Hebrew starts at the right in the reader.
+
+### D13. Things the app can do inside, but offers on no screen
+
+Which of them do you need first?
+
+*Today:* The design you approved on 9 November asks for most of these. The inner part of the app can do them already, all but 4 and 15, but you cannot reach them from any screen.
+
+- **(a) First 1, 2 and 3, then what you name (recommended).**
+- **(b) Other numbers first.**
+- **(c) None for now.**
+
+The new words come to you first in every case. New today, as one list.
+
+| No. | What you cannot do today | The work |
+|---|---|---|
+| 1 | Put a source into a collection, or give it a tag, once it has left the review queue. The page of a source shows neither. You also cannot move a collection or choose a tag's colour. | small |
+| 2 | Say what kind of source it is (article, recording, web page) once it has left the review queue, or add a DOI that is missing. The other details can already be corrected: press the mark beside them. | small |
+| 3 | Save a bibliography, or a reference file for another program (BibTeX or RIS). Today only a typed command writes a reference file. In a project about people, C4 comes first. | medium |
+| 4 | Say for one source that the people in it consented, that it is restricted, or what its legal basis is. For most sources the app itself writes “unknown”. As in C4, what you say would be written beside the first note, never over it. | medium |
+| 5 | Change later who took part in a session, or note more about a participant than the name (C5). | small |
+| 6 | Give a page number, or a time in a recording, in a citation you copy. | medium |
+| 7 | Have titles in Latin letters, or translated, in a citation. | small |
+| 8 | Add a citation style of your own. | small |
+| 9 | Teach the import how your own file names are built. | small |
+| 10 | Switch the daily backup off, or choose how many backups are kept. Today it is on, and ten are kept. | small |
+| 11 | Choose the cloud folders that a project allows. Today this needs an inner name, typed into the text of the rules. | small |
+| 12 | Take a library off the list of libraries. | small |
+| 13 | Note details of your own for a source, for example its region or its group. | medium |
+| 14 | Choose yourself how the app names the folders and files it stores. | medium |
+| 15 | Use one source in several projects. This one is not built at all. | large |
+
+### Already approved by you
+
+You do not need to answer these again. They will be built.
+
+- For Instagram videos, the app saves only the first part of the comments. The sentence you approved will say so. One thing to know: the app never fetches replies, and Instagram probably counts them. So the sentence can also come when only replies are missing. The two numbers in it are right all the same. If you want other words, please say so. (FR-840)
+- Times in the audit log and in certificates will carry the word UTC. (FR-807, FR-847)
+- A scheduled check will give up after 15 minutes if your computer asks for permission and nobody answers. First this needs a look on a Mac. (FR-822)
+- The search will also find the text of other social posts that you save with the browser extension. Today it finds only single Instagram posts. This needs real saved pages first.
+- The note of the next build will say that an older build cannot change a project once saving by address is switched on in it.
+
+---
+
+## Part E. The rest
+
+### E1. Which large piece comes next?
+
+After the pieces now under way, what should be built first?
+
+*Today:* Three things wait: the rest of the capture work (whole websites, archived sites, translation, telling speakers apart); your private web page; and your library on your other devices.
+
+- **(a) The private web page, for reading only (recommended).** It is the smallest step that is useful by itself, and it can be tried first with made-up material. You choose what goes there. Only the Mac writes; the page shows. Before anything is built you decide what may go there, who can open it, and where the keys lie.
+- **(b) The rest of the capture work first.**
+- **(c) The library on your other devices first.** For this we need to know which devices.
+
+Large, each of them. If one of them should come even before the pieces now under way, please say so. The web page waits since 14 December, the devices since 13 November.
+
+### E2. Reading scanned pages on the Mac
+
+Do you need the app to recognise text in scanned PDFs?
+
+*Today:* On a Mac this works only if you have installed the program for it yourself, and only for English. If you did that with Homebrew, the app probably does not find it; that is under repair. It also works only for files that come in through “Import” or the Zotero sync, not for a scan you drop in, attach or put into a watched folder.
+
+- **(a) Later (recommended, unless you work with scans now).**
+- **(b) Now, as a part of the app,** with the languages you name, and for every way a scan can come in.
+
+Large, because the program first has to be built for the Mac. Since 15 November. (FR-288, FR-324, decision 17)
+
+### E3. Six short questions about the rest of the capture work
+
+They matter only when that work comes. In each, (a) is recommended.
+
+1. May any part of the app use an outside service, for example for translation or for helpers that work through a task on their own? (a) No. Beyond the look-ups (C18), searches, downloads and syncs that the app has today, nothing leaves your Mac. Such helpers then need a download of several GB, and they are weaker. (b) Yes, where the project's rules allow it.
+2. Archived websites: (a) pictures and text first. (b) Pages you can click through as they were. This needs an exception to a safety rule of the app.
+3. Translation: which languages do you need? Each pair of languages takes about 300 MB. (a) Say it when that piece comes. (b) Name them now.
+4. YouTube, Meta and TikTok offer a special access for researchers. (a) Do without it for now. (b) Apply for it; only you can do that.
+5. Helpers that work through a task on their own: (a) in a later phase. (b) Already in this one.
+6. Telling speakers apart needs a free account with the publisher of the speech model. (a) You make one when that piece comes. (b) Leave this function out.
+
+Only a word. Since 25 November.
+
+### E4. A button for exporting a whole project
+
+Should there be one?
+
+*Today:* The app can write a whole project out in open formats, but no button starts it. In a project about people with the usual settings, such an export leaves out every source that counts as data about people. That is every file you added (C4). If you untick “Export de-identified copies only”, with a reason, the export holds everything, the real names too, and also the sources of people who withdrew. Only the names of its folders use the codes.
+
+- **(a) Yes, with a sentence that says plainly what is in it and what was left out (recommended).** Before it starts, it names the sources of people who withdrew, and you can leave them out (C2). You read the words first.
+- **(b) Also a second export without names, for sharing.** Large, later.
+- **(c) Leave it.**
+
+(a) medium. Since 17 November. (FR-649, FR-841, decision 24)
+
+### E5. Zotero files that are not kept at Zotero
+
+Are your Zotero PDFs on a server of your own or of your university (WebDAV)?
+
+*Today:* The sync with your Zotero account brings in only files that are kept at Zotero. For others the report says “attached file is not in Zotero's online storage (it may be kept on a WebDAV server)”.
+
+- **(a) No, or it does not matter: leave it (recommended).**
+- **(b) Yes: build it.** Medium.
+
+Since 13 November.
+
+### E6. The web address the app gives for itself
+
+May the app name the present address of its own project page?
+
+*Today:* When the app asks a service such as Crossref, it names itself and an address. It is the old address of the project. The page “About and third-party notices” names no address at all, although the licence expects that people can find the source.
+
+- **(a) The project's present address in both places (recommended).**
+- **(b) Another address of yours.**
+
+Small. Since 15 November. (decision 21)
+
+### E7. Drawing a box around part of a PDF page
+
+Do you want to mark a table or a picture in a PDF by drawing a box?
+
+*Today:* You can highlight text only.
+
+- **(a) Leave it until you miss it (recommended).**
+- **(b) Build it.** Medium.
+
+Since 12 November.
+
+### E8. What stays as it is, unless you object
+
+You need not answer. Write a number only if you want something else.
+
+| No. | How it is | Asked earlier as |
+|---|---|---|
+| 1 | Somebody who has the library's folder and knows how can forge an entry of the audit log while the app is closed. The guide should say so; it does not yet. | decision 5 |
+| 2 | After an interrupted change that cannot be settled, you close the library and open it again. | decision 6 |
+| 3 | The browser extension trusts the program that answers on your computer under the app's address. | decision 7 |
+| 4 | “Add the PDF showing in the sign-in window” still asks you to check the file. | decision 13 |
+| 5 | A PDF you open in your own browser from a publisher's page is added by hand. Only those that come through your library's sign-in are sent back. | decision 15 |
+| 6 | These extras wait for a later phase: signed marks in the audit log; the certificate inside a report; a check of the times of synced changes; a lighter way to read very large Zotero files; and a few small things of Zotero, such as notes that stand alone. | decision 16 |
+| 7 | There is no version for Macs with an Intel processor. | decision 18 |
+| 8 | WorldCat is left out, unless your institution has a key. | decision 19 |
+| 9 | File names keep their own script, for example Chinese or Arabic. | decision 20 |
+| 10 | Links that wait to be captured are dropped when you lock the project. The app says how many. | decision 28 |
+| 11 | On a network that inspects secure connections, the app refuses to download its tools. | decision 29 |
+| 12 | If you log out or shut down the Mac, the app ends at once. What you had saved is safe. What you had not saved, and work that was running, is lost. | decision 30 |
+| 13 | If two participants' names differ only by an accent, a name that stands alone gets the code of the participant the source belongs to. A whole name spelled exactly wins. | decision 36 |
+| 14 | The app needs macOS 15 or newer. | |
+| 15 | The app's own settings folder on your Mac keeps its technical name. | |
+| 16 | One watched folder feeds one project. | |
+| 17 | Files that colleagues put into a watched folder come in by themselves. Unclear ones wait in the review queue. | |
+| 18 | A source with more than 2,000 comments shows the first 2,000 and says so. | |
+| 19 | Of a person who writes a comment under a picture post, the app will keep the user name, the account number and the address of the picture, nothing more. Under a YouTube video it keeps more: also the address of the person's channel, and whether the person is verified or posted the video. | |
+| 20 | If an audit log was changed outside the app, the warning comes back at every opening and cannot be put away. | |
+| 21 | “Reviewed after the withdrawal” asks for a written reason and nothing else. | |
+| 22 | Dates in the names of folders are UTC days, without the word UTC. | decision 37 |
+| 23 | If you switch the library while the Governance screen is open, the screen shows the new library's projects. If the app cannot tell which library is open, it says “The rules could not be loaded.” | |
+| 24 | Making a tag for all projects is written into no audit log. Renaming and deleting one are. Writing it too would mean that you must unlock every encrypted project first. | |
+| 25 | If you moved a linked file and left a shortcut in its place, the app does not follow the shortcut. | |
+| 26 | When you hide every destroyed file of a source, the heading “Files” is followed directly by the line about hidden files. | |
+| 27 | If you hide a file after you locked its project in another window, the app only asks for the passphrase. | |
+| 28 | In a rare moment the Governance screen offers a “Try again” that is not needed. Pressing it does no harm. | |
+| 29 | The app makes no second backup on another drive. Backups lie in the library's own folder, so copy the library to another drive yourself from time to time. You decided this on 11 November for the first phase. | |
+| 30 | A source that you imported from Zotero on this Mac is not marked when you delete the item in Zotero. Only sources that came in through the sync with your account are marked. | |
+| 31 | The app does not bring the fonts “Liberation Sans” along, because of their licence. If a PDF uses Helvetica or Arial and does not hold them itself, you see your Mac's own fonts. | |
+| 32 | Of a saved social media profile the app keeps the address of its picture, not the picture itself. That address probably no longer leads to the picture. | |
+
+### Not ready to ask yet
+
+These will come to you later, each with its own choices.
+
+- What today's comparison with the real tools brought up: telling the app the language of a recording or a scan; which of several accounts in your browser a capture uses; why a scan could not be read; what the app says or asks while files of a cloud folder have not arrived; and a few points about Find and about saved web pages.
+- Collecting comments under Instagram picture posts for real. It stays off until then.
+- Checking profiles while the app is closed.
+- Asking the Internet Archive to keep a copy of a web page. This gives the page's address to an outside service, so a project's rules must allow it first.
+- What may go on the private web page, who can open it, and where the keys lie.
+- Whether an encrypted project should open before all its comments are read. This is measured first.
+- Hiding faces, voices and user names in copies you want to show. The specification asks for it; no plan names it.
+- Help when a person you study asks what you hold about them, a check before you deposit data, and the smallest possible export. The specification asks for these too.
+- One explanation when somebody switches on a way of capturing for the first time. The design asks for it.
+
+---
+
+## Part F. Not questions, but only you can do it
+
+**With build 30, which is ready**
+
+- Check A again, with another recording: lock and unlock a project while it is being transcribed. Last time the app said that a speech model was not installed, and the transcript ended at about 48 seconds. The early end probably came from that recording (see “Read this first”). Once this is repaired in a build, transcribe it once more. If the text still ends there, tell us whether another language begins at that point.
+- Check B: destroy a recording while it is being transcribed. No answer yet.
+- The checks of builds 24 to 29 that are still open, 22 cards of the checks page among them.
+
+**On your Mac**
+
+- The trial version with the speech models on an external drive: pull the drive out, put it back, and try the largest speech model, which failed.
+- The trial version with the search in saved pages: search for a word inside a saved page, and save one real Instagram post with its text.
+- Instagram stories: if you can use two Instagram accounts, say so. A small trial version is then made. It shows whether the person who posted a story finds your account among the viewers.
+- Whether the Mac asks for permission when a scheduled check reads your browser's sign-in.
+- Twelve short looks that were on no list:
+  - Pause a recording for more than ten minutes, then press play. It goes on from the same place.
+  - After a lost connection, jump to another place in a recording. The transcript follows the sound.
+  - Change an encrypted recording outside the app, in a library made for tests, and play it. The player stops and says so.
+  - Press Shift+Tab on the first button of an open box. You stay inside the box.
+  - Give a project a Hebrew or Arabic name. The sentence in the strip at the top keeps its order.
+  - Open a collection with its small triangle. It is easy to hit, and the pointer becomes a hand over it.
+  - With VoiceOver, the app's first question is read out without the names of its buttons.
+  - Decide on many found PDFs with the keyboard only. Is the short pause after each decision in your way?
+  - Zoom a PDF page to more than about 220 %. Is the text sharp enough for you?
+  - Open “Stop watching”, “Delete participant” and the evidence of a field with the keyboard. The heading of the box is marked.
+  - In a test project, set a time zone where it is already tomorrow, and a protocol that ends today. The capture card says that the protocol has expired.
+  - Open a library made for tests in a shared folder on two Macs. Does the second one say that it is open on the first?
+- The long list of 15 November: installing, the PDF reader, cloud folders, Zotero, the search services, Find and acquire, your library's sign-in, the extension, VoiceOver.
+- A network drive or a drive formatted for Windows, a Mac that sleeps and wakes, a drive pulled out during work.
+
+**Your word, or something from you**
+
+- Whether more cloud sessions may be opened as helpers, so that the work goes faster.
+- Your word before anything new goes into the approved version. It still holds build 17. On 8 December you agreed to move it to build 27 once its six checks were done.
+- An Apple developer account, before anybody else gets the app.
+- A look at the page with the citations (eight are marked for you) and at the page with the colours.
+- A lawyer's look at the licences, before a release.
+- The name a certificate shows after “by”: your researcher name, or else the name of your computer account. Please check that it is the one you want.
+- Whether your network uses a program that gives out made-up addresses (“fake IP”). Files from your library may then be refused.
+- A free key for the search service OpenAlex, and how your library asks you to sign in.
+
+---
+
+*Where each question comes from, with the places in the code: [sources of the open decisions](../handoff/briefs/open-decisions-sources-r1170.md). That page is for the coordinating agent.*
