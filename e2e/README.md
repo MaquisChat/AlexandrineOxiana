@@ -74,6 +74,7 @@ test("a new project is listed, and its rules are stored", async ({ app, page }) 
 
 - `libraryWithProject` makes a library and a project through the service, and opens the project on the page.
 - `app.api` asks the service directly. Use it to prepare things and to check what was stored. Do on the page what the scenario is about.
+- `gotoWhenQuiet(page, address)` opens another address of the app once the page before has finished reading. WebKit can fail when a page is left earlier.
 - `app.restart()` stops the service and starts it again with the same settings, as when a person quits the app and opens it again.
 - `test.use({ fakeControl: true })` lets the test decide what the download tools bring (`app.fakes`), and replaces speech recognition by a stand-in.
 - `test.use({ shellStub: true })` makes the page believe that it runs in the desktop app. The test then answers the folder chooser (`app.chooser`).
@@ -82,7 +83,7 @@ test("a new project is listed, and its rules are stored", async ({ app, page }) 
 
 - **They are slow and run one after the other.** Each test starts its own service, so that no test depends on another. Some scenarios have a time limit of several minutes.
 - **WebKit is left to GitHub.** The web view of the Mac app is WebKit, so GitHub runs the scenarios in both browsers (`.github/workflows/ci.yml`). On your own computer Chromium is enough. Without `--project` both browsers run, and WebKit has to be installed first (`pnpm --filter @ao/e2e exec playwright install webkit`).
-- **Some scenarios run in Chromium only.** Each of them says why, where it calls `test.skip`.
+- **Some scenarios run in Chromium only.** Look for `test.skip` in the file. A short note beside it says so, and some notes also say why.
 - **After a failure**, look for `service-log` in the result of the test. It holds what the service wrote. The terminal shows only its beginning; the whole text is in `reports/playwright-app.json`, encoded as base64.
 - **Some pictures are for a person to look at.** `maintenance.spec.ts` puts them in `reports/screens/`.
 - **`pnpm test` does not run them.** Two small tests of helpers, `pasted-site.test.ts` and `pasted-bridge.test.mjs`, belong to `pnpm test:scripts`.

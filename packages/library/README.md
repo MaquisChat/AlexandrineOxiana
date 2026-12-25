@@ -40,7 +40,9 @@ The reasons behind the main decisions are in `docs/adr/`, above all in `0004-ids
 
 ## Use it from the other packages
 
-Import from `@ao/library` only; `src/index.ts` lists what it gives out. Never import from its `src/`. Open a library, then its projects:
+Import from `@ao/library` only; `src/index.ts` lists what it gives out. The code of the other packages must not reach into its `src/`. Their tests may, for what is not given out, above all the stand-ins named below (see `apps/library-service/src/test-setup.ts`). The build of the service also takes a few files from there (`apps/library-service/scripts/build.mjs`).
+
+Open a library, then its projects:
 
 ```ts
 import { IndexHandle, KeyRing, appConfigDir, createIndexSink, deviceDeps, openLibrary, openRepo } from "@ao/library";
@@ -60,6 +62,8 @@ ring.clear();
 ```
 
 `apps/cli/src/session.ts` is the complete example: it also handles what can go wrong. Always close a library, also after an error: while it is open, other programs can only read it.
+
+`appConfigDir()` gives the settings folder that the command-line tool uses too, and a library that you open is noted there. To try things out without touching that folder, set `AO_CONFIG_DIR` to an empty folder first.
 
 ## Run the tests
 
@@ -85,11 +89,11 @@ The tests of phone and camera imports also need `ffmpeg`. On GitHub (`CI=true`) 
 
 ## What is special about the tests
 
-- **They are offline.** `tests/net-guard.ts` stops every request to another computer and fails the test that made it. A test that looks something up uses recorded answers (`tests/fixtures/lookup/`), an answer of its own, or a project whose rules allow no lookups. The guard covers the test's own process, not the programs that a test starts.
-- **They work in temporary folders** and use stand-ins for the outside world: `tests/fixtures/fake-tools/` for the download tools, `tests/fixtures/fake-speech/` for speech recognition, `tests/zotero/` for Zotero, `src/worker-testing.ts` for the media worker and `src/secrets-testing.ts` for the password store.
+- **They are offline.** `tests/net-guard.ts` refuses every request to another computer that is made with `fetch` or `undici`, and fails the test that made it. A test that looks something up uses recorded answers (`tests/fixtures/lookup/`), an answer of its own, or a project whose rules allow no lookups. The guard does not see connections that are opened in another way (with `node:https` or `node:net`, as in `src/capture/page-fetch/`), and it does not cover the programs that a test starts. The large tests run without it and keep the network out themselves. The tests of the service, the command-line tool and the browser extension use the same guard.
+- **They work in temporary folders** and use stand-ins for the outside world: `tests/fixtures/fake-tools/` for the download tools, `tests/fixtures/fake-speech/` for speech recognition, `tests/zotero/` for Zotero, `src/worker-testing.ts` for the media worker and `src/secrets-testing.ts` for the password store. The tests of the service, the command-line tool and the media worker use some of them too, and so do the end-to-end tests. After a change to one, run those tests as well.
 - **Some stop a change in the middle on purpose** (`src/repo/testing.ts`) to show that the next opening puts it right.
 - **A few need an ordinary user.** They take away the right to read a file, and the administrator (root) can read it all the same, so they are skipped for root. `pnpm test:nonroot` finds the files that hold such tests, here and in the service, and runs them as an ordinary user, also when root starts it.
 - **The large ones** (`*.scale.test.ts`) check time and memory. Run them on a computer that is doing nothing else.
-- **A few are off unless asked for.** The tests in `src/capture/page-fetch/` that need a real browser run only when `AO_PAGE_BROWSER_BIN` names one, and some of them only with `AO_TEST_PAGE_LOOPBACK=1` as well. `src/capture/live.smoke.test.ts` is the one test that goes online, and only with `AO_LIVE_CAPTURE=1` and an address in `AO_LIVE_URL`.
+- **A few are off unless asked for.** The tests in `src/capture/page-fetch/` that need a real browser run only when `AO_PAGE_BROWSER_BIN` names one, and some of them only with `AO_TEST_PAGE_LOOPBACK=1` as well. On Linux the browser does not start for the administrator (root), nor where it cannot make its sandbox: set `AO_TEST_PAGE_NO_SANDBOX=1` there. `src/capture/live.smoke.test.ts` is the one test that goes online, and only with `AO_LIVE_CAPTURE=1` and an address in `AO_LIVE_URL`.
 - **Some run only on Linux or macOS**, because they are about processes, links or file rights.
 - **Fixtures for the whole repository** are in `tests/fixtures/` at the root. `ATTRIBUTION.md` there names the source and the licence of every file that is not our own.
