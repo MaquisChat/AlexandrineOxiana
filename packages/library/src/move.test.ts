@@ -3599,6 +3599,29 @@ describe("FR-1113: the opening a move makes of its own new place tidies nothing"
     for (const action of ["audit.trimmed-incomplete-line", "library.move"]) expect(log.filter((e) => e.action === action)).toHaveLength(1);
   });
 
+  // The log is cut off and does not match this computer's record of its head as well: that is not written into the log then either.
+  it.each([
+    ["a cut-off line more, the record of the heads gone", false, true, "audit.anchor-missing", "anchor-missing"],
+    ["the end of the last entry lost", true, false, "audit.anchor-mismatch", "truncated"],
+    ["the end of the last entry lost, the record of the heads gone", true, true, "audit.anchor-missing", "anchor-missing"],
+  ])("T4: a move that is not cut, %s: the same true warning, and the first ordinary opening records all of it, once", async (_name, endLost, headsGone, action, kind) => {
+    const f = await fixture();
+    const log = await lastLog(join(f.lib.root, f.a.folder, "audit"));
+    if (endLost) await writeFile(log, (await readFile(log)).subarray(0, -10));
+    else await append(log, TORN);
+    if (headsGone) await rm(join(tmp, "config", "audit-anchors.json"));
+    const dest = join(tmp, "Dest");
+    const r = await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    expect(r.verified).toBe(true);
+    expect(r.warnings).toEqual([expect.stringContaining("(Refusing to append to ")]);
+    expect(r.warnings.join()).not.toContain("refuses changes");
+    const repo = await ordinaryOpening(dest);
+    expect(repo.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: f.a.id, kind }));
+    await repo.createSource(f.a.id, draft("Late paper"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+    const events = await auditOf(dest, f.a.folder);
+    for (const once of [action, "audit.trimmed-incomplete-line", "library.move"]) expect(events.filter((e) => e.action === once)).toHaveLength(1);
+  });
+
   /** The move's own entry in A's log was cut off while it was written, and two finishings were cut after their audit step; the third finished. */
   async function threeNotesOfOneStep(f: Fixture) {
     const dest = join(tmp, "Dest");

@@ -892,10 +892,12 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
       });
     }
     if (!writable || blocked) continue;
+    // Such a log takes no entry about its head either: that too is recorded at the first ordinary opening (FR-1113).
+    const auditCutOff = lines.some((l) => !l.trimmed && l.file.startsWith(`${st.rel}/audit/`));
     // A failed append here must never keep the whole library from opening: it blocks this project only.
     try {
       let appended = false;
-      if (problem) {
+      if (problem && !auditCutOff) {
         await core.auditNow(st, {
           ...core.auditBase(st, at),
           // A missing anchor is recorded as such before the project is anchored again (never silently, R82).

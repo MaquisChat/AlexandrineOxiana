@@ -155,6 +155,28 @@ describe("Task 50: attention records", () => {
     expect(await records()).toHaveLength(1);
   });
 
+  it("FR-1113: several notes of one move step, in this computer's outbox and in the project, are one entry and are counted as one", async () => {
+    const note = () => unrecorded({ action: "library.move", details: { moveId: "m1" } });
+    for (let i = 0; i < 2; i++) await writeOutbox(join(tmp, "config"), lib.id, pid, note());
+    await writeAttention(lib.root, folder, note());
+    const r = await reopen();
+    expect((await events()).filter((e) => e.action === "library.move")).toHaveLength(1);
+    expect(await readOutbox(join(tmp, "config"), lib.id)).toEqual([]);
+    expect(await records()).toEqual([]);
+    expect(r.integrityWarnings.filter((w) => w.kind === "audit-recorded-late").map((w) => w.detail)).toEqual([expect.stringMatching(/^1 action\(s\) /u)]);
+  });
+
+  it("FR-1113: notes of different moves, or of different steps of one move, each get their own entry", async () => {
+    await writeOutbox(join(tmp, "config"), lib.id, pid, unrecorded({ action: "library.move", details: { moveId: "m1" } }));
+    await writeAttention(lib.root, folder, unrecorded({ action: "library.move", details: { moveId: "m2" } }));
+    await writeAttention(lib.root, folder, unrecorded({ action: "library.split", details: { moveId: "m1" } }));
+    const r = await reopen();
+    const late = (await events()).filter((e) => e.details?.recordedLate !== undefined).map((e) => `${e.action} ${String(e.details?.moveId)}`);
+    expect(late.sort()).toEqual(["library.move m1", "library.move m2", "library.split m1"]);
+    expect(await records()).toEqual([]);
+    expect(r.integrityWarnings.filter((w) => w.kind === "audit-recorded-late").map((w) => w.detail)).toEqual([expect.stringMatching(/^3 action\(s\) /u)]);
+  });
+
   it("FR-977: an opening made for a move leaves a folder note, an outbox entry and an outbox entry for a missing project as they are; the next ordinary opening settles them", async () => {
     const inFolder = unrecorded();
     const inOutbox = unrecorded();
