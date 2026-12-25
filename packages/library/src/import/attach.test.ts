@@ -15,6 +15,7 @@ import { FIXTURE_DOI, buildCameraTiff, buildDoiPdf, buildPdf, tinyPng } from "..
 import { KeyRing } from "../crypto/keys.js";
 import { shutdownExtractors } from "../extract/index.js";
 import { extractExif, setExifReaderForTests } from "../extract/exif.js";
+import { HALF_PLACE, placePhoto } from "../extract/place-testing.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, type Library } from "../library.js";
 import { HttpClient, lookupContextFor } from "../lookup/index.js";
@@ -1307,6 +1308,43 @@ processing:
       } finally {
         setExifReaderForTests(undefined);
       }
+    });
+
+    describe("FR-1106: a photo whose place is there but cannot be read is treated the same", () => {
+      for (const mode of ["coarsen", "strip"] as const) {
+        it(`${mode}, encrypted: stored (new source and onto a source) with the unread note and a viewing copy pending under the rule`, async () => {
+          const p = await project(COARSEN.replace("coarsen", mode), true);
+          const [a] = await attach.attachFiles(p.id, [await put("half-1.tif", placePhoto(HALF_PLACE, "one"))]);
+          expect(a).toMatchObject({ note: LOCATION_UNREAD_REASON });
+          expect((await repo.getSource(p.id, a!.sourceId!)).pendingProxies?.map((j) => [j.type, j.location])).toEqual([["image.proxy", mode]]);
+          const onto = await put("half-2.tif", placePhoto(HALF_PLACE, "two"));
+          expect(await attach.attachFiles(p.id, [onto], { toSourceId: a!.sourceId! })).toEqual([{ path: onto, outcome: "attached", sourceId: a!.sourceId!, note: LOCATION_UNREAD_REASON }]);
+          expect((await repo.getSource(p.id, a!.sourceId!)).pendingProxies?.map((j) => j.location)).toEqual([mode, mode]);
+        });
+
+        it(`${mode}, not encrypted: refused (new source and onto a source) in the unread words`, async () => {
+          for (const [yaml, reason] of [
+            [OFF_STRIP.replace("strip", mode), LOCATION_UNREAD_REFUSAL],
+            [OFF_STRIP.replace("strip", mode).replace('"off"', "optional"), LOCATION_NEEDS_ENCRYPTION_UNREAD],
+          ] as const) {
+            const p = await project(yaml);
+            const [made] = await attach.attachFiles(p.id, [await put("figure.png", tinyPng())]);
+            const half = await put("half.tif", placePhoto(HALF_PLACE));
+            expect(await attach.attachFiles(p.id, [half])).toEqual([{ path: half, outcome: "failed", reason }]);
+            expect(await attach.attachFiles(p.id, [half], { toSourceId: made!.sourceId! })).toEqual([{ path: half, outcome: "failed", reason }]);
+          }
+        });
+      }
+
+      it("keep: stored without a note and without a viewing copy pending, encrypted or not", async () => {
+        for (const encrypted of [true, false]) {
+          const p = await project(COARSEN.replace("coarsen", "keep").replace("required", encrypted ? "required" : "optional"), encrypted);
+          const [a] = await attach.attachFiles(p.id, [await put("half-keep.tif", placePhoto(HALF_PLACE))]);
+          expect(a!.sourceId).toBeTruthy();
+          expect(a!.note).toBeUndefined();
+          expect((await repo.getSource(p.id, a!.sourceId!)).pendingProxies ?? []).toEqual([]);
+        }
+      });
     });
   });
 

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { newId, type Project } from "@ao/core";
+import { LOCATION_NEEDS_ENCRYPTION_UNREAD, newId, type Project } from "@ao/core";
 import { IndexHandle } from "../index/db.js";
 import { createBulkImport, folderAdapter } from "./bulk/index.js";
 import { ExifTool } from "exiftool-vendored";
@@ -20,6 +20,7 @@ import { proxyStub } from "./proxy-testing.js";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { shutdownExtractors } from "../extract/index.js";
+import { HALF_PLACE, placePhoto } from "../extract/place-testing.js";
 import { createLibrary, type Library } from "../library.js";
 import { HttpClient } from "../lookup/index.js";
 import type { Repo } from "../repo/repo.js";
@@ -1421,6 +1422,34 @@ describe("watched folders and viewing proxies (R85)", () => {
       await et.end();
     }
   });
+
+  for (const mode of ["coarsen", "strip", "keep"] as const)
+    it(`FR-1106, ${mode}: a photo whose place is there but cannot be read comes in as one whose details could not be read`, async () => {
+      const make = async (encrypted: boolean) =>
+        (
+          await repo.createProject({
+            name: `P${Math.random().toString(36).slice(2, 7)}`,
+            governanceYaml: `${encrypted ? GOV.replace("optional", "required") : GOV}sharing:\n  locationMetadata: ${mode}\n`,
+            encryption: encrypted ? { enabled: true, passphrase: "pw" } : { enabled: false },
+          })
+        ).project;
+      const enc = await make(true);
+      const a = start(enc, { stabilityMs: 200 });
+      await a.w.ready;
+      await writeFile(join(inbox, "half.tif"), placePhoto(HALF_PLACE));
+      await until(() => a.events.some((e) => e.kind === "imported"));
+      const sf = await repo.getSource(enc.id, repo.listSourceIds(enc.id)[0]!);
+      expect((sf.pendingProxies ?? []).map((j) => j.location)).toEqual(mode === "keep" ? [] : [mode]);
+      await a.w.stop();
+
+      // The same folder, watched by a project that is not encrypted.
+      const open = await make(false);
+      const b = start(open, { stabilityMs: 200 });
+      await b.w.ready;
+      await until(() => b.events.some((e) => e.kind === "imported" || e.kind === "failed"));
+      expect(b.events.filter((e) => e.kind === "failed").map((e) => ("reason" in e ? e.reason : ""))).toEqual(mode === "keep" ? [] : [LOCATION_NEEDS_ENCRYPTION_UNREAD]);
+      expect(repo.listSourceIds(open.id)).toHaveLength(mode === "keep" ? 1 : 0);
+    });
 });
 
 describe("the register: where a source came from, and what happened to its file (Task W3)", () => {

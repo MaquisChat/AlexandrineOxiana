@@ -11,6 +11,7 @@ import { LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, primary, type AuditEvent, ty
 import { FIXTURE_DOI, buildCameraTiff, buildImportFolder, buildPdf, buildZip, type ImportFolderFixture } from "../../../../../tests/fixtures/generate.mjs";
 import { LOCATION_REASON, LOCATION_UNREAD_REASON, createAttach } from "../attach.js";
 import { setExifReaderForTests } from "../../extract/exif.js";
+import { HALF_PLACE, placePhoto } from "../../extract/place-testing.js";
 import { ProxyQueue } from "../proxies.js";
 import { gpsOf, proxyStub } from "../proxy-testing.js";
 import { WorkerClient } from "../../worker-client.js";
@@ -905,6 +906,33 @@ processing:
       expect(report.notes).toContain(LOCATION_UNREAD_REASON);
       expect(report.notes).not.toContain(LOCATION_REASON);
       expect(report.fileNotes).toContainEqual({ item: "IMG_0001.tif", note: LOCATION_UNREAD_REASON });
+    });
+
+    describe("FR-1106: a photo whose place is there but cannot be read is treated the same", () => {
+      const half = async () => {
+        const src = join(tmp, "half");
+        await mkdir(src);
+        await writeFile(join(src, "IMG_0001.tif"), placePhoto(HALF_PLACE));
+        return src;
+      };
+      for (const mode of ["coarsen", "strip", "keep"] as const)
+        it(`${mode}: encrypted, and with encryption off`, async () => {
+          const src = await half();
+          const enc = await project(gov("required").replace("coarsen", mode), true);
+          const a = await bulk.startBatch(enc.id, folderAdapter(src));
+          expect((await a.done).counts.failed).toBe(0);
+          const ra = await bulk.batchReport(enc.id, a.batchId);
+          expect(ra.fileNotes.map((n) => n.note)).toEqual(mode === "keep" ? [] : [LOCATION_UNREAD_REASON]);
+          expect(ra.notes).not.toContain(LOCATION_REASON);
+          const sf = await repo.getSource(enc.id, repo.listSourceIds(enc.id)[0]!);
+          expect((sf.pendingProxies ?? []).map((j) => j.location)).toEqual(mode === "keep" ? [] : [mode]);
+
+          const off = await project(gov("off").replace("coarsen", mode), false);
+          const b = await bulk.startBatch(off.id, folderAdapter(src));
+          await b.done;
+          expect((await bulk.batchReport(off.id, b.batchId)).failures).toEqual(mode === "keep" ? [] : [{ item: "IMG_0001.tif", reason: LOCATION_UNREAD_REFUSAL }]);
+          expect(repo.listSourceIds(off.id)).toHaveLength(mode === "keep" ? 1 : 0);
+        });
     });
 
     describe("R770 (review Minor 4): a merge into an existing source and an update of one", () => {

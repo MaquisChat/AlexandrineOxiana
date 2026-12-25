@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
 import { setExifReaderForTests } from "../extract/exif.js";
+import { HALF_PLACE, placePhoto } from "../extract/place-testing.js";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { decryptStream } from "../crypto/format.js";
 import { KeyRing } from "../crypto/keys.js";
@@ -518,6 +519,24 @@ describe("consent forms follow attach's rules (R117 I4)", () => {
     await writeFile(png, tinyPng());
     await expect(attachConsentDocument(repo, off, c.id, png)).rejects.toThrow(LOCATION_UNREAD_REFUSAL);
     expect(repo.listSourceIds(off)).toEqual([]);
+  });
+
+  it("FR-1106: a photo of the form whose place is there but cannot be read is refused in the same words, and stored where places are kept", async () => {
+    const make = async (name: string, mode: string) => {
+      const id = (await repo.createProject({ name, governanceYaml: `${IDENT_PLAIN_GOV.replace("atRest: optional", 'atRest: "off"')}sharing:\n  locationMetadata: ${mode}\n`, encryption: { enabled: false } })).project.id;
+      const p = await repo.createParticipant(id, {});
+      return { id, consent: await repo.createConsent(id, { participantId: p.id, scope: "photos", date: "2026-03-14" }) };
+    };
+    const tif = join(tmp, "half.tif");
+    await writeFile(tif, placePhoto(HALF_PLACE));
+    for (const mode of ["coarsen", "strip"]) {
+      const { id, consent } = await make(`Half ${mode}`, mode);
+      await expect(attachConsentDocument(repo, id, consent.id, tif)).rejects.toThrow(LOCATION_UNREAD_REFUSAL);
+      expect(repo.listSourceIds(id)).toEqual([]);
+    }
+    const { id, consent } = await make("Half keep", "keep");
+    await attachConsentDocument(repo, id, consent.id, tif);
+    expect(repo.listSourceIds(id)).toHaveLength(1);
   });
 });
 

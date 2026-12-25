@@ -702,15 +702,15 @@ export const LOCATED_MEDIA = /^(?:image|video|audio)\//u;
 
 /**
  * GPS found, a place named without coordinates (R85), or an image, video or audio file whose
- * metadata could not be read: location governance must apply (fail closed, R57, R58).
+ * metadata, or the place it names (FR-1106), could not be read: location governance must apply (fail closed, R57, R58).
  */
 export function mayHaveLocation(mime: string, extracted: Pick<Extracted, "media">): boolean {
   if (extracted.media?.gps || extracted.media?.locationText) return true;
-  return LOCATED_MEDIA.test(mime) && extracted.media?.readFailed === true;
+  return LOCATED_MEDIA.test(mime) && (extracted.media?.readFailed === true || extracted.media?.placeUnread === true);
 }
 
 /**
- * FR-787: located only because the media's details could not be read (no location was found): the words then say that
+ * FR-787: located only because the media's details, or the place among them (FR-1106), could not be read (no location was found): the words then say that
  * the details could not be read, never that the file contains location data. The decision is the same (R57).
  */
 export function locationUnread(mime: string, extracted: Pick<Extracted, "media">): boolean {
