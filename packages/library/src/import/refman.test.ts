@@ -13,7 +13,6 @@ import { primary, type Project } from "@ao/core";
 import { buildPdf, buildZip } from "../../../../tests/fixtures/generate.mjs";
 import { buildCalibreLibrary } from "../../tests/fixtures/refman/calibre.mjs";
 import { writeCraftedJournal } from "../../tests/fixtures/sqlite/crafted-journal.mjs";
-import { threadCpu } from "../../tests/thread-cpu.js";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { shutdownExtractors } from "../extract/index.js";
@@ -804,9 +803,9 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
   /**
    * R776: these four guard against work that grows faster than the input, also work quadratic in the NUMBER of records
    * with a cheap step. A wall-clock bound fails on a busy machine, so each measures a ratio of processor time instead:
-   * n records and 4n records from the same generator, each parse timed alone by this thread's own processor time
-   * (thread-cpu.ts, best of three). Linear work gives about 4; work quadratic in the records about 16. Sizes stay under
-   * the export's limits (200 000 records; 500 000 RDF elements).
+   * n records and 4n records from the same generator, each parse timed alone by process.cpuUsage() (user + system,
+   * best of three). Linear work gives about 4; work quadratic in the records about 16. Sizes stay under the export's
+   * limits (200 000 records; 500 000 RDF elements).
    */
   const RATIO: Record<string, { ext: string; adapter: (p: string) => ImportSourceAdapter; make: (n: number) => string; n?: number; unreadable?: true }> = {
     // Entries that never close make the export unreadable as a whole: both files give no record, and are still parsed through.
@@ -815,13 +814,14 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
     "RIS: many records": { ext: "ris", adapter: risAdapter, make: (n) => "TY  - JOUR\nTI  - x\nER  - \n".repeat(n) },
     "Zotero RDF: many items": { ext: "rdf", adapter: zoteroRdfAdapter, make: (n) => H + '<bib:Book rdf:about="#x"><dc:title>t</dc:title></bib:Book>'.repeat(n) + "</rdf:RDF>", n: 50_000 },
   };
-  /** The best of three processor times of one parse, in ms: this thread's own, which does all but read the file (FR-931). */
+  /** The best of three processor times of one parse, in µs (the library's tests run in forks: this file alone). */
   const cpuOf = async (adapter: (p: string) => ImportSourceAdapter, p: string) => {
     let best = Number.POSITIVE_INFINITY;
     for (let i = 0; i < 3; i++) {
-      const spent = threadCpu();
+      const t0 = process.cpuUsage();
       await collect(adapter(p));
-      best = Math.min(best, spent());
+      const d = process.cpuUsage(t0);
+      best = Math.min(best, d.user + d.system);
     }
     return best;
   };
@@ -837,8 +837,8 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
     expect((await collect(r.adapter(large))).length, `${name}: records read of 4n`).toBe(4 * counted);
     const n = await cpuOf(r.adapter, small);
     const n4 = await cpuOf(r.adapter, large);
-    expect(n, `${name}: the smaller parse is long enough to measure`).toBeGreaterThan(20);
-    console.log(`R776 ratio ${name}: ${(n4 / n).toFixed(2)} (n ${Math.round(n)} ms, 4n ${Math.round(n4)} ms)`);
+    expect(n, `${name}: the smaller parse is long enough to measure`).toBeGreaterThan(20_000);
+    console.log(`R776 ratio ${name}: ${(n4 / n).toFixed(2)} (n ${Math.round(n / 1000)} ms, 4n ${Math.round(n4 / 1000)} ms)`);
     expect(n4 / n, `${name}: processor time of 4n records against n`).toBeLessThan(8);
   };
   for (const [name, text] of Object.entries(bib)) {
