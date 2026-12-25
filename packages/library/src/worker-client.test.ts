@@ -281,6 +281,26 @@ describe("WorkerClient.submit", () => {
     expect(await workerTempDirs()).toEqual([]);
   });
 
+  it("FR-655 (WB7 M2): what is left in the worker's scratch folder (`.work-<id>`, beside the output) is not taken over, and goes with the job's own work folder", async () => {
+    const { project } = await repo.createProject({ name: "E", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } });
+    const input = join(files, "scan.pdf");
+    await writeFile(input, "pdf");
+    const output = join(files, "out", "ocr.pdf");
+    const worker = await stubWorker(async (job) => {
+      const out = job.body.output;
+      await writeFile(out, "searchable pdf");
+      await writeFile(`${out}.txt`, "recognised text");
+      const left = join(dirname(out), ".work-x", "ocrmypdf.io.y");
+      await mkdir(left, { recursive: true });
+      await writeFile(join(left, "000001_ocr.txt"), "half-made");
+      return { status: "done", result: { output: out, meta: {} } };
+    });
+    const r = await new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type: "pdf.ocr", input, output, params: {} });
+    expect(r.files).toEqual([output, `${output}.txt`]);
+    expect((await readdir(dirname(output))).sort()).toEqual(["ocr.pdf", "ocr.pdf.txt"]);
+    expect(await workerTempDirs()).toEqual([]);
+  });
+
   it("keeps a job pending when the worker is unreachable and resubmits it on the next launch", async () => {
     const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
     const input = join(files, "a.png");

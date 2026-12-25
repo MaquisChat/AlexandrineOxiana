@@ -1661,6 +1661,8 @@ async function privateDir(path: string): Promise<void> {
 async function walkFiles(dir: string): Promise<string[]> {
   const out: string[] = [];
   for (const e of await fsp.readdir(dir, { withFileTypes: true })) {
+    // FR-655 (WB7 M2): the worker's scratch folder, beside a file output; it is still there when its removal failed.
+    if (e.isDirectory() && e.name.startsWith(".work-")) continue;
     const p = join(dir, e.name);
     if (e.isDirectory()) out.push(...(await walkFiles(p)));
     else if (e.isFile()) out.push(p);
