@@ -236,15 +236,23 @@ describe("WorkerClient.submit", () => {
       const outside = join(tmp, "private.mp4"); // a file of the computer, outside the library
       await writeFile(outside, "private");
       const output = join(files, "capture");
+      const beside = join(`${output}-2`, "s.mp4"); // in a neighbour folder whose name begins like the job's own
+      await mkdir(dirname(beside), { recursive: true });
+      await writeFile(beside, "beside");
       const worker = await stubWorker(async (job) => {
         const out = job.body.output;
+        // Only a FOLDER named `.work-...` is the worker's scratch folder; any other folder, also one with a dot, is the job's own.
+        const inFolder = join(out, ".sub", "deep.mp4");
+        await mkdir(dirname(inFolder));
+        for (const f of [inFolder, join(out, ".work-abc.mp4")]) await writeFile(f, "own");
         // One accented name composed, one decomposed (as HFS+ keeps them); listed as the folder gives them, as the worker does.
         for (const n of ["abc.mp4", "Caf\u00e9 M\u00fcller.mp4", "Zu\u0308rich.jpg", "abc.info.json", "abc.comments.json"]) await writeFile(join(out, n), n);
         const own = async (end: RegExp) => (await readdir(out)).filter((n) => end.test(n)).sort().map((n) => join(out, n));
         // The second names the same file by a path that begins in the job's folder and climbs out of it.
-        const others = [outside, [out, ...relative(output, outside).split(sep)].join(sep)];
+        // The last two are no text at all: they are passed by, and do not end the job.
+        const others = [outside, [out, ...relative(output, outside).split(sep)].join(sep), beside, 7, null];
         const meta = {
-          files: [...others, ...(await own(/\.(mp4|jpg)$/)), join(out, "gone.mp4")],
+          files: [...others, ...(await own(/\.(mp4|jpg)$/)), inFolder, join(out, "gone.mp4")],
           infoJson: [...others, ...(await own(/\.info\.json$/))],
           comments: [...others, ...(await own(/\.comments\.json$/))],
           tool: "yt-dlp", toolVersion: "1", partial: true, errorCode: "RATE_LIMITED",
@@ -255,15 +263,30 @@ describe("WorkerClient.submit", () => {
       expect(r.encrypted).toBe(encrypted);
       expect(r.meta).toEqual({
         // The last was never there: it stays listed, so that the capture fails on it as before and does not save the rest without a word.
-        files: ["Caf\u00e9 M\u00fcller.mp4", "Zu\u0308rich.jpg", "abc.mp4", "gone.mp4"].map((n) => join(output, n)),
+        files: [".work-abc.mp4", "Caf\u00e9 M\u00fcller.mp4", "Zu\u0308rich.jpg", "abc.mp4", join(".sub", "deep.mp4"), "gone.mp4"].map((n) => join(output, n)),
         infoJson: [join(output, "abc.info.json")],
         comments: [join(output, "abc.comments.json")],
         tool: "yt-dlp", toolVersion: "1", partial: true, errorCode: "RATE_LIMITED",
       });
-      expect(r.files).toHaveLength(5);
+      expect(r.files).toHaveLength(7);
+      expect(r.files).toEqual(expect.arrayContaining([join(output, ".work-abc.mp4"), join(output, ".sub", "deep.mp4")]));
       expect(await readFile(outside, "utf8")).toBe("private");
+      expect(await readFile(beside, "utf8")).toBe("beside");
     });
   }
+
+  it("FR-655 (WB7 M1): only a download's lists are checked: the answer of another job stays as the worker gave it", async () => {
+    const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    const input = join(files, "a.png");
+    await writeFile(input, "png");
+    const meta = { files: ["a word", 7], infoJson: ["a word"], comments: ["a word"] };
+    const worker = await stubWorker(async (job) => {
+      await writeFile(job.body.output, "jpeg");
+      return { status: "done", result: { output: job.body.output, meta } };
+    });
+    const r = await new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type: "image.proxy", input, output: join(files, "o.jpg"), params: {} });
+    expect(r.meta).toEqual(meta);
+  });
 
   it("cancels the worker job when the signal aborts", async () => {
     const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
