@@ -125,26 +125,28 @@ it("stays crashed when the abort comes as the shell is killed", async ({ onTestF
 });
 
 // FR-980. One turn of the event loop can end the pipe, let Playwright write to it and only then
-// emit the pipe's close events, with the exit signal a turn later still. Hold both back to force it.
-// In the other order the close events come first: hold back the exit signal and Playwright instead.
-// atClose runs inside Playwright's close, so in the first order only. aTurnLater runs one turn after
-// the order is reached, before the held events are let go, and is told whether the start has ended.
+// emit the pipe's close events, with the exit signal a turn later still. forced() holds both kinds of
+// event back until Node has ended the pipe and the exit signal of a dead shell is in hand. Then Playwright
+// writes first, or the pipe's close events go first, and the exit signal follows when the start has acted
+// on that. So the order does not depend on how fast the machine is. A shell that is alive is the exception:
+// its exit signal comes from the start's own kill. atClose runs inside Playwright's close, so in the first
+// order only. afterwards runs before the exit signal is let go and is told whether the start has ended.
 const orders = ["Playwright closes the lost pipe", "the pipe's close event comes"] as const;
 async function forced(
   first: typeof orders[number], f: Awaited<ReturnType<typeof fixture>>, script: string,
   cleanup: (fn: () => void) => void,
-  { release = true, atClose, aTurnLater }: {
-    release?: boolean; atClose?: () => void; aTurnLater?: (ended: boolean) => void;
+  { release = true, alive = false, atClose, afterwards }: {
+    release?: boolean; alive?: boolean; atClose?: () => void; afterwards?: (ended: boolean) => void;
   } = {},
 ) {
   const { chromium } = await import("playwright-core");
   let holding = true;
-  const held: (() => void)[] = [];
-  function holdBack(emitter: EventEmitter, name: string) {
+  const held = { close: [] as (() => void)[], exit: [] as (() => void)[] };
+  function holdBack(emitter: EventEmitter, name: keyof typeof held) {
     const emit = emitter.emit.bind(emitter) as (event: string | symbol, ...args: unknown[]) => boolean;
     emitter.emit = ((event: string | symbol, ...args: unknown[]) => {
       if (!holding || event !== name) return emit(event, ...args);
-      held.push(() => { emit(event, ...args); });
+      held[name].push(() => { emit(event, ...args); });
       return true;
     }) as typeof emitter.emit;
   }
@@ -155,12 +157,7 @@ async function forced(
     const shell = (message as { process: ChildProcess }).process;
     shell.once("spawn", () => {
       holdBack(shell, "exit");
-      for (const stream of shell.stdio.slice(3)) {
-        if (!stream) continue;
-        if (first === orders[0]) holdBack(stream, "close");
-        // owned-browser.ts listens to the pipe first, so it has heard of the close when this runs.
-        else stream.once("close", reached);
-      }
+      for (const stream of shell.stdio.slice(3)) if (stream) holdBack(stream, "close");
       input = shell.stdio[3];
     });
   };
@@ -169,13 +166,18 @@ async function forced(
   const spy = vi.spyOn(chromium, "connectOverCDP").mockImplementationOnce((async (
     transport: ConnectOverCDPTransport, options: ConnectOverCDPOptions,
   ) => {
+    // Node has ended the pipe, and owned-browser.ts has not heard of it.
+    await vi.waitFor(() => {
+      expect(input?.destroyed).toBe(true);
+      expect(held.close).not.toHaveLength(0);
+      if (!alive) expect(held.exit).toHaveLength(1);
+    }, { timeout: 3000, interval: 1 });
     if (first === orders[0]) {
-      // Node has ended the pipe, and owned-browser.ts has not heard of it.
-      await vi.waitFor(() => { expect(input?.destroyed).toBe(true); }, { timeout: 3000, interval: 1 });
       const close = transport.close.bind(transport);
       transport.close = () => { close(); atClose?.(); reached(); };
     } else {
-      await inOrder; // Playwright does not write before the pipe's close event.
+      for (const deliver of held.close.splice(0)) deliver();
+      reached();
     }
     return chromium.connectOverCDP(transport, options);
   }) as typeof chromium.connectOverCDP);
@@ -185,12 +187,13 @@ async function forced(
   let ended = false;
   void pending.catch(() => { ended = true; });
   await inOrder;
-  // The held events arrive a turn later, or never.
-  await new Promise(setImmediate);
-  aTurnLater?.(ended);
+  // The start acts on the order in promise jobs. A tick comes after those and before any timer or event,
+  // so what follows finds the start waiting or ended, however busy the machine is.
+  await new Promise(process.nextTick);
+  afterwards?.(ended);
   if (release) {
     holding = false;
-    for (const deliver of held.splice(0)) deliver();
+    for (const deliver of [...held.close, ...held.exit]) deliver();
   }
   return pending;
 }
@@ -218,10 +221,11 @@ it("gives up on an exit signal that never comes after Playwright closes the lost
   let closedAt = 0;
   const overdue = vi.fn();
   await expect(forced(orders[0], f, "kill -KILL $$", onTestFinished, {
-    release: false, atClose: () => { closedAt = performance.now(); setTimeout(overdue, 150); },
+    release: false, atClose: () => { closedAt = performance.now(); },
+    afterwards: () => { setTimeout(overdue, 150); },
   })).rejects.toThrow(/^crashed$/);
-  // The wait is the 100 ms of owned-browser.ts, and no shorter. Timers end in the order of their times however
-  // busy the machine is, so it is also over before a timer of 150 ms that was set just before it.
+  // The wait is the 100 ms of owned-browser.ts, and no shorter. It is also over before a timer of 150 ms
+  // that was set after it began: timers end in the order of their times, however busy the machine is.
   expect(performance.now() - closedAt).toBeGreaterThanOrEqual(90);
   expect(overdue).not.toHaveBeenCalled();
   f.gone();
@@ -231,9 +235,9 @@ it("does not wait for the exit signal when the start is aborted", async ({ onTes
   const f = await fixture(onTestFinished);
   let endedAtOnce: boolean | undefined;
   await expect(forced(orders[0], f, "kill -KILL $$", onTestFinished, {
-    release: false, atClose: () => { f.controller.abort(); }, aTurnLater: ended => { endedAtOnce = ended; },
+    release: false, atClose: () => { f.controller.abort(); }, afterwards: ended => { endedAtOnce = ended; },
   })).rejects.toThrow(/^crashed$/);
-  // No clock is read: the start has ended by the turn of the event loop after Playwright's close.
+  // No clock is read: the start has ended before a timer could run.
   expect(endedAtOnce).toBe(true);
   f.gone();
 });
@@ -241,7 +245,7 @@ it("does not wait for the exit signal when the start is aborted", async ({ onTes
 it("stays crashed when the abort comes while it waits for the exit signal", async ({ onTestFinished }) => {
   const f = await fixture(onTestFinished);
   await expect(forced(orders[0], f, "kill -KILL $$", onTestFinished, {
-    aTurnLater: () => { f.controller.abort(); },
+    afterwards: () => { f.controller.abort(); },
   })).rejects.toThrow(/^crashed$/);
   f.gone();
 });
@@ -260,9 +264,11 @@ it("scrubs malformed protocol data and kills the unresponsive child", async ({ o
 
 // A known limit, not what is wanted. finish() kills a shell that closed its pipe and lives on, and the exit
 // signal of that kill cannot be told from a kill from outside. Before FR-980 the first order gave "crashed".
+// The exit signal of the kill has to come within the 100 ms of the wait, or the answer is "crashed" after all.
 it.each(orders)("known limit: takes its own kill of a live shell for one from outside when %s first", async first => {
   const f = await fixture(onTestFinished);
-  await expect(forced(first, f, "exec 3<&- 4>&-; exec /bin/sleep 5", onTestFinished)).rejects.toThrow(/^killed$/);
+  const shell = "exec 3<&- 4>&-; exec /bin/sleep 5";
+  await expect(forced(first, f, shell, onTestFinished, { alive: true })).rejects.toThrow(/^killed$/);
   f.gone();
 });
 
