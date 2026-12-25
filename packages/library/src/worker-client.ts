@@ -41,7 +41,7 @@ import type { Readable } from "node:stream";
 import type { Asset, EntityType, PolicyDecision, ProcessingOp } from "@ao/core";
 import { decryptStream, encryptStream } from "./crypto/format.js";
 import { checkWrite, copyFileAtomic, renameWithRetry, writeFileAtomic } from "./fs/atomic.js";
-import { insideFolder, insideLibrary, libraryRealRoot, realOrNearest } from "./fs/inside-library.js";
+import { insideFolder, insideLibrary, libraryRealRoot, realOrNearest, within } from "./fs/inside-library.js";
 import type { IndexDb } from "./index/db.js";
 import {
   LOCKED_CODE, UNFINISHED, appendJobRecords, appendNewJobRecord, assertNoSecrets, claimJobRecord, compactJobJournal, errorCode, fromLibraryPath, isPending,
@@ -165,7 +165,7 @@ export interface JobResult {
   output: string;
   /** Every file written under the destination. */
   files: string[];
-  /** Worker meta, with worker temp paths rewritten to their final paths. */
+  /** Worker meta, with worker temp paths rewritten to their final paths; a download's lists name only files inside `output`. */
   meta: Record<string, unknown>;
   /** True when the files were written encrypted with the project key. */
   encrypted: boolean;
@@ -978,6 +978,7 @@ export class WorkerClient {
         // FR-834 (R891 1): the check before the finish step: a job cut (by a destruction or a lock) does not call it.
         if (endedBy()) await unpublish();
         const meta = rewritePaths(state.result?.meta ?? {}, outDir, finalBase) as Record<string, unknown>;
+        if (job.type === "capture.download") keepOwnFiles(meta, finalBase);
         const result: JobResult = { id, type: job.type, output: job.output, files, meta, encrypted: dataKey !== null };
         if (job.finish) {
           try {
@@ -1657,12 +1658,21 @@ async function privateDir(path: string): Promise<void> {
   if (process.platform !== "win32") await fsp.chmod(path, 0o700); // the umask may have narrowed nothing, but be explicit
 }
 
+/**
+ * FR-998: a Mac's companion file `._<name>`, which keeps extra details of the file `<name>` beside it on a disk without the
+ * Mac's own file system. With no such file beside it, a `._` name is a file's own: yt-dlp names what it lists for a search
+ * page after the words searched for.
+ */
+const isCompanion = (path: string): boolean => basename(path).startsWith("._") && existsSync(join(dirname(path), basename(path).slice(2)));
+
 async function walkFiles(dir: string): Promise<string[]> {
   const out: string[] = [];
   for (const e of await fsp.readdir(dir, { withFileTypes: true })) {
+    // FR-655 (WB7 M2): the worker's scratch folder, beside a file output; it is still there when its removal failed.
+    if (e.isDirectory() && e.name.startsWith(".work-")) continue;
     const p = join(dir, e.name);
     if (e.isDirectory()) out.push(...(await walkFiles(p)));
-    else if (e.isFile()) out.push(p);
+    else if (e.isFile() && !isCompanion(p)) out.push(p);
   }
   return out.sort();
 }
@@ -1775,6 +1785,20 @@ function rewritePaths(value: unknown, from: string, to: string): unknown {
     return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, rewritePaths(v, from, to)]));
   }
   return value;
+}
+
+/**
+ * FR-655 (WB7 M1): the lists of files in a download's answer (`files`, `infoJson`, `comments`) keep only paths inside the
+ * folder the job hands its files over in (`into`). A capture reads and stores what they name, so a path of any other file
+ * of the computer is dropped. A file of that folder that is not there stays listed, and the capture does with it what it
+ * always did (a missing recording fails it): dropped here, the rest would be saved without a word.
+ * FR-998: a Mac's companion file is dropped too: the worker lists it like any other, and the job does not hand it over.
+ */
+function keepOwnFiles(meta: Record<string, unknown>, into: string): void {
+  for (const list of ["files", "infoJson", "comments"]) {
+    const named = meta[list];
+    if (Array.isArray(named)) meta[list] = named.filter((f) => typeof f === "string" && within(into, f) && !isCompanion(f));
+  }
 }
 
 // ---------- the optional tools (Task 48a, R126) ----------

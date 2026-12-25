@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AuditEvent } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -230,6 +230,64 @@ describe("WorkerClient.submit", () => {
     expect(await workerTempDirs()).toEqual([]);
   });
 
+  for (const encrypted of [false, true]) {
+    it(`FR-655 (WB7 M1): a download's lists name only files of its own folder (${encrypted ? "encrypted" : "plain"} project): a path outside it is dropped, a name with accents stays`, async () => {
+      const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: encrypted ? { enabled: true, passphrase: "pw" } : { enabled: false } });
+      const outside = join(tmp, "private.mp4"); // a file of the computer, outside the library
+      await writeFile(outside, "private");
+      const output = join(files, "capture");
+      const beside = join(`${output}-2`, "s.mp4"); // in a neighbour folder whose name begins like the job's own
+      await mkdir(dirname(beside), { recursive: true });
+      await writeFile(beside, "beside");
+      const worker = await stubWorker(async (job) => {
+        const out = job.body.output;
+        // Only a FOLDER named `.work-...` is the worker's scratch folder; any other folder, also one with a dot, is the job's own.
+        const inFolder = join(out, ".sub", "deep.mp4");
+        await mkdir(dirname(inFolder));
+        for (const f of [inFolder, join(out, ".work-abc.mp4")]) await writeFile(f, "own");
+        // One accented name composed, one decomposed (as HFS+ keeps them); listed as the folder gives them, as the worker does.
+        for (const n of ["abc.mp4", "Caf\u00e9 M\u00fcller.mp4", "Zu\u0308rich.jpg", "abc.info.json", "abc.comments.json"]) await writeFile(join(out, n), n);
+        const own = async (end: RegExp) => (await readdir(out)).filter((n) => end.test(n)).sort().map((n) => join(out, n));
+        // The second names the same file by a path that begins in the job's folder and climbs out of it.
+        // The last two are no text at all: they are passed by, and do not end the job.
+        const others = [outside, [out, ...relative(output, outside).split(sep)].join(sep), beside, 7, null];
+        const meta = {
+          files: [...others, ...(await own(/\.(mp4|jpg)$/)), inFolder, join(out, "gone.mp4")],
+          infoJson: [...others, ...(await own(/\.info\.json$/))],
+          comments: [...others, ...(await own(/\.comments\.json$/))],
+          tool: "yt-dlp", toolVersion: "1", partial: true, errorCode: "RATE_LIMITED",
+        };
+        return { status: "done", result: { output: out, meta } };
+      });
+      const r = await new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type: "capture.download", input: "https://www.youtube.com/watch?v=abc", output, params: { tool: "yt-dlp" } });
+      expect(r.encrypted).toBe(encrypted);
+      expect(r.meta).toEqual({
+        // The last was never there: it stays listed, so that the capture fails on it as before and does not save the rest without a word.
+        files: [".work-abc.mp4", "Caf\u00e9 M\u00fcller.mp4", "Zu\u0308rich.jpg", "abc.mp4", join(".sub", "deep.mp4"), "gone.mp4"].map((n) => join(output, n)),
+        infoJson: [join(output, "abc.info.json")],
+        comments: [join(output, "abc.comments.json")],
+        tool: "yt-dlp", toolVersion: "1", partial: true, errorCode: "RATE_LIMITED",
+      });
+      expect(r.files).toHaveLength(7);
+      expect(r.files).toEqual(expect.arrayContaining([join(output, ".work-abc.mp4"), join(output, ".sub", "deep.mp4")]));
+      expect(await readFile(outside, "utf8")).toBe("private");
+      expect(await readFile(beside, "utf8")).toBe("beside");
+    });
+  }
+
+  it("FR-655 (WB7 M1): only a download's lists are checked: the answer of another job stays as the worker gave it", async () => {
+    const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    const input = join(files, "a.png");
+    await writeFile(input, "png");
+    const meta = { files: ["a word", 7], infoJson: ["a word"], comments: ["a word"] };
+    const worker = await stubWorker(async (job) => {
+      await writeFile(job.body.output, "jpeg");
+      return { status: "done", result: { output: job.body.output, meta } };
+    });
+    const r = await new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type: "image.proxy", input, output: join(files, "o.jpg"), params: {} });
+    expect(r.meta).toEqual(meta);
+  });
+
   it("cancels the worker job when the signal aborts", async () => {
     const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
     const input = join(files, "a.png");
@@ -243,6 +301,26 @@ describe("WorkerClient.submit", () => {
     expect((err as WorkerJobError).code).toBe("CANCELLED");
     expect(worker.requests).toContain("POST /jobs/j1/cancel");
     expect(jobRows().map((r) => r.status)).toEqual(["cancelled"]);
+    expect(await workerTempDirs()).toEqual([]);
+  });
+
+  it("FR-655 (WB7 M2): what is left in the worker's scratch folder (`.work-<id>`, beside the output) is not taken over, and goes with the job's own work folder", async () => {
+    const { project } = await repo.createProject({ name: "E", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } });
+    const input = join(files, "scan.pdf");
+    await writeFile(input, "pdf");
+    const output = join(files, "out", "ocr.pdf");
+    const worker = await stubWorker(async (job) => {
+      const out = job.body.output;
+      await writeFile(out, "searchable pdf");
+      await writeFile(`${out}.txt`, "recognised text");
+      const left = join(dirname(out), ".work-x", "ocrmypdf.io.y");
+      await mkdir(left, { recursive: true });
+      await writeFile(join(left, "000001_ocr.txt"), "half-made");
+      return { status: "done", result: { output: out, meta: {} } };
+    });
+    const r = await new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type: "pdf.ocr", input, output, params: {} });
+    expect(r.files).toEqual([output, `${output}.txt`]);
+    expect((await readdir(dirname(output))).sort()).toEqual(["ocr.pdf", "ocr.pdf.txt"]);
     expect(await workerTempDirs()).toEqual([]);
   });
 
@@ -273,6 +351,53 @@ describe("WorkerClient.submit", () => {
     expect(resumed[0]!.result!.output).toBe(output);
     expect(await readFile(output, "utf8")).toBe("jpeg");
     expect(jobRows().map((r) => r.status)).toEqual(["done"]);
+  });
+
+  // `made`: the job's own files, each with a Mac's companion file `._<name>` beside it.
+  for (const [type, name, made] of [
+    ["image.proxy", "proxy.jpg", ["proxy.jpg"]],
+    ["video.proxy", "proxy.mp4", ["proxy.mp4"]],
+    ["pdf.ocr", "ocr.pdf", ["ocr.pdf", "ocr.pdf.txt"]],
+    ["capture.download", "capture", ["abc.info.json", "abc.mp4"]],
+  ] as const) {
+    it(`FR-998: a Mac's companion files (\`._<name>\`) beside the files of ${type} are not taken over`, async () => {
+      const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+      const download = type === "capture.download";
+      const input = download ? "https://www.youtube.com/watch?v=abc" : join(files, "in.bin");
+      if (!download) await writeFile(input, "bytes");
+      const output = join(files, "out", name);
+      const into = download ? output : dirname(output);
+      const worker = await stubWorker(async (job) => {
+        const dir = download ? job.body.output : dirname(job.body.output);
+        for (const n of made) {
+          await writeFile(join(dir, n), "made");
+          await writeFile(join(dir, `._${n}`), "Mac OS X");
+        }
+        // The worker's lists are of what is in its folder, so they name a download's companion files too.
+        const listed = (await readdir(dir)).sort().map((n) => join(dir, n));
+        const meta = download ? { files: listed.filter((f) => f.endsWith(".mp4")), infoJson: listed.filter((f) => f.endsWith(".json")), comments: [] } : {};
+        return { status: "done", result: { output: job.body.output, meta } };
+      });
+      const r = await new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type, input, output, params: {} });
+      expect(r.files).toEqual(made.map((n) => join(into, n)));
+      expect((await readdir(into)).sort()).toEqual([...made]);
+      if (download) expect(r.meta).toEqual({ files: [join(into, "abc.mp4")], infoJson: [join(into, "abc.info.json")], comments: [] });
+      expect(await workerTempDirs()).toEqual([]);
+    });
+  }
+
+  it("FR-998: a file of the job's own whose name begins so, with no such file beside it, is taken over as before", async () => {
+    const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    // yt-dlp's list for the address of a search page is named after the words searched for (here "._words").
+    const worker = await stubWorker(async (job) => {
+      const listed = ["._words.info.json", "abc.info.json"].map((n) => join(job.body.output, n));
+      for (const f of listed) await writeFile(f, "{}");
+      return { status: "done", result: { output: job.body.output, meta: { files: [], infoJson: listed, comments: [] } } };
+    });
+    const output = join(files, "capture");
+    const r = await new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type: "capture.download", input: "https://www.youtube.com/results?search_query=._words", output, params: { tool: "yt-dlp" } });
+    expect(r.files).toEqual([join(output, "._words.info.json"), join(output, "abc.info.json")]);
+    expect(r.meta.infoJson).toEqual(r.files);
   });
 });
 
