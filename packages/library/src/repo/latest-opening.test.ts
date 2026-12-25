@@ -19,7 +19,7 @@ import { reconnect } from "../reconnect.js";
 import { GovernanceViolationError, LibraryClosedError, ReadOnlyLibraryError } from "./errors.js";
 import { appendRefusalEvent, importChange, writeQueueTurn, type Repo } from "./repo.js";
 import type { RepoOptions } from "./state.js";
-import { openTestRepo, sameRepository, type InternalOptions } from "./testing.js";
+import { SimulatedCrash, openTestRepo, sameRepository, seams, type InternalOptions } from "./testing.js";
 import { pendingMarkers } from "./txn.js";
 
 const STORE = { action: "store" as const, store: { identifiable: false, hasLocation: false } };
@@ -34,6 +34,7 @@ let kit: Kit | undefined;
 /** Lets go of every change a test still holds in its turn, before the kit closes (a close waits for that change). */
 const letGo: Array<() => void> = [];
 afterEach(async () => {
+  seams.crashAt = undefined;
   for (const release of letGo.splice(0)) release();
   await kit?.close().catch(() => {});
   kit = undefined;
@@ -196,6 +197,15 @@ describe("FR-967: on one handle, the latest opening is the repository that makes
     const p = await makeProject(kit);
     const root = kit.lib.root;
     const before = opsOf(await auditEvents(kit, p));
+    // A change in another project, cut off before its audit entry: an opening that writes rolls it back.
+    const cut = await makeProject(kit, undefined, false, "Cut off");
+    const cutProject = async () => (await snapshot(root)).filter((f) => f.startsWith(`${cut.folder}/`));
+    const whole = await cutProject();
+    seams.crashAt = "before-audit";
+    await expect(change(kit.repo, cut, "test.cut")).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.crashAt = undefined;
+    const halfWritten = await cutProject();
+    expect(halfWritten).not.toEqual(whole);
     const held = heldChange(kit.repo, p, "test.held");
     await held.inside;
     // As the capture of another computer that has the library by then: an opening that writes sweeps such a folder.
@@ -210,6 +220,8 @@ describe("FR-967: on one handle, the latest opening is the repository that makes
     await closed;
     const ended = await outcome;
     expect(await there()).toBe(true);
+    expect(await pendingMarkers(root)).toBe(1);
+    expect(await cutProject()).toEqual(halfWritten);
     expect(ended).toBeInstanceOf(LibraryClosedError);
     expect(opsOf(await wholeChain(kit, p))).toEqual([...before, "test.held"]);
 
@@ -218,13 +230,49 @@ describe("FR-967: on one handle, the latest opening is the repository that makes
     try {
       expect(again.mode).toBe("read-write");
       const repo = await open(kit, {}, again);
-      expect(repo.integrityWarnings).toEqual([]);
+      expect(repo.integrityWarnings.map((w) => [w.kind, w.projectId])).toEqual([["rolled-back-incomplete-write", cut.id]]);
+      expect(await pendingMarkers(root)).toBe(0);
+      expect(await cutProject()).toEqual(whole);
       expect(await there()).toBe(false);
       await change(repo, p, "test.after");
       expect(opsOf(await wholeChain(kit, p))).toEqual([...before, "test.held", "test.after"]);
     } finally {
       await again.close();
     }
+  });
+
+  it("an opening refused because the library was closed lets the openings behind it go on: each is refused too, and none waits for ever", async () => {
+    kit = await makeKit("ao-fr967-closed-line-");
+    const k = kit;
+    const p = await makeProject(kit);
+    const held = heldChange(kit.repo, p, "test.held");
+    await held.inside;
+    const outcome = (o: Promise<unknown>) => o.then(() => "opened", (e: unknown) => e);
+    const waiting = [outcome(open(k)), outcome(open(k))];
+    const closed = kit.lib.close().then(() => "closed");
+    waiting.push(outcome(open(k)));
+    held.release();
+    await held.done;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<string>((r) => (timer = setTimeout(() => r("still waiting"), 3000)));
+    const ended = await Promise.all([...waiting, closed].map((o) => Promise.race([o, bound])));
+    clearTimeout(timer);
+    expect(ended).toEqual([expect.any(LibraryClosedError), expect.any(LibraryClosedError), expect.any(LibraryClosedError), "closed"]);
+  });
+
+  it("an opening for checking only (noHeal) is not refused on a closed handle, and writes nothing there", async () => {
+    kit = await makeKit("ao-fr967-closed-check-");
+    const p = await makeProject(kit);
+    const root = kit.lib.root;
+    await kit.lib.close();
+    const planted = join(root, ".tmp", "capture-other");
+    await mkdir(planted, { recursive: true });
+    await writeFile(join(planted, "page.html"), "<p>synthetic</p>");
+    const before = await snapshot(root);
+    const check = await open(kit, { noHeal: true });
+    expect(check.integrityWarnings).toEqual([]);
+    expect(check.getProject(p.id).id).toBe(p.id);
+    expect(await snapshot(root)).toEqual(before);
   });
 
   it("an opening for checking only (noHeal) takes nothing over and is not taken over; nor does an opening on a copy of the handle", async () => {
