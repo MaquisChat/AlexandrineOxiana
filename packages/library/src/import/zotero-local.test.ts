@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -1684,6 +1684,77 @@ processing:
         await ops.writeSource(cur, { ...cur, source: { ...cur.source, publisher: "X" } });
       }, { op: "test.write" });
       expect(JSON.parse(await readFile(file, "utf8"))).toHaveLength(3);
+    });
+  });
+
+  describe("FR-1005: an import and its undo while a source's highlights cannot be read (their file is away)", () => {
+    /** The first import, then a new title and a new note in Zotero for item 1, which has three highlights and notes here. */
+    const setup = async () => {
+      const p = await project();
+      const bulk = bulkImport();
+      const run = async () => {
+        const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+        return { id: h.batchId, counts: (await h.done).counts };
+      };
+      await run();
+      const folder = join(lib.root, byZoteroKey(await sources(p), "AAAA1111").source.folder);
+      const [file, aside] = [join(folder, "annotations.json"), join(tmp, "not-arrived-yet.json")];
+      zoteroEdit((db) => {
+        setTitle(db, 1, "Renamed in Zotero");
+        db.prepare("UPDATE items SET version = 9, clientDateModified = '2024-06-02 08:00:00' WHERE itemID = 1").run();
+        db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (21, 3, 1, 'NOTE0002', 1, '2024-06-02 08:00:00', '2024-06-02 08:00:00', '2024-06-02 08:00:00')").run();
+        db.prepare("INSERT INTO itemNotes (itemID, parentItemID, note, title) VALUES (21, 1, '<p>second thoughts</p>', 'second')").run();
+      });
+      const a = async () => byZoteroKey(await sources(p), "AAAA1111");
+      return { p, bulk, run, a, record: () => readFile(join(folder, "source.json"), "utf8"), away: () => rename(file, aside), back: () => rename(aside, file) };
+    };
+    const keys = (sf: SourceFile) => sf.annotations.map((x) => x.externalKey).sort();
+    const OLDER = ["zotero:ANNO0001", "zotero:ANNO0002", "zotero:NOTE0001"];
+
+    it("the item that brings a new note fails and changes nothing; once the file is back, the next import adds it to the older ones", async () => {
+      const { run, a, record, away, back } = await setup();
+      const before = await record();
+      await away();
+      expect((await run()).counts).toMatchObject({ failed: 1, updated: 0 });
+      expect(await record()).toBe(before);
+      await back();
+      expect((await run()).counts).toMatchObject({ failed: 0, updated: 1 });
+      expect(titleOf(await a())).toBe("Renamed in Zotero");
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+    });
+
+    it("an undo takes back the title and leaves the highlights it could not read, the older ones among them", async () => {
+      const { p, bulk, run, a, away, back } = await setup();
+      const { id } = await run();
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+      await away();
+      await bulk.undoBatch(p.id, id);
+      expect(titleOf(await a())).not.toBe("Renamed in Zotero");
+      await back();
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+      await repo.updateSource(p.id, (await a()).source.id, { publisher: "Somebody" });
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+    });
+
+    it("an undo that can read them removes what it added, down to the last one: the count and the file go", async () => {
+      const p = await project();
+      const bulk = bulkImport();
+      await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+      zoteroEdit((db) => {
+        db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (21, 3, 1, 'NOTE0002', 1, '2024-06-02 08:00:00', '2024-06-02 08:00:00', '2024-06-02 08:00:00')").run();
+        db.prepare("INSERT INTO itemNotes (itemID, parentItemID, note, title) VALUES (21, 5, '<p>second thoughts</p>', 'second')").run();
+      });
+      const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+      await h.done;
+      const e = byZoteroKey(await sources(p), "EEEE5555");
+      expect(keys(e)).toEqual(["zotero:NOTE0002"]);
+      const folder = join(lib.root, e.source.folder);
+      expect(await readdir(folder)).toContain("annotations.json");
+      await bulk.undoBatch(p.id, h.batchId);
+      expect(await readdir(folder)).not.toContain("annotations.json");
+      const stored = JSON.parse(await readFile(join(folder, "source.json"), "utf8"));
+      expect(stored).not.toHaveProperty("annotationCount");
+      expect(stored).not.toHaveProperty("annotationsSha256");
     });
   });
 

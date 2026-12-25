@@ -224,6 +224,8 @@ export const SourceFile = z.object({
    * annotations.json (annotations.json.enc, sealed, in encrypted projects); source.json keeps `[]`
    * plus annotationCount and annotationsSha256 (of the file's JSON). A source.json from before
    * that still holds them inline is read as is and moved on its next write.
+   * FR-1005: in memory the hash is there only when the annotations were read. A count without it
+   * says that there are some which could not be read now; the empty list then does not mean "none".
    */
   annotations: z.array(Annotation),
   annotationCount: z.number().int().min(0).optional(),

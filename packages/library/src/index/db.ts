@@ -679,11 +679,16 @@ export function duplicateHashes({ source, assets }: Pick<SourceFile, "source" | 
   ];
 }
 
+/** `annotations_partial` of a source whose annotations could not be read when it was indexed, and of which the index holds no words (FR-1005). */
+export const ANNOTATIONS_UNREAD = 2;
+
 /**
  * Indexes (or re-indexes) one source. `extractedText` undefined keeps any text indexed earlier.
  * The text of its annotations comes from `sf.annotations` (callers that read source.json from
  * disk load annotations.json too, see load.ts); like the rest of the content it goes to TEMP only
- * when the source is protected (R30).
+ * when the source is protected (R30). Annotations that are counted but could not be read now (no
+ * hash, see SourceFile) are not gone: the words the index holds of them stay; holding none, it marks
+ * the source (ANNOTATIONS_UNREAD), to be made again once they can be read (`isIndexStale`; FR-1005).
  */
 export function indexSource(db: IndexDb, sf: SourceFile, extractedText?: string, opts: IndexSourceOptions = {}): void {
   const s = sf.source;
@@ -727,8 +732,13 @@ export function indexSource(db: IndexDb, sf: SourceFile, extractedText?: string,
       // inherit an unlocked project's content, even if the project changes.
       deleteSourceFrom(db, TEMP, s.id);
     }
+    const unread = !sf.annotations.length && !!sf.annotationCount && !sf.annotationsSha256;
+    const held = unread
+      ? (db.prepare(`SELECT annotations_partial AS partial FROM ${S.sources} WHERE id = @id AND EXISTS (SELECT 1 FROM ${S.annChunks} WHERE source_id = @id)`).get({ id: s.id }) as { partial: number } | undefined)
+      : undefined;
     putSource(db, S, detail, fts, extractedText);
-    putChunks(db, S, s.id, projectId, "annotation", annotationChunks(sf.annotations));
+    if (unread) db.prepare(`UPDATE ${S.sources} SET annotations_partial = ? WHERE id = ?`).run(held ? held.partial : ANNOTATIONS_UNREAD, s.id);
+    else putChunks(db, S, s.id, projectId, "annotation", annotationChunks(sf.annotations));
     putChunks(db, S, s.id, projectId, "comment", commentChunks(opts.commentText ?? ""));
     db.prepare(`DELETE FROM ${S.assets} WHERE source_id = ?`).run(s.id);
     for (const a of sf.assets) {

@@ -76,7 +76,7 @@ export function runImportChange<T>(
           const parsed = SourceFile.parse(sf);
           // No import write (bulk run, merge, review edit) may add a workspace tag being deleted (41a N2).
           await refuseUnknownTags(core, st, before?.source.tagIds ?? [], parsed.source.tagIds);
-          await writeSourceFile(core, tx, parsed);
+          const written = await writeSourceFile(core, tx, parsed);
           tx.record("source", parsed.source.id, before?.source ?? null, parsed.source);
           // New links to a participant whose consent was withdrawn: queued for review (R117 I1).
           await flagIfWithdrawn(core, tx, st.data, parsed.source.id, parsed.source, before?.source);
@@ -85,7 +85,8 @@ export function runImportChange<T>(
           const now = new Set(parsed.assets.map((a) => a.id));
           for (const a of before?.assets ?? []) if (!now.has(a.id)) tx.record("asset", a.id, a, null);
           const oldAnn = new Set((before?.annotations ?? []).map((a) => a.id));
-          for (const a of parsed.annotations) if (!oldAnn.has(a.id)) tx.record("annotation", a.id, null, a);
+          const kept = new Set(written.annotations.map((a) => a.id)); // one the file already held under its key is not (FR-1005)
+          for (const a of parsed.annotations) if (!oldAnn.has(a.id) && kept.has(a.id)) tx.record("annotation", a.id, null, a);
           const nowAnn = new Set(parsed.annotations.map((a) => a.id));
           for (const a of before?.annotations ?? []) if (!nowAnn.has(a.id)) tx.record("annotation", a.id, a, null);
           if (!st.sources.has(parsed.source.id)) tx.onCommit(() => st.sources.set(parsed.source.id, parsed.source.folder));
@@ -97,7 +98,7 @@ export function runImportChange<T>(
           if (before && !isDeepStrictEqual(before.verification, parsed.verification)) {
             resolved.push(...(await resolveSettledCaptureEntries(core, tx, parsed, "recheck")));
           }
-          tx.index((sink) => sink.indexSource(parsed));
+          tx.index((sink) => sink.indexSource(written));
         },
         deleteSource: (id, o) => deleteSourceInTx(core, tx, id, o),
         clearDeletions: (keys) => clearDeletions(core, tx, keys),

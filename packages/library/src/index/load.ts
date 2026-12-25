@@ -28,17 +28,19 @@ export async function readSource(dir: string, k: ProjectKey | null | undefined, 
 /**
  * `sf` with the annotations kept in its folder's annotations.json(.enc) when source.json lists
  * only their count. Read as the repository reads them (R77): a missing, damaged or undecryptable
- * file gives no annotations (the repository raises the warning when the source is opened).
+ * file gives no annotations (the repository raises the warning when the source is opened), and says
+ * so as the repository does, by the missing hash (see SourceFile, FR-1005).
  */
 export async function withAnnotations(dir: string, sf: SourceFile, k: ProjectKey | null | undefined): Promise<SourceFile> {
   if (sf.annotations.length || !sf.annotationCount) return sf;
+  const { annotationsSha256: _read, ...unread } = sf;
   try {
     let raw = await readMaybe(join(dir, k ? "annotations.json.enc" : "annotations.json"));
-    if (!raw) return sf;
+    if (!raw) return unread;
     if (k) raw = await decryptBytes((id) => (id === k.keyId ? k.key : undefined), raw);
     return { ...sf, annotations: Annotation.array().parse(JSON.parse(raw.toString("utf8"))) };
   } catch {
-    return sf;
+    return unread;
   }
 }
 
