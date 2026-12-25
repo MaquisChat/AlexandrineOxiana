@@ -1658,6 +1658,13 @@ async function privateDir(path: string): Promise<void> {
   if (process.platform !== "win32") await fsp.chmod(path, 0o700); // the umask may have narrowed nothing, but be explicit
 }
 
+/**
+ * FR-998: a Mac's companion file `._<name>`, which keeps extra details of the file `<name>` beside it on a disk without the
+ * Mac's own file system. With no such file beside it, a `._` name is a file's own: yt-dlp names what it lists for a search
+ * page after the words searched for.
+ */
+const isCompanion = (path: string): boolean => basename(path).startsWith("._") && existsSync(join(dirname(path), basename(path).slice(2)));
+
 async function walkFiles(dir: string): Promise<string[]> {
   const out: string[] = [];
   for (const e of await fsp.readdir(dir, { withFileTypes: true })) {
@@ -1665,7 +1672,7 @@ async function walkFiles(dir: string): Promise<string[]> {
     if (e.isDirectory() && e.name.startsWith(".work-")) continue;
     const p = join(dir, e.name);
     if (e.isDirectory()) out.push(...(await walkFiles(p)));
-    else if (e.isFile()) out.push(p);
+    else if (e.isFile() && !isCompanion(p)) out.push(p);
   }
   return out.sort();
 }
@@ -1785,11 +1792,12 @@ function rewritePaths(value: unknown, from: string, to: string): unknown {
  * folder the job hands its files over in (`into`). A capture reads and stores what they name, so a path of any other file
  * of the computer is dropped. A file of that folder that is not there stays listed, and the capture does with it what it
  * always did (a missing recording fails it): dropped here, the rest would be saved without a word.
+ * FR-998: a Mac's companion file is dropped too: the worker lists it like any other, and the job does not hand it over.
  */
 function keepOwnFiles(meta: Record<string, unknown>, into: string): void {
   for (const list of ["files", "infoJson", "comments"]) {
     const named = meta[list];
-    if (Array.isArray(named)) meta[list] = named.filter((f) => typeof f === "string" && within(into, f));
+    if (Array.isArray(named)) meta[list] = named.filter((f) => typeof f === "string" && within(into, f) && !isCompanion(f));
   }
 }
 

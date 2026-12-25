@@ -329,6 +329,53 @@ describe("WorkerClient.submit", () => {
     expect(await readFile(output, "utf8")).toBe("jpeg");
     expect(jobRows().map((r) => r.status)).toEqual(["done"]);
   });
+
+  // `made`: the job's own files, each with a Mac's companion file `._<name>` beside it.
+  for (const [type, name, made] of [
+    ["image.proxy", "proxy.jpg", ["proxy.jpg"]],
+    ["video.proxy", "proxy.mp4", ["proxy.mp4"]],
+    ["pdf.ocr", "ocr.pdf", ["ocr.pdf", "ocr.pdf.txt"]],
+    ["capture.download", "capture", ["abc.info.json", "abc.mp4"]],
+  ] as const) {
+    it(`FR-998: a Mac's companion files (\`._<name>\`) beside the files of ${type} are not taken over`, async () => {
+      const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+      const download = type === "capture.download";
+      const input = download ? "https://www.youtube.com/watch?v=abc" : join(files, "in.bin");
+      if (!download) await writeFile(input, "bytes");
+      const output = join(files, "out", name);
+      const into = download ? output : dirname(output);
+      const worker = await stubWorker(async (job) => {
+        const dir = download ? job.body.output : dirname(job.body.output);
+        for (const n of made) {
+          await writeFile(join(dir, n), "made");
+          await writeFile(join(dir, `._${n}`), "Mac OS X");
+        }
+        // The worker's lists are of what is in its folder, so they name a download's companion files too.
+        const listed = (await readdir(dir)).sort().map((n) => join(dir, n));
+        const meta = download ? { files: listed.filter((f) => f.endsWith(".mp4")), infoJson: listed.filter((f) => f.endsWith(".json")), comments: [] } : {};
+        return { status: "done", result: { output: job.body.output, meta } };
+      });
+      const r = await new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type, input, output, params: {} });
+      expect(r.files).toEqual(made.map((n) => join(into, n)));
+      expect((await readdir(into)).sort()).toEqual([...made]);
+      if (download) expect(r.meta).toEqual({ files: [join(into, "abc.mp4")], infoJson: [join(into, "abc.info.json")], comments: [] });
+      expect(await workerTempDirs()).toEqual([]);
+    });
+  }
+
+  it("FR-998: a file of the job's own whose name begins so, with no such file beside it, is taken over as before", async () => {
+    const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    // yt-dlp's list for the address of a search page is named after the words searched for (here "._words").
+    const worker = await stubWorker(async (job) => {
+      const listed = ["._words.info.json", "abc.info.json"].map((n) => join(job.body.output, n));
+      for (const f of listed) await writeFile(f, "{}");
+      return { status: "done", result: { output: job.body.output, meta: { files: [], infoJson: listed, comments: [] } } };
+    });
+    const output = join(files, "capture");
+    const r = await new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type: "capture.download", input: "https://www.youtube.com/results?search_query=._words", output, params: { tool: "yt-dlp" } });
+    expect(r.files).toEqual([join(output, "._words.info.json"), join(output, "abc.info.json")]);
+    expect(r.meta.infoJson).toEqual(r.files);
+  });
 });
 
 describe("WorkerClient polling", () => {
