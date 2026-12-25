@@ -20,7 +20,8 @@ import { openRepo } from "./repo.js";
 import { addProtocolDocuments, listProtocolDocuments, protocolSeams } from "../protocol-docs.js";
 import { seams } from "./seams.js";
 import { FieldworkInUseError, InvalidInputError, NotFoundError, type Repo } from "./index.js";
-import { projectReviewEntries, setProjectTimeZone } from "./repo.js";
+import { decryptBytes } from "./io.js";
+import { projectDataKey, projectReviewEntries, setProjectTimeZone } from "./repo.js";
 import { openTestRepo } from "./testing.js";
 
 const FAST = 2 ** 10;
@@ -557,6 +558,72 @@ describe("FR-1067: a source that arrives after the withdrawal (a folder that a s
     expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
     expect(await withdrawals(pid)).toHaveLength(2);
     expect((await repo.verifyAudit(pid)).ok).toBe(true);
+  });
+});
+
+describe("FR-1065: the sealed details of people the project's record does not name yet (a folder that a sync program fills)", () => {
+  const reopen = async () => (repo = await openTestRepo(lib, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: FAST }));
+  const at = (enc: string, name: string) => join(lib.root, repo.getProject(enc).folder, name);
+  /** The ids that have an entry in the sealed file, as it is on disk. */
+  async function sealedIds(enc: string): Promise<{ participants: string[]; sessions: string[]; consents: string[] }> {
+    const k = projectDataKey(repo, enc)!;
+    const j = JSON.parse((await decryptBytes((id) => (id === k.keyId ? k.key : undefined), await readFile(at(enc, "fieldwork.json.enc")))).toString("utf8")) as Record<string, Record<string, unknown>>;
+    const ids = (key: string) => Object.keys(j[key] ?? {}).sort();
+    return { participants: ids("participants"), sessions: ids("sessions"), consents: ids("consents") };
+  }
+
+  it("the older record is here, the newer sealed file too: a tag made then drops no one's details, place, notes or reason, and all are shown once the record is here", async () => {
+    const enc = await pseudonymizingProject();
+    const first = await repo.createParticipant(enc, { details: { name: "Rosa Quispe" }, legalBasis: "consent" });
+    const c = await repo.createConsent(enc, { participantId: first.id, scope: "audio", date: "2026-03-14" });
+    const older = await readFile(at(enc, "project.json"));
+    const second = await repo.createParticipant(enc, { details: { name: "Juan Mamani" }, legalBasis: "consent" });
+    const s = await repo.createSession(enc, { date: "2026-03-14", place: "Lima", notes: "By the harbour", legalBasis: "consent" });
+    await repo.withdrawConsent(enc, c.id, { reason: "asked by phone" });
+    const newer = await readFile(at(enc, "project.json"));
+    const shown = await repo.getFieldwork(enc);
+    await writeFile(at(enc, "project.json"), older);
+    await reopen();
+    expect((await repo.getFieldwork(enc)).participants.map((p) => p.details)).toEqual([{ name: "Rosa Quispe" }]);
+    await repo.createTag(enc, "harbour");
+    // What the record does name is written as it is: a change of the details, and their removal.
+    await repo.updateParticipant(enc, first.id, { details: { name: "Rosa Q." }, legalBasis: "consent" });
+    expect(await sealedIds(enc)).toEqual({ participants: [first.id, second.id].sort(), sessions: [s.id], consents: [c.id] });
+    await writeFile(at(enc, "project.json"), newer);
+    await reopen();
+    const now = await repo.getFieldwork(enc);
+    expect(now).toEqual({ ...shown, participants: shown.participants.map((p) => (p.id === first.id ? { ...p, details: { name: "Rosa Q." } } : p)) });
+    expect(now.consents[0]!.withdrawn!.reason).toBe("asked by phone");
+    await repo.updateParticipant(enc, second.id, { details: null });
+    expect((await sealedIds(enc)).participants).toEqual([first.id]);
+  });
+
+  it("a deletion takes the entry of the one it names, also when a crash cut the first try", async () => {
+    const enc = await pseudonymizingProject();
+    const mk = (name: string) => repo.createParticipant(enc, { details: { name }, legalBasis: "consent" });
+    const [stays, goes] = [await mk("Rosa Quispe"), await mk("Juan Mamani")];
+    const s = await repo.createSession(enc, { date: "2026-03-14", place: "Lima", legalBasis: "consent" });
+    const all = { participants: [stays.id, goes.id].sort(), sessions: [s.id], consents: [] };
+    for (const point of ["before-changes", "before-audit"] as const) {
+      seams.crashAt = point;
+      await expect(repo.deleteParticipant(enc, goes.id)).rejects.toThrow();
+      await reopen();
+      expect(await sealedIds(enc)).toEqual(all);
+      expect((await repo.getFieldwork(enc)).participants).toHaveLength(2);
+      seams.crashAt = point;
+      await expect(repo.deleteSession(enc, s.id)).rejects.toThrow();
+      await reopen();
+      expect(await sealedIds(enc)).toEqual(all);
+    }
+    // Committed, then the crash: deleted, and it stays so.
+    seams.crashAt = "before-marker-delete";
+    await expect(repo.deleteParticipant(enc, goes.id)).rejects.toThrow();
+    await reopen();
+    await repo.deleteSession(enc, s.id);
+    await repo.createTag(enc, "harbour");
+    await reopen();
+    expect(await sealedIds(enc)).toEqual({ participants: [stays.id], sessions: [], consents: [] });
+    expect((await repo.getFieldwork(enc)).participants.map((p) => p.id)).toEqual([stays.id]);
   });
 });
 

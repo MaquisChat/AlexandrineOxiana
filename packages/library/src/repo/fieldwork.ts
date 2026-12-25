@@ -636,7 +636,7 @@ export async function deleteParticipant(core: RepoCore, projectId: string, id: s
       if (links.length) throw new FieldworkInUseError(`Participant ${p.code}`, links);
       data.participants = data.participants.filter((x) => x.id !== id);
       data.retiredParticipantCodes = [...new Set([...(data.retiredParticipantCodes ?? []), p.code])];
-      await writeProjectData(core, tx, data);
+      await writeProjectData(core, tx, data, { participant: id });
       tx.record("participant", id, p, null);
     },
     { op: "participant.delete", entity: { type: "participant", id } },
@@ -664,7 +664,7 @@ export async function deleteSession(core: RepoCore, projectId: string, id: strin
       else if (batches.unreadable) links.push("possibly an import whose record cannot be read");
       if (links.length) throw new FieldworkInUseError(`The session of ${s.date}`, links);
       data.sessions = data.sessions.filter((x) => x.id !== id);
-      await writeProjectData(core, tx, data);
+      await writeProjectData(core, tx, data, { session: id });
       tx.record("session", id, s, null);
     },
     { op: "session.delete", entity: { type: "session", id } },
