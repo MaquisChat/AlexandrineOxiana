@@ -58,7 +58,7 @@ import {
 import { decryptStream } from "../crypto/format.js";
 import { extractMetadata } from "../extract/index.js";
 import { copyFileAtomic, renameWithRetry, writeFileAtomic } from "../fs/atomic.js";
-import { shredPath } from "../fs/shred.js";
+import { shredPath, type FileId } from "../fs/shred.js";
 import { LOCATED_MEDIA, locationUnread, mayHaveLocation } from "../import/resolve.js";
 import { stricterLocation, type LocationMode } from "../repo/assets.js";
 import { LibraryClosedError, PolicyDeniedError, isLockedRefusal } from "../repo/errors.js";
@@ -598,13 +598,16 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
   const work = `worker-export-${randomUUID()}`;
   const workDir = join(lib.root, ".tmp", work);
   activeTemp.add(work);
+  // FR-984: which folder this export made, as it was found right after it was made. A stop clears only that folder.
+  let made: FileId | undefined;
   try {
+    // First, with nothing awaited since the folder was made: later the path may lead elsewhere.
+    const st = await fsp.lstat(root, { bigint: true });
+    made = { dev: st.dev, ino: st.ino };
     // In here, so that the folder just made goes too when one of these refuses: a lock can come after the entry above.
     if (process.platform !== "win32") await fsp.chmod(root, 0o700);
-    if (inside(await fsp.realpath(root), libReal)) {
-      await fsp.rm(root, { recursive: true, force: true });
-      throw new ExportDestinationError("Choose a folder outside the library for the export");
-    }
+    // Not removed here: the `catch` below does that, and only if it is still the folder made.
+    if (inside(await fsp.realpath(root), libReal)) throw new ExportDestinationError("Choose a folder outside the library for the export");
     const key = projectDataKey(repo, projectId);
     const getKey = (id: string) => (key && id === key.keyId ? key.key : undefined);
     const sourcesDir = join(root, "Sources");
@@ -744,8 +747,10 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     );
   } catch (err) {
     // A failed export leaves nothing half-written behind (decrypted files overwritten first). Only the .partial folder:
-    // a rename that reported a failure can have worked, and the finished folder is never removed (FR-966).
-    await shredPath(root).catch(() => {});
+    // a rename that reported a failure can have worked, and the finished folder is never removed (FR-966). And only the
+    // folder this export made (FR-984): another one at that path is left as it is, and when the look that notes which
+    // folder was made has failed, nothing is removed.
+    if (made !== undefined) await shredPath(root, made).catch(() => {});
     throw err;
   } finally {
     activePartials.delete(root);
