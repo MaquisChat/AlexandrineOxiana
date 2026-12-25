@@ -179,7 +179,7 @@ test("a memory reading says how it ended and how long it took, and the product's
   const execFile = trace.wrapExecFile(real);
   assert.equal(execFile[Symbol.for("nodejs.util.promisify.custom")], custom);
   const args = ["-A", "-o", "pid=,ppid=,rss="];
-  const options = { timeout: 900, killSignal: "SIGKILL" };
+  const options = { killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8" };
   const self = {};
   const answers = [];
   const answered = function (...got) {
@@ -533,7 +533,7 @@ test("time that passes on time is no hold, and a hold counts once whoever sees i
 
 /** One capture, played to the trace in the order in which the product's own calls and events come. */
 async function capture(options) {
-  const { trace, said } = await tracing(options);
+  const { trace, clock, said } = await tracing(options);
   const page = new EventEmitter();
   const child = Object.assign(new EventEmitter(), { spawnargs: BROWSER_ARGS, pid: 4242 });
   const stop = new AbortController();
@@ -560,6 +560,7 @@ async function capture(options) {
   let launching;
   return {
     said,
+    passes(ms) { clock.t += ms; },
     proxyStarts: () => trace.proxy(() => Promise.resolve(proxy)),
     proxyFails: () => trace.proxy(() => Promise.reject(Object.assign(new Error("listen private-marker"), { code: "EADDRINUSE" }))).catch(() => {}),
     spawns() {
@@ -574,6 +575,7 @@ async function capture(options) {
       return launching;
     },
     startsReading: () => execFile("/bin/ps", [], {}, () => {}),
+    answers: () => answer(null, " 4242 1 100\n", ""),
     reads(error, listing = " 4242 1 100\n") {
       execFile("/bin/ps", [], {}, () => {});
       answer(error, listing, "");
@@ -635,7 +637,7 @@ test("the capture's last line names the path that ended it as crashed", async ()
     return stage.ends("crashed");
   };
   const paths = {
-    "a reading that Node had to stop": async () => {
+    "a reading that the driver had to stop": async () => {
       const stage = await opened();
       stage.reads(killedReading());
       return ["memory-check", "page", await closed(stage)];
@@ -816,6 +818,73 @@ test("the capture's last line names the path that ended it as crashed", async ()
   assert.deepEqual(said().slice(4), [
     "capture-start n=3 launcher=linked", "capture-end n=3 end=crashed path=unexpected step=start ms=0 held-most=0",
   ]);
+});
+
+test("a reading still without an answer when the driver's limit for it is over is named, unless something seen explains the ending", async () => {
+  const play = async (work, end = "crashed") => {
+    const stage = await capture();
+    await stage.proxyStarts();
+    stage.spawns();
+    await stage.launches();
+    stage.startsReading();
+    await work(stage);
+    stage.closesProxy();
+    return (await stage.ends(end)).replace(/ ms=.*$/, "");
+  };
+  const waits = (ms, clean = true) => stage => {
+    stage.passes(ms);
+    stage.stops();
+    stage.finishes(clean);
+  };
+  // No answer two steps after the driver stopped it, and a stop at the limit that threw.
+  assert.equal(await play(waits(1500)), "capture-end n=1 end=crashed path=memory-overdue step=page");
+  assert.equal(await play(waits(900)), "capture-end n=1 end=crashed path=memory-overdue step=page");
+  // Within its limit an open reading says nothing, and neither does one that was answered late or after the end.
+  assert.equal(await play(waits(600)), "capture-end n=1 end=crashed path=unexpected step=page");
+  assert.equal(await play(waits(800)), "capture-end n=1 end=crashed path=unexpected step=page");
+  assert.equal(await play(stage => {
+    stage.passes(1100);
+    stage.answers();
+    waits(1000)(stage);
+  }), "capture-end n=1 end=crashed path=unexpected step=page");
+  // The time counts from the open reading's own start, not from an earlier reading's or the capture's.
+  assert.equal(await play(stage => {
+    stage.passes(700);
+    stage.answers();
+    stage.passes(300);
+    stage.startsReading();
+    waits(600)(stage);
+  }), "capture-end n=1 end=crashed path=unexpected step=page");
+  // Every reading of a capture is watched, not only its first.
+  assert.equal(await play(stage => {
+    stage.passes(700);
+    stage.answers();
+    stage.passes(300);
+    stage.startsReading();
+    waits(1500)(stage);
+  }), "capture-end n=1 end=crashed path=memory-overdue step=page");
+  assert.equal(await play(stage => {
+    waits(600)(stage);
+    stage.passes(1000);
+  }), "capture-end n=1 end=crashed path=unexpected step=page");
+  // An answer that comes while the capture is put away changes nothing.
+  assert.equal(await play(stage => {
+    waits(1500)(stage);
+    stage.answers();
+  }), "capture-end n=1 end=crashed path=memory-overdue step=page");
+  assert.equal(await play(stage => {
+    waits(600)(stage);
+    stage.passes(1000);
+    stage.answers();
+  }), "capture-end n=1 end=crashed path=unexpected step=page");
+  // What was seen comes first.
+  assert.equal(await play(stage => {
+    stage.passes(1500);
+    stage.crashes();
+    waits(0)(stage);
+  }), "capture-end n=1 end=crashed path=page-crash step=page");
+  assert.equal(await play(waits(1500, false)), "capture-end n=1 end=crashed path=cleanup step=finish");
+  assert.equal(await play(waits(1500), "stopped"), "capture-end n=1 end=stopped");
 });
 
 test("a whole capture reads in order, and the promise the product awaits is the product's own", async () => {
@@ -1191,7 +1260,7 @@ test("the service's own memory reading is traced, and other programs are started
     // The reading, word for word as the driver asks for it.
     const listing = await new Promise((resolve, reject) => {
       cp.execFile("/bin/ps", ["-A", "-o", "pid=,ppid=,rss="], {
-        timeout: 900, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8",
+        killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8",
       }, (error, out) => error ? reject(error) : resolve(out));
     });
     console.log("LISTED " + listing.includes(String(process.pid)));
@@ -1206,20 +1275,20 @@ test("the service's own memory reading is traced, and other programs are started
   assert.match(stdout, new RegExp(`^LISTED true\nNAMED false\nPLAIN ${process.version}\nDEFAULT ${process.version}\nSYNC \\d+\n$`));
 });
 
-test("a reading taken while the service's thread is held shows the hold", () => {
+test("a reading taken while the service's thread is held shows the hold, and its late listing whole", () => {
   const { lines, written, stdout } = probe(`
     import cp from "node:child_process";
     const bridge = await import("./e2e/pasted-bridge.mjs");
     let finish;
     const capture = bridge.trace.capture(() => new Promise(resolve => { finish = resolve; }));
     const reading = await new Promise(resolve => {
-      // The driver starts its reading from a timer. The reading has 900 ms.
+      // The driver starts its reading from a timer, and gives Node no time limit for it.
       setTimeout(() => {
         cp.execFile("/bin/ps", ["-A", "-o", "pid=,ppid=,rss="], {
-          timeout: 900, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8",
-        }, (error, listing) => resolve({ failed: Boolean(error), killed: error?.killed, signal: error?.signal, size: listing.length }));
-        // Hold this thread for longer, as a busy service would, in work that follows the timers. (Node goes from
-        // work done in a timer straight on to reading its pipes, and then the reading is whole.)
+          killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, encoding: "utf8",
+        }, (error, listing) => resolve({ failed: Boolean(error), listed: listing.includes(String(process.pid)) }));
+        // Hold this thread for longer than the driver's own limit, as a busy service would, in work that follows
+        // the timers. (Under a time limit of Node's own the listing was thrown away unread here.)
         setImmediate(() => {
           const from = performance.now();
           while (performance.now() - from < 1500) { /* held */ }
@@ -1232,11 +1301,8 @@ test("a reading taken while the service's thread is held shows the hold", () => 
   `);
   assert.equal(lines.length, 5, lines.join("\n"));
   assert.deepEqual(lines.slice(0, 3), ["trace-on", "capture-start n=1 launcher=missing", "ps-start n=1 held=N"]);
-  // Node either hands over nothing with no error (the listing was thrown away unread) or says it stopped the reading.
-  const unread = "ps-end n=1 result=ok ms=N size=N lines=N whole=no listing=empty held=N";
-  const stopped = "ps-end n=1 result=error killed=yes signal=SIGKILL code=none ms=N size=N lines=N whole=no held=N";
-  assert.ok(lines[3] === unread || lines[3] === stopped, lines[3]);
-  assert.equal(stdout, lines[3] === unread ? 'READING {"failed":false,"size":0}\n' : 'READING {"failed":true,"killed":true,"signal":"SIGKILL","size":0}\n');
+  assert.equal(lines[3], "ps-end n=1 result=ok ms=N size=N lines=N whole=yes listing=ok held=N");
+  assert.equal(stdout, 'READING {"failed":false,"listed":true}\n');
   assert.equal(lines[4], "capture-end n=1 end=ok ms=N held-most=N");
   assert.ok(fieldOf(written[3], "ms") >= 1500 && fieldOf(written[3], "held") >= 1400, written[3]);
   assert.ok(fieldOf(written[4], "held-most") >= fieldOf(written[3], "held"), written[4]);
@@ -1361,6 +1427,39 @@ test("the real driver and launcher are traced from a capture's start to its end"
   const stops = ["browser-spawn", "finishing", "work-removal end=ok", "proxy-close end=ok", "capture-end n=5 end=stopped"]
     .map(name => halted.findIndex(line => line.startsWith(name)));
   assert.ok(stops.every((at, index) => at > (stops[index - 1] ?? 0)), halted.join("\n"));
+});
+
+test("the real driver's endings for a reading that gives no answer, or cannot be stopped, are named", () => {
+  const { lines, stdout } = probe(`
+    import cp from "node:child_process";
+    import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+    import { tmpdir } from "node:os";
+    import { join } from "node:path";
+    (await import("tsx/esm/api")).register();
+    const bridge = await import("./e2e/pasted-bridge.mjs");
+    await import("./apps/library-service/src/routes/page-capture.ts");
+    const fixture = await import("./e2e/pasted-bridge-library.mjs");
+    const { pageWorkRoot } = await import("./packages/library/src/capture/page-fetch/work.ts");
+    const config = realpathSync(mkdtempSync(join(tmpdir(), "ao-page-trace-")));
+    try {
+      const executable = join(config, "chrome-headless-shell");
+      writeFileSync(executable, "#!/bin/sh\\nexec /bin/sleep 30\\n");
+      chmodSync(executable, 0o700);
+      const found = { executable, version: "0", folder: config, source: "managed" };
+      for (const kill of [() => true, () => { throw new Error("private-marker"); }]) {
+        // In place of /bin/ps: a reading that never answers.
+        cp.execFile = bridge.trace.wrapExecFile(() => ({ kill }));
+        await fixture.fetchPage("${origin}/article", { found, workRoot: pageWorkRoot(config), stop: new AbortController().signal })
+          .then(() => console.log("SAVED"), error => console.log("ENDED " + error.end));
+      }
+    } finally {
+      rmSync(config, { recursive: true });
+    }
+  `);
+  assert.equal(stdout, "ENDED crashed\nENDED crashed\n");
+  assert.deepEqual(lines.filter(line => /^(?:ps-|capture-end)/.test(line)), [1, 2].flatMap(n => [
+    `ps-start n=${n} held=N`, `capture-end n=${n} end=crashed path=memory-overdue step=launch ms=N held-most=N`,
+  ]));
 });
 
 test("without the harness's variable nothing is traced and nothing is put in the service's way", () => {
