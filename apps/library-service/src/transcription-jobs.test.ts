@@ -14,6 +14,7 @@ import { WorkerClient, WorkerUnavailableError, devWorkerPython, deviceDeps, type
 import type { ToolsResponse, TranscriptListResponse, TranscriptionJob, TranscriptResponse } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 import { defaultWorkerProvider, workerClientFor } from "./state.js";
+import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -185,8 +186,12 @@ async function until(fn: () => Promise<boolean> | boolean, ms = 20_000): Promise
 }
 const journal = (folder: string) => readFile(join(tmp, "Lib", ...folder.split("/"), "jobs", "journal.jsonl")).catch(() => Buffer.alloc(0));
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-transcription-jobs-"));
+  temp = ownTempPlace(tmp);
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
 });
 afterEach(async () => {
@@ -195,6 +200,7 @@ afterEach(async () => {
   svc = undefined;
   await worker?.close();
   worker = undefined;
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

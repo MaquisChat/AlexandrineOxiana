@@ -47,6 +47,7 @@ import { CREDENTIAL_QUERY_KEYS, GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_N
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 // The service has no undici of its own: the library's (the one its lookup client uses) sets the global dispatcher.
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
+import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
 
 // The library as it is, with the destruction retry observable: a test can tell whether the service
 // started it for a project at all (R3-M3), not only what it changed.
@@ -132,12 +133,17 @@ async function fixturePdf(name = "paper.pdf", title = "Coastal Fisheries and Kin
   return p;
 }
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-service-"));
+  temp = ownTempPlace(tmp);
   deps = testDeps(tmp);
 });
 afterEach(async () => {
   await svc?.close();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

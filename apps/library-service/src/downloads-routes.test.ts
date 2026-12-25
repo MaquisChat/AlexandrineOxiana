@@ -28,6 +28,7 @@ import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } f
 import { downloadFreeBytesFromEnv } from "./downloads.js";
 import { TOOL_NOT_INSTALLED_TEXT } from "./errors.js";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
+import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -217,8 +218,12 @@ function collect(): Array<{ type: string; data: any }> {
   return events;
 }
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-downloads-routes-"));
+  temp = ownTempPlace(tmp);
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
   profileFile = join(tmp, "profile.json");
   profiles = { "fake.dancer": profile("fake.dancer", "Fake Dancer", idA), "other.dancer": profile("other.dancer", "Other Dancer", idB) };
@@ -241,6 +246,7 @@ afterEach(async () => {
   else process.env.FAKE_PROFILE_FILE = savedEnv.FAKE_PROFILE_FILE;
   if (savedEnv.FAKE_TOOL_MODE === undefined) delete process.env.FAKE_TOOL_MODE;
   else process.env.FAKE_TOOL_MODE = savedEnv.FAKE_TOOL_MODE;
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 
