@@ -6253,3 +6253,32 @@ Next ruling R1165. Next list number FR-989.
 2. FR-982, FR-981's evidence step, FR-904's trace and FR-984 go on as ruled in R1164.
 
 Next ruling R1166. Next list number FR-989.
+
+## R1166 — The fault list compared with the code, four lost design papers, and the next small repairs (25 December 2026 UTC)
+
+**The fault list was compared with the code.** Eight readers took one part each and read it against `af85a1f8`. They gave 704 points. Nothing was run.
+
+| Result | Points |
+|---|---|
+| Closed in the code | 334 |
+| Open, or partly open | 177, under 110 numbers |
+| Left by an earlier ruling | 152 |
+| On a branch that is not joined yet | 17 |
+| Cannot be decided by reading, mostly checks on a Mac | 24 |
+
+Of the 177, a person would see the repair of 96. Nobody would see the repair of 81. The full table: `docs/review/open-items-2026-12-25.md`. In the list, 39 entries that still read as open are now marked as closed, each with its commit or its leftover. FR-922's repair is on a branch that is being joined.
+
+**New in the list:** FR-989 (a failing disk and the audit log), FR-990 (the cause of a missing "finished" entry is kept nowhere), FR-991 (tests that depend on speed), FR-992 (an edit during an import can give a reference twice), FR-993 (three more places that take a late answer for an empty one), FR-994 and FR-995 (small points that were never listed), FR-996 (seven checks on a Mac that were on no list).
+
+**Four design papers are lost.** On 16 December four papers were said to be finished, each for something the owner decided on 8 December: the default legal basis of a project (FR-845, decision 41), destroying the texts made from a recording as well (FR-839, decision 39), where working copies of encrypted files lie (decision 38), and a button for comments saved earlier (decision D). They were never committed. They are not in the repository's history, not on this machine and in no earlier session that can be read. The owner's decisions stand, and the approved words are in `docs/review/owner-answers-2026-12-08.md` and R1060. The papers are being written again and go into `docs/handoff/briefs/`, with one list of every decision that waits for the owner.
+
+**FR-904, corrected.** The fault came in 3 of 80 runs, not of 120. The hold of 0.9 to 1.3 seconds belongs to the tests, which start the service from source. As shipped the same step took 0.14 to 0.15 seconds here. Neither Build 30 nor `main` contains the code. The plan of the repair, `briefs/plans-r1163/FR-904-repair.md`, is gentler than the one the owner was asked about: a late reading is read and used, no second attempt is allowed when a reading really fails, and the browser never goes unmeasured for longer than today. It stays within the question asked. It is not built before the answer.
+
+**FR-981's evidence step** (`7ffd5ac3`): the coordinator read the whole change, tests only, and has no objection. **FR-984** (`c9b54ae5`): the first reviewer planted 20 faults, 16 were caught. Three more tests were asked for. The export sentences got five more tests (`f9f30d3e`), no change to the product.
+
+**Rulings.**
+1. Under R1089 the owner allows repairs of listed faults that change no word on the screen. Fifteen small ones were picked from the table: FR-655 (WB4 M1, M5; WB7 M1 to M5), FR-803 (8), FR-873, FR-884, FR-912, FR-921, FR-924, FR-931 and FR-968. Two fresh readers try to refute each one. Those that stand are built from the joining line, tests first. The ones that touch data loss, privacy, keys, the lock, the audit log or the rules get two adversarial reviewers.
+2. Everything else in the table that a person would see goes to the owner, in one list, after the nine items of R1165.
+3. FR-989 to FR-996 are listed and not repaired.
+
+Next ruling R1167. Next list number FR-997.
