@@ -1301,11 +1301,13 @@ function nextEvent(pred: (e: { type: string; data: any }) => boolean): Promise<{
 }
 
 /**
- * Resolves with the first `running` import.progress event matching `pred`, having paused that
- * batch inside the event's handler. Events are published synchronously from the batch's progress
- * feed before the run takes its next item, so the run then waits between items until a resume, a
- * suspend or a cancel lets it go: a gate the test holds, so the batch is still running when the
- * test acts on it, however fast the machine and however few its items.
+ * Resolves with the first `running` import.progress event matching `pred`, having ASKED that batch to
+ * pause inside the event's handler. The run comes to rest a little later: an item's event reaches this
+ * handler after the run has looked for a pause, so the run takes one more item, stores what it has,
+ * saves its record as `paused`, and then waits between items until a resume, a suspend or a cancel
+ * lets it go: a gate the test holds, so the batch is still running when the test acts on it, however
+ * fast the machine, as long as it has an item left to take. A test that then asks for a move with a
+ * short `suspendTimeoutMs` waits with `importsParked` first (FR-982).
  */
 function holdBatch(pred: (d: any) => boolean): Promise<{ type: string; data: any }> {
   return nextEvent((e) => {
@@ -1317,6 +1319,27 @@ function holdBatch(pred: (d: any) => boolean): Promise<{ type: string; data: any
 }
 
 const batchState = async (pid: string, batchId: string) => ((await call({ url: `/projects/${pid}/imports` })).json.batches as Array<{ batchId: string; state: string }>).find((b) => b.batchId === batchId)?.state;
+
+/** What a move answers when an import could not be paused for it (state.ts, `quiesce`). */
+const IMPORT_NOT_PAUSED = "An import could not be paused in time, so the library was not moved; try again in a moment.";
+
+/**
+ * Waits until each held batch is at rest (FR-982). `holdBatch` resolves when the pause was ASKED: the run still
+ * takes one more item, stores what it has and saves its record as `paused`, and only then waits. Each of those
+ * changes is a turn of the library's one write queue, and a move waits for that queue no longer than
+ * `suspendTimeoutMs`. A test that sets that limit short waits here before it asks for the move: each batch's
+ * record says `paused`, and the write queue has given a turn since (a record can be read before the change that
+ * saved it has ended).
+ */
+async function importsParked(pid: string, ...batchIds: string[]): Promise<void> {
+  await vi.waitFor(
+    async () => {
+      for (const id of batchIds) expect(await batchState(pid, id)).toBe("paused");
+    },
+    { timeout: 30_000, interval: 20 },
+  );
+  await svc.state.writeQueueTurn(svc.state.session!)(async () => undefined);
+}
 
 describe("review round 1: governance PUT (R99 I1)", () => {
   beforeEach(() => start());
@@ -2583,12 +2606,14 @@ describe("review round 2: library move (R102 N1–N3)", () => {
     const progB = holdBatch((d) => d.batchId !== a);
     const b = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dirB } } })).json.batchId;
     await progB;
+    await importsParked(pid, a, b); // FR-982
+    expect([await batchState(pid, a), await batchState(pid, b)]).toEqual(["paused", "paused"]); // both held between items, nothing left to store
     expect([a, b].map((id) => svc.state.session!.batches.has(id))).toEqual([true, true]); // both still running
     // Batch b cannot reach a safe point: its suspend never settles.
     const hb = svc.state.session!.batches.get(b)!.handle;
     hb.suspend = () => new Promise(() => {});
     const r = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
-    expect(r.status).toBe(409);
+    expect([r.status, r.json?.error?.message]).toEqual([409, IMPORT_NOT_PAUSED]); // FR-982: refused at the imports, not before
     expect(svc.state.session!.lib.root).toBe(join(tmp, "Lib"));
     await svc.state.idle();
     expect(await batchState(pid, a)).toBe("finished"); // paused for the move, then resumed
@@ -2704,10 +2729,11 @@ describe("review round 2: minors", () => {
 // ---------------------------------------------------------------------------------------------
 // Task 30 review round 3 (R104–R106)
 
-/** A worker whose downloads take `ms` and then fail (each capture is audited, nothing stored). */
-function slowProvider(ms: number): WorkerProvider {
+/** A worker whose downloads take `ms` and then fail (each capture is audited, nothing stored); each waits for `gate` first, when given. */
+function slowProvider(ms: number, gate?: () => Promise<void>): WorkerProvider {
   const client = {
     async submit(): Promise<JobResult> {
+      await gate?.();
       await new Promise((r) => setTimeout(r, ms));
       throw new WorkerJobError("TOOL_FAILED", "the tool failed");
     },
@@ -2741,6 +2767,46 @@ describe("review round 3: move and background work (R106)", () => {
     expect(last).toMatchObject({ done: 15, total: 15, finished: true });
   });
 
+  it("a move refused because an import could not be paused starts again the work it had stopped: a capture queue goes on from where it stopped", async () => {
+    // The fourth link's download is held until the move has asked the queue to stop: the queue stops after that link,
+    // however fast or slow the machine.
+    let reach!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    const released = new Promise<void>((r) => (release = r));
+    let downloads = 0;
+    const holdFourth = async () => {
+      if (++downloads !== 4) return;
+      reach();
+      await released;
+    };
+    await start({ worker: slowProvider(0, holdFourth), autoStartWorker: true });
+    await openNewLibrary();
+    const pid = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, downloader]\n`);
+    const urls = Array.from({ length: 6 }, (_, i) => `https://www.youtube.com/watch?v=aoStop${String(i).padStart(5, "0")}`);
+    const { queueId } = (await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls } })).json;
+    await reached;
+    const drain = svc.state.drainWork.bind(svc.state);
+    vi.spyOn(svc.state, "drainWork").mockImplementationOnce((ms, which) => {
+      const drained = drain(ms, which); // the queue is asked to stop
+      release();
+      return drained;
+    });
+    let atTheImports: unknown[] = [];
+    vi.spyOn(svc.state, "suspendBatches").mockImplementationOnce(async () => {
+      atTheImports = [svc.state.stoppedWorkCount(), svc.state.captureQueue(queueId)?.done];
+      return { paused: [], stuck: [{ projectId: pid, batchId: "b-stuck", handle: { resume() {} } as never, pending: Promise.resolve(undefined) }] };
+    });
+    const refused = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    release(); // also when the move never came to its drain: nothing waits for ever
+    expect([refused.status, refused.json?.error?.message]).toEqual([409, IMPORT_NOT_PAUSED]);
+    expect(atTheImports).toEqual([1, 4]); // the queue had stopped part-way, after its fourth link
+    await svc.state.idle();
+    expect(svc.state.stoppedWorkCount()).toBe(0);
+    expect(svc.state.captureQueue(queueId)).toMatchObject({ done: 6, total: 6, finished: true });
+    expect((await auditOps(pid)).filter((o) => o === "capture.link")).toHaveLength(6); // each link once
+  });
+
   it("an attach in flight when a move starts: the move waits for it, then succeeds", async () => {
     await start();
     await openNewLibrary();
@@ -2770,15 +2836,115 @@ describe("review round 3: move and background work (R106)", () => {
     const pb = holdBatch((d) => d.batchId !== a);
     const b = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dirB } } })).json.batchId;
     await pb;
+    await importsParked(pid, a, b); // FR-982: at rest, so the move's earlier waits have nothing of theirs to wait for
+    expect([await batchState(pid, a), await batchState(pid, b)]).toEqual(["paused", "paused"]);
     const ha = svc.state.session!.batches.get(a)!.handle;
     const realA = ha.suspend.bind(ha);
     ha.suspend = () => new Promise((r) => setTimeout(r, 300)).then(realA); // lands late
     const hb = svc.state.session!.batches.get(b)!.handle;
     hb.suspend = () => new Promise(() => {}); // never lands: the move is refused
-    expect((await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } })).status).toBe(409);
+    const refused = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    // FR-982: refused AT the imports. A move refused before it comes to them lets no held batch go, and idle() would wait for ever.
+    expect([refused.status, refused.json?.error?.message]).toEqual([409, IMPORT_NOT_PAUSED]);
     await svc.state.idle();
     expect(await batchState(pid, a)).toBe("finished");
     expect(await batchState(pid, b)).toBe("finished");
+  });
+
+  it("FR-982: held imports are at rest before a move is asked: a change still in the library's write queue does not refuse it first", async () => {
+    await start({ suspendTimeoutMs: 200 });
+    await openNewLibrary();
+    const pid = await newProject();
+    const dir = await pdfFolder(8, "pk");
+    const held = holdBatch((d) => d.done >= 1);
+    const id = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json.batchId;
+    await held;
+    svc.state.session!.batches.get(id)!.handle.suspend = () => new Promise(() => {}); // never lands: refused at the imports
+    // A change that takes half a second, in the write queue ahead of what the held import has still to store. A move
+    // asked now would wait 200 ms for that queue and be refused before it comes to the imports, in the words seen
+    // on a busy machine. `importsParked` waits the change out first.
+    let free!: () => void;
+    const busy = new Promise<void>((r) => (free = r));
+    const change = svc.state.writeQueueTurn(svc.state.session!)(() => busy);
+    const timer = setTimeout(free, 500);
+    try {
+      await importsParked(pid, id);
+      expect(await batchState(pid, id)).toBe("paused"); // the import's own changes were waited for too, not only the one ahead of them
+      const refused = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+      expect([refused.status, refused.json?.error?.message]).toEqual([409, IMPORT_NOT_PAUSED]);
+    } finally {
+      clearTimeout(timer);
+      free();
+      await change;
+    }
+    await svc.state.idle();
+    expect(await batchState(pid, id)).toBe("finished");
+  });
+
+  it("FR-982: held imports are at rest before a move is asked: a record can be read as `paused` before the change that saved it has ended, so that change is waited for too", async () => {
+    await start({ suspendTimeoutMs: 200 });
+    await openNewLibrary();
+    const pid = await newProject();
+    // The change that saves the import as `paused` goes on for half a second once its record can be read: the change log
+    // and the audit entry come after the record, and take their time on a busy machine. A move asked meanwhile would
+    // wait 200 ms for it and be refused before it comes to the imports.
+    const { repo, bulk } = svc.state.session!;
+    const mutate = repo.mutate.bind(repo);
+    let slowed = 0;
+    vi.spyOn(repo, "mutate").mockImplementation(((p, req, fn, opts) =>
+      mutate(
+        p,
+        req,
+        async (tx) => {
+          const r = await fn(tx);
+          if (opts?.op === "import.batch.save" && (await bulk!.listBatches(pid))[0]?.state === "paused") {
+            slowed++;
+            await new Promise((end) => setTimeout(end, 500));
+          }
+          return r;
+        },
+        opts,
+      )) as typeof repo.mutate);
+    const dir = await pdfFolder(8, "pr");
+    const held = holdBatch((d) => d.done >= 1);
+    const id = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json.batchId;
+    await held;
+    svc.state.session!.batches.get(id)!.handle.suspend = () => new Promise(() => {}); // never lands: refused at the imports
+    await importsParked(pid, id);
+    const refused = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    expect([refused.status, refused.json?.error?.message]).toEqual([409, IMPORT_NOT_PAUSED]);
+    expect(slowed).toBe(1); // the record was read as `paused` inside the change that saved it
+    await svc.state.idle();
+    expect(await batchState(pid, id)).toBe("finished");
+  });
+
+  it("FR-982: held imports are at rest before a move is asked: each of them is waited for, wherever it stands among those given", async () => {
+    await start();
+    await openNewLibrary();
+    const pid = await newProject();
+    const dirA = await pdfFolder(8, "pa");
+    const dirB = await pdfFolder(8, "pb");
+    const pa = holdBatch((d) => d.done >= 1);
+    const a = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dirA } } })).json.batchId;
+    await pa;
+    await importsParked(pid, a);
+    // From here on an import's record is saved half a second late, with the write queue free meanwhile. So b's record says
+    // `paused` half a second after b was held at the earliest, and a wait that does not look at b has ended long before.
+    const { repo } = svc.state.session!;
+    const mutate = repo.mutate.bind(repo);
+    vi.spyOn(repo, "mutate").mockImplementation((async (...change) => {
+      await new Promise((r) => setTimeout(r, 500));
+      return mutate(...change);
+    }) as typeof repo.mutate);
+    const pb = holdBatch((d) => d.batchId !== a);
+    const b = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dirB } } })).json.batchId;
+    await pb;
+    // b is given at each place of two and of three, beside a, which is at rest already, and all these waits start now. A wait
+    // that leaves a place out ends at once where b stands in that place, and b's record still says `running` then.
+    const given = [[b, a], [a, b], [b, a, a], [a, b, a], [a, a, b]];
+    const bAfterEach = await Promise.all(given.map(async (ids) => (await importsParked(pid, ...ids), batchState(pid, b))));
+    expect(bAfterEach.join(" ")).toBe("paused paused paused paused paused");
+    expect([await batchState(pid, a), await batchState(pid, b)]).toEqual(["paused", "paused"]);
   });
 
   it("undo while the import runs → 409 (BatchRefusedError kind, not text)", async () => {
