@@ -248,6 +248,12 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     expect(h.state.keepAlives).toBe(1);
     await vi.advanceTimersByTimeAsync(20 * SECOND);
     expect(h.state.keepAlives).toBe(2);
+    // A second press with the box ticked reads the same sentence, sends nothing and starts no calls of its own.
+    const again = press(7, true);
+    await settle();
+    expect(posts).toHaveLength(1);
+    expect(await again).toEqual(ALREADY);
+    expect(vi.getTimerCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(10 * MINUTE - 60 * SECOND);
     expect(h.state.keepAlives).toBe(29); // the last one, 9 minutes 40 seconds after the POST
     await vi.advanceTimersByTimeAsync(20 * SECOND);
@@ -280,13 +286,18 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     expect(await again).toEqual(SAVED);
   });
 
-  it("each tab's capture keeps the worker awake until its own answer", async () => {
+  it("each tab's capture keeps the worker awake, and its tab taken, until its own answer", async () => {
     const first = press(7);
     await settle();
     await vi.advanceTimersByTimeAsync(5 * SECOND);
     const second = press(8);
     await settle();
     expect(posts).toHaveLength(2);
+    // While both wait, a second press on a tab is refused as it is when one waits alone.
+    const again7 = press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(await again7).toEqual(ALREADY);
     await vi.advanceTimersByTimeAsync(15 * SECOND);
     expect(h.state.keepAlives).toBe(1); // 20 s after the first POST
     await vi.advanceTimersByTimeAsync(5 * SECOND);
@@ -294,6 +305,11 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
 
     posts[0]!.answer(200, CREATED);
     expect(await first).toEqual(SAVED);
+    // The first capture's end frees its own tab only: the other still waits.
+    const again8 = press(8);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(await again8).toEqual(ALREADY);
     await vi.advanceTimersByTimeAsync(15 * SECOND);
     expect(h.state.keepAlives).toBe(2); // the first capture's calls have ended (40 s after its POST) …
     await vi.advanceTimersByTimeAsync(5 * SECOND);
