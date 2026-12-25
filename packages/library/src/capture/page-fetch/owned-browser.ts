@@ -151,16 +151,18 @@ export async function startOwnedBrowser({ found, workRoot, proxy, stop, onSpawn 
     const shell = child;
     exited = new Promise<void>(resolve => {
       shell.once("exit", (_, signal) => {
-        if (signal === "SIGKILL") code = "killed";
+        // An exit after finish() is this code's own kill.
+        if (signal === "SIGKILL" && !finished) code = "killed";
         finish();
         resolve();
       });
     });
     const [, , , input, output] = child.stdio;
+    // A lost pipe only ends the start, also when Playwright then closes the transport. finish() would kill
+    // the browser before its exit says whether something else did.
     function lost() {
-      if (finished) return;
       pipeLost = true;
-      finish();
+      interrupt();
     }
     for (const stream of [input, output]) {
       stream?.on("error", lost);
@@ -178,7 +180,7 @@ export async function startOwnedBrowser({ found, workRoot, proxy, stop, onSpawn 
     writeFileSync(join(work.path, "browser.pid"), String(pid), { flag: "wx", mode: 0o600 });
     onSpawn?.(pid);
     stop.throwIfAborted();
-    transport = pipe(input, output, finish, () => { if (!finished) pipeLost = true; });
+    transport = pipe(input, output, () => { if (!pipeLost) finish(); }, lost);
 
     const connect = async (pipe: ConnectOverCDPTransport, artifactsDir: string, exited: Promise<void>) => {
       const { chromium } = await import("playwright-core");
@@ -198,15 +200,21 @@ export async function startOwnedBrowser({ found, workRoot, proxy, stop, onSpawn 
       return { page, pid, version: browser.version(), exited, finish };
     };
     const run = await Promise.race([connect(transport, work.tmp, exited), interrupted]);
-    if (!run || finished) throw Error();
+    // Node ends a lost pipe before it emits "close".
+    if (!input.writable || !output.readable) lost();
+    if (!run || finished || pipeLost) throw Error();
+    // The start is complete. From here on a lost pipe cleans up at once.
+    void interrupted.then(finish);
     return run;
   } catch (error) {
     if (error instanceof TrialError && error.code === "quarantined") code = "quarantined";
     if (error instanceof Error && error.name === "TimeoutError") code = "no-answer";
+    // EOF may precede Node's exit event on a killed shell. Wait briefly for the diagnostic
+    // signal, before finish() sends its own. An abort cleans up at once and ends the wait.
+    if (pipeLost && !finished) {
+      await Promise.race([exited, delay(100, undefined, { ref: false, signal: stop })]).catch(() => {});
+    }
     const success = finish();
-    // EOF may precede Node's exit event on a killed shell. Wait briefly for
-    // the diagnostic signal only, after synchronous cleanup has completed.
-    if (pipeLost && exited && !stop.aborted) await Promise.race([exited, delay(100, undefined, { ref: false })]);
     throw new OwnedBrowserError(stop.aborted || !success ? "crashed" : code);
   }
 }
