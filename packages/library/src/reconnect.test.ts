@@ -1049,12 +1049,60 @@ describe("Task 50: reconnect and relink are never silent when an audit entry can
     expect(await attentionOf(lib.root, folder)).toEqual([]);
   });
 
+  it("reconnect: what its own opening recorded late is told, by project, and nothing else it found; the audit log is as before", async () => {
+    const { lib, pid, folder } = await fixture();
+    await lib.close();
+    const told: unknown[] = [];
+    const onRecordedLate = (late: unknown) => told.push(late);
+    seams.failAuditAppendFor = pid;
+    const first = await reconnect(lib.root, lib.id, mkDeps(), { keyRing: ring, onRecordedLate });
+    expect(told).toEqual([]); // nothing waited
+    expect(await attentionOf(lib.root, folder)).toHaveLength(1);
+    await first.library.close();
+    seams.failAuditAppendFor = undefined;
+    // Something else for the opening to find and mend: this computer's record of the audit logs is gone.
+    await rm(join(tmp, "config", "audit-anchors.json"), { force: true });
+    const second = await reconnect(lib.root, lib.id, mkDeps(), { keyRing: ring, onRecordedLate });
+    open.push(second.library);
+    expect(told).toEqual([[{ projectId: pid, kind: "audit-recorded-late", detail: expect.any(String) }]]);
+    const log = await auditOf(lib.root, folder);
+    expect(log.some((e) => e.action === "audit.anchor-missing")).toBe(true);
+    expect(log.filter((e) => e.action === "library.reconnect").map((e) => e.details?.recordedLate !== undefined)).toEqual([true, false]);
+    expect(await attentionOf(lib.root, folder)).toEqual([]);
+  });
+
+  it("reconnect: what was recorded late is told at once, also when the reconnect is overtaken during its file check", async () => {
+    const { lib, pid, folder } = await fixture();
+    await lib.close();
+    seams.failAuditAppendFor = pid;
+    await (await reconnect(lib.root, lib.id, mkDeps(), { keyRing: ring })).library.close();
+    seams.failAuditAppendFor = undefined;
+    expect(await attentionOf(lib.root, folder)).toHaveLength(1);
+    const ac = new AbortController();
+    let got: unknown;
+    const overtaken = reconnect(lib.root, lib.id, mkDeps(), {
+      keyRing: ring,
+      signal: ac.signal,
+      onRecordedLate: (late) => {
+        got = late;
+      },
+      integrity: { onProgress: () => ac.abort(new Error("superseded")) },
+    });
+    // Should it not be overtaken, its library is closed with the test's.
+    overtaken.then((r) => open.push(r.library), () => {});
+    await expect(overtaken).rejects.toThrow("superseded");
+    expect(got).toEqual([{ projectId: pid, kind: "audit-recorded-late", detail: expect.any(String) }]);
+    expect(await attentionOf(lib.root, folder)).toEqual([]);
+  });
+
   it("R154 e: a reconnect to a library another device holds keeps its event on this device and delivers it later", async () => {
     const { lib, pid, folder } = await fixture();
     await lib.close();
     await acquireLock(lib.root, depsB());
-    const r = await reconnect(lib.root, lib.id, mkDeps(), { keyRing: ring });
+    const onRecordedLate = vi.fn();
+    const r = await reconnect(lib.root, lib.id, mkDeps(), { keyRing: ring, onRecordedLate });
     expect(r.library.readOnlyReason).toBe("locked-by-other-device");
+    expect(onRecordedLate).not.toHaveBeenCalled();
     expect(r.warnings.join(" ")).toMatch(/kept on this computer/);
     expect(await attentionOf(lib.root, folder)).toEqual([]);
     await r.library.close();

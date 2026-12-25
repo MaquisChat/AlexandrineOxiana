@@ -741,6 +741,8 @@ export interface ReconnectOptions {
    * before it opens the projects, checks further files, rebuilds the index or records anything.
    */
   signal?: AbortSignal;
+  /** Told at once what this reconnect's own opening recorded late (FR-977 follow-up), so that it is known also when the reconnect then fails or is overtaken. */
+  onRecordedLate?: (late: Array<{ projectId: string; kind: "audit-recorded-late"; detail: string }>) => void;
   /** For the audit events. */
   tz?: string;
   actor?: string;
@@ -816,6 +818,8 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
         warnings.push(`The library's projects could not be opened (${msg(err)}); the library.reconnect audit event was not recorded`);
       }
     }
+    const late = (repo?.integrityWarnings ?? []).flatMap((w) => (w.kind === "audit-recorded-late" ? [{ projectId: w.projectId, kind: w.kind, detail: w.detail }] : []));
+    if (late.length > 0) opts.onRecordedLate?.(late);
 
     if (library.readOnlyReason === "newer-format") {
       result.integrity = { ...emptyReport(), skipped: "newer-format" };

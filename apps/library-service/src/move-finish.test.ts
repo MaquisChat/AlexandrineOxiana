@@ -4,12 +4,12 @@
  * reopening at start); the old place says where to open it while the move has not finished.
  */
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, renameSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { acquireLock, deviceDeps, openLibrary, type Deps } from "@ao/library";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { acquireLock, deviceDeps, openLibrary, releaseLock, type Deps } from "@ao/library";
 import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT, MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, MOVE_STOPPED_BEFORE_SWITCH_REASON, moveNotFinishedSplitText, moveNotFinishedText, moveStoppedBeforeSwitchText } from "@ao/shared";
 import { backupSeams } from "../../../packages/library/src/export/backup.js";
 import { moveSeams } from "../../../packages/library/src/move.js";
@@ -121,8 +121,9 @@ async function move(dest: string, excludeProjectIds?: string[]): Promise<any[]> 
     .map((l) => JSON.parse(l));
 }
 const lastLine = (lines: any[]) => lines[lines.length - 1];
-const stateOf = () => svc!.state.libraryState() as { open: boolean; mode?: string; readOnlyReason?: string; moveUnfinishedTo?: string; integrityWarnings?: Array<{ kind: string; detail?: string }> };
+const stateOf = () => svc!.state.libraryState() as { open: boolean; mode?: string; readOnlyReason?: string; moveUnfinishedTo?: string; integrityWarnings?: Array<{ kind: string; detail?: string; projectId?: string; project?: string }> };
 const kindsNow = () => (stateOf().integrityWarnings ?? []).map((w) => w.kind);
+const saidNow = () => (stateOf().integrityWarnings ?? []).map((w) => [w.kind, w.projectId, w.project]);
 const libraryMoveEvents = async (root: string) => {
   let n = 0;
   for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
@@ -892,22 +893,44 @@ describe("FR-068 (R607 d): the move's answer after it stopped before the library
 describe("FR-977: a note waiting in a project when a move fails late", () => {
   const id = "0123456789abcdef0123456789abcdef";
   /** A change of project "Study" whose audit entry is still owed: a readable note in its folder, as a relink leaves one. */
-  async function waitingNote(path: string, pid: string) {
-    const dir = join(path, "Projects", "Study", "attention");
+  async function waitingNote(path: string, pid: string, folder = "Study", noteId = id) {
+    const dir = join(path, "Projects", folder, "attention");
     await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, `${id}.json`), JSON.stringify({ formatVersion: 1, id, kind: "audit-unrecorded", occurredAt: "2026-11-08T10:00:00.000Z", actor: "local-user", device: "dev-A", action: "library.relink", details: { files: 1 }, state: "ready", reason: "ENOSPC" }));
+    await writeFile(join(dir, `${noteId}.json`), JSON.stringify({ formatVersion: 1, id: noteId, kind: "audit-unrecorded", occurredAt: "2026-11-08T10:00:00.000Z", actor: "local-user", device: "dev-A", action: "library.relink", details: { files: 1 }, state: "ready", reason: "ENOSPC" }));
     // A real, readable note.
-    expect((await call({ url: `/projects/${pid}/attention` })).json.marks).toEqual([expect.objectContaining({ id, kind: "audit-unrecorded" })]);
+    expect((await call({ url: `/projects/${pid}/attention` })).json.marks).toEqual([expect.objectContaining({ id: noteId, kind: "audit-unrecorded" })]);
   }
-  /** How many audit entries under `root` record that note. */
-  const lateEntries = async (root: string) => {
+  /** How many audit entries under `root` record that note (or hold `text`). */
+  const lateEntries = async (root: string, text = id) => {
     let n = 0;
     for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
       if (!e.isFile() || !/\/audit\/[^/]+\.jsonl$/u.test(join(e.parentPath, e.name).split(sep).join("/"))) continue;
-      for (const line of (await readFile(join(e.parentPath, e.name), "utf8")).split("\n")) if (line.includes(id)) n++;
+      for (const line of (await readFile(join(e.parentPath, e.name), "utf8")).split("\n")) if (line.includes(text)) n++;
     }
     return n;
   };
+  const anchorMissingEntries = (root: string) => lateEntries(root, '"audit.anchor-missing"');
+  const reconnectAt = async (path: string) => {
+    const libraryId = (await call({ url: "/libraries" })).json.libraries[0].libraryId;
+    return call({ method: "POST", url: "/libraries/reconnect", body: { path, libraryId } });
+  };
+  /** A library whose project "Study" has the waiting note, and whose move to `dest` was cut short late. */
+  async function cutMoveWithNote() {
+    await start();
+    const f = await libraryWithSources();
+    await waitingNote(f.path, f.pid);
+    moveSeams.fail = { at: "mark-complete" };
+    expect(lastLine(await move(f.dest)).error.reason).toBe(MOVE_NOT_FINISHED_REASON);
+    return f;
+  }
+  /** Both sentences stand now, each once, with one late entry; after a close and an open neither, and nothing more is recorded. */
+  async function bothSaidOnce(pid: string, dest: string) {
+    expect(saidNow()).toEqual([["audit-recorded-late", pid, "Study"], ["move-finished-at-opening", "*", "library"]]);
+    expect(await lateEntries(dest)).toBe(1);
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: dest } })).json.mode).toBe("read-write");
+    expect([kindsNow(), await lateEntries(dest)]).toEqual([[], 1]);
+  }
 
   it("the next opening of the new place finishes the move and says that the waiting change was recorded late", async () => {
     await start();
@@ -940,10 +963,7 @@ describe("FR-977: a note waiting in a project when a move fails late", () => {
     expect(await lateEntries(dest)).toBe(1);
   });
 
-  // Not a promise, only where things stand: the reconnect opens the library itself before the service does, records the
-  // waiting change late there, and passes on no warning of it. That silence is older than FR-977 and is true of any
-  // library with a waiting note that is opened through "Reconnect".
-  it("through Reconnect the move is finished too; the waiting change is recorded late, once, and only the finishing is said", async () => {
+  it("through Reconnect the move is finished too; the waiting change is recorded late, and that is said once, by the project's name, beside the finishing", async () => {
     await start();
     const { path, pid, dest } = await libraryWithSources();
     await waitingNote(path, pid);
@@ -952,9 +972,221 @@ describe("FR-977: a note waiting in a project when a move fails late", () => {
     const libraryId = (await call({ url: "/libraries" })).json.libraries[0].libraryId;
     const r = await call({ method: "POST", url: "/libraries/reconnect", body: { path: dest, libraryId } });
     expect([r.status, r.json.mode, r.json.moveIncomplete]).toEqual([200, "read-write", undefined]);
-    expect(kindsNow()).toEqual(["move-finished-at-opening"]);
+    expect(saidNow()).toEqual([["audit-recorded-late", pid, "Study"], ["move-finished-at-opening", "*", "library"]]);
     await assertWholeAtNewPlace(path, pid, dest);
     expect(await lateEntries(dest)).toBe(1);
     expect((await call({ url: `/projects/${pid}/attention` })).json.marks).toEqual([]);
+    expect(Object.keys(r.json)).not.toContain("recordedLate");
+    // Once: the next opening says nothing of it and records nothing more; nor does a second Reconnect.
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: dest } })).json.mode).toBe("read-write");
+    expect([kindsNow(), await lateEntries(dest)]).toEqual([[], 1]);
+    expect((await call({ method: "POST", url: "/libraries/reconnect", body: { path: dest, libraryId } })).status).toBe(200);
+    expect([kindsNow(), await lateEntries(dest)]).toEqual([[], 1]);
+  });
+
+  // Not a promise, only where things stand: the owner has not been asked about this moment (FR-1105).
+  it("Reconnect with no move behind it: a waiting change is recorded late, once, and nothing is said of it", async () => {
+    await start();
+    const { path, pid } = await libraryWithSources();
+    await waitingNote(path, pid);
+    const r = await reconnectAt(path);
+    expect([r.status, r.json.mode]).toEqual([200, "read-write"]);
+    expect(kindsNow()).toEqual([]);
+    expect(await lateEntries(path)).toBe(1);
+    expect((await call({ url: `/projects/${pid}/attention` })).json.marks).toEqual([]);
+  });
+
+  it("Reconnect of an ordinary library says nothing, and its answer has no new field", async () => {
+    await start();
+    const { path } = await libraryWithSources();
+    const r = await reconnectAt(path);
+    expect(r.status).toBe(200);
+    expect(kindsNow()).toEqual([]);
+    expect(Object.keys(r.json)).not.toContain("recordedLate");
+  });
+
+  it("said once: a note carried for a project is dropped when the session's own opening says the same of it", async () => {
+    const { pid, dest } = await cutMoveWithNote();
+    await svc!.state.finishUnfinishedMove(dest);
+    const lib = await svc!.state.openLibrary(dest);
+    svc!.state.recordedLate(lib.id, await realpath(dest), [{ projectId: pid, kind: "audit-recorded-late", detail: "" }]);
+    await svc!.state.adopt(lib);
+    await bothSaidOnce(pid, dest);
+  });
+
+  it("said once goes by the project and the kind: a project carried twice stands once, beside another the session's own opening recorded late and beside another warning of its own", async () => {
+    await start();
+    const { path, pid, dest } = await libraryWithSources();
+    const p = await call({ method: "POST", url: "/projects", body: { name: "Field", governanceYaml: OPEN_GOV, encryption: { enabled: false } } });
+    expect(p.status, p.body).toBe(200);
+    const fieldId = p.json.project.id as string;
+    await waitingNote(path, pid);
+    moveSeams.fail = { at: "mark-complete" };
+    expect(lastLine(await move(dest)).error.reason).toBe(MOVE_NOT_FINISHED_REASON);
+    const state = svc!.state;
+    const lib = await state.openLibrary(dest);
+    const field = { projectId: fieldId, kind: "audit-recorded-late", detail: "" };
+    state.recordedLate(lib.id, await realpath(dest), [field]);
+    state.recordedLate(lib.id, await realpath(dest), [field]);
+    await rm(join(tmp, "config", "audit-anchors.json")); // the session's own opening finds this of "Field" too
+    await state.adopt(lib);
+    const said = saidNow();
+    expect(said).toContainEqual(["anchor-missing", fieldId, "Field"]);
+    expect(said.filter(([kind]) => kind !== "anchor-missing")).toEqual([
+      ["audit-recorded-late", pid, "Study"],
+      ["audit-recorded-late", fieldId, "Field"],
+      ["move-finished-at-opening", "*", "library"],
+    ]);
+  });
+
+  it("another copy of the library in another folder neither says it, nor uses it up, nor adds to it; the finished folder says both, also when it is opened through a link", async () => {
+    const { pid, dest } = await cutMoveWithNote();
+    const link = join(tmp, "link");
+    await symlink(dirname(dest), link, "junction");
+    const state = svc!.state;
+    const adopt = state.adopt.bind(state);
+    state.adopt = async (lib) => {
+      state.adopt = adopt;
+      await lib.close();
+      throw new Error("the drive went away");
+    };
+    expect((await reconnectAt(join(link, "Lib"))).status).toBe(500);
+    const copy = join(tmp, "hand-copy");
+    await cp(dest, copy, { recursive: true });
+    // No backup of the copy's own: its entries would run this computer's record of the logs, which both folders share, ahead.
+    const backups = vi.spyOn(state, "runScheduledBackups").mockResolvedValue([]);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: copy } })).json.mode).toBe("read-write");
+    expect(kindsNow()).toEqual([]);
+    state.recordedLate(state.session!.lib.id, await realpath(copy), [{ projectId: "0190f0f0-0000-7000-8000-00000000dead", kind: "audit-recorded-late", detail: "" }]);
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    backups.mockRestore();
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(link, "Lib") } })).json.mode).toBe("read-write");
+    await bothSaidOnce(pid, dest);
+  });
+
+  it("a Reconnect that is given the library.json file and fails after its own opening: what it recorded late is said by the next", async () => {
+    const { pid, dest } = await cutMoveWithNote();
+    const state = svc!.state;
+    await state.finishUnfinishedMove(dest);
+    const adopt = state.adopt.bind(state);
+    state.adopt = async (lib) => {
+      state.adopt = adopt;
+      await lib.close();
+      throw new Error("the drive went away");
+    };
+    expect((await reconnectAt(join(dest, "library.json"))).status).toBe(500);
+    expect(await lateEntries(dest)).toBe(1);
+    expect((await reconnectAt(dest)).status).toBe(200);
+    await bothSaidOnce(pid, dest);
+  });
+
+  it("the finishing is still said when library.json cannot be read just after it", async () => {
+    const { dest } = await cutMoveWithNote();
+    const file = join(dest, "library.json");
+    const log = (svc!.state as unknown as { opts: { log: { info: (...a: unknown[]) => void } } }).opts.log;
+    const info = vi.spyOn(log, "info").mockImplementation((...a) => {
+      if (a[1] === "an unfinished move was finished at the library's new place") renameSync(file, `${file}.away`);
+    });
+    const note = await svc!.state.finishUnfinishedMove(dest);
+    info.mockRestore();
+    expect(existsSync(`${file}.away`)).toBe(true);
+    await rename(`${file}.away`, file);
+    expect(note).toEqual({ kind: "move-finished-at-opening", detail: "" });
+    const lib = await svc!.state.openLibrary(dest);
+    svc!.state.noteOpening(lib, note!);
+    await svc!.state.adopt(lib);
+    expect(kindsNow().filter((k) => k === "move-finished-at-opening")).toHaveLength(1);
+  });
+
+  it("two projects with a waiting change each: both are said, by name, once", async () => {
+    const fieldNote = "fedcba9876543210fedcba9876543210";
+    await start();
+    const { path, pid, dest } = await libraryWithSources();
+    const p = await call({ method: "POST", url: "/projects", body: { name: "Field", governanceYaml: OPEN_GOV, encryption: { enabled: false } } });
+    expect(p.status, p.body).toBe(200);
+    const fieldId = p.json.project.id as string;
+    await waitingNote(path, pid);
+    await waitingNote(path, fieldId, "Field", fieldNote);
+    moveSeams.fail = { at: "mark-complete" };
+    expect(lastLine(await move(dest)).error.reason).toBe(MOVE_NOT_FINISHED_REASON);
+    const r = await reconnectAt(dest);
+    expect([r.status, r.json.mode]).toEqual([200, "read-write"]);
+    expect(saidNow()).toEqual([["audit-recorded-late", fieldId, "Field"], ["audit-recorded-late", pid, "Study"], ["move-finished-at-opening", "*", "library"]]);
+    expect([await lateEntries(dest), await lateEntries(dest, fieldNote)]).toEqual([1, 1]);
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: dest } })).json.mode).toBe("read-write");
+    expect([kindsNow(), await lateEntries(dest), await lateEntries(dest, fieldNote)]).toEqual([[], 1, 1]);
+  });
+
+  it("a Reconnect that fails after its own opening, then a second: the second says both, once", async () => {
+    const { pid, dest } = await cutMoveWithNote();
+    const state = svc!.state;
+    const adopt = state.adopt.bind(state);
+    state.adopt = async (lib) => {
+      state.adopt = adopt;
+      await lib.close();
+      throw new Error("the drive went away");
+    };
+    expect((await reconnectAt(dest)).status).toBe(500);
+    expect((await reconnectAt(dest)).status).toBe(200);
+    await bothSaidOnce(pid, dest);
+  });
+
+  it("two Reconnects in flight: the one that overtakes says both, once", async () => {
+    const { pid, dest } = await cutMoveWithNote();
+    const state = svc!.state;
+    const adopt = state.adopt.bind(state);
+    const finish = state.finishUnfinishedMove.bind(state);
+    let firstAnswered!: () => void;
+    const answered = new Promise<void>((r) => (firstAnswered = r));
+    let second: ReturnType<typeof reconnectAt> | undefined;
+    state.adopt = async (lib, opts) => {
+      state.adopt = adopt;
+      state.finishUnfinishedMove = async (root) => {
+        await answered;
+        return finish(root);
+      };
+      second = reconnectAt(dest);
+      await vi.waitFor(() => expect(opts!.stillWanted!()).toBe(false), { timeout: 10_000, interval: 5 });
+      return adopt(lib, opts);
+    };
+    const first = await reconnectAt(dest);
+    firstAnswered();
+    expect([first.status, (await second!).status]).toEqual([409, 200]);
+    await bothSaidOnce(pid, dest);
+  });
+
+  it("an open through a link that is dropped after its own opening, then Reconnect at the folder itself: both are said, once", async () => {
+    const { pid, dest } = await cutMoveWithNote();
+    const link = join(tmp, "link");
+    await symlink(dirname(dest), link, "junction");
+    const state = svc!.state;
+    const adopt = state.adopt.bind(state);
+    state.adopt = async (lib) => {
+      state.adopt = adopt;
+      // Something else for the dropped opening to find: it is not carried on (FR-1105 names the late record only).
+      await rm(join(tmp, "config", "audit-anchors.json"));
+      let asked = 0;
+      return adopt(lib, { stillWanted: () => ++asked === 1 });
+    };
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(link, "Lib") } })).status).toBe(500);
+    expect(await lateEntries(dest)).toBe(1); // recorded by the opening that was dropped
+    expect(await anchorMissingEntries(dest)).toBeGreaterThan(0);
+    expect((await reconnectAt(dest)).status).toBe(200);
+    await bothSaidOnce(pid, dest);
+  });
+
+  it("a read-only opening between does not use it up", async () => {
+    const { pid, dest } = await cutMoveWithNote();
+    await svc!.state.finishUnfinishedMove(dest);
+    const other = deviceDeps(join(tmp, "config-b"));
+    await acquireLock(dest, other);
+    const r = await reconnectAt(dest);
+    expect([r.status, r.json.mode]).toEqual([200, "read-only"]);
+    expect(kindsNow()).toEqual([]);
+    await releaseLock(dest, other);
+    expect((await reconnectAt(dest)).json.mode).toBe("read-write");
+    await bothSaidOnce(pid, dest);
   });
 });
