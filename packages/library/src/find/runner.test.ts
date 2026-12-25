@@ -16,7 +16,7 @@ import { createLibrary, openLibrary, type Library } from "../library.js";
 import { KeyRing } from "../crypto/keys.js";
 import { IndexHandle, createIndexSink } from "../index/index.js";
 import { findSourceBy } from "../index/db.js";
-import { HttpClient } from "../lookup/http.js";
+import { HttpClient, type HttpClientOptions } from "../lookup/http.js";
 import { LOOKUP_FIXTURES_ENV, recordedLookupsFromEnv } from "../lookup/recorded.js";
 import { serialStore } from "../import/project-queue.js";
 import { InvalidInputError, NotFoundError, ReadOnlyLibraryError } from "../repo/errors.js";
@@ -87,6 +87,8 @@ let repo: Repo;
 let agent: MockAgent;
 let gated: Gated;
 let http: HttpClient;
+/** Every lookup client the tests of this file make (`lookupClient`), those replaced since too. */
+let clients: HttpClient[];
 let timers: FakeTimers;
 let runners: FindRunner[];
 let notes: string[];
@@ -199,6 +201,21 @@ const repoFor = (l: Library = lib): Promise<Repo> =>
   openTestRepo(l, ring, { tz: "UTC", actor: "tester", scryptN: 2 ** 10, clock: () => new Date(timers.now), index: createIndexSink(handle, { root: l.root, keyRing: ring }) });
 const coreOf = (r: Repo = repo) => (r as unknown as { core: RepoCore }).core;
 
+function lookupClient(o: HttpClientOptions): HttpClient {
+  const client = new HttpClient(o);
+  clients.push(client);
+  return client;
+}
+/**
+ * FR-968: the lookup clients write no more to their disk cache: none begins a write, and those begun have ended. One
+ * that lands while the folder is being deleted leaves it "not empty" and fails the test (R1142). No pause, and no second
+ * try of the deletion: either would hide that.
+ */
+async function endCacheWrites(): Promise<void> {
+  for (const c of clients) c.setDiskCache(false);
+  await Promise.all(clients.map((c) => c.cacheWritesSettled()));
+}
+
 function mockServices(): void {
   agent = new MockAgent();
   agent.disableNetConnect();
@@ -258,7 +275,7 @@ function mockServices(): void {
   }
   gated = new Gated(agent);
   let httpNow = NOW;
-  http = new HttpClient({
+  http = lookupClient({
     libraryRoot: lib.root,
     dispatcher: gated,
     // The client's clock moves with the fake timers too (its own waits add to it).
@@ -279,6 +296,7 @@ beforeEach(async () => {
   timers = new FakeTimers();
   repo = await repoFor();
   runners = [];
+  clients = [];
   notes = [];
   changes = [];
   asked = [];
@@ -300,6 +318,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   for (const r of runners) await r.stopAll();
+  await endCacheWrites();
   seams.crashAt = undefined;
   seams.failAuditAppendFor = undefined;
   seams.failUndo = undefined;
@@ -416,7 +435,53 @@ const draftOf = (w: Work, title = w.title): SourceDraft => ({
   participantIds: [],
 });
 
+/**
+ * FR-968: a cache write of `client` is begun and held, and a second lookup is in the air. Only the step that waits for
+ * the client's writes (`cacheWritesSettled`) has the second answered and, a moment later, lets the first go. Counts the
+ * writes begun, and those ended while the library's folder was still there.
+ */
+async function holdCacheWrite(client: HttpClient): Promise<{ begun: number; ended: number }> {
+  const writes = { begun: 0, ended: 0 };
+  const root = lib.root;
+  let letGo!: () => void;
+  const held = new Promise<void>((r) => (letGo = r));
+  const inner = client as unknown as { writeCacheFile(name: string, entry: unknown): Promise<void> };
+  const write = inner.writeCacheFile.bind(client);
+  inner.writeCacheFile = async (name, entry) => {
+    writes.begun++;
+    await held;
+    await write(name, entry);
+    if (await readdir(root).then(() => true, () => false)) writes.ended++;
+  };
+  const answer = gated.hold("in the air");
+  const settled = client.cacheWritesSettled.bind(client);
+  client.cacheWritesSettled = () => {
+    answer();
+    setTimeout(letGo, 50);
+    return settled();
+  };
+  const ask = (text: string) => void client.getJson(openAlexSearchUrl(text), { cacheKey: text, sensitive: false }).catch(() => undefined);
+  ask("written");
+  await until(() => writes.begun === 1, "the cache write to begin");
+  ask("in the air");
+  await until(() => gated.sent.some((x) => x.text === "in the air"), "the second lookup to be sent");
+  return writes;
+}
+/** FR-968: what the clean-up after this test does, looked at once it is over (after every `afterEach`). */
+async function cleanUpWaitsFor(client: HttpClient): Promise<void> {
+  const folder = tmp;
+  const writes = await holdCacheWrite(client);
+  onTestFinished(async () => {
+    expect(writes, "the cache writes when the clean-up was over").toEqual({ begun: 1, ended: 1 });
+    expect(await readdir(folder).catch((err: NodeJS.ErrnoException) => err.code)).toBe("ENOENT");
+  });
+}
+
 // ---------------------------------------------------------------------------------------------------------------
+
+describe("FR-968: the clean-up after a test", () => {
+  it("waits for a cache write that has begun, lets no other begin, and then the folder goes", () => cleanUpWaitsFor(http));
+});
 
 describe("the made-up services behave as the rule says (a guard for the tests below)", () => {
   it("both typed lines are sure of Zorblatt", async () => {
@@ -759,6 +824,7 @@ describe("crashes are healed by adoption, never by a second source", () => {
   const reopen = async (p: Project, encrypted: boolean) => {
     for (const r of runners) await r.stopAll();
     runners = [];
+    await endCacheWrites();
     handle.close();
     await lib.close();
     // The lookup cache goes too (a new process has a new client), so that "no lookup" below means no request was made.
@@ -770,6 +836,14 @@ describe("crashes are healed by adoption, never by a second source", () => {
     repo = await repoFor();
     if (encrypted) await repo.unlockProject(p.id, "pw");
   };
+
+  it("FR-968: the lookup cache is cleared only once the old client's cache writes have ended", async () => {
+    const p = await project();
+    const writes = await holdCacheWrite(http);
+    await reopen(p, false);
+    expect(writes).toEqual({ begun: 1, ended: 1 });
+    expect(await readdir(join(lib.root, ".cache", "lookups")).catch((err: NodeJS.ErrnoException) => err.code)).toBe("ENOENT");
+  });
 
   for (const encrypted of [false, true]) {
     it(`a crash before the creation: no source; resume makes exactly one (${encrypted ? "sealed" : "plain"})`, async () => {
@@ -1501,7 +1575,7 @@ const plainProvenance = (captureMethod: "manual_upload" | "browser_capture" = "m
 describe("FR-765: nothing is asked for a stopped run's lookups", () => {
   /** A client on the same made-up services that tries again after a failure; every lookup it starts is kept. */
   function retryingClient(o: { sleep?: (ms: number) => Promise<void> } = {}): { client: HttpClient; calls: Array<{ url: string; p: Promise<unknown> }> } {
-    const client = new HttpClient({ libraryRoot: lib.root, dispatcher: gated, clock: () => timers.now, sleep: o.sleep ?? (async () => {}), env: {}, maxRetries: 2 });
+    const client = lookupClient({ libraryRoot: lib.root, dispatcher: gated, clock: () => timers.now, sleep: o.sleep ?? (async () => {}), env: {}, maxRetries: 2 });
     const calls: Array<{ url: string; p: Promise<unknown> }> = [];
     const getText = client.getText.bind(client);
     client.getText = ((url: string, opts: Parameters<HttpClient["getText"]>[1]) => {
@@ -1513,6 +1587,12 @@ describe("FR-765: nothing is asked for a stopped run's lookups", () => {
   }
   const textOfLine = (line: string) => parseReference(line)!.text;
   const sentTo = (service: "crossref" | "openalex", text: string) => gated.sent.filter((x) => x.service === service && x.text === text).length;
+
+  it("FR-968: the clean-up waits for the cache writes of such a client too", () => cleanUpWaitsFor(retryingClient().client));
+  it("FR-968: and for those of a client that another was made after", () => {
+    retryingClient();
+    return cleanUpWaitsFor(http);
+  });
 
   for (const how of ["stop", "stopAll"] as const) {
     it(`a lookup in the air when the run is stopped (${how === "stop" ? "the project locked" : "a move or a close"}): no request after the stop, no retry`, async () => {
@@ -3815,6 +3895,33 @@ describe("F11: the free copy of a record the queue completed", () => {
     expect(cleanAcquiredAddress("not an address")).toBe("");
   });
 
+  // FR-655 (WB4 M1): the address can be the researcher's own tab, so a session's key in its path is not kept either.
+  it("cleanAcquiredAddress removes a session's key from the path, and keeps old DOIs and ids that only look like a key", () => {
+    const rows: Array<[raw: string, kept: string]> = [
+      ["https://pub.example.org/content/a;jsessionid=1c5xk.live-02/b.pdf?x=1", "https://pub.example.org/content/a/b.pdf"],
+      ["https://repo.example.org/bitstream/1/2/b.pdf;jsessionid=MADEUP0SESSION", "https://repo.example.org/bitstream/1/2/b.pdf"],
+      // ASP.NET's is a segment of its own: alone, with its other parts, with its parentheses escaped.
+      ["https://pub.example.org/(S(madeup2session3value4of5))/b.pdf", "https://pub.example.org/b.pdf"],
+      ["https://pub.example.org/app/(X(1)A(madeupticket)S(madeup2session3value4of5))/c/b.pdf", "https://pub.example.org/app/c/b.pdf"],
+      ["https://pub.example.org/%28S%28madeup2session3value4of5%29%29/b.pdf", "https://pub.example.org/b.pdf"],
+      // Both in one segment: the parameter goes first, or the segment would not be known as ASP.NET's.
+      ["https://pub.example.org/(S(madeup2session3value4of5));jsessionid=MADEUP0SESSION/b.pdf", "https://pub.example.org/b.pdf"],
+      // Kept: an old DOI's ";2-1", a parameter that names no secret, other parentheses, ids that only look like a key.
+      ...[
+        "https://pub.example.org/doi/pdf/10.5555/(SICI)1234-5678(199901)1:1%3C1::AID-AO1%3E3.0.CO;2-1",
+        "https://pub.example.org/a;v=2/(draft)/b(S(1)).pdf",
+        "https://repo.example.org/files/0123456789abcdef0123456789abcdef/aB3dE5gH7jK9mN1pQ3rS5t/b.pdf",
+      ].map((same): [string, string] => [same, same]),
+    ];
+    expect(rows.map(([raw]) => cleanAcquiredAddress(raw))).toEqual(rows.map(([, kept]) => kept));
+    // Still "" for what cannot be read as an address, though what stands before its ";" could be, and for an address
+    // that is too long only with the key in it: a screen names the site of the same addresses as before.
+    expect(cleanAcquiredAddress("https://pub.example.org;%zz/a")).toBe("");
+    expect(cleanAcquiredAddress(`https://pub.example.org/${"a".repeat(1960)};jsessionid=MADEUP0SESSION`)).toBe("");
+    const longest = "https://pub.example.org/".padEnd(2000, "a");
+    expect([cleanAcquiredAddress(longest), cleanAcquiredAddress(`${longest}a`)]).toEqual([longest, ""]);
+  });
+
   it("FR-709: every copy service switched off AND the rules not allowing free_copy: the rules' reason (the rules first, as in the record part)", async () => {
     settings = { ...DEFAULT_SEARCH_SETTINGS, copies: DEFAULT_SEARCH_SETTINGS.copies!.map((c) => ({ ...c, on: false })) };
     const { p, eid } = await recordMade({ gov: GOV("acquireMethods: [reference_lookup]") });
@@ -3878,9 +3985,9 @@ describe("F11: the free copy of a record the queue completed", () => {
 
   // R301: was "the first passing offer is attached …"; the same file is now held, and Use this file attaches it.
   it("the first passing offer is held (nothing attached), and Use this file attaches it; the provenance of the file says free_copy, the service and a clean address", async () => {
-    oaCopies.set(ZORBLATT.doi!, ["https://arxiv.org/pdf/2101.00001", "https://europepmc.org/articles/PMC77?pdf=render", "https://arxiv.org/pdf/2101.00003"]);
+    oaCopies.set(ZORBLATT.doi!, ["https://arxiv.org/pdf/2101.00001", "https://europepmc.org/articles/PMC77;jsessionid=MADEUPF11?pdf=render", "https://arxiv.org/pdf/2101.00003"]);
     files.set("https://arxiv.org/pdf/2101.00001", await other(1));
-    files.set("https://europepmc.org/articles/PMC77?pdf=render", await good());
+    files.set("https://europepmc.org/articles/PMC77;jsessionid=MADEUPF11?pdf=render", await good());
     files.set("https://arxiv.org/pdf/2101.00003", await good());
     const { p, r, eid, sid } = await recordMade();
     await copyDone(p, eid);
@@ -4011,10 +4118,10 @@ describe("F11: the free copy of a record the queue completed", () => {
   // R296: nothing is attached by itself; every found file waits for the researcher, the check's answer as advice.
 
   it("R296 a, b, R301: a matching file is held, not attached; its review entry and queue entry carry the service's sentences", async () => {
-    oaCopies.set(ZORBLATT.doi!, ["https://arxiv.org/pdf/2101.00001", "https://europepmc.org/articles/PMC77?pdf=render", "https://arxiv.org/pdf/2101.00003"]);
+    oaCopies.set(ZORBLATT.doi!, ["https://arxiv.org/pdf/2101.00001", "https://europepmc.org/articles/PMC77;jsessionid=MADEUPF11?pdf=render", "https://arxiv.org/pdf/2101.00003"]);
     files.set("https://arxiv.org/pdf/2101.00001", await other(1));
     const right = await good();
-    files.set("https://europepmc.org/articles/PMC77?pdf=render", right);
+    files.set("https://europepmc.org/articles/PMC77;jsessionid=MADEUPF11?pdf=render", right);
     files.set("https://arxiv.org/pdf/2101.00003", await good());
     const { p, eid, sid } = await recordMade();
     await copyDone(p, eid);
@@ -5260,12 +5367,14 @@ describe("R297 c: a key added wakes the entries waiting for OpenAlex's daily all
       }
       return dispatch(opts, handler);
     };
-    return new HttpClient({ libraryRoot: lib.root, dispatcher: gated.compose(recorder), clock: () => timers.now, sleep: async () => {}, env: {}, maxRetries: 0, keyFor: () => key });
+    return lookupClient({ libraryRoot: lib.root, dispatcher: gated.compose(recorder), clock: () => timers.now, sleep: async () => {}, env: {}, maxRetries: 0, keyFor: () => key });
   };
   beforeEach(() => {
     key = undefined;
     oaAuth = [];
   });
+
+  it("FR-968: the clean-up waits for the cache writes of such a client too", () => cleanUpWaitsFor(keyedHttp()));
 
   /** An entry of `line` waiting for OpenAlex's allowance (Crossref finds nothing, OpenAlex's allowance is spent). */
   async function waitingForAllowance(r: FindRunner, p: Project, line: string): Promise<string> {
@@ -6352,9 +6461,9 @@ describe("F15: a fetch through the researcher's library", () => {
     // a second entry point into the same start, ticket, waiting state and hand-over.
 
     describe("F18c (R345): a link of the entry opened in the sign-in window", () => {
-      /** A free copy's link on a repository the app does not fetch from by itself (with a query and a fragment). */
-      const REPO_LINK = "https://repository.zorblatt-f18c.example.edu/bitstream/1/zorblatt.pdf?sequence=1&isAllowed=y#page=2";
-      /** What the record of how the file was got keeps of it: no query, no fragment. */
+      /** A free copy's link on a repository the app does not fetch from by itself (with a session's key, a query and a fragment). */
+      const REPO_LINK = "https://repository.zorblatt-f18c.example.edu/bitstream/1;jsessionid=MADEUPF18C/zorblatt.pdf?sequence=1&isAllowed=y#page=2";
+      /** What the record of how the file was got keeps of it: no session's key, no query, no fragment. */
       const REPO_KEPT = "https://repository.zorblatt-f18c.example.edu/bitstream/1/zorblatt.pdf";
       const PUBLISHER = `https://doi.org/${DOI}`;
       const CATALOGUE = { catalogueSearch: "https://catalogue.zorblatt-f18c.example.edu/search?q={query}" };

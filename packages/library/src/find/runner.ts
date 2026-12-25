@@ -39,8 +39,10 @@
  * the runner stops for that project and says so (`stoppedFor`), instead of leaving entries that seem to be looked up.
  */
 import {
+  ASPNET_KEY,
   EdtfLite,
   SourceDraft,
+  cleanAddress,
   evaluate,
   findDuplicate,
   isId,
@@ -173,20 +175,27 @@ export const FIND_SOURCE_WATCH_MS = 2_000;
 /**
  * Task F11: a free copy's address as `Asset.acquired` keeps it: user name, password, query and fragment removed
  * (a session token or a key in a query never survives), at most 2,000 characters. "" when it does not parse.
+ * FR-655 (WB4 M1): nor does a session's key in the path survive: a secret path parameter (`;jsessionid=…`, by core's
+ * `cleanAddress`), and a segment that is ASP.NET's session (`(S(…))`, core's ASPNET_KEY; its parentheses may be
+ * escaped), in this order: such a segment can carry a `;jsessionid=…` of its own. Old DOIs' `;…` stays, and so do
+ * repositories' ids that look like a key. A known limit, as for captures: core judges a `;…` by its words even without a
+ * "=", so that a file name's `;%20The%20Secret%20Garden.pdf` is cut too. The bound counts the address with such a key
+ * still in it, so that the same addresses are "" as before.
  */
 export function cleanAcquiredAddress(raw: string): string {
-  let u: URL;
   try {
-    u = new URL(raw);
+    const u = new URL(raw);
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    if (u.href.length > 2000) return "";
+    const kept = new URL(cleanAddress(u.href));
+    kept.pathname = kept.pathname.split("/").filter((seg) => !ASPNET_KEY.test(seg.replaceAll("%28", "(").replaceAll("%29", ")"))).join("/");
+    return kept.href;
   } catch {
     return "";
   }
-  u.username = "";
-  u.password = "";
-  u.search = "";
-  u.hash = "";
-  const out = u.href;
-  return out.length <= 2000 ? out : "";
 }
 
 /** R503 g: the reasons of a "no open copy" entry that rests for want of a copy (none: no copy was found). */
