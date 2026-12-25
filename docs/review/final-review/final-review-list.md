@@ -2194,6 +2194,8 @@ Found 25 December 2026 UTC by the second reviewer of FR-977's repair, by reading
 
 **25 December 2026 UTC (R1173).** Planned and checked (`docs/handoff/briefs/plans-r1173/split-records.md`), built on `wip/fr1111-split-records`. Beyond this entry: the library's own log is hit too, and a project that stays loses its approval for comments of Instagram picture posts. Both first reviewers found that the half for old copies trusted a move that never marked its folder. It is being repaired: the mark must carry the id of the very move this computer made. Libraries split earlier keep their entries, because a rule that cleared them could also hide a real cut.
 
+**25 December 2026 UTC.** Done together with FR-1112: `wip/fr1111-split-records` `61486107`, ready after two repairs; pushed and in the joined line. A checksum counts only beside the mark that the same move wrote, and only when that move is known to have marked the folder. Limit: somebody who keeps the real mark, or edits the move's journal at the new place, can still hide a cut (see FR-1139).
+
 ### FR-1112 — The old copy of a moved library says that its audit logs were cut short
 
 Found 25 December 2026 UTC by the same reviewer. When a library was moved and the old copy is opened on the same computer, the app compares the old, shorter logs with the last known state of the moved ones, and every moved project is reported as cut short (`packages/library/src/library.ts:314`; `packages/library/src/repo/repo.ts:731`). Whether a screen shows it was not run. Planned together with FR-1111. Not repaired.
@@ -2207,6 +2209,8 @@ Found 25 December 2026 UTC by the repairer of FR-977 with trial programs, and re
 **25 December 2026 UTC (R1173).** Both states were run again, through the library and the service. The cause is wider: thirteen kinds of tidying in the move's own opening can make the finishing refuse for good. Planned repair: that opening tidies nothing, and the first ordinary opening does. The plan is being checked. Libraries that are already stuck are not freed by it. Sentences that exist already may then show after a move where until now it tidied silently.
 
 **25 December 2026, 22:43 UTC.** Built (`wip/fr1113-stuck-moves`), reviewed twice, in its second repair (a missing test). One limit is accepted: if the last file of an audit log is exactly full (10,000 entries) AND ends in a cut-off line, the move's entry goes into a new file and the cut-off line stays for good, with a broken chain. No way is known in which the app makes this state.
+
+**25 December 2026 UTC.** Done: `wip/fr1113-stuck-moves` `f06064dd`, reviewed twice, repaired twice, ready; pushed and in the joined line `017dafc4` (1,205 tests there). The limit named above is closed too: a cut-off line after a full log file now refuses the next entry. Libraries that are already stuck stay as they are.
 
 ### FR-1114 — "Reconnect" and a move drop warnings that "open" shows
 
@@ -2282,6 +2286,8 @@ Found 25 December 2026 UTC. By two reviewers of FR-967, reproduced. Older. **It 
 
 **25 December 2026 UTC.** The plan is checked (`docs/handoff/briefs/plans-r1173/FR-1131-opening.md`). The fault was run with two simulated computers: the first one wrote entry 2 a second time, and the log no longer verified. The repair holds when the library was closed, and when a check of the lock has already seen the loss. It does NOT cure the first half minute after a computer wakes up: that is FR-1151. If the lock is lost after an undone change and before the warnings are kept, that warning is said in this session only. FR-1137 is built in the same change; the build follows FR-1113, because both change the same lines.
 
+**25 December 2026 UTC.** Being built with FR-1137 on `wip/fr1131-opening-ends`, from the joined line that holds FR-1113.
+
 ### FR-1132 — After a split, older old copies are forgotten when raw data is destroyed
 
 Found 25 December 2026 UTC. By the planner of FR-1111; run through the library and the service. **Private data.** This computer's list of old copies stands under the library's old number. After a split the part that stays has a new one. When raw data of a project there is destroyed, an old copy of an earlier move still holds it, while the certificate says that no such copy is known. Plan written, check running. It also looks once more at destructions already made in such a library. No new word. Not repaired.
@@ -2347,6 +2353,8 @@ Found 25 December 2026 UTC. `packages/library/src/capture/html-strip.test.ts:237
 Found 25 December 2026 UTC. By the planner of FR-1138; run. A `MOVED.json` that names the library's own number, or the one before, and lies in a living project's folder makes that project disappear without a word. The other way round, a copying tool that does not keep the files' times brings back every project that left (FR-071 calls that minor; its grade is to be looked at again). Not repaired.
 
 **25 December 2026 UTC.** With FR-1138, a living project that a copied mark of the last split hides may also stay hidden after a later split, where it came back before; the builder was asked to avoid it.
+
+**25 December 2026 UTC.** The builder of FR-1138 left it as it is: since that repair such a project no longer comes back at the next split; it stays hidden until the mark is taken out of its folder.
 
 ### FR-1147 — "Delete the old copy" of a first split, asked for after the second, damages a project that is listed again
 
