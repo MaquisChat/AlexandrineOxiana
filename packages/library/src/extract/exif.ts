@@ -265,11 +265,11 @@ async function xmpHoldsNoNumber(path: string, empty: number): Promise<boolean> {
   try {
     const tags = (await exiftool().readRaw(path, { readArgs: ["-G1:3:4", "-a", "-ee", "-b", "-XMP"] })) as unknown as Record<string, unknown>;
     const xmp = Object.entries(tags).filter(([k]) => k.endsWith(":XMP")).map(([, v]) => String(v)).join("\n");
-    // As an attribute (exif:GPSLatitude="...") or as an element (<exif:GPSLatitude>...</exif:GPSLatitude>). A drone writes Gps for GPS.
-    const said = [...xmp.matchAll(/:GPSL(?:at|ong)itude\s*=\s*(?:"([^"]*)"|'([^']*)')|<([^\s<>/]*:GPSL(?:at|ong)itude)(?:\s[^>]*)?(?:\/>|>([\s\S]*?)<\/\3\s*>)/giu)];
-    // An element counts with its attributes and all it holds, but the names of elements and namespaces may have digits.
-    const names = /<\/?[\p{L}_][^\s<>/]*|\sxmlns(?::[^\s=]+)?\s*=\s*(?:"[^"]*"|'[^']*')/gu;
-    return said.length >= empty && !said.some((m) => /\d/u.test(m[1] ?? m[2] ?? m[0].replace(names, "")));
+    // As an attribute (exif:GPSLatitude="...") or as an element (<exif:GPSLatitude>...</exif:GPSLatitude>). A drone writes
+    // Gps for GPS, and one maker Longtitude.
+    const said = [...xmp.matchAll(/:GPSL(?:at|ongt?)itude\s*=\s*(?:"([^"]*)"|'([^']*)')|<([^\s<>/]*:GPSL(?:at|ongt?)itude)((?:\s[^>]*)?(?:\/>|>[\s\S]*?<\/(?=\3\s*>)))/giu)];
+    // Of an element everything counts but its own name, which may have a digit in its prefix. A digit is one in any alphabet.
+    return said.length >= empty && !said.some((m) => /\p{Nd}/u.test(m[1] ?? m[2] ?? m[4] ?? m[0]));
   } catch {
     return false;
   }

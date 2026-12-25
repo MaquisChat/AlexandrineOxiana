@@ -79,7 +79,7 @@ describe("files read by the real tool", () => {
   const POINT_ZERO = "$GPRMC,102030.00,A,0000.0000,N,00000.0000,E,0.0,0.0,140724,,,A*5A";
   // The same description in other spellings. A drone names its own fields Gps..., not GPS....
   const drone = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` xmlns:drone-dji="http://www.dji.com/drone-dji/1.0/" drone-dji:GpsLatitude="${lat}" drone-dji:GpsLongitude="${lon}"/>` } });
-  const numbered = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` xmlns:ns1="http://ns.adobe.com/exif/1.0/"><ns1:GPSLatitude>${lat}</ns1:GPSLatitude><ns1:GPSLongitude xmlns:ns2="http://example.org/2/">${lon}</ns1:GPSLongitude></rdf:Description>` } });
+  const numbered = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` xmlns:ns1="http://ns.adobe.com/exif/1.0/"><ns1:GPSLatitude>${lat}</ns1:GPSLatitude><ns1:GPSLongitude>${lon}</ns1:GPSLongitude></rdf:Description>` } });
   const quoted = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` exif:GPSLatitude='${lat}' exif:GPSLongitude='${lon}'/>` } });
   const read = async (name: string, place?: PlaceBlock) => {
     const path = join(tmp, `${name.replace(/\W+/gu, "-")}.tif`);
@@ -116,6 +116,16 @@ describe("files read by the real tool", () => {
     ["XMP with a digit in its prefix: digits beside undef", numbered("51 25.4903 undef", "")],
     ["XMP in single quotes: digits beside undef", quoted("", "0 40.4137 undef")],
     ["XMP in elements: digits beside undef, in a CDATA section", { xmp: { lat: "<![CDATA[51,25.4903,undef]]>", lon: "", elements: true } }],
+    ["XMP of a drone: an empty latitude and a longitude under its misspelt name", { xmp: { lat: "", lon: "", written: ` xmlns:drone-dji="http://www.dji.com/drone-dji/1.0/" drone-dji:GpsLatitude="" drone-dji:GpsLongtitude="13.4"/>` } }],
+    ...([
+      ["a CDATA section that looks like a tag", "<![CDATA[<N51,25.4903 undef>]]>"],
+      ["a CDATA section that looks like a namespace", `<![CDATA[undef xmlns="51.42"]]>`],
+      ["a comment", "undef<!-- <N51.42> -->"],
+      ["the name of an element inside", "undef<exif:N51.4903/>"],
+      ["the digits of another alphabet", "\u0665\u0661,\u0662\u0665N"],
+      ["full-width digits", "\uff15\uff11 undef"],
+    ] as const).map(([where, lat]): [string, PlaceBlock] => [`XMP in elements: digits in ${where}`, { xmp: { lat, lon: "", elements: true } }]),
+    ["XMP in elements: digits in a namespace of the element", { xmp: { lat: "", lon: "", written: `><exif:GPSLatitude xmlns:n="51.4903">undef</exif:GPSLatitude><exif:GPSLongitude/></rdf:Description>` } }],
     ["XMP in elements: the digits in an attribute of the element", { xmp: { lat: "", lon: "", written: `><exif:GPSLatitude exif:was="51,25.4903N"></exif:GPSLatitude><exif:GPSLongitude/></rdf:Description>` } }],
     ["XMP: no number, but its text cannot be looked at", { xmp: { lat: "", lon: "", utf16: true } }],
     ["XMP good, the place block 0/0", { lat: ZERO, latRef: "N", lon: ZERO, lonRef: "E", xmp: { lat: "51,25.4903N", lon: "0,40.4137W" } }],
