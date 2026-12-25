@@ -280,3 +280,7 @@ A fresh reader checked the first version. Each finding was looked at in the code
 - **A page that changes its own address is named as weaker than the built branch** (section 7, point 3; R2), no longer only as a risk.
 - **The browser run of page B is required**, with a jump to "#" added (section 6, step 7).
 - Counted anew with these cases: 13 red and 20 passing before the change, 33 after. Two fault rows were short: F2 also fails :309, F21 also fails :333.
+
+## Ruling of the coordinator, 25 December 2026, 17:55 UTC
+
+This counts more than R3. **The awaited address is checked once more after the page was read and before anything is sent.** If another capture of the same tab already awaits the address that the page turned out to have, nothing is sent and the press reads the existing sentence "This tab is already being captured." The capture that waits stays as it is, with its "…". Test first: the tab moves to an awaited page between the press and the end of the reading; one POST, the existing sentence. The same check covers an address the browser withheld at the press, and a mark such as ":~:text=" behind "#/".

@@ -264,3 +264,7 @@ A fresh reader ran the first version on the real code. Each finding was looked a
 - **Tests:** two projects with a waiting change each (S5, P13); no planned test had them. What was run is now marked `[V]`, and the doubts about S4 and the missing record are settled.
 - **What a person sees:** the sentence also shows when only file permissions were set again (section 9, O5). The table of section 3: rows A, D, E and F corrected, E2, F2 and G added; "no banner" now names its exception.
 - **Base and scope:** the base is `0bf8f26a`; D1 is the owner's, and the builder may not drop the condition.
+
+## Ruling of the coordinator, 25 December 2026, 17:55 UTC
+
+Two reviewers showed that the memory of section 5, kept by the library's id alone, lets another writable copy of the library in another folder show both sentences. **The folder that was finished is kept beside the id** (its real path). Only an opening for writing of that same folder says the sentences and uses them up. Test first: finish a move, let that opening fail, open a copy with the same id elsewhere (nothing is said), then the finished folder (both sentences, once). If that folder is renamed in between, nothing is said; that is accepted.
