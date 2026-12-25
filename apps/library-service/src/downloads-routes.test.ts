@@ -1221,6 +1221,113 @@ describe("a move (R680, R106, R534 b)", () => {
     expect(runLog.some((u) => u.includes("other.dancer"))).toBe(false);
     expect(await runs(plain)).toEqual([]);
   });
+
+  /**
+   * FR-946: from now on the journal write of a Pause or Stop asked of a run that a move halted waits for `gate` (a slow
+   * disk). `went` says into which library each went, and whether a move's copy had begun by then (`copying`).
+   */
+  function holdAskedWrites(gate: Promise<void>, copying: () => boolean): { reached: Promise<void>; went: Array<{ root: string; afterCopyBegan: boolean }> } {
+    const runner = svc.state.downloads as unknown as { writeAsked(s: { lib: { root: string } }, h: unknown): Promise<unknown> };
+    const write = runner.writeAsked.bind(runner);
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    const went: Array<{ root: string; afterCopyBegan: boolean }> = [];
+    vi.spyOn(runner, "writeAsked").mockImplementation(async (s, h) => {
+      reach();
+      await gate;
+      went.push({ root: s.lib.root, afterCopyBegan: copying() });
+      return write(s, h);
+    });
+    return { reached, went };
+  }
+
+  for (const { what, state, first } of [
+    { what: "stop", state: "stopped", first: "made" },
+    { what: "pause", state: "paused", first: "refused" },
+  ] as const) {
+    it(`FR-946: a ${what} asked of a run a move then halts (that move ${first}): a second move, begun while it is being written, waits for it; it is written before the copy, and the moved library has it`, async () => {
+      let copying = false;
+      let atCopy: (() => void) | undefined;
+      await start({
+        beforeExecuteMove: async () => {
+          copying = true;
+          atCopy?.();
+        },
+      });
+      await openLibrary();
+      const pid = await project();
+      const held = hold(itemOf(idA(2)));
+      const a = await captureProfile(pid, A);
+      const runId = a.json.queueId as string;
+      await held.reached;
+      expect((await act(pid, runId, what)).status).toBe(200);
+      let open!: () => void;
+      const gate = new Promise<void>((r) => (open = r));
+      releases.push(open);
+      const asked = holdAskedWrites(gate, () => copying);
+      // Each move's first drain runs `atDrain` once (the first lets the held video go, so that the run stops between
+      // videos). A first move that is refused: its last drain (of all work) runs out of time, and it is rolled back.
+      const drain = svc.state.drainWork.bind(svc.state);
+      let atDrain: (() => void) | undefined = held.release;
+      let late = first === "refused";
+      vi.spyOn(svc.state, "drainWork").mockImplementation((ms, which) => {
+        if (late && which === undefined) {
+          late = false;
+          return Promise.resolve(false);
+        }
+        const drained = drain(ms, which);
+        const f = atDrain;
+        atDrain = undefined;
+        f?.();
+        return drained;
+      });
+      const one = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+      expect(one.status, one.body).toBe(first === "made" ? 200 : 409);
+      const from = join(tmp, first === "made" ? "Moved" : "Lib");
+      expect(svc.state.session!.lib.root).toBe(from);
+      // The run does not go on (its end was asked): what was asked is being written.
+      await asked.reached;
+      expect(svc.state.downloads.held(runId)).toBe(false);
+      // The second move, begun meanwhile. A move that waits is let go a while after it asked its work to end; one that does
+      // not wait meets the write as its copy begins.
+      copying = false;
+      atCopy = open;
+      atDrain = () => void setTimeout(open, 1_500).unref();
+      const two = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved2") } });
+      await svc.state.idle();
+      expect(asked.went).toEqual([{ root: from, afterCopyBegan: false }]);
+      expect(two.body).toContain('"done":true');
+      expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved2"));
+      expect(await runOf(pid, runId)).toMatchObject({ state, done: 2 });
+      // Never kept for a later move, and never begun again (R687).
+      expect(svc.state.stoppedWorkCount()).toBe(0);
+      expect(itemDownloads()).toEqual([idA(3), idA(2)]);
+    });
+  }
+
+  it("FR-946: an asked stop whose journal write never ends holds neither a second move nor a quit for ever: the move is refused with the service's sentence, and the quit ends", async () => {
+    await start({ suspendTimeoutMs: 2_000, closeGraceMs: 500 });
+    await openLibrary();
+    const pid = await project();
+    const held = hold(itemOf(idA(2)));
+    const a = await captureProfile(pid, A);
+    const runId = a.json.queueId as string;
+    await held.reached;
+    expect((await act(pid, runId, "stop")).status).toBe(200);
+    const asked = holdAskedWrites(new Promise(() => {}), () => false);
+    await moveWhileHeld(held.release);
+    await asked.reached;
+    const two = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved2") } });
+    expect(two.status, two.body).toBe(409);
+    expect(two.json.error).toMatchObject({ code: "CONFLICT", message: "Some background work could not be paused in time, so the library was not moved; try again in a moment." });
+    expect(svc.state.moving).toBe(false);
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    let late!: ReturnType<typeof setTimeout>;
+    const quit = await Promise.race([svc.close().then(() => "ended"), new Promise((r) => (late = setTimeout(() => r("still waiting"), 30_000)))]);
+    clearTimeout(late);
+    expect(quit).toBe("ended");
+    expect(asked.went).toEqual([]);
+  });
 });
 
 describe("the test-only free space (R687 D, R47)", () => {

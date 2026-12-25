@@ -34,10 +34,9 @@
  *   library's write queue (state.ts: a door already asked has queued its decision, and the audit of a refusal, there),
  *   within its limit, or is refused. From then until the move ends or is refused (the scheduler started again), a write
  *   of a check that begins is refused with a note (`record`), as it would land in the library being copied. None begins
- *   from a check of this library's scheduler or a Check now (the scheduler is stopped, Check now held, the runs halted).
- *   One can from a run halted by an EARLIER move whose continuation does not go on (downloads.ts, `afterMove`): its end
- *   is told from the runner's tracked work, which a move does not wait for; told after this move's wait, its outcome is
- *   refused and lost (not written into the library being copied).
+ *   from a check of this library's scheduler or a Check now (the scheduler is stopped, Check now held, the runs halted),
+ *   nor from a run halted by an EARLIER move whose continuation does not go on (downloads.ts, `afterMove`): its end is
+ *   told from the runner's registered work, which the move has waited for by then (FR-946).
  * - Recording can be refused: `PolicyDeniedError` (the rules became unreadable meanwhile) is swallowed with one fixed
  *   note, and the core's own count of the attempt stands; `NotFoundError` (the schedule was removed meanwhile) and a lock
  *   are swallowed silently.
@@ -609,8 +608,7 @@ export class ProfileChecks {
    * One record: nothing once the project is locked or the library closed. A refusal by the rules (they became unreadable)
    * is swallowed with a fixed note; a schedule removed meanwhile and a lock are swallowed silently ("gone" for the first).
    * Nothing either once a library move has waited for the checks' writes, while it is under way (FR-942): it is copying
-   * the library. Refused with a note: none begins then from a check of this library's scheduler or a Check now; one can
-   * from a run halted by an earlier move whose continuation does not go on (see the header), and is lost.
+   * the library. Refused with a note; none is known to begin then (see the header).
    */
   private async record(state: ServiceState, s: Session, projectId: string, write: () => Promise<unknown>): Promise<"kept" | "gone" | false> {
     if (state.session !== s || s.closing.signal.aborted || this.lockedNow(s, projectId)) return false;

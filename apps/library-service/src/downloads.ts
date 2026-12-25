@@ -460,10 +460,12 @@ export class DownloadRunner {
     if (!goesOn) {
       this.endQueue(old, new CaptureCancelledError());
       // Its end is told (Ruling R837 (3)) once the run is published as it now reads (a Stop asked meanwhile written).
-      this.state.track(
-        this.publishRun(next, old).then(() => (onEnd ? this.tellAsRead(next, old, onEnd) : undefined)),
-        "publishing a download run",
-      );
+      // Registered work (FR-946): a later move waits for it before its copy, within its limit. It says nothing to go on
+      // with, so nothing of the run is kept for that move (R687).
+      void this.state.startWork("download-run", async () => {
+        await this.publishRun(next, old);
+        if (onEnd) await this.tellAsRead(next, old, onEnd);
+      });
       return;
     }
     const { h } = this.register(pid, old.runId, old.key, old.queue, old.seq);

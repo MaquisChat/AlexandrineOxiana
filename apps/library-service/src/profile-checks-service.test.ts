@@ -1600,4 +1600,65 @@ describe("FR-942: a library move and a scheduled check's last writes", () => {
     const [sch] = await listSchedules(repo(), pid);
     expect(sch!.lastOutcome).toMatchObject({ kind: "completed" });
   });
+
+  it("FR-946: a check whose run a first move halted does not go on (a stop asked meanwhile), and the stop is being written: a second move waits for it and for the check's outcome; both are written before the copy", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    const runId = (await runs(pid))[0]!.runId;
+    expect((await call({ method: "POST", url: `/projects/${pid}/downloads/${runId}/stop` })).status).toBe(200);
+    expect(svc.state.downloads.held(runId)).toBe(true);
+    // The journal write of the stop, for the run that does not go on, waits (a slow disk) until let go.
+    const runner = svc.state.downloads as unknown as { writeAsked(...a: unknown[]): Promise<unknown> };
+    const write = runner.writeAsked.bind(runner);
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    releases.push(open);
+    const wrote: Array<{ afterCopyBegan: boolean }> = [];
+    vi.spyOn(runner, "writeAsked").mockImplementation(async (...a: unknown[]) => {
+      reach();
+      await gate;
+      wrote.push({ afterCopyBegan: copyBegan });
+      return write(...a);
+    });
+    // Each move's first drain runs `atDrain` once (the first lets the held download go, so the run stops between videos).
+    const drain = svc.state.drainWork.bind(svc.state);
+    let atDrain: (() => void) | undefined = held.release;
+    vi.spyOn(svc.state, "drainWork").mockImplementation((ms, which) => {
+      const drained = drain(ms, which);
+      const f = atDrain;
+      atDrain = undefined;
+      f?.();
+      return drained;
+    });
+    const first = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    expect(first.body).toContain('"done":true');
+    await reached;
+    // The run has not been told as ended yet: the check is still going, in the moved library.
+    expect(ends).toEqual([]);
+    expect(svc.state.profileChecks.memory().going).toBe(1);
+    const went = watchWrites();
+    copyBegan = false;
+    atCopy = open;
+    atDrain = () => void setTimeout(open, 1_500).unref();
+    const second = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved2") } });
+    await svc.state.idle();
+    expect(wrote).toEqual([{ afterCopyBegan: false }]);
+    // The outcome was written into the library being moved (the one open as `watchWrites` was set), before its copy began.
+    expect(went).toEqual([{ kind: "recordScheduleOutcome", old: true, afterCopyBegan: false }]);
+    expect(second.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved2"));
+    expect(ends).toEqual([{ runId, state: "stopped", cut: false }]);
+    expect((await runs(pid))[0]).toMatchObject({ runId, state: "stopped" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: "stopped", runId });
+    expect(svc.state.profileChecks.memory().going).toBe(0);
+  });
 });
