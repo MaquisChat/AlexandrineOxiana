@@ -46,6 +46,7 @@ import {
 import { addKnownPath, registerLibrary } from "./registry.js";
 import { PathEscapeError } from "./repo/errors.js";
 import { assertContained } from "./repo/io.js";
+import { AnchorStore } from "./repo/audit-store.js";
 import { holdsLock, newAttentionId, projectFolderOf, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import { KEPT_WARNINGS_FILE, readKeptWarnings } from "./repo/kept-warnings.js";
 import { openRepo, openRepoForMove, recordOrMark, recoveryPendingProjects, repoLibrary, type Repo } from "./repo/repo.js";
@@ -936,6 +937,10 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
 
   if (opts.index?.isOpen) checkpointTruncate(opts.index.db);
   const split = excludedFolders.length > 0;
+  // FR-1111: a split needs this computer's record of the audit logs below. One that cannot be read stops the move here,
+  // before the long copy.
+  const records = AnchorStore.forConfigDir(deps.appConfigDir);
+  if (split) await records.checkReadable();
   const skip = skipper([...excludedFolders, ...movedAway], split);
   const src = await walk(lib.root, skip);
   abortOnOdd(src);
@@ -1058,6 +1063,11 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   await progress({ phase: "switch", filesDone: fileCount, fileCount, bytesDone: totalBytes, totalBytes });
   const movedProjectIds = moved.map((p) => p.projectId).sort();
   const moveId = newId();
+  // FR-1111: the library that stays gets a new id, and this computer's record of its audit logs goes by that id: it is
+  // carried over before anything is switched, so that every later opening there, after a crash too, has it to compare with.
+  // Until library.json carries the new id, nothing reads these records. A failure stops the move here.
+  const remainingLibraryId = split ? newId() : undefined;
+  if (remainingLibraryId) await records.carryOver(lib.id, remainingLibraryId, [...exclude, "*"]);
   // Durably, before the old copy is marked: the destination stays findable after any crash
   // (listUnfinishedMoves, Library.movedTo, and the registry's known paths).
   // A list that cannot be read stops the move here, before anything is switched (Task 68, ruling 1).
@@ -1086,7 +1096,7 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
     libraryName: lib.name,
     steps: ["mark-old", "register", "close-source", ...(split ? (["audit-split"] as const) : []), "audit-move", "finalize"],
     done: [],
-    ...(split ? { remainingLibraryId: newId() } : {}),
+    ...(remainingLibraryId ? { remainingLibraryId } : {}),
     movedFolders: moved.map((p) => p.folder),
     movedProjectIds,
     excludedProjectIds: exclude,

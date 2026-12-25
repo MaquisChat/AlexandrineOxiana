@@ -64,7 +64,7 @@ Spec 4.5 lets a researcher move the whole library to another disk, a removable o
 
 - A move never deletes or changes source data before verification. A failed copy leaves at worst a destination folder with a journal (opens read-only). A crash during the switch is finished by `completeMove`.
 - The old copy is read-only until deleted, so two writable libraries with the same id never exist.
-- Excluded projects get fresh audit anchors under the remaining library's new id, and their `library.split` event records the split.
+- The remaining library gets a new id. Before anything is switched, this computer's audit anchors of the excluded projects and of the library's own log are carried over, unchanged, to that id (FR-1111), so an opening there compares the logs as before; the approval of Instagram picture comments, kept in the same record, goes with them. Damaged anchors are not carried over (the next opening records `audit.anchor-missing`); anchors that cannot be read stop the split before the copy, and anchors that cannot be written stop it before the switch. The excluded projects' `library.split` event records the split.
 - `findLibrary` / "search for library" (Task 14) must flag folders with MOVED.json or an unfinished move journal instead of offering them as the library.
 - The pending old-copy record is per device: a move interrupted during the switch can only be finished on the device that started it.
 - Moving to the sync server or S3 (Phase 5) will need a different copy back end but the same plan, verify and switch rules.

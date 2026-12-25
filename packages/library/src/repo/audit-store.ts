@@ -362,6 +362,40 @@ export class AnchorStore {
       pin = matches(update.head, previous) && matches(update.pin, pin) ? current : undefined;
     }
     anchors[key] = { ...current, at, ...(pin && validPin(pin, current) ? { pictureComments: pin } : {}) };
+    await this.write(anchors);
+  }
+
+  /** Fails when the file cannot be read. A damaged one does not fail: the next opening deals with it. */
+  async checkReadable(): Promise<void> {
+    await this.readable();
+  }
+
+  /**
+   * FR-1111: a split gives the library that stays a new id. The records of `ids` (projects, or "*" for the library's own
+   * log) under the library `from` are written, whole and unchanged, under the library `to` as well; those of `from` stay.
+   * A damaged file has nothing to carry: the next opening records the missing record (R82). One that cannot be read or
+   * written throws.
+   */
+  async carryOver(from: string, to: string, ids: readonly string[]): Promise<void> {
+    const anchors = await this.readable();
+    if (!anchors) return;
+    const kept = ids.filter((id) => anchors[`${from}/${id}`]);
+    if (kept.length === 0) return;
+    for (const id of kept) anchors[`${to}/${id}`] = anchors[`${from}/${id}`]!;
+    await this.write(anchors);
+  }
+
+  /** The records; undefined when the file is damaged. Any other failure to read it throws. */
+  private async readable(): Promise<Anchors | undefined> {
+    try {
+      return await this.readAll();
+    } catch (err) {
+      if (err instanceof AnchorsUnreadableError) return undefined;
+      throw err;
+    }
+  }
+
+  private async write(anchors: Anchors): Promise<void> {
     await fsp.mkdir(join(this.path, ".."), { recursive: true });
     const body: AnchorsJson = { formatVersion: 1, anchors };
     await writeSmallFileAtomic(this.path, JSON.stringify(body, null, 2), { mode: 0o600 });
