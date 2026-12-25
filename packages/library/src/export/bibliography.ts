@@ -456,6 +456,7 @@ export async function exportBibliography(
     const details = { style: styleId, format, exported: items.length, withheld: prep.withheld };
     const { path, finished } = await saveBibliography(repo, projectId, details, async (clock, tz, started, stillWritable) => {
       await checkDestination();
+      stillWritable(); // FR-979, A5: no folder is made in the place of a library that is gone
       await fsp.mkdir(dir, { recursive: true });
       return publishIn(dir, async (sameFolder) => {
         // A link can change while waiting, listing names or opening the temporary file.
@@ -463,6 +464,7 @@ export async function exportBibliography(
         const recheck = async (failure?: unknown) => {
           await checkDestination();
           if (!await sameFolder()) {
+            stillWritable(); // FR-979, A5: a library that is gone with its Exports folder is refused as read-only
             throw failure ?? Object.assign(new Error("That file or folder cannot be written to."), { code: "EPERM" });
           }
         };

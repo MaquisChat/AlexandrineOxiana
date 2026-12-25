@@ -7,7 +7,7 @@
  * approved sentence. A close is no reason: an export in its turn still ends with its file and both entries (R247 d).
  */
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@ao/core";
@@ -106,6 +106,16 @@ function atLookAfterStarted(nth: number, step: () => Promise<unknown>): () => nu
     return inside;
   });
   return () => looks;
+}
+
+/** The library's folder is really gone from its place, and the program knows it. `folderBack` undoes the first half. */
+async function folderGone() {
+  await rename(kit.lib.root, `${kit.lib.root}-gone`);
+  await markOffline(kit.lib);
+}
+async function folderBack() {
+  await rm(kit.lib.root, { recursive: true, force: true }); // whatever was made in its place meanwhile
+  await rename(`${kit.lib.root}-gone`, kit.lib.root);
 }
 
 /** The two ways an open library stops being changeable from this program, with the reason its refusal then gives. */
@@ -278,6 +288,51 @@ describe("FR-979: a bibliography whose library can no longer be changed", () => 
     expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
     expect.soft(await actions(p)).toEqual(["export.bibliography-started"]);
     expect(await filesIn(dir)).toEqual([]);
+  });
+
+  it.each([
+    { when: "at the first look at its folder", nth: 1, entries: [] },
+    { when: "at the last look before its started entry", nth: 2, entries: [] },
+    { when: "at look 1 after its started entry", nth: 3, entries: ["export.bibliography-started"] },
+    { when: "at look 2 after its started entry", nth: 4, entries: ["export.bibliography-started"] },
+  ])("saved to the library's Exports, is refused as read-only when that library's folder is really gone $when: no file, nothing made in its place", async ({ nth, entries }) => {
+    const p = await makeProject(kit, OPEN_GOV, false, NAME);
+    const core = kit.repo["core"];
+    const real = folders.exportDestinationInsideLibrary;
+    let looks = 0;
+    vi.spyOn(folders, "exportDestinationInsideLibrary").mockImplementation(async (...args) => {
+      const inside = await real(...args);
+      if (core.holdsTurn() && ++looks === nth) await folderGone();
+      return inside;
+    });
+    const refused = await save(p).catch((err: Error) => err);
+    const madeInItsPlace = existsSync(kit.lib.root);
+    await folderBack();
+    expect.soft(looks).toBe(nth); // it stops there
+    expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
+    expect.soft(refused).toMatchObject({ reason: "offline" });
+    expect.soft(madeInItsPlace).toBe(false);
+    expect.soft(await actions(p)).toEqual(entries);
+    expect(await filesIn(dirOf("the library's Exports"))).toEqual([]);
+  });
+
+  it("saved to the library's Exports, is refused as read-only when that library's folder is really gone before the second try under a shorter name", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Zanzibar Orchard ".repeat(12).trim());
+    let tries = 0;
+    onPublish(dirOf("the library's Exports"), async (write) => {
+      tries++;
+      await write().catch(async (err: Error) => {
+        await folderGone();
+        throw err;
+      });
+    });
+    const refused = await save(p).catch((err: Error) => err);
+    await folderBack();
+    expect(tries).toBe(1);
+    expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
+    expect.soft(refused).toMatchObject({ reason: "offline" });
+    expect.soft(await actions(p)).toEqual(["export.bibliography-started"]);
+    expect(await filesIn(dirOf("the library's Exports"))).toEqual([]);
   });
 
   it.each(FOLDERS)("stands when its library goes read-only after the file was published, in $folder: the file, the started entry alone and the one sentence", async ({ folder }) => {
