@@ -13,7 +13,7 @@ import { exportClosedSentence } from "@ao/shared";
 import * as atomic from "../fs/atomic.js";
 import * as shred from "../fs/shred.js";
 import { markOffline } from "../library.js";
-import { LibraryClosedError, isLockedRefusal } from "../repo/errors.js";
+import { LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
 import { WITHHELD_NOTE } from "./bibliography.js";
 import { ExportCancelledError, ExportDestinationError, ExportFailedError, PROJECT_EXPORT_UNFINISHED_NOTE, exportProjectOpenFormats } from "./project-export.js";
@@ -363,9 +363,30 @@ describe("FR-966: a project export that does not finish", () => {
     expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
   });
 
-  it("a finished entry refused as if by a closed library is not a cancelled export, which would say that none was made: it is exported, with the sentence", async () => {
+  // The folder has its name by the time the finished entry is tried, so no kind of failure there is the export's error.
+  // Each of these, thrown on, would be answered in words of its own that are untrue here: a cancelled export says that
+  // none was made, a failed one that it could not be completed. The append looks at no state of the library: the three
+  // refusals are thrown by hand, as code changed later might.
+  it.each<{ failure: string; untrue: string; error: (p: Project) => Error }>([
+    { failure: "the refusal of a closed library", untrue: "a cancelled export", error: () => new LibraryClosedError() },
+    { failure: "the refusal of a read-only library", untrue: "a failed export", error: () => new ReadOnlyLibraryError("offline") },
+    { failure: "the refusal of a locked project", untrue: "a locked project's refusal", error: (p) => new ProjectLockedError(p.id) },
+    {
+      failure: "an input/output error naming a file",
+      untrue: "a failed export (EIO)",
+      error: (p) => {
+        const path = join(kit.lib.root, p.folder, "audit", "0001.jsonl");
+        return Object.assign(new Error(`EIO: i/o error, write '${path}'`), { code: "EIO", path });
+      },
+    },
+    {
+      failure: "a full disk",
+      untrue: "a failed export (ENOSPC)",
+      error: () => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC", errno: -28, syscall: "write" }),
+    },
+  ])("a finished entry that fails with $failure is not $untrue: it is exported, with the sentence alone", async ({ error }) => {
     const { p } = await projectWith();
-    onEntry(FINISHED, () => Promise.reject(new LibraryClosedError()));
+    onEntry(FINISHED, () => Promise.reject(error(p)));
     const r = await run(p);
     expect(r.notes).toEqual(["The project was exported, but the audit log shows only that the export was started."]);
     await expectWhole();

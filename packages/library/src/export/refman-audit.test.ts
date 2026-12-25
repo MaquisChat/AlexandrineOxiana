@@ -12,7 +12,7 @@ import type { AuditEvent, Project } from "@ao/core";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import * as atomic from "../fs/atomic.js";
 import { markOffline } from "../library.js";
-import { LibraryClosedError, ReadOnlyLibraryError } from "../repo/errors.js";
+import { LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
 import { DEIDENTIFIED_NOTE, EXPORT_FILE_IS_FOLDER, EXPORT_FILE_IS_LINK, REFMAN_UNFINISHED_NOTE, exportRefman, writeRefmanExport } from "./refman-export.js";
 import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, type Kit } from "./test-kit.js";
@@ -258,11 +258,19 @@ describe.each(FOLDERS)("FR-966: a failure of a reference export in $folder", ({ 
     expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
   });
 
-  it("of the finished entry is told in the one sentence alone: nothing of the error or of the place reaches the notes", async () => {
+  // The file is whole by the time the finished entry is tried, so no kind of failure there is the export's error. The
+  // append looks at no state of the library: the three refusals are thrown by hand, as code changed later might.
+  it.each<{ failure: string; error: (out: string, p: Project) => Error }>([
+    { failure: "an input/output error naming the place", error: (out) => Object.assign(new Error(`the log said no: ${out}`), { code: "EIO", path: out }) },
+    { failure: "a full disk", error: () => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC", errno: -28, syscall: "write" }) },
+    { failure: "the refusal of a closed library", error: () => new LibraryClosedError() },
+    { failure: "the refusal of a read-only library", error: () => new ReadOnlyLibraryError("offline") },
+    { failure: "the refusal of a locked project", error: (_out, p) => new ProjectLockedError(p.id) },
+  ])("of the finished entry, whatever it was ($failure), is told in the one sentence alone: nothing of the error or of the place reaches the notes", async ({ error }) => {
     const { p, ids } = await projectWith();
     const out = join(dirOf(folder), FILE);
     const spy = onEntry(FINISHED, async () => {
-      throw Object.assign(new Error(`the log said no: ${out}`), { code: "EIO", path: out });
+      throw error(out, p);
     });
     const r = await save(p, ids, out);
     spy.mockRestore();
