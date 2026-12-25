@@ -3391,4 +3391,81 @@ describe("FR-977: a waiting note does not stop an interrupted move from being fi
     expect(await readOutbox(join(tmp, "config"), f.lib.id)).toHaveLength(2);
     for (const fo of [f.a.folder, f.b.folder]) expect((await auditOf(dest, fo)).filter((e) => e.action === "library.reconnect")).toEqual([]);
   });
+
+  // What FR-977 must leave as it was. The opening a move makes of its own new place differs from an ordinary one in the
+  // waiting notes alone, and the other openings a move makes by itself are ordinary ones.
+
+  it("the move's own entry, written through the opening the move makes of its new place, names who moved the library and carries the move's time", async () => {
+    const f = await fixture();
+    const dest = join(tmp, "Dest");
+    expect((await executeMove(f.lib, dest, { deps: mkDeps(), env, actor: "mover", tz: "UTC" })).verified).toBe(true);
+    for (const fo of [f.a.folder, f.b.folder]) {
+      const moves = (await auditOf(dest, fo)).filter((e) => e.action === "library.move");
+      expect(moves).toHaveLength(1);
+      expect(moves[0]).toMatchObject({ actor: "mover", at: now.toISOString() });
+    }
+  });
+
+  it("the same at a finishing: the move's entry names who opened the library there and carries the time of that opening", async () => {
+    const f = await fixture();
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "close-source";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env, actor: "mover", tz: "UTC" })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    now = new Date(now.getTime() + 3_600_000);
+    expect((await finishMoveAt(dest, mkDeps(), { actor: "finisher", tz: "UTC" }))?.verified).toBe(true);
+    for (const fo of [f.a.folder, f.b.folder]) {
+      const moves = (await auditOf(dest, fo)).filter((e) => e.action === "library.move");
+      expect(moves).toHaveLength(1);
+      expect(moves[0]).toMatchObject({ actor: "finisher", at: now.toISOString() });
+    }
+  });
+
+  // Not a promise, only where things stand, in this test and the next: the entry is recorded late inside the move or the
+  // deletion, in a repo whose warnings nobody reads, so nothing is said of it. Older than FR-977, which leaves both alone.
+  it("a split: the opening the move makes of the library that stays behind is an ordinary one and records that library's waiting note late, as before; the moved project's note waits at the new place", async () => {
+    const f = await fixture();
+    const moved = waiting();
+    const staying = waiting();
+    await writeAttention(f.lib.root, f.a.folder, moved);
+    await writeAttention(f.lib.root, f.b.folder, staying);
+    const dest = join(tmp, "Dest");
+    expect((await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] })).verified).toBe(true);
+    const late = await relinks(f.lib.root, f.b.folder);
+    expect(late).toHaveLength(1);
+    expect(late[0]!.details).toMatchObject({ attentionId: staying.id, recordedLate: { occurredAt: "2026-11-08T10:00:00.000Z" } });
+    expect(await notesAt(f.lib.root, f.b.folder)).toEqual([]);
+    // The new place is the move's own: nothing was delivered there.
+    expect(await notesAt(dest, f.a.folder)).toEqual([`${moved.id}.json`]);
+    expect((await auditOf(dest, f.a.folder)).filter((e) => e.details?.attentionId === moved.id)).toEqual([]);
+  });
+
+  it("'Delete the old copy' while the new place is not open: its own opening of the new place is an ordinary one and records a note still waiting there late, as before", async () => {
+    const f = await fixture();
+    const rec = waiting();
+    await writeAttention(f.lib.root, f.a.folder, rec);
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    expect(await notesAt(dest, f.a.folder)).toEqual([`${rec.id}.json`]);
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    const late = await relinks(dest, f.a.folder);
+    expect(late).toHaveLength(1);
+    expect(late[0]!.details).toMatchObject({ attentionId: rec.id, recordedLate: { occurredAt: "2026-11-08T10:00:00.000Z" } });
+    expect(await notesAt(dest, f.a.folder)).toEqual([]);
+    expect((await auditOf(dest, f.a.folder)).filter((e) => e.action === "library.old-copy-deleted")).toHaveLength(1);
+  });
+
+  // Where things stand again, not a promise: FR-977 leaves only the waiting notes out of the move's own opening. What
+  // an opening tidies by itself is still tidied there, as before. Such tidying changes a file the move has checked;
+  // the plan of FR-977 names that as a neighbour it does not touch, and a repair of it changes this test on purpose.
+  it("the opening a move makes of its new place still tidies what any writable opening tidies by itself: a torn record of moved-away backups is removed there during the move", async () => {
+    const f = await fixture();
+    const record = (root: string) => join(root, "Backups", "backups-moved-away.json");
+    await writeFile(record(f.lib.root), "{ torn");
+    const dest = join(tmp, "Dest");
+    expect((await executeMove(f.lib, dest, { deps: mkDeps(), env })).verified).toBe(true);
+    // It was copied (the old copy still holds it) and is gone at the new place before any ordinary opening.
+    expect(await readFile(record(f.lib.root), "utf8")).toBe("{ torn");
+    expect(await stat(record(dest)).catch(() => null)).toBeNull();
+  });
 });

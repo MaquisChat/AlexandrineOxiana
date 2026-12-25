@@ -8,7 +8,7 @@ import type { Deps } from "../deps.js";
 import { createLibrary, openLibrary, type Library } from "../library.js";
 import { attentionSeams, newAttentionId, readOutbox, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./attention.js";
 import { NotFoundError, PolicyDeniedError } from "./errors.js";
-import { projectWarnings, recordOrMark, type Repo } from "./repo.js";
+import { openRepo, projectWarnings, recordOrMark, type Repo } from "./repo.js";
 import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
 
 const NOW = "2026-11-09T14:30:00.000Z";
@@ -199,6 +199,78 @@ describe("Task 50: attention records", () => {
     expect(await readOutbox(join(tmp, "config"), lib.id)).toEqual([]);
     expect(await records()).toEqual([`${rec.id}.json`]);
     expect(await projectWarnings(r, pid)).toEqual(["audit-unrecorded-blocked"]);
+  });
+
+  /** Every file under the library's folder except the lock, by content: to show that an opening wrote nothing there. */
+  async function filesOf(root: string): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
+      if (!e.isFile() || e.name.endsWith(".lock")) continue;
+      const p = join(e.parentPath, e.name);
+      out[p.slice(root.length + 1)] = (await readFile(p)).toString("base64");
+    }
+    return out;
+  }
+  /** The project's audit log no longer verifies (its first line forged), so nothing can be recorded in it now. */
+  async function breakChain(): Promise<void> {
+    const seg = join(lib.root, folder, "audit", "0001.jsonl");
+    const lines = (await readFile(seg, "utf8")).split("\n");
+    lines[0] = lines[0]!.replace('"actor":"tester"', '"actor":"forged"');
+    await writeFile(seg, lines.join("\n"));
+  }
+
+  // FR-977 made one line decide whether an opening delivers. It must still hold that only a writable opening does (R154 e).
+  it("FR-977: an opening of a library another computer holds delivers nothing from this computer's outbox and writes nothing in the library", async () => {
+    const stuck = unrecorded();
+    const orphan = unrecorded();
+    await breakChain();
+    // Computer B, with its own settings folder. Computer A holds the library (the handle `lib`).
+    const depsB = (): Deps => ({ ...deps(), deviceId: "dev-B", hostname: "host-B", pid: process.pid + 1, appConfigDir: join(tmp, "configB") });
+    await writeOutbox(join(tmp, "configB"), lib.id, pid, stuck);
+    await writeOutbox(join(tmp, "configB"), lib.id, "no-such-project", orphan);
+    const b = await openLibrary(join(tmp, "Lib"), depsB());
+    try {
+      expect([b.mode, b.readOnlyReason]).toEqual(["read-only", "locked-by-other-device"]);
+      const before = await filesOf(lib.root);
+      const r = await openTestRepo(b, new KeyRing(), { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC" });
+      expect(r.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: pid, kind: "chain-broken" }));
+      expect((await readOutbox(join(tmp, "configB"), lib.id)).map((e) => e.record.id).sort()).toEqual([stuck.id, orphan.id].sort());
+      expect(await records()).toEqual([]);
+      expect(await filesOf(lib.root)).toEqual(before);
+    } finally {
+      await b.close();
+    }
+  });
+
+  it("FR-977: an opening that only checks (noHeal) delivers nothing from the outbox and writes nothing in the library", async () => {
+    const stuck = unrecorded();
+    const orphan = unrecorded();
+    await breakChain();
+    await writeOutbox(join(tmp, "config"), lib.id, pid, stuck);
+    await writeOutbox(join(tmp, "config"), lib.id, "no-such-project", orphan);
+    await lib.close();
+    lib = await openLibrary(join(tmp, "Lib"), deps());
+    expect(lib.mode).toBe("read-write");
+    const before = await filesOf(lib.root);
+    const check = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", noHeal: true });
+    expect(check.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: pid, kind: "chain-broken" }));
+    expect((await readOutbox(join(tmp, "config"), lib.id)).map((e) => e.record.id).sort()).toEqual([stuck.id, orphan.id].sort());
+    expect(await records()).toEqual([]);
+    expect(await filesOf(lib.root)).toEqual(before);
+  });
+
+  it("FR-977: the option cannot be handed in through the public openRepo: asked for there, the opening settles a waiting note as any ordinary one does", async () => {
+    const rec = unrecorded();
+    await writeAttention(lib.root, folder, rec);
+    await lib.close();
+    lib = await openLibrary(join(tmp, "Lib"), deps());
+    // The option is not in RepoOptions, so only an object made elsewhere gets it past the compiler. openRepo passes on
+    // a fixed list of options, and this one is not on it.
+    const asked = { actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveWaitingNotes: true };
+    const r = await openRepo(lib, ring, asked);
+    expect(await records()).toEqual([]);
+    expect((await events()).filter((e) => e.details?.attentionId === rec.id)).toHaveLength(1);
+    expect(r.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: pid, kind: "audit-recorded-late" }));
   });
 });
 
