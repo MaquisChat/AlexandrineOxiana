@@ -1513,7 +1513,7 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(commentsOf(region)).not.toBeNull();
   });
 
-  it("FR-873: the older read answers just after the change, before the screen is redrawn: it is not drawn, not even until the next read is answered", async () => {
+  it.each(["answers", "fails"])("FR-873: the older read %s just after the change, before the screen is redrawn: nothing of it is shown, not even until the next read is answered", async (end) => {
     const before = { ...SOURCE_FILE, assets: [gone("g1", "one.m4a")] };
     const after = { ...SOURCE_FILE, assets: [gone("g1", "one.m4a", { hiddenFromListAt: HID })] };
     server.use(http.get(url("/styles"), () => HttpResponse.json(STYLES)));
@@ -1521,7 +1521,7 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     let older!: (f: unknown) => void;
     let reads = 0;
     const real = testApi();
-    const answers = [Promise.resolve<unknown>(before), new Promise<unknown>((r) => (older = r))];
+    const answers = [Promise.resolve<unknown>(before), new Promise<unknown>((answer, fail) => (older = end === "fails" ? () => fail(new Error("The older read failed.")) : answer))];
     const sources = {
       ...real.sources,
       // The third read, the one the change asks for, is never answered here.
@@ -1545,7 +1545,26 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     });
     expect(lineOf(region, "one.m4a")).toBeUndefined();
     expect(notListed(region)?.querySelector(".ao-files-hidden__count")?.textContent).toBe(ONE);
+    expect(within(region).queryByRole("alert")).toBeNull();
     expect(reads).toBe(3);
+  });
+
+  it("FR-873: a change made between two reads of the 'Try again' follow-up: the next one, asked for after it, is drawn", async () => {
+    const service = serveChanges();
+    const { api, called, settled } = countedApi();
+    render(<SourceDetail {...props(api)} sourceId="s1" retryPollMs={1500} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    fireEvent.click(within(region).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(called.get).toBe(2));
+    await readsEnded(called, settled);
+    CHANGES[0]!.make(region);
+    await waitFor(() => CHANGES[0]!.shown(region));
+    expect(called.get, "the follow-up still waits").toBe(2);
+    service.change({ source: { ...PROXY_FAILED_SOURCE.source, publisher: "Harbour Press" } });
+    await waitFor(() => expect(within(region).queryByText("Harbour Press")).not.toBeNull(), { timeout: 4000 });
+    expect(called.get, "drawn from the very next read").toBe(3);
+    CHANGES[0]!.shown(region);
   });
 
   // ---- R29-H fixes: the open menu does not outlive the record it was opened on (H-2) ----
