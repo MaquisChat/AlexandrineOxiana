@@ -258,6 +258,14 @@ it("scrubs malformed protocol data and kills the unresponsive child", async ({ o
   f.gone();
 });
 
+// A known limit, not what is wanted. finish() kills a shell that closed its pipe and lives on, and the exit
+// signal of that kill cannot be told from a kill from outside. Before FR-980 the first order gave "crashed".
+it.each(orders)("known limit: takes its own kill of a live shell for one from outside when %s first", async first => {
+  const f = await fixture(onTestFinished);
+  await expect(forced(first, f, "exec 3<&- 4>&-; exec /bin/sleep 5", onTestFinished)).rejects.toThrow(/^killed$/);
+  f.gone();
+});
+
 // Playwright 1.65.1 does not write once it has closed the transport. A stand-in that does must not make
 // this code's own kill pass for a kill from outside.
 it("reports its own kill as crashed when a client writes after closing the transport", async ({ onTestFinished }) => {
