@@ -1054,10 +1054,13 @@ describe("FR-977: a note waiting in a project when a move fails late", () => {
     expect((await reconnectAt(join(link, "Lib"))).status).toBe(500);
     const copy = join(tmp, "hand-copy");
     await cp(dest, copy, { recursive: true });
+    // No backup of the copy's own: its entries would run this computer's record of the logs, which both folders share, ahead.
+    const backups = vi.spyOn(state, "runScheduledBackups").mockResolvedValue([]);
     expect((await call({ method: "POST", url: "/libraries/open", body: { path: copy } })).json.mode).toBe("read-write");
     expect(kindsNow()).toEqual([]);
     state.recordedLate(state.session!.lib.id, await realpath(copy), [{ projectId: "0190f0f0-0000-7000-8000-00000000dead", kind: "audit-recorded-late", detail: "" }]);
     expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    backups.mockRestore();
     expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(link, "Lib") } })).json.mode).toBe("read-write");
     await bothSaidOnce(pid, dest);
   });
