@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { APP_ORIGIN, distFileFor, expect, running, SpawnedServices, startService, test } from "./fixtures.js";
+import { APP_ORIGIN, attachPageAtFailure, distFileFor, expect, pageAtFailure, running, SpawnedServices, startService, test, type Page } from "./fixtures.js";
 
 test.describe("service start-up that fails", () => {
   let root: string;
@@ -128,4 +128,98 @@ test("a request to anywhere but the app and its service is refused", async ({ pa
   expect(outcome).toBe("refused");
   expect(blocked).toEqual([elsewhere]);
   blocked.length = 0; // seen and expected here; any other test fails on a refused request
+});
+
+// FR-981: a failed test's report says what its page showed. (No service is needed: a page of the browser's own.)
+test.describe("what the page showed when a test failed (FR-981)", () => {
+  /** A page shaped like the Capture screen's two forms: a labelled field and a button that is switched off. */
+  const CAPTURE_LIKE = '<h1>Capture</h1><label for="l">Links, one per line</label><textarea id="l"></textarea><button disabled>Capture profile</button>';
+
+  test("the page's state is written down: its address, the focused control with its text cursor, each control's name, value and place, and what is switched off; a page that is gone gives a sentence, never an error", async ({ browser }) => {
+    const page = await browser.newPage();
+    try {
+      await page.setContent(CAPTURE_LIKE);
+      await page.getByRole("textbox", { name: "Links, one per line" }).fill("https://example.test/a");
+      const state = await pageAtFailure(page);
+      const lines = state.split("\n");
+      expect(lines).toContain("address: about:blank");
+      expect(lines).toContain("scrolled: 0");
+      // Whether the page itself has focus is the browser's own answer: either one is a line that can be read.
+      expect(state).toMatch(/^the page has focus: (yes|no)$/m);
+      // The focused control by tag, id and label; the text cursor stands after the 22 characters entered.
+      expect(lines).toContain('focused: textarea#l "Links, one per line", text cursor 22 to 22 of 22');
+      // Every control, one per line: parts of the line, not the whole of it (the marks between them are the test tool's).
+      const field = lines.find((l) => l.includes('textbox "Links, one per line"')) ?? "";
+      expect(field).toMatch(/\[box=[^\]]+\]/);
+      expect(field).toContain("https://example.test/a");
+      // The test tool marks the focused control "[active]" only while the page itself has focus.
+      expect(field.includes("[active]")).toBe(lines.includes("the page has focus: yes"));
+      const button = lines.find((l) => l.includes('button "Capture profile"')) ?? "";
+      expect(button).toContain("[disabled]");
+      expect(button).toMatch(/\[box=[^\]]+\]/);
+
+      await page.close();
+      const gone = await pageAtFailure(page);
+      expect(gone).toMatch(/could not be read: \S/);
+      expect(gone).not.toContain("textbox");
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("a page that no longer answers is not waited for: each read is given up after five seconds, and the report says so", async ({ browser, browserName }) => {
+    test.skip(browserName !== "chromium", "The page is kept busy by a script that never ends; that such a page can still be closed was seen in Chromium only.");
+    test.setTimeout(30_000);
+    const page = await browser.newPage();
+    try {
+      await page.setContent(CAPTURE_LIKE);
+      // Busy for good: nothing asked of the page after this is answered. (The call itself ends when the page is closed.)
+      void page.evaluate(() => { for (;;); }).catch(() => undefined);
+      const began = Date.now();
+      const state = await pageAtFailure(page);
+      expect(Date.now() - began).toBeLessThan(15_000);
+      expect(state).toMatch(/^address: about:blank\nWhere the page is scrolled and what has focus could not be read: no answer in 5000 ms\n\nThe page's controls could not be read: \S/);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("only a test that did not end as expected has its page's state attached, as text named page-at-failure; one that did is not touched; an attachment that cannot be made is not a second failure", async ({ browser }) => {
+    const attached: Array<{ name: string; contentType: string | undefined; body: string }> = [];
+    type Ended = Parameters<typeof attachPageAtFailure>[1];
+    const ended = (status: Ended["status"], expectedStatus: Ended["expectedStatus"]): Ended => ({
+      status,
+      expectedStatus,
+      attach: async (name, options) => void attached.push({ name, contentType: options?.contentType, body: String(options?.body) }),
+    });
+    // Ended as expected (passed; failed where a defect is expected; skipped): nothing of the page is asked for, so
+    // such a test is not slowed, and nothing is attached.
+    const asked: string[] = [];
+    const untouched = new Proxy({}, { get: (_, key) => void asked.push(String(key)) }) as Page;
+    await attachPageAtFailure(untouched, ended("passed", "passed"));
+    await attachPageAtFailure(untouched, ended("failed", "failed"));
+    await attachPageAtFailure(untouched, ended("skipped", "skipped"));
+    expect(asked).toEqual([]);
+    expect(attached).toEqual([]);
+
+    const page = await browser.newPage();
+    try {
+      await page.setContent(CAPTURE_LIKE);
+      // Failed or timed out: the page's state, as text (so it travels inside the JSON report, as the service log does).
+      await attachPageAtFailure(page, ended("failed", "passed"));
+      await attachPageAtFailure(page, ended("timedOut", "passed"));
+      expect(attached.map((a) => [a.name, a.contentType])).toEqual([["page-at-failure", "text/plain"], ["page-at-failure", "text/plain"]]);
+      for (const a of attached) expect(a.body).toContain('button "Capture profile"');
+      // The attachment cannot be made: the test's own failure stands alone.
+      const refused: Ended = { ...ended("failed", "passed"), attach: async () => Promise.reject(new Error("no attachment can be made")) };
+      await expect(attachPageAtFailure(page, refused)).resolves.toBeUndefined();
+      // The page is gone (the test closed it, or the browser stopped): still attached, saying so.
+      await page.close();
+      await attachPageAtFailure(page, ended("failed", "passed"));
+      expect(attached).toHaveLength(3);
+      expect(attached[2]!.body).toMatch(/could not be read: \S/);
+    } finally {
+      await page.close();
+    }
+  });
 });

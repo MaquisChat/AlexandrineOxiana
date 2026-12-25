@@ -31,7 +31,8 @@
  * will and R96 stands unchanged. The connection is handed over as the shell will hand it:
  * `window.__AO_SERVICE__ = { baseUrl, token }` set before any app code runs (serviceConnection.ts
  * takes it once and deletes it). Any other request the page makes is refused and fails the test, so
- * nothing reaches the network. The page is opened at "/" before the test starts.
+ * nothing reaches the network. The page is opened at "/" before the test starts. After a test that did not end as
+ * expected, what the page shows is attached to the report as "page-at-failure" (FR-981, `pageAtFailure`).
  *
  * Why per test and not per worker: every scenario changes the app settings (registered libraries)
  * and the library it opens, and later scenarios move, lock and break libraries on purpose. A service
@@ -45,7 +46,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { test as base, expect, type Page, type Request } from "@playwright/test";
+import { test as base, expect, type Page, type Request, type TestInfo } from "@playwright/test";
 import { FAKE_SPEECH, FAKE_TOOLS, LIBRARY_DIR, LOOKUP_FIXTURES, SERVICE_DIR, UI_DIST } from "./paths.js";
 import { QUIET_SETTLE_MS, QUIET_WAIT_MS, stillOutMessage } from "./quiet.js";
 
@@ -644,7 +645,7 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
     { auto: true },
   ],
 
-  page: async ({ page, app, blocked, browserName, shellStub }, use) => {
+  page: async ({ page, app, blocked, browserName, shellStub }, use, testInfo) => {
     const context = page.context();
     if (shellStub) await installShellStub(page, app.chooser!);
     // Read at each request: a restart moves the service to another port (and the old one is refused).
@@ -722,8 +723,71 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
     inFlight.set(page, out);
     await page.goto(`${APP_ORIGIN}/`);
     await use(page);
+    // FR-981: a failed test's page, read as the test left it. This fixture uses `app`, so it is taken down before the
+    // service stops (the test tool's own snapshot of a failed test's page can come after that).
+    await attachPageAtFailure(page, testInfo);
   },
 });
+
+/** How long each read of a failed test's page may take (`pageAtFailure`): a page that no longer answers is not waited for. */
+const PAGE_AT_FAILURE_MS = 5_000;
+
+/**
+ * FR-981: what the page shows, for the report of a test that failed. First its address, how far it is scrolled, whether
+ * it has focus, and the focused control with its text cursor: entered text goes to the text cursor of the page that
+ * has focus. Then every control with its name, value, place and whether it is switched off, as the test tool lists
+ * them: a field's value follows its line's colon (a line break in it shows as a space), "[box=x,y,width,height]" is
+ * the control's place in the window, "[disabled]" marks one that is switched off, and "[active]" the focused one, but
+ * only while the page has focus.
+ *
+ * The two reads are made together and each may take five seconds. Never throws: a part that cannot be read is a
+ * sentence that says why, and the other part is still given.
+ */
+export async function pageAtFailure(page: Page): Promise<string> {
+  const why = (err: unknown) => (err instanceof Error ? err.message : String(err));
+  try {
+    const focus = page.evaluate(() => {
+      const a = document.activeElement;
+      let focused = "nothing";
+      if (a) {
+        const label = (a.getAttribute("aria-label") ?? (a as HTMLInputElement).labels?.[0]?.textContent ?? "").replace(/\s+/g, " ").trim();
+        focused = `${a.tagName.toLowerCase()}${a.id ? `#${a.id}` : ""}${label ? ` ${JSON.stringify(label)}` : ""}`;
+        try {
+          const field = a as HTMLTextAreaElement;
+          if (typeof field.selectionStart === "number") focused += `, text cursor ${field.selectionStart} to ${field.selectionEnd} of ${field.value.length}`;
+        } catch {
+          // a control that takes no text
+        }
+      }
+      return `scrolled: ${window.scrollY}\nthe page has focus: ${document.hasFocus() ? "yes" : "no"}\nfocused: ${focused}`;
+    });
+    const [where, controls] = await Promise.all([
+      within(focus, PAGE_AT_FAILURE_MS).then(
+        (read) => (read === "timeout" ? `Where the page is scrolled and what has focus could not be read: no answer in ${PAGE_AT_FAILURE_MS} ms` : read),
+        (err) => `Where the page is scrolled and what has focus could not be read: ${why(err)}`,
+      ),
+      page.ariaSnapshot({ mode: "ai", boxes: true, timeout: PAGE_AT_FAILURE_MS }).catch((err: unknown) => `The page's controls could not be read: ${why(err)}`),
+    ]);
+    return `address: ${page.url()}\n${where}\n\n${controls}`;
+  } catch (err) {
+    return `The page's state could not be read: ${why(err)}`;
+  }
+}
+
+/**
+ * FR-981: after a test that did not end as expected, what its page shows (`pageAtFailure`) goes into the report as the
+ * attachment "page-at-failure": text, not a file, so it is inside reports/playwright-app.json, as "service-log" is. A
+ * test that ended as expected is not touched. Never throws: this runs while a fixture is taken down, where an error
+ * would be one more failure of the test.
+ */
+export async function attachPageAtFailure(page: Page, testInfo: Pick<TestInfo, "status" | "expectedStatus" | "attach">): Promise<void> {
+  if (testInfo.status === testInfo.expectedStatus) return;
+  try {
+    await testInfo.attach("page-at-failure", { body: await pageAtFailure(page), contentType: "text/plain" });
+  } catch {
+    // The report goes without the page's state; the test's own failure stands.
+  }
+}
 
 /** Per page, its requests to the service still in the air (the event stream aside); filled by the `page` fixture. */
 const inFlight = new WeakMap<Page, Set<Request>>();
