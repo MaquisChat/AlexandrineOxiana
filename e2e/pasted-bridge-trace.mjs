@@ -39,11 +39,14 @@
 //
 // For a capture that ended as "crashed", path is the first thing seen before "finishing" (fetch.ts in brackets):
 //   memory-check   a memory reading failed, or its listing could not be used (:88), or it could not be started (:102)
-//   memory-overdue the driver's limit for a memory reading was over and there was still no answer: a "ps-start" without a
-//                  "ps-end" before "finishing". Either none came two steps after the driver stopped the reading (:99,
-//                  about 1500 ms after the ps-start), or stopping it threw (:100, from about 900 ms). The trace sees
-//                  neither, only how long the reading was open: an error nobody planned for (:316) that falls into
-//                  such a wait has this name too
+//   memory-overdue a memory reading had been open for the driver's limit by the clock, and there was still no answer: a
+//                  "ps-start" without a "ps-end" before "finishing". Most likely either none came two steps after the
+//                  driver stopped the reading (:99, about 1500 ms after the ps-start), or stopping it threw (:100, from
+//                  about 900 ms). The trace sees neither, only how long the reading was open. So two other endings that
+//                  fall into such a wait have this name too: an error nobody planned for (:316), and a good capture
+//                  that was discarded (:310) because its last reading could not be stopped (:109, noted at :278). And
+//                  after a hold of the thread the driver's own count, which is in steps, can be behind the clock: its
+//                  limit need not have been over
 //   page-crash     the page's process died (:200)
 //   page-closed    the page closed (:201, and :214 and :237, which need the same event)
 //   browser-exit   the browser's process ended (:205)
@@ -52,10 +55,10 @@
 //                  it (:310), or an error nobody planned for had already ended the capture (:316). The trace cannot
 //                  tell the two apart, so look for such an error as well. A memory-overdue ending with a failed
 //                  clean-up is called cleanup too: look for a "ps-start" without a "ps-end" before "finishing"
-//   unexpected     none of these. Either an error nobody planned for (:316), or the last memory reading, still within
-//                  its limit, could not be stopped (:109, noted at :278) and a good capture was discarded for it
-//                  (:310). The second is very unlikely, and possible only where a "ps-start" has no "ps-end" before
-//                  "finishing"
+//   unexpected     none of these. Either an error nobody planned for (:316), or the last memory reading, open for less
+//                  than the limit by the clock, could not be stopped (:109, noted at :278) and a good capture was
+//                  discarded for it (:310). The second is very unlikely, and possible only where a "ps-start" has no
+//                  "ps-end" before "finishing"
 //   unsure         the trace could not tell (no launcher link, or two captures at once)
 // and step is how far the capture had come: start, proxy, launch, page, or finish for a clean-up that failed
 // while the capture was being put away.

@@ -846,6 +846,14 @@ test("a reading still without an answer when the driver's limit for it is over i
     stage.answers();
     waits(1000)(stage);
   }), "capture-end n=1 end=crashed path=unexpected step=page");
+  // The time counts from the open reading's own start, not from an earlier reading's or the capture's.
+  assert.equal(await play(stage => {
+    stage.passes(700);
+    stage.answers();
+    stage.passes(300);
+    stage.startsReading();
+    waits(600)(stage);
+  }), "capture-end n=1 end=crashed path=unexpected step=page");
   assert.equal(await play(stage => {
     waits(600)(stage);
     stage.passes(1000);
