@@ -557,7 +557,7 @@ it("refuses a waiting page once nothing is left that could give memory back, and
   expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 9 });
 });
 
-it("lets a waiting page leave the queue when its capture ends, and leaves a running one alone", async () => {
+it("ends a page when its capture ends: a waiting one leaves the queue, a running one's process is ended (FR-987)", async () => {
   const stops = Array.from({ length: 5 }, () => new AbortController());
   const calls = stops.map(({ signal }, i) => run(String(i), signal));
   const reason = new Error("stopped");
@@ -568,18 +568,98 @@ it("lets a waiting page leave the queue when its capture ends, and leaves a runn
   expect(helperUsage()).toBe(held - SMALL);
   await expect(run("late", stops[3]!.signal)).rejects.toBe(reason);
   expect(helperUsage()).toBe(held - SMALL);
+
+  // Page 0 is being cleaned. Its capture ends: its process is ended at once, and its caller hears the reason.
   stops[0]!.abort(reason);
-  expect(children[0]!.kill).not.toHaveBeenCalled();
-  for (const [n, i] of [0, 1, 2, 4].entries()) {
+  expect(children[0]!.kill).toHaveBeenCalledOnce();
+  expect(children[0]!.allowed()).toBe(false);
+  await expect(calls[0]).rejects.toBe(reason);
+  expect(getEventListeners(stops[0]!.signal, "abort")).toHaveLength(0);
+  // The place and the charge stay until the process has gone. No page takes the place before that.
+  expect(pool.stats()).toMatchObject({ active: 2, alive: 2, queued: 2 });
+  expect(helperUsage()).toBe(held - SMALL);
+  expect(children).toHaveLength(2);
+  children[0]!.exit();
+  await tick();
+  expect(children).toHaveLength(3);
+  expect(pool.stats()).toMatchObject({ active: 2, alive: 2, queued: 1 });
+
+  for (const [n, i] of [[1, 1], [2, 2], [3, 4]] as const) {
     const child = children[n]!;
     expect(Buffer.concat([...child.body.chunks()]).toString()).toBe(String(i));
-    expect(getEventListeners(stops[i]!.signal, "abort")).toHaveLength(0);
+    expect(getEventListeners(stops[i]!.signal, "abort")).toHaveLength(1); // Kept while the page is cleaned.
     child.answer(String(i));
     child.exit();
     await expect(calls[i]).resolves.toMatchObject({ body: String(i) });
+    expect(getEventListeners(stops[i]!.signal, "abort")).toHaveLength(0); // Gone once it has settled.
     await tick();
   }
   expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 4 });
+  // A stopped page did not run out of time: sent again, it is cleaned.
+  const again = run("0");
+  children[4]!.answer("0");
+  children[4]!.exit();
+  await expect(again).resolves.toMatchObject({ body: "0" });
+  await tick();
+});
+
+it("ignores a capture's end once its page has settled (FR-987)", async () => {
+  const stop = new AbortController();
+  const call = run("kept", stop.signal);
+  children[0]!.answer("kept");
+  await expect(call).resolves.toMatchObject({ body: "kept" });
+  expect(getEventListeners(stop.signal, "abort")).toHaveLength(0);
+  expect(children[0]!.kill).toHaveBeenCalledOnce(); // As after every reply: one process a page.
+  stop.abort(new Error("late"));
+  expect(children[0]!.kill).toHaveBeenCalledOnce();
+  expect(pool.stats()).toMatchObject({ active: 1, alive: 1 });
+  children[0]!.exit();
+  await tick();
+  expect(pool.stats()).toMatchObject({ active: 0, alive: 0, queued: 0 });
+});
+
+it("answers a capture's end that comes when the page's time is up as a page out of time (FR-987)", async () => {
+  const stop = new AbortController();
+  const call = run("slow", stop.signal);
+  const clock = vi.spyOn(performance, "now").mockReturnValue(TIMEOUT_MS); // The pool's timer has yet to run.
+  try {
+    stop.abort(new Error("stopped"));
+    expect(children[0]!.kill).toHaveBeenCalledOnce();
+    await expect(call).rejects.toMatchObject({ reason: "timeout" });
+    await expect(run("slow")).rejects.toMatchObject({ reason: "recent" });
+  } finally {
+    clock.mockRestore();
+  }
+  children[0]!.exit();
+  await tick();
+});
+
+it("no longer listens for a capture's end once its page is refused as busy from the queue (FR-987)", async () => {
+  // Page 0 is refused from the queue, as in the test of a waiting page that nothing could give memory back to.
+  const html = "x".repeat(18 * MiB);
+  const other = hold(344 * MiB);
+  const stop = new AbortController();
+  const calls = Array.from({ length: 10 }, (_, i) => {
+    if (i) other.shrink(36 * MiB);
+    return run(html, i ? undefined : stop.signal);
+  });
+  await tick();
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 10 });
+  expect(getEventListeners(stop.signal, "abort")).toHaveLength(1);
+  other.release();
+  await expect(calls[0]).rejects.toMatchObject({ reason: "busy" });
+  expect(pool.stats()).toMatchObject({ active: 1, queued: 8 });
+  expect(getEventListeners(stop.signal, "abort")).toHaveLength(0);
+  // Its capture ends later. No other page leaves the queue for it.
+  stop.abort();
+  expect(pool.stats()).toMatchObject({ active: 1, queued: 8 });
+  for (let i = 1; i < 10; i++) {
+    children[i - 1]!.answer();
+    children[i - 1]!.exit();
+    await calls[i];
+    await tick();
+  }
+  expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 9 });
 });
 
 it("goes on with the next page when the one that waits for memory leaves", async () => {
