@@ -364,8 +364,11 @@ it("ends the cleaning of a page that the person stops, and takes the next page (
     expect(await last(captureId)).toEqual({ captureId, end: "stopped" });
     expect(events.at(-1)).toMatchObject({ finished: true, captureId, end: "stopped" });
     expect(service.state.requireSession().repo.listSourceIds(id)).toEqual([]);
-    // The one page slot is free again: the next page is taken, and saved.
-    expect(await last(await start())).toMatchObject({ sourceId: expect.any(String) });
+    // The one page slot is free again: the next page is taken, and saved. Run alone, this is the first save of the
+    // process, and on a busy machine it takes longer than the one second for which the status helper waits.
+    const next = await start();
+    await vi.waitFor(async () => expect((await get()).json().last?.captureId).toBe(next), { timeout: 30_000 });
+    expect(await last(next)).toMatchObject({ sourceId: expect.any(String) });
   } finally {
     exit(); // Ends a run that failed before the kill.
     launch.mockRestore(); // This file resets its mocks before each test, but does not restore spies.
