@@ -102,6 +102,7 @@ import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
 import { withSourceWaitReport } from "../fs/source-stop.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
+import { clearWorkingCopies } from "../working-copies.js";
 import { removeStaleEntry } from "../destroy-jobs.js";
 import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
@@ -603,6 +604,9 @@ export class Repo {
  * marker may still need it, and backups of existing markers are never removed.
  */
 async function sweep(core: RepoCore): Promise<void> {
+  // Decision 38 (b): the working copies a crash left in the private folder of this computer, whichever library they came
+  // from. Waited for: nobody can destroy a file of this library while a readable copy of it still lies there (R896 2).
+  await clearWorkingCopies();
   const markersLeft = (await pendingMarkers(core.root)) > 0;
   const clear = async (dir: string, match: (n: string) => boolean | Promise<boolean>, remove = (p: string) => fsp.rm(p, { recursive: true, force: true }).catch(() => {})) => {
     let names: string[] = [];
