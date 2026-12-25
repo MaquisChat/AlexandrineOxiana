@@ -1,4 +1,4 @@
-// FR-904: a pasted-page capture that ends as "crashed" can come from nine places in the driver, and the app
+// FR-904: a pasted-page capture that ends as "crashed" can come from eleven places in the driver, and the app
 // shows one sentence for all of them. In the end-to-end tests only, this trace says which place it was.
 //
 // It is part of the test bridge (pasted-bridge.mjs). It is off unless the harness sets AO_TEST_PAGE_TRACE=1
@@ -19,11 +19,14 @@
 //   launch-start, launch-end end [code] ms    the browser's start; code is the launcher's own word for a failure
 //   browser-spawn, browser-exit code|signal ms    the browser's process, as the service's thread hears of it; ms
 //                                             is the time between the two
-//   ps-start n, ps-end n result …             one memory reading (/bin/ps), see readingEnded(). "result=ok
-//                                             listing=empty" with a held of about its ms: the reading was done, but
-//                                             the service's thread was held past the reading's limit and Node threw
-//                                             the listing away unread. "killed=yes" before "finishing": /bin/ps had
-//                                             not finished within its limit; with a small held it was slow itself
+//   ps-start n, ps-end n result …             one memory reading (/bin/ps), see readingEnded(). A listing
+//                                             that comes late, because the service's thread was held, is read whole
+//                                             and used: a large ms with a held of about the same is no failure.
+//                                             "result=ok listing=empty": /bin/ps ended by itself without an error and
+//                                             wrote nothing. "killed=yes" before "finishing": /bin/ps had not ended
+//                                             when the driver's own limit was over (900 ms, counted in three steps of
+//                                             300 ms; one hold of the thread costs one step at most), and the driver
+//                                             stopped it. No ps-end before "finishing": see memory-overdue below
 //   page-crash, page-close                    the page's own events
 //   finishing                                 the driver has begun to put the capture away. What follows is its
 //                                             own doing: it kills its browser and any reading still running
@@ -35,17 +38,24 @@
 // "held" on a line is the longest the service's thread was held since the last line that gave it, in ms.
 //
 // For a capture that ended as "crashed", path is the first thing seen before "finishing" (fetch.ts in brackets):
-//   memory-check   a memory reading failed, or its listing could not be used (:76, :78)
-//   page-crash     the page's process died (:174)
-//   page-closed    the page closed (:175, and :188 and :211, which need the same event)
-//   browser-exit   the browser's process ended (:179)
-//   proxy-start    the proxy could not start (:290)
+//   memory-check   a memory reading failed, or its listing could not be used (:88), or it could not be started (:102)
+//   memory-overdue the driver's limit for a memory reading was over and there was still no answer: a "ps-start" without a
+//                  "ps-end" before "finishing". Either none came two steps after the driver stopped the reading (:99,
+//                  about 1500 ms after the ps-start), or stopping it threw (:100, from about 900 ms). The trace sees
+//                  neither, only how long the reading was open: an error nobody planned for (:316) that falls into
+//                  such a wait has this name too
+//   page-crash     the page's process died (:200)
+//   page-closed    the page closed (:201, and :214 and :237, which need the same event)
+//   browser-exit   the browser's process ended (:205)
+//   proxy-start    the proxy could not start (:316)
 //   cleanup        nothing before the end, but the clean-up failed. Either the capture was good and was discarded for
-//                  it (:284), or an error nobody planned for had already ended the capture (:290). The trace cannot
-//                  tell the two apart, so look for such an error as well
-//   unexpected     none of these. Either an error nobody planned for (:290), or the last memory reading could not be
-//                  stopped (:83, noted at :252) and a good capture was discarded for it (:284). The second is very
-//                  unlikely, and possible only where a "ps-start" has no "ps-end" before "finishing"
+//                  it (:310), or an error nobody planned for had already ended the capture (:316). The trace cannot
+//                  tell the two apart, so look for such an error as well. A memory-overdue ending with a failed
+//                  clean-up is called cleanup too: look for a "ps-start" without a "ps-end" before "finishing"
+//   unexpected     none of these. Either an error nobody planned for (:316), or the last memory reading, still within
+//                  its limit, could not be stopped (:109, noted at :278) and a good capture was discarded for it
+//                  (:310). The second is very unlikely, and possible only where a "ps-start" has no "ps-end" before
+//                  "finishing"
 //   unsure         the trace could not tell (no launcher link, or two captures at once)
 // and step is how far the capture had come: start, proxy, launch, page, or finish for a clean-up that failed
 // while the capture was being put away.
@@ -70,6 +80,8 @@ const RUN_FOLDER = new RegExp(RUN + "$");
 const RUN_PROFILE = new RegExp("^--user-data-dir=.*" + RUN + "[\\\\/]profile$");
 /** The step of the measure of how long the service's thread was held. */
 const STEP_MS = 20;
+/** The driver's limit for a memory reading is 900 ms (fetch.ts PS_LIMIT_MS). Its timers may count from a little before the ps-start. */
+const OVERDUE_MS = 850;
 
 /** The trace never throws into the service: its own failure costs it a line. */
 function safely(work) {
@@ -179,6 +191,10 @@ export function makeTrace({
     if (mine && mine === story) mine.step = name;
   }
 
+  function answered(reading) {
+    if (reading.mine?.reading === reading) reading.mine.reading = undefined;
+  }
+
   /** What the driver's own check of the listing (fetch.ts treeBytes) will make of it. */
   function listingOf(listing) {
     const text = listing.trim();
@@ -198,6 +214,7 @@ export function makeTrace({
   }
 
   function readingEnded(reading, error, listing) {
+    answered(reading);
     const fields = [["n", reading.n]];
     let failed = Boolean(error);
     if (error) {
@@ -230,7 +247,9 @@ export function makeTrace({
         const from = now();
         const n = ++readings;
         say("ps-start", [["n", n], ...held()]);
-        return { n, from, mine: story };
+        const started = { n, from, mine: story };
+        if (story) story.reading = started;
+        return started;
       });
       if (!reading) return Reflect.apply(real, this, args);
       const answer = args.at(-1);
@@ -242,6 +261,7 @@ export function makeTrace({
         return Reflect.apply(real, this, passed);
       } catch (error) {
         safely(() => {
+          answered(reading);
           say("ps-end", [["n", reading.n], ["result", "not-started"], ...failureOf(error), ["ms", since(reading.from)]]);
           cause(reading.mine, "memory-check");
         });
@@ -359,6 +379,7 @@ export function makeTrace({
       const finishing = () => safely(() => {
         if (mine) mine.finishing = true;
         say("finishing");
+        if (mine?.reading && since(mine.reading.from) >= OVERDUE_MS) mine.overdue = mine.step;
       });
       if (options.stop.aborted) finishing();
       else options.stop.addEventListener("abort", finishing, { once: true });
@@ -420,6 +441,7 @@ export function makeTrace({
     if (!record.linked) return [["path", "unsure"], ["step", told.step]];
     if (told.cause) return [["path", told.cause.kind], ["step", told.cause.step]];
     if (told.cleanup) return [["path", "cleanup"], ["step", told.cleanup]];
+    if (told.overdue) return [["path", "memory-overdue"], ["step", told.overdue]];
     return [["path", "unexpected"], ["step", told.step]];
   }
 
@@ -441,7 +463,7 @@ export function makeTrace({
   function capture(run) {
     const record = safely(() => {
       const from = now();
-      const mine = { step: "start", finishing: false, cause: undefined, cleanup: undefined };
+      const mine = { step: "start", finishing: false, cause: undefined, cleanup: undefined, reading: undefined, overdue: undefined };
       const isLinked = safely(linked) === true;
       if (active === 0) {
         story = mine;
