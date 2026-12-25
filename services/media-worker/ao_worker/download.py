@@ -11,6 +11,7 @@ with `TOOL_NOT_INSTALLED` (tool `image-downloader`).
 
 Comments (`includeComments`): yt-dlp `--write-comments` puts them in the info JSON; the worker moves
 them to `<id>.comments.json` next to it (listed in `meta.comments`, never in `files` or `infoJson`).
+Comments that a site sends unasked are taken out and not kept (FR-1007).
 gallery-dl has no comment support for the platforms used here: the option is ignored and
 `meta.commentsUnsupported` is true.
 
@@ -604,19 +605,28 @@ def _clean_lists(out: Path) -> int | None:
     return posts
 
 
-def _split_comments(out: Path) -> None:
-    """Moves yt-dlp's `comments` out of each info JSON into `<id>.comments.json` next to it."""
+def _without_comments(value: object) -> object:
+    """The same without any list named `comments`, at every level (a number of that name is a count and stays)."""
+    if isinstance(value, dict):
+        return {k: _without_comments(v) for k, v in value.items() if not (k == "comments" and isinstance(v, list))}
+    return [_without_comments(v) for v in value] if isinstance(value, list) else value
+
+
+def _take_out_comments(out: Path, wanted: bool) -> None:
+    """Takes people's comments out of every info JSON of yt-dlp (FR-1007): the tool sends them for some sites whether they
+    were asked for or not. Asked for (`wanted`), a post's comments go to `<id>.comments.json` next to it; otherwise nothing
+    of them is kept."""
     for p in sorted(out.rglob("*.info.json")):
         try:
             info = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except ValueError:  # cut off while it was written: nothing can be read from it
             continue
-        if not isinstance(info, dict) or "comments" not in info:
+        rest = _without_comments(info)
+        if rest == info:
             continue
-        comments = info.pop("comments")
-        target = p.with_name(p.name[: -len(".info.json")] + COMMENTS_SUFFIX)
-        target.write_text(json.dumps(comments if isinstance(comments, list) else [], ensure_ascii=False), encoding="utf-8")
-        p.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+        if wanted and isinstance(info, dict) and isinstance(info.get("comments"), list):
+            _rewrite_json(p.with_name(p.name[: -len(".info.json")] + COMMENTS_SUFFIX), info["comments"])
+        _rewrite_json(p, rest)
 
 
 def run(job: Job, ctx: JobContext) -> dict:
@@ -668,8 +678,8 @@ def run(job: Job, ctx: JobContext) -> dict:
     comments_wanted = bool(params.get("includeComments"))
     is_list = tool == "yt-dlp" and bool(params.get("flatList"))
     posts = _clean_lists(out) if is_list else None
-    if comments_wanted and tool == "yt-dlp":
-        _split_comments(out)
+    if tool == "yt-dlp":
+        _take_out_comments(out, comments_wanted)
     files, infos, comments = _list_outputs(out, tool, params.get("archiveFile"))
     meta = {"files": files, "infoJson": infos, "comments": comments, "tool": tool, "toolVersion": version, "partial": False}
     if comments_wanted and tool != "yt-dlp":

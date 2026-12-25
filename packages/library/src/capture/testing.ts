@@ -242,6 +242,20 @@ async function cleanLists(out: string): Promise<number | undefined> {
   return posts;
 }
 
+/** The same without any list named `comments`, at every level (a number of that name is a count and stays). */
+const withoutComments = (v: unknown): unknown =>
+  Array.isArray(v) ? v.map(withoutComments)
+  : v !== null && typeof v === "object" ? Object.fromEntries(Object.entries(v).filter(([k, x]) => !(k === "comments" && Array.isArray(x))).map(([k, x]) => [k, withoutComments(x)]))
+  : v;
+/** As the worker does (FR-1007): people's comments leave every info JSON, and go to <id>.comments.json only when asked for. */
+async function takeOutComments(out: string, wanted: boolean): Promise<void> {
+  for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
+    const info = JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>;
+    if (wanted && Array.isArray(info.comments)) await writeFile(join(out, n.replace(/\.info\.json$/, ".comments.json")), JSON.stringify(info.comments));
+    await writeFile(join(out, n), JSON.stringify(withoutComments(info)));
+  }
+}
+
 async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<string, unknown>> {
   const p = body.params;
   const tool = (p.tool as string | undefined) ?? "yt-dlp";
@@ -257,16 +271,7 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   const r = await run(tool, args);
   const isList = tool === "yt-dlp" && !!p.flatList;
   const posts = isList ? await cleanLists(out) : undefined;
-  // yt-dlp's comments move out of the info JSON into <id>.comments.json (as the worker does).
-  if (p.includeComments && tool === "yt-dlp") {
-    for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
-      const info = JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>;
-      if (!("comments" in info)) continue;
-      const { comments, ...rest } = info;
-      await writeFile(join(out, n.replace(/\.info\.json$/, ".comments.json")), JSON.stringify(Array.isArray(comments) ? comments : []));
-      await writeFile(join(out, n), JSON.stringify(rest));
-    }
-  }
+  if (tool === "yt-dlp") await takeOutComments(out, !!p.includeComments);
   const files: string[] = [];
   const infos: string[] = [];
   const comments: string[] = [];

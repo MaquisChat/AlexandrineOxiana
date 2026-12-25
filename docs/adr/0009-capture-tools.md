@@ -108,7 +108,7 @@ each capture. Using these tools may conflict with platform terms of service.
   Comments (`includeComments`, off by default) need a `store` decision with `identifiable: true`
   before any download; the worker's yt-dlp `--write-comments` output is moved to
   `<id>.comments.json` and stored, stripped, as a separate `platform-comments` original (gallery-dl:
-  unsupported, `commentsUnsupported`).
+  unsupported, `commentsUnsupported`). Comments a site sends unasked are kept nowhere (FR-1007).
 
 ### Optional tools on first use (Task 48a, R126, R133)
 

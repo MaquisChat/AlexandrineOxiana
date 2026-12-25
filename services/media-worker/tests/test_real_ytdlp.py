@@ -161,3 +161,25 @@ def test_the_worker_s_stand_in_writes_no_key_that_the_real_tool_does_not(tool, k
     assert mine - set().union(*(r[0] for r in real)) <= {"requested_entries"}  # the real tool writes it for a list that was cut
     assert (post is None) == (not uncleaned) == (real[0][1] is None)
     assert not post or not post - set().union(*(r[1] for r in real))
+
+
+# ---------- comments nobody asked for (FR-1007) ----------
+
+REEL = {"reels": {"CinventedR1": {"number": "3000000000000000001", "text": "An invented reel", "date": "2026-03-03", "count": 500, "comments": [{"name": f"invented_person_{n}", "text": f"Invented remark {n}"} for n in range(12)]}}}
+
+
+@pytest.mark.parametrize("wanted", [False, True])
+def test_a_reel_s_comments_are_kept_only_when_asked_for(ask, wanted):
+    """Nobody is signed in: the real tool sends the comments of a reel either way."""
+    job = ask("https://www.instagram.com/reel/CinventedR1/", REEL, metadataOnly=True, includeComments=wanted)
+    assert job["status"] == "done", job
+    out, meta = Path(job["result"]["output"]), job["result"]["meta"]
+    held = [p.name for p in out.rglob("*") if p.is_file() and "nvented_person" in p.read_text(encoding="utf-8", errors="replace")]
+    [details] = meta["infoJson"]
+    info = json.loads(Path(details).read_text(encoding="utf-8"))
+    assert "comments" not in info and info["comment_count"] == 500
+    if not wanted:
+        assert (held, meta["comments"]) == ([], [])
+    else:
+        [comments] = meta["comments"]
+        assert held == [Path(comments).name] and len(json.loads(Path(comments).read_text(encoding="utf-8"))) == 12
