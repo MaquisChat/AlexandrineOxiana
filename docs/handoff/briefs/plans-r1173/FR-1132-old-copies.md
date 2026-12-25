@@ -294,7 +294,7 @@ Marks as above. My runs: `check/r1.log`, `r2.log`, `r3.log`; output in `check/*.
 
 **C12. Not checked.** No browser. No real unplugged drive or dead share (a missing path and the test's own slow look stood in). A lost lock was not run; the pass writes through the same guarded change as today [read]. A read-only library at the pass was read only (`retention.ts:1134`). The case of another computer with commit 2. The planted faults of section 8 were not planted again in `v4.patch`. Not run on the tips of FR-1111 or FR-1138.
 
-## Rulings of the coordinator (25 December 2026, 21:50 UTC; they count more than everything above)
+## Rulings of the coordinator (25 December 2026, 21:45 UTC; they count more than everything above)
 
 1. C1 is a fault of its own, FR-1152, grave, and is built FIRST and alone, from the joined line, before FR-1138 and before the two commits of this plan. It covers what happens today (case E) and is made so that the later look by project cannot name a library in use either (cases E2 and J).
 2. The path shown under the existing sentence changes, for splits, to the moved project's own folder. No sentence changes.
