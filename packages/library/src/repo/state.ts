@@ -60,6 +60,7 @@ export interface IndexSink {
    * recorded stamp from `seen.before` to `seen.after` when the change vouches for it, and otherwise leaves it; then,
    * whatever happened, it makes the checkpoint a hook asked for (R868 1: the log is emptied after the change's last
    * index write). Optional; absent means the sink itself, no stamp move and no deferred checkpoint.
+   * A restore writes its copy's rows through such a view too and never calls `finish`: the copy has no stamp to move yet (FR-924).
    */
   forChange?(
     projectId: string,

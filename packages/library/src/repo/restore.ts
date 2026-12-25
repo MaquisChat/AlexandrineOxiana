@@ -887,8 +887,15 @@ export async function adoptRestoredProject(
       await core.updateAnchor(st, at);
       try {
         if (!core.encrypted(st) || core.keyRing.has(st.project.encryption.keyId ?? "")) {
+          // FR-924: the copy's stamp is recorded once, by the last of these writes (the project's row again, for that alone).
+          // The ones before it go through a view of the index whose writes record none (`forChange`; its `finish` is not
+          // called: it only moves a stamp that is already there). If one of them fails, or the app stops meanwhile, the
+          // copy has no stamp: the index counts as behind, no later change in the copy vouches for it, and the next opening
+          // rebuilds it.
+          const unstamped = core.index.forChange?.(st.project.id, () => undefined) ?? core.index;
+          await unstamped.indexProject(st.project);
+          for (const id of listSourceIds(core, st.project.id)) await unstamped.indexSource(await readSourceFile(core, st, id));
           await core.index.indexProject(st.project);
-          for (const id of listSourceIds(core, st.project.id)) await core.index.indexSource(await readSourceFile(core, st, id));
         } else if (core.index.indexLockedProject) {
           // Restored with a key derived for the restore alone: the copy is locked, and the index
           // holds of it what it holds of any locked project (its manifest, R30).
