@@ -724,7 +724,7 @@ Closed (number only): D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D1
 - **FR-652** (WB5 M2; group B) — live events carry the raw error name and message ("TypeError: …"), against R96.
 - **FR-653** (WB5 M4; group D) — a client that stays connected but stops reading can stall a move; every change is refused meanwhile.
 - **FR-654** (WB3 M1–M6; groups B/D) — ZIP case-fold guard compares whole paths only (a Mac refuses the whole archive); no free-space check before unpacking 2 GB; a resumed batch never retries a `failed` item; `within` treats a folder named `..data` as outside; the watched folder's two-second stability rule; no per-item look-up budget. See `task54-wb3-review.md`.
-- **FR-655** (WB2, WB4, WB6, WB7 Minor points; groups B/D) — see each review's "Minor" section (`task54-wb2-review.md`, `-wb4-`, `-wb6-`, `-wb7-`); to be sorted into groups with the owner's answer on group B.
+- **FR-655** (WB2, WB4, WB6, WB7 Minor points; groups B/D) — see each review's "Minor" section (`task54-wb2-review.md`, `-wb4-`, `-wb6-`, `-wb7-`); to be sorted into groups with the owner's answer on group B. **25 December 2026 UTC (R1173).** Three parts were pushed and merged into the joined line. `wip/r1166-tokens` `496e81f0`: a page the app made in memory gets no key, and the browser is asked to keep the extension's store to its own pages. `wip/r1166-files` `4ba09e44`: a download's lists name only files of its own folder, and the worker's scratch folder is not taken over. Ruled: a path inside that folder whose file is missing stays listed, so that a missing recording is still said; and a wrong list with a foreign recording and an own thumbnail saves the post with the thumbnail alone, without a word, though the real worker makes no such list. `wip/r1166-find` `936b9957`: Find keeps no session number in a file's address. Ruled: a file name with ";" and a word such as "secret" is cut, as for captures; a file that already waits for the check keeps its address. A few rare forms of session numbers still stay ("%3Bjsessionid=", lower-case "(s(…))", "(S(…));v=2").
 - **FR-656** (WB3 check 2; group D until AI fill is built) — FR-093 and FR-095 are false POSITIVES (a wrong author can be recorded as verified from AI evidence quoting a co-author); reachable only through AI evidence, which nothing writes yet. Must be fixed before any feature writes AI evidence.
 - **FR-657** (R380; group D, said in the guide) — a participant's name in an inflected Latin-script form (Finnish "Marian", German "Marias") is not replaced by its code: it cannot be matched without matching other words that begin with the name.
 - **FR-658** (R381 d; group B) — the note "Titles were not looked up online…" (FR-A12) appears in the bulk import's report only: a file dropped onto the library and the dry run say nothing.
@@ -1132,6 +1132,8 @@ Seen again on 24 December 2026 UTC on [#628](https://github.com/MaquisChat/Alexa
 
 **25 December 2026 UTC (R1172).** First review: nothing to repair. Second: three missing tests, added at `a2069da8`. A fourth rare case beside the three the owner read is known in theory only: when the system's process list has ended but something holds its output open, the capture now ends as crashed. No way to reach it is known.
 
+**25 December 2026 UTC (R1173).** Built, reviewed, tested again by the coordinator and pushed; merged into the joined line `wip/r1166-join`. Answer A1 is `wip/fr904-late-reading` `3fdaa5b8`. The trace was then explained anew (`wip/fr904-trace-legend` `36a964b7`, tests only): a memory reading that never answers has a name of its own. No product test holds that the driver ends a capture when its stop of a reading fails (`packages/library/src/capture/page-fetch/fetch.ts:100`).
+
 ### FR-905 — One service teardown aborted after the 403 saves succeeded
 
 Open and unconfirmed, 14 December 2026 UTC. In a separate run on unchanged intermediate commit `36f3919e`, all five 403 saves succeeded. One service teardown then exited with SIGABRT on Node 22.23.5, with V8 `Module::IsGraphAsync` and `importSyncForRequire` in the stack. All seven 403 checks passed on `95ddb496` after the test loader moved to asynchronous hooks via `module.register`. Two sets of 24 isolated worker probes (two controls and 46 early terminations in total) did not reproduce the abort. The new final head `6f93213a` on `held/p2s3-page-e2e` passed its check of encrypted whole-page text before normal teardown.
@@ -1224,6 +1226,8 @@ Reported 16 December 2026 UTC (R1095; noted by the builder of "Try again", not s
 
 Reported 16 December 2026 UTC (found by both reviewers of the FR-913 and FR-916 repairs; already so before them). A restore records the copy's index stamp (`repo/restore.ts`, at `indexProject`) before its sources are written to the index. If one index write fails part-way, or the app stops there, the copy is partly listed while the index counts as current, so no rebuild comes. A probe listed 1 of 3 sources with the index current. Suggested repair: record the stamp only after the last write has succeeded. Not repaired yet.
 
+**25 December 2026 UTC (R1173).** `wip/r1166-restore` `984e83e6`: a restore whose search index was written only in part no longer counts as complete. Built, reviewed, tested again by the coordinator and pushed; merged into the joined line `wip/r1166-join`. Two small gaps in the tests stay: nothing holds that a locked copy gets its stamp only after its rows, and an error with the code ENOENT is not noted in the list of index errors.
+
 ### FR-925 — Two Capture forms still send while the library is closed
 
 Reported 16 December 2026 UTC (found in the review of the FR-917 repair). FR-917 stops "Capture links", "Capture profile" and "Start" while the library is closed. The Scheduled checks form ("Add a profile", "Add") and the "Use my browser session" Confirm still send in that state. The service refuses a request for a closed library, so nothing is written to the wrong library, but the person gets the service's refusal instead of a quiet wait. Not repaired yet.
@@ -1267,6 +1271,8 @@ Reported 16 December 2026 UTC (found in the second look at the FR-917 repair). W
 Reported 16 December 2026 UTC (found in the repair of CI #536). `packages/library/src/capture/html-strip.test.ts` (~237) and `packages/library/src/import/refman.test.ts` (~821) bound a ratio of CPU times taken with `process.cpuUsage()`, which counts every thread of the process, garbage collection included, as the annotation cost test did before its repair. They have not failed on GitHub recently. Before changing them to the calling thread's time, check that the work they measure runs on that thread alone. Test only.
 
 **Ruling of the coordinator, 25 December 2026, 20:15 UTC (for the repair that is running):** `refman.test.ts` keeps the new clock. The row whose planted fault does not stay above 8 (Zotero RDF) gets a limit of its own that lies clearly between the two: above every value seen without the fault, below every value seen with it, in at least ten runs of each, some of them while the machine is busy; the numbers go into a comment. If no such gap exists, the file goes back to what it was before this branch and the report says so. Nothing in a commit message or comment claims more than those runs showed.
+
+**25 December 2026 UTC (R1173).** The first half is done on `wip/r1166-tests`. The second half is open: the planted fault in the Zotero reader does not stay above the limit. Without the fault the ratio was 3.53 to 4.77, with it 7.11 to 9.22. That row needs a limit of its own, about 6, after ten runs of each.
 
 ### FR-932 — The rules page can offer an unanswered read's "Try again" while it checks which library is open
 
@@ -1458,6 +1464,8 @@ Found in FR-928 review (R1121). Open two writable repositories on one Library ha
 
 **Approved and built, 25 December 2026 UTC (R1170, R1171).** The owner chose (a) of question A7: the latest opening counts. Built on `wip/fr967-latest-opening` at `f71cfc45`. On one library handle one repository at a time makes changes, the latest opening that is not for checking only; the earlier one begins no further change and refuses with the existing error for a closed library. No word was added. Known and left as it is: an opening that waited for the earlier repository's change can still begin after its handle was closed in the meantime; refusing it would be one more new refusal, and in real use the earlier repository is idle (R1171 (7)). Waiting for its reviewers. Not joined.
 
+**25 December 2026 UTC (R1173).** Answer A7: `wip/fr967-latest-opening` `0bfe9bec`, also refused when the library was closed while the opening waited. Built, reviewed, tested again by the coordinator and pushed; merged into the joined line `wip/r1166-join`. What remains is FR-1131.
+
 ### FR-968 — Find test can leave a lookup cache directory nonempty during cleanup
 
 Local verification of `efb2266e` on 22 December 2026 UTC, R1124. The R782 person case in `packages/library/src/find/runner.test.ts:2806` failed once with `ENOTEMPTY` removing the synthetic library’s `.cache/lookups`. It observes a request and checks the reason. The file’s cleanup waits for each runner’s stop, closes resources and removes its temporary directory at line 314. Determine whether any write is outstanding at that point. No failing assertion about the search results and no evidence here about real libraries. The file was unchanged. All 350 cases passed in the earlier full run and on a separate repeat at the same commit. The affected case took 98 ms on repeat. Separate from the FR-796 assertion at line 1074.
@@ -1536,17 +1544,23 @@ Found 23 December 2026 UTC during the FR-966 check at `57743466`. When a move wa
 
 **25 December 2026 UTC (R1172).** Its last look ended READY at `0bf8f26a`; only tests were added after the first reviews. Two older states that still cannot be finished are FR-1113.
 
+**25 December 2026 UTC (R1173).** Answer A3 with its follow-up (FR-1105 (1) and (2)): `wip/fr977-finish-cut-move` `6f6d4094`. Built, reviewed, tested again by the coordinator and pushed; merged into the joined line `wip/r1166-join`. 
+
 ### FR-978 — Ctrl+C during a Zotero sync can wait for a request in the air
 
 Found 23 December 2026 UTC during the second look at FR-971. It was there before that repair. On `ao zotero sync`, Ctrl+C waits for a Zotero page request that has not been answered, and the library stays locked meanwhile. A probe was still waiting after 25 seconds, with and without the repair. By the code, the request's own limit is 60 seconds for headers or 120 seconds for the body, with retries. No lookup cache write is involved. A second Ctrl+C ends at once. Not repaired.
 
 **Approved and built, 25 December 2026 UTC (R1170, R1171).** The owner chose (a) of question A4: stop at once. Built on `wip/fr978-sync-stops` at `ce05d502`: the first Ctrl+C ends the request that is in the air. Two adversarial reviews are running. Not joined. A real Ctrl+C to a separate process was not run (FR-1109 (8)).
 
+**25 December 2026 UTC (R1173).** Answer A4: `wip/fr978-sync-stops` `1b56d2a1`. Built, reviewed, tested again by the coordinator and pushed; merged into the joined line `wip/r1166-join`. If Zotero had asked for a pause before Ctrl+C, the next sync is still refused for at least an hour; that rule is older.
+
 ### FR-979 — A bibliography save that is waiting can finish after its library has lost the lock
 
 Found 24 December 2026 UTC by reading, during the review of FR-966. It was there before. When two saves share a folder and the library of the waiting one loses its lock meanwhile, that save still publishes its file and writes to the project's audit log. Another program could be writing to the same log. Not reproduced. A check at that point would be a new refusal, so it waits for the owner.
 
 **Approved and built, 25 December 2026 UTC (R1170, R1171).** The owner chose (a) of question A5: a save whose library has lost the lock is refused with the usual message for a read-only library; a file that was already written counts as saved. Built on `wip/fr979-exports-stop` at `9dcb6001`, together with FR-983. Waiting for its reviewers. Not joined.
+
+**25 December 2026 UTC (R1173).** Answers A5 and A6 (with FR-983): `wip/fr979-exports-stop` `4d844c09`. Built, reviewed, tested again by the coordinator and pushed; merged into the joined line `wip/r1166-join`. The library is asked once more directly before the file is written, and before a folder is made. Ruled: a library that is lost while the file is being written counts as lost after the write, so the file stands, with the sentence the owner approved. The export of a whole project keeps its older message when the lock is lost right after its start.
 
 ### FR-980 — A capture browser killed while it starts is sometimes reported as crashed
 
@@ -1580,6 +1594,8 @@ Found 24 December 2026 UTC in the review of FR-966. When a whole-project export 
 
 **Repaired on its branch, in review (R1166).** `wip/fr984-partial-folder` at `c9b54ae5`. A stopped export notes the identity of its working folder as it makes it, and removes only that one. Three limits stay, by reading. A folder spared this way is still removed by the next export into the same place once it is an hour old (`project-export.ts:556-560`, the older rule for left-over folders). After a swap, the readable copies that the export had already written into the other folder stay there. On some Linux disks a folder that is deleted and made again gets the same number and can be taken for the export's own.
 
+**25 December 2026 UTC (R1173).** `wip/fr984-partial-folder` `2421069e`: an export whose working folder is gone stops. Built, reviewed, tested again by the coordinator and pushed; merged into the joined line `wip/r1166-join`. One older gap was seen in a run by a reviewer: if somebody else's folder takes the working folder's place after the last source, the export writes its list of sources into it and gives it the finished name. A check before the final name would be a new refusal: question G6 of the owner's list.
+
 ### FR-985 — Under the heaviest load the HTML cleaner's 10 seconds can run out
 
 Found 24 December 2026 UTC by measurement (R1162), at `af85a1f8`. When many very large pages arrive at once, cleaning one can pass its 10-second limit. A browser capture then keeps only its screenshot, and a pasted page is refused. On four cores it was always the same extreme page, 5 Mi of nonbreaking spaces, in 2 of 9 runs of the hardest mix. With the test held to two cores, large two-byte pages were lost too, in 2 of 3 runs. Page text competes with cleaning for the processor. Its move to its own process did not make this more likely: over 14 more runs each, `c2e27026` lost captures in 9 and `af85a1f8` in 7. It is older than both moves: `57743466`, with the cleaner in threads, lost captures in 6 of 14 runs. With 20 seconds for cleaning, on a disposable copy, none was lost in 14 runs. Recommended repair: 20 seconds. It waits for the owner. Not repaired.
@@ -1596,11 +1612,15 @@ Found 24 December 2026 UTC in the review of FR-985, by reading. Not yet tested i
 
 **25 December 2026 UTC (R1172).** The second look found the product right and three gaps in the tests for a second press; they were added at `4cfec32e`. One more look follows.
 
+**25 December 2026 UTC (R1173).** Answer A2 with its follow-up (FR-1104 (1)): `wip/fr986-extension-waits` `9e6a2e2b`. Built, reviewed, tested again by the coordinator and pushed; merged into the joined line `wip/r1166-join`. Still to do: one run of about 400 seconds without the browser's test switches.
+
 ### FR-987 — A lock leaves a running cleaning of its project's page to finish
 
 Found 24 December 2026 UTC in the review of FR-985, by reading. Locking an encrypted project takes its waiting pages out of the cleaner's queue at once. A cleaning that is already running goes on (`packages/library/src/capture/strip-pool.ts:96-99`), so that page's HTML stays in the cleaner's process and in the service's memory until it ends: at most 10 seconds before FR-985, at most 20 with it. Nothing is written after the lock. The plan is written and checked: a running cleaning ends at the stop, as a waiting one does (`docs/handoff/briefs/plans-r1163/FR-987.md`). For the owner. Recommended: repair, after FR-985 is joined. Not repaired.
 
 **Approved and built, 25 December 2026 UTC (R1170, R1171).** The owner chose (a) of question A8: a lock ends a running cleaning at once. Built on `wip/fr987-lock-ends-cleaning` at `787fc474`. Waiting for its reviewers. Not joined.
+
+**25 December 2026 UTC (R1173).** Answer A8: `wip/fr987-lock-ends-cleaning` `8e3e8667`. Built, reviewed, tested again by the coordinator and pushed; merged into the joined line `wip/r1166-join`. 
 
 ### FR-988 — A full cleaning queue can outlast the 60-second waits before a move and at quit
 
@@ -1657,6 +1677,8 @@ Found 25 December 2026 UTC by reading; the coordinator read it again. The form i
 ### FR-998 — A Mac's companion file could be taken for a helper's result
 
 Found 25 December 2026 UTC by reading. On a disk without the Mac's own file system the Mac keeps extra details in a file `._<name>` beside the real one. `walkFiles` (`packages/library/src/worker-client.ts`, about 1660) would take it over, and it sorts first, so a few bytes of the Mac's own data could be stored as a viewing copy or as recognised text. Never seen; it needs a Mac with such a disk. R778 dealt with these files inside the library's folders only. Being repaired on `wip/r1166-files`.
+
+**25 December 2026 UTC (R1173).** In `wip/r1166-files`, pushed and merged. Known limit: a companion file whose main file is gone is still taken over.
 
 ### FR-999 — A page's working folder whose removal stops half-way is never cleared
 
@@ -2132,6 +2154,8 @@ Found 25 December 2026 UTC by the second reader of the media tools, run offline 
 
 **Ruling of the coordinator, 25 December 2026, 19:32 UTC (for the repair on `wip/fr1106-unreadable-place`; it counts more than the repair's first brief).** The builder found that a camera or phone without a position fix can write a latitude and a longitude whose parts are ALL 0/0: a block of nothing. ExifTool gives the same empty value for it as for a half-filled one. Such a photo stays "no place", exactly as today: its refusal in a project that is not encrypted, or its absence from an export, would be new for ordinary photos and would protect nothing. The mark "place unread" is for a block that holds at least one part with a real number (a denominator that is not 0). So the two have to be told apart by the raw fractions as they stand in the file, by the smallest sound way of reading them. Where that raw reading fails, or is not possible for a kind of file, the file counts as unread (fail closed). Tests first, with both cases for each reference (N, S, E, W) and for a place given in XMP or in a film. One value readable and the other not (ExifTool gives 0 for it with S or W): it stays "located" and is not part of this repair; it is only listed.
 
+**25 December 2026 UTC (R1173).** `wip/fr1106-unreadable-place`: both reviewers found that a second position tag was not read, so a film could still leave with its place. Repaired at `66e0c6b9`; a second look is running.
+
 ### FR-1107 — Media tools: five more finds of the second reader
 
 Found 25 December 2026 UTC, run offline with the real programs; the second reader let all 24 points of the first report stand (`docs/handoff/briefs/real-tools-r1168/second-reader-media-tools.md`). (1) A scan with a typed line on every page, such as a library's stamp or a court's header, is never read. Text recognition is asked for only when the first page has fewer than 50 characters (`packages/library/src/extract/pdf.ts:186`), and the program is told to pass over every page that holds any text (`services/media-worker/ao_worker/ocr.py:62-69`). Three scanned pages with the line "Digitised by the town library, 2019" gave the stored text "[OCR skipped on page(s) 1-3]"; with a longer line the scan was never queued. The search finds nothing in such a document and nothing says so. (2) A film from an action camera is stored hours away from its true time, because the camera's local time is taken for world time (`packages/library/src/extract/exif.ts:23, 80-97`; `packages/library/src/import/device.ts:256-262`). A public GoPro film was stored seven hours early. A film made early in the morning would carry the day before in its title. One camera was run. (3) A recording that was cut short in copying gives a transcript that ends early and says "done" (`services/media-worker/ao_worker/transcribe.py:207-210, 266`): the file still states 203 seconds, and 48.5 are read. The repair of FR-1051 does not change this. (4) Only the first sound track of a file is read, and a stereo recording whose two channels carry the same voice with opposite sign gives an empty transcript that says "done". Rare. (5) The tool card says of ffmpeg "This ffmpeg is free software under the GNU GPL; its source is published by its builder." (`services/media-worker/ao_worker/toolpins.py:300`). The pinned build for Linux says of itself that it has parts compiled in that make it "not legally redistributable". The build for Macs with Apple's processors has no such part; the one for Intel Macs was not looked at. The app does not hand the build on, and the owner works on a Mac. (1), (2) and the silent half of (4) need no word and go with the media tracks (`wip/fr1059-real-scans`, `wip/fr1055-real-pictures`, `wip/fr1051-whole-recording`), if their builders have not started yet; otherwise they follow. Telling a person about (3), or about a second sound track, needs a sentence from the owner (list of open decisions, "Not ready to ask yet"). For (5) the Intel build is checked first; a Linux build without that part needs no word. Not repaired.
@@ -2156,13 +2180,19 @@ Open and unconfirmed, 25 December 2026 UTC. Found by the last reviewer of FR-982
 
 Found 25 December 2026 UTC by the second reviewer of FR-977's repair, by reading; older than that repair. **It touches the audit log.** A split gives the library that stays behind a new library number (`packages/library/src/move.ts:1500`). The app keeps the last known state of each audit log outside the library, under the library's number (`packages/library/src/repo/state.ts:664`), and does not carry it over. At the next opening the last known state is missing (`packages/library/src/repo/repo.ts:856-864`), the app records that, and from then on the audit check of each project that stayed ends as not in order. The screen says that the audit log was found altered, though nobody altered it. A plan is being written and will be checked by a second reader. Full process. Not repaired.
 
+**25 December 2026 UTC (R1173).** Planned and checked (`docs/handoff/briefs/plans-r1173/split-records.md`), built on `wip/fr1111-split-records`. Beyond this entry: the library's own log is hit too, and a project that stays loses its approval for comments of Instagram picture posts. Both first reviewers found that the half for old copies trusted a move that never marked its folder. It is being repaired: the mark must carry the id of the very move this computer made. Libraries split earlier keep their entries, because a rule that cleared them could also hide a real cut.
+
 ### FR-1112 — The old copy of a moved library says that its audit logs were cut short
 
 Found 25 December 2026 UTC by the same reviewer. When a library was moved and the old copy is opened on the same computer, the app compares the old, shorter logs with the last known state of the moved ones, and every moved project is reported as cut short (`packages/library/src/library.ts:314`; `packages/library/src/repo/repo.ts:731`). Whether a screen shows it was not run. Planned together with FR-1111. Not repaired.
 
+**25 December 2026 UTC (R1173).** In the same branch as FR-1111. Ruled: an old copy's logs are compared with the checksums that the move itself kept. Where these are missing, today's warning stays. A log that was changed while the library was open and moved at once is then said at the new place, no longer at the old copy.
+
 ### FR-1113 — Two more half-done states leave an interrupted move that cannot be finished
 
 Found 25 December 2026 UTC by the repairer of FR-977 with trial programs, and read again by its last reviewer, who counts it as major. Older than that repair. (1) Old backups were removed, the audit entry for that could not be written and is still waiting, and a move is then cut short after its audit step. The move's own opening tidies the waiting removal (`packages/library/src/repo/repo.ts:921`), so the two places differ by two files, and the finishing is refused each time. The new place opens for reading only. (2) The record of backups that were moved away is itself cut off in the middle: refused in the same way, with one file that differs. In both the library can be read at both places and nothing is lost, but the move cannot be finished. The likely repair: the move's own opening tidies nothing. `packages/library/src/move.test.ts:3461` holds today's tidying and would change on purpose. Needs a plan; full process. Not repaired.
+
+**25 December 2026 UTC (R1173).** Both states were run again, through the library and the service. The cause is wider: thirteen kinds of tidying in the move's own opening can make the finishing refuse for good. Planned repair: that opening tidies nothing, and the first ordinary opening does. The plan is being checked. Libraries that are already stuck are not freed by it. Sentences that exist already may then show after a move where until now it tidied silently.
 
 ### FR-1114 — "Reconnect" and a move drop warnings that "open" shows
 
@@ -2227,3 +2257,87 @@ Found 25 December 2026 UTC, run with the real speech library. The app names the 
 ### FR-1129 — Tests: the stand-ins of the download tools promise things that TikTok does not give, and no ordinary test runs the real tools
 
 Found 25 December 2026 UTC. (1) The made-up TikTok details say that a post is "public" (`packages/library/tests/fixtures/capture/tiktok-video.info.json`; `packages/library/tests/fixtures/fake-tools/yt-dlp:77`). The real tool says nothing about it, so the app stores "unknown" while the tests expect "public". (2) The stand-in gives two comments for a TikTok post (`fake-tools/yt-dlp:81-87`); the real tool gives none (FR-1015 (4)). (3) No test that runs by itself compares the app with the real yt-dlp or gallery-dl, and none does it offline with made-up answers. Three checks that a person must start do touch them: `packages/library/src/capture/live.smoke.test.ts` and `services/media-worker/scripts/live_check.py` (real yt-dlp, over the network), and `services/media-worker/packaging/smoke_test.py:1440-1458` (gallery-dl: its version and its list of sites only). That helped FR-1025 to FR-1036 stay hidden [think]. (The owner's D5 point 10 already asks about TikTok's "unknown".) Nothing in the product changes. Listed. Not repaired.
+
+### FR-1130 — Tests: one test of the app's own browser counts a dying process as alive
+
+Found 25 December 2026 UTC. `packages/library/src/capture/page-captures-browser.test.ts:97` failed in 3 of 48 runs, on old and new code. A process that was killed a moment ago still stands in the system's list. Tests only. Not repaired.
+
+### FR-1131 — An opening that still runs can write after the library was given back
+
+Found 25 December 2026 UTC. By two reviewers of FR-967, reproduced. Older. **It touches data.** An opening decides at its start that it may write and does not ask again (`packages/library/src/repo/repo.ts`, recovery and tidying). If the lock is lost meanwhile, for example because the computer slept, it goes on writing while another computer may have the library. If the handle is closed meanwhile, the same can happen; no call in the product does that today. Plan written, check running: closing waits for a running opening, a first opening on a closed handle is refused, and an opening asks before each writing step and goes on read-only when the lock is lost. No new word. Not repaired.
+
+### FR-1132 — After a split, older old copies are forgotten when raw data is destroyed
+
+Found 25 December 2026 UTC. By the planner of FR-1111; run through the library and the service. **Private data.** This computer's list of old copies stands under the library's old number. After a split the part that stays has a new one. When raw data of a project there is destroyed, an old copy of an earlier move still holds it, while the certificate says that no such copy is known. Plan written, check running. It also looks once more at destructions already made in such a library. No new word. Not repaired.
+
+### FR-1133 — After a split another computer still writes its own false "found altered"
+
+Found 25 December 2026 UTC. The repair of FR-1111 carries over the records of the computer that makes the split. Another computer that had also worked in the library has records of its own and writes the false entry there. Not repaired.
+
+### FR-1134 — A split does not take three settings to the library that stays
+
+Found 25 December 2026 UTC. By reading. Watched folders, approved import folders and the settings of the Zotero sync are kept under the library's number on this computer and are not carried over. Not repaired.
+
+### FR-1135 — Copies of a library made by hand share one record of their audit logs
+
+Found 25 December 2026 UTC. A copy made in the Finder has the same library number. Opening it writes this computer's record for both, and the first folder is then reported as cut short. Of the same kind as FR-1112. Not repaired.
+
+### FR-1136 — Four more ways in which a file's place is not seen
+
+Found 25 December 2026 UTC. By the reviewers of FR-1106; older. **Private data.** (1) A film with a recorded route whose last point is empty counted as having no place, so its original could leave with the whole route; the repair of FR-1106 seems to close this, but it has no test yet. (2) A damaged place block gives only a warning and counts as no place (`packages/library/src/extract/exif.ts`). (3) A photo that names only the place it shows, not the place it was taken, counts as having none, while the check of viewing copies treats that as a place. (4) A picture attached to a project document is stored as having no place, without a look (`packages/library/src/protocol-docs.ts:173`). Besides, a photo with one readable and one unreadable value gets a wrong place when the direction is south or west; nothing leaks. No screen starts an export of a whole project yet. Not repaired.
+
+### FR-1137 — A cut-off last line can be removed without its entry in the audit log
+
+Found 25 December 2026 UTC. By the planner of FR-1131. An opening cuts a damaged last line first and writes the entry about it only after all projects (`packages/library/src/repo/repo.ts`). If the app ends in between, the entry is missing. Repair: write it directly after each cut. Not repaired.
+
+### FR-1138 — A second split brings the projects of the first split back, open for changes
+
+Found 25 December 2026 UTC. By the checker of FR-1111's plan; run through the library and the service. Older, since 10 November 2026. **Grave; it touches data.** A project that was moved out leaves a mark with the library's number. The mark counts only when it names the present number or the one before (`packages/library/src/library.ts`, `projectMovedAway`), and each split overwrites the one before. After a second split the projects of the first one stand in the old library again, as outdated copies, without a warning. Work done there never reaches the real project, and a later move takes the copies along. The plan is checked (`docs/handoff/briefs/plans-r1173/second-split.md`): `library.json` also keeps which projects were moved away, and a late finishing of an earlier split no longer writes over a later one. In 14 made-up libraries with 54 splits the app gave 66 wrong lists of projects without the repair and none with it. The list holds check numbers, not names, but a guessed name can be confirmed with them; accepted. No new word. It is built directly after FR-1111 and before FR-1132. A library that was split twice before the repair is question G5 of the owner's list. Not repaired.
+
+### FR-1139 — A log cut back to the moment of a split can go unnoticed
+
+Found 25 December 2026 UTC. By the same checker; run, and so before every repair of today. Whoever can write into the library's folder can cut a project's log back to the split and write the old library number into `library.json`; the app then reports nothing. The rest of FR-1112's repair is of the same kind: somebody who kept the real mark of an old move can hide a cut in a library that came back into its old folder in another way. Listed, not to be built now.
+
+### FR-1140 — The certificate of a destroyed copy does not name the old copy that holds the same file
+
+Found 25 December 2026 UTC. By the planner of FR-1132; run. A backup is restored as a second project, and its raw file is destroyed later. The certificate says that no known old copy holds the data, though the old copy of a move holds the same bytes under the first project. **Private data.** Not repaired.
+
+### FR-1141 — Raw files in Exports are not looked at when raw data is destroyed
+
+Found 25 December 2026 UTC. By the same planner; run. The certificate says that it covers the copies this app manages, but a raw file in the library's Exports folder is neither removed nor mentioned. **Private data.** A repair may need words. Not repaired.
+
+### FR-1142 — A split drops a waiting entry about removed backups
+
+Found 25 December 2026 UTC. By the planner of FR-1113. When the entry for removed backups could not be written and still waits, a split loses it in both libraries (`packages/library/src/move.ts:681`). Not repaired.
+
+### FR-1143 — A Finder file in the new place can stop the finishing of a cut move
+
+Found 25 December 2026 UTC. By the same planner. If a `.DS_Store` file changes inside the new place, the two places differ and the finishing is refused. Not repaired.
+
+### FR-1144 — A move never answers when this computer's record of the logs cannot be read
+
+Found 25 December 2026 UTC. By the builder of FR-1111; run. The move itself is finished, but the service fails after its answer has begun, and nothing ends it (`apps/library-service/src/routes/libraries.ts`, where the new library is taken over). The window waits without end. Not repaired.
+
+### FR-1145 — Tests: two of five shapes in a timing test never reach their size
+
+Found 25 December 2026 UTC. `packages/library/src/capture/html-strip.test.ts:237-265` means to show that a check of 4 MB takes no more than its share. Two shapes are refused early for other reasons, and the test does not see it. Tests only. Not repaired.
+
+### FR-1146 — A copied mark of a move can hide a living project
+
+Found 25 December 2026 UTC. By the planner of FR-1138; run. A `MOVED.json` that names the library's own number, or the one before, and lies in a living project's folder makes that project disappear without a word. The other way round, a copying tool that does not keep the files' times brings back every project that left (FR-071 calls that minor; its grade is to be looked at again). Not repaired.
+
+### FR-1147 — "Delete the old copy" of a first split, asked for after the second, damages a project that is listed again
+
+Found 25 December 2026 UTC. By the same planner. It removes the project's main file and leaves the person's own files loose in the folder. No screen reaches this today. Goes away with FR-1138 for new splits. Not repaired.
+
+### FR-1148 — Three small faults around the start and the watching of the app's own browser
+
+Found 25 December 2026 UTC. By the reviewers of FR-980. (1) A start that is stopped can leave its working folder for good, because its mark is gone and the clean-up passes it by (`packages/library/src/capture/page-fetch/owned-browser.ts`, `work.ts`). (2) When the app is held up for more than a tenth of a second, a browser that was ended is called "stopped unexpectedly". (3) Nothing holds the rule that no other step may come between the last look at an opening and its session (`apps/library-service/src/state.ts`). Not repaired.
+
+### FR-1149 — Four older faults on the project list and on a source's page
+
+Found 25 December 2026 UTC. By the reviewers of FR-884 and FR-997. (1) A list that was asked for while a project was locked and answered after it was unlocked shows "Locked" until the next list. (2) After "Try again" a late answer can draw over a newer one. (3) Two changes sent together are drawn in the order of their answers. (4) A project that only a late list tells of is shown as open although it is locked, until the first refusal. No data is lost. Not repaired.
+
+### FR-1150 — When an earlier split is finished after a later one, its entry misses the projects that stayed
+
+Found 25 December 2026 UTC. By the second reader of FR-1138's plan. The entry about the split does not reach the audit logs of the projects that stayed in the old library. It is so today. Goes with it: after two splits and a move of the rest, "Delete the old copy" leaves the folders of the projects that went first on the disk, and nothing says so (FR-655, WB6 M5). Not repaired.

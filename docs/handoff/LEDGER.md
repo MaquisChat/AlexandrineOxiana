@@ -6436,3 +6436,19 @@ A usage limit stopped every helper at about 11:12 UTC. The owner asked at 16:42 
 9. **For the owner:** D5 has two more points, part G has two more questions (G3 saved pages, G4 Find). 56 questions wait.
 
 Next ruling R1173. Next list number FR-1130.
+
+## R1173 — All nine answers are built and joined, and older faults of splits and moves are listed (25 December 2026 UTC)
+
+1. **The nine answers of R1170 are built, reviewed and pushed** (A9 needed nothing). The joined line is `wip/r1166-join`, `d2ab8498` when this was written. It also holds FR-655 (three parts), FR-904 (trace), FR-924, FR-968, FR-973, FR-981, FR-982, FR-984, FR-998 and the READMEs. GitHub passed A1, A2, A3 with its follow-up, A4, A7 and A8 by themselves ([#640](https://github.com/MaquisChat/AlexandrineOxiana/actions), #644, #645, #641, #646, #642). A5 and A6 (#649) and the joined line were still running. One full verification alone on this machine is still owed. `packages/library/src/repo/lock-mid-read.test.ts` takes about eleven minutes and runs only there and on GitHub.
+2. **A5:** a library that is lost while the file is being written counts as lost after the write; the file stands. The export of a whole project keeps its older message. A6 is FR-983; the merge `215fe5f2` names FR-980 by mistake.
+3. **Splits.** FR-1111 and FR-1112 are being built: the records of the staying projects go along, and so does the approval for comments of Instagram picture posts. An old copy is judged by the checksums of the very move this computer made. Nothing is done for libraries split earlier. FR-1138 (a second split brings projects back) is grave and is built next, then FR-1132.
+4. **R1171 (7) is changed in one sentence.** It allowed an opening to begin after its handle was closed. FR-967 already departs from it for an opening that waited, and FR-1131 will refuse the first one too.
+5. **FR-1113:** the move's own opening will tidy nothing. Sentences that exist already may then show after a move, where they are true (R1168 (5), and A3). Libraries that are already stuck need a plan of their own.
+6. **FR-1132:** destructions already made in a library that was split are looked at once more, as a commit of its own with its own review.
+7. **FR-1106:** a place block in which nothing is written stays "no place"; one real number is enough to make it "not readable".
+8. **FR-997:** a field that the person touched is sent when it differs from the record as it is now, also when the first text was typed back. A field that was not touched is never sent.
+9. **FR-655 and FR-998:** the limits named in the list are accepted.
+10. **A rule for helpers:** stop only processes that you started, by their number. A helper stopped its own search by a file name on 25 December at 16:56 UTC, which could have hit others. No damage is known; the owner was told.
+11. **Listed:** FR-1130 to FR-1150. **For the owner:** G5 and G6. 58 questions wait. The question whether unfinished work may be kept on a backup branch is still open.
+
+Next ruling R1174. Next list number FR-1151.

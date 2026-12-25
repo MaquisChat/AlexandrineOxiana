@@ -202,3 +202,8 @@ Then 22 more, small unless marked: FR-695 (3) · FR-695 (4): the app asks where 
 
 - C27 point 2, D5 points 12 and 13, G3, G4, "Not ready to ask yet": `briefs/real-tools-r1168/reconcile.md`, part 4 (drafts 1 to 6) and its last part. The sorted paper of all differences is `briefs/real-tools-r1168/real-tools.md`.
 - G2: `briefs/plans-r1172/FR-986-page.md`, sections 7 and 8.
+
+## Added 25 December 2026 UTC (R1173)
+
+- G5: `briefs/plans-r1173/second-split.md`, its questions, and `split-records.md`, C6. G6: FR-984 in the list.
+- Not asked yet, because the build has to show it first: the points of `briefs/plans-r1173/FR-1006.md`, section 10 (live streams, channels without videos, names of collections, Instagram's estimate, commenters' names in reels captured earlier).

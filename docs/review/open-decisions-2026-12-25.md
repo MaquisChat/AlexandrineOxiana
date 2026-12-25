@@ -4,7 +4,7 @@
 
 This is one list of everything that waits for your answer, from November until this morning. What you have answered already, and what became pointless because the app changed, is left out. The app is still being compared with the real tools and services it works with. The new questions from that are not ready yet; the end of part E names them.
 
-**Since this list was written:** you answered part A on 25 December (“Approve all nine”). It is being built. Part G, at the end, holds four new questions.
+**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds six new questions.
 
 ## Read this first: until a newer build
 
@@ -12,6 +12,7 @@ Some things can lose or show research data today, and some do not work properly 
 
 **Your data**
 
+- **Moving only some projects out of a library:** please do not do it a second time with the same library. The projects of the first time then stand in the old library again, as outdated copies that can be changed, and nothing warns you. After any such move the audit check of the projects that stayed says “found altered”, though nobody altered them. Under repair. (FR-1138, FR-1111)
 - **A library in a cloud folder,** or in any folder that another computer fills too: use it on one computer at a time. Close it there, and wait until every file has arrived before you open it on another. Otherwise the app can take a missing file for an empty one, or write its older state over newer files. Highlights, people, consents and collections from the other computer can then be lost, and in an encrypted project sources can drop out of the list. Under repair. (FR-1005, FR-1065)
 - **“Destroy raw data” takes more than recordings.** In a project about people it takes every file you added or captured: signed consent forms, articles and books, and transcripts that came as PDF or Word files. Only files that stay outside the library are left alone. Keep a copy of what you must keep (B2, C3, C4).
 - **Names in file names.** Before you add a file, take people's names out of its name. The app makes the title and the folder's name from it, and a folder's name can be read without the passphrase (C5, C12).
@@ -123,17 +124,19 @@ All the rest is a list to look things up in. As long as you do not answer, the a
 | E7 | Drawing a box around part of a PDF page | Leave it until you miss it | nothing to build |
 | E8 | 32 things that stay as they are, unless you object | No answer needed | nothing to build |
 | **F** | **Not questions, but only you can do it** | | |
-| **G** | **New on 25 December (4)** | | |
+| **G** | **New on 25 December (6)** | | |
 | G1 | Text you are typing into the rules disappears | Say so, with words the app has | small |
 | G2 | The browser extension while it waits: two points | (a) in each | small |
 | G3 | Pages saved by their address: two short points | Say the reason; leave the rest | small |
 | G4 | Find: five short points | see there | small |
+| G5 | A library from which you moved some projects twice | Leave it, unless you have one | nothing, or medium |
+| G6 | Exporting a whole project: one more check at the end | Yes | small |
 
 ---
 
 ## Part A. Asked this week
 
-**You answered all nine with (a) on 25 December 2026.** They are being built and reviewed; none is in a build yet. Nothing more is needed from you here. Your answer to A2 brought up two new points: see G2. The questions stay below as you read them.
+**You answered all nine with (a) on 25 December 2026.** They are built and reviewed; none is in a build yet. Nothing more is needed from you here. Your answer to A2 brought up two new points: see G2. The questions stay below as you read them.
 
 ### A1. “The app's browser stopped unexpectedly”, although it had not
 
@@ -1122,7 +1125,7 @@ These will come to you later, each with its own choices.
 
 ## Part G. New on 25 December
 
-G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services.
+G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services. G5 and G6 are older faults that the reviews found.
 
 ### G1. Text you are typing into the rules disappears
 
@@ -1182,6 +1185,30 @@ Small. Since 25 December. (R1172)
    - **(b) Leave it.**
 
 Small, each. Since 25 December. (FR-1040, FR-1050, FR-1127)
+
+### G5. A library from which you moved some projects twice
+
+Have you ever moved only some projects out of a library, and later some more out of the same library?
+
+*Today:* The projects of the first time then stand in the old library again. They are outdated copies, and they can be changed. The app is being repaired so that this cannot happen any more. But it cannot know whether you have worked in such a copy since, or whether the project's new place still exists.
+
+- **(a) Leave such libraries as they are (recommended, if you have none that matters).** Nothing is built.
+- **(b) Show the copies as copies, and offer to put them away.** It needs new sentences, which you read first.
+
+A smaller point goes with it. If you moved some projects out even once, the audit check of those that stayed says “found altered” for good. That entry stays in either case, because a rule that cleared it could also hide a real change.
+
+Nothing, or medium. Since 25 December. (FR-1138, FR-1111)
+
+### G6. Exporting a whole project: one more check at the end
+
+Should the app check, before it gives the export its final name, that the folder is still its own?
+
+*Today:* The app writes into a folder with a working name and renames it at the end. If somebody puts another folder in its place in the last moment, the app writes its list of sources into that folder, over a file of the same name, and says that the export was successful. No screen starts such an export yet.
+
+- **(a) Check it, and stop (recommended).** You read the sentence the app has for an export that could not be completed. No new words.
+- **(b) Leave it.** It needs a very unlikely moment.
+
+Small. Since 25 December. (FR-984)
 
 ---
 
