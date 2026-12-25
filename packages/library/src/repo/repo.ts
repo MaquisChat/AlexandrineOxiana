@@ -984,6 +984,14 @@ export function newSaveId(): string {
  * with its audit entries. The library must still accept a write when the turn starts; once admitted, a close and a move
  * wait for the publication and its entries. The project's key is not needed, so a lock does not refuse it.
  *
+ * The library is asked again before each of the two entries (FR-979), because the turn can wait in between: behind
+ * another library's save into the same folder, or on a slow destination. A library that is read-only by then (it lost its
+ * lock or went offline meanwhile) gets no further entry. Before "started" that refuses the export as read-only: no entry
+ * and no file. Before the second entry it counts as a failure of that entry, as below: what was published stays and
+ * `finished` is false. A close is no reason for either: an admitted turn finishes (R247 d). This narrows the gap and does
+ * not close it. Only the library's mode is asked, so a lock that is lost and not yet noticed is not seen, and the mode
+ * can still change between the question and the append.
+ *
  * `publish` calls `started` after it has checked the destination and before anything can appear there: it adds
  * `<action>-started`, and a failure there stops the export. (A caller whose "started" entry had to come earlier, before a
  * long copy, wrote it itself with `saveId` and does not call it.) `<action>` follows the publication with the same
@@ -1006,14 +1014,19 @@ export async function publishRecorded<T>(
     core.assertWritable();
     const st = core.state(projectId);
     if (st.recoveryPending) throw new RecoveryPendingError(projectId, pendingReason(st));
-    const record = (name: string) =>
-      core.auditNow(st, {
+    const record = async (name: string): Promise<void> => {
+      // FR-979: this turn may have waited since its first check (another library's save into the same folder, a slow
+      // destination). Ask again before a line goes into the log: a library that lost its lock or went offline meanwhile
+      // gets none. A close is no reason here: this code runs in its own turn, and an admitted turn finishes (R247 d).
+      core.assertWritable();
+      await core.auditNow(st, {
         ...core.auditBase(st, core.clock().toISOString()),
         action: name,
         entity: { type: "project", id: projectId },
         decision: { result: "allow" },
         details: { ...details, saveId },
       });
+    };
     const result = await publish(core.clock, core.zoneOf(st.project), () => record(`${action}-started`));
     try {
       await record(action);

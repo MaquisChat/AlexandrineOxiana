@@ -28,7 +28,8 @@ export interface Kit {
   close(): Promise<void>;
 }
 
-export async function makeKit(prefix = "ao-kit-"): Promise<Kit> {
+/** `over` replaces single parts of what the library is given, for a test that drives one itself (the heartbeat's timer). */
+export async function makeKit(prefix = "ao-kit-", over: Partial<Deps> = {}): Promise<Kit> {
   const tmp = await mkdtemp(join(tmpdir(), prefix));
   const clock = { now: new Date("2026-11-10T09:30:00.000Z") };
   const deps: Deps = {
@@ -41,6 +42,7 @@ export async function makeKit(prefix = "ao-kit-"): Promise<Kit> {
     settleMs: 0,
     setInterval: () => ({}),
     clearInterval: () => {},
+    ...over,
   };
   const ring = new KeyRing();
   const lib = await createLibrary(join(tmp, "Lib"), "Lib", deps);

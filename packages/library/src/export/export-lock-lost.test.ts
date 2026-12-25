@@ -1,0 +1,314 @@
+/**
+ * FR-979. An export asks again whether its library may still be changed, just before each of its two audit entries: its
+ * write turn may have waited since the turn's own check (another library's save into the same folder, a slow
+ * destination). A library that lost its lock or went offline meanwhile gets no "started" entry and no file: the export is
+ * refused as read-only. One that goes read-only after the file was written keeps the file, with "started" alone and the
+ * approved sentence. A close is no reason: an export in its turn still ends with its file and both entries (R247 d).
+ */
+import { existsSync } from "node:fs";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Project } from "@ao/core";
+import { shutdownExtractors } from "../extract/index.js";
+import * as atomic from "../fs/atomic.js";
+import * as folders from "../fs/inside-library.js";
+import { markOffline, whileOpen } from "../library.js";
+import { ReadOnlyLibraryError } from "../repo/errors.js";
+import { exportBibliography } from "./bibliography.js";
+import { exportProjectOpenFormats } from "./project-export.js";
+import { writeRefmanExport } from "./refman-export.js";
+import { OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "./test-kit.js";
+
+const NAME = "Zanzibar Orchard";
+const TITLE = "Harbour ledgers of Lamu";
+const FILE = "Quiet Lagoon.ris";
+/** The approved sentences of an export whose "finished" entry is missing (R1154, R1163), word for word. */
+const BIBLIOGRAPHY_SENTENCE = "The bibliography was saved, but the audit log shows only that the save was started.";
+const REFMAN_SENTENCE = "The references were exported, but the audit log shows only that the export was started.";
+const PROJECT_SENTENCE = "The project was exported, but the audit log shows only that the export was started.";
+const publishFile = atomic.writeFileAtomic;
+const renameFolder = atomic.renameWithRetry;
+
+/** The heartbeat's callbacks, as the library hands them to its timer: the last one is the open library's. */
+const beats: Array<() => unknown> = [];
+let kit: Kit;
+beforeEach(async () => {
+  beats.length = 0;
+  kit = await makeKit("ao-lock-lost-", {
+    setInterval: (fn) => {
+      beats.push(fn);
+      return {};
+    },
+  });
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await kit.close();
+});
+afterAll(async () => {
+  await shutdownExtractors();
+});
+
+const entriesOf = async (k: Kit, p: Project) => (await auditEvents(k, p)).filter((e) => e.action.startsWith("export."));
+const actions = async (p: Project, k = kit) => (await entriesOf(k, p)).map((e) => e.action);
+const filesIn = async (dir: string) => (existsSync(dir) ? (await readdir(dir)).sort() : []);
+const save = (p: Project, dest?: string, k = kit) => exportBibliography(k.repo, p.id, { sourceIds: [] }, "apa", "text", dest);
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+/** Runs `step` around the writing of each exported file in `dir` (the engine's other files are written as ever). */
+function onPublish(dir: string, step: (write: () => Promise<void>) => Promise<void>) {
+  return vi.spyOn(atomic, "writeFileAtomic").mockImplementation((path, data, opts) => {
+    const write = () => publishFile(path, data, opts);
+    return dirname(path) === dir ? step(write) : write();
+  });
+}
+
+/** Another computer holds the lock now, and this library's next heartbeat finds that out (as in library.test.ts). */
+async function loseLock() {
+  const at = kit.clock.now.toISOString();
+  await writeFile(join(kit.lib.root, ".lock"), JSON.stringify({ deviceId: "dev-B", hostname: "host-B", pid: 4242, openedAt: at, heartbeatAt: at }));
+  await beats.at(-1)!();
+}
+
+/** The two ways an open library stops being changeable from this program, with the reason its refusal then gives. */
+const CAUSES = [
+  { cause: "another computer took its lock", reason: "locked-by-other-device", strike: loseLock },
+  { cause: "its folder went away", reason: "offline", strike: () => markOffline(kit.lib) },
+];
+
+/**
+ * Holds the export once at a look at its destination that it makes INSIDE its own write turn: after the turn's check of
+ * the library, before the "started" entry. A look made outside the turn passes. If the export never looks there in its
+ * turn, the test fails as "ended before it was held": it cannot pass by mistake.
+ */
+function stallInTurn(look: "folderId" | "exportDestinationInsideLibrary") {
+  const core = kit.repo["core"];
+  const held = gate();
+  const resume = gate();
+  let once = false;
+  const hold = async () => {
+    if (once || !core.holdsTurn()) return;
+    once = true;
+    held.release();
+    await resume.promise;
+  };
+  if (look === "folderId") {
+    const real = folders.folderId;
+    vi.spyOn(folders, "folderId").mockImplementation(async (...args) => {
+      await hold();
+      return real(...args);
+    });
+  } else {
+    const real = folders.exportDestinationInsideLibrary;
+    vi.spyOn(folders, "exportDestinationInsideLibrary").mockImplementation(async (...args) => {
+      await hold();
+      return real(...args);
+    });
+  }
+  return {
+    /** Resolves once `work` is held in its turn. */
+    reached: (work: Promise<unknown>) =>
+      Promise.race([
+        held.promise,
+        work.then(() => {
+          throw new Error("The export ended before it was held in its turn");
+        }),
+      ]),
+    resume: resume.release,
+  };
+}
+
+/** `kit`'s project `p` and another library's project `q`, with that library's save held in the folder both save into. */
+async function behindAnotherSave() {
+  const other = await makeKit("ao-lock-lost-other-");
+  const written = gate();
+  const resume = gate();
+  const p = await makeProject(kit, OPEN_GOV, false, NAME);
+  const q = await makeProject(other, OPEN_GOV, false, NAME);
+  const dir = join(kit.tmp, "shared");
+  await mkdir(dir);
+  onPublish(dir, async (write) => {
+    await write();
+    written.release();
+    await resume.promise;
+  });
+  const first = save(q, dir, other);
+  await written.promise;
+  /** Starts a save of `p` and returns it once it waits in the folder's queue: it has read which folder it is to write to. */
+  const queue = async <T>(start: () => Promise<T>): Promise<{ second: Promise<T | Error> }> => {
+    const real = vi.spyOn(folders, "realOrNearest");
+    const id = vi.spyOn(folders, "folderId");
+    const second = start().catch((err: Error) => err);
+    // No short limit: a busy machine may take its time to reach the folder.
+    await vi.waitFor(
+      () => {
+        expect(real).toHaveBeenCalledWith(dir);
+        expect(id).toHaveBeenCalledWith(dir);
+      },
+      { timeout: 20_000 },
+    );
+    await Promise.all([...real.mock.results, ...id.mock.results].map((r) => r.value));
+    await new Promise((r) => setImmediate(r));
+    return { second };
+  };
+  return { other, p, q, dir, first, queue, resume: resume.release };
+}
+
+const FOLDERS = [{ folder: "the library's Exports" }, { folder: "a chosen folder" }];
+const destOf = (folder: string) => (folder === "a chosen folder" ? join(kit.tmp, "Chosen Place") : undefined);
+const dirOf = (folder: string) => destOf(folder) ?? join(kit.lib.root, "Exports");
+
+describe("FR-979: a bibliography whose library can no longer be changed", () => {
+  it.each(CAUSES)("is refused when $cause while it waited for another library's save: no entry, no file, and the folder is free again", async ({ reason, strike }) => {
+    const { other, p, q, dir, first, queue, resume } = await behindAnotherSave();
+    try {
+      const { second } = await queue(() => save(p, dir));
+      const before = await auditEvents(kit, p);
+      await strike();
+      expect(kit.lib.mode).toBe("read-only");
+      expect(kit.lib.readOnlyReason).toBe(reason);
+      resume();
+
+      const saved = await first;
+      const refused = await second;
+      expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
+      expect.soft(refused).toMatchObject({ reason });
+      expect.soft(await auditEvents(kit, p)).toEqual(before);
+      expect.soft(await filesIn(dir)).toEqual([basename(saved.path!)]);
+      expect(await actions(q, other)).toEqual(["export.bibliography-started", "export.bibliography"]);
+
+      // The folder's queue is free again: a later save into it is not held up by the refused one.
+      const later = await save(q, dir, other);
+      expect.soft(await filesIn(dir)).toEqual([basename(saved.path!), basename(later.path!)].sort());
+    } finally {
+      resume();
+      await other.close();
+    }
+  });
+
+  it.each(FOLDERS)("is refused when its library goes read-only while its own destination stalls, in $folder: no entry, no file", async ({ folder }) => {
+    const p = await makeProject(kit, OPEN_GOV, false, NAME);
+    const stall = stallInTurn("folderId");
+    const work = save(p, destOf(folder)).catch((err: Error) => err);
+    await stall.reached(work);
+    await markOffline(kit.lib);
+    stall.resume();
+    const refused = await work;
+    expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
+    expect.soft(refused).toMatchObject({ reason: "offline" });
+    expect.soft(await actions(p)).toEqual([]);
+    expect(await filesIn(dirOf(folder))).toEqual([]);
+  });
+
+  it.each(FOLDERS)("stands when its library goes read-only after the file was published, in $folder: the file, the started entry alone and the one sentence", async ({ folder }) => {
+    const p = await makeProject(kit, OPEN_GOV, false, NAME);
+    onPublish(dirOf(folder), async (write) => {
+      await write();
+      await markOffline(kit.lib);
+    });
+    const r = await save(p, destOf(folder));
+    expect.soft(r.notes).toEqual([BIBLIOGRAPHY_SENTENCE]);
+    expect.soft(await actions(p)).toEqual(["export.bibliography-started"]);
+    expect(await filesIn(dirOf(folder))).toEqual([basename(r.path!)]);
+    expect(await readFile(r.path!, "utf8")).toBe(r.content);
+    expect(r.content).not.toContain("audit log");
+  });
+
+  it("a stop and a close that begin while it waits for another library's save still end with its file and both entries", async () => {
+    const { other, p, dir, first, queue, resume } = await behindAnotherSave();
+    try {
+      const stop = new AbortController();
+      const { second } = await queue(() => whileOpen(kit.lib, stop.signal, () => save(p, dir)));
+      stop.abort();
+      let closed = false;
+      const close = kit.lib.close().then(() => {
+        closed = true;
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(closed).toBe(false);
+      resume();
+
+      const saved = await first;
+      const r = await second;
+      await close;
+      if (r instanceof Error) throw r;
+      expect(r.notes).toEqual([]);
+      expect(await filesIn(dir)).toEqual([basename(saved.path!), basename(r.path!)].sort());
+      expect(await readFile(r.path!, "utf8")).toBe(r.content);
+      expect(await actions(p)).toEqual(["export.bibliography-started", "export.bibliography"]);
+    } finally {
+      resume();
+      await other.close();
+    }
+  });
+});
+
+describe("FR-979: a reference file whose library can no longer be changed", () => {
+  async function projectWith(): Promise<{ p: Project; ids: string[]; out: string }> {
+    const p = await makeProject(kit, OPEN_GOV, false, NAME);
+    const out = join(kit.tmp, "Chosen Place", FILE);
+    await mkdir(dirname(out));
+    return { p, ids: [(await addSource(kit, p, { title: TITLE })).source.id], out };
+  }
+
+  it.each([{ existing: false }, { existing: true }])("is refused when its library goes read-only while its destination stalls: no entry, nothing written, an earlier file as it was (there: $existing)", async ({ existing }) => {
+    const { p, ids, out } = await projectWith();
+    if (existing) await writeFile(out, "an earlier file");
+    const stall = stallInTurn("exportDestinationInsideLibrary");
+    const work = writeRefmanExport(kit.repo, p.id, ids, "ris", out).catch((err: Error) => err);
+    await stall.reached(work);
+    await markOffline(kit.lib);
+    stall.resume();
+    const refused = await work;
+    expect.soft(refused).toBeInstanceOf(ReadOnlyLibraryError);
+    expect.soft(refused).toMatchObject({ reason: "offline" });
+    expect.soft(await actions(p)).toEqual([]);
+    expect.soft(await filesIn(dirname(out))).toEqual(existing ? [FILE] : []);
+    if (existing) expect(await readFile(out, "utf8")).toBe("an earlier file");
+  });
+
+  it("stands when its library goes read-only after the file was written: the file whole, the started entry alone and the one sentence", async () => {
+    const { p, ids, out } = await projectWith();
+    onPublish(dirname(out), async (write) => {
+      await write();
+      await markOffline(kit.lib);
+    });
+    const r = await writeRefmanExport(kit.repo, p.id, ids, "ris", out);
+    expect.soft(r.notes).toEqual([REFMAN_SENTENCE]);
+    expect.soft(await actions(p)).toEqual(["export.refman-started"]);
+    expect(r.exported).toBe(1);
+    const text = await readFile(out, "utf8");
+    expect(text).toBe(r.text);
+    expect(text).toContain(TITLE);
+    expect(text).not.toContain("audit log");
+  });
+});
+
+describe("FR-979: a whole project whose library can no longer be changed", () => {
+  it("stands when its library goes read-only as the folder gets its name: the folder whole, the started entry alone and the one sentence", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, NAME);
+    const file = await scratchFile(kit, "Quiet Lagoon.pdf", "%PDF-1.7\nledger\n%%EOF\n");
+    await addSource(kit, p, { title: TITLE, files: [{ path: file, role: "original", handling: "copy" }] });
+    const dest = join(kit.tmp, "Chosen Place");
+    vi.spyOn(atomic, "renameWithRetry").mockImplementation(async (from, to, check) => {
+      await renameFolder(from, to, check);
+      if (from.endsWith(".partial")) await markOffline(kit.lib);
+    });
+    const r = await exportProjectOpenFormats(kit.repo, p.id, dest);
+    expect.soft(r.notes).toEqual([PROJECT_SENTENCE]);
+    expect.soft(await actions(p)).toEqual(["export.project-started"]);
+    expect(await filesIn(dest)).toEqual([basename(r.path)]);
+    expect(r.path).not.toMatch(/\.partial$/u);
+    const inIt = await walk(r.path);
+    expect(inIt).toContain("sources.bib");
+    expect(inIt.some((n) => n.endsWith(".pdf"))).toBe(true);
+  });
+});
