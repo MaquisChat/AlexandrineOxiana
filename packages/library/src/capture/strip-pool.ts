@@ -12,6 +12,11 @@ export const PLACES = 2;
 export const WAITING = 8;
 /** A page that ran out of time is refused at once if sent again within this long (R107). */
 export const RETRY_MS = 10 * 60_000;
+/**
+ * The time one page has, from the moment it has a place (R107), unless the pool is given another. The one number for
+ * it: the captures' HTML_STRIP_TIMEOUT_MS is this (FR-985: 20 s, where it was 10 s).
+ */
+export const TIMEOUT_MS = 20_000;
 const ENTRY_BYTES = 4096;
 const CHUNK = 64 * 1024;
 // An input of up to 1 Mi units is copied, so that a small part of a large string never keeps the whole of it alive
@@ -189,7 +194,7 @@ export class StripPool {
   };
 
   #start(job: Job) {
-    const { heapMb = 512, timeoutMs = 10_000 } = this.#limits;
+    const { heapMb = 512, timeoutMs = TIMEOUT_MS } = this.#limits;
     const deadline = performance.now() + timeoutMs;
     let helper: Helper<BoundedStripFrame> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
