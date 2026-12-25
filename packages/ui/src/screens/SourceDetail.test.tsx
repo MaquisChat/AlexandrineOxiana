@@ -5,6 +5,7 @@ import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { server, serviceError, SOURCE_FILE, STYLES, testApi, TOKEN, url, useMockService } from "../test/service";
 import {
+  CROSSREF,
   FIELD_CREATORS_UNVERIFIED,
   FIELD_DOI_CONFIRMED,
   FIELD_ISSUED_CONFLICT,
@@ -1878,5 +1879,118 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(lineOf(region, "interview.vtt")!.textContent).toBe(words);
     expect(screen.getByRole("link", { name: "Open the transcript" }).getAttribute("href")).toBe(href);
     expect(notListed(region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe(ONE);
+  });
+});
+
+// FR-997: the record under the open form can change (a value confirmed in its box, a project check that finished). Save
+// sends what the person changed in the form, never the text that a field was filled with and nobody touched.
+describe("SourceDetail: \"Edit details\" while the record under it changes (FR-997)", () => {
+  const OTHER_TITLE = "Ethnography at Work: A Study";
+  const TITLE_CONFLICT = {
+    ...FIELD_TITLE_VERIFIED, status: "conflict" as const, checks: ["draft-vs-evidence"], reason: "The title recorded here does not match what an online lookup (crossref) says.", current: "Ethnography at Work", values: [{ value: OTHER_TITLE, from: CROSSREF }],
+  };
+
+  /** The panel over a record the handlers keep (`first`: fields of it that differ), its form open. `saved`: the body of each save. */
+  async function openForm(first: Record<string, unknown> = {}) {
+    let rec = withFields([FIELD_ISSUED_CONFLICT, FIELD_PUBLISHER_SINGLE, TITLE_CONFLICT], { source: { ...SOURCE_FILE.source, ...first } }) as ReturnType<typeof withFields> & { source: Record<string, unknown> };
+    const change = (source: Record<string, unknown>) => {
+      rec = { ...rec, source: { ...rec.source, ...source } };
+      return HttpResponse.json(rec);
+    };
+    const saved: Array<Record<string, unknown>> = [];
+    server.use(
+      http.get(url("/projects/:id/sources/:sid"), () => HttpResponse.json(rec)),
+      http.get(url("/styles"), () => HttpResponse.json(STYLES)),
+      http.patch(url("/projects/:id/sources/:sid"), async ({ request }) => {
+        const patch = (await request.json()) as Record<string, unknown>;
+        saved.push(patch);
+        return change(patch);
+      }),
+      http.patch(url("/projects/:id/sources/:sid/fields"), async ({ request }) => {
+        const { field, value } = (await request.json()) as { field: string; value: unknown };
+        rec = { ...rec, fields: rec.fields.map((f) => (f.field === field ? { ...f, status: "user-confirmed" as const, checks: ["user"] } : f)) };
+        return change({ [field.slice(1)]: value });
+      }),
+    );
+    const at = (refreshKey: number) => <SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} refreshKey={refreshKey} />;
+    const view = render(at(0));
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await within(region).findByRole("heading", { level: 2, name: "Ethnography at Work" });
+    const edit = () => void fireEvent.click(within(region).getByRole("button", { name: "Edit details" }));
+    edit();
+    const input = (name: "Title" | "Date" | "Publisher") => within(region).getByLabelText(name) as HTMLInputElement;
+    return {
+      region, saved, edit, input,
+      type: (name: "Title" | "Date" | "Publisher", value: string) => void fireEvent.change(input(name), { target: { value } }),
+      /** Presses Save and waits until the form is closed. */
+      async save() {
+        fireEvent.click(within(region).getByRole("button", { name: "Save" }));
+        await waitFor(() => expect(within(region).queryByRole("button", { name: "Save" })).toBeNull());
+      },
+      /** The record changes elsewhere, and the panel reads it again under the open form (a project check finished). */
+      async changedElsewhere(source: Record<string, unknown>, seen: string) {
+        change(source);
+        view.rerender(at(1));
+        expect(await within(region).findByText(seen)).toBeTruthy();
+      },
+    };
+  }
+
+  it("a title confirmed in its box while the form is open, then only the publisher changed: the save carries the publisher alone, and the confirmed title stays", async () => {
+    const { region, saved, edit, input, type, save } = await openForm();
+    fireEvent.click(within(region).getByRole("button", { name: "Title: Conflict" }));
+    fireEvent.click(screen.getByRole("radio", { name: /A Study/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm this value" }));
+    await within(region).findByRole("heading", { level: 2, name: OTHER_TITLE });
+    // The form keeps the text it was filled with.
+    expect(input("Title").value).toBe("Ethnography at Work");
+    type("Publisher", "Harbour Press");
+    await save();
+    expect(saved).toEqual([{ publisher: "Harbour Press" }]);
+    expect(within(region).getByRole("heading", { level: 2 }).textContent).toBe(OTHER_TITLE);
+    // Opened again, it is filled with the record as it is now.
+    edit();
+    expect([input("Title").value, input("Date").value, input("Publisher").value]).toEqual([OTHER_TITLE, "2019", "Harbour Press"]);
+  });
+
+  it("the record read again under the open form, then only the title changed: the newer date and publisher are not sent back, and the title's other versions are those on the screen", async () => {
+    const { region, saved, input, type, save, changedElsewhere } = await openForm();
+    const original = { lang: "en", kind: "original", value: "Ethnography at Work" };
+    const translation = { lang: "ar", kind: "translation", value: "إثنوغرافيا في العمل" };
+    await changedElsewhere({ issued: "2018", publisher: "Polity", title: { variants: [original, translation] } }, "Polity");
+    expect([input("Title").value, input("Date").value, input("Publisher").value]).toEqual(["Ethnography at Work", "2019", "University Press"]);
+    type("Title", "Ethnography at Work, revised");
+    await save();
+    expect(saved).toEqual([{ title: { variants: [{ ...original, value: "Ethnography at Work, revised" }, translation] } }]);
+    expect(within(region).getByText("2018")).toBeTruthy();
+    expect(within(region).getByText("Polity")).toBeTruthy();
+  });
+
+  it("a field the person did change wins over the newer record; one typed as the record already says it is not sent", async () => {
+    const { region, saved, type, save, changedElsewhere } = await openForm();
+    await changedElsewhere({ issued: "2018", publisher: "Polity" }, "Polity");
+    type("Date", "2020");
+    type("Publisher", "Polity");
+    await save();
+    expect(saved).toEqual([{ issued: "2020" }]);
+    expect(within(region).getByText("2020")).toBeTruthy();
+  });
+
+  it("a stored publisher with a space at its end, untouched in the form, is not sent back without it", async () => {
+    const { saved, input, type, save } = await openForm({ publisher: "University Press " });
+    expect(input("Publisher").value).toBe("University Press ");
+    type("Date", "2020");
+    await save();
+    expect(saved).toEqual([{ issued: "2020" }]);
+  });
+
+  it("nothing changed in the form but a space at an end, the record changed under it: Save closes the form and sends nothing", async () => {
+    const { region, saved, type, save, changedElsewhere } = await openForm();
+    await changedElsewhere({ issued: "2018", publisher: "Polity", title: { variants: [{ lang: "en", kind: "original", value: OTHER_TITLE }] } }, "Polity");
+    type("Publisher", "University Press ");
+    await save();
+    expect(saved).toEqual([]);
+    expect(within(region).getByRole("heading", { level: 2 }).textContent).toBe(OTHER_TITLE);
+    expect(within(region).getByText("2018")).toBeTruthy();
   });
 });

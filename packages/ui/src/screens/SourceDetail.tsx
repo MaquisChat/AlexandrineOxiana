@@ -321,6 +321,8 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
   }, [focusOnOpen, sourceId]);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState({ title: "", issued: "", publisher: "" });
+  /** FR-997: what the form was filled with when it was opened (the record on screen may change under the open form). */
+  const filled = useRef(draft);
   const [saving, setSaving] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const [recheckNote, setRecheckNote] = useState<string | undefined>();
@@ -635,7 +637,8 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
 
   // ---- editing ----
   const startEdit = () => {
-    setDraft({ title, issued: typeof src?.issued === "string" ? src.issued : "", publisher: typeof src?.publisher === "string" ? src.publisher : "" });
+    filled.current = { title, issued: typeof src?.issued === "string" ? src.issued : "", publisher: typeof src?.publisher === "string" ? src.publisher : "" };
+    setDraft(filled.current);
     setEditing(true);
   };
 
@@ -643,13 +646,22 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     e.preventDefault();
     if (!src || readOnly) return;
     const patch: SourcePatch = {};
-    const t = draft.title.trim();
-    if (t && t !== title) {
+    // FR-997: the text the person gave a field; undefined where that is still what the form was filled with (the record
+    // may hold a newer value by now, which stays), or what the record says already.
+    const given = (field: keyof typeof draft, recorded: unknown): string | undefined => {
+      const text = draft[field].trim();
+      const before = filled.current[field];
+      return draft[field] === before || text === before || text === recorded ? undefined : text;
+    };
+    const t = given("title", title);
+    if (t) {
       const first = variants[0] ?? { kind: "original", value: "" };
       patch.title = { variants: [{ ...first, value: t }, ...variants.slice(1)] };
     }
-    if (draft.issued.trim() !== (src.issued ?? "")) patch.issued = draft.issued.trim();
-    if (draft.publisher.trim() !== (src.publisher ?? "")) patch.publisher = draft.publisher.trim();
+    const issued = given("issued", src.issued ?? "");
+    if (issued !== undefined) patch.issued = issued;
+    const publisher = given("publisher", src.publisher ?? "");
+    if (publisher !== undefined) patch.publisher = publisher;
     if (!Object.keys(patch).length) return setEditing(false);
     const g = gen.current;
     setSaving(true);
