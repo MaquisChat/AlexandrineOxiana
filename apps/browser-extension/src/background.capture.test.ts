@@ -36,6 +36,8 @@ const h = vi.hoisted(() => {
     platformInfo: answersPlatformInfo,
     /** Every setBadgeText, in order. */
     badges: [] as Array<{ tabId: number; text: string }>,
+    /** The timers running in the worker at the moment the page was read in the tab. */
+    timersWhenPageRead: undefined as number | undefined,
     /** Set: the browser refuses every script in the tab with this message (a page that cannot be scripted). */
     refusesScripts: undefined as string | undefined,
   };
@@ -70,6 +72,7 @@ const h = vi.hoisted(() => {
         if (d.files) return [];
         // The one step a capture runs in the tab once the screenshot's drawing is replaced: what the page holds.
         if (d.args?.[0] === "collect") {
+          state.timersWhenPageRead = vi.getTimerCount();
           const value = { url: PAGE, extracted: { platform: "web", kind: "page", canonicalUrl: PAGE, mediaUrls: [] }, html: "<!DOCTYPE html><html><body><p>A synthetic page.</p></body></html>" };
           return [{ result: { ok: true, value } }];
         }
@@ -134,7 +137,7 @@ const ALREADY = { ok: false, message: "This tab is already being captured." };
 
 beforeEach(async () => {
   posts = [];
-  Object.assign(h.state, { onMessage: undefined, keepAlives: 0, platformInfo: h.answersPlatformInfo, badges: [], refusesScripts: undefined });
+  Object.assign(h.state, { onMessage: undefined, keepAlives: 0, platformInfo: h.answersPlatformInfo, badges: [], timersWhenPageRead: undefined, refusesScripts: undefined });
   vi.stubGlobal("fetch", packageAndApp);
   // A worker of its own for each test: nothing is left of the one before.
   vi.resetModules();
@@ -178,10 +181,11 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("the calls are under way before the POST is sent, so the first comes 20 seconds after it, inside the browser's 30", async () => {
+  it("the calls belong to the POST: not yet under way while the page is read, and under way before the POST is sent, so the first comes 20 seconds after it, inside the browser's 30", async () => {
     const reply = press(7);
     await settle();
     expect(posts).toHaveLength(1);
+    expect(h.state.timersWhenPageRead).toBe(0);
     expect(posts[0]!.timersWhenSent).toBe(1);
     posts[0]!.answer(200, CREATED);
     expect(await reply).toEqual(SAVED);
@@ -200,10 +204,11 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     expect(h.state.keepAlives).toBe(29);
 
     // The request was not cut: it has no time limit of the extension's own, the tab still counts as being captured,
-    // and the "…" stands.
+    // and the "…" stands. A second press starts no calls of its own.
     expect(posts).toHaveLength(1);
     expect(posts[0]!.init.signal).toBeUndefined();
     expect(await press(7)).toEqual(ALREADY);
+    expect(vi.getTimerCount()).toBe(0);
     expect(h.state.badges).toEqual([{ tabId: 7, text: "…" }]);
 
     posts[0]!.answer(200, CREATED);
