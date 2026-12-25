@@ -20,6 +20,7 @@ import {
   TOKEN_PREFIXES as CORE_TOKEN_PREFIXES,
   secretName as coreSecretName,
 } from "@ao/core";
+import { threadCpu } from "../../tests/thread-cpu.js";
 import { helperUsage } from "../citation/sandbox-input.js";
 import type { BoundedStripFrame } from "../helper-frames.mjs";
 import * as helpers from "../helper-process.js";
@@ -241,14 +242,13 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
       "<div></x>".repeat(100_000 * mb),
       `<script>${"<div>".repeat(200_000 * mb)}</script>`,
     ];
-    /** The processor time of one scan in microseconds (this process only: the library's tests run in forks), best of three. */
+    /** The processor time of one scan in ms, best of three: this thread's own, where the whole scan runs (FR-931). */
     const cpu = (s: string) => {
       let best = Number.POSITIVE_INFINITY;
       for (let i = 0; i < 3; i++) {
-        const t0 = process.cpuUsage();
+        const spent = threadCpu();
         prescan(s);
-        const d = process.cpuUsage(t0);
-        best = Math.min(best, d.user + d.system);
+        best = Math.min(best, spent());
       }
       return best;
     };
@@ -262,7 +262,7 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
       expect(performance.now() - t0, s.slice(0, 30)).toBeLessThan(5_000);
       // Without a clock: four times the input takes less than eight times the processor time (a quadratic scan: sixteen).
       // A floor of 20 ms for the smaller one, so that a scan too quick to measure cannot make the ratio meaningless.
-      expect(cpu(s) / Math.max(cpu(small[i]!), 20_000), `${s.slice(0, 30)}: 4 MB against 1 MB`).toBeLessThan(8);
+      expect(cpu(s) / Math.max(cpu(small[i]!), 20), `${s.slice(0, 30)}: 4 MB against 1 MB`).toBeLessThan(8);
     }
     expect(prescan(`<p a="${"x".repeat(4 * 1024 * 1024)}">`)).toMatch(/attribute/);
   }, 120_000);
