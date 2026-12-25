@@ -11,7 +11,8 @@
  * each of its change-log files, its review queue file and its job journal (or in the workspace change log), and with
  * `trim` cuts each file back to just after its last newline. The caller
  * decides whether trimming is allowed (writable library, no unresolved marker
- * for the project) and reports and audits the result.
+ * for the project), audits each cut directly after it (`tried`, FR-1137) and
+ * reports the result.
  */
 import { createHash } from "node:crypto";
 import * as fsp from "node:fs/promises";
@@ -38,8 +39,17 @@ const CHANGE_LOG = /^\d{4}-\d{2}\.jsonl$/;
  * `folder` is library-relative: a project folder (`Projects/<name>`), or ""
  * for the library root (the workspace change log and the library's audit log). Files reached through a
  * symbolic link are never read or changed.
+ *
+ * With `trim`, `tried` is called after each attempt to cut a line, before the next file is looked at: the entry of a cut
+ * is written there, so that a crash cannot leave several cuts without theirs (FR-1137). When it returns a reason, the
+ * lines after this one stay where they are, for that reason (`error`). The audit log comes first.
  */
-export async function scanIncompleteLines(root: string, folder: string, trim: boolean): Promise<IncompleteLine[]> {
+export async function scanIncompleteLines(
+  root: string,
+  folder: string,
+  trim: boolean,
+  tried?: (line: IncompleteLine) => Promise<string | undefined>,
+): Promise<IncompleteLine[]> {
   const base = folder ? join(root, ...folder.split("/")) : root;
   const rel = (...parts: string[]) => [...(folder ? [folder] : []), ...parts].join("/");
   const files: Array<{ abs: string; file: string }> = [];
@@ -56,6 +66,7 @@ export async function scanIncompleteLines(root: string, folder: string, trim: bo
   }
 
   const out: IncompleteLine[] = [];
+  let stay: string | undefined;
   for (const { abs, file } of files) {
     try {
       await assertContained(base, abs);
@@ -75,13 +86,16 @@ export async function scanIncompleteLines(root: string, folder: string, trim: bo
       sha256: createHash("sha256").update(found.tail).digest("hex"),
       trimmed: false,
     };
-    if (trim) {
+    if (stay !== undefined) {
+      line.error = stay;
+    } else if (trim) {
       try {
         await truncateDurable(abs, found.keep);
         line.trimmed = true;
       } catch (err) {
         line.error = err instanceof Error ? err.message : String(err);
       }
+      stay = await tried?.(line);
     }
     out.push(line);
   }

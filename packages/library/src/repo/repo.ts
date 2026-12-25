@@ -847,31 +847,61 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   // Incomplete last lines (R28). Recovery ran first, so what a transaction appended is already
   // truncated; what is left was cut off outside a transaction and is not a committed record.
   // The workspace change log has no transactions and no audit chain: it is trimmed and reported.
-  const rootLines = await scanIncompleteLines(core.root, "", tidy);
-  reportIncompleteLines(core, "*", rootLines, tidy);
   // The library's own audit log (Task 50, R154 a): compared with its anchor like a project's log.
-  await checkLibraryAudit(
-    core,
-    anchors[libraryAnchorKey(core)],
-    writable,
-    rootLines.filter((l) => l.trimmed && l.file.startsWith(`${LIBRARY_AUDIT_DIR}/`)),
-    compareAnchors,
-    tidy,
-  );
-  const incomplete = new Map<string, IncompleteLine[]>();
-  const loaded = await loadProjects(core, async (p) => {
-    const lines = await scanIncompleteLines(core.root, p.rel, tidy && !unattributed && !isPending(p));
-    incomplete.set(p.id, lines);
-  });
+  await checkLibraryAudit(core, anchors[libraryAnchorKey(core)], writable, (lines) => reportIncompleteLines(core, "*", lines, tidy), compareAnchors, tidy);
+  // Every log is read as if its cut-off line were not there (AuditStore.read); nothing is cut before all projects are read.
+  const loaded = await loadProjects(core);
 
   for (const { st, events, verify } of loaded) {
     core.projects.set(st.project.id, st);
-    const lines = incomplete.get(st.project.id) ?? [];
-    reportIncompleteLines(core, st.project.id, lines, tidy);
     // An unresolved marker blocks writes. Its integrity findings are kept in memory only: appending
     // an event or moving the anchor could change what recovery decides on a later open. A line that
     // is still incomplete blocks them too: nothing can be appended after it.
     const pending = isPending({ id: st.project.id, rel: st.rel });
+    const anchor = anchors[core.anchorKey(st.project.id)];
+    const problem = await unlessAsMoved(library, `${st.rel}/audit`, checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined));
+    const at = core.clock().toISOString();
+    let appended = false;
+    let problemToRecord = problem;
+    const recordProblem = async () => {
+      if (!problemToRecord) return;
+      await core.auditNow(st, {
+        ...core.auditBase(st, at),
+        // A missing anchor is recorded as such before the project is anchored again (never silently, R82).
+        action: problemToRecord.kind === "anchor-missing" ? "audit.anchor-missing" : "audit.anchor-mismatch",
+        entity: { type: "project", id: st.project.id },
+        details: { kind: problemToRecord.kind, detail: problemToRecord.detail, ...(anchor ? { recorded: { seq: anchor.seq, hash: anchor.hash } } : {}) },
+      });
+      problemToRecord = null;
+      appended = true;
+    };
+    // FR-1137: line by line: cut, then its entry, then the next line, the audit log's own line first (no entry can stand
+    // after it). The opening may die anywhere here: a line not reached is still there, and the next opening cuts and
+    // records it; only a cut whose entry was not yet written is lost. What the comparison found goes into the log before
+    // the first of these entries: after them, the record of the head would hide it.
+    let failed: { err: unknown } | undefined;
+    const lines = await scanIncompleteLines(core.root, st.rel, tidy && !unattributed && !pending, async (l) => {
+      // Only a chain that verifies gets the trim recorded in it; otherwise the warning stands alone.
+      if (!verify.ok) return undefined;
+      // No entry can be written: the lines after this one stay, and the next opening tries again.
+      if (!l.trimmed) return l.file.startsWith(`${st.rel}/audit/`) ? l.error : undefined;
+      try {
+        await recordProblem();
+        await core.auditNow(st, {
+          ...core.auditBase(st, at),
+          action: "audit.trimmed-incomplete-line",
+          entity: { type: "project", id: st.project.id },
+          details: { file: l.file, bytes: l.bytes, sha256: l.sha256 },
+        });
+        appended = true;
+        return undefined;
+      } catch (err) {
+        if (err instanceof SimulatedCrash) throw err; // test seam: the process died here
+        failed = { err };
+        return err instanceof Error ? err.message : String(err);
+      }
+    });
+    reportIncompleteLines(core, st.project.id, lines, tidy);
     // An opening for a move leaves cut-off lines alone (FR-1113): one in the audit log refuses the move's own entry by itself
     // (TornFileError, before anything is written), in words that are true then; the entry waits as a note.
     const blocked = pending || (tidy && lines.some((l) => !l.trimmed));
@@ -880,9 +910,6 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     // again, and a refused write says so (its warning says the line is tidied up when the library is next opened).
     if (blocked && !pending && !unattributed && lines.some((l) => !l.trimmed && l.error !== undefined)) st.reopenToResume = true;
     if (unfinished.has(st.project.id)) st.unfinished = new Set(unfinished.get(st.project.id));
-    const anchor = anchors[core.anchorKey(st.project.id)];
-    const problem = await unlessAsMoved(library, `${st.rel}/audit`, checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined));
-    const at = core.clock().toISOString();
     if (problem) core.integrityWarnings.push({ projectId: st.project.id, ...problem });
     if (!verify.ok) st.auditUnverified = true;
     // Marks this device kept for this library (R154 e): a project that cannot be settled now takes them into its folder.
@@ -891,34 +918,13 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
         if (err instanceof SimulatedCrash) throw err;
       });
     }
-    if (!writable || blocked) continue;
+    if (!writable || (blocked && !failed)) continue;
     // Such a log takes no entry about its head either: that too is recorded at the first ordinary opening (FR-1113).
     const auditCutOff = lines.some((l) => !l.trimmed && l.file.startsWith(`${st.rel}/audit/`));
     // A failed append here must never keep the whole library from opening: it blocks this project only.
     try {
-      let appended = false;
-      if (problem && !auditCutOff) {
-        await core.auditNow(st, {
-          ...core.auditBase(st, at),
-          // A missing anchor is recorded as such before the project is anchored again (never silently, R82).
-          action: problem.kind === "anchor-missing" ? "audit.anchor-missing" : "audit.anchor-mismatch",
-          entity: { type: "project", id: st.project.id },
-          details: { kind: problem.kind, detail: problem.detail, ...(anchor ? { recorded: { seq: anchor.seq, hash: anchor.hash } } : {}) },
-        });
-        appended = true;
-      }
-      // Only a chain that verifies gets the trim recorded in it; otherwise the warning stands alone.
-      if (tidy && verify.ok) {
-        for (const l of lines) {
-          await core.auditNow(st, {
-            ...core.auditBase(st, at),
-            action: "audit.trimmed-incomplete-line",
-            entity: { type: "project", id: st.project.id },
-            details: { file: l.file, bytes: l.bytes, sha256: l.sha256 },
-          });
-          appended = true;
-        }
-      }
+      if (failed) throw (failed as { err: unknown }).err;
+      if (!auditCutOff) await recordProblem();
       // A new recovery code committed but not yet put in place when the app stopped (R141 b).
       if (tidy && core.encrypted(st)) {
         const headBefore = st.audit.head?.seq;

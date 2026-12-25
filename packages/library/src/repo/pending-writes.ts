@@ -317,7 +317,7 @@ async function appendResolve(
 ): Promise<ReturnType<typeof checkAnchor> | undefined> {
   // R798 4: a record damaged (or that cannot be opened) since the opening refuses, as it did before FR-803: nothing is
   // appended into such a folder.
-  const fresh = await loadProjectFolder(core, st.rel.slice("Projects/".length), undefined, (_rel, rec) => {
+  const fresh = await loadProjectFolder(core, st.rel.slice("Projects/".length), (_rel, rec) => {
     throw new Error(
       rec.kind === "damaged"
         ? `the project's record file (project.json) is damaged (${rec.damage}); the choice is recorded, and nothing was written in its audit log`

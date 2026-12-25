@@ -737,11 +737,7 @@ export class RepoCore {
 }
 
 /** Reads every project folder under `Projects/` (skipping staging folders that start with "."). */
-export async function loadProjects(
-  core: RepoCore,
-  /** Runs for each project before its audit log is read (openRepo trims incomplete lines here). */
-  beforeAudit?: (project: { id: string; rel: string }) => Promise<void>,
-): Promise<Array<{ st: ProjectState; events: Array<AuditEvent | null>; verify: Awaited<ReturnType<typeof AuditStore.load>>["verify"] }>> {
+export async function loadProjects(core: RepoCore): Promise<Array<{ st: ProjectState; events: Array<AuditEvent | null>; verify: Awaited<ReturnType<typeof AuditStore.load>>["verify"] }>> {
   const projectsDir = join(core.root, "Projects");
   let names: string[] = [];
   try {
@@ -754,7 +750,7 @@ export async function loadProjects(
     if (name.startsWith(".")) continue;
     // A project moved to another library (split move): its old folder is not part of this one.
     if (await projectMovedAway(core.root, name)) continue;
-    const loaded = await loadProjectFolder(core, name, beforeAudit, (rel, rec) => {
+    const loaded = await loadProjectFolder(core, name, (rel, rec) => {
       // FR-803 (R796): the library opens without it; it is said, by its folder (the researcher's own name, never in the
       // detail), and nothing in its folder is read further or ever written, moved or removed. R798 3: so is a record
       // that cannot be opened, by a warning of its own kind.
@@ -787,7 +783,6 @@ export async function loadProjects(
 export async function loadProjectFolder(
   core: RepoCore,
   name: string,
-  beforeAudit?: (project: { id: string; rel: string }) => Promise<void>,
   onDamaged?: (rel: string, rec: LeftOutRecord) => void,
 ): Promise<{ st: ProjectState; events: Array<AuditEvent | null>; verify: Awaited<ReturnType<typeof AuditStore.load>>["verify"] } | null> {
   const projectsDir = join(core.root, "Projects");
@@ -800,7 +795,6 @@ export async function loadProjectFolder(
     return null;
   }
   const data = rec.data;
-  await beforeAudit?.({ id: data.project.id, rel });
   const { store, events, verify } = await AuditStore.load(join(projectsDir, name, "audit"), core.auditSegmentSize);
   const st: ProjectState = {
     project: { ...data.project, folder: rel },
