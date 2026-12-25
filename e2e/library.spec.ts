@@ -223,7 +223,8 @@ test("scenario 1: a library and an IRB + GDPR project with encryption; the recov
     await page.getByRole("button", { name: "Lock project" }).click();
     await expect(unlockScreen()).toBeVisible();
     await expect(page.getByRole("searchbox", { name: "Search sources" })).toHaveCount(0);
-    expect((await app.api<ProjectList>("GET", "/projects")).body.projects[0]).toMatchObject({ encrypted: true, unlocked: false });
+    // The screen counts the project locked at the press; the request to the service may still be under way then.
+    await expect.poll(async () => (await app.api<ProjectList>("GET", "/projects")).body.projects[0]).toMatchObject({ encrypted: true, unlocked: false });
   };
   const unlockWith = async (secret: string) => {
     await unlockScreen().getByLabel("Passphrase or recovery code").fill(secret);
