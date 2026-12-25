@@ -867,6 +867,16 @@ test("a reading still without an answer when the driver's limit for it is over i
     waits(600)(stage);
     stage.passes(1000);
   }), "capture-end n=1 end=crashed path=unexpected step=page");
+  // An answer that comes while the capture is put away changes nothing.
+  assert.equal(await play(stage => {
+    waits(1500)(stage);
+    stage.answers();
+  }), "capture-end n=1 end=crashed path=memory-overdue step=page");
+  assert.equal(await play(stage => {
+    waits(600)(stage);
+    stage.passes(1000);
+    stage.answers();
+  }), "capture-end n=1 end=crashed path=unexpected step=page");
   // What was seen comes first.
   assert.equal(await play(stage => {
     stage.passes(1500);
