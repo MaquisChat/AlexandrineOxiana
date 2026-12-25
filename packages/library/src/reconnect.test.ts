@@ -1071,7 +1071,7 @@ describe("Task 50: reconnect and relink are never silent when an audit entry can
     expect(await attentionOf(lib.root, folder)).toEqual([]);
   });
 
-  it("reconnect: what was recorded late is told also when the reconnect is then overtaken", async () => {
+  it("reconnect: what was recorded late is told at once, also when the reconnect is overtaken during its file check", async () => {
     const { lib, pid, folder } = await fixture();
     await lib.close();
     seams.failAuditAppendFor = pid;
@@ -1085,8 +1085,8 @@ describe("Task 50: reconnect and relink are never silent when an audit entry can
       signal: ac.signal,
       onRecordedLate: (late) => {
         got = late;
-        ac.abort(new Error("superseded"));
       },
+      integrity: { onProgress: () => ac.abort(new Error("superseded")) },
     });
     // Should it not be overtaken, its library is closed with the test's.
     overtaken.then((r) => open.push(r.library), () => {});
