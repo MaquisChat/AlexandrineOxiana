@@ -96,7 +96,7 @@ import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegi
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, noteOpening, pendingReason, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
+import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, noteOpening, pendingReason, runOpening, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
@@ -601,8 +601,9 @@ export class Repo {
  * folders and orphan backup copies (with their temporary files and a marker's). Runs after recoverTransactions; while any
  * marker remains (invalid, skipped or incomplete) trash is kept, since that
  * marker may still need it, and backups of existing markers are never removed.
+ * FR-1131: `mayWrite` is asked before each removal.
  */
-async function sweep(core: RepoCore): Promise<void> {
+async function sweep(core: RepoCore, mayWrite: () => boolean): Promise<void> {
   const markersLeft = (await pendingMarkers(core.root)) > 0;
   const clear = async (dir: string, match: (n: string) => boolean | Promise<boolean>, remove = (p: string) => fsp.rm(p, { recursive: true, force: true }).catch(() => {})) => {
     let names: string[] = [];
@@ -611,7 +612,7 @@ async function sweep(core: RepoCore): Promise<void> {
     } catch {
       return;
     }
-    for (const n of names) if (await match(n)) await remove(join(dir, n));
+    for (const n of names) if (mayWrite() && (await match(n)) && mayWrite()) await remove(join(dir, n));
   };
   await clear(join(core.root, "Projects"), (n) => n.startsWith(".creating-"));
   // Work folders of captures and worker jobs interrupted by a crash (decrypted inputs, raw tool
@@ -624,7 +625,7 @@ async function sweep(core: RepoCore): Promise<void> {
   // FR-784 (R736 1): the temporary files a kill left beside the root's fixed files, written outside any change (no walk:
   // these names in this folder). Not `.lock`: its writer may be live now (this process's heartbeat, another process
   // taking the lock). A leftover that cannot be removed stays, as the entries above, and is tried at the next open.
-  for (const name of ROOT_FILES_SWEPT) await removeTempFilesOf(join(core.root, name), { beforeLook: failLookIn(core.root) }).catch(() => {});
+  for (const name of ROOT_FILES_SWEPT) if (mayWrite()) await removeTempFilesOf(join(core.root, name), { beforeLook: failLookIn(core.root) }).catch(() => {});
 }
 
 /** The library root's files whose temporary leftovers the writable open removes (R736 1). */
@@ -693,6 +694,9 @@ async function readAnchors(core: RepoCore, writable: boolean) {
  *
  * One repository at a time makes changes through a handle (FR-967): opening another, unless it is for checking
  * only (`noHeal`), takes the earlier one's place. The earlier one begins no further change, as after a close.
+ *
+ * FR-1131: closing the handle meanwhile waits for the opening; on a closed handle it is refused. An opening whose
+ * handle turns read-only (its lock was lost, and the heartbeat saw it) stops writing and ends as a read-only one.
  */
 export function openRepo(library: Library, keyRing: KeyRing, opts: RepoOptions = {}): Promise<Repo> {
   const { index, tz, clock, actor, device, noHeal } = opts;
@@ -746,12 +750,11 @@ export async function openRepoInternal(
   // and the change in its turn has finished.
   const { earlier, opened } = takeOverWriting(core);
   try {
-    if (earlier) {
-      await earlier;
-      // Closed during the wait: the lock is given back, and another computer may hold the library. Nothing is read or written.
-      if (isClosed(library)) throw new LibraryClosedError();
-    }
-    return await openInto(core, opts);
+    if (earlier) await earlier;
+    // Closed before, or during the wait: the lock is given back, and another computer may hold the library. Nothing is
+    // read or written (FR-967; FR-1131: nor by the first opening on the handle).
+    if (isClosed(library)) throw new LibraryClosedError();
+    return await runOpening(core, () => openInto(core, opts));
   } finally {
     opened();
   }
@@ -760,15 +763,22 @@ export async function openRepoInternal(
 /** The opening itself, on a repository just made: recovery, the checks of the logs, the projects, the hooks. */
 async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & MoveOpening): Promise<Repo> {
   const library = core.library;
-  const writable = library.mode === "read-write" && !opts.noHeal;
+  // FR-1131: false once the handle was seen read-only (its lock is lost, and another computer may have the library): from
+  // then on this opening only reads, as a read-only one does. Asked before each step that writes, never kept for a later
+  // one. One step is one interrupted change, one leftover, the library's own log, or one whole project: stopping inside a
+  // project would leave a cut line without its entry (FR-1137). It sees the handle, not the lock file: a loss that no
+  // heartbeat has seen yet does not stop it. A close needs no asking: it waits for this opening (`RepoCore.opening`).
+  const began = library.mode === "read-write" && !opts.noHeal;
+  let still = began;
+  const mayWrite = () => (still &&= library.mode === "read-write");
   // FR-977, FR-1113: the opening a move makes of its own new place delivers and tidies nothing (see openRepoForMove).
-  const tidy = writable && !opts.leaveAsCopied;
+  const tidy = () => mayWrite() && !opts.leaveAsCopied;
   // FR-068 (R607 c): the stale copy of a move that stopped before its old copy was marked (read-only; the library still
   // at its old place) is not compared with this computer's record of the audit logs' heads: its logs are only older than
   // the living library's. Their chains are still checked.
   // R612 m-B: also for any copy of this computer's move whose own mark is neither recorded nor seen (anchorsNotCompared).
   const compareAnchors = library.staleMoveOf === undefined && library.anchorsNotCompared !== true;
-  const anchors = compareAnchors ? await readAnchors(core, writable) : {};
+  const anchors = compareAnchors ? await readAnchors(core, mayWrite()) : {};
   // Projects with a marker that is still unresolved: no writes, no audit appends and no trimming
   // until it is resolved. An invalid marker may name one project and point into another's folder,
   // so both its projectId and its projectFolder count.
@@ -787,11 +797,12 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     const folder = i.projectFolder === undefined ? null : folderKey(i.projectFolder);
     return i.status !== "invalid" && folder !== null && damaged.has(folder);
   };
-  if (writable) {
+  let warningsShown = false;
+  if (mayWrite()) {
     // Choices the researcher recorded but a crash or failed audit append left unfinished are
     // completed and audited first (R131 c); recovery never acts on a recorded choice itself.
-    await completeRecordedResolves(core, (pid) => anchors[core.anchorKey(pid)], leave);
-    const recovered = await recoverTransactions(core.root, (pid) => anchors[core.anchorKey(pid)], leave);
+    await completeRecordedResolves(core, (pid) => anchors[core.anchorKey(pid)], leave, mayWrite);
+    const recovered = await recoverTransactions(core.root, (pid) => anchors[core.anchorKey(pid)], leave, mayWrite);
     for (const r of recovered) {
       // A committed change whose destroyed files still wait to be overwritten does not block writes.
       if (r.outcome !== "committed" && r.outcome !== "rolled-back" && r.outcome !== "committed-destroy-pending") {
@@ -821,10 +832,15 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
         });
       }
     }
-    if (tidy) await sweep(core);
-    // FR-729: what recovery did is said until dismissed, at this opening and every later one.
-    await keepRecoveryWarnings(core, tidy || recovered.length > 0, core.integrityWarnings.slice());
-  } else {
+    if (tidy()) await sweep(core, mayWrite);
+    // FR-729: what recovery did is said until dismissed, at this opening and every later one (FR-1131: at this one only
+    // when the lock was lost meanwhile, for then nothing is written).
+    if (mayWrite()) {
+      await keepRecoveryWarnings(core, tidy() || recovered.length > 0, core.integrityWarnings.slice());
+      warningsShown = true;
+    }
+  }
+  if (!mayWrite()) {
     const inspected = await inspectMarkers(core.root, (pid) => anchors[core.anchorKey(pid)]).catch(() => [] as MarkerInspection[]);
     // R798 5: a change in a folder left out (its project's record damaged) will not be finished or rolled back.
     const markers = (await pendingMarkers(core.root)) - inspected.filter(leave).length;
@@ -840,7 +856,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
       });
     }
     // FR-729: the warnings kept from earlier openings are shown; nothing is written here.
-    await keepRecoveryWarnings(core, false, []);
+    if (!warningsShown) await keepRecoveryWarnings(core, false, []);
   }
   const isPending = (p: { id: string; rel: string }) => pendingIds.has(p.id) || pendingFolders.has(folderKey(p.rel) ?? "");
 
@@ -848,11 +864,15 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   // truncated; what is left was cut off outside a transaction and is not a committed record.
   // The workspace change log has no transactions and no audit chain: it is trimmed and reported.
   // The library's own audit log (Task 50, R154 a): compared with its anchor like a project's log.
-  await checkLibraryAudit(core, anchors[libraryAnchorKey(core)], writable, (lines) => reportIncompleteLines(core, "*", lines, tidy), compareAnchors, tidy);
+  const tidyRoot = tidy();
+  await checkLibraryAudit(core, anchors[libraryAnchorKey(core)], mayWrite(), (lines) => reportIncompleteLines(core, "*", lines, tidyRoot), compareAnchors, tidyRoot);
   // Every log is read as if its cut-off line were not there (AuditStore.read); nothing is cut before all projects are read.
   const loaded = await loadProjects(core);
 
   for (const { st, events, verify } of loaded) {
+    // Asked once for each project (see `mayWrite`).
+    const writable = mayWrite();
+    const tidyHere = tidy();
     core.projects.set(st.project.id, st);
     // An unresolved marker blocks writes. Its integrity findings are kept in memory only: appending
     // an event or moving the anchor could change what recovery decides on a later open. A line that
@@ -880,7 +900,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     // records it; only a cut whose entry was not yet written is lost. What the comparison found goes into the log before
     // the first of these entries: after them, the record of the head would hide it.
     let failed: { err: unknown } | undefined;
-    const lines = await scanIncompleteLines(core.root, st.rel, tidy && !unattributed && !pending, async (l) => {
+    const lines = await scanIncompleteLines(core.root, st.rel, tidyHere && !unattributed && !pending, async (l) => {
       // Only a chain that verifies gets the trim recorded in it; otherwise the warning stands alone.
       if (!verify.ok) return undefined;
       // No entry can be written: the lines after this one stay, and the next opening tries again.
@@ -901,10 +921,10 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
         return err instanceof Error ? err.message : String(err);
       }
     });
-    reportIncompleteLines(core, st.project.id, lines, tidy);
+    reportIncompleteLines(core, st.project.id, lines, tidyHere);
     // An opening for a move leaves cut-off lines alone (FR-1113): one in the audit log refuses the move's own entry by itself
     // (TornFileError, before anything is written), in words that are true then; the entry waits as a note.
-    const blocked = pending || (tidy && lines.some((l) => !l.trimmed));
+    const blocked = pending || (tidyHere && lines.some((l) => !l.trimmed));
     if (blocked) st.recoveryPending = true;
     // R532 M5 (a): held only by a line whose trim failed here (no interrupted change holds it): the next opening tries
     // again, and a refused write says so (its warning says the line is tidied up when the library is next opened).
@@ -913,7 +933,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     if (problem) core.integrityWarnings.push({ projectId: st.project.id, ...problem });
     if (!verify.ok) st.auditUnverified = true;
     // Marks this device kept for this library (R154 e): a project that cannot be settled now takes them into its folder.
-    if (tidy && (blocked || !verify.ok)) {
+    if (tidyHere && (blocked || !verify.ok)) {
       await moveOutboxIntoProject(core, st).catch((err: unknown) => {
         if (err instanceof SimulatedCrash) throw err;
       });
@@ -926,13 +946,13 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
       if (failed) throw (failed as { err: unknown }).err;
       if (!auditCutOff) await recordProblem();
       // A new recovery code committed but not yet put in place when the app stopped (R141 b).
-      if (tidy && core.encrypted(st)) {
+      if (tidyHere && core.encrypted(st)) {
         const headBefore = st.audit.head?.seq;
         await completeRecoveryActivation(core, st, events, verify.ok, at);
         if (st.audit.head?.seq !== headBefore) appended = true;
       }
       // Audit events an action could not write, and permissions a restore could not set (Task 50).
-      if (tidy && verify.ok) {
+      if (tidyHere && verify.ok) {
         const settled = await settleAttention(core, st, events, at);
         if (settled > 0) {
           appended = true;
@@ -958,7 +978,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     }
   }
   // This device's outbox entries for projects the library no longer has (N9).
-  if (tidy) {
+  if (tidy()) {
     await settleOrphanOutbox(core).catch((err: unknown) => {
       if (err instanceof SimulatedCrash) throw err;
     });
@@ -967,13 +987,12 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   // FR-803 (R798 1): the index rebuild and "Check library" on this library leave out what this opening left out.
   noteOpening(core);
   // Package-internal reconcilers (e.g. consent forms whose link to the consent was interrupted, R117 I5).
-  if (tidy) {
-    for (const h of libraryOpenHooks) await h(repo).catch(() => {});
-    for (const st of core.projects.values()) {
-      if (st.recoveryPending || (core.encrypted(st) && !isUnlocked(core, st.project.id))) continue;
-      for (const h of openHooks) await h(repo, st.project.id).catch(() => {});
-    }
+  for (const h of libraryOpenHooks) if (tidy()) await h(repo).catch(() => {});
+  for (const st of core.projects.values()) {
+    if (st.recoveryPending || (core.encrypted(st) && !isUnlocked(core, st.project.id))) continue;
+    for (const h of openHooks) if (tidy()) await h(repo, st.project.id).catch(() => {});
   }
+  core.openedInPart = began && !mayWrite();
   return repo;
 }
 

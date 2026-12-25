@@ -75,9 +75,10 @@ export interface Library {
   /** This device's id, from Deps; recorded in audit events and change log entries. */
   deviceId: string;
   /**
-   * Refuses every further write, waits for the change in its store turn (and a backup in flight), then releases the
-   * lock (R247 c, d; R546 1). `beforeRelease` runs after that wait and before the release (R551 M7: the index, which
-   * the change still updated, is closed there — its file is in the library). A second call returns the first's promise.
+   * Refuses every further write, waits for the change in its store turn (and a backup in flight) and for a repository
+   * that is being opened on the handle (FR-1131), then releases the lock (R247 c, d; R546 1). `beforeRelease` runs after
+   * that wait and before the release (R551 M7: the index, which the change still updated, is closed there — its file is in
+   * the library). A second call returns the first's promise.
    */
   close(opts?: { beforeRelease?: () => void | Promise<void> }): Promise<void>;
 }
@@ -507,7 +508,8 @@ interface HandleControl {
   closed: boolean;
   /**
    * FR-749 (R546 1): what `close()` waits for before the lock is released — the change already in its store turn of
-   * each repository opened on this handle (registered with `onClose`), without a time limit (R247 d).
+   * each repository opened on this handle (registered with `onClose`), and its opening while that still runs
+   * (FR-1131), without a time limit (R247 d).
    */
   drains: Array<CloseDrain>;
   /** FR-749 (R551 M1): the first `close()`'s promise; every later call returns it (never before the lock is released). */
@@ -617,8 +619,9 @@ export async function markOnline(lib: Library, opts: { acceptNotWritable?: boole
 
 /**
  * What a repository opened on a handle gives its `close()` (FR-749, R546 1; R551 M2): `drain` is awaited before the lock
- * is released (its write queue: the change in its store turn finishes); `holdsTurn` is true while the caller runs inside
- * one of its changes (that change cannot close its own library: it would wait for itself).
+ * is released (its opening, while that runs, and its write queue: the change in its store turn finishes); `holdsTurn` is
+ * true while the caller runs inside its opening or one of its changes (which cannot close their own library: they would
+ * wait for themselves).
  */
 export interface CloseDrain {
   drain: () => Promise<void>;

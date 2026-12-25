@@ -566,8 +566,11 @@ export async function completeRecordedResolves(
   anchorOf: (projectId: string) => Head | undefined,
   /** FR-803 (R796): a marker left as it is (a project whose record is damaged). */
   leave?: (i: MarkerInspection) => boolean,
+  /** FR-1131: asked before each marker; false stops here, and the choices not reached stay recorded. */
+  goOn: () => boolean = () => true,
 ): Promise<void> {
   for (const i of await inspectMarkers(core.root, anchorOf)) {
+    if (!goOn()) return;
     if (leave?.(i)) continue;
     const rec = i.marker?.resolve;
     if (!rec || !allowed(i).includes(rec.choice)) continue;
