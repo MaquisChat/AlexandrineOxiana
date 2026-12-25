@@ -438,10 +438,11 @@ const draftOf = (w: Work, title = w.title): SourceDraft => ({
 /**
  * FR-968: a cache write of `client` is begun and held, and a second lookup is in the air. Only the step that waits for
  * the client's writes (`cacheWritesSettled`) has the second answered and, a moment later, lets the first go. Counts the
- * writes begun and ended.
+ * writes begun, and those ended while the library's folder was still there.
  */
 async function holdCacheWrite(client: HttpClient): Promise<{ begun: number; ended: number }> {
   const writes = { begun: 0, ended: 0 };
+  const root = lib.root;
   let letGo!: () => void;
   const held = new Promise<void>((r) => (letGo = r));
   const inner = client as unknown as { writeCacheFile(name: string, entry: unknown): Promise<void> };
@@ -450,7 +451,7 @@ async function holdCacheWrite(client: HttpClient): Promise<{ begun: number; ende
     writes.begun++;
     await held;
     await write(name, entry);
-    writes.ended++;
+    if (await readdir(root).then(() => true, () => false)) writes.ended++;
   };
   const answer = gated.hold("in the air");
   const settled = client.cacheWritesSettled.bind(client);
@@ -1588,6 +1589,10 @@ describe("FR-765: nothing is asked for a stopped run's lookups", () => {
   const sentTo = (service: "crossref" | "openalex", text: string) => gated.sent.filter((x) => x.service === service && x.text === text).length;
 
   it("FR-968: the clean-up waits for the cache writes of such a client too", () => cleanUpWaitsFor(retryingClient().client));
+  it("FR-968: and for those of a client that another was made after", () => {
+    retryingClient();
+    return cleanUpWaitsFor(http);
+  });
 
   for (const how of ["stop", "stopAll"] as const) {
     it(`a lookup in the air when the run is stopped (${how === "stop" ? "the project locked" : "a move or a close"}): no request after the stop, no retry`, async () => {

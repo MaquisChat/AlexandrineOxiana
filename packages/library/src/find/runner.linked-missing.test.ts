@@ -8,14 +8,14 @@
  * Kept in a file of its own, apart from runner.test.ts; every wait here is for the entry's true resting state (its
  * line written, its event sent, its download folder gone).
  */
-import { copyFileSync } from "node:fs";
+import { copyFileSync, existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mkdtemp } from "node:fs/promises";
 import { newId, type Project, type SourceDraft } from "@ao/core";
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { FIND_REASON_TEXT } from "@ao/shared";
 import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import type { Deps } from "../deps.js";
@@ -163,6 +163,36 @@ const draft = (): SourceDraft => ({
 /** A file outside the library (a drive of the researcher's), as a link points to it. */
 const outsideOf = (name: string) => join(tmp, "Drive", "Papers", `${name}.pdf`);
 const outside = () => outsideOf("zorblatt");
+
+it("FR-968: the clean-up after a test waits for a cache write that has begun, and lets no other begin, before the folder goes", async () => {
+  const writes = { begun: 0, ended: 0 };
+  const root = lib.root;
+  const client = http;
+  let letGo!: () => void;
+  const held = new Promise<void>((res) => (letGo = res));
+  const inner = client as unknown as { writeCacheFile(name: string, entry: unknown): Promise<void> };
+  const write = inner.writeCacheFile.bind(client);
+  inner.writeCacheFile = async (name, entry) => {
+    writes.begun++;
+    await held;
+    await write(name, entry);
+    if (existsSync(root)) writes.ended++;
+  };
+  const ask = (key: string) => client.getJson(`https://api.openalex.org/works/doi:${key}`, { cacheKey: key, sensitive: false }).catch(() => undefined);
+  // Only the step that waits for the writes has a second lookup answered and then lets the held write go.
+  const settled = client.cacheWritesSettled.bind(client);
+  client.cacheWritesSettled = () => {
+    void ask("10.5555/second");
+    setTimeout(letGo, 50);
+    return settled();
+  };
+  onTestFinished(() => {
+    expect(writes, "the cache writes when the clean-up was over").toEqual({ begun: 1, ended: 1 });
+    expect(existsSync(root)).toBe(false);
+  });
+  void ask("10.5555/first");
+  await expect.poll(() => writes.begun).toBe(1);
+});
 
 type World = { p: Project; sid: string; eid: string };
 
