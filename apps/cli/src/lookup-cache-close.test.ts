@@ -402,13 +402,26 @@ describe("ao zotero sync", () => {
     return { quiet, command: ao("zotero", "sync") };
   };
   /**
+   * FR-978: Ctrl+C cuts the held request at once: before the event loop has gone round, so that a stop put off by
+   * seconds fails here (no clock is read, so a busy machine does not matter). Then the close ends.
+   */
+  const ctrlCCutsAtOnce = async (quiet: Quiet): Promise<void> => {
+    let cut = false;
+    void quiet.cut.then(() => (cut = true));
+    const closing = ctrlC();
+    await new Promise((r) => setImmediate(r));
+    const cutAtOnce = cut;
+    expect(await within(closing)).toBeUndefined();
+    expect(cutAtOnce).toBe(true);
+  };
+  /**
    * FR-978: Ctrl+C while the held request to Zotero is in the air. The close does not wait for Zotero: the request is
    * cut by the stop, the lock is released, the run is recorded as stopped by the person in the usual words, nothing more
    * is asked of Zotero, and the project holds the run's one batch, cancelled, and no source. Returns that batch.
    */
   const stopsAtOnce = async (quiet: Quiet, command: Promise<Result>): Promise<string> => {
     const served = z.requests.length;
-    expect(await within(ctrlC())).toBeUndefined();
+    await ctrlCCutsAtOnce(quiet);
     expect(((await within(quiet.cut, 1000)) as Error).name).toBe("AbortError"); // cut by the stop, not answered
     expect(existsSync(lockFile)).toBe(false);
     expect((await command).stdout).toContain(ZOTERO_SYNC_REASON_TEXT["stopped-by-you"]);
@@ -500,7 +513,7 @@ describe("ao zotero sync", () => {
     const { quiet, command } = syncHeldAt(isKeyCheck);
     try {
       await quiet.atGate; // the run has started and asks what the key may read; there is no batch yet
-      expect(await within(ctrlC())).toBeUndefined();
+      await ctrlCCutsAtOnce(quiet);
       await command;
       const stopped = await lastRun();
       expect(stopped).toMatchObject({ outcome: "stopped", reason: "stopped-by-you" });
