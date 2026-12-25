@@ -5,27 +5,30 @@
  * here, and must be as it was afterwards.
  */
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { link, lstat, mkdir, readFile, readdir, rename, stat, symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { link, lstat, mkdir, readFile, readdir, rename, stat, symlink, utimes } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@ao/core";
 import { shutdownExtractors } from "../extract/index.js";
 import * as atomic from "../fs/atomic.js";
 import { NotTheCheckedFile, shredPath } from "../fs/shred.js";
 import { isLockedRefusal } from "../repo/errors.js";
-import { ExportDestinationError, exportProjectOpenFormats } from "./project-export.js";
+import { exportProjectOpenFormats } from "./project-export.js";
 import { OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "./test-kit.js";
 
-/** Steps a test puts just before the export's own calls on its `.partial` folder. Each runs once, and may throw. */
+/** Steps a test puts beside the export's own calls on its `.partial` folder. Each runs once, and may throw. */
 const at = vi.hoisted(() => {
   type Step = (() => Promise<void>) | undefined;
   return {
     made: undefined as Step, // before the folder is made
+    ready: undefined as Step, // once it is made, before the export goes on
     look: undefined as Step, // before the first look at which folder it is
     mode: undefined as Step, // before its mode is set (never on Windows)
     place: undefined as Step, // before the export looks where the folder really is
   };
 });
+/** Set: the disk gives the `.partial` folder a number above 2^53, where only a bigint is exact. */
+const bigNumbers = vi.hoisted(() => ({ on: false }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
   const stepped = <F>(key: keyof typeof at, call: F): F =>
@@ -37,10 +40,22 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       }
       return (call as (...a: unknown[]) => unknown)(...args);
     }) as F;
+  const ready = stepped("ready", async (_path: string) => {});
+  const mkdir = async (path: string, opts?: Parameters<typeof real.mkdir>[1]) => {
+    const answer = await real.mkdir(path, opts);
+    await ready(path);
+    return answer;
+  };
+  const lstat = async (path: string, opts?: Parameters<typeof real.lstat>[1]) => {
+    const st = await real.lstat(path, opts);
+    if (!bigNumbers.on || !path.endsWith(".partial")) return st;
+    const exact = 2n ** 60n + 2n * BigInt(st.ino) + 1n; // odd: no plain number that large is equal to it
+    return Object.assign(st, { ino: typeof st.ino === "bigint" ? exact : Number(exact) });
+  };
   return {
     ...real,
-    mkdir: stepped("made", real.mkdir),
-    lstat: stepped("look", real.lstat),
+    mkdir: stepped("made", mkdir as typeof real.mkdir),
+    lstat: stepped("look", lstat as typeof real.lstat),
     chmod: stepped("mode", real.chmod),
     realpath: stepped("place", real.realpath),
   };
@@ -51,6 +66,7 @@ const NAME = "Zanzibar Orchard";
 const THEIRS = "a person's own notes\n";
 const EIO = () => Object.assign(new Error("The disk said no"), { code: "EIO" });
 const FAILED_EIO = { name: "ExportFailedError", code: "EIO" };
+const IN_LIBRARY = { name: "ExportDestinationError", message: "Choose a folder outside the library for the export" };
 const copyFile = atomic.copyFileAtomic;
 
 let kit: Kit;
@@ -64,7 +80,8 @@ beforeEach(async () => {
   other = join(kit.tmp, "Another Place");
 });
 afterEach(async () => {
-  at.made = at.look = at.mode = at.place = undefined;
+  at.made = at.ready = at.look = at.mode = at.place = undefined;
+  bigNumbers.on = false;
   vi.restoreAllMocks();
   await kit.close();
 });
@@ -196,7 +213,7 @@ describe("FR-984: a project export that stops leaves another folder of its folde
     at.place = async () => {
       name = await swapForTheirs(inLibrary);
     };
-    await expect(run(p)).rejects.toBeInstanceOf(ExportDestinationError);
+    await expect(run(p)).rejects.toMatchObject(IN_LIBRARY);
     await expectAsItWas(inLibrary, name);
   });
 
@@ -220,6 +237,41 @@ describe("FR-984: a project export that stops leaves another folder of its folde
     plant(kit.tmp, "mine");
     await expect(shredPath(mine, { dev: st.dev, ino: st.ino })).rejects.toBeInstanceOf(NotTheCheckedFile);
     await expectAsItWas(kit.tmp, "mine");
+  });
+});
+
+describe("FR-984: the look that notes which folder a project export made", () => {
+  // A swap before the look is not seen, so nothing may lengthen that moment.
+  it("is asked for before anything else gets a turn, once the folder is made", async () => {
+    const { p } = await projectWith();
+    const order: string[] = [];
+    at.ready = async () => void setImmediate(() => order.push("another turn"));
+    at.look = async () => void order.push("the look");
+    await run(p);
+    expect(order).toEqual(["the look", "another turn"]);
+  });
+
+  it("fails with nothing swapped: the empty folder stays, and a later export in the same run of the app removes it", async () => {
+    const { p } = await projectWith();
+    at.look = () => Promise.reject(EIO());
+    await expect(run(p)).rejects.toMatchObject(FAILED_EIO);
+    const left = join(dest, await workingName());
+    expect(await readdir(left)).toEqual([]);
+    const old = new Date(Date.now() - 2 * 3600_000); // a leftover is removed once it is an hour old
+    await utimes(left, old, old);
+    const { path } = await run(p);
+    expect(await foldersIn(dest)).toEqual([basename(path)]);
+  });
+
+  it("is exact: a folder whose number is above 2^53 is still known as the export's own, and is removed", async () => {
+    const { p } = await projectWith();
+    bigNumbers.on = true;
+    onCopy(async (copy) => {
+      await copy();
+      throw EIO();
+    });
+    await expect(run(p)).rejects.toMatchObject(FAILED_EIO);
+    expect(await foldersIn(dest)).toEqual([]);
   });
 });
 
@@ -266,7 +318,7 @@ describe("FR-984: a project export that stops still removes its own folder", () 
       during = (await foldersIn(inLibrary)).filter((n) => n.endsWith(".partial"));
     };
     const copied = onCopy((copy) => copy());
-    await expect(run(p)).rejects.toBeInstanceOf(ExportDestinationError);
+    await expect(run(p)).rejects.toMatchObject(IN_LIBRARY);
     expect(during).toHaveLength(1);
     expect(await foldersIn(inLibrary)).toEqual(before);
     expect(copied).not.toHaveBeenCalled();
