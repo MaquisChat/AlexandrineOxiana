@@ -49,8 +49,10 @@ interface Job {
   hash: string;
   budget: HelperBudget;
   consumer: HelperBudget;
-  /** Stops listening for the end of the page's capture, once the page is no longer in the queue. */
+  /** Stops listening for the end of the page's capture, once the page has settled. */
   unlisten?(): void;
+  /** Set once the page has a place: ends it with its capture's reason. The place goes when its process has gone. */
+  end?(reason: unknown): void;
   resolve(frame: BoundedStripFrame): void;
   reject(error: Error): void;
 }
@@ -95,8 +97,8 @@ function copy(text: string, { encoding, length }: Body): Body {
  * is tried again whenever one is given back. So it always ends: it starts, the service stops helper work, or nothing
  * is left that could give memory back and it is refused as busy. This counts on one pool a service.
  *
- * A page still in the queue leaves it at once, with the signal's own reason, when `stop` ends its capture. A running
- * one is left to finish.
+ * When `stop` ends a page's capture, the page ends at once with the signal's own reason (FR-987). One still in the
+ * queue leaves it. A running one's process is ended, and its place is free once that process has gone.
  */
 export class StripPool {
   readonly #limits: { heapMb?: number; timeoutMs?: number };
@@ -139,25 +141,30 @@ export class StripPool {
         throw new StripPoolError(recent ? "recent" : "busy");
       }
       const job: Job = { ...input, budget, consumer, resolve, reject };
-      if (stop) this.#leaveOn(stop, job);
+      if (stop) this.#endOn(stop, job);
       this.#waiting.push(job);
       this.#next();
     });
   }
 
-  /** Ends a waiting page with its capture. A method of its own, so that its listener does not keep the caller's string. */
-  #leaveOn(stop: AbortSignal, job: Job) {
-    const leave = () => {
+  /**
+   * Ends a page with its capture, waiting or running. A method of its own, so that its listener does not keep the
+   * caller's string. The listener runs inside whatever ends the capture (a lock, a close or a stop), so it must never
+   * throw.
+   */
+  #endOn(stop: AbortSignal, job: Job) {
+    const end = () => {
+      if (job.end) return job.end(stop.reason); // It has a place: #start ends it.
       this.#waiting.splice(this.#waiting.indexOf(job), 1);
       // Also wakes the queue, if this page was the one that waited for memory.
       job.budget.release();
       job.reject(stop.reason as Error);
     };
-    stop.addEventListener("abort", leave, { once: true });
-    job.unlisten = () => stop.removeEventListener("abort", leave);
+    stop.addEventListener("abort", end, { once: true });
+    job.unlisten = () => stop.removeEventListener("abort", end);
   }
 
-  /** The oldest page leaves the queue, to start or to be refused. */
+  /** The oldest page leaves the queue refused: its capture's end is no longer listened for. */
   #shift() {
     this.#waiting.shift()!.unlisten?.();
   }
@@ -186,7 +193,7 @@ export class StripPool {
           continue;
         }
       }
-      this.#shift();
+      this.#waiting.shift(); // Still listening: its capture's end also ends it while it runs.
       ++this.#active;
       this.#peak = Math.max(this.#peak, this.#active);
       this.#start(job);
@@ -200,14 +207,19 @@ export class StripPool {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
     let bytes = 0;
+    let ended: { reason: unknown } | undefined;
     const finish = (error?: unknown, frame?: BoundedStripFrame) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      job.unlisten?.();
       const now = performance.now();
       if (now >= deadline) {
         this.#timeouts.set(job.hash, now + RETRY_MS);
         job.reject(new StripPoolError("timeout"));
+      } else if (ended) {
+        // Its capture ended first: the same reason as for a page that still waited. It did not run out of time.
+        job.reject(ended.reason as Error);
       } else if (frame) {
         try {
           // Within the place's reservation, so nothing can refuse the reply here.
@@ -229,6 +241,10 @@ export class StripPool {
       } catch {
         // The caller is settled. Only exited can release this place.
       }
+    };
+    job.end = (reason) => {
+      ended = { reason };
+      finish();
     };
     const watch = () => {
       const remaining = deadline - performance.now();
