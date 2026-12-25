@@ -2012,4 +2012,26 @@ describe("SourceDetail: \"Edit details\" while the record under it changes (FR-9
     expect(within(region).getByRole("heading", { level: 2 }).textContent).toBe(OTHER_TITLE);
     expect(within(region).getByText("2018")).toBeTruthy();
   });
+
+  it("a save whose answer is lost, the record then read again with what it saved: the first text typed back is sent; a field that save did not carry, and nobody touched, is not", async () => {
+    const { region, saved, type, save, changedElsewhere } = await openForm();
+    server.use(http.patch(url("/projects/:id/sources/:sid"), () => HttpResponse.error(), { once: true }));
+    type("Publisher", "Harbour Press");
+    fireEvent.click(within(region).getByRole("button", { name: "Save" }));
+    await within(region).findByRole("alert");
+    await changedElsewhere({ issued: "2018", publisher: "Harbour Press" }, "Harbour Press");
+    type("Publisher", "University Press");
+    await save();
+    expect(saved).toEqual([{ publisher: "University Press" }]);
+    expect(within(region).getByText("2018")).toBeTruthy();
+  });
+
+  it("an emptied title is not sent", async () => {
+    const { region, saved, type, save } = await openForm();
+    type("Title", "");
+    type("Date", "2020");
+    await save();
+    expect(saved).toEqual([{ issued: "2020" }]);
+    expect(within(region).getByRole("heading", { level: 2 }).textContent).toBe("Ethnography at Work");
+  });
 });

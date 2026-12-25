@@ -322,7 +322,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState({ title: "", issued: "", publisher: "" });
   /** FR-997: what the form was filled with when it was opened (the record on screen may change under the open form). */
-  const filled = useRef(draft);
+  const filled = useRef<Partial<typeof draft>>(draft);
   const [saving, setSaving] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const [recheckNote, setRecheckNote] = useState<string | undefined>();
@@ -637,8 +637,9 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
 
   // ---- editing ----
   const startEdit = () => {
-    filled.current = { title, issued: typeof src?.issued === "string" ? src.issued : "", publisher: typeof src?.publisher === "string" ? src.publisher : "" };
-    setDraft(filled.current);
+    const now = { title, issued: typeof src?.issued === "string" ? src.issued : "", publisher: typeof src?.publisher === "string" ? src.publisher : "" };
+    filled.current = now;
+    setDraft(now);
     setEditing(true);
   };
 
@@ -663,6 +664,9 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     const publisher = given("publisher", src.publisher ?? "");
     if (publisher !== undefined) patch.publisher = publisher;
     if (!Object.keys(patch).length) return setEditing(false);
+    // A field once sent is the person's own from here on: should the answer be lost, the record may hold what was sent,
+    // and the first text typed back is then a change like any other.
+    filled.current = Object.fromEntries(Object.entries(filled.current).filter(([field]) => !(field in patch)));
     const g = gen.current;
     setSaving(true);
     setError(undefined);
