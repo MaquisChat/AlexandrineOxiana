@@ -472,6 +472,65 @@ test("a hold is told once, the next capture starts from nothing, and the measure
   ]);
 });
 
+test("time that passes on time is no hold, and a hold counts once whoever sees it first: a line, the timer alone, or the capture's end", async () => {
+  const { trace, clock, said } = await tracing();
+  const execFile = trace.wrapExecFile((file, args, options, callback) => {
+    callback(null, " 1 0 100\n", "");
+    return {};
+  });
+  let finish;
+  const opens = () => trace.capture(() => new Promise(resolve => {
+    finish = resolve;
+  }));
+  /** Long enough for the measure's own timer to come, which is due every 20 ms. */
+  const pause = () => new Promise(resolve => setTimeout(resolve, 100));
+
+  const first = opens();
+  // Time that passes while the timer is let in when it is due is no hold, however much of it passes.
+  clock.t += 20;
+  await pause();
+  clock.t += 20;
+  await pause();
+  execFile("/bin/ps", [], {}, () => {});
+  // Held for 300 ms beyond the step, and a reading in the same turn of the thread: the timer has not been let in yet, so
+  // the line that starts the reading is the first to see the hold. The line that ends the reading must not tell it
+  // again, and neither must the next reading, once the timer has come. The capture's last line counts it.
+  clock.t += 320;
+  execFile("/bin/ps", [], {}, () => {});
+  await pause();
+  execFile("/bin/ps", [], {}, () => {});
+  finish({});
+  await first;
+
+  // A hold that no line tells: the timer alone sees it, and the capture's last line still counts it.
+  const second = opens();
+  clock.t += 520;
+  await pause();
+  finish({});
+  await second;
+
+  // A hold still going on when the capture ends, in the same turn: no timer came and no line told it.
+  const third = opens();
+  clock.t += 720;
+  finish({});
+  await third;
+
+  assert.deepEqual(said(), [
+    "capture-start n=1 launcher=linked",
+    "ps-start n=1 held=0",
+    "ps-end n=1 result=ok ms=0 size=9 lines=1 whole=yes listing=ok held=0",
+    "ps-start n=2 held=300",
+    "ps-end n=2 result=ok ms=0 size=9 lines=1 whole=yes listing=ok held=0",
+    "ps-start n=3 held=0",
+    "ps-end n=3 result=ok ms=0 size=9 lines=1 whole=yes listing=ok held=0",
+    "capture-end n=1 end=ok ms=360 held-most=300",
+    "capture-start n=2 launcher=linked",
+    "capture-end n=2 end=ok ms=520 held-most=500",
+    "capture-start n=3 launcher=linked",
+    "capture-end n=3 end=ok ms=720 held-most=700",
+  ]);
+});
+
 /** One capture, played to the trace in the order in which the product's own calls and events come. */
 async function capture(options) {
   const { trace, said } = await tracing(options);
@@ -584,6 +643,29 @@ test("the capture's last line names the path that ended it as crashed", async ()
     "a reading with no error and an empty listing": async () => {
       const stage = await opened();
       stage.reads(null, "");
+      return ["memory-check", "page", await closed(stage)];
+    },
+    // The driver's own check of a listing (fetch.ts treeBytes) throws for each of the next four, and the driver ends the
+    // capture for it just as it does for a reading that failed. (The driver asks for text, so the real reading never
+    // gives the fourth.)
+    "a reading whose listing does not hold the browser": async () => {
+      const stage = await opened();
+      stage.reads(null, " 7 1 100\n");
+      return ["memory-check", "page", await closed(stage)];
+    },
+    "a reading whose listing holds a process twice": async () => {
+      const stage = await opened();
+      stage.reads(null, " 4242 1 100\n 4242 1 100\n");
+      return ["memory-check", "page", await closed(stage)];
+    },
+    "a reading whose listing has a row that is not three numbers": async () => {
+      const stage = await opened();
+      stage.reads(null, " 4242 1 x\n");
+      return ["memory-check", "page", await closed(stage)];
+    },
+    "a reading whose listing is not text": async () => {
+      const stage = await opened();
+      stage.reads(null, Buffer.from(" 4242 1 100\n"));
       return ["memory-check", "page", await closed(stage)];
     },
     "a reading that could not even be started": async () => {
@@ -728,6 +810,11 @@ test("the capture's last line names the path that ended it as crashed", async ()
   assert.deepEqual(said(), [
     "capture-start n=1 launcher=linked", "capture-start n=2 launcher=linked",
     "capture-end n=1 end=crashed path=unsure ms=0 held-most=0", "capture-end n=2 end=crashed path=unsure ms=0 held-most=0",
+  ]);
+  // Once both have ended, the next capture is alone again and is given its path.
+  await trace.capture(() => Promise.reject(ended("crashed"))).catch(() => {});
+  assert.deepEqual(said().slice(4), [
+    "capture-start n=3 launcher=linked", "capture-end n=3 end=crashed path=unexpected step=start ms=0 held-most=0",
   ]);
 });
 
