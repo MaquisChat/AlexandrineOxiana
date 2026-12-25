@@ -298,7 +298,7 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     const reply = press(7, true);
     await settle();
     expect(posts).toHaveLength(1);
-    expect(JSON.parse(String(posts[0]!.init.body))).toMatchObject({ alsoDownload: true });
+    expect(JSON.parse(String(posts[0]!.init.body))).toMatchObject({ projectId: "p1", alsoDownload: true });
     await vi.advanceTimersByTimeAsync(20 * SECOND - 1);
     expect(h.state.keepAlives).toBe(0);
     await vi.advanceTimersByTimeAsync(1);
@@ -464,6 +464,7 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     { what: "a capture too large with its HTML", html: { html: "\u6f22".repeat(5_000_000) }, shot: { png: new Uint8Array(15_000_000) }, says: "The page's HTML was left out to keep the capture within the desktop app's size limit." },
     { what: "a very long page", html: h.HTML, shot: { truncated: true }, says: "The page is very long: the screenshot stops after 30,000 pixels." },
     { what: "a screenshot made smaller", html: h.HTML, shot: { scaled: true }, says: "The screenshot was made smaller to fit in memory." },
+    { what: "two notes from one reading", html: { htmlNote: "The page's HTML is larger than 5 MB, so only the screenshot was kept." }, shot: { truncated: true }, says: "The page's HTML is larger than 5 MB, so only the screenshot was kept. The page is very long: the screenshot stops after 30,000 pixels." },
   ])("what was noted while the page was read is said beside the result: $what", async ({ html, shot, says }) => {
     h.state.html = html;
     h.state.shot = { ...h.SHOT, ...shot };
@@ -762,16 +763,16 @@ describe("another page of the same tab while an answer is awaited (FR-986, the f
     expect(posts).toHaveLength(1);
   });
 
-  it("two addresses that differ only after \"?\" are two pages", async () => {
-    go(7, `${A}?page=1`);
+  it.each(["", "#comments"])("two addresses that differ only after \"?\" are two pages (behind it: \"%s\")", async (place) => {
+    go(7, `${A}?page=1${place}`);
     void press(7);
     await settle();
-    go(7, `${A}?page=2`);
+    go(7, `${A}?page=2${place}`);
     void press(7);
     await settle();
     expect(posts).toHaveLength(2);
-    expect(sent(0).url).toBe(`${A}?page=1`);
-    expect(sent(1).url).toBe(`${A}?page=2`);
+    expect(sent(0).url).toBe(`${A}?page=1${place}`);
+    expect(sent(1).url).toBe(`${A}?page=2${place}`);
     expect(await replyNow(press(7))).toEqual(ALREADY);
     expect(posts).toHaveLength(2);
   });
@@ -780,7 +781,7 @@ describe("another page of the same tab while an answer is awaited (FR-986, the f
     void press(7);
     await settle();
     let captured = 1;
-    for (const page of ["#/letters/2", "#/letters/3", "#!letters/4", "#!letters/5"]) {
+    for (const page of ["#/letters/2", "#/letters/3", "#!letters/4", "#!letters/5", "#/about", "#!about"]) {
       go(7, A + page);
       void press(7);
       await settle();
@@ -817,6 +818,29 @@ describe("another page of the same tab while an answer is awaited (FR-986, the f
     go(7, A);
     expect(await replyNow(press(7))).toEqual(ALREADY);
     expect(posts).toHaveLength(2);
+  });
+
+  it.each([
+    { how: "the tab moves to it by itself", page: A, setUp: () => { go(7, B); h.state.whenRead = movesOnceTo(A); } },
+    { how: "the tab moves to a place in it by itself", page: A, setUp: () => { go(7, B); h.state.whenRead = movesOnceTo(`${A}#comments`); } },
+    { how: "the browser did not give the address at the press", page: A, setUp: () => { h.state.withholdsAddress = true; } },
+    { how: "the browser's address had a text mark behind \"#/\"", page: `${A}#/letters/2`, setUp: () => { go(7, `${A}#/letters/2:~:text=tide`); h.state.whenRead = movesOnceTo(`${A}#/letters/2`); } },
+  ])("a page that turns out, once read, to be one this tab already awaits is not sent again: $how", async ({ page, setUp }) => {
+    go(7, page);
+    const first = press(7);
+    await settle();
+    expect(posts).toHaveLength(1);
+    setUp();
+    const second = await replyNow(press(7));
+    expect({ posts: posts.length, second }).toEqual({ posts: 1, second: ALREADY });
+    // It was read, unlike a press refused at once; and the capture that waits stays as it is, with its mark.
+    expect(reads()).toHaveLength(2);
+    expect(cleared()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(1);
+    answer(0);
+    expect(await replyNow(first)).toEqual(SAVED);
+    expect(cleared()).toEqual([CLEARED]);
+    expect(h.state.badges.at(-1)).toEqual(CLEARED);
   });
 
   it("an address the browser does not give is no address: the press goes on, and a page that cannot be read says so as before", async () => {

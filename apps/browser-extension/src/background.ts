@@ -209,6 +209,9 @@ async function capturePage(tabId: number, projectId: string, alsoDownload: boole
     if (shown && held((c) => c.awaits === pageAddress(shown))) return { ok: false, message: ALREADY_CAPTURED };
     await browser.action.setBadgeText({ tabId, text: "…" }).catch(() => {});
     const page = await readPage(tabId, projectId, alsoDownload);
+    // Asked once more, now of the page that was read: the tab may have moved to an awaited page since the press, or the
+    // browser gave no address then, or another than the page's own. Nothing is sent; the capture that waits stays.
+    if (held((c) => c.awaits === pageAddress(page.body.url))) return { ok: false, message: ALREADY_CAPTURED };
     // From here on only the answer is awaited: the tab is free for another page. Held is the page that is sent, whatever
     // the tab has moved on to since it was read.
     mine.awaits = pageAddress(page.body.url);
