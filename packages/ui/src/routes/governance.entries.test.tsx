@@ -2,7 +2,8 @@
  * FR-956: the Governance form reads its rules a second time once the open library has identified itself. Text typed in a
  * field that is recorded on leaving it is neither lost nor silently ignored when that read is under way. The read turns no
  * control off (FR-937), so a field left meanwhile asks for its reason at once, as at any other time. The read's end keeps
- * what was done when it answers the same rules, and puts none of it into others.
+ * what was done when it answers the same rules, and puts none of it into others. A lock or a read-only library, whenever
+ * the page learns of it, turns every such field off and puts text typed and not yet left back to the rules (FR-1004).
  */
 import { createHash, webcrypto } from "node:crypto";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
@@ -12,6 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SOCIAL_MEDIA_BASIS_LABEL, WEB_PAGE_BASIS_LABEL } from "@ao/shared";
 import { createClient } from "../api/client";
 import { navigate, useLocation } from "../navigation";
+import { PROCESSING_LABEL, PROCESSING_OPS } from "../screens/governanceModel";
 import { BASE, TOKEN, server, url, useMsw } from "../test/msw-governance";
 import { GovernanceRoutes } from "./governance";
 
@@ -25,8 +27,18 @@ afterEach(() => {
 const RULES = "captureMethods: [manual_upload]\nprotocol:\n  platforms: [forum]\n  languages: [Farsi, Dari]\n";
 /** The rules as changed elsewhere since the first read. */
 const OTHERS = `${RULES}  number: P-9\n`;
-/** The rules as the service answers them: with the library they were read from (R1088). */
-const answer = (yaml: string) => HttpResponse.json({ yaml, sha256: createHash("sha256").update(yaml).digest("hex"), readable: true, issues: [], violations: [], warnings: [], pictureCommentsApproved: false, libraryId: "a" });
+/** What the service says of rules it read or wrote: with the library they are in (R1088). */
+const about = (yaml: string) => ({ sha256: createHash("sha256").update(yaml).digest("hex"), readable: true, issues: [], violations: [], warnings: [], pictureCommentsApproved: false, libraryId: "a" });
+/** The rules as the service answers them. */
+const answer = (yaml: string) => HttpResponse.json({ yaml, ...about(yaml) });
+/**
+ * Every field that is recorded when it is left (the lists, then the legal bases), each with something to type into it
+ * that loosens the rules.
+ */
+const LEFT: Array<[string, string]> = [
+  ...[...PROCESSING_OPS.map((op) => PROCESSING_LABEL[op]), "Platforms", "Populations", "Languages", "Formats"].map((name): [string, string] => [name, ", archive"]),
+  ...[SOCIAL_MEDIA_BASIS_LABEL, WEB_PAGE_BASIS_LABEL, "Default legal basis for records made from typed references (recorded with each such record)"].map((name): [string, string] => [name, "Public task"]),
+];
 
 const field = (name: string) => screen.getByRole("textbox", { name }) as HTMLInputElement;
 const page = () => field(WEB_PAGE_BASIS_LABEL);
@@ -42,15 +54,30 @@ const raw = () => screen.getByRole("textbox", { name: "governance.yaml", hidden:
 const dialogs = () => screen.queryAllByRole("dialog").length;
 const reason = () => within(screen.getByRole("dialog")).getByRole("textbox", { name: "Reason" }) as HTMLTextAreaElement;
 
+/**
+ * What the service holds as the page opens and the page has not seen yet: p1 locked (the first project list, which would
+ * say so, waits for `list`), the library read-only (in the libraries' answer, which waits for `reread`), or a stream that
+ * opens without a first frame (the frame that names the library comes later, with `mode`).
+ */
+interface Unseen {
+  locked?: boolean;
+  mode?: string;
+  quiet?: boolean;
+}
+
 /** Opens the form of p1 with its first rules shown; `reread` starts the second read, which waits for `finish`. */
-async function open() {
+async function open(unseen: Unseen = {}) {
   let identify!: () => void;
   const identified = new Promise<void>((resolve) => { identify = resolve; });
+  let listFirst!: () => void;
+  const firstList = new Promise<void>((resolve) => { listFirst = resolve; });
+  let lists = 0;
   let settle!: (r: Response) => void;
   const second = new Promise<Response>((resolve) => { settle = resolve; });
   let reads = 0;
   let rules = RULES;
-  let locked = false;
+  let locked = unseen.locked ?? false;
+  const puts: Array<Record<string, unknown>> = [];
   let push!: (state: Record<string, unknown>) => void;
   const events = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -58,23 +85,32 @@ async function open() {
     },
   });
   // The real service opens every stream with the state as it is; this first one does not yet name the library.
-  push({ open: true });
+  if (!unseen.quiet) push({ open: true });
   server.use(
     http.get(url("/events"), () => new HttpResponse(events, { headers: { "content-type": "text/event-stream" } })),
     http.get(url("/libraries"), async () => {
       await identified;
-      return HttpResponse.json({ libraries: [], current: { libraryId: "a", mode: "read-write" } });
+      return HttpResponse.json({ libraries: [], current: { libraryId: "a", mode: unseen.mode ?? "read-write" } });
     }),
-    http.get(url("/projects"), () => HttpResponse.json({ projects: [
-      { id: "p1", name: "First project", encrypted: true, unlocked: !locked },
-      { id: "p2", name: "Second project", encrypted: true, unlocked: true },
-    ] })),
+    http.get(url("/projects"), async () => {
+      if (++lists === 1 && unseen.locked) await firstList;
+      return HttpResponse.json({ projects: [
+        { id: "p1", name: "First project", encrypted: true, unlocked: !locked },
+        { id: "p2", name: "Second project", encrypted: true, unlocked: true },
+      ] });
+    }),
     http.get(url("/projects/:id/protocol/documents"), () => HttpResponse.json({ documents: [] })),
     http.get(url("/projects/:id/retention"), () => HttpResponse.json({ destroyAfter: null, due: [] })),
     http.get(url("/projects/p2/governance"), () => answer(RULES)),
     http.get(url("/projects/p1/governance"), () => {
       reads++;
       return reads === 2 ? second : answer(rules);
+    }),
+    http.put(url("/projects/p1/governance"), async ({ request }) => {
+      const body = (await request.json()) as Record<string, unknown>;
+      puts.push(body);
+      rules = String(body.yaml);
+      return HttpResponse.json({ ...about(rules), loosened: [] });
     }),
   );
   const client = createClient(BASE, TOKEN);
@@ -92,6 +128,8 @@ async function open() {
       identify();
       await waitFor(() => expect(reads).toBe(2));
     },
+    /** The first project list answers. */
+    list: () => listFirst(),
     /** The second read answers the rules named, as every later one then does, or fails as told. */
     finish: async (r: string | Response = RULES) => {
       if (typeof r === "string") rules = r;
@@ -106,8 +144,11 @@ async function open() {
     },
     mode: (mode: string) => push({ open: true, libraryId: "a", mode }),
     reads: () => reads,
+    /** What was saved, each as the service received it. */
+    puts: () => puts,
   };
 }
+type Opened = Awaited<ReturnType<typeof open>>;
 
 /** The one dialog open is about `text`; records a reason in it. */
 async function record(user: ReturnType<typeof userEvent.setup>, text: string) {
@@ -276,12 +317,16 @@ it.each([
   ["a legal basis, with an edit in the form", true, page, "Public task{Tab}", ""],
   ["a list, with no other edit", false, platforms, "{Backspace>5/}{Tab}", "forum"],
   ["a list, with an edit in the form", true, platforms, "{Backspace>5/}{Tab}", "forum"],
+  // Not left: no dialog is open to be closed, and the field, turned off with the form, still shows the rules.
+  ["a legal basis, with an edit in the form, still typing", true, page, "Public task", ""],
+  ["a list, with an edit in the form, still typing", true, platforms, ", archive", "forum"],
 ] as const)("a second read that brings other rules commits no entry left meanwhile, and the field shows the rules' value (%s)", async (_what, edited, input, keys, value) => {
   const { user, reread, finish } = await open();
   if (edited) await dropDari(user);
   await reread();
   await user.type(input(), keys);
-  expect(dialogs()).toBe(1);
+  expect(dialogs()).toBe(keys.endsWith("{Tab}") ? 1 : 0);
+  expect(input().value).not.toBe(value);
   await finish(OTHERS);
   expect(dialogs()).toBe(0);
   expect(input().value).toBe(value);
@@ -351,8 +396,8 @@ it.each([
   expect([page().value, dialogs(), raw().value]).toEqual(["", 0, RULES]);
 });
 
-it("a project that locks during the second read keeps an entry whose reason is recorded and drops the one still typed in", async () => {
-  const { user, reread, finish, lock } = await open();
+it("a project that locks during the second read keeps an entry whose reason is recorded, with that reason, and drops the one still typed in", async () => {
+  const { user, reread, finish, lock, puts } = await open();
   await reread();
   await user.type(social(), "Consent{Tab}");
   await record(user, "Consent");
@@ -366,6 +411,122 @@ it("a project that locks during the second read keeps an entry whose reason is r
   expect([social().value, page().value, dialogs()]).toEqual(["Consent", "", 0]);
   expect(raw().value).toContain("Consent");
   expect(raw().value).not.toContain("Public");
+  // The reason recorded before the lock is saved with the entry: the person is not asked for it again.
+  await user.click(save());
+  expect(await screen.findByText("Saved.")).toBeTruthy();
+  expect(puts()).toEqual([expect.objectContaining({ yaml: raw().value, reason: "Approved basis (Mira Vale)" })]);
+  expect(dialogs()).toBe(0);
+});
+
+// The order of events FR-956's own lock test had: the second read is over when the lock comes. A library that turns
+// read-only then is held to the same.
+it.each([
+  ["locked", "another field left during the read, its reason recorded", "Record reason", "Consent"],
+  ["locked", "another field left during the read, its reason cancelled", "Cancel", ""],
+  ["locked", "nothing else done", "", ""],
+  ["read-only", "another field left during the read, its reason recorded", "Record reason", "Consent"],
+  ["read-only", "another field left during the read, its reason cancelled", "Cancel", ""],
+  ["read-only", "nothing else done", "", ""],
+])("a project that becomes %s once the second read is over drops what is still typed in a field for good (%s)", async (state, _what, press, kept) => {
+  const { user, reread, finish, lock, mode } = await open();
+  await reread();
+  if (press) await user.type(social(), "Consent{Tab}");
+  if (press === "Record reason") await record(user, "Consent");
+  if (press === "Cancel") await user.click(screen.getByRole("button", { name: "Cancel" }));
+  await user.type(page(), "Public");
+  await finish();
+  expect([social().value, page().value, page().disabled]).toEqual([kept, "Public", false]);
+  if (state === "locked") lock(true);
+  else mode("read-only");
+  await waitFor(() => expect(page().disabled).toBe(true));
+  expect([social().value, page().value]).toEqual([kept, ""]);
+  if (state === "locked") lock(false);
+  else mode("read-write");
+  await waitFor(() => expect(page().disabled).toBe(false));
+  expect([social().value, page().value, dialogs()]).toEqual([kept, "", 0]);
+  expect(raw().value.includes("Consent")).toBe(kept !== "");
+  expect(raw().value).not.toContain("Public");
+});
+
+const UNSEEN: Array<[string, Unseen, (h: Opened) => void | Promise<void>]> = [
+  ["read-only, as the stream's first frame says when it names the library", { quiet: true }, (h) => h.mode("read-only")],
+  ["read-only, as the libraries' answer says when it names the library", { mode: "read-only" }, (h) => h.reread()],
+  ["locked, as the first project list says before the library is named", { locked: true }, async (h) => {
+    h.list();
+    await waitFor(() => expect(page().disabled).toBe(true));
+    await h.reread();
+  }],
+  ["locked, as the project list read for the named library says, with which the second read starts", { locked: true }, (h) => h.reread()],
+];
+// The page is opened by its link and the rules answer before the project list or the library's mode: the form is on.
+it.each(UNSEEN.flatMap(([how, unseen, learn]) => [
+  [how, "a legal basis", unseen, learn, page, "Public task"],
+  [how, "a list", unseen, learn, platforms, ", archive"],
+] as const))("a project found %s: %s typed as the page opened and not yet left goes back to the rules for good", async (_how, _kind, unseen, learn, input, typed) => {
+  const h = await open(unseen);
+  const rules = input().value;
+  expect(input().disabled).toBe(false);
+  await h.user.type(input(), typed);
+  expect(input().value).toBe(rules + typed);
+  await learn(h);
+  await waitFor(() => expect(h.reads()).toBe(2));
+  await waitFor(() => expect(input().disabled).toBe(true));
+  // Off, the field shows the rules: while the second read is out, when it is over, and once the rules can be changed again.
+  expect(input().value).toBe(rules);
+  await h.finish();
+  expect([input().disabled, input().value]).toEqual([true, rules]);
+  if (unseen.locked) h.lock(false);
+  else h.mode("read-write");
+  await waitFor(() => expect(input().disabled).toBe(false));
+  expect([input().value, dialogs(), raw().value]).toEqual([rules, 0, RULES]);
+  // Left now, it asks nothing: nothing of the person's is in it.
+  act(() => input().focus());
+  await h.user.tab();
+  expect([dialogs(), save().disabled, raw().value]).toEqual([0, true, RULES]);
+});
+
+it("every field that is recorded when it is left is off in a locked project and in a read-only library, and on again afterwards", async () => {
+  const { reread, finish, lock, mode } = await open();
+  await reread();
+  await finish();
+  const all = LEFT.map(([name]) => name);
+  const on = () => all.filter((name) => !field(name).disabled);
+  expect(on()).toEqual(all);
+  // One field is waited for: the others go off and on in the same step.
+  for (const [off, back] of [[() => lock(true), () => lock(false)], [() => mode("read-only"), () => mode("read-write")]] as const) {
+    off();
+    await waitFor(() => expect(page().disabled).toBe(true));
+    expect(on()).toEqual([]);
+    back();
+    await waitFor(() => expect(page().disabled).toBe(false));
+    expect(on()).toEqual(all);
+  }
+});
+
+it.each(LEFT)("“%s”: what is typed in it goes back to the rules when its reason is cancelled, when a second read brings other rules and when the project locks", async (name, typed) => {
+  const { user, reread, finish, lock } = await open();
+  const input = () => field(name);
+  const rules = input().value;
+  // Left, and the reason asked for it cancelled.
+  await user.type(input(), `${typed}{Enter}`);
+  expect(dialogs()).toBe(1);
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect([input().value, dialogs()]).toEqual([rules, 0]);
+  // Typed and not left when a second read brings other rules.
+  await reread();
+  await user.type(input(), typed);
+  expect(input().value).toBe(rules + typed);
+  await finish(OTHERS);
+  expect([input().value, input().disabled, raw().value]).toEqual([rules, false, OTHERS]);
+  // Typed and not left when the project locks: the field is off and shows the rules, for good.
+  await user.type(input(), typed);
+  expect(input().value).toBe(rules + typed);
+  lock(true);
+  await waitFor(() => expect(input().disabled).toBe(true));
+  expect(input().value).toBe(rules);
+  lock(false);
+  await waitFor(() => expect(input().disabled).toBe(false));
+  expect([input().value, dialogs(), raw().value, save().disabled]).toEqual([rules, 0, OTHERS, true]);
 });
 
 it("another project, chosen during the second read, never receives the entry left meanwhile, nor does the first on return", async () => {

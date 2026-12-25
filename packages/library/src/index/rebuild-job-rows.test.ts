@@ -8,12 +8,15 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { MockAgent } from "undici";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { Project } from "@ao/core";
 import { KeyRing } from "../crypto/keys.js";
 import { OPEN_GOV, addSource, makeKit, makeProject, type Kit } from "../export/test-kit.js";
+import { createBulkImport, type ImportSourceAdapter, type ScanItem } from "../import/bulk/index.js";
 import { appendJobRecords, readJobJournal, type JobStatus } from "../job-journal.js";
 import { openLibrary } from "../library.js";
+import { HttpClient } from "../lookup/index.js";
 import { projectDataKey } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
 import { cancelPendingJob, WorkerClient, WorkerUnavailableError, type WorkerJob } from "../worker-client.js";
@@ -423,6 +426,55 @@ describe("FR-896: each plain project's rows, rebuilt in its journal's turn", () 
     const { id } = await during!;
     expect(await inJournal(id)).toBe("done");
     expect(inIndex(id)).toBe("done");
+  });
+
+  // FR-973 announces the load of the unlocked encrypted projects around the end of the swap, and an import into one
+  // waits for that load. The plain projects' rows are refreshed once the announcement has ended.
+  it("an import into an unlocked encrypted project does not wait for the plain projects' journals: it ends while the refresh still reads one", async () => {
+    const gov = "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: required\ncaptureMethods: [manual_upload, refman_import, zotero_import]\nprocessing:\n  metadata_lookup: []\n";
+    const sealed = await makeProject(kit, gov, true);
+    const rel = kit.repo.getProject(project.id).folder;
+    const now = new Date().toISOString();
+    await appendJobRecords(kit.lib.root, rel, null, [{ v: 1, id: "job-plain", projectId: project.id, kind: "image.proxy", status: "done", createdAt: now, updatedAt: now }]);
+    const journal = join(kit.lib.root, rel, "jobs", "journal.jsonl");
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+    closers.push(() => agent.close());
+    const bulk = createBulkImport({ repo: kit.repo, http: new HttpClient({ libraryRoot: kit.lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle });
+    const references: ImportSourceAdapter = {
+      kind: "csl-json",
+      location: "synthetic",
+      async *scan(): AsyncGenerator<ScanItem> {
+        for (const n of [1, 2]) {
+          yield { key: `item-${n}`, files: [], referenceMetadata: { type: "article-journal", title: { variants: [{ lang: "en", kind: "original", value: `Synthetic record ${n}` }] }, identifiers: { doi: `10.5555/fr896.${n}` } } };
+        }
+      },
+    };
+    const reading = latch();
+    const read = latch();
+    let armed = false;
+    let held = false;
+    afterRead.step = async (path) => {
+      if (!armed || path !== journal) return;
+      armed = false;
+      held = true;
+      reading.release();
+      await read.held;
+    };
+    const rebuilt = rebuildIndex(handle, kit.ring, kit.lib, undefined, { afterSwap: () => { armed = true; } });
+    rebuilt.catch(() => {}); // awaited (and thrown) below
+    await Promise.race([reading.held, rebuilt]);
+    expect(held).toBe(true); // the refresh has read the plain project's journal and is held there
+    const imported = bulk.startBatch(sealed.id, references, { duplicates: "skip" }).then((batch) => batch.done);
+    imported.catch(() => {}); // awaited (and thrown) below
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<string>((resolve) => { timer = setTimeout(() => resolve("the import still waits after 10 s"), 10_000); });
+    const ended = await Promise.race([imported, waited]).catch((err: unknown) => err);
+    clearTimeout(timer);
+    read.release();
+    await rebuilt;
+    await imported;
+    expect(ended).toMatchObject({ state: "finished", counts: { needsReview: 2, failed: 0 } });
   });
 
   it("a pass made dirty by a counted write: the row of a job run while the index was closed says what the journal says", async () => {

@@ -427,15 +427,17 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       setBusy(false);
       setPicture(null);
       if (pending) cancelReason();
-      // FR-956: text typed and not yet left while the confirming read is out goes too, for good.
-      else if (confirmingRead) resetFields();
+      // FR-956, FR-1004: text typed and not yet left goes too, for good, whenever the lock or the read-only mode comes
+      // (before the confirming read, with it, during it or after it): the field is turned off, and would show the text
+      // as if it had been taken, and again once the rules can be changed.
+      else resetFields();
       setStatus((current) => current?.kind === "recheck" ? current : null);
     }
     if (access === "editable" || previous === "locked") {
       // Approval can change without any change to the saved YAML (e.g. on unlock).
       void load(saved && text !== saved.yaml ? saved : undefined);
     }
-  }, [access, load, saved, text, pending, cancelReason, confirmingRead, resetFields]);
+  }, [access, load, saved, text, pending, cancelReason, resetFields]);
   // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects). A refused read's sentence
   // (R1088) yields to the route's while the list is unanswered, as an unanswered read's does.
   const { yields, retryAll, handFocus } = usePageRead("rules", {
