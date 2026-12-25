@@ -1190,3 +1190,59 @@ describe("FR-977: a note waiting in a project when a move fails late", () => {
     await bothSaidOnce(pid, dest);
   });
 });
+
+describe("FR-1111: after a split, the library that stayed says nothing of altered logs", () => {
+  for (const cut of [false, true]) {
+    it(cut ? "a split cut after its marks: opened before the move is finished, and after it" : "an uninterrupted split", async () => {
+      await start();
+      const { path, dest } = await libraryWithSources();
+      const kept = (await call({ method: "POST", url: "/projects", body: { name: "Kept", governanceYaml: OPEN_GOV, encryption: { enabled: false } } })).json.project.id as string;
+      const stayed = async () => {
+        expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).json.mode).toBe("read-write");
+        await svc!.state.idle();
+        expect(kindsNow()).toEqual([]);
+        expect((await call({ url: `/projects/${kept}/audit/verify` })).json).toMatchObject({ ok: true, anchored: true, alteredAt: [] });
+        expect((await call({ url: "/libraries/audit/verify" })).json).toMatchObject({ ok: true, alteredAt: [] });
+      };
+      if (cut) moveSeams.crashAfter = "register";
+      const last = lastLine(await move(dest, [kept]));
+      if (cut) {
+        expect(last.error.reason).toBe(MOVE_NOT_FINISHED_SPLIT_REASON);
+        await stayed();
+        expect((await call({ method: "POST", url: "/libraries/open", body: { path: dest } })).json.mode).toBe("read-write");
+      } else expect(last.done).toBe(true);
+      await stayed();
+    });
+  }
+
+  it("a record file that cannot be read stops the split with the service's general words, without a path; the library stays open for changes", async () => {
+    await start();
+    const { dest } = await libraryWithSources();
+    const kept = (await call({ method: "POST", url: "/projects", body: { name: "Kept", governanceYaml: OPEN_GOV, encryption: { enabled: false } } })).json.project.id as string;
+    await svc!.state.idle();
+    const file = join(tmp, "config", "audit-anchors.json");
+    await rename(file, `${file}.aside`);
+    await mkdir(file);
+    const lines = await move(dest, [kept]);
+    expect(lastLine(lines).error.message).toBe("Something went wrong. Nothing was changed by this request unless it says otherwise.");
+    expect(JSON.stringify(lines)).not.toContain(tmp);
+    expect([stateOf().open, stateOf().mode]).toEqual([true, "read-write"]);
+    expect(existsSync(dest)).toBe(false);
+    await rm(file, { recursive: true });
+    await rename(`${file}.aside`, file);
+    expect(lastLine(await move(dest, [kept])).done).toBe(true);
+  });
+});
+
+describe("FR-1112: the old copy of a moved library, opened on the same computer", () => {
+  it("no warning about its logs, and the check answers that they are intact", async () => {
+    await start();
+    const { path, pid, dest } = await libraryWithSources();
+    expect(lastLine(await move(dest)).done).toBe(true);
+    const opened = await call({ method: "POST", url: "/libraries/open", body: { path } });
+    expect([opened.json.mode, opened.json.readOnlyReason]).toEqual(["read-only", "moved"]);
+    await svc!.state.idle();
+    expect(kindsNow()).toEqual([]);
+    expect((await call({ url: `/projects/${pid}/audit/verify` })).json).toMatchObject({ ok: true, anchored: true, alteredAt: [] });
+  });
+});

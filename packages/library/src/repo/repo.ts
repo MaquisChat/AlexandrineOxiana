@@ -14,7 +14,7 @@ import { acknowledge, type AcknowledgementKind } from "./acknowledge.js";
 import { createAnnotation, deleteAnnotation, listAnnotations, updateAnnotation, type AnnotationDraft, type AnnotationPatch } from "./annotations.js";
 import { addWatchedFolderRecord, recordZoteroWebVersion, removeWatchedFolderRecord, resetZoteroWebVersion, updateWatchedFolderOptions, type WatchedFolderOptionsPatch } from "./import-settings.js";
 import { addSavedPage, type SavedPage, addDerivedAsset, addDerivedAssets, addDerivedText, addOriginalAsset, currentLocationMode, updatePendingOcr, updatePendingOcrMany, updatePendingProxies, type DerivedAssetInput, type DerivedTextInput, type OriginalAssetInput } from "./assets.js";
-import { AnchorsUnreadableError, AuditStore, checkAnchor, type AnchorProblemKind, type IntegrityWarning } from "./audit-store.js";
+import { AnchorsUnreadableError, AuditStore, checkAnchor, unlessAsMoved, type AnchorProblemKind, type IntegrityWarning } from "./audit-store.js";
 import {
   createCollection,
   createTag,
@@ -220,7 +220,7 @@ export class Repo {
         if (!(err instanceof AnchorsUnreadableError)) throw err;
       }
       const anchor = anchors?.[libraryAnchorKey(core)];
-      const problem = raw.length === 0 && !anchor ? null : checkAnchor(raw, verify, anchor, core.device);
+      const problem = await unlessAsMoved(core.library, LIBRARY_AUDIT_DIR, raw.length === 0 && !anchor ? null : checkAnchor(raw, verify, anchor, core.device));
       const alteredAt = raw
         .filter((e): e is AuditEvent => !!e && (e.action === "audit.anchor-mismatch" || e.action === "audit.anchor-missing"))
         .map((e) => e.at);
@@ -403,7 +403,7 @@ export class Repo {
         if (!(err instanceof AnchorsUnreadableError)) throw err;
       }
       const anchor = anchors?.[core.anchorKey(projectId)];
-      const problem = checkAnchor(events, verify, anchor, core.device);
+      const problem = await unlessAsMoved(core.library, `${st.rel}/audit`, checkAnchor(events, verify, anchor, core.device));
       // Alterations found (and recorded) when the library was opened earlier.
       const alteredAt = events
         .filter((e): e is AuditEvent => !!e && (e.action === "audit.anchor-mismatch" || e.action === "audit.anchor-missing"))
@@ -875,7 +875,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     if (blocked && !pending && !unattributed && lines.some((l) => !l.trimmed && l.error !== undefined)) st.reopenToResume = true;
     if (unfinished.has(st.project.id)) st.unfinished = new Set(unfinished.get(st.project.id));
     const anchor = anchors[core.anchorKey(st.project.id)];
-    const problem = checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined);
+    const problem = await unlessAsMoved(library, `${st.rel}/audit`, checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined));
     const at = core.clock().toISOString();
     if (problem) core.integrityWarnings.push({ projectId: st.project.id, ...problem });
     if (!verify.ok) st.auditUnverified = true;

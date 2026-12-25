@@ -21,7 +21,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
-import { AuditStore, checkAnchor, type AuditInput, type Head } from "./audit-store.js";
+import { AuditStore, checkAnchor, unlessAsMoved, type AuditInput, type Head } from "./audit-store.js";
 import type { IncompleteLine } from "./incomplete-lines.js";
 import type { RepoCore } from "./state.js";
 import { LIBRARY_AUDIT_REASONS_FILE, libraryReasonLine, reasonMac } from "./audit-reasons.js";
@@ -160,7 +160,7 @@ export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined
   core.libraryAuditRecent = events.filter((e): e is AuditEvent => e !== null && e.at.slice(0, 10) === core.libraryAuditLast?.at.slice(0, 10));
   // A library that never had a log, and that this computer never anchored, has nothing to compare.
   // `compareAnchors` false (FR-068, R607 c): not compared with this computer's record (no anchor, no "this computer wrote here").
-  const problem = events.length === 0 && !anchor ? null : checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined);
+  const problem = await unlessAsMoved(core.library, LIBRARY_AUDIT_DIR, events.length === 0 && !anchor ? null : checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined));
   if (problem) core.integrityWarnings.push({ projectId: "*", kind: problem.kind, detail: `the library's audit log: ${problem.detail}` });
   if (!writable) return;
   // Only against a log whose chain verifies: otherwise its entries cannot say which reason is whose.

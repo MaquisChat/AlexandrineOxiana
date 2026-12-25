@@ -10,7 +10,7 @@
  * kept aside as `pending-old-copies.json.corrupt-<stamp>` by the next change, which starts a fresh
  * list (reading never moves anything: a damaged list reads as empty). Changes run one at a time.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { realpath as realpathCb } from "node:fs";
 import { join, resolve } from "node:path";
@@ -18,6 +18,7 @@ import { promisify } from "node:util";
 import type { Deps } from "./deps.js";
 import { raiseDeviceNotice } from "./device-notices.js";
 import { writeFileAtomic } from "./fs/atomic.js";
+import { SEGMENT, auditSegments } from "./repo/audit-store.js";
 
 export const OLD_COPY_TTL_MS = 24 * 3600_000;
 
@@ -410,6 +411,77 @@ export async function removePendingOldCopy(deps: CfgDeps, id: string): Promise<v
 
 export async function readVerifiedHashes(rec: PendingOldCopy): Promise<VerifiedHashes> {
   return JSON.parse(await fsp.readFile(rec.verifiedHashesFile, "utf8")) as VerifiedHashes;
+}
+
+/** FR-1112: the audit logs a move verified: the log's folder (library-relative) → its files' names → their SHA-256. */
+export type LogsAsMoved = Map<string, Map<string, string>>;
+
+/**
+ * FR-1112: the checksums of the audit logs this computer verified when it moved the library `libraryId` out of the folder
+ * `root`. Undefined whenever they are not surely those: the list or the checksums missing, damaged or unreadable; no entry
+ * for the folder; the folder's old copy deleted; a move not known to have marked the folder; or a MOVED.json that is not
+ * the one that move wrote. The entry alone is no proof: it is made before the folder is marked, and it stays when the
+ * library comes back into the folder by hand or by another computer. Nor is the mark alone: the id of a move that stopped
+ * before its mark can be read in its journal at the new place.
+ *
+ * Known limit: a library that came back that way, or whose move back is no longer on the list, together with that move's
+ * own MOVED.json (or its id) put in again: a log cut back to exactly that move is then not said while the mark is there.
+ */
+export async function logsMovedFrom(deps: CfgDeps, root: string, libraryId: string): Promise<LogsAsMoved | undefined> {
+  try {
+    const { records, damaged } = await readList(deps);
+    if (damaged) return undefined;
+    // The newest entry that names the folder decides (entries are added at the end).
+    for (const r of records.filter((x) => x.libraryId === libraryId).reverse()) {
+      if (await sameFolder(r.newRoot, root)) return undefined;
+      if (!(await sameFolder(r.oldRoot, root))) continue;
+      if (r.split || r.deleted) return undefined;
+      const mark = JSON.parse(await fsp.readFile(join(root, "MOVED.json"), "utf8")) as { libraryId?: unknown; moveId?: unknown };
+      if (typeof r.moveId !== "string" || mark.moveId !== r.moveId || mark.libraryId !== libraryId) return undefined;
+      if (!r.complete && !(await markRecorded(r))) return undefined;
+      const { files } = await readVerifiedHashes(r);
+      if (typeof files["library.json"] !== "string") return undefined; // every move takes library.json along
+      const logs: LogsAsMoved = new Map();
+      for (const [rel, hash] of Object.entries(files)) {
+        const at = rel.lastIndexOf("/");
+        const dir = rel.slice(0, Math.max(at, 0));
+        if (!SEGMENT.test(rel.slice(at + 1)) || (dir !== "audit" && !dir.endsWith("/audit"))) continue;
+        if (!logs.has(dir)) logs.set(dir, new Map());
+        logs.get(dir)!.set(rel.slice(at + 1), hash);
+      }
+      return logs;
+    }
+  } catch {
+    // Not known.
+  }
+  return undefined;
+}
+
+/** FR-1112: whether the journal at the new place says that the unfinished move of this entry has marked the old folder. Throws when it cannot be read. */
+async function markRecorded(rec: Pick<PendingOldCopy, "id" | "newRoot">): Promise<boolean> {
+  const j = JSON.parse(await fsp.readFile(join(rec.newRoot, ".move-journal.json"), "utf8")) as { switch?: { pendingId?: unknown; done?: unknown } } | null;
+  return j?.switch?.pendingId === rec.id && Array.isArray(j.switch.done) && j.switch.done.includes("mark-old");
+}
+
+/**
+ * FR-1112: whether the audit log in the folder `dir` (library-relative) of the old copy at `root` is byte for byte what
+ * the move verified (`logs`, see logsMovedFrom). No log then and none now counts for the library's own log only: a
+ * project always has one. An empty file never counts.
+ */
+export async function logAsMoved(logs: LogsAsMoved | undefined, root: string, dir: string): Promise<boolean> {
+  if (!logs) return false;
+  try {
+    const want = logs.get(dir) ?? new Map<string, string>();
+    const have = await auditSegments(join(root, ...dir.split("/")));
+    if (want.size !== have.length || (want.size === 0 && dir !== "audit")) return false;
+    for (const name of have) {
+      const bytes = await fsp.readFile(join(root, ...dir.split("/"), name));
+      if (bytes.length === 0 || createHash("sha256").update(bytes).digest("hex") !== want.get(name)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** From when the offer of deletion runs: the switch's finishing (a move finished later, R583), else the record's making. */

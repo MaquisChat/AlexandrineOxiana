@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import fsp, { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { newId, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
+import { newId, sealEvent, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
@@ -30,10 +31,11 @@ import { acquireLock, releaseLock } from "./lock.js";
 import { backupProject, backupSeams, listBackups, pruneBackups, restoreBackup } from "./export/backup.js";
 import { exportBibliography } from "./export/bibliography.js";
 import { writeRefmanExport } from "./export/refman-export.js";
-import { OldCopiesUnreadableError, addPendingOldCopy, markPendingComplete } from "./old-copies.js";
+import { OldCopiesUnreadableError, addPendingOldCopy, logsMovedFrom, markPendingComplete } from "./old-copies.js";
 import { reconnect } from "./reconnect.js";
 import { listLibraries } from "./registry.js";
 import { newAttentionId, readOutbox, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
+import { unlessAsMoved } from "./repo/audit-store.js";
 import { projectWarnings, type Repo } from "./repo/index.js";
 import { SimulatedCrash, openTestRepo, seams } from "./repo/testing.js";
 
@@ -3468,4 +3470,585 @@ describe("FR-977: a waiting note does not stop an interrupted move from being fi
     expect(await readFile(record(f.lib.root), "utf8")).toBe("{ torn");
     expect(await stat(record(dest)).catch(() => null)).toBeNull();
   });
+});
+
+/** What this computer keeps of the audit logs outside every library (`audit-anchors.json`), and the logs themselves. */
+const recordFile = () => join(tmp, "config", "audit-anchors.json");
+const recordsNow = async () => (JSON.parse(await readFile(recordFile(), "utf8")) as { anchors: Record<string, { seq: number; hash: string; pictureComments?: unknown }> }).anchors;
+const logFile = (root: string, folder: string) => join(root, ...folder.split("/"), "audit", "0001.jsonl");
+const logLines = async (p: string) => (await readFile(p, "utf8")).split("\n").filter(Boolean);
+const actionsOf = async (root: string, folder: string) => (await auditOf(root, folder)).map((e) => e.action);
+const warningsOf = (r: Repo) => r.integrityWarnings.map((w) => [w.projectId, w.kind]);
+const INTACT = { ok: true, anchored: true, alteredAt: [] };
+async function addProject(r: Repo, name: string, governanceYaml = CLOUD_OK_GOV): Promise<{ id: string; folder: string }> {
+  const p = (await r.createProject({ name, governanceYaml, encryption: { enabled: false } })).project;
+  await r.createSource(p.id, draft(name), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+  return { id: p.id, folder: p.folder };
+}
+/** A refused project: an entry of this computer in the library's own audit log (its own name each time: a repeated refusal is recorded once a day). */
+let refused = 0;
+const ownEntry = (r: Repo) => expect(r.createProject({ name: `Refused ${++refused}`, governanceYaml: NEEDS_ENCRYPTION, encryption: { enabled: false } })).rejects.toThrow();
+async function openAgain(root: string): Promise<{ lib: Library; repo: Repo }> {
+  const lib = await openLibrary(root, mkDeps());
+  open.push(lib);
+  return { lib, repo: await openTestRepo(lib, new KeyRing(), { clock: () => now, tz: "UTC", scryptN: FAST }) };
+}
+/** The whole log made anew with its first entry changed: a chain that verifies. */
+function madeAnew(lines: string[]): string[] {
+  let prev: { seq: number; hash: string } | null = null;
+  return lines.map((line, i) => {
+    const { hash: _h, prevHash: _p, seq: _s, ...e } = JSON.parse(line) as AuditEvent;
+    const sealed: AuditEvent = sealEvent(i === 0 ? { ...e, actor: "nobody" } : e, prev);
+    prev = { seq: sealed.seq, hash: sealed.hash };
+    return JSON.stringify(sealed);
+  });
+}
+const SPOILS = ["cut", "made anew", "changed", "emptied", "deleted"] as const;
+async function spoil(path: string, how: (typeof SPOILS)[number]): Promise<void> {
+  if (how === "deleted") return rm(path);
+  const l = await logLines(path);
+  const to = how === "cut" ? l.slice(0, -1) : how === "made anew" ? madeAnew(l) : how === "emptied" ? [] : l.map((s, i) => (i === 0 ? s.replace('"dev-A"', '"dev-X"') : s));
+  await writeFile(path, to.map((s) => `${s}\n`).join(""));
+}
+
+describe("FR-1111: after a split, the projects that stayed are not said to be altered", () => {
+  /** The fixture with a third project C that stays, and an entry of this computer in the library's own log. */
+  async function withKept() {
+    const f = await fixture();
+    const c = await addProject(f.repo, "C");
+    await ownEntry(f.repo);
+    const before = { c: await actionsOf(f.lib.root, c.folder), lib: await actionsOf(f.lib.root, ".") };
+    return { ...f, c, before, dest: join(tmp, "Dest"), opts: { deps: mkDeps(), env, excludeProjectIds: [c.id] } };
+  }
+  type Kept = Awaited<ReturnType<typeof withKept>>;
+
+  /** The library that stayed: C gained exactly `library.split`, its own log nothing; both checks good; nothing said. */
+  async function assertStayedClean(f: Kept) {
+    const rest = await openAgain(f.lib.root);
+    expect([rest.lib.mode, rest.lib.id === f.lib.id]).toEqual(["read-write", false]);
+    expect((await actionsOf(f.lib.root, f.c.folder)).slice(f.before.c.length)).toEqual(["library.split"]);
+    expect((await actionsOf(f.lib.root, ".")).slice(f.before.lib.length)).toEqual([]);
+    expect(warningsOf(rest.repo)).toEqual([]);
+    expect(await rest.repo.verifyAudit(f.c.id)).toMatchObject(INTACT);
+    expect(await rest.repo.verifyLibraryAudit()).toMatchObject(INTACT);
+    return rest;
+  }
+
+  it("an uninterrupted split: the project that stayed gains exactly library.split, the library's own log nothing, and both checks are good", async () => {
+    const f = await withKept();
+    await executeMove(f.lib, f.dest, f.opts);
+    const rest = await assertStayedClean(f);
+    // Only what stayed has a record under the new id: nothing is carried over for a project that went.
+    expect(Object.keys(await recordsNow()).filter((k) => k.startsWith(`${rest.lib.id}/`)).sort()).toEqual([`${rest.lib.id}/${f.c.id}`, `${rest.lib.id}/*`].sort());
+    const moved = await openAgain(f.dest);
+    expect(warningsOf(moved.repo)).toEqual([]);
+    expect(await moved.repo.verifyAudit(f.a.id)).toMatchObject(INTACT);
+  });
+
+  for (const cut of ["mark-old", "register", "close-source", "audit-split", "audit-move"] as const) {
+    for (const between of [false, true]) {
+      it(`a split cut after "${cut}"${between ? ", the library that stayed opened in between" : ""}, then finished: the same, and no opening says anything`, async () => {
+        const f = await withKept();
+        moveSeams.crashAfter = cut;
+        await expect(executeMove(f.lib, f.dest, f.opts)).rejects.toBeInstanceOf(SimulatedMoveCrash);
+        await f.lib.close();
+        if (between) {
+          const rest = await openAgain(f.lib.root);
+          expect(warningsOf(rest.repo)).toEqual([]);
+          expect(await rest.repo.verifyAudit(f.c.id)).toMatchObject(INTACT);
+          await rest.lib.close();
+        }
+        expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+        await assertStayedClean(f);
+      });
+    }
+  }
+
+  it("a split whose marking stopped after the first moved project, then finished: the same; half marked, its old library is still compared in full (green before FR-1111 too)", async () => {
+    const f = await withKept();
+    moveSeams.fail = { at: "split-mark", afterFolders: 1 };
+    await expect(executeMove(f.lib, f.dest, f.opts)).rejects.toThrow();
+    moveSeams.fail = undefined;
+    await f.lib.close();
+    const whole = await readFile(logFile(f.lib.root, f.c.folder));
+    await spoil(logFile(f.lib.root, f.c.folder), "cut");
+    const half = await openAgain(f.lib.root);
+    expect([half.lib.mode, half.lib.readOnlyReason]).toEqual(["read-only", "moved"]);
+    expect(warningsOf(half.repo)).toEqual([[f.c.id, "truncated"]]);
+    await half.lib.close();
+    await writeFile(logFile(f.lib.root, f.c.folder), whole);
+    expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+    await assertStayedClean(f);
+  });
+
+  // Really altered: found as what it is (a mismatch with the record carried over), not as a missing record.
+  for (const when of ["before the split", "while the split is cut"] as const) {
+    for (const how of SPOILS) {
+      it(`the log of a project that stays and the library's own log, really ${how} ${when}: both are recorded as a mismatch, and the checks are not good`, async () => {
+        const f = await withKept();
+        const alter = async () => {
+          await spoil(logFile(f.lib.root, f.c.folder), how);
+          await spoil(logFile(f.lib.root, "."), how);
+        };
+        if (when === "before the split") {
+          await alter();
+          await executeMove(f.lib, f.dest, f.opts);
+        } else {
+          moveSeams.crashAfter = "register";
+          await expect(executeMove(f.lib, f.dest, f.opts)).rejects.toBeInstanceOf(SimulatedMoveCrash);
+          await f.lib.close();
+          await alter();
+          expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+        }
+        // The library's own log holds one entry, so its cut leaves it empty.
+        const kind = { cut: "truncated", "made anew": "head-mismatch", changed: "chain-broken", emptied: "empty", deleted: "empty" }[how];
+        const rest = await openAgain(f.lib.root);
+        for (const [folder, k, check] of [
+          [f.c.folder, kind, await rest.repo.verifyAudit(f.c.id)],
+          [".", how === "cut" ? "empty" : kind, await rest.repo.verifyLibraryAudit()],
+        ] as const) {
+          const said = (await auditOf(f.lib.root, folder)).filter((e) => e.action.startsWith("audit.anchor"));
+          // A broken chain stays broken: it is recorded at the split's own opening and at this one (it was before FR-1111 too).
+          expect(said.map((e) => [e.action, e.details?.kind]), folder).toEqual(Array(how === "changed" ? 2 : 1).fill(["audit.anchor-mismatch", k]));
+          expect(check.ok, folder).toBe(false);
+        }
+      });
+    }
+  }
+
+  it("a log cut short after the split is found at the next opening (green before FR-1111 too)", async () => {
+    const f = await withKept();
+    await executeMove(f.lib, f.dest, f.opts);
+    await spoil(logFile(f.lib.root, f.c.folder), "cut");
+    expect(warningsOf((await openAgain(f.lib.root)).repo)).toEqual([[f.c.id, "truncated"]]);
+  });
+
+  it("a damaged record file before the split: nothing is carried over, the split goes on, and the missing record is recorded, as before (R82; green before FR-1111 too)", async () => {
+    const f = await withKept();
+    await writeFile(recordFile(), "{ torn");
+    expect((await executeMove(f.lib, f.dest, f.opts)).verified).toBe(true);
+    expect((await actionsOf(f.lib.root, f.c.folder)).slice(f.before.c.length)).toEqual(["audit.anchor-missing", "library.split"]);
+  });
+
+  it("the approval of picture comments stays with the project that stays; a project without one, and one whose approval was taken back, get none", async () => {
+    const off = `${CLOUD_OK_GOV}consent:\n  instagramPictureComments: false\n`;
+    const on = off.replace("Comments: false", "Comments: true");
+    const f = await fixture();
+    const kept = await addProject(f.repo, "C", off);
+    const never = await addProject(f.repo, "D", off);
+    const takenBack = await addProject(f.repo, "E", off);
+    const set = async (id: string, yaml: string, action: "enable" | "disable") =>
+      f.repo.setGovernance(id, yaml, { baseSha256: (await f.repo.getGovernance(id)).sha256, ...(action === "enable" ? { pictureComments: { action, reason: "Study amendment", by: "Reviewer" } } : {}) });
+    await set(kept.id, on, "enable");
+    await set(takenBack.id, on, "enable");
+    await set(takenBack.id, off, "disable");
+    const ids = [kept.id, never.id, takenBack.id];
+    const approved = (r: Repo) => Promise.all(ids.map((id) => r.hasPictureCommentApproval(id)));
+    expect(await approved(f.repo)).toEqual([true, false, false]);
+    await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: ids });
+    const rest = await openAgain(f.lib.root);
+    expect(await approved(rest.repo)).toEqual([true, false, false]);
+    const records = await recordsNow();
+    expect(ids.map((id) => records[`${rest.lib.id}/${id}`]?.pictureComments !== undefined)).toEqual([true, false, false]);
+  });
+
+  it("two splits one after the other: the project that stayed through both gains library.split twice and nothing else", async () => {
+    const f = await fixture();
+    const c = await addProject(f.repo, "C");
+    const d = await addProject(f.repo, "D");
+    await ownEntry(f.repo);
+    const before = await actionsOf(f.lib.root, d.folder);
+    await executeMove(f.lib, join(tmp, "N1"), { deps: mkDeps(), env, excludeProjectIds: [c.id, d.id] });
+    const rest = await openAgain(f.lib.root);
+    await executeMove(rest.lib, join(tmp, "N2"), { deps: mkDeps(), env, excludeProjectIds: [d.id] });
+    // Only D is looked at: it alone really stayed. The projects moved by the first split wrongly stand in this library
+    // again after the second one, a fault of its own that is repaired elsewhere; nothing here says how they should look.
+    const last = await openAgain(f.lib.root);
+    expect(warningsOf(last.repo).filter(([id]) => id === d.id || id === "*")).toEqual([]);
+    expect((await actionsOf(f.lib.root, d.folder)).slice(before.length)).toEqual(["library.split", "library.split"]);
+    expect(await last.repo.verifyAudit(d.id)).toMatchObject(INTACT);
+    expect(await last.repo.verifyLibraryAudit()).toMatchObject(INTACT);
+  });
+
+  /** Nothing switched, marked or listed; the library is still open under its own id. */
+  async function assertNotSwitched(f: Kept) {
+    expect((JSON.parse(await readFile(join(f.lib.root, "library.json"), "utf8")) as { libraryId: string }).libraryId).toBe(f.lib.id);
+    for (const root of [f.lib.root, f.dest]) expect((await walkFiles(root)).filter((r) => r.endsWith("MOVED.json"))).toEqual([]);
+    expect(await listUnfinishedMoves(mkDeps())).toEqual([]);
+    expect(await listPendingOldCopies(mkDeps())).toEqual([]);
+    expect(isClosed(f.lib)).toBe(false);
+  }
+
+  it("a record file that cannot be read stops the split before anything is copied; once it can be read, the split works", async () => {
+    const f = await withKept();
+    const aside = `${recordFile()}.aside`;
+    await rename(recordFile(), aside);
+    await mkdir(recordFile());
+    await expect(executeMove(f.lib, f.dest, f.opts)).rejects.toThrow();
+    expect(await stat(f.dest).catch(() => null)).toBeNull();
+    await assertNotSwitched(f);
+    await rm(recordFile(), { recursive: true });
+    await rename(aside, recordFile());
+    expect((await executeMove(f.lib, f.dest, f.opts)).verified).toBe(true);
+    await assertStayedClean(f);
+  });
+
+  it("a whole move does not need the record file: one that cannot be read does not stop it (green before FR-1111 too)", async () => {
+    const f = await withKept();
+    await rm(recordFile());
+    await mkdir(recordFile());
+    expect((await executeMove(f.lib, f.dest, { deps: mkDeps(), env })).verified).toBe(true);
+  });
+
+  for (const how of ["read", "written"] as const) {
+    it(`a record file that can no longer be ${how} once everything is copied stops the split before anything is switched; a second try works, and the old records are as they were`, async () => {
+      const f = await withKept();
+      const records = await recordsNow();
+      const aside = `${recordFile()}.aside`;
+      const real = fs.renameSync;
+      let restore: () => Promise<void> = async () => {};
+      const onProgress = async (p: { phase: string }) => {
+        if (p.phase !== "switch") return;
+        if (how === "read") {
+          await rename(recordFile(), aside);
+          await mkdir(recordFile());
+          restore = async () => {
+            await rm(recordFile(), { recursive: true });
+            await rename(aside, recordFile());
+          };
+        } else {
+          const spy = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+            if (String(to) === recordFile()) throw Object.assign(new Error("no space left (simulated)"), { code: "ENOSPC" });
+            real(from, to);
+          });
+          syncBuiltinESMExports();
+          restore = async () => {
+            spy.mockRestore();
+            syncBuiltinESMExports();
+          };
+        }
+      };
+      try {
+        await expect(executeMove(f.lib, f.dest, { ...f.opts, onProgress })).rejects.toThrow();
+        await assertNotSwitched(f);
+      } finally {
+        await restore();
+      }
+      expect(await recordsNow()).toEqual(records);
+      expect((await executeMove(f.lib, f.dest, f.opts)).verified).toBe(true);
+      const after = await recordsNow();
+      expect(after[`${f.lib.id}/${f.c.id}`]).toEqual(records[`${f.lib.id}/${f.c.id}`]);
+      await assertStayedClean(f);
+    });
+  }
+});
+
+describe("FR-1112: an old copy nobody touched is not said to be cut short", () => {
+  const list = () => join(tmp, "config", "pending-old-copies.json");
+  const hashList = async () => (await listPendingOldCopies(mkDeps()))[0]!.verifiedHashesFile;
+  const markFile = () => join(tmp, "Src", "MOVED.json");
+  /** Changes the one entry of the list of old copies, or the old copy's mark. */
+  const editEntry = async (change: object) => {
+    const j = JSON.parse(await readFile(list(), "utf8")) as { records: object[] };
+    expect(j.records).toHaveLength(1);
+    await writeFile(list(), JSON.stringify({ ...j, records: [{ ...j.records[0], ...change }] }));
+  };
+  const editMark = async (change: object) => writeFile(markFile(), JSON.stringify({ ...(JSON.parse(await readFile(markFile(), "utf8")) as object), ...change }));
+  /** A whole move of the fixture; the new place's own writes afterwards take this computer's record further. */
+  async function moved(ownEntries = 2) {
+    const f = await fixture();
+    for (let i = 0; i < ownEntries; i++) await ownEntry(f.repo);
+    const dest = join(tmp, "Dest");
+    await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    return { ...f, dest };
+  }
+  async function writeAtNewPlace(f: { dest: string; a: { id: string } }) {
+    const n = await openAgain(f.dest);
+    await n.repo.createSource(f.a.id, draft("Later"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+    await ownEntry(n.repo);
+    await n.lib.close();
+  }
+  async function assertOldCopyClean(f: Awaited<ReturnType<typeof moved>>) {
+    const before = await hashes(f.lib.root);
+    const old = await openAgain(f.lib.root);
+    expect([old.lib.mode, old.lib.readOnlyReason]).toEqual(["read-only", "moved"]);
+    expect(warningsOf(old.repo)).toEqual([]);
+    for (const p of [f.a, f.b]) expect(await old.repo.verifyAudit(p.id)).toMatchObject(INTACT);
+    expect(await old.repo.verifyLibraryAudit()).toMatchObject({ ok: true, alteredAt: [] });
+    // Nothing is written into it.
+    expect(await hashes(f.lib.root)).toEqual(before);
+  }
+
+  it("right after the move, and after the new place wrote more, into its own log too: no warning, and every check is good", async () => {
+    const f = await moved();
+    await assertOldCopyClean(f);
+    await writeAtNewPlace(f);
+    await assertOldCopyClean(f);
+  });
+
+  it("the library's own log did not exist at the move and the new place has written the first entry since: the same", async () => {
+    const f = await moved(0);
+    await writeAtNewPlace(f);
+    await assertOldCopyClean(f);
+  });
+
+  it("a move cut after the new place wrote its entries, before and after it is finished: the same", async () => {
+    const f = await fixture();
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "audit-move";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    await assertOldCopyClean({ ...f, dest });
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    await assertOldCopyClean({ ...f, dest });
+  });
+
+  for (const how of SPOILS) {
+    it(`an old copy really altered (a project's log and the library's own ${how}): both are said, and the project beside it is not`, async () => {
+      const f = await moved();
+      await writeAtNewPlace(f);
+      await spoil(logFile(f.lib.root, f.a.folder), how);
+      await spoil(logFile(f.lib.root, "."), how);
+      // A log made anew ends before this computer's record as an untouched one does: "truncated", as before.
+      const kind = { cut: "truncated", "made anew": "truncated", changed: "chain-broken", emptied: "empty", deleted: "empty" }[how];
+      const old = await openAgain(f.lib.root);
+      expect(warningsOf(old.repo).sort()).toEqual([["*", kind], [f.a.id, kind]].sort());
+      expect(await old.repo.verifyAudit(f.a.id)).toMatchObject({ ok: false, problem: { kind } });
+      expect(await old.repo.verifyLibraryAudit()).toMatchObject({ ok: false, problem: { kind } });
+      expect(await old.repo.verifyAudit(f.b.id)).toMatchObject(INTACT);
+    });
+  }
+
+  // Everything below was so before FR-1112 too: only this computer's own checksums of its own move out of that folder
+  // take the warning away; a failure to read them never does.
+  const noProof: Array<[string, () => Promise<void>]> = [
+    ["the list of old copies is missing", () => rm(list())],
+    ["the list of old copies is damaged", () => writeFile(list(), "{ torn")],
+    ["the list of old copies holds one unusable record beside this one", async () => {
+      const j = JSON.parse(await readFile(list(), "utf8")) as { records: unknown[] };
+      await writeFile(list(), JSON.stringify({ ...j, records: [...j.records, { id: 5 }] }));
+    }],
+    ["the list of old copies cannot be read", async () => {
+      await rm(list());
+      await mkdir(list());
+    }],
+    ["this copy's entry is gone from the list", () => writeFile(list(), JSON.stringify({ formatVersion: 1, records: [] }))],
+    ["the checksums are missing", async () => rm(await hashList())],
+    ["the checksums are damaged", async () => writeFile(await hashList(), "{ torn")],
+    ["the checksums are an empty list", async () => writeFile(await hashList(), JSON.stringify({ files: {}, dirs: [] }))],
+    ["this copy's entry is that of a deleted old copy", () => editEntry({ deleted: { at: NOW, remains: true } })],
+    ["this copy's entry is that of a split", () => editEntry({ split: true })],
+    ["this copy's entry is that of another library", () => editEntry({ libraryId: newId() })],
+    ["MOVED.json is empty", () => writeFile(markFile(), "")],
+    ["MOVED.json does not say which move wrote it", () => editMark({ moveId: undefined })],
+    ["neither this copy's entry nor MOVED.json says which move it was", async () => {
+      await editEntry({ moveId: undefined });
+      await editMark({ moveId: undefined });
+    }],
+    ["MOVED.json is that of another move", () => editMark({ moveId: newId() })],
+    ["MOVED.json names another library", () => editMark({ libraryId: newId() })],
+  ];
+  for (const [what, spoilIt] of noProof) {
+    it(`${what}: the warning stays as before`, async () => {
+      const f = await moved(0);
+      await writeAtNewPlace(f);
+      await spoilIt();
+      const old = await openAgain(f.lib.root);
+      expect(warningsOf(old.repo).sort()).toEqual([["*", "empty"], [f.a.id, "truncated"], [f.b.id, "truncated"]].sort());
+      expect((await old.repo.verifyAudit(f.a.id)).ok).toBe(false);
+    });
+  }
+
+  it("a MOVED.json put by hand into a living library whose log was cut hides nothing (green before FR-1112 too)", async () => {
+    const f = await fixture();
+    await f.lib.close();
+    await spoil(logFile(f.lib.root, f.a.folder), "cut");
+    for (const body of ["", JSON.stringify({ libraryId: f.lib.id, movedAt: NOW })]) {
+      await writeFile(join(f.lib.root, "MOVED.json"), body);
+      const old = await openAgain(f.lib.root);
+      expect(warningsOf(old.repo)).toEqual([[f.a.id, "truncated"]]);
+      await old.lib.close();
+    }
+  });
+
+  // The library lives in the folder, and an entry of this computer's list still names the folder as moved out of: the
+  // entry of a move that stopped before its mark, or of one the library came back from without a later entry here.
+  const livingAgain: Array<[string, (f: Fixture) => Promise<void>]> = [
+    ["a move that stopped before it marked the folder", async (f) => {
+      moveSeams.crashAfter = "switching-journal";
+      await expect(executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+    }],
+    ["a move back whose own old copy the app deleted", async (f) => {
+      await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env });
+      await rm(f.lib.root, { recursive: true });
+      const res = await executeMove((await openAgain(join(tmp, "Dest"))).lib, f.lib.root, { deps: mkDeps(), env });
+      await deleteOldCopy(join(tmp, "Dest"), res.confirmToken);
+    }],
+    ["a move back made by another computer", async (f) => {
+      await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env });
+      await rm(f.lib.root, { recursive: true });
+      const other = { ...mkDeps(), appConfigDir: join(tmp, "config-B"), deviceId: "dev-B", hostname: "host-B" };
+      const there = await openLibrary(join(tmp, "Dest"), other);
+      open.push(there);
+      await executeMove(there, f.lib.root, { deps: other, env });
+    }],
+    ["the folder put back by hand", async (f) => {
+      await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env });
+      await rm(f.lib.root, { recursive: true });
+      await rename(join(tmp, "Dest"), f.lib.root);
+    }],
+  ];
+  for (const [what, come] of livingAgain) {
+    it(`a library living in its folder after ${what}: its logs cut back to that move are said, whatever MOVED.json is put in by hand`, async () => {
+      const f = await fixture();
+      await ownEntry(f.repo);
+      const logs = [logFile(f.lib.root, f.a.folder), logFile(f.lib.root, ".")];
+      const then = await Promise.all(logs.map((p) => readFile(p)));
+      await come(f);
+      const living = await openAgain(f.lib.root);
+      expect([living.lib.mode, warningsOf(living.repo)]).toEqual(["read-write", []]);
+      await living.lib.close();
+      await writeAtNewPlace({ dest: f.lib.root, a: f.a });
+      for (const [i, p] of logs.entries()) await writeFile(p, then[i]!);
+      for (const body of ["", "{}", JSON.stringify({ libraryId: f.lib.id, movedAt: NOW })]) {
+        await writeFile(markFile(), body);
+        const old = await openAgain(f.lib.root);
+        expect(warningsOf(old.repo).sort(), body).toEqual([["*", "truncated"], [f.a.id, "truncated"]].sort());
+        expect((await old.repo.verifyAudit(f.a.id)).ok, body).toBe(false);
+        expect((await old.repo.verifyLibraryAudit()).ok, body).toBe(false);
+        await old.lib.close();
+      }
+    });
+  }
+
+  it("a move that stopped before it marked the folder, and a MOVED.json with that move's own id put in by hand: the logs cut back to that move are said", async () => {
+    const f = await fixture();
+    await ownEntry(f.repo);
+    const logs = [logFile(f.lib.root, f.a.folder), logFile(f.lib.root, ".")];
+    const then = await Promise.all(logs.map((p) => readFile(p)));
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "switching-journal";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    await writeAtNewPlace({ dest: f.lib.root, a: f.a });
+    for (const [i, p] of logs.entries()) await writeFile(p, then[i]!);
+    const { moveId } = (JSON.parse(await readFile(join(dest, ".move-journal.json"), "utf8")) as { switch: { moveId: string } }).switch;
+    expect(moveId).toEqual(expect.any(String));
+    await writeFile(markFile(), JSON.stringify({ libraryId: f.lib.id, movedAt: NOW, moveId }));
+    const old = await openAgain(f.lib.root);
+    expect(warningsOf(old.repo).sort()).toEqual([["*", "truncated"], [f.a.id, "truncated"]].sort());
+    expect((await old.repo.verifyAudit(f.a.id)).ok).toBe(false);
+    expect((await old.repo.verifyLibraryAudit()).ok).toBe(false);
+  });
+
+  // An unfinished move is known to have marked the folder by its own journal at the new place, and by nothing else.
+  type JournalAsRead = { libraryId: string; phase: string; switch: { pendingId: string; done: string[] } };
+  const noMarkKnown: Array<[string, (j: JournalAsRead) => string | undefined]> = [
+    ["is gone", () => undefined],
+    ["is damaged", () => "{ torn"],
+    ["does not have the mark as done", (j) => JSON.stringify({ ...j, switch: { ...j.switch, done: j.switch.done.filter((d) => d !== "mark-old") } })],
+    ["is that of another move", (j) => JSON.stringify({ ...j, switch: { ...j.switch, pendingId: newId() } })],
+  ];
+  for (const [what, change] of noMarkKnown) {
+    it(`an unfinished move whose journal at the new place ${what}: the warning stays as before`, async () => {
+      const f = await fixture();
+      const dest = join(tmp, "Dest");
+      moveSeams.crashAfter = "audit-move";
+      await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      const jp = join(dest, ".move-journal.json");
+      const body = change(JSON.parse(await readFile(jp, "utf8")) as JournalAsRead);
+      if (body === undefined) await rm(jp);
+      else await writeFile(jp, body);
+      const old = await openAgain(f.lib.root);
+      expect(warningsOf(old.repo).map(([id]) => id).sort()).toEqual([f.a.id, f.b.id].sort());
+      expect((await old.repo.verifyAudit(f.a.id)).ok).toBe(false);
+    });
+  }
+
+  for (const name of ["._0001.jsonl", "0001 (conflicted copy).jsonl"]) {
+    it(`another program's file "${name}" lay beside the logs at the move: no warning, and every check is good`, async () => {
+      const f = await fixture();
+      await ownEntry(f.repo);
+      for (const folder of [f.a.folder, "."]) await writeFile(join(dirname(logFile(f.lib.root, folder)), name), "x\n");
+      const dest = join(tmp, "Dest");
+      await executeMove(f.lib, dest, { deps: mkDeps(), env });
+      await writeAtNewPlace({ dest, a: f.a });
+      await assertOldCopyClean({ ...f, dest });
+    });
+  }
+
+  it("one opening of the old copy reads the move's checksums once, not once for each project", async () => {
+    const f = await moved();
+    await writeAtNewPlace(f);
+    const checksums = await hashList();
+    const spy = vi.spyOn(fsp, "readFile");
+    syncBuiltinESMExports();
+    try {
+      const old = await openAgain(f.lib.root);
+      expect(warningsOf(old.repo)).toEqual([]);
+      for (const p of [f.a, f.b]) expect(await old.repo.verifyAudit(p.id)).toMatchObject(INTACT);
+      expect(spy.mock.calls.filter(([p]) => p === checksums)).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it("the old copy opened through a link to its folder: no warning, and every check is good", async () => {
+    const f = await moved();
+    await symlink(f.lib.root, join(tmp, "Link"));
+    const old = await openAgain(join(tmp, "Link"));
+    expect(warningsOf(old.repo)).toEqual([]);
+    expect(await old.repo.verifyAudit(f.a.id)).toMatchObject(INTACT);
+  });
+
+  it("only a log that ends early or is empty can be as the move left it: every other finding stays", async () => {
+    const asMoved = { logAsMoved: async () => true };
+    const left = [];
+    for (const kind of ["chain-broken", "head-mismatch", "truncated", "empty", "anchor-missing"] as const) if (await unlessAsMoved(asMoved, "audit", { kind })) left.push(kind);
+    expect(left).toEqual(["chain-broken", "head-mismatch", "anchor-missing"]);
+  });
+
+  it("the move's checksums are kept by log folder, and only those of the logs: a project is not looked up in the list of every file", async () => {
+    const f = await moved(1);
+    const logs = await logsMovedFrom(mkDeps(), f.lib.root, f.lib.id);
+    expect([...logs!.keys()].sort()).toEqual(["audit", `${f.a.folder}/audit`, `${f.b.folder}/audit`].sort());
+    expect([...logs!.get("audit")!]).toEqual([["0001.jsonl", await sha(logFile(f.lib.root, "."))]]);
+  });
+
+  it("a library moved away and back again: the first move's checksums prove nothing for the folder any more", async () => {
+    const f = await moved();
+    const log = logFile(f.lib.root, f.a.folder);
+    const [then, mark] = [await readFile(log), await readFile(join(f.lib.root, "MOVED.json"))];
+    await rm(f.lib.root, { recursive: true });
+    const n = await openAgain(f.dest);
+    await executeMove(n.lib, f.lib.root, { deps: mkDeps(), env });
+    // The living library's log rolled back to what it was at the first move, and that move's mark put in again.
+    await writeFile(log, then);
+    await writeFile(join(f.lib.root, "MOVED.json"), mark);
+    expect(warningsOf((await openAgain(f.lib.root)).repo)).toContainEqual([f.a.id, "truncated"]);
+  });
+
+  // Where things stand, not a promise: the checksums are those of the files as the move found them. A log cut while the
+  // library was open, just before the move, is therefore said at the new place, which records it, and not at the old copy.
+  it("a log cut while the library was open and then moved at once: the new place records the mismatch", async () => {
+    const f = await fixture();
+    await spoil(logFile(f.lib.root, f.a.folder), "cut");
+    const dest = join(tmp, "Dest");
+    await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    expect((await auditOf(dest, f.a.folder)).filter((e) => e.action.startsWith("audit.anchor")).map((e) => [e.action, e.details?.kind])).toEqual([["audit.anchor-mismatch", "truncated"]]);
+    expect((await (await openAgain(dest)).repo.verifyAudit(f.a.id)).ok).toBe(false);
+    expect(warningsOf((await openAgain(f.lib.root)).repo)).toEqual([]);
+  });
+
+  for (const how of ["emptied", "deleted"] as const) {
+    it(`a project's log ${how} while the library was open and then moved at once is still said at the old copy too: a project always has a log`, async () => {
+      const f = await fixture();
+      await spoil(logFile(f.lib.root, f.a.folder), how);
+      await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env });
+      expect(warningsOf((await openAgain(f.lib.root)).repo)).toEqual([[f.a.id, "empty"]]);
+    });
+  }
 });

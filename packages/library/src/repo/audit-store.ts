@@ -15,7 +15,8 @@ import type { IncompleteRollback } from "@ao/shared";
 import type { UndoCause } from "./txn.js";
 
 export const AUDIT_SEGMENT_SIZE = 10_000;
-const SEGMENT = /^(\d{4,})\.jsonl$/;
+/** The name of a log file; any other file beside the logs is not one. */
+export const SEGMENT = /^(\d{4,})\.jsonl$/;
 
 export type Head = { seq: number; hash: string };
 export type AuditInput = Omit<AuditEvent, "hash" | "prevHash" | "seq">;
@@ -281,6 +282,15 @@ export function checkAnchor(
   return null;
 }
 
+/**
+ * FR-1112: in the old copy of a moved library, a log that ends before this computer's record is no finding while it is
+ * exactly the log the move verified (`Library.logAsMoved`): the record went on with the new place. Every other finding stays.
+ */
+export async function unlessAsMoved<P extends { kind: AnchorProblemKind }>(library: { logAsMoved?: (dir: string) => Promise<boolean> }, dir: string, problem: P | null): Promise<P | null> {
+  if (problem?.kind !== "truncated" && problem?.kind !== "empty") return problem;
+  return (await library.logAsMoved?.(dir)) === true ? null : problem;
+}
+
 interface AnchorsJson {
   formatVersion: 1;
   anchors: Record<string, Head & { at: string; pictureComments?: Head }>;
@@ -362,6 +372,40 @@ export class AnchorStore {
       pin = matches(update.head, previous) && matches(update.pin, pin) ? current : undefined;
     }
     anchors[key] = { ...current, at, ...(pin && validPin(pin, current) ? { pictureComments: pin } : {}) };
+    await this.write(anchors);
+  }
+
+  /** Fails when the file cannot be read. A damaged one does not fail: the next opening deals with it. */
+  async checkReadable(): Promise<void> {
+    await this.readable();
+  }
+
+  /**
+   * FR-1111: a split gives the library that stays a new id. The records of `ids` (projects, or "*" for the library's own
+   * log) under the library `from` are written, whole and unchanged, under the library `to` as well; those of `from` stay.
+   * A damaged file has nothing to carry: the next opening records the missing record (R82). One that cannot be read or
+   * written throws.
+   */
+  async carryOver(from: string, to: string, ids: readonly string[]): Promise<void> {
+    const anchors = await this.readable();
+    if (!anchors) return;
+    const kept = ids.filter((id) => anchors[`${from}/${id}`]);
+    if (kept.length === 0) return;
+    for (const id of kept) anchors[`${to}/${id}`] = anchors[`${from}/${id}`]!;
+    await this.write(anchors);
+  }
+
+  /** The records; undefined when the file is damaged. Any other failure to read it throws. */
+  private async readable(): Promise<Anchors | undefined> {
+    try {
+      return await this.readAll();
+    } catch (err) {
+      if (err instanceof AnchorsUnreadableError) return undefined;
+      throw err;
+    }
+  }
+
+  private async write(anchors: Anchors): Promise<void> {
     await fsp.mkdir(join(this.path, ".."), { recursive: true });
     const body: AnchorsJson = { formatVersion: 1, anchors };
     await writeSmallFileAtomic(this.path, JSON.stringify(body, null, 2), { mode: 0o600 });
