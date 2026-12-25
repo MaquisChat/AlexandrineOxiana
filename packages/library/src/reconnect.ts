@@ -1022,8 +1022,8 @@ function linkable(rel: string): boolean {
 
 /**
  * Searches `searchDir` (depth ≤ 6, symbolic links not followed) for the library's missing files and
- * restores them, through `repo`, the open repo of `lib` (required: a second repo on an open library
- * would run recovery against live writes and fork the audit head).
+ * restores them, through `repo`, the open repo of `lib` (required: a second repo on the same handle
+ * would take its place, and `repo` would refuse every further change, FR-967).
  *
  * A candidate matches by SHA-256 only: candidates of the right size are hashed (decrypted with the
  * project key for encrypted projects). Each candidate restores at most one file per run. Files of

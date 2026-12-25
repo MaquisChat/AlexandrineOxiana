@@ -9,7 +9,7 @@ import type { Annotation, Asset, CitationFormat, Collection, DateRule, ConsentRe
 import { legalBasisFor } from "../capture/legal-basis.js";
 import { KeyNotAvailableError } from "../crypto/format.js";
 import type { KeyRing } from "../crypto/keys.js";
-import type { Library } from "../library.js";
+import { isClosed, type Library } from "../library.js";
 import { acknowledge, type AcknowledgementKind } from "./acknowledge.js";
 import { createAnnotation, deleteAnnotation, listAnnotations, updateAnnotation, type AnnotationDraft, type AnnotationPatch } from "./annotations.js";
 import { addWatchedFolderRecord, recordZoteroWebVersion, removeWatchedFolderRecord, resetZoteroWebVersion, updateWatchedFolderOptions, type WatchedFolderOptionsPatch } from "./import-settings.js";
@@ -103,7 +103,7 @@ import { removeTempFilesOf } from "../fs/atomic.js";
 import { withSourceWaitReport } from "../fs/source-stop.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
 import { removeStaleEntry } from "../destroy-jobs.js";
-import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
+import { InvalidInputError, LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
 import { closePendingWrite, completeRecordedResolves, incompleteDetail, pendingWrites, resolvePendingWrite, stateOf, type PendingWrite, type PendingWriteChoice } from "./pending-writes.js";
 import { inspectMarkers, isOrphanBackup, isOrphanScratchTemp, markerPaths, pendingMarkers, recoverTransactions, type MarkerInspection, type RecoveryOutcome } from "./txn.js";
@@ -725,7 +725,11 @@ export async function openRepoInternal(
   // and the change in its turn has finished.
   const { earlier, opened } = takeOverWriting(core);
   try {
-    if (earlier) await earlier;
+    if (earlier) {
+      await earlier;
+      // Closed during the wait: the lock is given back, and another computer may hold the library. Nothing is read or written.
+      if (isClosed(library)) throw new LibraryClosedError();
+    }
     return await openInto(core, opts);
   } finally {
     opened();

@@ -8,13 +8,13 @@
  * them gave two events the same number, and the log no longer verified.
  */
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { verifyChain, type AuditEvent, type Project } from "@ao/core";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Deps } from "../deps.js";
 import { FAST, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "../export/test-kit.js";
-import { markOffline, markOnline, type Library } from "../library.js";
+import { markOffline, markOnline, openLibrary, type Library } from "../library.js";
 import { reconnect } from "../reconnect.js";
 import { GovernanceViolationError, LibraryClosedError, ReadOnlyLibraryError } from "./errors.js";
 import { appendRefusalEvent, importChange, writeQueueTurn, type Repo } from "./repo.js";
@@ -175,6 +175,56 @@ describe("FR-967: on one handle, the latest opening is the repository that makes
     const ops = opsOf(await wholeChain(kit, p));
     expect(ops).toContain("test.held");
     expect(ops).toContain("test.after");
+  });
+
+  it("the earlier repository refuses from the moment a later opening is asked for, not only once that opening has ended", async () => {
+    kit = await makeKit("ao-fr967-at-once-refused-");
+    const p = await makeProject(kit);
+    const first = kit.repo;
+    const later = kit.reopen();
+    // The same step: nothing has been awaited since the later opening was asked for.
+    expect(() => { change(first, p, "test.first").catch(() => {}); }).toThrow(LibraryClosedError);
+    await change(await later, p, "test.later");
+    const ops = opsOf(await wholeChain(kit, p));
+    expect(ops).toContain("test.later");
+    expect(ops).not.toContain("test.first");
+  });
+
+  it("a later opening still waiting when the library is closed is refused: it does nothing in a library whose lock is given back", async () => {
+    kit = await makeKit("ao-fr967-closed-waiting-");
+    const k = kit;
+    const p = await makeProject(kit);
+    const root = kit.lib.root;
+    const before = opsOf(await auditEvents(kit, p));
+    const held = heldChange(kit.repo, p, "test.held");
+    await held.inside;
+    // As the capture of another computer that has the library by then: an opening that writes sweeps such a folder.
+    const planted = join(root, ".tmp", "capture-other");
+    await mkdir(planted, { recursive: true });
+    await writeFile(join(planted, "page.html"), "<p>synthetic</p>");
+    const there = () => stat(join(planted, "page.html")).then(() => true, () => false);
+    const outcome = kit.reopen().then(() => "opened", (e: unknown) => e);
+    const closed = kit.lib.close();
+    held.release();
+    await held.done;
+    await closed;
+    const ended = await outcome;
+    expect(await there()).toBe(true);
+    expect(ended).toBeInstanceOf(LibraryClosedError);
+    expect(opsOf(await wholeChain(kit, p))).toEqual([...before, "test.held"]);
+
+    const deps: Deps = { clock: () => k.clock.now, deviceId: "dev-A", hostname: "host-A", pid: process.pid, isPidAlive: () => true, appConfigDir: join(k.tmp, "config"), settleMs: 0, setInterval: () => ({}), clearInterval: () => {} };
+    const again = await openLibrary(root, deps);
+    try {
+      expect(again.mode).toBe("read-write");
+      const repo = await open(kit, {}, again);
+      expect(repo.integrityWarnings).toEqual([]);
+      expect(await there()).toBe(false);
+      await change(repo, p, "test.after");
+      expect(opsOf(await wholeChain(kit, p))).toEqual([...before, "test.held", "test.after"]);
+    } finally {
+      await again.close();
+    }
   });
 
   it("an opening for checking only (noHeal) takes nothing over and is not taken over; nor does an opening on a copy of the handle", async () => {
