@@ -1475,15 +1475,20 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     }
     // FR-068 (R607 a): the mark carries the move's id, so that a mark is known to be this move's. Every reader keeps working
     // with marks that lack it (older builds wrote them), and older builds read this one (they need libraryId and movedAt).
-    const marker = JSON.stringify({ libraryId: j.libraryId, movedAt: deps.clock().toISOString(), toHint: sw.details.toHint, moveId: sw.moveId }, null, 2);
+    const mark = { libraryId: j.libraryId, movedAt: deps.clock().toISOString(), toHint: sw.details.toHint, moveId: sw.moveId };
+    const marker = JSON.stringify(mark, null, 2);
     if (!rec.split) {
       await oldWrite(MOVED_MARKER, marker);
       return;
     }
     // Moved project folders first (valid while library.json still names this library), then the
     // old folder becomes a separate library with its own id, remembering the one it was split from.
+    // FR-655 (WB2 M5): each says what its project.json was at the move, from the move's own record of what it verified (so
+    // also when the marking is finished later). Without that record the mark is an older build's, judged by the times.
+    const verified = (await readVerifiedHashes(rec).catch(() => undefined))?.files;
     for (const [i, f] of sw.movedFolders.entries()) {
-      await oldWrite(`${f}/${MOVED_MARKER}`, marker);
+      const projectSha256 = verified?.[`${f}/project.json`];
+      await oldWrite(`${f}/${MOVED_MARKER}`, projectSha256 ? JSON.stringify({ ...mark, projectSha256 }, null, 2) : marker);
       failSeam("split-mark", i + 1);
     }
     // FR-729: the moved projects' kept warnings went with them; the old library keeps the rest (nothing is in both). Run
