@@ -468,6 +468,19 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const [pageOnline, setPageOnline] = useState(false);
   const [checked, setChecked] = useState<Partial<Record<FirstRead, number>>>({});
   const library = useRef<string | null | undefined>(undefined);
+  /**
+   * FR-903: the last library seen open, kept across a closing, so that another library opening without a closing seen
+   * between them is known as a replacement. A closing seen at any time (`library` null) also makes the next open state a
+   * replacement, whichever library opens, the same one included (owner decision, 16 Dec 2026): the draft is cleared.
+   */
+  const lastOpen = useRef<string | undefined>(undefined);
+  /** FR-917: a closing seen and no open state since; nothing typed for the library that went is offered for sending. */
+  const [closed, setClosed] = useState(false);
+  /**
+   * `closed` from the moment the stream's event is handled, before React renders it: a press handled in between sends
+   * nothing either. Set beside every `setClosed`.
+   */
+  const closedNow = useRef(false);
   const readGeneration = useRef(0);
   /** The work lines follow this screen's own event stream (R679 A2). */
   const feed = useEventFeed();
@@ -714,18 +727,55 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     setPageProgress(undefined);
   }, []);
 
-  const refreshProject = useCallback((replacement = false) => {
+  /**
+   * FR-903: what was typed, chosen or shown for a library that has gone goes with it, as on a fresh screen: when another
+   * library replaces it, and when a closing is seen (closed, folder gone, projects locked) and a library is opened after
+   * it, the same one included (owner decision, 16 Dec 2026). `dropEstimate` touches only a ref and setters, so the first
+   * render's copy is safe to keep.
+   */
+  const clearDraft = useCallback(() => {
+    setText(""); setLinkError(null);
+    setUseSession(false); setBrowser("chrome"); setTranscribe("project"); setModel(DEFAULT_SPEECH_MODEL); setRefresh(false);
+    setLegalBasis(""); setLegalError(null); setLegalRefused(false);
+    setProfileUrl(""); setCheckAgain("never"); setSince(""); setUntil(""); setMaxItems(""); setTypes([]);
+    setMetadataOnly(false); setComments(false); setProfileError(null);
+    // Before the fields change, so the estimate closes without "settings changed".
+    dropEstimate();
+    setEstStatus("");
+    estTouched.current = false;
+    setSwitchNote(undefined);
+    // An acknowledgement asked for or given in the earlier library is not given to the later one; its project read sets it.
+    setAck(null); setAckError(null); setAcknowledged(false);
+    // The earlier library's outcomes are not shown under the later one's name (as at a lock).
+    setNotice(null); setFormError(null); setFormErrorFrom(undefined);
+  }, []);
+
+  /**
+   * `withdraw`: the open library may hold another project under this id (a closing included), so neither the project nor
+   * its rules stay on offer while they are read again. `replacement`: a closing was seen since the last open state (or,
+   * before the first one, at all), whichever library is open now, or a library was seen open before and the one now open
+   * is another; the draft is cleared. Not a replacement: a plain state of the same library, a stream lost and reopened on
+   * it, or the first library seen open with no closing seen before it.
+   */
+  const refreshProject = useCallback((withdraw = false, replacement = false) => {
     retirePage();
     // A previous answer can still arrive before the old effects have cleaned up.
     readGeneration.current++;
-    if (replacement) {
+    if (withdraw) {
       setProject(undefined);
       setPolicy(undefined);
+    }
+    if (replacement) {
+      // Answers to requests sent for the library that went are dropped, as after a lock (projectGuard).
+      lockGeneration.current++;
+      // FR-914: and a refusal of a capture started there no longer opens the legal-basis field, as after a lock.
+      startedHere.current.clear();
+      clearDraft();
     }
     setLoadError(null);
     setUnanswered({});
     setTries(t => ({ project: t.project + 1, policy: t.policy + 1 }));
-  }, [retirePage]);
+  }, [retirePage, clearDraft]);
 
   // capture.progress events of this project, for as long as the screen is shown.
   useEffect(() => {
@@ -772,13 +822,23 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
               if ((ev.type === "library.state" && state?.open !== true) || state?.open === false ||
                   folder?.gone || folder?.projectsLocked || folder?.otherLibrary) {
                 library.current = null;
+                closedNow.current = true;
+                setClosed(true);
                 retirePage();
                 setPageOnline(false);
               } else if (ev.type === "library.state") {
                 // A lock or rules edit publishes plain library.state even when both ids are unchanged.
                 const next = state?.libraryId;
-                refreshProject(library.current !== undefined && library.current !== next);
+                refreshProject(
+                  library.current !== undefined && library.current !== next,
+                  // Owner decision (16 Dec 2026): a closing seen at any time counts, for the same id too, and before the
+                  // stream's first open state too (the screen cannot tell which library its first reads came from).
+                  library.current === null || (lastOpen.current !== undefined && lastOpen.current !== next),
+                );
+                lastOpen.current = next;
                 library.current = next;
+                closedNow.current = false;
+                setClosed(false);
                 setPageOnline(true);
               }
             }
@@ -844,6 +904,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const legalNeeded = (withComments: boolean) => !fallback && (!!policy?.legalBasisRequired || legalRefused || withComments);
   const showLegal = !!policy && (policy.legalBasisRequired || legalRefused || comments);
   const legalRequired = legalNeeded(comments);
+  // FR-903: a basis whose field is not shown (rules that ask for none, "Include comments" unticked) is never sent.
+  const sentBasis = showLegal ? legalBasis.trim() : "";
 
   const checkLegal = (withComments: boolean): boolean => {
     if (legalNeeded(withComments) && !legalBasis.trim()) {
@@ -864,7 +926,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     else if (transcribe === "no") o.transcribe = false;
     if (transcribe !== "no" && model) o.transcribeModel = model;
     if (refresh) o.refreshIfExists = true;
-    if (legalBasis.trim()) o.legalBasis = legalBasis.trim();
+    if (sentBasis) o.legalBasis = sentBasis;
     return o;
   };
 
@@ -887,8 +949,10 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     if (err instanceof ApiClientError && err.code === "CONFLICT" && err.reason === CAPTURE_RUNNING) void readQueues();
   };
 
+  // FR-917: "Capture links", "Capture profile" and "Start" begin here. While a closing has been seen and no open state
+  // since, they send nothing and change nothing, even when pressed before the screen has shown them disabled.
   const start = async (run: () => Promise<void>) => {
-    if (busy.current) return;
+    if (closedNow.current || busy.current) return;
     busy.current = true;
     setSubmitting(true);
     setFormError(null);
@@ -904,7 +968,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
 
   /** As `start`, for the profile form: its own synchronous guard and busy, so the links form is never held (R683 D2). */
   const startProfileWork = async (run: () => Promise<void>) => {
-    if (profileBusy.current) return;
+    if (closedNow.current || profileBusy.current) return;
     profileBusy.current = true;
     setProfileSubmitting(true);
     setFormError(null);
@@ -950,7 +1014,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const maxNumber = maxItems.trim() === "" ? undefined : Number(maxItems);
 
   /** The profile form as it is now: the address and every option that goes into the request (R683 B1). */
-  const profileForm = JSON.stringify([profileUrl.trim(), checkAgain, since, until, maxItems, types, metadataOnly, comments, legalBasis.trim(), useSession, browser, transcribe, model, refresh]);
+  const profileForm = JSON.stringify([profileUrl.trim(), checkAgain, since, until, maxItems, types, metadataOnly, comments, sentBasis, useSession, browser, transcribe, model, refresh]);
   const profileUrlNow = useRef(profileUrl);
   profileUrlNow.current = profileUrl;
 
@@ -1078,7 +1142,9 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
           setShown(null);
         }
         profileRef.current?.focus();
-        if (checkAgain !== "never") {
+        // FR-917: answered while the library is closed, the run is listed but its schedule is not set, silently, as after
+        // a replacement: the library it was asked for has gone, and the one the service opens next may be another.
+        if (checkAgain !== "never" && !closedNow.current) {
           try {
             const { check } = await schedules.api.set(scheduleFromCapture(url, estimate.title, checkAgain, options));
             if (!current()) return;
@@ -1129,15 +1195,27 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     ackRunning.current = true;
     setAckBusy(true);
     setAckError(null);
+    // FR-903: an answer that comes after another library (or a lock) is dropped: it ticks nothing for the later one.
+    const current = projectGuard();
+    // FR-915: a dropped answer closes the dialog it was asked from (still open after a lock); a dialog opened since, for
+    // another library, stays.
+    const asked = ack;
+    const dropped = () => {
+      if (live.current) setAck((a) => (a === asked ? null : a));
+    };
     try {
       const list = await api.acknowledge(projectId);
-      if (!live.current) return;
+      if (!current()) {
+        dropped();
+        return;
+      }
       setAcknowledged(list.includes("cookies"));
       if (ack?.from === "checkbox") setUseSession(true);
       else setNotice("Your acknowledgement is recorded. Capture again to start.");
       setAck(null);
     } catch (err) {
-      if (live.current) setAckError(plainError(err, "The acknowledgement could not be recorded."));
+      if (current()) setAckError(plainError(err, "The acknowledgement could not be recorded."));
+      else dropped();
     } finally {
       ackRunning.current = false;
       if (live.current) setAckBusy(false);
@@ -1327,7 +1405,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
           </>
         )}
         <div className="ao-capture__actions">
-          <button type="submit" className="ao-capture__primary" disabled={submitting || !ready}>
+          <button type="submit" className="ao-capture__primary" disabled={submitting || !ready || closed}>
             Capture links
           </button>
           {submitting && <span role="status">Starting…</span>}
@@ -1495,11 +1573,12 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
             onStart={() => void startProfile()}
             onCancel={cancelEstimate}
             busy={profileSubmitting}
+            startDisabled={closed}
           />
         )}
         <div className="ao-capture__actions">
           {!shown && (
-            <button type="submit" className="ao-capture__primary" disabled={profileSubmitting || !ready}>
+            <button type="submit" className="ao-capture__primary" disabled={profileSubmitting || !ready || closed}>
               Capture profile
             </button>
           )}
