@@ -1617,3 +1617,64 @@ describe("a person acting as the page opens, while it confirms its library", () 
     }
   });
 });
+
+/**
+ * FR-839: a destruction names the library whose list it was made on. Refused because another library is open, the page
+ * finds out which one with one read of the libraries and follows it, as after a refused save of the rules (C7).
+ */
+describe("FR-839: a destruction refused because another library is open", () => {
+  it("nothing is destroyed; the list is read again, and after one read of the libraries the page follows the library that is open", async () => {
+    const second = gate();
+    try {
+      const { svc } = openPage({ libraries: { 2: { wait: second.promise } } });
+      const lists: string[] = [];
+      const presses: Array<Record<string, unknown>> = [];
+      const destroyed: string[] = [];
+      server.use(
+        http.get(url("/projects/p1/retention"), () => {
+          lists.push(svc.open);
+          return HttpResponse.json({ destroyAfter: "2020-01-01", timeZone: null, due: [{ sourceId: "s1", title: `Interview in ${svc.open}`, assetIds: ["a1"] }], libraryId: svc.open });
+        }),
+        http.post(url("/projects/p1/retention/destroy"), async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          presses.push(body);
+          if (typeof body.libraryId === "string" && body.libraryId !== svc.open) return closed();
+          destroyed.push(svc.open);
+          return HttpResponse.json({
+            certificateFile: "Projects/First project/retention/destruction-2026-12-25 0930.json",
+            certificate: { kind: "destruction-certificate", at: "2026-12-25T09:30:00.000Z", actor: "ana", assets: [{ assetId: "a1" }], backups: { status: "none", containing: [], deleted: [] }, notice: "Done." },
+          });
+        }),
+      );
+      await waitFor(() => expect(box().disabled).toBe(false));
+      await screen.findByText("Interview in lib-a");
+      const projectReads = svc.projectReads;
+      const listsBefore = lists.length;
+      svc.open = "lib-b";
+      fireEvent.click(screen.getByRole("button", { name: "Destroy raw data" }));
+      const dialog = within(screen.getByRole("dialog", { name: "Destroy raw data" }));
+      fireEvent.change(dialog.getByRole("textbox", { name: /Type destroy to confirm/ }), { target: { value: "destroy" } });
+      fireEvent.click(dialog.getByRole("button", { name: "Destroy permanently" }));
+      await waitFor(() => expect(presses).toHaveLength(1));
+      await settle();
+      expect(destroyed).toEqual([]);
+      expect(presses).toEqual([{ assetIds: ["a1"], confirm: true, libraryId: "lib-a" }]);
+      expect(screen.getByRole("alert").textContent).toBe(closedText);
+      expect(lists.slice(listsBefore)).toEqual(["lib-b"]);
+      expect(svc.libraryReads).toBe(2);
+      expect(svc.gets).not.toContain("lib-b");
+      second.release();
+      await waitFor(() => expect(svc.gets.at(-1)).toBe("lib-b"));
+      await screen.findByRole("button", { name: "Save changes" });
+      await screen.findByText("Interview in lib-b");
+      await settle();
+      expect(screen.queryByText(closedText)).toBeNull();
+      expect(svc.projectReads).toBe(projectReads + 1);
+      expect(svc.libraryReads).toBe(2);
+      expect(presses).toHaveLength(1);
+      expect(destroyed).toEqual([]);
+    } finally {
+      second.release();
+    }
+  });
+});

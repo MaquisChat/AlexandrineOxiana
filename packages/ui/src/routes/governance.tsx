@@ -259,13 +259,14 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   }, [client, onGovernance]);
 
   /**
-   * The service refused a rules read or save because another library is open (LIBRARY_CLOSED): one read of the libraries
-   * finds out which, and its answer is applied as a library.state event would be. Never two reads in the air, never a
-   * retry: a refusal while one is waiting or out is answered by it, unless the identity has moved since that one began (a
-   * change the stream reported): its answer would be dropped, so the refusal gets a recovery of its own, for the identity
-   * held now, which still waits for the read out (FR-919 review M1). The one replaced is no longer `recovery.current`: it
-   * makes no read if still waiting, its answer is dropped, and its promise says false. The screen tells the route only
-   * when the refusal names another library (`reason: "other-library"`), which an older service never sends (R468 M1).
+   * The service refused a rules read or save, or a destruction (FR-839), because another library is open (LIBRARY_CLOSED):
+   * one read of the libraries finds out which, and its answer is applied as a library.state event would be. Never two reads
+   * in the air, never a retry: a refusal while one is waiting or out is answered by it, unless the identity has moved
+   * since that one began (a change the stream reported): its answer would be dropped, so the refusal gets a recovery of its
+   * own, for the identity held now, which still waits for the read out (FR-919 review M1). The one replaced is no longer
+   * `recovery.current`: it makes no read if still waiting, its answer is dropped, and its promise says false. The screen
+   * tells the route only when the refusal names another library (`reason: "other-library"`), which an older service never
+   * sends (R468 M1).
    *
    * FR-919 (the owner's decision, R1096): the promise, the same for every refusal the read answers, says once the read has
    * ended whether it left the library as it was: true when it found the library held open again, or failed; false when

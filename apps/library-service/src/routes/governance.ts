@@ -10,7 +10,8 @@
  * Also the two governance controls that keep files (Task 36): protocol approval documents dropped
  * onto the protocol record (stored under `<Project>/protocol/`, sealed in encrypted projects), and
  * retention — the raw originals due under `retention.rawDataDestroyAfter`, and their destruction
- * (only those due, only with `confirm: true`), answered with the destruction certificate. A
+ * (only those due, only with `confirm: true`, and in no other library than the one the request names:
+ * the list of what is due names its own; FR-839), answered with the destruction certificate. A
  * certificate is always shown as written at the destruction together with its amendments and the
  * resulting status of its backups step (R147): in the answer to a destruction, and in the list of
  * the project's certificates.
@@ -166,10 +167,10 @@ function pictureCommentIntent(body: Obj) {
 }
 
 /**
- * The library a rules request was made for (R1088): the open one may since have become another library holding a copy
- * of the same project. Absent only when the key is not there at all; given, it must be one non-empty text, so that a
- * `null`, an empty or a repeated query value never passes as "no library named". Compared with the session the handler
- * goes on to use, taken in the same step, before anything of that library is read.
+ * The library a request of the rules (R1088) or a destruction (FR-839) was made for: the open one may since have become
+ * another library holding a copy of the same project. Absent only when the key is not there at all; given, it must be one
+ * non-empty text, so that a `null`, an empty or a repeated query value never passes as "no library named". Compared with
+ * the session the handler goes on to use, taken in the same step, before anything of that library is read.
  */
 function refuseOtherLibrary(s: Session, o: Obj): void {
   if (!Object.hasOwn(o, "libraryId")) return;
@@ -302,8 +303,9 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
       const sf = await s.repo.getSource(projectId, d.sourceId);
       out.push({ sourceId: d.sourceId, title: sf.source.title.variants[0]?.value ?? "", assetIds: d.assetIds });
     }
-    // The time zone the retention date is read in (R92, R93); null: UTC.
-    return { destroyAfter, timeZone: s.repo.getProject(projectId).timeZone ?? null, due: out };
+    // The time zone the retention date is read in (R92, R93); null: UTC. The library that was read: a destruction of what
+    // is listed here names it (FR-839).
+    return { destroyAfter, timeZone: s.repo.getProject(projectId).timeZone ?? null, due: out, libraryId: s.lib.id };
   });
 
   // The project's time zone (R93): a real IANA zone name, or null to read its dates in UTC again.
@@ -319,7 +321,14 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
   });
 
   app.post("/projects/:id/retention/destroy", async (req) => {
-    const s = state.requireWritable();
+    // FR-839: it cannot be undone, so it reaches only the library whose list it was made on. In the order of a save of the
+    // rules (above): one made for another library is answered as such before anything of this one is read, and before this
+    // one's own refusals. One that names no library (an older screen's) is served as before.
+    state.assertNotMoving();
+    const s = state.requireSession();
+    const raw: unknown = req.body;
+    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) refuseOtherLibrary(s, raw as Obj);
+    state.requireWritable();
     const projectId = projectParam(ctx, req);
     const b = bodyOf(req);
     const assetIds = strArray(b, "assetIds", { max: 10_000, itemMax: 64 });

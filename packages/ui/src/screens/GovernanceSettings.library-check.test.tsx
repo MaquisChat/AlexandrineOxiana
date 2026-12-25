@@ -1,6 +1,7 @@
 /**
  * The rules screen names the library of each rules request and never carries a draft or a decision from one library's
- * rules to another's (the library-switch review, cases 1 to 7). The real client runs against MSW, as the service answers.
+ * rules to another's (the library-switch review, cases 1 to 7), and a destruction names the library of the list it was made
+ * on (FR-839). The real client runs against MSW, as the service answers.
  */
 import { createHash, webcrypto } from "node:crypto";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -820,6 +821,204 @@ describe("a decision refused for naming no library (case 7)", () => {
     await settle();
     expect(svc.puts).toHaveLength(1);
     expect(svc.puts[0]).toMatchObject({ libraryId: "lib-a", pictureComments: { action: kind } });
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * FR-839, as R1088 for the rules: a destruction cannot be undone, so it reaches only the library whose list it was made
+ * on. The list of what is due names its library, the press sends that name back, and the service refuses it for any other
+ * before anything of the open one is read. The page then reads the list again and tells the route, which follows.
+ */
+describe("FR-839: the library whose raw files a press destroys", () => {
+  interface Due {
+    /** The library the list names, when it is not simply the open one (an answer that is malformed). */
+    names?: unknown;
+    /** The lists asked for so far. */
+    lists: number;
+    presses: Array<Record<string, unknown>>;
+    /** The library whose files each press destroyed. */
+    destroyed: string[];
+    /** Answers given once each, ahead of the model's own; a promise holds the answer until it settles, then the model answers. */
+    nextLists: Array<Response | Promise<void>>;
+    nextPresses: Array<Response | Promise<void>>;
+  }
+
+  /** The same project in every library, with the same two files due in each; the list's title says which library answered. */
+  function due(svc: Service, start: Partial<Due> = {}): Due {
+    const d: Due = { lists: 0, presses: [], destroyed: [], nextLists: [], nextPresses: [], ...start };
+    server.use(
+      http.get(url("/projects/p/retention"), async () => {
+        d.lists++;
+        const next = d.nextLists.shift();
+        if (next instanceof Response) return next;
+        await next;
+        return HttpResponse.json({
+          destroyAfter: "2020-01-01",
+          timeZone: null,
+          due: d.destroyed.includes(svc.open) ? [] : [{ sourceId: "s1", title: `Interview in ${svc.open}`, assetIds: ["a1", "a2"] }],
+          ...(svc.older ? {} : { libraryId: "names" in d ? d.names : svc.open }),
+        });
+      }),
+      http.post(url("/projects/p/retention/destroy"), async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        d.presses.push(body);
+        const next = d.nextPresses.shift();
+        if (next instanceof Response) return next;
+        await next;
+        if (!svc.older && typeof body.libraryId === "string" && body.libraryId !== svc.open) return closed();
+        d.destroyed.push(svc.open);
+        return HttpResponse.json({
+          certificateFile: "Projects/Field/retention/destruction-2026-12-25 0930.json",
+          certificate: { kind: "destruction-certificate", at: "2026-12-25T09:30:00.000Z", actor: "ana", assets: [{ assetId: "a1" }, { assetId: "a2" }], backups: { status: "none", containing: [], deleted: [] }, notice: "Done." },
+        });
+      }),
+    );
+    return d;
+  }
+
+  const card = () => within(screen.getByRole("region", { name: "Retention and destruction" }));
+  const alerts = () => card().queryAllByRole("alert").map((a) => a.textContent);
+  function openWindow() {
+    fireEvent.click(screen.getByRole("button", { name: "Destroy raw data" }));
+    return within(screen.getByRole("dialog", { name: "Destroy raw data" }));
+  }
+  function confirm(dialog: ReturnType<typeof openWindow>) {
+    fireEvent.change(dialog.getByRole("textbox", { name: /Type destroy to confirm/ }), { target: { value: "destroy" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Destroy permanently" }));
+  }
+
+  it("the press names the library of the list it was made on, not the route's", async () => {
+    const svc = serve();
+    const d = due(svc);
+    route.library = "lib-a";
+    await open();
+    await screen.findByText("Interview in lib-a");
+    route.library = "lib-b";
+    confirm(openWindow());
+    await waitFor(() => expect(d.destroyed).toEqual(["lib-a"]));
+    expect(d.presses).toEqual([{ assetIds: ["a1", "a2"], confirm: true, libraryId: "lib-a" }]);
+    await settle();
+    expect(alerts()).toEqual([]);
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Partial<Service>, Partial<Due>]>([
+    ["an older service's list, which names no library", { older: true }, {}],
+    ["a list that names null", {}, { names: null }],
+    ["a list that names an empty text", {}, { names: "" }],
+    ["a list that names a number", {}, { names: 7 }],
+  ])("%s: the press names none, as before", async (_what, service, list) => {
+    const svc = serve(service);
+    const d = due(svc, list);
+    route.library = "lib-a";
+    await open();
+    await screen.findByText("Interview in lib-a");
+    confirm(openWindow());
+    await waitFor(() => expect(d.destroyed).toEqual(["lib-a"]));
+    expect(d.presses).toEqual([{ assetIds: ["a1", "a2"], confirm: true }]);
+  });
+
+  it("another library is open: nothing is destroyed, the answer's sentence stands, the list is read again and the route is told once; the next press is made on that list", async () => {
+    const svc = serve();
+    const d = due(svc);
+    route.library = "lib-a";
+    await open();
+    await screen.findByText("Interview in lib-a");
+    svc.open = "lib-b";
+    confirm(openWindow());
+    await waitFor(() => expect(d.presses).toHaveLength(1));
+    await settle();
+    expect(d.destroyed).toEqual([]);
+    expect(d.presses).toEqual([{ assetIds: ["a1", "a2"], confirm: true, libraryId: "lib-a" }]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(d.lists).toBe(2);
+    expect(screen.queryByText("Interview in lib-a")).toBeNull();
+    expect(screen.getByText("Interview in lib-b")).toBeTruthy();
+    expect(alerts()).toEqual([closedText]);
+    expect(route.refused).toHaveBeenCalledOnce();
+    confirm(openWindow());
+    await waitFor(() => expect(d.destroyed).toEqual(["lib-b"]));
+    expect(d.presses[1]).toEqual({ assetIds: ["a1", "a2"], confirm: true, libraryId: "lib-b" });
+    await settle();
+    expect(route.refused).toHaveBeenCalledOnce();
+  });
+
+  it("the list read again while the window is open, and answered by another library, does not turn the press to that library", async () => {
+    const svc = serve();
+    const d = due(svc);
+    route.library = "lib-a";
+    const { raw, save } = await open();
+    await screen.findByText("Interview in lib-a");
+    // A save of the rules reads the list again; that read is out when the window opens on the first library's list.
+    const second = gate();
+    d.nextLists.push(second.promise);
+    fireEvent.change(raw(), { target: { value: base + "# synthetic edit\n" } });
+    fireEvent.click(save());
+    await waitFor(() => expect(d.lists).toBe(2));
+    const dialog = openWindow();
+    svc.open = "lib-b";
+    second.release();
+    await screen.findByText("Interview in lib-b");
+    confirm(dialog);
+    await waitFor(() => expect(d.presses).toHaveLength(1));
+    await settle();
+    expect(d.destroyed).toEqual([]);
+    expect(d.presses[0]).toMatchObject({ libraryId: "lib-a" });
+    expect(alerts()).toEqual([closedText]);
+    expect(route.refused).toHaveBeenCalledOnce();
+  });
+
+  it("the list cannot be read again after the refusal: the refusal's sentence stays, with the list's own beside it", async () => {
+    const svc = serve();
+    const d = due(svc);
+    route.library = "lib-a";
+    await open();
+    await screen.findByText("Interview in lib-a");
+    svc.open = "lib-b";
+    d.nextLists.push(HttpResponse.json({ error: { code: "INTERNAL", message: "The list could not be read." } }, { status: 500 }));
+    confirm(openWindow());
+    await waitFor(() => expect(d.presses).toHaveLength(1));
+    await settle();
+    expect(d.destroyed).toEqual([]);
+    expect(d.lists).toBe(2);
+    expect(alerts()).toEqual([closedText, "The list could not be read."]);
+  });
+
+  it.each([
+    ["a closed library's that names no other library", 409, { code: "LIBRARY_CLOSED", message: closedText }],
+    ["any other", 400, { code: "VALIDATION", message: "Only raw originals that are due for destruction can be destroyed." }],
+  ])("a refusal of another kind (%s): its sentence, as before; the list is not read again and the route is told nothing", async (_what, status, error) => {
+    const svc = serve();
+    const d = due(svc);
+    route.library = "lib-a";
+    await open();
+    await screen.findByText("Interview in lib-a");
+    d.nextPresses.push(HttpResponse.json({ error }, { status }));
+    confirm(openWindow());
+    await waitFor(() => expect(alerts()).toEqual([error.message]));
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(d.lists).toBe(1);
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+
+  it("the page left while the press is out: refused as another library's, it reads nothing again and tells the route nothing", async () => {
+    const svc = serve();
+    const d = due(svc);
+    route.library = "lib-a";
+    const { unmount } = await open();
+    await screen.findByText("Interview in lib-a");
+    const press = gate();
+    d.nextPresses.push(press.promise);
+    confirm(openWindow());
+    await waitFor(() => expect(d.presses).toHaveLength(1));
+    svc.open = "lib-b";
+    unmount();
+    press.release();
+    await settle();
+    expect(d.destroyed).toEqual([]);
+    expect(d.lists).toBe(1);
     expect(route.refused).not.toHaveBeenCalled();
   });
 });
