@@ -373,6 +373,18 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     // R29-H M1: every path that shows a record passes here.
     menuFollowsRecord(f);
   };
+  /**
+   * FR-873: the answer of a change outranks every read asked before it: such a read may hold the record from before the
+   * change, however late it answers. `changes` counts the changes' answers shown; a read notes it when it is sent, and
+   * is not drawn once it has moved on.
+   */
+  const changes = useRef(0);
+  /** Shows a change's answer. A read of the page still out is replaced by a new one (the saved comments wait for it). */
+  const showChange = (f: VerifiedSource) => {
+    changes.current++;
+    showFile(f);
+    if (recordOut.current) setReloads((n) => n + 1);
+  };
   useEffect(
     () => () => {
       gen.current++;
@@ -405,20 +417,21 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
       putLineMenu(undefined);
     }
     const g = gen.current;
+    const c = changes.current;
     let live = true;
     // FR-756: given up after `firstReadMs` (its request cancelled), and cancelled when the panel is closed.
     const ac = new AbortController();
     recordOut.current = true;
     readWithin((signal) => api.sources.get(projectId, sourceId, { signal }), firstReadMs, ac.signal)
       .then((f) => {
-        if (!live || g !== gen.current) return;
+        if (!live || g !== gen.current || c !== changes.current) return;
         recordOut.current = false;
         setUnanswered(undefined);
         setConfirmedRecord(requestedRecord);
         showFile(f as VerifiedSource);
       })
       .catch((err: unknown) => {
-        if (!live || g !== gen.current) return;
+        if (!live || g !== gen.current || c !== changes.current) return;
         recordOut.current = false;
         // No answer: its own sentence alone, with "Try again"; an answer the panel handles as before. R623 (Minor 1): the
         // alert of the read before (a refusal) is replaced when this read settles, as a failure replaced it before.
@@ -516,7 +529,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
       const f = await api.verification.confirmField(projectId, sourceId, field, value);
       if (g !== gen.current) return;
       refocus.current = field;
-      showFile(f as VerifiedSource);
+      showChange(f as VerifiedSource);
       onChanged?.();
     } catch (err) {
       throw new Error(failed(err, "The library service did not answer."));
@@ -540,7 +553,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     try {
       const f = await api.verification.recheckSource(projectId, sourceId);
       if (g !== gen.current) return;
-      showFile(f as VerifiedSource);
+      showChange(f as VerifiedSource);
       setRecheckNote("Rechecked. The badges show the result.");
       onChanged?.();
     } catch (err) {
@@ -595,11 +608,13 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     const g = gen.current;
     const t = setTimeout(
       () => {
+        const c = changes.current;
         apiRef.current.sources
           .get(projectId, sourceId)
           .then((f) => {
             if (g !== gen.current) return;
-            showFile(f as VerifiedSource);
+            // FR-873: a change answered since: not drawn, but counted as a read, so that the follow-up goes on.
+            if (c === changes.current) showFile(f as VerifiedSource);
             setRetry((r) => (r.state === "started" ? { ...r, reads: r.reads + 1 } : r));
           })
           .catch((err: unknown) => {
@@ -642,7 +657,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     try {
       const f = await api.sources.update(projectId, sourceId, patch);
       if (g !== gen.current) return;
-      showFile(f as VerifiedSource);
+      showChange(f as VerifiedSource);
       setEditing(false);
       onChanged?.();
     } catch (err) {
@@ -721,7 +736,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     try {
       const f = await call();
       if (g !== gen.current) return;
-      showFile(f as VerifiedSource);
+      showChange(f as VerifiedSource);
       headingIfLost();
       onChanged?.();
     } catch (err) {
