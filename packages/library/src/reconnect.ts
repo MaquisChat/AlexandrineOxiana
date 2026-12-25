@@ -34,7 +34,7 @@ import type { LocationEnv } from "./location.js";
 import { listUnfinishedMoves, movedToFor } from "./old-copies.js";
 import { recordLocation } from "./registry.js";
 import { LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError, isLockedRefusal } from "./repo/errors.js";
-import { assertContained, maySourceFolder } from "./repo/io.js";
+import { assertContained, makeInside, maySourceFolder } from "./repo/io.js";
 import { holdsLock, newAttentionId, projectFolders, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import {
   appendLibraryEvent,
@@ -1360,7 +1360,7 @@ async function copyBack(
   return inTurn(async (stop) => {
     if (await pathExists(target)) return (await verify(target)) ? "restored-meanwhile" : "target-exists";
     await assertContained(root, target);
-    await fsp.mkdir(dirname(target), { recursive: true });
+    await makeInside(root, dirname(target));
     await assertContained(root, target);
     await removeStagedLeftovers(target);
     const staged = tempPathFor(target);

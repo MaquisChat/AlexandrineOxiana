@@ -14,6 +14,7 @@ import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import yauzl from "yauzl";
 import { isDiskFull } from "../fs/disk-full.js";
+import { makeInside } from "../repo/io.js";
 import { UnsafeFileError } from "./errors.js";
 
 export const ZIP_LIMITS = {
@@ -150,6 +151,8 @@ export interface ExtractOptions {
   beforeWrite?: (declaredTotalBytes: number) => Promise<void>;
   /** Write runs of zeros as holes (sparse files), e.g. for restored backups. */
   sparse?: boolean;
+  /** Folders missing above the one unpacked into are made only below this one, never itself (default: its parent). */
+  within?: string;
 }
 
 const ZERO_RUN = 64 * 1024;
@@ -261,7 +264,7 @@ export async function extractArchive(
     } catch (err) {
       throw new HookError(err);
     }
-    await fsp.mkdir(destDir, { recursive: true, mode: 0o700 });
+    await makeInside(opts.within ?? dirname(destDir), destDir, 0o700);
     if (process.platform !== "win32") await fsp.chmod(destDir, 0o700);
     const base = resolve(destDir);
     const out: ExtractedEntry[] = [];
@@ -287,7 +290,7 @@ export async function extractArchive(
       const target = join(base, ...segs);
       const rel = relative(base, target);
       if (rel.startsWith("..") || rel.split(sep).includes("..")) throw new UnsafeFileError("zip-path", PATH_REASON);
-      await fsp.mkdir(dirname(target), { recursive: true, mode: 0o700 });
+      await makeInside(base, dirname(target), 0o700);
       let bytes = 0;
       // R454: the entry's stream reads (yauzl pipes it into the inflater) as soon as it is opened, so nothing is awaited
       // between opening it and handing it to `pipeline`, or its error has no listener: the sparse target first.

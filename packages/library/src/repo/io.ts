@@ -2,7 +2,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
-import { dirname, join, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { LibraryRelativePath } from "@ao/core";
 import { assertLiveKey, decryptStream, encryptStream, noteOpening } from "../crypto/format.js";
 import { PathEscapeError, TornFileError } from "./errors.js";
@@ -11,6 +11,31 @@ import { PathEscapeError, TornFileError } from "./errors.js";
 export function absPath(root: string, rel: string): string {
   LibraryRelativePath.parse(rel);
   return join(root, ...rel.split("/"));
+}
+
+/**
+ * FR-795 (7): makes the folder `dir` and those missing between it and `base`, never `base` itself or what lies above it. A
+ * library whose folder is gone (renamed, its disk removed) answers ENOENT, and nothing is made at its old place: an empty
+ * folder there would keep the library from being renamed back. As a recursive mkdir otherwise: folders already there are
+ * kept, and `mode` is given to each one made. A `dir` outside `base` (an export's, chosen by the researcher) is made
+ * with its parents.
+ */
+export async function makeInside(base: string, dir: string, mode?: number): Promise<void> {
+  const rel = relative(base, dir);
+  if (rel === "") return;
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    await fsp.mkdir(dir, { recursive: true, ...(mode === undefined ? {} : { mode }) });
+    return;
+  }
+  let at = base;
+  for (const part of rel.split(sep)) {
+    at = join(at, part);
+    try {
+      await fsp.mkdir(at, mode === undefined ? {} : { mode });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || !(await fsp.stat(at)).isDirectory()) throw err;
+    }
+  }
 }
 
 export async function readMaybe(path: string, signal?: AbortSignal): Promise<Buffer | null> {

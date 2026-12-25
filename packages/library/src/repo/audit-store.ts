@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { sealEvent, verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
 import { readMaybeWithRetry, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { SimulatedCrash, seams } from "./seams.js";
-import { appendDurable, assertContained, stripUndefined, undoAppend, type AppendUndo } from "./io.js";
+import { appendDurable, assertContained, makeInside, stripUndefined, undoAppend, type AppendUndo } from "./io.js";
 import type { IncompleteRollback } from "@ao/shared";
 import type { UndoCause } from "./txn.js";
 
@@ -219,7 +219,7 @@ export class AuditStore {
     // be written through a symbolic link, whether or not a transaction is running.
     const path = join(this.dir, this.segmentName(event.seq));
     await assertContained(dirname(this.dir), path);
-    await fsp.mkdir(this.dir, { recursive: true });
+    await makeInside(dirname(this.dir), this.dir);
     const prevHead = this.head;
     if (seams.crashAt === "torn-audit") {
       // Test seam: the process dies halfway through writing this event's line.

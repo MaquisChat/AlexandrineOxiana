@@ -27,7 +27,7 @@ import { isTempNameOf, writeFileAtomic } from "./fs/atomic.js";
 import type { KeyRing } from "./crypto/keys.js";
 import { getMeta, setMeta, type IndexDb } from "./index/db.js";
 import { listProjectEntries, projectKey } from "./index/changes.js";
-import { appendDurable, assertContained, decryptBytes, incompleteTail, openLine, readMaybe, sealLine, truncateDurable } from "./repo/io.js";
+import { appendDurable, assertContained, decryptBytes, incompleteTail, makeInside, openLine, readMaybe, sealLine, truncateDurable } from "./repo/io.js";
 import { KeyNotAvailableError } from "./crypto/format.js";
 
 export const JOBS_FILE = "jobs/journal.jsonl";
@@ -384,7 +384,7 @@ async function prepare(root: string, projectRel: string): Promise<string> {
   const projectDir = join(root, ...projectRel.split("/"));
   const path = journalPath(root, projectRel);
   await assertContained(projectDir, join(projectDir, "jobs"));
-  await fsp.mkdir(join(projectDir, "jobs"), { recursive: true, mode: 0o700 });
+  await makeInside(projectDir, join(projectDir, "jobs"), 0o700);
   await assertContained(projectDir, path);
   return path;
 }

@@ -56,6 +56,7 @@ import {
 import { writeSmallFileAtomic } from "../fs/atomic.js";
 import { prescanXml } from "../import/zotero-rdf.js";
 import type { Library } from "../library.js";
+import { makeInside } from "../repo/io.js";
 import { appendLibraryEvent, authorizeProcessing, type Repo } from "../repo/repo.js";
 import { HelperBudget } from "./sandbox-input.js";
 import { SandboxError, renderForConsumer, renderInSandbox, type SandboxRequest } from "./sandbox.js";
@@ -499,7 +500,7 @@ export async function addCustomStyle(repo: Repo, projectId: string, xml: string,
     }
 
     await authorizeProcessing(repo, projectId, { action: "store", store: { identifiable: false, hasLocation: false } }, { op: "style.add" });
-    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+    await makeInside(lib.root, dir, 0o700);
     const target = join(dir, `${id}.csl`);
     await writeSmallFileAtomic(target, xml, { mode: 0o600 });
     // Audited once the file exists: a failed write imported nothing.

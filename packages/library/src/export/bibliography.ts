@@ -27,7 +27,6 @@
  * appear, joined to `export.bibliography` by a random `saveId` (FR-966). "Started" alone means that the
  * save was attempted and the log cannot say whether the file is there.
  */
-import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { toUSVString } from "node:util";
 import {
@@ -52,7 +51,7 @@ import { exportDestinationInsideLibrary, folderId, realOrNearest } from "../fs/i
 import { needsUtf16 } from "../helper-frames.mjs";
 import { InvalidInputError, NotFoundError } from "../repo/errors.js";
 import { participantNames } from "../repo/pseudonyms.js";
-import { foldName, namesIn } from "../repo/io.js";
+import { foldName, makeInside, namesIn } from "../repo/io.js";
 import {
   appendLibraryEvent,
   authorizeProcessing,
@@ -456,7 +455,7 @@ export async function exportBibliography(
     const details = { style: styleId, format, exported: items.length, withheld: prep.withheld };
     const { path, finished } = await saveBibliography(repo, projectId, details, async (clock, tz, started) => {
       await checkDestination();
-      await fsp.mkdir(dir, { recursive: true });
+      await makeInside(lib.root, dir);
       return publishIn(dir, async (sameFolder) => {
         // A link can change while waiting, listing names or opening the temporary file.
         // This turn only owns the original folder. Keep the first open error on retry.

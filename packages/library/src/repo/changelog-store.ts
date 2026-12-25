@@ -4,10 +4,9 @@
  * sealed with the project key (see io.sealLine) so entity values never sit in
  * plaintext next to encrypted source files.
  */
-import * as fsp from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Change } from "@ao/core";
-import { appendDurable, undoAppend, type AppendUndo } from "./io.js";
+import { appendDurable, makeInside, undoAppend, type AppendUndo } from "./io.js";
 
 /** Appends `changes` under `dir`; returns an undo that removes exactly what was appended. */
 export async function appendChanges(
@@ -30,7 +29,7 @@ export async function appendChanges(
     for (const u of undos.reverse()) await undoAppend(u).catch(() => {});
   };
   try {
-    if (byMonth.size > 0) await fsp.mkdir(dir, { recursive: true });
+    if (byMonth.size > 0) await makeInside(dirname(dir), dir);
     for (const [month, lines] of byMonth) {
       undos.push(await appendDurable(join(dir, `${month}.jsonl`), `${lines.join("\n")}\n`, mode, onPlan));
     }

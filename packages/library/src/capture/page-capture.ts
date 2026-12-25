@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { cleanAddress, eventDay, isWebAddress, type SourceDraft } from "@ao/core";
 import { clean } from "../extract/names.js";
 import type { BoundedHtml } from "../helper-frames.mjs";
+import { makeInside } from "../repo/io.js";
 import { projectDataKey, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
 import { browserCaptureDefaults, pageLabel, type SourceInputFile } from "../repo/sources.js";
 import { checkCaptureAllowed, preflightPastedPage } from "../source-actions.js";
@@ -109,7 +110,8 @@ async function storePage(
 
   const key = projectDataKey(repo, projectId);
   const name = `capture-${randomUUID()}`;
-  const work = join(repoLibrary(repo).root, ".tmp", name);
+  const root = repoLibrary(repo).root;
+  const work = join(root, ".tmp", name);
   const files: SourceInputFile[] = [];
   const parts: PastedPageResult["parts"] = [];
   const put = async (part: typeof parts[number], data: Buffer | string | BoundedHtml, kind: string, ext: string, mime: string, label: string) => {
@@ -124,7 +126,7 @@ async function storePage(
   };
   activeTemp.add(name);
   try {
-    await mkdir(work, { recursive: true, mode: 0o700 });
+    await makeInside(root, work, 0o700);
     if (page.png?.length) await put("picture", page.png, "screenshot", "png", "image/png", "page screenshot");
     if (page.pdf?.length) await put("pdf", page.pdf, "page-pdf", "pdf", "application/pdf", "page PDF");
     if (html) await put("html", html, "html-snapshot", "html", "text/html", "page snapshot");
