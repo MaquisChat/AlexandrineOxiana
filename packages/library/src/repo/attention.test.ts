@@ -155,6 +155,28 @@ describe("Task 50: attention records", () => {
     expect(await records()).toHaveLength(1);
   });
 
+  it("FR-1113: several notes of one move step, in this computer's outbox and in the project, are one entry and are counted as one", async () => {
+    const note = () => unrecorded({ action: "library.move", details: { moveId: "m1" } });
+    for (let i = 0; i < 2; i++) await writeOutbox(join(tmp, "config"), lib.id, pid, note());
+    await writeAttention(lib.root, folder, note());
+    const r = await reopen();
+    expect((await events()).filter((e) => e.action === "library.move")).toHaveLength(1);
+    expect(await readOutbox(join(tmp, "config"), lib.id)).toEqual([]);
+    expect(await records()).toEqual([]);
+    expect(r.integrityWarnings.filter((w) => w.kind === "audit-recorded-late").map((w) => w.detail)).toEqual([expect.stringMatching(/^1 action\(s\) /u)]);
+  });
+
+  it("FR-1113: notes of different moves, or of different steps of one move, each get their own entry", async () => {
+    await writeOutbox(join(tmp, "config"), lib.id, pid, unrecorded({ action: "library.move", details: { moveId: "m1" } }));
+    await writeAttention(lib.root, folder, unrecorded({ action: "library.move", details: { moveId: "m2" } }));
+    await writeAttention(lib.root, folder, unrecorded({ action: "library.split", details: { moveId: "m1" } }));
+    const r = await reopen();
+    const late = (await events()).filter((e) => e.details?.recordedLate !== undefined).map((e) => `${e.action} ${String(e.details?.moveId)}`);
+    expect(late.sort()).toEqual(["library.move m1", "library.move m2", "library.split m1"]);
+    expect(await records()).toEqual([]);
+    expect(r.integrityWarnings.filter((w) => w.kind === "audit-recorded-late").map((w) => w.detail)).toEqual([expect.stringMatching(/^3 action\(s\) /u)]);
+  });
+
   it("FR-977: an opening made for a move leaves a folder note, an outbox entry and an outbox entry for a missing project as they are; the next ordinary opening settles them", async () => {
     const inFolder = unrecorded();
     const inOutbox = unrecorded();
@@ -164,7 +186,7 @@ describe("Task 50: attention records", () => {
     await writeOutbox(join(tmp, "config"), lib.id, "no-such-project", orphan);
     await lib.close();
     lib = await openLibrary(join(tmp, "Lib"), deps());
-    const quiet = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveWaitingNotes: true });
+    const quiet = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveAsCopied: true });
     // Before FR-977 the option did not exist, and this opening settled all three.
     expect(await records()).toEqual([`${inFolder.id}.json`]);
     expect((await readOutbox(join(tmp, "config"), lib.id)).map((e) => e.record.id).sort()).toEqual([inOutbox.id, orphan.id].sort());
@@ -189,7 +211,7 @@ describe("Task 50: attention records", () => {
     await writeFile(seg, lines.join("\n"));
     await lib.close();
     lib = await openLibrary(join(tmp, "Lib"), deps());
-    const quiet = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveWaitingNotes: true });
+    const quiet = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveAsCopied: true });
     expect(quiet.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: pid, kind: "chain-broken" }));
     // Before FR-977 the option did not exist, and this opening moved the entry into the project's folder.
     expect((await readOutbox(join(tmp, "config"), lib.id)).map((e) => e.record.id)).toEqual([rec.id]);
@@ -266,7 +288,7 @@ describe("Task 50: attention records", () => {
     lib = await openLibrary(join(tmp, "Lib"), deps());
     // The option is not in RepoOptions, so only an object made elsewhere gets it past the compiler. openRepo passes on
     // a fixed list of options, and this one is not on it.
-    const asked = { actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveWaitingNotes: true };
+    const asked = { actor: "tester", clock: () => new Date(NOW), tz: "UTC", leaveAsCopied: true };
     const r = await openRepo(lib, ring, asked);
     expect(await records()).toEqual([]);
     expect((await events()).filter((e) => e.details?.attentionId === rec.id)).toHaveLength(1);
