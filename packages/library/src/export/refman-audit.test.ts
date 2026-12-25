@@ -14,7 +14,7 @@ import * as atomic from "../fs/atomic.js";
 import { markOffline } from "../library.js";
 import { LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
-import { DEIDENTIFIED_NOTE, EXPORT_FILE_IS_FOLDER, EXPORT_FILE_IS_LINK, REFMAN_UNFINISHED_NOTE, exportRefman, writeRefmanExport } from "./refman-export.js";
+import { DEIDENTIFIED_NOTE, EXPORT_FILE_IS_FOLDER, EXPORT_FILE_IS_LINK, PARTICIPANT_CODE_MISSING_NOTE, REFMAN_UNFINISHED_NOTE, exportRefman, writeRefmanExport } from "./refman-export.js";
 import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, type Kit } from "./test-kit.js";
 
 const STARTED = "export.refman-started";
@@ -25,8 +25,14 @@ const FILE = "Quiet Lagoon.ris";
 const KEYS = ["excluded", "exported", "format", "includeTags", "saveId"];
 /** The export's own note of a source it left out, which comes before the one about the audit log. */
 const LEFT_OUT = "1 source was left out because this project allows only de-identified exports and it holds identifiable data.";
-/** Another note of the export's own, which comes after that one: two of its sources had the same citation key. */
-const KEY_CHANGED = "1 citation key was changed to be valid or unique in this export.";
+/** Five notes of the export's own, in their order: the most that one reference export can have. */
+const FIVE_OWN = [
+  LEFT_OUT,
+  "1 source was left out because a participant in it has no participant code yet.",
+  "1 citation key was changed to be valid or unique in this export.",
+  "In 1 source participants' names were replaced by their codes.",
+  "1 citation key was not exported because the source involves a participant (a key is often made from a name); a plain key was used instead.",
+];
 const publishFile = atomic.writeFileAtomic;
 
 let kit: Kit;
@@ -260,13 +266,23 @@ describe.each(FOLDERS)("FR-966: a failure of a reference export in $folder", ({ 
     expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
   });
 
-  // With one note of the export's own, "last" and "second" are the same place. Here it has two.
-  it("of the finished entry is said after every note of the export's own, here two; a retry has those two and no other", async () => {
-    const p = await makeProject(kit, DEID_GOV, false, NAME);
+  // A sentence put second is still last when the export has one note of its own, one put third when it has two, and so on.
+  // So here it has as many as it can: two sources share a citation key, one names a participant in its title (its key is
+  // not exported either), one is identifiable, and one involves a participant and has an author without a code.
+  it("of the finished entry is said after every note of the export's own, here five, the most it can have; a retry has those five and no other", async () => {
+    const p = await makeProject(kit, DEID_GOV, true, NAME);
+    const person = await kit.repo.createParticipant(p.id, { details: { fullName: "Amina Sefu" } });
     const ids: string[] = [];
-    for (const source of [{ title: TITLE, citationKey: "lamu1890" }, { title: "Second title", citationKey: "lamu1890" }, { title: "Withheld title", identifiable: true }]) {
+    for (const source of [
+      { title: TITLE, citationKey: "lamu1890" },
+      { title: "Second title", citationKey: "lamu1890" },
+      { title: "Letters of Amina Sefu" },
+      { title: "Withheld title", identifiable: true },
+      { title: "Linked title" },
+    ]) {
       ids.push((await addSource(kit, p, source)).source.id);
     }
+    await kit.repo.linkSourceToFieldwork(p.id, ids[4]!, { participantIds: [person.id] });
     const out = join(dirOf(folder), FILE);
     const spy = onPublish(out, async (write) => {
       await write();
@@ -275,8 +291,12 @@ describe.each(FOLDERS)("FR-966: a failure of a reference export in $folder", ({ 
     const r = await save(p, ids, out);
     seams.failAuditAppendFor = undefined;
     spy.mockRestore();
-    expect(r.notes).toEqual([LEFT_OUT, KEY_CHANGED, REFMAN_UNFINISHED_NOTE]);
-    expect(r).toMatchObject({ exported: 2, excluded: [{ sourceId: ids[2], reason: DEIDENTIFIED_NOTE }] });
+    expect(r.notes).toEqual([...FIVE_OWN, REFMAN_UNFINISHED_NOTE]);
+    expect(r.exported).toBe(3);
+    expect(r.excluded).toEqual([
+      { sourceId: ids[3], reason: DEIDENTIFIED_NOTE },
+      { sourceId: ids[4], reason: PARTICIPANT_CODE_MISSING_NOTE },
+    ]);
     const text = await readFile(out, "utf8");
     expect(text).toBe(r.text);
     expect(text).toContain("Second title");
@@ -284,7 +304,7 @@ describe.each(FOLDERS)("FR-966: a failure of a reference export in $folder", ({ 
     expect(await actions(p)).toEqual([STARTED]);
 
     const again = await save(p, ids, out);
-    expect(again).toEqual({ ...r, notes: [LEFT_OUT, KEY_CHANGED] });
+    expect(again).toEqual({ ...r, notes: FIVE_OWN });
     expect(await readFile(out, "utf8")).toBe(text);
     expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
   });
