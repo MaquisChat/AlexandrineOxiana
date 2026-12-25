@@ -128,6 +128,9 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   for (const r of runners) await r.stopAll();
+  // FR-968: no cache write of a lookup may land while the folder is being deleted (as runner.test.ts's `endCacheWrites`).
+  http.setDiskCache(false);
+  await http.cacheWritesSettled();
   setGlobalDispatcher(saved);
   await fileAgent.close();
   await agent.close();

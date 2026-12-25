@@ -16,7 +16,7 @@ import { createLibrary, openLibrary, type Library } from "../library.js";
 import { KeyRing } from "../crypto/keys.js";
 import { IndexHandle, createIndexSink } from "../index/index.js";
 import { findSourceBy } from "../index/db.js";
-import { HttpClient } from "../lookup/http.js";
+import { HttpClient, type HttpClientOptions } from "../lookup/http.js";
 import { LOOKUP_FIXTURES_ENV, recordedLookupsFromEnv } from "../lookup/recorded.js";
 import { serialStore } from "../import/project-queue.js";
 import { InvalidInputError, NotFoundError, ReadOnlyLibraryError } from "../repo/errors.js";
@@ -87,6 +87,8 @@ let repo: Repo;
 let agent: MockAgent;
 let gated: Gated;
 let http: HttpClient;
+/** Every lookup client the tests of this file make (`lookupClient`), those replaced since too. */
+let clients: HttpClient[];
 let timers: FakeTimers;
 let runners: FindRunner[];
 let notes: string[];
@@ -199,6 +201,21 @@ const repoFor = (l: Library = lib): Promise<Repo> =>
   openTestRepo(l, ring, { tz: "UTC", actor: "tester", scryptN: 2 ** 10, clock: () => new Date(timers.now), index: createIndexSink(handle, { root: l.root, keyRing: ring }) });
 const coreOf = (r: Repo = repo) => (r as unknown as { core: RepoCore }).core;
 
+function lookupClient(o: HttpClientOptions): HttpClient {
+  const client = new HttpClient(o);
+  clients.push(client);
+  return client;
+}
+/**
+ * FR-968: the lookup clients write no more to their disk cache: none begins a write, and those begun have ended. One
+ * that lands while the folder is being deleted leaves it "not empty" and fails the test (R1142). No pause, and no second
+ * try of the deletion: either would hide that.
+ */
+async function endCacheWrites(): Promise<void> {
+  for (const c of clients) c.setDiskCache(false);
+  await Promise.all(clients.map((c) => c.cacheWritesSettled()));
+}
+
 function mockServices(): void {
   agent = new MockAgent();
   agent.disableNetConnect();
@@ -258,7 +275,7 @@ function mockServices(): void {
   }
   gated = new Gated(agent);
   let httpNow = NOW;
-  http = new HttpClient({
+  http = lookupClient({
     libraryRoot: lib.root,
     dispatcher: gated,
     // The client's clock moves with the fake timers too (its own waits add to it).
@@ -279,6 +296,7 @@ beforeEach(async () => {
   timers = new FakeTimers();
   repo = await repoFor();
   runners = [];
+  clients = [];
   notes = [];
   changes = [];
   asked = [];
@@ -300,6 +318,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   for (const r of runners) await r.stopAll();
+  await endCacheWrites();
   seams.crashAt = undefined;
   seams.failAuditAppendFor = undefined;
   seams.failUndo = undefined;
@@ -416,7 +435,52 @@ const draftOf = (w: Work, title = w.title): SourceDraft => ({
   participantIds: [],
 });
 
+/**
+ * FR-968: a cache write of `client` is begun and held, and a second lookup is in the air. Only the step that waits for
+ * the client's writes (`cacheWritesSettled`) has the second answered and, a moment later, lets the first go. Counts the
+ * writes begun and ended.
+ */
+async function holdCacheWrite(client: HttpClient): Promise<{ begun: number; ended: number }> {
+  const writes = { begun: 0, ended: 0 };
+  let letGo!: () => void;
+  const held = new Promise<void>((r) => (letGo = r));
+  const inner = client as unknown as { writeCacheFile(name: string, entry: unknown): Promise<void> };
+  const write = inner.writeCacheFile.bind(client);
+  inner.writeCacheFile = async (name, entry) => {
+    writes.begun++;
+    await held;
+    await write(name, entry);
+    writes.ended++;
+  };
+  const answer = gated.hold("in the air");
+  const settled = client.cacheWritesSettled.bind(client);
+  client.cacheWritesSettled = () => {
+    answer();
+    setTimeout(letGo, 50);
+    return settled();
+  };
+  const ask = (text: string) => void client.getJson(openAlexSearchUrl(text), { cacheKey: text, sensitive: false }).catch(() => undefined);
+  ask("written");
+  await until(() => writes.begun === 1, "the cache write to begin");
+  ask("in the air");
+  await until(() => gated.sent.some((x) => x.text === "in the air"), "the second lookup to be sent");
+  return writes;
+}
+/** FR-968: what the clean-up after this test does, looked at once it is over (after every `afterEach`). */
+async function cleanUpWaitsFor(client: HttpClient): Promise<void> {
+  const folder = tmp;
+  const writes = await holdCacheWrite(client);
+  onTestFinished(async () => {
+    expect(writes, "the cache writes when the clean-up was over").toEqual({ begun: 1, ended: 1 });
+    expect(await readdir(folder).catch((err: NodeJS.ErrnoException) => err.code)).toBe("ENOENT");
+  });
+}
+
 // ---------------------------------------------------------------------------------------------------------------
+
+describe("FR-968: the clean-up after a test", () => {
+  it("waits for a cache write that has begun, lets no other begin, and then the folder goes", () => cleanUpWaitsFor(http));
+});
 
 describe("the made-up services behave as the rule says (a guard for the tests below)", () => {
   it("both typed lines are sure of Zorblatt", async () => {
@@ -759,6 +823,7 @@ describe("crashes are healed by adoption, never by a second source", () => {
   const reopen = async (p: Project, encrypted: boolean) => {
     for (const r of runners) await r.stopAll();
     runners = [];
+    await endCacheWrites();
     handle.close();
     await lib.close();
     // The lookup cache goes too (a new process has a new client), so that "no lookup" below means no request was made.
@@ -770,6 +835,14 @@ describe("crashes are healed by adoption, never by a second source", () => {
     repo = await repoFor();
     if (encrypted) await repo.unlockProject(p.id, "pw");
   };
+
+  it("FR-968: the lookup cache is cleared only once the old client's cache writes have ended", async () => {
+    const p = await project();
+    const writes = await holdCacheWrite(http);
+    await reopen(p, false);
+    expect(writes).toEqual({ begun: 1, ended: 1 });
+    expect(await readdir(join(lib.root, ".cache", "lookups")).catch((err: NodeJS.ErrnoException) => err.code)).toBe("ENOENT");
+  });
 
   for (const encrypted of [false, true]) {
     it(`a crash before the creation: no source; resume makes exactly one (${encrypted ? "sealed" : "plain"})`, async () => {
@@ -1501,7 +1574,7 @@ const plainProvenance = (captureMethod: "manual_upload" | "browser_capture" = "m
 describe("FR-765: nothing is asked for a stopped run's lookups", () => {
   /** A client on the same made-up services that tries again after a failure; every lookup it starts is kept. */
   function retryingClient(o: { sleep?: (ms: number) => Promise<void> } = {}): { client: HttpClient; calls: Array<{ url: string; p: Promise<unknown> }> } {
-    const client = new HttpClient({ libraryRoot: lib.root, dispatcher: gated, clock: () => timers.now, sleep: o.sleep ?? (async () => {}), env: {}, maxRetries: 2 });
+    const client = lookupClient({ libraryRoot: lib.root, dispatcher: gated, clock: () => timers.now, sleep: o.sleep ?? (async () => {}), env: {}, maxRetries: 2 });
     const calls: Array<{ url: string; p: Promise<unknown> }> = [];
     const getText = client.getText.bind(client);
     client.getText = ((url: string, opts: Parameters<HttpClient["getText"]>[1]) => {
@@ -1513,6 +1586,8 @@ describe("FR-765: nothing is asked for a stopped run's lookups", () => {
   }
   const textOfLine = (line: string) => parseReference(line)!.text;
   const sentTo = (service: "crossref" | "openalex", text: string) => gated.sent.filter((x) => x.service === service && x.text === text).length;
+
+  it("FR-968: the clean-up waits for the cache writes of such a client too", () => cleanUpWaitsFor(retryingClient().client));
 
   for (const how of ["stop", "stopAll"] as const) {
     it(`a lookup in the air when the run is stopped (${how === "stop" ? "the project locked" : "a move or a close"}): no request after the stop, no retry`, async () => {
@@ -5281,12 +5356,14 @@ describe("R297 c: a key added wakes the entries waiting for OpenAlex's daily all
       }
       return dispatch(opts, handler);
     };
-    return new HttpClient({ libraryRoot: lib.root, dispatcher: gated.compose(recorder), clock: () => timers.now, sleep: async () => {}, env: {}, maxRetries: 0, keyFor: () => key });
+    return lookupClient({ libraryRoot: lib.root, dispatcher: gated.compose(recorder), clock: () => timers.now, sleep: async () => {}, env: {}, maxRetries: 0, keyFor: () => key });
   };
   beforeEach(() => {
     key = undefined;
     oaAuth = [];
   });
+
+  it("FR-968: the clean-up waits for the cache writes of such a client too", () => cleanUpWaitsFor(keyedHttp()));
 
   /** An entry of `line` waiting for OpenAlex's allowance (Crossref finds nothing, OpenAlex's allowance is spent). */
   async function waitingForAllowance(r: FindRunner, p: Project, line: string): Promise<string> {
