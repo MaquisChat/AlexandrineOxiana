@@ -29,7 +29,12 @@ import { oneNoAnswerSentence } from "../api/firstRead";
 
 /** One part of a page's first reads, as it stands now. */
 export interface PageRead {
-  /** The sentence of its unanswered read(s) ("did not answer in time" or "could not be reached"); none: undefined. */
+  /**
+   * The sentence of its unanswered read(s) ("did not answer in time" or "could not be reached"), or of a refused read a
+   * "Try again" may mend (the rules refused by a closed library naming no other, R1088: the screen's own sentence); none:
+   * undefined. While the host's own read is unanswered the page's one sentence is one of the service's two
+   * (`oneNoAnswerSentence`), and a screen's own sentence yields to it.
+   */
   sentence: string | undefined;
   /** A first read of it is still in the air (it may never settle). */
   out: () => boolean;

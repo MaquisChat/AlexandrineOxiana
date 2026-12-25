@@ -35,10 +35,15 @@ async function openProject(first?: Promise<void>, approved = false) {
   if (approved) saved.set("p1", rules("p1", true));
   const readable = { readable: true, issues: [], violations: [], warnings: [] };
   let unlocked = true;
+  // The library the service has open: it follows every pushed state that names one.
+  let current = "a";
   let push!: (state: Record<string, unknown>) => void;
   const events = new ReadableStream<Uint8Array>({
     start(controller) {
-      push = (state) => controller.enqueue(new TextEncoder().encode(`event: library.state\ndata: ${JSON.stringify(state)}\n\n`));
+      push = (state) => {
+        if (typeof state.libraryId === "string") current = state.libraryId;
+        controller.enqueue(new TextEncoder().encode(`event: library.state\ndata: ${JSON.stringify(state)}\n\n`));
+      };
       if (!first) push(writable);
     },
   });
@@ -58,14 +63,14 @@ async function openProject(first?: Promise<void>, approved = false) {
       const id = String(params.id);
       const yaml = saved.get(id) ?? rules(id, false);
       const pictureCommentsApproved = saved.has(id) && (id !== "p1" || unlocked);
-      return HttpResponse.json({ ...readable, yaml, sha256: sha256(yaml), pictureCommentsApproved });
+      return HttpResponse.json({ ...readable, yaml, sha256: sha256(yaml), pictureCommentsApproved, libraryId: current });
     }),
     http.put(url("/projects/:id/governance"), async ({ params, request }) => {
       const id = String(params.id);
       const body = await request.json() as { yaml: string };
       writes.push({ id, body });
       saved.set(id, body.yaml);
-      return HttpResponse.json({ ...readable, sha256: sha256(body.yaml), loosened: ["consent.instagramPictureComments"], pictureCommentsApproved: true });
+      return HttpResponse.json({ ...readable, sha256: sha256(body.yaml), loosened: ["consent.instagramPictureComments"], pictureCommentsApproved: true, libraryId: current });
     }),
   );
   const client = createClient(BASE, TOKEN);
@@ -83,6 +88,7 @@ async function openProject(first?: Promise<void>, approved = false) {
   return {
     writes,
     push,
+    library: () => current,
     change(state: "locked" | "read-only" | "read-write") {
       unlocked = state !== "locked";
       push(state === "read-only" ? { ...writable, mode: state } : writable);
@@ -115,14 +121,14 @@ function expectDiscarded() {
   }
 }
 
-async function saveFreshDecision(id: string, writes: unknown[]) {
+async function saveFreshDecision(id: string, writes: unknown[], libraryId: string) {
   enterDecision(fresh, true);
   expect(writes).toEqual([]);
   fireEvent.click(save());
   await screen.findByText("Saved.");
   expect(writes).toEqual([{
     id,
-    body: { baseSha256: sha256(rules(id, false)), yaml: rules(id, true), pictureComments: { action: "enable", ...fresh } },
+    body: { baseSha256: sha256(rules(id, false)), yaml: rules(id, true), libraryId, pictureComments: { action: "enable", ...fresh } },
   }]);
   expect(box().checked).toBe(true);
   expect(save().disabled).toBe(true);
@@ -145,7 +151,7 @@ describe.each([
     change("read-write");
     await waitFor(() => expect(box().disabled).toBe(false));
     expectDiscarded();
-    await saveFreshDecision("p1", writes);
+    await saveFreshDecision("p1", writes, "a");
   });
 
   it("keeps the decision out of the next project and forgets it on return", async () => {
@@ -158,7 +164,7 @@ describe.each([
     else act(() => navigate("/governance?project=p2"));
     await screen.findByText("Nothing is due for destruction.");
     expectDiscarded();
-    await saveFreshDecision("p2", writes);
+    await saveFreshDecision("p2", writes, "a");
     await user.selectOptions(picker(), "p1");
     await screen.findByText("Nothing is due for destruction.");
     expectDiscarded();
@@ -168,8 +174,8 @@ describe.each([
 });
 
 it("turns a saved approval off on lock and waits for fresh proof on unlock", async () => {
-  const { change, writes } = await openProject();
-  await saveFreshDecision("p1", writes);
+  const { change, writes, library } = await openProject();
+  await saveFreshDecision("p1", writes, "a");
   change("locked");
   await screen.findByText(locked);
   expect(box().disabled).toBe(true);
@@ -182,7 +188,7 @@ it("turns a saved approval off on lock and waits for fresh proof on unlock", asy
     reading = true;
     await gate;
     const yaml = rules("p1", true);
-    return HttpResponse.json({ yaml, sha256: sha256(yaml), readable: true, issues: [], violations: [], warnings: [], pictureCommentsApproved: true });
+    return HttpResponse.json({ yaml, sha256: sha256(yaml), readable: true, issues: [], violations: [], warnings: [], pictureCommentsApproved: true, libraryId: library() });
   }));
   try {
     change("read-write");
@@ -230,7 +236,7 @@ it.each(["closing and reopening", "switching libraries", "batched mode changes",
     }
     expect(writes).toEqual([]);
     expectDiscarded();
-    await saveFreshDecision("p1", writes);
+    await saveFreshDecision("p1", writes, scenario === "switching libraries" ? "b" : "a");
   },
 );
 
@@ -284,7 +290,7 @@ it.each(["event", "list"])("waits for the first library identity from the %s, fr
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   try {
-    const { push, writes } = await openProject(initial);
+    const { push, writes, library } = await openProject(initial);
     await screen.findByText(/First project/);
     expect(box().disabled).toBe(true);
     fireEvent.click(box());
@@ -296,7 +302,7 @@ it.each(["event", "list"])("waits for the first library identity from the %s, fr
       reading = true;
       await gate;
       const yaml = rules("p1", false);
-      return HttpResponse.json({ yaml, sha256: sha256(yaml), readable: true, issues: [], violations: [], warnings: [], pictureCommentsApproved: false });
+      return HttpResponse.json({ yaml, sha256: sha256(yaml), readable: true, issues: [], violations: [], warnings: [], pictureCommentsApproved: false, libraryId: library() });
     }));
     if (source === "event") push({ open: true, libraryId: "b" });
     else identify();
@@ -307,7 +313,7 @@ it.each(["event", "list"])("waits for the first library identity from the %s, fr
     const picker = screen.getByRole("combobox", { name: "Project" }) as HTMLSelectElement;
     expect(picker.selectedOptions[0]?.textContent).toContain("Refreshed project");
     // An event can identify the library even if the opening list never answers.
-    await saveFreshDecision("p1", writes);
+    await saveFreshDecision("p1", writes, source === "event" ? "b" : "a");
   } finally {
     identify();
     release();
@@ -352,7 +358,7 @@ it("preserves an ordinary draft and waits to carry its approval until the first 
     expect(writes).toEqual([]);
     fireEvent.click(save());
     await screen.findByText("Saved.");
-    expect(writes).toEqual([{ id: "p1", body: { yaml, baseSha256: sha256(rules("p1", true)), pictureComments: { action: "carry" } } }]);
+    expect(writes).toEqual([{ id: "p1", body: { yaml, baseSha256: sha256(rules("p1", true)), libraryId: "a", pictureComments: { action: "carry" } } }]);
   } finally {
     identify();
   }

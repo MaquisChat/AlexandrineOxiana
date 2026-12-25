@@ -12,8 +12,10 @@ const base = "# Protocol review\nconsent:\n  requireStatus: true\n";
 const enabled = base + "  instagramPictureComments: true\n";
 const sha = "a".repeat(64);
 const saved = (pictureCommentsApproved: boolean): GovernanceSaved => ({
-  pictureCommentsApproved, violations: [], readable: true, issues: [], warnings: [], loosened: [], sha256: "b".repeat(64),
+  pictureCommentsApproved, violations: [], readable: true, issues: [], warnings: [], loosened: [], sha256: "b".repeat(64), libraryId: "l1",
 });
+/** The route's library: the one these rules were read from. */
+const library = () => "l1";
 const file = (yaml: string, approved: boolean): GovernanceFile => ({ ...saved(approved), yaml, sha256: sha });
 
 async function open(initial = file(base, false)) {
@@ -25,7 +27,7 @@ async function open(initial = file(base, false)) {
     retention: async () => ({ destroyAfter: null, due: [] }),
     certificates: async () => ({ certificates: [] }),
   };
-  const view = render(<GovernanceSettings api={api} projectId="p" encrypted />);
+  const view = render(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted />);
   const consent = await screen.findByRole("region", { name: "Consent and provenance" });
   const box = within(consent).getByLabelText<HTMLInputElement>(name);
   const save = screen.getByText<HTMLButtonElement>("Save changes");
@@ -64,7 +66,7 @@ describe("Governance approval for Instagram picture comments", () => {
     putGovernance.mockResolvedValueOnce(saved(true));
     fireEvent.click(save);
     expect(box.disabled).toBe(true);
-    expect(putGovernance.mock.calls).toEqual([["p", enabled, sha, undefined, { action: "enable", reason: "Private review", by: "Test approver" }, expect.any(AbortSignal)]]);
+    expect(putGovernance.mock.calls).toEqual([["p", enabled, sha, undefined, { action: "enable", reason: "Private review", by: "Test approver" }, expect.any(AbortSignal), "l1"]]);
     await screen.findByText("Saved.");
     expect(box.checked).toBe(true);
     fireEvent.click(box);
@@ -72,7 +74,7 @@ describe("Governance approval for Instagram picture comments", () => {
     expect(raw.value).toBe(base);
     fireEvent.click(save);
     await screen.findByText("Saved.");
-    expect(putGovernance.mock.calls[1]).toEqual(["p", base, saved(true).sha256, undefined]);
+    expect(putGovernance.mock.calls[1]).toEqual(["p", base, saved(true).sha256, undefined, undefined, undefined, "l1"]);
     expect(box.checked).toBe(false);
   });
 
@@ -117,7 +119,7 @@ describe("Governance approval for Instagram picture comments", () => {
     expect(box.disabled).toBe(true);
     fireEvent.click(save);
     await screen.findByText("Saved.");
-    expect(putGovernance.mock.calls).toEqual([["p", changed, sha, undefined]]);
+    expect(putGovernance.mock.calls).toEqual([["p", changed, sha, undefined, undefined, undefined, "l1"]]);
   });
 
   it.each([undefined, "false", "true", null])("disables an old or malformed approval status %j", async (status) => {
@@ -129,8 +131,10 @@ describe("Governance approval for Instagram picture comments", () => {
   it("still allows an ordinary edit with an older service and never infers approval from a raw true", async () => {
     const olderRules = file(enabled, true);
     delete olderRules.pictureCommentsApproved;
+    delete olderRules.libraryId;
     const olderSave = saved(false);
     delete olderSave.pictureCommentsApproved;
+    delete olderSave.libraryId;
     const { box, raw, save, putGovernance } = await open(olderRules);
     const draft = enabled + "# another edit\n";
     putGovernance.mockResolvedValueOnce(olderSave);
@@ -162,7 +166,7 @@ describe("Governance approval for Instagram picture comments", () => {
     fireEvent.change(raw, { target: { value: draft } });
     fireEvent.click(save);
     await screen.findByText("Saved.");
-    expect(putGovernance.mock.calls).toEqual([["p", draft, sha, undefined]]);
+    expect(putGovernance.mock.calls).toEqual([["p", draft, sha, undefined, undefined, undefined, "l1"]]);
   });
 
   it("requires an ordinary cleanup save before an unverified request can be enabled", async () => {
@@ -173,7 +177,7 @@ describe("Governance approval for Instagram picture comments", () => {
     expect(box.disabled).toBe(true);
     fireEvent.click(save);
     await screen.findByText("Saved.");
-    expect(putGovernance.mock.calls).toEqual([["p", base, sha, undefined]]);
+    expect(putGovernance.mock.calls).toEqual([["p", base, sha, undefined, undefined, undefined, "l1"]]);
     expect(box.disabled).toBe(false);
     stage(box);
     expect(screen.queryByText("Saved.")).toBeNull();
@@ -196,8 +200,8 @@ describe("Governance approval for Instagram picture comments", () => {
     fireEvent.click(save);
     await screen.findByText("Saved.");
     expect(putGovernance.mock.calls).toEqual([
-      ["p", draft, sha, undefined, { action: "carry" }, expect.any(AbortSignal)],
-      ["p", corrected, sha, undefined, { action: "carry" }, expect.any(AbortSignal)],
+      ["p", draft, sha, undefined, { action: "carry" }, expect.any(AbortSignal), "l1"],
+      ["p", corrected, sha, undefined, { action: "carry" }, expect.any(AbortSignal), "l1"],
     ]);
     expect(box.checked).toBe(true);
   });
@@ -223,13 +227,13 @@ describe("Governance approval for Instagram picture comments", () => {
     confirm(await screen.findByRole("dialog", { name: "Record a reason" }), "Ordinary edit", "Reviewer");
     await screen.findByText("Saved.");
     expect(putGovernance.mock.calls).toEqual([
-      ["p", changed, sha, undefined, { action: "carry" }, expect.any(AbortSignal)],
-      ["p", changed, sha, "Ordinary edit (Reviewer)", { action: "carry" }, expect.any(AbortSignal)],
+      ["p", changed, sha, undefined, { action: "carry" }, expect.any(AbortSignal), "l1"],
+      ["p", changed, sha, "Ordinary edit (Reviewer)", { action: "carry" }, expect.any(AbortSignal), "l1"],
     ]);
     fireEvent.change(raw, { target: { value: base } });
     fireEvent.click(save);
     await screen.findByText("Saved.");
-    expect(putGovernance.mock.calls[2]).toEqual(["p", base, saved(true).sha256, undefined]);
+    expect(putGovernance.mock.calls[2]).toEqual(["p", base, saved(true).sha256, undefined, undefined, undefined, "l1"]);
     expect(box.checked).toBe(false);
   });
 
@@ -252,14 +256,14 @@ describe("Governance approval for Instagram picture comments", () => {
     expect(box.disabled).toBe(true);
     fireEvent.click(save);
     await screen.findByText("Reload");
-    expect(putGovernance.mock.calls).toEqual([["p", draft, sha, undefined, { action: "carry" }, expect.any(AbortSignal)]]);
+    expect(putGovernance.mock.calls).toEqual([["p", draft, sha, undefined, { action: "carry" }, expect.any(AbortSignal), "l1"]]);
     expect(screen.queryByText("Saved.")).toBeNull();
     expect(box.checked).toBe(false);
     expect(box.disabled).toBe(true);
     fireEvent.change(raw, { target: { value: base } });
     expect(raw.value).toBe(draft);
     expect(save.disabled).toBe(true);
-    rerender(<GovernanceSettings api={api} projectId="p" encrypted readOnlyReason="Read only" />);
+    rerender(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted readOnlyReason="Read only" />);
     expect(box.checked).toBe(false);
     expect(screen.getByText("Reload")).toBeTruthy();
   });
@@ -268,9 +272,9 @@ describe("Governance approval for Instagram picture comments", () => {
     const { api, rerender, raw, save, box, getGovernance, putGovernance } = await open(file(enabled, true));
     const draft = enabled + "# keep my edit\n";
     fireEvent.change(raw, { target: { value: draft } });
-    rerender(<GovernanceSettings api={api} projectId="p" encrypted projectLocked />);
+    rerender(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted projectLocked />);
     getGovernance.mockResolvedValueOnce({ ...file(enabled + "# external edit\n", true), sha256: "c".repeat(64) });
-    rerender(<GovernanceSettings api={api} projectId="p" encrypted />);
+    rerender(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted />);
     await screen.findByText("Reload");
     expect(raw.value).toBe(draft);
     expect(box.checked).toBe(false);
@@ -300,18 +304,18 @@ describe("Governance approval for Instagram picture comments", () => {
     const { api, rerender, raw, save, box, getGovernance, putGovernance } = await open(file(enabled, true));
     const draft = enabled + "# keep my edit\n";
     fireEvent.change(raw, { target: { value: draft } });
-    rerender(<GovernanceSettings api={api} projectId="p" encrypted projectLocked />);
+    rerender(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted projectLocked />);
     expect(box.checked).toBe(false);
     expect(save.disabled).toBe(true);
     getGovernance.mockResolvedValueOnce(file(enabled, false));
-    rerender(<GovernanceSettings api={api} projectId="p" encrypted />);
+    rerender(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted />);
     await waitFor(() => expect(save.disabled).toBe(false));
     expect(getGovernance).toHaveBeenCalledTimes(2);
     expect(raw.value).toBe(draft);
     expect(box.checked).toBe(false);
     fireEvent.click(save);
     await screen.findByText("Saved.");
-    expect(putGovernance.mock.calls).toEqual([["p", draft, sha, undefined]]);
+    expect(putGovernance.mock.calls).toEqual([["p", draft, sha, undefined, undefined, undefined, "l1"]]);
   });
 
   it("resets a list awaiting a reason on lock while keeping the raw draft", async () => {
@@ -323,9 +327,9 @@ describe("Governance approval for Instagram picture comments", () => {
     fireEvent.change(platforms, { target: { value: "youtube, vimeo" } });
     fireEvent.keyDown(platforms, { key: "Enter" });
     expect(screen.getByRole("dialog", { name: "Record a reason" })).toBeTruthy();
-    rerender(<GovernanceSettings api={api} projectId="p" encrypted projectLocked />);
+    rerender(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted projectLocked />);
     expect(screen.queryByRole("dialog")).toBeNull();
-    rerender(<GovernanceSettings api={api} projectId="p" encrypted />);
+    rerender(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted />);
     await waitFor(() => expect(save.disabled).toBe(false));
     expect(raw.value).toBe(draft);
     expect(platforms.value).toBe("youtube");
@@ -338,7 +342,7 @@ describe("Governance approval for Instagram picture comments", () => {
     fireEvent.click(save);
     const signal = putGovernance.mock.calls[0]![5];
     expect(signal?.aborted).toBe(false);
-    if (action === "lock") rerender(<GovernanceSettings api={api} projectId="p" encrypted projectLocked />);
+    if (action === "lock") rerender(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted projectLocked />);
     else unmount();
     expect(signal?.aborted).toBe(true);
   });
@@ -349,11 +353,11 @@ describe("Governance approval for Instagram picture comments", () => {
     putGovernance.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     stage(box);
     fireEvent.click(save);
-    rerender(<GovernanceSettings api={api} projectId="p" encrypted readOnlyReason="Read only" />);
+    rerender(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted readOnlyReason="Read only" />);
     expect(putGovernance.mock.calls[0]![5]?.aborted).toBe(true);
     expect(box.checked).toBe(false);
     expect(raw.value).toBe(base);
-    rerender(<GovernanceSettings api={api} projectId="p" encrypted />);
+    rerender(<GovernanceSettings api={api} projectId="p" currentLibraryId={library} encrypted />);
     await act(async () => finish(saved(true)));
     expect(screen.queryByText("Saved.")).toBeNull();
     expect(box.checked).toBe(false);

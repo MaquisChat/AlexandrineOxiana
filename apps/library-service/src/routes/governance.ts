@@ -19,7 +19,7 @@ import { userInfo } from "node:os";
 import type { FastifyInstance } from "fastify";
 import { isAlias, isNode, parseDocument, visit } from "yaml";
 import { GovernanceParseError, effectivePolicy, parseGovernance, parseGovernanceWithWarnings } from "@ao/core";
-import { GOVERNANCE_NOTES_SHOWN, andMoreText, type GovernanceReadability, type GovernanceUnmet } from "@ao/shared";
+import { GOVERNANCE_NOTES_SHOWN, LIBRARY_CLOSED_TEXT, andMoreText, type GovernanceReadability, type GovernanceUnmet } from "@ao/shared";
 import {
   GOVERNANCE_MAX_BYTES,
   GovernanceConflictError,
@@ -36,7 +36,7 @@ import {
   setProjectTimeZone,
   whileOpen,
 } from "@ao/library";
-import { badRequest } from "../errors.js";
+import { ApiError, badRequest } from "../errors.js";
 import type { Session } from "../state.js";
 import { bodyOf, optBool, optStr, projectParam, str, strArray, type Ctx, type Obj } from "./util.js";
 import { isLocalAbsolutePath } from "./local-path.js";
@@ -165,6 +165,17 @@ function pictureCommentIntent(body: Obj) {
   throw new GovernanceLooseningError([], []);
 }
 
+/**
+ * The library a rules request was made for (R1088): the open one may since have become another library holding a copy
+ * of the same project. Absent only when the key is not there at all; given, it must be one non-empty text, so that a
+ * `null`, an empty or a repeated query value never passes as "no library named". Compared with the session the handler
+ * goes on to use, taken in the same step, before anything of that library is read.
+ */
+function refuseOtherLibrary(s: Session, o: Obj): void {
+  if (!Object.hasOwn(o, "libraryId")) return;
+  if (str(o, "libraryId", 64) !== s.lib.id) throw new ApiError(409, "LIBRARY_CLOSED", LIBRARY_CLOSED_TEXT, "other-library");
+}
+
 export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
   const { state } = ctx;
 
@@ -174,6 +185,8 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
 
   app.get("/projects/:id/governance", async (req, reply) => {
     const s = state.requireSession();
+    // The raw query: a repeated value stays a list (and is refused), not its first copy.
+    refuseOtherLibrary(s, (req.query ?? {}) as Obj);
     const projectId = projectParam(ctx, req);
     const lock = s.repo.lockStopOf(projectId);
     const { yaml, sha256, file } = await s.repo.getGovernance(projectId);
@@ -200,11 +213,18 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     const pictureCommentsApproved = pictureCommentsRequested && !lock.aborted
       && await s.repo.hasPictureCommentApproval(projectId, sha256) && current(s, lock);
     // FR-808: the project's time zone (null: none) comes with the rules, so the capture card reads them in it.
-    return { yaml, sha256, violations, ...readability, unmet, timeZone: project.timeZone ?? null, pictureCommentsApproved };
+    return { yaml, sha256, violations, ...readability, unmet, timeZone: project.timeZone ?? null, pictureCommentsApproved, libraryId: s.lib.id };
   });
 
   app.put("/projects/:id/governance", async (req) => {
-    const s = state.requireWritable();
+    // No library (or a move): 503 as before. A save meant for another library is answered as such before this one's
+    // own refusals (read-only, no such project, locked, input), which would describe a library it was not made for.
+    // A body that is not an object names no library, so it keeps today's order (read-only, no such project, body).
+    state.assertNotMoving();
+    const s = state.requireSession();
+    const raw: unknown = req.body;
+    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) refuseOtherLibrary(s, raw as Obj);
+    state.requireWritable();
     const projectId = projectParam(ctx, req);
     const b = bodyOf(req);
     const yaml = str(b, "yaml", 2 * GOVERNANCE_MAX_BYTES);
@@ -225,6 +245,8 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     safeYamlCheck(yaml);
     // Resolving a list of ETags above may have waited through a lock or session switch.
     if (pictureComments && lock.aborted) throw new ProjectLockedError(projectId);
+    // A decision must say which library it was made for (only ordinary saves of older screens may not).
+    if (pictureComments && !Object.hasOwn(b, "libraryId")) throw new ApiError(409, "CONFLICT", new GovernanceConflictError().message, "library-unnamed");
     if (pictureComments && !current(s, lock)) throw new GovernanceConflictError();
     // An explicit edit reads the original rules before its write turn. A close during that read
     // must prevent the turn from starting, while a turn already in progress can still finish.
@@ -244,7 +266,7 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     const pictureCommentsApproved = pictureComments !== undefined
       && await s.repo.hasPictureCommentApproval(projectId, r.sha256) && current(s, lock);
     if (pictureComments && !pictureCommentsApproved) throw new GovernanceConflictError();
-    return { violations: r.violations, loosened: r.loosened, sha256: r.sha256, pictureCommentsApproved, ...governanceReadability(yaml, state.roots), unmet: unmetRules(yaml, s.repo.getProject(projectId).encryption.enabled) };
+    return { violations: r.violations, loosened: r.loosened, sha256: r.sha256, pictureCommentsApproved, ...governanceReadability(yaml, state.roots), unmet: unmetRules(yaml, s.repo.getProject(projectId).encryption.enabled), libraryId: s.lib.id };
   });
 
   app.get("/projects/:id/protocol/documents", async (req) => {
