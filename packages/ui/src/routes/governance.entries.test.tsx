@@ -1,6 +1,8 @@
 /**
  * FR-956: the Governance form reads its rules a second time once the open library has identified itself. Text typed in a
- * field that is recorded on leaving it is neither lost nor silently ignored when that read is under way.
+ * field that is recorded on leaving it is neither lost nor silently ignored when that read is under way. The read turns no
+ * control off (FR-937), so a field left meanwhile asks for its reason at once, as at any other time. The read's end keeps
+ * what was done when it answers the same rules, and puts none of it into others.
  */
 import { createHash, webcrypto } from "node:crypto";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
@@ -21,7 +23,10 @@ afterEach(() => {
 });
 
 const RULES = "captureMethods: [manual_upload]\nprotocol:\n  platforms: [forum]\n  languages: [Farsi, Dari]\n";
-const answer = (yaml: string) => HttpResponse.json({ yaml, sha256: createHash("sha256").update(yaml).digest("hex"), readable: true, issues: [], violations: [], warnings: [], pictureCommentsApproved: false });
+/** The rules as changed elsewhere since the first read. */
+const OTHERS = `${RULES}  number: P-9\n`;
+/** The rules as the service answers them: with the library they were read from (R1088). */
+const answer = (yaml: string) => HttpResponse.json({ yaml, sha256: createHash("sha256").update(yaml).digest("hex"), readable: true, issues: [], violations: [], warnings: [], pictureCommentsApproved: false, libraryId: "a" });
 
 const field = (name: string) => screen.getByRole("textbox", { name }) as HTMLInputElement;
 const page = () => field(WEB_PAGE_BASIS_LABEL);
@@ -35,6 +40,7 @@ const platforms = () => field("Platforms");
 const save = () => screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement;
 const raw = () => screen.getByRole("textbox", { name: "governance.yaml", hidden: true }) as HTMLTextAreaElement;
 const dialogs = () => screen.queryAllByRole("dialog").length;
+const reason = () => within(screen.getByRole("dialog")).getByRole("textbox", { name: "Reason" }) as HTMLTextAreaElement;
 
 /** Opens the form of p1 with its first rules shown; `reread` starts the second read, which waits for `finish`. */
 async function open() {
@@ -43,6 +49,7 @@ async function open() {
   let settle!: (r: Response) => void;
   const second = new Promise<Response>((resolve) => { settle = resolve; });
   let reads = 0;
+  let rules = RULES;
   let locked = false;
   let push!: (state: Record<string, unknown>) => void;
   const events = new ReadableStream<Uint8Array>({
@@ -67,7 +74,7 @@ async function open() {
     http.get(url("/projects/p2/governance"), () => answer(RULES)),
     http.get(url("/projects/p1/governance"), () => {
       reads++;
-      return reads === 2 ? second : answer(RULES);
+      return reads === 2 ? second : answer(rules);
     }),
   );
   const client = createClient(BASE, TOKEN);
@@ -84,11 +91,12 @@ async function open() {
     reread: async () => {
       identify();
       await waitFor(() => expect(reads).toBe(2));
-      await waitFor(() => expect(raw().readOnly).toBe(true));
     },
-    finish: async (r: Response = answer(RULES)) => {
+    /** The second read answers the rules named, as every later one then does, or fails as told. */
+    finish: async (r: string | Response = RULES) => {
+      if (typeof r === "string") rules = r;
       await act(async () => {
-        settle(r);
+        settle(typeof r === "string" ? answer(r) : r);
         await new Promise((resolve) => setTimeout(resolve, 50));
       });
     },
@@ -110,15 +118,18 @@ async function record(user: ReturnType<typeof userEvent.setup>, text: string) {
   await user.click(dialog.getByRole("button", { name: "Record reason" }));
 }
 
-it.each(["{Tab}", "{Enter}", "{Enter}{Tab}"])("%s during the second read asks for the reason once, when the read ends", async (keys) => {
+it.each(["{Tab}", "{Enter}", "{Enter}{Tab}"])("%s during the second read asks for the reason once; the read's end keeps the dialog and what is typed in it", async (keys) => {
   const { user, reread, finish } = await open();
   await user.type(page(), "Public task");
   await reread();
   expect(document.activeElement).toBe(page());
   await user.keyboard(keys);
-  expect(dialogs()).toBe(0);
-  expect(raw().value).toBe(RULES);
+  expect(dialogs()).toBe(1);
+  await user.type(reason(), "Typed as the read ends: ");
+  const typed = reason().value;
+  expect(typed).toContain("Typed as the read ends: ");
   await finish();
+  expect(reason().value).toBe(typed);
   await record(user, "Public task");
   expect(dialogs()).toBe(0);
   expect(raw().value.match(/Public task/g)).toHaveLength(1);
@@ -141,48 +152,50 @@ it("typing goes on across the whole second read, and leaving the field afterward
   expect(raw().value).toContain("Public task for study");
 });
 
-it("a field left and returned to unchanged is still asked about once; cancelling puts the rules' value back", async () => {
+it.each(["before", "after"])("cancelling %s the read ends puts the rules' value back, with focus on the field; returned to and left unchanged, it is not asked about again", async (when) => {
   const { user, reread, finish } = await open();
   await reread();
-  await user.type(page(), "Public task");
-  await user.tab();
-  await user.click(page());
-  await finish();
+  await user.type(page(), "Public task{Enter}");
+  if (when === "after") await finish();
   expect(dialogs()).toBe(1);
   await user.click(screen.getByRole("button", { name: "Cancel" }));
   expect(dialogs()).toBe(0);
   expect(page().value).toBe("");
   expect(document.activeElement).toBe(page());
+  await user.tab();
+  if (when === "before") await finish();
+  expect(dialogs()).toBe(0);
   expect(raw().value).toBe(RULES);
   expect(save().disabled).toBe(true);
 });
 
-it("a field left, returned to and changed is asked about only when it is left again, with its last text", async () => {
+it("a field left, returned to and being changed as the read ends keeps its text, and is asked about again only when it is left, with its last text", async () => {
   const { user, reread, finish } = await open();
   await reread();
-  await user.type(page(), "Public");
-  await user.tab();
+  await user.type(page(), "Public{Tab}");
+  await record(user, "Public");
   await user.type(page(), " task");
   await finish();
   expect(dialogs()).toBe(0);
+  expect(document.activeElement).toBe(page());
   await user.tab();
   await record(user, "Public task");
   expect(dialogs()).toBe(0);
+  expect(raw().value.match(/Public.*/g)).toEqual(["Public task"]);
 });
 
-it.each(["Record reason", "Cancel"])("two fields left during the read are asked about in turn; the second survives “%s” for the first", async (press) => {
+it.each(["Record reason", "Cancel"])("two fields left during the read are asked about in turn; the read's end keeps “%s” for the first and the dialog for the second", async (press) => {
   const { user, reread, finish } = await open();
   await reread();
-  await user.type(social(), "Consent");
-  await user.tab();
-  await user.type(page(), "Public task");
-  await user.tab();
-  await finish();
+  await user.type(social(), "Consent{Tab}");
   if (press === "Cancel") {
     expect(screen.getByRole("dialog").textContent).toContain("Consent");
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(social().value).toBe("");
   } else await record(user, "Consent");
+  expect(dialogs()).toBe(0);
+  await user.type(page(), "Public task{Tab}");
+  await finish();
   expect(dialogs()).toBe(1);
   await record(user, "Public task");
   expect(dialogs()).toBe(0);
@@ -190,42 +203,43 @@ it.each(["Record reason", "Cancel"])("two fields left during the read are asked 
   expect(raw().value).toContain("Public task");
 });
 
-it("the dialog for a field left during the read waits while another field is being typed in", async () => {
+it("the read's end opens no dialog over a field being typed in, and asks nothing more about one left before", async () => {
   const { user, reread, finish } = await open();
   await reread();
-  await user.type(social(), "Consent");
-  await user.tab();
+  await user.type(social(), "Consent{Tab}");
+  await record(user, "Consent");
   await user.type(page(), "Public");
   await finish();
   expect(dialogs()).toBe(0);
+  expect(document.activeElement).toBe(page());
   await user.keyboard(" task");
   expect(page().value).toBe("Public task");
   await user.tab();
-  await record(user, "Consent");
   await record(user, "Public task");
   expect(dialogs()).toBe(0);
+  expect(raw().value).toContain("Consent");
+  expect(raw().value).toContain("Public task");
 });
 
-it("a list field left during the read is written when the read ends; one that loosens asks for its reason", async () => {
+it("list fields left during the read that loosen ask for their reasons, and are written, whether answered before the read ends or after", async () => {
   const { user, reread, finish } = await open();
   await reread();
   await user.clear(platforms());
   await user.tab();
-  await user.type(field("Metadata lookups"), ", examplevendor{Enter}");
-  expect(raw().value).toBe(RULES);
-  await finish();
   await record(user, "protocol.platforms");
+  await user.type(field("Metadata lookups"), ", examplevendor{Enter}");
+  await finish();
   await record(user, "examplevendor");
   expect(dialogs()).toBe(0);
   expect(raw().value).toContain("examplevendor");
   expect(raw().value).not.toContain("forum");
 });
 
-it("an entry that needs no reason is written when the read ends, without a dialog", async () => {
+it("an entry that needs no reason is written without a dialog, and stays when the read ends", async () => {
   const { user, reread, finish } = await open();
   await reread();
   await user.type(field("Languages"), "{Backspace>6/}{Enter}");
-  expect(raw().value).toBe(RULES);
+  expect(raw().value).not.toContain("Dari");
   await finish();
   expect(dialogs()).toBe(0);
   expect(field("Languages").value).toBe("Farsi");
@@ -243,53 +257,53 @@ it("an edit already in the form is kept, and the field left during the read is a
   expect(raw().value).toContain("Public task");
 });
 
-it("everything but the fields recorded on leaving stays off during the second read", async () => {
+it("no control that is on as the page opens goes off during the second read; the picture-comment box alone waits for it", async () => {
   const { reread, finish } = await open();
-  const others = () => [...document.querySelectorAll<HTMLInputElement>(".ao-cards input, .ao-cards select, .ao-fieldset input")]
-    .filter((el) => el.type !== "text" && !el.disabled);
+  const controls = () => [...document.querySelectorAll<HTMLInputElement>("main input, main select, main textarea, main button")];
+  const off = () => controls().filter((el) => el.disabled || el.readOnly).map((el) => el.labels?.[0]?.textContent ?? el.textContent);
+  const waits = "Comments on Instagram picture posts, fetched with your browser's sign-in";
+  const nothingToDo = ["Destroy raw data", "Add", "Save changes"];
+  expect(controls().length).toBeGreaterThan(50);
+  expect(off()).toEqual([waits, ...nothingToDo]);
   await reread();
-  expect(others()).toEqual([]);
-  expect(field("Protocol number").disabled).toBe(true);
-  expect(save().disabled).toBe(true);
-  expect(raw().readOnly).toBe(true);
-  expect([page().disabled, platforms().disabled]).toEqual([false, false]);
+  expect(off()).toEqual([waits, ...nothingToDo]);
   await finish();
-  expect(others().length).toBeGreaterThan(0);
+  expect(off()).toEqual(nothingToDo);
 });
 
 it.each([
-  ["with no other edit", false],
-  ["with an edit in the form", true],
-])("a second read that brings other rules commits no held entry, and the field shows the rules' value (%s)", async (_what, edited) => {
+  ["a legal basis, with no other edit", false, page, "Public task{Tab}", ""],
+  ["a legal basis, with an edit in the form", true, page, "Public task{Tab}", ""],
+  ["a list, with no other edit", false, platforms, "{Backspace>5/}{Tab}", "forum"],
+  ["a list, with an edit in the form", true, platforms, "{Backspace>5/}{Tab}", "forum"],
+] as const)("a second read that brings other rules commits no entry left meanwhile, and the field shows the rules' value (%s)", async (_what, edited, input, keys, value) => {
   const { user, reread, finish } = await open();
   if (edited) await dropDari(user);
   await reread();
-  await user.type(page(), "Public task{Tab}");
-  await user.clear(platforms());
-  await user.tab();
-  await finish(answer(`${RULES}  number: P-9\n`));
+  await user.type(input(), keys);
+  expect(dialogs()).toBe(1);
+  await finish(OTHERS);
   expect(dialogs()).toBe(0);
-  expect(page().value).toBe("");
-  expect(platforms().value).toBe("forum");
-  expect(raw().value).not.toContain("Public task");
-  if (edited) {
-    // The form waits for Reload; that read holds nothing back either.
-    expect(page().disabled).toBe(true);
-    await user.click(screen.getByRole("button", { name: "Reload" }));
-    await waitFor(() => expect(page().disabled).toBe(false));
-    expect([page().value, dialogs()]).toEqual(["", 0]);
-  } else {
-    expect(raw().value).toContain("P-9");
-    expect(save().disabled).toBe(true);
-  }
+  expect(input().value).toBe(value);
+  expect(save().disabled).toBe(true);
+  // The form waits for Reload, which shows the other rules; that read holds nothing back either.
+  expect(input().disabled).toBe(true);
+  await user.click(screen.getByRole("button", { name: "Reload" }));
+  await waitFor(() => expect(input().disabled).toBe(false));
+  expect([input().value, dialogs(), save().disabled]).toEqual([value, 0, true]);
+  expect(raw().value).toBe(OTHERS);
 });
 
-it("text still being typed when other rules arrive stays, and is asked about when the field is left", async () => {
+it("text still being typed when other rules arrive never goes into them: the field shows their value and leaving it asks nothing; text typed on them is asked about", async () => {
   const { user, reread, finish } = await open();
   await reread();
   await user.type(page(), "Public");
-  await finish(answer(`${RULES}  number: P-9\n`));
-  await user.keyboard(" task{Tab}");
+  await finish(OTHERS);
+  expect([page().value, raw().value]).toEqual(["", OTHERS]);
+  expect(document.activeElement).toBe(page());
+  await user.tab();
+  expect([dialogs(), save().disabled]).toEqual([0, true]);
+  await user.type(page(), "Public task{Tab}");
   await record(user, "Public task");
   expect(raw().value).toContain("P-9");
   expect(raw().value).toContain("Public task");
@@ -315,10 +329,15 @@ it.each([
   }
 });
 
-it.each(["locked", "read-only"])("a project that becomes %s during the second read drops the held entry for good", async (state) => {
+it.each([
+  ["locked", "left", "{Tab}"],
+  ["read-only", "left", "{Tab}"],
+  ["locked", "still typed in", ""],
+  ["read-only", "still typed in", ""],
+])("a project that becomes %s during the second read drops the entry of a field %s for good", async (state, _what, keys) => {
   const { user, reread, finish, lock, mode, reads } = await open();
   await reread();
-  await user.type(page(), "Public task{Tab}");
+  await user.type(page(), `Public task${keys}`);
   if (state === "locked") lock(true);
   else mode("read-only");
   await waitFor(() => expect(page().disabled).toBe(true));
@@ -332,21 +351,24 @@ it.each(["locked", "read-only"])("a project that becomes %s during the second re
   expect([page().value, dialogs(), raw().value]).toEqual(["", 0, RULES]);
 });
 
-it("a project that locks while a held entry waits for another field drops both", async () => {
+it("a project that locks during the second read keeps an entry whose reason is recorded and drops the one still typed in", async () => {
   const { user, reread, finish, lock } = await open();
   await reread();
   await user.type(social(), "Consent{Tab}");
+  await record(user, "Consent");
   await user.type(page(), "Public");
-  await finish();
   lock(true);
   await waitFor(() => expect(page().disabled).toBe(true));
-  expect([social().value, page().value]).toEqual(["", ""]);
+  expect([social().value, page().value]).toEqual(["Consent", ""]);
+  await finish();
   lock(false);
   await waitFor(() => expect(page().disabled).toBe(false));
-  expect([social().value, page().value, dialogs()]).toEqual(["", "", 0]);
+  expect([social().value, page().value, dialogs()]).toEqual(["Consent", "", 0]);
+  expect(raw().value).toContain("Consent");
+  expect(raw().value).not.toContain("Public");
 });
 
-it("another project, chosen during the second read, never receives the held entry, nor does the first on return", async () => {
+it("another project, chosen during the second read, never receives the entry left meanwhile, nor does the first on return", async () => {
   const { user, reread, finish } = await open();
   await reread();
   await user.type(page(), "Public task{Tab}");
