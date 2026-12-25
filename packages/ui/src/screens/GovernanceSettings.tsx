@@ -1691,6 +1691,7 @@ function Retention({ api, projectId, whyId, locked = false, onZone, onOtherLibra
       (r) => {
         if (!current.current.live || current.current.projectId !== projectId) return;
         setDue(r);
+        setListError(null); // it was read, so an earlier failure to read it is over (FR-655)
         // A zone typed and not saved is kept (FR-843); the first read and the read after "Save time zone" take the answer's.
         setZone((z) => ({ saved: r.timeZone ?? null, input: z && z.input !== (z.saved ?? "") ? z.input : (r.timeZone ?? "") }));
       },
@@ -1731,6 +1732,7 @@ function Retention({ api, projectId, whyId, locked = false, onZone, onOtherLibra
       const answer = await api.destroyRaw(pid, assetIds, confirming?.libraryId);
       // R706 I1: nothing of a locked project is kept; after the unlock the certificate comes through the list.
       if (current.current.live && current.current.projectId === pid && !lockedNow.current) setMade((m) => ({ projectId: pid, answers: [...(m?.projectId === pid ? m.answers : []), answer] }));
+      setError(null); // FR-655: no earlier failure beside the new certificate
       setConfirming(null);
       load();
     } catch (err) {
