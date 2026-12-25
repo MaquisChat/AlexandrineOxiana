@@ -61,7 +61,7 @@ const opsOf = (events: AuditEvent[]) => events.map((e) => e.details?.op);
 
 /**
  * A change held inside its turn of `repo`'s queue until `release`; `inside` resolves once it is there. `body` runs in
- * the turn once it is let go, before the change records its line.
+ * the turn once it is let go, before the change records its line. `stop` is the turn's own stop, once it is inside.
  */
 function heldChange(repo: Repo, p: Project, op: string, body?: () => Promise<void>) {
   let release!: () => void;
@@ -69,13 +69,15 @@ function heldChange(repo: Repo, p: Project, op: string, body?: () => Promise<voi
   letGo.push(release);
   let entered!: () => void;
   const inside = new Promise<void>((r) => (entered = r));
+  let stop: AbortSignal | undefined;
   const done = importChange(repo, p.id, STORE, async (ops) => {
+    stop = ops.tx.sourceStop();
     entered();
     await gate;
     await body?.();
     ops.tx.record("project", p.id, { note: "" }, { note: op });
   }, { op });
-  return { done, inside, release };
+  return { done, inside, release, stop: () => stop };
 }
 
 /** Every file under the library with its bytes' digest (folders by name): equal snapshots mean nothing was written. */
@@ -153,6 +155,26 @@ describe("FR-967: on one handle, the latest opening is the repository that makes
     expect(ops).not.toContain("test.queued");
     expect(await second.verifyAudit(p.id)).toMatchObject({ ok: true });
     expect(await pendingMarkers(kit.lib.root)).toBe(0);
+  });
+
+  it("the change in the earlier repository's turn is asked to end as a close asks it — its stop carries LibraryClosedError — and still finishes", async () => {
+    kit = await makeKit("ao-fr967-asked-");
+    const p = await makeProject(kit);
+    const held = heldChange(kit.repo, p, "test.held");
+    await held.inside;
+    // The turn's own stop (FR-780): once it is aborted, a copy in the change whose source has stopped answering is
+    // given up after the stall limit, so the later opening does not wait for it for ever. A change that answers is not cut.
+    expect(held.stop()).toBeDefined();
+    expect(held.stop()!.aborted).toBe(false);
+    const later = kit.reopen();
+    expect(held.stop()!.aborted).toBe(true);
+    expect(held.stop()!.reason).toBeInstanceOf(LibraryClosedError);
+    held.release();
+    await held.done;
+    await change(await later, p, "test.after");
+    const ops = opsOf(await wholeChain(kit, p));
+    expect(ops).toContain("test.held");
+    expect(ops).toContain("test.after");
   });
 
   it("an opening for checking only (noHeal) takes nothing over and is not taken over; nor does an opening on a copy of the handle", async () => {
