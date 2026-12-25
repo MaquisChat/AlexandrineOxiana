@@ -689,12 +689,12 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
       },
     );
     // As the desktop shell will: the connection on window before any app code runs, in the app's own
-    // top-level document only (never in a snapshot frame or any other origin). After a restart the
+    // top-level document only (never in a snapshot frame, a blob: page or any other origin). After a restart the
     // shell hands over the new connection: a later init script runs after this one and replaces it.
     const handOver = async () => {
       await context.addInitScript(
         ({ baseUrl, token, origin }) => {
-          if (window === window.top && window.location.origin === origin) (window as unknown as { __AO_SERVICE__?: unknown }).__AO_SERVICE__ = { baseUrl, token };
+          if (window === window.top && window.location.protocol !== "blob:" && window.location.origin === origin) (window as unknown as { __AO_SERVICE__?: unknown }).__AO_SERVICE__ = { baseUrl, token };
         },
         { baseUrl: app.baseUrl, token: app.token, origin: APP_ORIGIN },
       );

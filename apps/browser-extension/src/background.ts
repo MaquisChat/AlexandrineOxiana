@@ -29,6 +29,23 @@ const api = createApi({ fetch: (input, init) => fetch(input, init), storage: bro
  */
 const keepAlive = (): void => void browser.runtime.getPlatformInfo().catch(() => undefined);
 
+/**
+ * The pairing and its token lie in storage.local. By default the browser lets the extension's scripts inside web pages read
+ * that store too; only this background and the popup need it. So at every start the browser is asked to keep it to the
+ * extension's own pages (FR-655). Nothing waits for the answer, and where the browser does not offer this (Firefox) or
+ * refuses it, everything goes on as before.
+ */
+async function keepStoreToOwnPages(): Promise<void> {
+  // The polyfill's types do not know the function; it passes it through where the browser has it.
+  const store: typeof browser.storage.local & { setAccessLevel?(o: { accessLevel: "TRUSTED_CONTEXTS" }): Promise<void> } = browser.storage.local;
+  try {
+    if (typeof store.setAccessLevel === "function") await store.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  } catch {
+    /* refused: as before */
+  }
+}
+void keepStoreToOwnPages();
+
 // ---- Find and acquire: a tab's PDF for the work waiting in this browser (R348 i; find.ts) ----
 
 /**
