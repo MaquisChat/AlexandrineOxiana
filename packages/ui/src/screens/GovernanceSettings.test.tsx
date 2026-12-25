@@ -7,8 +7,8 @@ import { BASE, lockedAutomation, makeApi, server, TOKEN, url, useMsw } from "../
 import { backgroundApi } from "../api/background";
 import { createClient } from "../api/client";
 import { mockBackground } from "../test/backgroundService";
-import { CAPTURE_METHODS } from "@ao/core/governance/schema";
-import { GovernanceSettings } from "./GovernanceSettings";
+import { CAPTURE_METHODS, parseGovernanceWithWarnings } from "@ao/core/governance/schema";
+import { GovernanceSettings, type GovernanceSettingsProps } from "./GovernanceSettings";
 import { CAPTURE_LABEL, DEFAULTS } from "./governanceModel";
 import { ACQUIRE_LABEL } from "./governanceModel";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_NOTE_LINES, GOVERNANCE_NOTE_UNKNOWN_TEXT, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT, andMoreText } from "@ao/shared";
@@ -866,7 +866,7 @@ consent:
     expect(box(CAPTURE_LABEL.browser_capture).checked).toBe(true);
     for (const b of methods().getAllByRole("checkbox") as HTMLInputElement[]) expect(b.disabled).toBe(true);
     const bases = methods().getAllByRole("textbox", { name: /Default legal basis/ }) as HTMLInputElement[];
-    expect(bases).toHaveLength(2);
+    expect(bases).toHaveLength(3);
     for (const basis of bases) expect(basis.disabled).toBe(true);
     const reason = screen.getByText(why);
     const group = methods().getByRole("group", { name: /from the web/ });
@@ -875,6 +875,172 @@ consent:
     // The other controls are read-only too.
     expect((within(card("Encryption")).getByRole("combobox", { name: "Encryption at rest" }) as HTMLSelectElement).disabled).toBe(true);
     expect(cap.puts).toHaveLength(0);
+  });
+});
+
+describe("the default legal basis for files a person adds themselves (FR-845)", () => {
+  const LABEL = "Default legal basis for files you add yourself";
+  const HINT = "For example: Public task, GDPR Art. 6(1)(e). Setting or changing it loosens the rules, so it asks for a reason.";
+  const READABLE = "In an encrypted project this text can be read without the passphrase. Do not put a person's name in it.";
+  /** A rules file with `lines` under the default legal bases, between two that belong to other sources. */
+  const rules = (lines = "") => `# Rules reviewed by the ethics office
+captureMethods: [ manual_upload ] # only our own files
+consent:
+  # Agreed with the data protection officer
+  defaultLegalBasis:
+    social-media: Public # posts
+${lines}    reference-lookup: Research
+protocol:
+  number: P-1 # first approval
+`;
+  const group = () => within(within(card("Capture methods")).getByRole("group", { name: "How sources may come in from files and other programs" }));
+  const field = () => group().getByRole<HTMLInputElement>("textbox", { name: LABEL });
+  const dialogs = () => screen.queryAllByRole("dialog").length;
+  const save = () => screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" });
+  const raw = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "governance.yaml" });
+
+  async function open(yaml?: string, props: Partial<GovernanceSettingsProps> = {}) {
+    const cap = serve(yaml === undefined ? {} : { yaml });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} {...props} />);
+    await loaded();
+    fireEvent.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    return cap;
+  }
+  /** Types `text` in place of what the field holds, and leaves it. */
+  function enter(text: string) {
+    fireEvent.change(field(), { target: { value: text } });
+    fireEvent.blur(field());
+  }
+  /** The one dialog open asks about `text`; records a reason in it. */
+  function record(text: string) {
+    const dialog = screen.getByRole("dialog", { name: "Record a reason" });
+    expect(dialog.textContent).toContain(`Setting consent.defaultLegalBasis.manual-upload to ${JSON.stringify(text)} loosens the project's rules, so it needs a reason.`);
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Reason" }), { target: { value: "Our own files" } });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Approved by" }), { target: { value: "Ana" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Record reason" }));
+    expect(dialogs()).toBe(0);
+  }
+  const saved = async () => {
+    fireEvent.click(save());
+    await screen.findByText("Saved.");
+  };
+
+  it.each([undefined, false, true])("stands under the boxes for files and other programs, empty in a usual project; its hint is read out with it, and what can be read without the passphrase (encrypted: %s)", async (encrypted) => {
+    await open(undefined, { encrypted });
+    expect([field().value, field().disabled, field().maxLength, field().dir]).toEqual(["", false, 2000, "auto"]);
+    expect(group().getAllByRole("checkbox").at(-1)!.compareDocumentPosition(field()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(group().getByRole("textbox", { name: LABEL, description: encrypted ? `${HINT} ${READABLE}` : HINT })).toBe(field());
+    expect(screen.queryAllByText(READABLE)).toHaveLength(encrypted ? 1 : 0);
+  });
+
+  it.each(["{Tab}", "{Enter}"])("typed and left with %s, it asks for a reason once; “Save changes” then sends the new line, with every other line as it was", async (key) => {
+    const cap = await open(rules());
+    const user = userEvent.setup();
+    await user.type(field(), "Public task");
+    expect(dialogs()).toBe(0);
+    await user.keyboard(key);
+    expect(dialogs()).toBe(1);
+    expect(screen.getByText('"Public task"').getAttribute("dir")).toBe("auto");
+    record("Public task");
+    expect(field().value).toBe("Public task");
+    expect(cap.puts).toEqual([]);
+    await saved();
+    expect(cap.puts.map((p) => p.body)).toEqual([{ yaml: rules().replace("Research\n", "Research\n    manual-upload: Public task\n"), baseSha256: SHA, reason: "Our own files (Ana)" }]);
+  });
+
+  it("a changed text asks for a reason, and the comments at its line stay; cancelling brings the saved text back and leaves nothing to save", async () => {
+    const yaml = rules("    # Our own files\n    manual-upload: Consent form # since May\n");
+    const cap = await open(yaml);
+    expect(field().value).toBe("Consent form");
+    enter("Public task");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect([field().value, dialogs(), raw().value, save().disabled]).toEqual(["Consent form", 0, yaml, true]);
+    enter("Public task");
+    record("Public task");
+    await saved();
+    expect(cap.puts.map((p) => p.body.yaml)).toEqual([yaml.replace("Consent form", "Public task")]);
+  });
+
+  it.each([
+    ["its own name", "    manual-upload: Consent form # since May\n"],
+    ["the old name", "    manual_upload: Consent form # since May\n"],
+    ["both names", "    manual_upload: Old form\n    manual-upload: Consent form\n"],
+  ])("emptied, it takes the line out without a reason, and every other line stays (%s)", async (_, lines) => {
+    const cap = await open(rules(lines));
+    expect(field().value).toBe("Consent form");
+    enter("");
+    expect([field().value, dialogs(), raw().value]).toEqual(["", 0, rules()]);
+    await saved();
+    expect(cap.puts.map((p) => p.body)).toEqual([{ yaml: rules(), baseSha256: SHA }]);
+  });
+
+  it.each([
+    ["the old name", "    # Our own files\n    manual_upload: Consent form # since May\n"],
+    ["both names", "    manual_upload: Old form\n    # Our own files\n    manual-upload: Consent form # since May\n"],
+  ])("a text under %s is the one shown; a change sends the new name alone, so no note about the old one is left", async (_, lines) => {
+    const cap = await open(rules(lines));
+    expect(field().value).toBe("Consent form");
+    enter("Public task");
+    record("Public task");
+    await saved();
+    const { yaml } = cap.puts[0]!.body;
+    expect(yaml).toBe(rules("    # Our own files\n    manual-upload: Public task # since May\n"));
+    expect(parseGovernanceWithWarnings(yaml).notes).toEqual([]);
+  });
+
+  it("the saved text typed again after a change asks for no reason, under the old name too", async () => {
+    await open(rules("    manual_upload: Consent form\n"));
+    enter("Public task");
+    record("Public task");
+    enter("Consent form");
+    expect([field().value, dialogs(), raw().value]).toEqual(["Consent form", 0, rules("    manual-upload: Consent form\n")]);
+  });
+
+  it.each(["   ", "\u200b", "\u2800 \u00ad", "\ud800"])("a text that shows nothing or is malformed (%j) counts as empty: nothing is asked and nothing is left to save", async (text) => {
+    const yaml = "consent: {defaultLegalBasis: {social-media:   Public}}\n";
+    await open(yaml);
+    enter(text);
+    expect([dialogs(), raw().value, save().disabled]).toEqual([0, yaml, true]);
+  });
+
+  it.each([
+    'Public task: Art. 6(1)(e), "own" files # agreed in May',
+    "%# - {manual_upload: [Old",
+    "\u0645\u0647\u0645\u0629 \u0639\u0627\u0645\u0629: \u0627\u0644\u0645\u0627\u062f\u0629 6",
+    `${"Public task: Art. 6 # ".repeat(90)}and nothing else.`,
+  ])("a text %# that looks like something else to YAML is asked about, saved and shown as typed", async (text) => {
+    const cap = await open(rules("    manual_upload: Consent form # since May\n"));
+    enter(text);
+    record(text);
+    expect(field().value).toBe(text);
+    await saved();
+    expect(field().value).toBe(text);
+    const { config, warnings } = parseGovernanceWithWarnings(cap.puts[0]!.body.yaml);
+    expect(config.consent.defaultLegalBasis).toEqual({ "social-media": "Public", "manual-upload": text, "reference-lookup": "Research" });
+    expect(warnings).toEqual([]);
+  });
+
+  it("a value that is not a text shows as none, and a text typed takes its place", async () => {
+    await open("consent:\n  defaultLegalBasis:\n    manual-upload: 6\n");
+    expect(field().value).toBe("");
+    enter("Public task");
+    record("Public task");
+    expect([field().value, raw().value]).toEqual(["Public task", "consent:\n  defaultLegalBasis:\n    manual-upload: Public task\n"]);
+  });
+
+  it.each(["This project is locked, so its rules cannot be changed until it is unlocked.", "This library is open read-only here, so its rules cannot be changed."])("is off, showing the saved text, with the reason of the screen: %s", async (readOnlyReason) => {
+    await open(rules("    manual_upload: Consent form\n"), { readOnlyReason });
+    expect([field().disabled, field().value]).toEqual([true, "Consent form"]);
+    expect(group().getByRole("textbox", { name: LABEL, description: HINT })).toBe(field());
+    expect(field().closest("fieldset")!.getAttribute("aria-describedby")).toBe(screen.getByText(readOnlyReason).id);
+  });
+
+  it("is off while the rules cannot be read, and on again with their text once they can", async () => {
+    await open("consent: {defaultLegalBasis: {manual_upload: Consent form}\n");
+    expect(screen.getByRole("alert").textContent).toContain("governance.yaml cannot be read");
+    expect([field().disabled, field().value]).toEqual([true, ""]);
+    fireEvent.change(raw(), { target: { value: "consent: {defaultLegalBasis: {manual_upload: Consent form}}\n" } });
+    await waitFor(() => expect([field().disabled, field().value]).toEqual([false, "Consent form"]));
   });
 });
 

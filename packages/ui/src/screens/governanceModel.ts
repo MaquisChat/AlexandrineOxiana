@@ -4,7 +4,7 @@
  * authority and reports violations on save), which direction is "looser" for each control, and
  * edits to the YAML text that keep its comments.
  */
-import { isMap, isScalar, parseDocument, type Document } from "yaml";
+import { isMap, isNode, isScalar, parseDocument, type Document, type Node, type Scalar } from "yaml";
 import { captureBasis } from "@ao/core/blank";
 import { effectivePolicy } from "@ao/core/governance/merge";
 import { ACQUIRE_METHODS, CAPTURE_METHODS, DEFAULT_GOVERNANCE, PartialGovernanceSchema } from "@ao/core/governance/schema";
@@ -64,6 +64,11 @@ export const ACQUIRE_LABEL: Record<AcquireMethod, string> = {
 export const WEB_CAPTURE_METHODS: readonly CaptureMethod[] = ["browser_capture", "page_fetch", "downloader", "official_api"];
 export const WEB_LEGAL_CATEGORY = "social-media";
 export const PAGE_LEGAL_CATEGORY = "web-page";
+/** FR-845: files a person adds themselves, and the name the rules file first had for them (R57). */
+const FILES_LEGAL_CATEGORY = "manual-upload";
+const OLD_FILES_LEGAL_CATEGORY = "manual_upload";
+export const FILES_BASIS_PATH = `consent.defaultLegalBasis.${FILES_LEGAL_CATEGORY}`;
+export const FILES_BASIS_HINT = "For example: Public task, GDPR Art. 6(1)(e). Setting or changing it loosens the rules, so it asks for a reason.";
 export const PASTED_PAGE_NEED = "Pasted addresses need a legal basis for web pages, because this project holds identifiable data. Set one above; the social-media basis is not used for them.";
 
 export function pageBasisBorrowed(cfg: Config): boolean {
@@ -189,7 +194,10 @@ export function getPath(o: unknown, path: string): unknown {
   return path.split(".").reduce<unknown>((c, k) => (isObj(c) ? c[k] : undefined), o);
 }
 
-/** The rules as written, with defaults filled in. Throws on YAML that cannot be read. */
+/**
+ * The rules as written, with defaults filled in. Throws on YAML that cannot be read. A default legal basis under the old
+ * name for files counts as the new one while that is not there, as in the policy engine (core schema.ts, R57).
+ */
 export function readConfig(text: string): Config {
   if (new TextEncoder().encode(text).length > GOVERNANCE_MAX_BYTES) throw new Error("governance.yaml is larger than 64 KB");
   const doc = parseDocument(text, { uniqueKeys: true });
@@ -197,7 +205,12 @@ export function readConfig(text: string): Config {
   const raw = doc.toJS({ maxAliasCount: MAX_ALIASES }) as unknown;
   if (raw !== null && raw !== undefined && !isObj(raw)) throw new Error("The top level of governance.yaml must be a mapping");
   const defaults = { ...DEFAULTS, consent: { ...DEFAULTS.consent } };
-  return merge(defaults, raw ?? {}) as Config;
+  const cfg = merge(defaults, raw ?? {}) as Config;
+  const bases = getPath(cfg, "consent.defaultLegalBasis");
+  if (isObj(bases) && Object.hasOwn(bases, OLD_FILES_LEGAL_CATEGORY)) {
+    cfg.consent.defaultLegalBasis = { [FILES_LEGAL_CATEGORY]: bases[OLD_FILES_LEGAL_CATEGORY], ...bases } as Record<string, string>;
+  }
+  return cfg;
 }
 
 /** Profiles (selected) that require something of `control`. */
@@ -335,6 +348,38 @@ export function removeIn(text: string, path: string): string {
 /** Sets `path` to `value` in the YAML text, keeping comments and layout elsewhere. */
 export function setIn(text: string, path: string, value: unknown): string {
   return setManyIn(text, [[path, value]]);
+}
+
+/**
+ * FR-845: writes the default legal basis for files a person adds themselves, or takes it out (null), in one edit with the
+ * line under the old name: left there, it would keep its note on the screen, or come back into use. Alone, that line is
+ * renamed where it stands. Every other line stays, and every comment, the one behind the text included; with nothing to
+ * take out, the file stays letter for letter.
+ */
+export function writeFilesBasis(text: string, basis: string | null): string {
+  if (new TextEncoder().encode(text).length > GOVERNANCE_MAX_BYTES) throw new Error("governance.yaml is larger than 64 KB");
+  const doc = parseDocument(text, { uniqueKeys: true }) as Document;
+  if (doc.errors.length) throw new Error(doc.errors[0]!.message.split("\n")[0]);
+  doc.toJS({ maxAliasCount: MAX_ALIASES }); // throws on alias expansion beyond the limit
+  if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
+  const path = FILES_BASIS_PATH.split(".");
+  const section = path.slice(0, -1);
+  const bases = doc.getIn(section, true);
+  const line = (name: string) => (isMap(bases) ? bases.items.find(({ key }) => isScalar(key) && key.value === name) : undefined);
+  const now = line(FILES_LEGAL_CATEGORY);
+  const old = line(OLD_FILES_LEGAL_CATEGORY);
+  if (basis === null) {
+    if (!now && !old) return text;
+    for (const name of [FILES_LEGAL_CATEGORY, OLD_FILES_LEGAL_CATEGORY]) doc.deleteIn([...section, name]);
+    return String(doc);
+  }
+  /** `node`, with the comments of what it takes the place of. */
+  const instead = (was: unknown, node: Node) => (isNode(was) ? Object.assign(node, { commentBefore: was.commentBefore, comment: was.comment }) : node);
+  if (now && old) doc.deleteIn([...section, OLD_FILES_LEGAL_CATEGORY]);
+  else if (old) (old.key as Scalar).value = FILES_LEGAL_CATEGORY;
+  else if (isScalar(bases) && bases.value === null) doc.setIn(section, instead(bases, doc.createNode({}))); // "defaultLegalBasis:" not filled in
+  doc.setIn(path, instead((now ?? old)?.value, doc.createNode(basis)));
+  return String(doc);
 }
 
 /** Off means absent for older readers. Return null if the permission cannot be edited independently. */

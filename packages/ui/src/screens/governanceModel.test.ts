@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { DEFAULTS, PASTED_PAGE_NEED, captureNeeds, isLooser, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn } from "./governanceModel";
+import { parseGovernance, parseGovernanceWithWarnings } from "@ao/core/governance/schema";
+import { DEFAULTS, PASTED_PAGE_NEED, captureNeeds, isLooser, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
 
 describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () => {
   it("sets several controls in one edit, keeping comments", () => {
@@ -128,5 +129,100 @@ describe("default legal bases for captures", () => {
     }));
     expect(captureNeeds(cfg, "2026-11-01").some((line) => line.includes("legal basis"))).toBe(needed);
     expect(pageBasisBorrowed(cfg)).toBe(borrowed);
+  });
+});
+
+describe("the default legal basis for files a person adds themselves (FR-845)", () => {
+  /** A rules file with `lines` under the default legal bases, between two that belong to other sources. */
+  const rules = (lines: string) => `# Rules reviewed by the ethics office
+consent:
+  requireLegalBasis: true # needed
+  # Agreed with the data protection officer
+  defaultLegalBasis:
+    social-media: Public # posts
+${lines}    reference-lookup: Research
+# Kept for another program
+localNote: { a: 1 }
+`;
+  const bases = (yaml: string) => readConfig(yaml).consent.defaultLegalBasis;
+
+  it.each([
+    ["the old name alone", "{manual_upload: Old}", "Old"],
+    ["both names", "{manual_upload: Old, manual-upload: New}", "New"],
+    ["both names, the new one of invisible characters", '{manual_upload: Old, manual-upload: "\\u200b"}', "\u200b"],
+    ["the new name alone", "{manual-upload: New}", "New"],
+    ["neither", "{social-media: Public}", undefined],
+  ])("reads the text in use as the rules engine does: %s", (_, lines, inUse) => {
+    const yaml = `consent: {defaultLegalBasis: ${lines}}`;
+    expect(bases(yaml)?.["manual-upload"]).toBe(inUse);
+    expect(parseGovernance(yaml).consent.defaultLegalBasis["manual-upload"]).toBe(inUse);
+  });
+
+  it.each([
+    ["consent: null", null],
+    ["consent: [manual_upload]", ["manual_upload"]],
+    ["consent: {defaultLegalBasis: }", { ...DEFAULTS.consent, defaultLegalBasis: null }],
+    ["consent: {defaultLegalBasis: manual_upload}", { ...DEFAULTS.consent, defaultLegalBasis: "manual_upload" }],
+    ["consent: {defaultLegalBasis: [manual_upload]}", { ...DEFAULTS.consent, defaultLegalBasis: ["manual_upload"] }],
+  ])("reads a section of another kind as it is written: %s", (yaml, consent) => {
+    expect(readConfig(yaml).consent).toEqual(consent);
+  });
+
+  it.each([
+    ["no such line", rules(""), rules("").replace("Research\n", "Research\n    manual-upload: Public task\n")],
+    ["a line of its own", rules("    # Our own files\n    manual-upload: Consent form # since May\n"), rules("    # Our own files\n    manual-upload: Public task # since May\n")],
+    ["a line under the old name", rules("    # Our own files\n    manual_upload: Consent form # since May\n"), rules("    # Our own files\n    manual-upload: Public task # since May\n")],
+    ["both names", rules("    manual_upload: Old form\n    # Our own files\n    manual-upload: Consent form # since May\n"), rules("    # Our own files\n    manual-upload: Public task # since May\n")],
+    ["an empty file", "", "consent:\n  defaultLegalBasis:\n    manual-upload: Public task\n"],
+    ["a file of comments", "# To be filled in\n", "# To be filled in\n\nconsent:\n  defaultLegalBasis:\n    manual-upload: Public task\n"],
+    ["other rules only", "encryption:\n  atRest: optional\n", "encryption:\n  atRest: optional\nconsent:\n  defaultLegalBasis:\n    manual-upload: Public task\n"],
+    ["defaults not filled in", "consent:\n  defaultLegalBasis:\n  requireStatus: true\n", "consent:\n  defaultLegalBasis:\n    manual-upload: Public task\n  requireStatus: true\n"],
+  ])("writes the one line and keeps every other, comments included: %s", (_, before, after) => {
+    expect(writeFilesBasis(before, "Public task")).toBe(after);
+  });
+
+  it.each([
+    ["a line of its own", rules("    manual-upload: Consent form # since May\n")],
+    ["a line under the old name", rules("    manual_upload: Consent form # since May\n")],
+    ["both names", rules("    manual_upload: Old form\n    manual-upload: Consent form\n")],
+  ])("emptied, the text is under neither name, and every other line is kept: %s", (_, before) => {
+    expect(writeFilesBasis(before, null)).toBe(rules(""));
+  });
+
+  it("emptied where there is nothing to empty, the file stays letter for letter as it is", () => {
+    for (const text of ["", "# None yet\n", "consent: {defaultLegalBasis: {social-media:   Public}}", rules("").replace("true #", "true    #")]) expect(writeFilesBasis(text, null)).toBe(text);
+  });
+
+  it.each([
+    "Public task: GDPR Art. 6(1)(e)",
+    'The office said "yes", and \'no\' later',
+    "Public task # agreed in May",
+    "# Public task",
+    "%YAML 1.2",
+    "100 % consent",
+    "manual_upload: Old",
+    "- a\\n- b",
+    "{a: [b, c]}",
+    "| literal",
+    "---",
+    "&anchor *alias !!int 5",
+    "null",
+    "2026-05-01",
+    "\u0645\u0647\u0645\u0629 \u0639\u0627\u0645\u0629: \u0627\u0644\u0645\u0627\u062f\u0629 6 # (1)",
+    "\u{1f30d}\u200b tab\there",
+    `${"Public task: Art. 6 # ".repeat(90)}end`,
+    "x".repeat(2000),
+  ])("a text %# that looks like something else to YAML comes back as typed, and nothing beside it changes", (typed) => {
+    for (const before of ["", "consent: {defaultLegalBasis: {social-media: Public}}\n", "consent:\n  defaultLegalBasis:\n    manual_upload: Old # since May\n    social-media: Public\n"]) {
+      const { config, warnings } = parseGovernanceWithWarnings(writeFilesBasis(before, typed));
+      expect(config.consent.defaultLegalBasis).toEqual({ ...(before && { "social-media": "Public" }), "manual-upload": typed });
+      expect(warnings).toEqual([]);
+    }
+  });
+
+  it("refuses a file that is too large, holds an error or expands too many aliases, as every other edit does", () => {
+    expect(() => writeFilesBasis(`# ${"x".repeat(64 * 1024)}`, "Public task")).toThrow(/larger than 64 KB/);
+    expect(() => writeFilesBasis("consent: {", "Public task")).toThrow();
+    expect(() => writeFilesBasis("a: &a [x, x]\nb: &b [*a, *a, *a, *a]\nc: &c [*b, *b, *b, *b]\nd: [*c, *c, *c, *c, *c, *c]\n", "Public task")).toThrow(/alias/);
   });
 });
