@@ -2864,7 +2864,7 @@ describe("review round 3: move and background work (R106)", () => {
     expect(await batchState(pid, id)).toBe("finished");
   });
 
-  it("FR-982: held imports are at rest before a move is asked: each of them is waited for, not only the first or the last", async () => {
+  it("FR-982: held imports are at rest before a move is asked: each of them is waited for, wherever it stands among those given", async () => {
     await start();
     await openNewLibrary();
     const pid = await newProject();
@@ -2885,7 +2885,11 @@ describe("review round 3: move and background work (R106)", () => {
     const pb = holdBatch((d) => d.batchId !== a);
     const b = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dirB } } })).json.batchId;
     await pb;
-    await importsParked(pid, a, b, a); // a is at rest already: a wait for only the first or the last one given would not wait for b
+    // b is given at each place of two and of three, beside a, which is at rest already, and all these waits start now. A wait
+    // that leaves a place out ends at once where b stands in that place, and b's record still says `running` then.
+    const given = [[b, a], [a, b], [b, a, a], [a, b, a], [a, a, b]];
+    const bAfterEach = await Promise.all(given.map(async (ids) => (await importsParked(pid, ...ids), batchState(pid, b))));
+    expect(bAfterEach.join(" ")).toBe("paused paused paused paused paused");
     expect([await batchState(pid, a), await batchState(pid, b)]).toEqual(["paused", "paused"]);
   });
 
