@@ -180,6 +180,18 @@ describe("findDuplicate", () => {
     expect(findDuplicate({ sha256s: [], ...t, year: "2024", isbns: ["9780306406157"] }, [{ sourceId: "x", sha256s: [], ...t, year: "2024", isbns: ["9780804429573"] }])).toBeNull();
     expect(findDuplicate({ sha256s: [], ...t, year: "2024-03" }, [{ sourceId: "x", sha256s: [], ...t, year: "2024", doi: "10.1/b" }])?.reason).toBe("fuzzy");
   });
+  it("titles whose numbers differ are no likely duplicate; where that cannot be told, they still are (FR-695)", () => {
+    const long = "A Comparative Social History of Food Markets and Street Trade in the Coastal Towns of the Eastern Mediterranean during Their Long Nineteenth Century, with Maps and Tables";
+    const fuzzy = (a: string, b: string) => findDuplicate({ sha256s: [], title: a, firstCreatorFamily: "Okafor", year: "2024" }, [{ sourceId: "a", sha256s: [], title: b, firstCreatorFamily: "Okafor", year: "2024" }])?.reason;
+    for (const [a, b] of [["Volume 1", "Volume 2"], ["Vol. I", "Vol. II"], ["Report 2019", "Report 2020"], ["Volume ١", "Volume ٢"], ["Volume ۱", "Volume 2"], ["Part 1, 2019", "Part 2, 2019"]]) {
+      expect(fuzzy(`${long}, ${a}`, `${long}, ${b}`), `${a} / ${b}`).toBeUndefined();
+    }
+    for (const [a, b] of [["Volume 1", "Volume 1"], ["Vol. 2", "Volume II"], ["Volume 2", "Volume ٢"], ["Volume ۲", "Volume ٢"], ["2019, Volume 2", "Volume 2, 2019"], ["Volume 1", "Volume"], ["Volume 40", "Volume XL"], ["Volume 1, 2019", "Volume 1"]]) {
+      expect(fuzzy(`${long}, ${a}`, `${long}, ${b}`), `${a} / ${b}`).toBe("fuzzy");
+    }
+    // A certain duplicate is one whatever its title says.
+    expect(findDuplicate({ sha256s: [], doi: "10.1/a", title: `${long}, Volume 1` }, [{ sourceId: "a", sha256s: [], doi: "10.1/a", title: `${long}, Volume 2` }])?.reason).toBe("same-doi");
+  });
 });
 
 describe("vetFileNamePattern (R49d)", () => {

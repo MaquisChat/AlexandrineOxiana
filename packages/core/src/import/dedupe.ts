@@ -1,6 +1,6 @@
 /** Duplicate detection against existing sources. Pure and platform-neutral. */
 import { toIsbn13 } from "./identifiers.js";
-import { normalizeTitle, titleSimilarity } from "../verify/evidence.js";
+import { normalizeTitle, titleNumbers, titleSimilarity } from "../verify/evidence.js";
 
 export type DupKey = {
   sha256s: string[];
@@ -42,9 +42,19 @@ function yearOf(y: string | undefined): number | null {
 }
 
 /**
+ * FR-695 (3): whether two titles surely hold different numbers (Volume 1 and Volume 2): as many in each, and not the same
+ * ones. With a number that only one title has, or that is not read as one ("Volume XL"), it cannot be told: false.
+ */
+function numbersDiffer(a: string, b: string): boolean {
+  const x = titleNumbers(a).sort(), y = titleNumbers(b).sort();
+  return x.length === y.length && x.some((n, i) => n !== y[i]);
+}
+
+/**
  * Finds the best duplicate. Precedence across all existing items: same-file > same-doi >
  * same-isbn > fuzzy (fuzzy is only ever `likely`). The first existing item wins within a reason.
- * Identifiers are canonicalised first; a fuzzy match is vetoed by conflicting DOIs or ISBNs.
+ * Identifiers are canonicalised first; a fuzzy match is vetoed by conflicting DOIs or ISBNs, and by titles whose
+ * numbers differ.
  */
 export function findDuplicate(candidate: DupKey, existing: Iterable<DupKey & { sourceId: string }>): DupMatch | null {
   const shas = new Set(canonShas(candidate.sha256s));
@@ -72,7 +82,8 @@ export function findDuplicate(candidate: DupKey, existing: Iterable<DupKey & { s
         ey !== null &&
         Math.abs(ey - year) <= 1 &&
         normalizeTitle(e.firstCreatorFamily) === family &&
-        titleSimilarity(candidate.title!, e.title) >= FUZZY_THRESHOLD
+        titleSimilarity(candidate.title!, e.title) >= FUZZY_THRESHOLD &&
+        !numbersDiffer(candidate.title!, e.title)
       ) fuzzyHit = e.sourceId;
     }
   }
