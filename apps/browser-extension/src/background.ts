@@ -18,7 +18,7 @@ import { FIND_WAITS, createFinder, createResultStore, parseFindSend, parseResult
 import type { PortLike } from "./find-protocol.js";
 import { withKeepAlive } from "./keep-alive.js";
 import { afterSend, parsePending, removePending, sendInChunks } from "./pending.js";
-import type { BackgroundRequest, CaptureReply, ProfileStatus } from "./types.js";
+import type { BackgroundRequest, BrowserCaptureBody, CaptureReply, ProfileStatus } from "./types.js";
 
 const api = createApi({ fetch: (input, init) => fetch(input, init), storage: browser.storage.local });
 
@@ -117,7 +117,19 @@ export function errorText(e: unknown): string {
 }
 
 // ---- capture this page ----
-const busy = new Set<number>();
+/**
+ * A capture under way. From the press until its page has been read in the tab it holds the whole tab (`awaits` not set):
+ * nothing else may read or scroll that tab. Once only the app's answer is awaited it holds its own page alone, which is
+ * this tab under the address `awaits` (see pageAddress): another page in the same tab can be captured. In the worker's
+ * memory only.
+ */
+interface UnderWay {
+  tabId: number;
+  /** The address of the page that was sent. Set at the moment the POST begins. */
+  awaits?: string;
+}
+const underWay = new Set<UnderWay>();
+const ALREADY_CAPTURED = "This tab is already being captured.";
 /**
  * How long at most the worker keeps itself awake for the app's answer to one capture: ten minutes (FR-986; the owner's
  * answer of 25 December 2026, R1170). The app may answer late — after a download, for one — and the popup is usually
@@ -126,53 +138,89 @@ const busy = new Set<number>();
  */
 const CAPTURE_ANSWER_LONGEST = 10 * 60_000;
 
+/**
+ * The address a page is known by while its answer is awaited: without what follows "#", which is a place in the page (an
+ * entry of its table of contents, a footnote), and which a page may write into its address itself while it is scrolled
+ * for the screenshots. "#/" and "#!" are kept: there the site holds its pages behind the "#".
+ */
+function pageAddress(address: string): string {
+  const at = address.indexOf("#");
+  return at < 0 || /^#[/!]/.test(address.slice(at)) ? address : address.slice(0, at);
+}
+
+/** A page as it was read in its tab: what goes to the app, and what is said beside the result. */
+interface PageRead {
+  body: BrowserCaptureBody;
+  notes: string[];
+}
+
+/**
+ * Reads the page in the tab: its fields and HTML and the stitched screenshot, fitted to the service's limit. A function
+ * of its own, so that what it used, the screenshot's bytes above all, is let go when it returns, before the wait for the
+ * app's answer begins. Only the body that is sent stays.
+ */
+async function readPage(tabId: number, projectId: string, alsoDownload: boolean): Promise<PageRead> {
+  const sel = await loadSelectors();
+  await injectContent(tabId);
+  const collected = await inTab(tabId, "collect", sel);
+  const tab = await browser.tabs.get(tabId);
+  const shot = await captureFullPage({
+    page: {
+      metrics: () => inTab(tabId, "screenshotStart"),
+      scrollTo: (y) => inTab(tabId, "screenshotScroll", y),
+      hideFixed: () => inTab(tabId, "screenshotHideFixed"),
+      restore: () => inTab(tabId, "screenshotRestore").catch(() => {}),
+    },
+    captureVisible: async () => {
+      const now = await browser.tabs.get(tabId);
+      if (!now.active || now.windowId !== tab.windowId) throw new Error("The capture stopped because another tab was brought to the front. Try again and stay on the page until it finishes.");
+      return browser.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+    },
+    slot: captureSlot,
+    deviceMemoryGb: (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
+  });
+  const notes: string[] = [];
+  if (collected.htmlNote) notes.push(collected.htmlNote);
+  // Within the service's 32 MB, in bytes: HTML, then media links are dropped, else refused here.
+  const fitted = fitCaptureBody({
+    projectId,
+    url: collected.url,
+    extracted: collected.extracted,
+    screenshotPng: bytesToBase64(shot.png),
+    ...(collected.html ? { html: collected.html } : {}),
+    alsoDownload,
+  });
+  notes.push(...fitted.notes);
+  if (shot.truncated) notes.push("The page is very long: the screenshot stops after 30,000 pixels.");
+  else if (shot.scaled) notes.push("The screenshot was made smaller to fit in memory.");
+  return { body: fitted.body, notes };
+}
+
 async function capturePage(tabId: number, projectId: string, alsoDownload: boolean): Promise<CaptureReply> {
-  if (busy.has(tabId)) return { ok: false, message: "This tab is already being captured." };
-  busy.add(tabId);
-  await browser.action.setBadgeText({ tabId, text: "…" }).catch(() => {});
+  const held = (which: (c: UnderWay) => boolean): boolean => [...underWay].some((c) => c.tabId === tabId && which(c));
+  // While a page of this tab is being read, the tab is held, whatever it shows now.
+  if (held((c) => c.awaits === undefined)) return { ok: false, message: ALREADY_CAPTURED };
+  const mine: UnderWay = { tabId };
+  underWay.add(mine);
   try {
-    const sel = await loadSelectors();
-    await injectContent(tabId);
-    const collected = await inTab(tabId, "collect", sel);
-    const tab = await browser.tabs.get(tabId);
-    const shot = await captureFullPage({
-      page: {
-        metrics: () => inTab(tabId, "screenshotStart"),
-        scrollTo: (y) => inTab(tabId, "screenshotScroll", y),
-        hideFixed: () => inTab(tabId, "screenshotHideFixed"),
-        restore: () => inTab(tabId, "screenshotRestore").catch(() => {}),
-      },
-      captureVisible: async () => {
-        const now = await browser.tabs.get(tabId);
-        if (!now.active || now.windowId !== tab.windowId) throw new Error("The capture stopped because another tab was brought to the front. Try again and stay on the page until it finishes.");
-        return browser.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-      },
-      slot: captureSlot,
-      deviceMemoryGb: (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
-    });
-    const notes: string[] = [];
-    if (collected.htmlNote) notes.push(collected.htmlNote);
-    // Within the service's 32 MB, in bytes: HTML, then media links are dropped, else refused here.
-    const fitted = fitCaptureBody({
-      projectId,
-      url: collected.url,
-      extracted: collected.extracted,
-      screenshotPng: bytesToBase64(shot.png),
-      ...(collected.html ? { html: collected.html } : {}),
-      alsoDownload,
-    });
-    const body = fitted.body;
-    notes.push(...fitted.notes);
-    if (shot.truncated) notes.push("The page is very long: the screenshot stops after 30,000 pixels.");
-    else if (shot.scaled) notes.push("The screenshot was made smaller to fit in memory.");
+    // The page the tab shows now, asked of the browser before anything is done in the tab: is its answer still awaited?
+    // An address that is not given, or a lookup that fails, is no address: the capture goes on and ends as it always did.
+    const shown = await browser.tabs.get(tabId).then((t) => t.url, () => undefined);
+    if (shown && held((c) => c.awaits === pageAddress(shown))) return { ok: false, message: ALREADY_CAPTURED };
+    await browser.action.setBadgeText({ tabId, text: "…" }).catch(() => {});
+    const page = await readPage(tabId, projectId, alsoDownload);
+    // From here on only the answer is awaited: the tab is free for another page. Held is the page that is sent, whatever
+    // the tab has moved on to since it was read.
+    mine.awaits = pageAddress(page.body.url);
     // Kept awake for the answer, the popup open or not (keep-alive.ts): the calls are under way before the POST is sent.
-    const r = await withKeepAlive(() => api.captureBrowser(body), keepAlive, { every: FIND_WAITS.keepAlive, longest: CAPTURE_ANSWER_LONGEST });
-    return { ok: true, sourceId: r.sourceId, message: captureMessage(r, notes) };
+    const r = await withKeepAlive(() => api.captureBrowser(page.body), keepAlive, { every: FIND_WAITS.keepAlive, longest: CAPTURE_ANSWER_LONGEST });
+    return { ok: true, sourceId: r.sourceId, message: captureMessage(r, page.notes) };
   } catch (e) {
     return { ok: false, message: errorText(e) };
   } finally {
-    busy.delete(tabId);
-    await browser.action.setBadgeText({ tabId, text: "" }).catch(() => {});
+    underWay.delete(mine);
+    // The tab's mark goes with the last capture of the tab: another page's may still be read or awaited.
+    if (!held(() => true)) await browser.action.setBadgeText({ tabId, text: "" }).catch(() => {});
   }
 }
 
