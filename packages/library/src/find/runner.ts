@@ -177,8 +177,10 @@ export const FIND_SOURCE_WATCH_MS = 2_000;
  * (a session token or a key in a query never survives), at most 2,000 characters. "" when it does not parse.
  * FR-655 (WB4 M1): nor does a session's key in the path survive: a secret path parameter (`;jsessionid=…`, by core's
  * `cleanAddress`), and a segment that is ASP.NET's session (`(S(…))`, core's ASPNET_KEY; its parentheses may be
- * escaped). The rest of the path stays: old DOIs hold a `;…`, and repositories' ids can look like a key. The bound counts
- * the address with such a key still in it, so that the same addresses are "" as before.
+ * escaped), in this order: such a segment can carry a `;jsessionid=…` of its own. Old DOIs' `;…` stays, and so do
+ * repositories' ids that look like a key. A known limit, as for captures: core judges a `;…` by its words even without a
+ * "=", so that a file name's `;%20The%20Secret%20Garden.pdf` is cut too. The bound counts the address with such a key
+ * still in it, so that the same addresses are "" as before.
  */
 export function cleanAcquiredAddress(raw: string): string {
   try {

@@ -3891,7 +3891,7 @@ describe("F11: the free copy of a record the queue completed", () => {
   });
 
   // FR-655 (WB4 M1): the address can be the researcher's own tab, so a session's key in its path is not kept either.
-  it("cleanAcquiredAddress removes a session's key from the path, and nothing else of the path", () => {
+  it("cleanAcquiredAddress removes a session's key from the path, and keeps old DOIs and ids that only look like a key", () => {
     const rows: Array<[raw: string, kept: string]> = [
       ["https://pub.example.org/content/a;jsessionid=1c5xk.live-02/b.pdf?x=1", "https://pub.example.org/content/a/b.pdf"],
       ["https://repo.example.org/bitstream/1/2/b.pdf;jsessionid=MADEUP0SESSION", "https://repo.example.org/bitstream/1/2/b.pdf"],
@@ -3899,6 +3899,8 @@ describe("F11: the free copy of a record the queue completed", () => {
       ["https://pub.example.org/(S(madeup2session3value4of5))/b.pdf", "https://pub.example.org/b.pdf"],
       ["https://pub.example.org/app/(X(1)A(madeupticket)S(madeup2session3value4of5))/c/b.pdf", "https://pub.example.org/app/c/b.pdf"],
       ["https://pub.example.org/%28S%28madeup2session3value4of5%29%29/b.pdf", "https://pub.example.org/b.pdf"],
+      // Both in one segment: the parameter goes first, or the segment would not be known as ASP.NET's.
+      ["https://pub.example.org/(S(madeup2session3value4of5));jsessionid=MADEUP0SESSION/b.pdf", "https://pub.example.org/b.pdf"],
       // Kept: an old DOI's ";2-1", a parameter that names no secret, other parentheses, ids that only look like a key.
       ...[
         "https://pub.example.org/doi/pdf/10.5555/(SICI)1234-5678(199901)1:1%3C1::AID-AO1%3E3.0.CO;2-1",
@@ -3911,6 +3913,8 @@ describe("F11: the free copy of a record the queue completed", () => {
     // that is too long only with the key in it: a screen names the site of the same addresses as before.
     expect(cleanAcquiredAddress("https://pub.example.org;%zz/a")).toBe("");
     expect(cleanAcquiredAddress(`https://pub.example.org/${"a".repeat(1960)};jsessionid=MADEUP0SESSION`)).toBe("");
+    const longest = "https://pub.example.org/".padEnd(2000, "a");
+    expect([cleanAcquiredAddress(longest), cleanAcquiredAddress(`${longest}a`)]).toEqual([longest, ""]);
   });
 
   it("FR-709: every copy service switched off AND the rules not allowing free_copy: the rules' reason (the rules first, as in the record part)", async () => {
@@ -3976,9 +3980,9 @@ describe("F11: the free copy of a record the queue completed", () => {
 
   // R301: was "the first passing offer is attached …"; the same file is now held, and Use this file attaches it.
   it("the first passing offer is held (nothing attached), and Use this file attaches it; the provenance of the file says free_copy, the service and a clean address", async () => {
-    oaCopies.set(ZORBLATT.doi!, ["https://arxiv.org/pdf/2101.00001", "https://europepmc.org/articles/PMC77?pdf=render", "https://arxiv.org/pdf/2101.00003"]);
+    oaCopies.set(ZORBLATT.doi!, ["https://arxiv.org/pdf/2101.00001", "https://europepmc.org/articles/PMC77;jsessionid=MADEUPF11?pdf=render", "https://arxiv.org/pdf/2101.00003"]);
     files.set("https://arxiv.org/pdf/2101.00001", await other(1));
-    files.set("https://europepmc.org/articles/PMC77?pdf=render", await good());
+    files.set("https://europepmc.org/articles/PMC77;jsessionid=MADEUPF11?pdf=render", await good());
     files.set("https://arxiv.org/pdf/2101.00003", await good());
     const { p, r, eid, sid } = await recordMade();
     await copyDone(p, eid);
@@ -4109,10 +4113,10 @@ describe("F11: the free copy of a record the queue completed", () => {
   // R296: nothing is attached by itself; every found file waits for the researcher, the check's answer as advice.
 
   it("R296 a, b, R301: a matching file is held, not attached; its review entry and queue entry carry the service's sentences", async () => {
-    oaCopies.set(ZORBLATT.doi!, ["https://arxiv.org/pdf/2101.00001", "https://europepmc.org/articles/PMC77?pdf=render", "https://arxiv.org/pdf/2101.00003"]);
+    oaCopies.set(ZORBLATT.doi!, ["https://arxiv.org/pdf/2101.00001", "https://europepmc.org/articles/PMC77;jsessionid=MADEUPF11?pdf=render", "https://arxiv.org/pdf/2101.00003"]);
     files.set("https://arxiv.org/pdf/2101.00001", await other(1));
     const right = await good();
-    files.set("https://europepmc.org/articles/PMC77?pdf=render", right);
+    files.set("https://europepmc.org/articles/PMC77;jsessionid=MADEUPF11?pdf=render", right);
     files.set("https://arxiv.org/pdf/2101.00003", await good());
     const { p, eid, sid } = await recordMade();
     await copyDone(p, eid);
@@ -6452,9 +6456,9 @@ describe("F15: a fetch through the researcher's library", () => {
     // a second entry point into the same start, ticket, waiting state and hand-over.
 
     describe("F18c (R345): a link of the entry opened in the sign-in window", () => {
-      /** A free copy's link on a repository the app does not fetch from by itself (with a query and a fragment). */
-      const REPO_LINK = "https://repository.zorblatt-f18c.example.edu/bitstream/1/zorblatt.pdf?sequence=1&isAllowed=y#page=2";
-      /** What the record of how the file was got keeps of it: no query, no fragment. */
+      /** A free copy's link on a repository the app does not fetch from by itself (with a session's key, a query and a fragment). */
+      const REPO_LINK = "https://repository.zorblatt-f18c.example.edu/bitstream/1;jsessionid=MADEUPF18C/zorblatt.pdf?sequence=1&isAllowed=y#page=2";
+      /** What the record of how the file was got keeps of it: no session's key, no query, no fragment. */
       const REPO_KEPT = "https://repository.zorblatt-f18c.example.edu/bitstream/1/zorblatt.pdf";
       const PUBLISHER = `https://doi.org/${DOI}`;
       const CATALOGUE = { catalogueSearch: "https://catalogue.zorblatt-f18c.example.edu/search?q={query}" };
