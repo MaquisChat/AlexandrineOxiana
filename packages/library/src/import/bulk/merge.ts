@@ -44,6 +44,16 @@ export interface MergeRecord {
   addedTagIds?: string[];
   /** Annotations (and notes) the merge or update added (R72). */
   addedAnnotationIds?: string[];
+  /**
+   * FR-1011: of `addedAnnotationIds`, those a review merge carried over: the hash of each one's content as it was then
+   * (one made or edited here before the merge is still the merge's; one changed after it is kept by the undo).
+   */
+  carriedAnnotations?: Record<string, string>;
+  /** FR-1011: keys of deleted imported annotations a review merge added to the target's `deletedAnnotationKeys`. */
+  addedDeletedKeys?: string[];
+  /** FR-1011: participants a review merge linked the target to, and the session it put it in. */
+  addedParticipantIds?: string[];
+  addedSessionId?: string;
   /** Imported annotations an update changed (R75): undo puts back `before` while the annotation is still `after`. */
   updatedAnnotations?: Array<{ before: Annotation; after: Annotation }>;
   /** Zotero item keys a merge added to the target's `mergedExternalKeys.zotero` (R74 M5; outside provenance, R76). */
@@ -198,6 +208,7 @@ export function revertMerge(
   for (const a of cur.assets) if (a.derivation?.parents.some((p) => ids.has(p))) ids.add(a.id);
   const removed = cur.assets.filter((a) => ids.has(a.id));
   const pendingLeft = (cur.pendingProxies ?? []).filter((j) => !ids.has(j.assetId));
+  const ocrLeft = (cur.pendingOcr ?? []).filter((j) => !ids.has(j.assetId));
   let source: Src = cur.source;
   const kept: string[] = [];
   const reverted = new Set<string>();
@@ -212,6 +223,14 @@ export function revertMerge(
   // Task Z6: memberships the update added (new in Zotero) come off while the source is still in them.
   const dropCollections = new Set((rec.addedCollectionIds ?? []).filter((c) => source.collectionIds.includes(c)));
   if (dropCollections.size) source = { ...source, collectionIds: source.collectionIds.filter((c) => !dropCollections.has(c)) };
+  // FR-1011: the links to people and to a session a review merge added come off, while they are still there.
+  const dropPeople = new Set((rec.addedParticipantIds ?? []).filter((p) => source.participantIds.includes(p)));
+  if (dropPeople.size) source = { ...source, participantIds: source.participantIds.filter((p) => !dropPeople.has(p)) };
+  const dropSession = rec.addedSessionId !== undefined && source.sessionId === rec.addedSessionId;
+  if (dropSession) {
+    const { sessionId: _s, ...rest } = source;
+    source = rest;
+  }
   const drop = new Set(rec.addedEvidence.filter((e) => reverted.has(e.field)).map((e) => JSON.stringify(e)));
   // Task Z6: a conflict the update raised is taken off (the verification entry before it back, Zotero's value's
   // evidence off) while its entry is still the one written; one the researcher decided since is kept, with its evidence.
@@ -243,7 +262,8 @@ export function revertMerge(
   const annIds = new Set<string>();
   for (const a of cur.annotations) {
     if (!(rec.addedAnnotationIds ?? []).includes(a.id)) continue;
-    if (unedited(a)) annIds.add(a.id);
+    const carried = rec.carriedAnnotations?.[a.id];
+    if (carried === undefined ? unedited(a) : annotationHash(a) === carried) annIds.add(a.id);
     else keptAnnotations.push(a.id);
   }
   const restore = new Map<string, Annotation>();
@@ -267,6 +287,9 @@ export function revertMerge(
     const left = zotero.filter((k) => !dropKeys.has(k));
     mergedExternalKeys = left.length ? { ...others, zotero: left } : Object.keys(others).length ? others : undefined;
   }
+  const keysOff = new Set(rec.addedDeletedKeys ?? []);
+  const deletedKeys = (cur.deletedAnnotationKeys ?? []).filter((k) => !keysOff.has(k));
+  const linksOff = dropPeople.size > 0 || dropSession;
   // Task Z5: the availability this change wrote goes back to the one before, while it is still the one written
   // (a later batch or the researcher may have changed it since: then it is kept, and reported). Not a modification
   // of the source: the mark itself did not mark it modified.
@@ -285,16 +308,18 @@ export function revertMerge(
   }
   const droppedAnnotations = annIds.size > 0 || restore.size > 0;
   const droppedPending = pendingLeft.length !== (cur.pendingProxies ?? []).length;
-  const changed = removed.length > 0 || reverted.size > 0 || dropTags.size > 0 || dropCollections.size > 0 || droppedAnnotations || dropKeys.size > 0 || droppedPending || availabilityRestored || conflictsReverted.length > 0 || clearedOff || reverifiedBack;
-  const { mergedExternalKeys: _m, pendingProxies: _p, ...base } = cur;
+  const changed = removed.length > 0 || reverted.size > 0 || dropTags.size > 0 || dropCollections.size > 0 || droppedAnnotations || dropKeys.size > 0 || droppedPending || availabilityRestored || conflictsReverted.length > 0 || clearedOff || reverifiedBack || linksOff || deletedKeys.length !== (cur.deletedAnnotationKeys ?? []).length;
+  const { mergedExternalKeys: _m, pendingProxies: _p, pendingOcr: _o, deletedAnnotationKeys: _k, ...base } = cur;
   return {
     next: {
       ...base,
       ...(mergedExternalKeys ? { mergedExternalKeys } : {}),
       ...(pendingLeft.length ? { pendingProxies: pendingLeft } : {}),
+      ...(ocrLeft.length ? { pendingOcr: ocrLeft } : {}),
+      ...(deletedKeys.length ? { deletedAnnotationKeys: deletedKeys } : {}),
       verification,
       // Taking a conflict off alone is not a modification of the source (raising it was not one either).
-      source: changed && (contentRestored || removed.length > 0 || reverted.size > 0 || dropTags.size > 0 || dropCollections.size > 0 || annIds.size > 0 || dropKeys.size > 0 || droppedPending) ? { ...source, modifiedAt: at, modifiedBy: actor } : source,
+      source: changed && (contentRestored || removed.length > 0 || reverted.size > 0 || dropTags.size > 0 || dropCollections.size > 0 || annIds.size > 0 || dropKeys.size > 0 || droppedPending || linksOff) ? { ...source, modifiedAt: at, modifiedBy: actor } : source,
       assets: cur.assets.filter((a) => !ids.has(a.id)),
       // An annotation anchored in a removed asset goes with it.
       annotations: cur.annotations
