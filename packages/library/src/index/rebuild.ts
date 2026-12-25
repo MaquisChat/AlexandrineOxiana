@@ -843,15 +843,38 @@ async function waitUntilSettled(finished: Promise<unknown>, signal?: AbortSignal
 const MAX_PASSES = 3;
 
 /**
- * Rebuilds the index when `force` is set or it no longer matches the files (`isIndexStale`; a check
- * that fails counts as stale). Before the first pass the live index is marked ("stale" or "forced",
- * unless it already carries a mark, which is kept): a rebuild that does not complete (a close, a move,
- * a failure, a crash) leaves the mark, so the next open rebuilds again, and writes made meanwhile
- * cannot make the index look current (C1). A change written while a pass walked the files makes it
- * stale again, so it is checked after each pass and rebuilt again (at most three passes). Returns
- * the last pass's result, or undefined when the index was current. A read-only library cannot
- * rebuild (ReadOnlyLibraryError). Locked encrypted projects are indexed from their manifests only;
- * unlocking one completes it (R30).
+ * FR-1067: whether the index has no row for a source whose record this opening read. In a folder that a sync program
+ * fills, a project's change log can be here before the folders of its sources: an index built then is stamped with the
+ * log's last line and counts as current for good, although those sources were not there to be read.
+ *
+ * A source that the rebuild could not index either is no reason, or it would be one at every opening: each missing one
+ * is read here as the rebuild reads it (so a complete index costs no read at all). That leaves out a record that is
+ * damaged and a folder without a record. Never asked for: a project the opening left out (its record damaged), a
+ * locked encrypted project (its rows come from its manifest, whose time is its stamp) and an unlocked one (each unlock
+ * reads all of its folders, `indexUnlockedProject`).
+ */
+async function lacksSourceRead(handle: IndexHandle, opened: ProjectsAsOpened | undefined): Promise<boolean> {
+  const read = opened?.sourcesRead() ?? [];
+  if (!read.length) return false;
+  const rows = new Set((handle.db.prepare("SELECT id FROM main.sources").all() as Array<{ id: string }>).map((r) => r.id));
+  for (const s of read) {
+    if (rows.has(s.id)) continue;
+    const sf = await readSource(join(handle.root, s.folder), null, { annotations: false }).catch(() => null);
+    if (sf?.source.id === s.id) return true;
+  }
+  return false;
+}
+
+/**
+ * Rebuilds the index when `force` is set, when it no longer matches the files (`isIndexStale`; a check
+ * that fails counts as stale) or when it lacks a source the opening read (`lacksSourceRead`). Before the
+ * first pass the live index is marked ("stale" or "forced", unless it already carries a mark, which is
+ * kept): a rebuild that does not complete (a close, a move, a failure, a crash) leaves the mark, so the
+ * next open rebuilds again, and writes made meanwhile cannot make the index look current (C1). A change
+ * written while a pass walked the files makes it stale again, so it is checked after each pass and
+ * rebuilt again (at most three passes). Returns the last pass's result, or undefined when the index was
+ * current. A read-only library cannot rebuild (ReadOnlyLibraryError). Locked encrypted projects are
+ * indexed from their manifests only; unlocking one completes it (R30).
  */
 export async function rebuildIndexIfNeeded(
   handle: IndexHandle,
@@ -864,7 +887,7 @@ export async function rebuildIndexIfNeeded(
   const mark = (why: string) => {
     if (getMeta(handle.db, NEEDS_REBUILD) === undefined) setMeta(handle.db, NEEDS_REBUILD, why);
   };
-  if (!opts.force && !(await stale())) {
+  if (!opts.force && !(await stale()) && !(await lacksSourceRead(handle, projectsAsOpened(library)).catch(() => false))) {
     opts.onChecked?.(false);
     return undefined;
   }

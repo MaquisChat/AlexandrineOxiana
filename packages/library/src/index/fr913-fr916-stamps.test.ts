@@ -588,3 +588,76 @@ describe("FR-916: the line count reads only the new bytes of a file whose last l
     expect(await changeLogLines(root, "R")).toBe(3);
   });
 });
+
+describe("FR-1067: sources whose folders arrive after the index was built (a folder that a sync program fills)", () => {
+  /** A new opening of the library, as the app's; `rebuilt`: a rebuild began. */
+  async function opening(): Promise<{ h: IndexHandle; repo: Repo; rebuilt: boolean }> {
+    const c = await openIndexChecked(lib.root);
+    const h = track(c.handle);
+    let held = true;
+    let rebuilt = false;
+    const repo = await repoOver(createIndexSink(h, { root: lib.root, keyRing: ring }, { holdStamps: () => held }));
+    await rebuildIndexIfNeeded(h, ring, lib, { force: c.needsRebuild !== undefined, onChecked: () => { held = false; }, onStart: () => { rebuilt = true; } });
+    return { h, repo, rebuilt };
+  }
+  /** Source folder `rel` (library-relative) taken away; the function puts it back. */
+  async function notHereYet(rel: string): Promise<() => Promise<void>> {
+    const away = join(tmp, `away-${Math.random().toString(36).slice(2, 8)}`);
+    await rename(join(lib.root, rel), away);
+    return () => rename(away, join(lib.root, rel));
+  }
+
+  it("the change log is here first: the source is in the list and in search at the first opening after it arrived, and no later opening builds again", async () => {
+    const arrive = await notHereYet((await (await repoOver()).getSource(pid, first)).source.folder);
+    await removeIndexFile();
+    const early = await opening();
+    expect({ rebuilt: early.rebuilt, listed: listed(early.h), stale: await isIndexStale(lib.root, early.h.db, ring) }).toEqual({ rebuilt: true, listed: 2, stale: false });
+    early.h.close();
+    await arrive();
+    const later = await opening();
+    expect({ listed: listed(later.h), found: search(later.h.db, { text: "harbour" }).total }).toEqual({ listed: 3, found: 1 });
+    expect(later.rebuilt).toBe(true);
+    later.h.close();
+    const again = await opening();
+    expect({ rebuilt: again.rebuilt, listed: listed(again.h) }).toEqual({ rebuilt: false, listed: 3 });
+  });
+
+  it("a complete index is not built again, nor for what no index can hold: a damaged record, a record that is no source's, a folder without a record, a file, a project left out", async () => {
+    const maker = await opening();
+    const q = (await maker.repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project;
+    await maker.repo.createSource(q.id, draft("Of the project left out"), files(), { provenance: prov() });
+    expect((await opening()).rebuilt).toBe(false);
+    const put = async (name: string, text?: string) => {
+      await mkdir(join(folder, "Sources", name));
+      if (text !== undefined) await writeFile(join(folder, "Sources", name, "source.json"), text);
+    };
+    await put("torn", '{"source":{"id":"0190');
+    await put("no source's record", JSON.stringify({ source: { id: "0190f0f0-0000-7000-8000-0000000000aa" } }));
+    await put("without a record");
+    await writeFile(join(folder, "Sources", ".DS_Store"), "x");
+    await writeFile(join(lib.root, q.folder, "project.json"), "{ torn");
+    // The project that is left out changes the stamps, so one rebuild is due; then none.
+    await opening();
+    for (let i = 0; i < 2; i++) {
+      const o = await opening();
+      expect({ rebuilt: o.rebuilt, listed: listed(o.h) }).toEqual({ rebuilt: false, listed: 3 });
+    }
+  });
+
+  it("an encrypted project: no rebuild while it is locked; the source that arrived is there at the next unlock", async () => {
+    const maker = await opening();
+    const s = (await maker.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    const sealed = (await maker.repo.createSource(s, draft("Sealed notes"), files(), { provenance: prov() })).source;
+    await maker.repo.createSource(s, draft("Second"), files(), { provenance: prov() });
+    maker.h.close();
+    const arrive = await notHereYet(sealed.folder);
+    ring.clear();
+    await removeIndexFile();
+    (await opening()).h.close();
+    await arrive();
+    const later = await opening();
+    expect(later.rebuilt).toBe(false);
+    await later.repo.unlockProject(s, "pw");
+    expect({ listed: listedIn(later.h, s), found: search(later.h.db, { text: "sealed" }).total }).toEqual({ listed: 2, found: 1 });
+  });
+});
