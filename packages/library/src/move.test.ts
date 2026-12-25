@@ -3661,10 +3661,10 @@ describe("FR-1111: after a split, the projects that stayed are not said to be al
     await executeMove(f.lib, join(tmp, "N1"), { deps: mkDeps(), env, excludeProjectIds: [c.id, d.id] });
     const rest = await openAgain(f.lib.root);
     await executeMove(rest.lib, join(tmp, "N2"), { deps: mkDeps(), env, excludeProjectIds: [d.id] });
-    // Only D is looked at: it alone really stayed. The projects moved by the first split wrongly stand in this library
-    // again after the second one, a fault of its own that is repaired elsewhere; nothing here says how they should look.
+    // D alone is left: what the first split took stays away too (FR-1138), so nothing at all is said.
     const last = await openAgain(f.lib.root);
-    expect(warningsOf(last.repo).filter(([id]) => id === d.id || id === "*")).toEqual([]);
+    expect(last.repo.listProjects().map((p) => p.id)).toEqual([d.id]);
+    expect(warningsOf(last.repo)).toEqual([]);
     expect((await actionsOf(f.lib.root, d.folder)).slice(before.length)).toEqual(["library.split", "library.split"]);
     expect(await last.repo.verifyAudit(d.id)).toMatchObject(INTACT);
     expect(await last.repo.verifyLibraryAudit()).toMatchObject(INTACT);
@@ -3741,6 +3741,301 @@ describe("FR-1111: after a split, the projects that stayed are not said to be al
       await assertStayedClean(f);
     });
   }
+});
+
+describe("FR-1138: a later split leaves the projects of the earlier ones where they went", () => {
+  const src = () => join(tmp, "Src");
+  const names = (r: Repo) => r.listProjects().map((p) => p.name).sort().join(",");
+  const metaFile = () => join(src(), "library.json");
+  const metaNow = async (root = src()) => JSON.parse(await readFile(join(root, "library.json"), "utf8")) as { libraryId: string; splitFrom?: string; movedAway?: string[] };
+  const markOf = (folder: string, root = src()) => join(root, ...folder.split("/"), "MOVED.json");
+  /** File times differ after it (a mark counts only while project.json is not newer). */
+  const later = () => new Promise((r) => setTimeout(r, 25));
+  const otherComputer = (): Deps => ({ ...mkDeps(), deviceId: "dev-B", hostname: "host-B", pid: 99, appConfigDir: join(tmp, "configB") });
+  async function openAs(root: string, d: Deps): Promise<{ lib: Library; repo: Repo }> {
+    const lib = await openLibrary(root, d);
+    open.push(lib);
+    return { lib, repo: await openTestRepo(lib, new KeyRing(), { clock: () => now, tz: "UTC", scryptN: FAST }) };
+  }
+  /** What the library at `root` lists now. */
+  async function listed(root = src()): Promise<string> {
+    const x = await openAs(root, mkDeps());
+    const n = names(x.repo);
+    await x.lib.close();
+    return n;
+  }
+  /** Splits the projects named `which` off to `dest`; every other project stays. */
+  const take = (cur: { lib: Library; repo: Repo }, dest: string, which: string[], d: Deps = mkDeps()) =>
+    executeMove(cur.lib, join(tmp, dest), { deps: d, env, excludeProjectIds: cur.repo.listProjects().filter((p) => !which.includes(p.name)).map((p) => p.id) });
+
+  /** The projects A, B, C, D; the first split takes A and B to N1. */
+  async function one() {
+    const f = await fixture();
+    const c = await addProject(f.repo, "C");
+    const d = await addProject(f.repo, "D");
+    const first = await take(f, "N1", ["A", "B"]);
+    return { ...f, c, d, first, id1: f.lib.id };
+  }
+  /** Then the second split takes C to N2. */
+  async function two() {
+    const f = await one();
+    const rest = await openAgain(src());
+    await take(rest, "N2", ["C"]);
+    return { ...f, id2: rest.lib.id };
+  }
+  /** What library.json lists for one project: its folder's name and its id, each with the library id its mark names. */
+  const keysOf = (markLibraryId: string, p: { id: string; folder: string }) =>
+    [`folder\n${p.folder.slice("Projects/".length).toLowerCase()}`, `project\n${p.id}`].map((k) => createHash("sha256").update(`${markLibraryId}\n${k}`).digest("hex"));
+
+  it("after two splits only what stayed is listed, indexed and planned; the earlier marks are as they were; library.json holds no name of a project in clear", async () => {
+    const f = await one();
+    const marks = await Promise.all([f.a, f.b].map((p) => readFile(markOf(p.folder), "utf8")));
+    const rest = await openAgain(src());
+    expect(names(rest.repo)).toBe("C,D");
+    await take(rest, "N2", ["C"]);
+    const last = await openAgain(src());
+    expect(names(last.repo)).toBe("D");
+    expect(last.repo.integrityWarnings).toEqual([]);
+    const { listProjectEntries } = await import("./index/changes.js");
+    expect((await listProjectEntries(src())).length).toBe(1);
+    const plan = await planMove(last.lib, join(tmp, "N3"), env);
+    expect([plan.perProject.map((p) => p.name), plan.projectsMovedAway]).toEqual([["D"], [f.a.folder, f.b.folder, f.c.folder]]);
+    expect(await Promise.all([f.a, f.b].map((p) => readFile(markOf(p.folder), "utf8")))).toEqual(marks);
+    for (const root of [src(), join(tmp, "N2")]) {
+      const meta = await metaNow(root);
+      for (const k of meta.movedAway ?? []) expect(k).toMatch(/^[0-9a-f]{64}$/u);
+      for (const p of [f.a, f.b, f.c, f.d]) expect(JSON.stringify(meta)).not.toContain(p.id);
+      expect(JSON.stringify(meta)).not.toContain("Projects/");
+    }
+  });
+
+  it("two splits, then a whole move: only what stayed goes along", async () => {
+    await two();
+    const rest = await openAgain(src());
+    await executeMove(rest.lib, join(tmp, "Whole"), { deps: mkDeps(), env });
+    expect(await listed(join(tmp, "Whole"))).toBe("D");
+    expect(await readdir(join(tmp, "Whole", "Projects"))).toEqual(["D"]);
+  });
+
+  it("three splits, one project each: every split takes its own project only, and none comes back", async () => {
+    const f = await fixture();
+    await addProject(f.repo, "C");
+    await addProject(f.repo, "D");
+    let cur: { lib: Library; repo: Repo } = f;
+    const seen: string[] = [];
+    for (const p of ["A", "B", "C"]) {
+      await take(cur, `N-${p}`, [p]);
+      cur = await openAgain(src());
+      seen.push(names(cur.repo));
+    }
+    expect(seen).toEqual(["B,C,D", "C,D", "D"]);
+    expect([await listed(join(tmp, "N-A")), await listed(join(tmp, "N-B")), await listed(join(tmp, "N-C"))]).toEqual(["A", "B", "C"]);
+  });
+
+  for (const cut of ["switching-journal", "half", "mark-old", "register", "close-source", "audit-split", "audit-move"] as const) {
+    it(`the second split cut at "${cut}", the old place opened in between, then finished: what the first split took stays away${cut === "switching-journal" ? " (green before FR-1138 too: nothing was switched)" : ""}`, async () => {
+      await one();
+      const rest = await openAgain(src());
+      await addProject(rest.repo, "C2");
+      if (cut === "half") moveSeams.fail = { at: "split-mark", afterFolders: 1 };
+      else moveSeams.crashAfter = cut;
+      await expect(take(rest, "N2", ["C", "C2"])).rejects.toThrow();
+      moveSeams.fail = undefined;
+      await rest.lib.close();
+      const between = await openAgain(src());
+      // Half marked, the old place is read-only, with the project not marked yet still there.
+      expect([between.lib.mode, names(between.repo)]).toEqual(cut === "switching-journal" ? ["read-write", "C,C2,D"] : cut === "half" ? ["read-only", "C2,D"] : ["read-write", "D"]);
+      await between.lib.close();
+      const done = await finishMoveAt(join(tmp, "N2"), mkDeps());
+      expect(done?.verified).toBe(cut === "switching-journal" ? undefined : true);
+      const after = await openAgain(src());
+      expect([after.lib.mode, names(after.repo)]).toEqual(["read-write", cut === "switching-journal" ? "C,C2,D" : "D"]);
+    });
+  }
+
+  it("moved whole, split back into the emptied old place, then split again: what went back stays away", async () => {
+    const f = await fixture();
+    await addProject(f.repo, "C");
+    await addProject(f.repo, "D");
+    const whole = await executeMove(f.lib, join(tmp, "Mid"), { deps: mkDeps(), env });
+    await deleteOldCopy(src(), whole.confirmToken);
+    await take(await openAgain(join(tmp, "Mid")), "Src", ["A", "B"]);
+    await take(await openAgain(join(tmp, "Mid")), "N2", ["C"]);
+    expect([await listed(join(tmp, "Mid")), await listed()]).toEqual(["D", "A,B"]);
+  });
+
+  it("the old copy of the first split deleted after the second: its folders go whole, and nothing is called damaged", async () => {
+    const f = await two();
+    const rest = await openAgain(src());
+    await rest.lib.close();
+    const out = await deleteOldCopy(src(), f.first.confirmToken);
+    expect([out.kept, out.leftovers]).toEqual([[], []]);
+    for (const p of [f.a, f.b]) expect(await walkFiles(join(src(), p.folder))).toEqual([]);
+    const after = await openAgain(src());
+    expect([names(after.repo), after.repo.integrityWarnings]).toEqual(["D", []]);
+  });
+
+  it("the whole folder copied by hand after two splits, file times kept: the copy lists what stayed only", async () => {
+    await two();
+    await cp(src(), join(tmp, "Copy"), { recursive: true, preserveTimestamps: true });
+    expect(await listed(join(tmp, "Copy"))).toBe("D");
+  });
+
+  it("a moved folder renamed by hand is known by its project; one without its project.json by its name, whatever its capitals and the form of its accents", async () => {
+    const f = await fixture();
+    const e = await addProject(f.repo, "\u00c9t\u00e9");
+    await addProject(f.repo, "C");
+    await addProject(f.repo, "D");
+    await take(f, "N1", ["A", "B", "\u00c9t\u00e9"]);
+    await take(await openAgain(src()), "N2", ["C"]);
+    await rename(join(src(), f.a.folder), join(src(), "Projects", "A by hand"));
+    await rename(join(src(), e.folder), join(src(), "Projects", "e\u0301te\u0301"));
+    for (const folder of [f.b.folder, "Projects/e\u0301te\u0301"]) await rm(join(src(), folder, "project.json"));
+    const last = await openAgain(src());
+    expect([names(last.repo), last.repo.integrityWarnings]).toEqual(["D", []]);
+  });
+
+  it("an earlier mark that cannot be read while the second split writes counts again once it can be read", async () => {
+    const f = await one();
+    const rest = await openAgain(src());
+    const mark = await readFile(markOf(f.a.folder), "utf8");
+    moveSeams.crashAfter = "switching-journal";
+    await expect(take(rest, "N2", ["C"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await rest.lib.close();
+    await rm(markOf(f.a.folder));
+    await mkdir(markOf(f.a.folder));
+    expect((await completeMove(join(tmp, "N2"), mkDeps(), env)).verified).toBe(true);
+    await rm(markOf(f.a.folder), { recursive: true });
+    await writeFile(markOf(f.a.folder), mark);
+    expect(await listed()).toBe("D");
+  });
+
+  it("the second split made by an older version of the app, which keeps the list it finds and adds nothing: the first split's projects stay away", async () => {
+    const f = await one();
+    const list = (await metaNow()).movedAway;
+    expect([...(list ?? [])].sort()).toEqual([...keysOf(f.id1, f.a), ...keysOf(f.id1, f.b)].sort());
+    await take(await openAgain(src()), "N2", ["C"]);
+    await writeFile(metaFile(), JSON.stringify({ ...(await metaNow()), movedAway: list }));
+    expect(await listed()).toBe("D");
+  });
+
+  it("the list is made new at each split: a project that lives here again is not in it any more, and stays visible", async () => {
+    const f = await one();
+    await later();
+    const meta = join(src(), f.a.folder, "project.json");
+    const before = await stat(meta);
+    await writeFile(meta, await readFile(meta)); // changed after the move: a living project again
+    const rest = await openAgain(src());
+    const id2 = rest.lib.id;
+    expect(names(rest.repo)).toBe("A,C,D");
+    await take(rest, "N2", ["C"]);
+    expect([...((await metaNow()).movedAway ?? [])].sort()).toEqual([...keysOf(f.id1, f.b), ...keysOf(id2, f.c)].sort());
+    await utimes(meta, before.atime, before.mtime); // as a tool that sets file times back leaves it
+    expect(await listed()).toBe("A,D");
+  });
+
+  it("the first split's marking was written but not recorded; two more splits; then the first is finished: the old place keeps its newer id and its list", async () => {
+    const f = await fixture();
+    for (const n of ["C", "D", "E", "F"]) await addProject(f.repo, n);
+    moveSeams.fail = { at: "journal", after: "mark-old" };
+    await expect(take(f, "N1", ["A", "B"])).rejects.toThrow();
+    moveSeams.fail = undefined;
+    await f.lib.close();
+    const rest = await openAgain(src());
+    const id2 = rest.lib.id;
+    expect([rest.lib.mode, names(rest.repo)]).toEqual(["read-write", "C,D,E,F"]);
+    await take(rest, "N2", ["C"]);
+    await take(await openAgain(src()), "N3", ["D"]);
+    const before = await readFile(metaFile(), "utf8");
+    expect((await finishMoveAt(join(tmp, "N1"), mkDeps()))?.verified).toBe(true);
+    expect((await metaNow()).libraryId).toBe((JSON.parse(before) as { libraryId: string }).libraryId);
+    expect(await readFile(metaFile(), "utf8")).toBe(before);
+    // The outdated id went with C to N2: this computer still knows it there first, not at the old place.
+    expect((await listLibraries(mkDeps())).find((e) => e.libraryId === id2)!.lastKnownPaths[0]).toBe(join(tmp, "N2"));
+    expect([await listed(), await listed(join(tmp, "N1")), await listed(join(tmp, "N2"))]).toEqual(["E,F", "A,B", "C"]);
+  });
+
+  it("the second split stopped half marked; another computer splits on, twice; then the second is finished here: only what stayed is there", async () => {
+    const f = await fixture();
+    for (const n of ["C", "C2", "D", "E"]) await addProject(f.repo, n);
+    await take(f, "N1", ["A", "B"]);
+    const rest = await openAgain(src());
+    moveSeams.fail = { at: "split-mark", afterFolders: 1 };
+    await expect(take(rest, "N2", ["C", "C2"])).rejects.toThrow();
+    moveSeams.fail = undefined;
+    await rest.lib.close();
+    const there = await openAs(src(), otherComputer());
+    expect(names(there.repo)).toBe("C2,D,E");
+    await take(there, "M1", ["C2"], otherComputer());
+    await take(await openAs(src(), otherComputer()), "M2", ["E"], otherComputer());
+    const before = (await metaNow()).libraryId;
+    expect((await finishMoveAt(join(tmp, "N2"), mkDeps()))?.verified).toBe(true);
+    expect((await metaNow()).libraryId).toBe(before);
+    expect(await listed()).toBe("D");
+  });
+
+  // Guards: what the repair must leave as it was.
+
+  it("a mark laid into a living project hides nothing when it is an earlier split's, another library's, torn or empty (green before FR-1138 too)", async () => {
+    const f = await one();
+    const mark = await readFile(markOf(f.a.folder), "utf8");
+    const rest = await openAgain(src());
+    const e = await addProject(rest.repo, "E");
+    await take(rest, "N2", ["C"]);
+    await later();
+    for (const text of [mark, JSON.stringify({ ...JSON.parse(mark), libraryId: "01ANOTHERLIBRARY0000000000" }), "{", ""]) {
+      await writeFile(markOf(e.folder), text);
+      expect((await listed()).split(","), text).toContain("E");
+    }
+  });
+
+  it("a project.json changed after the move brings its project back, after one split and after two", async () => {
+    const f = await one();
+    await later();
+    const meta = join(src(), f.a.folder, "project.json");
+    const t = await stat(meta);
+    await writeFile(meta, await readFile(meta));
+    expect(await listed()).toBe("A,C,D");
+    await utimes(meta, t.atime, t.mtime);
+    await take(await openAgain(src()), "N2", ["C"]);
+    expect(await listed()).toBe("D");
+    await writeFile(meta, await readFile(meta));
+    expect(await listed()).toBe("A,D");
+  });
+
+  it("a first split not finished at its new place while the second is made: it is still finished, by its own marks", async () => {
+    const f = await fixture();
+    await addProject(f.repo, "C");
+    await addProject(f.repo, "D");
+    moveSeams.crashAfter = "close-source";
+    await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    await take(await openAgain(src()), "N2", ["C"]);
+    expect((await finishMoveAt(join(tmp, "N1"), mkDeps()))?.verified).toBe(true);
+    expect([await listed(), await listed(join(tmp, "N1"))]).toEqual(["D", "A,B"]);
+  });
+
+  it("a library split twice by an older version: what is visible there stays visible through a further split, and nothing else comes back", async () => {
+    await two();
+    const { movedAway: _list, ...older } = await metaNow();
+    await writeFile(metaFile(), JSON.stringify(older));
+    const rest = await openAgain(src());
+    expect(names(rest.repo)).toBe("A,B,D");
+    await addProject(rest.repo, "E");
+    await take(rest, "N3", ["E"]);
+    expect(await listed()).toBe("A,B,D");
+  });
+
+  it("a damaged list counts as empty, and the library opens (green before FR-1138 too)", async () => {
+    await two();
+    const meta = await metaNow();
+    for (const movedAway of ["x", null, [1, 2], ["A", "Projects/A"], {}]) {
+      await writeFile(metaFile(), JSON.stringify({ ...meta, movedAway }));
+      const x = await openAgain(src());
+      expect([x.lib.mode, names(x.repo)], JSON.stringify(movedAway)).toEqual(["read-write", "A,B,D"]);
+      await x.lib.close();
+    }
+  });
 });
 
 describe("FR-1112: an old copy nobody touched is not said to be cut short", () => {

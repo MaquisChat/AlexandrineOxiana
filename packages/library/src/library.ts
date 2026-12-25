@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { newId } from "@ao/core";
@@ -30,6 +31,29 @@ export interface LibraryJson {
   locationHistory: Array<{ at: string; hint: string }>;
   /** Set on the library left behind by a move that excluded projects: the id of the library it was split from. */
   splitFrom?: string;
+  /**
+   * FR-1138: the projects that splits took away from here, this library's own split and every earlier one (movedAwayKey:
+   * two for each, its folder's name and its id). `splitFrom` holds one id and the next split writes over it; these stay.
+   * Older versions of the app keep the field and do not read it. A new place gets a copy of this file, so the entries are
+   * digests: no name in clear.
+   */
+  movedAway?: string[];
+}
+
+/** FR-1138: how library.json names a project a split took away: by the library id its mark names, and its folder's name or its id. */
+export function movedAwayKey(markLibraryId: string, by: { folder: string } | { project: string }): string {
+  const what = "folder" in by ? `folder\n${by.folder.normalize("NFC").toLowerCase()}` : `project\n${by.project}`;
+  return createHash("sha256").update(`${markLibraryId}\n${what}`).digest("hex");
+}
+
+/** The id of the project in the folder `dir`, from its project.json; undefined when that cannot be read. */
+export async function projectIdIn(dir: string): Promise<string | undefined> {
+  try {
+    const id = (JSON.parse(await readFile(join(dir, "project.json"), "utf8")) as { project?: { id?: unknown } }).project?.id;
+    return typeof id === "string" ? id : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface Library {
@@ -193,7 +217,9 @@ export const MOVE_JOURNAL = ".move-journal.json";
 /**
  * True when `Projects/<folderName>` holds a valid marker of a project moved to
  * another library: it parses, names this library or the one it was split
- * from, and its project.json has not changed since the marker was written.
+ * from (or, FR-1138, library.json lists this very folder, or the project in
+ * it, with the library the marker names: an earlier split), and its
+ * project.json has not changed since the marker was written.
  * Anything else is an ordinary project folder (governed, loaded, moved).
  */
 export async function projectMovedAway(root: string, folderName: string): Promise<boolean> {
@@ -204,7 +230,14 @@ export async function projectMovedAway(root: string, folderName: string): Promis
     const m = JSON.parse(await readFile(join(dir, MOVED_MARKER), "utf8")) as { libraryId?: unknown; movedAt?: unknown };
     if (typeof m.libraryId !== "string" || typeof m.movedAt !== "string" || Number.isNaN(Date.parse(m.movedAt))) return false;
     const meta = JSON.parse(await readFile(metaPath(root), "utf8")) as Partial<LibraryJson>;
-    if (m.libraryId !== meta.libraryId && m.libraryId !== meta.splitFrom) return false;
+    if (m.libraryId !== meta.libraryId && m.libraryId !== meta.splitFrom) {
+      const listed = Array.isArray(meta.movedAway) ? meta.movedAway : [];
+      if (!listed.includes(movedAwayKey(m.libraryId, { folder: folderName }))) {
+        // The folder renamed by hand since: the project in it is the listed one.
+        const id = await projectIdIn(dir);
+        if (id === undefined || !listed.includes(movedAwayKey(m.libraryId, { project: id }))) return false;
+      }
+    }
     const pj = await lstat(join(dir, "project.json")).catch(() => null);
     return !(pj && pj.mtimeMs > Math.max(Date.parse(m.movedAt), mst.mtimeMs));
   } catch {
