@@ -6,7 +6,7 @@ import {
   type Body, type BoundedStripFrame, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, stripOutputBody,
 } from "../helper-frames.mjs";
 import { HTML_CLEANER, ResourceMissingError } from "../resources.js";
-import { StripPool } from "./strip-pool.js";
+import { StripPool, TIMEOUT_MS } from "./strip-pool.js";
 
 const host = vi.hoisted(() => ({ stopped: false, launch: vi.fn<() => Child>(), available: undefined as number | undefined }));
 vi.mock("node:v8", async (orig) => {
@@ -398,7 +398,7 @@ it("preserves split pairs and distinguishes lone surrogates in the wire body and
   const html = "x".repeat(32767) + "🌳\ud800x\udfff";
   const first = run(html);
   expect(Buffer.concat([...children[0]!.body.chunks()]).toString("utf16le")).toBe(html);
-  vi.advanceTimersByTime(10_000);
+  vi.advanceTimersByTime(20_000);
   await expect(first).rejects.toMatchObject({ reason: "timeout" });
   children[0]!.exit();
   await expect(run(html)).rejects.toMatchObject({ reason: "recent" });
@@ -525,7 +525,7 @@ it("lets ten pages wait for memory on an idle pool, with their whole time still 
   other.release();
   await tick();
   expect(pool.stats()).toMatchObject({ active: 2, queued: 8 });
-  vi.advanceTimersByTime(9_999);
+  vi.advanceTimersByTime(19_999);
   for (let i = 0; i < 10; i++) {
     children[i]!.answer(String(i));
     children[i]!.exit();
@@ -607,12 +607,65 @@ it("ends pages that wait for memory at service shutdown, though nothing is given
   expect(pool.stats()).toMatchObject({ active: 0, queued: 0, started: 0 });
 });
 
+it("gives a page 20 s when the pool is given no time, and otherwise exactly the time it is given (FR-985)", async () => {
+  /** A page of `strips` runs out of time after exactly `ms`, and no sooner. */
+  const timesOutAfter = async (strips: StripPool, ms: number) => {
+    const call = strips.run(`<p>${children.length}</p>`, consumer);
+    const child = children.at(-1)!;
+    vi.advanceTimersByTime(ms - 1);
+    expect(child.allowed()).toBe(true);
+    expect(child.kill).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(child.allowed()).toBe(false);
+    expect(child.kill).toHaveBeenCalledOnce();
+    await expect(call).rejects.toMatchObject({ reason: "timeout" });
+    child.exit();
+    await tick();
+  };
+  await timesOutAfter(pool, 20_000);
+  await timesOutAfter(new StripPool({ heapMb: 256 }), 20_000);
+  // One number: the pool's own, which the captures state as HTML_STRIP_TIMEOUT_MS (html-strip.test.ts).
+  expect(TIMEOUT_MS).toBe(20_000);
+  // As the captures give theirs (browser-capture.ts `htmlStripTuning`): one object, read as each page starts.
+  const limits: { timeoutMs?: number } = { timeoutMs: 10_000 };
+  const given = new StripPool(limits);
+  await timesOutAfter(given, 10_000);
+  limits.timeoutMs = 40_000;
+  await timesOutAfter(given, 40_000);
+  delete limits.timeoutMs;
+  await timesOutAfter(given, 20_000);
+});
+
+it("gives a page that waited the time in force when it starts, not the time in force when it was sent (FR-985)", async () => {
+  const limits = { timeoutMs: 10_000 };
+  pool = new StripPool(limits);
+  const calls = [run("a"), run("b"), run("c")];
+  limits.timeoutMs = 40_000; // While the third page waits for a place.
+  for (const i of [0, 1]) {
+    children[i]!.answer();
+    children[i]!.exit();
+    await calls[i];
+  }
+  await tick();
+  expect(children).toHaveLength(3);
+  const child = children[2]!;
+  vi.advanceTimersByTime(39_999);
+  expect(child.allowed()).toBe(true);
+  expect(child.kill).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(child.allowed()).toBe(false);
+  expect(child.kill).toHaveBeenCalledOnce();
+  await expect(calls[2]).rejects.toMatchObject({ reason: "timeout" });
+  child.exit();
+  await tick();
+});
+
 it("times out blocked sends, retaining charges and capacity until exit, and excludes queue wait", async () => {
   const first = run("a");
   const second = run("b");
   const third = run("c");
   const held = helperUsage();
-  vi.advanceTimersByTime(10_000);
+  vi.advanceTimersByTime(20_000);
   await expect(first).rejects.toMatchObject({ reason: "timeout" });
   await expect(second).rejects.toMatchObject({ reason: "timeout" });
   expect(children[0]!.allowed()).toBe(false);
@@ -624,16 +677,128 @@ it("times out blocked sends, retaining charges and capacity until exit, and excl
   children[0]!.exit();
   children[1]!.exit();
   await tick();
-  vi.advanceTimersByTime(9999);
+  vi.advanceTimersByTime(19_999);
   expect(children[2]!.allowed()).toBe(true);
   children[2]!.answer();
   children[2]!.exit();
   await third;
-  vi.advanceTimersByTime(600_000 - 9999);
+  // The refusal lasts ten minutes from the time-out and no less: one millisecond before their end the page is still
+  // refused, without a process.
+  vi.advanceTimersByTime(600_000 - 19_999 - 1);
+  const early = run("a");
+  expect(children).toHaveLength(3);
+  await expect(early).rejects.toMatchObject({ reason: "recent" });
+  vi.advanceTimersByTime(1);
   const retry = run("a");
   children[3]!.answer();
   children[3]!.exit();
   await retry;
+});
+
+/** Sends a page: it is taken (its process answers and exits), or refused at once as recent, without a process. */
+async function send(html: string) {
+  const before = children.length;
+  const call = run(html);
+  if (children.length === before) {
+    await expect(call).rejects.toMatchObject({ reason: "recent" });
+    return "refused";
+  }
+  children[before]!.answer();
+  children[before]!.exit();
+  await call;
+  await tick();
+  return "taken";
+}
+
+it("holds each page's refusal for its own ten minutes", async () => {
+  // Page "a" runs out of time, and one minute after it pages "b" and "c" together.
+  const first = run("a");
+  vi.advanceTimersByTime(20_000);
+  await expect(first).rejects.toMatchObject({ reason: "timeout" });
+  children[0]!.exit();
+  await tick();
+  vi.advanceTimersByTime(40_000);
+  const later = [run("b"), run("c")];
+  vi.advanceTimersByTime(20_000);
+  for (const call of later) await expect(call).rejects.toMatchObject({ reason: "timeout" });
+  children[1]!.exit();
+  children[2]!.exit();
+  await tick();
+  // One millisecond before its ten minutes are over "a" is still refused, though two pages ran out of time since.
+  vi.advanceTimersByTime(600_000 - 60_000 - 1);
+  expect(await send("a")).toBe("refused");
+  // Then "a" is taken again. "b" and "c", sent first, are not: the end of one page's refusal ends no other's.
+  vi.advanceTimersByTime(1);
+  expect(await send("b")).toBe("refused");
+  expect(await send("c")).toBe("refused");
+  expect(await send("a")).toBe("taken");
+  // Theirs end one minute later, and no sooner. "c" goes before "b": a pool that dropped only the oldest ended refusal
+  // at a send would still refuse it.
+  vi.advanceTimersByTime(60_000 - 1);
+  expect(await send("b")).toBe("refused");
+  expect(await send("c")).toBe("refused");
+  vi.advanceTimersByTime(1);
+  expect(await send("c")).toBe("taken");
+  expect(await send("b")).toBe("taken");
+});
+
+it("counts a page's ten minutes from its last time-out, and ends another page's on time meanwhile", async () => {
+  // The same page twice at once, and another page: the second copy of "a" waits for a place.
+  const calls = [run("a"), run("b"), run("a")];
+  expect(children).toHaveLength(2);
+  vi.advanceTimersByTime(20_000);
+  for (const call of calls.slice(0, 2)) await expect(call).rejects.toMatchObject({ reason: "timeout" });
+  children[0]!.exit();
+  children[1]!.exit();
+  await tick();
+  // The second copy starts at 20 000 ms and runs out of time at 40 000 ms.
+  expect(children).toHaveLength(3);
+  vi.advanceTimersByTime(20_000);
+  await expect(calls[2]).rejects.toMatchObject({ reason: "timeout" });
+  children[2]!.exit();
+  await tick();
+  // Ten minutes after the first two time-outs "b" is taken again, and no sooner. "a" is not: it ran out of time again.
+  vi.advanceTimersByTime(600_000 - 20_000 - 1);
+  expect(await send("b")).toBe("refused");
+  vi.advanceTimersByTime(1);
+  expect(await send("b")).toBe("taken");
+  expect(await send("a")).toBe("refused");
+  // Its ten minutes end 20 s later: ten minutes after its last time-out.
+  vi.advanceTimersByTime(20_000 - 1);
+  expect(await send("a")).toBe("refused");
+  vi.advanceTimersByTime(1);
+  expect(await send("a")).toBe("taken");
+});
+
+it("ends a page's refusal on time while two pages are being cleaned and a third waits", async () => {
+  const first = run("a");
+  vi.advanceTimersByTime(20_000);
+  await expect(first).rejects.toMatchObject({ reason: "timeout" });
+  children[0]!.exit();
+  await tick();
+  // Sent at 610 000 ms: when the ten minutes of "a" are over, both places are taken and one page waits.
+  vi.advanceTimersByTime(600_000 - 10_000);
+  const busy = [run("b"), run("c"), run("d")];
+  expect(pool.stats()).toMatchObject({ active: 2, queued: 1 });
+  vi.advanceTimersByTime(10_000 - 1);
+  await expect(run("a")).rejects.toMatchObject({ reason: "recent" });
+  expect(pool.stats()).toMatchObject({ active: 2, queued: 1 });
+  vi.advanceTimersByTime(1);
+  const again = run("a");
+  again.catch(() => {}); // If it is refused, the next line says so.
+  expect(pool.stats()).toMatchObject({ active: 2, queued: 2 });
+  for (const i of [1, 2]) {
+    children[i]!.answer();
+    children[i]!.exit();
+  }
+  await tick();
+  expect(children).toHaveLength(5);
+  for (const i of [3, 4]) {
+    children[i]!.answer();
+    children[i]!.exit();
+  }
+  await Promise.all([...busy, again]);
+  await tick();
 });
 
 it("includes synchronous launch and refuses late replies even before the timer runs", async () => {
@@ -702,7 +867,7 @@ it("stops new work and rejects waiting callers on service shutdown", async () =>
 it("survives a thrown kill and a synchronous launch failure while handing off a slot", async () => {
   const calls = [run("blocked"), run("other"), run("bad"), run("next")];
   children[0]!.kill.mockImplementationOnce(() => { throw new Error(); });
-  vi.advanceTimersByTime(10_000);
+  vi.advanceTimersByTime(20_000);
   for (const call of calls.slice(0, 2)) await expect(call).rejects.toMatchObject({ reason: "timeout" });
   expect(children).toHaveLength(2);
   host.launch.mockImplementationOnce(() => { throw new Error(); });
@@ -718,7 +883,7 @@ it("survives a thrown kill and a synchronous launch failure while handing off a 
 it("does not transfer a late result if the deadline is reached during settlement", async () => {
   const call = run("deadline");
   children[0]!.answer("late");
-  const clock = vi.spyOn(performance, "now").mockReturnValue(10_000).mockReturnValueOnce(9999);
+  const clock = vi.spyOn(performance, "now").mockReturnValue(20_000).mockReturnValueOnce(19_999);
   try {
     await expect(call).rejects.toMatchObject({ reason: "timeout" });
     children[0]!.exit();

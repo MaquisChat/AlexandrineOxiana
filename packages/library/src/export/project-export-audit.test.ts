@@ -1,20 +1,25 @@
 /**
  * FR-966. A whole project exported in open formats has a "started" audit entry before its first readable copy is made and
  * a "finished" entry (`export.project`) in the write turn that gives the folder its name, both with one random id.
- * "Started" is never taken back, a folder that has its name is never removed, and no later opening adds anything.
+ * "Started" is never taken back, a folder that has its name is never removed, and no later opening adds anything. When
+ * only the "finished" entry fails, the export succeeds and the last of the notes it returns says so; no file holds it.
  */
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rename, symlink, utimes } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, stat, symlink, utimes } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AuditEvent, Project } from "@ao/core";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuditEvent, Project, SourceDraft } from "@ao/core";
 import { exportClosedSentence } from "@ao/shared";
+import { setExifReaderForTests } from "../extract/exif.js";
+import { shutdownExtractors } from "../extract/index.js";
 import * as atomic from "../fs/atomic.js";
 import * as shred from "../fs/shred.js";
 import { markOffline } from "../library.js";
-import { LibraryClosedError, isLockedRefusal } from "../repo/errors.js";
+import { LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
-import { ExportCancelledError, ExportDestinationError, ExportFailedError, exportProjectOpenFormats } from "./project-export.js";
+import { destroyRaw } from "../retention.js";
+import { WITHHELD_NOTE } from "./bibliography.js";
+import { ExportCancelledError, ExportDestinationError, ExportFailedError, PROJECT_EXPORT_UNFINISHED_NOTE, exportProjectOpenFormats } from "./project-export.js";
 import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "./test-kit.js";
 
 /** Every folder asked for by its path, to see one that was made and removed again. */
@@ -53,7 +58,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
   seams.failAuditAppendFor = undefined;
   seams.crashAt = undefined;
+  setExifReaderForTests(undefined);
   await kit.close();
+});
+afterAll(async () => {
+  await shutdownExtractors();
 });
 
 const entries = async (p: Project) => (await auditEvents(kit, p)).filter((e) => e.action.startsWith("export."));
@@ -67,6 +76,92 @@ async function projectWith(encrypted = false): Promise<{ p: Project; id: string 
   const file = await scratchFile(kit, "Quiet Lagoon.pdf", "%PDF-1.7\nledger\n%%EOF\n");
   const sf = await addSource(kit, p, { title: TITLE, files: [{ path: file, role: "original", handling: "copy" }] });
   return { p, id: sf.source.id };
+}
+
+/** A project that withholds one of its two sources from every export: its exports have a note, and so a notes.txt. */
+async function projectWithholding(): Promise<Project> {
+  const p = await makeProject(kit, DEID_GOV, false, NAME);
+  const file = await scratchFile(kit, "Quiet Lagoon.pdf", "%PDF-1.7\nledger\n%%EOF\n");
+  await addSource(kit, p, { title: TITLE, files: [{ path: file, role: "original", handling: "copy" }] });
+  await addSource(kit, p, { title: "Withheld title", identifiable: true });
+  return p;
+}
+
+/**
+ * Rules that hide locations and allow only de-identified exports: an export leaves out an identifiable source, a photo
+ * that has a location, and a photo whose details cannot be read.
+ */
+const HIDES_LOCATIONS = `identifiability:
+  containsIdentifiable: true
+  deidentifiedExportsOnly: true
+  pseudonymizeFileNames: false
+encryption:
+  atRest: required
+sharing:
+  locationMetadata: strip
+consent:
+  requireLegalBasis: false
+captureMethods: [manual_upload]
+`;
+const LOCATED_LEFT_OUT = "1 file with a location was left out: this project hides locations and no viewing copy without the location exists yet.";
+const UNREAD_LEFT_OUT = "1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations.";
+/** Five notes of the export's own, in their order: the most for a project that was never restored from a backup. */
+const FIVE_OWN = [
+  WITHHELD_NOTE(1),
+  "1 source is not in sources.bib and sources.csl.json because it involves a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite it by hand.",
+  LOCATED_LEFT_OUT,
+  UNREAD_LEFT_OUT,
+  "1 file was destroyed under the project's retention rule and is not included.",
+];
+
+/**
+ * A project whose exports have those five notes and leave three files out. It holds an identifiable source and four
+ * photos: one with a location, one whose details cannot be read, one destroyed, and a plain one that involves a
+ * participant whose name is not recorded. What the export reads of a photo's details is answered from the word in the
+ * photo.
+ */
+async function projectWithFiveNotes(): Promise<Project> {
+  const p = await makeProject(kit, HIDES_LOCATIONS, true, NAME);
+  await addSource(kit, p, { title: "Withheld title", identifiable: true });
+  const person = await kit.repo.createParticipant(p.id, {});
+  let n = 0;
+  for (const word of ["LOCATED", "UNREAD", "DESTROYED", "PLAIN"]) {
+    const png = await scratchFile(kit, `IMG_${++n}.png`, `png ${word} ${n}`);
+    const draft: SourceDraft = {
+      projectIds: [p.id],
+      type: "field-photo",
+      title: { variants: [{ lang: "en", kind: "original", value: `Photo ${n}` }] },
+      creators: [],
+      identifiers: {},
+      caseAttributes: {},
+      availability: { status: "available" },
+      collectionIds: [],
+      tagIds: [],
+      participantIds: word === "PLAIN" ? [person.id] : [],
+    };
+    const photo = await kit.repo.createSource(p.id, draft, [{ path: png, role: "original", handling: "copy", mime: "image/png" }], {
+      provenance: { captureMethod: "manual_upload", capturedAt: kit.clock.now.toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false },
+      ...(word === "PLAIN" ? {} : { hasLocation: true }),
+    });
+    if (word === "DESTROYED") await destroyRaw(kit.repo, p.id, [photo.assets[0]!.id], "tester");
+  }
+  setExifReaderForTests(async (path) => {
+    const body = await readFile(path, "utf8").catch(() => "");
+    if (body.includes("UNREAD")) return { Error: "File format error" };
+    if (body.includes("LOCATED")) return { GPSLatitude: 51.5, GPSLongitude: -0.12 };
+    return { ImageWidth: 4 };
+  });
+  return p;
+}
+
+/** Every file of an export by its place in it, with its bytes. */
+async function filesOf(root: string): Promise<Map<string, Buffer>> {
+  const out = new Map<string, Buffer>();
+  for (const rel of await walk(root)) {
+    const path = join(root, ...rel.split("/"));
+    if ((await stat(path)).isFile()) out.set(rel, await readFile(path));
+  }
+  return out;
 }
 
 /** Runs `step` around the copying of each original into the export. */
@@ -308,25 +403,120 @@ describe("FR-966: a project export that does not finish", () => {
     await unchangedByReopening(p);
   });
 
-  it("without its finished entry it is still an error, with the folder whole and the started entry alone", async () => {
-    const { p } = await projectWith(true);
-    onRename(async (go) => {
+  it.each([
+    { others: "no other note (an encrypted project)", withheld: 0 },
+    { others: "a note of its own before it", withheld: 1 },
+  ])("without its finished entry it is still exported, with $others: the folder whole, the started entry alone, the one sentence last in the notes and in no file", async ({ withheld }) => {
+    const p = withheld ? await projectWithholding() : (await projectWith(true)).p;
+    const own = withheld ? [WITHHELD_NOTE(1)] : [];
+    const spy = onRename(async (go) => {
       await go();
       seams.failAuditAppendFor = p.id;
     });
-    await expect(run(p)).rejects.toBeInstanceOf(ExportFailedError);
+    const r = await run(p);
     seams.failAuditAppendFor = undefined;
+    spy.mockRestore();
+    expect(PROJECT_EXPORT_UNFINISHED_NOTE).toBe("The project was exported, but the audit log shows only that the export was started.");
+    expect(r.notes).toEqual([...own, PROJECT_EXPORT_UNFINISHED_NOTE]);
+    expect(r).toMatchObject({ exported: 1, withheld, omittedFiles: 0 });
     await expectWhole();
+    const unfinished = await filesOf(r.path);
+    expect([...unfinished.keys()]).toEqual(expect.arrayContaining(["sources.bib", "sources.csl.json"]));
+    for (const [, bytes] of unfinished) expect(bytes.toString("utf8")).not.toContain("audit log");
     expect(await actions(p)).toEqual([STARTED]);
     await unchangedByReopening(p);
+
+    // A finished export of the same project: the same answer but for the sentence, and the same files, byte for byte.
+    // notes.txt is among them only when the export has a note of its own.
+    const again = await run(p);
+    expect(again.path).not.toBe(r.path);
+    expect(again).toEqual({ ...r, path: again.path, notes: own });
+    const finished = await filesOf(again.path);
+    expect(unfinished).toEqual(finished);
+    expect(unfinished.get("notes.txt")?.toString("utf8")).toBe(withheld ? `${WITHHELD_NOTE(1)}\n` : undefined);
+    expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
   });
 
-  it("a finished entry refused by a closed library is not said to be a cancelled export: the folder is there", async () => {
+  // A sentence put second is still last when the export has one note of its own, one put third when it has two, and so on;
+  // and a count that is always 0 is right when no file is left out. So here the export has five notes of its own and
+  // leaves three files out.
+  it("without its finished entry, an export that leaves three files out still counts them and says the one sentence after all five of its own notes; notes.txt holds those five alone", async () => {
+    const p = await projectWithFiveNotes();
+    const spy = onRename(async (go) => {
+      await go();
+      seams.failAuditAppendFor = p.id;
+    });
+    const r = await run(p);
+    seams.failAuditAppendFor = undefined;
+    spy.mockRestore();
+    expect(r.notes).toEqual([...FIVE_OWN, PROJECT_EXPORT_UNFINISHED_NOTE]);
+    expect(r).toMatchObject({ exported: 4, withheld: 1, omittedFiles: 3 });
+    expect(await foldersIn(dest)).toEqual([basename(r.path)]);
+    const unfinished = await filesOf(r.path);
+    const photos = [...unfinished].filter(([name]) => name.endsWith(".png")).map(([, bytes]) => bytes.toString("utf8"));
+    expect(photos).toEqual(["png PLAIN 4"]);
+    expect(unfinished.get("notes.txt")?.toString("utf8")).toBe(`${FIVE_OWN.join("\n")}\n`);
+    for (const [, bytes] of unfinished) expect(bytes.toString("utf8")).not.toContain("audit log");
+    expect(await actions(p)).toEqual([STARTED]);
+
+    // A finished export of the same project: the same answer but for the sentence, and the same files, byte for byte.
+    const again = await run(p);
+    expect(again.path).not.toBe(r.path);
+    expect(again).toEqual({ ...r, path: again.path, notes: FIVE_OWN });
+    expect(await filesOf(again.path)).toEqual(unfinished);
+    expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
+  });
+
+  // The folder has its name by the time the finished entry is tried, so no kind of failure there is the export's error.
+  // Each of these, thrown on, would be answered in words of its own that are untrue here: a cancelled export says that
+  // none was made, a failed one that it could not be completed. The append looks at no state of the library: the three
+  // refusals are thrown by hand, as code changed later might.
+  it.each<{ failure: string; untrue: string; error: (p: Project) => Error }>([
+    { failure: "the refusal of a closed library", untrue: "a cancelled export", error: () => new LibraryClosedError() },
+    { failure: "the refusal of a read-only library", untrue: "a failed export", error: () => new ReadOnlyLibraryError("offline") },
+    { failure: "the refusal of a locked project", untrue: "a locked project's refusal", error: (p) => new ProjectLockedError(p.id) },
+    {
+      failure: "an input/output error naming a file",
+      untrue: "a failed export (EIO)",
+      error: (p) => {
+        const path = join(kit.lib.root, p.folder, "audit", "0001.jsonl");
+        return Object.assign(new Error(`EIO: i/o error, write '${path}'`), { code: "EIO", path });
+      },
+    },
+    {
+      failure: "a full disk",
+      untrue: "a failed export (ENOSPC)",
+      error: () => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC", errno: -28, syscall: "write" }),
+    },
+  ])("a finished entry that fails with $failure is not $untrue: it is exported, with the sentence alone", async ({ error }) => {
     const { p } = await projectWith();
-    onEntry(FINISHED, () => Promise.reject(new LibraryClosedError()));
-    await expect(run(p)).rejects.toBeInstanceOf(ExportFailedError);
+    onEntry(FINISHED, () => Promise.reject(error(p)));
+    const r = await run(p);
+    expect(r.notes).toEqual(["The project was exported, but the audit log shows only that the export was started."]);
     await expectWhole();
     expect(await actions(p)).toEqual([STARTED]);
+  });
+
+  it.each(["before", "while"])("the program dying %s the finished entry is written is no export that succeeded: the folder whole and the started entry alone", async (when) => {
+    const { p } = await projectWith();
+    if (when === "before") {
+      onEntry(FINISHED, async () => {
+        throw new SimulatedCrash("died before the finished entry");
+      });
+    } else {
+      onRename(async (go) => {
+        await go();
+        seams.crashAt = "torn-audit";
+      });
+    }
+    const dead = vi.spyOn(shred, "shredPath").mockRejectedValue(new SimulatedCrash("a dead program removes nothing"));
+    await expect(run(p)).rejects.toThrow();
+    dead.mockRestore();
+    vi.restoreAllMocks();
+    await expectWhole();
+    await kit.reopen();
+    expect(await actions(p)).toEqual([STARTED]);
+    await unchangedByReopening(p);
   });
 
   it("a destination that leads into the library by the time it is to be named is refused; nothing gets the final name", async () => {

@@ -133,10 +133,11 @@ test.describe("scheduled profile checks, Chromium rehearsal (Task 6)", () => {
     expect(outcome.created).toBe(1);
     await expect(row()).toContainText(t.completed(dated(outcome.at, current.body.timeZone), checkChangeLine(outcome as Extract<ScheduledCheckOutcome, { kind: "completed" }>, "youtube")));
 
-    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    // Use a date that has already passed in every time zone.
+    const expiredDate = "2000-01-01";
     const rules = await app.api<{ yaml: string; sha256: string }>("GET", `/projects/${projectId}/governance`);
     expect(rules.status).toBe(200);
-    const expiredYaml = `${rules.body.yaml}protocol:\n  expires: ${yesterday}\n`;
+    const expiredYaml = `${rules.body.yaml}protocol:\n  expires: ${expiredDate}\n`;
     const changedRules = await app.api("PUT", `/projects/${projectId}/governance`, { yaml: expiredYaml, baseSha256: rules.body.sha256 });
     expect(changedRules.status).toBe(200);
     await row().getByRole("button", { name: new RegExp(`^${t.actions.checkNow}`) }).click();
@@ -144,7 +145,7 @@ test.describe("scheduled profile checks, Chromium rehearsal (Task 6)", () => {
     current = await app.api<typeof current.body>("GET", checksPath);
     const refusal = current.body.checks[0]?.lastOutcome;
     if (refusal?.kind !== "refused") throw new Error(`Expected a refused scheduled check, got ${refusal?.kind ?? "no outcome"}`);
-    const reason = `Protocol expired on ${yesterday}`;
+    const reason = `Protocol expired on ${expiredDate}`;
     await expect(row()).toContainText(t.refused(dated(refusal.at, current.body.timeZone), reason));
     await page.getByRole("link", { name: "Back to library" }).click();
     await expect(page.getByText(t.failureWarning(PROJECT), { exact: true })).toBeVisible();

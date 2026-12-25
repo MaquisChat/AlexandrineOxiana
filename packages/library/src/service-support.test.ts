@@ -397,6 +397,8 @@ describe("Task 30 review round 1 (R98, R99)", () => {
     const t0 = Date.now();
     // One unclosed script (the rest is its text, as a browser reads it, R107): stripped, nothing left of it.
     await expect(stripHtmlSnapshot("<script>".repeat(100_000))).resolves.not.toContain("<script");
+    // The test's own guard that the scan is linear, not the product's limit. A page's time is HTML_STRIP_TIMEOUT_MS
+    // (capture/browser-capture.ts): 20 s since FR-985, and this same 10 s before. This bound did not change with it.
     expect(Date.now() - t0).toBeLessThan(10_000);
 
     const gov = `${OPEN_GOV.replace("downloader]", "downloader, browser_capture]")}protocol:\n  platforms: [youtube]\n`;

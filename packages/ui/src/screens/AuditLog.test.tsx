@@ -490,3 +490,45 @@ describe("FR-966: a bibliography save in the audit log", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 });
+
+describe.each([
+  {
+    what: "a reference export",
+    action: "export.refman",
+    sentence: "An export of references was started. Without a matching finished entry, the file may or may not have been written.",
+    started: { saveId: "0123456789abcdef0123456789abcdef", format: "ris", exported: 2, excluded: 0, includeTags: false },
+    more: {},
+  },
+  {
+    what: "a whole-project export",
+    action: "export.project",
+    sentence: "A project export was started. Without a matching finished entry, its files may or may not exist.",
+    started: { saveId: "0123456789abcdef0123456789abcdef", exported: 2, withheld: 0 },
+    more: { files: 3, omittedFiles: 0 },
+  },
+])("FR-966: $what in the audit log", ({ action, sentence, started, more }) => {
+  it("says in plain words, in its own row and cell, what a started entry means; the finished entry reads as before", async () => {
+    server.use(
+      http.get(url(`/projects/${PID}/audit`), () =>
+        HttpResponse.json({
+          events: [
+            { ...ev(3), action: `${action}-started`, entity: { type: "project", id: PID }, decision: { result: "allow" }, details: { ...started, saveId: "f".repeat(32) } },
+            { ...ev(2), action, entity: { type: "project", id: PID }, details: { ...started, ...more } },
+            { ...ev(1), action: `${action}-started`, entity: { type: "project", id: PID }, details: started },
+          ],
+          total: 3,
+        }),
+      ),
+    );
+    render(<AuditLog api={makeApi()} projectId={PID} pageSize={3} />);
+    const table = await screen.findByRole("table", { name: "Audit events" });
+    const cells = (n: number) => within(within(table).getAllByRole("row")[n]!).getAllByRole("cell").map((c) => c.textContent);
+    expect(cells(1).slice(3)).toEqual([`${action}-started`, sentence, "Allowed"]);
+    expect(cells(2).slice(3)).toEqual([action, "project", "Allowed"]);
+    expect(cells(3).slice(3)).toEqual([`${action}-started`, sentence, "Allowed"]);
+    // Plain text under the column's own header, not an alert: it is part of the record, read in place.
+    expect(within(table).getByRole("columnheader", { name: "Operation" })).toBeTruthy();
+    expect(within(table).getAllByRole("cell", { name: sentence })).toHaveLength(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});

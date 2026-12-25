@@ -304,7 +304,7 @@ export type {
 export { SECRET_NAMES, SECRET_SERVICE, SECRET_STORE_UNAVAILABLE, SecretStoreUnavailableError, deleteSecret, getSecret, setSecret } from "./secrets.js";
 export { SECRETS_ENV, secretsBackendFromEnv, useSecretsFromEnv } from "./secrets.js"; // test-only switch (Task Z11, R289)
 export type { SecretName } from "./secrets.js";
-export { DEIDENTIFIED_NOTE, REFMAN_FORMATS, exportRefman, writeRefmanExport } from "./export/refman-export.js";
+export { DEIDENTIFIED_NOTE, REFMAN_FORMATS, REFMAN_UNFINISHED_NOTE, exportRefman, writeRefmanExport } from "./export/refman-export.js";
 export type { RefmanExportOptions, RefmanExportResult, RefmanFormat } from "./export/refman-export.js";
 export { BIBLIOGRAPHY_UNFINISHED_NOTE, WITHHELD_NOTE, citeSources, exportBibliography } from "./export/bibliography.js";
 export type { BibliographyResult, BibliographySelection, CiteOptions, CiteRef } from "./export/bibliography.js";
@@ -330,7 +330,7 @@ export {
   setBackupSettings,
 } from "./export/backup.js";
 export type { BackupEntry, BackupFailure, BackupOptions, BackupResult, RestoreOptions, RestoreResult } from "./export/backup.js";
-export { ExportCancelledError, ExportDestinationError, ExportFailedError, escapeMarkdown, exportProjectOpenFormats } from "./export/project-export.js";
+export { ExportCancelledError, ExportDestinationError, ExportFailedError, PROJECT_EXPORT_UNFINISHED_NOTE, escapeMarkdown, exportProjectOpenFormats } from "./export/project-export.js";
 export type { ProjectExportResult } from "./export/project-export.js";
 export { DESTROY_PLAN_RETRIES, DESTRUCTION_NOTICE, backupsAwaitingRemoval, destroyRaw, listDestructions, oldCopiesAwaitingDeletion, oldCopiesBehindWarning, readDestruction, resumeDestruction, retentionDue } from "./retention.js";
 export type { BackupsStepStatus, DestroyOptions, DestroyResult, DestructionAmendment, DestructionRecord, DueItem, PendingRemoval } from "./retention.js";
