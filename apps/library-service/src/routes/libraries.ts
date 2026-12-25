@@ -224,7 +224,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       await check();
       // FR-755 (R578): this computer's own unfinished move into this folder is finished first.
       const note = await state.finishUnfinishedMove(path);
-      const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState(), signal });
+      const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState(), signal, onRecordedLate: (late) => state.recordedLate(libraryId, late) });
       await check(r.library);
       if (note) state.noteOpening(r.library, note);
       await state.adopt(r.library, { stillWanted });

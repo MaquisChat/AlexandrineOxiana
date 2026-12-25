@@ -182,6 +182,8 @@ export interface OpeningNote {
   detail: string;
   count?: number;
   place?: string;
+  /** The project the note is about (a change recorded late by an opening that was not the session's). Absent: the library as a whole. */
+  projectId?: string;
 }
 
 /** The note of a failed finishing: its kind by the plain cause, with what its words need. */
@@ -619,6 +621,17 @@ export class ServiceState {
   private readonly openingNotes = new WeakMap<Library, OpeningNote>();
   /** The finishing of an unfinished move under way, by folder: a second opening of the same folder waits for it. */
   private readonly finishing = new Map<string, Promise<OpeningNote | undefined>>();
+  /** Moves finished here and not yet said: by library id, what was recorded late since. In memory only; used up by the adoption that says it. */
+  private readonly finishedUnsaid = new Map<string, OpeningNote[]>();
+
+  /** What an opening that may yet be dropped recorded late: kept only while a finished move waits to be said, once for each project. */
+  recordedLate(libraryId: string, warnings: ReadonlyArray<{ projectId: string; kind: string; detail: string }>): void {
+    const waiting = this.finishedUnsaid.get(libraryId);
+    if (!waiting) return;
+    for (const w of warnings) {
+      if (w.kind === "audit-recorded-late" && !waiting.some((n) => n.projectId === w.projectId)) waiting.push({ projectId: w.projectId, kind: w.kind, detail: w.detail });
+    }
+  }
 
   /** `note` is shown with the library opened as `lib`, for that session only (FR-755). */
   noteOpening(lib: Library, note: OpeningNote): void {
@@ -628,9 +641,11 @@ export class ServiceState {
   /**
    * FR-755 (R578): before a folder is opened (the open route, reconnect, the reopening at start), finishes this computer's
    * own move into it whose switch did not finish (the engine's finishMoveAt: only at the place its record names, once the
-   * old copy is marked; otherwise it writes nothing). Says what to tell the researcher: finished, or not finished yet and
-   * why; nothing when there was no such move. Never throws: a failed finishing leaves the folder to open read-only as
-   * before. Two openings of one folder at once share one finishing; the second has nothing more to tell.
+   * old copy is marked; otherwise it writes nothing). A move finished here is remembered (`finishedUnsaid`) and told by
+   * the next adoption for writing, whichever opening that is. The note returned says that the move is not finished yet and
+   * why (or, when the library's id cannot be read, that it is finished); nothing when there was no such move. Never
+   * throws: a failed finishing leaves the folder to open read-only as before. Two openings of one folder at once share one
+   * finishing; the second gets no note.
    */
   async finishUnfinishedMove(root: string): Promise<OpeningNote | undefined> {
     // By what the folder is (R583 M1): an opening through a link and one by the real path share the finishing.
@@ -646,7 +661,10 @@ export class ServiceState {
         const done = await finishMoveAt(key, this.deps, { tz: this.tz, actor: actor() });
         if (!done) return undefined;
         this.opts.log.info({}, "an unfinished move was finished at the library's new place");
-        return { kind: MOVE_FINISHED_AT_OPENING, detail: "" };
+        const id = await readFile(joinPath(key, "library.json"), "utf8").then((x) => (JSON.parse(x) as { libraryId?: unknown }).libraryId).catch(() => undefined);
+        if (typeof id !== "string") return { kind: MOVE_FINISHED_AT_OPENING, detail: "" };
+        this.finishedUnsaid.set(id, []);
+        return undefined; // said by the next adoption for writing (`adopt`), whichever opening that is
       } catch (err) {
         this.opts.log.warn(errorLogFields(err), "an unfinished move could not be finished at the library's new place");
         // FR-793: the note's detail is the sentence a route would answer for this failure, never its raw text (the
@@ -1108,6 +1126,7 @@ export class ServiceState {
     // library is said open, so that the first state, and every answer from then on, find those projects unlocked.
     if (opts.unlockCarried) await opts.unlockCarried(repo);
     if (opts.stillWanted && !opts.stillWanted()) {
+      this.recordedLate(lib.id, repo.integrityWarnings);
       index?.close();
       ring.clear(); // a key handed over to a library no longer wanted goes with it
       return unwanted();
@@ -1116,6 +1135,14 @@ export class ServiceState {
     if (note) {
       this.openingNotes.delete(lib);
       s.sessionWarnings = [...(s.sessionWarnings ?? []), note];
+    }
+    // Not for a read-only library: an opening being dropped can still be recording at that moment.
+    const unsaid = lib.mode === "read-write" ? this.finishedUnsaid.get(lib.id) : undefined;
+    if (unsaid) {
+      this.finishedUnsaid.delete(lib.id);
+      // Said once: what this session's own opening says of a project is not said again for it.
+      const said = (n: OpeningNote) => repo.integrityWarnings.some((w) => w.kind === n.kind && w.projectId === n.projectId);
+      s.sessionWarnings = [...(s.sessionWarnings ?? []), ...unsaid.filter((n) => !said(n)), { kind: MOVE_FINISHED_AT_OPENING, detail: "" }];
     }
     this.session?.browserSaves.stop.abort(new LibraryClosedError());
     this.session?.bibliographies?.writes.abort();
@@ -3158,8 +3185,8 @@ export class ServiceState {
         ...((w.kind === "project-record-damaged" || w.kind === "project-record-unreadable") && w.file?.startsWith("Projects/") ? { place: w.file.slice("Projects/".length) } : {}),
       })),
       ...(s.sessionWarnings ?? []).map((w) => ({
-        projectId: "*",
-        project: "library",
+        projectId: w.projectId ?? "*",
+        project: w.projectId === undefined ? "library" : (names.get(w.projectId) ?? "a project"),
         kind: w.kind,
         detail: scrubPaths(w.detail, this.roots),
         ...(w.count !== undefined ? { count: w.count } : {}),
