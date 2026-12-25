@@ -35,6 +35,7 @@ import {
   createSession,
   deleteParticipant,
   deleteSession,
+  flagLateLinkedSources,
   getFieldwork,
   linkSourceToFieldwork,
   updateConsent,
@@ -50,7 +51,7 @@ import {
   setConsentDocument,
 } from "./fieldwork.js";
 import { scanIncompleteLines, type IncompleteLine } from "./incomplete-lines.js";
-import { foldName, readMaybe } from "./io.js";
+import { foldName, maySourceFolder, readMaybe } from "./io.js";
 import { AUDIT_REASONS_FILE, LIBRARY_AUDIT_REASONS_FILE, auditedReason, auditedReasonIn, hasSealedReason, openLibraryReason, readLibraryReasonLines, readProjectReasons, reasonKey, reasonMatches, reasonView } from "./audit-reasons.js";
 import { type AuditReasonView, type ProjectAutomation } from "@ao/shared";
 import { authorizeOnly, decide, runMutation, type InternalMutateOptions, type MutateOptions, type MutateRequest, type RefuseHook, type Tx } from "./mutate.js";
@@ -1663,6 +1664,21 @@ export function repoTz(repo: Repo): string | undefined {
 export function repoClock(repo: Repo): () => Date {
   return cores.get(repo)!.clock;
 }
+
+/** Package-internal (undo of an import, FR-1067): whether `Sources/` holds a folder that is none of the project's known sources. */
+export async function holdsUnknownSource(repo: Repo, projectId: string): Promise<boolean> {
+  const core = cores.get(repo)!;
+  const st = core.state(projectId);
+  const known = new Set([...st.sources.values()].map((f) => f.slice(f.lastIndexOf("/") + 1).normalize("NFC")));
+  const entries = await fsp.readdir(core.abs(`${st.rel}/Sources`), { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return [];
+    throw err;
+  });
+  return entries.some((e) => e.isDirectory() && maySourceFolder(e.name) && !known.has(e.name.normalize("NFC")));
+}
+
+// FR-1067: sources that arrived after a consent was withdrawn, put up for review at each opening and unlock.
+onProjectOpened((repo, projectId) => flagLateLinkedSources(cores.get(repo)!, projectId));
 
 /** Package-internal: the library a repo was opened on. */
 export function repoLibrary(repo: Repo): Library {

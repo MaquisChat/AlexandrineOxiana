@@ -1106,6 +1106,38 @@ describe("review round 1: undo (R61)", () => {
     expect(left).toEqual([fieldwork.id, mine.id].sort());
   }, 30_000); // two whole-folder imports (PDF text extraction, exiftool) and two undos: ~3-4 s alone, more under a loaded full run
 
+  it.each(["not here yet", "damaged"])("FR-1067: keeps what the import made while a source folder's record is %s: that source may use it", async (how) => {
+    const p = await project();
+    const { handle: h } = await run(p, folderAdapter(folder), { structure: "tags" });
+    const { tags } = await projectCollectionsAndTags(repo, p.id);
+    const theory = tags.find((t) => t.name === "Theory")!;
+    const own = await repo.createSource(p.id, plainDraft("Made on the other computer"), [], { provenance: plainProvenance() });
+    await repo.setMembership(p.id, own.source.id, { tagIds: [theory.id] });
+    const p2 = await project();
+    const { handle: h2 } = await run(p2, folderAdapter(folder));
+    const cols = (await projectCollectionsAndTags(repo, p2.id)).collections;
+    const own2 = await repo.createSource(p2.id, { ...plainDraft("Made there too"), collectionIds: [cols[0]!.id] }, [], { provenance: plainProvenance() });
+    const records = [own, own2].map((s) => join(lib.root, ...s.source.folder.split("/"), "source.json"));
+    const whole = await Promise.all(records.map((r) => readFile(r)));
+    for (const [i, r] of records.entries()) await (how === "damaged" ? writeFile(r, whole[i]!.subarray(0, 40)) : rm(r));
+    const open = async () => {
+      repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+      bulk = createBulkImport({ repo, http, index: handle });
+    };
+    await open();
+    const u = await bulk.undoBatch(p.id, h.batchId);
+    const u2 = await bulk.undoBatch(p2.id, h2.batchId);
+    expect(u.kept).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "tag", id: theory.id })]));
+    expect(u2.kept.filter((k) => k.kind === "collection").map((k) => k.id).sort()).toEqual(cols.map((c) => c.id).sort());
+    // The records arrive: both sources are where they were.
+    for (const [i, r] of records.entries()) await writeFile(r, whole[i]!);
+    await open();
+    expect((await projectCollectionsAndTags(repo, p.id)).tags.map((t) => t.id)).toContain(theory.id);
+    expect((await repo.getSource(p.id, own.source.id)).source.tagIds).toEqual([theory.id]);
+    expect((await projectCollectionsAndTags(repo, p2.id)).collections.map((c) => c.id)).toContain(cols[0]!.id);
+    expect((await repo.getSource(p2.id, own2.source.id)).source.collectionIds).toEqual([cols[0]!.id]);
+  }, 30_000);
+
   it("merge undo reverts only what the merge added: a user rename and a user edit of a filled field are kept", async () => {
     const p = await project(CROSSREF_GOV);
     crossrefPersist();

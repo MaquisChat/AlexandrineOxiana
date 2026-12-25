@@ -21,7 +21,7 @@
  * folders (trashed through the repository) and the copies a merge added. Linked originals and the
  * user's files outside the library are never touched.
  */
-import { appendLibraryEvent, clearZoteroWebVersion, hasSource, importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
+import { appendLibraryEvent, clearZoteroWebVersion, hasSource, holdsUnknownSource, importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
 import { NotFoundError } from "../../repo/errors.js";
 import { encName } from "@ao/core";
 import { decryptBytes, readMaybe } from "../../repo/io.js";
@@ -218,6 +218,11 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   if (rec.createdCollectionIds.length || rec.createdTagIds.length) {
     const usedCollections = new Set<string>();
     const usedTags = new Set<string>();
+    /** Nothing the import made is known to be free: a source that may use it cannot be read, or is not here in full. */
+    const keepAll = () => {
+      rec.createdCollectionIds.forEach((c) => usedCollections.add(c));
+      rec.createdTagIds.forEach((t) => usedTags.add(t));
+    };
     for (const id of repo.listSourceIds(projectId)) {
       try {
         const s = (await repo.getSource(projectId, id)).source;
@@ -225,10 +230,12 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
         s.tagIds.forEach((t) => usedTags.add(t));
       } catch {
         // unreadable: cannot tell, so nothing it might use is removed below
-        rec.createdCollectionIds.forEach((c) => usedCollections.add(c));
-        rec.createdTagIds.forEach((t) => usedTags.add(t));
+        keepAll();
       }
     }
+    // FR-1067: nor when Sources/ holds a folder the project does not know as a source (its record damaged, or not here yet
+    // in a folder that a sync program fills).
+    if (await holdsUnknownSource(repo, projectId)) keepAll();
     for (const id of [...rec.createdCollectionIds].reverse()) {
       const { collections } = await projectCollectionsAndTags(repo, projectId);
       if (!collections.some((c) => c.id === id)) continue;

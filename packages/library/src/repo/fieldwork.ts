@@ -2,12 +2,14 @@
 import { ConsentRecord, Participant, Session, newId, type SourceFile } from "@ao/core";
 import { FieldworkInUseError, InvalidInputError, NotFoundError, ProjectLockedError } from "./errors.js";
 import { runMutation, type MutateRequest } from "./mutate.js";
-import { appendReviewEntry } from "./review.js";
+import { appendReviewEntry, readReviewEntries, reviewCauseOf, type ReviewEntry } from "./review.js";
 import { isUnlocked, readFullData, writeProjectData } from "./projects.js";
 import { decryptBytes, readMaybe } from "./io.js";
 import { loadPseudonyms, nextParticipantCode } from "./pseudonyms.js";
 import { flagIfWithdrawn, linkedParticipants } from "./withdrawn.js";
+import { createHash } from "node:crypto";
 import * as fsp from "node:fs/promises";
+import { AuditStore } from "./audit-store.js";
 import { encName, eventDay } from "@ao/core";
 import type { ProjectJson } from "./state.js";
 import { editSource, readSourceFile, storeRequest } from "./sources.js";
@@ -445,17 +447,13 @@ export async function withdrawConsent(
       await writeProjectData(core, tx, data);
       tx.record("consent", id, before, c);
       const sourceIds = await sourcesOfParticipant(core, tx.state, data, c.participantId);
-      const why = reason ? ` (${reason})` : "";
       for (const sourceId of sourceIds) {
         await appendReviewEntry(core, tx, {
           sourceId,
           kind: "verification",
           cause: { kind: "consent-withdrawal", consentIds: [c.id] },
           fields: {},
-          reasons: [
-            `Consent from participant ${p?.code ?? "(unknown)"} (scope: ${c.scope}) was withdrawn on ${eventDay(tx.at)}${why}. ` +
-              "Decide whether this source may still be kept or used; nothing has been deleted.",
-          ],
+          reasons: [withdrawalReason(p?.code, c, tx.at)],
         });
       }
       flagged = sourceIds.length;
@@ -463,6 +461,111 @@ export async function withdrawConsent(
     },
     { op: "consent.withdraw", entity: { type: "consent", id }, auditDetails: () => ({ flaggedSources: flagged }) },
   );
+}
+
+/** What the review entry of a withdrawal (made at `at`) says. */
+function withdrawalReason(code: string | undefined, c: ConsentRecord, at: string): string {
+  const why = c.withdrawn?.reason ? ` (${c.withdrawn.reason})` : "";
+  return (
+    `Consent from participant ${code ?? "(unknown)"} (scope: ${c.scope}) was withdrawn on ${eventDay(at)}${why}. ` +
+    "Decide whether this source may still be kept or used; nothing has been deleted."
+  );
+}
+
+/** Whether a review entry, open or decided, is of consent `c`'s withdrawal (one from before causes were recorded, R176 3: any withdrawal made by then). */
+function isOfWithdrawal(e: ReviewEntry, c: ConsentRecord): boolean {
+  const cause = reviewCauseOf(e);
+  if (cause?.kind !== "consent-withdrawal" || !c.withdrawn) return false;
+  return cause.consentIds.length ? cause.consentIds.includes(c.id) : c.withdrawn.at <= e.createdAt;
+}
+
+/** The same id on every computer for the late entry of a source and a consent, so that two of them never count as two entries. */
+function lateEntryId(projectId: string, sourceId: string, consentId: string): string {
+  const h = createHash("sha256").update(["late-withdrawal", projectId, sourceId, consentId].join("\n")).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/** Thrown inside a change that finds nothing left to do: nothing of it is kept or recorded. */
+class NothingLate extends Error {}
+
+/**
+ * FR-1067: in a folder that a sync program fills, a source can arrive after the consent of its participant was withdrawn on
+ * this computer, which put only the sources it knew up for review. At each opening and unlock every source that is linked
+ * to a withdrawn consent and has no entry for it, open or decided, is put up with the words of the withdrawal: one
+ * governed change for each consent, audited as the withdrawal is (`flaggedSources`; `late: true`).
+ *
+ * Left for a later opening while the project's own files are not all here: the log must name the withdrawal, and the
+ * review list must hold as many entries for it as the log says were made. Otherwise this would begin a new list over one
+ * that is still on its way, and ask again what was decided there. A source that cannot be read is left out.
+ */
+export async function flagLateLinkedSources(core: RepoCore, projectId: string): Promise<void> {
+  const st = core.state(projectId);
+  if (core.library.mode !== "read-write" || st.recoveryPending || !isUnlocked(core, projectId)) return;
+  const withdrawn = st.data.consents.filter((c) => c.withdrawn);
+  if (!withdrawn.length) return;
+  const entries = await readReviewEntries(core, st);
+  const seen = new Map(withdrawn.map((c) => [c.id, new Set(entries.filter((e) => isOfWithdrawal(e, c)).map((e) => e.sourceId))]));
+  /** The source's participants, from its record alone (this runs at each opening, for every source); undefined when it cannot be read. */
+  const linked = async (data: ProjectJson, id: string): Promise<Set<string> | undefined> => {
+    const folder = st.sources.get(id);
+    if (folder === undefined) return undefined;
+    const k = core.encrypted(st) ? core.key(st) : null;
+    try {
+      const raw = await readMaybe(core.abs(`${folder}/${k ? "source.json.enc" : "source.json"}`));
+      if (!raw) return undefined;
+      const text = k ? await decryptBytes((keyId) => (keyId === k.keyId ? k.key : undefined), raw) : raw;
+      const { source } = JSON.parse(text.toString("utf8")) as { source: { participantIds?: string[]; sessionId?: string } };
+      return linkedParticipants(data, { participantIds: source.participantIds ?? [], sessionId: source.sessionId });
+    } catch {
+      return undefined;
+    }
+  };
+  const late = new Map<string, string[]>();
+  for (const id of st.sources.keys()) {
+    const due = withdrawn.filter((c) => !seen.get(c.id)!.has(id));
+    if (!due.length) continue;
+    const people = await linked(st.data, id);
+    for (const c of due) if (people?.has(c.participantId)) late.set(c.id, [...(late.get(c.id) ?? []), id]);
+  }
+  if (!late.size) return;
+  const made = new Map<string, number>();
+  for (const e of (await AuditStore.readMatching(st.audit.dir, ["consent.withdraw"])).events) {
+    if (e.details?.op !== "consent.withdraw" || e.decision?.result === "deny" || !e.entity) continue;
+    made.set(e.entity.id, (made.get(e.entity.id) ?? 0) + Number(e.details.flaggedSources ?? 0));
+  }
+  for (const [consentId, sourceIds] of late) {
+    if (!(seen.get(consentId)!.size >= (made.get(consentId) ?? Infinity))) continue;
+    let flagged = 0;
+    await runMutation(
+      core,
+      projectId,
+      NOT_IDENTIFYING,
+      async (tx) => {
+        // Looked at again inside the change: it may have been put up, decided or unlinked meanwhile.
+        const data = await readFullData(core, tx.state);
+        const c = data.consents.find((x) => x.id === consentId);
+        if (!c?.withdrawn) throw new NothingLate();
+        const now = await readReviewEntries(core, tx.state);
+        const code = data.participants.find((p) => p.id === c.participantId)?.code;
+        for (const sourceId of sourceIds) {
+          if (now.some((e) => e.sourceId === sourceId && isOfWithdrawal(e, c)) || !(await linked(data, sourceId))?.has(c.participantId)) continue;
+          await appendReviewEntry(core, tx, {
+            id: lateEntryId(projectId, sourceId, consentId),
+            sourceId,
+            kind: "verification",
+            cause: { kind: "consent-withdrawal", consentIds: [consentId] },
+            fields: {},
+            reasons: [withdrawalReason(code, c, c.withdrawn.at)],
+          });
+          flagged++;
+        }
+        if (!flagged) throw new NothingLate();
+      },
+      { op: "consent.withdraw", entity: { type: "consent", id: consentId }, auditDetails: () => ({ flaggedSources: flagged, late: true }) },
+    ).catch((err: unknown) => {
+      if (!(err instanceof NothingLate)) throw err;
+    });
+  }
 }
 
 /**
