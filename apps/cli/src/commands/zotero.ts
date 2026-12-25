@@ -14,6 +14,7 @@ import {
   zoteroHistoryBackoff,
   zoteroSyncBackoff,
   zoteroSyncRunCounts,
+  type BatchHandle,
   type ZoteroSyncDeps,
   type ZoteroSyncLink,
   type ZoteroSyncRun,
@@ -114,6 +115,36 @@ interface Skipped {
   projectId: string;
   reason: string;
   message: string;
+}
+
+/**
+ * FR-978 (R1170): Ctrl+C during `ao zotero sync`. `stop` ends the run's own questions to Zotero (its signal, with the
+ * reason the record keeps) and, in the same step, cuts the batch in hand, as `ao import` cancels its batch: a Zotero
+ * request or download in the air is not waited for. A batch that appears after the stop is cut as it appears; one whose
+ * link's run has ended is no longer the command's to cut. The batch stays resumable; the next sync continues it.
+ */
+export function syncStop(): {
+  signal: AbortSignal;
+  stop(): void;
+  onBatch(projectId: string, h: Pick<BatchHandle, "cancel">): void;
+  linkEnded(): void;
+} {
+  const ac = new AbortController();
+  let batch: Pick<BatchHandle, "cancel"> | undefined;
+  return {
+    signal: ac.signal,
+    stop() {
+      ac.abort("stopped-by-you");
+      batch?.cancel();
+    },
+    onBatch(_projectId, h) {
+      batch = h;
+      if (ac.signal.aborted) h.cancel();
+    },
+    linkEnded() {
+      batch = undefined;
+    },
+  };
 }
 
 /**
@@ -224,12 +255,12 @@ export function registerZotero(program: Command): void {
           targets = settings.links;
         }
 
-        const ac = new AbortController();
+        const stopper = syncStop();
         let current: Promise<unknown> | undefined;
-        // Ctrl+C: the engine's own stop (the batch is suspended at a safe point and the record says "stopped"), awaited
-        // before the library is released.
+        // Ctrl+C (FR-978): the run's own questions end and its batch is cut at once (it stays resumable, and the record
+        // says "stopped"); the run is awaited before the library is released.
         s.beforeClose(
-          () => ac.abort("stopped-by-you"),
+          () => stopper.stop(),
           async () => void (await current?.catch(() => undefined)),
         );
         const deps: ZoteroSyncDeps = {
@@ -238,6 +269,7 @@ export function registerZotero(program: Command): void {
           index: s.index!,
           appConfigDir: s.deps.appConfigDir,
           libraryId: s.lib.id,
+          onBatch: stopper.onBatch,
           // The runner's notes name no key, title or server text (R78); shown only when asked for, like a stack trace.
           ...(process.env.AO_DEBUG ? { debug: (note: string) => void process.stderr.write(`${note}\n`) } : {}),
         };
@@ -278,10 +310,11 @@ export function registerZotero(program: Command): void {
               continue;
             }
           }
-          const started = syncZoteroLibrary(deps, link, { trigger: "manual", signal: ac.signal, ...(kept !== undefined ? { backoffUntil: kept } : {}) });
+          const started = syncZoteroLibrary(deps, link, { trigger: "manual", signal: stopper.signal, ...(kept !== undefined ? { backoffUntil: kept } : {}) });
           current = started;
           let run = await started;
           current = undefined;
+          stopper.linkEnded();
           // An encrypted project's counts are in its batch, never in this computer's file; read while it is unlocked.
           const { recordSaved: _saved, counts: given, ...bare } = run;
           let counts = given;
