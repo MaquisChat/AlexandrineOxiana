@@ -353,8 +353,8 @@ export function setIn(text: string, path: string, value: unknown): string {
 /**
  * FR-845: writes the default legal basis for files a person adds themselves, or takes it out (null), in one edit with the
  * line under the old name: left there, it would keep its note on the screen, or come back into use. Alone, that line is
- * renamed where it stands. Every other line stays, and every comment, the one behind the text included; with nothing to
- * take out, the file stays letter for letter.
+ * renamed where it stands. A changed text keeps the comments at its line; a line taken out takes its own along. Every
+ * other line stays, and with nothing to take out the file stays letter for letter.
  */
 export function writeFilesBasis(text: string, basis: string | null): string {
   if (new TextEncoder().encode(text).length > GOVERNANCE_MAX_BYTES) throw new Error("governance.yaml is larger than 64 KB");
