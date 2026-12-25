@@ -1,0 +1,590 @@
+/**
+ * FR-913 and FR-916: what the index's recorded stamps vouch for.
+ * FR-913: an index with no stamps recorded (its file lost, or left unstamped by an earlier session) is not made to count
+ * as current by one write through the sink: it stays stale until a rebuild records every project. Only a sink that began
+ * on a library with no project folder records a stamp, and then only for the project it wrote.
+ * FR-916: a change-log line written outside the app whose id sorts before the newest one counted (a writer whose clock is
+ * behind), or that is filed under an older month, is not absorbed: the index is marked behind, and a later governed
+ * change in the project does not vouch for it.
+ * FR-916 also: an entry in a project's `changes/` folder that is not a regular file (a folder, a symbolic link) is not a
+ * change log, and a month file that cannot be read counts nothing until it can be.
+ * Helpers as in `fr897-outside-change.test.ts`.
+ */
+import * as fs from "node:fs";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type Provenance, type SourceDraft } from "@ao/core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { KeyRing } from "../crypto/keys.js";
+import type { Deps } from "../deps.js";
+import { backupProject, restoreBackup } from "../export/backup.js";
+import { createLibrary, openLibrary, type Library } from "../library.js";
+import type { LocationEnv } from "../location.js";
+import type { IndexSink, Repo } from "../repo/index.js";
+import { openTestRepo } from "../repo/testing.js";
+import { changeLogLines, changeLogReads, newestProjectChangeId } from "./changes.js";
+import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search } from "./index.js";
+
+const NOW = "2026-11-12T10:00:00.000Z";
+const OPEN_GOV = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+processing:
+  metadata_lookup: []
+`;
+
+let tmp: string;
+let lib: Library;
+let ring: KeyRing;
+let pdf: string;
+let pid: string;
+/** The project's folder, as a path. */
+let folder: string;
+/** The project's folder, library-relative (`Projects/<name>`). */
+let rel: string;
+/** A source the app made: the one an ordinary edit changes. */
+let first: string;
+const handles: IndexHandle[] = [];
+
+function deps(): Deps {
+  return {
+    clock: () => new Date(NOW),
+    deviceId: "dev-A",
+    hostname: "host-A",
+    pid: process.pid,
+    isPidAlive: () => true,
+    appConfigDir: join(tmp, "config"),
+    settleMs: 0,
+    setInterval: () => ({}),
+    clearInterval: () => {},
+  };
+}
+
+const draft = (title: string): SourceDraft => ({
+  projectIds: [],
+  type: "article-journal",
+  title: { variants: [{ lang: "en", kind: "original", value: title }] },
+  creators: [],
+  identifiers: {},
+  caseAttributes: {},
+  availability: { status: "available" },
+  collectionIds: [],
+  tagIds: [],
+  participantIds: [],
+});
+const prov = (): Provenance => ({ captureMethod: "manual_upload", capturedAt: NOW, tool: { name: "ao", version: "0" }, fileHashes: {}, legal: { status: "public" }, identifiable: false });
+const files = () => [{ path: pdf, role: "original" as const, handling: "copy" as const }];
+
+type Sink = ReturnType<typeof createIndexSink>;
+
+/** A repo whose writes go to the index through `sink`, or to no index; its clock reads `at`. */
+const repoOver = (sink?: Sink, at = NOW): Promise<Repo> =>
+  openTestRepo(lib, ring, { clock: () => new Date(at), tz: "UTC", actor: "tester", scryptN: 2 ** 10, ...(sink ? { index: sink } : {}) });
+
+const track = (h: IndexHandle) => (handles.push(h), h);
+
+/**
+ * As the service opens a library (apps/library-service/src/state.ts): the checked index, a sink that holds its stamps
+ * until the staleness check has run (M6), then that check, with a rebuild when it says so.
+ */
+async function openAsTheApp(): Promise<{ h: IndexHandle; sink: Sink; repo: Repo }> {
+  const c = await openIndexChecked(lib.root);
+  const h = track(c.handle);
+  let held = true;
+  const sink = createIndexSink(h, { root: lib.root, keyRing: ring }, { holdStamps: () => held });
+  const repo = await repoOver(sink);
+  await rebuildIndexIfNeeded(h, ring, lib, { force: c.needsRebuild !== undefined, onChecked: () => { held = false; } });
+  return { h, sink, repo };
+}
+
+/** As the command-line tool opens one (apps/cli/src/session.ts): the index as it is, no hold and no staleness check. */
+async function openAsTheCommandLine(): Promise<{ h: IndexHandle; sink: Sink; repo: Repo }> {
+  const h = track(new IndexHandle(lib.root));
+  const sink = createIndexSink(h, { root: lib.root, keyRing: ring });
+  return { h, sink, repo: await repoOver(sink) };
+}
+
+/** The index file lost (with its log): the command-line tool then makes one afresh, with no rows, no stamps and no mark. */
+const removeIndexFile = async () => {
+  for (const s of ["", "-wal", "-shm"]) await rm(join(lib.root, INDEX_FILE) + s, { force: true });
+};
+/** How many of P's sources the index lists. */
+const listed = (h: IndexHandle) => search(h.db, { projectId: pid }).total;
+/** How many of a project's sources the index lists. */
+const listedIn = (h: IndexHandle, projectId: string) => search(h.db, { projectId }).total;
+/** Where backups are written and read: a fixed, non-removable disk. */
+const onDisk = (): LocationEnv => ({ homeDir: tmp, platform: "linux", mounts: [{ path: "/", removable: false, network: false }] });
+/** One ordinary edit in the project. */
+const edit = (repo: Repo) => repo.updateSource(pid, first, { publisher: "Port" });
+/** What the index says of the outside change: whether it counts as needing a rebuild, and whether search finds the source. */
+const seen = async (h: IndexHandle) => ({ stale: await isIndexStale(lib.root, h.db, ring), found: search(h.db, { text: "elsewhere" }).total === 1 });
+/** The fault: the index counts as current and does not hold the change. */
+const HIDDEN = { stale: false, found: false };
+
+/** A change-log line id that sorts before every id this test run makes (a UUIDv7 of 2022): a device whose clock is behind. */
+const olderId = (i: number) => `01800000-0000-7000-8000-${i.toString(16).padStart(12, "0")}`;
+/** A change-log line of P with the given id. */
+const lineFor = (id: string) => `${JSON.stringify({ id, at: NOW, author: "x", device: "d", projectId: pid, entity: { type: "source", id: first }, op: "update", path: "/publisher", value: "Elsewhere" })}\n`;
+
+/**
+ * The change made outside the app by a writer whose clock is behind: a real source made by something that feeds no
+ * index, its change-log lines then carrying ids older than any the index counted (as that writer's UUIDv7s would).
+ */
+async function madeElsewhereByAnOlderClock(at = NOW): Promise<void> {
+  const month = `${at.slice(0, 7)}.jsonl`;
+  const log = join(folder, "changes", month);
+  const before = await readFile(log, "utf8").catch(() => "");
+  const kept = before.split("\n").filter(Boolean).length;
+  await (await repoOver(undefined, at)).createSource(pid, draft("Made elsewhere"), files(), { provenance: prov() });
+  const lines = (await readFile(log, "utf8")).split("\n").filter(Boolean);
+  let i = 0;
+  const out = lines.map((l, n) => (n < kept ? l : JSON.stringify({ ...(JSON.parse(l) as object), id: olderId(++i) })));
+  await writeFile(log, `${out.join("\n")}\n`);
+  expect(i).toBeGreaterThan(0);
+}
+
+beforeEach(async () => {
+  tmp = await mkdtemp(join(tmpdir(), "ao-fr913-"));
+  ring = new KeyRing();
+  lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
+  pdf = join(tmp, "input.pdf");
+  await writeFile(pdf, Buffer.from("%PDF-1.7\nhello\n%%EOF\n"));
+  // Three sources on disk, indexed: the index is current.
+  const h = track(new IndexHandle(lib.root));
+  const repo = await repoOver(createIndexSink(h, { root: lib.root, keyRing: ring }));
+  const project = (await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project;
+  pid = project.id;
+  folder = join(lib.root, project.folder);
+  rel = project.folder;
+  first = (await repo.createSource(pid, draft("Harbour ledger"), files(), { provenance: prov() })).source.id;
+  for (const t of ["Salt marsh survey", "Tide tables"]) await repo.createSource(pid, draft(t), files(), { provenance: prov() });
+  h.close();
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const h of handles.splice(0)) {
+    try {
+      h.close();
+    } catch {
+      // closed
+    }
+  }
+  await lib.close();
+  ring.clear();
+  await rm(tmp, { recursive: true, force: true });
+});
+
+describe("FR-913: the index file gone, one governed write does not make the nearly empty index count as current", () => {
+  it("T1: a project made by the command-line tool", async () => {
+    await removeIndexFile();
+    const tool = await openAsTheCommandLine();
+    expect(listed(tool.h)).toBe(0);
+    expect(await isIndexStale(lib.root, tool.h.db, ring)).toBe(true);
+    await tool.repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    expect(tool.repo.indexErrors).toEqual([]);
+    expect({ stale: await isIndexStale(lib.root, tool.h.db, ring), listed: listed(tool.h) }).toEqual({ stale: true, listed: 0 });
+    tool.h.close();
+    const app = await openAsTheApp();
+    expect(listed(app.h)).toBe(3);
+  });
+
+  it("T2: an encrypted project unlocked by the command-line tool", async () => {
+    const maker = await openAsTheCommandLine();
+    const s = (await maker.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    await maker.repo.createSource(s, draft("Sealed notes"), files(), { provenance: prov() });
+    maker.h.close();
+    ring.clear(); // a new process: S is locked
+    await removeIndexFile();
+    const tool = await openAsTheCommandLine();
+    await tool.repo.unlockProject(s, "pw");
+    expect(tool.repo.indexErrors).toEqual([]);
+    expect({ stale: await isIndexStale(lib.root, tool.h.db, ring), listed: listed(tool.h) }).toEqual({ stale: true, listed: 0 });
+    tool.h.close();
+    const app = await openAsTheApp();
+    expect(listed(app.h)).toBe(3);
+  });
+
+  it("T3: the index file left unstamped by an earlier session, then a project made", async () => {
+    await removeIndexFile();
+    const earlier = await openAsTheCommandLine();
+    await edit(earlier.repo); // FR-897's repair: vouches for nothing, the file now exists with no stamps
+    expect(getMeta(earlier.h.db, "projectStamps")).toBeUndefined();
+    earlier.h.close();
+    const tool = await openAsTheCommandLine();
+    await tool.repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    expect({ stale: await isIndexStale(lib.root, tool.h.db, ring), listed: listed(tool.h) }).toEqual({ stale: true, listed: 1 });
+  });
+
+  it("T2b: the library's only project is encrypted and the command-line tool unlocks it", async () => {
+    const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
+    try {
+      const maker = await openTestRepo(lib2, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10 });
+      const s = (await maker.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+      await maker.createSource(s, draft("Sealed notes"), files(), { provenance: prov() });
+      ring.clear();
+      const h = track(new IndexHandle(lib2.root)); // the index file gone (never made here)
+      const tool = await openTestRepo(lib2, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: createIndexSink(h, { root: lib2.root, keyRing: ring }) });
+      await tool.unlockProject(s, "pw");
+      expect(tool.indexErrors).toEqual([]);
+      expect(await isIndexStale(lib2.root, h.db, ring)).toBe(true);
+    } finally {
+      await lib2.close();
+    }
+  });
+
+  it("T8: a library begun empty: a project made meanwhile by something that feeds no index is not vouched for by the next project's write", async () => {
+    const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
+    try {
+      const h = track(new IndexHandle(lib2.root));
+      const app = await openTestRepo(lib2, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: createIndexSink(h, { root: lib2.root, keyRing: ring }) });
+      const outside = await openTestRepo(lib2, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10 });
+      const p2 = (await outside.createProject({ name: "Made elsewhere", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project.id;
+      await outside.createSource(p2, draft("Unseen"), files(), { provenance: prov() });
+      await app.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+      expect(await isIndexStale(lib2.root, h.db, ring)).toBe(true);
+    } finally {
+      await lib2.close();
+    }
+  });
+
+  it("T9: an index holding rows but no stamps, every project folder then removed by hand: the tool's next project does not make it current", async () => {
+    await removeIndexFile();
+    const earlier = await openAsTheCommandLine();
+    await edit(earlier.repo); // the lost index now holds a row of P, and no stamps
+    expect(getMeta(earlier.h.db, "projectStamps")).toBeUndefined();
+    earlier.h.close();
+    await lib.close();
+    await rm(folder, { recursive: true, force: true }); // P removed outside the app: the library has no project folder
+    lib = await openLibrary(lib.root, deps());
+    const tool = await openAsTheCommandLine();
+    await tool.repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    expect(tool.repo.indexErrors).toEqual([]);
+    expect({ stale: await isIndexStale(lib.root, tool.h.db, ring), listed: listed(tool.h) }).toEqual({ stale: true, listed: 1 });
+    tool.h.close();
+    const app = await openAsTheApp();
+    expect(listed(app.h)).toBe(0);
+  });
+
+  /** An index file with no stamps holding one row of `kind` for a project no longer on disk; then the tool's next project; whether the index is stale. */
+  async function afterGhost(kind: "projects" | "review_items" | "jobs" | "jobs without a project"): Promise<boolean> {
+    await removeIndexFile();
+    const earlier = await openAsTheCommandLine();
+    const db = earlier.h.db;
+    if (kind === "projects") db.prepare("INSERT INTO projects (id, name, folder, encrypted, created_at) VALUES ('ghost', 'Ghost', 'Projects/Ghost', 0, ?)").run(NOW);
+    if (kind === "review_items") db.prepare("INSERT INTO review_items (id, project_id, kind, status, payload_json, created_at) VALUES ('r1', 'ghost', 'import', 'pending', '{}', ?)").run(NOW);
+    if (kind === "jobs") db.prepare("INSERT INTO jobs (id, project_id, kind, status, payload_json, created_at) VALUES ('j1', 'ghost', 'x', 'queued', '{}', ?)").run(NOW);
+    if (kind === "jobs without a project") db.prepare("INSERT INTO jobs (id, project_id, kind, status, payload_json, created_at) VALUES ('j1', NULL, 'x', 'queued', '{}', ?)").run(NOW);
+    expect(getMeta(db, "projectStamps")).toBeUndefined();
+    earlier.h.close();
+    await lib.close();
+    await rm(folder, { recursive: true, force: true }); // the library has no project folder
+    lib = await openLibrary(lib.root, deps());
+    const tool = await openAsTheCommandLine();
+    await tool.repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    expect(tool.repo.indexErrors).toEqual([]);
+    return isIndexStale(lib.root, tool.h.db, ring);
+  }
+
+  it("T18: a project row of a removed project in an index with no stamps: the tool's next project does not make it current", async () => {
+    expect(await afterGhost("projects")).toBe(true);
+  });
+
+  it("T19: a review item of a removed project in an index with no stamps: the tool's next project does not make it current", async () => {
+    expect(await afterGhost("review_items")).toBe(true);
+  });
+
+  it("T20: a job of a removed project in an index with no stamps: the tool's next project does not make it current", async () => {
+    expect(await afterGhost("jobs")).toBe(true);
+  });
+
+  it("T21: a job of no project does not stop a library's first stamp: the index stays current", async () => {
+    expect(await afterGhost("jobs without a project")).toBe(false);
+  });
+
+  it("T24: an index that may not keep a stamp does not read the project's change log for it", async () => {
+    await removeIndexFile();
+    const tool = await openAsTheCommandLine(); // an index with no stamps, in a library that had a project folder
+    changeLogReads.length = 0;
+    await tool.sink.indexProject({ ...tool.repo.getProject(pid) });
+    expect(getMeta(tool.h.db, "projectStamps")).toBeUndefined();
+    expect(changeLogReads).toEqual([]);
+  });
+
+  it("T13: a restore by the command-line tool into a lost index leaves it stale, and the app's next open lists everything", async () => {
+    const app = await openAsTheApp();
+    const b = await backupProject(app.repo, pid, { locationEnv: onDisk() });
+    app.h.close();
+    await removeIndexFile();
+    const tool = await openAsTheCommandLine();
+    const r = await restoreBackup(tool.repo, b.path, { locationEnv: onDisk() });
+    expect(tool.repo.indexErrors).toEqual([]);
+    expect(listedIn(tool.h, r.projectId)).toBe(3);
+    expect(await isIndexStale(lib.root, tool.h.db, ring)).toBe(true);
+    tool.h.close();
+    const again = await openAsTheApp();
+    expect(listedIn(again.h, pid)).toBe(3);
+    expect(listedIn(again.h, r.projectId)).toBe(3);
+  });
+
+  it("T14: a restore into a new library by the command-line tool (its sink began empty) leaves the index current and complete", async () => {
+    const maker = await openAsTheCommandLine();
+    const b = await backupProject(maker.repo, pid, { locationEnv: onDisk() });
+    maker.h.close();
+    const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
+    try {
+      const h = track(new IndexHandle(lib2.root));
+      const repo = await openTestRepo(lib2, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: createIndexSink(h, { root: lib2.root, keyRing: ring }) });
+      const r = await restoreBackup(repo, b.path, { locationEnv: onDisk() });
+      const out = { stale: await isIndexStale(lib2.root, h.db, ring), listedR: listedIn(h, r.projectId), errors: repo.indexErrors.length };
+      expect(out).toEqual({ stale: false, listedR: 3, errors: 0 });
+    } finally {
+      await lib2.close();
+    }
+  });
+
+  // Guards: they passed before the repair and must still pass.
+  it("G1: a new library opened by the command-line tool: its first project and sources keep the index current", async () => {
+    const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
+    try {
+      const h = track(new IndexHandle(lib2.root));
+      const repo = await openTestRepo(lib2, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: createIndexSink(h, { root: lib2.root, keyRing: ring }) });
+      const q = (await repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project.id;
+      await repo.createSource(q, draft("Kept"), files(), { provenance: prov() });
+      expect(repo.indexErrors).toEqual([]);
+      expect(await isIndexStale(lib2.root, h.db, ring)).toBe(false);
+    } finally {
+      await lib2.close();
+    }
+  });
+
+  it("G2: a new library opened as the service opens one (newLibrary): its first project keeps the index current", async () => {
+    const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
+    try {
+      const c = await openIndexChecked(lib2.root, undefined, { newLibrary: true });
+      const h = track(c.handle);
+      expect(c.needsRebuild).toBeUndefined();
+      const repo = await openTestRepo(lib2, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: createIndexSink(h, { root: lib2.root, keyRing: ring }) });
+      const q = (await repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } })).project.id;
+      await repo.createSource(q, draft("Kept"), files(), { provenance: prov() });
+      expect(await isIndexStale(lib2.root, h.db, ring)).toBe(false);
+    } finally {
+      await lib2.close();
+    }
+  });
+});
+
+describe("FR-916: an outside change-log line older than the last one counted is not absorbed", () => {
+  it("T4: the staleness check sees it, and the app's next open finds the change", async () => {
+    const app = await openAsTheApp();
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    await madeElsewhereByAnOlderClock();
+    expect(await seen(app.h)).not.toEqual(HIDDEN);
+    app.h.close();
+    const again = await openAsTheApp();
+    expect(search(again.h.db, { text: "elsewhere" }).total).toBe(1);
+  });
+
+  it("T5: a governed edit in the project afterwards does not absorb it", async () => {
+    const app = await openAsTheApp();
+    await madeElsewhereByAnOlderClock();
+    await edit(app.repo);
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(await seen(app.h)).not.toEqual(HIDDEN);
+  });
+
+  it("T6: filed under an older month (the writer's clock a month behind), it is seen too", async () => {
+    const app = await openAsTheApp();
+    await madeElsewhereByAnOlderClock("2026-10-12T10:00:00.000Z");
+    expect((await readdir(join(folder, "changes"))).sort()).toEqual(["2026-10.jsonl", "2026-11.jsonl"]);
+    expect(await seen(app.h)).not.toEqual(HIDDEN);
+  });
+
+  it("T7: a line with an older id appended while a governed change runs is not absorbed by the change's stamp move", async () => {
+    const app = await openAsTheApp();
+    const log = join(folder, "changes", "2026-11.jsonl");
+    const line = `${JSON.stringify({ id: olderId(1), at: NOW, author: "x", device: "d", projectId: pid, entity: { type: "source", id: first }, op: "update", path: "/publisher", value: "Elsewhere" })}\n`;
+    // The app's sink declares the per-change view (`forChange`); the line is appended before the change reads `after`.
+    const sink = app.sink as IndexSink & Required<Pick<IndexSink, "forChange">>;
+    const real = sink.forChange;
+    vi.spyOn(sink, "forChange").mockImplementationOnce((p, s) => real.call(sink, p, async () => {
+      await appendFile(log, line);
+      return s();
+    }));
+    await edit(app.repo);
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  it("T15: read order: a line appended between the count and the id read of a write outside a change is not absorbed", async () => {
+    const app = await openAsTheApp();
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    // `changeLogReads` is pushed as the id read begins: the line goes into the new project's log there, after its count.
+    const push = changeLogReads.push.bind(changeLogReads);
+    let fired = false;
+    changeLogReads.push = (...rels: string[]) => {
+      for (const r of rels) {
+        if (!fired && r !== rel) {
+          fired = true;
+          fs.appendFileSync(join(lib.root, r, "changes", "2026-11.jsonl"), lineFor(olderId(1)));
+        }
+      }
+      return push(...rels);
+    };
+    try {
+      await app.repo.createProject({ name: "Q", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    } finally {
+      changeLogReads.push = push;
+    }
+    expect(fired).toBe(true);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  // Guard: it passed before the repair and must still pass (the app's own lines may sort before the newest line on disk).
+  it("G3: an own change whose ids sort before the newest line keeps the index current", async () => {
+    const log = join(folder, "changes", "2026-11.jsonl");
+    await appendFile(log, `${JSON.stringify({ id: "ffffffff-ffff-7fff-bfff-ffffffffffff", at: NOW, author: "x", device: "d", projectId: pid, entity: { type: "source", id: first }, op: "update", path: "/note", value: "x" })}\n`);
+    const app = await openAsTheApp(); // stale at open: rebuilt, the far-future line counted
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    await edit(app.repo);
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+});
+
+describe("FR-916: an entry in changes/ that is not a regular file is not a change log; a month file that cannot be read counts nothing", () => {
+  /** Root reads every file whatever its permissions: the test of a month file that cannot be read runs as another user (`pnpm test:nonroot`). */
+  const asRoot = process.getuid?.() === 0;
+  /** What the stamp reads from P's change logs: the count of complete lines, and the newest id. */
+  const readFromLogs = async () => ({ lines: await changeLogLines(lib.root, rel), id: await newestProjectChangeId(lib.root, rel, pid, null) });
+  /** A change-log line of P whose id sorts after every id this test run makes. */
+  const FUTURE = "ffffffff-ffff-7fff-bfff-ffffffffffff";
+  const futureLine = () => `${JSON.stringify({ id: FUTURE, at: NOW, author: "x", device: "d", projectId: pid, entity: { type: "source", id: first }, op: "update", path: "/note", value: "x" })}\n`;
+
+  it.each([
+    ["older", "2020-01.jsonl"],
+    ["newer", "2099-12.jsonl"],
+  ])("T10: a folder named like a month file (%s, %s): the app opens, lists P and stays current; the stamp reads what it read before", async (_, name) => {
+    const before = await readFromLogs();
+    await mkdir(join(folder, "changes", name));
+    const app = await openAsTheApp();
+    expect(listed(app.h)).toBe(3);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    expect(await readFromLogs()).toEqual(before);
+  });
+
+  it.each([
+    ["older", "2019-01.jsonl"],
+    ["newer", "2099-01.jsonl"],
+  ])("T11: a symbolic link named like a month file (%s, %s) is not followed: the stamp reads what it read before", async (_, name) => {
+    const before = await readFromLogs();
+    const outside = join(tmp, "outside.jsonl");
+    await writeFile(outside, `${JSON.stringify({ id: olderId(1) })}\n${futureLine()}`);
+    await symlink(outside, join(folder, "changes", name));
+    expect(await readFromLogs()).toEqual(before);
+    const app = await openAsTheApp();
+    expect(listed(app.h)).toBe(3);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+
+  it.skipIf(asRoot)("T12: a month file that cannot be read counts nothing and does not make the stamp throw; once it can be read its lines count again", async () => {
+    const before = await readFromLogs();
+    const log = join(folder, "changes", "2026-12.jsonl");
+    await writeFile(log, futureLine());
+    const readable = await readFromLogs();
+    expect(readable).toEqual({ lines: before.lines + 1, id: FUTURE });
+    await chmod(log, 0o200); // its owner may write it, but not read it
+    expect(await readFromLogs()).toEqual(before);
+    const app = await openAsTheApp();
+    expect(listed(app.h)).toBe(3);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+    await chmod(log, 0o600);
+    expect(await readFromLogs()).toEqual(readable);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true); // its line now read: the index reads behind
+  });
+});
+
+describe("FR-916: the line count reads only the new bytes of a file whose last line is where it was, else the whole file", () => {
+  /** A change-log folder of its own (the counts are cached per path). */
+  const dirOf = async () => {
+    const root = join(tmp, "cache");
+    await mkdir(join(root, "R", "changes"), { recursive: true });
+    return { root, log: join(root, "R", "changes", "2026-11.jsonl") };
+  };
+  const L = (i: number, pad = 0) => `${JSON.stringify({ id: `id-${String(i).padStart(4, "0")}`, v: "x".repeat(pad) })}\n`;
+
+  it("T16: a rollback, then a longer different line appended before any read, is counted right", async () => {
+    const { root, log } = await dirOf();
+    await writeFile(log, L(1) + L(2));
+    expect(await changeLogLines(root, "R")).toBe(2);
+    await appendFile(log, L(3));
+    expect(await changeLogLines(root, "R")).toBe(3);
+    await truncate(log, Buffer.byteLength(L(1) + L(2))); // rolled back
+    await appendFile(log, L(9, 40)); // a different, longer line
+    expect(await changeLogLines(root, "R")).toBe(3);
+    await truncate(log, Buffer.byteLength(L(1) + L(2)));
+    await appendFile(log, L(8)); // as long as the line it replaces, no read in between
+    await appendFile(log, L(7, 30));
+    expect(await changeLogLines(root, "R")).toBe(4);
+  });
+
+  it("T17: replaced by rename, or rewritten in place (shorter, as long, longer with the old last line moved), it is counted afresh", async () => {
+    const { root, log } = await dirOf();
+    await writeFile(log, L(1) + L(2) + L(3));
+    expect(await changeLogLines(root, "R")).toBe(3);
+    await writeFile(`${log}.tmp`, L(1) + L(5) + L(6));
+    await rename(`${log}.tmp`, log);
+    expect(await changeLogLines(root, "R")).toBe(3);
+    await writeFile(log, L(1) + L(2, 10).slice(0, 5) + "\n"); // shorter, fewer complete lines (same inode)
+    expect(await changeLogLines(root, "R")).toBe(2);
+    await writeFile(log, L(1) + L(7) + L(8)); // in place, as long as the first version
+    expect(await changeLogLines(root, "R")).toBe(3);
+    const line = (id: string, n: number) => `${JSON.stringify({ id, pad: "x".repeat(n) })}\n`;
+    await writeFile(log, line("a", 80) + line("ghost", 280));
+    expect(await changeLogLines(root, "R")).toBe(2);
+    await writeFile(log, line("a", 80) + line("b", 180) + line("c", 5) + line("d", 120)); // larger, 4 lines: the old last line's place now inside them
+    expect(await changeLogLines(root, "R")).toBe(4);
+  });
+  it("T22: rewritten in place at the same size with another number of lines and its modification time put back: the change time shows it", async () => {
+    const { root, log } = await dirOf();
+    await writeFile(log, L(1) + L(2) + L(3));
+    await utimes(log, 1_700_000_000, 1_700_000_000);
+    expect(await changeLogLines(root, "R")).toBe(3);
+    const was = Buffer.byteLength(L(1) + L(2) + L(3));
+    // The same number of bytes in two lines: the second one swallows the third.
+    const same = L(1) + L(2, Buffer.byteLength(L(3)) + 1).slice(0, Buffer.byteLength(L(2) + L(3)) - 1) + "\n";
+    expect(Buffer.byteLength(same)).toBe(was);
+    await writeFile(log, same); // the same inode and size, now two lines
+    await utimes(log, 1_700_000_000, 1_700_000_000);
+    expect(await changeLogLines(root, "R")).toBe(2);
+  });
+
+  it("T23: its size and times are taken before it is read: a line appended right after the read, before the count is cached, is counted at the next call", async () => {
+    const { root, log } = await dirOf();
+    await writeFile(log, L(1) + L(2));
+    const real = fs.promises.readFile;
+    let once = true;
+    (fs.promises as { readFile: unknown }).readFile = async (...a: Parameters<typeof real>) => {
+      const data = await real(...a);
+      if (once && String(a[0]) === log) {
+        once = false;
+        fs.appendFileSync(log, L(3));
+      }
+      return data;
+    };
+    syncBuiltinESMExports();
+    try {
+      expect(await changeLogLines(root, "R")).toBe(2);
+    } finally {
+      (fs.promises as { readFile: unknown }).readFile = real;
+      syncBuiltinESMExports();
+    }
+    expect(once).toBe(false);
+    expect(await changeLogLines(root, "R")).toBe(3);
+  });
+});

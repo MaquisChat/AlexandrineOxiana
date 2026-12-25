@@ -554,7 +554,9 @@ export class WorkerClient {
         key = projectDataKey(this.repo, p.id);
       } catch (error) {
         if (!(error instanceof ProjectLockedError)) throw error;
-        const rows = (db ? db.prepare("SELECT id FROM jobs WHERE project_id = ? AND status IN ('queued', 'running') ORDER BY created_at, id").all(p.id) : []) as Array<{ id: string }>;
+        // FR-896: the connection live now (a swap since the start closes the one taken above); no await in between.
+        const live = this.db();
+        const rows = (live ? live.prepare("SELECT id FROM jobs WHERE project_id = ? AND status IN ('queued', 'running') ORDER BY created_at, id").all(p.id) : []) as Array<{ id: string }>;
         for (const r of rows) out.push({ id: r.id, projectId: p.id, error });
         continue;
       }

@@ -94,6 +94,18 @@ function answerWith(frame: BoundedStripFrame) {
   });
 }
 
+/** Stands in for the cleaner's process with one that never answers, and exits when it is killed. */
+function unanswering() {
+  let exit!: () => void;
+  const exited = new Promise<void>((resolve) => { exit = resolve; });
+  const kill = vi.fn(exit);
+  const launch = vi.spyOn(helpers, "startHelper").mockImplementationOnce(() => ({
+    pid: 1, exited, dead: false, kill, ref() {}, unref() {},
+    request: () => new Promise<BoundedStripFrame>(() => {}),
+  }) as helpers.Helper<BoundedStripFrame>);
+  return { launch, kill, exit };
+}
+
 describe("the sentence of a refused page", () => {
   const attributes = Array.from({ length: PRESCAN_LIMITS.attributes + 1 }, (_, i) => `a${i}`).join(" ");
   it.each([
@@ -163,6 +175,36 @@ describe("the sentence of a refused page", () => {
     expect(kit.repo.listSourceIds(p.id)).toEqual([]);
     expect(helperUsage()).toBe(0);
   });
+});
+
+// FR-985: the time a capture's page really has, through the captures' own pool. The pool's tests (strip-pool.test.ts)
+// time pools of their own, and the budget test (html-strip.test.ts) compares the numbers.
+it.each(callers)("gives the cleaning of a %s page its whole 20 s, and ends it then (FR-985)", async (caller) => {
+  const p = await makeProject(kit, GOV);
+  const cleaner = unanswering();
+  let ended = false;
+  // Only the pool's clock and timer are faked. No `vi.waitFor` meanwhile: it would move them.
+  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+  try {
+    // Without a screenshot the capture ends as soon as its cleaning has, so its end shows the cleaning's.
+    const running = save(caller, p.id, `<p>slow ${Math.random()}</p>`, false);
+    void running.then(() => { ended = true; }, () => { ended = true; });
+    // A pasted page is checked and fetched first: turns of the event loop, and no time on the faked clock.
+    for (const until = Date.now() + 10_000; !cleaner.launch.mock.calls.length && Date.now() < until;) await turn();
+    expect(cleaner.launch).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(19_999);
+    for (let i = 0; i < 20; i++) await turn();
+    expect(cleaner.kill).not.toHaveBeenCalled();
+    expect(ended).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(cleaner.kill).toHaveBeenCalledOnce();
+    await expect(running).rejects.toMatchObject(
+      caller === "browser" ? { name: "HtmlSnapshotRefusedError", message: TIMED_OUT } : { name: "NoPagePartsError" },
+    );
+  } finally {
+    vi.useRealTimers();
+    cleaner.exit(); // A test that failed before the kill would otherwise keep the place.
+  }
 });
 
 describe.each(callers)("the charge for the cleaned HTML, %s", (caller) => {

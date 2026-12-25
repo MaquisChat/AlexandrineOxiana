@@ -17,6 +17,7 @@ import * as shred from "../fs/shred.js";
 import { markOffline } from "../library.js";
 import { LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
+import { destroyRaw } from "../retention.js";
 import { WITHHELD_NOTE } from "./bibliography.js";
 import { ExportCancelledError, ExportDestinationError, ExportFailedError, PROJECT_EXPORT_UNFINISHED_NOTE, exportProjectOpenFormats } from "./project-export.js";
 import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "./test-kit.js";
@@ -86,9 +87,14 @@ async function projectWithholding(): Promise<Project> {
   return p;
 }
 
-/** Rules that hide locations: an export leaves out a photo that has one, and a photo whose details cannot be read. */
+/**
+ * Rules that hide locations and allow only de-identified exports: an export leaves out an identifiable source, a photo
+ * that has a location, and a photo whose details cannot be read.
+ */
 const HIDES_LOCATIONS = `identifiability:
-  containsIdentifiable: false
+  containsIdentifiable: true
+  deidentifiedExportsOnly: true
+  pseudonymizeFileNames: false
 encryption:
   atRest: required
 sharing:
@@ -99,16 +105,27 @@ captureMethods: [manual_upload]
 `;
 const LOCATED_LEFT_OUT = "1 file with a location was left out: this project hides locations and no viewing copy without the location exists yet.";
 const UNREAD_LEFT_OUT = "1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations.";
+/** Five notes of the export's own, in their order: the most for a project that was never restored from a backup. */
+const FIVE_OWN = [
+  WITHHELD_NOTE(1),
+  "1 source is not in sources.bib and sources.csl.json because it involves a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite it by hand.",
+  LOCATED_LEFT_OUT,
+  UNREAD_LEFT_OUT,
+  "1 file was destroyed under the project's retention rule and is not included.",
+];
 
 /**
- * A project that hides locations and holds three photos: one with a location, one whose details cannot be read and a
- * plain one. Its exports leave the first two out, each with a note of its own, in that order. What the export reads of
- * a photo's details is answered from the word in the photo.
+ * A project whose exports have those five notes and leave three files out. It holds an identifiable source and four
+ * photos: one with a location, one whose details cannot be read, one destroyed, and a plain one that involves a
+ * participant whose name is not recorded. What the export reads of a photo's details is answered from the word in the
+ * photo.
  */
-async function projectLeavingTwoPhotosOut(): Promise<Project> {
+async function projectWithFiveNotes(): Promise<Project> {
   const p = await makeProject(kit, HIDES_LOCATIONS, true, NAME);
+  await addSource(kit, p, { title: "Withheld title", identifiable: true });
+  const person = await kit.repo.createParticipant(p.id, {});
   let n = 0;
-  for (const word of ["LOCATED", "UNREAD", "PLAIN"]) {
+  for (const word of ["LOCATED", "UNREAD", "DESTROYED", "PLAIN"]) {
     const png = await scratchFile(kit, `IMG_${++n}.png`, `png ${word} ${n}`);
     const draft: SourceDraft = {
       projectIds: [p.id],
@@ -120,12 +137,13 @@ async function projectLeavingTwoPhotosOut(): Promise<Project> {
       availability: { status: "available" },
       collectionIds: [],
       tagIds: [],
-      participantIds: [],
+      participantIds: word === "PLAIN" ? [person.id] : [],
     };
-    await kit.repo.createSource(p.id, draft, [{ path: png, role: "original", handling: "copy", mime: "image/png" }], {
+    const photo = await kit.repo.createSource(p.id, draft, [{ path: png, role: "original", handling: "copy", mime: "image/png" }], {
       provenance: { captureMethod: "manual_upload", capturedAt: kit.clock.now.toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false },
       ...(word === "PLAIN" ? {} : { hasLocation: true }),
     });
+    if (word === "DESTROYED") await destroyRaw(kit.repo, p.id, [photo.assets[0]!.id], "tester");
   }
   setExifReaderForTests(async (path) => {
     const body = await readFile(path, "utf8").catch(() => "");
@@ -419,11 +437,11 @@ describe("FR-966: a project export that does not finish", () => {
     expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
   });
 
-  // With one note of the export's own, "last" and "second" are the same place, and with no file left out a count that is
-  // always 0 is right. Here the export has two notes of its own and leaves two files out.
-  it("without its finished entry, an export that leaves two files out still counts them and says the one sentence after both of its own notes; notes.txt holds those two alone", async () => {
-    const p = await projectLeavingTwoPhotosOut();
-    const own = [LOCATED_LEFT_OUT, UNREAD_LEFT_OUT];
+  // A sentence put second is still last when the export has one note of its own, one put third when it has two, and so on;
+  // and a count that is always 0 is right when no file is left out. So here the export has five notes of its own and
+  // leaves three files out.
+  it("without its finished entry, an export that leaves three files out still counts them and says the one sentence after all five of its own notes; notes.txt holds those five alone", async () => {
+    const p = await projectWithFiveNotes();
     const spy = onRename(async (go) => {
       await go();
       seams.failAuditAppendFor = p.id;
@@ -431,20 +449,20 @@ describe("FR-966: a project export that does not finish", () => {
     const r = await run(p);
     seams.failAuditAppendFor = undefined;
     spy.mockRestore();
-    expect(r.notes).toEqual([...own, PROJECT_EXPORT_UNFINISHED_NOTE]);
-    expect(r).toMatchObject({ exported: 3, withheld: 0, omittedFiles: 2 });
+    expect(r.notes).toEqual([...FIVE_OWN, PROJECT_EXPORT_UNFINISHED_NOTE]);
+    expect(r).toMatchObject({ exported: 4, withheld: 1, omittedFiles: 3 });
     expect(await foldersIn(dest)).toEqual([basename(r.path)]);
     const unfinished = await filesOf(r.path);
     const photos = [...unfinished].filter(([name]) => name.endsWith(".png")).map(([, bytes]) => bytes.toString("utf8"));
-    expect(photos).toEqual(["png PLAIN 3"]);
-    expect(unfinished.get("notes.txt")?.toString("utf8")).toBe(`${own.join("\n")}\n`);
+    expect(photos).toEqual(["png PLAIN 4"]);
+    expect(unfinished.get("notes.txt")?.toString("utf8")).toBe(`${FIVE_OWN.join("\n")}\n`);
     for (const [, bytes] of unfinished) expect(bytes.toString("utf8")).not.toContain("audit log");
     expect(await actions(p)).toEqual([STARTED]);
 
     // A finished export of the same project: the same answer but for the sentence, and the same files, byte for byte.
     const again = await run(p);
     expect(again.path).not.toBe(r.path);
-    expect(again).toEqual({ ...r, path: again.path, notes: own });
+    expect(again).toEqual({ ...r, path: again.path, notes: FIVE_OWN });
     expect(await filesOf(again.path)).toEqual(unfinished);
     expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
   });

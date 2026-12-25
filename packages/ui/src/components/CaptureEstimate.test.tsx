@@ -186,4 +186,20 @@ describe("CaptureEstimate", () => {
     render(<CaptureEstimate estimate={channel()} quality="720p" onQuality={() => {}} transcribe={false} onTranscribe={() => {}} onStart={() => {}} onCancel={() => {}} busy />);
     expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  // FR-917: while the library is closed the screen offers no Start, and Cancel still closes the estimate.
+  it("startDisabled disables Start only: Cancel stays usable", async () => {
+    const user = userEvent.setup();
+    const onStart = vi.fn();
+    const onCancel = vi.fn();
+    render(<CaptureEstimate estimate={channel()} quality="720p" onQuality={() => {}} transcribe={false} onTranscribe={() => {}} onStart={onStart} onCancel={onCancel} busy={false} startDisabled />);
+    const start = screen.getByRole<HTMLButtonElement>("button", { name: "Start" });
+    const cancel = screen.getByRole<HTMLButtonElement>("button", { name: "Cancel" });
+    expect(start.disabled).toBe(true);
+    expect(cancel.disabled).toBe(false);
+    await user.click(start);
+    expect(onStart).not.toHaveBeenCalled();
+    await user.click(cancel);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
 });
