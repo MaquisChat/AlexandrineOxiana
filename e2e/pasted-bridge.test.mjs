@@ -841,6 +841,7 @@ test("a reading still without an answer when the driver's limit for it is over i
   assert.equal(await play(waits(900)), "capture-end n=1 end=crashed path=memory-overdue step=page");
   // Within its limit an open reading says nothing, and neither does one that was answered late or after the end.
   assert.equal(await play(waits(600)), "capture-end n=1 end=crashed path=unexpected step=page");
+  assert.equal(await play(waits(800)), "capture-end n=1 end=crashed path=unexpected step=page");
   assert.equal(await play(stage => {
     stage.passes(1100);
     stage.answers();
@@ -854,6 +855,14 @@ test("a reading still without an answer when the driver's limit for it is over i
     stage.startsReading();
     waits(600)(stage);
   }), "capture-end n=1 end=crashed path=unexpected step=page");
+  // Every reading of a capture is watched, not only its first.
+  assert.equal(await play(stage => {
+    stage.passes(700);
+    stage.answers();
+    stage.passes(300);
+    stage.startsReading();
+    waits(1500)(stage);
+  }), "capture-end n=1 end=crashed path=memory-overdue step=page");
   assert.equal(await play(stage => {
     waits(600)(stage);
     stage.passes(1000);
