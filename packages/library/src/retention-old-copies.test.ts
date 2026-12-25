@@ -928,7 +928,7 @@ describe("FR-1152: after a split, the place given is the moved project's own fol
     expect(await placesFor(s.repo, s.goes.id)).toEqual([at(off, s.goes.folder)]);
   });
 
-  it("a locked copy restored from a backup: the one project the move took", async () => {
+  it("a copy restored from a backup: its certificate names the project the move took; locked, that cannot be read, and no place is given", async () => {
     const goes = await makeProject(kit, GOV, true, "Goes");
     const stays = await makeProject(kit, GOV, false, "Stays");
     const a = (await rawSource(goes)).assets[0]!;
@@ -939,8 +939,33 @@ describe("FR-1152: after a split, the place given is the moved project's own fol
     kit.clock.now = DUE;
     await destroyRaw(repo, goes.id, [a.id], "tester");
     const copy = await restoreBackup(repo, (await backupProject(repo, goes.id)).path);
-    if (repo.isUnlocked(copy.projectId)) repo.lockProject(copy.projectId);
+    if (!repo.isUnlocked(copy.projectId)) await repo.unlockProject(copy.projectId, PASS);
     expect(await placesFor(repo, copy.projectId)).toEqual([at(old, goes.folder)]);
+    repo.lockProject(copy.projectId);
+    expect(await placesFor(repo, copy.projectId)).toEqual([undefined]);
+  });
+
+  it("a project made in the new library after the split is never given the moved project's folder, unlocked or locked", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    await rawSource(goes);
+    await split(kit.lib, kit.repo, join(kit.tmp, "N"), [stays]);
+    const repo = await openAt(join(kit.tmp, "N"));
+    const there: Kit = { ...kit, repo, lib: opened.at(-1)! };
+    const fresh = await makeProject(there, GOV, true, "Fresh");
+    const path = await scratchFile(kit, "fresh.mp3", "FRESH bytes");
+    const sf = await addSource(there, fresh, { type: "interview", title: "Interview", identifiable: true, files: [{ path, role: "original", handling: "copy" }] });
+    kit.clock.now = DUE;
+    // The old place cannot be looked at when its raw data is destroyed, so its certificate names the old copy.
+    oldCopyLookSeams.hang = async () => "cannot-tell";
+    try {
+      await destroyRaw(repo, fresh.id, [sf.assets[0]!.id], "tester");
+    } finally {
+      delete oldCopyLookSeams.hang;
+    }
+    expect(await placesFor(repo, fresh.id)).toEqual([undefined]);
+    repo.lockProject(fresh.id);
+    expect(await placesFor(repo, fresh.id)).toEqual([undefined]);
   });
 
   it("a copy restored from a backup, whose certificate carries the first project's id", async () => {
@@ -1010,6 +1035,24 @@ describe("FR-1152: after a split, the place given is the moved project's own fol
     }
   }, 20_000);
 
+  it("an old place that never answers does not keep another one from being read", async () => {
+    const s = await afterSplit();
+    const M = join(kit.tmp, "M");
+    await split(opened.at(-1)!, s.repo, M, [s.too]);
+    const repo = await openAt(M);
+    await destroyRaw(repo, s.goes.id, [s.a.id], "tester");
+    // Renamed there, so that only a reading of the place finds it.
+    await rename(at(s.N, s.goes.folder), join(s.N, "Projects", "Another name"));
+    let answer: () => void = () => {};
+    oldCopyLookSeams.hangRead = (root) => (root === s.old ? new Promise<void>((done) => (answer = done)) : Promise.resolve());
+    try {
+      for (const time of ["first", "second"]) expect((await placesFor(repo, s.goes.id)).sort(), time).toEqual([at(s.old, s.goes.folder), join(s.N, "Projects", "Another name")].sort());
+    } finally {
+      delete oldCopyLookSeams.hangRead;
+      answer();
+    }
+  }, 20_000);
+
   it("while a look at the old place that was given up on still runs, no reading is started there", async () => {
     const s = await afterSplit();
     let reads = 0;
@@ -1065,6 +1108,25 @@ describe("FR-1152: after a split, the place given is the moved project's own fol
     const s = await destroyedAfterSplit();
     await rm(join(at(s.old, s.goes.folder), "project.json"));
     expect(await placesFor(s.repo, s.goes.id)).toEqual([at(s.old, s.goes.folder)]);
+  });
+
+  it("a marked folder whose id cannot be read and that the move did not take is not given, even when the certificate names it", async () => {
+    const s = await destroyedAfterSplit();
+    await rename(at(s.old, s.goes.folder), join(s.old, "Projects", "Not taken"));
+    await rm(join(s.old, "Projects", "Not taken", "project.json"));
+    const cert = JSON.parse(await readFile(s.d.certificatePath, "utf8")) as { assets: object[] };
+    await writeFile(s.d.certificatePath, JSON.stringify({ ...cert, assets: [{ ...cert.assets[0], path: "Projects/Not taken/x" }] }));
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+  });
+
+  it("a whole move's folder is given only while its mark names this library", async () => {
+    const { p, asset, repo } = await movedLibrary();
+    kit.clock.now = DUE;
+    await destroyRaw(repo, p.id, [asset.id], "tester");
+    expect(await placesFor(repo, p.id)).toEqual([kit.lib.root]);
+    const mark = join(kit.lib.root, "MOVED.json");
+    await writeFile(mark, JSON.stringify({ ...(JSON.parse(await readFile(mark, "utf8")) as object), libraryId: "another-library" }));
+    expect(await placesFor(repo, p.id)).toEqual([undefined]);
   });
 
   it("deleted by hand while a backup in the old place still holds the data: the folder that is gone is not named again", async () => {
@@ -1132,7 +1194,37 @@ describe("FR-1152: after a split, the place given is the moved project's own fol
     const places = await placesFor(repo, goes.id);
     expect(places).toHaveLength(3);
     expect(places.filter((x) => x !== undefined).sort()).toEqual([at(old, goes.folder), P].sort());
-  });
+
+    // The same while no place answers: this computer's list shows that the folder came into use again. Each place is asked once.
+    const given = async () => (await placesFor(repo, goes.id)).filter((x) => x !== undefined).sort();
+    const answers: Array<() => void> = [];
+    oldCopyLookSeams.hangRead = () => new Promise<void>((done) => void answers.push(done));
+    try {
+      const t = Date.now();
+      expect(await given()).toEqual([at(old, goes.folder), P].sort());
+      expect(Date.now() - t).toBeLessThan(2 * OLD_PLACE_LOOK_MS - 300);
+      expect(answers).toHaveLength(2);
+    } finally {
+      delete oldCopyLookSeams.hangRead;
+      for (const done of answers) done();
+    }
+    // And while its drive is not connected, whichever later record shows it.
+    const off = join(kit.tmp, "Volumes", "Off", "Lib");
+    await editList((r) => void Object.assign(r, { oldRoot: r.oldRoot === old ? off : r.oldRoot, newRoot: r.newRoot === old ? off : r.newRoot }));
+    const [away, home, splitOff] = (JSON.parse(await readFile(listFile(), "utf8")) as { records: PendingOldCopy[] }).records as [PendingOldCopy, PendingOldCopy, PendingOldCopy];
+    const records = (...list: PendingOldCopy[]) => writeFile(listFile(), JSON.stringify({ formatVersion: 1, records: list }));
+    expect(await given()).toEqual([at(off, goes.folder), P].sort());
+    await records(away, home);
+    expect(await given()).toEqual([P]);
+    // The library that stayed, which has its own id, moved on from there.
+    await records(away, { ...splitOff, id: "later", libraryId: "the-library-that-stayed", split: false });
+    expect(await given()).toEqual([]);
+    // Only an earlier record names it, or none: the old folder, as before.
+    await records({ ...home, id: "earlier" }, away);
+    expect(await given()).toEqual([off]);
+    await records(away);
+    expect(await given()).toEqual([off]);
+  }, 20_000);
 
   it("two destructions that name different old copies: each copy's folder is told from the certificates that name it", async () => {
     const p = await makeProject(kit, GOV, false, "Goes");

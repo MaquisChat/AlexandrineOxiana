@@ -2331,16 +2331,15 @@ processing:
       message: "Old copies of this library, left by a move, still hold data that was destroyed here. Delete them on the Move library screen to complete the destruction.",
       oldCopies: [{ movedOn: "2026-12-02", place: join(oldRoot, ...folder), canDelete: true }],
     });
-    // Its folder there not known: no place, and what the app can delete is still answered.
+    // Its folder there not known: no place, and the app can still delete it: that is said.
+    const inApp = "Old copies of this library, left by a move, still hold data that was destroyed here. Delete them on the Move library screen to complete the destruction.";
     await writeFile(list, JSON.stringify({ formatVersion: 1, records: [{ ...record, split: true, movedFolders: [] }] }));
-    expect(await entry()).toMatchObject({
-      message:
-        "An old copy of this library, left by the move of 2026-12-02, may still hold data that was destroyed here. This computer has no record of where it is: open the library on the computer that moved it.",
-    });
+    expect((await entry()).message).toBe(inApp);
     expect((await entry()).oldCopies).toEqual([{ movedOn: "2026-12-02", canDelete: true }]);
     // A whole move's folder without the mark of a move may be a library in use: not named, and the same answer.
     await rm(join(oldRoot, "MOVED.json"));
     await writeFile(list, JSON.stringify({ formatVersion: 1, records: [record] }));
+    expect((await entry()).message).toBe(inApp);
     expect((await entry()).oldCopies).toEqual([{ movedOn: "2026-12-02", canDelete: true }]);
     await writeFile(list, JSON.stringify({ formatVersion: 1, records: [{ ...record, split: true, movedFolders: [folder.join("/")] }] }));
     svc.state.forgetMove();

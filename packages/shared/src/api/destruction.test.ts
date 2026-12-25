@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { CERTIFICATE_READING_TEXT, backupsLineText, backupsReading, backupsStatusText, certificateReadingText, certificateStanding, destroyedParts } from "./destruction.js";
+import {
+  CERTIFICATE_READING_TEXT,
+  OLD_COPIES_DELETE_BY_HAND_TEXT,
+  OLD_COPIES_DELETE_IN_APP_TEXT,
+  OLD_COPIES_UNCHECKED_TEXT,
+  backupsLineText,
+  backupsReading,
+  backupsStatusText,
+  certificateReadingText,
+  certificateStanding,
+  destroyedParts,
+  oldCopiesNoRecordText,
+  oldCopiesPendingText,
+} from "./destruction.js";
 
 /** FR-770 (R704 3, 6): a certificate's backups line and its amendments, read in the sentences of `backupsStatusText`. */
 const KNOWN = ["none", "pending", "unknown-pending", "deleted", "no-longer-present"] as const;
@@ -11,6 +24,21 @@ const deepFreeze = <T>(v: T): T => {
   }
   return v;
 };
+
+describe("oldCopiesPendingText: an old copy with no place to name (FR-1152)", () => {
+  const inApp = { movedOn: "2026-11-20", canDelete: true };
+  const unknown = { movedOn: "2026-11-10", canDelete: false };
+
+  it("the app can still delete it: said as with a place, never that this computer has no record of it", () => {
+    expect(oldCopiesPendingText({ oldCopies: [inApp] })).toBe(OLD_COPIES_DELETE_IN_APP_TEXT);
+    expect(oldCopiesPendingText({ oldCopies: [inApp], unchecked: true })).toBe(`${OLD_COPIES_UNCHECKED_TEXT} ${OLD_COPIES_DELETE_IN_APP_TEXT}`);
+  });
+
+  it("beside one the app cannot delete: only that one has no record, and by hand is said only for a folder that is named", () => {
+    expect(oldCopiesPendingText({ oldCopies: [inApp, unknown] })).toBe(`${oldCopiesNoRecordText(["2026-11-10"])} ${OLD_COPIES_DELETE_IN_APP_TEXT}`);
+    expect(oldCopiesPendingText({ oldCopies: [inApp, { ...unknown, place: "/Old" }] })).toBe(OLD_COPIES_DELETE_BY_HAND_TEXT);
+  });
+});
 
 describe("backupsReading (FR-770)", () => {
   for (const status of KNOWN) {

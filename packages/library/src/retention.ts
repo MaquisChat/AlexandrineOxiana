@@ -1467,7 +1467,7 @@ export const OLD_PLACE_LOOK_MS = 2000;
  * mounts) in place of the probed one; `hangRead` is waited for before an old place is read for the folder
  * to name (FR-1152).
  */
-export const oldCopyLookSeams: { hang?: (root: string) => Promise<OldPlaceLook>; locationEnv?: LocationEnv; hangRead?: () => Promise<void> } = {};
+export const oldCopyLookSeams: { hang?: (root: string) => Promise<OldPlaceLook>; locationEnv?: LocationEnv; hangRead?: (root: string) => Promise<void> } = {};
 
 /** The places (resolved) whose look is still running in this process, given up on or not (R429 e). */
 const placesBeingLookedAt = new Set<string>();
@@ -1902,7 +1902,7 @@ const takenFolders = (r: PendingOldCopy): string[] => (Array.isArray(r.movedFold
  * other folder that holds it now (renamed since). `away`: the old place is not there (its disk is not connected).
  */
 async function readOldPlace(r: PendingOldCopy): Promise<MovedFolder[] | "away"> {
-  if (process.env.NODE_ENV === "test") await oldCopyLookSeams.hangRead?.();
+  if (process.env.NODE_ENV === "test") await oldCopyLookSeams.hangRead?.(resolve(r.oldRoot));
   const root = resolve(r.oldRoot);
   if ((await oldRootThere(root)) !== "yes") return "away";
   if (!r.split) return (await readJson(join(root, MOVED_MARKER)))?.libraryId === r.libraryId ? [{ folder: "" }] : [];
@@ -1961,19 +1961,26 @@ interface DestroyedIn {
   folders: ReadonlySet<string>;
 }
 
+/** Whether this computer's list (`all`) shows that the old folder of `r` came into use again: a later move or split names it as its old or new place. */
+function usedAgain(all: readonly PendingOldCopy[], r: PendingOldCopy): boolean {
+  const root = resolve(r.oldRoot);
+  return all.slice(all.findIndex((x) => x.id === r.id) + 1).some((x) => [x.oldRoot, x.newRoot].some((p) => typeof p === "string" && resolve(p) === root));
+}
+
 /**
  * FR-1152: the folder to name for an old copy, never one that is in use: only a folder that carries the mark of a move.
  * For a whole move the library's folder; for a split the project's own folder there, never the whole of it, which is
  * the library that stayed. It is found by the project's id; when that cannot be read, by the folder name in the
  * destroyed files' own paths. While the old place cannot be looked at, what the move's record says stands, except for
  * the library that is open and for an unfinished move whose old place gives no answer (it may be the open library,
- * reached by another path). Undefined when there is none.
+ * reached by another path), and for a whole move whose old folder came into use again by this computer's list (`all`).
+ * Undefined when there is none.
  */
-async function placeToName(repo: Repo, r: PendingOldCopy, destroyed: readonly DestroyedIn[]): Promise<string | undefined> {
+async function placeToName(repo: Repo, all: readonly PendingOldCopy[], r: PendingOldCopy, destroyed: readonly DestroyedIn[]): Promise<string | undefined> {
   const seen = await oldPlaceFolders(r);
   let folders: MovedFolder[];
   if (Array.isArray(seen)) folders = seen;
-  else if (resolve(r.oldRoot) === resolve(repoLibrary(repo).root) || (seen === undefined && !r.complete)) return undefined;
+  else if (resolve(r.oldRoot) === resolve(repoLibrary(repo).root) || (seen === undefined && !r.complete) || (!r.split && usedAgain(all, r))) return undefined;
   else folders = r.split ? takenFolders(r).map((folder) => ({ folder })) : [{ folder: "" }];
   if (!r.split) return folders.length ? resolve(r.oldRoot) : undefined;
   const byId = folders.find((x) => x.id !== undefined && destroyed.some((d) => d.projectId === x.id));
@@ -2007,10 +2014,11 @@ export async function oldCopiesBehindWarning(
   const cfg = { appConfigDir: lib.appConfigDir, clock: repoClock(repo) };
   // A destruction that could not check the list does not hide the places a readable list knows (R429 f).
   let records: PendingOldCopy[] = [];
+  let all: PendingOldCopy[] = [];
   try {
     const list = await oldCopiesOfLibrary(cfg, lib.id);
     if (list.damaged) unchecked = true;
-    else records = list.records;
+    else ({ records, all } = list);
   } catch {
     unchecked = true;
   }
@@ -2030,14 +2038,14 @@ export async function oldCopiesBehindWarning(
             projectId: typeof certificate.projectId === "string" ? certificate.projectId : projectId,
             folders: new Set(destroyedPaths(certificate).map((p) => p.split("/").slice(0, 2).join("/"))),
           });
-        } else {
-          // It cannot be read (the project is locked): the project and its folder are known; for a restored copy, the one project the move took.
-          destroyed.push({ projectId: ids.length === 1 && !ids.includes(projectId) ? ids[0]! : projectId, folders: new Set([repo.getProject(projectId).folder]) });
+        } else if (ids.includes(projectId)) {
+          // It cannot be read (the project is locked): the project and its folder are known. One the move did not take may be a restored copy or any other project: nothing is known of it.
+          destroyed.push({ projectId, folders: new Set([repo.getProject(projectId).folder]) });
         }
       }
     }
     const at = resolve(r.oldRoot);
-    byRoot.set(at, [...(byRoot.get(at) ?? []), async () => void places.set(r.id, await placeToName(repo, r, destroyed))]);
+    byRoot.set(at, [...(byRoot.get(at) ?? []), async () => void places.set(r.id, await placeToName(repo, all, r, destroyed))]);
   }
   // Side by side, so that places that give no answer hold this up once; one after another for the same place.
   await Promise.all(
