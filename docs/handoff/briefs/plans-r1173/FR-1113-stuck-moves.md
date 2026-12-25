@@ -1,6 +1,6 @@
 # FR-1113: a move that was cut short can be finished again, whatever the library still had to tidy
 
-> Written 25 December 2026 UTC by a planner; FR-1113 (R1173). A second reader was still checking it when this copy was made: do not build from it before the checked text has replaced it. "(session folder)" was a folder on that session's machine and is gone.
+> Written 25 December 2026 UTC by a planner and corrected by a second reader; FR-1113 (R1173). The corrections and the rulings at the end count more than the text above them. "(session folder)" was a folder on that session's machine and is gone.
 
 Base: `cf830f41` (worktree `the worktree p-stuck`, detached). Line numbers are those of `cf830f41`.
 Marks: [ran] I ran it and saw it. [read] I read it in the code. [think] I infer it.
@@ -215,3 +215,49 @@ More for the reviewers, not run: `leaveAsCopied` accepted by the public `openRep
 - The whole test suite and the end-to-end tests were not run. `move.test.ts` as a whole ran with T1 to T5 in their first form; after that only the group FR-1113 ran.
 - I did not look for other programs that change files at the new place (sync folders, virus scanners). They can cause the same refusal.
 - Released builds: I compared with `origin/main` as it is in this clone, not with what people have installed.
+
+## Corrections from the check
+
+By the second reader, 25 December 2026 UTC. Where a correction and the text above differ, the correction counts. Files are in `check/` beside this paper: `run1.log` (today's code; the repair on `cf830f41`; the repair on the line `9f5520e0`), `run2.log` (the repair with C1 and C2, on the line), `zz-check.test.ts` and `zz-check-svc.test.ts` (my own scratch tests), `source-with-corrections.patch` (the three source files with C1 and C2, for `9f5520e0`; its tests are those of `repair.patch`).
+
+**Result.** I could not refute the cause or the repair. It holds, with one change of the plan (C1) and one small addition (C2).
+
+**What I ran to break it** [ran, `run1.log`, `run2.log`]
+- Five states (a control, rows 1, 2, 4 and 10). For each, the move cut after each of its four steps (old copy marked, registered, source closed, audit entry). Then the finishing cut five times in a row, at five places. Then one clean finishing. Today only the control ends well. With the repair all 20 runs end with writing allowed, one move entry in each project, and logs that verify.
+- Two projects at once with the move's own line cut off, one of them with zero bytes instead of text; the library's own log cut off too; with and without this computer's record of the log heads; everything locked at the first ordinary opening.
+- One waiting note in the project and one in this computer's outbox, then a cut in the middle of the first ordinary opening: one entry.
+- An append that fails once and works the next time. Another computer that holds the new place. Two finishings at the same moment. A split in three states. A new recovery code waiting in a locked project whose log is cut off. The old copy deleted before the first ordinary opening, in five states.
+- Through the service: rows 1, 2 and 10, by open and by Reconnect, each finishing cut once. A change is accepted afterwards, and nothing is said at the next opening.
+
+**C1. This changes the plan: a cut-off line in the audit log must NOT block the project in the move's opening. Build what planted fault p12 does.** Section 4, point 6 of `repo.ts` becomes `const blocked = pending || (tidy && lines.some((l) => !l.trimmed));`, and `holds` goes.
+- Why: with the repair as written, a move that is not cut (row 10) ends with the warning "Project … refuses changes until an interrupted change is resolved or its audit log is repaired. The library's integrity warnings say which, and what to do." (`repo/errors.ts:97-99`). That is untrue at that moment: the service has opened the new place already, the line is gone, and the project took a new file right away (answer 200) [ran, `run1.log`, "whole-audit"].
+- With C1 the append refuses by itself, before it writes anything (`repo/io.ts:169`). The warning then holds the existing sentence of `repo/errors.ts:151-153`: "Refusing to append to Projects/Study/audit/0001.jsonl: its last line is incomplete (interrupted write) and the file was left unchanged. Incomplete lines are trimmed when the library is opened read-write, …" [ran, `run2.log`]. It is true. No word is new.
+- p12 is then no fault but the code. The assertion that sections 5 and 8 ask for in T4 must want the "Refusing to append" sentence, and it must fail when the blocking comes back. Section 5 names the wrong sentence for it.
+- After a move that was cut, neither text reaches a person: the service drops the warnings of a finishing (`apps/library-service/src/state.ts:673-680`) [read].
+
+**C2. Small addition to the plan: two notes of one move step must also COUNT as one.** With the repair as written, the opening says "3 action(s) … were recorded now" where one entry was written [ran, `run1.log`, "both-logs"]. The banner does not show the number. The service's answer (`detail`) and the typed commands do (`apps/cli/src/commands/common.ts:33, 64`) [read]. `settleOne` tells its caller that the note was a second one of the same step; the caller removes the note and does not count it. With it the text says 1 [ran, `run2.log`]. One thing is still missing in `source-with-corrections.patch`: the step must be remembered (`recorded.add(ofMove)`) also when the log holds the entry already. Otherwise, after a cut in the middle of the first ordinary opening, the next one counts each left-over note again [ran: it said 3, "folder+outbox"; the added line itself is not run]. T6 should assert the number.
+
+**C3. The patch was tried on the current line.** The line is now `9f5520e0`. `repair.patch` goes on completely; two places need `patch` to be lenient ("fuzz"), and it leaves a file `repo.ts.orig` that must be deleted. On the line with the repair: 735 tests in 22 files passed, my own among them, and the types of `@ao/library` are right [ran]. Files: `move`, `reconnect`, `seams-inert`, `attention`, `latest-opening`, `repo`, `kept-warnings`, `library-audit`, `recovery-code`, `audit-reasons`, `fieldwork`, all `export/backup*`, service `move-finish`. With C1 and C2: 507 tests in 9 files passed, T1 to T7 among them, and the types are right [ran]. The backup, `kept-warnings`, `recovery-code`, `audit-reasons`, `fieldwork` and `latest-opening` files were not run again with C1 and C2.
+
+**C4. Sections 1, 5 and 10 say that row 15 alone, T3 in full, T6 and T7 were not run on today's code. They were, just after the paper was written** (`red.log`): row 15 is refused every time with count 3; all seven tests fail on today's code, T7 with count 2 [read in the log]. The "[think]" of row 15 and of T7 can go.
+
+**C5. The sentences of section 7, risk 1, can also be lost.** If the old copy is deleted while the new place is closed, the opening that the deletion makes for itself does the tidying, and nobody reads its warnings. In my five runs the first opening by a person then said nothing [ran, `run1.log`, "delete-first"]. The audit log still shows it. After a Reconnect the "cut off" sentence is lost too [ran, "own-line reconnect"]. Both belong to FR-1114 and do not stop this repair. The note under risk 1 should say "may show", not "show".
+
+**C6. After a Reconnect the sentence "recorded late" can appear in rows 1 and 2 as well.** A Reconnect that could not finish leaves its own entry waiting on this computer (`packages/library/src/reconnect.ts:884-901` [read]); the next one records it and says so [ran, "prune-not-recorded reconnect"]. It is true, and not made by this repair. A test for Reconnect (section 5) must not demand `move-finished-at-opening` alone if an earlier Reconnect was cut.
+
+**C7. "A move from the typed commands" (section 4) does not exist.** No command of `apps/cli/src` moves a library [read]. The typed commands matter otherwise: any of them can make the first ordinary opening, and it prints the same warnings as "Warning: …" [read].
+
+**C8. Rulings the paper leaves out.** All agree with the repair, because each speaks of a writable opening and the first ordinary opening is one: R125 and R138 (backups settled at an opening), R148 (a staged recovery code), R736 (left-over files at the root), R799 (the record of moved-away backups), R362 (b) (sealed reasons; changed by R1170 (6) for `wip/fr1066-late-quick`). R596 (e) and R599 M-1 are given rightly. R1170 A3 is given rightly, but the owner's answer speaks only of "a change waited for the audit log". It does not cover the "cut off" sentence or the "damaged record" sentence. So question 2 stands. I found no ruling against the repair.
+
+**C9. A worse neighbour beside N1.** A finished backup that is not yet listed (row 5) is DESTROYED by a split. The split's own audit step opens the old library in the ordinary way (`move.ts:1516-1518`). The project is gone there, so the backup counts as unfinished and its file is removed (`export/backup.ts:1159-1160, 1195, 1111-1121`). Before: 3 archives and 3 "backup made" entries. After: 2 at the old place and 2 at the new one, and nothing is said [ran, `run2.log`, "split-finished-backup"]. The project's own data is safe. It is rare: the backup must have failed between its entry and its listing, with no opening since. The comment at `move.ts:649-650` says such work "stays with the old place's state" on purpose, but the old place then forgets it. List it with N1 as one fault; its repair is not part of this one.
+
+**C10. Open branches, newer state.** `wip/fr1111-split-records` is committed (`82ae0563`) and does touch `repo.ts`, `library-audit.ts` and `move.ts`. `repair.patch` goes on that commit completely, with the same leniency [ran, in a scratch copy]; no test was run on the two together. `b-lateq` (still not committed) now also changes `export/backup.ts`, `repo/fieldwork.ts` and `index/rebuild.ts` [ran: its status]; I did not compare those with this repair. The conflict in `library-audit.ts` stands as told: its call of `trimBrokenLastReason` must also ask `tidy`.
+
+**Not checked by me.** No screen, no browser, no Mac, no Windows. A slow or dead drive only through the built-in switches that make a step fail, not with a real one. A lock lost in the middle of a finishing: only a lock held by another from the start. The way out by hand (section 1) was read, not run again. I ran no planted faults again except p12. The dates of section 3: I confirmed that `25ae9425` and `c5d4980a` are in `origin/main` and `0204501d` is not; nothing about what people have installed. The whole suite and the end-to-end tests were not run.
+
+## Rulings of the coordinator (25 December 2026, 21:25 UTC; they count more than everything above)
+
+1. C1 and C2 are part of the build, with the further line C2 names; T6 asserts the number, T4 the sentence "Refusing to append …".
+2. The existing sentences about a removed cut-off last entry, a damaged record set aside and an entry recorded late may show after a move where they are true: nothing is repaired silently (R154 (b), R1168 (5)). No sentence is new or changed.
+3. Libraries that are already stuck are not freed here. R583 and R590 stay as strict as they are.
+4. N1 with C9 is FR-1142, N2 is FR-1143 in the list. Not built here.

@@ -2308,9 +2308,9 @@ Found 25 December 2026 UTC. By the planner of FR-1132; run. A backup is restored
 
 Found 25 December 2026 UTC. By the same planner; run. The certificate says that it covers the copies this app manages, but a raw file in the library's Exports folder is neither removed nor mentioned. **Private data.** A repair may need words. Not repaired.
 
-### FR-1142 — A split drops a waiting entry about removed backups
+### FR-1142 — A split can remove a finished backup, and drops a waiting entry about removed backups
 
-Found 25 December 2026 UTC. By the planner of FR-1113. When the entry for removed backups could not be written and still waits, a split loses it in both libraries (`packages/library/src/move.ts:681`). Not repaired.
+Found 25 December 2026 UTC. By the planner of FR-1113. When the entry for removed backups could not be written and still waits, a split loses it in both libraries (`packages/library/src/move.ts:681`). Worse, found by the second reader and run: a finished backup whose listing was cut short is deleted by the split's own opening of the old library, because the project is gone there and the backup counts as unfinished (`packages/library/src/export/backup.ts`). Of three backups two were left, and nothing was said. The project's own data is safe. It needs a backup that failed between its entry and its listing, with no opening since. **It touches data.** Next in line after FR-1138. Not repaired.
 
 ### FR-1143 — A Finder file in the new place can stop the finishing of a cut move
 
