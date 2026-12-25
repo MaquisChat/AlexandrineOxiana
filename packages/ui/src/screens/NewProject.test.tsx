@@ -3,11 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parse } from "yaml";
 import { effectivePolicy } from "@ao/core/governance/merge";
 import { parseGovernance } from "@ao/core/governance/schema";
 import { libraryHandlers, server, testApi, url, useMockService } from "../test/service";
 import { readConfig } from "./governanceModel";
 import { Library } from "./Library";
+import { newProjectRules, type ProjectChoice } from "./NewProject";
 
 useMockService();
 
@@ -502,5 +504,121 @@ describe("New project dialog: the refusal's variants, the clipboard, the keyboar
     expect(within(step).getByText(RECOVERY)).toBeTruthy();
     expect(posted).toHaveLength(1);
     expect(selected).not.toHaveBeenCalledWith("p4");
+  });
+});
+
+describe("New project dialog: the default legal basis for files a person adds themselves (FR-845)", () => {
+  const LABEL = "Default legal basis for files you add yourself";
+  const HINT = "For example: Public task, GDPR Art. 6(1)(e).";
+  const READABLE = "In an encrypted project this text can be read without the passphrase. Do not put a person's name in it.";
+  const field = () => screen.queryByRole<HTMLInputElement>("textbox", { name: LABEL });
+  const name = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Project name" });
+  const identifiable = () => screen.getByRole<HTMLInputElement>("checkbox", { name: /holds identifiable information/ });
+  const encrypt = () => screen.getByRole<HTMLInputElement>("checkbox", { name: "Encrypt this project" });
+  const passphrases = () => ["Passphrase", "Passphrase again"].map((label) => screen.getByLabelText<HTMLInputElement>(label));
+  const create = () => screen.getByRole<HTMLButtonElement>("button", { name: "Create project" });
+
+  async function open() {
+    const user = userEvent.setup();
+    render(<Routed onSelected={() => {}} />);
+    await openDialog(user);
+    return user;
+  }
+
+  it("stands between the first box and “Encrypt this project” while the first is ticked, empty, with its hint and what can be read without the passphrase", async () => {
+    serveCreate(() => HttpResponse.json({ project: NEW_OPEN }));
+    const user = await open();
+    const input = field()!;
+    expect([input.value, input.maxLength, input.dir]).toEqual(["", 2000, "auto"]);
+    expect(screen.getByRole("textbox", { name: LABEL, description: `${HINT} ${READABLE}` })).toBe(input);
+    const follows = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect([follows(identifiable(), input), follows(input, encrypt())]).toEqual([true, true]);
+    await user.click(identifiable());
+    expect([field(), screen.queryByText(HINT), screen.queryByText(READABLE)]).toEqual([null, null, null]);
+    // A profile that requires encryption brings no field back: the first box alone decides.
+    await user.click(screen.getByRole("checkbox", { name: "HIPAA" }));
+    expect([encrypt().checked, field()]).toEqual([true, null]);
+  });
+
+  it("its text goes into the rules the project is made with, as typed; a space typed first does not break the dialog", async () => {
+    const posted = serveCreate(() => HttpResponse.json({ project: NEW_ENC, recoveryCode: RECOVERY }));
+    const user = await open();
+    const text = 'Public task: Art. 6(1)(e), "own" files # agreed';
+    await user.type(name(), "Clinic follow-up");
+    await user.type(field()!, " ");
+    expect(field()!.value).toBe(" ");
+    await user.type(field()!, text);
+    for (const input of passphrases()) await user.type(input, "correct horse battery");
+    await user.click(create());
+    await screen.findByRole("heading", { name: "Save the recovery code" });
+    expect(posted.map((p) => parse(p.governanceYaml))).toEqual([{ consent: { defaultLegalBasis: { "manual-upload": text } } }]);
+  });
+
+  it("with the first box unticked its text is not sent; ticked again it is still there, and it stays after a refused create, when only the passphrases go", async () => {
+    const posted = serveCreate(() => HttpResponse.json({ error: { code: "READ_ONLY", message: "This library is open read-only, so nothing can be changed." } }, { status: 409 }));
+    const user = await open();
+    await user.type(name(), "Tide-line interviews");
+    await user.type(field()!, "Public task");
+    await user.click(identifiable());
+    await user.click(encrypt());
+    await user.click(create());
+    expect((await screen.findByRole("alert")).textContent).toMatch(/read-only/);
+    expect(posted.map((p) => p.governanceYaml)).toEqual(["identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\n"]);
+    await user.click(identifiable());
+    expect(field()!.value).toBe("Public task");
+    // Without a passphrase nothing is sent, and the text stays.
+    await user.click(create());
+    await waitFor(() => expect(document.activeElement).toBe(passphrases()[0]));
+    expect([posted.length, field()!.value]).toEqual([1, "Public task"]);
+    for (const input of passphrases()) await user.type(input, "correct horse battery");
+    await user.click(create());
+    await waitFor(() => expect(posted).toHaveLength(2));
+    expect(parse(posted[1]!.governanceYaml)).toEqual({ consent: { defaultLegalBasis: { "manual-upload": "Public task" } } });
+    await waitFor(() => expect(create().disabled).toBe(false));
+    expect([field()!.value, ...passphrases().map((input) => input.value)]).toEqual(["Public task", "", ""]);
+  });
+
+  it("the Tab key reaches it after the first box and goes on inside the dialog, back too", async () => {
+    serveCreate(() => HttpResponse.json({ project: NEW_OPEN }));
+    const user = await open();
+    identifiable().focus();
+    for (const next of [field(), ...passphrases(), create(), screen.getByRole("button", { name: "Cancel" }), name()]) {
+      await user.tab();
+      expect(document.activeElement).toBe(next);
+    }
+    passphrases()[0]!.focus();
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(field());
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(identifiable());
+  });
+
+  /** Choices of the dialog, with the rules written for them before it had this field. */
+  const RULES: Array<[ProjectChoice, string]> = [
+    [{ profiles: [], identifiable: true, encrypt: true }, ""],
+    [{ profiles: ["gdpr"], identifiable: true, encrypt: true }, "profiles:\n  - gdpr\n"],
+    [
+      { profiles: ["irb", "gdpr", "hipaa", "dmp"], identifiable: true, encrypt: true },
+      "profiles:\n  - irb\n  - gdpr\n  - hipaa\n  - dmp\nprotocol:\n  requireBeforeCapture: true\nsharing:\n  locationMetadata: strip\n",
+    ],
+    [{ profiles: [], identifiable: false, encrypt: false }, "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\n"],
+  ];
+
+  it.each([undefined, "", "   ", "\u200b", "\u2800 \u00ad", "\ud800"])("left empty, or with nothing in it a reader would see (%j), the rules are letter for letter those without it", (filesBasis) => {
+    for (const [choice, rules] of RULES) expect(newProjectRules({ ...choice, filesBasis })).toBe(rules);
+  });
+
+  it.each([
+    'Public task: Art. 6(1)(e), "own" files # agreed',
+    "%# - {manual_upload: [Old",
+    "\u0645\u0647\u0645\u0629 \u0639\u0627\u0645\u0629: \u0627\u0644\u0645\u0627\u062f\u0629 6",
+    `${"Public task: Art. 6 # ".repeat(90)}and nothing else.`,
+  ])("a text %# that looks like something else to YAML is in the rules as typed, beside what the profiles ask for, and only with identifiable information", (text) => {
+    for (const [choice, rules] of RULES) {
+      const written = newProjectRules({ ...choice, filesBasis: ` ${text} ` });
+      if (!choice.identifiable) expect(written).toBe(rules);
+      else expect(parse(written)).toEqual({ ...parse(rules), consent: { defaultLegalBasis: { "manual-upload": text } } });
+      expect(parseGovernance(written).consent.defaultLegalBasis).toEqual(choice.identifiable ? { "manual-upload": text } : {});
+    }
   });
 });

@@ -68,7 +68,9 @@ export const PAGE_LEGAL_CATEGORY = "web-page";
 const FILES_LEGAL_CATEGORY = "manual-upload";
 const OLD_FILES_LEGAL_CATEGORY = "manual_upload";
 export const FILES_BASIS_PATH = `consent.defaultLegalBasis.${FILES_LEGAL_CATEGORY}`;
-export const FILES_BASIS_HINT = "For example: Public task, GDPR Art. 6(1)(e). Setting or changing it loosens the rules, so it asks for a reason.";
+/** The hint of the field in the "New project" box, and the first part of the one on the Governance screen. */
+export const FILES_BASIS_EXAMPLE = "For example: Public task, GDPR Art. 6(1)(e).";
+export const FILES_BASIS_HINT = `${FILES_BASIS_EXAMPLE} Setting or changing it loosens the rules, so it asks for a reason.`;
 export const PASTED_PAGE_NEED = "Pasted addresses need a legal basis for web pages, because this project holds identifiable data. Set one above; the social-media basis is not used for them.";
 
 export function pageBasisBorrowed(cfg: Config): boolean {
