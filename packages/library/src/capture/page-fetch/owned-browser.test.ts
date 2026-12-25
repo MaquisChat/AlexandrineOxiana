@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { ConnectOverCDPOptions, ConnectOverCDPTransport } from "playwright-core";
+import type { Browser, ConnectOverCDPOptions, ConnectOverCDPTransport } from "playwright-core";
 import { describe, expect, it, vi, onTestFinished } from "vitest";
 import * as browser from "./browser.js";
 import { PAGE_BROWSER_VERSION, type BrowserFound } from "./locate.js";
@@ -95,16 +95,46 @@ it("a file that may not be run is reported as not-executable", async ({ onTestFi
   f.gone();
 });
 
+// Node 22 hands only EACCES, EAGAIN, EMFILE, ENFILE and ENOENT to the child's "error" event. It throws
+// every other spawn error from spawn() itself, and the reason is then "crashed". Here it is ENOTDIR.
+it("reports a spawn error that Node throws as crashed", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  const executable = join(process.execPath, "missing");
+  await expect(f.launch({ executable, folder: f.workRoot, version: "unknown", source: "override" }))
+    .rejects.toThrow(/^crashed$/);
+  f.gone();
+});
+
 it("reports a shell killed during startup", async ({ onTestFinished }) => {
   const f = await fixture(onTestFinished);
   await expect(f.shell("kill -KILL $$")).rejects.toThrow(/^killed$/);
   f.gone();
 });
 
+it("stays crashed when the abort comes as the shell is killed", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  const spawned = (message: unknown) => {
+    const shell = (message as { process: ChildProcess }).process;
+    // owned-browser.ts listens first, so it has taken the exit signal when this aborts.
+    shell.once("spawn", () => { shell.once("exit", () => { f.controller.abort(); }); });
+  };
+  subscribe("child_process", spawned);
+  onTestFinished(() => { unsubscribe("child_process", spawned); });
+  await expect(f.shell("kill -KILL $$")).rejects.toThrow(/^crashed$/);
+  f.gone();
+});
+
 // FR-980. One turn of the event loop can end the pipe, let Playwright write to it and only then
 // emit the pipe's close events, with the exit signal a turn later still. Hold both back to force it.
-async function closedByPlaywrightFirst(
-  f: Awaited<ReturnType<typeof fixture>>, script: string, cleanup: (fn: () => void) => void, release = true,
+// In the other order the close events come first: hold back the exit signal and Playwright instead.
+// atClose runs inside Playwright's close, so in the first order only.
+const orders = ["Playwright closes the lost pipe", "the pipe's close event comes"] as const;
+async function forced(
+  first: typeof orders[number], f: Awaited<ReturnType<typeof fixture>>, script: string,
+  cleanup: (fn: () => void) => void,
+  { release = true, atClose, beforeRelease }: {
+    release?: boolean; atClose?: () => void; beforeRelease?: () => void;
+  } = {},
 ) {
   const { chromium } = await import("playwright-core");
   let holding = true;
@@ -118,34 +148,44 @@ async function closedByPlaywrightFirst(
     }) as typeof emitter.emit;
   }
   let input: { destroyed: boolean } | null | undefined;
+  let reached!: () => void;
+  const inOrder = new Promise<void>(resolve => { reached = resolve; });
   const spawned = (message: unknown) => {
     const shell = (message as { process: ChildProcess }).process;
     shell.once("spawn", () => {
       holdBack(shell, "exit");
-      for (const stream of shell.stdio.slice(3)) if (stream) holdBack(stream, "close");
+      for (const stream of shell.stdio.slice(3)) {
+        if (!stream) continue;
+        if (first === orders[0]) holdBack(stream, "close");
+        // owned-browser.ts listens to the pipe first, so it has heard of the close when this runs.
+        else stream.once("close", reached);
+      }
       input = shell.stdio[3];
     });
   };
   subscribe("child_process", spawned);
   cleanup(() => { unsubscribe("child_process", spawned); });
-  let closed!: () => void;
-  const closedByPlaywright = new Promise<void>(resolve => { closed = resolve; });
   const spy = vi.spyOn(chromium, "connectOverCDP").mockImplementationOnce((async (
     transport: ConnectOverCDPTransport, options: ConnectOverCDPOptions,
   ) => {
-    // Node has ended the pipe, and owned-browser.ts has not heard of it.
-    await vi.waitFor(() => { expect(input?.destroyed).toBe(true); }, { timeout: 3000, interval: 1 });
-    const close = transport.close.bind(transport);
-    transport.close = () => { close(); closed(); };
+    if (first === orders[0]) {
+      // Node has ended the pipe, and owned-browser.ts has not heard of it.
+      await vi.waitFor(() => { expect(input?.destroyed).toBe(true); }, { timeout: 3000, interval: 1 });
+      const close = transport.close.bind(transport);
+      transport.close = () => { close(); atClose?.(); reached(); };
+    } else {
+      await inOrder; // Playwright does not write before the pipe's close event.
+    }
     return chromium.connectOverCDP(transport, options);
   }) as typeof chromium.connectOverCDP);
   cleanup(() => { spy.mockRestore(); });
 
   const pending = f.shell(script);
   void pending.catch(() => {});
-  await closedByPlaywright;
-  // The held events arrive a turn after Playwright's close, or never.
+  await inOrder;
+  // The held events arrive a turn later, or never.
   await new Promise(setImmediate);
+  beforeRelease?.();
   if (release) {
     holding = false;
     for (const deliver of held.splice(0)) deliver();
@@ -153,9 +193,9 @@ async function closedByPlaywrightFirst(
   return pending;
 }
 
-it("reports a killed shell as killed when Playwright closes the lost pipe first", async ({ onTestFinished }) => {
+it.each(orders)("reports a killed shell as killed when %s first", async first => {
   const f = await fixture(onTestFinished);
-  await expect(closedByPlaywrightFirst(f, "kill -KILL $$", onTestFinished)).rejects.toThrow(/^killed$/);
+  await expect(forced(first, f, "kill -KILL $$", onTestFinished)).rejects.toThrow(/^killed$/);
   f.gone();
 });
 
@@ -167,13 +207,39 @@ it.each(["exit 0", "exit 3", "kill -TERM $$"])("reports a shell that ends by its
 
 it("a shell that exits stays crashed when Playwright closes the lost pipe first", async ({ onTestFinished }) => {
   const f = await fixture(onTestFinished);
-  await expect(closedByPlaywrightFirst(f, "exit 3", onTestFinished)).rejects.toThrow(/^crashed$/);
+  await expect(forced(orders[0], f, "exit 3", onTestFinished)).rejects.toThrow(/^crashed$/);
   f.gone();
 });
 
 it("gives up on an exit signal that never comes after Playwright closes the lost pipe", async ({ onTestFinished }) => {
   const f = await fixture(onTestFinished);
-  await expect(closedByPlaywrightFirst(f, "kill -KILL $$", onTestFinished, false)).rejects.toThrow(/^crashed$/);
+  let closedAt = 0;
+  const overdue = vi.fn();
+  await expect(forced(orders[0], f, "kill -KILL $$", onTestFinished, {
+    release: false, atClose: () => { closedAt = performance.now(); setTimeout(overdue, 150); },
+  })).rejects.toThrow(/^crashed$/);
+  // The wait is the 100 ms of owned-browser.ts, and no shorter. Timers end in the order of their times however
+  // busy the machine is, so it is also over before a timer of 150 ms that was set just before it.
+  expect(performance.now() - closedAt).toBeGreaterThanOrEqual(90);
+  expect(overdue).not.toHaveBeenCalled();
+  f.gone();
+});
+
+it("does not wait for the exit signal when the start is aborted", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  let closedAt = 0;
+  await expect(forced(orders[0], f, "kill -KILL $$", onTestFinished, {
+    release: false, atClose: () => { f.controller.abort(); closedAt = performance.now(); },
+  })).rejects.toThrow(/^crashed$/);
+  expect(performance.now() - closedAt).toBeLessThan(50);
+  f.gone();
+});
+
+it("stays crashed when the abort comes while it waits for the exit signal", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  await expect(forced(orders[0], f, "kill -KILL $$", onTestFinished, {
+    beforeRelease: () => { f.controller.abort(); },
+  })).rejects.toThrow(/^crashed$/);
   f.gone();
 });
 
@@ -189,6 +255,21 @@ it("scrubs malformed protocol data and kills the unresponsive child", async ({ o
   f.gone();
 });
 
+// Playwright 1.65.1 does not write once it has closed the transport. A stand-in that does must not make
+// this code's own kill pass for a kill from outside.
+it("reports its own kill as crashed when a client writes after closing the transport", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  const { chromium } = await import("playwright-core");
+  const spy = vi.spyOn(chromium, "connectOverCDP").mockImplementationOnce(((transport: ConnectOverCDPTransport) => {
+    transport.close();
+    transport.send({ id: 1, method: "Browser.getVersion" });
+    return new Promise<Browser>(() => {});
+  }) as typeof chromium.connectOverCDP);
+  onTestFinished(() => { spy.mockRestore(); });
+  await expect(f.shell("exec /bin/sleep 5")).rejects.toThrow(/^crashed$/);
+  f.gone();
+});
+
 // Playwright closes the transport before its time-out error arrives, so the reason is not "no-answer".
 it("reports its own kill of a shell that never answers as crashed, not killed", async ({ onTestFinished }) => {
   const f = await fixture(onTestFinished);
@@ -198,6 +279,18 @@ it("reports its own kill of a shell that never answers as crashed, not killed", 
   ) => chromium.connectOverCDP(transport, { ...options, timeout: 200 })) as typeof chromium.connectOverCDP);
   onTestFinished(() => { spy.mockRestore(); });
   await expect(f.shell("exec /bin/sleep 5")).rejects.toThrow(/^crashed$/);
+  f.gone();
+});
+
+// A time-out error gives "no-answer" only if it gets here before the transport is closed. A stand-in sends one.
+it("reports a time-out that reaches the start as no-answer", async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  const { chromium } = await import("playwright-core");
+  const spy = vi.spyOn(chromium, "connectOverCDP").mockImplementationOnce((async () => {
+    throw Object.assign(Error(), { name: "TimeoutError" });
+  }) as typeof chromium.connectOverCDP);
+  onTestFinished(() => { spy.mockRestore(); });
+  await expect(f.shell("exec /bin/sleep 5")).rejects.toThrow(/^no-answer$/);
   f.gone();
 });
 
