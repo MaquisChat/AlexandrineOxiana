@@ -6333,3 +6333,24 @@ Next ruling R1168. Next list number FR-1017.
 7. FR-1017 to FR-1042 are listed. FR-1017, FR-1023 and FR-1037 need words or a decision.
 
 Next ruling R1169. Next list number FR-1043.
+
+## R1169 — A transcription stops at the first damaged spot, the browser's sign-ins lie in the library during a capture, and a synced folder loses data in many places (25 December 2026 UTC)
+
+**The comparison (R1167, ruling 3) is nearly done.** All six readers have written their reports; four second readers have tried to refute them. Of 107 points 105 stand (`briefs/real-tools-r1168/`: six reports, four papers called `second-reader-…`, which count where the two differ). The second readers of the media tools and of the browser's pages are still at work.
+
+**What matters most.** FR-1051: the speech library stops at the first damaged or joined spot of a recording and takes it for the end. The transcript looks finished, and a new try ends at the same place. This is very likely the owner's report on Build 30 (Check A, text to about 48 seconds). A reading loop of our own read every damaged file to its end in a trial, and 28 healthy files gave exactly the same sound as before. FR-1055: raw photos of iPhones, Canon and Nikon never get a viewing copy; one line repairs it. FR-1058: films from an iPhone get the day of the copy. FR-1074: during a capture with "Use my browser session" the browser's cookie file lies readable in the library folder, although the screen says that it is never copied.
+
+**Files that arrive late.** The list is written: 41 faults, joined from 161 findings that stand (`briefs/late-files-r1169.md`, FR-1065 to FR-1070). Three causes explain most of them: a project is read once and written back whole from memory; a file that is not there counts as empty; a thing that is not there counts as removed for good. Three designs of the central guards are being written, then judged, attacked and corrected.
+
+**Finished and pushed.** The four missing READMEs and the outdated lines of the root README, `wip/r1167-readmes` `a5b50d52`, checked by a second reader. GitHub [#636](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51732850352) runs on it; it is the first full run that holds the joining line `bf87010e`. FR-984's second look found one more fault: a working folder that is moved away during an export is made again, and readable copies stay behind. It is being repaired on the same branch.
+
+**Rulings.**
+1. The media tools' repairs that need no word start at once, tests first, from `bf87010e`: `wip/fr1051-whole-recording` (FR-1051 to FR-1054; first in the queue), `wip/fr1055-real-pictures` (FR-1055 to FR-1058), `wip/fr1059-real-scans` (FR-1059 to FR-1062). Two adversarial reviewers for the first two, one for the third. Transcripts, copies and dates that are stored already stay as they are.
+2. Find and the lookups start: `wip/fr1038-lookup-records` (FR-1038, FR-1047, FR-1048), `wip/fr1039-lookup-limits` (FR-1039, FR-1050), `wip/fr1040-find-ways` (FR-1040, FR-1041). Left for the owner: a DOI or ISBN typed into Find, more details sent to a library's own search, a full reference that Find takes without asking, and each new sentence. An encrypted project still does not ask the Library of Congress (ADR 0011), although its address is secure now.
+3. FR-1074 is repaired as soon as the private folder of decision 38 (b), task 1, is joined: the video tool works there for every project, not only for encrypted ones, and the sign-in is taken out of the details file before it goes into the library.
+4. Zotero's citation key is taken from Zotero's own field first, then from Better BibTeX's file, then from "Extra". This changes the order of R75, which knew the file and "Extra" only.
+5. An older finding is withdrawn: FR-1021 (5) is refuted. FR-1034 and FR-1035 are corrected in the list.
+6. A live stream is not captured while it runs: the video tool is told to pass it by, so that the job ends at once. The person reads the general sentence until the owner has read a better one (FR-1037 (1)).
+7. FR-1043 to FR-1076 are listed.
+
+Next ruling R1170. Next list number FR-1077.
