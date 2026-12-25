@@ -6,7 +6,8 @@
  * The browser stops an extension's worker after 30 seconds without activity, and a request that waits for its answer is
  * no activity. So while a capture's POST waits, the worker calls the browser every 20 seconds (runtime.getPlatformInfo,
  * the call Find's sending makes), and no longer once the answer has come or ten minutes are over. A second press on that
- * tab meanwhile reads "This tab is already being captured.", as it always did.
+ * page meanwhile reads "This tab is already being captured.", as it always did; another page of the same tab can be
+ * captured as soon as the first has been read (FR-1104).
  *
  * Asked here of the worker's own code (background.ts) through the popup's message. The browser is a stand-in that has
  * exactly what a capture uses, the screenshot's drawing is replaced (there is no canvas here), and the app's answer is
@@ -46,6 +47,22 @@ const h = vi.hoisted(() => {
     refusesScripts: undefined as string | undefined,
     /** Set: the tab takes Find's script only after so many milliseconds (a slow tab). */
     findScriptAfter: undefined as number | undefined,
+    /** The address a tab shows where it is not PAGE. */
+    shows: new Map<number, string>(),
+    /** Set: the browser answers a tab without its address. */
+    withholdsAddress: false,
+    /** Set: the browser refuses to say anything of a tab, with this message. */
+    lookupFails: undefined as string | undefined,
+    /** Every script run in a tab, in order: "7:content.js", "7:collect". */
+    scripts: [] as string[],
+    /** Set: the reading of a page waits for this before it answers. */
+    readGate: undefined as Promise<void> | undefined,
+    /** Called just before the page is read in the tab. */
+    whenRead: undefined as ((tabId: number) => void) | undefined,
+    /** Called once the page has been read, before the worker is told. */
+    afterRead: undefined as ((tabId: number) => void) | undefined,
+    /** Called while the page is photographed. */
+    whilePhotographed: undefined as (() => void) | undefined,
   };
   const area = (items: Record<string, unknown>) => ({
     get: async (key: string) => (key in items ? { [key]: items[key] } : {}),
@@ -72,7 +89,9 @@ const h = vi.hoisted(() => {
       setBadgeText: async (d: { tabId: number; text: string }) => void state.badges.push({ tabId: d.tabId, text: d.text }),
     },
     scripting: {
-      executeScript: async (d: { files?: string[]; args?: unknown[] }) => {
+      executeScript: async (d: { target: { tabId: number }; files?: string[]; args?: unknown[] }) => {
+        const { tabId } = d.target;
+        state.scripts.push(`${tabId}:${d.files ? d.files.join() : String(d.args?.[0])}`);
         if (state.refusesScripts !== undefined) throw new Error(state.refusesScripts);
         // An injection: the content script's, or Find's tab script, which a slow tab takes late.
         if (d.files) {
@@ -83,14 +102,21 @@ const h = vi.hoisted(() => {
         // The one step a capture runs in the tab once the screenshot's drawing is replaced: what the page holds.
         if (d.args?.[0] === "collect") {
           state.timersWhenPageRead = vi.getTimerCount();
-          const value = { url: PAGE, extracted: { platform: "web", kind: "page", canonicalUrl: PAGE, mediaUrls: [] }, html: "<!DOCTYPE html><html><body><p>A synthetic page.</p></body></html>" };
+          await state.readGate;
+          state.whenRead?.(tabId);
+          const url = state.shows.get(tabId) ?? PAGE;
+          const value = { url, extracted: { platform: "web", kind: "page", canonicalUrl: url, mediaUrls: [] }, html: "<!DOCTYPE html><html><body><p>A synthetic page.</p></body></html>" };
+          state.afterRead?.(tabId);
           return [{ result: { ok: true, value } }];
         }
         throw new Error(`the stand-in runs no step ${String(d.args?.[0])} in the tab`);
       },
     },
     tabs: {
-      get: async (tabId: number) => ({ id: tabId, windowId: 1, active: true, url: PAGE }),
+      get: async (tabId: number) => {
+        if (state.lookupFails !== undefined) throw new Error(state.lookupFails);
+        return { id: tabId, windowId: 1, active: true, ...(state.withholdsAddress ? {} : { url: state.shows.get(tabId) ?? PAGE }) };
+      },
       onRemoved: { addListener: () => undefined },
     },
   };
@@ -102,7 +128,10 @@ vi.mock("webextension-polyfill", () => ({ default: h.browser }));
 // module is the real one.
 vi.mock("./content/screenshot.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./content/screenshot.js")>()),
-  captureFullPage: async () => ({ png: new Uint8Array([1, 2, 3, 4]), width: 1, height: 1, truncated: false, scaled: false }),
+  captureFullPage: async () => {
+    h.state.whilePhotographed?.();
+    return { png: new Uint8Array([1, 2, 3, 4]), width: 1, height: 1, truncated: false, scaled: false };
+  },
 }));
 
 /** A capture's POST as the stand-in for the app received it. Its answer is the test's to give. */
@@ -148,6 +177,27 @@ const MINUTE = 60 * SECOND;
 /** Lets everything that waits for no timer run on: the capture reads the page, photographs it and sends its POST. */
 const settle = () => vi.advanceTimersByTimeAsync(0);
 
+/** The tab shows another address from now on. */
+const go = (tabId: number, address: string) => void h.state.shows.set(tabId, address);
+/** Every reading of a page waits from now on, until the function this returns is called. */
+function holdReads(): () => void {
+  let letGo = () => {};
+  h.state.readGate = new Promise((resolve) => (letGo = resolve));
+  return () => {
+    h.state.readGate = undefined;
+    letGo();
+  };
+}
+/** The pages read so far, by tab. */
+const reads = () => h.state.scripts.filter((s) => s.endsWith(":collect"));
+/** What the app was sent. */
+const sent = (i: number) => JSON.parse(String(posts[i]!.init.body)) as { url: string };
+/** The reply to a press once everything has run that waits for no timer; a press that still waits says so at once. */
+const replyNow = async (reply: Promise<unknown>): Promise<unknown> => {
+  await settle();
+  return Promise.race([reply, Promise.resolve("no reply yet")]);
+};
+
 const CREATED = { sourceId: "s1", status: "created" };
 const SAVED = { ok: true, sourceId: "s1", message: "Captured: saved to your library." };
 const ALREADY = { ok: false, message: "This tab is already being captured." };
@@ -157,7 +207,7 @@ const ADDED = { ok: true, sourceId: "s1", message: "Captured: added to the downl
 
 beforeEach(async () => {
   posts = [];
-  Object.assign(h.state, { onMessage: undefined, keepAlives: 0, platformInfo: h.answersPlatformInfo, badges: [], timersWhenPageRead: undefined, refusesScripts: undefined, findScriptAfter: undefined });
+  Object.assign(h.state, { onMessage: undefined, keepAlives: 0, platformInfo: h.answersPlatformInfo, badges: [], timersWhenPageRead: undefined, refusesScripts: undefined, findScriptAfter: undefined, shows: new Map(), withholdsAddress: false, lookupFails: undefined, scripts: [], readGate: undefined, whenRead: undefined, afterRead: undefined, whilePhotographed: undefined });
   vi.stubGlobal("fetch", packageAndApp);
   // A worker of its own for each test: nothing is left of the one before.
   vi.resetModules();
@@ -399,6 +449,356 @@ describe("a capture whose answer the app holds back (FR-986)", () => {
     await vi.advanceTimersByTimeAsync(5 * MINUTE);
     expect(h.state.keepAlives).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("another page of the same tab while an answer is awaited (FR-986, the follow-up FR-1104)", () => {
+  const A = h.PAGE;
+  const B = "https://fieldnotes.example/post/2";
+  const C = "https://fieldnotes.example/post/3";
+  const MARKED = { tabId: 7, text: "…" };
+  const CLEARED = { tabId: 7, text: "" };
+  /** The two ways a capture's POST can fail. */
+  const FAILURES = [
+    { ended: "a refusal of the app", end: (p: HeldPost) => p.answer(403, { error: { code: "POLICY_DENIED", message: "This project's rules do not allow that." } }), says: "This project's rules do not allow that." },
+    { ended: "a lost connection", end: (p: HeldPost) => p.fail(), says: unreachable(h.PORT) },
+  ];
+  const cleared = () => h.state.badges.filter((b) => b.text === "");
+  const answer = (i: number) => posts[i]!.answer(200, CREATED);
+  /** For whenRead, afterRead and whilePhotographed: the tab moves to that address, the first time only. */
+  const movesOnceTo = (address: string) => {
+    let moved = false;
+    return () => {
+      if (moved) return;
+      moved = true;
+      go(7, address);
+    };
+  };
+
+  it("another page in the same tab is captured while the first page's answer is awaited", async () => {
+    const first = press(7);
+    await settle();
+    await vi.advanceTimersByTimeAsync(40 * SECOND);
+    go(7, B);
+    const second = press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(sent(0).url).toBe(A);
+    expect(sent(1).url).toBe(B);
+    answer(1);
+    expect(await replyNow(second)).toEqual(SAVED);
+    // The second page is free again as soon as its own answer has come.
+    const third = press(7);
+    await settle();
+    expect(posts).toHaveLength(3);
+    answer(0);
+    expect(await replyNow(first)).toEqual(SAVED);
+    answer(2);
+    expect(await replyNow(third)).toEqual(SAVED);
+    expect(cleared()).toEqual([CLEARED]);
+    expect(h.state.badges.at(-1)).toEqual(CLEARED);
+  });
+
+  it("while a page is being read, a press on that tab reads the sentence whatever the tab shows, and nothing is read twice", async () => {
+    const letGo = holdReads();
+    const reply = press(7);
+    await settle();
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    go(7, B);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    expect(reads()).toEqual(["7:collect"]);
+    expect(h.state.badges).toEqual([MARKED]);
+    letGo();
+    await settle();
+    expect(posts).toHaveLength(1);
+    answer(0);
+    expect(await replyNow(reply)).toEqual(SAVED);
+    expect(h.state.badges).toEqual([MARKED, CLEARED]);
+  });
+
+  it("two presses in the same moment make one capture", async () => {
+    const first = press(7);
+    const second = press(7);
+    expect(await replyNow(second)).toEqual(ALREADY);
+    expect(reads()).toEqual(["7:collect"]);
+    expect(posts).toHaveLength(1);
+    answer(0);
+    expect(await replyNow(first)).toEqual(SAVED);
+  });
+
+  it("a press refused during the wait does nothing in the page", async () => {
+    const reply = press(7);
+    await settle();
+    const before = [...h.state.scripts];
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    expect(h.state.scripts).toEqual(before);
+    expect(h.state.badges).toEqual([MARKED]);
+    expect(posts).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(1);
+    answer(0);
+    expect(await replyNow(reply)).toEqual(SAVED);
+  });
+
+  it("a third press on the same page during one wait is refused as the second was: a refused press frees nothing", async () => {
+    const reply = press(7);
+    await settle();
+    for (let again = 0; again < 3; again += 1) {
+      await vi.advanceTimersByTimeAsync(5 * SECOND);
+      expect(await replyNow(press(7))).toEqual(ALREADY);
+      expect(posts).toHaveLength(1);
+    }
+    expect(h.state.badges).toEqual([MARKED]);
+    answer(0);
+    expect(await replyNow(reply)).toEqual(SAVED);
+  });
+
+  it.each(FAILURES)("after a capture that ended with $ended, a new press on the page is taken", async ({ end, says }) => {
+    const reply = press(7);
+    await settle();
+    end(posts[0]!);
+    expect(await replyNow(reply)).toEqual({ ok: false, message: says });
+    const again = press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(sent(1).url).toBe(A);
+    answer(1);
+    expect(await replyNow(again)).toEqual(SAVED);
+    expect(h.state.badges).toEqual([MARKED, CLEARED, MARKED, CLEARED]);
+  });
+
+  it("each awaited page of the tab is refused, a third is captured, and a page is free again once it was answered", async () => {
+    void press(7);
+    await settle();
+    go(7, B);
+    const second = press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    go(7, A);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    go(7, C);
+    void press(7);
+    await settle();
+    expect(posts).toHaveLength(3);
+    expect(sent(2).url).toBe(C);
+    answer(1);
+    expect(await replyNow(second)).toEqual(SAVED);
+    go(7, B);
+    void press(7);
+    await settle();
+    expect(posts).toHaveLength(4);
+    expect(sent(3).url).toBe(B);
+  });
+
+  it("the first page's answer leaves the tab held and the mark standing while the second page is being read", async () => {
+    const first = press(7);
+    await settle();
+    go(7, B);
+    const letGo = holdReads();
+    const second = press(7);
+    await settle();
+    expect(reads()).toEqual(["7:collect", "7:collect"]);
+    answer(0);
+    expect(await replyNow(first)).toEqual(SAVED);
+    expect(cleared()).toEqual([]);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    expect(reads()).toHaveLength(2);
+    letGo();
+    await settle();
+    expect(posts).toHaveLength(2);
+    answer(1);
+    expect(await replyNow(second)).toEqual(SAVED);
+    expect(cleared()).toEqual([CLEARED]);
+    expect(h.state.badges.at(-1)).toEqual(CLEARED);
+  });
+
+  it("the mark goes with the last capture of the tab, whichever is answered first", async () => {
+    const first = press(7);
+    await settle();
+    go(7, B);
+    const second = press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    answer(1);
+    expect(await replyNow(second)).toEqual(SAVED);
+    expect(cleared()).toEqual([]);
+    answer(0);
+    expect(await replyNow(first)).toEqual(SAVED);
+    expect(h.state.badges).toEqual([MARKED, MARKED, CLEARED]);
+  });
+
+  it.each(FAILURES)("the first page's failure ($ended) disturbs nothing of the second, and frees the first page", async ({ end, says }) => {
+    const first = press(7);
+    await settle();
+    await vi.advanceTimersByTimeAsync(5 * SECOND);
+    go(7, B);
+    const second = press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    end(posts[0]!);
+    expect(await replyNow(first)).toEqual({ ok: false, message: says });
+    expect(cleared()).toEqual([]);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    await vi.advanceTimersByTimeAsync(20 * SECOND);
+    expect(h.state.keepAlives).toBe(1); // the second page's, 20 s after its own POST; the first page's have ended
+    go(7, A);
+    const third = press(7);
+    await settle();
+    expect(posts).toHaveLength(3);
+    answer(1);
+    expect(await replyNow(second)).toEqual(SAVED);
+    answer(2);
+    expect(await replyNow(third)).toEqual(SAVED);
+    expect(cleared()).toEqual([CLEARED]);
+    expect(h.state.badges.at(-1)).toEqual(CLEARED);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("two captures of one tab keep the worker awake, each until its own answer", async () => {
+    const first = press(7);
+    await settle();
+    await vi.advanceTimersByTimeAsync(5 * SECOND);
+    go(7, B);
+    const second = press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(15 * SECOND);
+    expect(h.state.keepAlives).toBe(1); // 20 s after the first POST
+    await vi.advanceTimersByTimeAsync(5 * SECOND);
+    expect(h.state.keepAlives).toBe(2); // 20 s after the second
+    answer(0);
+    expect(await replyNow(first)).toEqual(SAVED);
+    await vi.advanceTimersByTimeAsync(15 * SECOND);
+    expect(h.state.keepAlives).toBe(2);
+    await vi.advanceTimersByTimeAsync(5 * SECOND);
+    expect(h.state.keepAlives).toBe(3); // 40 s after the second
+    answer(1);
+    expect(await replyNow(second)).toEqual(SAVED);
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(h.state.keepAlives).toBe(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("when the ten minutes are over the page is still awaited, and another page of the tab is captured", async () => {
+    void press(7);
+    await settle();
+    await vi.advanceTimersByTimeAsync(11 * MINUTE);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    expect(posts).toHaveLength(1);
+    go(7, B);
+    void press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(sent(1).url).toBe(B);
+  });
+
+  it("a jump inside the page is the same page", async () => {
+    const first = press(7);
+    await settle();
+    for (const place of ["#comments", "#", "#:~:text=tide"]) {
+      go(7, A + place);
+      expect(await replyNow(press(7)), place).toEqual(ALREADY);
+    }
+    expect(posts).toHaveLength(1);
+    answer(0);
+    expect(await replyNow(first)).toEqual(SAVED);
+    // Captured at a place in the page: the address is sent as the page says it, and the whole page is awaited.
+    go(7, `${A}#comments`);
+    void press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(sent(1).url).toBe(`${A}#comments`);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    go(7, A);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    expect(posts).toHaveLength(2);
+  });
+
+  it("a page that writes a place into its address while it is photographed is still the same page", async () => {
+    h.state.whilePhotographed = () => go(7, `${A}#section-3`);
+    void press(7);
+    await settle();
+    expect(sent(0).url).toBe(A);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    expect(posts).toHaveLength(1);
+  });
+
+  it("where the site holds its pages behind \"#/\" or \"#!\", each is a page", async () => {
+    void press(7);
+    await settle();
+    let captured = 1;
+    for (const page of ["#/letters/2", "#/letters/3", "#!letters/4", "#!letters/5"]) {
+      go(7, A + page);
+      void press(7);
+      await settle();
+      captured += 1;
+      expect(posts, page).toHaveLength(captured);
+      expect(sent(captured - 1).url).toBe(A + page);
+      expect(await replyNow(press(7)), page).toEqual(ALREADY);
+      expect(posts, page).toHaveLength(captured);
+    }
+  });
+
+  it("a page whose address changes before it is read is awaited under the address that was sent", async () => {
+    h.state.whenRead = movesOnceTo(B);
+    void press(7);
+    await settle();
+    expect(sent(0).url).toBe(B);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    go(7, A);
+    void press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(sent(1).url).toBe(A);
+  });
+
+  it.each(["afterRead", "whilePhotographed"] as const)("a tab that moves on after the page was read (%s): held is the page that was sent, and the new one is captured", async (moment) => {
+    h.state[moment] = movesOnceTo(B);
+    void press(7);
+    await settle();
+    expect(sent(0).url).toBe(A);
+    void press(7);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(sent(1).url).toBe(B);
+    go(7, A);
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    expect(posts).toHaveLength(2);
+  });
+
+  it("an address the browser does not give is no address: the press goes on, and a page that cannot be read says so as before", async () => {
+    const first = press(7);
+    await settle();
+    h.state.withholdsAddress = true;
+    h.state.refusesScripts = "Cannot access contents of the page. Extension manifest must request permission to access the respective host.";
+    expect(await replyNow(press(7))).toEqual({ ok: false, message: "This page cannot be captured from here. Open the extension on the page itself and try again." });
+    expect(posts).toHaveLength(1);
+    answer(0);
+    expect(await replyNow(first)).toEqual(SAVED);
+    expect(h.state.badges.at(-1)).toEqual(CLEARED);
+  });
+
+  it("a lookup that fails is no address either: the capture ends as it always did", async () => {
+    h.state.lookupFails = "the lookup failed";
+    h.state.refusesScripts = "the tab is gone";
+    expect(await replyNow(press(7))).toEqual({ ok: false, message: "the tab is gone" });
+    expect(h.state.badges).toEqual([MARKED, CLEARED]);
+  });
+
+  it("the same address in two tabs: two captures, each tab for itself", async () => {
+    const first = press(7);
+    await settle();
+    void press(8);
+    await settle();
+    expect(posts).toHaveLength(2);
+    expect(await replyNow(press(8))).toEqual(ALREADY);
+    answer(0);
+    expect(await replyNow(first)).toEqual(SAVED);
+    expect(await replyNow(press(8))).toEqual(ALREADY);
+    expect(h.state.badges).toEqual([MARKED, { tabId: 8, text: "…" }, CLEARED]);
+    void press(7);
+    await settle();
+    expect(posts).toHaveLength(3);
   });
 });
 
