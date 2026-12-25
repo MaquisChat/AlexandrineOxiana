@@ -127,13 +127,14 @@ it("stays crashed when the abort comes as the shell is killed", async ({ onTestF
 // FR-980. One turn of the event loop can end the pipe, let Playwright write to it and only then
 // emit the pipe's close events, with the exit signal a turn later still. Hold both back to force it.
 // In the other order the close events come first: hold back the exit signal and Playwright instead.
-// atClose runs inside Playwright's close, so in the first order only.
+// atClose runs inside Playwright's close, so in the first order only. aTurnLater runs one turn after
+// the order is reached, before the held events are let go, and is told whether the start has ended.
 const orders = ["Playwright closes the lost pipe", "the pipe's close event comes"] as const;
 async function forced(
   first: typeof orders[number], f: Awaited<ReturnType<typeof fixture>>, script: string,
   cleanup: (fn: () => void) => void,
-  { release = true, atClose, beforeRelease }: {
-    release?: boolean; atClose?: () => void; beforeRelease?: () => void;
+  { release = true, atClose, aTurnLater }: {
+    release?: boolean; atClose?: () => void; aTurnLater?: (ended: boolean) => void;
   } = {},
 ) {
   const { chromium } = await import("playwright-core");
@@ -181,11 +182,12 @@ async function forced(
   cleanup(() => { spy.mockRestore(); });
 
   const pending = f.shell(script);
-  void pending.catch(() => {});
+  let ended = false;
+  void pending.catch(() => { ended = true; });
   await inOrder;
   // The held events arrive a turn later, or never.
   await new Promise(setImmediate);
-  beforeRelease?.();
+  aTurnLater?.(ended);
   if (release) {
     holding = false;
     for (const deliver of held.splice(0)) deliver();
@@ -227,18 +229,19 @@ it("gives up on an exit signal that never comes after Playwright closes the lost
 
 it("does not wait for the exit signal when the start is aborted", async ({ onTestFinished }) => {
   const f = await fixture(onTestFinished);
-  let closedAt = 0;
+  let endedAtOnce: boolean | undefined;
   await expect(forced(orders[0], f, "kill -KILL $$", onTestFinished, {
-    release: false, atClose: () => { f.controller.abort(); closedAt = performance.now(); },
+    release: false, atClose: () => { f.controller.abort(); }, aTurnLater: ended => { endedAtOnce = ended; },
   })).rejects.toThrow(/^crashed$/);
-  expect(performance.now() - closedAt).toBeLessThan(50);
+  // No clock is read: the start has ended by the turn of the event loop after Playwright's close.
+  expect(endedAtOnce).toBe(true);
   f.gone();
 });
 
 it("stays crashed when the abort comes while it waits for the exit signal", async ({ onTestFinished }) => {
   const f = await fixture(onTestFinished);
   await expect(forced(orders[0], f, "kill -KILL $$", onTestFinished, {
-    beforeRelease: () => { f.controller.abort(); },
+    aTurnLater: () => { f.controller.abort(); },
   })).rejects.toThrow(/^crashed$/);
   f.gone();
 });
