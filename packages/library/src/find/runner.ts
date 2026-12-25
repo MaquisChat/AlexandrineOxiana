@@ -39,8 +39,10 @@
  * the runner stops for that project and says so (`stoppedFor`), instead of leaving entries that seem to be looked up.
  */
 import {
+  ASPNET_KEY,
   EdtfLite,
   SourceDraft,
+  cleanAddress,
   evaluate,
   findDuplicate,
   isId,
@@ -173,11 +175,14 @@ export const FIND_SOURCE_WATCH_MS = 2_000;
 /**
  * Task F11: a free copy's address as `Asset.acquired` keeps it: user name, password, query and fragment removed
  * (a session token or a key in a query never survives), at most 2,000 characters. "" when it does not parse.
+ * FR-655 (WB4 M1): nor does a session's key in the path survive: a secret path parameter (`;jsessionid=…`, by core's
+ * `cleanAddress`), and a segment that is ASP.NET's session (`(S(…))`, core's ASPNET_KEY; its parentheses may be
+ * escaped). The rest of the path stays: old DOIs hold a `;…`, and repositories' ids can look like a key.
  */
 export function cleanAcquiredAddress(raw: string): string {
   let u: URL;
   try {
-    u = new URL(raw);
+    u = new URL(cleanAddress(new URL(raw).href));
   } catch {
     return "";
   }
@@ -185,6 +190,7 @@ export function cleanAcquiredAddress(raw: string): string {
   u.password = "";
   u.search = "";
   u.hash = "";
+  u.pathname = u.pathname.split("/").filter((seg) => !ASPNET_KEY.test(seg.replaceAll("%28", "(").replaceAll("%29", ")"))).join("/");
   const out = u.href;
   return out.length <= 2000 ? out : "";
 }

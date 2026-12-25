@@ -3815,6 +3815,27 @@ describe("F11: the free copy of a record the queue completed", () => {
     expect(cleanAcquiredAddress("not an address")).toBe("");
   });
 
+  // FR-655 (WB4 M1): the address can be the researcher's own tab, so a session's key in its path is not kept either.
+  it("cleanAcquiredAddress removes a session's key from the path, and nothing else of the path", () => {
+    const rows: Array<[raw: string, kept: string]> = [
+      ["https://pub.example.org/content/a;jsessionid=1c5xk.live-02/b.pdf?x=1", "https://pub.example.org/content/a/b.pdf"],
+      ["https://repo.example.org/bitstream/1/2/b.pdf;jsessionid=MADEUP0SESSION", "https://repo.example.org/bitstream/1/2/b.pdf"],
+      // ASP.NET's is a segment of its own: alone, with its other parts, with its parentheses escaped.
+      ["https://pub.example.org/(S(madeup2session3value4of5))/b.pdf", "https://pub.example.org/b.pdf"],
+      ["https://pub.example.org/app/(X(1)A(madeupticket)S(madeup2session3value4of5))/c/b.pdf", "https://pub.example.org/app/c/b.pdf"],
+      ["https://pub.example.org/%28S%28madeup2session3value4of5%29%29/b.pdf", "https://pub.example.org/b.pdf"],
+      // Kept: an old DOI's ";2-1", a parameter that names no secret, other parentheses, ids that only look like a key.
+      ...[
+        "https://pub.example.org/doi/pdf/10.5555/(SICI)1234-5678(199901)1:1%3C1::AID-AO1%3E3.0.CO;2-1",
+        "https://pub.example.org/a;v=2/(draft)/b(S(1)).pdf",
+        "https://repo.example.org/files/0123456789abcdef0123456789abcdef/aB3dE5gH7jK9mN1pQ3rS5t/b.pdf",
+      ].map((same): [string, string] => [same, same]),
+    ];
+    expect(rows.map(([raw]) => cleanAcquiredAddress(raw))).toEqual(rows.map(([, kept]) => kept));
+    // Still "" for what cannot be read as an address, though what stands before its ";" could be.
+    expect(cleanAcquiredAddress("https://pub.example.org;%zz/a")).toBe("");
+  });
+
   it("FR-709: every copy service switched off AND the rules not allowing free_copy: the rules' reason (the rules first, as in the record part)", async () => {
     settings = { ...DEFAULT_SEARCH_SETTINGS, copies: DEFAULT_SEARCH_SETTINGS.copies!.map((c) => ({ ...c, on: false })) };
     const { p, eid } = await recordMade({ gov: GOV("acquireMethods: [reference_lookup]") });

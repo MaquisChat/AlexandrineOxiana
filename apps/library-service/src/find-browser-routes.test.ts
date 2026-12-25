@@ -128,6 +128,15 @@ async function everything(dir: string): Promise<{ audit: string; queue: string }
   return out;
 }
 
+/** The names of the files under `dir`, in whatever folder, whose bytes hold `text` (a file gone meanwhile holds nothing). */
+async function filesHolding(dir: string, text: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const x of await readdir(dir, { recursive: true, withFileTypes: true })) {
+    if (x.isFile() && (await readFile(join(x.parentPath, x.name)).catch(() => Buffer.alloc(0))).includes(text)) out.push(x.name);
+  }
+  return out;
+}
+
 async function start(o: { stallMs?: number; takeMs?: number } = {}): Promise<LibraryService> {
   logs = "";
   const logStream = new Writable({
@@ -1033,6 +1042,23 @@ describe("R348 j: the whole way at the service", () => {
     expect((await view(pid, e.id)).state).toBe("in-library");
     expect(await inboxFiles()).toEqual([]);
     // A request to the network was never made (afterEach), and nothing leaked.
+  });
+
+  it("FR-655: a session's key in the path of the tab's address is in no file of the library, while the PDF waits or once it is used", async () => {
+    const { pid, e, ticket } = await ready({ started: true });
+    const keys = ["jsess-f20a.live-02", "madeup2f20a3session4key5"];
+    const page = `https://${TAB_HOST}/(S(${keys[1]}))/content;jsessionid=${keys[0]}/quillbrook.pdf`;
+    expect((await sendFile(ticket!, await goodPdf(), { page })).json.outcome).toBe("held");
+    const root = svc!.state.session!.lib.root;
+    const holdingKeys = () => Promise.all(keys.map((k) => filesHolding(root, k)));
+    expect(await holdingKeys()).toEqual([[], []]);
+    // The search does look where the address is kept: cleaned, it is there.
+    expect(await filesHolding(root, TAB_KEPT)).toEqual(["pending.jsonl"]);
+    const item = (await reviewItems(pid)).find((x) => x.cause?.findEntryId === e.id)!;
+    const used = await call({ method: "POST", url: `/review/${item.id as string}/held-file`, body: { projectId: pid, decision: "attach" } });
+    expect(used.status, used.body).toBe(200);
+    expect((await repo().getSource(pid, e.sourceId!)).assets[0]!.acquired!.address).toBe(TAB_KEPT);
+    expect(await holdingKeys()).toEqual([[], []]);
   });
 });
 
