@@ -17,7 +17,7 @@ import { FAST, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, 
 import { markOffline, markOnline, type Library } from "../library.js";
 import { reconnect } from "../reconnect.js";
 import { GovernanceViolationError, LibraryClosedError, ReadOnlyLibraryError } from "./errors.js";
-import { appendRefusalEvent, importChange, type Repo } from "./repo.js";
+import { appendRefusalEvent, importChange, writeQueueTurn, type Repo } from "./repo.js";
 import type { RepoOptions } from "./state.js";
 import { openTestRepo, sameRepository, type InternalOptions } from "./testing.js";
 import { pendingMarkers } from "./txn.js";
@@ -252,6 +252,66 @@ describe("FR-967: on one handle, the latest opening is the repository that makes
     await change(second, p, "test.after");
     const ops = opsOf(await wholeChain(kit, p));
     expect(ops).toContain("test.held");
+    expect(ops).toContain("test.after");
+  });
+
+  // The refusal is only for an opening that would wait for the change that asks for it. The four below are let through.
+  it("an opening for checking only, asked from inside a change, is not refused: it waits for nothing", async () => {
+    kit = await makeKit("ao-fr967-inside-check-");
+    const p = await makeProject(kit);
+    const k = kit;
+    const first = kit.repo;
+    const r = await importChange(first, p.id, STORE, async () => open(k, { noHeal: true }).then(() => "opened", (e: unknown) => e), { op: "test.inside" });
+    expect(r).toBe("opened");
+    await change(first, p, "test.goes-on");
+    const ops = opsOf(await wholeChain(kit, p));
+    expect(ops).toContain("test.inside");
+    expect(ops).toContain("test.goes-on");
+  });
+
+  it("an opening on another library's handle, asked from inside a change, is not refused", async () => {
+    kit = await makeKit("ao-fr967-inside-other-");
+    const p = await makeProject(kit);
+    const other = await makeKit("ao-fr967-inside-other-b-");
+    try {
+      const q = await makeProject(other);
+      const r = await importChange(kit.repo, p.id, STORE, async () => other.reopen().then(() => "opened", (e: unknown) => e), { op: "test.inside" });
+      expect(r).toBe("opened");
+      await change(other.repo, q, "test.other");
+      expect(opsOf(await wholeChain(other, q))).toContain("test.other");
+      expect(opsOf(await wholeChain(kit, p))).toContain("test.inside");
+    } finally {
+      await other.close().catch(() => {});
+    }
+  });
+
+  it("an opening asked from a turn of a check-only repository is not refused: no opening waits for that repository", async () => {
+    kit = await makeKit("ao-fr967-check-turn-");
+    const p = await makeProject(kit);
+    const k = kit;
+    const check = await open(kit, { noHeal: true });
+    const r = await writeQueueTurn(check)(() => k.reopen().then(() => "opened", (e: unknown) => e));
+    expect(r).toBe("opened");
+    await change(kit.repo, p, "test.later");
+    expect(opsOf(await wholeChain(kit, p))).toContain("test.later");
+  });
+
+  it("an opening asked by a callback that only carries the context of a change that has ended is not refused", async () => {
+    kit = await makeKit("ao-fr967-ended-");
+    const p = await makeProject(kit);
+    const k = kit;
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    let outcome!: Promise<unknown>;
+    await importChange(kit.repo, p.id, STORE, async () => {
+      // Set up inside the change and run after it: the callback still carries the change's turn of the queue.
+      outcome = gate.then(() => k.reopen()).then(() => "opened", (e: unknown) => e);
+    }, { op: "test.before" });
+    go();
+    expect(await outcome).toBe("opened");
+    await change(kit.repo, p, "test.after");
+    const ops = opsOf(await wholeChain(kit, p));
+    expect(ops).toContain("test.before");
     expect(ops).toContain("test.after");
   });
 
