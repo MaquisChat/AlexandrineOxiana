@@ -4,7 +4,7 @@
 
 This is one list of everything that waits for your answer, from November until this morning. What you have answered already, and what became pointless because the app changed, is left out. The app is still being compared with the real tools and services it works with. The new questions from that are not ready yet; the end of part E names them.
 
-**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds six new questions.
+**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds seven new questions.
 
 ## Read this first: until a newer build
 
@@ -125,13 +125,14 @@ All the rest is a list to look things up in. As long as you do not answer, the a
 | E7 | Drawing a box around part of a PDF page | Leave it until you miss it | nothing to build |
 | E8 | 32 things that stay as they are, unless you object | No answer needed | nothing to build |
 | **F** | **Not questions, but only you can do it** | | |
-| **G** | **New on 25 December (6)** | | |
+| **G** | **New on 25 December (7)** | | |
 | G1 | Text you are typing into the rules disappears | Say so, with words the app has | small |
 | G2 | The browser extension while it waits: two points | (a) in each | small |
 | G3 | Pages saved by their address: two short points | Say the reason; leave the rest | small |
 | G4 | Find: five short points | see there | small |
 | G5 | A library from which you moved some projects twice | Leave it, unless you have one | nothing, or medium |
 | G6 | Exporting a whole project: one more check at the end | Yes | small |
+| G7 | Three sentences after you moved only some projects | Yes, new words | small |
 
 ---
 
@@ -1126,7 +1127,7 @@ These will come to you later, each with its own choices.
 
 ## Part G. New on 25 December
 
-G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services. G5 and G6 are older faults that the reviews found.
+G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services. G5, G6 and G7 are older faults that the reviews found.
 
 ### G1. Text you are typing into the rules disappears
 
@@ -1210,6 +1211,20 @@ Should the app check, before it gives the export its final name, that the folder
 - **(b) Leave it.** It needs a very unlikely moment.
 
 Small. Since 25 December. (FR-984)
+
+### G7. Three sentences after you moved only some projects
+
+May the app say it correctly when only some projects were moved out?
+
+*Today:* The old library stays in use then. Three sentences speak as if all of it were an old copy. The second one could lead a person to delete a library in use.
+
+- **(a) These new sentences, only after such a move (recommended).**
+  1. In the question before "Delete the old copy", instead of "The library at its old place will be deleted. …": "The old copies of the moved projects, and of their backups, will be deleted at the old place. The library there stays, with its other projects. This cannot be undone."
+  2. When the 24 hours for deleting are over, instead of "… Delete it by hand if you no longer need it": "The offer to delete the old copies of the moved projects has expired (24 hours after the move); they were kept. The library at the old place is still in use: do not delete it."
+  3. When the app cannot name the folder that still holds destroyed data, instead of "This computer has no record of where it is …": "The app cannot say here which folder it is. Do not delete a library that you still use."
+- **(b) Other words.** Tell me yours.
+
+Small. Since 25 December. (FR-1154)
 
 ---
 
