@@ -1961,10 +1961,13 @@ interface DestroyedIn {
   folders: ReadonlySet<string>;
 }
 
+/** A place as this computer's list compares it: the path, whatever its letter case and Unicode form (a match only ever leaves a folder unnamed). */
+const placeKey = (p: string): string => resolve(p).normalize("NFC").toLowerCase();
+
 /** Whether this computer's list (`all`) shows that the old folder of `r` came into use again: a later move or split names it as its old or new place. */
 function usedAgain(all: readonly PendingOldCopy[], r: PendingOldCopy): boolean {
-  const root = resolve(r.oldRoot);
-  return all.slice(all.findIndex((x) => x.id === r.id) + 1).some((x) => [x.oldRoot, x.newRoot].some((p) => typeof p === "string" && resolve(p) === root));
+  const root = placeKey(r.oldRoot);
+  return all.slice(all.findIndex((x) => x.id === r.id) + 1).some((x) => [x.oldRoot, x.newRoot].some((p) => typeof p === "string" && placeKey(p) === root));
 }
 
 /**
@@ -1972,15 +1975,16 @@ function usedAgain(all: readonly PendingOldCopy[], r: PendingOldCopy): boolean {
  * For a whole move the library's folder; for a split the project's own folder there, never the whole of it, which is
  * the library that stayed. It is found by the project's id; when that cannot be read, by the folder name in the
  * destroyed files' own paths. While the old place cannot be looked at, what the move's record says stands, except for
- * the library that is open and for an unfinished move whose old place gives no answer (it may be the open library,
- * reached by another path), and for a whole move whose old folder came into use again by this computer's list (`all`).
+ * the library that is open, for an unfinished move whose old place gives no answer (it may be the open library,
+ * reached by another path), and for a move or split whose old folder came into use again by this computer's list
+ * (`all`): a folder of the moved project's name may be another project's by then.
  * Undefined when there is none.
  */
 async function placeToName(repo: Repo, all: readonly PendingOldCopy[], r: PendingOldCopy, destroyed: readonly DestroyedIn[]): Promise<string | undefined> {
   const seen = await oldPlaceFolders(r);
   let folders: MovedFolder[];
   if (Array.isArray(seen)) folders = seen;
-  else if (resolve(r.oldRoot) === resolve(repoLibrary(repo).root) || (seen === undefined && !r.complete) || (!r.split && usedAgain(all, r))) return undefined;
+  else if (resolve(r.oldRoot) === resolve(repoLibrary(repo).root) || (seen === undefined && !r.complete) || usedAgain(all, r)) return undefined;
   else folders = r.split ? takenFolders(r).map((folder) => ({ folder })) : [{ folder: "" }];
   if (!r.split) return folders.length ? resolve(r.oldRoot) : undefined;
   const byId = folders.find((x) => x.id !== undefined && destroyed.some((d) => d.projectId === x.id));

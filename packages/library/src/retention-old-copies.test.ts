@@ -966,6 +966,9 @@ describe("FR-1152: after a split, the place given is the moved project's own fol
     expect(await placesFor(repo, fresh.id)).toEqual([undefined]);
     repo.lockProject(fresh.id);
     expect(await placesFor(repo, fresh.id)).toEqual([undefined]);
+    // Nor while the old place is unplugged and the moved project's folder had the same name.
+    await editList((r) => void Object.assign(r, { oldRoot: join(kit.tmp, "Volumes", "Off", "Lib"), movedFolders: [fresh.folder] }));
+    expect(await placesFor(repo, fresh.id)).toEqual([undefined]);
   });
 
   it("a copy restored from a backup, whose certificate carries the first project's id", async () => {
@@ -992,6 +995,25 @@ describe("FR-1152: after a split, the place given is the moved project's own fol
     // The move took no folder of that name: it may be another project's there now.
     await editList((r) => void (r.movedFolders = [s.too.folder]));
     expect(await placesFor(s.repo, s.goes.id)).toEqual([undefined]);
+  });
+
+  it("the old place unplugged, and this computer's list shows that the folder came into use again: nothing there is given", async () => {
+    const s = await destroyedAfterSplit();
+    const off = join(kit.tmp, "Volumes", "Off", "Lib");
+    const [r] = (JSON.parse(await readFile(listFile(), "utf8")) as { records: PendingOldCopy[] }).records as [PendingOldCopy];
+    const first = { ...r, oldRoot: off };
+    const later = (x: object) => writeFile(listFile(), JSON.stringify({ formatVersion: 1, records: [first, { ...first, id: "later", libraryId: "another-library", split: false, oldRoot: join(kit.tmp, "Q"), newRoot: join(kit.tmp, "R"), ...x }] }));
+    const given = at(off, s.goes.folder);
+    await later({});
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([given]);
+    // Another library was moved into the folder, also when its path is written another way; or the library there was split once more.
+    for (const x of [{ newRoot: off }, { newRoot: join(kit.tmp, "volumes", "OFF", "lib") }, { oldRoot: off, split: true }]) {
+      await later(x);
+      expect(await placesFor(s.repo, s.goes.id), JSON.stringify(x)).toEqual([undefined]);
+    }
+    // A record that names no new place shows nothing, and breaks nothing.
+    await later({ newRoot: 5 });
+    expect(await placesFor(s.repo, s.goes.id)).toEqual([given]);
   });
 
   it("an old place that never answers holds the answer up two seconds at most, and the next one not at all", async () => {
