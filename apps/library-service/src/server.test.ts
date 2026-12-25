@@ -2553,6 +2553,7 @@ describe("review round 2: library move (R102 N1–N3)", () => {
     const b = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dirB } } })).json.batchId;
     await progB;
     await importsParked(pid, a, b); // FR-982
+    expect([await batchState(pid, a), await batchState(pid, b)]).toEqual(["paused", "paused"]); // both held between items, nothing left to store
     expect([a, b].map((id) => svc.state.session!.batches.has(id))).toEqual([true, true]); // both still running
     // Batch b cannot reach a safe point: its suspend never settles.
     const hb = svc.state.session!.batches.get(b)!.handle;
@@ -2782,6 +2783,7 @@ describe("review round 3: move and background work (R106)", () => {
     const b = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dirB } } })).json.batchId;
     await pb;
     await importsParked(pid, a, b); // FR-982: at rest, so the move's earlier waits have nothing of theirs to wait for
+    expect([await batchState(pid, a), await batchState(pid, b)]).toEqual(["paused", "paused"]);
     const ha = svc.state.session!.batches.get(a)!.handle;
     const realA = ha.suspend.bind(ha);
     ha.suspend = () => new Promise((r) => setTimeout(r, 300)).then(realA); // lands late
@@ -2860,6 +2862,31 @@ describe("review round 3: move and background work (R106)", () => {
     expect(slowed).toBe(1); // the record was read as `paused` inside the change that saved it
     await svc.state.idle();
     expect(await batchState(pid, id)).toBe("finished");
+  });
+
+  it("FR-982: held imports are at rest before a move is asked: each of them is waited for, not only the first or the last", async () => {
+    await start();
+    await openNewLibrary();
+    const pid = await newProject();
+    const dirA = await pdfFolder(8, "pa");
+    const dirB = await pdfFolder(8, "pb");
+    const pa = holdBatch((d) => d.done >= 1);
+    const a = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dirA } } })).json.batchId;
+    await pa;
+    await importsParked(pid, a);
+    // From here on an import's record is saved half a second late, with the write queue free meanwhile. So b's record says
+    // `paused` half a second after b was held at the earliest, and a wait that does not look at b has ended long before.
+    const { repo } = svc.state.session!;
+    const mutate = repo.mutate.bind(repo);
+    vi.spyOn(repo, "mutate").mockImplementation((async (...change) => {
+      await new Promise((r) => setTimeout(r, 500));
+      return mutate(...change);
+    }) as typeof repo.mutate);
+    const pb = holdBatch((d) => d.batchId !== a);
+    const b = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dirB } } })).json.batchId;
+    await pb;
+    await importsParked(pid, a, b, a); // a is at rest already: a wait for only the first or the last one given would not wait for b
+    expect([await batchState(pid, a), await batchState(pid, b)]).toEqual(["paused", "paused"]);
   });
 
   it("undo while the import runs → 409 (BatchRefusedError kind, not text)", async () => {
