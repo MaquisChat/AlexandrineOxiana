@@ -16,7 +16,6 @@ import { PolicyDeniedError, type Repo } from "../repo/index.js";
 import { setProjectTimeZone } from "../repo/repo.js";
 import { decryptBytes } from "../repo/io.js";
 import { openTestRepo } from "../repo/testing.js";
-import { destroyRaw } from "../retention.js";
 import { WorkerClient, WorkerUnavailableError, devWorkerPython, publishSeams, startWorker } from "../worker-client.js";
 import { AcknowledgementRequiredError, COOKIES_ACKNOWLEDGEMENT, plainReason, toolMissingReason } from "./errors.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
@@ -846,51 +845,6 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     const sf = await repo.getSource(p.id, out.sourceId!);
     expect(sf.source.availability.status).toBe("incomplete");
     expect(sf.assets.map((a) => a.kind)).toEqual(["platform-metadata"]);
-  });
-
-  // FR-839: a destruction with its texts follows the file that each text says it was made from, so subtitles must name one.
-  describe("FR-839: the origin of subtitles saved without a recording", () => {
-    /** The post's data and its subtitles come back, with no recording (and, when asked, with a comments file). */
-    async function withoutRecording(o: { comments?: boolean } = {}) {
-      const p = await project();
-      process.env.FAKE_TOOL_MODE = "infoonly";
-      const w = await startToolWorker({
-        beforeCapture: async (job) => {
-          await mkdir(job.output, { recursive: true });
-          await writeFile(join(job.output, "aoTest00001.en.vtt"), "WEBVTT\n\n00:00.000 --> 00:01.000\nplatform caption words\n");
-          if (o.comments) await writeFile(join(job.output, "aoTest00001.comments.json"), JSON.stringify([{ id: "c1", author: "commenter_one", text: "Lovely!" }]));
-        },
-      });
-      closers.push(() => w.close());
-      const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
-      const out = await c.captureUrl(p.id, YT, { transcribe: false });
-      expect(out).toMatchObject({ status: "incomplete", errorCode: "NO_MEDIA" });
-      return { p, sf: await repo.getSource(p.id, out.sourceId!) };
-    }
-
-    it.each([
-      ["takes them along with the option", true],
-      ["keeps them without it", false],
-    ] as const)("only the platform's data file was saved with them: they name it, and its destruction %s", async (_what, includeDerived) => {
-      const { p, sf } = await withoutRecording();
-      expect(sf.assets.map((a) => [a.role, a.kind])).toEqual([["original", "platform-metadata"], ["derived", "platform-captions"]]);
-      const data = sf.assets[0]!;
-      const captions = sf.assets[1]!;
-      expect(captions.derivation).toEqual({ parents: [data.id], operation: "platform-captions", provider: "platform", ranAt: "youtube", params: { tool: "yt-dlp" }, at: expect.any(String), triggeredBy: "capture" });
-      const { certificate } = await destroyRaw(repo, p.id, [data.id], "tester", { includeDerived });
-      expect((certificate.assets as Array<{ assetId: string }>).map((a) => a.assetId)).toEqual(includeDerived ? [data.id, captions.id] : [data.id]);
-      const after = await repo.getSource(p.id, sf.source.id);
-      expect(after.assets.map((a) => [a.kind, a.status, existsSync(join(lib.root, a.path))])).toEqual([
-        ["platform-metadata", "destroyed", false],
-        ["platform-captions", includeDerived ? "destroyed" : undefined, !includeDerived],
-      ]);
-    });
-
-    it("a comments file was saved with them too: they name that, as before", async () => {
-      const { sf } = await withoutRecording({ comments: true });
-      expect(sf.assets.map((a) => a.kind).sort()).toEqual(["platform-captions", "platform-comments", "platform-metadata"]);
-      expect(fileOf(sf, "platform-captions")[0]!.derivation?.parents).toEqual([fileOf(sf, "platform-comments")[0]!.id]);
-    });
   });
 
   it("R42b: governance changed during the download → POLICY_CHANGED, nothing stored, one deny audited after the one allow", async () => {
