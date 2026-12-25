@@ -356,6 +356,35 @@ it.each([
   expect(kit.repo.listSourceIds(p.id)).toEqual([]);
 });
 
+it.each([
+  ["pasted", "stop", PageFetchEnded], ["pasted", "lock", ProjectLockedError],
+  ["browser", "close", LibraryClosedError], ["browser", "lock", ProjectLockedError],
+] as const)("ends a %s page that is being cleaned at once on %s, as one that still waits (FR-987)", async (caller, how, error) => {
+  const p = await makeProject(kit, GOV, true);
+  const cleaner = unanswering();
+  const stop = new AbortController();
+  // A page of its own: one that ran out of time would be refused for ten minutes.
+  const html = `<p>running ${caller} ${how}</p>`;
+  try {
+    const outcome = whileOpen(kit.lib, how === "close" ? stop.signal : undefined, async (): Promise<unknown> => save(caller, p.id, html, true, stop.signal))
+      .then(() => "saved", (e: unknown) => e);
+    await vi.waitFor(() => expect(cleaner.launch).toHaveBeenCalledOnce());
+    expect(htmlStripStats()).toMatchObject({ active: 1, queued: 0 });
+    expect(cleaner.kill).not.toHaveBeenCalled();
+    const locked = how === "lock" ? kit.repo.lockProject(p.id) : undefined;
+    if (!locked) stop.abort();
+    expect(cleaner.kill).toHaveBeenCalledOnce(); // Inside the lock or the stop itself, before anything is waited for.
+    await locked;
+    expect(await outcome).toBeInstanceOf(error);
+    await cleaned();
+    expect(helperUsage()).toBe(0);
+    if (how === "lock") await kit.repo.unlockProject(p.id, PASS);
+    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+  } finally {
+    cleaner.exit(); // A test that failed before the kill would otherwise keep the place.
+  }
+});
+
 it("holds the charge through the text job of a page added to an earlier source", async () => {
   const text = await holdPageTextWorkers();
   onTestFinished(() => text.dispose());

@@ -130,6 +130,28 @@ async function expectSavedPage(projectId: string, expectedId?: string) {
   expect((await repo.verifyAudit(projectId)).ok).toBe(true);
 }
 
+/** Whether the process still exists. */
+function running(pid: number) {
+  try {
+    return process.kill(pid, 0);
+  } catch (error) {
+    expect(error).toMatchObject({ code: "ESRCH" });
+    return false;
+  }
+}
+
+/** The real cleaner processes started from here on, in the order they were started. */
+function watchCleaners() {
+  const cleaners: ReturnType<typeof startHelper>[] = [];
+  const launch = helpers.startHelper;
+  vi.spyOn(helpers, "startHelper").mockImplementation((heap, kind) => {
+    const helper = launch(heap, kind);
+    if (kind === "strip") cleaners.push(helper);
+    return helper;
+  });
+  return cleaners;
+}
+
 it("cannot clean a page in the real strip helper when the marker is withheld", async () => {
   await holdCleaner(10);
   const helper = startHelper(512, "strip");
@@ -185,14 +207,6 @@ it("cleans each captured page in a fresh process, which has exited after the req
     if (kind === "strip") cleaners.push(helper);
     return helper;
   });
-  const running = (pid: number) => {
-    try {
-      return process.kill(pid, 0);
-    } catch (error) {
-      expect(error).toMatchObject({ code: "ESRCH" });
-      return false;
-    }
-  };
   const cleaner = await holdCleaner();
   const request = h.send();
   await cleaner.entered;
@@ -280,6 +294,70 @@ it.each(["close", "switch"])("does not stage or publish after session removal du
     expect.soft(h.events()).toEqual([]);
     expect((await auditEvents(kit, h.project)).filter(e => e.action === "capture")).toEqual([]);
   } finally {
+    finish.release();
+    await closing;
+  }
+});
+
+it("ends a running cleaning when its encrypted project is locked, and answers as for a locked project (FR-987)", async () => {
+  const h = await setup({}, true);
+  const cleaners = watchCleaners();
+  const cleaner = await holdCleaner(); // Not released before the checks: only the lock may end the cleaning.
+  const request = h.send();
+  try {
+    await cleaner.entered;
+    expect(cleaners).toHaveLength(1);
+    const pid = cleaners[0]!.pid!;
+    expect(running(pid)).toBe(true);
+    expect(cleaners[0]!.dead).toBe(false);
+    expect(htmlStripStats()).toMatchObject({ active: 1, alive: 1 });
+    expect((await post(`/projects/${h.project.id}/lock`)).statusCode).toBe(200);
+    expect(cleaners[0]!.dead).toBe(true); // The lock has ended it: nothing here let the held cleaner go.
+    const response = await request;
+    expect(response.statusCode).toBe(423);
+    expect(response.json()).toMatchObject({ error: { code: "PROJECT_LOCKED", message: "This project is locked. Its passphrase is needed." } });
+    await cleaners[0]!.exited;
+    expect(running(pid)).toBe(false);
+    expect(htmlStripStats()).toMatchObject({ active: 0, alive: 0, queued: 0 });
+    expect(staged).toEqual([]);
+    expect(h.events()).toEqual([]);
+    expect((await h.unlock()).statusCode).toBe(200);
+    expect(service.state.requireSession().repo.listSourceIds(h.project.id)).toEqual([]);
+  } finally {
+    cleaner.release(); // Harmless once the process has gone; it ends a run that failed before the kill.
+  }
+});
+
+it.each(["close", "switch"])("ends a running cleaning when its session is removed by a %s (FR-987)", async action => {
+  const h = await setup();
+  const cleaners = watchCleaners();
+  const cleaner = await holdCleaner(); // Not released before the checks.
+  const request = h.send();
+  await cleaner.entered;
+  const { state } = service;
+  const removed = gate(), finish = gate();
+  const stop = state.stopSessionWork.bind(state);
+  vi.spyOn(state, "stopSessionWork").mockImplementationOnce(async (...args) => {
+    removed.release();
+    if (action === "close") await finish.promise;
+    return stop(...args);
+  });
+  const closing = action === "close" ? post("/libraries/close") : post("/libraries", { path: h.dest, name: "Other" });
+  try {
+    if (action === "close") await removed.promise;
+    else expect((await closing).statusCode).toBe(200);
+    expect(cleaners).toHaveLength(1);
+    expect(cleaners[0]!.dead).toBe(true); // The removal has ended it: nothing here let the held cleaner go.
+    const response = await request;
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: { code: "LIBRARY_CLOSED", message: unconfirmed } });
+    await cleaners[0]!.exited;
+    expect(htmlStripStats()).toMatchObject({ active: 0, alive: 0, queued: 0 });
+    expect(staged).toEqual([]);
+    expect(h.events()).toEqual([]);
+    expect((await auditEvents(kit, h.project)).filter(e => e.action === "capture")).toEqual([]);
+  } finally {
+    cleaner.release();
     finish.release();
     await closing;
   }

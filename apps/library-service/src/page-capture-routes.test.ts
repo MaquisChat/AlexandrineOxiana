@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PageFetchEnded, WorkerJobError, checkBrowserBeforeStart, deviceDeps, fetchPage, sweepPageWork, type FetchedPage, type WorkerClient, type WorkerToolsClient } from "@ao/library";
 import { PAGE_TRIAL_ERRORS } from "@ao/shared";
+import * as helpers from "../../../packages/library/src/helper-process.js";
 import { createService, type LibraryService } from "./server.js";
 
 vi.mock("@ao/library", async original => {
@@ -339,6 +340,39 @@ it("only the matching stop aborts the browser and reports stopped without a sour
   expect(await last(captureId)).toEqual({ captureId, end: "stopped" });
   expect(events.at(-1)).toMatchObject({ finished: true, captureId, end: "stopped" });
   expect(service.state.requireSession().repo.listSourceIds(id)).toEqual([]);
+});
+
+it("ends the cleaning of a page that the person stops, and takes the next page (FR-987)", async () => {
+  // Stands in for the cleaner's process: it never answers, it exits when it is killed, and its request fails then.
+  let exit!: () => void;
+  const exited = new Promise<void>(resolve => { exit = resolve; });
+  const kill = vi.fn(() => exit());
+  const standIn = {
+    pid: 1, exited, dead: false, kill, ref() {}, unref() {},
+    request: () => exited.then(() => { throw new Error("ended"); }),
+  } as unknown as ReturnType<typeof helpers.startHelper>;
+  const real = helpers.startHelper;
+  const launch = vi.spyOn(helpers, "startHelper").mockImplementation((heap, kind) => kind === "strip" ? standIn : real(heap, kind));
+  fetch.mockImplementationOnce(async () => ({ ...page(), html: "<p>fixture</p>" }));
+  try {
+    const captureId = await start();
+    await vi.waitFor(() => expect(launch).toHaveBeenCalledWith(expect.anything(), "strip"));
+    expect((await get()).json()).toEqual({ running: { captureId, phase: "saving" } });
+    expect(kill).not.toHaveBeenCalled();
+    expect((await post(path + "/" + captureId + "/stop", {})).statusCode).toBe(204);
+    expect(kill).toHaveBeenCalledOnce(); // The stop has ended it: nothing here let the cleaning go on to an end of its own.
+    expect(await last(captureId)).toEqual({ captureId, end: "stopped" });
+    expect(events.at(-1)).toMatchObject({ finished: true, captureId, end: "stopped" });
+    expect(service.state.requireSession().repo.listSourceIds(id)).toEqual([]);
+    // The one page slot is free again: the next page is taken, and saved. Run alone, this is the first save of the
+    // process, and on a busy machine it takes longer than the one second for which the status helper waits.
+    const next = await start();
+    await vi.waitFor(async () => expect((await get()).json().last?.captureId).toBe(next), { timeout: 30_000 });
+    expect(await last(next)).toMatchObject({ sourceId: expect.any(String) });
+  } finally {
+    exit(); // Ends a run that failed before the kill.
+    launch.mockRestore(); // This file resets its mocks before each test, but does not restore spies.
+  }
 });
 
 it("returns typed endings only, without retaining browser exceptions, redirect targets or empty captures", async () => {

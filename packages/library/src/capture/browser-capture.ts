@@ -533,7 +533,7 @@ export async function chargingHtml<T>(capture: (charge: HtmlCharge) => Promise<T
  * that ran out of time is refused at once for HTML_STRIP_RETRY_AFTER_TIMEOUT_MS (R107). HtmlSnapshotRefusedError when
  * not kept; a cleaner missing from the installation is reported as such.
  * `consumer` is charged for the result, which stays as bytes when it is long. When `stop` ends the capture while the
- * page still waits, this ends at once with its reason.
+ * page waits or is being cleaned, this ends at once with its reason.
  *
  * Archived snapshots are only ever rendered in a sandboxed iframe — no allow-scripts, no
  * allow-same-origin, CSP `script-src 'none'`, served from a separate origin or a blob — never in
