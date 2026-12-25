@@ -2034,4 +2034,12 @@ describe("SourceDetail: \"Edit details\" while the record under it changes (FR-9
     expect(saved).toEqual([{ issued: "2020" }]);
     expect(within(region).getByRole("heading", { level: 2 }).textContent).toBe("Ethnography at Work");
   });
+
+  it("an emptied date and an emptied publisher are sent, so that a wrong value can be taken away", async () => {
+    const { saved, type, save } = await openForm();
+    type("Date", "");
+    type("Publisher", " ");
+    await save();
+    expect(saved).toEqual([{ issued: "", publisher: "" }]);
+  });
 });
