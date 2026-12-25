@@ -584,8 +584,12 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
   }
   const finalRoot = join(dest, folder);
   activePartials.add(root);
+  // One level at a time: a working folder that was moved away or deleted meanwhile is not made again by its path, but
+  // stops the export. A second one would not be known as this export's own, and its copies would stay (FR-984).
   const mkdir = async (p: string) => {
-    await fsp.mkdir(p, { recursive: true, mode: 0o700 });
+    await fsp.mkdir(p, { mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "EEXIST") throw err;
+    });
   };
 
   const notes: string[] = [];
@@ -618,6 +622,7 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
       const name = withCollisionSuffix(nameOf(libFolder), (n) => takenFolders.has(foldName(n)), { isFile: false });
       takenFolders.add(foldName(name));
       const dir = join(sourcesDir, name);
+      await mkdir(dir);
       await mkdir(join(dir, "files"));
       const written: string[] = [];
       const takenFiles = new Set<string>();
@@ -659,7 +664,7 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
           continue;
         }
         // No proxy: the original only if, read again, it carries no location.
-        await mkdir(workDir);
+        await fsp.mkdir(workDir, { recursive: true, mode: 0o700 });
         if (process.platform !== "win32") await fsp.chmod(workDir, 0o700);
         const ext = a.path.replace(/\.enc$/u, "").split(".").pop() ?? "bin";
         const check = join(workDir, `check-${randomUUID()}.${ext}`);

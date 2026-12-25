@@ -2,13 +2,14 @@
  * FR-984. A whole-project export that stops removes the `.partial` folder it made, and never another folder that the same
  * path leads to by then: the chosen place swapped for a link, or the folder itself replaced. The export notes which
  * folder it made right after making it, and clears only that one. Another person's folder is planted under the same name
- * here, and must be as it was afterwards.
+ * here, and must be as it was afterwards. Where the export's folder was moved away between two sources, the export stops
+ * and does not make it again: a second one would not be known as its own, and its readable copies would stay.
  */
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { link, lstat, mkdir, readFile, readdir, rename, stat, symlink, utimes } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { link, lstat, mkdir, readFile, readdir, realpath, rename, stat, symlink, utimes } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Project } from "@ao/core";
+import type { Project, SourceFile } from "@ao/core";
 import { shutdownExtractors } from "../extract/index.js";
 import * as atomic from "../fs/atomic.js";
 import { NotTheCheckedFile, shredPath } from "../fs/shred.js";
@@ -22,6 +23,7 @@ const at = vi.hoisted(() => {
   return {
     made: undefined as Step, // before the folder is made
     ready: undefined as Step, // once it is made, before the export goes on
+    below: undefined as Step, // once the next folder in it is made
     look: undefined as Step, // before the first look at which folder it is
     mode: undefined as Step, // before its mode is set (never on Windows)
     place: undefined as Step, // before the export looks where the folder really is
@@ -31,9 +33,9 @@ const at = vi.hoisted(() => {
 const bigNumbers = vi.hoisted(() => ({ on: false }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
-  const stepped = <F>(key: keyof typeof at, call: F): F =>
+  const stepped = <F>(key: keyof typeof at, call: F, where = /\.partial$/u): F =>
     (async (...args: unknown[]) => {
-      if (String(args[0]).endsWith(".partial")) {
+      if (where.test(String(args[0]))) {
         const step = at[key];
         at[key] = undefined;
         await step?.();
@@ -41,9 +43,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       return (call as (...a: unknown[]) => unknown)(...args);
     }) as F;
   const ready = stepped("ready", async (_path: string) => {});
+  const below = stepped("below", async (_path: string) => {}, /\.partial[\\/]/u);
   const mkdir = async (path: string, opts?: Parameters<typeof real.mkdir>[1]) => {
     const answer = await real.mkdir(path, opts);
     await ready(path);
+    await below(path);
     return answer;
   };
   const lstat = async (path: string, opts?: Parameters<typeof real.lstat>[1]) => {
@@ -66,10 +70,13 @@ const NAME = "Zanzibar Orchard";
 const THEIRS = "a person's own notes\n";
 const EIO = () => Object.assign(new Error("The disk said no"), { code: "EIO" });
 const FAILED_EIO = { name: "ExportFailedError", code: "EIO" };
+const GONE = { name: "ExportFailedError", code: "ENOENT" };
 const IN_LIBRARY = { name: "ExportDestinationError", message: "Choose a folder outside the library for the export" };
 const copyFile = atomic.copyFileAtomic;
+const writeFile = atomic.writeFileAtomic;
 
 let kit: Kit;
+let outer: Kit | undefined; // set: `kit` lies in the folder of this one, reached through a link
 let dest: string; // the chosen place
 let moved: string; // where a test moves it
 let other: string; // another place, chosen for nothing
@@ -80,10 +87,13 @@ beforeEach(async () => {
   other = join(kit.tmp, "Another Place");
 });
 afterEach(async () => {
-  at.made = at.ready = at.look = at.mode = at.place = undefined;
+  at.made = at.ready = at.below = at.look = at.mode = at.place = undefined;
   bigNumbers.on = false;
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   await kit.close();
+  await outer?.close();
+  outer = undefined;
 });
 afterAll(async () => {
   await shutdownExtractors();
@@ -93,11 +103,26 @@ const actions = async (p: Project) => (await auditEvents(kit, p)).map((e) => e.a
 const foldersIn = async (dir: string) => (existsSync(dir) ? (await readdir(dir)).sort() : []);
 const run = (p: Project) => exportProjectOpenFormats(kit.repo, p.id, dest);
 
-async function projectWith(encrypted = false): Promise<{ p: Project }> {
+async function projectWith(encrypted = false, sources = 1): Promise<{ p: Project; last: SourceFile }> {
   const p = await makeProject(kit, OPEN_GOV, encrypted, NAME);
-  const file = await scratchFile(kit, "Quiet Lagoon.pdf", "%PDF-1.7\nledger\n%%EOF\n");
-  await addSource(kit, p, { title: "Harbour ledgers of Lamu", files: [{ path: file, role: "original", handling: "copy" }] });
-  return { p };
+  let last!: SourceFile;
+  for (let n = 1; n <= sources; n++) {
+    const file = await scratchFile(kit, "Quiet Lagoon.pdf", `%PDF-1.7\nledger ${n}\n%%EOF\n`);
+    last = await addSource(kit, p, { title: "Harbour ledgers of Lamu", files: [{ path: file, role: "original", handling: "copy" }] });
+  }
+  return { p, last };
+}
+
+/** Another library takes the kit's place, in a temporary folder behind a link, as on a Mac: its path is not where it really is. */
+async function libraryBehindLink(): Promise<void> {
+  outer = kit;
+  const link = join(outer.tmp, "Temporary");
+  await mkdir(join(outer.tmp, "Real Temporary"));
+  await symlink(join(outer.tmp, "Real Temporary"), link, "junction");
+  for (const name of ["TMPDIR", "TEMP"]) vi.stubEnv(name, link); // TEMP: the same on Windows
+  kit = await makeKit();
+  expect(kit.lib.root.startsWith(link)).toBe(true);
+  expect(await realpath(kit.lib.root)).not.toBe(kit.lib.root);
 }
 
 /** Runs `step` around the copying of each original into the export; `to` is where the copy goes. */
@@ -106,6 +131,26 @@ function onCopy(step: (copy: () => Promise<unknown>, to: string) => Promise<unkn
     const copy = () => copyFile(...args);
     return args[1].includes(".partial") ? step(copy, args[1]) : copy();
   }) as typeof copyFile);
+}
+
+/** The second original's copy fails once it is there. */
+function secondCopyFails() {
+  let copies = 0;
+  return onCopy(async (copy) => {
+    await copy();
+    if (++copies === 2) throw EIO();
+  });
+}
+
+/** Runs `step` once, when the first source is whole in the export: nothing in the export's folder is open then. */
+function afterFirstSource(step: () => Promise<void>) {
+  let done = false;
+  return vi.spyOn(atomic, "writeFileAtomic").mockImplementation(async (path, ...rest) => {
+    await writeFile(path, ...rest);
+    if (done || !path.includes(".partial") || !path.endsWith(".md")) return;
+    done = true;
+    await step();
+  });
 }
 
 /** Runs `step` around the append of the entry named `action`. */
@@ -229,6 +274,16 @@ describe("FR-984: a project export that stops leaves another folder of its folde
     await expectAsItWas(other, name);
   });
 
+  it("another folder put under its name between two sources: the export stops there and puts nothing into that one", async () => {
+    const { p } = await projectWith(true, 2);
+    let name = "";
+    afterFirstSource(async () => {
+      name = await swapForTheirs(other);
+    });
+    await expect(run(p)).rejects.toMatchObject(GONE);
+    await expectAsItWas(other, name);
+  });
+
   it("the rule it rests on: shredPath, told which folder to expect, refuses another one at that path and touches nothing in it", async () => {
     const mine = join(kit.tmp, "mine");
     await mkdir(mine);
@@ -308,7 +363,7 @@ describe("FR-984: a project export that stops still removes its own folder", () 
     expect(await foldersIn(realPlace)).toEqual([]);
   });
 
-  it("the chosen place leads into the library as the folder is made: refused with no copy, and the folder made there goes", async () => {
+  async function leadsIntoLibrary() {
     const { p } = await projectWith();
     const inLibrary = join(kit.lib.root, p.folder);
     const before = await foldersIn(inLibrary);
@@ -323,6 +378,12 @@ describe("FR-984: a project export that stops still removes its own folder", () 
     expect(await foldersIn(inLibrary)).toEqual(before);
     expect(copied).not.toHaveBeenCalled();
     expect(await actions(p)).toEqual([STARTED]);
+  }
+  it("the chosen place leads into the library as the folder is made: refused with no copy, and the folder made there goes", leadsIntoLibrary);
+
+  it("the same with the temporary folder behind a link: where the library really is counts, not its path", async () => {
+    await libraryBehindLink();
+    await leadsIntoLibrary();
   });
 
   // A limit, not a wish: the export knows its folder by a path, so it cannot follow one that was moved.
@@ -339,5 +400,84 @@ describe("FR-984: a project export that stops still removes its own folder", () 
     expect(existsSync(dest)).toBe(false);
     expect(await foldersIn(moved)).toEqual([name]);
     expect((await walk(join(moved, name))).some((n) => n.endsWith(".pdf"))).toBe(true);
+  });
+});
+
+// What was copied before the move stays where the folder went (the limit above). Nothing is copied after it.
+describe("FR-984: a project export whose folder is gone between two sources stops, and does not make it again", () => {
+  it.each<[string, () => Promise<void>]>([
+    ["its folder", async () => rename(join(dest, await workingName()), moved)],
+    ["the chosen place, with the folder it lies in,", () => rename(dirname(dest), moved)],
+  ])("%s moved away: no later copy is made, and nothing is left in the chosen place", async (_gone, takeAway) => {
+    dest = join(kit.tmp, "Shelf", "Chosen Place");
+    const { p } = await projectWith(true, 2);
+    afterFirstSource(takeAway);
+    const copied = secondCopyFails();
+    const err = await run(p).catch((e: unknown) => e);
+    expect(await foldersIn(dest)).toEqual([]);
+    expect(err).toMatchObject(GONE);
+    expect(copied).toHaveBeenCalledTimes(1);
+  });
+
+  it("nothing else goes wrong: it is still not answered as a finished export, which would lack the first source", async () => {
+    const { p } = await projectWith(true, 2);
+    afterFirstSource(async () => rename(join(dest, await workingName()), moved));
+    await expect(run(p)).rejects.toMatchObject(GONE);
+    expect(await foldersIn(dest)).toEqual([]);
+    expect(await actions(p)).toEqual([STARTED]);
+  });
+
+  it("its folder moved away while the next source's folders are being made", async () => {
+    const { p } = await projectWith(true, 2);
+    afterFirstSource(async () => {
+      const name = await workingName();
+      at.below = () => rename(join(dest, name), moved);
+    });
+    await expect(run(p)).rejects.toMatchObject(GONE);
+    expect(await foldersIn(dest)).toEqual([]);
+  });
+
+  it("its folder given the finished name by hand: only that folder stays", async () => {
+    const { p } = await projectWith(true, 2);
+    let finished = "";
+    afterFirstSource(async () => {
+      const name = await workingName();
+      finished = name.replace(/\.partial$/u, "");
+      await rename(join(dest, name), join(dest, finished));
+    });
+    await expect(run(p)).rejects.toMatchObject({ name: "ExportFailedError" });
+    expect(await foldersIn(dest)).toEqual([finished]);
+  });
+
+  it("the chosen place swapped for a link into the library: the library holds nothing new", async () => {
+    const { p } = await projectWith(true, 2);
+    const inLibrary = join(kit.lib.root, p.folder);
+    const before = await foldersIn(inLibrary);
+    afterFirstSource(() => swapFor(inLibrary));
+    await expect(run(p)).rejects.toMatchObject(GONE);
+    expect(await foldersIn(inLibrary)).toEqual(before);
+  });
+});
+
+describe("FR-984: a project export makes its folders one by one", () => {
+  it("one that is there already is used, for a source's second derived text, and each is closed to others", async () => {
+    const { p, last } = await projectWith();
+    for (const lang of ["en", "sw"]) {
+      await kit.repo.addDerivedAsset(p.id, last.source.id, {
+        fromPath: await scratchFile(kit, `${lang}.txt`, `the text in ${lang}`),
+        kind: "ocr-text",
+        tool: "test",
+        ext: "txt",
+        lang,
+        derivation: { parents: [last.assets[0]!.id], operation: "ocr", provider: "test", ranAt: "local", params: {}, at: kit.clock.now.toISOString(), triggeredBy: "tester" },
+      });
+    }
+    const { path } = await run(p);
+    const texts = (await walk(path)).filter((n) => n.includes("/files/derived/"));
+    expect((await Promise.all(texts.map((n) => readFile(join(path, n), "utf8")))).sort()).toEqual(["the text in en", "the text in sw"]);
+    if (process.platform === "win32") return;
+    const modes: number[] = [];
+    for (let dir = dirname(join(path, texts[0]!)); dir !== dest; dir = dirname(dir)) modes.push((await stat(dir)).mode & 0o777);
+    expect(modes).toEqual([0o700, 0o700, 0o700, 0o700, 0o700]); // derived, files, the source, Sources, the export
   });
 });
