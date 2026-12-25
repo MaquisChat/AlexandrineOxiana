@@ -197,3 +197,8 @@ Then 22 more, small unless marked: FR-695 (3) · FR-695 (4): the app asks where 
 - G1: the rule "M-c" of the Governance screen's tests, `packages/ui/src/routes/governance.library-check.test.tsx:1374-1410` on `wip/r1165-line` (text typed and not yet left "never carries over to other rules"); the words of (a) at `packages/ui/src/screens/GovernanceSettings.tsx:121`. Raised by the repairer and by both looks of `wip/r1165-line`.
 - G2: FR-1104 (2) and (3); the two reviews of `wip/fr986-extension-waits` at `925a17e3`. The proposal of 1 (a) is the coordinator's and has no plan yet.
 - "Read this first", long waits: `briefs/long-requests-on-a-mac-r1171.md`, section 1; FR-1071.
+
+## Added 25 December 2026 UTC (R1172)
+
+- C27 point 2, D5 points 12 and 13, G3, G4, "Not ready to ask yet": `briefs/real-tools-r1168/reconcile.md`, part 4 (drafts 1 to 6) and its last part. The sorted paper of all differences is `briefs/real-tools-r1168/real-tools.md`.
+- G2: `briefs/plans-r1172/FR-986-page.md`, sections 7 and 8.

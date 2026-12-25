@@ -4,7 +4,7 @@
 
 This is one list of everything that waits for your answer, from November until this morning. What you have answered already, and what became pointless because the app changed, is left out. The app is still being compared with the real tools and services it works with. The new questions from that are not ready yet; the end of part E names them.
 
-**Since this list was written:** you answered part A on 25 December (“Approve all nine”). It is being built. Part G, at the end, holds two new questions.
+**Since this list was written:** you answered part A on 25 December (“Approve all nine”). It is being built. Part G, at the end, holds four new questions.
 
 ## Read this first: until a newer build
 
@@ -23,7 +23,7 @@ Some things can lose or show research data today, and some do not work properly 
 
 **Does not work properly yet**
 
-- **Transcripts can end too early** and still look finished. If a recording has a damaged spot, or was joined from several parts, the text stops there, and a new try stops at the same place. This is probably what you saw in the first check of build 30. In a recording with two languages, whole passages can be missing. So check each transcript against its recording. Under repair. (FR-1051, FR-1052)
+- **Transcripts can end too early** and still look finished. If a recording has a damaged spot, or was joined from several parts, the text stops there, and a new try stops at the same place. This may be what you saw in the first check of build 30; it is not proven. In a recording with two languages, whole passages can be missing. So check each transcript against its recording. Under repair. (FR-1051, FR-1052)
 - **YouTube and TikTok.** Saving a whole channel, a playlist or a TikTok profile brings in no post, although the app says “Finished.” And a single YouTube video that has automatic captions can very probably not be saved. You then read “The platform is limiting requests right now. Wait a while, then try again.”, but waiting does not help. Both are under repair. After that, please try one real video and one small real channel from start to end. (FR-1006, FR-1025)
 - **The sync with your Zotero account** can stop for good after its first run, for example because a picture or a Word file is attached to an item. It then blames the internet connection every time. Bringing in the Zotero file on this Mac is not affected. Under repair. (FR-1018)
 - **Articles and books added by “Find and acquire”.** Volume, issue and pages are missing, although the app says “Record complete”. The app can also take a review of a book for the book itself. Check the details before you cite them. Under repair. (FR-1038, FR-1047)
@@ -98,13 +98,13 @@ All the rest is a list to look things up in. As long as you do not answer, the a
 | C24 | Files that other tools left on your Mac | The app removes them | small |
 | C25 | When the app fails | Keep a file with the errors, and start again once | medium |
 | C26 | A blank window when you sign in to your university library | Wait for a set time, then say so | medium |
-| C27 | What does not come along from Zotero | A field for the base folder; name the rest | medium |
+| C27 | What does not come along from Zotero and Calibre | A field for the base folder; name the rest | medium |
 | **D** | **What you meet often on the screens (13)** | | |
 | D1 | Every recording you add is marked “Needs review” | Only when something was guessed, and say what | small |
 | D2 | Readable names for the kinds of files | The names in the list there | small |
 | D3 | Two lines about work in the background that never appear | Show them | small |
 | D4 | “Include comments” in a project that cannot take them | Say it beside the box | small |
-| D5 | Saving videos and posts, and searching: eleven short points | (a) in each | small to medium |
+| D5 | Saving videos and posts, and searching: thirteen short points | (a) in each | small to medium |
 | D6 | A transcript that is ready just as you open its screen | Show it by itself | small |
 | D7 | Two switches in the project's rules that change nothing | Show them as facts | small |
 | D8 | “Copy citation” | Offer the full entry too | small |
@@ -123,9 +123,11 @@ All the rest is a list to look things up in. As long as you do not answer, the a
 | E7 | Drawing a box around part of a PDF page | Leave it until you miss it | nothing to build |
 | E8 | 32 things that stay as they are, unless you object | No answer needed | nothing to build |
 | **F** | **Not questions, but only you can do it** | | |
-| **G** | **New on 25 December (2)** | | |
+| **G** | **New on 25 December (4)** | | |
 | G1 | Text you are typing into the rules disappears | Say so, with words the app has | small |
 | G2 | The browser extension while it waits: two points | (a) in each | small |
+| G3 | Pages saved by their address: two short points | Say the reason; leave the rest | small |
+| G4 | Find: five short points | see there | small |
 
 ---
 
@@ -673,7 +675,7 @@ What should the app say when the library's page does not load?
 
 Medium; it needs a trial on a Mac. Since 18 November. (FR-714, FR-715)
 
-### C27. What does not come along from Zotero
+### C27. What does not come along from Zotero and Calibre
 
 You can answer both points, or “C27 as recommended”.
 
@@ -681,12 +683,13 @@ You can answer both points, or “C27 as recommended”.
    - **(a) Add a field for the folder (recommended).** The new words come to you first.
    - **(b) Only change the words of the report.**
    - **(c) Leave it.** If you do not use a base folder, this does not touch you.
-2. *Four more things stay out, and nothing says so:* the tags on highlights, which many people use as codes; the items of group libraries, when the app reads the Zotero file on this Mac; the second half of a highlight that runs over two pages, and the place of a highlight on a kept web page; and highlights made by other programs.
-   - **(a) The report names them now, in the line that already says “Not imported from Zotero: …” (recommended).** The tags on highlights come in later, as a piece of its own. You read all words first.
-   - **(b) Bring in all four.** Large.
+2. *More things stay out, and nothing says so.* (This point was corrected on 25 December. It said that highlights made by other programs stay out. When the app reads the Zotero file on this Mac, they come in.)
+   *Today:* From Zotero these stay out: the tags on highlights, which many people use as codes; and the second half of a highlight that runs over two pages. When the app reads the Zotero file on this Mac, the items of group libraries and the place of a highlight on a kept web page stay out too. Some details of a source stay out as well, for example the court, the conference, the archive and the abstract. From Calibre the language, the description, the rating, your own columns and the highlights of its viewer stay out. The other way round: when the app reads the Zotero file on this Mac, highlights that another program wrote into a PDF come in as if you had made them in Zotero.
+   - **(a) The report names what stayed out, in the line that already says “Not imported from Zotero: …”, and in the same way for Calibre (recommended).** Highlights of other programs still come in. The tags on highlights come in later, as a piece of its own. You read all words first.
+   - **(b) Bring in everything.** Large.
    - **(c) Leave it.**
 
-(a) medium in the first point, small in the second. The first since November, the second new today. (FR-132, FR-1023)
+(a) medium in the first point, small to medium in the second. The first since November, the second new today. (FR-132, FR-1023, FR-1125, FR-1126)
 
 ---
 
@@ -737,7 +740,7 @@ Should the app say so beside the box, before you start?
 
 Small. Since 8 December. (FR-860)
 
-### D5. Saving videos and posts, and searching: eleven short points
+### D5. Saving videos and posts, and searching: thirteen short points
 
 In each, (a) is recommended, so “D5 as recommended” answers all. Where no (b) stands, (b) is: leave it.
 
@@ -752,14 +755,16 @@ In each, (a) is recommended, so “D5 as recommended” answers all. Where no (b
 9. *“Update capture tools”* updates only the video tool. The picture tool changes only with a new build of the app and is four releases behind. (a) The button updates both. A version that nobody has tried with the app can then come in, as with the video tool today. (b) Only say it beside the button.
 10. *A TikTok post* always gets the legal status “unknown”, because TikTok says nothing about it. (a) Leave it so. (b) Count it as public when it was saved without a sign-in.
 11. *The search services.* When OpenAlex's free allowance is used up, the app says “until tomorrow”, but each account now has its own hour. For Elicit it says “Elicit did not accept the key” when only your plan has no access, and nothing when your month is used up. (a) Say what is true: *Draft* “OpenAlex's free daily allowance is used up; searching Crossref only until {time}.”; for your plan the words “Needs your Elicit API key (Pro plan or higher)”, which the app has; *Draft* “Your Elicit allowance for this month is used up.”
+12. *The captions of a TikTok video.* Today captions that a person wrote, captions that a machine wrote and translations by a machine all come in and look alike. The app cannot tell them apart. (a) Keep them, and say it beside them. *Draft:* “The app cannot tell whether a person or a machine wrote these captions.” (b) Do not save captions from TikTok. Then those that a person wrote are missing too. (c) Leave it.
+13. *A browser that is not on your Mac, or that your Mac does not open to the app (Safari).* Today the app advises you to update the capture tools, which does not help. (a) Say it. *Drafts:* “{browser} was not found on this computer. Choose another browser.” and “Your Mac does not let the app read Safari's sign-in. Choose another browser, or allow the app under System Settings, Privacy & Security, Full Disk Access.” The path in the Mac's settings is checked on a Mac first.
 
-Small, each; 3 and 9 medium. New today; found by trying the real tools with made-up answers. (FR-1037, FR-1039)
+Small, each; 3 and 9 medium. New today; found by trying the real tools with made-up answers. (FR-1037, FR-1039, FR-1076, FR-1117)
 
 ### D6. A transcript that is ready just as you open its screen
 
 Should the screen then show the new version by itself?
 
-*Today:* It can go on showing the older transcript until you leave the screen and open it again. (The transcript that ended at about 48 seconds in build 30 probably has another cause; see “Read this first”.)
+*Today:* It can go on showing the older transcript until you leave the screen and open it again. (The transcript that ended at about 48 seconds in build 30 may have another cause; see “Read this first”.)
 
 - **(a) Yes (recommended).** Text you are correcting stays, and so does a version you have chosen yourself. No new words.
 - **(b) Leave it.**
@@ -1055,8 +1060,8 @@ You need not answer. Write a number only if you want something else.
 
 These will come to you later, each with its own choices.
 
-- What today's comparison with the real tools brought up: telling the app the language of a recording or a scan; which of several accounts in your browser a capture uses; why a scan could not be read; what the app says or asks while files of a cloud folder have not arrived; and a few points about Find and about saved web pages.
-- What the app says when a recording was cut short in copying, or has a second sound track (FR-1107).
+- What today's comparison with the real tools brought up: telling the app the language of a recording or a scan; which of several accounts in your browser a capture uses; why a scan could not be read; a button that reads one scanned PDF; and what the app says or asks while files of a cloud folder have not arrived.
+- What the app says when a recording was cut short in copying, or has a second sound track, or when a photo came incomplete (FR-1107, FR-1124). For the photo somebody must first show that the app can notice it.
 - Removing a whole project, and changing a project's passphrase (FR-1100, FR-1101; C2 and C10 name parts of this).
 - Showing the legal basis that was stored with a source (FR-1099).
 - Collecting comments under Instagram picture posts for real. It stays off until then.
@@ -1074,7 +1079,7 @@ These will come to you later, each with its own choices.
 
 **With build 30, which is ready**
 
-- Check A again, with another recording: lock and unlock a project while it is being transcribed. Last time the app said that a speech model was not installed, and the transcript ended at about 48 seconds. The early end probably came from that recording (see “Read this first”). Once this is repaired in a build, transcribe it once more. If the text still ends there, tell us whether another language begins at that point.
+- Check A again, with another recording: lock and unlock a project while it is being transcribed. Last time the app said that a speech model was not installed, and the transcript ended at about 48 seconds. The early end may have come from that recording (see “Read this first”). Once this is repaired in a build, transcribe it once more. If the text still ends there, tell us whether another language begins at that point.
 - Check B: destroy a recording while it is being transcribed. No answer yet.
 - The checks of builds 24 to 29 that are still open, 22 cards of the checks page among them.
 
@@ -1117,7 +1122,7 @@ These will come to you later, each with its own choices.
 
 ## Part G. New on 25 December
 
-Both came up in the reviews of today's work. Neither is in a build you have.
+G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services.
 
 ### G1. Text you are typing into the rules disappears
 
@@ -1134,15 +1139,49 @@ Small. Since 25 December. (R1171)
 
 *Today, in the version being prepared:* With your answer to A2 the extension keeps listening for ten minutes at most. Two things follow that A2 did not name. A third is being put right without new words: while one page waits, another page in the same tab can be captured as before.
 
-1. **Six pages waiting at once.** A browser lets the extension hold six connections to the app. While six captures wait for their answers, the extension's little window on any other tab shows no project list and no “Capture this page”, until one of the six is answered. With “Also download media with the downloader” ticked that can now last minutes. Before, it ended after about 30 seconds, because the browser stopped the extension; the six answers were lost then.
+1. **Six pages waiting at once.** A browser lets the extension hold six connections to the app. While six captures wait for their answers, the extension's little window shows no project list and no “Capture this page” on any other tab, or on another page of the same tab, until one of the six is answered. With “Also download media with the downloader” ticked that can now last minutes. Before, it ended after about 30 seconds, because the browser stopped the extension; the six answers were lost then.
    - **(a) Keep one connection free for the little window (recommended).** Of several captures five are sent at a time, and the others wait their turn. No new words.
    - **(b) Leave it.**
-2. **After the ten minutes.** If the app has not answered by then, the button goes on showing “…” although nothing waits any more, and a new press saves the page a second time. Before A2 this happened after 30 seconds.
+2. **After the ten minutes.** If the app has not answered by then, the button goes on showing “…” although nothing waits any more, and a new press saves the page a second time. Before A2 this happened after 30 seconds. The “…” can also stay on another page of that tab that was saved long ago.
    - **(a) Take the “…” away when the wait ends (recommended).** No new words. You do not learn whether the page was saved; only (b) of A2 would tell you.
    - **(b) Choose (b) of A2 after all.** The little window then shows the result when you open it again. It needs new sentences, which you read first.
    - **(c) Leave it.**
 
 Both small; 2 (b) medium. Since 25 December. (FR-1104)
+
+### G3. Pages saved by their address: two short points
+
+1. *A mistyped address, or a site that cannot prove who it is.* Today you read “The app could not open the page. Try again later.”, though waiting does not help.
+   - **(a) Say the reason (recommended).** *Drafts:* “There is no site with this name. Check the address.” and “This site could not prove that it is the real one, so the app did not open it.”
+   - **(b) Leave it.**
+2. *What a site learns about the app's own browser.* Today it says openly that it is a browser run by a program, and it names no language. Some sites then send their usual language, often English. Some may refuse it; nobody has tried.
+   - **(a) Leave it (recommended).** It is honest, and it tells nothing about you.
+   - **(b) Name English and German, or your Mac's languages.**
+   - **(c) Also use an ordinary browser's name.**
+
+Small. Since 25 December. (R1172)
+
+### G4. Find: five short points
+
+“G4 as recommended” answers all five.
+
+1. *Your library's search page gets only the DOI or the ISBN.* Many libraries' pages do not look these up and then say that they have nothing.
+   - **(a) Send title, author, year and journal as well (recommended).** Your library then learns the title too. No new words.
+   - **(b) Leave it.**
+2. *A DOI or an ISBN typed into Find* always ends as “Not found”.
+   - **(a) Look it up as a number (recommended).** No new words.
+   - **(b) Say where numbers go.** *Draft:* “Find looks for titles. Add a DOI or an ISBN on the Add page.”
+3. *Unpaywall, which finds free copies, refuses some e-mail addresses.* “Test” then says “Could not be reached”, and a search says that some services could not be reached.
+   - **(a) Say it (recommended).** *Draft:* “Unpaywall did not accept this e-mail address.”
+   - **(b) Leave it.**
+4. *A complete reference in a usual style* often asks you to “Choose”, also when only one work fits.
+   - **(a) Leave it, at least for now (recommended).** Today a review can look like the book itself; that is being repaired.
+   - **(b) Take a work by itself when title, author and year all fit.**
+5. *A key that OpenAlex refuses.* A search then says “The search services could not be reached. Try again later.” Only “Test” tells you that the key is the reason.
+   - **(a) Show “Did not accept the key”, words the app has, beside the key in the settings after a search was refused (recommended).**
+   - **(b) Leave it.**
+
+Small, each. Since 25 December. (FR-1040, FR-1050, FR-1127)
 
 ---
 
