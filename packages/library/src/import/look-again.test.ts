@@ -11,7 +11,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AuditEvent } from "@ao/core";
+import { verifyChain, type AuditEvent } from "@ao/core";
 import { LOOKUP_WAITING_TEXT, LOOK_UP_AGAIN_TEXT, lookUpGaveUpText } from "@ao/shared";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
@@ -24,7 +24,7 @@ import { HttpClient, lookupDoi, lookupContextFor } from "../lookup/index.js";
 import { REVIEW_FILE, parseReviewFile, type LeftOutLookup, type ReviewEntry } from "../repo/review.js";
 import { storeRequest } from "../repo/sources.js";
 import { importChange, projectDataKey, type Repo } from "../repo/repo.js";
-import { openTestRepo } from "../repo/testing.js";
+import { openTestRepo, sameRepository } from "../repo/testing.js";
 import { createAttach } from "./attach.js";
 import { decideReview } from "./bulk/review.js";
 import { LOOK_SEND_OP, LOOK_UP_AGAIN_OP, dueLookUps, lookUpAgain } from "./look-again.js";
@@ -725,12 +725,13 @@ describe("decision 31 (c), R585 I1: two look-ups of one entry", () => {
     expect(events.filter((x) => x.details?.op === LOOK_UP_AGAIN_OP)).toHaveLength(1);
   });
 
-  it("(a) without the guard (two handles of the library): the slower look-up's result is worked out against the entry as re-read — a \"found\" written meanwhile stands, no time moves back, matches are appended once", async () => {
+  it("(a) without the guard (a second way in to the same repository): the slower look-up's result is worked out against the entry as re-read — a \"found\" written meanwhile stands, no time moves back, matches are appended once", async () => {
     const p = await project();
     const http = client();
     answers["api.openalex.org"] = () => WAIT_60;
     const [e] = await attached(p, http, [notesPdf()]);
-    const repo2 = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(now), tz: "UTC" });
+    // The guard is kept per Repo object. A second repository on the handle would take the first one's place (FR-967).
+    const repo2 = sameRepository(repo);
     now += 16 * MIN;
     const tB = new Date(now);
     const hold = holdRequests(http, "after");
@@ -749,18 +750,21 @@ describe("decision 31 (c), R585 I1: two look-ups of one entry", () => {
     expect(end.reasons[0]).toBe(LOOK_UP_AGAIN_TEXT.found);
     expect(end.reasons).not.toContain(LOOKUP_WAITING_TEXT);
     expect(end.candidates).toHaveLength(2);
+    // FR-967: both look-ups wrote through one repository, so the project's audit chain is whole.
+    expect(verifyChain((await auditOf(p)).events)).toMatchObject({ ok: true });
   });
 
-  it("FR-758 (two handles): the look-up that really sent is the slower to write; the other answered from the cache wrote first — the time of the last real try is kept", async () => {
+  it("FR-758 (a second way in to the same repository): the look-up that really sent is the slower to write; the other answered from the cache wrote first — the time of the last real try is kept", async () => {
     const p = await project();
     const http = client();
     answers["api.openalex.org"] = () => WAIT_60;
     const [e] = await attached(p, http, [notesPdf()]);
     expect((await entry(p, e!.id)).leftOut![0]!.lastTriedAt).toBeUndefined();
-    const repo2 = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", clock: () => new Date(now), tz: "UTC" });
+    // The guard is kept per Repo object. A second repository on the handle would take the first one's place (FR-967).
+    const repo2 = sameRepository(repo);
     now += 16 * MIN;
     answers["api.openalex.org"] = () => SEARCH;
-    // Only the first call is held once answered (B's): the second handle's call is served from the client's cache.
+    // Only the first call is held once answered (B's): the call through the second way in is served from the client's cache.
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     onTestFinished(() => release());
@@ -787,6 +791,8 @@ describe("decision 31 (c), R585 I1: two look-ups of one entry", () => {
     expect(await runB).toMatchObject({ done: true, sent: 1, state: { state: "found" } });
     const end = await entry(p, e!.id);
     expect(end.leftOut![0]).toMatchObject({ outcome: "found", lastTriedAt: tB.toISOString() });
+    // FR-967: both look-ups wrote through one repository, so the project's audit chain is whole.
+    expect(verifyChain((await auditOf(p)).events)).toMatchObject({ ok: true });
   });
 });
 

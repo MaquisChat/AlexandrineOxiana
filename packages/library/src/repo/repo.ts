@@ -9,7 +9,7 @@ import type { Annotation, Asset, CitationFormat, Collection, DateRule, ConsentRe
 import { legalBasisFor } from "../capture/legal-basis.js";
 import { KeyNotAvailableError } from "../crypto/format.js";
 import type { KeyRing } from "../crypto/keys.js";
-import type { Library } from "../library.js";
+import { isClosed, type Library } from "../library.js";
 import { acknowledge, type AcknowledgementKind } from "./acknowledge.js";
 import { createAnnotation, deleteAnnotation, listAnnotations, updateAnnotation, type AnnotationDraft, type AnnotationPatch } from "./annotations.js";
 import { addWatchedFolderRecord, recordZoteroWebVersion, removeWatchedFolderRecord, resetZoteroWebVersion, updateWatchedFolderOptions, type WatchedFolderOptionsPatch } from "./import-settings.js";
@@ -96,14 +96,14 @@ import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegi
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, damagedProjectFolders, loadProjects, noteOpening, pendingReason, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
+import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, noteOpening, pendingReason, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
 import { withSourceWaitReport } from "../fs/source-stop.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
 import { removeStaleEntry } from "../destroy-jobs.js";
-import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
+import { InvalidInputError, LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
 import { closePendingWrite, completeRecordedResolves, incompleteDetail, pendingWrites, resolvePendingWrite, stateOf, type PendingWrite, type PendingWriteChoice } from "./pending-writes.js";
 import { inspectMarkers, isOrphanBackup, isOrphanScratchTemp, markerPaths, pendingMarkers, recoverTransactions, type MarkerInspection, type RecoveryOutcome } from "./txn.js";
@@ -690,6 +690,9 @@ async function readAnchors(core: RepoCore, writable: boolean) {
  * `audit.anchor-mismatch` event. A missing anchor for a log this device wrote to, or an empty log,
  * is reported too (R82; audited as `audit.anchor-missing` before re-anchoring). Projects without
  * an anchor whose log this device never wrote get one.
+ *
+ * One repository at a time makes changes through a handle (FR-967): opening another, unless it is for checking
+ * only (`noHeal`), takes the earlier one's place. The earlier one begins no further change, as after a close.
  */
 export function openRepo(library: Library, keyRing: KeyRing, opts: RepoOptions = {}): Promise<Repo> {
   const { index, tz, clock, actor, device, noHeal } = opts;
@@ -714,13 +717,46 @@ export interface MoveOpening {
   leaveWaitingNotes?: boolean;
 }
 
+/**
+ * Test-only (R47; reached through testing.ts): a second way in to the SAME repository — one core, one write queue,
+ * one head of each audit log. For a test that has to pass a guard kept per `Repo` object (a look-up under way, a
+ * capture in progress) without opening a second repository on the handle, which would take the first one's place
+ * (FR-967).
+ */
+export function sameRepository(repo: Repo): Repo {
+  if (process.env.NODE_ENV !== "test") throw new Error("sameRepository is only available in tests (NODE_ENV=test).");
+  return new Repo(cores.get(repo)!);
+}
+
 /** openRepo plus internal options: the test-only ones (reached from tests through testing.ts) and the move's (openRepoForMove). */
 export async function openRepoInternal(
   library: Library,
   keyRing: KeyRing,
   opts: RepoOptions & InternalOptions & MoveOpening,
 ): Promise<Repo> {
+  // FR-967: one repository at a time makes changes through a handle. An opening for checking only (noHeal) changes
+  // nothing: it takes nothing over, and no opening waits for it.
+  if (opts.noHeal === true) return openInto(new RepoCore(library, keyRing, opts), opts);
+  assertOpeningOutsideChange(library);
   const core = new RepoCore(library, keyRing, opts);
+  // This opening takes over from the one before it, and reads and writes nothing until that one's opening has ended
+  // and the change in its turn has finished.
+  const { earlier, opened } = takeOverWriting(core);
+  try {
+    if (earlier) {
+      await earlier;
+      // Closed during the wait: the lock is given back, and another computer may hold the library. Nothing is read or written.
+      if (isClosed(library)) throw new LibraryClosedError();
+    }
+    return await openInto(core, opts);
+  } finally {
+    opened();
+  }
+}
+
+/** The opening itself, on a repository just made: recovery, the checks of the logs, the projects, the hooks. */
+async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & MoveOpening): Promise<Repo> {
+  const library = core.library;
   const writable = library.mode === "read-write" && !opts.noHeal;
   // FR-977: the opening a move makes of its own new place delivers no waiting note (see openRepoForMove).
   const deliver = writable && !opts.leaveWaitingNotes;

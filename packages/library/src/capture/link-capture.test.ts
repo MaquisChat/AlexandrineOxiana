@@ -763,7 +763,8 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     // leftovers are also removed when the library is opened
     await mkdir(join(lib.root, ".tmp", "capture-crashed"), { recursive: true });
     await mkdir(join(lib.root, ".tmp", "worker-crashed"), { recursive: true });
-    await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester" });
+    // This opening takes the earlier repository's place (FR-967): what follows goes through it.
+    repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
     expect(existsSync(join(lib.root, ".tmp", "capture-crashed"))).toBe(false);
     expect(existsSync(join(lib.root, ".tmp", "worker-crashed"))).toBe(false);
 
