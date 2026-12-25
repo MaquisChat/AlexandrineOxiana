@@ -74,8 +74,9 @@ it("the single 90 second budget includes listen, and a late proxy is closed", as
   expect(vi.getTimerCount()).toBe(0);
 });
 
-// FR-904. Only the browser's start and the program behind /bin/ps are replaced. The watch, its limit and Node's
-// execFile are real. The test holds the service's thread itself, so no busy computer is needed.
+// FR-904. The watch is real in all of these; the starts of the proxy and the browser are replaced. T1 to T7 replace
+// only the program behind /bin/ps: Node's execFile and the time are real, and where the service has to be busy the
+// test holds its thread itself, so no busy computer is needed. T8 to T12 run in fake time with a stand-in for execFile.
 describe("the memory watch", () => {
   const PID = 4242;
   const LIMIT_KB = 1_536 * 1024;
@@ -222,6 +223,7 @@ describe("the memory watch", () => {
     expect(kill.mock.calls).toEqual([["SIGKILL"]]);
     controller.abort("stopped");
     expect(await result).toBe("stopped");
+    expect(kill.mock.calls).toEqual([["SIGKILL"], ["SIGKILL"]]); // the stop kills a reading that is under way
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -254,6 +256,20 @@ describe("the memory watch", () => {
     expect(await Promise.race([result, "pending"])).toBe("pending");
     await vi.advanceTimersByTimeAsync(1);
     expect(await result).toBe("crashed");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // T12. Node throws at once for some start errors, such as too little memory.
+  it("ends the capture when asking for ps throws", async () => {
+    const { fetchPage } = await import("./fetch.js");
+    const { options } = setup();
+    withoutBrowser();
+    const ask = vi.spyOn(cp, "execFile").mockImplementation(() => { throw Error("spawn"); });
+    vi.useFakeTimers();
+    const result: Promise<string> = fetchPage("http://127.0.0.1/", options).then(() => "unexpected", error => error.end);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await result).toBe("crashed");
+    expect(ask).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
   });
 });
