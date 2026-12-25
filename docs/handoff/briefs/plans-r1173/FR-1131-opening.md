@@ -297,7 +297,7 @@ The other sentences that can appear (lines 130, 132, 137) are true at the new mo
 
 **Not checked.** A drive that really hangs, two real computers, a real sleep, macOS and Windows, lint, the end-to-end tests, the whole suite. FR-1137 itself: I did not build it. `extra.patch` on the join: I ran it only at `fe40e5d0`, with eight neighbouring test files, which passed; the only error its typecheck named was in my own scratch test, so no clean typecheck of it exists yet. The colleague's plants 1 to 11 I did not run again.
 
-## Rulings of the coordinator (25 December 2026, 21:50 UTC; they count more than everything above)
+## Rulings of the coordinator (25 December 2026, 21:44 UTC; they count more than everything above)
 
 1. FR-1137 is built in the same change: each project's entry directly after its cut, with no asking in between. The library's own log asks once (C2).
 2. C4, C5 and C6 are part of the build. No sentence is new or changed.

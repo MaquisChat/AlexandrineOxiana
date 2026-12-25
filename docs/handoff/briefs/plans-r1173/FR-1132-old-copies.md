@@ -1,6 +1,6 @@
 # Plan: FR-1132 — after a split, a destruction no longer finds the old copies made before it
 
-> Written 25 December 2026 UTC by a planner; FR-1132 (R1173). A second reader was still checking it when this copy was made: do not build from it before the checked text has replaced it. "(session folder)" was a folder on that session's machine and is gone.
+> Written 25 December 2026 UTC by a planner and corrected by a second reader; FR-1132 and FR-1152 (R1173). The corrections and the rulings at the end count more than the text above them. "(session folder)" was a folder on that session's machine and is gone.
 
 Read and run on `cf830f41` (worktree `the worktree p-old`). No file of the repository is kept changed.
 Marks: **[ran]** I ran it and saw it. **[read]** I read it in the code. **[think]** I infer it.
@@ -227,3 +227,78 @@ Points to attack:
 - Old copies on another computer: one settings folder for each "computer" in one test, no second machine.
 - The service was run for the first split and the destruction only (S1). The other cases were run in the library.
 - FR-1138's effect on the clean-up was read, not run.
+
+---
+
+## Corrections from the check
+
+A second reader checked this paper on `cf830f41` on 25 December 2026 UTC. **These corrections count more than the text above.**
+Marks as above. My runs: `check/r1.log`, `r2.log`, `r3.log`; output in `check/*.full`; my cases in `check/chk.test.ts.txt`; my corrected trial of both commits in `check/v4.patch` (it replaces `proto-both.patch`).
+
+**Verdict.** The fault and its cause are right. I showed it again with my own cases: an encrypted project, a split that was cut after its first step, and two projects destroyed at the same moment [ran: A, B, F; each says "none known" today]. The way of the repair (look by project) is right too. **But neither commit may be built as tried.** Commit 1 brings three new faults (C1, C2, C3), one of them dangerous. Commit 2 brings one (C4). All four are mended in `check/v4.patch`, without a new word.
+
+**C1. The screen would tell a person to delete a library that is in use.**
+- After a split, the "old copy" on the list is the folder the project was split out of. That folder is the library that stayed, with its other projects.
+- The screen gives this whole folder as the place (`retention.ts:1911`) under "Delete the folder named below by hand to complete the destruction" (`packages/shared/src/api/destruction.ts:15-16`).
+- **This is so today** for a project that went away in a split and whose raw data is destroyed: the place given is the living library, which still holds the other project's raw file [ran: E, on the code as it is]. Nobody listed it. It can cost a person a whole library.
+- **Commit 1 spreads it.** (a) A project that went away in a first split and stayed at its place in a second one: nothing is named today, commit 1 names the whole living library [ran: E2]. (b) A copy restored in the part that stayed: today "This computer has no record of where it is"; with commit 1 the place is **the very library that is open** [ran: J].
+- **This changes the plan: item 4 of commit 1 must give, for a record of a split, the moved project's own folder (`<old folder>/Projects/<name>`), never the whole folder, and this must be in the same commit or before it.** The sentence stays word for word; only the path under it is another one, and with it the sentence is right.
+- In the trial the folder is found by the project's id in its `project.json` there. The id in the certificate is used too, for restored copies. With one moved folder, that one is taken. The service must go on comparing the whole folder for "the app can still delete it" (`apps/library-service/src/state.ts:3159`), so the library hands both over. [ran: E, E2, J3]
+- Left open for the builder: with several moved folders of which none can be read (drive unplugged), the trial gives no place, and the screen then says "no record", which is not true. Better: take the folder's name from the certificate's file paths, which begin with `Projects/<name>` [think]. And when only a backup in the living library's `Backups` is left, the project's folder is not what holds the data [think]; the split's own "Delete the old copy" removes those backups.
+
+**C2. Commit 1 ends a warning while the raw file is still there.**
+- Case: P went away in the split, its raw data is destroyed at the new place, and its backup is restored in the part that stayed. The restored copy inherits the warning. The split's record names this library's own folder, and a look never counts the own folder (`retention.ts:1498-1502`). So the pass finds "nothing", writes "no longer holding" into the audit log and ends the warning, while `Projects/Goes` still holds the file [ran: J3 with commit 1]. Today the warning stays [ran: J3 on the code as it is]. This breaks R409 (a).
+- **This changes the plan: a look must count the library's own folder when the record is one of a split and the destroyed project is not one of this library's projects.** `v4.patch` does so. The rule "the own folder is no old copy of itself" keeps its test (`:554`) [ran].
+
+**C3. The kept record (item 5) names a copy that is gone.**
+- Case: the app deleted X with something left; a split; the rest is removed by hand; a pass sees X empty. Today the record is dropped. Item 5 keeps it for ever. If X's drive is later not connected, every new destruction says X "may still hold the destroyed data (it could not be looked at)", and the warning lasts until the drive is back. **This also hits the project that went away, which is handled correctly today** [ran: C, right today, wrong with commit 1].
+- It also happens without any split, when a project's folder was taken out by hand: the record stays (C2 in my cases) [ran].
+- **This changes the plan: when only item 5 keeps a record, it is marked as seen empty; new destructions leave a marked record out, as if it had been dropped, and only a destruction that names it already still uses it.** One optional field in this computer's list, no conversion. The certificate's words are then the ones of today ("none known to this computer"). It also spares a look at the place in every pass. [ran: C, C3]
+- Section 4, "What stays in the list", is too harmless as written.
+
+**C4. Commit 2 writes an untrue warning for destructions that were right.**
+- It takes "cannot be looked at" for "found". It also looks again at every destruction that does not name X, although that destruction may have looked at X and found it clean.
+- Case: raw data was added **after** the whole move, so X never held it. The certificate rightly says "none known to this computer holds the destroyed data". After the split, X's drive is unplugged. The next pass adds an amendment that names X as outstanding, and the warning comes back [ran: D]. The same with a drive that answers slowly, and for a destruction made with commit 1 already in place [ran: D2]. R147, R409 (b) and R429 (b) speak against it. Two looks at one place at the same time give "cannot tell" too (accepted at the end of FR-A16, `LEDGER.md:1998`), so a busy moment is enough [think].
+- **This changes the plan: commit 2 records only a copy that was seen to hold the data; "cannot tell" records nothing, and the next pass looks again.** A missed copy on an unplugged drive is found when the drive is back: one amendment, no second one, and it settles [ran: G, D, D2, P2-1 to P2-3].
+- What it costs: each pass looks once more at each such place for each destruction, up to two seconds with a drive that does not answer [ran: D2, 2.0 s], and this never ends. The builder should stop asking a place in a pass once it could not be looked at. The "read the list once for each pass" of section 7 stays.
+
+**C5. A copy restored in ANOTHER library is affected as well.** The paper names only a restore inside R. By the record's id, a restored copy now finds the place and settles in any library on this computer. It is better than today, where the warning never ends [ran: J]. But the comment above `settleOldCopies` ("a restored copy in another library … is cannot tell") must be corrected in the same commit.
+
+**C6. Rulings left out.**
+- **R409 (d)** is named only for "who sees the place". Its other half matters more: the sentence tells a person to delete the folder named. See C1.
+- **R763 and R772** (FR-682): in a split the moved projects' backups go along, and "Delete the old copy" removes them; one that cannot be matched stays and is said. So the living library's `Backups` is part of a split's old copy.
+- **R175, R174:** no warning ends on a log that does not hold together. Kept; the existing test passes [ran].
+- The last note on FR-A16 (`LEDGER.md:1998`): two looks at one place at one moment, see C4. Two projects of R destroyed at the same moment: both name X, the second as "could not be looked at" [ran: F]. Accepted there.
+- I found no ruling that forbids looking by project.
+
+**C7. After a split the app's own screen can no longer delete X.** The service holds the key of the last move only, so "can still be deleted" is false for X [ran: S1]. The person is told to delete X by hand, and that is right. The attack point "X deleted by the app while the part that stayed is open" is reached only by a direct call of the package: the deletion works, but its audit entry is not written, with one warning for each project ("the repo passed is not open on this library") [ran: I]. Older than this plan. List it; do not mend it here.
+
+**C8. Tests to add to section 5.** The scratch cases in `check/chk.test.ts.txt` can be taken over.
+
+| Test | Fails when |
+|---|---|
+| E, E2 and J: the place is never a library in use (assert it in J too) | today (E); commit 1 as tried (E2, J) |
+| J3: the restored copy's warning stays while the split's folder holds the file | commit 1 as tried |
+| C and C3: an emptied record is not named again, and still settles for the one that named it | commit 1 as tried (C) |
+| D, D2: a clean X that cannot be looked at brings no warning | commit 2 as tried |
+| G: found when the drive is back, one amendment | without commit 2 |
+| A: encrypted, locked at the pass, then unlocked (this is T14, now run) | today |
+| B: a split cut after its first step, then a destruction in the part that stayed | today |
+| the service: "can still be deleted" stays true for a split's old copy while its offer lasts (not written yet) | if C1 is built in the library only |
+
+**C9. Words.** No sentence is new or changed. At new moments: the by-hand sentence would have been dangerous (C1), and "may still hold" would have been untrue (C3, C4). With the corrections both are true in every case I ran. The **path** under the sentence changes for splits. It is a value, not a word, but the coordinator should know that a person will see it.
+
+**C10. Size and order.** `v4.patch` changes about 120 lines, comments and the one test value included. Commit 1 now also touches `apps/library-service/src/state.ts` (one line). So "no route, no screen" still holds, but "two files" does not. FR-1138 comes before this change, as already planned.
+
+**C11. What I ran with `v4.patch`.** The near tests with both sets of scratch cases: 160 of 161 passed in 12 files. The one that failed is my own case "C2", which asks that the record be dropped as today; by the design of C3 it stays, marked as empty. `move.test.ts`, `move-finish.test.ts` and `server.test.ts`: 474 passed, one skipped as before. The type checks of the library and the service were clean.
+
+**C12. Not checked.** No browser. No real unplugged drive or dead share (a missing path and the test's own slow look stood in). A lost lock was not run; the pass writes through the same guarded change as today [read]. A read-only library at the pass was read only (`retention.ts:1134`). The case of another computer with commit 2. The planted faults of section 8 were not planted again in `v4.patch`. Not run on the tips of FR-1111 or FR-1138.
+
+## Rulings of the coordinator (25 December 2026, 21:50 UTC; they count more than everything above)
+
+1. C1 is a fault of its own, FR-1152, grave, and is built FIRST and alone, from the joined line, before FR-1138 and before the two commits of this plan. It covers what happens today (case E) and is made so that the later look by project cannot name a library in use either (cases E2 and J).
+2. The path shown under the existing sentence changes, for splits, to the moved project's own folder. No sentence changes.
+3. When the folder cannot be read, its name is taken from the certificate's own file paths (`Projects/<name>`). If that is not possible either, no place is given. The whole folder of a library that is or may be in use is never given.
+4. C2, C3, C4 and C5 are part of this plan's two commits. Commit 2 stands in the narrower form of C4, as a commit of its own with its own review. A place that could not be looked at is not asked again in the same pass.
+5. C7 is listed (FR-1153), not built here.
+6. Order: FR-1152; FR-1111/1112; FR-1138; then this plan.

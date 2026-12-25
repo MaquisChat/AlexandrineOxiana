@@ -12,6 +12,7 @@ Some things can lose or show research data today, and some do not work properly 
 
 **Your data**
 
+- **A message that tells you to delete a folder by hand:** if you moved some projects out of a library that you still use, and later destroyed the raw data of one of them, the app can name the whole library as the folder to delete. Please do not delete it. Under repair. (FR-1152)
 - **Moving only some projects out of a library:** please do not do it a second time with the same library. The projects of the first time then stand in the old library again, as outdated copies that can be changed, and nothing warns you. After any such move the audit check of the projects that stayed says “found altered”, though nobody altered them. Under repair. (FR-1138, FR-1111)
 - **A library in a cloud folder,** or in any folder that another computer fills too: use it on one computer at a time. Close it there, and wait until every file has arrived before you open it on another. Otherwise the app can take a missing file for an empty one, or write its older state over newer files. Highlights, people, consents and collections from the other computer can then be lost, and in an encrypted project sources can drop out of the list. Under repair. (FR-1005, FR-1065)
 - **“Destroy raw data” takes more than recordings.** In a project about people it takes every file you added or captured: signed consent forms, articles and books, and transcripts that came as PDF or Word files. Only files that stay outside the library are left alone. Keep a copy of what you must keep (B2, C3, C4).

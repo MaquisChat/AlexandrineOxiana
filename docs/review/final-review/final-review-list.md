@@ -2276,6 +2276,8 @@ Found 25 December 2026 UTC. By two reviewers of FR-967, reproduced. Older. **It 
 
 Found 25 December 2026 UTC. By the planner of FR-1111; run through the library and the service. **Private data.** This computer's list of old copies stands under the library's old number. After a split the part that stays has a new one. When raw data of a project there is destroyed, an old copy of an earlier move still holds it, while the certificate says that no such copy is known. Plan written, check running. It also looks once more at destructions already made in such a library. No new word. Not repaired.
 
+**25 December 2026 UTC.** The plan is checked (`docs/handoff/briefs/plans-r1173/FR-1132-old-copies.md`). The cause and the way hold, but the trial of both commits brought four new faults, one of them grave; the corrected form is in the paper. Its gravest point exists today and is FR-1152, which is built first.
+
 ### FR-1133 — After a split another computer still writes its own false "found altered"
 
 Found 25 December 2026 UTC. The repair of FR-1111 carries over the records of the computer that makes the split. Another computer that had also worked in the library has records of its own and writes the false entry there. Not repaired.
@@ -2353,3 +2355,11 @@ Found 25 December 2026 UTC. By the second reader of FR-1138's plan. The entry ab
 ### FR-1151 — After sleep, a computer can write into a library that another one has taken over
 
 Found 25 December 2026 UTC by the second reader of FR-1131's plan; run for an opening. The app checks its lock every 30 seconds. A computer that slept while another one took the library over still believes, until the first check after waking, that it holds the lock. An opening in that time writes a second entry with the same number, and the audit log no longer verifies. By reading, every other change has the same gap; R21 calls the check "best effort". Possible repair: when the last good check is more than a minute old, check before writing. **It touches the lock and the audit log**, so it needs a plan. Not repaired.
+
+### FR-1152 — After a split the screen can name the library in use as the folder to delete by hand
+
+Found 25 December 2026 UTC by the second reader of FR-1132's plan; run on the code as it is. **Grave: a person could delete a whole library.** Some projects are moved out of a library, and later the raw data of one of them is destroyed. The old copy that this computer knows is the folder the project came from, and that folder is the library that stayed, with its other projects. The screen says "Delete the folder named below by hand to complete the destruction" and names that whole folder (`packages/library/src/retention.ts`, `oldCopiesBehindWarning`). Repair, being built: for a split it names the moved project's own folder. No word changes, only the path below the sentence. The owner was told on 25 December not to follow this message.
+
+### FR-1153 — Deleting an older old copy after a split leaves no audit entry
+
+By the same reader; run through the library only. The function that deletes an old copy works for the older copy too, but its entry in the audit log is not written, with a warning for each project. No screen reaches this today. Not repaired.
