@@ -9,6 +9,8 @@
  *  - Bars fixed to the window are hidden after the first frame; they would repeat on every frame. Sticky headings and
  *    table heads stand at their ordinary place in the page meanwhile.
  *  - Text that scrolls in a box of its own, or that a dialog holds still, is laid out in full meanwhile (FR-1079).
+ *  - A page that grows while its own pictures arrive is photographed to its end; what a page adds because it is
+ *    scrolled (a feed) is not followed (FR-1086).
  *  - Everything that is changed for the picture is put back afterwards, with the scroll position, also on error.
  */
 import { around, childrenOf, nameOf, shownElements, typeOf } from "./page-elements.js";
@@ -107,6 +109,16 @@ export function base64ToBytes(b64: string): Uint8Array {
 
 // ---- in the page (run by the content script) ----
 
+/** How long the capture waits for pictures on their way in the window: at one place, and in all. */
+const PICTURES_WAIT_STEP_MS = 2000;
+const PICTURES_WAIT_MS = 10_000;
+
+/** Where the page stands after a scroll step, and its height then (CSS px). */
+export interface ScrolledTo {
+  y: number;
+  height: number;
+}
+
 const heightOf = (el: Element): number => el.getBoundingClientRect().height;
 
 /** One element's own style before and after the capture's changes, to put it back exactly. */
@@ -130,6 +142,10 @@ export class PageScroller {
   private readonly changed = new Map<Element, Changed>();
   /** Where the boxes inside the page were scrolled to. */
   private scrolled: Array<{ el: Element; left: number; top: number }> = [];
+  private firstHeight = 0;
+  /** The heights at the start of all that stood in the page then. */
+  private readonly atStart = new WeakMap<Element, number>();
+  private waitLeft = PICTURES_WAIT_MS;
 
   constructor(private readonly win: Window) {
     this.startX = win.scrollX;
@@ -138,10 +154,12 @@ export class PageScroller {
     this.body = win.document.body;
     try {
       // Nothing of a scroll bar in the picture, and no stops but those the capture asks for (FR-1086).
-      this.put(this.root, { "scroll-behavior": "auto", "scroll-snap-type": "none", "scrollbar-width": "none" });
+      this.put(this.root, { "scroll-behavior": "auto", "overflow-anchor": "none", "scroll-snap-type": "none", "scrollbar-width": "none" });
       if (this.body && !/^(?:none)?$/.test(this.css(this.body).scrollSnapType)) this.put(this.body, { "scroll-snap-type": "none" });
       this.liftBox();
       this.unstick();
+      for (const el of shownElements(this.root)) this.atStart.set(el, heightOf(el));
+      this.firstHeight = this.fullHeight();
     } catch (e) {
       this.restore();
       throw e;
@@ -161,16 +179,35 @@ export class PageScroller {
     return Math.max(this.root.scrollHeight, this.body?.scrollHeight ?? 0);
   }
 
-  /** Scrolls to `y` and waits for the page to paint; returns where the page actually is. */
-  async scrollTo(y: number): Promise<number> {
+  /**
+   * Scrolls to `y` and waits for the page to paint, and for the pictures that are on their way in the window; returns
+   * where the page actually is, and the height of the page now (see ownHeight).
+   */
+  async scrollTo(y: number): Promise<ScrolledTo> {
     this.win.scrollTo({ left: 0, top: y, behavior: "instant" });
     await this.painted();
     await new Promise((r) => setTimeout(r, 60));
-    return this.win.scrollY;
+    if (this.picturesUnderWay()) {
+      const from = Date.now();
+      const longest = Math.min(PICTURES_WAIT_STEP_MS, this.waitLeft);
+      while (Date.now() - from < longest && this.picturesUnderWay()) await new Promise((r) => setTimeout(r, 50));
+      this.waitLeft -= Date.now() - from;
+      await this.painted();
+    }
+    this.unstick(); // what the page has added since
+    return { y: this.win.scrollY, height: this.ownHeight() };
   }
 
   private painted(): Promise<void> {
     return new Promise((r) => this.win.requestAnimationFrame(() => this.win.requestAnimationFrame(() => r())));
+  }
+
+  private picturesUnderWay(): boolean {
+    return shownElements(this.root).some((el) => {
+      if (nameOf(el) !== "img" || (el as HTMLImageElement).complete) return false;
+      const r = el.getBoundingClientRect();
+      return r.bottom >= 0 && r.top <= this.win.innerHeight && el.checkVisibility();
+    });
   }
 
   /**
@@ -261,6 +298,31 @@ export class PageScroller {
     for (const [el, values] of changes) this.put(el, values);
   }
 
+  /**
+   * The height of the page now, as far as it grew by pictures (and frames) of its own that have arrived since the start:
+   * by those that stood in it then, and by one put alone into a place that did. What else makes a page longer while it
+   * is scrolled is new content that the scrolling asked for, such as a feed's next entries; it does not count, so the
+   * picture of a feed ends where its page ended.
+   */
+  private ownHeight(): number {
+    const now = this.fullHeight();
+    if (now <= this.firstHeight) return now;
+    let grown = 0;
+    const places = new Map<Element, number>();
+    for (const el of shownElements(this.root)) {
+      if (!/^(?:img|video|iframe|embed|object)$/.test(nameOf(el))) continue;
+      const before = this.atStart.get(el);
+      if (before !== undefined) grown += Math.max(0, heightOf(el) - before);
+      else {
+        let place = around(el);
+        if (place && nameOf(place) === "picture") place = around(place);
+        if (place && this.atStart.has(place)) places.set(place, (places.get(place) ?? 0) + 1);
+      }
+    }
+    for (const [place, pictures] of places) if (pictures === 1) grown += Math.max(0, heightOf(place) - this.atStart.get(place)!);
+    return Math.min(now, this.firstHeight + Math.ceil(grown));
+  }
+
   restore(): void {
     for (const c of this.changed.values()) {
       if (!c.touched && c.style.cssText === c.after) c.style.cssText = c.before;
@@ -333,7 +395,7 @@ export interface ScreenshotDeps {
   /** Runs the page-side steps in the tab. */
   page: {
     metrics(): Promise<PageMetrics>;
-    scrollTo(y: number): Promise<number>;
+    scrollTo(y: number): Promise<ScrolledTo>;
     hideFixed(): Promise<void>;
     restore(): Promise<void>;
   };
@@ -356,25 +418,52 @@ async function encode(canvas: OffscreenCanvas): Promise<Uint8Array> {
   return new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
 }
 
+/** A canvas of another size with `from` drawn over its whole width, at the top. */
+function redrawn(from: OffscreenCanvas, outWidth: number, outHeight: number): OffscreenCanvas {
+  const to = new OffscreenCanvas(outWidth, outHeight);
+  to.getContext("2d")!.drawImage(from, 0, 0, outWidth, Math.round((from.height * outWidth) / from.width));
+  return to;
+}
+
 export async function captureFullPage(deps: ScreenshotDeps): Promise<Screenshot> {
   try {
     const m = await deps.page.metrics();
-    const plan = planCapture({ ...m, maxPixels: memoryBudgetPixels(deps.deviceMemoryGb) });
+    const maxPixels = memoryBudgetPixels(deps.deviceMemoryGb);
+    let plan = planCapture({ ...m, maxPixels });
     let canvas = new OffscreenCanvas(plan.outWidth, plan.outHeight);
-    const g = canvas.getContext("2d");
-    if (!g) throw new Error("This browser cannot draw the screenshot.");
-    const pxPerCss = plan.outWidth / m.viewportWidth;
-    for (const [i, y] of plan.positions.entries()) {
-      const at = await deps.page.scrollTo(y);
-      if (i === 1) await deps.page.hideFixed();
+    if (!canvas.getContext("2d")) throw new Error("This browser cannot draw the screenshot.");
+    // However the page grows: no more frames than the longest picture needs.
+    const mostFrames = planCapture({ ...m, scrollHeight: Number.MAX_SAFE_INTEGER, maxPixels }).positions.length;
+    let height = m.scrollHeight;
+    let drawnTo = 0;
+    let next: number | undefined = 0;
+    for (let i = 0; next !== undefined && i < mostFrames; i++) {
+      const at = await deps.page.scrollTo(next);
+      if (i > 0) await deps.page.hideFixed();
       await deps.slot();
       const dataUrl = await deps.captureVisible();
       const bmp = await createImageBitmap(new Blob([base64ToBytes(dataUrl.slice(dataUrl.indexOf(",") + 1)) as BlobPart], { type: "image/png" }));
       try {
-        g.drawImage(bmp, 0, Math.round(at * pxPerCss), plan.outWidth, Math.round((bmp.height * plan.outWidth) / bmp.width));
+        if (at.height > height) {
+          // The page grew while its pictures arrived: the picture grows with it.
+          height = at.height;
+          plan = planCapture({ ...m, scrollHeight: height, maxPixels });
+          if (plan.outHeight !== canvas.height || plan.outWidth !== canvas.width) canvas = redrawn(canvas, plan.outWidth, plan.outHeight);
+        }
+        const g = canvas.getContext("2d")!;
+        g.drawImage(bmp, 0, Math.round((at.y * plan.outWidth) / m.viewportWidth), plan.outWidth, Math.round((bmp.height * plan.outWidth) / bmp.width));
       } finally {
         bmp.close();
       }
+      drawnTo = Math.max(drawnTo, at.y + m.viewportHeight);
+      const last: number = next;
+      next = plan.positions.find((y) => y > last);
+    }
+    // The end that no frame reached (the page became shorter, or the frames ran out) is left off, not kept as a blank.
+    if (drawnTo < plan.cssHeight - 1) {
+      const cut = new OffscreenCanvas(canvas.width, Math.max(1, Math.round((drawnTo * plan.outWidth) / m.viewportWidth)));
+      cut.getContext("2d")!.drawImage(canvas, 0, 0);
+      canvas = cut;
     }
     let png = await encode(canvas);
     let scaled = plan.scale < 1;

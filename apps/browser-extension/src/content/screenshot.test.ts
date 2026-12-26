@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { CAPTURE_INTERVAL_MS, MAX_SCREENSHOT_HEIGHT, bytesToBase64, createCaptureLimiter, memoryBudgetPixels, planCapture, waitForSlot } from "./screenshot.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CAPTURE_INTERVAL_MS, MAX_SCREENSHOT_HEIGHT, bytesToBase64, captureFullPage, createCaptureLimiter, memoryBudgetPixels, planCapture, waitForSlot } from "./screenshot.js";
 
 describe("planCapture", () => {
   it("covers the whole page in viewport steps, the last one flush with the bottom", () => {
@@ -104,5 +104,55 @@ describe("bytesToBase64", () => {
     const b64 = bytesToBase64(bytes);
     expect(Buffer.from(b64, "base64").equals(Buffer.from(bytes))).toBe(true);
     expect(b64).toMatch(/^[A-Za-z0-9+/]*={0,2}$/);
+  });
+});
+
+describe("captureFullPage on a page whose height changes (FR-1086)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** A page 700 pixels high in the window; its height at each frame comes from `heights`. */
+  const capture = async (first: number, heights: (frame: number, y: number) => number) => {
+    class Canvas {
+      constructor(
+        readonly width: number,
+        readonly height: number,
+      ) {}
+      getContext = () => ({ drawImage: () => {} });
+      convertToBlob = async () => ({ arrayBuffer: async () => new ArrayBuffer(4) });
+    }
+    vi.stubGlobal("OffscreenCanvas", Canvas);
+    vi.stubGlobal("createImageBitmap", async () => ({ width: 1000, height: 700, close: () => {} }));
+    const asked: number[] = [];
+    const shot = await captureFullPage({
+      page: {
+        metrics: async () => ({ scrollHeight: first, viewportHeight: 700, viewportWidth: 1000, dpr: 1 }),
+        scrollTo: async (y) => {
+          asked.push(y);
+          const height = heights(asked.length, y);
+          return { y: Math.min(y, Math.max(0, height - 700)), height };
+        },
+        hideFixed: async () => {},
+        restore: async () => {},
+      },
+      captureVisible: async () => "data:image/png;base64,AAAA",
+      slot: async () => {},
+    });
+    return { asked, height: shot.height, truncated: shot.truncated };
+  };
+
+  it("goes on to the end that the page has reached", async () => {
+    expect(await capture(1500, (frame) => (frame < 3 ? 1500 : 2900))).toEqual({ asked: [0, 700, 800, 1400, 2100, 2200], height: 2900, truncated: false });
+  });
+
+  it("ends, and stays within the longest picture, however the page grows", async () => {
+    const endless = await capture(1500, (_, y) => y + 5000);
+    expect(endless).toMatchObject({ height: 30_000, truncated: true });
+    expect(endless.asked.length).toBe(43);
+    // A page that grows by a few pixels each time does not hold the tab for thousands of frames.
+    expect((await capture(1500, (frame) => 1500 + 5 * frame)).asked.length).toBe(43);
+  });
+
+  it("leaves off an end that the page no longer has", async () => {
+    expect((await capture(3000, () => 1500)).height).toBe(1500);
   });
 });

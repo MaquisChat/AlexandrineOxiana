@@ -11,7 +11,7 @@ import type { ExtractedPage } from "../types.js";
 import { extractPage } from "./extractors/index.js";
 import { copyWithParts } from "./page-copy.js";
 import { ProfileCollector, ProfileOverlay } from "./profile-scroll.js";
-import { PageScroller, type PageMetrics } from "./screenshot.js";
+import { PageScroller, type PageMetrics, type ScrolledTo } from "./screenshot.js";
 import { validateSelectors } from "./selectors-schema.js";
 
 /** The service refuses HTML snapshots over 5 MB characters. */
@@ -64,7 +64,7 @@ export interface ProfileState {
 export interface ContentApi {
   collect(selectors: unknown): Collected;
   screenshotStart(): PageMetrics;
-  screenshotScroll(y: number): Promise<number>;
+  screenshotScroll(y: number): Promise<ScrolledTo>;
   screenshotHideFixed(): void;
   screenshotRestore(): void;
   profileStart(selectors: unknown): ProfileState;

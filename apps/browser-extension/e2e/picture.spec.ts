@@ -356,3 +356,42 @@ test("a page that snaps from section to section has no gap in its picture (FR-10
   expect(await page.evaluate(() => window.scrollY)).toBe(780);
   await page.close();
 });
+
+test("an article that grows while its pictures arrive is photographed to its end, every part once (FR-1086)", async () => {
+  const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500"><rect width="800" height="500" fill="rgb(200,30,30)"/></svg>`);
+  for (let i = 0; i < 12; i++) serve(`/late-${i}.svg`, { type: "image/svg+xml", body: svg, after: 700 });
+  const part = (i: number) => `<h2 style="margin:0;height:40px;background:rgb(${i},100,200)">Part</h2>${words(45)}`;
+  // Half of them fetched by the browser when the reader comes near, half put in by the page itself; no sizes given.
+  const picture = (i: number) => (i % 2 ? `<img loading="lazy" style="display:block" src="/late-${i}.svg">` : `<div class="later" data-src="/late-${i}.svg"></div>`);
+  serve(
+    "/article",
+    `<!doctype html><title>Article</title><style>body{margin:0;width:800px;background:#fff}</style>${Array.from({ length: 12 }, (_, i) => part(i) + picture(i)).join("")}<div style="height:50px;background:rgb(10,200,30)"></div>
+    <script>const o=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){o.unobserve(e.target);const i=new Image();i.style.display="block";i.src=e.target.dataset.src;e.target.append(i)}},{rootMargin:"300px"});document.querySelectorAll(".later").forEach(d=>o.observe(d))</script>`,
+  );
+  const page = await open(`${SITE}/article`);
+  const first = await page.evaluate(() => document.documentElement.scrollHeight);
+  const { height, columns } = await read(await capture(`${SITE}/article`), 790);
+  const column = columns[0]!;
+  expect(height).toBe(first + 12 * 500);
+  expect(at(column, "10,200,30")).toEqual([[height - 50, height]]);
+  for (let i = 0; i < 12; i++) expect(at(column, `${i},100,200`).map(([a, b]) => b! - a!), `part ${i + 1}`).toEqual([40]);
+  expect(at(column, "200,30,30").map(([a, b]) => b! - a!)).toEqual(Array.from({ length: 12 }, () => 500));
+  await page.close();
+});
+
+test("a feed that adds entries as it is scrolled gives the picture of the page as it was, not a longer one (FR-1086)", async () => {
+  serve("/entry.svg", { type: "image/svg+xml", body: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="rgb(9,9,9)"/></svg>`) });
+  serve(
+    "/feed",
+    `<!doctype html><title>Feed</title><style>body{margin:0;background:#fff} article{height:300px;background:rgb(100,100,200)}</style><main></main><footer style="height:10px"></footer>
+    <script>const m=document.querySelector("main");const add=()=>{for(let i=0;i<4;i++)m.insertAdjacentHTML("beforeend",'<article>Entry<img src="/entry.svg"></article>')};add();
+    new IntersectionObserver(e=>{if(e[0].isIntersecting)setTimeout(function more(){add();if(document.querySelector("footer").getBoundingClientRect().top<innerHeight+400)setTimeout(more,100)},100)},{rootMargin:"400px"}).observe(document.querySelector("footer"))</script>`,
+  );
+  const page = await open(`${SITE}/feed`);
+  await page.waitForTimeout(700); // the entries that the page adds by itself, before anything is scrolled
+  const first = await page.evaluate(() => document.documentElement.scrollHeight);
+  const { height } = await read(await capture(`${SITE}/feed`));
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeGreaterThan(first); // it did go on adding
+  expect(height).toBe(first);
+  await page.close();
+});
