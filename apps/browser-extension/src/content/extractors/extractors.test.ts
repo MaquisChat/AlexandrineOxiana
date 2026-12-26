@@ -390,3 +390,29 @@ it("YouTube: a /live/ address is a video, on its own page and among a channel's 
   const grid = page(`<ytd-rich-grid-renderer><div id="contents"><ytd-rich-item-renderer><a href="/live/FAKEliv0001">Tide</a></ytd-rich-item-renderer></div></ytd-rich-grid-renderer>`);
   expect(collectPostLinks(grid, "https://www.youtube.com/@coastlab.example/streams", selectors)).toEqual(["https://www.youtube.com/watch?v=FAKEliv0001"]);
 });
+
+describe("an Instagram post opened over a profile (FR-1084)", () => {
+  const REEL = "https://www.instagram.com/reel/C0FAKEREEL3/";
+  const layer = (header: string, times: string) => page(`<div role="dialog"><article role="presentation"><header>${header}</header><ul><li><h1>Words.</h1><time datetime="2026-04-01T08:00:00.000Z">4w</time></li></ul>${times}</article></div>`);
+  const author = `<a role="link" href="/fieldnotes.example/">fieldnotes.example</a>`;
+  const sound = `<a role="link" href="/reels/audio/1234567890/">Original audio</a>`;
+  const comment = (day: string) => `<a href="/p/C0FAKEREEL3/c/18000000000000001/"><time datetime="${day}T10:00:00.000Z">1d</time></a>`;
+  const own = `<a href="/fieldnotes.example/reel/C0FAKEREEL3/"><time datetime="2026-04-01T08:00:00.000Z">April 1</time></a>`;
+  const at = (header: string, times: string) => extractPage(layer(header, times), REEL, selectors);
+
+  it("keeps its author beside the link to a reel's sound, and has the post's own date, not a comment's", () => {
+    expect(at(author + author + sound, comment("2026-04-02") + own)).toMatchObject({ handle: "fieldnotes.example", postedAt: "2026-04-01T08:00:00.000Z" });
+  });
+
+  it("a comment's time alone is no date of the post", () => {
+    const r = at(author + sound, comment("2026-04-02"));
+    expect(r.handle).toBe("fieldnotes.example");
+    expect(r).not.toHaveProperty("postedAt");
+  });
+
+  it("of two accounts in the header the post's own link names the author; without one nobody is named", () => {
+    const partner = `<a role="link" href="/partner.example/">partner.example</a>`;
+    expect(at(author + partner, own).handle).toBe("fieldnotes.example");
+    expect(at(author + partner, comment("2026-04-02"))).not.toHaveProperty("handle");
+  });
+});
