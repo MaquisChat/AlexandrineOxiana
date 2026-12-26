@@ -3,7 +3,8 @@
  *
  *   1. merges are reverted, newest first, from what each merge recorded (R61): the originals it
  *      added are removed and the fields it filled are cleared, unless the user changed them since
- *      (kept, and reported). Another batch's files are never touched; the pre-merge snapshot in
+ *      (kept, and reported). Another batch's files are never touched, nor what its merges into the same
+ *      source found there and stand on (FR-1011, shareOut); the pre-merge snapshot in
  *      the batch folder is kept as a record only;
  *   2. every source the batch created is deleted. They are found by their provenance
  *      `importBatchId` as well as by the batch record's `createdSourceIds` and the journal (R45),
@@ -30,8 +31,10 @@ import { join } from "node:path";
 import { zoteroKeysOf } from "../../repo/tombstones.js";
 import type { ImportOps } from "../../repo/import-ops.js";
 import { reviewCauseOf } from "../../repo/review.js";
-import { BOOKKEEPING, PRIVATE_MODE, activeBatches, findBatch, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord } from "./batch.js";
-import { getAt, revertMerge } from "./merge.js";
+import { linkedParticipants } from "../../repo/withdrawn.js";
+import type { SourceFile } from "@ao/core";
+import { BOOKKEEPING, PRIVATE_MODE, activeBatches, appendJournal, findBatch, mergesOfOthers, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord } from "./batch.js";
+import { getAt, revertMerge, shareOut } from "./merge.js";
 import { asEvidence } from "./update.js";
 import { isDeepStrictEqual } from "node:util";
 import { BatchRefusedError } from "./run.js";
@@ -111,6 +114,25 @@ async function resolveUndoneConflicts(ops: ImportOps, sourceId: string, paths: s
 }
 
 
+/**
+ * FR-1011: inside the undo's change of a source, the pending entries about a withdrawn consent that this undo makes
+ * untrue are resolved "undone": the ones the merge queued (`queued`), and those of people the source is no longer linked
+ * to.
+ */
+async function resolveUndoneWithdrawals(ops: ImportOps, before: SourceFile, after: SourceFile, queued: string[]): Promise<void> {
+  const data = ops.tx.state.data;
+  const linked = linkedParticipants(data, after.source);
+  const off = new Set([...linkedParticipants(data, before.source)].filter((p) => !linked.has(p)));
+  if (!off.size && !queued.length) return;
+  for (const en of await ops.reviewEntries()) {
+    if (en.status !== "pending" || en.sourceId !== after.source.id || en.cause?.kind !== "consent-withdrawal") continue;
+    const consents = en.cause.consentIds;
+    const people = data.consents.filter((c) => consents.includes(c.id)).map((c) => c.participantId);
+    if (!queued.includes(en.id) && !(people.some((p) => off.has(p)) && !people.some((p) => linked.has(p)))) continue;
+    await ops.updateReview({ ...en, status: "resolved", resolvedAt: ops.tx.at, decision: "undone" });
+  }
+}
+
 export async function undoBatch(repo: Repo, projectId: string, batchId: string): Promise<UndoResult> {
   // The batch's slot is taken before anything is awaited (R63): no resume, start or second undo meanwhile.
   if (activeBatches.has(batchId)) throw new BatchRefusedError("This import is running or being undone; try again when it has stopped.", false, "running");
@@ -133,6 +155,7 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   // 1. Merges, newest first, exactly what each one added. Z5 (R224 b): a "gone from Zotero" mark whose own batch is
   //    undone is never put back; which batches are undone is read from their records (never their journals).
   const undone = journal.some((e) => e.merge?.availability?.marks?.length) ? await undoneBatchIds(repo, projectId) : new Set<string>();
+  const others = mergesOfOthers(repo, projectId, rec.dir);
   let revertedMerges = 0;
   const reverted: UndoResult["reverted"] = { merged: 0, updated: 0, unmarked: 0, remarked: 0 };
   for (const e of [...journal].reverse()) {
@@ -147,7 +170,9 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
       { action: "store", store: { identifiable: p.identifiable, hasLocation: false, ...(p.legal.basis ? { legalBasis: p.legal.basis } : {}) } },
       async (ops) => {
         const now = await ops.readSource(e.mergedInto!);
-        const r = revertMerge(now, e.merge!, ops.tx.at, ops.tx.actor, (id) => undone.has(id));
+        // FR-1011: read inside the change, so a merge decided while this undo runs is seen.
+        const shared = shareOut(e.merge!, batchId, await others(e.mergedInto!));
+        const r = revertMerge(now, shared.rec, ops.tx.at, ops.tx.actor, (id) => undone.has(id));
         for (const a of r.removed) await ops.trashAssetFile(a);
         for (const path of r.kept) kept.push({ kind: "field", id: path, sourceId: e.mergedInto!, reason: "changed after the import; kept" });
         // Z6 (R177 c): a conflict this batch raised and the undo took off: its pending capture entry is resolved
@@ -174,7 +199,11 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
         // Z5: an availability changed since this batch wrote it (a later batch, or the researcher) is left as it is.
         if (r.keptAvailability) kept.push({ kind: "availability", id: "/availability", sourceId: e.mergedInto!, reason: "its availability was changed after this import, so it was left as it is" });
         markLeft = r.next.source.availability.zotero !== undefined;
-        if (r.changed) await ops.writeSource(now, r.next);
+        if (r.changed) {
+          await ops.writeSource(now, r.next);
+          await resolveUndoneWithdrawals(ops, now, r.next, r.carriedStays ? [] : (shared.rec.addedReviewIds ?? []));
+        }
+        if (shared.left) await appendJournal(ops.tx, projectRel, rec.dir, [{ ...e, merge: { ...e.merge!, left: shared.left } }]);
         return r.changed;
       },
       { op: "import.undo.merge", entity: { type: "source", id: e.mergedInto } },

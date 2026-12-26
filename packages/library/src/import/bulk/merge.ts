@@ -28,6 +28,18 @@ export function annotationHash(a: Pick<Annotation, "kind" | "body" | "quote" | "
 /** Whether an imported annotation is still as it was imported (nobody edited it here). */
 export const unedited = (a: Annotation) => !a.externalHash || annotationHash(a) === a.externalHash;
 
+/** FR-1011: parts of a source that more than one merge can stand on, by id. */
+export interface SharedParts {
+  assetIds: string[];
+  annotationIds: string[];
+  deletedKeys: string[];
+  participantIds: string[];
+  sessionIds: string[];
+  tagIds: string[];
+  jobIds: string[];
+  reviewIds: string[];
+}
+
 export interface FilledField {
   /** JSON pointer: /type, /creators, /issued, /container, /publisher or /identifiers/<key>. */
   path: string;
@@ -54,6 +66,16 @@ export interface MergeRecord {
   /** FR-1011: participants a review merge linked the target to, and the session it put it in. */
   addedParticipantIds?: string[];
   addedSessionId?: string;
+  /** FR-1011: waiting viewing copies and text recognition a review merge added, and the decision on a withdrawn consent it queued. */
+  addedJobIds?: string[];
+  addedReviewIds?: string[];
+  /** FR-1011: what a review merge would have added but found on the target: undoing another import leaves it there. */
+  found?: SharedParts;
+  /**
+   * FR-1011: written by the undo of this merge's import: what it left because merges of the batches `forBatches` stand on
+   * it. The undo of the last of those takes it away (shareOut). `carried`: see carriedAnnotations.
+   */
+  left?: SharedParts & { forBatches: string[]; carried?: Record<string, string> };
   /** Imported annotations an update changed (R75): undo puts back `before` while the annotation is still `after`. */
   updatedAnnotations?: Array<{ before: Annotation; after: Annotation }>;
   /** Zotero item keys a merge added to the target's `mergedExternalKeys.zotero` (R74 M5; outside provenance, R76). */
@@ -184,6 +206,63 @@ export function applyMerge(
   };
 }
 
+const partsAdded = (r: MergeRecord): SharedParts => ({
+  assetIds: r.addedAssetIds,
+  annotationIds: r.addedAnnotationIds ?? [],
+  deletedKeys: r.addedDeletedKeys ?? [],
+  participantIds: r.addedParticipantIds ?? [],
+  sessionIds: r.addedSessionId !== undefined ? [r.addedSessionId] : [],
+  tagIds: r.addedTagIds ?? [],
+  jobIds: r.addedJobIds ?? [],
+  reviewIds: r.addedReviewIds ?? [],
+});
+
+/**
+ * FR-1011: the record to revert when other imports were merged into the same source: without what a merge of an import
+ * that stands found there (`left`, to be recorded), and with what an undone import left for this batch's merge.
+ */
+export function shareOut(rec: MergeRecord, batchId: string, others: ReadonlyArray<{ batchId: string; undone: boolean; merge: MergeRecord }>): { rec: MergeRecord; left?: NonNullable<MergeRecord["left"]> } {
+  const mine = partsAdded(rec);
+  const left = partsAdded({ addedAssetIds: [], filled: [], addedEvidence: [] });
+  const forBatches = new Set<string>();
+  let carried = rec.carriedAnnotations;
+  for (const k of Object.keys(mine) as Array<keyof SharedParts>) {
+    const all = new Set(mine[k]);
+    for (const { undone, merge } of others) {
+      if (!undone || !merge.left?.forBatches.includes(batchId)) continue;
+      for (const id of merge.left[k]) if (rec.found?.[k].includes(id)) all.add(id);
+      if (merge.left.carried) carried = { ...merge.left.carried, ...carried };
+    }
+    for (const o of others) {
+      if (o.undone) continue;
+      for (const id of o.merge.found?.[k] ?? []) {
+        if (!all.delete(id)) continue;
+        left[k].push(id);
+        forBatches.add(o.batchId);
+      }
+    }
+    // A part more than one standing import found is left for each of them.
+    for (const o of others) if (!o.undone && o.merge.found?.[k].some((id) => left[k].includes(id))) forBatches.add(o.batchId);
+    mine[k] = [...all];
+  }
+  const { addedSessionId: _s, ...rest } = rec;
+  return {
+    rec: {
+      ...rest,
+      addedAssetIds: mine.assetIds,
+      addedAnnotationIds: mine.annotationIds,
+      addedDeletedKeys: mine.deletedKeys,
+      addedParticipantIds: mine.participantIds,
+      addedTagIds: mine.tagIds,
+      addedJobIds: mine.jobIds,
+      addedReviewIds: mine.reviewIds,
+      ...(mine.sessionIds[0] !== undefined ? { addedSessionId: mine.sessionIds[0] } : {}),
+      ...(carried ? { carriedAnnotations: carried } : {}),
+    },
+    ...(forBatches.size ? { left: { ...left, forBatches: [...forBatches], ...(carried ? { carried } : {}) } } : {}),
+  };
+}
+
 /** Reverts one merge on the source as it is now; returns the assets to remove and the fields kept (changed since). */
 export function revertMerge(
   cur: SourceFile,
@@ -201,14 +280,31 @@ export function revertMerge(
   /** Task Z6: conflicts taken off (their entries are to be resolved "undone"), and those the researcher decided since (kept). */
   conflictsReverted: string[];
   keptConflicts: string[];
+  /** FR-1011: a text or note the merge brought stays, because the person changed it since: so do the links to its people. */
+  carriedStays: boolean;
   changed: boolean;
 } {
   const ids = new Set(rec.addedAssetIds);
   // Derived assets made from a removed original (its viewing proxy, R85 I1) go with it.
   for (const a of cur.assets) if (a.derivation?.parents.some((p) => ids.has(p))) ids.add(a.id);
+  // FR-1011: a version edited from one the merge brought stays, with the versions it was edited from (a machine's with its
+  // segments: the other file of the same run).
+  const brought = new Set(rec.addedAssetIds);
+  const keepBase = (a: Asset): void => {
+    const base = cur.assets.find((b) => b.id === a.derivation?.params.basedOn && ids.has(b.id));
+    if (!base) return;
+    const run = (b: Asset) => JSON.stringify([b.kind, b.derivation?.operation, b.derivation?.at, b.derivation?.parents]);
+    for (const b of cur.assets) if (b.id === base.id || (b.role === "derived" && brought.has(b.id) && run(b) === run(base))) ids.delete(b.id);
+    keepBase(base);
+  };
+  for (const a of cur.assets) if (!ids.has(a.id)) keepBase(a);
+  const carriedStays =
+    cur.assets.some((a) => brought.has(a.id) && !ids.has(a.id)) ||
+    cur.annotations.some((a) => rec.addedAnnotationIds?.includes(a.id) && rec.carriedAnnotations?.[a.id] !== undefined && annotationHash(a) !== rec.carriedAnnotations[a.id]);
   const removed = cur.assets.filter((a) => ids.has(a.id));
-  const pendingLeft = (cur.pendingProxies ?? []).filter((j) => !ids.has(j.assetId));
-  const ocrLeft = (cur.pendingOcr ?? []).filter((j) => !ids.has(j.assetId));
+  const jobsOff = new Set(rec.addedJobIds ?? []);
+  const pendingLeft = (cur.pendingProxies ?? []).filter((j) => !ids.has(j.assetId) && !jobsOff.has(j.id));
+  const ocrLeft = (cur.pendingOcr ?? []).filter((j) => !ids.has(j.assetId) && !jobsOff.has(j.id));
   let source: Src = cur.source;
   const kept: string[] = [];
   const reverted = new Set<string>();
@@ -223,10 +319,11 @@ export function revertMerge(
   // Task Z6: memberships the update added (new in Zotero) come off while the source is still in them.
   const dropCollections = new Set((rec.addedCollectionIds ?? []).filter((c) => source.collectionIds.includes(c)));
   if (dropCollections.size) source = { ...source, collectionIds: source.collectionIds.filter((c) => !dropCollections.has(c)) };
-  // FR-1011: the links to people and to a session a review merge added come off, while they are still there.
-  const dropPeople = new Set((rec.addedParticipantIds ?? []).filter((p) => source.participantIds.includes(p)));
+  // FR-1011: the links to people and to a session a review merge added come off, while they are still there
+  // and nothing the merge brought stays.
+  const dropPeople = new Set((carriedStays ? [] : (rec.addedParticipantIds ?? [])).filter((p) => source.participantIds.includes(p)));
   if (dropPeople.size) source = { ...source, participantIds: source.participantIds.filter((p) => !dropPeople.has(p)) };
-  const dropSession = rec.addedSessionId !== undefined && source.sessionId === rec.addedSessionId;
+  const dropSession = !carriedStays && rec.addedSessionId !== undefined && source.sessionId === rec.addedSessionId;
   if (dropSession) {
     const { sessionId: _s, ...rest } = source;
     source = rest;
@@ -307,7 +404,7 @@ export function revertMerge(
     } else if (!isDeepStrictEqual(source.availability, target)) keptAvailability = true;
   }
   const droppedAnnotations = annIds.size > 0 || restore.size > 0;
-  const droppedPending = pendingLeft.length !== (cur.pendingProxies ?? []).length;
+  const droppedPending = pendingLeft.length !== (cur.pendingProxies ?? []).length || ocrLeft.length !== (cur.pendingOcr ?? []).length;
   const changed = removed.length > 0 || reverted.size > 0 || dropTags.size > 0 || dropCollections.size > 0 || droppedAnnotations || dropKeys.size > 0 || droppedPending || availabilityRestored || conflictsReverted.length > 0 || clearedOff || reverifiedBack || linksOff || deletedKeys.length !== (cur.deletedAnnotationKeys ?? []).length;
   const { mergedExternalKeys: _m, pendingProxies: _p, pendingOcr: _o, deletedAnnotationKeys: _k, ...base } = cur;
   return {
@@ -334,6 +431,7 @@ export function revertMerge(
     keptAvailability,
     conflictsReverted,
     keptConflicts,
+    carriedStays,
     changed,
   };
 }
