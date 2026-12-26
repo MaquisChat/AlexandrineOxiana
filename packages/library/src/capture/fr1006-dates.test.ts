@@ -96,6 +96,9 @@ const estimate = async (url: string, opts: Partial<ProfileCaptureOptions>) => {
 };
 const saved = async () => (await Promise.all(repo.listSourceIds(project).map((s) => repo.getSource(project, s)))).map((sf) => sf.source.identifiers.platformPostId).filter((x) => x !== undefined).sort();
 const ids = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => id(from + i));
+const downloadRuns = () => createDownloadRuns({ repo, worker: new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 }), index: handle, sleep: async () => {}, freeBytes: async () => 1e13 });
+const never = new AbortController().signal;
+const control = (asked?: "pause"): RunControl => ({ requested: () => asked, requestedSignal: never, cancelled: () => false, signal: never, halt: () => false, haltSignal: never, onChange: () => {} });
 const SHORTS = { contentTypes: ["shorts" as const] };
 
 describe("which posts are asked for their own date", { timeout: 60_000 }, () => {
@@ -165,6 +168,12 @@ describe("which posts are asked for their own date", { timeout: 60_000 }, () => 
     project = (await repo.createProject({ name: "R", governanceYaml: GOV, encryption: { enabled: false } })).project.id;
     expect(await estimate(PLAYLIST, { since: dayAgo(100), maxItems: 5 })).toMatchObject({ status: "listed", count: 5 });
     expect(questions().length - before).toBe(8);
+    // Three refusals in a row as the last questions: no post is asked again beyond the 60.
+    before = questions().length;
+    await site(playlist(shorts(80, (n) => (n >= 57 && n < 60 ? { error: "Sign in to confirm your age" } : {}))));
+    project = (await repo.createProject({ name: "S", governanceYaml: GOV, encryption: { enabled: false } })).project.id;
+    expect(await estimate(PLAYLIST, { since: dayAgo(200) })).toMatchObject({ status: "listed", count: 80 });
+    expect(questions().length - before).toBe(60);
   });
 
   it("a question uses the person's browser session, and two runs on one platform never ask at the same time", async () => {
@@ -269,7 +278,6 @@ describe("a question without an answer", { timeout: 60_000 }, () => {
   });
 
   it.each(["after it was told as failed", "after a Pause before it was told"])("Resume downloads, %s: a post without a readable date is asked again; outside the dates it is not saved and leaves the run, inside it is saved", async (when) => {
-    const never = new AbortController().signal;
     let asked: "pause" | undefined = when.includes("Pause") ? "pause" : undefined;
     const ctl: RunControl = { requested: () => asked, requestedSignal: never, cancelled: () => false, signal: never, halt: () => false, haltSignal: never, onChange: () => {} };
     const client = new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 });
@@ -279,9 +287,16 @@ describe("a question without an answer", { timeout: 60_000 }, () => {
     const first = await runs.start(project, "run-1", CHANNEL, { ...SHORTS, since: dayAgo(5), transcribe: false }, ctl);
     expect(first).toMatchObject(asked ? { state: "paused", total: 7, done: 0 } : { state: "finished", total: 7, done: 5, failed: 2 });
     asked = undefined;
-    // Still no date: told as failed again, not saved on a guess.
+    // Still no date, though a download would work: told as failed again, not saved on a guess.
+    const submit = client.submit.bind(client);
+    client.submit = async (p, job) => {
+      await silent(job.params?.metadataOnly === true && !job.params.flatList ? [3, 6] : []);
+      return submit(p, job);
+    };
     expect(await runs.resume(project, "run-1", "researcher", ctl)).toMatchObject({ state: "finished", total: 7, done: 5, failed: 2 });
     expect(await saved()).toEqual(ids(0, 6).filter((x) => x !== id(3)));
+    expect(downloads().filter((d) => d === id(3) || d === id(6))).toEqual([]);
+    client.submit = submit;
     await silent([]);
     await open(); // nothing in memory: the run itself knows whose date is missing
     const before = questions().length;
@@ -290,6 +305,35 @@ describe("a question without an answer", { timeout: 60_000 }, () => {
     expect(questions().slice(before).sort()).toEqual([id(3), id(6)]);
     expect(await saved()).toEqual(ids(0, 6));
     expect((await again.problems(project, "run-1")).problems).toEqual([]);
+  });
+
+  it.each(["in the same opening", "after the library was opened again"])("Resume downloads %s: many posts refused for reasons of their own do not end it, the others are saved", async (when) => {
+    await site(playlist(shorts(24, (n) => (n % 2 ? { error: "Sign in to confirm your age" } : {}))));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), transcribe: false }, control("pause"))).toMatchObject({ state: "paused", total: 24, done: 0 });
+    if (when.includes("again")) await open();
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 24, done: 12, failed: 12 });
+    expect(await saved()).toEqual(ids(0, 24).filter((_, n) => n % 2 === 0));
+  });
+
+  it("Resume downloads under a maximum: no post whose date can be read now leaves the run because of the maximum", async () => {
+    await site(playlist(shorts(30, (n) => (n < 6 ? { error: "removed" } : {}))));
+    const opts = { since: dayAgo(100), maxItems: 3, transcribe: false };
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, opts, control())).toMatchObject({ state: "finished", total: 9, done: 3, failed: 6 });
+    await site(playlist(shorts(30)));
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 9 });
+  });
+
+  it("Resume downloads: a post without a readable date that the list no longer shows is asked by its own address; outside the dates it is not saved and leaves the run", async () => {
+    const all = (bad: boolean) => shorts(12, (n) => (n === 9 && bad ? { error: "Unable to extract something" } : {}));
+    await site(playlist(all(true)));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(5), transcribe: false }, control())).toMatchObject({ state: "finished", total: 7, done: 6, failed: 1 });
+    // Out of the playlist, still on its maker's channel.
+    await site([playlist(all(false).filter((x) => x.id !== id(9))), channel(all(false))]);
+    const before = questions().length;
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 6, done: 6, failed: 0 });
+    expect(questions().slice(before)).toEqual([id(9)]);
+    expect(downloads()).not.toContain(id(9));
+    expect(await saved()).toEqual(ids(0, 6));
   });
 
   it("429 or a lost connection at a question: nothing stored, the run pauses or fails with that reason, the estimate says it", async () => {

@@ -656,7 +656,9 @@ export function createProfileCapture(core: CaptureCore) {
         }
         refusals.set(e.id, code ?? "EXTRACTOR_ERROR");
         inARow = code !== undefined && PERHAPS_EVERY_POST.has(code) ? inARow + 1 : 0;
-        if (inARow >= (didAnswer ? REFUSED_IN_A_ROW : REFUSED_FROM_THE_START)) {
+        // A Resume asks only posts that gave no date before: their refusals say nothing of the others, whose downloads show it.
+        // And no known post is asked again beyond the last question.
+        if (!opts.onlyIds && questions < most && inARow >= (didAnswer ? REFUSED_IN_A_ROW : REFUSED_FROM_THE_START)) {
           // One post's own trouble, or everything refused? A post that answered before tells (also by an answer of another kind,
           // such as that it is gone by now).
           const known = didAnswer ?? answeredBefore;
