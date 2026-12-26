@@ -237,6 +237,8 @@ describe("decision 38 (b), service: the screens are told whose working copies li
       const started = await call({ method: "POST", url: `/projects/${projectId}/sources/${sf.source.id}/transcribe`, body: { model: "tiny" } });
       expect(started.status, started.body).toBe(202);
       await until(() => (helper.jobs[before]?.polls ?? 0) > 0, 20_000);
+      // The helper has been asked; the service says "running" once it has taken in the answer.
+      await until(async () => (await call({ url: `/projects/${projectId}/sources/${sf.source.id}/transcription` })).json.job?.status === "running", 20_000);
       const expected = k === "sealed" ? { privateCopy: true } : {};
       const shown = [
         (await call({ url: `/projects/${projectId}/sources/${sf.source.id}/transcription` })).json.job as Record<string, unknown>,

@@ -28,6 +28,7 @@ import { importChange, projectCollectionsAndTags, projectDataKey, setProjectTime
 import { openTestRepo } from "../../repo/testing.js";
 import { BatchRefusedError, DISK_FULL_NOTE, createBulkImport, folderAdapter, zipAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { useMemorySecrets } from "../../secrets-testing.js";
+import { ownTempPlace, type OwnTempPlace } from "../../working-copies-testing.js";
 import { setSecret } from "../../secrets.js";
 import { ZOTERO_WEB_FILE_NOTES, resumeZoteroWebImport, startZoteroWebImport, zoteroWebAdapter, zoteroWebSince, type ZoteroWebOptions } from "../zotero-web.js";
 import { FakeZotero, guardNetwork } from "../../../tests/zotero/fake-zotero.js";
@@ -138,8 +139,12 @@ async function run(p: Project, adapter: ImportSourceAdapter, options: Parameters
 const sum = (c: { created: number; needsReview: number; duplicates: number; merged: number; failed: number }) =>
   c.created + c.needsReview + c.duplicates + c.merged + c.failed;
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-bulk-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   handle = new IndexHandle(lib.root);
@@ -157,6 +162,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

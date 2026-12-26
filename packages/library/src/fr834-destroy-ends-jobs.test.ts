@@ -1256,6 +1256,87 @@ describe("FR-825 point 4: a destruction while an encrypted project's transcript 
     expect(await plainAnywhere(IN_MARK)).toEqual([]);
     expect(await certAssets(p, r.certificatePath)).toEqual([original.id]);
   });
+
+  it("decision 38 b: a pending transcription is not run again while the place of its sealed result is held: refused, nothing sent, nothing written; once the place is free it runs, once, and its transcript is stored", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const worker = await heldWorker(transcriptInMemory, "ok");
+    const { c } = client(worker);
+    const ac = new AbortController();
+    const id = randomUUID();
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id });
+    const first = c.submit(p.id, { ...job, signal: ac.signal }).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    ac.abort(new JobInterruptedError());
+    expect(await first).toBeInstanceOf(JobInterruptedError);
+    const again = () => c.resumePending(p.id, { prepare: (rec) => transcriptionRerun(kit.repo, rec) });
+    // As a destruction leaves it that cut the job and is still busy with the folder: its empty file, and the name held.
+    const name = `worker-sealed-${id}`;
+    await writeFile(join(tmpDir(), name), "");
+    heldTemp.add(name);
+    try {
+      const before = await journalOf(p);
+      expect(await Promise.race([again(), settleWithin(5_000, () => worker.jobs.length > 1).then(() => "it ran")])).toEqual([]);
+      expect(worker.jobs).toHaveLength(1);
+      expect((await stat(join(tmpDir(), name))).isFile()).toBe(true);
+      expect(await workEntries()).toEqual([name]);
+      expect(await journalOf(p)).toEqual(before);
+    } finally {
+      heldTemp.delete(name);
+    }
+    const run = again();
+    await until(() => (worker.jobs[1]?.polls ?? 0) > 0);
+    worker.jobs[1]!.released = true;
+    expect(await run).toEqual([expect.objectContaining({ id, result: expect.anything() })]);
+    expect(worker.jobs).toHaveLength(2);
+    expect((await kit.repo.getSource(p.id, sf.source.id)).assets.some((a) => a.kind === "transcript")).toBe(true);
+    expect(await workEntries()).toEqual([]);
+  });
+
+  it("decision 38 b: a destruction that FAILS while the sealed texts are written: the job is offered again once the place of its sealed result is free, runs once, and its transcript is stored", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(transcriptInMemory, "ok");
+    const { c } = client(worker);
+    const t = await transcribe(c, p, sf);
+    const name = `worker-sealed-${t.id}`;
+    // An offer that comes while the place is held would be refused (the test above): it is only noted here.
+    const heldAtOffer: boolean[] = [];
+    const reruns: Array<Promise<unknown>> = [];
+    c.setReoffer((pid) => {
+      heldAtOffer.push(heldTemp.has(name));
+      if (!heldTemp.has(name)) reruns.push(c.resumePending(pid, { prepare: (rec) => transcriptionRerun(kit.repo, rec) }));
+    });
+    const go = gate();
+    releases.push(() => go.open());
+    let writing = false;
+    publishSeams.afterFile = async () => {
+      if (writing) return;
+      writing = true;
+      await go.opened;
+    };
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    worker.jobs[0]!.released = true;
+    await until(() => writing);
+    // The job still holds its folders when the destruction fails; it ends a moment later.
+    retentionSeams.betweenPlanAndChange = async () => {
+      expect(heldTemp.has(name)).toBe(true);
+      setTimeout(() => go.open(), 100);
+      throw new Error("the change fails");
+    };
+    kit.clock.now = DAY;
+    await expect(destroyRaw(kit.repo, p.id, [original.id], "tester")).rejects.toThrow("the change fails");
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    await settleWithin(5_000, () => (worker.jobs[1]?.polls ?? 0) > 0);
+    expect(heldAtOffer).toEqual([true, false]);
+    expect(worker.jobs).toHaveLength(2);
+    worker.jobs[1]!.released = true;
+    expect(await Promise.all(reruns)).toEqual([[expect.objectContaining({ id: t.id, result: expect.anything() })]]);
+    expect(worker.jobs).toHaveLength(2);
+    expect((await kit.repo.getSource(p.id, sf.source.id)).assets.some((a) => a.kind === "transcript")).toBe(true);
+    expect(await workEntries()).toEqual([]);
+  });
 });
 
 // ---------- FR-837 (Ruling R892): a set-aside folder whose overwrite fails is tried again ----------

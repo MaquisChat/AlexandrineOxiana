@@ -36,6 +36,7 @@ import { ProxyQueue } from "./proxies.js";
 import { proxyStub } from "./proxy-testing.js";
 import { WorkerClient } from "../worker-client.js";
 import { stubWorker } from "../worker-testing.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 import { bibtexAdapter } from "./refman.js";
 import { IMAGE_PLACEHOLDER, MAX_NOTE_CHARS, encodeHref, noteToMarkdown } from "./note-html.js";
 import { planAnnotations } from "./bulk/update.js";
@@ -79,8 +80,12 @@ function setTitle(db: Database.Database, itemId: number, value: string): void {
   db.prepare("UPDATE itemData SET valueID = ? WHERE itemID = ? AND fieldID = (SELECT fieldID FROM fields WHERE fieldName = 'title')").run(v, itemId);
 }
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-zotero-"));
+  temp = ownTempPlace(tmp);
   dataDir = join(tmp, "Zotero");
   linkedDir = join(tmp, "Elsewhere");
   fx = buildZoteroFixture(dataDir, {
@@ -99,6 +104,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 
