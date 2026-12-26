@@ -117,6 +117,7 @@ import {
   onLibraryOpened,
   onProjectOpened,
   onProjectUnlocked,
+  auditLogNotHere,
   lookupPolicyInfo,
   refuseRestore,
   refuseUnreadableBackup,
@@ -2504,6 +2505,7 @@ async function backupIfDueLocked(repo: Repo, projectId: string, now: Date, opts:
   const p = repo.getProject(projectId);
   if (p.backups?.automatic === false) return null;
   if (!repo.isUnlocked(projectId)) return null;
+  if (auditLogNotHere(repo, projectId)) return null;
   const [last] = await listBackups(repo, projectId);
   if (last && now.getTime() - Date.parse(last.createdAt) < DAY_MS) return null;
   const failed = await backupFailure(repo, projectId);

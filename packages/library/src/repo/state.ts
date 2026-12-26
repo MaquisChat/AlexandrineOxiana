@@ -339,8 +339,18 @@ export interface ProjectState {
    * change whose roll-back failed here, or a marker found pending at open. Until it is, those files are half changed.
    */
   unfinished?: Set<string>;
+  /**
+   * R1176 (changes R82): at the opening the log was missing or empty, this computer has no record of its head, and several
+   * computers use the library: it has not arrived yet, and the app writes nothing into it by itself (`logNotHere`).
+   */
+  logAwaited?: boolean;
   /** The project's audit log did not verify when opened: marks cannot be recorded in it (Task 50). */
   auditUnverified?: boolean;
+}
+
+/** Whether the project's log is still awaited (`logAwaited`): until an entry stands in it, such as one of the person's change. */
+export function logNotHere(st: ProjectState): boolean {
+  return st.logAwaited === true && st.audit.head === null;
 }
 
 /** One turn of a repo's write queue. */

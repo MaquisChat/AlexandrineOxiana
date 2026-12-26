@@ -97,7 +97,7 @@ import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegi
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, noteDevices, noteOpening, pendingReason, runOpening, severalComputers, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
+import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, logNotHere, noteDevices, noteOpening, pendingReason, runOpening, severalComputers, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
@@ -884,6 +884,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     const pending = isPending({ id: st.project.id, rel: st.rel });
     const anchor = anchors[core.anchorKey(st.project.id)];
     const problem = await unlessAsMoved(library, `${st.rel}/audit`, checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined));
+    if (events.length === 0 && !anchor && severalComputers(core)) st.logAwaited = true;
     const at = core.clock().toISOString();
     let appended = false;
     let problemToRecord = problem;
@@ -905,8 +906,9 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     // the first of these entries: after them, the record of the head would hide it.
     let failed: { err: unknown } | undefined;
     const lines = await scanIncompleteLines(core.root, st.rel, () => tidy() && !unattributed && !pending, async (l) => {
-      // Only a chain that verifies gets the trim recorded in it; otherwise the warning stands alone.
-      if (!verify.ok) return undefined;
+      // Only a chain that verifies gets the trim recorded in it; otherwise the warning stands alone. So it does for a log
+      // that has not arrived.
+      if (!verify.ok || logNotHere(st)) return undefined;
       // No entry can be written: the lines after this one stay, and the next opening tries again.
       if (!l.trimmed) return l.file.startsWith(`${st.rel}/audit/`) ? l.error : undefined;
       try {
@@ -945,6 +947,8 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
       });
     }
     if ((!mayWrite() || blocked) && !failed) continue;
+    // The log that arrives would no longer fit: neither the finding nor a waiting note goes into it (the warning stands).
+    if (logNotHere(st)) continue;
     // Such a log takes no entry about its head either: that too is recorded at the first ordinary opening (FR-1113).
     const auditCutOff = lines.some((l) => !l.trimmed && l.file.startsWith(`${st.rel}/audit/`));
     // A failed append here must never keep the whole library from opening: it blocks this project only.
@@ -995,7 +999,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   // Package-internal reconcilers (e.g. consent forms whose link to the consent was interrupted, R117 I5).
   for (const h of libraryOpenHooks) if (tidy()) await h(repo).catch(() => {});
   for (const st of core.projects.values()) {
-    if (st.recoveryPending || (core.encrypted(st) && !isUnlocked(core, st.project.id))) continue;
+    if (st.recoveryPending || logNotHere(st) || (core.encrypted(st) && !isUnlocked(core, st.project.id))) continue;
     for (const h of openHooks) if (tidy()) await h(repo, st.project.id).catch(() => {});
   }
   core.openedInPart = began && !mayWrite();
@@ -1957,6 +1961,11 @@ export function destroyProjectAssets(repo: Repo, projectId: string, input: Destr
 /** Package-internal (retention, R147): the governed change that writes an amendment beside a destruction certificate. */
 export function amendProjectDestruction(repo: Repo, projectId: string, input: AmendInput): ReturnType<typeof amendDestruction> {
   return amendDestruction(cores.get(repo)!, projectId, input);
+}
+
+/** Package-internal (the automatic backup): the project's log has not arrived yet, so nothing is written into it (R1176). */
+export function auditLogNotHere(repo: Repo, projectId: string): boolean {
+  return logNotHere(cores.get(repo)!.state(projectId));
 }
 
 /** Whether several computers use the repository's library, by the entries of its logs (FR-1065). */
