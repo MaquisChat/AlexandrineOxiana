@@ -19,7 +19,7 @@ import * as fsp from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import yauzl from "yauzl";
 import { fileTypeFromFile } from "file-type";
-import type { Asset, FieldEvidence, ImportBatch, SourceDraft } from "@ao/core";
+import type { Asset, Creator, FieldEvidence, ImportBatch, SourceDraft } from "@ao/core";
 import { UnsafeFileError } from "../../extract/errors.js";
 import { extractArchive } from "../../extract/zip.js";
 import { SourceFolderNotAnsweringError } from "../../fs/source-stop.js";
@@ -67,6 +67,11 @@ export interface ScanAnnotation {
   key: string;
   kind: "highlight" | "underline" | "note" | "image" | "ink";
   body?: string;
+  /**
+   * The body as earlier versions of the app read it from the same comment, where that differs (Zotero, FR-1022). One
+   * stored so stays so until the comment changes at its source (planAnnotations); a new annotation never gets it.
+   */
+  formerBody?: string;
   quote?: string;
   color?: string;
   pageLabel?: string;
@@ -84,13 +89,22 @@ export interface ScanAnnotation {
    * page kept as the label), and one already stored keeps the anchor it has.
    */
   assetSha256?: string;
+  /**
+   * FR-1044: the file it belongs to was not there when the source was read, so it comes without `file` and `anchor`. A new
+   * one is stored without a place; one already stored keeps the anchor it has.
+   */
+  fileMissing?: true;
 }
 
 export interface ScanItem {
   /** Stable per item: used for resume and incremental import. */
   key: string;
   files: ScanFile[];
-  referenceMetadata?: Partial<SourceDraft>;
+  /**
+   * `formerCreators` (Zotero, FR-1022): the creators as earlier versions of the app read them from the same item, where
+   * that differs. A source whose last import brought these has not changed at its source (planUpdate); nothing stores them.
+   */
+  referenceMetadata?: Partial<SourceDraft> & { formerCreators?: Creator[] };
   /** Folder names from the import's root to the item, for structure mapping. */
   folderPath?: string[];
   /**

@@ -372,6 +372,8 @@ interface WebItem {
   data: Record<string, unknown>;
   /** The item's date as Zotero's server read the typed text (`meta.parsedDate`: a year, a month or a day), when it sent one (FR-1021). */
   parsedDate?: string;
+  /** In a group library: the member who made it, by the display name, else the user name (FR-1022). */
+  madeBy?: string;
 }
 
 type Headers = Record<string, string | string[] | undefined>;
@@ -754,12 +756,16 @@ const dayOrMonthFirst = (typed: string): boolean => {
   return !!m && Number(m[1]) <= 12 && Number(m[3]) <= 12 && Number(m[1]) !== Number(m[3]);
 };
 const asItem = (x: WebItem & { meta?: unknown }): WebItem => {
-  const date = (x.meta as { parsedDate?: unknown } | null | undefined)?.parsedDate;
+  const meta = x.meta as { parsedDate?: unknown; createdByUser?: { name?: unknown; username?: unknown } } | null | undefined;
+  const date = meta?.parsedDate;
+  const by = meta?.createdByUser;
+  const madeBy = (text(str(by?.name)) || text(str(by?.username))).slice(0, 200);
   return {
     key: x.key,
     version: Number.isInteger(x.version) ? x.version : Number(x.data.version) || 0,
     data: x.data,
     ...(typeof date === "string" && PARSED_DATE.test(date) ? { parsedDate: date } : {}),
+    ...(madeBy ? { madeBy } : {}),
   };
 };
 
@@ -1079,7 +1085,7 @@ async function tagColorsOf(api: ZoteroApi, prefix: string): Promise<Map<string, 
 /** Web API annotation types → the numeric types of zotero.sqlite (zotero-common's mapping). */
 const ANNOTATION_TYPE: Readonly<Record<string, number>> = { highlight: 1, note: 2, image: 3, ink: 4, underline: 5, text: 6 };
 
-function annotationOf(a: WebItem, file: string | undefined): ScanAnnotation | undefined {
+function annotationOf(a: WebItem, file: string | undefined, group: boolean): ScanAnnotation | undefined {
   const d = a.data;
   const type = ownValue(ANNOTATION_TYPE, str(d.annotationType));
   if (!type) return undefined;
@@ -1089,6 +1095,7 @@ function annotationOf(a: WebItem, file: string | undefined): ScanAnnotation | un
       key: a.key,
       type,
       authorName: cut(d.annotationAuthorName),
+      madeBy: group ? a.madeBy : undefined,
       text: cut(d.annotationText),
       comment: cut(d.annotationComment),
       color: cut(d.annotationColor),
@@ -1378,7 +1385,7 @@ async function* scanWeb(
         for (const an of children.get(a.key) ?? []) {
           if (an.data.itemType !== "annotation") continue;
           stamp.push(`${an.key}:${an.version}`);
-          const x = annotationOf(an, file);
+          const x = annotationOf(an, file, o.libraryType === "group");
           if (x && storedSha && x.anchor) x.assetSha256 = storedSha;
           if (x) anns.push(x);
         }

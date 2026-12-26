@@ -1,14 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { newId, type Annotation, type AuditEvent, type Project, type SourceFile } from "@ao/core";
 import { buildCameraTiff, buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { NOTE_HTML, buildZoteroFixture } from "../../tests/fixtures/zotero/build-fixture.mjs";
-import { recordFields } from "./zotero-common.js";
+import { recordFields, zoteroCreator } from "./zotero-common.js";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { shutdownExtractors } from "../extract/index.js";
@@ -22,7 +22,7 @@ import type { Repo } from "../repo/repo.js";
 import { importChange, projectCollectionsAndTags, projectWarnings } from "../repo/repo.js";
 import { encryptBytes } from "../repo/io.js";
 import { ImmutableProvenanceError } from "../repo/errors.js";
-import { applyMerge } from "./bulk/merge.js";
+import { annotationHash, applyMerge } from "./bulk/merge.js";
 import { readJournal } from "./bulk/batch.js";
 import { openTestRepo, seams } from "../repo/testing.js";
 import { adapterFor, createBulkImport, type ImportSourceAdapter, type ScanContext, type ScanItem } from "./bulk/index.js";
@@ -37,7 +37,7 @@ import { proxyStub } from "./proxy-testing.js";
 import { WorkerClient } from "../worker-client.js";
 import { stubWorker } from "../worker-testing.js";
 import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
-import { bibtexAdapter } from "./refman.js";
+import { FILE_NOTES, bibtexAdapter } from "./refman.js";
 import { IMAGE_PLACEHOLDER, MAX_NOTE_CHARS, encodeHref, noteToMarkdown } from "./note-html.js";
 import { planAnnotations } from "./bulk/update.js";
 import { writeCraftedJournal } from "../../tests/fixtures/sqlite/crafted-journal.mjs";
@@ -82,6 +82,12 @@ function setTitle(db: Database.Database, itemId: number, value: string): void {
 
 /** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
 let temp: OwnTempPlace;
+/** The fixture with its further items (FR-1022) takes the place of the plain one. */
+async function withMore(): Promise<void> {
+  const files = { pdf: await readFile(fx.storagePdf), linkedPdf: await readFile(fx.linkedPdf), linkedDir };
+  dataDir = join(tmp, "Zotero with more");
+  fx = buildZoteroFixture(dataDir, { ...files, more: { pdf: await buildPdf({ extra: "a crowded street" }) } });
+}
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-zotero-"));
@@ -223,6 +229,51 @@ describe("zoteroAnnotation", () => {
       expect(a?.anchor, String(bad)).toMatchObject({ kind: "pdf", page: 5 });
       expect(a?.anchor).not.toHaveProperty("sortIndex");
     }
+  });
+
+  describe("a comment (FR-1022)", () => {
+    const rects = JSON.stringify({ pageIndex: 4, rects: [[10, 20, 30, 50]] });
+    const of = (comment: string, type = 1) => zoteroAnnotation(row(type, rects, { comment, text: type === 6 ? "" : "t" }), "/f.pdf")!;
+
+    it("keeps its lines", () => {
+      expect(of("one\ntwo\n\nthree").body).toBe("one\ntwo\n\nthree");
+      expect(of("one\r\ntwo\rthree").body).toBe("one\ntwo\nthree");
+      expect(of("\n  one  \n\ttwo   words\u0007 \n\n").body).toBe("one\ntwo words"); // each line cleaned as the whole was
+      // The quote stays one line, and as it is.
+      expect(zoteroAnnotation(row(1, rects, { text: "one\ntwo <b>three</b>" }), "/f.pdf")!.quote).toBe("one two <b>three</b>");
+    });
+
+    it("does not show Zotero's four marks as text", () => {
+      expect(of("<b>one</b> and <I>two</I>, H<sub>2</sub>O, the 10<sup>th</sup>").body).toBe("one and two, H2O, the 10th");
+      expect(of("<b>one <i>two</i> three</b> four").body).toBe("one two three four");
+      expect(of("<b>one\ntwo</b>\nthree").body).toBe("one\ntwo\nthree"); // as the reader's own toolbar stores two bold lines
+      expect(of("<b></b>")).not.toHaveProperty("body");
+    });
+
+    it("keeps what somebody typed as it was typed: Zotero stores it so, and undoes nothing but its marks", () => {
+      for (const typed of ["a < b && b > c", "&lt;b&gt; &amp; &nbsp;", "<em>one</em> <br> <b >two</b >", "a <b> alone", "alone </i> too", "</b>one<b>"]) expect(of(typed).body, typed).toBe(typed);
+      // As the reader pairs them: a mark with the first end of its name after it, inside the run it stands in.
+      expect(of("<b>one <b>two</b> three</b>").body).toBe("one <b>two three</b>");
+      expect(of("<b>one <i>two</b> three</i>").body).toBe("one <i>two three</i>");
+      expect(of("the tag <b> starts\nand <b>this</b> is bold").body).toBe("the tag <b> starts\nand this is bold"); // line by line, as it is shown
+      // Words typed on the page itself (type 6) have no marks in Zotero, but they have lines.
+      expect(of("<b>one</b>\ntwo", 6).body).toBe("<b>one</b>\ntwo");
+    });
+
+    it("reads 64 KB of marks in one pass", () => {
+      for (const unit of ["<b>", "</b>", "<b>x</b>", "<b><i><sub><sup>", "<b><i>x</b>", "<b>\n"]) {
+        const comment = unit.repeat(Math.floor(65_536 / unit.length));
+        const t = performance.now();
+        of(comment);
+        expect(performance.now() - t, unit).toBeLessThan(1_000);
+      }
+    });
+
+    it("says what an earlier import made of it, where that was something else", () => {
+      expect(of("one\n<b>two</b>").formerBody).toBe("one <b>two</b>");
+      expect(of("one two")).not.toHaveProperty("formerBody");
+      expect(of("one\ntwo", 6).formerBody).toBe("one two");
+    });
   });
 
   it("reads the position defensively: bad JSON, huge or odd values give an annotation without an anchor", () => {
@@ -465,15 +516,15 @@ describe("R75: adapter review round 1", () => {
     expect(byKey(items, "CCCC3333")!.referenceMetadata?.issued).toBe("2020");
   });
 
-  it("citation keys: BBT, then Zotero's own field, then Extra (Citation Key or legacy bibtex:), else none", async () => {
+  it("citation keys: Zotero's own field, then BBT, then Extra (Citation Key or legacy bibtex:), else none", async () => {
     zoteroEdit((db) => {
-      db.prepare("INSERT INTO fields (fieldID, fieldName) VALUES (100, 'citationKey')").run();
+      const own = (db.prepare("SELECT fieldID AS id FROM fields WHERE fieldName = 'citationKey'").get() as { id: number }).id;
       db.prepare("INSERT INTO itemDataValues (valueID, value) VALUES (900, 'whoWater2021'), (901, 'okaforNative'), (902, 'Citation Key: extraLoses'), (903, 'bibtex: doeVendors2020')").run();
-      db.prepare("INSERT INTO itemData (itemID, fieldID, valueID) VALUES (3, 100, 900), (1, 100, 901)").run();
+      db.prepare("INSERT INTO itemData (itemID, fieldID, valueID) VALUES (3, ?, 900), (1, ?, 901)").run(own, own);
       db.prepare("INSERT INTO itemData (itemID, fieldID, valueID) VALUES (3, (SELECT fieldID FROM fields WHERE fieldName = 'extra'), 902), (5, (SELECT fieldID FROM fields WHERE fieldName = 'extra'), 903)").run();
     });
     const items = await collect(zoteroLocalAdapter(dataDir));
-    expect(byKey(items, "AAAA1111")!.referenceMetadata?.citationKey).toBe("okaforFeedingCity2024"); // BBT first
+    expect(byKey(items, "AAAA1111")!.referenceMetadata?.citationKey).toBe("okaforNative"); // native field over BBT (FR-1022)
     expect(byKey(items, "CCCC3333")!.referenceMetadata?.citationKey).toBe("whoWater2021"); // native field over Extra
     expect(byKey(items, "EEEE5555")!.referenceMetadata?.citationKey).toBe("doeVendors2020"); // legacy bibtex: line
     expect(byKey(items, "DDDD4444")!.referenceMetadata?.citationKey).toBeUndefined();
@@ -562,6 +613,111 @@ describe("R77: review round 2 (adapter)", () => {
     const ok = planAnnotations(sf, [big("zotero:K1", 12 * 1024 * 1024), big("zotero:K2", 3 * 1024 * 1024)], make);
     expect(ok.updated).toHaveLength(1);
     expect(ok.added).toHaveLength(1);
+  });
+});
+
+describe("FR-1022: what Zotero holds and the app has a place for", () => {
+  const meta = (items: ScanItem[], k: string) => byKey(items, k)!.referenceMetadata!;
+
+  it("the citation key Zotero itself holds counts before the one in an old Better BibTeX file; where it holds none, all is as before", async () => {
+    await withMore();
+    const items = await collect(zoteroLocalAdapter(dataDir));
+    const c = byKey(items, "CASE2222")!;
+    const s = byKey(items, "STATUTE2")!; // a key of Zotero's own and no other
+    // The version tokens are the ones an import before FR-1022 recorded (frozen from that code): no item is read again for this.
+    expect([c.version, s.version]).toEqual([{ id: "1/CASE2222", version: "v1-2b7c3c1a1234a9a5" }, { id: "1/STATUTE2", version: "v1-b67b7face78b799e" }]);
+    expect(c.referenceMetadata?.citationKey).toBe("okaforIsland1998"); // not okafor_island_old
+    expect(c.externalKeys?.citekey).toBe("okaforIsland1998");
+    expect(s.referenceMetadata?.citationKey).toBe("streetTrading2003");
+    expect(meta(items, "AAAA1111").citationKey).toBe("okaforFeedingCity2024"); // Better BibTeX's file
+    expect(meta(items, "BBBB2222").citationKey).toBe("adebayo2019markets"); // the line in Extra
+    expect(meta(items, "CCCC3333").citationKey).toBeUndefined(); // generated when stored
+  });
+
+  it("a case, a statute and a patent bring the date their type keeps under a name of its own", async () => {
+    await withMore();
+    const items = await collect(zoteroLocalAdapter(dataDir));
+    expect(meta(items, "CASE2222").issued).toBe("1998-02-24"); // dateDecided
+    expect(meta(items, "STATUTE2").issued).toBe("2003-07"); // dateEnacted
+    expect(meta(items, "PATENT22").issued).toBe("2005-11-08"); // issueDate, not the date it was filed
+    expect(meta(items, "BILL2222").issued).toBe("2011-03-02"); // "date", as before
+    expect(recordFields("patent", new Map([["issueDate", "2005"], ["date", "2004"]]), [], []).fields.issued).toBe("2004"); // "date" counts first
+  });
+
+  it("the first role of an item type is its author, whatever Zotero calls it", async () => {
+    await withMore();
+    const items = await collect(zoteroLocalAdapter(dataDir));
+    expect(meta(items, "VIDEO222").creators).toEqual([
+      { family: "Nwosu", given: "Ada", role: "author" }, // "creator"
+      { family: "Obi", given: "Femi", role: "contributor" },
+    ]);
+    expect(meta(items, "RADIO222").creators).toEqual([{ literal: "Radio Lagos", role: "author" }]); // "creator"
+    expect(meta(items, "HEARING2").creators).toEqual([{ literal: "Committee on Urban Affairs", role: "author" }]); // "contributor", the only role a hearing has
+    expect(meta(items, "CASE2222").creators).toEqual([{ family: "Ade", given: "Tayo", role: "contributor" }]); // "counsel", which the app does not know
+    // Every first role in Zotero's schema (version 48), each with a type it is the first of. An interviewee keeps the
+    // role of that name, which a citation gives as the author.
+    const firsts = {
+      artist: "artwork", performer: "audioRecording", sponsor: "bill", author: "journalArticle", programmer: "computerProgram", director: "film",
+      contributor: "hearing", interviewee: "interview", cartographer: "map", inventor: "patent", podcaster: "podcast", presenter: "presentation", creator: "videoRecording",
+    };
+    for (const [role, type] of Object.entries(firsts)) {
+      const { fields } = recordFields(type, new Map(), [zoteroCreator("Ada", "Nwosu", false, role)!], []);
+      expect(fields.creators, role).toEqual([{ family: "Nwosu", given: "Ada", role: role === "interviewee" ? "interviewee" : "author" }]);
+      // What an import before FR-1022 made of these people goes with them, where that was something else (planUpdate).
+      if (role === "creator" || role === "contributor") expect(fields.formerCreators, role).toEqual([{ family: "Nwosu", given: "Ada", role: "contributor" }]);
+      else expect(fields, role).not.toHaveProperty("formerCreators");
+    }
+  });
+
+  it("the number an item type keeps under a name of its own comes along, and the date of access", async () => {
+    await withMore();
+    const items = await collect(zoteroLocalAdapter(dataDir));
+    const numbers = ["CASE2222", "STATUTE2", "PATENT22", "BILL2222", "HEARING2", "RADIO222", "PODCAST2", "STANDRD2"].map((k) => meta(items, k).number);
+    expect(numbers).toEqual(["LD/417/97", "12-2003", "NG 2005/117", "HB 42", "7-12", "12", "7", "NIS 123:2015"]);
+    expect(recordFields("report", new Map([["number", "7"], ["reportNumber", "WHO/2021/3"]]), [], []).fields.number).toBe("WHO/2021/3"); // a report's own counts first
+    expect(meta(items, "WEBPAGE2").accessed).toBe("2023-02-01T09:30:00.000Z");
+    expect(meta(items, "ARTICLE2").accessed).toBe("2022-11-05T00:00:00.000Z"); // a day without its time
+    expect(meta(items, "CASE2222")).not.toHaveProperty("accessed");
+    const accessed = (v: string) => recordFields("webpage", new Map([["accessDate", v]]), [], []).fields.accessed;
+    expect(accessed("2021-07-01T10:11:12Z")).toBe("2021-07-01T10:11:12.000Z"); // as Zotero's server writes it
+    // Less than a day, or no day at all: nothing is made up.
+    for (const v of ["2021-07", "2021", "2021-02-30", "2021-07-01 25:00:00", "2021-07-01T10:11:12+02:00", "yesterday"]) expect(accessed(v), v).toBeUndefined();
+  });
+
+  it("in a group library a highlight or comment without a name of its own has the name of the member who made it", async () => {
+    await withMore();
+    const names = async (libraryId?: number) =>
+      Object.fromEntries((await collect(zoteroLocalAdapter(dataDir, libraryId ? { libraryId } : {}))).flatMap((i) => i.annotations ?? []).map((a) => [a.key.slice("zotero:".length), a.author]));
+    // GRPANN33 has a name of its own; GRPANN55 was written by another program, GRPANN66 by nobody Zotero recorded: as in Zotero, no name.
+    expect(await names(2)).toEqual({ GRPANN22: "Ada Nwosu", GRPANN33: "Fieldwork Desk", GRPANN44: "femi_o", GRPANN55: undefined, GRPANN66: undefined });
+    // A person's own library: no name, whatever the table held.
+    zoteroEdit((db) => db.prepare("INSERT INTO groupItems (itemID, createdByUserID) VALUES (113, 501)").run());
+    expect((await names()).ANNOMMM2).toBeUndefined();
+    // A file without the table is read as before.
+    zoteroEdit((db) => db.exec("DROP TABLE groupItems"));
+    expect(await names(2)).toEqual({ GRPANN22: undefined, GRPANN33: "Fieldwork Desk", GRPANN44: undefined, GRPANN55: undefined, GRPANN66: undefined });
+  });
+});
+
+describe("FR-1044: a file that has not arrived in Zotero's folder", () => {
+  it("shows in the version token of its item; an item whose files are all there keeps the token it had", async () => {
+    const tokens = async () => Object.fromEntries((await collect(zoteroLocalAdapter(dataDir))).map((i) => [i.externalKeys!.zoteroKey!, i.version!.version]));
+    // Frozen from the code before FR-1044: a library that came in then is not offered as changed as a whole.
+    const before = {
+      AAAA1111: "v5-f8231b1bac3b3b4d",
+      BBBB2222: "v3-b08a9bcc47d0d712",
+      CCCC3333: "v1-b51db532682a12ef",
+      DDDD4444: "v1-a1a99c5d163953f9",
+      EEEE5555: "v1-b75e0a8f7f328f94",
+    };
+    expect(await tokens()).toEqual(before);
+    await rm(fx.storagePdf);
+    const without = await tokens();
+    expect(without.AAAA1111).not.toBe(before.AAAA1111);
+    expect({ ...without, AAAA1111: before.AAAA1111 }).toEqual(before);
+    expect(await tokens()).toEqual(without); // the same as long as nothing arrives
+    await rm(fx.linkedPdf); // a linked file, e.g. on a drive that is not connected
+    expect((await tokens()).BBBB2222).not.toBe(before.BBBB2222);
   });
 });
 
@@ -1041,6 +1197,153 @@ processing:
     expect(report.keptFields).toEqual([{ item: "zotero:AAAA1111", fields: ["highlight on page 1 (changed here, kept)"] }]);
     expect(report.annotationsDeletedHere).toBe(1);
     expect(await readFile(join(lib.root, p.folder, "imports", "batch-0002", "report.md"), "utf8")).toMatch(/- Annotations deleted here — not re-imported: 1/u);
+  });
+
+  it("FR-1022: what an item type keeps under names of its own is stored with the source", async () => {
+    await withMore();
+    const p = await project();
+    const r = await (await bulkImport().startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    expect(r.counts).toMatchObject({ items: 16, failed: 0 });
+    const sfs = await sources(p);
+    expect(byZoteroKey(sfs, "CASE2222").source).toMatchObject({ citationKey: "okaforIsland1998", issued: "1998-02-24", number: "LD/417/97" });
+    expect(byZoteroKey(sfs, "HEARING2").source).toMatchObject({ creators: [{ literal: "Committee on Urban Affairs", role: "author" }], issued: "2012-05", number: "7-12" });
+    expect(byZoteroKey(sfs, "WEBPAGE2").source.accessed).toBe("2023-02-01T09:30:00.000Z");
+    expect(byZoteroKey(sfs, "AAAA1111").source).not.toHaveProperty("accessed");
+  });
+
+  /** An item changed in Zotero: `fn` makes the change; its version and times say so. */
+  const zoteroChange = (itemId: number, version: number, fn: (db: Database.Database) => void) =>
+    zoteroEdit((db) => {
+      fn(db);
+      db.prepare("UPDATE items SET version = ?, clientDateModified = ? WHERE itemID = ?").run(version, `2024-06-0${version} 08:00:00`, itemId);
+    });
+
+  it("FR-1022: a comment is stored with its lines and without Zotero's marks; one an earlier import stored stays until it changes in Zotero", async () => {
+    await withMore();
+    const p = await project();
+    const bulk = bulkImport();
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    const first = byZoteroKey(await sources(p), "ARTICLE2");
+    expect(first.annotations.map((a) => a.body)).toEqual(["Compare Chapter 2:\n\nprices < 500 naira & rising\nAsk\nTunde about the H2O seller, 10th stall"]);
+    // As an import before FR-1022 stored it: in one line, marks and all.
+    const former = "Compare <i>Chapter 2</i>: prices < 500 naira & rising <b>Ask Tunde</b> about the H<sub>2</sub>O seller, 10<sup>th</sup> stall";
+    await changeAnnotations(p, first.source.id, (sf) => ({ ...sf, annotations: sf.annotations.map((a) => ({ ...a, body: former, externalHash: annotationHash({ ...a, body: former }) })) }));
+    zoteroChange(111, 2, (db) => setTitle(db, 111, "Notes on a Crowded Street, revised"));
+    const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+    expect((await h.done).counts).toMatchObject({ created: 0, updated: 1 });
+    const second = byZoteroKey(await sources(p), "ARTICLE2");
+    expect(titleOf(second)).toBe("Notes on a Crowded Street, revised");
+    expect(second.annotations.map((a) => a.body)).toEqual([former]);
+    // The comment itself changed in Zotero: it comes in as it reads there.
+    zoteroChange(113, 3, (db) => db.prepare("UPDATE itemAnnotations SET comment = ? WHERE itemID = 113").run("Compare <i>Chapter 3</i>:\nprices"));
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    expect(byZoteroKey(await sources(p), "ARTICLE2").annotations.map((a) => a.body)).toEqual(["Compare Chapter 3:\nprices"]);
+  });
+
+  it("FR-1022: people an earlier import read as contributors stay as they are until they change in Zotero", async () => {
+    await withMore();
+    const p = await project();
+    const bulk = bulkImport();
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    const first = byZoteroKey(await sources(p), "VIDEO222");
+    // As an import before FR-1022 stored them, on the source and in Zotero's evidence.
+    const former = first.source.creators.map((c) => ({ ...c, role: "contributor" as const }));
+    await changeAnnotations(p, first.source.id, (sf) => ({
+      ...sf,
+      source: { ...sf.source, creators: former },
+      fieldEvidence: sf.fieldEvidence.map((e) => (e.field === "/creators" ? { ...e, value: former } : e)),
+    }));
+    zoteroChange(106, 2, (db) => setTitle(db, 106, "Lagos at Dawn, restored"));
+    const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+    expect((await h.done).counts).toMatchObject({ created: 0, updated: 1 });
+    const second = byZoteroKey(await sources(p), "VIDEO222");
+    expect(titleOf(second)).toBe("Lagos at Dawn, restored");
+    expect(second.source.creators).toEqual(former);
+    expect((await bulk.batchReport(p.id, h.batchId)).keptFields).toEqual([]);
+    // One of them taken off in Zotero: the list comes in, as it is read now.
+    zoteroChange(106, 3, (db) => db.prepare("DELETE FROM itemCreators WHERE itemID = 106 AND orderIndex = 1").run());
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    expect(byZoteroKey(await sources(p), "VIDEO222").source.creators).toEqual([{ family: "Nwosu", given: "Ada", role: "author" }]);
+  });
+
+  it("FR-1044: a PDF that was missing at the first import comes in once it has arrived, and its highlights get their places", async () => {
+    const p = await project();
+    const bulk = bulkImport();
+    const run = async () => {
+      const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+      return { id: h.batchId, counts: (await h.done).counts };
+    };
+    const pdf = await readFile(fx.storagePdf);
+    await rm(fx.storagePdf);
+    const first = await run();
+    expect((await bulk.batchReport(p.id, first.id)).fileNotes).toEqual([{ item: "zotero:AAAA1111", note: FILE_NOTES.missing }]);
+    const a0 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(a0.assets).toEqual([]);
+    expect(a0.annotations.flatMap((a) => a.anchors)).toEqual([]);
+    // Still missing: nothing to do.
+    expect((await run()).counts).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+
+    // It arrives as Zotero brings it: three columns of the attachment change, and neither a time nor a version of any item.
+    await mkdir(dirname(fx.storagePdf), { recursive: true });
+    await writeFile(fx.storagePdf, pdf);
+    zoteroEdit((db) => db.prepare("UPDATE itemAttachments SET syncState = 2, storageModTime = 1717228800000, storageHash = ? WHERE itemID = 7").run(createHash("md5").update(pdf).digest("hex")));
+    expect((await run()).counts).toMatchObject({ created: 0, updated: 1, unchanged: 4, failed: 0 });
+    const a1 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(a1.source.id).toBe(a0.source.id);
+    expect(a1.assets).toHaveLength(1);
+    const places = (k: string) => a1.annotations.find((x) => x.externalKey === `zotero:${k}`)!.anchors;
+    expect(places("ANNO0001")).toEqual([expect.objectContaining({ kind: "pdf", assetId: a1.assets[0]!.id, page: 1 })]);
+    expect(places("ANNO0002")).toEqual([expect.objectContaining({ kind: "pdf", assetId: a1.assets[0]!.id, page: 3 })]);
+    expect((await run()).counts).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+  });
+
+  it("FR-1044: of two missing PDFs, the second comes in when it arrives, and the first when it arrives later", async () => {
+    zoteroEdit((db) => {
+      const item = db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (?, (SELECT itemTypeID FROM itemTypes WHERE typeName = 'attachment'), 1, ?, 1, '2024-05-01 10:00:00', '2024-05-01 10:00:00', '2024-05-01 10:00:00')");
+      const att = db.prepare("INSERT INTO itemAttachments (itemID, parentItemID, linkMode, contentType, path) VALUES (?, 3, 0, 'application/pdf', ?)");
+      for (const [id, key, path] of [[40, "TWOPDF01", "storage:first.pdf"], [41, "TWOPDF02", "storage:second.pdf"]] as const) {
+        item.run(id, key);
+        att.run(id, path);
+      }
+    });
+    const p = await project();
+    const bulk = bulkImport();
+    const run = async () => (await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done).counts;
+    await run();
+    expect(byZoteroKey(await sources(p), "CCCC3333").assets).toEqual([]);
+    expect(await run()).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+    await mkdir(join(dataDir, "storage", "TWOPDF02"), { recursive: true });
+    await writeFile(join(dataDir, "storage", "TWOPDF02", "second.pdf"), await buildPdf({ extra: "second of two" }));
+    expect(await run()).toMatchObject({ created: 0, updated: 1, unchanged: 4, failed: 0 });
+    expect(byZoteroKey(await sources(p), "CCCC3333").assets).toHaveLength(1);
+    // One file is there and one still missing: nothing to do, until that one arrives too.
+    expect(await run()).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+    // The other one goes at the same time: one is missing before and after, but not the same.
+    await rm(join(dataDir, "storage", "TWOPDF02", "second.pdf"));
+    await mkdir(join(dataDir, "storage", "TWOPDF01"), { recursive: true });
+    await writeFile(join(dataDir, "storage", "TWOPDF01", "first.pdf"), await buildPdf({ extra: "first of two" }));
+    expect(await run()).toMatchObject({ created: 0, updated: 1, unchanged: 4, failed: 0 });
+    expect(byZoteroKey(await sources(p), "CCCC3333").assets).toHaveLength(2);
+  });
+
+  it("FR-1044: a file that is no longer in Zotero's folder takes nothing away here, also when its item changed in Zotero", async () => {
+    const p = await project();
+    const bulk = bulkImport();
+    const run = async () => (await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done).counts;
+    await run();
+    const a0 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(a0.annotations.filter((a) => a.anchors.length)).toHaveLength(2);
+    await rm(fx.storagePdf);
+    expect(await run()).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+    zoteroEdit((db) => {
+      setTitle(db, 1, "Feeding the City, revised");
+      db.prepare("UPDATE items SET version = 6, clientDateModified = '2024-06-01 08:00:00' WHERE itemID = 1").run();
+    });
+    expect(await run()).toMatchObject({ created: 0, updated: 1, unchanged: 4, failed: 0 });
+    const a1 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(titleOf(a1)).toBe("Feeding the City, revised");
+    expect(a1.assets).toEqual(a0.assets);
+    expect(a1.annotations).toEqual(a0.annotations); // the highlights keep their places
   });
 
   const DELETED_NOTE = /^1 item you deleted here was not re-imported/u;

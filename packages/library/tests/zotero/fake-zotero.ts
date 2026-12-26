@@ -128,6 +128,8 @@ interface Item {
   file?: StoredFile;
   /** What the test says the server made of the typed date (addItem). */
   parsedDate?: unknown;
+  /** Who made it, where it is not this account (addItem `by`). */
+  by?: { id: number; username: string; name?: string };
 }
 interface Collection {
   key: string;
@@ -398,6 +400,9 @@ export class FakeZotero {
       };
       /** `meta.parsedDate`, for a date typed in another form than YYYY, YYYY-MM or YYYY-MM-DD (see parsedDate). */
       parsedDate?: unknown;
+      /** Who made it: named in a group library's answers (`meta.createdByUser`). Default: this account.
+       *  Given for a person's own library, it is named there too, which the real server never does (a guard's test). */
+      by?: { id: number; username: string; name?: string };
     } = {},
   ): string {
     const lib = this.lib(ref);
@@ -418,7 +423,7 @@ export class FakeZotero {
     };
     data.dateAdded ??= stamp(v);
     data.dateModified = stamp(v);
-    const stored: Item = { key, version: v, data, ...("parsedDate" in opts ? { parsedDate: opts.parsedDate } : {}) };
+    const stored: Item = { key, version: v, data, ...("parsedDate" in opts ? { parsedDate: opts.parsedDate } : {}), ...(opts.by ? { by: opts.by } : {}) };
     if (opts.file) {
       const storage = opts.file.storage ?? "zotero";
       stored.file = {
@@ -1025,12 +1030,20 @@ export class FakeZotero {
     // UNCONFIRMED: notes this key cannot see are not counted.
     const children = counts ? (counts.get(it.key) ?? 0) : [...lib.items.values()].filter((x) => x.data.parentItem === it.key && !this.hidden(lib, x)).length;
     const parsedDate = this.parsedDate(it);
+    // The server's own code (dataserver, model/Item.inc.php and Users.inc.php, toJSON): in a group library only, `name` empty
+    // where the person has no display name.
+    const by = it.by ?? { id: this.userId, username: "fake-user" };
+    const maker = { id: by.id, username: by.username, name: by.name ?? "", links: { alternate: { href: `https://www.zotero.org/${by.username}`, type: "text/html" } } };
     return {
       key: it.key,
       version: it.version,
       library: { type: lib.type, id: lib.id, ...(lib.name ? { name: lib.name } : {}) },
       links: {},
-      meta: { ...(it.data.parentItem === undefined && children ? { numChildren: children } : {}), ...(parsedDate !== undefined ? { parsedDate } : {}) },
+      meta: {
+        ...(lib.type === "group" || it.by ? { createdByUser: maker } : {}),
+        ...(it.data.parentItem === undefined && children ? { numChildren: children } : {}),
+        ...(parsedDate !== undefined ? { parsedDate } : {}),
+      },
       data: { ...it.data },
     };
   }

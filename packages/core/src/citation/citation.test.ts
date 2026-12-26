@@ -280,7 +280,7 @@ describe("toCslItem", () => {
       }),
       OPTS,
     );
-    expect(all.number).toBe("WP-17");
+    expect(all.number).toBe("WP\\-17"); // citeproc's own sign for a hyphen that is no range (FR-1022): it prints WP-17
     expect(all).toMatchObject({
       volume: "3", issue: "1", page: "9", edition: "2nd", "number-of-pages": "312", "publisher-place": "London",
       "collection-title": "Studies in Food", "collection-number": "7", genre: "Cookbook", medium: "Print",
@@ -646,6 +646,49 @@ describe.skipIf(!HAVE_BUNDLE)("rendering with the bundled styles", () => {
     expect(harvard).not.toContain("[Preprint]");
     expect(harvard).toContain("41(2), pp. 115–134");
     expect(renderBibliography([items.journalArticle], "apa", "text")).toContain("Journal of Ethnobiology, 41(2), 115–134.");
+  });
+
+  it("FR-1022: a number with a hyphen in it is one number, not a range (Public Law 88-352)", () => {
+    const law = (number: string) => toCslItem(source("other", mt(["en", "original", "Street Trading Act"]), [], { issued: "2003-07-01", number }), OPTS);
+    for (const style of ["apa", "chicago-author-date", "modern-language-association"]) {
+      for (const number of ["88-352", "S. Hrg. 108-12"]) {
+        const bib = renderBibliography([law(number)], style, "text");
+        expect(bib, style).toContain(number);
+        expect(bib, style).not.toMatch(/nos\.|[\u2013\\]/iu);
+      }
+      expect(renderBibliography([law("88-352")], style, "rtf"), style).toContain("88-352");
+      // Two numbers, and a range somebody typed as one, stay what they are; so does a longer list, whole.
+      expect(renderBibliography([law("88-352, 88-353")], style, "text"), style).toContain("88-352, 88-353");
+      expect(renderBibliography([law("7 - 12")], style, "text"), style).toContain("7\u201312");
+      expect(renderBibliography([law("7-1, 7-2, 7-3, 7-4")], style, "text"), style).toContain("7\u20131, 7\u20132, 7\u20133, 7\u20134");
+    }
+  });
+
+  it.each([
+    ["5\u20137, 9-10", "5\u20137, 9\u201310"],
+    ["7 - 12, 15-A", "7\u201312, 15-A"],
+    ["88-352 & 5\u20137", "88\u2013352 & 5\u20137"],
+    ["7-1, 7-2 and 7-3", "7\u20131, 7\u20132 and 7\u20133"],
+    ["7-1 & 7-2 & 7-3", "7\u20131 & 7\u20132 & 7\u20133"],
+    ["7-1; 7-2; 7-3", "7\u20131; 7\u20132; 7\u20133"],
+    ["88-352, and 88-353", "88-352, and 88-353"], // one mark between two numbers, not two
+  ])("FR-1022: the marks between several numbers print as they were typed (%s)", (number, printed) => {
+    const law = toCslItem(source("other", mt(["en", "original", "Street Trading Act"]), [], { issued: "2003-07-01", number }), OPTS);
+    expect(renderBibliography([law], "apa", "text")).toContain(printed);
+  });
+
+  it.each([["de-DE", "und"], ["fr-FR", "et"], ["es-ES", "y"]])("FR-1022: so they do with the word for \"and\" of the citations' language (%s)", (locale, and) => {
+    const law = (number: string) => toCslItem(source("other", mt(["en", "original", "Street Trading Act"]), [], { issued: "2003-07-01", number }), OPTS);
+    // Each language has a dash of its own for a range.
+    const printed = (number: string) => renderBibliography([law(number)], "apa", "text", locale).replace(/[\u2010-\u2013]/gu, "-");
+    expect(printed(`7-1, 7-2 ${and} 7-3`)).toContain(`7-1, 7-2 ${and} 7-3`);
+    expect(printed("88-352")).toContain("88-352");
+  });
+
+  it("FR-1022: pages typed with a plain hyphen are still a range", () => {
+    const article = toCslItem(source("article-journal", mt(["en", "original", "Street Trading"]), [], { issued: "2003", page: "115-134" }), OPTS);
+    expect(renderBibliography([article], "apa", "text")).toContain("115\u2013134");
+    expect(renderBibliography([article], "modern-language-association", "text")).toContain("pp. 115\u201334");
   });
 
   it("APA cites a YouTube video as \"[Video]. YouTube.\" and a reel as \"[Video]. Instagram.\"", () => {

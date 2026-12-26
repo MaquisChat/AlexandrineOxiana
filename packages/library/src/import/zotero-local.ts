@@ -31,9 +31,12 @@
  *     outside the storage folder needs the user's approval (R67, the dry run lists it); linked URLs
  *     and embedded images are not files and are skipped;
  *   - reader annotations (highlight, underline, note, image, ink, text) → annotations anchored in
- *     their PDF (page = position.pageIndex + 1, rectangles) or EPUB (CFI) — zoteroAnnotation();
- *   - citation key: Better BibTeX's database, then a "Citation Key:" line in Extra, else none (the
- *     library generates family + year + first title word, unique within the project).
+ *     their PDF (page = position.pageIndex + 1, rectangles) or EPUB (CFI) — zoteroAnnotation(); in a group
+ *     library, one without a name of its own has the name of the member who made it (`groupItems`, `users`; FR-1022);
+ *   - citation key: the one Zotero itself holds (its field `citationKey`), then Better BibTeX's database
+ *     (the file of an older version can lie beside Zotero's own key, FR-1022), then a "Citation Key:" line in
+ *     Extra, else none (the library generates family + year + first title word, unique within the project).
+ *     The order is R1169's; R75 had set the database first.
  *
  * Incremental: each item's `version` token combines Zotero's item version with the modification
  * times of the item and everything under it (Zotero only raises `version` when it syncs, so a
@@ -44,13 +47,12 @@ import { createHash } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type Database from "better-sqlite3";
-import type { Creator } from "@ao/core";
 import type { ImportSourceAdapter, ScanAnnotation, ScanContext, ScanFile, ScanItem } from "./bulk/scan.js";
 import { MAX_NOTE_CHARS, noteToMarkdown } from "./note-html.js";
 import { checkFiles, referenceMetadata, text } from "./refman.js";
 import { scanRead } from "./bulk/scan-read.js";
 import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
-import { extraCitationKey, recordFields, zoteroAnnotation, zoteroCreator, zoteroTimestamp, type ZoteroAnnotationRow } from "./zotero-common.js";
+import { extraCitationKey, recordFields, zoteroAnnotation, zoteroCreator, zoteroTimestamp, type ZoteroAnnotationRow, type ZoteroCreator } from "./zotero-common.js";
 
 export { ITEM_TYPES, zoteroAnnotation, zoteroTimestamp, type ZoteroAnnotationRow } from "./zotero-common.js";
 import { isDiskFull, spaceMargin } from "./bulk/space.js";
@@ -119,7 +121,7 @@ const REQUIRED_TABLES = [
   "collections", "collectionItems", "tags", "itemTags", "itemNotes", "itemAttachments", "itemAnnotations", "deletedItems",
   "itemRelations", "relationPredicates",
 ];
-const OPTIONAL_TABLES = ["syncedSettings", "deletedCollections"];
+const OPTIONAL_TABLES = ["syncedSettings", "deletedCollections", "users", "groupItems"];
 
 class ZoteroUnreadable extends Error {
   constructor(readonly reason: string) {
@@ -204,6 +206,8 @@ interface Snapshot {
   collectionPaths: Map<number, string[][]>;
   tagColors: Map<string, string>;
   bbt: Map<string, string>;
+  /** A group library whose file records which member made each item (FR-1022). */
+  makers: boolean;
 }
 
 function readSnapshot(db: Database.Database, libraryId: number, bbtDb: Database.Database | undefined, note: (t: string) => void): Snapshot {
@@ -357,11 +361,12 @@ function readSnapshot(db: Database.Database, libraryId: number, bbtDb: Database.
       note(ZOTERO_NOTES.bbt);
     }
   }
-  return { items, byId, deleted, attachments, childAttachments, childNotes, childNoteIds, attachmentNotes, notes, annotations, annotationIds, collectionPaths, tagColors, bbt };
+  const makers = tables.has("users") && tables.has("groupItems") && db.prepare("SELECT 1 FROM libraries WHERE libraryID = ? AND type = 'group'").get(libraryId) !== undefined;
+  return { items, byId, deleted, attachments, childAttachments, childNotes, childNoteIds, attachmentNotes, notes, annotations, annotationIds, collectionPaths, tagColors, bbt, makers };
 }
 
-/** Per-item reads (prepared once): fields, creators, tags, relations, note text, annotation rows. */
-function itemQueries(db: Database.Database) {
+/** Per-item reads (prepared once): fields, creators, tags, relations, note text, annotation rows and (`makers`) who made them. */
+function itemQueries(db: Database.Database, makers: boolean) {
   const fields = db.prepare(
     `SELECT ${t64("f.fieldName", "name")}, ${t64("v.value", "value")} FROM itemData d JOIN fields f ON f.fieldID = d.fieldID
        JOIN itemDataValues v ON v.valueID = d.valueID WHERE d.itemID = ? LIMIT ${MAX_FIELDS}`,
@@ -382,6 +387,13 @@ function itemQueries(db: Database.Database) {
     `SELECT ${int("type", "type")}, ${t64("authorName", "authorName")}, ${t64("text", "text")}, ${t64("comment", "comment")}, ${t64("color", "color")},
             ${t64("pageLabel", "pageLabel")}, ${t64("sortIndex", "sortIndex")}, ${t64("position", "position")} FROM itemAnnotations WHERE itemID = ?`,
   );
+  // `users.name` is the display name, else the user name. Like Zotero, nobody for one another program wrote into the file.
+  const maker = makers
+    ? db.prepare(
+        `SELECT ${t64("u.name", "name")} FROM itemAnnotations a JOIN groupItems g ON g.itemID = a.itemID JOIN users u ON u.userID = g.createdByUserID
+          WHERE a.itemID = ? AND a.isExternal = 0`,
+      )
+    : undefined;
   return {
     fields: (id: number) => {
       const m = new Map<string, string>();
@@ -390,8 +402,8 @@ function itemQueries(db: Database.Database) {
       }
       return m;
     },
-    creators: (id: number): Creator[] => {
-      const out: Creator[] = [];
+    creators: (id: number): ZoteroCreator[] => {
+      const out: ZoteroCreator[] = [];
       for (const r of creators.all(id) as Array<{ first: unknown; last: unknown; mode: unknown; type: unknown }>) {
         const c = zoteroCreator(r.first, r.last, r.mode === 1, r.type);
         if (c) out.push(c);
@@ -411,7 +423,11 @@ function itemQueries(db: Database.Database) {
       const r = note.get(id) as { note: unknown } | undefined;
       return typeof r?.note === "string" ? r.note : "";
     },
-    annotation: (id: number) => annotation.get(id) as Omit<ZoteroAnnotationRow, "key" | "dateAdded"> | undefined,
+    annotation: (id: number) => {
+      const row = annotation.get(id) as Omit<ZoteroAnnotationRow, "key" | "dateAdded" | "madeBy"> | undefined;
+      const by = row && (maker?.get(id) as { name: unknown } | undefined)?.name;
+      return row && { ...row, madeBy: typeof by === "string" ? by : null };
+    },
   };
 }
 
@@ -469,7 +485,7 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
       snap = readSnapshot(db, o.libraryId, bbtDb, (t) => ctx.note?.(t));
       bbtDb?.close();
       bbtDb = undefined;
-      q = itemQueries(db);
+      q = itemQueries(db, snap.makers);
     } catch (err) {
       if ((err as Error)?.name === "AbortError") throw err;
       yield fail(err instanceof ZoteroUnreadable ? err.reason : ZOTERO_REASONS.unreadable);
@@ -533,16 +549,17 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
       }
       const att = snap.attachments.get(it.id);
 
-      // Version token: Zotero's version (raised on sync only) plus modification times of the item and everything under it.
+      // Version token: Zotero's version (raised on sync only) plus modification times of the item and everything under it,
+      // and the files that could not be had (FR-1044).
       const stamp: string[] = [`${it.id}:${it.clientModified ?? ""}`];
       const children = att ? [att] : (snap.childAttachments.get(it.id) ?? []).filter((a) => !gone(a.id));
-      const links: Array<{ path: string; link: boolean } | { note: string }> = [];
+      const links: Array<{ id: number; path: string; link: boolean } | { note: string }> = [];
       const anns: ScanAnnotation[] = [];
       for (const a of children) {
         const row = snap.byId.get(a.id)!;
         if (a !== att) stamp.push(`${a.id}:${row.clientModified ?? ""}`);
         const f = fileOf(a, row.key);
-        if (f) links.push(f);
+        if (f) links.push("path" in f ? { ...f, id: a.id } : f);
         for (const ref of snap.annotations.get(a.id) ?? []) if (!snap.deleted.has(ref.id)) stamp.push(`${ref.id}:${ref.modified ?? ""}`);
         anns.push(...annotationsOf(a.id, f && "path" in f ? f.path : undefined));
       }
@@ -561,21 +578,29 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
       const creators = att ? [] : q.creators(it.id);
       const tags = q.tags(it.id);
       const { fields, extra } = recordFields(att ? "attachment" : it.type, fieldMap, creators, tags);
-      // BBT's database, then Zotero's own citationKey field, then Extra, else generated later.
-      const native = text(fieldMap.get("citationKey"));
-      const citekey = snap.bbt.get(it.key) ?? (native && native.length <= 200 && !/\s/u.test(native) ? native : undefined) ?? extraCitationKey(extra);
-      stamp.push(`citekey:${citekey ?? ""}`);
+      // Zotero's own citationKey field, then BBT's database, then Extra, else generated later (R1169, FR-1022; R75 had
+      // BBT's database first).
+      const held = text(fieldMap.get("citationKey"));
+      const native = held && held.length <= 200 && !/\s/u.test(held) ? held : undefined;
+      const bbt = snap.bbt.get(it.key);
+      const inExtra = extraCitationKey(extra);
+      const citekey = native ?? bbt ?? inExtra;
+      // The token names the key in the order used before FR-1022, so that no item already imported looks changed for it.
+      stamp.push(`citekey:${bbt ?? native ?? inExtra ?? ""}`);
       if (citekey) fields.citekey = citekey;
       const related = q.related(it.id);
       const paths = snap.collectionPaths.get(it.id) ?? [];
 
       // FR-780 (R724 I1): each attachment's stat and type sniff is let go at once at the scan's stop.
       const checked = await checkFiles(links.map((l) => ("note" in l ? l : { paths: [l.path] })), signal);
-      const linked = new Set(links.filter((l): l is { path: string; link: boolean } => "path" in l && l.link).map((l) => l.path));
+      const linked = new Set(links.flatMap((l) => ("path" in l && l.link ? [l.path] : [])));
       const files: ScanFile[] = checked.files.map((f) => (linked.has(f.path) ? { ...f, link: true } : f));
-      // An annotation keeps its anchor only if its file is attached.
+      // An annotation keeps its anchor only if its file is attached (one an earlier import stored keeps the place it has).
       const attached = new Set(files.map((f) => f.path));
-      const annotations = anns.map((a) => (a.file && !attached.has(a.file) ? (({ file: _f, anchor: _a, ...rest }) => rest)(a) : a));
+      const annotations = anns.map((a) => (a.file && !attached.has(a.file) ? (({ file: _f, anchor: _a, ...rest }) => ({ ...rest, fileMissing: true as const }))(a) : a));
+      // FR-1044: when a missing file arrives, Zotero changes neither a time nor the item's version, so the token names each one
+      // (as the Web import does for a failed download). An item whose files are all there keeps the token it had before.
+      for (const l of links) if ("path" in l && !attached.has(l.path)) stamp.push(`file-missing:${l.id}`);
       if (!fields.title && !files.length && !annotations.length) {
         ctx.total?.(--told); // an empty standalone attachment: not an item after all
         continue;

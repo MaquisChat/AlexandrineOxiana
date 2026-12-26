@@ -15,7 +15,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { Annotation, BIBLIO_FIELDS, ZOTERO_CONFLICT_CHECK, newId, primary, type Asset, type FieldEvidence, type FieldVerification, type MultiText, type SourceDraft, type SourceFile } from "@ao/core";
 import { annotationHash, getAt, unedited, type FilledField } from "./merge.js";
-import type { ScanAnnotation } from "./scan.js";
+import type { ScanAnnotation, ScanItem } from "./scan.js";
 
 /** The fields an update may change, as JSON pointers (the ones resolution records evidence for, and the URL). */
 export const UPDATABLE = [
@@ -116,7 +116,7 @@ export function conflictVerification(cur: SourceFile, c: { path: string; value: 
  * chose); the source cleared it while it has a value here (edited or not) → `cleared` (`opts.keepCleared`, R236 a: kept here, noted once,
  * counted; never emptied).
  */
-export function planUpdate(cur: SourceFile, ref: Partial<SourceDraft>, source: FieldEvidence["source"], at: string, opts: { conflicts?: boolean; keepCleared?: boolean } = {}): UpdatePlan {
+export function planUpdate(cur: SourceFile, ref: NonNullable<ScanItem["referenceMetadata"]>, source: FieldEvidence["source"], at: string, opts: { conflicts?: boolean; keepCleared?: boolean } = {}): UpdatePlan {
   const next = referenceValues(ref);
   const plan: UpdatePlan = { filled: [], evidence: [], kept: [], conflicts: [], cleared: [] };
   const s = cur.source;
@@ -137,6 +137,8 @@ export function planUpdate(cur: SourceFile, ref: Partial<SourceDraft>, source: F
     const prev = opts.keepCleared ? lastValue : seen;
     const nv = next.get(path);
     if (recorded && isDeepStrictEqual(nv, seen)) continue; // unchanged at the source (a clearing noticed once)
+    // FR-1022: nor is it changed there when only this app reads the same people otherwise now.
+    if (recorded && path === "/creators" && ref.formerCreators && isDeepStrictEqual(ref.formerCreators, seen)) continue;
     const now = asEvidence(path, getAt(s, path));
     // R236 a (Zotero Web): the source no longer has a value that this field has here: the value here stays, edited or
     // not; the clearing is recorded as the source's evidence (an empty value), so it is noticed once, and counted.
@@ -270,6 +272,19 @@ function withSortIndex(ex: Annotation, next: Annotation): Annotation | undefined
 }
 
 /**
+ * FR-1022: the annotation as scanned (`next`, made from `s`), for comparing with the stored `ex`. A comment that Zotero still
+ * has as an import before FR-1022 read it (in one line, marks and all) counts as that import read it: it has not changed at
+ * its source, and it stays as stored when something else of the annotation did.
+ */
+function asStored(ex: Annotation, next: Annotation, s: ScanAnnotation): Annotation {
+  // Still the comment last imported: unchanged, whatever was made of it here.
+  if (s.formerBody === undefined || ex.externalHash === next.externalHash) return next;
+  const former = { ...next, body: s.formerBody };
+  const externalHash = annotationHash(former);
+  return ex.body === s.formerBody || ex.externalHash === externalHash ? { ...former, externalHash } : next;
+}
+
+/**
  * A re-import's annotations (R75): new ones (by external key) are added within the caps; one
  * changed at the source is updated while it is still as last imported (its content hash), and kept
  * (reported) when it was edited here since.
@@ -289,10 +304,10 @@ export function planAnnotations(sf: SourceFile, scanned: ScanAnnotation[], make:
       continue;
     }
     let next = make(s);
-    if (ex && s.assetSha256 && s.anchor && !next.anchors.length && ex.anchors.length) {
+    if (ex && (s.fileMissing || (s.assetSha256 && s.anchor)) && !next.anchors.length && ex.anchors.length) {
       // Z4: the stored file it is anchored in is not among the source's assets (removed here, or a hash that
-      // matches none). No asset is guessed: the one stored here keeps the anchors it has, and only what Zotero
-      // says of its content is compared.
+      // matches none), or (FR-1044) its file is not in Zotero's folder now. No asset is guessed: the one stored
+      // here keeps the anchors it has, and only what Zotero says of its content is compared.
       // (The page is a label only when there is no anchor: with the anchors kept, only Zotero's own label stays.)
       const { pageLabel: _page, ...rest } = next;
       const base: Annotation = s.pageLabel ? { ...rest, pageLabel: s.pageLabel.slice(0, 64) } : rest;
@@ -303,6 +318,7 @@ export function planAnnotations(sf: SourceFile, scanned: ScanAnnotation[], make:
       fresh.push(next);
       continue;
     }
+    next = asStored(ex, next, s);
     if (ex.externalHash === next.externalHash) {
       // Unchanged at the source. One imported before the sort index was kept, and not changed here, gains it.
       if (ex.externalHash && unedited(ex)) {
@@ -359,7 +375,7 @@ export function planBackfill(sf: SourceFile, scanned: ScanAnnotation[]): Array<{
     const home = ex.anchors.find((x) => x.kind === "pdf");
     if (!home || !unedited(ex)) continue;
     const inHome = () => ({ id: home.assetId }) as Asset;
-    const next = toAnnotation(s, sf.source.id, "", inHome, inHome);
+    const next = asStored(ex, toAnnotation(s, sf.source.id, "", inHome, inHome), s);
     if (next.externalHash !== ex.externalHash) continue;
     const after = withSortIndex(ex, next);
     if (after) out.push({ before: ex, after });

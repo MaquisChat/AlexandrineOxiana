@@ -3,7 +3,8 @@
 // importer reads (libraries, items, itemTypes, fields, itemData, itemDataValues, creators,
 // itemCreators, creatorTypes, collections, collectionItems, tags, itemTags, itemNotes,
 // itemAttachments, itemAnnotations, deletedItems, itemRelations, relationPredicates, plus
-// syncedSettings for tag colours), `storage/<KEY>/<file>`, and optionally `better-bibtex.sqlite`
+// syncedSettings for tag colours, and users, groups and groupItems for who made a group's items),
+// `storage/<KEY>/<file>`, and optionally `better-bibtex.sqlite`
 // with `citationkey(itemID, itemKey, libraryID, citationKey, pinned)`. Column names and types
 // follow Zotero 7's schema (system.sql / userdata.sql); type and field ids are this fixture's own
 // (the importer joins on names). Nothing binary is committed: tests call `buildZoteroFixture(dir)`
@@ -27,6 +28,25 @@
 //   (item 3); 17 IMGKEY01 image embedded in note 8; 18 BASEREL1 "attachments:" linked file (item 4)
 // Group library (2):
 //   14 GGGG7777 "Group Item" (not imported with the default library)
+//
+// With `more` only (FR-1022; without it the libraries are the ones above, item for item):
+// User library (1): item types with a date and a number field of their own, in their own names
+//   101 CASE2222 case       dateDecided, docketNumber; counsel; a key of Zotero's own AND another one in Better BibTeX's file
+//   102 STATUTE2 statute    dateEnacted, publicLawNumber; a key of Zotero's own alone
+//   103 PATENT22 patent     issueDate (and filingDate), patentNumber; inventor
+//   104 BILL2222 bill       date, billNumber; sponsor
+//   105 HEARING2 hearing    date, documentNumber; contributor, the only role a hearing has
+//   106 VIDEO222 videoRecording  creator, the first role of its type; contributor
+//   107 RADIO222 radioBroadcast  episodeNumber; creator (single field)
+//   108 PODCAST2 podcast    episodeNumber; podcaster
+//   109 STANDRD2 standard   number; author (single field)
+//   110 WEBPAGE2 webpage    accessDate with its time
+//   111 ARTICLE2 journalArticle  accessDate without a time; 112 ATTPDF22 stored PDF storage/ATTPDF22/street.pdf
+//            113 ANNOMMM2 highlight with a comment of several lines in Zotero's marks
+// Group library (2), whose members 501 and 502 are in `users`:
+//   114 GROUPB22 journalArticle "Shared Reading"; 115 GRPPDF22 stored PDF storage/GRPPDF22/shared.pdf
+//            116 GRPANN22 made by 501   117 GRPANN33 made by 501, with a name of its own   118 GRPANN44 made by 502
+//            119 GRPANN55 written into the PDF by another program (isExternal)   120 GRPANN66 without a recorded maker
 import { createRequire } from "node:module";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -70,14 +90,23 @@ CREATE TABLE itemRelations (itemID INT NOT NULL, predicateID INT NOT NULL, objec
 CREATE TABLE syncedSettings (setting TEXT NOT NULL, libraryID INT NOT NULL, value NOT NULL, version INT NOT NULL DEFAULT 0,
   synced INT NOT NULL DEFAULT 0, PRIMARY KEY (setting, libraryID));
 CREATE TABLE settings (setting TEXT, key TEXT, value, PRIMARY KEY (setting, key));
+CREATE TABLE users (userID INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE groups (groupID INTEGER PRIMARY KEY, libraryID INT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL, version INT NOT NULL);
+CREATE TABLE groupItems (itemID INTEGER PRIMARY KEY, createdByUserID INT, lastModifiedByUserID INT);
 `;
 
-const TYPES = ["annotation", "attachment", "note", "journalArticle", "book", "bookSection", "report"];
+// New names go at the end: an id is a name's place in its list.
+const TYPES = [
+  "annotation", "attachment", "note", "journalArticle", "book", "bookSection", "report",
+  "case", "statute", "patent", "bill", "hearing", "videoRecording", "radioBroadcast", "podcast", "standard", "webpage",
+];
 const FIELDS = [
   "title", "date", "publicationTitle", "bookTitle", "publisher", "DOI", "ISBN", "ISSN", "url", "extra", "abstractNote",
   "volume", "issue", "pages", "edition", "place", "series", "seriesNumber", "numPages",
+  "citationKey", "accessDate", "caseName", "dateDecided", "docketNumber", "nameOfAct", "dateEnacted", "publicLawNumber",
+  "filingDate", "issueDate", "patentNumber", "billNumber", "documentNumber", "episodeNumber", "number",
 ];
-const CREATOR_TYPES = ["author", "editor", "contributor", "bookAuthor"];
+const CREATOR_TYPES = ["author", "editor", "contributor", "bookAuthor", "counsel", "inventor", "sponsor", "creator", "podcaster"];
 
 export const NOTE_HTML =
   '<div data-schema-version="9"><h1>Reading notes</h1><p onclick="alert(1)">Markets are <strong>central</strong>.</p>' +
@@ -85,11 +114,30 @@ export const NOTE_HTML =
   '<a href="javascript:alert(1)">this</a>.</p><p><img src="data:image/png;base64,AAAA" data-attachment-key="IMGKEY01"></p>' +
   '<iframe src="https://evil.example"></iframe><style>p{color:red}</style><ul><li>one</li><li>two</li></ul></div>';
 
+/** The regular items of `more` in the user library: [id, type, key, fields, creators as [role, last, first, fieldMode]]. */
+const MORE_ITEMS = [
+  [101, "case", "CASE2222", { caseName: "Okafor v. Lagos Island Council", dateDecided: "1998-02-24 February 24, 1998", docketNumber: "LD/417/97", citationKey: "okaforIsland1998" }, [["counsel", "Ade", "Tayo", 0]]],
+  [102, "statute", "STATUTE2", { nameOfAct: "Street Trading Act", dateEnacted: "2003-07-00 July 2003", publicLawNumber: "12-2003", citationKey: "streetTrading2003" }, []],
+  [103, "patent", "PATENT22", { title: "Folding Market Stall", filingDate: "2004-01-15 2004-01-15", issueDate: "2005-11-08 2005-11-08", patentNumber: "NG 2005/117" }, [["inventor", "Eze", "Chidi", 0]]],
+  [104, "bill", "BILL2222", { title: "Informal Markets Bill", date: "2011-03-02 March 2, 2011", billNumber: "HB 42" }, [["sponsor", "Bello", "Amina", 0]]],
+  [105, "hearing", "HEARING2", { title: "Hearing on Market Relocation", date: "2012-05-00 May 2012", documentNumber: "7-12" }, [["contributor", "Committee on Urban Affairs", "", 1]]],
+  [106, "videoRecording", "VIDEO222", { title: "Lagos at Dawn", date: "2016-00-00 2016" }, [["creator", "Nwosu", "Ada", 0], ["contributor", "Obi", "Femi", 0]]],
+  [107, "radioBroadcast", "RADIO222", { title: "Morning Market Report", episodeNumber: "12" }, [["creator", "Radio Lagos", "", 1]]],
+  [108, "podcast", "PODCAST2", { title: "Voices of the Market", episodeNumber: "7" }, [["podcaster", "Adeyemi", "Tola", 0]]],
+  [109, "standard", "STANDRD2", { title: "Stall Safety", number: "NIS 123:2015" }, [["author", "Standards Board", "", 1]]],
+  [110, "webpage", "WEBPAGE2", { title: "Lagos Market Map", url: "https://example.org/market-map", accessDate: "2023-02-01 09:30:00" }, []],
+  [111, "journalArticle", "ARTICLE2", { title: "Notes on a Crowded Street", url: "https://example.org/crowded-street", accessDate: "2022-11-05" }, []],
+];
+
+/** A comment as Zotero's reader stores it: its line breaks, its four marks, and "<" and "&" as they were typed. */
+const LINED_COMMENT = "Compare <i>Chapter 2</i>:\n\nprices < 500 naira & rising\n<b>Ask\nTunde</b> about the H<sub>2</sub>O seller, 10<sup>th</sup> stall";
+
 /**
  * Writes `<dir>/zotero.sqlite`, `<dir>/storage/…` and (unless `bbt` is false) `<dir>/better-bibtex.sqlite`;
- * the linked PDF goes to `linkedDir` (outside the data folder).
+ * the linked PDF goes to `linkedDir` (outside the data folder). `more`: the items of FR-1022 too (see the head of this
+ * file), with its PDF as the file of their attachments.
  * @param {string} dir
- * @param {{ pdf: Buffer, linkedPdf: Buffer, linkedDir: string, trashedPdf?: Buffer, bbt?: boolean }} o
+ * @param {{ pdf: Buffer, linkedPdf: Buffer, linkedDir: string, trashedPdf?: Buffer, bbt?: boolean, more?: { pdf: Buffer } }} o
  */
 export function buildZoteroFixture(dir, o) {
   const Database = requireLib("better-sqlite3");
@@ -102,6 +150,10 @@ export function buildZoteroFixture(dir, o) {
   mkdirSync(o.linkedDir, { recursive: true });
   const linkedPdf = join(resolve(o.linkedDir), "adebayo.pdf");
   writeFileSync(linkedPdf, o.linkedPdf);
+  for (const [key, name] of o.more ? [["ATTPDF22", "street.pdf"], ["GRPPDF22", "shared.pdf"]] : []) {
+    mkdirSync(join(dir, "storage", key), { recursive: true });
+    writeFileSync(join(dir, "storage", key, name), o.more.pdf);
+  }
 
   const dbPath = join(dir, "zotero.sqlite");
   const db = new Database(dbPath);
@@ -242,6 +294,38 @@ export function buildZoteroFixture(dir, o) {
       db.prepare("INSERT INTO syncedSettings (setting, libraryID, value) VALUES ('tagColors', 1, ?)").run(JSON.stringify([{ name: "food systems", color: "#FF6666" }]));
       db.prepare("INSERT INTO relationPredicates (predicateID, predicate) VALUES (1, 'dc:relation')").run();
       db.prepare("INSERT INTO itemRelations (itemID, predicateID, object) VALUES (1, 1, 'http://zotero.org/users/local/abcd1234/items/BBBB2222')").run();
+
+      if (!o.more) return;
+      for (const [id, type, key, fields, creators] of MORE_ITEMS) {
+        add(id, type, key);
+        for (const [field, value] of Object.entries(fields)) setField(id, field, value);
+        creators.forEach(([role, last, first, fieldMode], i) => creator(id, i, role, last, first, fieldMode));
+      }
+      const pdfOf = (id, key, parent, name, lib) => {
+        add(id, "attachment", key, { lib });
+        db.prepare("INSERT INTO itemAttachments (itemID, parentItemID, linkMode, contentType, path) VALUES (?, ?, 0, 'application/pdf', ?)").run(id, parent, `storage:${name}`);
+      };
+      const mark = (id, key, parent, type, text, comment, { lib = 1, name = "", external = 0 } = {}) => {
+        add(id, "annotation", key, { lib, added: "2024-05-04 09:00:00", modified: "2024-05-04 09:00:00" });
+        db.prepare(
+          "INSERT INTO itemAnnotations (itemID, parentItemID, type, authorName, text, comment, color, pageLabel, sortIndex, position, isExternal) VALUES (?, ?, ?, ?, ?, ?, '#ffd400', '1', ?, ?, ?)",
+        ).run(id, parent, type, name, text, comment, `00000|${String(id).padStart(6, "0")}|00200`, JSON.stringify({ pageIndex: 0, rects: [[100, 200, 300, 215]] }), external);
+      };
+      pdfOf(112, "ATTPDF22", 111, "street.pdf", 1);
+      mark(113, "ANNOMMM2", 112, 1, "the pavement narrows", LINED_COMMENT);
+
+      add(114, "journalArticle", "GROUPB22", { lib: 2 });
+      setField(114, "title", "Shared Reading");
+      pdfOf(115, "GRPPDF22", 114, "shared.pdf", 2);
+      mark(116, "GRPANN22", 115, 1, "a member's highlight", "", { lib: 2 });
+      mark(117, "GRPANN33", 115, 2, "", "a note with a name of its own", { lib: 2, name: "Fieldwork Desk" });
+      mark(118, "GRPANN44", 115, 1, "another member's highlight", "", { lib: 2 });
+      mark(119, "GRPANN55", 115, 1, "written by another program", "", { lib: 2, external: 1 });
+      mark(120, "GRPANN66", 115, 1, "nobody recorded", "", { lib: 2 });
+      db.prepare("INSERT INTO groups (groupID, libraryID, name, description, version) VALUES (7001, 2, 'Fieldwork Group', '', 1)").run();
+      db.prepare("INSERT INTO users (userID, name) VALUES (501, 'Ada Nwosu'), (502, 'femi_o')").run();
+      const made = db.prepare("INSERT INTO groupItems (itemID, createdByUserID, lastModifiedByUserID) VALUES (?, ?, ?)");
+      for (const [id, user] of [[114, 501], [115, 501], [116, 501], [117, 501], [118, 502], [119, 501]]) made.run(id, user, user);
     })();
   } finally {
     db.close();
@@ -254,6 +338,7 @@ export function buildZoteroFixture(dir, o) {
     try {
       b.exec("CREATE TABLE citationkey (itemID INTEGER PRIMARY KEY, itemKey TEXT NOT NULL, libraryID INTEGER NOT NULL, citationKey TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0)");
       b.prepare("INSERT INTO citationkey (itemID, itemKey, libraryID, citationKey, pinned) VALUES (1, 'AAAA1111', 1, 'okaforFeedingCity2024', 1)").run();
+      if (o.more) b.prepare("INSERT INTO citationkey (itemID, itemKey, libraryID, citationKey, pinned) VALUES (101, 'CASE2222', 1, 'okafor_island_old', 0)").run();
     } finally {
       b.close();
     }
