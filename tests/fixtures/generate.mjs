@@ -355,7 +355,8 @@ export async function buildMultiPagePdf(pages) {
  * small picture), `figure page` (two words and a picture over a third of the page), `fax stencil` (a black and white
  * scan stored as a stencil in fax coding), `scan in a form` (a scanned page of another document, put in whole),
  * `empty` (nothing drawn), `heading above a scan` (a typed line and a lone space, then a picture over most of the
- * page: it covers the space, not the line), `receipt` (a small picture on a white page), `small mark` (a very small
+ * page: it covers the space, not the line), `moved heading above a scan` (three lines put in their place by moves of
+ * the line, not by a matrix; without any of the moves they would stand beneath the picture), `receipt` (a small picture on a white page), `small mark` (a very small
  * one), `gradient` (two words on a page filled with a colour gradient), `read scan, words as a clip` (as `read
  * scan`, with the other way to write unseen words), `scan in a scaled form` (a small form with a picture, which its
  * own matrix stretches over the page), `heading with a picture note` (two words, and a reader's note that shows a
@@ -410,6 +411,11 @@ export async function buildMixedPdf(kinds, title = "Pages of several kinds") {
       page.drawText("Annex 2: letter of 3 May 1921", { x: 50, y: 800, size: 14, font });
       page.drawText(" ", { x: 50, y: 500, size: 14, font });
       page.drawImage(picture, { x: 37, y: 60, width: 520, height: 700 });
+    } else if (kind === "moved heading above a scan") {
+      const f = page.node.newFontDictionary("F", font.ref);
+      const lines = ["0 45 TD T* (Annex 2) Tj", "-100 TL T* (letter of) Tj", "-120 TL (3 May 1921) '"];
+      page.node.addContentStream(doc.context.register(doc.context.stream(lines.map((l) => `BT ${f} 11 Tf 50 700 Td ${l} ET\n`).join(""))));
+      page.drawImage(picture, { x: 0, y: 0, width: 595, height: 760 });
     } else if (kind === "receipt") page.drawImage(picture, { x: 200, y: 400, width: 150, height: 300 });
     else if (kind === "small mark") page.drawImage(picture, { x: 200, y: 400, width: 60, height: 30 });
     else if (kind === "gradient") {

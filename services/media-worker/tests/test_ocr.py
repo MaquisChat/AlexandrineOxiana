@@ -135,28 +135,44 @@ def test_a_scan_with_a_typed_line_on_every_page_is_read(worker, tmp_path):
     assert len(pages) == 2 and "ARCHIVE" in pages[0] and "LEDGER" in pages[1], pages
 
 
-def test_a_scan_with_a_form_to_fill_in_is_read_as_before(worker, tmp_path):
-    """The program refuses to read around typed text in such a file: it is asked again in the old way."""
+def test_a_scan_with_a_form_to_fill_in_is_read(worker, tmp_path):
+    """The program refuses to read around typed text in such a file: it is given a copy without the form."""
     require_binaries("tesseract")
     src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None), (None, "A typed page"), ("LEDGER", STAMP)], form="text")
     job = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"), {}, timeout=300)
     assert job["status"] == "done", job
     text = job["result"]["meta"]["sidecarText"]
-    assert "ARCHIVE" in text and "[" not in text, text
+    assert "ARCHIVE" in text and "LEDGER" in text and "[" not in text, text
 
 
-def test_typed_text_is_kept_and_only_a_refusal_goes_back_to_passing_over_it(worker, tmp_path, monkeypatch):
+@pytest.mark.parametrize("form", ["signature", "text"])
+def test_a_signed_scan_or_one_with_a_form_that_has_a_typed_line_is_read(worker, tmp_path, form):
+    require_binaries("tesseract")
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", STAMP)], form=form)
+    before = src.read_bytes()
+    job = worker.run("pdf.ocr", str(src), str(tmp_path / "out" / "ocr.pdf"), {}, timeout=300)
+    assert job["status"] == "done", job
+    assert "ARCHIVE" in job["result"]["meta"]["sidecarText"]
+    assert src.read_bytes() == before
+    assert sorted(f.name for f in (tmp_path / "out").iterdir()) == ["ocr.pdf", "ocr.pdf.txt"]
+
+
+def test_typed_text_is_kept_and_a_refused_form_is_taken_off_a_copy(worker, tmp_path, monkeypatch):
     src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", STAMP)])
     calls = stand_in(monkeypatch, tmp_path, {"exit": 0, "text": "read"})
     assert worker.run("pdf.ocr", str(src), str(tmp_path / "a.pdf"))["result"]["meta"]["sidecarText"] == "read"
     assert len(calls()) == 1 and "--redo-ocr" in calls()[0] and "--skip-text" not in calls()[0]
 
     Path(f"{os.environ['FAKE_OCR_ANSWERS']}.calls").unlink()
-    Path(os.environ["FAKE_OCR_ANSWERS"]).write_text(json.dumps([REFUSES_FORM, {"exit": 0, "text": "read in the old way"}]))
-    assert worker.run("pdf.ocr", str(src), str(tmp_path / "b.pdf"))["result"]["meta"]["sidecarText"] == "read in the old way"
+    Path(os.environ["FAKE_OCR_ANSWERS"]).write_text(json.dumps([REFUSES_FORM, {"exit": 0, "text": "read without the form"}]))
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "b.pdf"))["result"]["meta"]["sidecarText"] == "read without the form"
     first, second = calls()
-    assert "--skip-text" in second and "--redo-ocr" not in second
-    assert [x for x in first if x != "--redo-ocr"] == [x for x in second if x != "--skip-text"]
+    assert first[-2] == str(src) and second[-2] != str(src) and ".work-" in second[-2]
+    assert first[:-2] == second[:-2] and "--redo-ocr" in second and first[-1] == second[-1]
+
+    # Refused all the same: it fails, and no empty text is stored.
+    Path(os.environ["FAKE_OCR_ANSWERS"]).write_text(json.dumps([REFUSES_FORM]))
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "c.pdf"))["error"]["code"] == "OCR_FAILED"
 
 
 @pytest.mark.parametrize("said, stored", [
@@ -410,3 +426,143 @@ def test_missing_language_data_is_looked_for_in_the_apps_own_folder(worker, work
     own.chmod(0o755)
     error = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]
     assert (error["code"], error["message"]) == ("MISSING_DEPENDENCY", "OCR configuration error (missing language data?)")
+
+
+# ---------- FR-1059: what counts as words on a page, here as in the library ----------
+
+SCAN = b"q 612 0 0 792 0 0 cm /Im Do Q\n"
+BELOW = b"q 612 0 0 760 0 0 cm /Im Do Q\n"  # leaves room for a heading above it
+
+
+def drawn(path: Path, *contents: bytes, fonts: dict | None = None) -> Path:
+    """A page for each content: /Im is a scan (ARCHIVE, LEDGER, ...), /F1 Helvetica; `fonts` adds others."""
+    import pikepdf
+
+    made_pdf(path, [(w, None) for w in ("ARCHIVE", "LEDGER", "MINUTES")[: len(contents)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        for page, content in zip(pdf.pages, contents):
+            page.Contents = pdf.make_stream(content)
+            for name, make in (fonts or {}).items():
+                page.Resources.Font[f"/{name}"] = make(pdf)
+        pdf.save(path)
+    return path
+
+
+def two_bytes(to_unicode: bytes | None = None, ordering: str = "Identity", encoding: str = "/Identity-H"):
+    """A font whose letters are numbered in two bytes, as browsers and word processors embed them."""
+    def make(pdf):
+        from pikepdf import Array, Dictionary, Name, String
+
+        inner = Dictionary(Type=Name.Font, Subtype=Name.CIDFontType2, BaseFont=Name("/ABCDEF+X"), DW=600, CIDSystemInfo=Dictionary(Registry=String("Adobe"), Ordering=String(ordering), Supplement=0))
+        font = Dictionary(Type=Name.Font, Subtype=Name.Type0, BaseFont=Name("/ABCDEF+X"), Encoding=Name(encoding), DescendantFonts=Array([pdf.make_indirect(inner)]))
+        if to_unicode:
+            font.ToUnicode = pdf.make_stream(b"1 begincodespacerange <0000> <FFFF> endcodespacerange\n" + to_unicode)
+        return pdf.make_indirect(font)
+    return make
+
+
+def renamed(pdf):
+    """A font of one byte for each letter, whose space has the number 1, and whose number 32 is a letter."""
+    from pikepdf import Array, Dictionary, Name
+
+    return Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica, Encoding=Dictionary(Type=Name.Encoding, Differences=Array([1, Name.space, 32, Name.A])))
+
+
+HEADING = b"BT /F1 14 Tf 50 775 Td (Annex 2: letter of 3 May 1921) Tj ET\n"
+SPACE = b"1 beginbfchar <0003> <0020> endbfchar"
+
+
+def way_for(worker, monkeypatch, tmp_path, src: Path) -> list[str]:
+    calls = stand_in(monkeypatch, tmp_path, {"exit": 0, "text": "read"})
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["status"] == "done"
+    assert len(calls()) == 1
+    return _way(calls()[0])
+
+
+@pytest.mark.parametrize("empty", [b"( ) Tj", b"() Tj", b"[( ) -200 ()] TJ"])
+def test_scans_with_an_empty_piece_of_text_are_read_around_it(worker, tmp_path, monkeypatch, empty):
+    """The program passes over a page with any text at all, even a lone space, when it is told to pass over text."""
+    piece = b"BT /F1 11 Tf 72 700 Td " + empty + b" ET\n"
+    assert way_for(worker, monkeypatch, tmp_path, drawn(tmp_path / "in.pdf", piece + SCAN, SCAN + piece)) == ["--redo-ocr"]
+
+
+def test_scans_with_a_lone_space_are_read_by_the_real_program(worker, tmp_path):
+    require_binaries("tesseract")
+    src = drawn(tmp_path / "in.pdf", b"BT /F1 11 Tf 72 700 Td ( ) Tj ET\n" + SCAN, SCAN + b"BT /F1 11 Tf 72 700 Td () Tj ET\n")
+    job = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"), {}, timeout=300)
+    assert job["status"] == "done", job
+    pages = job["result"]["meta"]["sidecarText"].split("\f")
+    assert len(pages) == 2 and "ARCHIVE" in pages[0] and "LEDGER" in pages[1], pages
+
+
+@pytest.mark.parametrize("font, space", [
+    (None, b"( )"),
+    (two_bytes(SPACE), b"<0003>"),
+    (two_bytes(b"1 beginbfrange <0001> <0060> <001E> endbfrange"), b"<00030003>"),
+    (two_bytes(b"1 beginbfrange <0003> <0004> [<00A0> <0041>] endbfrange"), b"<0003>"),
+    (two_bytes(ordering="Japan1"), b"<0001>"),
+    (two_bytes(ordering="Japan1", encoding="/UniJIS-UCS2-H"), b"<00203000>"),
+    (renamed, b"<01>"),
+])
+def test_a_space_beneath_a_scan_is_not_a_word_read_before(worker, tmp_path, monkeypatch, font, space):
+    piece = (b"BT /F2 11 Tf" if font else b"BT /F1 11 Tf") + b" 60 500 Td " + space + b" Tj ET\n"
+    src = drawn(tmp_path / "in.pdf", HEADING + piece + BELOW, fonts={"F2": font} if font else None)
+    assert way_for(worker, monkeypatch, tmp_path, src) == ["--redo-ocr"]
+
+
+@pytest.mark.parametrize("font, letter", [
+    (two_bytes(SPACE), b"<0004>"),
+    # Without a list of its letters, and with one that cannot be read: a word stays a word.
+    (two_bytes(), b"<0003>"),
+    (two_bytes(b"1 beginbfchar <0003> <ZZ> endbfchar"), b"<0004>"),
+    (renamed, b"( )"),
+])
+def test_a_letter_beneath_a_scan_is_a_word_read_before(worker, tmp_path, monkeypatch, font, letter):
+    src = drawn(tmp_path / "in.pdf", HEADING + b"BT /F2 11 Tf 60 500 Td " + letter + b" Tj ET\n" + BELOW, fonts={"F2": font})
+    assert way_for(worker, monkeypatch, tmp_path, src) == ["--skip-text"]
+
+
+@pytest.mark.parametrize("letters, spaces, way", [(150, 0, "--redo-ocr"), (180, 28, "--redo-ocr"), (220, 0, "--skip-text")])
+def test_letters_of_two_bytes_count_once_and_their_spaces_do_not(worker, tmp_path, monkeypatch, letters, spaces, way):
+    note = b"BT /F2 5 Tf 50 14 Td <" + b"0024" * letters + b"0003" * spaces + b"> Tj ET\n"
+    src = drawn(tmp_path / "in.pdf", SCAN + note, fonts={"F2": two_bytes(SPACE)})
+    assert way_for(worker, monkeypatch, tmp_path, src) == [way]
+
+
+@pytest.mark.parametrize("moves", [b"50 700 Td 0 40 TD T* (Annex 2) Tj", b"50 700 Td -80 TL T* (Annex 2) Tj", b"50 700 Td -80 TL (Annex 2) '"])
+def test_a_heading_is_found_where_the_moves_of_its_line_put_it(worker, tmp_path, monkeypatch, moves):
+    """Each heading stands above the scan, and without any one of its moves it would stand beneath it."""
+    src = drawn(tmp_path / "in.pdf", b"BT /F1 14 Tf " + moves + b" ET\n" + BELOW)
+    assert way_for(worker, monkeypatch, tmp_path, src) == ["--redo-ocr"]
+
+
+def test_a_scan_stored_within_the_page_is_a_picture_too(worker, tmp_path, monkeypatch):
+    inline = b"q 612 0 0 792 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \xff EI Q\n"
+    src = drawn(tmp_path / "in.pdf", inline + b"BT /F1 9 Tf 50 14 Td (" + STAMP.encode() + b") Tj ET\n")
+    assert way_for(worker, monkeypatch, tmp_path, src) == ["--redo-ocr"]
+
+
+ODD = SCAN + b"BT 5 Td /F1 9 Tf 50 14 Td (Stamp 5) Tj ET\n"  # a move with one number of its two, which the programs pass over
+
+
+@pytest.mark.parametrize("before, odd, way", [
+    ((), ODD, ["--redo-ocr"]),
+    ((), SCAN + b"BT 5 Td ET\n", ["--skip-text"]),
+    ((HEADING, SCAN + HEADING), ODD, ["--redo-ocr", "--pages", "2-3"]),
+])
+def test_a_page_that_cannot_be_understood_is_left_to_the_program(worker, tmp_path, monkeypatch, before, odd, way):
+    assert way_for(worker, monkeypatch, tmp_path, drawn(tmp_path / "in.pdf", *before, odd)) == way
+
+
+def test_a_page_that_cannot_be_understood_is_read_by_the_real_program(worker, tmp_path):
+    require_binaries("tesseract")
+    job = worker.run("pdf.ocr", str(drawn(tmp_path / "in.pdf", ODD)), str(tmp_path / "ocr.pdf"), {}, timeout=300)
+    assert job["status"] == "done" and "ARCHIVE" in job["result"]["meta"]["sidecarText"], job
+
+
+@pytest.mark.parametrize("exit_code", [3, 7])
+def test_a_tesseract_that_was_stopped_is_not_called_missing(worker, tmp_path, monkeypatch, exit_code):
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    stand_in(monkeypatch, tmp_path, {"exit": exit_code})
+    (tmp_path / "bin" / "tesseract").write_text("#!/bin/sh\nkill -9 $$\n")
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]["code"] == "OCR_FAILED"

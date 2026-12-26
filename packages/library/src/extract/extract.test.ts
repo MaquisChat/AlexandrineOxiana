@@ -120,6 +120,7 @@ describe("FR-1059: whether a PDF needs text recognition is decided from all its 
     ["scans with a longer typed line on every page", ["scan with a long line", "scan with a long line"]],
     ["a scan stored in strips, with a court's typed line", ["scan in strips"]],
     ["a typed line above each scan, written before it", ["typed", "heading above a scan", "heading above a scan"]],
+    ["typed lines above a scan, put there by moves of the line", ["typed", "moved heading above a scan"]],
     ["a receipt scanned onto a white page", ["typed", "receipt"]],
     ["a scan that a form's own matrix stretches over the page", ["typed", "scan in a scaled form"]],
   ])("needed: %s", async (_what, kinds) => {

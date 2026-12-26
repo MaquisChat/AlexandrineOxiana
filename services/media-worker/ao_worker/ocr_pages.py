@@ -1,12 +1,13 @@
 """Which pages of a PDF text recognition has to read although they have typed text (FR-1059).
 
-`ocrmypdf --skip-text` reads only the pages without any text. A scan with a typed line on it (a library's stamp, a
-court's header) needs `--redo-ocr`, which reads every page it is given, typed ones too, and takes about twenty times as
+`ocrmypdf --skip-text` reads only the pages without any text; a lone space, and even an empty piece of text, is text to
+it. A scan with a typed line on it (a library's stamp, a court's header), or with such a space, needs `--redo-ocr`, which reads every page it is given, typed ones too, and takes about twenty times as
 long for a typed document with one such page. So it is given only the pages that need it. The library asks the same of a
 PDF before it queues it (packages/library/src/extract/pdf-scan.ts, where the numbers are explained).
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -19,6 +20,9 @@ MAX_DEPTH = 8
 MAX_OPERATORS = 200_000
 
 OPERATORS = "q Q cm Do BT Td TD TL Tm T* Tr Tf Tj TJ ' \" BI ID EI"
+
+# The spaces as text.
+SPACES = "\t\n\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
 Matrix = tuple[float, float, float, float, float, float]
 
@@ -36,11 +40,83 @@ def _matrix(values) -> Matrix:
     return (a, b, c, d, e, f)
 
 
+class _Font:
+    """How many letters a font shows for a string: spaces are none, and many fonts give the space a number of their own."""
+
+    def __init__(self, font):
+        import pikepdf
+
+        self.width, self.halved, self.spaces = 1, False, {0x20}
+        if font is None:
+            return
+        try:
+            self._look(font)
+        except (pikepdf.PikepdfError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError):
+            pass  # what is known so far
+
+    def _look(self, font) -> None:
+        import pikepdf
+
+        encoding = font.get("/Encoding")
+        if font.get("/Subtype") == "/Type0":
+            name = str(encoding) if isinstance(encoding, pikepdf.Name) else ""
+            if not name or any(s in name for s in ("Identity", "UCS2", "UTF16")):
+                self.width, self.spaces = 2, {0x20, 0xA0, 0x3000}
+                # Adobe's own lists of Chinese, Japanese and Korean letters begin with the space.
+                if "Identity" in name and str(font.DescendantFonts[0].CIDSystemInfo.Ordering) in ("Japan1", "GB1", "CNS1", "Korea1", "KR"):
+                    self.spaces = {1}
+            else:
+                self.halved = True  # one or two bytes for a letter: most have two
+        elif isinstance(encoding, pikepdf.Dictionary):
+            code = 0
+            for x in encoding.get("/Differences", []):
+                if isinstance(x, pikepdf.Name):
+                    self._shows(code, code, " " if str(x) in ("/space", "/nbspace", "/nonbreakingspace") else "x")
+                    code += 1
+                else:
+                    code = int(x)
+        letters = font.get("/ToUnicode")
+        if isinstance(letters, pikepdf.Stream):
+            self._to_unicode(letters.read_bytes())
+
+    def _shows(self, first: int, last: int, text: str) -> None:
+        """The numbers `first` to `last` stand for `text`, whose last letter goes up by one from each to the next."""
+        self.spaces = {c for c in self.spaces if not first <= c <= last}
+        if not text:
+            self.spaces.update(range(first, min(last, first + 255) + 1))
+        elif not text[:-1].strip():
+            self.spaces.update(first + ord(s) - ord(text[-1]) for s in SPACES if 0 <= ord(s) - ord(text[-1]) <= last - first)
+
+    def _to_unicode(self, cmap: bytes) -> None:
+        def text(digits: bytes) -> str:
+            raw = bytes.fromhex(digits.decode("ascii"))  # passes over white space
+            return (raw if len(raw) % 2 == 0 else b"\0" + raw).decode("utf-16-be", "ignore")
+
+        for kind, body in re.findall(rb"beginbf(char|range)(.*?)endbf", cmap, re.S):
+            if kind == b"char":
+                for code, to in re.findall(rb"<([^<>]*)>\s*<([^<>]*)>", body):
+                    self._shows(int(code, 16), int(code, 16), text(to))
+                continue
+            for first, last, each, to in re.findall(rb"<([^<>]*)>\s*<([^<>]*)>\s*(?:\[([^\]]*)\]|<([^<>]*)>)", body):
+                if each:
+                    for n, one in enumerate(re.findall(rb"<([^<>]*)>", each), int(first, 16)):
+                        self._shows(n, n, text(one))
+                else:
+                    self._shows(int(first, 16), int(last, 16), text(to))
+
+    def letters(self, shown: bytes) -> int:
+        w = self.width
+        n = sum(int.from_bytes(shown[i : i + w]) not in self.spaces for i in range(0, len(shown), w))
+        return n // 2 if self.halved and n > 1 else n
+
+
 class _Page:
-    def __init__(self, page):
+    def __init__(self, page, fonts: dict | None = None):
+        self.fonts = {} if fonts is None else fonts  # those looked at so far, by their number in the file
         self.view = [float(v) for v in page.cropbox]
         self.cells: set[int] = set()
         self.chars = 0
+        self.shows = False  # a piece of text, be it a space or empty: `--skip-text` passes over the page
         self.unseen = False  # text nobody sees: a recognition was here before
         self.places: list[tuple[float, float]] = []  # where text was written so far
         self.left = MAX_OPERATORS
@@ -51,6 +127,14 @@ class _Page:
 
     def scan_with_a_line(self) -> bool:
         return 0 < self.chars < LITTLE_TEXT_CHARS and not self.unseen and len(self.cells) >= COVERS_MOST * GRID * GRID
+
+    def _font(self, font) -> _Font:
+        key = font.objgen if font is not None and font.is_indirect else None
+        if key is None:
+            return _Font(font)
+        if key not in self.fonts:
+            self.fonts[key] = _Font(font)
+        return self.fonts[key]
 
     def _picture(self, m: Matrix) -> None:
         """A picture fills the square from 0,0 to 1,1, which `m` stretches to its place."""
@@ -66,7 +150,7 @@ class _Page:
     def _walk(self, stream, resources, m: Matrix, depth: int) -> None:
         import pikepdf
 
-        mode, two_bytes, saved = 0, False, []
+        mode, font, saved = 0, _Font(None), []
         line: Matrix = (1, 0, 0, 1, 0, 0)
         leading = 0.0
         for ins in pikepdf.parse_content_stream(stream, OPERATORS):
@@ -75,10 +159,10 @@ class _Page:
                 return
             op, args = str(ins.operator), ins.operands
             if op == "q":
-                saved.append((m, mode, two_bytes, leading))
+                saved.append((m, mode, font, leading))
             elif op == "Q":
                 if saved:
-                    m, mode, two_bytes, leading = saved.pop()
+                    m, mode, font, leading = saved.pop()
             elif op == "cm":
                 m = _times(m, _matrix(args))
             elif op == "INLINE IMAGE":
@@ -105,46 +189,60 @@ class _Page:
             elif op == "Tr":
                 mode = int(args[0])
             elif op == "Tf":
-                font = resources.get("/Font", {}).get(str(args[0]))
-                two_bytes = font is not None and font.get("/Subtype") == "/Type0"
+                font = self._font(resources.get("/Font", {}).get(str(args[0])))
             if op in ("T*", "'", '"'):
                 line = _times(line, (1, 0, 0, 1, 0, -leading))
             if op in ("Tj", "TJ", "'", '"'):
+                self.shows = True
                 shown = args[0] if op == "TJ" else [args[-1]]
-                letters = sum(len(bytes(s).replace(b" ", b"")) for s in shown if isinstance(s, pikepdf.String))
+                letters = sum(font.letters(bytes(s)) for s in shown if isinstance(s, pikepdf.String))
                 if letters:
-                    self.chars += letters // 2 if two_bytes and letters > 1 else letters
+                    self.chars += letters
                     self.unseen = self.unseen or mode in (3, 7)
                     if self.chars < LITTLE_TEXT_CHARS:
                         self.places.append(_times(m, line)[4:])
 
 
+def _shows_text(page) -> bool:
+    """Whether a page not to be understood shows text all the same. A damaged one does not: `--skip-text` refuses it at once."""
+    import pikepdf
+
+    try:
+        return len(pikepdf.parse_content_stream(page, "Tj TJ ' \"")) > 0
+    except (pikepdf.PikepdfError, ValueError, TypeError):
+        return False
+
+
 def pages_to_redo(src: Path, check: Callable[[], None]) -> tuple[list[int], bool] | None:
-    """The numbers of the pages (from 1) that `--redo-ocr` has to read: the scans with a typed line on them, and the pages
-    without words, which `--skip-text` would read; and whether the document has others. None when no page is a scan with a typed line, and when the file cannot
-    be looked at: then `--skip-text` does it all, and says what is wrong with the file."""
+    """The numbers of the pages (from 1) that `--redo-ocr` has to read: the scans with a typed line on them, the
+    pages without words, and those not to be understood here; and whether the document has others. None when
+    `--skip-text` reads all of these (they have no text whatever), and when the file cannot be looked at: then
+    `--skip-text` does it all, and says what is wrong with the file."""
     import pikepdf
 
     needed: list[int] = []
-    lines = False
+    passed_over = False  # by `--skip-text`, a page that has to be read
+    fonts: dict = {}
     n = 0
     try:
         with pikepdf.open(src) as pdf:
             for n, page in enumerate(pdf.pages, 1):
                 check()
                 try:
-                    looked = _Page(page)
+                    looked = _Page(page, fonts)
                 except (pikepdf.PikepdfError, ValueError, TypeError, KeyError, IndexError, AttributeError, ArithmeticError):
                     needed.append(n)  # not to be understood here: the program judges
+                    passed_over = passed_over or _shows_text(page)
                     continue
                 if looked.scan_with_a_line():
-                    lines = True
+                    passed_over = True
                     needed.append(n)
                 elif looked.without_words():
+                    passed_over = passed_over or looked.shows
                     needed.append(n)
     except (pikepdf.PikepdfError, OSError, ValueError, RuntimeError):
         return None
-    return (needed, len(needed) < n) if lines else None
+    return (needed, len(needed) < n) if passed_over else None
 
 
 def as_ranges(pages: list[int]) -> str:

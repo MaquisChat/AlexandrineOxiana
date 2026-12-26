@@ -2,8 +2,8 @@
 
 `--skip-text` passes over every page that has any text. Where a scan has a typed line on it (a library's stamp, a court's
 header), the program is given the pages that need reading with `--redo-ocr`, which keeps a page's typed text and reads its
-pictures (FR-1059, ocr_pages.py). It refuses that for a file with a form to fill in: then it is asked again with
-`--skip-text`. Its remarks about pages it passed over ("[OCR skipped on page(s) 2-5]") are taken out of the text.
+pictures (FR-1059, ocr_pages.py). It refuses that for a file with a form to fill in or a signature: then it is given a
+copy without the form. Its remarks about pages it passed over ("[OCR skipped on page(s) 2-5]") are taken out of the text.
 
 Needs tesseract: the app's own copy in the tools folder (its folder put first on the child's PATH,
 TESSDATA_PREFIX set to the app's language data), else the system's; with neither the job fails with
@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 
 from .download import redact
@@ -109,6 +110,23 @@ def _refused_file(stderr: str) -> bool:
     return "XFA" in stderr or bool(lines) and lines[-1].strip() == "InputFileError"
 
 
+def _without_form(src: Path, folder: Path) -> Path:
+    """A copy of the file that has no form any more: the fields stay on its pages as they look."""
+    import pikepdf
+
+    copy = folder / "without-form.pdf"
+    try:
+        with pikepdf.open(src) as pdf:
+            if "/AcroForm" in pdf.Root:
+                del pdf.Root.AcroForm
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # that the fields have no form any more
+                pdf.save(copy)
+    except (pikepdf.PikepdfError, OSError, RuntimeError):
+        raise JobError("OCR_FAILED", "OCR failed") from None
+    return copy
+
+
 def run(job: Job, ctx: JobContext) -> dict:
     p = {**DEFAULTS, **job.params}
     src = Path(job.input)
@@ -126,7 +144,7 @@ def run(job: Job, ctx: JobContext) -> dict:
         extra_env["TESSDATA_PREFIX"] = tessdata
     sidecar = Path(str(out) + ".txt")
     out.parent.mkdir(parents=True, exist_ok=True)
-    argv = lambda way: [  # noqa: E731
+    argv = lambda way, given: [  # noqa: E731
         *ocrmypdf_cmd(),
         *way, "--output-type", "pdf", "--sidecar", str(sidecar),
         # A signed scan is refused otherwise. The library keeps only the text and throws the changed PDF away: the stored
@@ -135,22 +153,26 @@ def run(job: Job, ctx: JobContext) -> dict:
         "-l", "+".join(p["languages"]),
         "--jobs", str(max(1, (os.cpu_count() or 2) // 2)),
         "--quiet",
-        str(src), str(out),
+        str(given), str(out),
     ]
     ctx.progress(0.05)
     # ocrmypdf's (and tesseract's/ghostscript's) temporary copies of the input go to the job's
     # private workdir (TMPDIR), which is removed when the job ends, cancelled or not.
-    # Only the refusal of a form is answered with the old way: after any other failure that way could end well without
-    # having read the scans with a typed line, and their empty text would be stored for good.
+    # `--skip-text` is no way out when `--redo-ocr` fails: it could end well without having read the scans with a typed
+    # line, and their empty text would be stored for good.
     redo = pages_to_redo(src, ctx.check_cancelled)
-    for way in ([] if redo is None else [["--redo-ocr", *(["--pages", as_ranges(redo[0])] if redo[1] else [])]]) + [["--skip-text"]]:
+    way = ["--skip-text"] if redo is None else ["--redo-ocr", *(["--pages", as_ranges(redo[0])] if redo[1] else [])]
+
+    def attempt(given: Path) -> tuple[int, str]:
         with tempfile.TemporaryFile(mode="w+", dir=ctx.workdir) as errf:
-            proc = ctx.popen(argv(way), stdout=subprocess.DEVNULL, stderr=errf, text=True, extra_env=extra_env)
+            proc = ctx.popen(argv(way, given), stdout=subprocess.DEVNULL, stderr=errf, text=True, extra_env=extra_env)
             rc = ctx.wait(proc)
             errf.seek(0)
-            stderr = errf.read()
-        if not (rc == 2 and "user fillable form" in stderr):
-            break
+            return rc, errf.read().replace(str(given), "<input>")
+
+    rc, stderr = attempt(src)
+    if redo is not None and rc == 2 and "user fillable form" in stderr:
+        rc, stderr = attempt(_without_form(src, ctx.workdir))
     if rc != 0:
         code, message = EXIT_CODES.get(rc, ("OCR_FAILED", "OCR failed"))
         if rc in (3, 7, 9):
@@ -158,7 +180,7 @@ def run(job: Job, ctx: JobContext) -> dict:
         elif rc == 2 or code == "OCR_FAILED":
             broken = rc == 2 and _refused_file(stderr) or not _readable(src)
             code, message = EXIT_CODES[2] if broken else ("OCR_FAILED", message if rc != 2 else "OCR failed")
-        detail = redact("\n".join(stderr.strip().splitlines()[-10:]).replace(str(src), "<input>"))
+        detail = redact("\n".join(stderr.strip().splitlines()[-10:]))
         raise JobError(code, message, detail or None)
     text = ""
     if sidecar.exists():
