@@ -185,12 +185,13 @@ export function scheduleAccess(state: ServiceState, s: Session, projectId: strin
   };
 }
 
-/** The outcome of a run that ended (not cut), from what the runner told. */
+/** The outcome of a run that ended (not cut), from what the runner told: the whole run's counts, also of its parts before a library move (FR-1177). */
 function outcomeOfEnd(end: RunEnd): { kind: "completed"; created: number; removed: number; back: number; edited: number; notSaved: number } | { kind: "paused" | "stopped" } | { kind: "refused"; reason: string } | { kind: "failed"; code: string } {
   const st = end.state;
   if (st === "finished") {
     const r = end.report;
-    return { kind: "completed", created: r?.created ?? 0, removed: r?.newlyUnavailable ?? 0, back: r?.reappeared ?? 0, edited: r?.edited ?? 0, notSaved: (r?.failed ?? 0) + (r?.incomplete ?? 0) };
+    const e = end.earlier;
+    return { kind: "completed", created: (r?.created ?? 0) + (e?.created ?? 0), removed: r?.newlyUnavailable ?? 0, back: r?.reappeared ?? 0, edited: r?.edited ?? 0, notSaved: (r?.failed ?? 0) + (r?.incomplete ?? 0) + (e?.incomplete ?? 0) };
   }
   if (st !== undefined && PAUSED.has(st)) return { kind: "paused" };
   if (st === "stopped") return { kind: "stopped" };

@@ -719,7 +719,7 @@ describe("the registration of a check after preflight", () => {
 describe("a library move during a scheduled check (Ruling R837 (3))", () => {
   const video = (h: number, n: number) => (j: SubmittedJob) => j.input.includes(`/video/${idOf(h)(n)}`);
   /** Moves the library; the download held at the move's stop is let go once the drain has asked the run to stop. */
-  async function moveWhileHeld(release: () => void, afterDrain?: () => Promise<void>): Promise<void> {
+  async function moveWhileHeld(release: () => void, afterDrain?: () => Promise<void>, to = "Moved"): Promise<void> {
     const drain = svc.state.drainWork.bind(svc.state);
     let first = true;
     vi.spyOn(svc.state, "drainWork").mockImplementation(async (ms, which) => {
@@ -731,9 +731,9 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
       await afterDrain?.();
       return ok;
     });
-    const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, to) } });
     expect(moved.body).toContain('"done":true');
-    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    expect(svc.state.session!.lib.root).toBe(join(tmp, to));
   }
   const holderGoing = () => svc.state.profileChecks.memory().going;
 
@@ -757,6 +757,94 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect(holderGoing()).toBe(0);
     await afterPasses(2);
     expect(ends).toHaveLength(1);
+  });
+
+  it("FR-1177: the outcome counts what was saved before the move too, once: whole, in part, and a failure that is tried again", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    // Six videos: the first part saves the newest only in part, fails at the next (tried again after the move) and saves two.
+    const six = profile(HANDLES[0]!, idOf(1), 6);
+    Object.assign(six.items[0]!, { noMedia: true });
+    Object.assign(six.items[1]!, { error: "private" });
+    profiles[HANDLES[0]!] = six;
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 3));
+    shift += 2 * DAY;
+    await held.reached;
+    expect((await runs(pid))[0]).toMatchObject({ total: 6, done: 2, failed: 1 });
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "finished", total: 6, done: 5, failed: 1 });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", created: 4, removed: 0, back: 0, edited: 0, notSaved: 2, runId: run!.runId });
+  });
+
+  it("FR-1177: a video saved only in part is counted also when it is all that came before the move", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const six = profile(HANDLES[0]!, idOf(1), 6);
+    Object.assign(six.items[0]!, { noMedia: true });
+    profiles[HANDLES[0]!] = six;
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 6));
+    shift += 2 * DAY;
+    await held.reached;
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ends[0]!.earlier).toEqual({ created: 0, incomplete: 1 });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", created: 5, notSaved: 1 });
+  });
+
+  it("FR-1177: after two moves the outcome counts all three parts", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const six = profile(HANDLES[0]!, idOf(1), 6);
+    Object.assign(six.items[0]!, { noMedia: true });
+    Object.assign(six.items[1]!, { error: "private" });
+    profiles[HANDLES[0]!] = six;
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 3));
+    const again = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    await moveWhileHeld(held.release);
+    await again.reached;
+    await moveWhileHeld(again.release, undefined, "Moved again");
+    await afterEnds(1);
+    await svc.state.idle();
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", created: 4, notSaved: 2 });
+  });
+
+  it("FR-1177: a video the project had already is not counted as saved, also when it came before the move", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    profiles[HANDLES[0]!] = profile(HANDLES[0]!, idOf(1), 6);
+    await writeFile(join(tmp, "v.mp4"), Buffer.alloc(64, 1));
+    await repo().createSource(
+      pid,
+      { projectIds: [pid], type: "video", title: { variants: [{ lang: "en", kind: "original", value: "Saved on its own before" }] }, creators: [], identifiers: { platform: "tiktok", platformPostId: idOf(1)(5) }, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+      [{ path: join(tmp, "v.mp4"), role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: now().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false } },
+    );
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 3));
+    shift += 2 * DAY;
+    await held.reached;
+    expect((await runs(pid))[0]).toMatchObject({ total: 6, done: 3, failed: 0 });
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", created: 5, notSaved: 0 });
   });
 
   it("CI #545: an outcome written after the core's next pass is still read once the service is idle", async () => {

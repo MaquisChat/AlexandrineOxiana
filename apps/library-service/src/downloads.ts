@@ -90,9 +90,18 @@ interface Held {
   /** It feeds the Capture screen's queue (a start, and its continuation after a move). */
   queue: boolean;
   report: ProfileCaptureReport | undefined;
+  /** What this part of the run saved so far, and what its parts before a library move did (FR-1177). */
+  saved: SavedCounts;
+  earlier: SavedCounts;
   /** Resolves when the run is no longer held (it ended, or it never began: an early exit). */
   settled: Promise<void>;
   settle: () => void;
+}
+
+/** Videos saved, whole and only in part. (One that failed is tried again by the run's next part, and counted there.) */
+interface SavedCounts {
+  created: number;
+  incomplete: number;
 }
 
 /**
@@ -109,6 +118,8 @@ export interface RunEnd {
   runId: string;
   state: DownloadRunState | undefined;
   report?: ProfileCaptureReport;
+  /** FR-1177: what the run's parts before a library move saved, which its `report` (the last part's) does not count. */
+  earlier?: SavedCounts;
   cut: boolean;
   errorCode?: string;
   reason?: string;
@@ -266,6 +277,8 @@ export class DownloadRunner {
       state: undefined,
       queue,
       report: undefined,
+      saved: { created: 0, incomplete: 0 },
+      earlier: { created: 0, incomplete: 0 },
       settled,
       settle,
     };
@@ -327,6 +340,9 @@ export class DownloadRunner {
         }
       },
       onItem: (done: number, total: number, outcome: CaptureOutcome) => {
+        // As the report counts them (profile-capture.ts).
+        if (outcome.status === "incomplete") h.saved.incomplete++;
+        else if (outcome.status !== "failed" && outcome.status !== "duplicate") h.saved.created++;
         // Ended meanwhile (a lock, a close): nothing more of it is recorded or published (Task 63 I3).
         if (!h.queue || h.cancelled || state.captureEnded(h.runId)) return;
         state.captureQueues.progress(h.runId, done, total, outcome);
@@ -373,7 +389,7 @@ export class DownloadRunner {
           const report = h.cancelled ? undefined : h.report;
           const errorCode = report?.errorCode ?? (ended ? undefined : codeOf(failure));
           const reason = !report && !ended && failure instanceof PolicyDeniedError ? failure.reason : undefined;
-          tell(onEnd, { runId: h.runId, state: h.state, ...(report ? { report } : {}), cut: h.cancelled, ...(errorCode ? { errorCode } : {}), ...(reason !== undefined ? { reason } : {}) });
+          tell(onEnd, { runId: h.runId, state: h.state, ...(report ? { report } : {}), ...(report && (h.earlier.created || h.earlier.incomplete) ? { earlier: h.earlier } : {}), cut: h.cancelled, ...(errorCode ? { errorCode } : {}), ...(reason !== undefined ? { reason } : {}) });
         }
       }
       // Halted by a move between videos. While the move still stops work, what comes next is decided when the
@@ -469,6 +485,7 @@ export class DownloadRunner {
       return;
     }
     const { h } = this.register(pid, old.runId, old.key, old.queue, old.seq);
+    h.earlier = { created: old.earlier.created + old.saved.created, incomplete: old.earlier.incomplete + old.saved.incomplete };
     this.launch(
       next,
       h,

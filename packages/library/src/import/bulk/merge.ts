@@ -206,7 +206,7 @@ export function applyMerge(
   };
 }
 
-const partsAdded = (r: MergeRecord): SharedParts => ({
+export const partsAdded = (r: MergeRecord): SharedParts => ({
   assetIds: r.addedAssetIds,
   annotationIds: r.addedAnnotationIds ?? [],
   deletedKeys: r.addedDeletedKeys ?? [],
