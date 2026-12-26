@@ -224,7 +224,7 @@ function acquireAllowed(ctx: LookupContext, method: "reference_lookup" | "free_c
 function elicitNote(): string | undefined {
   if (elicitPausedUntil(Date.now()) !== undefined) return SEARCH_SETTINGS_TEXT.elicitPaused;
   const r = elicitLastRefusal();
-  return r === "key-refused" ? SEARCH_SETTINGS_TEXT.elicitKeyRefused : r === "plan-cap" ? SEARCH_TEST_TEXT.elicitPlanCap : undefined;
+  return r === "key-refused" ? SEARCH_SETTINGS_TEXT.elicitKeyRefused : r === "no-plan" ? SEARCH_TEST_TEXT.needsElicitKey : r === "plan-cap" ? SEARCH_TEST_TEXT.elicitPlanCap : undefined;
 }
 
 /** The answer for settings `s` (only the sources Find and acquire asks), with the project's rules when given. */

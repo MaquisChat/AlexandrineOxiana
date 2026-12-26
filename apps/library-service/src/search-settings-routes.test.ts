@@ -737,6 +737,18 @@ describe("Test (R290 g)", () => {
     expect(JSON.parse(requests[0]!.body!)).toEqual({ query: "Distinction Bourdieu", maxResults: 10 });
   });
 
+  it("FR-1039: Elicit's 403 (the plan has no access) is said as that, by Test and on the row; a 401 is the key", async () => {
+    await start();
+    await call({ method: "PUT", url: "/secrets/elicit-api-key", body: { apiKey: ELICIT_KEY } });
+    const note = async () => (await call({ url: "/settings/search-sources" })).json.record.find((x: { id: string }) => x.id === "elicit").note;
+    elicitStatus = 403;
+    expect((await call({ method: "POST", url: "/settings/search-sources/record/elicit/test" })).json).toEqual({ ok: false, sentence: "Needs your Elicit API key (Pro plan or higher)" });
+    expect(await note()).toBe("Needs your Elicit API key (Pro plan or higher)");
+    elicitStatus = 401;
+    expect((await call({ method: "POST", url: "/settings/search-sources/record/elicit/test" })).json).toEqual({ ok: false, sentence: SEARCH_TEST_TEXT.keyRefused });
+    expect(await note()).toBe(SEARCH_SETTINGS_TEXT.elicitKeyRefused);
+  });
+
   it("R298 c: a Test of Elicit during its five-minute pause asks nothing and answers the pause's own sentence (the row's note)", async () => {
     await start();
     await call({ method: "PUT", url: "/secrets/elicit-api-key", body: { apiKey: ELICIT_KEY } });

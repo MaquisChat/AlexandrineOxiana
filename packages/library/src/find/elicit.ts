@@ -14,7 +14,7 @@
  * (`decideMatch`, unchanged).
  *
  * Asked only when the project's rules name Elicit (`providerAllowed(ctx, "elicit")`; a refusal is a debug note) — and
- * by the runner only when it is switched on and a key is stored. A 401 (the key refused), a 400 (the plan's cap, as
+ * by the runner only when it is switched on and a key is stored. A 401 (the key refused), a 403 (the plan has no access), a 400 (the plan's cap, as
  * far as its wording can tell), a 5xx, a timeout or any failure never throws: no candidates and a note. A 429 stops
  * Elicit for ELICIT_PAUSE_MS in this process: it is not asked at all in that time.
  *
@@ -45,6 +45,7 @@ export type ElicitOutcome =
   | { kind: "not-allowed" }
   | { kind: "paused" }
   | { kind: "key-refused" }
+  | { kind: "no-plan" }
   | { kind: "plan-cap" }
   | { kind: "rate-limited" }
   | { kind: "bad-answer" }
@@ -53,15 +54,15 @@ export type ElicitOutcome =
 /** Until when (ms since the epoch) Elicit is not asked in this process; 0 when it may be. */
 let pausedUntil = 0;
 /** The last refusal Elicit gave (for the settings screen's note); cleared by an answer or a new key. */
-let lastRefusal: "key-refused" | "plan-cap" | undefined;
+let lastRefusal: "key-refused" | "no-plan" | "plan-cap" | undefined;
 
 /** Until when Elicit is paused after a 429 (ms since the epoch), or undefined when it is not paused at `now`. */
 export function elicitPausedUntil(now: number = Date.now()): number | undefined {
   return pausedUntil > now ? pausedUntil : undefined;
 }
 
-/** The last refusal Elicit gave in this process: its key refused (401) or its plan's cap (400). */
-export function elicitLastRefusal(): "key-refused" | "plan-cap" | undefined {
+/** The last refusal Elicit gave in this process: its key refused (401), a plan without access (403) or its plan's cap (400). */
+export function elicitLastRefusal(): "key-refused" | "no-plan" | "plan-cap" | undefined {
   return lastRefusal;
 }
 
@@ -183,10 +184,16 @@ export async function elicitAsk(text: string, key: string, ctx: LookupContext, o
       ctx.debug?.("paper search via elicit: it asked the app to slow down; not asked for five minutes");
       return { kind: "rate-limited" };
     }
-    if (status === 401 || status === 403) {
+    if (status === 401) {
       lastRefusal = "key-refused";
       ctx.debug?.(`paper search via elicit: the key was not accepted (HTTP ${status})`);
       return { kind: "key-refused" };
+    }
+    // FR-1039: the key is known, its plan has no access (docs.elicit.com: "Upgrade to Pro or above").
+    if (status === 403) {
+      lastRefusal = "no-plan";
+      ctx.debug?.("paper search via elicit: the key's plan has no access (HTTP 403)");
+      return { kind: "no-plan" };
     }
     const r = refusal as { status: number; start: string } | undefined;
     if (status === 400 && r && CAP_WORDS.test(r.start)) {

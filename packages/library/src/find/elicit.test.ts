@@ -154,6 +154,7 @@ describe("elicitSearch", () => {
   it("a 401, a 400 (the plan's cap), a 5xx, a timeout: no candidates, never an exception, and no note carries the key", async () => {
     for (const [status, body] of [
       [401, "unauthorised"],
+      [403, JSON.stringify({ error: { message: "API access is not available on your current plan. Upgrade to Pro or above to use the API." } })],
       [400, JSON.stringify({ error: "maxResults exceeds the limit of your plan" })],
       [500, "oops"],
     ] as const) {
@@ -327,7 +328,7 @@ describe("Elicit in the search", () => {
     expect(r.notes).toEqual(["elicit-failed"]);
     expect(r.candidates.length).toBeGreaterThan(0);
     expect(decideMatch(ref(LINE), r.candidates).kind).toBe("sure");
-    for (const status of [401, 400, 429, 503]) {
+    for (const status of [401, 403, 400, 429, 503]) {
       _resetElicitForTests();
       agent.get("https://api.crossref.org").intercept({ path: crPath(LINE), method: "GET" }).reply(200, fixture("crossref-distinction.json"), JSON_H);
       elicitReply(status, "no");
