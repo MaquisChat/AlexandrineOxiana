@@ -664,7 +664,9 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const notes: string[] = [];
       if (item?.includeComments && meta.commentsUnsupported === true) notes.push(COMMENTS_UNSUPPORTED_NOTE);
       const firstMedia = sf.assets.find((a) => a.role === "original" && (a.kind === "video" || a.kind === "audio"));
-      const parent = firstMedia ?? sf.assets.find((a) => a.role === "original" && a.kind !== "platform-metadata");
+      // The subtitles' origin, which a destruction of the post's files follows (FR-839): when nothing else was saved with
+      // them, the platform's data file.
+      const parent = firstMedia ?? sf.assets.find((a) => a.role === "original" && a.kind !== "platform-metadata") ?? sf.assets.find((a) => a.role === "original");
       let captionsFailed = false;
       for (const f of captions) {
         checkOpen();

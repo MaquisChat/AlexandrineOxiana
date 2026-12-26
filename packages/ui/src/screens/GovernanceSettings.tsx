@@ -138,9 +138,9 @@ export interface GovernanceSettingsProps {
   /** The library the route holds open now, read at the moment of each request (undefined: not known yet; null: none). */
   currentLibraryId?: (() => string | null | undefined) | undefined;
   /**
-   * Told when a rules read or save was refused because another library is open, so the route can find out which. Its
-   * promise says, once the route's read of the libraries has ended, whether that read left the library as it was (the
-   * same library open, or the read failed): FR-919.
+   * Told when a rules read or save, or a destruction (FR-839), was refused because another library is open, so the route can
+   * find out which. Its promise says, once the route's read of the libraries has ended, whether that read left the library
+   * as it was (the same library open, or the read failed): FR-919.
    */
   libraryRefused?: (() => Promise<boolean>) | undefined;
   /**
@@ -798,7 +798,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             />
             <Required cfg={cfg} control="retention.rawDataDestroyAfter" />
           </div>
-          <Retention api={api} projectId={projectId} reloadKey={savedCount} locked={projectLocked} onZone={setProjectZone} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
+          <Retention api={api} projectId={projectId} reloadKey={savedCount} locked={projectLocked} onZone={setProjectZone} onOtherLibrary={() => void refused.current?.()} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
         </ControlCard>
 
         <ControlCard violations={violations} title="Audit log" controls={["audit"]}>
@@ -1644,11 +1644,20 @@ function ProtocolDocuments({ api, projectId, whyId }: { api: GovernanceApi; proj
 /**
  * `whyId`: as for ProtocolDocuments; the time zone and destruction are then shown but off. `locked`: the project is
  * locked; its destruction certificates are then neither read nor shown, and nothing of them is kept (FR-770, R705).
+ * `onOtherLibrary`: told when a destruction was refused because another library is open, as the route is told of a refused
+ * save of the rules (FR-839, R1088).
  */
-function Retention({ api, projectId, whyId, locked = false, onZone, reloadKey = 0 }: { api: GovernanceApi; projectId: string; whyId?: string; locked?: boolean; reloadKey?: number; onZone?: (zone: string | null) => void }) {
+function Retention({ api, projectId, whyId, locked = false, onZone, onOtherLibrary, reloadKey = 0 }: { api: GovernanceApi; projectId: string; whyId?: string; locked?: boolean; reloadKey?: number; onZone?: (zone: string | null) => void; onOtherLibrary?: () => void }) {
   const [due, setDue] = useState<RetentionDue | null>(null);
+  /** A failed destruction's sentence, and a failed list's: apart, so the list read after a refusal cannot hide the refusal. */
   const [error, setError] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  /**
+   * The confirmation window, with the library whose list it was opened on (undefined: an older service's list) and that
+   * list's files: the press names those, so a list read meanwhile and answered by another library never turns it to that
+   * library or to its files (FR-839).
+   */
+  const [confirming, setConfirming] = useState<{ libraryId: string | undefined; assetIds: string[] } | null>(null);
   const [busy, setBusy] = useState(false);
   /**
    * The certificates made by "Destroy permanently" in this visit, for their project, oldest first: each shown in the list
@@ -1680,17 +1689,23 @@ function Retention({ api, projectId, whyId, locked = false, onZone, reloadKey = 
       current.current.live = false;
     };
   }, []);
+  /** Only the latest read of the list is used, answered or failed: an older one says nothing of how it stands now (FR-655). */
+  const reads = useLatestRead();
   const load = useCallback(() => {
+    const read = reads.begin();
     api.retention(projectId).then(
       (r) => {
-        if (!current.current.live || current.current.projectId !== projectId) return;
+        if (!current.current.live || current.current.projectId !== projectId || !reads.settled(read)) return;
         setDue(r);
+        setListError(null); // it was read, so an earlier failure to read it is over (FR-655)
         // A zone typed and not saved is kept (FR-843); the first read and the read after "Save time zone" take the answer's.
         setZone((z) => ({ saved: r.timeZone ?? null, input: z && z.input !== (z.saved ?? "") ? z.input : (r.timeZone ?? "") }));
       },
-      (err: unknown) => setError(err instanceof Error ? err.message : "What is due could not be listed."),
+      (err: unknown) => {
+        if (reads.settled(read)) setListError(err instanceof Error ? err.message : "What is due could not be listed.");
+      },
     );
-  }, [api, projectId]);
+  }, [api, projectId, reads]);
   const saveZone = async () => {
     if (!zone || tzSending.current || whyId) return; // one request per click, however fast the clicks; none while nothing may change
     tzSending.current = true;
@@ -1718,18 +1733,25 @@ function Retention({ api, projectId, whyId, locked = false, onZone, reloadKey = 
   useEffect(load, [load, reloadKey]);
   const assetIds = due?.due.flatMap((d) => d.assetIds) ?? [];
   const destroy = async () => {
-    if (whyId) return;
+    if (whyId || !confirming) return;
     setBusy(true);
     try {
       const pid = projectId;
-      const answer = await api.destroyRaw(pid, assetIds);
+      const answer = await api.destroyRaw(pid, confirming.assetIds, confirming.libraryId);
       // R706 I1: nothing of a locked project is kept; after the unlock the certificate comes through the list.
       if (current.current.live && current.current.projectId === pid && !lockedNow.current) setMade((m) => ({ projectId: pid, answers: [...(m?.projectId === pid ? m.answers : []), answer] }));
-      setConfirming(false);
+      setError(null); // FR-655: no earlier failure beside the new certificate
+      setConfirming(null);
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "The raw data could not be destroyed.");
-      setConfirming(false);
+      setConfirming(null);
+      // FR-839: another library is open, so nothing was changed, and the list shown is not the open library's. The route
+      // finds out which one is open, as after a refused save of the rules (R1088), and the list is read again.
+      if (otherLibraryOpen(err) && current.current.live) {
+        onOtherLibrary?.();
+        load();
+      }
     } finally {
       setBusy(false);
     }
@@ -1794,7 +1816,7 @@ function Retention({ api, projectId, whyId, locked = false, onZone, reloadKey = 
           ))}
         </ul>
       )}
-      <button type="button" className="ao-danger" disabled={!assetIds.length || !!whyId} aria-describedby={whyId} onClick={() => setConfirming(true)}>
+      <button type="button" className="ao-danger" disabled={!assetIds.length || !!whyId} aria-describedby={whyId} onClick={() => setConfirming({ libraryId: due?.libraryId, assetIds })}>
         Destroy raw data
       </button>
       {error ? (
@@ -1802,10 +1824,15 @@ function Retention({ api, projectId, whyId, locked = false, onZone, reloadKey = 
           {error}
         </p>
       ) : null}
+      {listError ? (
+        <p role="alert" className="ao-warning">
+          {listError}
+        </p>
+      ) : null}
       {confirming ? (
-        <ConfirmDialog title="Destroy raw data" word="destroy" action="Destroy permanently" busy={busy} onConfirm={() => void destroy()} onCancel={() => setConfirming(false)}>
+        <ConfirmDialog title="Destroy raw data" word="destroy" action="Destroy permanently" busy={busy} onConfirm={() => void destroy()} onCancel={() => setConfirming(null)}>
           <p>
-            {assetIds.length === 1 ? "1 raw original" : `${assetIds.length} raw originals`} will be overwritten and deleted, with the copies in this app's backups. This cannot be undone. Transcripts and other text made from them are kept.
+            {confirming.assetIds.length === 1 ? "1 raw original" : `${confirming.assetIds.length} raw originals`} will be overwritten and deleted, with the copies in this app's backups. This cannot be undone. Transcripts and other text made from them are kept.
           </p>
         </ConfirmDialog>
       ) : null}

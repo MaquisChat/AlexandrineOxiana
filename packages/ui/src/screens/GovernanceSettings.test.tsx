@@ -355,6 +355,143 @@ describe("Governance settings", () => {
     expect(cert.textContent).toMatch(/destruction-2026-11-11 0930\.json/);
   });
 
+  /**
+   * FR-655 (WB6 M3): what failed once and then worked leaves no sentence behind, so an old failure never stands beside a new
+   * certificate. A sentence that is still true stays: a list that was read says nothing of a destruction that failed, and
+   * a destruction that worked says nothing of a list that cannot be read.
+   */
+  describe("FR-655: the retention card's old errors", () => {
+    const failed = (message: string) => HttpResponse.json({ error: { code: "INTERNAL", message } }, { status: 500 });
+    /** The project's list and destruction, each failing once for every answer put in line, and working otherwise. */
+    async function retention(o: { nextLists?: Array<Response | Promise<Response>>; nextPresses?: Response[] } = {}) {
+      serve();
+      const svc = { nextLists: o.nextLists ?? [], nextPresses: o.nextPresses ?? [], lists: 0, presses: 0, left: true };
+      server.use(
+        http.get(url(`/projects/${PID}/retention`), () => {
+          svc.lists++;
+          return svc.nextLists.shift() ?? HttpResponse.json({ destroyAfter: "2026-01-01", timeZone: null, due: svc.left ? [{ sourceId: "s1", title: "Interview", assetIds: ["a1"] }] : [] });
+        }),
+        http.post(url(`/projects/${PID}/retention/destroy`), () => {
+          svc.presses++;
+          const next = svc.nextPresses.shift();
+          if (next) return next;
+          svc.left = false;
+          return HttpResponse.json({
+            certificateFile: "Projects/Field/retention/destruction-2026-11-11 0930.json",
+            certificate: { kind: "destruction-certificate", at: "2026-11-11T09:30:00.000Z", actor: "ana", assets: [{ assetId: "a1" }], backups: { status: "none", containing: [], deleted: [] }, notice: "Done." },
+          });
+        }),
+        http.put(url(`/projects/${PID}/time-zone`), async ({ request }) => HttpResponse.json(await request.json())),
+      );
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      await waitFor(() => expect(svc.lists).toBe(1));
+      return svc;
+    }
+    const ret = () => within(card("Retention and destruction"));
+    const errors = () => ret().queryAllByRole("alert").map((a) => a.textContent);
+    async function press() {
+      const user = userEvent.setup();
+      await user.click(ret().getByRole("button", { name: "Destroy raw data" }));
+      const dialog = within(screen.getByRole("dialog", { name: "Destroy raw data" }));
+      await user.type(dialog.getByRole("textbox", { name: /Type destroy to confirm/ }), "destroy");
+      await user.click(dialog.getByRole("button", { name: "Destroy permanently" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    }
+    const certificate = () => screen.findByRole("region", { name: "Destruction certificate destruction-2026-11-11 0930.json" });
+    /** Another read of the list, as after "Save time zone". */
+    async function readAgain(svc: { lists: number }) {
+      const before = svc.lists;
+      fireEvent.click(ret().getByRole("button", { name: "Save time zone" }));
+      await waitFor(() => expect(svc.lists).toBe(before + 1));
+    }
+
+    it("the first try fails, the second works: its certificate is shown and the error is gone", async () => {
+      await retention({ nextPresses: [failed("The files could not be overwritten.")] });
+      await ret().findByText("Interview");
+      await press();
+      expect(errors()).toEqual(["The files could not be overwritten."]);
+      await press();
+      await certificate();
+      await ret().findByText("Nothing is due for destruction.");
+      expect(errors()).toEqual([]);
+    });
+
+    it("the second try fails too: its own sentence stands, alone", async () => {
+      const svc = await retention({ nextPresses: [failed("The files could not be overwritten."), failed("The certificate could not be written.")] });
+      await ret().findByText("Interview");
+      await press();
+      await press();
+      expect(svc.presses).toBe(2);
+      expect(errors()).toEqual(["The certificate could not be written."]);
+    });
+
+    it("a destruction failed and the list is read again: its sentence is still true, and stays", async () => {
+      const svc = await retention({ nextPresses: [failed("The files could not be overwritten.")] });
+      await ret().findByText("Interview");
+      await press();
+      svc.left = false;
+      await readAgain(svc);
+      await ret().findByText("Nothing is due for destruction.");
+      expect(errors()).toEqual(["The files could not be overwritten."]);
+    });
+
+    it("what is due could not be listed, then it could: the error is gone", async () => {
+      const svc = await retention();
+      await ret().findByText("Interview");
+      svc.nextLists.push(failed("What is due could not be read."));
+      await readAgain(svc);
+      await waitFor(() => expect(errors()).toEqual(["What is due could not be read."]));
+      await readAgain(svc);
+      await waitFor(() => expect(errors()).toEqual([]));
+    });
+
+    it("a destruction works and the list cannot be read after it: the list's sentence stands beside the certificate, and the old failure does not", async () => {
+      const svc = await retention({ nextPresses: [failed("The files could not be overwritten.")] });
+      await ret().findByText("Interview");
+      await press();
+      svc.nextLists.push(failed("What is due could not be read."));
+      await press();
+      await certificate();
+      await waitFor(() => expect(errors()).toEqual(["What is due could not be read."]));
+    });
+
+    /** The interview is listed, and another read of the list is out: it is answered only by `release`. */
+    async function heldRead() {
+      const svc = await retention();
+      await ret().findByText("Interview");
+      let answer!: (r: Response) => void;
+      svc.nextLists.push(new Promise<Response>((resolve) => { answer = resolve; }));
+      await readAgain(svc);
+      const release = async (r: Response) => {
+        answer(r);
+        await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+      };
+      return { svc, release };
+    }
+
+    it("the read after a destruction fails, and an older read answers last: the error is still true and stays, and the older list does not come back", async () => {
+      const { svc, release } = await heldRead();
+      svc.nextLists.push(failed("What is due could not be read."));
+      await press();
+      await certificate();
+      await waitFor(() => expect(errors()).toEqual(["What is due could not be read."]));
+      await release(HttpResponse.json({ destroyAfter: "2026-01-01", timeZone: null, due: [{ sourceId: "s1", title: "Interview as it was", assetIds: ["a1"] }] }));
+      expect(errors()).toEqual(["What is due could not be read."]);
+      expect(ret().queryByText("Interview as it was")).toBeNull();
+    });
+
+    it("the list is read after a destruction, and an older read fails last: no error stands beside the newer list", async () => {
+      const { release } = await heldRead();
+      await press();
+      await certificate();
+      await ret().findByText("Nothing is due for destruction.");
+      await release(failed("What is due could not be read."));
+      expect(errors()).toEqual([]);
+      expect(ret().getByText("Nothing is due for destruction.")).toBeTruthy();
+    });
+  });
+
   // FR-751 (R641 B4, second round): the backups line is a sentence for each status, never the raw code.
   for (const [status, sentence] of [
     ["none", "Backups holding them: no listed backup held these files."],

@@ -93,6 +93,8 @@ export interface RetentionDue {
   /** The project's time zone the date is read in (R93); null or absent: UTC. */
   timeZone?: string | null;
   due: Array<{ sourceId: string; title: string; assetIds: string[] }>;
+  /** The library that was read: a destruction of what is listed names it (FR-839). An older service omits it. */
+  libraryId?: string;
 }
 
 export interface DestructionCertificate {
@@ -390,7 +392,11 @@ export function governanceApi(client: ApiClient) {
     setTimeZone: (projectId: string, timeZone: string | null) => r<{ timeZone: string | null }>("PUT", `${p(projectId)}/time-zone`, { body: { timeZone } }),
     /** FR-770 (R705): the project's destruction certificates, oldest first, each with its amendments and the files' agreement with the audit log. */
     certificates: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ certificates: DestructionRecordView[] }>("GET", `${p(projectId)}/retention/certificates`, o),
-    destroyRaw: (projectId: string, assetIds: string[]) => r<DestroyAnswer>("POST", `${p(projectId)}/retention/destroy`, { body: { assetIds, confirm: true } }),
+    /** `libraryId`: the library whose list the files come from (FR-839); sent only when it is a non-empty text. */
+    destroyRaw: (projectId: string, assetIds: string[], libraryId?: string) => {
+      const named = libraryOf(libraryId);
+      return r<DestroyAnswer>("POST", `${p(projectId)}/retention/destroy`, { body: { assetIds, confirm: true, ...(named ? { libraryId: named } : {}) } });
+    },
 
     audit: (projectId: string, opts: { limit?: number; before?: number; signal?: AbortSignal } = {}) =>
       r<AuditPage>("GET", `${p(projectId)}/audit`, { query: { limit: opts.limit, before: opts.before }, ...(opts.signal ? { signal: opts.signal } : {}) }),
