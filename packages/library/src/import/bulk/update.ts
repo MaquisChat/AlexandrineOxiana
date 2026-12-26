@@ -272,6 +272,18 @@ function withSortIndex(ex: Annotation, next: Annotation): Annotation | undefined
 }
 
 /**
+ * FR-1022: the annotation as scanned (`next`, made from `s`), for comparing with the stored `ex`. A comment that Zotero still
+ * has as an import before FR-1022 read it (in one line, marks and all) counts as that import read it: it has not changed at
+ * its source, and it stays as stored when something else of the annotation did.
+ */
+function asStored(ex: Annotation, next: Annotation, s: ScanAnnotation): Annotation {
+  if (s.formerBody === undefined) return next;
+  const former = { ...next, body: s.formerBody };
+  const externalHash = annotationHash(former);
+  return ex.body === s.formerBody || ex.externalHash === externalHash ? { ...former, externalHash } : next;
+}
+
+/**
  * A re-import's annotations (R75): new ones (by external key) are added within the caps; one
  * changed at the source is updated while it is still as last imported (its content hash), and kept
  * (reported) when it was edited here since.
@@ -305,6 +317,7 @@ export function planAnnotations(sf: SourceFile, scanned: ScanAnnotation[], make:
       fresh.push(next);
       continue;
     }
+    next = asStored(ex, next, s);
     if (ex.externalHash === next.externalHash) {
       // Unchanged at the source. One imported before the sort index was kept, and not changed here, gains it.
       if (ex.externalHash && unedited(ex)) {
@@ -361,7 +374,7 @@ export function planBackfill(sf: SourceFile, scanned: ScanAnnotation[]): Array<{
     const home = ex.anchors.find((x) => x.kind === "pdf");
     if (!home || !unedited(ex)) continue;
     const inHome = () => ({ id: home.assetId }) as Asset;
-    const next = toAnnotation(s, sf.source.id, "", inHome, inHome);
+    const next = asStored(ex, toAnnotation(s, sf.source.id, "", inHome, inHome), s);
     if (next.externalHash !== ex.externalHash) continue;
     const after = withSortIndex(ex, next);
     if (after) out.push({ before: ex, after });

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { Annotation, newId, type SourceFile } from "@ao/core";
 import type { ScanAnnotation } from "./scan.js";
 import { annotationHash, unedited } from "./merge.js";
-import { planAnnotations, toAnnotation } from "./update.js";
+import { planAnnotations, planBackfill, toAnnotation } from "./update.js";
 
 const SORT = "00000|000100|00200";
 const ASSET = { id: newId(), sha256: "a".repeat(64) } as never;
@@ -126,6 +126,25 @@ describe("planAnnotations", () => {
     expect(ex.anchors[0]).toMatchObject({ sortIndex: SORT });
     const plan = planAnnotations(fileWith([ex]), [highlight({ anchor: { kind: "pdf", page: 1, rects: [{ x: 10, y: 20, w: 100, h: 20 }], sortIndex: "00000|000999|00001" } })], make);
     expect(plan).toMatchObject({ updated: [], backfilled: [], kept: [] });
+  });
+
+  it("FR-1022: a comment an earlier import stored in one line, marks and all, has not changed at the source", () => {
+    const now = highlight({ body: "key\nclaim", formerBody: "key <b>claim</b>" });
+    const ex = { ...storedBefore(), body: "key <b>claim</b>" };
+    ex.externalHash = annotationHash(ex);
+    // Still as it was imported: it stays, and gains its sort index like any other, with its item changed in Zotero or not.
+    const plan = planAnnotations(fileWith([ex]), [now], make);
+    expect(plan).toMatchObject({ added: [], updated: [], kept: [], backfilled: [{ before: ex, after: { body: "key <b>claim</b>" } }] });
+    expect(planBackfill(fileWith([ex], { source: { id: SOURCE_ID } } as never), [now])).toMatchObject([{ before: ex, after: { body: "key <b>claim</b>", anchors: [{ sortIndex: SORT }] } }]);
+    // Edited here: kept, with nothing to report.
+    expect(planAnnotations(fileWith([{ ...ex, body: "mine" }]), [now], make)).toMatchObject({ updated: [], kept: [], backfilled: [] });
+    // Something else of it changed in Zotero: that comes in, and the comment stays as it was stored.
+    const recoloured = planAnnotations(fileWith([ex]), [{ ...now, color: "#5fb236" }], make).updated[0]!.after;
+    expect(recoloured).toMatchObject({ color: "#5fb236", body: "key <b>claim</b>" });
+    expect(recoloured.externalHash).toBe(annotationHash(recoloured)); // as imported, not as edited here
+    // Changed in Zotero: it comes in as it reads now.
+    const changed = planAnnotations(fileWith([ex]), [highlight({ body: "key\nclaims", formerBody: "key <b>claims</b>" })], make);
+    expect(changed.updated.map((u) => u.after.body)).toEqual(["key\nclaims"]);
   });
 
   it("a changed-at-source, unedited annotation is still updated, now with its new sort index", () => {

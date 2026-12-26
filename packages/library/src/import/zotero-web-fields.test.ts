@@ -80,4 +80,9 @@ describe("FR-1022: what an online library holds and the app has a place for", ()
     const mine = (await readingIn(U))({});
     expect((await annotationsIn(U))[mine]).not.toHaveProperty("author");
   });
+
+  it("a comment keeps its lines, and Zotero's marks are not text", async () => {
+    const lined = (await readingIn(U))({ annotationComment: "Compare <i>Chapter 2</i>:\n\nprices < 500 naira & rising" });
+    expect((await annotationsIn(U))[lined]!.body).toBe("Compare Chapter 2:\n\nprices < 500 naira & rising");
+  });
 });

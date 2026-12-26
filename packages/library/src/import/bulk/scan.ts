@@ -67,6 +67,11 @@ export interface ScanAnnotation {
   key: string;
   kind: "highlight" | "underline" | "note" | "image" | "ink";
   body?: string;
+  /**
+   * The body as earlier versions of the app read it from the same comment, where that differs (Zotero, FR-1022). One
+   * stored so stays so until the comment changes at its source (planAnnotations); a new annotation never gets it.
+   */
+  formerBody?: string;
   quote?: string;
   color?: string;
   pageLabel?: string;

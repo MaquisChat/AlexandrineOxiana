@@ -22,7 +22,7 @@ import type { Repo } from "../repo/repo.js";
 import { importChange, projectCollectionsAndTags, projectWarnings } from "../repo/repo.js";
 import { encryptBytes } from "../repo/io.js";
 import { ImmutableProvenanceError } from "../repo/errors.js";
-import { applyMerge } from "./bulk/merge.js";
+import { annotationHash, applyMerge } from "./bulk/merge.js";
 import { readJournal } from "./bulk/batch.js";
 import { openTestRepo, seams } from "../repo/testing.js";
 import { adapterFor, createBulkImport, type ImportSourceAdapter, type ScanContext, type ScanItem } from "./bulk/index.js";
@@ -224,6 +224,51 @@ describe("zoteroAnnotation", () => {
       expect(a?.anchor, String(bad)).toMatchObject({ kind: "pdf", page: 5 });
       expect(a?.anchor).not.toHaveProperty("sortIndex");
     }
+  });
+
+  describe("a comment (FR-1022)", () => {
+    const rects = JSON.stringify({ pageIndex: 4, rects: [[10, 20, 30, 50]] });
+    const of = (comment: string, type = 1) => zoteroAnnotation(row(type, rects, { comment, text: type === 6 ? "" : "t" }), "/f.pdf")!;
+
+    it("keeps its lines", () => {
+      expect(of("one\ntwo\n\nthree").body).toBe("one\ntwo\n\nthree");
+      expect(of("one\r\ntwo\rthree").body).toBe("one\ntwo\nthree");
+      expect(of("\n  one  \n\ttwo   words\u0007 \n\n").body).toBe("one\ntwo words"); // each line cleaned as the whole was
+      // The quote stays one line, and as it is.
+      expect(zoteroAnnotation(row(1, rects, { text: "one\ntwo <b>three</b>" }), "/f.pdf")!.quote).toBe("one two <b>three</b>");
+    });
+
+    it("does not show Zotero's four marks as text", () => {
+      expect(of("<b>one</b> and <I>two</I>, H<sub>2</sub>O, the 10<sup>th</sup>").body).toBe("one and two, H2O, the 10th");
+      expect(of("<b>one <i>two</i> three</b> four").body).toBe("one two three four");
+      expect(of("<b>one\ntwo</b>\nthree").body).toBe("one\ntwo\nthree"); // as the reader's own toolbar stores two bold lines
+      expect(of("<b></b>")).not.toHaveProperty("body");
+    });
+
+    it("keeps what somebody typed as it was typed: Zotero stores it so, and undoes nothing but its marks", () => {
+      for (const typed of ["a < b && b > c", "&lt;b&gt; &amp; &nbsp;", "<em>one</em> <br> <b >two</b >", "a <b> alone", "alone </i> too", "</b>one<b>"]) expect(of(typed).body, typed).toBe(typed);
+      // As the reader pairs them: a mark with the first end of its name after it, inside the run it stands in.
+      expect(of("<b>one <b>two</b> three</b>").body).toBe("one <b>two three</b>");
+      expect(of("<b>one <i>two</b> three</i>").body).toBe("one <i>two three</i>");
+      expect(of("the tag <b> starts\nand <b>this</b> is bold").body).toBe("the tag <b> starts\nand this is bold"); // line by line, as it is shown
+      // Words typed on the page itself (type 6) have no marks in Zotero, but they have lines.
+      expect(of("<b>one</b>\ntwo", 6).body).toBe("<b>one</b>\ntwo");
+    });
+
+    it("reads 64 KB of marks in one pass", () => {
+      for (const unit of ["<b>", "</b>", "<b>x</b>", "<b><i><sub><sup>", "<b><i>x</b>", "<b>\n"]) {
+        const comment = unit.repeat(Math.floor(65_536 / unit.length));
+        const t = performance.now();
+        of(comment);
+        expect(performance.now() - t, unit).toBeLessThan(1_000);
+      }
+    });
+
+    it("says what an earlier import made of it, where that was something else", () => {
+      expect(of("one\n<b>two</b>").formerBody).toBe("one <b>two</b>");
+      expect(of("one two")).not.toHaveProperty("formerBody");
+      expect(of("one\ntwo", 6).formerBody).toBe("one two");
+    });
   });
 
   it("reads the position defensively: bad JSON, huge or odd values give an annotation without an anchor", () => {
@@ -1145,6 +1190,28 @@ processing:
       fn(db);
       db.prepare("UPDATE items SET version = ?, clientDateModified = ? WHERE itemID = ?").run(version, `2024-06-0${version} 08:00:00`, itemId);
     });
+
+  it("FR-1022: a comment is stored with its lines and without Zotero's marks; one an earlier import stored stays until it changes in Zotero", async () => {
+    await withMore();
+    const p = await project();
+    const bulk = bulkImport();
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    const first = byZoteroKey(await sources(p), "ARTICLE2");
+    expect(first.annotations.map((a) => a.body)).toEqual(["Compare Chapter 2:\n\nprices < 500 naira & rising\nAsk\nTunde about the H2O seller, 10th stall"]);
+    // As an import before FR-1022 stored it: in one line, marks and all.
+    const former = "Compare <i>Chapter 2</i>: prices < 500 naira & rising <b>Ask Tunde</b> about the H<sub>2</sub>O seller, 10<sup>th</sup> stall";
+    await changeAnnotations(p, first.source.id, (sf) => ({ ...sf, annotations: sf.annotations.map((a) => ({ ...a, body: former, externalHash: annotationHash({ ...a, body: former }) })) }));
+    zoteroChange(111, 2, (db) => setTitle(db, 111, "Notes on a Crowded Street, revised"));
+    const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+    expect((await h.done).counts).toMatchObject({ created: 0, updated: 1 });
+    const second = byZoteroKey(await sources(p), "ARTICLE2");
+    expect(titleOf(second)).toBe("Notes on a Crowded Street, revised");
+    expect(second.annotations.map((a) => a.body)).toEqual([former]);
+    // The comment itself changed in Zotero: it comes in as it reads there.
+    zoteroChange(113, 3, (db) => db.prepare("UPDATE itemAnnotations SET comment = ? WHERE itemID = 113").run("Compare <i>Chapter 3</i>:\nprices"));
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    expect(byZoteroKey(await sources(p), "ARTICLE2").annotations.map((a) => a.body)).toEqual(["Compare Chapter 3:\nprices"]);
+  });
 
   it("FR-1022: people an earlier import read as contributors stay as they are until they change in Zotero", async () => {
     await withMore();

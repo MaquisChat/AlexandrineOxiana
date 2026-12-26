@@ -6,7 +6,8 @@
  */
 import { SORT_INDEX_PATTERN, biblioOf, type Creator, type SourceType } from "@ao/core";
 import type { ScanAnnotation, ScanRect } from "./bulk/scan.js";
-import { arxivOf, doiOf, isbnsOf, issnOf, tagList, text, type RecordFields } from "./refman.js";
+import { clean } from "../extract/names.js";
+import { arxivOf, cap, doiOf, isbnsOf, issnOf, tagList, text, type RecordFields } from "./refman.js";
 
 /** A table lookup that never reaches Object.prototype ("constructor", "__proto__" … are unknown keys). */
 export const ownValue = <T>(table: Readonly<Record<string | number, T>>, key: string | number): T | undefined =>
@@ -175,14 +176,58 @@ export interface ZoteroAnnotationRow {
   dateAdded?: string | null;
 }
 
+const MARK = /<(\/?)(b|i|sub|sup)>/giu;
+
+/**
+ * Text without the four marks of Zotero's reader (bold, italic, subscript, superscript), paired as the reader pairs them:
+ * an opening mark with the first closing one of its name after it, inside the run it stands in. Any other mark is text
+ * that somebody typed. `acrossLines`: only pairs whose two marks stand on different lines. One pass, whatever the text.
+ */
+function withoutMarks(s: string, acrossLines: boolean): string {
+  const marks = s.split("\n").flatMap((l, line) => [...l.matchAll(MARK)].map((m) => ({ line, closing: m[1] === "/", name: m[2]!.toLowerCase() })));
+  // From the last mark to the first: the next closing mark of the same name after each opening one.
+  const next = new Map<string, number>();
+  const closingOf = new Array<number | undefined>(marks.length);
+  for (let i = marks.length - 1; i >= 0; i--) {
+    const m = marks[i]!;
+    if (m.closing) next.set(m.name, i);
+    else closingOf[i] = next.get(m.name);
+  }
+  const pairs = new Set<number>();
+  const runs: number[] = []; // where the runs around the present mark end, the innermost last
+  for (let i = 0; i < marks.length; i++) {
+    if (runs.at(-1) === i) runs.pop();
+    const end = closingOf[i];
+    if (end === undefined || end >= (runs.at(-1) ?? marks.length)) continue;
+    if (acrossLines && marks[end]!.line === marks[i]!.line) continue;
+    pairs.add(i).add(end);
+    runs.push(end);
+  }
+  let n = 0;
+  return s.replace(MARK, (mark) => (pairs.has(n++) ? "" : mark));
+}
+
+/**
+ * A comment as it reads in Zotero, without the formatting (FR-1022): its lines are kept, each cleaned as `text` cleans a
+ * whole value. `marks`: the reader's marks go, first those of one line, as the reader shows them, then those that go over
+ * several lines, as its own toolbar stores them. "<" and "&" that somebody typed are stored as typed: nothing to undo.
+ */
+function commentText(s: string, marks: boolean): string {
+  let lines = s.replace(/\r\n?/gu, "\n").split("\n");
+  if (marks) lines = withoutMarks(lines.map((l) => withoutMarks(l, false)).join("\n"), true).split("\n");
+  return lines.map(clean).join("\n").trim();
+}
+
 /** One `itemAnnotations` row → ScanAnnotation anchored in `file` (undefined for an unknown type). */
 export function zoteroAnnotation(row: ZoteroAnnotationRow, file: string | undefined): ScanAnnotation | undefined {
   const kind = ownValue(ANNOTATION_KINDS, row.type);
   if (!kind) return undefined;
   const quote = text(row.text);
-  const comment = text(row.comment);
-  // A "text" annotation (type 6) is text the reader typed on the page: its body.
-  const body = row.type === 6 ? quote || comment : comment;
+  const comment = cap(row.comment ?? "");
+  // A "text" annotation (type 6) is text the reader typed on the page: its body, which has no marks in Zotero.
+  const body = row.type === 6 ? quote || commentText(comment, false) : commentText(comment, true);
+  // The same comment as imports before FR-1022 read it: in one line, marks and all.
+  const formerBody = row.type === 6 ? quote || text(comment) : text(comment);
   const color = text(row.color);
   const pageLabel = text(row.pageLabel).slice(0, 64);
   const author = (text(row.authorName) || text(row.madeBy)).slice(0, 200);
@@ -194,6 +239,7 @@ export function zoteroAnnotation(row: ZoteroAnnotationRow, file: string | undefi
     key: `zotero:${row.key}`,
     kind,
     ...(body ? { body } : {}),
+    ...(formerBody !== body ? { formerBody } : {}),
     ...(quote && row.type !== 6 ? { quote } : {}),
     ...(/^#[0-9a-f]{3,8}$/iu.test(color) ? { color } : {}),
     ...(pageLabel ? { pageLabel } : {}),
