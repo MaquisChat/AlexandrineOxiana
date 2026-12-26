@@ -3,7 +3,7 @@
  * the media worker's HTTP API that runs `capture.download` with whatever `yt-dlp` / `gallery-dl` is
  * first on PATH (the fake tools in tests/fixtures/fake-tools), mirroring the Python worker's
  * arguments, refusals, output listing (comments split out, partial results) and error mapping (as of
- * FR-1029; see "The worker's own rules" below and testing.test.ts), and answers `audio.transcribe` with a canned
+ * FR-1029 and FR-840; see "The worker's own rules" below and testing.test.ts), and answers `audio.transcribe` with a canned
  * transcript (one of two segments flagged).
  */
 import { spawn } from "node:child_process";
@@ -32,7 +32,7 @@ export interface ToolWorker {
   close(): Promise<void>;
 }
 
-// ---- The worker's own rules (services/media-worker/ao_worker/download.py as of FR-1029, R674 B and R678):
+// ---- The worker's own rules (services/media-worker/ao_worker/download.py as of FR-1029 and FR-840, R674 B and R678):
 // how the downloaders' lines are read (the error patterns in the same order with the same guards),
 // the arguments per quality, the ffmpeg refusal, when a failed download is kept as partial, and the
 // platform's reason. Not copied: the worker's redaction of the reason, all of the redaction of the error detail but the

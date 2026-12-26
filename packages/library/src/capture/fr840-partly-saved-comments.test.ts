@@ -177,6 +177,7 @@ describe("FR-840: an Instagram video whose comments were saved in part", { timeo
     expect(await said({ reportedComments: 500, comments: [] })).toBeUndefined(); // none came: no "first part"
     expect(await said({ reportedComments: 0, comments: [] })).toBeUndefined();
     expect(await said({ reportedComments: 500, comments: rows(15), parts: 2 })).toBeUndefined(); // not one answer's numbers
+    expect(await said({ reportedComments: 500, comments: rows(15), parts: 1 })).toBeUndefined(); // two info files, one list
   });
 
   it("counts the comments the app can read; when Instagram sent them all, nothing is said although one cannot be read", async () => {
