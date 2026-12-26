@@ -201,6 +201,48 @@ describe("FR-1137: the removal of a cut-off line is recorded directly after it",
     await expect(again.createCollection(a.id, "x")).resolves.toBeDefined();
   });
 
+  const forgetOwn = async () => {
+    const anchors = join(kit.tmp, "config", "audit-anchors.json");
+    const j = JSON.parse(await readFile(anchors, "utf8")) as { anchors: Record<string, unknown> };
+    delete j.anchors[`${kit.lib.id}/*`];
+    await writeFile(anchors, JSON.stringify(j));
+  };
+
+  it("the library's own log, this computer's record of it gone: that is recorded before the removal", async () => {
+    await library();
+    const own = await cutAll("");
+    await forgetOwn();
+    const r = await reopen();
+    expect((await logOf("")).slice(-2).map((e) => e.action)).toEqual(["audit.anchor-missing", TRIMMED]);
+    expect(await removals("")).toEqual(own);
+    expect(r.integrityWarnings.map((w) => [w.projectId, w.kind])).toEqual([["*", "trimmed-incomplete-audit-line"], ["*", "anchor-missing"]]);
+    expect((await reopen()).integrityWarnings).toEqual([]);
+  });
+
+  it("the library's own log does not verify: its line is cut and said, and no entry says so", async () => {
+    await library();
+    const log = join(kit.lib.root, "audit", "0001.jsonl");
+    await writeFile(log, (await readFile(log, "utf8")).replace('"actor":"tester"', '"actor":"changed"'));
+    await cutAll("");
+    const r = await reopen();
+    expect(r.integrityWarnings.map((w) => [w.projectId, w.kind])).toEqual([["*", "trimmed-incomplete-audit-line"], ["*", "chain-broken"]]);
+    expect(await removals("")).toEqual([]);
+    expect((await logOf("")).at(-1)).toMatchObject({ action: "audit.anchor-mismatch", details: { kind: "chain-broken" } });
+  });
+
+  it("an entry of the library's own log cannot be written: that is said", async () => {
+    await library();
+    await cutAll("");
+    const log = join(kit.lib.root, "audit", "0001.jsonl");
+    io.before = (what, path) => {
+      if (what === "append" && path === log) throw new Error("simulated full disk");
+    };
+    const r = await reopen();
+    io.before = undefined;
+    expect(r.integrityWarnings.map((w) => [w.projectId, w.kind])).toEqual([["*", "trimmed-incomplete-audit-line"], ["*", "audit-append-failed-at-open"]]);
+    expect(await removals("")).toEqual([]);
+  });
+
   it("a log whose chain does not verify: its lines are cut and said, and no entry says so, as ever", async () => {
     const { a, b } = await library();
     const log = join(kit.lib.root, a.folder, "audit", "0001.jsonl");

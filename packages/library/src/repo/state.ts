@@ -605,10 +605,15 @@ export class RepoCore {
   /** Opened for checking only (RepoOptions.noHeal): nothing is written. */
   readonly noHeal: boolean;
 
+  /** The handle is read-write, and this repository was not opened in part (FR-1131). */
+  get writable(): boolean {
+    return this.library.mode === "read-write" && !this.openedInPart;
+  }
+
   assertWritable(): void {
     // A closed library refuses every write (R546 1); the change in its store turn when it was closed finishes (R247 d).
     if (this.refusesNewChanges() && !this.holdsTurn()) throw new LibraryClosedError();
-    if (this.library.mode !== "read-write" || this.noHeal || this.openedInPart) throw new ReadOnlyLibraryError(this.noHeal ? "not-writable" : this.library.readOnlyReason);
+    if (!this.writable || this.noHeal) throw new ReadOnlyLibraryError(this.noHeal ? "not-writable" : this.library.readOnlyReason);
   }
 
   /** Runs write operations one at a time, so audit sequence numbers and files never interleave. */

@@ -10,13 +10,13 @@ import { join } from "node:path";
 import { verifyChain, type Project } from "@ao/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Deps } from "../deps.js";
-import { FAST, auditEvents, makeKit, makeProject, walk, type Kit } from "../export/test-kit.js";
+import { FAST, PASS, PSEUDO_GOV, auditEvents, makeKit, makeProject, walk, type Kit } from "../export/test-kit.js";
 import { markOffline, markOnline, openLibrary, type Library } from "../library.js";
-import { newAttentionId, readOutbox, writeOutbox } from "./attention.js";
+import { newAttentionId, readOutbox, writeAttention, writeOutbox } from "./attention.js";
 import { CloseInsideChangeError, LibraryClosedError, ReadOnlyLibraryError } from "./errors.js";
-import { importChange, onLibraryOpened, type Repo } from "./repo.js";
+import { importChange, onLibraryOpened, onProjectOpened, type Repo } from "./repo.js";
 import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
-import { pendingMarkers } from "./txn.js";
+import { inspectMarkers, pendingMarkers, recordResolve } from "./txn.js";
 
 /** Called before each durable cut and append of the library (this file only): a test can hold it, or act at it. */
 const io = vi.hoisted(() => ({ before: undefined as undefined | ((what: "cut" | "append", path: string) => unknown) }));
@@ -37,12 +37,34 @@ vi.mock("./io.js", async (orig) => {
 
 /** Called when the recovery of an opening comes to each interrupted change, before it acts on it (this file only). */
 const recovery = vi.hoisted(() => ({ at: undefined as undefined | (() => void) }));
+/** Called before the markers are inspected, and before an entry of the work folder is looked at (this file only). */
+const look = vi.hoisted(() => ({ markers: undefined as undefined | (() => unknown), leftover: undefined as undefined | ((name: string) => unknown) }));
+/** Called when the kept warnings have been read and written (this file only). */
+const kept = vi.hoisted(() => ({ after: undefined as undefined | (() => unknown) }));
+vi.mock("./kept-warnings.js", async (orig) => {
+  const m = await orig<typeof import("./kept-warnings.js")>();
+  return {
+    ...m,
+    keepRecoveryWarnings: async (...a: Parameters<typeof m.keepRecoveryWarnings>) => {
+      await m.keepRecoveryWarnings(...a);
+      await kept.after?.();
+    },
+  };
+});
 vi.mock("./txn.js", async (orig) => {
   const m = await orig<typeof import("./txn.js")>();
   return {
     ...m,
     recoverTransactions: (...[root, anchorOf, leave, ...rest]: Parameters<typeof m.recoverTransactions>) =>
       m.recoverTransactions(root, anchorOf, (i) => { recovery.at?.(); return leave?.(i) ?? false; }, ...rest),
+    inspectMarkers: async (...a: Parameters<typeof m.inspectMarkers>) => {
+      await look.markers?.();
+      return m.inspectMarkers(...a);
+    },
+    isOrphanBackup: async (...a: Parameters<typeof m.isOrphanBackup>) => {
+      await look.leftover?.(a[1]);
+      return m.isOrphanBackup(...a);
+    },
   };
 });
 
@@ -52,12 +74,14 @@ let hook: ((repo: Repo) => Promise<void>) | undefined;
 onLibraryOpened(async (r) => hook?.(r));
 let after: ((repo: Repo) => Promise<void>) | undefined;
 onLibraryOpened(async (r) => after?.(r));
+let projectHook: ((repo: Repo, projectId: string) => Promise<void>) | undefined;
+onProjectOpened(async (r, id) => projectHook?.(r, id));
 
 let kit: Kit;
 const libs: Library[] = [];
 afterEach(async () => {
-  hook = after = undefined;
-  io.before = recovery.at = undefined;
+  hook = after = projectHook = undefined;
+  io.before = recovery.at = look.markers = look.leftover = kept.after = undefined;
   seams.crashAt = undefined;
   for (const l of libs.splice(0)) await l.close().catch(() => {});
   await kit.close().catch(() => {});
@@ -239,6 +263,19 @@ describe("FR-1131: close", () => {
     await l.close();
   });
 
+  it("work a hook of the opening began and did not wait for may close the library once the opening has ended", async () => {
+    await broken();
+    const l = await handle();
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    let later: Promise<unknown> | undefined;
+    hook = async () => { later = outcomeOf(gate.then(() => l.close())); };
+    await open(l);
+    go();
+    expect(await later).toBe("opened"); // the close was accepted
+    expect(existsSync(join(l.root, ".lock"))).toBe(false);
+  });
+
   it("the first opening on a closed handle is refused and does nothing; one for checking only opens and does nothing", async () => {
     await broken();
     const l = await handle();
@@ -314,7 +351,7 @@ describe("FR-1131: the lock lost while the library opens", () => {
   });
 
   /** The record this computer keeps of these projects' logs is gone: the opening records that in each of them. */
-  const forget = async (...ps: Project[]) => {
+  const forget = async (...ps: Array<{ id: string }>) => {
     const path = join(kit.tmp, "config", "audit-anchors.json");
     const j = JSON.parse(await readFile(path, "utf8")) as { anchors: Record<string, unknown> };
     for (const p of ps) delete j.anchors[`${kit.lib.id}/${p.id}`];
@@ -414,6 +451,223 @@ describe("FR-1131: the lock lost while the library opens", () => {
     expect(entries).toBe(2);
     expect((await readOutbox(join(kit.tmp, "config"), l.id)).map((e) => e.record.id)).toEqual([note.id]);
     expect(existsSync(join(l.root, "audit"))).toBe(false);
+  });
+
+  const note = () => ({ formatVersion: 1 as const, id: newAttentionId(), kind: "audit-unrecorded" as const, occurredAt: "2026-11-08T10:00:00.000Z", actor: "someone", device: "dev-A", action: "library.reconnect", details: { hint: "host-A:Lib" }, state: "ready" as const, reason: "EIO" });
+  const cutLine = async (rel: string) => {
+    await mkdir(join(kit.lib.root, rel, ".."), { recursive: true });
+    await appendFile(join(kit.lib.root, rel), '{"cut');
+  };
+  const isCut = async (rel: string) => !(await readFile(join(kit.lib.root, rel), "utf8")).endsWith('{"cut');
+  const isLogOf = (p: Project, path: string) => path.startsWith(join(kit.lib.root, p.folder, "audit"));
+
+  for (const at of ["cut", "append"] as const) {
+    it(`lost at the first ${at === "cut" ? "cut" : "entry"} of a project with three cut lines: that line has its entry, the other two stay and are said`, async () => {
+      const { a, b, c } = await broken();
+      const months = (await readdir(join(kit.lib.root, a.folder, "changes"))).sort();
+      const files = [`${a.folder}/audit/0001.jsonl`, `${a.folder}/changes/${months.at(-1)!}`, `${a.folder}/jobs/journal.jsonl`];
+      for (const f of files) await cutLine(f);
+      const l = await handle();
+      io.before = (what, path) => {
+        if (what === at && isLogOf(a, path)) void markOffline(l);
+      };
+      const r = await open(l);
+      io.before = undefined;
+      expect(await Promise.all(files.map(isCut))).toEqual([true, false, false]);
+      expect((await chainOf(a)).filter((e) => e.action === TRIMMED).map((e) => e.details?.file)).toEqual([files[0]]);
+      const said = r.integrityWarnings.filter((w) => w.projectId === a.id && w.kind.includes("incomplete-audit-line"));
+      expect(said.map((w) => [w.kind, w.file])).toEqual([["trimmed-incomplete-audit-line", files[0]], ["incomplete-audit-line-pending", files[1]], ["incomplete-audit-line-pending", files[2]]]);
+      for (const w of said.slice(1)) expect(w.detail).toMatch(/; it will be removed when the library is opened read-write$/u);
+      await l.close();
+      await whole([a, b, c]);
+      expect((await chainOf(a)).filter((e) => e.action === TRIMMED).map((e) => e.details?.file)).toEqual(files);
+    });
+  }
+
+  for (const by of ["the entry of a cut line", "the entry about the missing record of the log"] as const) {
+    it(`lost at ${by}: the later steps of that project are left to the next opening`, async () => {
+      kit = await makeKit("ao-fr1131-");
+      const p = await makeProject(kit, PSEUDO_GOV, true, "A1");
+      await kit.lib.close();
+      if (by === "the entry of a cut line") await cutLine(`${p.folder}/audit/0001.jsonl`);
+      else await forget(p);
+      // A staged key file that no issue recorded (an opening removes it), and an action whose audit entry waits.
+      const staged = join(kit.lib.root, p.folder, "keys", "project-key.next.json");
+      await writeFile(staged, "synthetic");
+      const waiting = note();
+      await writeAttention(kit.lib.root, p.folder, waiting);
+      const mark = join(kit.lib.root, p.folder, "attention", `${waiting.id}.json`);
+      const l = await handle();
+      let entries = 0;
+      io.before = (what, path) => {
+        if (what === "append" && isLogOf(p, path) && ++entries === 1) void markOffline(l);
+      };
+      await open(l);
+      io.before = undefined;
+      expect(entries).toBe(1);
+      expect([existsSync(staged), existsSync(mark)]).toEqual([true, true]);
+      await l.close();
+      await open(await handle());
+      expect([existsSync(staged), existsSync(mark)]).toEqual([false, false]);
+    });
+  }
+
+  it("lost at a cut in a project whose log does not verify: nothing is recorded there, and this computer's note for it stays with this computer", async () => {
+    const { b } = await broken();
+    const log = join(kit.lib.root, b.folder, "audit", "0001.jsonl");
+    await writeFile(log, (await readFile(log, "utf8")).replace('"actor":"tester"', '"actor":"changed"'));
+    const waiting = note();
+    await writeOutbox(join(kit.tmp, "config"), kit.lib.id, b.id, waiting);
+    const l = await handle();
+    let then = "";
+    io.before = async (what, path) => {
+      if (what !== "cut" || !isLogOf(b, path)) return;
+      then = await readFile(path, "utf8");
+      void markOffline(l);
+    };
+    const r = await open(l);
+    io.before = undefined;
+    expect(await readFile(log, "utf8")).toBe(then.slice(0, -'{"cut'.length));
+    expect((await readOutbox(join(kit.tmp, "config"), l.id)).map((e) => e.record.id)).toEqual([waiting.id]);
+    expect(r.integrityWarnings.filter((w) => w.projectId === b.id).map((w) => w.kind)).toEqual(["trimmed-incomplete-audit-line", "chain-broken"]);
+  });
+
+  it("an entry that fails as the library is lost is still said", async () => {
+    const { b } = await broken();
+    const l = await handle();
+    io.before = (what, path) => {
+      if (what !== "append" || !isLogOf(b, path)) return;
+      void markOffline(l);
+      throw new Error("the drive is gone");
+    };
+    const r = await open(l);
+    io.before = undefined;
+    expect(r.integrityWarnings.filter((w) => w.projectId === b.id).map((w) => w.kind)).toEqual(["trimmed-incomplete-audit-line", "audit-append-failed-at-open"]);
+  });
+
+  it("lost while interrupted changes are rolled back: the library's own log and this computer's record of it stay as they are", async () => {
+    kit = await makeKit("ao-fr1131-");
+    const a = await makeProject(kit, undefined, false, "A1");
+    // A refused project: the library's own log has an entry.
+    await expect(kit.repo.createProject({ name: "No", governanceYaml: "identifiability:\n  containsIdentifiable: true\nencryption:\n  atRest: required\n", encryption: { enabled: false } })).rejects.toThrow();
+    seams.crashAt = "before-audit";
+    await expect(kit.repo.mutate(a.id, STORE, async (tx) => tx.writeFile(`${a.folder}/half.txt`, "half\n"))).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.crashAt = undefined;
+    await kit.lib.close();
+    await cutLine("audit/0001.jsonl");
+    await forget({ id: "*" });
+    const files = [join(kit.lib.root, "audit", "0001.jsonl"), join(kit.tmp, "config", "audit-anchors.json")];
+    const read = () => Promise.all(files.map((f) => readFile(f, "utf8")));
+    const then = await read();
+    const l = await handle();
+    recovery.at = () => void markOffline(l);
+    const r = await open(l);
+    expect(await read()).toEqual(then);
+    expect(r.integrityWarnings.filter((w) => w.projectId === "*").map((w) => w.kind)).toEqual(["incomplete-audit-line-pending", "anchor-missing"]);
+  });
+
+  it("lost, and the handle read-write again before the opening has ended: it still writes nothing, and takes no change", async () => {
+    const { b, c } = await broken(2);
+    const l = await handle();
+    let away: Promise<void> | undefined;
+    recovery.at = () => { away ??= markOffline(l); };
+    look.markers = async () => {
+      if (!away) return;
+      await away;
+      await markOnline(l);
+    };
+    const r = await open(l);
+    look.markers = undefined;
+    expect(l.mode).toBe("read-write");
+    expect(await pendingMarkers(l.root)).toBe(1);
+    for (const p of [b, c]) expect(await isCut(`${p.folder}/audit/0001.jsonl`)).toBe(false);
+    expect(existsSync(join(l.root, ".tmp", "capture-other"))).toBe(true);
+    await expect(r.createCollection(b.id, "x")).rejects.toBeInstanceOf(ReadOnlyLibraryError);
+  });
+
+  it("lost at the first of two recorded choices: the second stays recorded, and the next opening carries it out", async () => {
+    const { a, b, c } = await broken(2);
+    for (const i of await inspectMarkers(kit.lib.root, () => undefined)) {
+      await recordResolve(kit.lib.root, i.marker!, { choice: "roll-back", status: "uncommitted", at: kit.clock.now.toISOString() });
+    }
+    const resolved = async () => {
+      const of = await Promise.all((await readdir(join(kit.lib.root, "Projects"))).map((n) => readFile(join(kit.lib.root, "Projects", n, "audit", "0001.jsonl"), "utf8")));
+      return of.join("").split('"action":"txn.resolve"').length - 1;
+    };
+    const l = await handle();
+    io.before = (what) => {
+      if (what === "append") void markOffline(l);
+    };
+    await open(l);
+    io.before = undefined;
+    expect(await resolved()).toBe(1);
+    const left = await inspectMarkers(l.root, () => undefined);
+    expect(left.map((i) => i.marker?.resolve?.choice)).toEqual(["roll-back"]);
+    await l.close();
+    await whole([a, b, c]);
+    expect(await resolved()).toBe(2);
+  });
+
+  it("lost while leftovers are cleared: the temporary files beside the library's own files stay", async () => {
+    await broken();
+    const temp = join(kit.lib.root, `tags.json.tmp-${"0".repeat(16)}`);
+    await writeFile(temp, "synthetic");
+    await writeFile(join(kit.lib.root, ".tmp", "unknown.txt"), "synthetic");
+    const l = await handle();
+    look.leftover = () => void markOffline(l);
+    await open(l);
+    look.leftover = undefined;
+    expect(l.mode).toBe("read-only");
+    expect(existsSync(temp)).toBe(true);
+    await l.close();
+    await open(await handle());
+    expect(existsSync(temp)).toBe(false);
+  });
+
+  it("lost just after the kept warnings were written: each is said once", async () => {
+    await broken();
+    const l = await handle();
+    kept.after = () => markOffline(l);
+    const r = await open(l);
+    expect(existsSync(join(l.root, "recovery-warnings.json"))).toBe(true);
+    expect(r.integrityWarnings.filter((w) => w.kind === "rolled-back-incomplete-write")).toHaveLength(1);
+  });
+
+  it("lost in the hook of one project: the hook does not run for the next", async () => {
+    await broken();
+    const l = await handle();
+    let ran = 0;
+    projectHook = async () => { ran++; void markOffline(l); };
+    await open(l);
+    expect(ran).toBe(1);
+  });
+
+  it("lost before the interrupted change of an encrypted project is undone, and the handle read-write again later: unlocking adds nothing to its log, and the next opening undoes the change", async () => {
+    kit = await makeKit("ao-fr1131-");
+    const p = await makeProject(kit, PSEUDO_GOV, true, "A1");
+    seams.crashAt = "before-audit";
+    await expect(kit.repo.mutate(p.id, { action: "store", store: { identifiable: true, hasLocation: false } }, async (tx) => tx.writeFile(`${p.folder}/half.txt`, "half\n"))).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.crashAt = undefined;
+    await kit.lib.close();
+    kit.ring.clear();
+    const l = await handle();
+    const o = open(l);
+    await markOffline(l);
+    const r = await o;
+    await markOnline(l);
+    expect(l.mode).toBe("read-write");
+    const then = await chainOf(p);
+    await r.unlockProject(p.id, PASS); // as in a library that is open read-only: unlocked, and not recorded
+    expect(r.isUnlocked(p.id)).toBe(true);
+    expect(await chainOf(p)).toEqual(then);
+    await l.close();
+    kit.ring.clear();
+    const again = await open(await handle());
+    expect(await pendingMarkers(kit.lib.root)).toBe(0);
+    expect(again.integrityWarnings.map((w) => w.kind)).toEqual(["rolled-back-incomplete-write"]);
+    // An ordinary opening records the unlock as ever.
+    await again.unlockProject(p.id, PASS);
+    expect((await chainOf(p)).slice(then.length).map((e) => e.action)).toEqual(["key.unlock"]);
   });
 
   it("a move's own opening follows the handle too, and still tidies nothing (FR-1113)", async () => {

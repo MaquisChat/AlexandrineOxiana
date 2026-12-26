@@ -763,11 +763,12 @@ export async function openRepoInternal(
 /** The opening itself, on a repository just made: recovery, the checks of the logs, the projects, the hooks. */
 async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & MoveOpening): Promise<Repo> {
   const library = core.library;
-  // FR-1131: false once the handle was seen read-only (its lock is lost, and another computer may have the library): from
-  // then on this opening only reads, as a read-only one does. Asked before each step that writes, never kept for a later
-  // one. One step is one interrupted change, one leftover, the library's own log, or one whole project: stopping inside a
-  // project would leave a cut line without its entry (FR-1137). It sees the handle, not the lock file: a loss that no
-  // heartbeat has seen yet does not stop it. A close needs no asking: it waits for this opening (`RepoCore.opening`).
+  // FR-1131: false once one of its questions found the handle read-only (its lock is lost, and another computer may have
+  // the library): from then on this opening only reads, as a read-only one does. Asked before each step that writes, never
+  // kept for a later one. One step is one interrupted change, one leftover, the library's own log, or in a project: one
+  // cut line with its entry (never between the two, FR-1137), what the comparison found, the new recovery code, the
+  // waiting notes. It sees the handle, not the lock file: a loss that no heartbeat has seen yet does not stop it. A close
+  // needs no asking: it waits for this opening (`RepoCore.opening`).
   const began = library.mode === "read-write" && !opts.noHeal;
   let still = began;
   const mayWrite = () => (still &&= library.mode === "read-write");
@@ -870,9 +871,6 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   const loaded = await loadProjects(core);
 
   for (const { st, events, verify } of loaded) {
-    // Asked once for each project (see `mayWrite`).
-    const writable = mayWrite();
-    const tidyHere = tidy();
     core.projects.set(st.project.id, st);
     // An unresolved marker blocks writes. Its integrity findings are kept in memory only: appending
     // an event or moving the anchor could change what recovery decides on a later open. A line that
@@ -900,7 +898,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     // records it; only a cut whose entry was not yet written is lost. What the comparison found goes into the log before
     // the first of these entries: after them, the record of the head would hide it.
     let failed: { err: unknown } | undefined;
-    const lines = await scanIncompleteLines(core.root, st.rel, tidyHere && !unattributed && !pending, async (l) => {
+    const lines = await scanIncompleteLines(core.root, st.rel, () => tidy() && !unattributed && !pending, async (l) => {
       // Only a chain that verifies gets the trim recorded in it; otherwise the warning stands alone.
       if (!verify.ok) return undefined;
       // No entry can be written: the lines after this one stay, and the next opening tries again.
@@ -921,6 +919,8 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
         return err instanceof Error ? err.message : String(err);
       }
     });
+    // Lost meanwhile (see `mayWrite`): the lines not reached are said as a read-only opening says them.
+    const tidyHere = tidy();
     reportIncompleteLines(core, st.project.id, lines, tidyHere);
     // An opening for a move leaves cut-off lines alone (FR-1113): one in the audit log refuses the move's own entry by itself
     // (TornFileError, before anything is written), in words that are true then; the entry waits as a note.
@@ -938,7 +938,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
         if (err instanceof SimulatedCrash) throw err;
       });
     }
-    if (!writable || (blocked && !failed)) continue;
+    if ((!mayWrite() || blocked) && !failed) continue;
     // Such a log takes no entry about its head either: that too is recorded at the first ordinary opening (FR-1113).
     const auditCutOff = lines.some((l) => !l.trimmed && l.file.startsWith(`${st.rel}/audit/`));
     // A failed append here must never keep the whole library from opening: it blocks this project only.
@@ -946,13 +946,13 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
       if (failed) throw (failed as { err: unknown }).err;
       if (!auditCutOff) await recordProblem();
       // A new recovery code committed but not yet put in place when the app stopped (R141 b).
-      if (tidyHere && core.encrypted(st)) {
+      if (tidy() && core.encrypted(st)) {
         const headBefore = st.audit.head?.seq;
         await completeRecoveryActivation(core, st, events, verify.ok, at);
         if (st.audit.head?.seq !== headBefore) appended = true;
       }
       // Audit events an action could not write, and permissions a restore could not set (Task 50).
-      if (tidyHere && verify.ok) {
+      if (tidy() && verify.ok) {
         const settled = await settleAttention(core, st, events, at);
         if (settled > 0) {
           appended = true;

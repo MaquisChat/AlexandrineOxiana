@@ -253,7 +253,7 @@ async function unlockNow(core: RepoCore, projectId: string, secret: string, lock
   const asked = lockAsksAtRequest ?? core.lockAsks.get(projectId) ?? 0;
   const overtaken = () => (core.lockAsks.get(projectId) ?? 0) !== asked;
   // Unlocking is audited; that append must wait until the interrupted write is resolved.
-  if (st.recoveryPending && core.library.mode === "read-write") throw new RecoveryPendingError(projectId, pendingReason(st));
+  if (st.recoveryPending && core.writable) throw new RecoveryPendingError(projectId, pendingReason(st));
   const file = await readKeyFile(core, st);
   let key: Uint8Array;
   try {
@@ -309,7 +309,7 @@ async function finishUnlock(
 ): Promise<void> {
   if (addedAt === undefined) throw new ProjectLockedError(projectId);
   // The unlock took effect (the key was in the ring), so it is audited even when a lock overtakes it now.
-  if (core.library.mode === "read-write") {
+  if (core.writable) {
     await core.serial(async () => {
       // Timed when written, as every entry (R445); one a lock overtook says so, and when its key entered the ring.
       const at = core.clock().toISOString();
@@ -355,7 +355,7 @@ async function unlockWithKeyNow(core: RepoCore, projectId: string, keyId: string
   if (!core.encrypted(st)) return;
   const asked = lockAsksAtRequest ?? core.lockAsks.get(projectId) ?? 0;
   const overtaken = () => (core.lockAsks.get(projectId) ?? 0) !== asked;
-  if (st.recoveryPending && core.library.mode === "read-write") throw new RecoveryPendingError(projectId, pendingReason(st));
+  if (st.recoveryPending && core.writable) throw new RecoveryPendingError(projectId, pendingReason(st));
   const file = await readKeyFile(core, st);
   if (file.keyId !== keyId || st.project.encryption.keyId !== keyId) throw new CarriedKeyDoesNotFitError();
   if (!(await keyOpensProject(core, st, keyId, key))) throw new CarriedKeyDoesNotFitError();

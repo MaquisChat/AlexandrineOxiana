@@ -40,6 +40,7 @@ const CHANGE_LOG = /^\d{4}-\d{2}\.jsonl$/;
  * for the library root (the workspace change log and the library's audit log). Files reached through a
  * symbolic link are never read or changed.
  *
+ * `trim` is asked again before each cut when it is a function (FR-1131): false leaves that line where it is.
  * With `trim`, `tried` is called after each attempt to cut a line, before the next file is looked at: the entry of a cut
  * is written there, so that a crash cannot leave several cuts without theirs (FR-1137). When it returns a reason, the
  * lines after this one stay where they are, for that reason (`error`). The audit log comes first.
@@ -47,7 +48,7 @@ const CHANGE_LOG = /^\d{4}-\d{2}\.jsonl$/;
 export async function scanIncompleteLines(
   root: string,
   folder: string,
-  trim: boolean,
+  trim: boolean | (() => boolean),
   tried?: (line: IncompleteLine) => Promise<string | undefined>,
 ): Promise<IncompleteLine[]> {
   const base = folder ? join(root, ...folder.split("/")) : root;
@@ -88,7 +89,7 @@ export async function scanIncompleteLines(
     };
     if (stay !== undefined) {
       line.error = stay;
-    } else if (trim) {
+    } else if (typeof trim === "function" ? trim() : trim) {
       try {
         await truncateDurable(abs, found.keep);
         line.trimmed = true;
