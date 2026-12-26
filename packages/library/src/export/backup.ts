@@ -705,48 +705,52 @@ async function asLockedNow(repo: Repo, dir: string, entries: BackupEntry[], unre
 
 /** A backup's manifest entry, read back from its own backup.json (undefined: unreadable now). */
 async function readEntry(repo: Repo, file: string): Promise<BackupEntry | undefined> {
-  const dir = backupsDir(repo);
-  {
-    const abs = join(dir, file);
-    let close: (() => Promise<void>) | undefined;
-    try {
-      let src: ZipSource = abs;
-      if (file.endsWith(".enc")) {
-        const keyId = await readKeyId(abs);
-        if (!keyFromRing(repo, keyId)) throw new Error("locked");
-        const z = await openSealedZip(abs, (id) => keyFromRing(repo, id));
-        src = { reader: z.reader, size: z.size };
-        close = z.close;
-      }
-      const raw = await readArchiveEntry(src, "backup.json");
-      if (!raw) throw new Error("no backup.json");
-      const h = JSON.parse(raw.toString("utf8")) as {
-        projectId?: unknown;
-        createdAt?: unknown;
-        encrypted?: unknown;
-        auditHead?: BackupEntry["auditHead"];
-        assets?: unknown;
-        files?: unknown;
-      };
-      if (typeof h.projectId !== "string" || typeof h.createdAt !== "string") throw new Error("bad backup.json");
-      const keyFile = file.endsWith(".enc") ? await projectKeyFile(repo, h.projectId) : undefined;
-      return {
-        file,
-        projectId: h.projectId,
-        createdAt: h.createdAt,
-        sha256: await sha256Of(abs),
-        bytes: (await fsp.stat(abs)).size,
-        encrypted: file.endsWith(".enc"),
-        files: typeof h.files === "number" ? h.files : 0,
-        auditHead: h.auditHead ?? null,
-        ...(Array.isArray(h.assets) ? { assets: h.assets.filter((x): x is string => typeof x === "string") } : {}),
-        ...(keyFile ? { keyFile } : {}),
-      };
-    } catch {
-      return undefined;
-    } finally {
-      await close?.().catch(() => {});
+  return archiveEntry(repo, join(backupsDir(repo), file), file).catch(() => undefined);
+}
+
+/** The archive is sealed and no key for it is here now, or it is not of a project that was asked for. */
+class NotNowError extends Error {}
+
+/** The entry, under the name `file`, of the archive at `abs`, by its own backup.json. Throws when it cannot be read; `of`: only of these projects. */
+async function archiveEntry(repo: Repo, abs: string, file: string, of: (projectId: string) => boolean = () => true): Promise<BackupEntry> {
+  const sealed = file.endsWith(".enc");
+  let close: (() => Promise<void>) | undefined;
+  try {
+    let src: ZipSource = abs;
+    if (sealed) {
+      const keyId = await readKeyId(abs);
+      if (!keyFromRing(repo, keyId)) throw new NotNowError("locked");
+      const z = await openSealedZip(abs, (id) => keyFromRing(repo, id));
+      src = { reader: z.reader, size: z.size };
+      close = z.close;
     }
+    const raw = await readArchiveEntry(src, "backup.json");
+    if (!raw) throw new Error("no backup.json");
+    const h = JSON.parse(raw.toString("utf8")) as {
+      projectId?: unknown;
+      createdAt?: unknown;
+      encrypted?: unknown;
+      auditHead?: BackupEntry["auditHead"];
+      assets?: unknown;
+      files?: unknown;
+    };
+    if (typeof h.projectId !== "string" || typeof h.createdAt !== "string") throw new Error("bad backup.json");
+    if (!of(h.projectId)) throw new NotNowError("of another project");
+    const keyFile = sealed ? await projectKeyFile(repo, h.projectId) : undefined;
+    return {
+      file,
+      projectId: h.projectId,
+      createdAt: h.createdAt,
+      sha256: await sha256Of(abs),
+      bytes: (await fsp.stat(abs)).size,
+      encrypted: sealed,
+      files: typeof h.files === "number" ? h.files : 0,
+      auditHead: h.auditHead ?? null,
+      ...(Array.isArray(h.assets) ? { assets: h.assets.filter((x): x is string => typeof x === "string") } : {}),
+      ...(keyFile ? { keyFile } : {}),
+    };
+  } finally {
+    await close?.().catch(() => {});
   }
 }
 
@@ -1008,67 +1012,72 @@ export function withProjectMaintenance<T>(repo: Repo, projectId: string, fn: (ho
   return run;
 }
 
+/** The temporary files of backups that no record names and that this process is not writing. */
+async function strayTemps(repo: Repo): Promise<string[]> {
+  const dir = backupsDir(repo);
+  const names = (await fsp.readdir(dir).catch(() => [] as string[])).filter((n) => BACKUP_TEMP.test(n));
+  if (!names.length) return [];
+  const recorded = new Set(Object.values((await readState(dir)).pending).flatMap((op) => (op.kind === "create" && op.tmp ? [op.tmp] : [])));
+  return names.filter((n) => !recorded.has(n) && !activeTemps.has(join(dir, n)));
+}
+
+/** The backup's name that a temporary file was made for. */
+const nameOfTemp = (n: string): string => n.replace(TEMP_FILE, "");
+
 /**
- * Overwrites and removes temp files left by interrupted backups (they may be plaintext zips), except those still pending.
- * FR-1142: one without a record may be a finished backup whose record was lost (the state file is gone, damaged or an
- * older copy), and may share its bytes with the file under the backup's name: where the log or the list knows the
- * archive by its checksum, its record is made again and settled; where that cannot be told, it stays.
+ * What a temporary file without a record is: a whole archive (its entry), "torn", or "cannot-tell" (its project is not here;
+ * sealed, and its project is locked; or the disk did not give it).
  */
+async function strayIs(repo: Repo, n: string): Promise<BackupEntry | "torn" | "cannot-tell"> {
+  try {
+    return await archiveEntry(repo, join(backupsDir(repo), n), nameOfTemp(n), (id) => projectExists(repo, id));
+  } catch (err) {
+    const { code, syscall } = err as NodeJS.ErrnoException;
+    return err instanceof NotNowError || err instanceof KeyNotAvailableError || syscall !== undefined || /^E[A-Z]+$/u.test(String(code)) ? "cannot-tell" : "torn";
+  }
+}
+
+/** Overwrites and removes the torn temp files left by interrupted backups (they may be plaintext zips). A whole archive is `adoptStrays`' to settle. */
 async function sweepTemps(repo: Repo): Promise<void> {
   const dir = backupsDir(repo);
-  let names: string[] = [];
-  try {
-    names = await fsp.readdir(dir);
-  } catch {
-    return;
+  for (const n of await strayTemps(repo)) {
+    if ((await strayIs(repo, n)) === "torn") await discardTemp(dir, n).catch(() => {});
   }
-  const pending = new Set(Object.values((await readState(dir)).pending).flatMap((op) => (op.kind === "create" && op.tmp ? [op.tmp] : [])));
-  let again = false;
-  for (const n of names) {
-    if (!BACKUP_TEMP.test(n) || activeTemps.has(join(dir, n)) || pending.has(n)) continue;
-    const found = await recordOfStray(repo, join(dir, n)).catch(() => "cannot-tell" as const);
-    if (found === "cannot-tell") continue;
-    if (!found) await shredPath(join(dir, n)).catch(() => {});
-    else {
-      again = true;
-      await withState(repo, (s) => {
-        s.pending[found.id] ??= { ...found.op, tmp: n };
-      });
-    }
-  }
-  if (again) await settlePending(repo);
+}
+
+/** Overwrites and removes a temporary file, or, where the file has a backup's name too, only takes the temporary name away. */
+async function discardTemp(dir: string, n: string): Promise<void> {
+  if (await otherName(dir, n)) await fsp.rm(join(dir, n), { force: true });
+  else await shredPath(join(dir, n));
+}
+
+/** The backup's name that the temporary file `n` has too (one file with two names). */
+async function otherName(dir: string, n: string): Promise<string | undefined> {
+  for (const b of (await fsp.readdir(dir)).filter((x) => BACKUP_NAME.test(x))) if (await isOurs(join(dir, b), join(dir, n), undefined)) return b;
+  return undefined;
 }
 
 /**
- * The record of the finished backup whose archive is at `abs`, by the log and the list. Undefined: neither knows it, or the
- * log tells that its backup was removed, or that data of the project was destroyed, after it was made: nothing of it is
- * brought back; or it is no whole archive. "cannot-tell": a line of its project's log, or a project, cannot be read, and the
- * rest does not know it.
+ * FR-1142: a whole archive under a temporary name, on no record: the state file is gone, damaged or an older copy. It may be
+ * a finished backup, so it gets a record again (that of its own backup, where the log knows it by its checksum), and is
+ * settled like every other. An archive of a project that is not here stays as it is.
  */
-async function recordOfStray(repo: Repo, abs: string): Promise<{ id: string; op: Extract<PendingOp, { kind: "create" }> } | "cannot-tell" | undefined> {
-  const sha256 = await sha256Of(abs);
-  const at = repoClock(repo)().toISOString();
-  // A plain archive names its project; one that does not is not whole, so it was never a finished backup.
-  const sealed = /\.enc\.tmp-[0-9a-f]+$/u.test(abs);
-  const raw = sealed ? undefined : await readArchiveEntry(abs, "backup.json").catch(() => undefined);
-  if (!sealed && !raw) return undefined;
-  const owner = raw ? (JSON.parse(raw.toString("utf8")) as { projectId?: unknown }).projectId : undefined;
-  let unread = false;
-  for (const { dir, projectId } of await projectFolders(repoLibrary(repo).root)) {
-    const events = await AuditStore.read(join(dir, "audit"));
-    const details = (e: AuditEvent | null | undefined) => (e?.details ?? {}) as Record<string, unknown>;
-    const i = events.map((e) => e?.action === "backup.create" && details(e).sha256 === sha256).lastIndexOf(true);
-    if (projectId === undefined || (events.includes(null) && (sealed || projectId === owner))) unread = true;
-    if (i < 0) continue;
-    const { backupId: id, file } = details(events[i]);
-    const gone = events.slice(i + 1).some((e) => (e?.action === "backup.prune" && Array.isArray(details(e).files) && (details(e).files as unknown[]).includes(file)) || details(e).op === "retention.destroy");
-    if (gone) return undefined;
-    if (projectId === undefined || typeof id !== "string") return "cannot-tell";
-    return { id, op: { kind: "create", projectId, at, commits: true, ...(typeof file === "string" && isBackupFileName(file) ? { file } : {}) } };
+async function adoptStrays(repo: Repo): Promise<void> {
+  const dir = backupsDir(repo);
+  for (const n of await strayTemps(repo)) {
+    const entry = await strayIs(repo, n);
+    if (typeof entry === "string") continue;
+    const told = makingOf(await AuditStore.read(join(repoLibrary(repo).root, ...repo.getProject(entry.projectId).folder.split("/"), "audit")), undefined, entry.sha256)?.last;
+    const file = (await otherName(dir, n)) ?? (typeof told?.file === "string" && isBackupFileName(told.file) ? told.file : entry.file);
+    const id = typeof told?.backupId === "string" ? told.backupId : newId();
+    const there = await fsp.readdir(dir);
+    await withState(repo, (s) => {
+      if (Object.values(s.pending).some((op) => op.kind === "create" && op.tmp === n)) return;
+      const own = s.pending[id];
+      const free = own?.kind === "create" && !(own.tmp !== undefined && there.includes(own.tmp));
+      s.pending[own && !free ? newId() : id] = { kind: "create", projectId: entry.projectId, at: free ? own.at : entry.createdAt, tmp: n, file, entry: { ...entry, file } };
+    });
   }
-  const listed = await withManifest(repo, async (m) => m.backups.find((b) => b.sha256 === sha256));
-  if (listed) return { id: newId(), op: { kind: "create", projectId: listed.projectId, at, commits: true, file: listed.file, entry: listed } };
-  return unread ? "cannot-tell" : undefined;
 }
 
 /** Raw data destroyed since the snapshot, a changed archive (R138 b, d): the backup was not kept. */
@@ -1112,6 +1121,8 @@ async function hasEvent(repo: Repo, projectId: string, action: string, key: stri
 /** What the log and the list say of a backup with a record in progress (`proofOf`). */
 export interface BackupProof {
   finished: boolean | undefined;
+  /** The log says that it was removed after it was made: pruned, or named by a destruction as one to remove. */
+  removed: boolean;
   /** Its name: the listed one, else its record's, else the one in the log. */
   file?: string;
   sha256?: string;
@@ -1139,10 +1150,14 @@ export async function proofOf(
   folder?: string,
 ): Promise<BackupProof> {
   let told: Record<string, unknown> | undefined;
+  let removed = false;
   let unread: { err: unknown } | undefined;
   try {
     const dirs = folder !== undefined ? [join(root, ...folder.split("/"))] : (await projectFolders(root)).flatMap((f) => (f.projectId === op.projectId ? [f.dir] : []));
-    for (const dir of dirs) told = (await madeEvents(dir, id)).at(-1) ?? told;
+    for (const dir of dirs) {
+      const m = makingOf(await AuditStore.read(join(dir, "audit")), id, op.entry?.sha256);
+      if (m) ({ last: told, removed } = m);
+    }
   } catch (err) {
     unread = { err };
   }
@@ -1153,6 +1168,7 @@ export async function proofOf(
   const file = listed?.file ?? op.file ?? (typeof told?.file === "string" && isBackupFileName(told.file) ? told.file : undefined);
   return {
     finished: told || listed ? true : !op.entry || op.commits === false ? false : undefined,
+    removed,
     ...(file !== undefined ? { file } : {}),
     ...(sha256 ?? listed?.sha256 ? { sha256: sha256 ?? listed!.sha256 } : {}),
     ...(listed ? { listed } : {}),
@@ -1168,13 +1184,26 @@ async function projectFolders(root: string): Promise<Array<{ dir: string; projec
   return out;
 }
 
-/** The details of the backup's `backup.create` events in the audit log of the project folder `dir`: one, and one more for each later name (FR-1142). */
-async function madeEvents(dir: string, id: string): Promise<Array<Record<string, unknown>>> {
-  const events = await AuditStore.read(join(dir, "audit"));
-  return events.flatMap((e) => {
-    const d = e?.action === "backup.create" ? (e.details as Record<string, unknown> | undefined) : undefined;
-    return d?.backupId === id ? [d] : [];
-  });
+/**
+ * What the log holds of the making of a backup, known by its id or its checksum: the details of its `backup.create`
+ * events (one, and one more for each later name, FR-1142), the last of them, and whether the backup of that name was
+ * removed after it.
+ */
+function makingOf(events: ReadonlyArray<AuditEvent | null>, id: string | undefined, sha256: string | undefined): { all: Array<Record<string, unknown>>; last: Record<string, unknown>; removed: boolean } | undefined {
+  const all: Array<Record<string, unknown>> = [];
+  let removed = false;
+  for (const e of events) {
+    const d = (e?.details ?? {}) as Record<string, unknown>;
+    const last = all.at(-1);
+    if (e?.action === "backup.create" && ((id !== undefined && d.backupId === id) || (sha256 !== undefined && d.sha256 === sha256))) {
+      all.push(d);
+      removed = false;
+    } else if (last && typeof last.file === "string") {
+      const names = (v: unknown, name: string) => Array.isArray(v) && v.includes(name);
+      if ((e?.action === "backup.prune" && names(d.files, last.file)) || (d.op === "retention.destroy" && names(d.backupsToRemove, `Backups/${last.file}`))) removed = true;
+    }
+  }
+  return all.length ? { all, last: all.at(-1)!, removed } : undefined;
 }
 
 /**
@@ -1191,6 +1220,40 @@ export async function mayBeBackupOf(abs: string, entry: BackupEntry, orUnread = 
   } catch {
     return orUnread;
   }
+}
+
+/**
+ * Package-internal (move, FR-1142): the whole archives under a temporary name that no record names (`recorded`: those that
+ * records do), in the Backups folder of the library at `root`: each with its project, where it can be told, and its entry
+ * in the list, where that names it by its checksum. Read only.
+ */
+export async function straysAt(root: string, recorded: ReadonlySet<string>, backups: readonly BackupEntry[]): Promise<Array<{ tmp: string; projectId: string; listed?: BackupEntry }>> {
+  const dir = join(root, "Backups");
+  const out: Array<{ tmp: string; projectId: string; listed?: BackupEntry }> = [];
+  for (const tmp of (await fsp.readdir(dir).catch(() => [] as string[])).filter((n) => BACKUP_TEMP.test(n) && !recorded.has(n))) {
+    const abs = join(dir, tmp);
+    const sha256 = await sha256Of(abs).catch(() => undefined);
+    const listed = backups.find((b) => sha256 !== undefined && b.sha256 === sha256 && typeof b.projectId === "string");
+    const projectId = listed?.projectId ?? (await strayProjectAt(root, abs).catch(() => undefined));
+    if (projectId !== undefined) out.push({ tmp, projectId, ...(listed ? { listed } : {}) });
+  }
+  return out;
+}
+
+/** The project of an archive: the one it names, or, sealed, the only one here that has its key (a restored copy has the same). */
+async function strayProjectAt(root: string, abs: string): Promise<string | undefined> {
+  if (!nameOfTemp(basename(abs)).endsWith(".enc")) {
+    const raw = await readArchiveEntry(abs, "backup.json");
+    const of = raw && (JSON.parse(raw.toString("utf8")) as { projectId?: unknown }).projectId;
+    return typeof of === "string" ? of : undefined;
+  }
+  const keyId = await readKeyId(abs);
+  const own: string[] = [];
+  for (const { dir, projectId } of await projectFolders(root)) {
+    const key = JSON.parse(((await readMaybe(join(dir, "keys", "project-key.json"))) ?? Buffer.from("{}")).toString("utf8")) as { keyId?: unknown };
+    if (projectId !== undefined && key.keyId === keyId) own.push(projectId);
+  }
+  return own.length === 1 ? own[0] : undefined;
 }
 
 const projectExists = (repo: Repo, projectId: string) => repo.listProjects().some((p) => p.id === projectId);
@@ -1302,6 +1365,7 @@ async function settlePending(repo: Repo): Promise<void> {
 }
 
 async function settlePendingNow(repo: Repo): Promise<void> {
+  await adoptStrays(repo).catch(() => {}); // tried again by the next backup operation or open
   const state = await readState(backupsDir(repo));
   for (const [id, op] of Object.entries(state.pending)) {
     if (activeOps.has(id)) continue;
@@ -1328,48 +1392,69 @@ async function settlePendingNow(repo: Repo): Promise<void> {
  * split took it), its archive and its record stay (this throws, so that it is looked at again), the archive under a
  * backup's name alone, where a destruction finds it: its own, or the next free one where another file has that. Of a
  * project that is not here an archive with only its temporary name keeps it (a split took it along by that name, and
- * "Delete the old copy" removes it by that name), and the record goes once nothing of the archive is left.
+ * "Delete the old copy" removes it by that name), and the record goes once nothing of the archive is left. An archive
+ * with only its temporary name goes for good when the log says that its backup was removed since, or when it holds raw
+ * data that was destroyed since.
  */
 async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kind: "create" }>): Promise<"committed" | "dropped"> {
   const dir = backupsDir(repo);
   const known = projectExists(repo, op.projectId);
   const folder = known ? repo.getProject(op.projectId).folder : undefined;
-  const { finished, file, sha256, listed } = await proofOf(repoLibrary(repo).root, id, op, await withManifest(repo, async (m) => m.backups), folder);
+  const backups = await withManifest(repo, async (m) => m.backups);
+  const { finished, removed, file, sha256, listed } = await proofOf(repoLibrary(repo).root, id, op, backups, folder);
   const at = repoClock(repo)().toISOString();
-  const fail = (reason: string) =>
+  const drop = (reason?: string) =>
     withState(repo, (s) => {
-      if (known) s.failures[op.projectId] = { at, reason };
+      if (known && reason !== undefined) s.failures[op.projectId] = { at, reason };
       delete s.pending[id];
     });
   const tmp = op.tmp ? join(dir, op.tmp) : undefined;
-  if (listed) {
-    // Listed, so finished and settled before, whatever this record says (an older copy of it, FR-1142): only its other name goes.
-    const final = join(dir, listed.file);
-    if (tmp && (await isThere(tmp)) && ((await isOurs(final, tmp, undefined)) || (await isOurs(final, undefined, listed.sha256)))) await fsp.rm(tmp, { force: true });
-    if (!tmp || !(await isThere(tmp))) {
-      await withState(repo, (s) => {
-        s.owners[listed.file] = op.projectId;
-        const failure = s.failures[op.projectId];
-        if (failure && failure.at <= op.at) delete s.failures[op.projectId]; // a backup succeeded since
-        delete s.pending[id];
-      });
-      return "committed";
-    }
-    // Only its temporary name has its bytes: it is given a name below, if they are the listed ones.
-    if (!(await isOurs(tmp, undefined, listed.sha256))) throw new Error("the listed backup's archive is not there as listed: what is there stays");
+  const seenOf = (st: { size: number; mtimeMs: number; ctimeMs: number }) => `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  /** Whether the file of that name is the recorded archive (one already seen to be another is not read again). */
+  const holds = async (name: string): Promise<boolean> => {
+    const st = await fsp.stat(join(dir, name)).catch(() => null);
+    return !!st?.isFile() && sha256 !== undefined && op.changed !== seenOf(st) && (await sha256Of(join(dir, name))) === sha256;
+  };
+  // The name that has the archive whole. The list may name an earlier one, which another file has now, and the record a later one, or none.
+  let whole: string | undefined;
+  let left = tmp !== undefined && (await isThere(tmp));
+  if (finished === true || (finished === undefined && left)) {
+    const other = left ? await otherName(dir, op.tmp!) : undefined;
+    for (const name of new Set([listed?.file, op.file, file, other])) if (name !== undefined && whole === undefined && (await holds(name))) whole = name;
   }
-  if (known && finished === true && file && sha256) {
-    const name = tmp && (await exists(tmp)) ? await giveName(repo, id, file, tmp) : file;
-    const final = join(dir, name);
-    if (!(await exists(final))) {
-      if (op.changed) await withState(repo, (s) => void delete s.pending[id]);
-      else await fail(BACKUP_MISSING);
+  if (whole !== undefined && left) {
+    await discardTemp(dir, op.tmp!);
+    left = false;
+  }
+  if (listed && !left && (whole === undefined || whole === listed.file)) {
+    // Listed, so finished and settled before, whatever this record says (an older copy of it, FR-1142).
+    await withState(repo, (s) => {
+      s.owners[listed.file] = op.projectId;
+      const failure = s.failures[op.projectId];
+      if (failure && failure.at <= op.at) delete s.failures[op.projectId]; // a backup succeeded since
+      delete s.pending[id];
+    });
+    return "committed";
+  }
+  if (known && finished !== false && whole === undefined) {
+    if (left ? removed || (await holdsDestroyed(repo, op.projectId, op.entry ?? listed, tmp!)) : removed && !(file !== undefined && (await isThere(join(dir, file))))) {
+      if (left) await discardTemp(dir, op.tmp!);
+      await drop();
       return "dropped";
     }
-    const st = await fsp.stat(final);
-    const seen = `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-    if (op.changed === seen || (await sha256Of(final)) !== sha256) {
+  }
+  // Only its temporary name has its bytes: it is given a name below, if they are the listed ones.
+  if (listed && left && (await sha256Of(tmp!)) !== listed.sha256) throw new Error("the listed backup's archive is not there as listed: what is there stays");
+  if (known && finished === true && file && sha256) {
+    const name = whole ?? (left ? await giveName(repo, id, file, tmp!) : file);
+    const final = join(dir, name);
+    if (!(await exists(final))) {
+      await drop(op.changed ? undefined : BACKUP_MISSING);
+      return "dropped";
+    }
+    if (whole === undefined && !(await holds(name))) {
       // Never listed as a backup (it would not restore), and never removed: it may be another file.
+      const seen = seenOf(await fsp.stat(final));
       if (op.changed !== seen) {
         await withState(repo, (s) => {
           if (!op.changed) s.failures[op.projectId] = { at, reason: BACKUP_MISSING };
@@ -1383,7 +1468,7 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
     const from = op.entry ?? listed ?? (await readEntry(repo, name));
     if (!from || from.projectId !== op.projectId) throw new Error("the finished backup cannot be read now: it stays");
     const entry = { ...from, file: name };
-    if (!(await madeEvents(join(repoLibrary(repo).root, ...folder!.split("/")), id)).some((d) => d.file === name)) {
+    if (!makingOf(await AuditStore.read(join(repoLibrary(repo).root, ...folder!.split("/"), "audit")), id, sha256)?.all.some((d) => d.file === name)) {
       await appendLibraryEvent(repo, op.projectId, "backup.create", { backupId: id, file: name, sha256: entry.sha256, bytes: entry.bytes, encrypted: entry.encrypted, files: entry.files, recovered: true });
     }
     await withManifest(repo, async (m) => {
@@ -1392,23 +1477,34 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
     });
     await withState(repo, (s) => {
       s.owners[name] = op.projectId;
-      delete s.failures[op.projectId]; // a backup succeeded
+      const failure = s.failures[op.projectId];
+      if (failure && (failure.at <= op.at || failure.reason === BACKUP_MISSING || failure.reason === BACKUP_INTERRUPTED)) delete s.failures[op.projectId]; // a backup succeeded since
       delete s.pending[id];
     });
     return "committed";
   }
   if (finished !== false) {
     const final = file ? join(dir, file) : undefined;
-    if (tmp && final && (await isThere(tmp))) {
-      if (known) await giveName(repo, id, file!, tmp);
-      else if (await isOurs(final, tmp, undefined)) await fsp.rm(tmp, { force: true });
+    if (left && final) {
+      if (known) await giveName(repo, id, file!, tmp!);
+      else if (await isOurs(final, tmp, undefined)) await fsp.rm(tmp!, { force: true });
     }
-    const left = (final !== undefined && (await isThere(final))) || (tmp !== undefined && (await isThere(tmp)));
-    if (known || left) throw new Error("the backup may be finished: it stays");
+    const there = (final !== undefined && (await isThere(final))) || (tmp !== undefined && (await isThere(tmp)));
+    if (known || there) throw new Error("the backup may be finished: it stays");
   }
   await discardArchive(dir, op);
-  await fail(BACKUP_INTERRUPTED);
+  // Nothing to say where a backup of the project was made since, and is there.
+  const since = await Promise.all(backups.filter((b) => b.projectId === op.projectId && b.createdAt >= op.at).map((b) => isThere(join(dir, b.file))));
+  await drop(since.includes(true) ? undefined : BACKUP_INTERRUPTED);
   return "dropped";
+}
+
+/** Whether the archive at `abs` (its entry, where it is recorded) holds raw data of the project that was destroyed. */
+async function holdsDestroyed(repo: Repo, projectId: string, entry: BackupEntry | undefined, abs: string): Promise<boolean> {
+  const destroyed = await destroyedAssetIds(repo, projectId);
+  if (!destroyed.size) return false;
+  const assets = (entry?.assets ? entry : await archiveEntry(repo, abs, nameOfTemp(basename(abs)))).assets;
+  return assets?.some((a) => destroyed.has(a)) === true;
 }
 
 /** FR-1142: whether the split that this library is left from took the project away, by library.json (its folder here may be gone). */

@@ -4932,6 +4932,50 @@ describe("FR-1142: a split loses no finished backup that was not listed yet, and
     expect(await pendingOf(f.lib.root)).toEqual([]);
   });
 
+  it.each([
+    ["the listed name has another file, and the record says the archive's own", "record"],
+    ["the listed name has another file, and the archive only its temporary name", "temp"],
+    ["the record is lost, the archive has only its temporary name, and the list names it", "lost"],
+    ["the record is lost, the archive has only its temporary name, and only the log names it", "lost, list older"],
+  ] as const)("(a) %s: it goes along and is listed at the new place, and the old place keeps none of it", async (_say, how) => {
+    const f = await fixture();
+    await cutBackup(f, "after-commit");
+    const dir = dirOf(f.lib.root);
+    const [state, list] = [join(dir, "backups-state.json"), join(dir, "backups-manifest.json")];
+    const s = JSON.parse(await readFile(state, "utf8")) as { pending: Record<string, { file: string; tmp: string; entry: { file: string } }> };
+    const op = Object.values(s.pending)[0]!;
+    const m = JSON.parse(await readFile(list, "utf8")) as { backups: unknown[] };
+    if (how !== "lost, list older") m.backups.push({ ...op.entry });
+    await writeFile(list, JSON.stringify(m));
+    const [name, temp] = [join(dir, op.file), join(dir, op.tmp)];
+    const bytes = await readFile(temp);
+    const second = op.file.replace(".zip", " (2).zip");
+    await rm(name, { force: true });
+    if (how === "record") {
+      await fsp.rename(temp, join(dir, second));
+      op.file = op.entry.file = second;
+    }
+    if (how === "record" || how === "temp") await writeFile(name, "another file");
+    if (how.startsWith("lost")) await rm(state);
+    else await writeFile(state, JSON.stringify(s));
+    const holding = async (root: string) => {
+      const out: string[] = [];
+      for (const n of await readdir(dirOf(root))) if ((await readFile(join(dirOf(root), n))).equals(bytes)) out.push(n);
+      return out;
+    };
+    const dest = join(tmp, "Dest");
+    const res = await split(f, dest);
+    const moved = await openAgain(dest);
+    const expected = how.startsWith("lost") ? basename(name) : second;
+    expect((await listBackups(moved.repo, f.a.id)).map((b) => b.file)).toContain(expected);
+    expect(await holding(dest)).toEqual([expected]);
+    expect(await pendingOf(dest)).toEqual([]);
+    expect(await projectWarnings(moved.repo, f.a.id)).toEqual([]);
+    await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: moved.repo });
+    expect(await holding(f.lib.root)).toEqual([]);
+    if (how === "record") expect(await readFile(name, "utf8")).toBe("another file");
+  });
+
   it.each(["a list that names it", "a log that names it"] as const)("(a) the record of a finished backup is older, its bytes have only their temporary name, and there is %s: it goes along, and is listed at the new place", async (what) => {
     const f = await fixture();
     await cutBackup(f, "after-commit");
