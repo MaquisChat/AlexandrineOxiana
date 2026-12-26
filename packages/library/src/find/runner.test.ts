@@ -4606,6 +4606,22 @@ describe("F11: the free copy of a record the queue completed", () => {
     expect(await r.retry(p.id, eid)).toMatchObject({ state: "looking-for-copy" });
   });
 
+  it("FR-1039: Europe PMC's PDF address answers 404, as it does for days at a time: tried again on the same waits, not for ever, then Try again; the file is there later", async () => {
+    const A = "https://europepmc.org/articles/PMC955550001?pdf=render";
+    oaCopies.set(ZORBLATT.doi!, [A]);
+    const { p, r, eid } = await recordMade();
+    await waitsToRetry(p, eid, 1);
+    await retriesRunOut(p, eid);
+    const e = (await entryOf(p, eid))!;
+    expect(e).toMatchObject({ state: "no-open-copy", attempts: FIND_RETRY_DELAYS_MS.length + 1, reason: { code: "copy-not-downloaded" }, offers: [{ host: "europepmc.org" }] });
+    expect(e.nextTryAt).toBeUndefined();
+    expect(timers.pending.size).toBe(0);
+    files.set(A, await good());
+    expect(await r.retry(p.id, eid)).toMatchObject({ state: "looking-for-copy", attempts: 0 });
+    await copyDone(p, eid);
+    expect((await entryOf(p, eid))!).toMatchObject({ state: "needs-check", reason: { code: "file-looks-right" } });
+  });
+
   it("R379 (FR-A17): a second attempt that gets the file holds it for the researcher's check exactly as a first would", async () => {
     const A = "https://arxiv.org/pdf/2101.00001";
     oaCopies.set(ZORBLATT.doi!, [A]);

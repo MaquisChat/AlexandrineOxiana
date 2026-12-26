@@ -314,6 +314,12 @@ describe("fetchFile: refusals leave the folder empty", () => {
     // Final: every other answer, and the refusals by the fetcher's own rules or by what was sent.
     for (const s of [400, 401, 403, 404, 410, 451, 206, 300]) expect(downloadFailurePasses(e("status", s)), String(s)).toBe(false);
     for (const c of ["address", "redirect-refused", "too-many-redirects", "encoded", "too-large", "not-pdf-or-epub"] as const) expect(downloadFailurePasses(e(c)), c).toBe(false);
+    // FR-1039: the PDF address of Europe PMC, which the app builds itself, fails for days at a time: its 404 passes.
+    const epmc = "https://europepmc.org/articles/PMC123?pdf=render";
+    expect(downloadFailurePasses(e("status", 404), epmc)).toBe(true);
+    for (const s of [400, 401, 403, 410, 451]) expect(downloadFailurePasses(e("status", s), epmc), String(s)).toBe(false);
+    for (const u of ["https://arxiv.org/pdf/2101.00001", "https://europepmc.org/other.pdf", "https://europepmc.org/articles/PMC123", "https://europepmc.org.evil.example/articles/PMC123?pdf=render"])
+      expect(downloadFailurePasses(e("status", 404), u), u).toBe(false);
     // Anything else (a time-out of the caller's own, an error not foreseen) passes.
     expect(downloadFailurePasses(new Error("boom"))).toBe(true);
     expect(downloadFailurePasses(e("status"))).toBe(true);

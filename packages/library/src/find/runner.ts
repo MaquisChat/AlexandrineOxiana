@@ -2323,7 +2323,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
             return;
           }
           // Refused or failed (its sentence names no address): the next offer is tried. Whether it may pass is kept (R379).
-          if (downloadFailurePasses(err)) passing = true;
+          if (downloadFailurePasses(err, offer.url)) passing = true;
           if (err instanceof FetchFileError && err.retryAfter !== undefined) retryAfter.push(err.retryAfter);
           debug(`find: a free copy could not be downloaded (${err instanceof FetchFileError ? err.code : errName(err)})`);
           continue;
