@@ -86,7 +86,7 @@ const LICENCE_MAX = 100;
 const TITLE_QUERY_MAX = 300;
 const TTL_DAYS = 7;
 
-/** The only hosts a free copy is downloaded from (with `ia<digits>.us.archive.org`, see `fileHostAllowed`). */
+/** The only hosts a free copy is downloaded from (with the Internet Archive's `ia<digits>.us` and `dn<digits>.ca`, see `fileHostAllowed`). */
 export const FREE_COPY_FILE_HOSTS: readonly string[] = Object.freeze([
   "arxiv.org",
   "export.arxiv.org",
@@ -97,7 +97,8 @@ export const FREE_COPY_FILE_HOSTS: readonly string[] = Object.freeze([
   "directory.doabooks.org",
   "archive.org",
 ]);
-const IA_NODE = /^ia\d{3,6}\.us\.archive\.org$/u;
+/** The Internet Archive's own hosts, to which `archive.org/download/…` sends on (FR-1040: `dn<digits>.ca` as well). */
+const IA_NODE = /^(?:ia\d{3,6}\.us|dn\d{3,8}\.ca)\.archive\.org$/u;
 
 export type FreeCopySource = "openalex" | "unpaywall" | "arxiv" | "europepmc" | "semanticscholar" | "doab" | "internetarchive";
 /** The plan's order of the services: offers keep it whatever order the caller names them in. */
@@ -128,7 +129,7 @@ export function parseFreeCopyAddress(raw: unknown, base?: URL): URL | null {
 /**
  * The one rule for a file host, on a parsed address: scheme `https:` exactly; no user name or password; no explicit
  * port (an explicit `:443` is dropped by the parser and so passes); the hostname, as the parser gives it (lower-cased,
- * IDN as `xn--…`), equal to a listed host or matching `^ia\d{3,6}\.us\.archive\.org$`. So a trailing dot, an IP
+ * IDN as `xn--…`), equal to a listed host or matching `^(?:ia\d{3,6}\.us|dn\d{3,8}\.ca)\.archive\.org$`. So a trailing dot, an IP
  * literal, `localhost`, a sub-domain or a look-alike of a listed host never matches.
  */
 export function fileHostAllowed(u: URL): boolean {
