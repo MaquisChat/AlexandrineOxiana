@@ -380,3 +380,13 @@ describe("a YouTube Short (FR-1082)", () => {
     expect(extractPage(doc, "https://www.youtube.com/watch?v=FAKEvid0001", selectors)).toMatchObject({ caption: "The film watched before", handle: "another.channel" });
   });
 });
+
+it("YouTube: a /live/ address is a video, on its own page and among a channel's links (FR-1083)", () => {
+  const watch = page(`<ytd-watch-metadata><h1><yt-formatted-string>Tide, live</yt-formatted-string></h1></ytd-watch-metadata>`);
+  for (const tail of ["", "/", "?si=abc"]) {
+    expect(extractPage(watch, `https://www.youtube.com/live/FAKEliv0001${tail}`, selectors)).toEqual({ platform: "youtube", kind: "video", canonicalUrl: "https://www.youtube.com/watch?v=FAKEliv0001", postId: "FAKEliv0001", caption: "Tide, live", mediaUrls: [] });
+  }
+  expect(extractPage(watch, "https://www.youtube.com/live/short", selectors)).toMatchObject({ kind: "page" });
+  const grid = page(`<ytd-rich-grid-renderer><div id="contents"><ytd-rich-item-renderer><a href="/live/FAKEliv0001">Tide</a></ytd-rich-item-renderer></div></ytd-rich-grid-renderer>`);
+  expect(collectPostLinks(grid, "https://www.youtube.com/@coastlab.example/streams", selectors)).toEqual(["https://www.youtube.com/watch?v=FAKEliv0001"]);
+});

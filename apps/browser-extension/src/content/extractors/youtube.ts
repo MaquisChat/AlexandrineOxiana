@@ -3,14 +3,15 @@ import { decoded, type PageIdentity, type PlatformExtractor } from "./platform.j
 
 const HOSTS = ["youtube.com", "www.youtube.com", "m.youtube.com"];
 const ID = /^[A-Za-z0-9_-]{11}$/;
-const SHORTS = /^\/shorts\/([A-Za-z0-9_-]{11})\/?$/;
+/** By the rule of the app (packages/core/src/capture/platforms.ts): /live/ is a video as /shorts/ is. */
+const SHORT_OR_LIVE = /^\/(?:shorts|live)\/([A-Za-z0-9_-]{11})(?:\/|$)/;
 
 function videoId(u: URL): string | undefined {
   if (u.pathname === "/watch") {
     const v = u.searchParams.get("v");
     return v && ID.test(v) ? v : undefined;
   }
-  return SHORTS.exec(u.pathname)?.[1];
+  return SHORT_OR_LIVE.exec(u.pathname)?.[1];
 }
 
 /** A channel by the rule of the app (packages/core/src/capture/platforms.ts): a name of any alphabet and length, or /channel/, /c/ and /user/. */
