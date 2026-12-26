@@ -68,10 +68,24 @@ describe.skipIf(noBrowser)("what a page fixes to the window", () => {
     ["an element under text with a place of its own", `<div style="position:fixed;inset:0;background:#112233;pointer-events:none"></div><main style="position:relative">${lines(60)}</main>`],
     ["drawn from the style sheet under text with a place of its own",
       `<style>body::before{content:"";position:fixed;inset:0;background:#112233}</style><main style="position:relative;z-index:1">${lines(60)}</main>`],
+    ["an element without an order of its own, under text in a component", `<div style="position:fixed;inset:0;background:#112233"></div>
+      <x-part style="display:block;position:relative"><template shadowrootmode="open">${lines(60)}</template></x-part>`],
+    ["an element in a component of its own", `<x-ground><template shadowrootmode="open"><div style="position:fixed;inset:0;background:#112233"></div></template></x-ground>
+      <main style="position:relative">${lines(60)}</main>`],
+    ["an element inside the part that holds the bare lines", `<main style="position:relative;z-index:0"><div style="position:fixed;inset:0;background:#112233;z-index:-1"></div>
+      ${Array.from({ length: 150 }, (_, i) => `bare-${i + 1} some words<br>`).join("")}</main>`],
+    ["an element over a single hidden word", `<p style="position:absolute;top:0;left:0;right:0;height:800px;margin:0;z-index:-2">ghost</p>
+      <div style="position:fixed;inset:0;background:#112233;z-index:-1"></div>${lines(60)}`],
   ])("keeps a layer behind the text on every page: %s", async (_, markup) => {
     const pages = await pdfPages((await see(`<style>body{color:#fff}</style>${markup}`)).pdf);
     expect(pages.length).toBeGreaterThan(2);
     for (const page of pages) expect(page.fills).toContain("#112233");
+  });
+
+  it("prints a layer behind the text once when it has words of its own", async () => {
+    const pages = await pdfPages((await see(`<div style="position:fixed;inset:0;z-index:-1;background:#ddeeff">quokka</div>${lines(60)}`)).pdf);
+    expect(pages.length).toBeGreaterThan(2);
+    expect(pagesWith(pages, "quokka")).toEqual([1]);
   });
 
   it.each([
@@ -96,6 +110,36 @@ describe.skipIf(noBrowser)("what a page fixes to the window", () => {
     const pages = await pdfPages((await see(`${markup}<main>${lines(60)}</main>`)).pdf);
     expect(pages.length).toBeGreaterThan(2);
     expect(pagesWith(pages, "quokka")).toEqual(where);
+  });
+
+  // The usual menu for small screens: it waits beside the sheet, or unseen over it, until a reader opens it.
+  const links = Array.from({ length: 8 }, (_, i) => `<a>entry-${i + 1}.</a> `).join("");
+  const head = (rules: string, more = "") => `<style>body{margin:0}header{height:60px;display:flex;${more}}main{padding-top:80px}
+    @media(max-width:900px){nav{position:fixed;top:0;height:100vh;background:#99ccff;display:flex;flex-direction:column;${rules}}}</style>
+    <header>head<nav>${links}</nav></header><main>${lines(60)}</main>`;
+  const side = (rules: string) => `<style>body{margin:0}.row{display:flex}aside{width:280px;background:#99ccff}main{flex:1;min-width:0}
+    @media(max-width:900px){.row{display:block}aside{position:fixed;top:0;left:0;height:100vh;${rules}}}</style>
+    <div class="row"><aside>${links}</aside><main>${lines(60)}</main></div>`;
+  it.each([
+    ["to the left, in a fixed head", head("left:-100%;width:80%", "position:fixed;top:0;left:0;right:0")],
+    ["to the right, in a head in the page", head("right:-300px;width:300px")],
+    ["shifted away, slowly", head("left:0;width:80%;transform:translateX(-100%);transition:transform .3s")],
+    ["shifted away, a list at the side", side("transform:translateX(-100%)")],
+    ["shifted away slowly, a list at the side", side("transform:translateX(-100%);transition:all .3s")],
+    ["unseen, a list at the side", side("width:100%;opacity:0;visibility:hidden")],
+  ])("does not open in the print the menu that narrow screens keep closed: %s", async (_, markup) => {
+    const pages = await pdfPages((await see(markup)).pdf);
+    const plain = await pdfPages((await see(markup.replace("</style>", "@media(max-width:900px){nav,aside{display:none!important}}</style>"))).pdf);
+    expect(pages.map((page) => page.text)).toEqual(plain.map((page) => page.text));
+    expect(pages[0]!.items.map((item) => Math.round(item.top))).toEqual(plain[0]!.items.map((item) => Math.round(item.top)));
+    for (const page of pages) expect(page.fills).not.toContain("#99ccff");
+  });
+
+  it("gives a list that narrow screens fix as high as the window no page of its own", async () => {
+    const pages = await pdfPages((await see(side("width:60px"))).pdf);
+    expect(pagesWith(pages, "entry-1.")).toEqual([1]);
+    expect(pagesWith(pages, "line-1 ")).toEqual([1]);
+    expect(pages[0]!.items.find((item) => item.text.includes("line-1 "))!.top).toBeLessThan(200);
   });
 
   it("does not let a fixed list that is taller than the first page run on over the second", async () => {

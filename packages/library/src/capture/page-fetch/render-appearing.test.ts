@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { PAGE_TOOLS, WATCH_PARTS } from "./page-view.js";
 import { lines, noBrowser, pagesWith, pdfPages, realBrowser } from "./render-fixture.js";
 
 // FR-1080 (1): parts that a page shows only while they stand in the window.
@@ -120,5 +121,24 @@ describe.skipIf(noBrowser)("a text that appears word by word", () => {
       // The scroll and the print take half a second.
       expect(result.ms).toBeLessThan(5_000);
     }
+  }, 60_000);
+
+  it("is held also when it is long", async () => {
+    const words = Array.from({ length: 200 }, (_, p) => `<p class="part">${Array.from({ length: 50 }, (_, i) => `<span>w${p * 50 + i}.</span> `).join("")}</p>`).join("");
+    const result = await see(`<style>span{display:inline-block;opacity:0;transition:opacity .2s}.on span{opacity:1}</style>${words}` + observe(false, `part.classList.add("on");`, `part.classList.remove("on");`), { noBefore: true });
+    const text = (await pdfPages(result.pdf)).map((page) => page.text).join(" ");
+    // Every word, where the machine is free. A busy one may come to the end of the time for looking before the last words.
+    expect(Array.from({ length: 10_000 }, (_, i) => `w${i}.`).filter((word) => !text.includes(word)).length).toBeLessThan(2_000);
+  }, 60_000);
+
+  it("does not take the app longer to look at than its share of the three seconds", async () => {
+    let spent = 0;
+    await see(`<div style="font-size:4px;line-height:4px">${"<i style='opacity:0'>w </i>".repeat(12_000)}</div>`, { noBefore: true, then: async (page) => {
+      await page.evaluate(PAGE_TOOLS);
+      await page.evaluate(WATCH_PARTS);
+      spent = await page.evaluate<number>("(() => { const start = performance.now(); for (let i = 0; i < 200; i++) ao.look(true); return performance.now() - start; })()");
+    } });
+    expect(spent).toBeGreaterThan(1_000);
+    expect(spent).toBeLessThan(2_000);
   }, 60_000);
 });

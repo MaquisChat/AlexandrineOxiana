@@ -6,7 +6,8 @@ import { COPY_PAGE, FIND_BOX, FIND_FIXED_ON_SHEET, LIFT_BOX, LOOKS_BLOCKED, PAGE
 const PAGE_SCROLL_MS = 10_000;
 // More time than that, for all that a scrolled page is still waiting for together.
 const PAGE_LATE_MS = 3_000;
-// How much of it may go to parts that begin to appear a little late: on the way down, and back at the top.
+// How much of it may go to parts that begin to appear a little late: on the way down, and back at the top. The rest is
+// for the looks themselves (WATCH_PARTS) and for pictures.
 const PAGE_PARTS_MS = 1_500;
 const PAGE_TOP_MS = 200;
 const PAGE_PICTURE_MAX_HEIGHT_PX = 16_384;

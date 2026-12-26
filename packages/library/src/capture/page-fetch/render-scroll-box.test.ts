@@ -47,16 +47,27 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     expect(pagesWith(await pdfPages(result.pdf), "last-line")).toHaveLength(1);
   });
 
-  it("keeps the head and the bar of a frame in which the box has a place of its own", async () => {
-    const result = await see(`<style>html,body{margin:0;height:100%}#w{position:relative;height:100%}header{height:60px;background:rgb(1,2,250)}
-      main{position:absolute;top:60px;bottom:120px;left:0;right:0;overflow:auto}#bar{position:absolute;bottom:0;left:0;right:0;height:120px;background:rgb(250,200,10)}</style>
+  // In a frame without a position of its own the bar starts from the window.
+  it.each([
+    ["absolute", "position:relative", "position:absolute"],
+    ["fixed to the window", "position:relative", "position:fixed"],
+    ["absolute, in a frame without one", "", "position:absolute"],
+    ["fixed to the window, in a frame without one", "", "position:fixed"],
+  ])("keeps the head and the bar of a frame in which the box has a place of its own: %s", async (_, frame, box) => {
+    const result = await see(`<style>html,body{margin:0;height:100%}#w{${frame};height:100%}header{height:60px;background:rgb(1,2,250)}
+      main{${box};top:60px;bottom:120px;left:0;right:0;overflow:auto}#bar{position:absolute;bottom:0;left:0;right:0;height:120px;background:rgb(250,200,10)}</style>
       <div id="w"><header>quokka</header><main>${text}</main><div id="bar">wombat</div></div>`);
     const { height } = result.pngSize!;
     expect(height).toBeGreaterThan(3000);
     expect(await colours(result.png!, [[900, 5], [900, 55], [900, height - 125], [900, height - 115], [900, height - 5]]))
       .toEqual(["1,2,250", "1,2,250", "10,200,30", "250,200,10", "250,200,10"]);
+    // The bar's old place, between its letters.
+    expect(await colours(result.png!, [[900, 685], [900, 795]])).not.toContain("250,200,10");
     const pages = await pdfPages(result.pdf);
     for (const word of ["quokka", "wombat", "line-1 ", "last-line"]) expect(pagesWith(pages, word), word).toHaveLength(1);
+    // On the narrower sheet the text is longer: the bar follows it there too.
+    const place = (word: string) => pagesWith(pages, word)[0]! * 2000 + pages[pagesWith(pages, word)[0]! - 1]!.items.find((item) => item.text.includes(word))!.top;
+    expect(place("wombat")).toBeGreaterThan(place("last-line"));
   });
 
   const vendors = `<div role="dialog" style="position:fixed;top:100px;left:240px;width:800px;height:600px;background:rgb(250,200,10)">
@@ -71,6 +82,24 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     expect(result.pngSize!.height).toBeLessThan(5000);
     expect(await colours(result.png!, [[600, 690], [600, result.pngSize!.height - 10]])).toEqual(["250,200,10", "10,200,30"]);
     expect(pagesWith(await pdfPages(result.pdf), "line-80 ")).toHaveLength(1);
+  });
+
+  const under = `<p>${"footer words here ".repeat(20)}</p>`;
+  it.each([
+    ["over a page a little higher than the window", `<style>html,body{height:100%}</style>${under}<div style="position:fixed;inset:0;background:#fff;overflow:auto">${text}</div>`],
+    ["with a head of its own", `<style>html,body{height:100%}main{position:absolute;inset:60px 0 0;background:#fff;overflow:auto}</style>${under}
+      <div style="position:fixed;inset:0"><header>head</header><main>${text}</main></div>`],
+    ["beside a list in a page that does not scroll", `<style>html,body{margin:0;height:100%}p{width:300px;margin:0}main{position:fixed;inset:0 0 0 400px;overflow:auto}</style>${under}<main>${text}</main>`],
+  ])("holds the whole text of an app fixed to the window: %s", async (_, markup) => {
+    const result = await see(markup);
+    expect(result.pngSize!.height).toBeGreaterThan(3000);
+    const pages = await pdfPages(result.pdf);
+    for (const word of ["line-1 ", "line-40 ", "last-line"]) expect(pagesWith(pages, word), word).toHaveLength(1);
+  });
+
+  it("does not open a list that dims a short page", async () => {
+    const result = await see(`<style>html,body{height:100%}</style>${under}<div style="position:fixed;inset:0;background:rgba(0,0,0,.5);overflow:auto">${"<p>vendor with some words about it</p>".repeat(200)}</div>`);
+    expect(result.png!.equals(result.before)).toBe(true);
   });
 
   it("wakes what loads late inside the box", async () => {

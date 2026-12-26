@@ -118,7 +118,8 @@ export const PAGE_TOOLS = String.raw`(() => {
  * A layer behind the text hides none of it, and light text cannot be read without it: that one stays on every page.
  */
 export const PLACE_FIXED_ONCE = String.raw`(() => {
-  const { method, getter, root, body, rectOf, up, flat, put, inWindow, holdsFixed, fixedToWindow, matches, ownText } = ao;
+  const { method, getter, root, body, rectOf, up, flat, put, inWindow, holdsFixed, fixedToWindow, matches, ownText, homeOf } = ao;
+  const hostOf = getter(ShadowRoot, "host");
   const stylesOf = method(Element, "computedStyleMap");
   const offsetHeightOf = getter(HTMLElement, "offsetHeight");
   const SHEET = 1122; // the height of an A4 page
@@ -160,24 +161,46 @@ export const PLACE_FIXED_ONCE = String.raw`(() => {
   const layers = new Set([...all].filter(el => { const { width, height } = rectOf(el); return isWide(width, height) && !ao.words(el); }));
   for (const el of layers) put(el, { "pointer-events": "auto" }); // or the browser does not say where they stand
   const inFixed = el => { for (let at = el; at; at = up(at)) if (all.has(at)) return true; return false; };
-  const isText = new Map();
-  let stacks;
-  // Whether the page's text stands over a layer, or over what an element draws, wherever both meet in the first window.
-  const isBehind = (el, zIndex) => {
-    stacks ??= Array.from({ length: 320 }, (_, i) =>
-      method(Document, "elementsFromPoint")(document, innerWidth * (i % 16 + 0.5) / 16, innerHeight * (Math.floor(i / 16) + 0.5) / 20));
-    let under = false;
-    for (const stack of stacks) {
-      const at = stack.indexOf(el);
-      const text = stack.findIndex(each => {
-        if (!isText.has(each)) isText.set(each, ownText(each) > 0 && !inFixed(each));
-        return each !== el && isText.get(each);
-      });
-      if (at < 0 || text < 0) continue;
-      if (at < text) return false;
-      under = true;
+  // Points at the lines of the page's text in the first window, and all that stands there, from the top down. Each is
+  // asked of the text's own document or component: from outside, a component shows as one element.
+  let points;
+  const findPoints = () => {
+    const found = [];
+    for (const el of everything) {
+      if (!ownText(el) || inFixed(el) || !ao.isVisible(el, { visibilityProperty: true })) continue;
+      for (const node of ao.childrenOf(el)) {
+        if (ao.typeOf(node) !== 3 || !node.data.trim()) continue;
+        const range = new Range();
+        range.selectNodeContents(node);
+        for (const line of range.getClientRects()) if (inWindow(line)) found.push([el, line]);
+      }
     }
-    return under || zIndex < 0 && !inFixed(up(el));
+    const step = Math.max(1, found.length / 300);
+    return Array.from({ length: Math.min(300, found.length) }, (_, i) => {
+      const [text, { left, right, top, bottom }] = found[Math.floor(i * step)];
+      const home = homeOf(text);
+      const homes = [home];
+      while (homes.at(-1) instanceof ShadowRoot) homes.push(homeOf(hostOf(homes.at(-1))));
+      const type = home instanceof ShadowRoot ? ShadowRoot : Document;
+      const stack = method(type, "elementsFromPoint")(home,
+        (Math.max(left, 0) + Math.min(right, innerWidth)) / 2, (Math.max(top, 0) + Math.min(bottom, innerHeight)) / 2);
+      return { text, homes, stack };
+    });
+  };
+  // Whether the page's text stands over a layer, or over what an element draws, at most of the places where both meet.
+  const isBehind = (el, zIndex) => {
+    points ??= findPoints();
+    let over = 0;
+    let under = 0;
+    for (const { text, homes, stack } of points) {
+      let at = el;
+      while (!homes.includes(homeOf(at)) && homeOf(at) instanceof ShadowRoot) at = hostOf(homeOf(at));
+      const place = stack.indexOf(at);
+      const line = stack.indexOf(text);
+      if (text === el || place < 0 || line < 0) continue;
+      if (place < line) over++; else under++;
+    }
+    return over + under ? under > over : zIndex < 0 && !inFixed(up(el));
   };
   const behind = new Set([...layers].filter(el => isBehind(el, getComputedStyle(el).zIndex)));
 
@@ -235,34 +258,60 @@ export const PLACE_FIXED_ONCE = String.raw`(() => {
 
 /**
  * The sheet is narrower than the window, and a site may fix something only there, for small screens. The picture shows
- * no such thing: in the print each stands as the picture has it, or not at all. FIND_FIXED_ON_SHEET runs while the
- * window is as wide as the sheet, UNFIX_ON_SHEET when it has its own width again.
+ * no such thing: in the print each stands as the picture has it, or not at all. A menu that a narrow screen keeps
+ * closed, beside the sheet or unseen, stays closed. FIND_FIXED_ON_SHEET runs while the window is as wide as the sheet,
+ * UNFIX_ON_SHEET when it has its own width again.
  */
 export const FIND_FIXED_ON_SHEET = String.raw`(() => {
-  const { root, flat, fixedToWindow, holdsFixed, up } = ao;
+  const { root, flat, fixedToWindow, holdsFixed, put, draw, inWindow, rectOf, isVisible } = ao;
+  ao.stretch?.(1.04); // the text is longer on the sheet, and leaves some room at the foot of each page
   const parts = [];
   for (const el of flat(root)) {
-    if (el !== root && fixedToWindow(el)) parts.push([el]);
+    if (el !== root && fixedToWindow(el)) parts.push({ el });
     for (const part of ["::before", "::after"]) {
       const { position, content } = getComputedStyle(el, part);
-      if (position === "fixed" && content !== "none" && content !== "normal" && !holdsFixed(el)) parts.push([el, part]);
+      if (position === "fixed" && content !== "none" && content !== "normal" && !holdsFixed(el)) parts.push({ el, part });
     }
+  }
+  // The time stands still: what moves to its place on the sheet slowly would never arrive.
+  for (const { el, part } of parts) if (!part) for (const each of flat(el)) put(each, {});
+  draw(parts.filter(({ part }) => part).map(({ el, part }) => [el, part, "transition:none!important"]));
+  for (const each of parts) {
+    const { el, part } = each;
+    if (!part) {
+      each.open = flat(el).some(inner => inWindow(rectOf(inner)) && isVisible(inner, { visibilityProperty: true, opacityProperty: true }));
+      continue;
+    }
+    const style = getComputedStyle(el, part);
+    const [left, width, top, height] = [style.left, style.width, style.top, style.height].map(value => parseFloat(value) || 0);
+    each.open = +style.opacity > 0 && style.visibility === "visible" &&
+      left < innerWidth && !(left < 0 && left + width <= 0) && top < innerHeight && !(top < 0 && top + height <= 0);
   }
   ao.onSheet = parts;
   return parts.length > 0;
 })()`;
 export const UNFIX_ON_SHEET = String.raw`(() => {
-  const { put, draw, fixedToWindow, holdsFixed, isVisible } = ao;
+  const { method, put, draw, fixedToWindow, holdsFixed, isVisible } = ao;
+  const stylesOf = method(Element, "computedStyleMap");
+  const PLACE = ["top", "right", "bottom", "left"];
+  const SIZE = ["width", "min-width", "max-width", "height", "min-height", "max-height"];
   const drawn = [];
-  for (const [el, part] of ao.onSheet) {
+  for (const { el, part, open } of ao.onSheet) {
     const style = getComputedStyle(el, part);
     // Fixed here as well: a layer behind the text, which stays.
     if (style.position === "fixed" && (part ? !holdsFixed(el) : fixedToWindow(el))) continue;
-    const shown = isVisible(el) && (!part || !/^(?:none|normal)$/.test(style.content) && style.display !== "none");
+    const shown = open && isVisible(el) && (!part || !/^(?:none|normal)$/.test(style.content) && style.display !== "none");
     const values = !shown ? { display: "none" } : {
       position: style.position === "fixed" ? "absolute" : style.position,
-      ...Object.fromEntries(["top", "right", "bottom", "left"].map(name => [name, style.position === "static" ? "auto" : style[name]])),
+      ...Object.fromEntries(PLACE.map(name => [name, style.position === "static" ? "auto" : style[name]])),
     };
+    // A narrow screen gives it another size as well, often the height of the window.
+    if (shown && !part) {
+      const given = stylesOf(el);
+      for (const name of SIZE) values[name] = String(given.get(name));
+      if (values["max-width"] === "none") values["max-width"] = "100%";
+      for (const name of ["transform", "translate", "rotate", "scale"]) values[name] = style[name];
+    }
     if (part) drawn.push([el, part, Object.entries(values).map(([name, value]) => name + ":" + value + "!important").join(";")]);
     else put(el, values);
   }
@@ -299,11 +348,22 @@ export const FIND_BOX = String.raw`(() => {
   // A dialog or a list fixed over a page that scrolls by itself is not the page, however long the text in it.
   const over = new Set();
   let outside = 0;
+  let app = false;
+  const isDialog = el => matches(el, "dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]");
+  // One that lets nothing through and all but fills the window is the page, when hardly more lies under it than it hides.
+  const hidesPage = el => {
+    const { left, right, top, bottom } = rectOf(el);
+    return (Math.min(right, innerWidth) - Math.max(left, 0)) * (Math.min(bottom, innerHeight) - Math.max(top, 0)) >= 0.75 * innerWidth * innerHeight &&
+      !/^(?:transparent|rgba)|\//.test(getComputedStyle(el).backgroundColor);
+  };
   for (const el of all) {
-    if (over.has(up(el)) || el !== root && el !== body && (matches(el, "dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]") || fixedToWindow(el))) over.add(el);
-    else outside += amount.get(el);
+    if (over.has(up(el))) over.add(el);
+    else if (el !== root && el !== body && (isDialog(el) || fixedToWindow(el))) {
+      over.add(el);
+      app ||= !isDialog(el) && flat(el).some(each => !isDialog(each) && hidesPage(each));
+    } else outside += amount.get(el);
   }
-  if (outside >= 200 && (fullHeight(root) > innerHeight + 1 || boxes.some(el => !over.has(el)))) {
+  if (outside >= 200 && (fullHeight(root) > innerHeight * (app ? 1.25 : 1) + 1 || boxes.some(el => !over.has(el)))) {
     boxes = boxes.filter(el => !over.has(el));
     for (const el of over) amount.set(el, 0);
   }
@@ -345,20 +405,24 @@ export const LIFT_BOX = String.raw`(() => {
   // What is placed absolutely does not make the element taller in which it is placed: that one must grow by itself,
   // with the room that was left below for a bar.
   const placed = around.flatMap(el => {
-    if (getComputedStyle(el).position !== "absolute") return [];
+    if (el === root || el === body || !/^(?:absolute|fixed)$/.test(getComputedStyle(el).position)) return [];
     const base = around.slice(around.indexOf(el) + 1).find(each => getComputedStyle(each).position !== "static");
-    return base ? [[el, base, Math.max(0, rectOf(base).bottom - rectOf(el).bottom)]] : [];
+    const below = Math.max(0, (base ? rectOf(base).bottom : innerHeight) - rectOf(el).bottom);
+    // Without such an element a bar starts from the window: then the document element holds them both.
+    return base || below > 1 ? [[el, base ?? root, below]] : [];
   });
   for (const [el, height] of small) put(el, { height, "min-height": height, "max-height": height });
   for (const [el, values] of changes) put(el, values);
-  for (const [el, base, below] of placed) {
-    const needed = rectOf(el).bottom + below - rectOf(base).top;
+  if (placed.some(([, base]) => base === root) && getComputedStyle(root).position === "static") put(root, { position: "relative" });
+  ao.stretch = room => { for (const [el, base, below] of placed) {
+    const needed = (rectOf(el).bottom - rectOf(base).top) * room + below;
     if (rectOf(base).height >= needed) continue;
     const style = getComputedStyle(base);
     const edges = style.boxSizing === "border-box" ? 0
       : ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth"].reduce((sum, name) => sum + parseFloat(style[name]), 0);
     put(base, { "min-height": needed - edges + "px" });
-  }
+  } };
+  ao.stretch(1);
 })()`;
 
 /**
@@ -367,11 +431,11 @@ export const LIFT_BOX = String.raw`(() => {
  * gives those that were hidden before a reader came to them, and are hidden again, the look a reader saw.
  */
 export const WATCH_PARTS = String.raw`(() => {
-  const { getter, method, rectOf, up, flat, put, inWindow, matches, homeOf } = ao;
+  const { getter, method, rectOf, up, flat, put, inWindow, matches, homeOf, fullHeight } = ao;
   const textOf = getter(Node, "textContent");
   const holds = method(Node, "contains");
   // All looks together may take this long. After that, parts that hide again are no longer noted.
-  const LOOKS_MS = 800;
+  const LOOKS_MS = 1300;
   const REST = { opacity: "1", visibility: "visible", "clip-path": "none", filter: "none", transform: "none", translate: "none", scale: "none", rotate: "none" };
   const NAMES = Object.entries({ ...REST, "clip-path": "clipPath" }).map(([name, value]) => [name, name === "clip-path" ? value : name]);
   const state = el => {
@@ -419,6 +483,7 @@ export const WATCH_PARTS = String.raw`(() => {
   let count = -1;
   let cost = 0;
   let turn = 0;
+  let measured = -1;
   function collect() {
     // Look for more of them at every stop; on a very large page, where that takes long, only when it has grown.
     const size = method(Document, "getElementsByTagName")(document, "*").length;
@@ -444,9 +509,17 @@ export const WATCH_PARTS = String.raw`(() => {
     if (leaving) turn++;
     const running = allRunning();
     let waiting = false;
+    // As long as the page keeps its height, what was far from the window need not be measured again at every look.
+    const above = ao.box ? NaN : -rectOf(ao.root).top;
+    const height = fullHeight(ao.root);
+    const known = measured === height;
+    measured = height;
     for (const [el, part] of parts) {
-      if (ao.spent + performance.now() - start > LOOKS_MS) break;
+      if (ao.spent + performance.now() - start > LOOKS_MS) { measured = -1; break; }
+      if (known && (part.end < above - 3 * innerHeight || part.start > above + 4 * innerHeight)) continue;
       const rect = rectOf(el);
+      part.start = rect.top + above;
+      part.end = rect.bottom + above;
       if (rect.bottom < -innerHeight || rect.top > 2 * innerHeight) continue; // looked at when the window comes near
       const was = part.now;
       const now = part.now = state(el);
@@ -463,8 +536,8 @@ export const WATCH_PARTS = String.raw`(() => {
       }
       // What was found while it moved gives way only to what is clearer, to another sign of moving, or to rest.
       const names = Object.keys(REST);
-      const known = names.some(name => name !== "opacity" && now[name] !== was[name]) || names.every(name => goal[name] === now[name]);
-      if (!part.best || lessShown(part.best, goal) || known && !lessShown(goal, part.best)) Object.assign(part, { best: goal, turn });
+      const sure = names.some(name => name !== "opacity" && now[name] !== was[name]) || names.every(name => goal[name] === now[name]);
+      if (!part.best || lessShown(part.best, goal) || sure && !lessShown(goal, part.best)) Object.assign(part, { best: goal, turn });
       // It becomes clear, but stands where it was before: one more look tells whether it moves there as well.
       const maybeMoves = goal.opacity !== now.opacity && ["transform", "translate", "scale"].some(name => now[name] !== "none" && goal[name] === now[name]);
       if ((isHidden(goal) || maybeMoves) && part.waits < 2 && (textOf(el).trim() || matches(el, "img, svg, :has(img, svg)"))) {
