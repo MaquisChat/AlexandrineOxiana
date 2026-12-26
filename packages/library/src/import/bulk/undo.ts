@@ -149,7 +149,10 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   if (!rec) throw new NotFoundError("Import batch", batchId);
   if (rec.state === "undone") throw new BatchRefusedError("This import has already been undone.", false, "finished");
   const projectRel = repo.getProject(projectId).folder;
-  const journal = await readJournal(repo, projectId, rec.dir);
+  const lines = await readJournal(repo, projectId, rec.dir);
+  // FR-1011: a line that notes what an undo cut short left for other imports repeats the merge's line: it is no other merge.
+  const journal = lines.filter((e) => !e.merge?.left);
+  const notes = lines.filter((e) => e.merge?.left);
   const kept: UndoKept[] = [];
 
   // 1. Merges, newest first, exactly what each one added. Z5 (R224 b): a "gone from Zotero" mark whose own batch is
@@ -171,7 +174,7 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
       async (ops) => {
         const now = await ops.readSource(e.mergedInto!);
         // FR-1011: read inside the change, so a merge decided while this undo runs is seen.
-        const shared = shareOut(e.merge!, batchId, await others(e.mergedInto!));
+        const shared = shareOut(e.merge!, batchId, await others(e.mergedInto!), now);
         const r = revertMerge(now, shared.rec, ops.tx.at, ops.tx.actor, (id) => undone.has(id));
         for (const a of r.removed) await ops.trashAssetFile(a);
         for (const path of r.kept) kept.push({ kind: "field", id: path, sourceId: e.mergedInto!, reason: "changed after the import; kept" });
@@ -203,7 +206,10 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
           await ops.writeSource(now, r.next);
           await resolveUndoneWithdrawals(ops, now, r.next, r.carriedStays ? [] : (shared.rec.addedReviewIds ?? []));
         }
-        if (shared.left) await appendJournal(ops.tx, projectRel, rec.dir, [{ ...e, merge: { ...e.merge!, left: shared.left } }]);
+        if (shared.left && !notes.some((n) => n.key === e.key && n.mergedInto === e.mergedInto && isDeepStrictEqual(n.merge!.left, shared.left))) {
+          const { tombstoned: _t, ...line } = e;
+          await appendJournal(ops.tx, projectRel, rec.dir, [{ ...line, merge: { ...e.merge!, left: shared.left } }]);
+        }
         return r.changed;
       },
       { op: "import.undo.merge", entity: { type: "source", id: e.mergedInto } },

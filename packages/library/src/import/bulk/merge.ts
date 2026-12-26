@@ -219,9 +219,10 @@ const partsAdded = (r: MergeRecord): SharedParts => ({
 
 /**
  * FR-1011: the record to revert when other imports were merged into the same source: without what a merge of an import
- * that stands found there (`left`, to be recorded), and with what an undone import left for this batch's merge.
+ * that stands found there (`left`, to be recorded), and with what an undone import left for this batch's merge. Work that
+ * waits on `cur` for a file left there stays with the file (and goes with it).
  */
-export function shareOut(rec: MergeRecord, batchId: string, others: ReadonlyArray<{ batchId: string; undone: boolean; merge: MergeRecord }>): { rec: MergeRecord; left?: NonNullable<MergeRecord["left"]> } {
+export function shareOut(rec: MergeRecord, batchId: string, others: ReadonlyArray<{ batchId: string; undone: boolean; merge: MergeRecord }>, cur?: Pick<SourceFile, "pendingProxies" | "pendingOcr">): { rec: MergeRecord; left?: NonNullable<MergeRecord["left"]> } {
   const mine = partsAdded(rec);
   const left = partsAdded({ addedAssetIds: [], filled: [], addedEvidence: [] });
   const forBatches = new Set<string>();
@@ -245,6 +246,8 @@ export function shareOut(rec: MergeRecord, batchId: string, others: ReadonlyArra
     for (const o of others) if (!o.undone && o.merge.found?.[k].some((id) => left[k].includes(id))) forBatches.add(o.batchId);
     mine[k] = [...all];
   }
+  const waiting = [...(cur?.pendingProxies ?? []), ...(cur?.pendingOcr ?? [])].filter((j) => left.assetIds.includes(j.assetId)).map((j) => j.id);
+  mine.jobIds = mine.jobIds.filter((id) => !waiting.includes(id));
   const { addedSessionId: _s, ...rest } = rec;
   return {
     rec: {
@@ -285,11 +288,18 @@ export function revertMerge(
   changed: boolean;
 } {
   const ids = new Set(rec.addedAssetIds);
-  // Derived assets made from a removed original (its viewing proxy, R85 I1) go with it.
-  for (const a of cur.assets) if (a.derivation?.parents.some((p) => ids.has(p))) ids.add(a.id);
   // FR-1011: a version edited from one the merge brought stays, with the versions it was edited from (a machine's with its
-  // segments: the other file of the same run).
+  // segments: the other file of the same run) — unless the file they were all made from goes. An edit made after that
+  // file was destroyed names the version edited as its parent (FR-842), so the versions between are followed.
   const brought = new Set(rec.addedAssetIds);
+  const byId = new Map(cur.assets.map((a) => [a.id, a]));
+  const fromRemoved = (a: Asset, seen = new Set<string>()): boolean =>
+    (a.derivation?.parents ?? []).some((p) => {
+      const parent = byId.get(p);
+      if (!parent || seen.has(p)) return false;
+      seen.add(p);
+      return parent.kind === "transcript" && parent.role === "derived" ? fromRemoved(parent, seen) : brought.has(p);
+    });
   const keepBase = (a: Asset): void => {
     const base = cur.assets.find((b) => b.id === a.derivation?.params.basedOn && ids.has(b.id));
     if (!base) return;
@@ -297,7 +307,9 @@ export function revertMerge(
     for (const b of cur.assets) if (b.id === base.id || (b.role === "derived" && brought.has(b.id) && run(b) === run(base))) ids.delete(b.id);
     keepBase(base);
   };
-  for (const a of cur.assets) if (!ids.has(a.id)) keepBase(a);
+  for (const a of cur.assets) if (!brought.has(a.id) && !fromRemoved(a)) keepBase(a);
+  // Derived assets made from a removed file (its viewing proxy, R85 I1) go with it.
+  for (const a of cur.assets) if (a.derivation?.parents.some((p) => ids.has(p))) ids.add(a.id);
   const carriedStays =
     cur.assets.some((a) => brought.has(a.id) && !ids.has(a.id)) ||
     cur.annotations.some((a) => rec.addedAnnotationIds?.includes(a.id) && rec.carriedAnnotations?.[a.id] !== undefined && annotationHash(a) !== rec.carriedAnnotations[a.id]);
