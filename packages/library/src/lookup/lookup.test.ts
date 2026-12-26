@@ -486,10 +486,10 @@ describe("lookupIsbn", () => {
     });
   });
 
-  it("FR-1039: a silent Library of Congress is tried once, and not for the later books of the same run; another run asks again", async () => {
+  it.each(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"])("FR-1039: a silent Library of Congress (%s) is tried once, and not for the later books of the same run; another run asks again", async (code) => {
     openlibrary().intercept({ path: () => true, method: "GET" }).reply(404, "").persist();
     let tried = 0;
-    const silent = Object.assign(new Error("Connect Timeout Error"), { name: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT" });
+    const silent = Object.assign(new Error("no answer in time"), { code });
     const http = client();
     const run = ctx(http);
     // An answer kept from another day still serves in a run that met the silence.

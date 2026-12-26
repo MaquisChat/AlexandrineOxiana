@@ -683,6 +683,13 @@ describe("OpenAlex's daily allowance", () => {
       [`not JSON`, { "x-ratelimit-remaining": "0", "retry-after": "3600" }, true],
       [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "1", "x-ratelimit-reset": "3600" }, false],
       [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "60" }, false],
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "61" }, true],
+      [`{}`, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "61" }, true],
+      // A Retry-After that names no wait does not count: the reset says it.
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "0", "x-ratelimit-reset": "3600" }, true],
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "-5", "x-ratelimit-reset": "3600" }, true],
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "1.5", "x-ratelimit-reset": "3600" }, true],
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "0" }, false],
       [`{}`, { "x-ratelimit-remaining": "0" }, false],
       [`{}`, { "x-ratelimit-remaining": "00x", "retry-after": "3600" }, false],
       // Words alone show nothing.

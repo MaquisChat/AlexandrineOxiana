@@ -123,15 +123,15 @@ const reasonOf = (body: string): string | undefined => /"reason"\s*:\s*"([^"\\]*
  * (FR-1039). OpenAlex names the limit that was met in the body's `reason`, and only "daily_budget" is the day's: the
  * others ("requests_per_second", a new account's "first_dollar", "broad_boolean_query" …) ask for a short wait, though
  * their sentences name the budget too and they carry the day's X-RateLimit-Reset. Without a `reason` it is the day's
- * only when X-RateLimit-Remaining is exactly 0 together with a wait of more than a minute (Retry-After; without a
- * readable one, X-RateLimit-Reset). Every other 429 is ordinary: the client waits as told and asks again, and nothing
+ * only when X-RateLimit-Remaining is exactly 0 together with a wait of more than a minute (Retry-After; when that names
+ * no wait, X-RateLimit-Reset). Every other 429 is ordinary: the client waits as told and asks again, and nothing
  * is paused.
  */
 export function isOpenAlexBudgetSpent(a: RateLimitAnswer, now: number = Date.now()): boolean {
   const reason = reasonOf(a.body);
   if (reason !== undefined) return reason === "daily_budget";
   if (a.remaining !== 0) return false;
-  const wait = retryAfterMs(a.retryAfter, now) ?? (a.reset === undefined ? 0 : resetTime(a.reset, now) - now);
+  const wait = retryAfterMs(a.retryAfter, now) || (a.reset === undefined ? 0 : resetTime(a.reset, now) - now);
   return wait > SHORT_WAIT_MS;
 }
 
