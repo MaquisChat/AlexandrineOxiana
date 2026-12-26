@@ -159,6 +159,9 @@ export class PageScroller {
   private readonly atStart = new Map<Element, { top: number; height: number; place: Element | null }>();
   private waitLeft = PICTURES_WAIT_MS;
   private boxLifted = false;
+  /** Sees what is put into the lifted box, and how often text came first in each of its parts. */
+  private loads: MutationObserver | undefined;
+  private readonly putFirst = new Map<Element, number>();
   private over = false;
 
   constructor(private readonly win: Window) {
@@ -342,6 +345,8 @@ export class PageScroller {
     }
     for (const [el, values] of changes) this.put(el, values);
     this.boxLifted = true;
+    this.loads = new MutationObserver((records) => this.stopLoading(records));
+    this.loads.observe(box, { childList: true, subtree: true });
   }
 
   /** What stands first in a scrolled box as the reader sees it, to find the place again if the page puts more above it. */
@@ -360,16 +365,40 @@ export class PageScroller {
   }
 
   /**
+   * In a box laid out in full, the mark by which a chat knows that its top is in view stays in view: it would load
+   * message after message, and the picture would run after the text. So the third time that text is put above all else in
+   * the same part of the box, and from then on, it is not shown until the picture is taken. Anything else that the page
+   * adds is left alone. Called before the browser paints.
+   */
+  private stopLoading(records: MutationRecord[]): void {
+    for (const parent of new Set(records.map((r) => r.target as Element))) {
+      if (!this.atStart.has(parent)) continue;
+      // A list that draws only the rows near the reader takes others away for them.
+      if (records.some((r) => r.target === parent && Array.from(r.removedNodes).some((n) => this.atStart.has(n as Element)))) continue;
+      const now = new Set(records.filter((r) => r.target === parent).flatMap((r) => Array.from(r.addedNodes)));
+      const shown = (Array.from(childrenOf(parent)).filter((n) => typeOf(n) === 1) as Element[])
+        .filter((el) => el.getClientRects().length && !/^(?:absolute|fixed)$/.test(this.css(el).position) && lettersIn(el));
+      if (!shown.some((el) => this.atStart.has(el))) continue;
+      const highest = Math.min(...shown.filter((el) => !now.has(el)).map((el) => this.topOf(el)));
+      const first = shown.filter((el) => now.has(el) && !this.atStart.has(el) && this.topOf(el) < highest);
+      if (!first.length) continue;
+      const times = (this.putFirst.get(parent) ?? 0) + 1;
+      this.putFirst.set(parent, times);
+      if (times > 2) for (const el of first) this.put(el, { display: "none" });
+    }
+  }
+
+  /**
    * How far down most of the text that stood in the lifted box at the start has moved since: a chat loads its earlier
-   * messages when the top of its box comes into view, as it does in the picture. Nothing that the page adds is hidden;
-   * the picture becomes longer by as much, so that the text that stood there is still in it to its end.
+   * messages when the top of its box comes into view, as it does in the picture. The picture becomes longer by as much,
+   * so that the text that stood there is still in it to its end.
    */
   private pushedDown(): number {
     if (!this.boxLifted) return 0;
     const moved: Array<{ by: number; letters: number }> = [];
     let all = 0;
     for (const [el, { top }] of this.atStart) {
-      if (Number.isNaN(top) || !el.isConnected || !el.getClientRects().length) continue;
+      if (Number.isNaN(top) || !el.isConnected || !el.checkVisibility({ visibilityProperty: true })) continue;
       const letters = ownLetters(el);
       if (letters) moved.push({ by: this.topOf(el) - top, letters });
       all += letters;
@@ -443,6 +472,7 @@ export class PageScroller {
 
   restore(): void {
     this.over = true;
+    this.loads?.disconnect();
     const all = [...this.changed.values()];
     const untouched = all.filter((c) => !c.touched && c.style.cssText === c.after);
     // Only the capture's own values are taken back: what the page has replaced or removed since stays so.

@@ -340,6 +340,51 @@ for (const [name, path, markup, top, where] of [
   await page.close();
 });
 
+for (const [name, path, size, wait] of [["slowly", "/endless", 10, 500], ["fast", "/endless-fast", 30, 250], ["one by one", "/endless-single", 1, 30]] as const)
+  test(`a chat that never stops loading earlier messages while its top is in view, ${name}: every message that stood there is in the picture (FR-1079)`, async () => {
+    serve(
+      path,
+      `<!doctype html><title>Chat</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}</style><div id="c">${MARK}${MESSAGES.join("")}</div>
+      <script>const c=document.querySelector("#c"),s=document.querySelector("#s");c.scrollTop=9999;let k=0;
+      const o=new IntersectionObserver(([e])=>{if(!e.isIntersecting||k>=3000)return;o.disconnect();setTimeout(()=>{for(let i=0;i<${size};i++)s.insertAdjacentHTML("afterend",'<p class="old">Earlier '+k+++'</p>');o.observe(s)},${wait})},{root:c});o.observe(s)</script>`,
+    );
+    const page = await open(`${SITE}${path}`);
+    const { height, columns } = await read(await capture(`${SITE}${path}`), 640);
+    expect(await page.evaluate(() => document.querySelectorAll(".old").length)).toBeGreaterThan(2 * size); // it went on
+    expect(height).toBeLessThanOrEqual(3010 + 2 * size * 50);
+    // One that is loaded between two frames can bring some of them into the picture twice; none is missing.
+    expect(Array.from({ length: 60 }, (_, i) => i).filter((i) => !at(columns[0]!, `${i},77,77`).length)).toEqual([]);
+    expect(at(columns[0]!, "59,77,77").at(-1)).toEqual([height - 50, height]);
+    // Nothing stays hidden from the reader.
+    expect(await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>(".old")).filter((el) => getComputedStyle(el).display === "none").length)).toBe(0);
+    await page.close();
+  });
+
+test("text that nobody sees does not count for how far a chat was pushed down (FR-1079)", async () => {
+  serve(
+    "/chat-menu",
+    `<!doctype html><title>Chat</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}nav{position:absolute;top:0;visibility:hidden;width:200px;height:20px;overflow:hidden}</style><nav>${"menu ".repeat(400)}</nav><div id="c">${MARK}${MESSAGES.join("")}</div>
+    <script>const c=document.querySelector("#c"),s=document.querySelector("#s");c.scrollTop=9999;
+    const o=new IntersectionObserver(([e])=>{if(!e.isIntersecting)return;o.disconnect();for(let i=0;i<20;i++)s.insertAdjacentHTML("afterend",'<p>Earlier</p>')});o.observe(s)</script>`,
+  );
+  const page = await open(`${SITE}/chat-menu`);
+  const { height, columns } = await read(await capture(`${SITE}/chat-menu`), 640);
+  expect(height).toBe(4010);
+  expect(at(columns[0]!, "59,77,77")).toEqual([[3960, 4010]]);
+  await page.close();
+});
+
+test("a page that scrolls as a whole and puts new entries at its top while it is scrolled is not followed (FR-1086)", async () => {
+  serve(
+    "/live",
+    `<!doctype html><title>Live</title><style>body{margin:0;background:#fff}p{margin:0;height:50px}</style><main>${MESSAGES.join("")}</main>
+    <script>const m=document.querySelector("main");addEventListener("scroll",()=>m.insertAdjacentHTML("afterbegin",'<p>New entry</p>'.repeat(4)))</script>`,
+  );
+  const page = await open(`${SITE}/live`);
+  expect((await read(await capture(`${SITE}/live`), 640)).height).toBe(3000);
+  await page.close();
+});
+
 test("text that the page puts in the place of another part of its text stays in the picture (FR-1079)", async () => {
   serve(
     "/replaced",
