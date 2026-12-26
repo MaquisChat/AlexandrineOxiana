@@ -54,7 +54,7 @@ import { fileTypeFromFile } from "file-type";
 import { eventStamp, findDuplicate, type DupKey, type FileNamePattern, type SourceFile } from "@ao/core";
 import { UnsafeFileError, extractMetadata } from "../extract/index.js";
 import { TITLES_WITHHELD_NOTE, forgetSensitiveIfLocked, lookupContextFor, titlesWithheld, type HttpClient, type LookupContext } from "../lookup/index.js";
-import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
+import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
 import { whileOpen } from "../library.js";
 import { LookupCancelledError } from "../lookup/http.js";
 import { kindFor, mimeFor } from "../repo/io.js";
@@ -120,6 +120,11 @@ export interface AttachOpts {
   stop?: AbortSignal;
   /** FR-1039: the watch that brings the files in one by one: a service that is silent is not asked again for each of them (`LookupContext.longRun`). */
   longRun?: object;
+  /**
+   * FR-1151: called when the library refused the file (it is read-only by now, or its drive gave no answer about the
+   * lock): the file's outcome is then "failed", but it is no problem of the file.
+   */
+  onLibraryRefused?: () => void;
 }
 
 /** The tool name a watched folder's sources carry in their provenance, and the external key that names the watch. */
@@ -584,6 +589,7 @@ export function createAttach(deps: AttachDeps): Attach {
         else if (err instanceof ProjectLockedError) out.push(failed(path, REASONS.locked));
         else if (err instanceof UnsafeFileError) out.push(failed(path, REASONS.unsafe));
         else {
+          if (err instanceof ReadOnlyLibraryError) opts.onLibraryRefused?.();
           deps.debug?.(`attach failed unexpectedly: ${err instanceof Error ? err.name : "error"}`);
           out.push(failed(path, REASONS.failed));
         }

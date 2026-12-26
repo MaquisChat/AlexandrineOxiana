@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { importChange } from "./repo.js";
 import { SimulatedCrash, seams } from "./testing.js";
-import { NO_ANSWER, PASS, REFUSED, SOON, STORE, at, byHand, cleanUp, computer, gate, holdAt, holder, lockFile, lockOfB, log, markers, note, openLib, root, said, silent, sleep10, soon, start, text, w, wait, type Call } from "./sleep-test-kit.js";
+import { NO_ANSWER, PASS, REFUSED, SOON, STORE, at, byHand, cleanUp, computer, gate, holdAt, holder, lockFile, lockOfB, log, markers, note, openLib, openRepoOn, root, said, silent, sleep10, soon, start, text, w, wait, wall, type Call } from "./sleep-test-kit.js";
 
 afterEach(cleanUp);
 
@@ -287,5 +287,158 @@ describe("an encrypted project", () => {
     expect([await said(A.repo.unlockProject(p.id, PASS)), A.repo.isUnlocked(p.id)]).toEqual([NO_ANSWER, false]);
     end();
     expect([await said(A.repo.unlockProject(p.id, PASS)), A.repo.isUnlocked(p.id), (await log(p)).ok]).toEqual(["saved", true, true]);
+  });
+});
+
+describe("how long the lock counts as ours", () => {
+  const eio = () => Object.assign(new Error("io"), { code: "EIO" });
+  const unreadable = (e: Call) => { if (e.name === "readFile" && e.path === lockFile()) throw eio(); };
+  /** How often the lock file is read while A saves. */
+  async function readsIn(save: () => Promise<string>) {
+    let n = 0; w.before = (e) => { if (e.name === "readFile" && e.path === lockFile()) n++; };
+    expect(await save()).toBe("saved"); w.before = undefined; return n;
+  }
+  it("59 seconds after the last good check nothing is asked, after 61 the lock file is, by either clock", async () => {
+    const p = await start(); w.mono = 1_000; const A = await computer("A"); const save = () => said(note(A.repo, p, "A"));
+    const seen: boolean[] = [];
+    for (const on of [(ms: number) => wall(ms), (ms: number) => (w.mono! += ms)]) for (const ms of [59_000, 2_000]) { on(ms); seen.push((await readsIn(save)) > 0); }
+    expect(seen).toEqual([false, true, false, true]);
+  });
+  it("failures: 119 seconds after the last good check the library is kept, after 121 it is lost", async () => {
+    await start(); const A = await computer("A"); w.before = unreadable;
+    wall(119_000); await w.ticks.get("A")!(); const kept = A.lib.mode;
+    wall(2_000); await w.ticks.get("A")!();
+    expect([kept, A.lib.mode]).toEqual(["read-write", "read-only"]);
+  });
+  it.each([["the lock cannot be read", unreadable], ["the lock cannot be written", (e: Call) => { if (lockTmp(e)) throw eio(); }]])("the wall clock was set back and for a moment %s: kept; for two minutes by the clock that goes forward: lost", async (_n, fails) => {
+    const p = await start(); w.mono = 1_000; const A = await computer("A"); wall(-3_600_000);
+    w.before = fails; await w.ticks.get("A")!(); w.before = undefined; await w.ticks.get("A")!();
+    expect([A.lib.mode, w.lost, await said(note(A.repo, p, "A"))]).toEqual(["read-write", [], "saved"]);
+    wall(-3_600_000); w.mono += 121_000; w.before = fails; await w.ticks.get("A")!();
+    expect(A.lib.mode).toBe("read-only");
+  });
+  it("another computer holds it, and only the wall clock, which went back, can tell: refused", async () => {
+    const p = await start(); w.mono = 1_000; const A = await computer("A"); lockOfB(); wall(-1_000);
+    expect([await said(note(A.repo, p, "A")), A.lib.lockedBy]).toEqual([REFUSED, "host-B"]);
+  });
+  it("a heartbeat that writes for 50 seconds: its time counts from before it", async () => {
+    const p = await start(); const A = await computer("A");
+    const h = holdAt(lockTmp); const t = w.ticks.get("A")!(); await h.there; wall(50_000); h.go(); await t; wall(20_000);
+    expect(await readsIn(() => said(note(A.repo, p, "A")))).toBeGreaterThan(0);
+  });
+  it("after a sleep, another computer's lock comes while the check waits after its writing: lost", async () => {
+    const p = await start(); const A = await computer("A"); await sleep10(); let on = true;
+    w.after = (e) => { if (on && e.name === "rename" && e.path === lockFile()) { on = false; lockOfB(); } };
+    expect([await said(note(A.repo, p, "A")), A.lib.lockedBy, holder()]).toEqual([REFUSED, "host-B", "dev-B"]);
+  });
+  it("the drive comes back between the look for the lock and the look for the library: not lost", async () => {
+    const p = await start(); const A = await computer("A"); await sleep10(); let n = 0;
+    w.before = (e) => { if (e.name === "readFile" && e.path === lockFile() && n++ === 0) throw Object.assign(new Error("gone"), { code: "ENOENT" }); };
+    expect([await said(note(A.repo, p, "A")), A.lib.mode, holder()]).toEqual(["saved", "read-write", "dev-A"]);
+  });
+  it.each([["reading", (e: Call) => e.name === "readFile" && e.path === lockFile()], ["writing", lockTmp]])("a silent drive: one %s of the lock at most is under way, however often it is asked", async (_n, hangs) => {
+    const p = await start(); const A = await computer("A", SOON); await sleep10();
+    const go = gate(); let under = 0; w.before = (e) => (hangs(e) ? (under++, go.at) : undefined);
+    for (let i = 0; i < 6; i++) await (i % 2 ? w.ticks.get("A")!() : said(note(A.repo, p, "A")));
+    const most = under; w.before = undefined; go.go();
+    expect([most, A.lib.mode, await said(note(A.repo, p, "A"))]).toEqual([1, "read-write", "saved"]);
+  });
+});
+
+describe("asleep as the library opens", () => {
+  it("in the last reading of the lock just taken: the old answer is not good for another minute", async () => {
+    const p = await start();
+    const h = holdAt((e) => e.name === "readFile" && e.path === lockFile() && holder() === "dev-A", "after");
+    const o = openLib("A"); await h.there; await sleep10(); lockOfB(); const was = await log(p); h.go();
+    const lib = await o; const repo = await openRepoOn(lib);
+    expect([await said(note(repo, p, "a")), lib.mode, holder(), await log(p)]).toEqual([REFUSED, "read-only", "dev-B", was]);
+  });
+  it("before library.json goes to its place: the other computer's stands", async () => {
+    await start();
+    const h = holdAt((e) => e.name === "open" && e.path.startsWith(at("library.json.tmp-")));
+    const o = openLib("Z"); expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there"); await sleep10(); lockOfB();
+    writeFileSync(at("library.json"), JSON.stringify({ ...JSON.parse(text("library.json")), libraryId: "019a7000-0000-7000-8000-000000000009" })); const was = text("library.json");
+    h.go(); const lib = await o;
+    expect([text("library.json"), lib.mode, lib.lockedBy]).toEqual([was, "read-only", "host-B"]);
+  });
+  it("before a cut-off last reason is cut away: the other's reason stands", async () => {
+    await start(); const file = "audit-reasons.jsonl"; writeFileSync(at(file), '{"of":"old"}\n{"cut'); const lib = await openLib("A");
+    const h = holdAt((e) => e.name === "readFile" && e.path === at(file), "after"); const o = openRepoOn(lib); await h.there; await sleep10(); lockOfB();
+    const now = '{"of":"old"}\n{"of":"B"}\n'; writeFileSync(at(file), now); h.go(); await o;
+    expect(text(file)).toBe(now);
+  });
+});
+
+describe("asleep between a question and its step", () => {
+  it("before the first line of the note of a change: no note is left, and the project takes changes at the next opening", async () => {
+    const p = await start(); const A = await computer("A");
+    const h = holdAt((e) => e.name === "stat" && e.path === at(".tmp")); const o = said(note(A.repo, p, "A"));
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there"); await sleep10();
+    const B = await computer("B"); await note(B.repo, p, "b"); h.go(); const a = await o; const left = markers();
+    await B.lib.close(); const C = await computer("C");
+    expect([a, left, await said(note(C.repo, p, "c"))]).toEqual([REFUSED, [], "saved"]);
+  });
+  it("after the note's line, before a line of a file: B's line stands alone", async () => {
+    const p = await start(); const f = `${p.folder}/Sources/lines.jsonl`; const A = await computer("A"); let on = false;
+    await A.repo.mutate(p.id, STORE, async (tx) => tx.appendLine(f, "old"));
+    w.afterRename = (path) => { if (on && /txn-[^/]*json$/.test(path)) { on = false; byHand(() => writeFileSync(at(f), "old\nB1\n")); } };
+    on = true; const o = await said(A.repo.mutate(p.id, STORE, async (tx) => tx.appendLine(f, "A1")));
+    expect([on, o, text(f)]).toEqual([false, REFUSED, "old\nB1\n"]);
+  });
+  it("in the undo of a line, as the file is looked at: B's line is not cut away", async () => {
+    const p = await start(); const f = `${p.folder}/Sources/lines.jsonl`; const A = await computer("A"); let failed = false;
+    await A.repo.mutate(p.id, STORE, async (tx) => tx.appendLine(f, "old"));
+    const h = holdAt((e) => failed && e.name === "lstat" && e.path === at(f));
+    const o = said(A.repo.mutate(p.id, STORE, async (tx) => { await tx.appendLine(f, "A1"); failed = true; throw new Error("later"); }));
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there"); await sleep10(); lockOfB(); writeFileSync(at(f), "old\nB1\n"); h.go();
+    expect([await o, text(f)]).toEqual([REFUSED, "old\nB1\n"]);
+  });
+  it("the change log's line of a library-wide tag fails after a sleep: the other's list of tags stands", async () => {
+    await start(); const A = await computer("A"); await A.repo.createTag("workspace", "old"); let on = true;
+    const lines = () => readdirSync(at("changes")).map((n) => text(`changes/${n}`)).join("");
+    w.beforeFsync = () => { if (!on || !lines().includes("from A")) return; on = false; byHand(() => writeFileSync(at("tags.json"), '{"of":"B"}')); throw Object.assign(new Error("io"), { code: "EIO" }); };
+    await said(A.repo.createTag("workspace", "from A"));
+    expect([on, text("tags.json")]).toEqual([false, '{"of":"B"}']);
+  });
+});
+
+describe.each(["undone", "closed"] as const)("an interrupted change %s by hand", (how) => {
+  /** C holds the library with one interrupted change that waits for a choice (the library was made on A: C has no record to miss). */
+  async function waiting() {
+    const p = await start(); const f = `${p.folder}/Sources/lines.jsonl`; const gone = `${p.folder}/Sources/gone.txt`; const K = await computer("K");
+    await K.repo.mutate(p.id, STORE, async (tx) => tx.writeFile(gone, "x"));
+    seams.crashAt = "before-audit";
+    await expect(K.repo.mutate(p.id, STORE, async (tx) => { await tx.appendLine(f, "K1"); if (how === "closed") await tx.trash(gone); })).rejects.toBeInstanceOf(SimulatedCrash);
+    if (how === "closed") for (const n of readdirSync(at(".tmp"))) if (n.startsWith("trash-")) unlinkSync(at(".tmp", n)); // the copy the app kept is gone
+    await K.lib.close(); if (how === "undone") seams.failUndo = "append";
+    const A = await computer("C"); seams.failUndo = undefined; const [pw] = await A.repo.pendingWrites();
+    const choose = () => (how === "closed" ? A.repo.closePendingWrite(pw!.txn, p.id) : A.repo.resolvePendingWrite(pw!.txn, "roll-back"));
+    const chosen = () => text(`.tmp/txn-${pw!.txn}.json`).includes('"resolve"') && text(f) === "GONE";
+    const segment = () => `${p.folder}/audit/${readdirSync(at(p.folder, "audit")).at(-1)!}`;
+    return { p, choose, chosen, segment };
+  }
+  it("asleep before its entry: nothing follows the other's entries", async () => {
+    const { p, choose, chosen } = await waiting();
+    const h = holdAt((e) => e.path === at(p.folder, "audit") && chosen()); const o = said(choose());
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there"); await sleep10();
+    const B = await computer("B"); for (const x of await B.repo.pendingWrites()) await B.repo.closePendingWrite(x.txn, p.id);
+    await note(B.repo, p, "b"); const was = await log(p); h.go();
+    expect([await o, await log(p), await said(note(B.repo, p, "b2")), (await log(p)).ok]).toEqual([REFUSED, was, "saved", true]);
+  });
+  it("asleep before a cut-off entry of an earlier try is cut away: the other's entry stands", async () => {
+    const { choose, segment } = await waiting(); const file = segment(); const whole = text(file);
+    seams.crashAt = "torn-audit"; await expect(choose()).rejects.toBeInstanceOf(SimulatedCrash); expect(text(file).endsWith("\n")).toBe(false);
+    const there = gate(), go = gate(); let opened = false, on = true; // the look for a cut-off end opens the file, then reads it
+    w.before = (e) => { if (e.path === at(file) && e.name !== "readFile") opened = e.name === "open"; };
+    w.after = (e) => { if (on && opened && e.name === "readFile" && e.path === at(file)) { on = false; there.go(); return go.at; } };
+    const o = said(choose()); expect(await Promise.race([there.at.then(() => "there"), o])).toBe("there"); await sleep10(); lockOfB();
+    writeFileSync(at(file), `${whole}{"b":1}\n`); go.go();
+    expect([await o, text(file)]).toEqual([REFUSED, `${whole}{"b":1}\n`]);
+  });
+  it("asleep after its entry: the note of the change is left to the other computer", async () => {
+    const { choose, segment } = await waiting(); const file = segment();
+    const h = holdAt((e) => e.path.startsWith(join(w.kit.tmp, "config-C")) && text(file).includes("txn.resolve")); const o = said(choose());
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there"); await sleep10(); lockOfB(); h.go();
+    expect([await o, markers().length]).toEqual([REFUSED, 1]);
   });
 });

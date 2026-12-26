@@ -2166,8 +2166,9 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     }
     current = { abs, b };
     let o: AttachOutcome | undefined;
+    let libraryRefused = false;
     try {
-      [o] = await attach.attachFiles(projectId, [abs], { ...(persist ? { origin: { watchId: watchId! } } : {}), ...(collectionId ? { collectionId } : {}), stop: stopCtl.signal, longRun: stopCtl });
+      [o] = await attach.attachFiles(projectId, [abs], { onLibraryRefused: () => (libraryRefused = true), ...(persist ? { origin: { watchId: watchId! } } : {}), ...(collectionId ? { collectionId } : {}), stop: stopCtl.signal, longRun: stopCtl });
     } catch (err) {
       deps.debug?.(`watched folder: import failed (${err instanceof Error ? err.name : "error"})`);
       o = { path: abs, outcome: "failed", reason: WATCH_REASONS.failed };
@@ -2202,6 +2203,12 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
       // is gone (above).
       imports.unshift(job);
       void stopWith(WATCH_REASONS.libraryClosed, true);
+      return;
+    }
+    if (o.outcome === "failed" && libraryRefused) {
+      // FR-1151: nothing of it was written, and it is no problem of the file (the drive gave no answer about the lock): it is
+      // looked at again. If another computer has the library by now, this watch stops before that look, as above.
+      settling.set(rel, { a: b, at: Date.now(), flags });
       return;
     }
     if (o.outcome === "failed" && o.reason === NOT_DOWNLOADED_REASON) {

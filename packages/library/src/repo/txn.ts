@@ -172,6 +172,11 @@ export class TxnLog {
     return join(this.dir, `txn-${this.id}.json`);
   }
 
+  /** FR-1151: the lock is asked again directly before the marker goes to its place: making its folder, or its file, may be slept through. */
+  private write(): Promise<void> {
+    return writeSmallFileAtomic(this.path, JSON.stringify(this.marker), { [beforePlace]: async () => this.hold?.() });
+  }
+
   /** Durably records a step before it is taken. */
   async add(entry: MarkerEntry): Promise<void> {
     await this.hold?.();
@@ -180,7 +185,7 @@ export class TxnLog {
       await makeInside(this.root, this.dir);
       this.dirReady = true;
     }
-    await writeSmallFileAtomic(this.path, JSON.stringify(this.marker));
+    await this.write();
   }
 
   /** Inside a folder this transaction created (undoing that folder removes it). */
@@ -260,7 +265,7 @@ export class TxnLog {
     this.marker.entries.splice(i, 1);
     const j = this.newDirs.lastIndexOf(rel);
     if (j >= 0) this.newDirs.splice(j, 1);
-    await writeSmallFileAtomic(this.path, JSON.stringify(this.marker));
+    await this.write();
   }
 
   async trashed(from: string, to: string, shred = false, identity?: FileIdentity) {

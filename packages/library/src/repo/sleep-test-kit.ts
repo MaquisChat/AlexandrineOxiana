@@ -1,7 +1,7 @@
 /**
  * Test-only (not exported from the package), FR-1151: several computers in one process, each with a heartbeat that the
  * test drives, on one library. "Sleep" is ten minutes on the clock and on the lock file's time without a sign of the
- * holder. The calls that touch the disk can be held or watched (`w.before`, `w.afterRename`, `w.beforeFsync`).
+ * holder. The calls that touch the disk can be held or watched (`w.before`, `w.after`, `w.afterRename`, `w.beforeFsync`).
  */
 import * as nodeModule from "node:module";
 import fsDefault, { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -31,16 +31,22 @@ export const w: {
   mono: number | undefined;
   /** Asked before each asynchronous file call; what it returns is waited for. */
   before: ((e: Call) => unknown) | undefined;
+  /** Asked when such a call has its answer, before the caller gets it. */
+  after: ((e: Call) => unknown) | undefined;
   afterRename: ((path: string) => void) | undefined;
   beforeFsync: (() => void) | undefined;
-} = { kit: undefined as never, libs: [], ticks: new Map(), lost: [], mono: undefined, before: undefined, afterRename: undefined, beforeFsync: undefined };
+} = { kit: undefined as never, libs: [], ticks: new Map(), lost: [], mono: undefined, before: undefined, after: undefined, afterRename: undefined, beforeFsync: undefined };
 
 const real = { ...fspDefault } as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
 for (const name of ["open", "rename", "readFile", "truncate", "stat", "lstat", "unlink", "rm"]) {
   (fspDefault as unknown as Record<string, unknown>)[name] = async (...a: unknown[]) => {
-    const held = w.before?.({ name, path: String(name === "rename" ? a[1] : a[0]) });
+    const call = { name, path: String(name === "rename" ? a[1] : a[0]) };
+    const held = w.before?.(call);
     if (held) await held;
-    return real[name]!(...a);
+    const answer = await real[name]!(...a);
+    const late = w.after?.(call);
+    if (late) await late;
+    return answer;
   };
 }
 const { renameSync, fsyncSync } = fsDefault;
@@ -100,7 +106,9 @@ export async function computer(id: string, over: Parameters<typeof deps>[1] = {}
   return { lib, repo: await openRepoOn(lib) };
 }
 
-const pass = () => (w.kit.clock.now = new Date(w.kit.clock.now.getTime() + 10 * 60_000));
+/** The wall clock alone goes on (or back). */
+export const wall = (ms: number) => (w.kit.clock.now = new Date(w.kit.clock.now.getTime() + ms));
+const pass = () => wall(10 * 60_000);
 /** Ten minutes pass without a sign of the holder, by every clock. */
 export async function sleep10(): Promise<void> {
   pass();
@@ -146,11 +154,11 @@ export function gate() {
   const opened = new Promise<void>((r) => (go = r));
   return { at: opened, go };
 }
-/** Holds the first call that `when` names; `there` resolves when it is reached. */
-export function holdAt(when: (e: Call) => boolean) {
+/** Holds the first call that `when` names (`after`: once it has its answer); `there` resolves when it is reached. */
+export function holdAt(when: (e: Call) => boolean, side: "before" | "after" = "before") {
   const there = gate(), go = gate();
   let on = true;
-  w.before = (e) => {
+  w[side] = (e) => {
     if (!on || !when(e)) return undefined;
     on = false;
     there.go();
@@ -170,7 +178,7 @@ export function silent(): () => void {
   };
 }
 export async function cleanUp(): Promise<void> {
-  w.before = w.afterRename = w.beforeFsync = w.mono = undefined;
+  w.before = w.after = w.afterRename = w.beforeFsync = w.mono = undefined;
   w.lost = [];
   seams.crashAt = seams.failUndo = seams.beforeMkdir = undefined;
   for (const l of w.libs.splice(0)) await l.close().catch(() => {});

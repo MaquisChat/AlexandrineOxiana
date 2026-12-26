@@ -98,10 +98,10 @@ export async function appendLibraryAuditWithReason(core: RepoCore, input: AuditI
  * part, and the text a person typed stands nowhere else. A line without its entry is not shown anyway: a reason is found
  * by its entry's number, hash and project (`withLibraryReasons`, repo.ts).
  */
-async function trimBrokenLastReason(core: RepoCore): Promise<void> {
+async function trimBrokenLastReason(core: RepoCore, tidy: () => Promise<boolean>): Promise<void> {
   const path = join(core.root, LIBRARY_AUDIT_REASONS_FILE);
   const broken = await incompleteTail(path);
-  if (broken) await truncateDurable(path, broken.keep);
+  if (broken && (await tidy())) await truncateDurable(path, broken.keep); // FR-1151: asked after the look, directly before the cut
 }
 
 /** The same refusal on the same UTC day: every field the entry shows is equal (N6). */
@@ -182,7 +182,7 @@ export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined
   // An entry that failed as the library was lost is still said.
   if (!(await writable()) && !failed) return;
   // `tidy` false (FR-1113, the opening a move makes of its own new place): it stays for the next ordinary opening.
-  if (await tidy()) await trimBrokenLastReason(core).catch(() => {});
+  if (await tidy()) await trimBrokenLastReason(core, tidy).catch(() => {});
   try {
     if (failed) throw (failed as { err: unknown }).err;
     if (!(await writable())) return;

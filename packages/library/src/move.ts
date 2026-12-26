@@ -26,7 +26,7 @@ import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { beforePlace, copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
-import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdsLibrary, isClosed, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
+import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdsLibrary, isClosed, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
 import { acquireLock, peekLock, readLock, releaseLock } from "./lock.js";
 import {
@@ -1530,10 +1530,12 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
   };
   /**
    * FR-1151: asleep since the check, another computer may have worked in the old place: what was verified is not what is
-   * there, so the old place is not marked and stays the library.
+   * there, so the old place is not marked and stays the library. Not asked of a source that never had the lock (opened anew
+   * after its mark was written: read-only, "moved"): the old copy's own lock is taken below.
    */
   const sourceHeld = async () => {
     if (!ctx.source || resolve(ctx.source.root) !== oldRoot || isClosed(ctx.source)) return;
+    if (ctx.source.mode !== "read-write" && !lockLost(ctx.source) && lockSure(ctx.source)) return;
     if (!(await holdsLibrary(ctx.source))) throw new MoveVerificationError(["library.json"], 1, VERIFICATION_FAILED);
   };
   /** Writes in the old folder stay inside it; with a split, only library.json and Projects/<moved>/ may be touched. */

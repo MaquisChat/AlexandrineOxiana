@@ -4,12 +4,13 @@ import { lstat, mkdir, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { newId } from "@ao/core";
 import type { Deps } from "./deps.js";
-import { writeFileAtomic } from "./fs/atomic.js";
+import { beforePlace, writeFileAtomic } from "./fs/atomic.js";
 import { CloseInsideChangeError } from "./repo/errors.js";
 import {
   LockNotWritableError,
   NOT_WRITABLE_CODES,
   acquireLock,
+  lockStamp,
   peekLock,
   readLock,
   releaseLock,
@@ -418,6 +419,7 @@ export async function openLibraryInternal(
     await note(root, meta, deps);
     return readOnly("locked-by-other-device", undefined, peeked);
   }
+  let takenAt = lockStamp(deps); // FR-1151: from before the lock is read, not from when the answer is here
   let got: Awaited<ReturnType<typeof acquireLock>>;
   try {
     got = await acquireLock(root, deps, () => mine() && wanted());
@@ -457,7 +459,7 @@ export async function openLibraryInternal(
     opts.onLockLost?.(holder);
   };
   try {
-    hb = startHeartbeat(root, deps, lockLost);
+    const beat = (hb = startHeartbeat(root, deps, lockLost, takenAt));
     // Re-read: library.json may have changed while we waited for the lock.
     const fresh = await readMeta(root);
     const hint = hintFor(root, deps);
@@ -465,7 +467,16 @@ export async function openLibraryInternal(
     if (history[history.length - 1]?.hint !== hint) {
       history.push({ at: deps.clock().toISOString(), hint });
       fresh.locationHistory = history.slice(-MAX_HISTORY);
-      await writeFileAtomic(metaPath(root), JSON.stringify(fresh, null, 2));
+      // FR-1151: asleep since the reading, another computer may have changed the file (a split gives it another id): then
+      // this line of the history is left out, and the handle says itself that the library is another's.
+      class NotHeld extends Error {}
+      const held = async () => {
+        await beat.confirm();
+        if (state.mode !== "read-write" || !beat.sure()) throw new NotHeld();
+      };
+      await writeFileAtomic(metaPath(root), JSON.stringify(fresh, null, 2), { [beforePlace]: held }).catch((err: unknown) => {
+        if (!(err instanceof NotHeld)) throw err;
+      });
     }
     await note(root, fresh, deps);
   } catch (err) {
@@ -504,6 +515,7 @@ export async function openLibraryInternal(
     }
     let again: Awaited<ReturnType<typeof acquireLock>>;
     try {
+      takenAt = lockStamp(deps);
       again = await acquireLock(root, deps, mine);
     } catch (err) {
       // A drive that is still coming back may refuse writes for a moment: stay offline (the
@@ -525,7 +537,7 @@ export async function openLibraryInternal(
       lockLost(again.acquired ? null : again.holder);
       return;
     }
-    hb = last = startHeartbeat(root, deps, lockLost);
+    hb = last = startHeartbeat(root, deps, lockLost, takenAt);
     ctl.lost = false;
     state.mode = "read-write";
     state.reason = undefined;

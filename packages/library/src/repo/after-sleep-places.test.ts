@@ -11,7 +11,7 @@ import { createBulkImport } from "../import/bulk/index.js";
 import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
 import { HttpClient } from "../lookup/index.js";
-import { executeMove } from "../move.js";
+import { executeMove, moveSeams } from "../move.js";
 import { relinkMissing, relinkSeams } from "../reconnect.js";
 import { reasonMac } from "./audit-reasons.js";
 import { KEPT_WARNINGS_FILE } from "./kept-warnings.js";
@@ -33,7 +33,7 @@ const reached = async (h: { there: Promise<void> }, o: Promise<unknown>) => expe
 const projects = () => readdirSync(at("Projects")).filter((n) => !n.startsWith("."));
 
 afterEach(async () => {
-  backupSeams.crashAt = backupSeams.beforeCommit = restoreSeams.beforeAdopt = relinkSeams.beforeCopy = undefined;
+  backupSeams.crashAt = backupSeams.beforeCommit = moveSeams.fail = restoreSeams.beforeAdopt = relinkSeams.beforeCopy = undefined;
   await cleanUp();
 });
 
@@ -364,6 +364,18 @@ describe("a move of the library", () => {
     expect(await move(A2, `${dest} 2`)).toBe("saved");
     const now = notesIn(join(`${dest} 2`, p.folder, "changes"));
     expect([now.includes("B's work"), now.includes("B goes on")]).toEqual([true, true]);
+  });
+  it("the old place was marked and the note of it failed: asked again after the old place was opened anew, the move ends", async () => {
+    await start();
+    const A = await computer("A");
+    const dest = join(w.kit.tmp, "Moved");
+    moveSeams.fail = { at: "journal", after: "mark-old" };
+    expect(await move(A, dest)).not.toBe("saved");
+    expect(existsSync(at("MOVED.json"))).toBe(true);
+    await A.lib.close();
+    const lib = await openLib("A");
+    expect([lib.mode, lib.readOnlyReason]).toEqual(["read-only", "moved"]);
+    expect((await executeMove(lib, dest, { env, deps: deps("A") } as never)).verified).toBe(true);
   });
   it("a split: neither the project's folder is marked nor the old library's id changed", async () => {
     w.kit = await makeKit("ao-1151-");

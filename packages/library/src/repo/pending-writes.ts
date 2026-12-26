@@ -332,7 +332,7 @@ async function appendResolve(
   const events = fresh?.events ?? (await AuditStore.read(st.audit.dir));
   const problem = checkAnchor(events, verifyChain(events as AuditEvent[]), anchorOf(st.project.id), core.device);
   const at = core.clock().toISOString();
-  await st.audit.append({ ...core.auditBase(st, at), action: "txn.resolve", entity: { type: "project", id: st.project.id }, ...(decision ? { decision } : {}), details });
+  await st.audit.append({ ...core.auditBase(st, at), action: "txn.resolve", entity: { type: "project", id: st.project.id }, ...(decision ? { decision } : {}), details }, () => core.holdLock(), () => core.keepsLock());
   // Never past a mismatch (R131 d): the next open records it first, then anchors again.
   if (problem) return problem;
   await core.updateAnchor(st, at);

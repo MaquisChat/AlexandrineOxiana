@@ -1,10 +1,10 @@
 /** FR-1151: a computer that slept while another one took the library over writes nothing into it. */
-import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { markOffline } from "../library.js";
+import { markOffline, markOnline } from "../library.js";
 import { SimulatedCrash, seams } from "./testing.js";
-import { NO_ANSWER, OPEN_GOV, REFUSED, SOON, STORE, at, cleanUp, computer, gate, holdAt, lockFile, log, markers, note, openLib, openRepoOn, root, said, sleep10, soon, start, text, w, wait } from "./sleep-test-kit.js";
+import { NO_ANSWER, OPEN_GOV, REFUSED, SOON, STORE, at, cleanUp, computer, gate, holdAt, lockFile, log, markers, note, openLib, openRepoOn, root, said, silent, sleep10, soon, start, text, w, wait } from "./sleep-test-kit.js";
 
 afterEach(cleanUp);
 
@@ -103,13 +103,27 @@ describe("the first change after waking", () => {
     expect(await o).toBe("ReadOnlyLibraryError:offline");
     expect(existsSync(join(root(), f))).toBe(false);
   });
+  it("the drive was taken out in a change and is back: the project takes no change while that one is half done", async () => {
+    const p = await start();
+    const A = await computer("A");
+    const f = `${p.folder}/Sources/lines.jsonl`;
+    const there = gate(), go = gate();
+    const o = said(A.repo.mutate(p.id, STORE, async (tx) => { await tx.appendLine(f, "A1"); there.go(); await go.at; await tx.appendLine(f, "A2"); }));
+    await there.at;
+    await markOffline(A.lib);
+    await sleep10();
+    go.go();
+    expect(await o).toBe("ReadOnlyLibraryError:offline");
+    await markOnline(A.lib);
+    expect([A.lib.mode, await said(note(A.repo, p, "next"))]).toEqual(["read-write", "RecoveryPendingError:interrupted-change"]);
+  });
   it("the drive does not answer: this change alone is refused; it does not hang, and the library is not given up", async () => {
     const p = await start();
     const A = await computer("A", SOON);
     await sleep10();
-    w.before = (e) => (e.path === lockFile() ? new Promise(() => {}) : undefined);
+    const end = silent();
     expect(await soon(said(note(A.repo, p, "from A")))).toBe(NO_ANSWER);
-    w.before = undefined;
+    end();
     expect([A.lib.mode, w.lost]).toEqual(["read-write", []]);
     expect(await said(note(A.repo, p, "again"))).toBe("saved");
   });
@@ -164,14 +178,16 @@ describe("asleep in the middle", () => {
     const r = await middle("fails");
     expect([r.o, r.text, r.ok, r.markers]).toEqual([REFUSED, "B1\n", true, []]);
   });
-  it("asleep before the last step of a large copy: the other computer's file of that name stands", async () => {
+  it.each(["writeFile", "copyFile"] as const)("asleep before the last step of a large copy (%s): the other computer's file of that name stands", async (how) => {
     const p = await start();
     const A = await computer("A");
     const f = `${p.folder}/Sources/big.bin`;
+    const src = join(w.kit.tmp, "big.bin");
+    writeFileSync(src, Buffer.alloc(400_000, 65));
     const there = gate(), go = gate();
     let copying = false;
     w.before = (e) => { if (copying && e.name === "open" && e.path.includes("big.bin.tmp-")) { copying = false; there.go(); return go.at; } };
-    const o = said(A.repo.mutate(p.id, STORE, async (tx) => { copying = true; await tx.writeFile(f, Buffer.alloc(400_000, 65)); }));
+    const o = said(A.repo.mutate(p.id, STORE, async (tx) => { copying = true; await (how === "writeFile" ? tx.writeFile(f, readFileSync(src)) : tx.copyFile(src, f)); }));
     await there.at;
     await sleep10();
     const B = await computer("B");
