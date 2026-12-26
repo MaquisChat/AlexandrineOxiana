@@ -125,9 +125,12 @@ export async function undoBatch(repo: Repo, projectId: string, batchId: string):
 /**
  * FR-1005: highlights or notes this merge added or changed cannot be taken back while the source's cannot be read (counted,
  * without their hash, see SourceFile). The undo is refused, so that it can be asked for again: left out, they would stay for good.
+ * Those in a list begun anew meanwhile can be taken back.
  */
 function refuseUnread(m: MergeRecord, sf: SourceFile): void {
-  if ((m.addedAnnotationIds?.length || m.updatedAnnotations?.length) && sf.annotationCount && !sf.annotationsSha256) throw new AnnotationsUnreadableError();
+  if (!sf.annotationCount || sf.annotationsSha256) return;
+  const here = new Set(sf.annotations.map((a) => a.id));
+  if ([...(m.addedAnnotationIds ?? []), ...(m.updatedAnnotations ?? []).map((u) => u.after.id)].some((id) => !here.has(id))) throw new AnnotationsUnreadableError();
 }
 
 async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise<UndoResult> {

@@ -157,7 +157,7 @@ export class TornFileError extends Error {
 
 /**
  * FR-1005: highlights or notes to add to a source whose earlier ones cannot be read now (its record counts them; their
- * file is missing or damaged). Written without them, the new list would take their place: nothing was written.
+ * file is missing). Written without them, the new list would take their place: nothing was written.
  */
 export class AnnotationsUnreadableError extends Error {
   override name = "AnnotationsUnreadableError";

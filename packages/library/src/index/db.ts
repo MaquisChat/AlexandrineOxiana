@@ -681,6 +681,8 @@ export function duplicateHashes({ source, assets }: Pick<SourceFile, "source" | 
 
 /** In `annotations_partial`, beside its 1 ("only part is searchable"): the source's annotations could not be read when it was indexed (FR-1005). */
 export const ANNOTATIONS_UNREAD = 2;
+/** Beside it: the words the index holds are those of a list begun anew meanwhile, not of the ones that could not be read. */
+const ANNOTATIONS_ANEW = 4;
 
 const chunkHash = (projectId: string, text: string) => createHash("sha256").update(projectId).update("\u0000").update(text).digest("hex");
 
@@ -697,7 +699,8 @@ export function holdsAnnotationsOf(db: IndexDb, sf: SourceFile): boolean {
  * disk load annotations.json too, see load.ts); like the rest of the content it goes to TEMP only
  * when the source is protected (R30). Annotations that are counted but could not be read now (no
  * hash, see SourceFile) are not gone: the words the index holds of them stay, and the source is marked
- * (ANNOTATIONS_UNREAD), to be made again once they can be read and hold other words (`isIndexStale`; FR-1005).
+ * (ANNOTATIONS_UNREAD), to be made again once they can be read and hold other words (`isIndexStale`; FR-1005). The words
+ * of a list begun anew meanwhile take their place until then.
  */
 export function indexSource(db: IndexDb, sf: SourceFile, extractedText?: string, opts: IndexSourceOptions = {}): void {
   const s = sf.source;
@@ -741,11 +744,14 @@ export function indexSource(db: IndexDb, sf: SourceFile, extractedText?: string,
       // inherit an unlocked project's content, even if the project changes.
       deleteSourceFrom(db, TEMP, s.id);
     }
-    const unread = !sf.annotations.length && !!sf.annotationCount && !sf.annotationsSha256;
+    const unread = !!sf.annotationCount && !sf.annotationsSha256;
+    const anew = unread && sf.annotations.length > 0;
     const held = unread ? (db.prepare(`SELECT annotations_partial AS partial FROM ${S.sources} WHERE id = ?`).get(s.id) as { partial: number } | undefined) : undefined;
     putSource(db, S, detail, fts, extractedText);
-    if (unread) db.prepare(`UPDATE ${S.sources} SET annotations_partial = ? WHERE id = ?`).run((held?.partial ?? 0) | ANNOTATIONS_UNREAD, s.id);
+    const keep = unread && !anew && !((held?.partial ?? 0) & ANNOTATIONS_ANEW);
+    if (keep) db.prepare(`UPDATE ${S.sources} SET annotations_partial = ? WHERE id = ?`).run(held?.partial ?? 0, s.id);
     else putChunks(db, S, s.id, projectId, "annotation", annotationChunks(sf.annotations));
+    if (unread) db.prepare(`UPDATE ${S.sources} SET annotations_partial = annotations_partial | ? WHERE id = ?`).run(ANNOTATIONS_UNREAD | (anew ? ANNOTATIONS_ANEW : 0), s.id);
     putChunks(db, S, s.id, projectId, "comment", commentChunks(opts.commentText ?? ""));
     db.prepare(`DELETE FROM ${S.assets} WHERE source_id = ?`).run(s.id);
     for (const a of sf.assets) {

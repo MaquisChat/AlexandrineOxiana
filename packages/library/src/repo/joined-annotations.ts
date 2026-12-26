@@ -1,0 +1,48 @@
+/**
+ * FR-1005: joining the annotations in a source's own file with those that stand in its record (source.json): both the
+ * repository and the search index read a source through this, so that they give the same.
+ */
+import type { Annotation } from "@ao/core";
+import { unedited } from "../import/bulk/merge.js";
+import { deepEqual } from "./io.js";
+
+/** Whether a person made or changed it: its content is not what an import stored, or a change of it is recorded. */
+const edited = (a: Annotation): boolean => a.modifiedAt !== undefined || !unedited(a);
+const lastChanged = (a: Annotation): number => Date.parse(a.modifiedAt ?? a.createdAt);
+
+/**
+ * The annotations the file holds and, after them, those of `given` it does not hold. `inside`: those the stored record
+ * itself holds, which the caller did read: one it left out is gone. `deletedKeys`: imported ones the record says were
+ * deleted. For one that both have, by its id:
+ *  - one a person changed here just now stands;
+ *  - else, where only one of the two is a person's, that one;
+ *  - else `given`'s, but with a record from before (`anew` false) the file's when it was not changed here.
+ * The same for one imported on both sides (the same key, another id): with a record from before only one that was changed
+ * here is compared, any other is as the file has it.
+ * `anew`: the record's list was begun while the file was set aside, so neither is the later state of the other; of two
+ * persons' versions, or two imports', the newer one stands.
+ */
+export function joinAnnotations(held: Annotation[], given: Annotation[], inside: Annotation[], deletedKeys: string[], anew: boolean): Annotation[] {
+  const mine = new Map(given.map((a) => [a.id, a]));
+  const was = new Map(inside.map((a) => [a.id, a]));
+  const ids = new Set(held.map((a) => a.id));
+  const deleted = new Set(deletedKeys);
+  const stay = held.filter((a) => mine.has(a.id) || !(was.has(a.id) || (a.externalKey !== undefined && deleted.has(a.externalKey))));
+  const keys = new Set(stay.map((a) => a.externalKey));
+  const sameKey = new Map(
+    given.filter((a) => a.externalKey !== undefined && !ids.has(a.id) && (anew || (was.has(a.id) && !deepEqual(a, was.get(a.id))))).map((a) => [a.externalKey, a]),
+  );
+  const stands = (a: Annotation, m: Annotation): Annotation => {
+    const before = was.get(m.id);
+    const changed = before !== undefined && !deepEqual(m, before);
+    if (changed && (m.modifiedAt !== before.modifiedAt || !unedited(m))) return m;
+    if (before && !changed && !anew) return a;
+    if (edited(m) !== edited(a)) return edited(a) ? a : m;
+    return anew && lastChanged(a) > lastChanged(m) ? a : m;
+  };
+  const now = (a: Annotation): Annotation => {
+    const m = mine.get(a.id) ?? (a.externalKey !== undefined ? sameKey.get(a.externalKey) : undefined);
+    return m ? stands(a, m) : a;
+  };
+  return [...stay.map(now), ...given.filter((a) => !ids.has(a.id) && (a.externalKey === undefined || !keys.has(a.externalKey)))];
+}

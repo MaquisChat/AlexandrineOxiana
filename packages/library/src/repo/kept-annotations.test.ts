@@ -5,7 +5,7 @@
  * the record forget them, and never deletes, empties or overwrites their file; once the file is there again they are
  * shown, and found, again. What removes highlights on purpose works as before.
  */
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId, type Annotation, type Asset, type Change, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
@@ -13,11 +13,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { IndexHandle, createIndexSink, isIndexStale, rebuildIndex, rebuildIndexIfNeeded, search } from "../index/index.js";
+import { backupProject, restoreBackup } from "../export/backup.js";
+import { annotationHash } from "../import/bulk/merge.js";
 import { createLibrary, openLibrary, type Library } from "../library.js";
 import type { ImportOps } from "./import-ops.js";
 import type { Repo } from "./index.js";
 import { decryptBytes, encryptBytes, openLine } from "./io.js";
 import { destroyProjectAssets, editPendingOcr, editPendingOcrMany, editPendingProxies, importChange, projectDataKey, relinkLinkedAsset } from "./repo.js";
+import { pauseBetweenSourceFilesForTests } from "./sources.js";
 import { openTestRepo } from "./testing.js";
 
 /** The library's reads of its files pass here: counted, and refused while `fail` says so (a file that cannot be read just now). */
@@ -46,6 +49,7 @@ const PASS = "correct horse battery staple";
 const STORE = { action: "store" as const, store: { identifiable: false, hasLocation: false } };
 
 let tmp: string;
+let now: string;
 let lib: Library;
 let ring: KeyRing;
 let handle: IndexHandle;
@@ -65,7 +69,7 @@ const mkDeps = (): Deps => ({
   clearInterval: () => {},
 });
 const repoFor = (): Promise<Repo> =>
-  openTestRepo(lib, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+  openTestRepo(lib, ring, { clock: () => new Date(now), tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
 const text = (value: string) => ({ variants: [{ lang: "en", kind: "original" as const, value }] });
 const draft = (title: string): SourceDraft => ({
   projectIds: [],
@@ -82,6 +86,7 @@ const draft = (title: string): SourceDraft => ({
 const provenance = (): Provenance => ({ captureMethod: "manual_upload", capturedAt: NOW, tool: { name: "ao", version: "0" }, fileHashes: {}, legal: { status: "public" }, identifiable: false });
 
 beforeEach(async () => {
+  now = NOW;
   tmp = await mkdtemp(join(tmpdir(), "ao-kept-annotations-"));
   aside = join(tmp, "not-arrived-yet");
   pdf = join(tmp, "in.pdf");
@@ -93,6 +98,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   io.fail = undefined;
+  pauseBetweenSourceFilesForTests(undefined);
   handle.close();
   await lib.close();
   ring.clear();
@@ -152,12 +158,12 @@ const warnings = () => repo.integrityWarnings.filter((w) => w.kind === "annotati
 const found = (word: string) => search(handle.db, { text: word }).total;
 
 /** The library closed and opened again (an encrypted project unlocked again). */
-async function restart(f: Fx, encrypted: boolean): Promise<void> {
+async function restart(f: Fx, encrypted: boolean, root = lib.root): Promise<void> {
   handle.close();
   await lib.close();
   ring.clear();
   ring = new KeyRing();
-  lib = await openLibrary(join(tmp, "Lib"), mkDeps());
+  lib = await openLibrary(root, mkDeps());
   handle = new IndexHandle(lib.root);
   repo = await repoFor();
   if (encrypted) await repo.unlockProject(f.pid, PASS);
@@ -296,20 +302,17 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
     expect(await counted(f)).toEqual(before);
     expect(await shown(f)).toEqual([]);
     expect(warnings()).toBe(1);
-    // A new one would take the place of the good copy that may still arrive: refused, also after a restart.
     await restart(f, encrypted);
-    await expect(mark(f, "numbat")).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
     await writeFile(f.file, bytes);
     expect(await shown(f)).toEqual(["quokka", "wombat"]);
     await retitle(f, "Renamed again");
     expect(await readFile(f.file)).toEqual(bytes);
   });
 
-  it.each([["missing", true], ["damaged", false]] as const)("the older highlights' file is %s: a new one is refused and nothing changes; once they can be read it is added to them", async (_state, missing) => {
+  it("the older highlights' file is missing: a new one is refused and nothing changes; once they can be read it is added to them", async () => {
     const f = await fixture(encrypted, ["quokka", "wombat"]);
     const [before, bytes] = [await counted(f), await readFile(f.file)];
-    if (missing) await away(f);
-    else await writeFile(f.file, "[{ not json");
+    await rm(f.file);
     const was = await files(f);
     await expect(mark(f, "numbat")).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
     // The same for an import that brings some.
@@ -347,6 +350,255 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
     expect(n).toBeGreaterThan(2);
     expect((await repo.getSource(f.pid, f.sid)).annotations.map((x) => [x.quote, x.body])).toEqual([["quokka", undefined], ["wombat", "seen at dusk"]]);
     expect(warnings()).toBe(0);
+  });
+
+  describe("a new list begun while the damaged file of the older highlights is set aside", () => {
+    const BAD = "[{ not json";
+    /** The set-aside files, those a readable file has taken the place of since included. */
+    const kept = async (f: Fx) => (await readdir(f.dir)).filter((n) => n.startsWith("annotations.unreadable-")).sort();
+    const keptText = async (f: Fx) => Promise.all((await kept(f)).map((n) => readFile(join(f.dir, n), "utf8")));
+    const live = async (f: Fx) => (await readdir(f.dir)).includes(f.file.slice(f.dir.length + 1));
+    const refused = { name: "AnnotationsUnreadableError" };
+    /** What an import writes: `more` beside what it read. */
+    const bring = (f: Fx, ...more: Annotation[]) => change(f, async (ops) => {
+      const cur = await ops.readSource(f.sid);
+      await ops.writeSource(cur, { ...cur, annotations: [...cur.annotations, ...more] });
+    });
+    /** One as an import stores it, with the hash of its content; `edit`: what a person changed since. */
+    const fromZotero = (f: Fx, quote: string, key: string, edit: Partial<Annotation> = {}): Annotation => {
+      const a = imported(f, quote, key);
+      return { ...a, externalHash: annotationHash(a), ...edit };
+    };
+    const all = async (f: Fx) => (await repo.getSource(f.pid, f.sid)).annotations;
+
+    it.each([["set aside by an earlier edit", true], ["not set aside yet", false]] as const)("%s: a new highlight works and the damaged file stays kept; the warning stays, also after a restart and a move", async (_state, before) => {
+      const f = await fixture(encrypted, ["quokka", "wombat"]);
+      const was = await counted(f);
+      await writeFile(f.file, BAD);
+      if (before) {
+        await retitle(f, "Renamed");
+        await restart(f, encrypted);
+      }
+      const a = await mark(f, "numbat");
+      expect(await kept(f)).toEqual([`annotations.unreadable-2026-11-13T10-00-00-000Z.json${encrypted ? ".enc" : ""}`]);
+      expect(await keptText(f)).toEqual([BAD]);
+      expect(await shown(f)).toEqual(["numbat"]);
+      expect(warnings()).toBe(1);
+      expect(await counted(f)).toEqual(was); // what is not here is still counted
+      expect([found("numbat"), found("quokka")]).toEqual([1, 0]);
+      const root = join(tmp, "Moved");
+      const from = lib.root;
+      handle.close();
+      await lib.close();
+      await rename(from, root);
+      f.dir = f.dir.replace(from, root);
+      f.file = f.file.replace(from, root);
+      await restart(f, encrypted, root);
+      expect(await shown(f)).toEqual(["numbat"]);
+      expect(warnings()).toBe(1);
+      // The new list is an ordinary one: added to, changed, deleted from.
+      await mark(f, "bilby");
+      await repo.updateAnnotation(f.pid, f.sid, a.id, { body: "seen at dusk" });
+      await retitle(f, "Renamed again");
+      expect((await all(f)).map((x) => [x.quote, x.body])).toEqual([["numbat", "seen at dusk"], ["bilby", undefined]]);
+      await repo.deleteAnnotation(f.pid, f.sid, a.id);
+      expect(await shown(f)).toEqual(["bilby"]);
+      expect(await keptText(f)).toEqual([BAD]);
+    });
+
+    it("an import that brings some works too, and does not bring the same one twice", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      await writeFile(f.file, BAD);
+      await bring(f, fromZotero(f, "numbat", "zotero:NUMBAT01"));
+      await bring(f, fromZotero(f, "bilby", "zotero:BILBY001"));
+      expect(await shown(f)).toEqual(["numbat", "bilby"]);
+      expect(await keptText(f)).toEqual([BAD]);
+    });
+
+    it.each([...EDITS, ...OTHER_WRITERS])("a good copy arrives: both lists are shown at once, and after %s they are one file, all found; a later one is refused while that file is missing", async (_what, edit) => {
+      const f = await fixture(encrypted, ["quokka", "wombat"]);
+      const bytes = await readFile(f.file);
+      await writeFile(f.file, BAD);
+      await mark(f, "numbat");
+      await writeFile(f.file, bytes);
+      expect(await shown(f)).toEqual(["quokka", "wombat", "numbat"]);
+      expect(await inFile(f)).toEqual(["quokka", "wombat"]); // a read writes nothing
+      await edit(f);
+      expect(await inFile(f)).toEqual(["quokka", "wombat", "numbat"]);
+      expect(await counted(f)).toMatchObject({ annotationCount: 3 });
+      expect(await shown(f)).toEqual(["quokka", "wombat", "numbat"]);
+      expect(["quokka", "wombat", "numbat"].map(found)).toEqual([1, 1, 1]);
+      expect(await keptText(f)).toEqual([BAD]);
+      // This file is away, not set aside: the one set aside was an older one.
+      const one = fromZotero(f, "bilby", "zotero:BILBY001");
+      await away(f);
+      await expect(bring(f, one)).rejects.toMatchObject(refused);
+      await restart(f, encrypted);
+      await expect(bring(f, one)).rejects.toMatchObject(refused);
+      await back(f);
+      expect(await shown(f)).toEqual(["quokka", "wombat", "numbat"]);
+    });
+
+    it("the good copy is back without a new list, one edit is made, and it goes missing: refused; damaged once more: set aside beside the first", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const bytes = await readFile(f.file);
+      await writeFile(f.file, BAD);
+      await retitle(f, "Renamed");
+      await writeFile(f.file, bytes);
+      await retitle(f, "Renamed again");
+      await away(f);
+      await expect(mark(f, "numbat")).rejects.toMatchObject(refused);
+      now = "2026-11-14T10:00:00.000Z";
+      await writeFile(f.file, "[{ nor this");
+      await mark(f, "numbat");
+      expect(await shown(f)).toEqual(["numbat"]);
+      expect((await keptText(f)).sort()).toEqual([BAD, "[{ nor this"].sort());
+    });
+
+    it("a synced folder brings the set-aside file's first name back: the next edit still works, and both are kept", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const bytes = await readFile(f.file);
+      await writeFile(f.file, BAD);
+      await retitle(f, "Renamed");
+      const [first] = await kept(f);
+      await writeFile(f.file, bytes);
+      await retitle(f, "Renamed again");
+      await writeFile(join(f.dir, first!), BAD);
+      await retitle(f, "Once more");
+      expect(await keptText(f)).toEqual([BAD, BAD]);
+      await away(f);
+      await expect(mark(f, "numbat")).rejects.toMatchObject(refused);
+    });
+
+    it("a good copy that arrives in the middle of a change that could not read it: both are kept", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const bytes = await readFile(f.file);
+      await writeFile(f.file, BAD);
+      const a = await mark(f, "numbat");
+      await mark(f, "bilby");
+      await change(f, async (ops) => {
+        const cur = await ops.readSource(f.sid);
+        await writeFile(f.file, bytes);
+        await ops.writeSource(cur, { ...cur, annotations: cur.annotations.filter((x) => x.id !== a.id) });
+      });
+      expect(await inFile(f)).toEqual(["quokka", "bilby"]);
+      expect(["quokka", "numbat", "bilby"].map(found)).toEqual([1, 0, 1]);
+    });
+
+    it("a second damaged copy arrives after the new list was begun: it is set aside too, and the list stays", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      await writeFile(f.file, BAD);
+      await mark(f, "numbat");
+      now = "2026-11-14T10:00:00.000Z";
+      await writeFile(f.file, "[{ nor this");
+      expect(await shown(f)).toEqual(["numbat"]);
+      await retitle(f, "Renamed");
+      expect(await shown(f)).toEqual(["numbat"]);
+      expect(await live(f)).toBe(false);
+      expect(await keptText(f)).toEqual([BAD, "[{ nor this"]);
+    });
+
+    it("the only one of the new list is deleted: it is no longer found, the older ones stay counted, and another can be made; the good copy is joined to it", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const [was, bytes] = [await counted(f), await readFile(f.file)];
+      await writeFile(f.file, BAD);
+      const a = await mark(f, "numbat");
+      await repo.deleteAnnotation(f.pid, f.sid, a.id);
+      expect(await shown(f)).toEqual([]);
+      expect(found("numbat")).toBe(0);
+      expect(await counted(f)).toEqual(was);
+      await mark(f, "bilby");
+      await writeFile(f.file, bytes);
+      expect(await shown(f)).toEqual(["quokka", "bilby"]);
+    });
+
+    it("the same imported highlight in both lists is there once: one deleted here stays deleted, a person's version wins over an import's on either side, and of two persons' versions the newer one stays", async () => {
+      const f = await fixture(encrypted, []);
+      const older = { modifiedAt: "2026-11-01T10:00:00.000Z", modifiedBy: "tester" };
+      const newer = { modifiedAt: "2026-11-12T10:00:00.000Z", modifiedBy: "tester" };
+      const both = (key: string, inOld: Partial<Annotation>, inNew: Partial<Annotation>) => [
+        fromZotero(f, `${key} old`, `zotero:${key}`, inOld), { ...fromZotero(f, `${key} new`, `zotero:${key}`, inNew) },
+      ] as const;
+      const pairs = [
+        both("GONE0001", {}, {}),
+        both("OLDNOTE1", { body: "mine, before", ...older }, {}),
+        both("NEWNOTE1", {}, { body: "mine, after", ...older }),
+        both("TWONOTE1", { body: "first", ...older }, { body: "second", ...newer }),
+        both("TWONOTE2", { body: "second", ...newer }, { body: "first", ...older }),
+        both("NOBODY01", {}, { createdAt: "2026-11-13T11:00:00.000Z" }),
+      ];
+      await bring(f, ...pairs.map((p) => p[0]));
+      const bytes = await readFile(f.file);
+      await writeFile(f.file, BAD);
+      await bring(f, ...pairs.map((p) => p[1]));
+      await repo.deleteAnnotation(f.pid, f.sid, pairs[0]![1].id);
+      await writeFile(f.file, bytes);
+      const want = [["OLDNOTE1 old", "mine, before"], ["NEWNOTE1 new", "mine, after"], ["TWONOTE1 new", "second"], ["TWONOTE2 old", "second"], ["NOBODY01 new", undefined]];
+      expect((await all(f)).map((a) => [a.quote, a.body])).toEqual(want);
+      await retitle(f, "Renamed");
+      expect((await all(f)).map((a) => [a.quote, a.body])).toEqual(want);
+      expect(await inFile(f)).toEqual(want.map((w) => w[0]));
+    });
+
+    it("a change that fails half way leaves the damaged file under its own name, and so does a crash there; the next highlight works", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      await writeFile(f.file, BAD);
+      const was = await files(f);
+      const crashed = join(tmp, "Crashed");
+      pauseBetweenSourceFilesForTests(async () => {
+        await cp(lib.root, crashed, { recursive: true });
+        throw new Error("stopped here");
+      });
+      await expect(mark(f, "numbat")).rejects.toThrow("stopped here");
+      pauseBetweenSourceFilesForTests(undefined);
+      expect(await files(f)).toEqual(was);
+      // The library as a crash at that moment leaves it, opened again.
+      const from = lib.root;
+      const g = { ...f, dir: f.dir.replace(from, crashed), file: f.file.replace(from, crashed) };
+      expect(await kept(g)).toHaveLength(1);
+      await rm(join(crashed, ".lock"), { force: true });
+      await restart(g, encrypted, crashed);
+      expect(await files(g)).toEqual(was);
+      now = "2026-11-14T10:00:00.000Z";
+      await mark(g, "numbat");
+      expect(await shown(g)).toEqual(["numbat"]);
+      expect(await keptText(g)).toEqual([BAD]);
+    });
+
+    it("a backup restored: the new list, the set-aside file and the count of the older ones are all there, and a new highlight works", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const was = await counted(f);
+      await writeFile(f.file, BAD);
+      await mark(f, "numbat");
+      const saved = await backupProject(repo, f.pid, {});
+      const { projectId } = await restoreBackup(repo, saved.path);
+      if (encrypted) await repo.unlockProject(projectId, PASS);
+      const sid = repo.listSourceIds(projectId)[0]!;
+      const sf = await repo.getSource(projectId, sid);
+      const dir = join(lib.root, sf.source.folder);
+      const g: Fx = { pid: projectId, sid, assetId: sf.assets[0]!.id, dir, file: join(dir, f.file.slice(f.dir.length + 1)) };
+      expect(await keptText(g)).toEqual([BAD]);
+      expect(await shown(g)).toEqual(["numbat"]);
+      expect(await counted(g)).toEqual(was);
+      await mark(g, "bilby");
+      expect(await shown(g)).toEqual(["numbat", "bilby"]);
+    });
+
+    it("an index made while the new list stood alone is made again when the good copy is back, and not before", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const bytes = await readFile(f.file);
+      await writeFile(f.file, BAD);
+      await mark(f, "numbat");
+      expect(await isIndexStale(lib.root, handle.db, ring)).toBe(false);
+      await rebuildIndex(handle, ring, lib);
+      if (encrypted) await restart(f, true);
+      expect([found("quokka"), found("numbat")]).toEqual([0, 1]);
+      expect(await rebuildIndexIfNeeded(handle, ring, lib)).toBeUndefined();
+      await writeFile(f.file, bytes);
+      await restart(f, encrypted);
+      await rebuildIndexIfNeeded(handle, ring, lib);
+      expect([found("quokka"), found("numbat")]).toEqual([1, 1]);
+    });
   });
 
   it("a caller that does not say it read the highlights never removes them", async () => {
@@ -498,6 +750,44 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       await writeFile(recordFile(f), inside);
       await repo.updateAnnotation(f.pid, f.sid, mine.id, { body: "made here" });
       expect((await repo.getSource(f.pid, f.sid)).annotations.map((x) => [x.id, x.body])).toEqual([[mine.id, "made here"]]);
+    });
+
+    describe.each([["the same id", true], ["another id", false]] as const)("the file has a person's note on an imported highlight, under %s", (_ids, same) => {
+      /** The record holds the highlight as imported; the file holds it with a note made on the other computer. */
+      const setup = async () => {
+        const f = await fixture(encrypted, []);
+        const put = (a: Annotation) => change(f, async (ops) => {
+          const cur = await ops.readSource(f.sid);
+          await ops.writeSource(cur, { ...cur, annotations: [a] });
+        });
+        const raw = imported(f, "wombat", "zotero:WOMBAT01");
+        const mine: Annotation = { ...raw, externalHash: annotationHash(raw) };
+        await put(mine);
+        await holdInside(f);
+        const other = { ...mine, id: same ? mine.id : newId(), body: "from the other computer", modifiedAt: "2026-11-12T10:00:00.000Z", modifiedBy: "someone" };
+        await store(f, f.file, JSON.stringify([other]));
+        return { f, put, mine, other };
+      };
+      const now1 = async (f: Fx) => (await repo.getSource(f.pid, f.sid)).annotations.map((x) => [x.id, x.quote, x.body]);
+
+      it("an import's change does not take its place", async () => {
+        const { f, put, mine, other } = await setup();
+        const next = { ...mine, quote: "wombat, changed in Zotero" };
+        await put({ ...next, externalHash: annotationHash(next) });
+        expect(await now1(f)).toEqual([[other.id, "wombat", "from the other computer"]]);
+      });
+
+      it("a person's own change here does, also one that takes a note back to what was imported", async () => {
+        const { f, mine } = await setup();
+        await repo.updateAnnotation(f.pid, f.sid, mine.id, { body: "made here" });
+        expect(await now1(f)).toEqual([[mine.id, "wombat", "made here"]]);
+        const second = await setup();
+        const had = { ...second.mine, body: "made here", modifiedAt: "2026-11-10T10:00:00.000Z", modifiedBy: "tester" };
+        const rec = JSON.parse(await plain(second.f, recordFile(second.f))) as SourceFile;
+        await store(second.f, recordFile(second.f), JSON.stringify({ ...rec, annotations: [had] }));
+        await repo.updateAnnotation(second.f.pid, second.f.sid, had.id, { body: null });
+        expect(await now1(second.f)).toEqual([[had.id, "wombat", undefined]]);
+      });
     });
 
     it("one replaced here by another under its key: the new one is stored", async () => {
