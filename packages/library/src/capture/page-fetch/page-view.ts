@@ -389,7 +389,7 @@ export const COPY_PAGE = String.raw`(() => {
       if (typeOf(node) !== 1) { put(inert.importNode(node, false)); continue; }
       const html = spaceOf(node) === XHTML;
       const name = nameOf(node);
-      if (where.inner && name === "script") continue;
+      if (name === "script") continue; // never kept, so not measured either
       if (where.inner && (name === "style" || html && /^(?:link|meta|base|title)$/.test(name))) continue;
       if (html && name === "template") { put(inert.importNode(node, true)); continue; }
       const framed = inFrame(node);

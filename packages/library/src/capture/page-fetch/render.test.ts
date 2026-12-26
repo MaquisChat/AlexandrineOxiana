@@ -167,6 +167,15 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN)("offline page rendering", () =
     expect(result.pdf).toBeDefined();
   });
 
+  // FR-1081 (1): scripts are never kept, so they do not count.
+  it("keeps the HTML of a short page that carries much data in its scripts", async () => {
+    await page.setContent("<body>text<script type='application/json'></script></body>");
+    await page.evaluate(`document.querySelector("script").textContent = "x".repeat(${BROWSER_CAPTURE_LIMITS.htmlChars});void 0`);
+    const result = await render();
+    expect(result.notes).not.toContain("html-too-large");
+    expect(result.html).toBe("<html><head></head><body>text</body></html>");
+  });
+
   it.each([0, 1])("omits only a PNG above the byte limit (extra bytes %i)", async extra => {
     await page.setContent("<body>text</body>");
     const png = Buffer.alloc(BROWSER_CAPTURE_LIMITS.screenshotBytes + extra);
