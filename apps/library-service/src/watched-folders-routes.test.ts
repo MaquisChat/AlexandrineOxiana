@@ -569,7 +569,7 @@ describe("set again, retry, remove", () => {
     const reason = WATCH_REASONS.notResponding.replace("{provider}", "the system");
     const stuckStatus: WatchStatus = { watchId: wid, state: "unreachable", reason, provider: null, scanning: false, counts: { cameIn: 0, alreadyInLibrary: 0, notDownloaded: 0, notDownloadedBytes: 0, waiting: 0, didNotComeIn: 0, changed: 0, gone: 0 } };
     const stop = vi.fn(async () => {});
-    const stuck: FolderWatch = { ready: Promise.resolve(), stopped: false, stop, status: () => stuckStatus, problems: () => ({ total: 0, items: [] }), refreshChoices: async () => {}, setCollection: () => {}, presence: () => "unknown", origins: () => undefined };
+    const stuck: FolderWatch = { ready: Promise.resolve(), stopped: false, stop, status: () => stuckStatus, problems: () => ({ total: 0, items: [] }), refreshChoices: async () => {}, setCollection: () => {}, rulesSaved: () => {}, presence: () => "unknown", origins: () => undefined };
     s.watches.set(pid, [stuck]);
     const r = await call({ method: "POST", url: `/projects/${pid}/watched-folders/${wid}/retry` });
     expect(r.status, r.body).toBe(200);
@@ -840,7 +840,7 @@ describe("files and origins", () => {
     // folder's (here noted changed in memory) has its line on disk, which is the answer.
     const st = (id: string): WatchStatus => ({ watchId: id, state: "watching", provider: null, scanning: false, counts: { cameIn: 1, alreadyInLibrary: 0, notDownloaded: 0, notDownloadedBytes: 0, waiting: 0, didNotComeIn: 0, changed: 0, gone: 0 } });
     let memory: WatchRegisterEntry[] | undefined = [{ ...entry, file: "early copy.pdf" }];
-    const stub = (id: string, origins: FolderWatch["origins"]): FolderWatch => ({ ready: Promise.resolve(), stopped: false, stop: async () => {}, status: () => st(id), problems: () => ({ total: 0, items: [] }), refreshChoices: async () => {}, setCollection: () => {}, presence: () => "unknown", origins });
+    const stub = (id: string, origins: FolderWatch["origins"]): FolderWatch => ({ ready: Promise.resolve(), stopped: false, stop: async () => {}, status: () => st(id), problems: () => ({ total: 0, items: [] }), refreshChoices: async () => {}, setCollection: () => {}, rulesSaved: () => {}, presence: () => "unknown", origins });
     s.watches.set(pid, [stub(wid, (id) => (id === sid ? [{ ...entry, state: "changed" }] : [])), stub(wid2, (id) => (id === sid ? memory : []))]);
     const told = await call({ url: `/projects/${pid}/sources/${sid}/watch-origin` });
     const first = { watchId: wid, folderLabel: "Team drive", folderRemoved: false, file: "early.pdf", state: "in-library", presence: "unknown" };
@@ -1383,7 +1383,7 @@ describe("fix round 1 (R233)", () => {
     const s = svc!.state.session!;
     await s.watches.get(pid)![0]!.stop();
     const st: WatchStatus = { watchId: wid, state: "watching", provider: null, scanning: false, counts: { cameIn: 0, alreadyInLibrary: 0, notDownloaded: 0, notDownloadedBytes: 0, waiting: 0, didNotComeIn: 0, changed: 0, gone: 0 } };
-    const hung: FolderWatch = { ready: Promise.resolve(), stopped: false, stop: () => new Promise(() => {}), status: () => st, problems: () => ({ total: 0, items: [] }), refreshChoices: async () => {}, setCollection: () => {}, presence: () => "unknown", origins: () => undefined };
+    const hung: FolderWatch = { ready: Promise.resolve(), stopped: false, stop: () => new Promise(() => {}), status: () => st, problems: () => ({ total: 0, items: [] }), refreshChoices: async () => {}, setCollection: () => {}, rulesSaved: () => {}, presence: () => "unknown", origins: () => undefined };
     s.watches.set(pid, [hung]);
     expect(await answersWithin(call({ method: "DELETE", url: `/projects/${pid}/watched-folders/${wid}` }), 2000)).toBe(200);
     expect((await call({ url: `/projects/${pid}/watched-folders` })).json.folders).toEqual([]);
@@ -1634,5 +1634,58 @@ describe("R241 (a): one order for summaries, from the service", () => {
     await until(async () => events.some((e) => e.type === "watch.status" && e.data.folder.seq > paused.json.seq), 5_000, "an event after the pause");
     for (const e of events.filter((x) => x.type === "watch.status" && x.data.folder.seq > paused.json.seq)) expect(e.data.folder.state).toBe("paused");
     for (const e of events.filter((x) => x.type === "watch.status")) answers.push(JSON.stringify(e.data.folder));
+  }, 30_000);
+});
+
+describe("FR-845: after a save of the rules, the watched folders ask them again about the files they refused", () => {
+  beforeEach(() => start());
+  /** A project as the "New project" box makes it: encrypted, identifiable information, every rule at its default, no default legal basis. */
+  const USUAL_GOV = "consent:\n  requireLegalBasis: true\nprocessing:\n  metadata_lookup: []\n";
+  const WITH_DEFAULT = USUAL_GOV.replace("requireLegalBasis: true", 'requireLegalBasis: true\n  defaultLegalBasis: { manual-upload: "consent" }');
+
+  async function usualProject(): Promise<string> {
+    const r = await call({ method: "POST", url: "/projects", body: { name: "Interviews", governanceYaml: USUAL_GOV, encryption: { enabled: true, passphrase: PASS } } });
+    expect(r.status, r.body).toBe(200);
+    return r.json.project.id as string;
+  }
+  /** A save as the Governance screen makes it. */
+  async function save(pid: string, yaml: string) {
+    const url = `/projects/${pid}/governance`;
+    return call({ method: "PUT", url, body: { yaml, baseSha256: (await call({ url })).json.sha256, reason: "The consent forms give this basis" } });
+  }
+
+  it("a file refused for want of a legal basis comes in at once when a default is saved, and is no longer counted among those that did not come in", async () => {
+    await openNewLibrary();
+    const pid = await usualProject();
+    const dir = await folder("Refused");
+    await pdf(join(dir, "notes.pdf"), "Refused Before A Default Was Set");
+    const wid = (await add(pid, dir)).json.id as string;
+    const files = async () => (await call({ url: `/projects/${pid}/watched-folders/${wid}/files` })).json;
+    await until(async () => (await summary(pid, wid)).counts.didNotComeIn === 1, 30_000, "the refusal");
+    expect(await files()).toEqual({ total: 1, items: [{ file: "notes.pdf", kind: "could-not-import", reason: "Record a legal basis for identifiable data before storing it" }] });
+
+    const put = await save(pid, WITH_DEFAULT);
+    expect([put.status, put.json.loosened?.length > 0], put.body).toEqual([200, true]);
+    // The folder's next listing is five minutes away: only the save can have made it ask.
+    await until(async () => (await summary(pid, wid)).counts.cameIn === 1, 30_000, "the file");
+    expect((await summary(pid, wid)).counts).toMatchObject({ cameIn: 1, didNotComeIn: 0 });
+    expect(await files()).toEqual({ total: 0, items: [] });
+    expect(await sourceIds(pid)).toHaveLength(1);
+  }, 60_000);
+
+  it("only the folders of the project whose rules were saved are told, once each; a refused save tells none", async () => {
+    await openNewLibrary();
+    const [pid, other] = [await newProject(), await newProject(false, "Other")];
+    const s = svc!.state.session!;
+    const told: string[] = [];
+    const st: WatchStatus = { watchId: "w", state: "watching", provider: null, scanning: false, counts: { cameIn: 0, alreadyInLibrary: 0, notDownloaded: 0, notDownloadedBytes: 0, waiting: 0, didNotComeIn: 0, changed: 0, gone: 0 } };
+    const standIn = (name: string): FolderWatch => ({ ready: Promise.resolve(), stopped: false, stop: async () => {}, status: () => st, problems: () => ({ total: 0, items: [] }), refreshChoices: async () => {}, setCollection: () => {}, rulesSaved: () => void told.push(name), presence: () => "unknown", origins: () => undefined });
+    s.watches.set(pid, [standIn("first"), standIn("second")]);
+    s.watches.set(other, [standIn("of the other project")]);
+    const url = `/projects/${pid}/governance`;
+    const stale = await call({ method: "PUT", url, body: { yaml: `${OPEN_GOV}captureMethods: [manual_upload]\n`, baseSha256: "0".repeat(64) } });
+    expect([stale.status, told], stale.body).toEqual([409, []]);
+    const put = await save(pid, `${OPEN_GOV}captureMethods: [manual_upload]\n`);
+    expect([put.status, told], put.body).toEqual([200, ["first", "second"]]);
   }, 30_000);
 });
