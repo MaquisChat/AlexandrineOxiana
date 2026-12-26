@@ -139,7 +139,8 @@ are passed over, and where the time stamps show that time is missing, silence st
 of the recording. MP3 and raw AAC, AC-3 and DTS files hold no time stamps: there only a damaged packet that is still found
 as one keeps its time, and what follows a larger damaged stretch comes earlier by the stretch's length. Files joined end to
 end (`cat`) are read on where the form is a stream of packets (MP3, AAC, Ogg, and FLAC files of one rate and number of
-channels); of joined M4A or WAV files only the first is read, and of joined WebM or Matroska files the first two. Channels
+channels); of joined M4A or WAV files only the first is read, and of joined WebM or Matroska files the first two. In joined MP3 files a
+cover picture in an APE tag, or empty bytes after an ID3 tag, can move what follows some seconds later. Channels
 that cancel each other when mixed are read apart, and the louder one is taken. `durationSec` is the length read; when it is
 much less than the file states, both go to the log.
 A recording longer than 25 minutes goes to the speech library in pieces of 20 to 25 minutes, cut at silences, because the

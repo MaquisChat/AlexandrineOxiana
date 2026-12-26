@@ -403,6 +403,44 @@ def test_a_joined_ogg_file_that_cannot_be_opened_does_not_end_the_reading(tmp_pa
     assert tones_in(hear(joined)) == tones(10) + [(s + 10, pitch) for s, pitch in tones(12)]
 
 
+def test_a_joined_film_without_sound_does_not_end_the_reading(tmp_path, hear):
+    mono = make(tmp_path / "1.opus", "libopus", 48000, fmt="ogg", seconds=10)
+    stereo = make(tmp_path / "2.opus", "libopus", 48000, fmt="ogg", seconds=12, layout="stereo")
+    with av.open(str(tmp_path / "film.ogv"), "w", format="ogg") as out:
+        film = out.add_stream("libvpx", rate=5)
+        film.width, film.height, film.pix_fmt = 64, 64, "yuv420p"
+        for i in range(25):
+            frame = av.VideoFrame(64, 64, "yuv420p")
+            for plane in frame.planes:
+                plane.update(bytes([i * 7 % 256]) * plane.buffer_size)
+            frame.pts, frame.time_base = i, Fraction(1, 5)
+            out.mux(film.encode(frame))
+        out.mux(film.encode(None))
+    joined = tmp_path / "joined.ogg"
+    joined.write_bytes(mono.read_bytes() + (tmp_path / "film.ogv").read_bytes() + stereo.read_bytes())
+    assert tones_in(hear(joined)) == tones(10) + [(s + 10, pitch) for s, pitch in tones(12)]
+
+
+def test_a_joined_ogg_file_is_found_when_the_first_one_gave_no_sound(tmp_path, hear):
+    lost = make(tmp_path / "1.ogg", "flac", 48000, fmt="ogg", seconds=10).read_bytes()
+    second = lost.index(b"OggS", 4)  # only the first page is left, which says what the file is
+    vorbis = make(tmp_path / "2.ogg", "vorbis", 44100, layout="stereo", options={"strict": "-2"}, seconds=12)
+    joined = tmp_path / "joined.ogg"
+    joined.write_bytes(lost[:second] + bytes(len(lost) - second) + vorbis.read_bytes())
+    assert tones_in(hear(joined)) == tones(12)
+
+
+def test_chance_bytes_that_look_like_a_tag_take_no_sound_away(tmp_path, hear):
+    path = make(tmp_path / "talk.mp3", "libmp3lame", 44100, seconds=20)
+    data = bytearray(path.read_bytes())
+    at = len(data) // 2
+    data[at:at + 10] = b"ID3\3\0\0\0\2\0\0"  # "a tag of 32,768 bytes": two seconds of sound
+    path.write_bytes(data)
+    found = tones_in(hear(path))
+    assert [pitch for _, pitch in found] == [pitch for _, pitch in tones(20)]
+    assert all(abs(s - t) <= 0.2 for (s, _), (t, _) in zip(found, tones(20)))
+
+
 @pytest.mark.parametrize("name,how", [
     ("talk.mp3", dict(codec="libmp3lame", rate=44100, layout="stereo")),
     ("talk.aac", dict(codec="aac", rate=44100, fmt="adts")),
@@ -469,6 +507,15 @@ def test_a_jump_that_leaves_no_room_for_the_sound_after_it_is_not_believed(tmp_p
 def test_a_short_run_of_wrong_stamps_beside_a_gap_moves_nothing_after_it(changes, silence):
     found = sound._silences([(at * RATE, ahead) for at, ahead in changes], 60.0, 50 * RATE)
     assert found == [(at * RATE, n * RATE) for at, n in silence]
+
+
+def test_a_long_stretch_of_wrong_stamps_moves_nothing_when_the_clock_is_right_again():
+    chance = random.Random(5)
+    wrong = [((10 + k) * RATE, chance.uniform(1, 20)) for k in range(200)]
+    assert sound._silences([*wrong, (210 * RATE, 0.0)], None, 300 * RATE) == []
+    # The same around a gap: it is kept, and nothing else is put in.
+    wrong = [(at, x + 5) for at, x in wrong]
+    assert sound._silences([(5 * RATE, 5.0), *wrong, (210 * RATE, 5.0)], None, 300 * RATE) == [(5 * RATE, 5 * RATE)]
 
 
 def test_a_gap_in_joined_files_that_state_the_length_of_the_first_is_kept():

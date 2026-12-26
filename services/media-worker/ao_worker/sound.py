@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import re
 import time
 from typing import Callable
@@ -22,11 +23,10 @@ SAMPLE_RATE = 16000
 SLACK_SEC = 0.25
 # No more silence than this is put in for one file, whatever its time stamps say (2 hours: 230 MB of samples).
 MAX_SILENCE_SEC = 2 * 3600
-# A stretch of wrong time stamps is known by the right ones that come after it; looked for in so many changes. (With no
-# limit, a file whose every time stamp is wrong would take minutes.)
-LOOK_AHEAD = 50
-# A change of the time stamps that is turned back within so many seconds was a wrong one, whatever the right one is.
+# A change of the time stamps that is turned back within so many seconds was a wrong one, whatever the right one is; looked
+# for in so many changes. (With no limit, a file whose every time stamp is wrong would take minutes.)
 SOON_SEC = 5
+LOOK_AHEAD = 50
 # The reading ends when nothing but damage has come for so long, or after so many errors at one place of the file. (The
 # library takes 32 KB at a time, and there can be an error for each small piece in them.)
 MAX_DAMAGE_SEC = 300
@@ -163,16 +163,19 @@ def _silences(changes: list[tuple[int, float]], stated: float | None, read: int,
     out: list[tuple[int, int]] = []
     ahead = 0.0  # the silence put in so far
     correction = 0.0  # what the file's clock is wrong by
+    # A stretch of wrong time stamps is known by a right one that comes after it, however late. For that question alone, the
+    # last change to each time (in hundredths of a second), so that no change looks at all the others.
+    last = {round(stamp * 100): i for i, (_, stamp) in enumerate(changes)}
     for i, (at, stamp) in enumerate(changes):
         offset = stamp + correction
         jump = offset - ahead
         if abs(jump) <= SLACK_SEC:
             continue
         check_cancelled()
-        near = changes[i + 1:i + 1 + LOOK_AHEAD]
-        if any(abs(later + correction - ahead) <= SLACK_SEC for _, later in near):
+        right = (ahead - correction) * 100
+        if any(last.get(n, -1) > i for n in range(math.ceil(right - SLACK_SEC * 100), math.floor(right + SLACK_SEC * 100) + 1)):
             continue
-        soon = [x + correction for n, x in near if n <= at + SOON_SEC * SAMPLE_RATE]
+        soon = [x + correction for n, x in changes[i + 1:i + 1 + LOOK_AHEAD] if n <= at + SOON_SEC * SAMPLE_RATE]
         if any(ahead < x < offset - SLACK_SEC if jump > 0 else x > ahead for x in soon):
             continue
         too_long = stated is not None and (read if fits else at) / SAMPLE_RATE + offset > stated + 1
@@ -239,18 +242,17 @@ def _read(path: str, check_cancelled: Callable[[], None], apart: bool = False):
         while source is not None:  # one turn for each part that the library has to open on its own
             try:
                 container = av.open(source, mode="r", metadata_errors="ignore", container_options={"protocol_whitelist": "none"})
-            except av.error.FFmpegError:
+                if not container.streams.audio or container.streams.audio[0].codec_context is None:
+                    container.close()
+                    raise NoSound()
+            except (av.error.FFmpegError, NoSound):
                 if layout is None:
                     raise
-                count["unreadable"] += 1
+                count["unreadable"] += 1  # a later part: the ones behind it may have sound
                 source.find_next_ogg(0)
                 source = None if source.next is None else _File(file, check_cancelled, source.next)
                 continue
             with container:
-                if not container.streams.audio or container.streams.audio[0].codec_context is None:
-                    if layout is None:
-                        raise NoSound()
-                    break
                 stream = container.streams.audio[0]
                 if layout is None:
                     channels = stream.codec_context.channels
