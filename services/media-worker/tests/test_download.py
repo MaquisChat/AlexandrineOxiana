@@ -433,6 +433,35 @@ def test_each_quality_asks_for_exactly_its_format_arguments(quality):
     assert sorted(_format_args(args)) == sorted(want)
 
 
+@pytest.mark.parametrize("url", ["https://www.tiktok.com/@someone/video/7000000000000000001", "https://vm.tiktok.com/ZMabc/"])
+@pytest.mark.parametrize("quality,fmt", [("best", "b/bv*+ba"), ("1080p", "b/bv*+ba"), ("720p", "b/bv*+ba"), ("audio", "b/ba"), ("ready", "b"), (None, "b/bv*+ba")])
+def test_a_tiktok_video_is_asked_for_with_its_own_sound(url, quality, fmt):
+    """FR-1027. The only sound that TikTok offers apart is the music record: picture and sound asked for apart gave the song."""
+    args = build_ytdlp_args(url, "/out", {"quality": quality} if quality else {}, ffmpeg="/fake/ffmpeg")
+    assert _format_args(args) == ["-f", fmt, *_FORMAT_ROWS[quality or "720p"][2:]]
+
+
+@pytest.mark.parametrize("head,ending", [
+    (b"\xff\xd8\xff\xe0\x00\x10JFIF", "jpg"),
+    (b"RIFF\x0a\x00\x00\x00WEBPVP8 ", "webp"),  # its length holds a line end
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"GIF89a", "gif"),
+    (b"\x00\x00\x00\x1cftypavif", "avif"),
+    (b"\x00\x00\x00\x18ftypheic", "heic"),
+    (b"<!DOCTYPE html>", "image"),
+    (b"", "image"),
+])
+@pytest.mark.parametrize("params", [{}, {"metadataOnly": True}])
+def test_a_tiktok_thumbnail_is_named_after_what_it_is(worker, tmp_path, monkeypatch, params, head, ending):
+    """FR-1027. TikTok's picture addresses end in `.image`, and so does the file that yt-dlp writes."""
+    monkeypatch.setenv("FAKE_YTDLP_THUMBNAIL", head.hex())
+    job = worker.run("capture.download", "https://www.tiktok.com/@someone/video/7000000000000000001", str(tmp_path / "c"), {"tool": "yt-dlp", **params})
+    assert job["status"] == "done", job
+    pictures = [f for f in job["result"]["meta"]["files"] if not f.endswith((".mp4", ".vtt"))]
+    assert [Path(f).name for f in pictures] == [f"abc123.{ending}"]
+    assert Path(pictures[0]).read_bytes() == head
+
+
 def test_no_quality_with_ffmpeg_asks_for_720p_and_without_ffmpeg_for_nothing():
     with720 = build_ytdlp_args("https://x.test/p", "/out", {"quality": "720p"}, ffmpeg="/fake/ffmpeg")
     assert build_ytdlp_args("https://x.test/p", "/out", {}, ffmpeg="/fake/ffmpeg") == with720

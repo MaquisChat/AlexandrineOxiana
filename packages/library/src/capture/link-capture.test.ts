@@ -563,6 +563,88 @@ describe("FR-1026: one link, one post", () => {
   });
 });
 
+describe("FR-1027: TikTok", () => {
+  /** A picture post by the address that TikTok's own lists give every post, and by its own. */
+  const [AS_VIDEO, AS_PHOTO] = ["video", "photo"].map((x) => `https://www.tiktok.com/@fake.dancer/${x}/7000000000000000002`) as [string, string];
+  const SHORT = "https://vm.tiktok.com/ZMfake456/";
+  const asked = () => worker.submitted.map((j) => [j.params.tool, j.input, ...(j.params.metadataOnly ? ["details only"] : [])]);
+  const bytesOf = async (sf: SourceFile, kind: string) => Promise.all(fileOf(sf, kind).map(async (a) => (await readFile(join(lib.root, a.path))).toString("latin1")));
+  const picturesSaved = async (projectId: string, id: string, given: string) => {
+    const sf = await repo.getSource(projectId, id);
+    expect(sf.source).toMatchObject({ type: "social-post", identifiers: { platform: "tiktok", platformPostId: "7000000000000000002", url: AS_PHOTO }, provenance: { originalUrl: given, tool: { name: "gallery-dl" } } });
+    expect(sf.source.title.variants[0]!.value).toBe("Market colours in three photos #market");
+    expect(sf.assets.map((a) => a.kind).sort()).toEqual(["image", "image", "image", "platform-metadata"]);
+  };
+
+  it.each([undefined, "best", "1080p", "720p", "audio", "ready"] as const)("a video keeps its own sound, not the song beside it (quality %s), and its thumbnail", async (quality) => {
+    const p = await project();
+    const out = await capture.captureUrl(p.id, TT, { transcribe: false, ...(quality ? { quality } : {}) });
+    expect(out.status).toBe("created");
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    const [sound, ...more] = await bytesOf(sf, quality === "audio" ? "audio" : "video");
+    expect(sound).toMatch(/ with its own sound$/);
+    expect(more).toEqual([]);
+    expect(fileOf(sf, "thumbnail").map((a) => a.path.slice(a.path.lastIndexOf(".")))).toEqual([".jpg"]);
+  });
+
+  it("a picture post behind a /video/ address is saved with its pictures; its own address is then the same post", async () => {
+    const p = await project();
+    const out = await capture.captureUrl(p.id, AS_VIDEO, { transcribe: true, quality: "1080p" });
+    expect(out).toEqual({ url: AS_VIDEO, status: "created", sourceId: expect.any(String) });
+    expect(asked()).toEqual([["yt-dlp", AS_VIDEO], ["gallery-dl", AS_PHOTO]]);
+    await picturesSaved(p.id, out.sourceId!, AS_VIDEO);
+    expect((await auditEvents(p.folder)).filter((e) => e.action === "capture")).toHaveLength(1);
+    for (const url of [AS_PHOTO, AS_VIDEO]) expect(await capture.captureUrl(p.id, url, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(worker.submitted).toHaveLength(2);
+    expect(await capture.captureUrl(p.id, AS_VIDEO, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: out.sourceId });
+  });
+
+  it("who asks for the sound alone gets the sound", async () => {
+    const p = await project();
+    const out = await capture.captureUrl(p.id, AS_VIDEO, { transcribe: false, quality: "audio" });
+    expect(out.status).toBe("created");
+    expect(asked()).toEqual([["yt-dlp", AS_VIDEO]]);
+    expect(await bytesOf(await repo.getSource(p.id, out.sourceId!), "audio")).toEqual([expect.stringMatching(/ with the song$/)]);
+  });
+
+  it("a short link that leads to a picture post saves it; the same link again is a duplicate, or refreshes it", async () => {
+    const p = await project();
+    process.env.FAKE_FIXTURE = "tiktok-pictures.info.json";
+    const out = await capture.captureUrl(p.id, SHORT, { transcribe: false });
+    expect(out).toEqual({ url: SHORT, status: "created", sourceId: expect.any(String) });
+    expect(asked()).toEqual([["yt-dlp", SHORT], ["gallery-dl", AS_PHOTO]]);
+    await picturesSaved(p.id, out.sourceId!, SHORT);
+    expect((await auditEvents(p.folder)).filter((e) => e.action === "capture")).toHaveLength(1);
+    worker.submitted.length = 0;
+    expect(await capture.captureUrl(p.id, SHORT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(asked()).toEqual([["yt-dlp", SHORT]]);
+    worker.submitted.length = 0;
+    expect(await capture.captureUrl(p.id, SHORT, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: out.sourceId });
+    expect(asked()).toEqual([["yt-dlp", SHORT], ["gallery-dl", AS_PHOTO, "details only"]]);
+  });
+
+  it.each([[AS_VIDEO], [SHORT]])("the picture tool is missing: %s says so and stores nothing, so that it can be saved later", async (url) => {
+    const p = await project();
+    process.env.FAKE_FIXTURE = "tiktok-pictures.info.json";
+    const w = await startToolWorker({ missing: ["image-downloader"] });
+    closers.push(() => w.close());
+    const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
+    expect(await c.captureUrl(p.id, url, { transcribe: false })).toEqual({ url, status: "failed", errorCode: "TOOL_NOT_INSTALLED", tool: "image-downloader", reason: toolMissingReason("image-downloader") });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await capture.captureUrl(p.id, url, { transcribe: false })).toMatchObject({ status: "created" });
+  });
+
+  it("ended while the video tool ran: the picture tool is not asked", async () => {
+    const p = await project();
+    let ended = false;
+    const submit = client.submit.bind(client);
+    vi.spyOn(client, "submit").mockImplementation(async (...args) => submit(...args).finally(() => (ended = true)));
+    expect(await capture.captureUrls(p.id, [AS_VIDEO], { transcribe: false }, () => {}, { cancelled: () => ended })).toMatchObject([{ status: "failed", errorCode: "CANCELLED" }]);
+    expect(asked()).toEqual([["yt-dlp", AS_VIDEO]]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+});
+
 describe("plain-language reasons", () => {
   it("never contain URLs, paths, cookies or tokens", () => {
     for (const code of ["LOGIN_REQUIRED", "RATE_LIMITED", "NOT_FOUND_OR_REMOVED", "GEO_BLOCKED", "PRIVATE", "EXTRACTOR_ERROR", "WORKER_UNAVAILABLE", "SOMETHING_ELSE"]) {

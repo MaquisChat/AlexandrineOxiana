@@ -11,7 +11,8 @@ author in German and English, a live chat, and an automatic English caption with
 about 157 on YouTube). FAKE_YTDLP_REFUSED_CAPTIONS: caption names, comma-separated, or "translated" for the machine
 translations: they are refused with 429, and the first refusal ends the run with exit 1 before anything else is written,
 unless --ignore-errors makes it a warning. A `/reel/` link is a post with two videos (as the real tool writes one: an
-info JSON of the post, then thumbnail, info JSON and video of each part)."""
+info JSON of the post, then thumbnail, info JSON and video of each part). TikTok's thumbnail is named `.image`, whatever it
+is (the ending of its address); FAKE_YTDLP_THUMBNAIL: its bytes, in hex (default: a JPEG's)."""
 import json, os, re, subprocess, sys, time
 from pathlib import Path
 
@@ -114,7 +115,10 @@ def write_post(info, refused=False):
             del info["comment_count"]
     write_captions(info)
     if "--write-thumbnail" in args:
-        (out / f"{pid}.webp").write_bytes(b"RIFFfakeWEBP")
+        if "tiktok.com/" in url:
+            (out / f"{pid}.image").write_bytes(bytes.fromhex(os.environ.get("FAKE_YTDLP_THUMBNAIL", "ffd8ffe000104a464946")))
+        else:
+            (out / f"{pid}.webp").write_bytes(b"RIFFfakeWEBP")
     if "--write-info-json" in args:
         (out / f"{pid}.info.json").write_text(json.dumps(info))
     if "--skip-download" in args:

@@ -219,6 +219,12 @@ function toolFor(c: ClassifiedUrl): CaptureTool {
   return "yt-dlp";
 }
 
+/** The address of its own that a TikTok picture post has, which only the picture tool reads; undefined for anything else (FR-1027). */
+function picturePost(address: unknown): ClassifiedUrl | undefined {
+  const c = classifyUrl(String(address).replace("/video/", "/photo/").replace("/@/", "/@_/"));
+  return c.platform === "tiktok" && c.kind === "carousel" ? c : undefined;
+}
+
 /** A BCP-47-looking language segment of a caption file name (`<id>.<lang>.vtt`). */
 function captionLang(file: string): string {
   const parts = basename(file).split(".");
@@ -490,16 +496,24 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     }
   }
 
-  async function captureOne(projectId: string, url: string, c: ClassifiedUrl, opts: CaptureOptions, item?: ItemContext, control?: CaptureControl): Promise<CaptureOutcome> {
+  async function captureOne(
+    projectId: string,
+    url: string,
+    c: ClassifiedUrl,
+    opts: CaptureOptions,
+    item?: ItemContext,
+    control?: CaptureControl,
+    decided: Pick<ItemContext, "identifiable" | "legalBasis"> | undefined = item,
+  ): Promise<CaptureOutcome> {
     const platform = c.platform;
     /** Ended from outside (a lock, a close): checked when the download comes back and before each store. */
     const cancelled = () => !!(control?.cancelled?.() || item?.cancelled?.());
     const cookies = !!opts.cookiesFromBrowser;
     let identifiable: boolean;
     let legalBasis: string | undefined;
-    if (item) {
-      // A profile run: its one audited capture decision and the store checks are already made.
-      ({ identifiable, legalBasis } = item);
+    if (decided) {
+      // A profile run, or the second tool for one link: its one audited capture decision and the store checks are already made.
+      ({ identifiable, legalBasis } = decided);
     } else {
       // 2. Policy before anything is downloaded. The capture decision is audited here, once, whatever
       //    happens next (a deny is thrown); storing the result does not evaluate `capture` again.
@@ -531,6 +545,9 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     let existing = c.postId ? await findExisting(projectId, platform, c.postId) : undefined;
     if (existing && !opts.refreshIfExists) return { url, status: "duplicate", sourceId: existing };
 
+    /** The same link once more: what it leads to is a picture post of TikTok, so the picture tool is asked, by the post's own address (FR-1027). */
+    const withPictureTool = (post: ClassifiedUrl) => captureOne(projectId, url, post, opts, item, control, { identifiable, ...(legalBasis ? { legalBasis } : {}) });
+
     const root = repoLibrary(repo).root;
     const { work, done } = await makeWork();
     try {
@@ -539,7 +556,11 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       try {
         result = await download(projectId, c, opts, work, !!existing || !!item?.metadataOnly, !existing && !!item?.includeComments, control?.signal ?? item?.signal);
       } catch (err) {
-        if (err instanceof WorkerJobError) return workerFailed(url, err);
+        if (err instanceof WorkerJobError) {
+          // A short link to a picture post: the video tool names the post's address, and stops.
+          const post = picturePost(/Unsupported URL: (\S+)/.exec(err.detail ?? "")?.[1]);
+          return post && toolFor(c) === "yt-dlp" ? await withPictureTool(post) : workerFailed(url, err);
+        }
         if (err instanceof WorkerUnavailableError) return failed(url, "WORKER_UNAVAILABLE");
         throw err;
       }
@@ -570,6 +591,16 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
         if (cancelled()) return failed(url, "CANCELLED");
         await refresh(projectId, existing, stored, work, result.encrypted);
         return { url, status: "refreshed", sourceId: existing };
+      }
+      // Behind a `/video/` address, of a picture post TikTok gives the video tool only the music. Nothing of it is kept, also
+      // when the picture tool fails: a source without the pictures would stand in the way of the whole post later.
+      const kinds = files.map(extOf);
+      if (tool === "yt-dlp" && opts.quality !== "audio" && kinds.some((x) => AUDIO_EXT.has(x)) && !kinds.some((x) => VIDEO_EXT.has(x))) {
+        const post = picturePost(raw?.webpage_url) ?? picturePost(c.canonicalUrl);
+        if (post) {
+          await dropStoredCopies({ root, projectId, work, paths: files });
+          return await withPictureTool(post);
+        }
       }
       if (!raw && files.length === 0) return failed(url, partialCode ?? "NOTHING_SAVED");
 
@@ -620,7 +651,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const provenance: Provenance = {
         captureMethod: "downloader",
         capturedAt: at,
-        originalUrl: c.canonicalUrl,
+        originalUrl: classifyUrl(url).canonicalUrl,
         tool: { name: toolName, version: toolVersion },
         fileHashes: {},
         ...(item ? { importBatchId: item.importBatchId } : {}),

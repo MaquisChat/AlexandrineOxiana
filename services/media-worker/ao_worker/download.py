@@ -54,6 +54,9 @@ QUALITY_FORMATS = {
     "audio": "ba[ext=m4a]/ba/b",
     "ready": "b",
 }
+# TikTok offers some videos without their sound, and the only sound it offers apart is the music record: picture and sound
+# asked for apart would give the song in place of the post's own sound. A finished file goes first (FR-1027).
+TIKTOK_FORMATS = {"best": "b/bv*+ba", "1080p": "b/bv*+ba", "720p": "b/bv*+ba", "audio": "b/ba"}
 # Format sorting per quality choice. `res:N` takes the best picture whose SMALLER side is at most N (an
 # upright video is not thrown out by a height filter) and never fails for lack of a match; the H.264/AAC
 # preference comes after the size, so the codec never lowers the size, and yt-dlp joins that pair into an
@@ -437,7 +440,7 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
     quality = params.get("quality") or (DEFAULT_QUALITY if ffmpeg else None)
     if quality and not enumeration:
-        args += ["-f", QUALITY_FORMATS[quality]]
+        args += ["-f", TIKTOK_FORMATS.get(quality, "b") if _on_tiktok(url) else QUALITY_FORMATS[quality]]
         if quality in QUALITY_SORT:
             args += ["-S", QUALITY_SORT[quality]]
         args += QUALITY_EXTRA_ARGS.get(quality, [])
@@ -597,6 +600,26 @@ def _list_outputs(out: Path, tool: str, archive: str | None) -> tuple[list[str],
     return files, infos, comments
 
 
+# What a picture's first bytes say it is.
+_PICTURE_STARTS = [(re.compile(start, re.S), ending) for start, ending in (
+    (rb"\xff\xd8\xff", "jpg"), (rb"RIFF....WEBP", "webp"), (rb"\x89PNG", "png"), (rb"GIF8", "gif"),
+    (rb"....ftypavi[fs]", "avif"), (rb"....ftyp(hei[cx]|mif1)", "heic"))]
+
+
+def _name_thumbnails(out: Path) -> None:
+    """TikTok's picture addresses end in `.image`, and yt-dlp names the thumbnail so: it gets its true ending (FR-1027)."""
+    for p in out.glob("*.image"):
+        try:
+            with p.open("rb") as f:
+                head = f.read(12)
+            for start, ending in _PICTURE_STARTS:
+                if start.match(head):
+                    p.rename(p.with_suffix(f".{ending}"))
+                    break
+        except OSError as e:
+            log.warning("a thumbnail kept its name: %s", type(e).__name__)
+
+
 # After these a download never counts as partial, whatever was written.
 DOWNLOAD_FAILS_ALWAYS = ("NETWORK_LOST", "DISK_FULL", "TOOL_NOT_INSTALLED")
 _MEDIA_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg",
@@ -692,6 +715,8 @@ def run(job: Job, ctx: JobContext) -> dict:
     if comments_wanted and tool == "yt-dlp":
         comments_cut = rc != 0 and _comments_cut_short(out)
         _split_comments(out)
+    if tool == "yt-dlp":
+        _name_thumbnails(out)
     files, infos, comments = _list_outputs(out, tool, params.get("archiveFile"))
     meta = {"files": files, "infoJson": infos, "comments": comments, "tool": tool, "toolVersion": version, "partial": False}
     if comments_wanted and tool != "yt-dlp":

@@ -7,7 +7,7 @@
  * transcript (one of two segments flagged).
  */
 import { spawn } from "node:child_process";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,8 +35,8 @@ export interface ToolWorker {
 // ---- The worker's own rules (services/media-worker/ao_worker/download.py at worker commit 6814636,
 // the integration branch, R674 B and R678): the error patterns in the same order with the same HTTP-answer guard,
 // the arguments per quality, the ffmpeg refusal, when a failed download is kept as partial, and the
-// platform's reason. Not copied: the worker's redaction of the reason and of the error detail, the
-// progress lines, the JavaScript runtime argument, and its recursive output listing.
+// platform's reason. Not copied: the worker's redaction of the reason, all of the redaction of the error detail but the
+// queries of its addresses, the progress lines, the JavaScript runtime argument, and its recursive output listing.
 
 // First match wins; the order matters ("Private video. Sign in if ..." is PRIVATE, not LOGIN_REQUIRED).
 // Its cases, shared with the worker's tests: services/media-worker/tests/fixtures/download-error-cases.json (FR-773).
@@ -79,6 +79,8 @@ export function mapError(stderr: string): string {
 
 const H264_AAC = "vcodec:h264,acodec:m4a";
 const QUALITY_FORMATS: Record<string, string> = { best: "bv*+ba/b", "1080p": "bv*+ba/b", "720p": "bv*+ba/b", audio: "ba[ext=m4a]/ba/b", ready: "b" };
+/** TikTok's only sound apart is the music record: a finished file goes first (FR-1027). */
+const TIKTOK_FORMATS: Record<string, string> = { best: "b/bv*+ba", "1080p": "b/bv*+ba", "720p": "b/bv*+ba", audio: "b/ba", ready: "b" };
 const QUALITY_SORT: Record<string, string> = { best: `res,fps,${H264_AAC}`, "1080p": `res:1080,fps,${H264_AAC}`, "720p": `res:720,fps,${H264_AAC}` };
 const QUALITY_EXTRA_ARGS: Record<string, string[]> = { audio: ["-x", "--audio-format", "m4a"] };
 /** Only "ready" can be saved without ffmpeg; the others refuse to run. */
@@ -109,7 +111,7 @@ export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, 
   const enumeration = !!(p.flatList || p.metadataOnly);
   const quality = (typeof p.quality === "string" && p.quality) || (ffmpeg ? DEFAULT_QUALITY : undefined);
   if (quality && !enumeration && QUALITY_FORMATS[quality]) {
-    args.push("-f", QUALITY_FORMATS[quality]!);
+    args.push("-f", (onTikTok(url) ? TIKTOK_FORMATS : QUALITY_FORMATS)[quality]!);
     if (QUALITY_SORT[quality]) args.push("-S", QUALITY_SORT[quality]!);
     args.push(...(QUALITY_EXTRA_ARGS[quality] ?? []));
     // Joined picture and sound are always mp4.
@@ -179,6 +181,18 @@ export function downloadKept(tool: string, p: Record<string, unknown>, code: str
   const enumeration = !!(p.flatList || p.metadataOnly);
   if (tool === "yt-dlp" && !enumeration) return !DOWNLOAD_FAILS_ALWAYS.has(code) && files.some(isFinishedMedia);
   return files.length > 0 || (enumeration && infos.length > 0);
+}
+
+/** The worker's `_name_thumbnails`: TikTok's `<id>.image` gets the ending of what it is. */
+async function nameThumbnails(out: string): Promise<void> {
+  const starts: Array<[RegExp, string]> = [
+    [/^\xff\xd8\xff/, "jpg"], [/^RIFF.{4}WEBP/s, "webp"], [/^\x89PNG/, "png"], [/^GIF8/, "gif"], [/^.{4}ftypavi[fs]/s, "avif"], [/^.{4}ftyp(hei[cx]|mif1)/s, "heic"],
+  ];
+  for (const n of (await readdir(out)).filter((x) => x.endsWith(".image"))) {
+    const head = (await readFile(join(out, n))).toString("latin1");
+    const ending = starts.find(([re]) => re.test(head))?.[1];
+    if (ending) await rename(join(out, n), join(out, n.replace(/image$/, ending)));
+  }
 }
 
 const PLATFORM_REASON_RE = /ERROR: \[[^\]]+\] [^:]+: (.+)/;
@@ -267,6 +281,7 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
       await writeFile(join(out, n), JSON.stringify(rest));
     }
   }
+  if (tool === "yt-dlp") await nameThumbnails(out);
   const files: string[] = [];
   const infos: string[] = [];
   const comments: string[] = [];
@@ -287,7 +302,8 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
       // ffmpeg went away while the job ran: named as the missing tool.
       if (code === "TOOL_NOT_INSTALLED") return { status: "failed", error: { code, message: "ffmpeg is not installed", tool: "ffmpeg" } };
       const reason = platformReason(r.stderr, code);
-      return { status: "failed", error: { code, message: `${tool} failed (${code})`, ...(reason ? { platformReason: reason } : {}) } };
+      const detail = downloaderLines(r.stderr.trim()).slice(-20).join("\n").replace(URL_RE, (u) => u.split(/[?#]/)[0]!);
+      return { status: "failed", error: { code, message: `${tool} failed (${code})`, detail, ...(reason ? { platformReason: reason } : {}) } };
     }
     Object.assign(meta, { partial: true, errorCode: code, errorDetail: "redacted" });
   }

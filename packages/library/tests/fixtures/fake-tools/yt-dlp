@@ -2,7 +2,7 @@
 // Fake yt-dlp for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, notfound, partial (the post's
 // last video is refused with 429: a post with several videos keeps those before it), infoonly (no video comes).
 // FAKE_REFUSED_CAPTIONS: names of captions, comma-separated, or "translated" (the machine translations): refused with 429.
-// FAKE_FIXTURE names the fixture for links without an id (short links). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
+// FAKE_FIXTURE names the fixture for links without an id (short links; `tiktok-pictures.info.json`: a picture post). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON (FAKE_ARGV_LOG: appended, one line per run); those of a run by
 // a details file (--load-info-json) go to `<that file>.caption`.
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -44,6 +44,17 @@ function captionsAsked(names) {
   return asked;
 }
 
+/**
+ * Whose sound a TikTok file holds. Some of its videos are offered without their sound, and the only sound offered apart is
+ * the music record: whoever asks for picture and sound apart (`bv*+ba`), or for the sound (`ba`), gets the song. A finished
+ * file (`b`) has the post's own sound; a picture post has the music alone (extractor/tiktok.py, 611-654).
+ */
+function soundOf(info) {
+  if (info.extractor !== "TikTok") return "";
+  const wish = args.includes("-f") ? args[args.indexOf("-f") + 1].split("/")[0] : "b";
+  return info.vcodec === "none" || wish !== "b" ? " with the song" : " with its own sound";
+}
+
 /** `info`: what the platform says of the post; `noMedia`: no video comes; `refused`: the video is refused with 429. */
 function savePost(info, { noMedia = false, refused = false, bytes = "fake video bytes " } = {}) {
   const captions = args.includes("--write-subs") ? { ...info.subtitles } : {};
@@ -68,7 +79,8 @@ function savePost(info, { noMedia = false, refused = false, bytes = "fake video 
   if (args.includes("--skip-download") || noMedia) return;
   if (refused) fail("ERROR: unable to download video data: HTTP Error 429: Too Many Requests");
   for (const pct of [25, 50, 100]) console.log(`[download] ${pct.toFixed(1).padStart(5)}% of 1.00MiB at 1.00MiB/s ETA 00:00`);
-  writeFileSync(join(out, `${info.id}.${args.includes("-x") ? "m4a" : "mp4"}`), Buffer.from(`\0\0\0\x18ftypmp42 ${bytes}${info.id}`));
+  const ending = args.includes("-x") || info.vcodec === "none" ? "m4a" : "mp4";
+  writeFileSync(join(out, `${info.id}.${ending}`), Buffer.from(`\0\0\0\x18ftypmp42 ${bytes}${info.id}${soundOf(info)}`));
 }
 
 if (byDetails) {
@@ -76,6 +88,9 @@ if (byDetails) {
   savePost(JSON.parse(readFileSync(byDetails, "utf8")));
   process.exit(0);
 }
+
+// No reader of the tool takes the address of a TikTok picture post, given as it is or reached by a short link (below).
+if (/^https:\/\/www\.tiktok\.com\/@[^/]*\/photo\//.test(url)) fail(`ERROR: Unsupported URL: ${url}`);
 
 if (mode === "login") {
   console.log(`[youtube] Extracting URL`);
@@ -94,6 +109,7 @@ if (mode === "notfound") {
 // error), enumshort (the same, but no error: a list silently shorter than the profile), enumratelimit
 // (the enumeration fails with 429), enumnetwork (the enumeration fails with a lost connection). Items may have `listing` (YouTube: videos | shorts) and `noMedia`,
 // `spoken` (YouTube made an automatic caption of it, with its machine translations),
+// `pictures` (TikTok: a picture post, listed as a video like every post, of which only the music comes),
 // `duration` (seconds, carried on the flat entry) and `error` (private | removed | network | disk:
 // the item's download prints the matching ERROR line and exits 1). With `-x` (audio only) an item
 // writes `<id>.m4a` instead of `<id>.mp4`.
@@ -136,7 +152,8 @@ function profileRun(prof) {
       timestamp: it.timestamp, webpage_url: itemUrl(it), original_url: `${itemUrl(it)}?is_from_webapp=1`, availability: "public",
       extractor: yt ? "youtube" : "TikTok", extractor_key: yt ? "Youtube" : "TikTok", language: "en",
       http_headers: { Cookie: "sessionid=FAKECOOKIE" }, formats: [{ url: "https://v16.example/v.mp4?x-expires=1&signature=SECRET" }],
-      thumbnail: `https://p16.example/${it.id}.jpg?x-expires=1&signature=SECRET`,
+      thumbnail: `https://p16.example/${it.id}.${yt ? "jpg" : "image"}?x-expires=1&signature=SECRET`,
+      ...(it.pictures ? { vcodec: "none" } : {}),
     };
     if (it.spoken) {
       const asr = `https://www.youtube.com/api/timedtext?v=${it.id}&caps=asr&kind=asr&lang=en&signature=SECRET&fmt=vtt`;
@@ -219,7 +236,11 @@ if (list) {
 }
 
 let info = known.find((j) => url.includes(String(j.id)));
-if (!info && process.env.FAKE_FIXTURE) info = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8")); // short links
+if (!info && process.env.FAKE_FIXTURE) {
+  // A short link: the tool follows it.
+  info = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8"));
+  if (info.vcodec === "none") fail(`ERROR: Unsupported URL: ${info.webpage_url.replace("/video/", "/photo/")}?_r=1&_t=ZM-fake`);
+}
 if (!info) {
   console.error("ERROR: Unsupported URL: no fake fixture for this link");
   process.exit(1);

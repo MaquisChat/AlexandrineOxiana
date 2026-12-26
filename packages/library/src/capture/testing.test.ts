@@ -31,6 +31,11 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     // an enumeration asks for no format and never aborts on fragments
     expect(fmt({ flatList: true })).toEqual([undefined, undefined, false, undefined, false]);
     expect(fmt({ metadataOnly: true, quality: "720p" })).toEqual([undefined, undefined, false, undefined, false]);
+    // TikTok: a finished file first, for its own sound (FR-1027; test_a_tiktok_video_is_asked_for_with_its_own_sound)
+    for (const [quality, f] of Object.entries({ best: "b/bv*+ba", "1080p": "b/bv*+ba", "720p": "b/bv*+ba", audio: "b/ba", ready: "b" })) {
+      const args = ytdlpArgs("https://vm.tiktok.com/ZMabc/", "/out", { quality }, true);
+      expect([quality, after(args, "-f"), args.includes("-x")]).toEqual([quality, f, quality === "audio"]);
+    }
     const a = ytdlpArgs("https://x.test/p", "/out", { quality: "720p" }, true);
     expect(a.indexOf("-f")).toBeLessThan(a.indexOf("--"));
     expect(a.at(-1)).toBe("https://x.test/p");
@@ -149,14 +154,20 @@ describe("the stand-in worker's jobs (R674 B)", () => {
     expect(asked).toEqual(["best", "1080p", "720p", "audio", "ready", "720p"]);
   });
 
-  it("a failure carries the platform's reason for the codes about the video", async () => {
+  it("a failure carries the tool's last lines, and the platform's reason for the codes about the video", async () => {
     w = await startToolWorker();
     process.env.FAKE_TOOL_MODE = "notfound";
     try {
       expect((await job(w, { tool: "yt-dlp" })).error).toEqual({
         code: "NOT_FOUND_OR_REMOVED",
         message: "yt-dlp failed (NOT_FOUND_OR_REMOVED)",
+        detail: "ERROR: [youtube] aoTest00001: Video unavailable. This video has been removed by the uploader",
         platformReason: "Video unavailable. This video has been removed by the uploader",
+      });
+      delete process.env.FAKE_TOOL_MODE;
+      // The addresses in it without their queries, as the worker's `redact` leaves them.
+      expect((await job(w, { tool: "yt-dlp" }, "https://www.tiktok.com/@fake.dancer/photo/7000000000000000002?_r=1")).error).toEqual({
+        code: "EXTRACTOR_ERROR", message: "yt-dlp failed (EXTRACTOR_ERROR)", detail: "ERROR: Unsupported URL: https://www.tiktok.com/@fake.dancer/photo/7000000000000000002",
       });
     } finally {
       delete process.env.FAKE_TOOL_MODE;

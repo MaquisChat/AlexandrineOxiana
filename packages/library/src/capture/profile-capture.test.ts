@@ -77,6 +77,8 @@ interface Item {
   duration?: number;
   /** YouTube made an automatic caption of it, with its machine translations. */
   spoken?: boolean;
+  /** TikTok: a picture post, of which the video tool gets only the music. */
+  pictures?: boolean;
   /** The fake downloader fails this item with the matching error line (any other text: `ERROR: [x] id: <text>`). */
   error?: "private" | "removed" | "network" | "disk" | (string & {});
 }
@@ -1054,6 +1056,39 @@ consent:
     expect(await readdir(join(lib.root, p.folder, "profiles"))).toEqual(["tiktok-fake.dancer"]);
     const prof = await repo.getSource(p.id, r.profileSourceId!);
     expect(prof.fieldEvidence.find((e) => e.field === "/identifiers/url")).toMatchObject({ source: { kind: "platform-json" } });
+  });
+});
+
+describe("FR-1027: a TikTok profile that holds a picture post, listed as a video like every post", () => {
+  const PICTURES = "7000000000000000002";
+  /** Three posts; the second is the picture post that the picture tool knows (tests/fixtures/capture/tiktok-photo.json). */
+  const mixed = (): Profile => {
+    const [a, b, c] = synthetic().items;
+    return { ...synthetic(), items: [a!, { ...b!, id: PICTURES, pictures: true }, c!] };
+  };
+
+  it("saves it with its pictures, and finds nothing new in the next run", async () => {
+    await setProfile(mixed());
+    const p = await project();
+    expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false })).toMatchObject({ status: "completed", created: 3, failed: 0 });
+    expect((await byPost(p.id, PICTURES)).assets.map((a) => a.kind).sort()).toEqual(["image", "image", "image", "platform-metadata"]);
+    for (const it of [mixed().items[0]!, mixed().items[2]!]) expect((await byPost(p.id, it.id)).assets.map((a) => a.kind).sort()).toEqual(["platform-metadata", "thumbnail", "video"]);
+    expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false })).toMatchObject({ status: "completed", created: 0, failed: 0, newlyUnavailable: 0 });
+  });
+
+  it("without the picture tool only that post fails, and says why; the run goes on to its end", async () => {
+    await setProfile(mixed());
+    const w = await startToolWorker({ missing: ["image-downloader"] });
+    closers.push(() => w.close());
+    const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
+    const p = await project();
+    const told: CaptureOutcome[] = [];
+    const r = await c.captureProfile(p.id, TT_PROFILE, { transcribe: false }, undefined, { hooks: { afterItem: async (_e, out) => void told.push(out) } });
+    expect(r).toMatchObject({ status: "completed", created: 2, failed: 1 });
+    expect(told.map((o) => o.status)).toEqual(["created", "failed", "created"]);
+    expect(told[1]).toMatchObject({ errorCode: "TOOL_NOT_INSTALLED", tool: "image-downloader", reason: toolMissingReason("image-downloader") });
+    // Once it is there, the next run saves the post.
+    expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false })).toMatchObject({ status: "completed", created: 1, failed: 0 });
   });
 });
 
