@@ -137,11 +137,16 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   const projectRel = repo.getProject(projectId).folder;
   const journal = await readJournal(repo, projectId, rec.dir);
   const kept: UndoKept[] = [];
+  // What the batch created (see 2): deleted whole, with all its highlights, so their file need not be read (FR-1005).
+  const created = new Set<string>(rec.createdSourceIds);
+  for (const e of journal) if (e.sourceId && CREATED.has(e.outcome) && !e.mergedInto) created.add(e.sourceId);
+  const goes = (sf: SourceFile): boolean => created.has(sf.source.id) || sf.source.provenance.importBatchId === batchId;
 
   // Before anything is taken back.
   for (const e of journal) {
     if (!e.mergedInto || !(e.merge?.addedAnnotationIds?.length || e.merge?.updatedAnnotations?.length) || !hasSource(repo, projectId, e.mergedInto)) continue;
-    refuseUnread(e.merge, await repo.getSource(projectId, e.mergedInto));
+    const sf = await repo.getSource(projectId, e.mergedInto);
+    if (!goes(sf)) refuseUnread(e.merge, sf);
   }
 
   // 1. Merges, newest first, exactly what each one added. Z5 (R224 b): a "gone from Zotero" mark whose own batch is
@@ -161,7 +166,7 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
       { action: "store", store: { identifiable: p.identifiable, hasLocation: false, ...(p.legal.basis ? { legalBasis: p.legal.basis } : {}) } },
       async (ops) => {
         const now = await ops.readSource(e.mergedInto!);
-        refuseUnread(e.merge!, now);
+        if (!goes(now)) refuseUnread(e.merge!, now);
         const r = revertMerge(now, e.merge!, ops.tx.at, ops.tx.actor, (id) => undone.has(id));
         for (const a of r.removed) await ops.trashAssetFile(a);
         for (const path of r.kept) kept.push({ kind: "field", id: path, sourceId: e.mergedInto!, reason: "changed after the import; kept" });
@@ -206,8 +211,7 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   }
 
   // 2. Sources the batch created: by provenance, the record and the journal (R45).
-  const ids = new Set<string>(rec.createdSourceIds);
-  for (const e of journal) if (e.sourceId && CREATED.has(e.outcome) && !e.mergedInto) ids.add(e.sourceId);
+  const ids = new Set<string>(created);
   for (const id of repo.listSourceIds(projectId)) {
     if (ids.has(id)) continue;
     try {

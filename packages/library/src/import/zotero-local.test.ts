@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { MockAgent } from "undici";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Annotation, AuditEvent, Project, SourceFile } from "@ao/core";
 import { buildCameraTiff, buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { NOTE_HTML, buildZoteroFixture } from "../../tests/fixtures/zotero/build-fixture.mjs";
@@ -1735,6 +1735,64 @@ processing:
       expect(await bulk.undoBatch(p.id, id)).toMatchObject({ revertedMerges: 1, kept: [] });
       expect(titleOf(await a())).not.toBe("Renamed in Zotero");
       expect(keys(await a())).toEqual(OLDER);
+    });
+
+    it("an import that updated two sources, the highlights of the one updated first away: the undo is refused and neither is changed", async () => {
+      const { p, bulk, run, a, record, away } = await setup();
+      zoteroEdit((db) => {
+        setTitle(db, 5, "Also renamed in Zotero");
+        db.prepare("UPDATE items SET version = 9, clientDateModified = '2024-06-02 08:00:00' WHERE itemID = 5").run();
+      });
+      const { id, counts } = await run();
+      expect(counts).toMatchObject({ updated: 2 });
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+      const other = join(lib.root, byZoteroKey(await sources(p), "EEEE5555").source.folder, "source.json");
+      const before = [await record(), await readFile(other, "utf8")];
+      await away();
+      await expect(bulk.undoBatch(p.id, id)).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
+      expect([await record(), await readFile(other, "utf8")]).toEqual(before);
+    });
+
+    it("the file goes away after the undo's first look: the undo is still refused, and the source is not changed", async () => {
+      const { p, bulk, run, a, record, away, back } = await setup();
+      const { id } = await run();
+      const sid = (await a()).source.id;
+      const before = await record();
+      const read = repo.getSource.bind(repo);
+      let n = 0;
+      const spy = vi.spyOn(repo, "getSource").mockImplementation(async (projectId, sourceId) => {
+        const sf = await read(projectId, sourceId);
+        if (sourceId === sid && ++n === 2) await away(); // read before anything is taken back, and before its own change
+        return sf;
+      });
+      try {
+        await expect(bulk.undoBatch(p.id, id)).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await record()).toBe(before);
+      await back();
+      expect(await bulk.undoBatch(p.id, id)).toMatchObject({ revertedMerges: 1, kept: [] });
+      expect(keys(await a())).toEqual(OLDER);
+    });
+
+    it("a copy merged into a source of the same import, whose highlights' file is gone: the undo removes the whole import", async () => {
+      const p = await project();
+      const bulk = bulkImport();
+      zoteroEdit((db) => {
+        const cols = (db.prepare("PRAGMA table_info(items)").all() as Array<{ name: string }>).map((c) => c.name);
+        const row = db.prepare("SELECT * FROM items WHERE itemID = 1").get() as Record<string, unknown>;
+        db.prepare(`INSERT INTO items (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`).run(...cols.map((c) => (c === "itemID" ? 40 : c === "key" ? "COPY0001" : row[c])));
+        db.prepare("INSERT INTO itemData (itemID, fieldID, valueID) SELECT 40, fieldID, valueID FROM itemData WHERE itemID = 1").run();
+        db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (41, 3, 1, 'NOTE0009', 1, '2024-06-02 08:00:00', '2024-06-02 08:00:00', '2024-06-02 08:00:00')").run();
+        db.prepare("INSERT INTO itemNotes (itemID, parentItemID, note, title) VALUES (41, 40, '<p>note on the copy</p>', 'second')").run();
+      });
+      const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+      expect((await h.done).counts).toMatchObject({ merged: 1 });
+      const target = (await sources(p)).find((x) => x.annotations.some((y) => y.externalKey === "zotero:NOTE0009"))!;
+      await rm(join(lib.root, target.source.folder, "annotations.json"));
+      await bulk.undoBatch(p.id, h.batchId);
+      expect(await sources(p)).toEqual([]);
     });
 
     it("an undo that can read them removes what it added, down to the last one: the count and the file go", async () => {

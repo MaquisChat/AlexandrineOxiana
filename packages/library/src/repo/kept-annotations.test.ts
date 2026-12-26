@@ -5,10 +5,10 @@
  * the record forget them, and never deletes, empties or overwrites their file; once the file is there again they are
  * shown, and found, again. What removes highlights on purpose works as before.
  */
-import { mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { newId, type Annotation, type Change, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { newId, type Annotation, type Asset, type Change, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -17,7 +17,7 @@ import { createLibrary, openLibrary, type Library } from "../library.js";
 import type { ImportOps } from "./import-ops.js";
 import type { Repo } from "./index.js";
 import { decryptBytes, encryptBytes, openLine } from "./io.js";
-import { importChange, projectDataKey } from "./repo.js";
+import { destroyProjectAssets, editPendingOcr, editPendingOcrMany, editPendingProxies, importChange, projectDataKey, relinkLinkedAsset } from "./repo.js";
 import { openTestRepo } from "./testing.js";
 
 /** The library's reads of its files pass here: counted, and refused while `fail` says so (a file that cannot be read just now). */
@@ -187,6 +187,39 @@ const EDITS: Array<[string, (f: Fx) => Promise<unknown>]> = [
     const cur = await ops.readSource(f.sid);
     await ops.writeSource(cur, { ...cur, source: { ...cur.source, publisher: "Somebody" } });
   })],
+];
+
+/** Changes the record of the source's only file by hand (a state that would take long to make). */
+async function assetAs(f: Fx, more: Partial<Asset>): Promise<void> {
+  const rec = JSON.parse(await plain(f, recordFile(f))) as SourceFile;
+  await store(f, recordFile(f), JSON.stringify({ ...rec, assets: rec.assets.map((a) => ({ ...a, ...more })) }));
+}
+/** Every other change that writes a source's record, those that change nothing the search shows among them. */
+const OTHER_WRITERS: Array<[string, (f: Fx) => Promise<unknown>]> = [
+  ["an added derived file", (f) => repo.addDerivedAsset(f.pid, f.sid, {
+    fromPath: pdf, kind: "ocr-text", tool: "test", ext: "txt",
+    derivation: { parents: [f.assetId], operation: "ocr-text", provider: "test", ranAt: "local", params: {}, at: NOW, triggeredBy: "tester" },
+  })],
+  ["a linked file found again", async (f) => {
+    await assetAs(f, { path: "gone.pdf", linked: { absolutePath: join(tmp, "gone.pdf"), libraryRelativePath: "gone.pdf" } });
+    await mkdir(join(lib.root, "Relinked"));
+    await copyFile(pdf, join(lib.root, "Relinked", "linked.pdf"));
+    await relinkLinkedAsset(repo, f.pid, f.sid, f.assetId, "Relinked/linked.pdf");
+  }],
+  ["a destruction", (f) => destroyProjectAssets(repo, f.pid, {
+    plan: [{ sourceId: f.sid, assetIds: [f.assetId] }], includeDerived: false, strayCopies: [], certificateStem: () => "destruction-test", certificate: () => ({}), backups: { toRemove: [], unreadable: [] },
+  })],
+  ["a destroyed file's line hidden", async (f) => {
+    await assetAs(f, { status: "destroyed" });
+    await repo.hideAssetRow(f.pid, f.sid, f.assetId);
+  }],
+  ["hidden lines listed again", async (f) => {
+    await assetAs(f, { status: "destroyed", hiddenFromListAt: NOW });
+    await repo.showAssetRows(f.pid, f.sid);
+  }],
+  ["a pending text recognition", (f) => editPendingOcr(repo, f.pid, f.sid, () => [{ id: newId(), assetId: f.assetId, queuedAt: NOW }])],
+  ["pending text recognitions of several sources", (f) => editPendingOcrMany(repo, f.pid, [f.sid], () => [{ id: newId(), assetId: f.assetId, queuedAt: NOW }])],
+  ["a pending viewing copy", (f) => editPendingProxies(repo, f.pid, f.sid, () => [{ id: newId(), assetId: f.assetId, type: "image.proxy", location: "keep", queuedAt: NOW }])],
 ];
 
 describe.each([["a plain project", false], ["an encrypted project", true]] as const)("FR-1005, %s", (_name, encrypted) => {
@@ -425,6 +458,59 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       await repo.updateAnnotation(f.pid, f.sid, b!.id, { body: "made here" });
       expect((await repo.getSource(f.pid, f.sid)).annotations.map((x) => x.body)).toEqual(["newer note", "made here"]);
     });
+
+    it.each([...EDITS, ...OTHER_WRITERS])("the file holds one more: after %s all that are shown are found, also after a restart", async (_what, edit) => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const earlier = await readFile(recordFile(f));
+      await holdInside(f);
+      const inside = await readFile(recordFile(f));
+      await writeFile(recordFile(f), earlier);
+      await mark(f, "wombat"); // made on the other computer
+      await writeFile(recordFile(f), inside);
+      await rebuildIndex(handle, ring, lib);
+      if (encrypted) await restart(f, true);
+      expect([found("quokka"), found("wombat")]).toEqual([1, 0]);
+      await edit(f);
+      expect(await shown(f)).toEqual(["quokka", "wombat"]);
+      expect([found("quokka"), found("wombat")]).toEqual([1, 1]);
+      await restart(f, encrypted);
+      await rebuildIndexIfNeeded(handle, ring, lib);
+      expect([found("quokka"), found("wombat")]).toEqual([1, 1]);
+    });
+
+    it("both computers imported the same highlight on their own: an edit leaves the file's as it is; a note made here is stored, and the highlight is there once", async () => {
+      const f = await fixture(encrypted, []);
+      const put = (a: Annotation) => change(f, async (ops) => {
+        const cur = await ops.readSource(f.sid);
+        await ops.writeSource(cur, { ...cur, annotations: [a] });
+      });
+      const mine = imported(f, "wombat", "zotero:WOMBAT01");
+      await put(mine);
+      const earlier = await readFile(recordFile(f));
+      await holdInside(f);
+      const inside = await readFile(recordFile(f));
+      await writeFile(recordFile(f), earlier);
+      await put({ ...imported(f, "wombat", "zotero:WOMBAT01"), body: "from the other computer" });
+      const bytes = await readFile(f.file);
+      await writeFile(recordFile(f), inside);
+      await retitle(f, "Renamed");
+      expect(await readFile(f.file)).toEqual(bytes);
+      await writeFile(recordFile(f), inside);
+      await repo.updateAnnotation(f.pid, f.sid, mine.id, { body: "made here" });
+      expect((await repo.getSource(f.pid, f.sid)).annotations.map((x) => [x.id, x.body])).toEqual([[mine.id, "made here"]]);
+    });
+
+    it("one replaced here by another under its key: the new one is stored", async () => {
+      const f = await fixture(encrypted, []);
+      const put = (a: Annotation) => change(f, async (ops) => {
+        const cur = await ops.readSource(f.sid);
+        await ops.writeSource(cur, { ...cur, annotations: [a] });
+      });
+      await put(imported(f, "wombat", "zotero:WOMBAT01"));
+      await holdInside(f);
+      await put(imported(f, "wombat, read again", "zotero:WOMBAT01"));
+      expect(await shown(f)).toEqual(["wombat, read again"]);
+    });
   });
 
   it("the file arrived before its record, which says that an imported highlight was deleted: a new one does not bring it back", async () => {
@@ -459,6 +545,36 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       await ops.writeSource(cur, { ...rest, annotations: [{ ...cur.annotations[1]!, body: "seen at dusk" }] });
     });
     expect((await repo.getSource(f.pid, f.sid)).annotations.map((x) => [x.quote, x.body])).toEqual([["quokka", undefined], ["wombat", "seen at dusk"]]);
+  });
+
+  it("the same for an imported one, handed over as the one it is: stored, not refused", async () => {
+    const f = await fixture(encrypted, ["quokka"]);
+    const wombat = imported(f, "wombat", "zotero:WOMBAT01");
+    await change(f, async (ops) => {
+      const cur = await ops.readSource(f.sid);
+      await ops.writeSource(cur, { ...cur, annotations: [...cur.annotations, wombat] });
+    });
+    await change(f, async (ops) => {
+      const cur = await ops.readSource(f.sid);
+      const { annotationsSha256: _s, ...rest } = cur;
+      await ops.writeSource(cur, { ...rest, annotations: [{ ...wombat, body: "seen at dusk" }] });
+    });
+    expect((await repo.getSource(f.pid, f.sid)).annotations.map((x) => [x.quote, x.body])).toEqual([["quokka", undefined], ["wombat", "seen at dusk"]]);
+  });
+
+  it("one the record counts stays when a highlight is added by a change that could not read it, also if its key was once noted as deleted", async () => {
+    const f = await fixture(encrypted, []);
+    await change(f, async (ops) => {
+      const cur = await ops.readSource(f.sid);
+      await ops.writeSource(cur, { ...cur, annotations: [imported(f, "wombat", "zotero:WOMBAT01")], deletedAnnotationKeys: ["zotero:WOMBAT01"] });
+    });
+    await change(f, async (ops) => {
+      await away(f);
+      const cur = await ops.readSource(f.sid);
+      await back(f);
+      await ops.writeSource(cur, { ...cur, annotations: [imported(f, "numbat", "zotero:NUMBAT01")] });
+    });
+    expect(await shown(f)).toEqual(["wombat", "numbat"]);
   });
 
   it("an import that could not see an imported highlight the file holds is refused, not told that its newer version was stored", async () => {

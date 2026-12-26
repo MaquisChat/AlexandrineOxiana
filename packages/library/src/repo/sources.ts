@@ -334,19 +334,22 @@ async function annotationsOnDisk(core: RepoCore, tx: Tx, rel: string): Promise<{
 /**
  * FR-1005: the annotations the file holds and, after them, those of `given` it does not hold: the same one (by id) as
  * `given` has it, one imported before (by its key) as the file has it. `inside`: those the stored record itself holds (one
- * from before), which the caller did read: one it left out is gone, one it left as it was is as the file has it.
+ * from before), which the caller did read: one it left out is gone, one it left as it was is as the file has it, one it
+ * changed stands, also for one the file holds under its key with another id (imported on both computers).
  * `deletedKeys`: imported ones the record says were deleted.
  */
 function joined(held: Annotation[], given: Annotation[], inside: Annotation[], deletedKeys: string[]): Annotation[] {
   const mine = new Map(given.map((a) => [a.id, a]));
   const was = new Map(inside.map((a) => [a.id, a]));
   const ids = new Set(held.map((a) => a.id));
-  const keys = new Set(held.map((a) => a.externalKey));
   const deleted = new Set(deletedKeys);
   const stay = held.filter((a) => mine.has(a.id) || !(was.has(a.id) || (a.externalKey !== undefined && deleted.has(a.externalKey))));
+  const keys = new Set(stay.map((a) => a.externalKey));
+  const changed = new Map(given.filter((a) => a.externalKey !== undefined && was.has(a.id) && !deepEqual(a, was.get(a.id))).map((a) => [a.externalKey, a]));
   const now = (a: Annotation): Annotation => {
     const m = mine.get(a.id);
-    return m && !deepEqual(m, was.get(a.id)) ? m : a;
+    if (m) return deepEqual(m, was.get(a.id)) ? a : m;
+    return (a.externalKey !== undefined && changed.get(a.externalKey)) || a;
   };
   return [...stay.map(now), ...given.filter((a) => !ids.has(a.id) && (a.externalKey === undefined || !keys.has(a.externalKey)))];
 }
@@ -409,12 +412,14 @@ export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): P
   const counted = inside.length ? 0 : (stored?.annotationCount ?? 0);
   const read = counted > 0 && full.annotationsSha256 !== undefined;
   let annotations = full.annotations;
+  let join = false;
   if (!read && (annotations.length || inside.length)) {
     if (disk.status === "ok") {
       const held = disk.held;
       // Counted, but not seen by the caller: a new one under a key the file holds was made in ignorance of it.
       if (counted && annotations.some((a) => a.externalKey !== undefined && held.some((h) => h.externalKey === a.externalKey && h.id !== a.id))) throw new AnnotationsUnreadableError();
       annotations = joined(held, annotations, inside, counted ? [] : (full.deletedAnnotationKeys ?? []));
+      join = true;
     } else if (counted) throw new AnnotationsUnreadableError();
   }
   if (disk.status === "unreadable") {
@@ -451,6 +456,8 @@ export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): P
   }
   const written: SourceFile = { ...parsed, annotations };
   if (!annotations.length) delete written.annotationsSha256; // counted, not read
+  // Some of them may be new to the index, also when the caller's change itself touches nothing it holds (FR-1005).
+  if (join) tx.index((sink) => sink.indexSource(written));
   return written;
 }
 
@@ -911,7 +918,7 @@ export async function updateSource(
       // The stored report is rewritten only by what recomputes it (a confirm, a recheck, a capture's new
       // evidence: `extra.verification`); an ordinary edit never touches it (fix round 2, I3).
       if (extra.verification) sf = { ...sf, verification: extra.verification(sf) };
-      await writeSourceFile(core, tx, sf);
+      const written = await writeSourceFile(core, tx, sf);
       tx.record("source", id, cur.source, source);
       confirmed = (extra.confirmed ?? []).map((field) => ({ field, choice: deepEqual(atPointer(cur.source, field), atPointer(source, field)) ? "kept" : "changed" }));
       // New links to a participant whose consent was withdrawn: queued for review (R117 I1, R119).
@@ -927,7 +934,7 @@ export async function updateSource(
         by === "edit"
           ? await resolveCaptureEntriesAfterEdit(core, tx, cur as unknown as Parameters<typeof resolveCaptureEntriesAfterEdit>[2], sf as unknown as Parameters<typeof resolveCaptureEntriesAfterEdit>[3])
           : await resolveSettledCaptureEntries(core, tx, sf, by);
-      tx.index((sink) => sink.indexSource(sf));
+      tx.index((sink) => sink.indexSource(written));
       return sf;
     },
     {
@@ -965,9 +972,9 @@ export async function editSource(core: RepoCore, tx: Tx, id: string, edit: (s: S
   const cur = await readSourceFile(core, tx.state, id);
   const source = Source.parse({ ...edit(structuredClone(cur.source)), modifiedAt: tx.at, modifiedBy: tx.actor });
   const sf: SourceFile = { ...cur, source };
-  await writeSourceFile(core, tx, sf);
+  const written = await writeSourceFile(core, tx, sf);
   tx.record("source", id, cur.source, source);
-  tx.index((sink) => sink.indexSource(sf));
+  tx.index((sink) => sink.indexSource(written));
   return sf;
 }
 
@@ -1064,10 +1071,10 @@ export async function relinkLinkedAsset(
         source: { ...cur.source, modifiedAt: tx.at, modifiedBy: tx.actor },
         assets: cur.assets.map((a) => (a.id === assetId ? after : a)),
       };
-      await writeSourceFile(core, tx, sf);
+      const written = await writeSourceFile(core, tx, sf);
       tx.entity("asset", assetId);
       tx.record("asset", assetId, before, after);
-      tx.index((sink) => sink.indexSource(sf));
+      tx.index((sink) => sink.indexSource(written));
       return sf;
     },
     { op: "asset.relink", entity: { type: "asset", id: assetId } },
