@@ -51,7 +51,7 @@ import { AcknowledgementRequiredError, CaptureCancelledError, incompleteReason, 
 import { storeTranscript } from "../transcript-store.js";
 import { addressHeldSecret, classifyUrl, isCollectionLink, leadsToOnePost, type ClassifiedUrl, type Platform } from "./platforms.js";
 import { createProfileCapture, type ProfileCaptureOptions, type ProfileCaptureReport, type ProfileListing, type RunHooks } from "./profile-capture.js";
-import { buildDraft, stripSnapshot, verificationSnapshot, type CaptureTool } from "./snapshot.js";
+import { buildDraft, storyNumber, stripSnapshot, verificationSnapshot, type CaptureTool } from "./snapshot.js";
 
 export type BrowserName = "chrome" | "firefox" | "safari" | "edge" | "brave";
 
@@ -230,8 +230,7 @@ function picturePost(address: unknown): ClassifiedUrl | undefined {
 
 /** One Instagram story, by an address of a kind that `toolFor` gives to the picture tool; undefined for anything else (FR-1026). */
 function pictureStory(c: ClassifiedUrl): ClassifiedUrl | undefined {
-  const one = c.platform === "instagram" && c.kind === "unknown" && /^\/stories\/[^/]+\/\d+/.test(new URL(c.canonicalUrl).pathname);
-  return one ? { ...c, kind: "story-highlight" } : undefined;
+  return storyNumber(c) ? { ...c, kind: "story-highlight" } : undefined;
 }
 
 /** Of a post with several parts the video tool writes details of every part and of the post itself: the post's are the ones to read (FR-1030). */
@@ -606,9 +605,9 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const snap = verificationSnapshot(stored, c, tool);
 
       // The post's own id is known only now: a short link names none, and a private reel's long link or a paid film's (its
-      // trailer comes) names another than the one that is stored. The duplicate check again, for both (FR-1030). (Of a
-      // highlight what comes back may be the id of one story in it.)
-      const returned = (typeof snap.id === "string" || typeof snap.id === "number") && !(c.kind === "story-highlight" && c.postId) ? String(snap.id) : undefined;
+      // trailer comes) names another than the one that is stored; a highlight comes back under its number in
+      // letters. The duplicate check again, for both (FR-1030).
+      const returned = typeof snap.id === "string" || typeof snap.id === "number" ? String(snap.id) : undefined;
       for (const id of new Set([c.postId, returned])) if (!existing && id) existing = await findExisting(projectId, platform, id);
       if (existing) {
         if (!opts.refreshIfExists) return { url, status: "duplicate", sourceId: existing };

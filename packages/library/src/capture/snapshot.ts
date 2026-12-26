@@ -108,6 +108,17 @@ function gdlTimestamp(v: unknown): number | undefined {
 }
 
 /**
+ * The number of the one story that an Instagram address names (`/stories/<name>/<number>/`, or one shared out of a
+ * highlight), or undefined. The picture tool gives every story the id of the person or the highlight it is taken from;
+ * its own number is `media_id`.
+ */
+export function storyNumber(c: ClassifiedUrl): string | undefined {
+  if (c.platform !== "instagram" || c.postId) return undefined;
+  const u = new URL(c.canonicalUrl);
+  return /^\/stories\/[^/]+\/(\d+)/.exec(u.pathname)?.[1] ?? (u.pathname.startsWith("/s/") ? /^\?story_media_id=(\d+)/.exec(u.search)?.[1] : undefined);
+}
+
+/**
  * The snapshot used for verification and kept in provenance: the stripped platform JSON plus the
  * identity keys the checks read (`id`, `owner_username`, `timestamp`) when the tool names them
  * differently. Added keys are derived only from the tool's own fields, and never overwrite. One exception: the day a
@@ -121,7 +132,7 @@ export function verificationSnapshot(stripped: Record<string, unknown>, c: Class
   };
   if (tool === "gallery-dl") {
     const author = isRecord(s.author) ? s.author : {};
-    add("id", str(s.post_shortcode) ?? (c.kind === "story-highlight" ? c.postId : undefined) ?? str(s.shortcode) ?? str(s.id));
+    add("id", (storyNumber(c) ? str(s.media_id) : undefined) ?? str(s.post_shortcode) ?? (c.kind === "story-highlight" ? c.postId : undefined) ?? str(s.shortcode) ?? str(s.id));
     add("owner_username", str(s.username) ?? str(author.uniqueId));
     add("timestamp", gdlTimestamp(s.post_date) ?? gdlTimestamp(s.date) ?? (typeof s.createTime === "number" ? s.createTime : undefined));
     add("description", str(s.desc));
@@ -238,7 +249,7 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
   }
 
   // Identity: the post id and the link.
-  const idRef = tool === "gallery-dl" ? (str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
+  const idRef = tool === "gallery-dl" ? (storyNumber(c) && str(raw.media_id) ? "/media_id" : str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
   const given = str(snap.id);
   // For a film that must be paid YouTube's answer is another video, its trailer. The source keeps the id that was asked
   // for, and the platform's is the evidence beside it, so that the check finds the difference (FR-1030).

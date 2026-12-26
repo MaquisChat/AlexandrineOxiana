@@ -53,11 +53,12 @@ export function isPostLink(c: ClassifiedUrl): boolean {
 
 /**
  * The `unknown` addresses that still lead to one post, which only the download tool can find: a short link, a share
- * link, a clip, an older or embedded form of a video's address, a story, a stream.
+ * link, a clip, an older or embedded form of a video's address, a story by its number (without one the address means
+ * all the stories of the person), a stream.
  */
 const LEADS_TO_A_POST: Record<Exclude<Platform, "other">, RegExp> = {
   youtube: /^\/(clip|e|v)\/(?!videoseries|live_stream)[\w-]|^\/(movie|watch_popup|watch\.php)?\/?\?(.*&)?v=[\w-]{6}/,
-  instagram: /^\/(s|share|stories)\/[^/]|^\/[^/]+\/tv\/[^/]/,
+  instagram: /^\/(s|share)\/[^/]|^\/stories\/[^/]+\/\d|^\/[^/]+\/tv\/[^/]/,
   tiktok: /^\/(t\/\w|embed\/(v\d\/)?\d|share\/(live|photo|video)\/|v\/\d)|^\/@[^/]*\/(live|photo|video)(\/|$)/,
 };
 
@@ -221,10 +222,10 @@ function instagram(u: URL): ClassifiedUrl {
   const unknown: ClassifiedUrl = { platform: "instagram", kind: "unknown", canonicalUrl: stripTracking(u) };
   // `/<handle>/p/<code>/` and `/<handle>/reel/<code>/` are newer forms of the same links. In `/share/reel/<code>` the code
   // is not the post's: only the tool that follows the link finds the post. `/reels/audio/<id>/` is a sound (FR-1031).
-  const i = seg[0] !== "share" && (seg[1] === "p" || seg[1] === "reel" || seg[1] === "reels") ? 1 : 0;
+  const i = seg[0]?.toLowerCase() !== "share" && (seg[1] === "p" || seg[1] === "reel" || seg[1] === "reels") ? 1 : 0;
   const [a, b] = [seg[i], seg[i + 1]];
   if ((a === "p" || a === "tv") && b) return { platform: "instagram", kind: a === "tv" ? "video" : "post", canonicalUrl: `https://www.instagram.com/${a}/${b}/`, postId: b };
-  if ((a === "reel" || a === "reels") && b && b !== "audio") return { platform: "instagram", kind: "reel", canonicalUrl: `https://www.instagram.com/reel/${b}/`, postId: b };
+  if ((a === "reel" || a === "reels") && b && b.toLowerCase() !== "audio") return { platform: "instagram", kind: "reel", canonicalUrl: `https://www.instagram.com/reel/${b}/`, postId: b };
   if (seg[0] === "stories" && seg[1] === "highlights" && seg[2]) {
     return { platform: "instagram", kind: "story-highlight", canonicalUrl: `https://www.instagram.com/stories/highlights/${seg[2]}/`, postId: seg[2] };
   }

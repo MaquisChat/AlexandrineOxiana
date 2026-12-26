@@ -51,6 +51,8 @@ const PLATFORM_FORMS: Array<[string, Platform, LinkKind]> = [
   ["https://www.instagram.com/share/", "instagram", "unknown"],
   ["https://www.instagram.com/reels/audio/123456/", "instagram", "unknown"],
   ["https://www.instagram.com/reel/audio/123456/", "instagram", "unknown"],
+  ["https://www.instagram.com/Share/reel/BAL1/", "instagram", "unknown"],
+  ["https://www.instagram.com/reels/Audio/123/", "instagram", "unknown"],
   ["https://www.instagram.com/accounts/login/", "instagram", "unknown"],
   // TikTok
   ["https://www.tiktok.com/@someone/video/7234567890", "tiktok", "video"],
@@ -150,6 +152,8 @@ describe("leadsToOnePost: what the download tool may be asked for as one post (F
     // lists, and a channel by its old short name
     "https://www.youtube.com/watch?list=PL1234567", "https://www.youtube.com/v/videoseries?list=PL1234567", "https://www.youtube.com/someone",
     "https://www.tiktok.com/@someone/collection/market-7234567890", "https://www.instagram.com/someone/tagged/",
+    // all the stories a person has now
+    "https://www.instagram.com/stories/someone", "https://www.instagram.com/stories/someone/", "https://www.instagram.com/stories/highlights/",
     // whole profiles and playlists are runs of their own; other sites are not the downloader's
     "https://www.youtube.com/@someone", "https://www.youtube.com/playlist?list=PL123", "https://www.instagram.com/someone/", "https://www.tiktok.com/@someone",
     "https://example.org/watch?v=dQw4w9WgXcQ", "not a link", "",
