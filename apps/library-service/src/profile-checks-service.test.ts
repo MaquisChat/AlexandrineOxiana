@@ -782,6 +782,25 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect(sch!.lastOutcome).toMatchObject({ kind: "completed", created: 4, removed: 0, back: 0, edited: 0, notSaved: 2, runId: run!.runId });
   });
 
+  it("FR-1177: a video saved only in part is counted also when it is all that came before the move", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const six = profile(HANDLES[0]!, idOf(1), 6);
+    Object.assign(six.items[0]!, { noMedia: true });
+    profiles[HANDLES[0]!] = six;
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 6));
+    shift += 2 * DAY;
+    await held.reached;
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ends[0]!.earlier).toEqual({ created: 0, incomplete: 1 });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", created: 5, notSaved: 1 });
+  });
+
   it("FR-1177: after two moves the outcome counts all three parts", async () => {
     await start();
     await openLibrary();
