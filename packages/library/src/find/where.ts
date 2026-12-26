@@ -168,7 +168,14 @@ export function deriveLibraryAccessWhy(link: unknown): { access: LibraryAccess }
   const otherProxy = u.hostname.startsWith("0-") || `.${u.hostname}`.endsWith(".openathens.net");
   // 1. EZproxy's starting point.
   if (!otherProxy && u.pathname.toLowerCase() === "/login" && (q.has("url") || q.has("qurl"))) return { access: { kind: "ezproxy-login", base: `https://${authorityOf(u)}/login?url=` } };
-  // 2. An OpenURL resolver.
+  // 2. OpenAthens' redirector (UNVERIFIED form): before the resolver, for its target may hold a resolver's names.
+  const redirector = /^\/redirector\/([^/]+)$/u.exec(u.pathname);
+  if (u.hostname === OPENATHENS_HOST && u.port === "" && redirector && q.has("url")) {
+    const domain = redirector[1]!.toLowerCase();
+    if (hostOk(domain)) return { access: { kind: "openathens", base: `https://${OPENATHENS_HOST}/redirector/${domain}?url=` } };
+    return { refused: "not-library" };
+  }
+  // 3. An OpenURL resolver.
   if (q.get("url_ver") === "Z39.88-2004" || q.has("ctx_ver") || keys.some((k) => k === "rft_id" || k.startsWith("rft."))) {
     const path = u.pathname
       .split("/")
@@ -179,18 +186,11 @@ export function deriveLibraryAccessWhy(link: unknown): { access: LibraryAccess }
     if (base.length <= LIBRARY_BASE_MAX && isLibraryAccess({ kind: "openurl", base })) return { access: { kind: "openurl", base } };
     return { refused: "not-library" };
   }
-  // 3. EZproxy's hyphenated host (R328 a): the rest must itself be a host of at least THREE labels (more than a
+  // 4. EZproxy's hyphenated host (R328 a): the rest must itself be a host of at least THREE labels (more than a
   // registrable name such as `stanford.edu`, `co.uk` or `github.io`), and the first label must read as a host.
   const [first, ...rest] = u.hostname.split(".");
   if (!otherProxy && first && rest.length >= 3 && hyphenHost(first) && hostOk(rest.join("."))) {
     return { access: { kind: "ezproxy-login", base: `https://${rest.join(".")}${u.port ? `:${u.port}` : ""}/login?url=` } };
-  }
-  // 4. OpenAthens' redirector (UNVERIFIED form).
-  const redirector = /^\/redirector\/([^/]+)$/u.exec(u.pathname);
-  if (u.hostname === OPENATHENS_HOST && u.port === "" && redirector && q.has("url")) {
-    const domain = redirector[1]!.toLowerCase();
-    if (hostOk(domain)) return { access: { kind: "openathens", base: `https://${OPENATHENS_HOST}/redirector/${domain}?url=` } };
-    return { refused: "not-library" };
   }
   return { refused: "not-library" };
 }
