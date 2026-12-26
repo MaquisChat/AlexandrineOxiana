@@ -11,7 +11,7 @@
  *   `automatic_captions`, `thumbnail(s)`, `manifest_url`, `fragment_base_url`, `fragments`,
  *   gallery-dl's `display_url`/`video_url`;
  * - what a platform says about the person who is signed in (FR-1034, `aboutSignedIn`): whether they liked or
- *   saved the post, whether they follow the account;
+ *   saved the post, whether they follow the account, when they last watched a highlight (`post_date`);
  * - the tool's local file paths (`filepath`, `*_filename`, `__*`, and any string value that starts
  *   with the home folder, a temp folder or the library);
  * and every remaining string that is an http(s) URL loses its query and fragment (a platform page
@@ -112,7 +112,7 @@ export function stripSnapshot<T>(value: T, opts: StripOptions = {}): T {
     if (isRecord(v)) {
       const out: Record<string, unknown> = {};
       for (const [k, x] of Object.entries(v)) {
-        if (dropKey(k) || aboutSignedIn(k, x)) continue;
+        if (dropKey(k) || aboutSignedIn(k, x) || (k === "post_date" && v.type === "highlight")) continue;
         const w = walk(x);
         if (w !== DROP) out[k] = w;
       }
@@ -163,7 +163,9 @@ export function verificationSnapshot(stripped: Record<string, unknown>, c: Class
   };
   if (tool === "gallery-dl") {
     const author = isRecord(s.author) ? s.author : {};
-    add("id", str(s.post_shortcode) ?? (c.kind === "story-highlight" ? c.postId : undefined) ?? str(s.shortcode) ?? str(s.id));
+    // Of the three addresses of a highlight only its number is one that opens it (FR-1036).
+    add("id", (c.kind === "story-highlight" ? (str(s.post_id) ?? c.postId) : undefined) ?? str(s.post_shortcode) ?? str(s.shortcode) ?? str(s.id));
+    add("title", str(s.highlight_title));
     add("owner_username", str(s.username) ?? str(author.uniqueId));
     add("timestamp", gdlTimestamp(s.post_date) ?? gdlTimestamp(s.date) ?? (typeof s.createTime === "number" ? s.createTime : undefined));
     add("description", str(s.desc));
@@ -209,7 +211,7 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
   const ev = (field: string, value: unknown, ref: string) => evidence.push({ field, value, source: { kind: "platform-json", provider: tool, ref }, at });
   const p = c.platform === "other" ? "other" : c.platform;
 
-  // Title: YouTube's title; elsewhere the caption's first line (max 120 characters).
+  // Title: YouTube's title; elsewhere the caption's first line (max 120 characters), or a highlight's own title.
   let title: string | undefined;
   if (p === "youtube") {
     title = str(snap.title) ?? str(snap.fulltitle);
@@ -218,7 +220,7 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
     const key = str(raw.description) ? "description" : str(raw.desc) ? "desc" : str(raw.caption) ? "caption" : undefined;
     title = key ? firstLine(raw[key] as string) : undefined;
     if (title) ev("/title", title, `/${key}`);
-    else if ((title = str(snap.title))) ev("/title", title, "/title");
+    else if ((title = str(snap.title))) ev("/title", title, str(raw.title) ? "/title" : "/highlight_title");
   }
   const lang = language(snap.language);
 
@@ -272,7 +274,7 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
   }
 
   // Identity: the post id and the link.
-  const idRef = tool === "gallery-dl" ? (str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
+  const idRef = tool === "gallery-dl" ? (c.kind === "story-highlight" && str(raw.post_id) ? "/post_id" : str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
   const postId = str(snap.id) ?? c.postId;
   if (postId && str(snap.id)) ev("/identifiers/platformPostId", postId, idRef);
   let url = c.canonicalUrl;

@@ -30,13 +30,13 @@ export interface ProfileMeta {
 }
 
 export interface ProfileEntry {
-  /** The platform's post id (YouTube video id, TikTok id, Instagram shortcode). */
+  /** The platform's post id (YouTube video id, TikTok id, Instagram shortcode, the number of a highlight). */
   id: string;
   /** The post's canonical link (no query, except YouTube's `v`). */
   url: string;
   /** The caption as listed (undefined when the listing has none). */
   caption?: string;
-  /** The title as listed (YouTube). */
+  /** The title as listed (YouTube, a highlight on Instagram). */
   title?: string;
   /** Unix seconds, when listed. */
   timestamp?: number;
@@ -65,7 +65,8 @@ export function captionOf(raw: Record<string, unknown>): string | undefined {
 /** A post's canonical link from its id when the listing's own link is not usable. */
 export function postUrl(platform: Platform, id: string, handle: string | undefined): string | undefined {
   if (platform === "youtube") return `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
-  if (platform === "instagram") return `https://www.instagram.com/p/${encodeURIComponent(id)}/`;
+  // A highlight is known by its number and opens at an address of its own; a post is known by its letters (FR-1036).
+  if (platform === "instagram") return /^\d{14,}$/.test(id) ? `https://www.instagram.com/stories/highlights/${id}/` : `https://www.instagram.com/p/${encodeURIComponent(id)}/`;
   if (platform === "tiktok" && handle) return `https://www.tiktok.com/@${handle.replace(/^@+/, "")}/video/${encodeURIComponent(id)}`;
   return undefined;
 }
@@ -171,14 +172,18 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
           ...(typeof user.is_verified === "boolean" ? { verified: user.is_verified } : {}),
         });
       }
-      const id = str(d.post_shortcode) ?? str(d.shortcode);
+      const highlight = d.type === "highlight";
+      const id = (highlight ? str(d.post_id) : undefined) ?? str(d.post_shortcode) ?? str(d.shortcode);
       const url = id ? entryLink(platform, id, d.post_url, profile.handle) : undefined;
       if (!id || !url) continue;
-      const ts = gdlTime(d.post_date) ?? gdlTime(d.date);
+      // A highlight's post_date is the time the signed-in person last watched it; its own is that of its newest picture.
+      const newest = highlight ? Math.max(...docs.flatMap((x) => (isRecord(x) && str(x.post_id) === id ? [gdlTime(x.date) ?? -Infinity] : []))) : undefined;
+      const ts = highlight ? (Number.isFinite(newest) ? newest : undefined) : (gdlTime(d.post_date) ?? gdlTime(d.date));
       add({
         id,
         url,
         ...(typeof captionOf(d) === "string" ? { caption: captionOf(d) } : {}),
+        ...(highlight && str(d.highlight_title) ? { title: str(d.highlight_title) } : {}),
         ...(ts !== undefined ? { timestamp: ts } : {}),
         ...(Array.isArray(d.pinned) && d.pinned.length ? { pinned: true as const } : {}),
         raw: d,

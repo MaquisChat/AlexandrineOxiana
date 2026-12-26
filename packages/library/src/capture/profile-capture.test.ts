@@ -96,6 +96,8 @@ interface Profile {
   cutAfter?: number;
   /** Instagram: shown only to followers. */
   private?: boolean;
+  /** Instagram's highlights: number, title, the number and time of each picture, and when the signed-in person last watched it. */
+  highlights?: Array<{ id: string; title: string; pictures: Array<{ id: string; timestamp: number }>; seen?: number }>;
 }
 
 const ttId = (n: number) => `71000000000000000${String(n).padStart(2, "0")}`;
@@ -1051,6 +1053,47 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
         [ids[0], "failed", "NOT_FOUND_OR_REMOVED"],
       ]);
       expect(r).toMatchObject({ status: "completed", created: 1, failed: 1 });
+    });
+  });
+
+  describe("FR-1036: a profile's highlights", () => {
+    const HIGHLIGHTS = { transcribe: false, contentTypes: ["highlights" as const] };
+    const address = (id: string) => `https://www.instagram.com/stories/highlights/${id}/`;
+    const WATCHED = T0 + 300 * 86400;
+    const highlights = [
+      { id: "17900000000000021", title: "Market days", seen: WATCHED, pictures: [{ id: "3100000000000000011", timestamp: T0 + 86400 }, { id: "3100000000000000012", timestamp: T0 + 9 * 86400 }] },
+      { id: "17900000000000022", title: "River", seen: WATCHED, pictures: [{ id: "3100000000000000021", timestamp: T0 + 2 * 86400 }] },
+    ];
+
+    it("each is asked for by its own address, saved once under its own title and date, and is not in the review queue", async () => {
+      await setProfile({ ...synthetic("instagram"), highlights });
+      const p = await project();
+      const r = await capture.captureProfile(p.id, IG_PROFILE, HIGHLIGHTS);
+      expect(r).toMatchObject({ status: "completed", created: 2, failed: 0 });
+      expect(worker.submitted.map((j) => j.input)).toEqual(["https://www.instagram.com/fake_photographer/highlights/", ...highlights.map((h) => address(h.id))]);
+      const [one, two] = await Promise.all(highlights.map((h) => byPost(p.id, h.id)));
+      expect(one!.source).toMatchObject({ title: { variants: [{ value: "Market days" }] }, issued: "2026-01-03", identifiers: { platform: "instagram", platformPostId: highlights[0]!.id, url: address(highlights[0]!.id) } });
+      expect(two!.source.title.variants[0]!.value).toBe("River");
+      expect(one!.assets.filter((a) => a.kind === "image")).toHaveLength(2);
+      for (const sf of [one!, two!]) for (const f of ["/issued", "/identifiers/platformPostId", "/identifiers/url"]) expect([f, sf.verification[f]?.status]).toEqual([f, "verified"]);
+      // When the signed-in person last watched it is stored nowhere (FR-1034).
+      const holding: string[] = [];
+      for (const f of await walk(join(lib.root, p.folder))) if ((await readFile(join(lib.root, p.folder, f), "utf8")).includes(new Date(WATCHED * 1000).toISOString().slice(0, 10))) holding.push(f);
+      expect(holding).toEqual([]);
+      // Captured again, by the profile or by its own link: already there.
+      expect(await capture.captureProfile(p.id, IG_PROFILE, HIGHLIGHTS)).toMatchObject({ created: 0, failed: 0, newlyUnavailable: 0 });
+      expect(await capture.captureUrl(p.id, address(highlights[1]!.id), { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: two!.source.id });
+      expect(await posts(p.id)).toHaveLength(2);
+    });
+
+    it("dates are asked of its newest picture, not of the day it was last watched; a Resume finds it by its number", async () => {
+      await setProfile({ ...synthetic("instagram"), highlights });
+      const p = await project();
+      expect(await capture.captureProfile(p.id, IG_PROFILE, { ...HIGHLIGHTS, since: "2026-01-08", until: "2026-01-20" })).toMatchObject({ created: 1 });
+      expect((await posts(p.id)).map((sf) => sf.source.title.variants[0]!.value)).toEqual(["Market days"]);
+      const q = await project();
+      expect(await capture.captureProfile(q.id, IG_PROFILE, { ...HIGHLIGHTS, onlyIds: [highlights[1]!.id] })).toMatchObject({ created: 1, failed: 0 });
+      expect((await posts(q.id)).map((sf) => sf.source.identifiers.platformPostId)).toEqual([highlights[1]!.id]);
     });
   });
 
