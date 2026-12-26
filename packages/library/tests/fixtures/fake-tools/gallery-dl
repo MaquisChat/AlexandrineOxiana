@@ -9,7 +9,7 @@
 //   is told not to: `-o user-cache=memory` (the person), `-o cache.file=<path>` (another file; ":memory:": none at all).
 //   (Here the file holds JSON; a file of the real tool is left alone.)
 // - with --sleep it waits before every file, also when nothing is downloaded: the waits are not slept but counted, one
-//   JSON line per run in FAKE_WAITS_FILE (optional).
+//   JSON line per run in FAKE_WAITS_FILE (optional), with how many posts of a list were looked at.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -50,7 +50,25 @@ const memory = (() => {
   };
 })();
 
+/** "1-5" (also "1-" and "-5"): the first and the last. */
+const rangeOf = (range) => [Number(range.split("-")[0] || 1), Number(range.split("-")[1] || Infinity)];
+const inRange = (range, n) => n >= rangeOf(range)[0] && n <= rangeOf(range)[1];
+/**
+ * A filter as the app writes one, asked of a details record: a day to begin with and one to end before; with
+ * `(not pinned and abort())` the list is read no further than the first record that is too old and not pinned.
+ */
+const asked = (filter, details) => {
+  const day = (op) => new RegExp(`date ${op} datetime\\((\\d+), (\\d+), (\\d+)\\)`).exec(filter);
+  const [from, before] = [day(">="), day("<")];
+  const at = Date.parse(`${details.date.replace(" ", "T")}Z`);
+  if (from && at < Date.UTC(from[1], from[2] - 1, from[3])) return filter.includes("(not pinned and abort())") && !details.pinned?.length ? "stop" : false;
+  return !(before && at >= Date.UTC(before[1], before[2] - 1, before[3]));
+};
+const optionOf = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+
 let waits = 0;
+/** How many posts of a list the tool looked at. */
+let read = 0;
 /** One file of the listing or the post, with its details beside it (`bytes` undefined: nothing is downloaded). */
 function put(name, details, bytes) {
   if (args.includes("--sleep")) waits++;
@@ -58,7 +76,7 @@ function put(name, details, bytes) {
   writeFileSync(join(out, `${name}.json`), JSON.stringify(details));
 }
 process.on("exit", () => {
-  if (process.env.FAKE_WAITS_FILE) appendFileSync(process.env.FAKE_WAITS_FILE, `${JSON.stringify({ url, waits })}\n`);
+  if (process.env.FAKE_WAITS_FILE) appendFileSync(process.env.FAKE_WAITS_FILE, `${JSON.stringify({ url, waits, read })}\n`);
 });
 
 if (mode === "login") {
@@ -123,7 +141,7 @@ function profileRun(prof) {
   }
   if (!url.includes(`instagram.com/${prof.handle}/`)) return;
   // `listing`: posts (default) or reels (`/<handle>/reels/`); `count`: images of a carousel; `pinned`: listed first,
-  // whatever its age. Like gallery-dl, --range counts files, not posts.
+  // whatever its age.
   const listing = /\/reels\/?$/.test(url) ? "reels" : "posts";
   let items = prof.items.filter((it) => (it.listing ?? "posts") === listing);
   items = [...items.filter((it) => it.pinned), ...items.filter((it) => !it.pinned)];
@@ -131,9 +149,24 @@ function profileRun(prof) {
   // the real one does when the platform gives no further page.
   // enumbroken: after `cutAfter` posts comes one the platform refuses to give out, which ends the list there.
   if (["enumpartial", "enumshort", "enumbroken"].includes(mode)) items = items.slice(0, prof.cutAfter ?? 7);
+  // As the real tool counts: --post-filter and then --post-range ask whole posts, and a range ends the reading at the
+  // first post past it; --filter and then --range ask one file after the other.
+  const [postFilter, postRange] = [optionOf("--post-filter"), optionOf("--post-range")];
+  const taken = [];
+  let passed = 0;
+  for (const it of items) {
+    read++;
+    const answer = postFilter ? asked(postFilter, meta(it)) : true;
+    if (answer === "stop") break;
+    if (!answer) continue;
+    if (postRange && ++passed > rangeOf(postRange)[1]) break;
+    if (!postRange || inRange(postRange, passed)) taken.push(it);
+  }
+  items = taken;
   let files = items.flatMap((it) => Array.from({ length: it.count ?? 1 }, (_, i) => [it, i + 1]));
-  const range = args.indexOf("--range");
-  if (range >= 0) files = files.slice(0, Number(args[range + 1].split("-")[1]));
+  const [filter, range] = [optionOf("--filter"), optionOf("--range")];
+  if (filter) files = files.filter(([it]) => asked(filter, meta(it)) === true);
+  if (range) files = files.filter((_, i) => inRange(range, i + 1));
   const user = person(prof);
   // `private`: a profile the signed-in person does not follow (or an empty list): no file, no error, exit status 0.
   if (prof.private) {

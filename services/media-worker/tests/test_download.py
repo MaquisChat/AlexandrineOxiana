@@ -542,8 +542,21 @@ def test_prefers_env_then_path_and_never_downloads(worker_env, monkeypatch, tmp_
 def test_gallerydl_dates_are_inclusive_and_validated():
     from ao_worker.download import build_gallerydl_args, validate_params
 
-    args = build_gallerydl_args("https://x.test/p", "/out", {"dateAfter": "20260101", "dateBefore": "20261231"})
-    assert args[args.index("--filter") + 1] == "date >= datetime(2026, 1, 1) and date < datetime(2027, 1, 1)"
+    # Both, and the number, are asked of whole posts, not of their pictures (FR-1035); the number after the dates. The list
+    # is read no further than the first post that is too old and not pinned.
+    def limits(params, url="https://www.instagram.com/someone/"):
+        args = build_gallerydl_args(url, "/out", params)
+        return [(a, b) for a, b in zip(args, args[1:]) if a in ("--range", "--filter", "--post-range", "--post-filter")]
+
+    dates = {"dateAfter": "20260101", "dateBefore": "20261231"}
+    wanted = ("--post-filter", "(date >= datetime(2026, 1, 1) or (not pinned and abort())) and date < datetime(2027, 1, 1)")
+    assert limits(dates) == [wanted]
+    assert limits({**dates, "maxItems": 5}) == [wanted, ("--post-range", "1-5")]
+    assert limits({"maxItems": 5}) == [("--post-range", "1-5")]
+    assert limits({"dateBefore": "20261231"}) == [("--post-filter", "date < datetime(2027, 1, 1)")]
+    # The date the tool gives a highlight is the time it was last watched: the app looks at dates and number itself.
+    assert limits({**dates, "maxItems": 5}, "https://www.instagram.com/someone/highlights/") == []
+    assert limits({"maxItems": 5}, "https://www.instagram.com/someone/highlights/") == [("--post-range", "1-5")]
     assert validate_params("https://x.test/p", {"dateBefore": "20261340"}) is not None
 
 

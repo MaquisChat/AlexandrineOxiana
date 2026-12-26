@@ -295,7 +295,7 @@ function limitEntries(listed: ListedEntry[], opts: ProfileCaptureOptions) {
   const untilTs = opts.until ? Date.parse(`${opts.until}T00:00:00Z`) / 1000 + 86400 : undefined;
   const dated = listed.filter((e) => e.timestamp === undefined || ((sinceTs === undefined || e.timestamp >= sinceTs) && (untilTs === undefined || e.timestamp < untilTs)));
   const entries = opts.maxItems !== undefined ? dated.slice(0, opts.maxItems) : dated;
-  // Any date or number limit (gallery-dl's range counts files, not posts): never a whole list.
+  // Any date or number limit: never a whole list.
   const filtered = !!(opts.since || opts.until || opts.maxItems !== undefined);
   return { dated, entries, filtered };
 }

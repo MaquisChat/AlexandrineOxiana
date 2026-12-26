@@ -887,7 +887,37 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
       knownPosts: Record<string, { listing: string; previousAvailability?: unknown }>;
     };
 
-  it("C1: Instagram carousels with maxItems (gallery-dl counts files) never mark posts removed", async () => {
+  it("FR-1035: the maximum number of items counts posts, not their pictures, and only those within the dates; each is saved with all its pictures", async () => {
+    const prof = synthetic("instagram");
+    await setProfile({ ...prof, items: prof.items.map((it) => ({ ...it, count: 3 })) });
+    const saved = async (projectId: string) =>
+      (await posts(projectId)).map((sf) => [sf.source.identifiers.platformPostId, sf.assets.filter((a) => a.kind === "image").length]).sort((a, b) => String(b[0]).localeCompare(String(a[0])));
+    const p = await project();
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false, maxItems: 5 })).toMatchObject({ status: "completed", created: 5 });
+    expect(await saved(p.id)).toEqual(prof.items.slice(0, 5).map((it) => [it.id, 3]));
+    // Posts 3 to 8 are of these days: the newest four of them.
+    const q = await project();
+    const dates = { since: "2026-01-05", until: "2026-01-10" };
+    expect(await capture.captureProfile(q.id, IG_PROFILE, { transcribe: false, ...dates, maxItems: 4 })).toMatchObject({ status: "completed", created: 4 });
+    expect(await saved(q.id)).toEqual([8, 7, 6, 5].map((n) => [igId(n), 3]));
+    expect((await capture.listProfile(q.id, IG_PROFILE, { transcribe: false, ...dates })).entries.map((e) => [e.id, e.known]).sort()).toEqual([3, 4, 5, 6, 7, 8].map((n) => [igId(n), n > 4]));
+  });
+
+  it("FR-1035: with dates a list is read no further than its first post that is too old; an old pinned one at its head does not end it", async () => {
+    const waitsFile = join(tmp, "waits.jsonl");
+    process.env.FAKE_WAITS_FILE = waitsFile;
+    onTestFinished(() => void delete process.env.FAKE_WAITS_FILE);
+    const prof = synthetic("instagram");
+    // The oldest post is pinned: listed first. Posts 12 to 9 are of these days, 8 is the first that is too old.
+    await setProfile({ ...prof, items: prof.items.map((it, i) => (i === 11 ? { ...it, pinned: true } : it)) });
+    const p = await project();
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false, since: "2026-01-11" })).toMatchObject({ status: "completed", created: 4, listComplete: false });
+    expect((await posts(p.id)).map((sf) => sf.source.identifiers.platformPostId).sort()).toEqual([9, 10, 11, 12].map(igId));
+    const list = JSON.parse((await readFile(waitsFile, "utf8")).split("\n")[0]!) as { url: string; read: number };
+    expect([new URL(list.url).pathname, list.read]).toEqual(["/fake_photographer/", 6]);
+  });
+
+  it("C1: Instagram carousels with maxItems never mark posts removed", async () => {
     const prof = synthetic("instagram");
     await setProfile({ ...prof, items: prof.items.map((it) => ({ ...it, count: 3 })) });
     const p = await project();

@@ -455,6 +455,9 @@ def _gdl_date(d: str, plus_days: int = 0) -> str:
     return f"datetime({day.year}, {day.month}, {day.day})"
 
 
+_HIGHLIGHTS_LIST = re.compile(r"instagram\.com/[^/]+/highlights/?$")
+
+
 def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
     args = ["--config-ignore", "--write-metadata", "-D", out]
     if not params.get("flatList"):
@@ -466,15 +469,21 @@ def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
     args += ["-o", "user-cache=memory", "-o", "cache.file=:memory:"]
     if params.get("archiveFile"):
         args += ["--download-archive", params["archiveFile"]]
-    if params.get("maxItems"):
-        args += ["--range", f"1-{int(params['maxItems'])}"]
+    # Dates and the number are asked of whole posts: --filter and --range look at their pictures one by one (FR-1035).
     filters = []
     if params.get("dateAfter"):
-        filters.append(f"date >= {_gdl_date(params['dateAfter'])}")
+        # Posts and reels are listed newest first, pinned ones before them whatever their age: the list is read no
+        # further than the first post that is too old and not pinned.
+        filters.append(f"(date >= {_gdl_date(params['dateAfter'])} or (not pinned and abort()))")
     if params.get("dateBefore"):
         filters.append(f"date < {_gdl_date(params['dateBefore'], 1)}")  # inclusive, like yt-dlp --datebefore
-    if filters:
-        args += ["--filter", " and ".join(filters)]
+    # The date the tool gives a highlight is the time the signed-in person last watched it, so it is asked for no date
+    # then, and for no number either (it would be counted before the dates): the app looks at both itself.
+    if not (filters and _HIGHLIGHTS_LIST.search(url)):
+        if filters:
+            args += ["--post-filter", " and ".join(filters)]
+        if params.get("maxItems"):
+            args += ["--post-range", f"1-{int(params['maxItems'])}"]
     if params.get("metadataOnly"):
         args.append("--no-download")
     if params.get("cookiesFromBrowser"):

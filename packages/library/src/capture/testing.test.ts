@@ -36,10 +36,17 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(a.at(-1)).toBe("https://x.test/p");
     expect(after(a, "--sleep-requests")).toBe("2");
     expect(after(ytdlpArgs("https://x.test/p", "/out", { cookiesFromBrowser: "firefox" }, true), "--cookies-from-browser")).toBe("firefox");
-    // gallery-dl: inclusive dates, as the worker filters them
-    const g = gallerydlArgs("https://www.instagram.com/x/", "/out", { dateAfter: "20260101", dateBefore: "20261231", maxItems: 3 });
-    expect(after(g, "--filter")).toBe("date >= datetime(2026, 1, 1) and date < datetime(2027, 1, 1)");
-    expect(after(g, "--range")).toBe("1-3");
+    // gallery-dl: inclusive dates, as the worker filters them, and a number, both of whole posts, not of their pictures
+    // (FR-1035), the number after the dates; the list is read no further than the first post that is too old and not pinned
+    const limits = (p: Record<string, unknown>, url = "https://www.instagram.com/x/") => gallerydlArgs(url, "/out", p).flatMap((a, i, all) => (/^--(post-)?(range|filter)$/.test(a) ? [`${a} ${all[i + 1]}`] : []));
+    const from = "(date >= datetime(2026, 1, 1) or (not pinned and abort()))";
+    expect(limits({ dateAfter: "20260101", dateBefore: "20261231", maxItems: 3 })).toEqual([`--post-filter ${from} and date < datetime(2027, 1, 1)`, "--post-range 1-3"]);
+    expect(limits({ dateAfter: "20260101" })).toEqual([`--post-filter ${from}`]);
+    expect(limits({ maxItems: 3 })).toEqual(["--post-range 1-3"]);
+    // the date the tool gives a highlight is the time it was last watched
+    expect(limits({ dateAfter: "20260101", maxItems: 3 }, "https://www.instagram.com/x/highlights/")).toEqual([]);
+    expect(limits({ maxItems: 3 }, "https://www.instagram.com/x/highlights/")).toEqual(["--post-range 1-3"]);
+    const g = gallerydlArgs("https://www.instagram.com/x/", "/out", {});
     // a wait before every file that is downloaded, none for a list (FR-1035); the tool's own pause between requests is not touched
     expect(after(g, "--sleep")).toBe("3-8");
     const list = gallerydlArgs("https://www.instagram.com/x/", "/out", { flatList: true, metadataOnly: true });
