@@ -1252,7 +1252,8 @@ async function* scanWeb(
         /** Z4: the hash of the stored file this attachment's annotations are anchored in, when it was not downloaded again. */
         let storedSha: string | undefined;
         if (mode === "imported_file" || mode === "imported_url") {
-          const snapshot = /^text\//iu.test(str(ad.contentType));
+          // A kept web page is HTML; any other text file is a file of a type the engine does not take, and says so (FR-1021).
+          const snapshot = /^(?:text\/html|application\/xhtml\+xml)\s*(?:;|$)/iu.test(str(ad.contentType));
           // Stored by an earlier import at this very version (the engine's journal): nothing is asked for, not even
           // the redirect. Counts as brought in: the version token is the one a successful download gives.
           const known = snapshot ? undefined : await knownFile(ctx, `${ref}/${it.key}`, a.key, a.version);

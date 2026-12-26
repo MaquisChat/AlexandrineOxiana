@@ -2108,6 +2108,22 @@ processing:
       return { r, since: zoteroWebSince(repo, p.id, U), batchId: h.batchId };
     };
 
+    it("FR-1021: only HTML counts as a kept web page; another text file gets the note of a type that is not supported, as from the local folder, and holds nothing back", async () => {
+      const p = await project();
+      const book = z.addItem(U, { itemType: "book", title: "Kept pages and text files" });
+      const add = (contentType: string, filename: string, parent?: string) =>
+        z.addItem(U, { itemType: "attachment", contentType, filename, title: filename }, { ...(parent ? { parent } : {}), file: { bytes: Buffer.from(`made-up words of ${filename}`) } });
+      for (const [type, name] of [["text/html", "a.html"], ["application/xhtml+xml", "b.xhtml"], ["Text/HTML; charset=utf-8", "c.html"]] as const) add(type, name, book);
+      const texts = [add("text/plain", "interview7.txt", book), add("text/csv", "table.csv", book), add("text/plain", "alone.txt")];
+      const { r, since, batchId } = await runOnce(p);
+      expect([r.state, r.counts.failed, r.counts.created + r.counts.needsReview]).toEqual(["finished", 0, 2]);
+      const report = await createBulkImport(bulkDeps()).batchReport(p.id, batchId);
+      expect(report.fileNotes.map((n) => n.note)).toEqual(texts.map(() => "attached file type not supported"));
+      expect(report.notes.filter((n) => /snapshot/u.test(n))).toEqual(["Not imported from Zotero: 3 web page snapshots."]);
+      expect(z.requests.flatMap((q) => /\/items\/([A-Z0-9]+)\/file$/u.exec(q.path)?.[1] ?? []).sort()).toEqual([...texts].sort()); // a kept page is not asked for
+      expect(since).toBe(z.libraryVersion(U));
+    });
+
     it("a refused redirect names the host only and does not hold since back", async () => {
       const p = await project();
       await withFile("Elsewhere", { redirect: "https://unknown-host.example.net/zoterofilestorage/" });
