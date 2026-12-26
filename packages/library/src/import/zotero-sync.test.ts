@@ -1748,7 +1748,7 @@ describe("FR-1018: a sync against what Zotero's own server answers", () => {
     expect(zoteroWebSince(repo, p.id, U)).toBe(z.libraryVersion(U));
   });
 
-  it("FR-1021: a 429 that stays at the sync's own check of the key is an error Zotero answered; at the cheap question it stays as it was", async () => {
+  it("FR-1021: a 429 that stays at the sync's own check of the key, or at the cheap question, is an error Zotero answered", async () => {
     const p = await project();
     await articles(1);
     let undo = answers("/keys/current", { status: 429 });
@@ -1756,9 +1756,28 @@ describe("FR-1018: a sync against what Zotero's own server answers", () => {
     undo();
     expect((await sync(await stored())).outcome).toBe("finished");
     undo = answers("/users/42/items/top?", { status: 429 });
-    expect(await sync(await stored())).toMatchObject({ outcome: "failed", reason: "offline" });
+    expect(await sync(await stored())).toMatchObject({ outcome: "failed", reason: "zotero-error" });
     undo();
     expect((await sync(await stored())).outcome).toBe("up-to-date");
+  });
+
+  it.each<[string, Partial<FakeResponse>, string]>([
+    ["429", { status: 429 }, "zotero-error"],
+    ["500", { status: 500 }, "offline"],
+    ["nothing", { drop: true }, "offline"],
+    ["a long wait", { status: 429, headers: { "Retry-After": "3600" } }, "backing-off"],
+  ])("a group is refused, and the second question about the key is answered with %s: nothing is decided from that, and the link is not paused", async (_name, answer, reason) => {
+    const p = await project();
+    z.addGroup(9, "Group");
+    z.addItem(G, { itemType: "book", title: "Group book" });
+    expect((await sync(await linked(linkOf(p, G)))).outcome).toBe("finished");
+    z.setKeyAccess({ groups: {} });
+    const undo = answers("/keys/current", answer);
+    expect(await sync(await stored(G))).toMatchObject({ outcome: "failed", reason });
+    expect((await stored(G)).paused).toBeUndefined();
+    undo();
+    expect(await sync(await stored(G))).toMatchObject({ outcome: "failed", reason: "library-gone" });
+    expect((await stored(G)).paused).toBe("library-gone");
   });
 
   it.each<[string, Partial<FakeResponse>]>([

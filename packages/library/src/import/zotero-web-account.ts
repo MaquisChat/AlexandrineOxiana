@@ -18,7 +18,7 @@
  *
  * Errors are reasons, never Zotero's words (`ZoteroAccountError`); an unexpected shape of answer is
  * `offline`, never a crash and never a half-filled result. An error Zotero answers that no other reason covers (a 400,
- * say) is `zotero-error` (FR-1018): it was reached. So is a 429 that stays at the check of a key (FR-1021): after more
+ * say) is `zotero-error` (FR-1018): it was reached. So is a 429 that stays (FR-1021): after more
  * than five refused keys within five minutes Zotero answers that to every key of the address, with no waiting time.
  *
  * HOW LONG A CALL MAY WAIT. A settings screen waits on `checkZoteroKey`, so neither function sleeps for
@@ -165,13 +165,12 @@ async function readKey(): Promise<string> {
 
 /**
  * Runs `fn` with a client that holds the key, and turns everything that can go wrong into a
- * ZoteroAccountError with a fixed reason. `notFound` is what `notFoundIs` says, a 429 that outlasted its retries what
- * `still429Is` says.
+ * ZoteroAccountError with a fixed reason. `notFound` is what `notFoundIs` says, a 429 that outlasted its retries
+ * `zotero-error`.
  */
 async function withApi<T>(
   o: CallOptions,
   notFoundIs: ZoteroAccountReason,
-  still429Is: ZoteroAccountReason,
   timeoutMs: number,
   fn: (api: ZoteroApi, seen: ZoteroWebScanResult) => Promise<T>,
 ): Promise<T> {
@@ -213,7 +212,7 @@ async function withApi<T>(
     if (err instanceof ZoteroWebError && err.reason === ZOTERO_WEB_REASONS.keyRefused) throw new ZoteroAccountError("key-refused", until);
     if (err instanceof ZoteroWebError && err.reason === ZOTERO_WEB_REASONS.notFound) throw new ZoteroAccountError(notFoundIs, until);
     if (answeredWithError(err)) throw new ZoteroAccountError("zotero-error", until);
-    if (err instanceof ZoteroWebError && err.status === 429) throw new ZoteroAccountError(still429Is, until);
+    if (err instanceof ZoteroWebError && err.status === 429) throw new ZoteroAccountError("zotero-error", until);
     // Unreachable, 5xx that outlasted its retries, a cut or unreadable answer, too large, anything unexpected.
     throw new ZoteroAccountError("offline", until);
   } finally {
@@ -330,7 +329,7 @@ async function listGroups(api: ZoteroApi, userId: string, readable: (id: string)
  * Throws ZoteroAccountError (see the header for the reasons and for how long it may wait).
  */
 export async function checkZoteroKey(o: CallOptions = {}): Promise<ZoteroKeyAccess> {
-  return withApi(o, "offline", "zotero-error", ZOTERO_KEY_CHECK_TIMEOUT_MS, async (api, seen) => {
+  return withApi(o, "offline", ZOTERO_KEY_CHECK_TIMEOUT_MS, async (api, seen) => {
     const { body } = await api.json("/keys/current");
     const a = parseKeyAnswer(body);
     const rule = (id: string): { library: boolean; write: boolean } => a.byId.get(id) ?? a.all ?? { library: false, write: false };
@@ -360,7 +359,7 @@ export async function zoteroLibraryUnchanged(o: CallOptions & { ref: string; sin
   if (!m) throw new TypeError("ref must be user:<id> or group:<id>");
   if (!Number.isSafeInteger(o.since) || o.since < 0) throw new TypeError("since must be a library version (a non-negative integer)");
   const prefix = `/${m[1] === "user" ? "users" : "groups"}/${m[2]}`;
-  return withApi(o, "library-gone", "offline", ZOTERO_UNCHANGED_TIMEOUT_MS, async (api, seen) => {
+  return withApi(o, "library-gone", ZOTERO_UNCHANGED_TIMEOUT_MS, async (api, seen) => {
     const url = new URL(`${prefix}/items/top?limit=1&format=keys`, zoteroApiOrigin());
     const res = await api.get(url, true, (s) => s === 200 || s === 304, { "if-modified-since-version": String(o.since) });
     await res.body.dump().catch(() => {});

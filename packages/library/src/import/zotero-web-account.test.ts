@@ -335,8 +335,8 @@ describe("checkZoteroKey", () => {
     expect(e.message).toBe("Zotero's online service answered with an error. Try again later.");
     expect(Object.keys(e)).toEqual(["reason"]);
     expect(sleeps).toEqual([1000, 2000]); // asked again first, as before
-    // The question a sync asks (did the library change?) stays as it was.
-    expect((await caught(unchanged("user:42", 1))).reason).toBe("offline");
+    // So does the question a sync asks (did the library change?).
+    expect((await caught(unchanged("user:42", 1))).reason).toBe("zotero-error");
   });
 
   it("FR-1021: a 429 that is over at the next try, and one on the group list that stays", async () => {

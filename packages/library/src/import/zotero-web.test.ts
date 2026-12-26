@@ -1393,6 +1393,9 @@ describe("unattended scans against the stand-in (Z2)", () => {
       { typed: "6/15/2021", parsed: "2021-06-15", date: "2021-06-15" },
       { typed: "2021/03/04", parsed: "2021-03-04", date: "2021-03-04" },
       { typed: "2021 March 4", parsed: "2021-03-04", date: "2021-03-04" },
+      { typed: "13/06/2021", parsed: "2021-06-13", date: "2021-06-13" },
+      { typed: "06/13/2021", parsed: "2021-06-13", date: "2021-06-13" },
+      { typed: "2012/3/4", parsed: "2012-03-04", date: "2012-03-04" },
       { typed: "15/06/2021", parsed: "2021-06-15", date: "2021-06-15", field: "dateDecided" },
     ];
     const keys = rows.map((r) => z.addItem(U, r.field ? { ...KIND[r.field]!, [r.field]: r.typed } : art("Typed", { date: r.typed }), { parsedDate: r.parsed }));

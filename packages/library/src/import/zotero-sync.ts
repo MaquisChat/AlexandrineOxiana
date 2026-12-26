@@ -406,7 +406,8 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
     const callStop = AbortSignal.any([o.signal, lockStop]);
     /**
      * Zotero refused a request for a GROUP: the key is asked about once more; a key Zotero still accepts makes it this
-     * group gone (`library-gone`, this link paused), not the key (`key-refused`, every link paused).
+     * group gone (`library-gone`, this link paused), not the key (`key-refused`, every link paused). No answer to that
+     * question decides neither: the run says what came of it, and nothing is paused (FR-1021).
      */
     const refusedFor = async (): Promise<ZoteroSyncReason> => {
       if (type !== "group") return "key-refused";
@@ -417,7 +418,9 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
         // Cut by the lock: not a group the key lost (which would pause the link); the run ends as at the lock.
         if (lockStop.aborted) throw new Ending("stopped", "project-locked");
         if (isAbort(err, o.signal)) throw new Ending("stopped", stopReason(o.signal));
-        return err instanceof ZoteroAccountError && err.reason === "key-refused" ? "key-refused" : "library-gone";
+        if (!(err instanceof ZoteroAccountError)) throw err;
+        ask(err.backoffUntil);
+        return ACCOUNT_REASON[err.reason];
       }
     };
     const accountCall = async <T>(fn: () => Promise<T>): Promise<T> => {
