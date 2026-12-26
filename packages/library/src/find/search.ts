@@ -565,9 +565,13 @@ export async function searchWorks(
     else merged[i] = merge(merged[i]!, c);
   }
   const prep = prepare(ref);
-  const ranked = merged
-    .map((c, i) => ({ c, i, s: scoreWith(prep, c).score }))
-    .sort((x, y) => y.s - x.s || y.c.providers.length - x.c.providers.length || x.i - y.i)
+  const scored = merged
+    .map((c, i) => {
+      const t = titleInfo(c, prep);
+      return { c, i, t, s: scoreWith(prep, c, t) };
+    })
+    .sort((x, y) => y.s.score - x.s.score || y.c.providers.length - x.c.providers.length || x.i - y.i);
+  const ranked = booksFirst(scored)
     .slice(0, FIND_MAX_CANDIDATES)
     .map((x) => x.c);
   return { candidates: withIds(ranked), notes: asked.flatMap((a) => (a.note ? [a.note] : [])) };
@@ -907,12 +911,30 @@ type Scored = { c: WorkCandidate; i: number; s: CandidateScore; t: TitleInfo };
  */
 const BOOK_TYPES: ReadonlySet<string> = new Set(["book"]);
 
+/**
+ * FR-1047: the likeliest first, but a book before an article of the same title: a journal registers a review under the
+ * book's own title. Only a book that fits the typed name, or beside an article that does not either.
+ */
+function booksFirst<T extends Pick<Scored, "c" | "s" | "t">>(list: T[]): T[] {
+  const out = [...list];
+  for (const b of list) {
+    if (!BOOK_TYPES.has(b.c.type)) continue;
+    const from = out.indexOf(b);
+    const to = out.findIndex((a, i) => i < from && a.c.type === "article-journal" && (b.s.creator || !a.s.creator) && closeTitles(a.t, b.t) >= 0.8);
+    if (to >= 0) out.splice(to, 0, ...out.splice(from, 1));
+  }
+  return out;
+}
+
 function isSure(p: Prepared, best: Scored, all: Scored[]): boolean {
   const { c, s, t } = best;
   if (!c.providers.length || c.providers.every((x) => x === "elicit")) return false;
   if (s.titleCover < 0.9) return false; // 1
   const byMainTitleOnly = coverOf(t.fullTokens, t.typed) < 0.9;
   if (!s.creator) return false; // 2
+  // FR-1047: a review bears the title of its book and often names the book's author as a later author.
+  if (c.bookReview) return false;
+  if (c.type === "article-journal" && !creatorTyped(p, { ...c, creators: c.creators.slice(0, 1) }, t)) return false;
   const u = unexplained(p, c, t);
   if (u.contradiction) return false; // negations, a word beside the name
   for (const n of p.numbers) {
@@ -953,5 +975,5 @@ export function decideMatch(ref: Reference, candidates: WorkCandidate[]): MatchD
   const best = scored[0]!;
   if (best.s.score < 0.4) return { kind: "none" };
   if (isSure(p, best, scored)) return { kind: "sure", id: best.c.id };
-  return { kind: "choose", ids: scored.map((x) => x.c.id) };
+  return { kind: "choose", ids: booksFirst(scored).map((x) => x.c.id) };
 }

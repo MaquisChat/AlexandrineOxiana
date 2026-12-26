@@ -112,3 +112,43 @@ describe("an article's own DOI (FR-1038)", () => {
     expect(r.draft).toMatchObject({ creators: [{ given: "Amara", family: "Okafor" }], issued: "2019-05", publisher: "Harbour & Sons", volume: "12", issue: "3", page: "201-219", identifiers: { doi: DOI, issn: "2378-0231" } });
   });
 });
+
+/** A work as OpenAlex's search of works gives it. */
+const found = (o: { title: string; by: string[]; year: number; type?: string; doi?: string }) => ({
+  id: "https://openalex.org/W1",
+  doi: o.doi ? `https://doi.org/${o.doi}` : null,
+  title: o.title,
+  type: o.type ?? "article",
+  publication_year: o.year,
+  publication_date: `${o.year}-03-04`,
+  publication_date_precision: "day",
+  authorships: o.by.map((n) => ({ author: { display_name: n } })),
+  primary_location: { source: { display_name: "Journal of Other Things", type: "journal" } },
+  biblio: { volume: "3", issue: "1", first_page: "1", last_page: "9" },
+});
+const BOOK = "The Standing of Working People in Upland Towns";
+
+describe("a review found by the title of the book it reviews (FR-1047)", () => {
+  it.each([
+    ["OpenAlex calls it a book review", { type: "book-review", by: ["Rick Harbour", "Michele Lamonde"] }],
+    ["OpenAlex calls it a book review, by the same author", { type: "book-review", by: ["Michele Lamonde"] }],
+    ["the file's author is only a later author of an article", { by: ["Rick Harbour", "Michele Lamonde"] }],
+  ])("%s: it is offered, and the file keeps its own details", async (_what, o) => {
+    openalexFinds = [found({ title: BOOK, year: 2002, ...o })];
+    const r = await resolve(await pdf({ title: BOOK, author: "Michele Lamonde", name: `Lamonde - 2001 - ${BOOK}.pdf` }));
+    expect(primary(r.draft.title)).toBe(BOOK);
+    expect(r.draft.creators).toEqual([{ given: "Michele", family: "Lamonde", role: "author" }]);
+    expect(r.draft.container).toBeUndefined();
+    expect(r.draft.volume).toBeUndefined();
+    expect(r.draft.issued).toBe("2001");
+    expect(r.fieldEvidence.some((e) => e.source.kind === "lookup")).toBe(false);
+    expect(r.candidates.map((c) => c.container)).toEqual(["Journal of Other Things"]);
+  });
+
+  it("the book itself, found beside its review, is taken", async () => {
+    openalexFinds = [found({ title: BOOK, by: ["Rick Harbour", "Michele Lamonde"], year: 2002, type: "book-review", doi: "10.5555/ao.fixture.review" }), { ...found({ title: BOOK, by: ["Michele Lamonde"], year: 2000, type: "book" }), primary_location: { source: { display_name: "Invented eBooks", type: "ebook platform", host_organization_name: "Harbour Books" } }, biblio: null }];
+    const r = await resolve(await pdf({ title: BOOK, author: "Michele Lamonde" }));
+    expect(r.draft).toMatchObject({ type: "book", issued: "2000-03-04", publisher: "Harbour Books" });
+    expect(r.candidates).toHaveLength(2);
+  });
+});

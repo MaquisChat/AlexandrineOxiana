@@ -769,6 +769,59 @@ describe("the publisher's place (FR-1038)", () => {
   });
 });
 
+describe("a review is never taken for the book by itself (FR-1047)", () => {
+  // A recorded real answer: 10.2307/3089465 is a review in a journal, under the book's own title, with the book's author as its second author.
+  const recorded = JSON.parse(readFileSync(join(FIX, "../lookup/crossref-find-lamont-boundaries.json"), "utf8")) as unknown;
+  const TITLE = "The Dignity of Working Men: Morality and the Boundaries of Race, Class, and Immigration";
+  const REVIEW = "10.2307/3089465";
+  const oa = (type: string, year: number, names: string[], doi: string | null = null) => ({ id: "https://openalex.org/W2000000070", doi: doi && `https://doi.org/${doi}`, title: TITLE, type, publication_year: year, authorships: names.map((n) => ({ author: { display_name: n } })), primary_location: null });
+  const openalexSays = (text: string, ...results: unknown[]) => answer("https://api.openalex.org", oaPath(text), JSON.stringify({ meta: { count: results.length }, results }));
+
+  it.each([`Lamont, ${TITLE}`, `Lamont, ${TITLE}, 2002`])("%s: the name fits only a later author of an article: asks", async (line) => {
+    crossrefSays(line, recorded);
+    const { candidates } = await search(line, ctx(client()), ["crossref"]);
+    expect(candidates[0]!.identifiers.doi).toBe(REVIEW);
+    expect(decideMatch(ref(line), candidates)).toMatchObject({ kind: "choose" });
+  });
+
+  it("OpenAlex calls it a review: asks, whoever is its first author", async () => {
+    const line = `Fantasia, ${TITLE}, 2002`;
+    crossrefSays(line, recorded);
+    openalexSays(line, oa("book-review", 2002, ["Rick Fantasia", "Michèle Lamont"], REVIEW));
+    const { candidates } = await search(line, ctx(client()));
+    expect(decideMatch(ref(line), candidates).kind).toBe("choose");
+    // The same work where nobody calls it a review: its own first author typed is sure, as before.
+    const { bookReview: _r, ...article } = candidates[0]!;
+    expect(decideMatch(ref(line), [article]).kind).toBe("sure");
+  });
+
+  it("a book by a later author, and an article by its first, are sure as before", () => {
+    const names = [{ given: "Virág", family: "Molnár", role: "author" as const }, { given: "Michèle", family: "Lamont", role: "author" as const }];
+    const line = ref("Lamont, Upland Roads and Markets");
+    expect(decideMatch(line, [cand({ title: "Upland Roads and Markets", type: "book", creators: names })]).kind).toBe("sure");
+    expect(decideMatch(line, [cand({ title: "Upland Roads and Markets", type: "article-journal", creators: [...names].reverse() })]).kind).toBe("sure");
+    expect(decideMatch(line, [cand({ title: "Upland Roads and Markets", type: "article-journal", creators: names })]).kind).toBe("choose");
+  });
+
+  it.each(["", ", 2002"])("in the list the book stands before the review of it (typed%j)", async (year) => {
+    const line = `Lamont, ${TITLE}${year}`;
+    crossrefSays(line, recorded);
+    openalexSays(line, oa("book-review", 2002, ["Rick Fantasia", "Michèle Lamont"], REVIEW), oa("book", 2000, ["Michèle Lamont"]));
+    const { candidates } = await search(line, ctx(client()));
+    expect(candidates.slice(0, 2).map((c) => c.type)).toEqual(["book", "article-journal"]);
+    const d = decideMatch(ref(line), candidates);
+    expect(d).toMatchObject({ kind: "choose" });
+    expect((d as { ids: string[] }).ids.slice(0, 2)).toEqual(candidates.slice(0, 2).map((c) => c.id));
+  });
+
+  it("a book of another title, or by another author, does not pass the article that was typed", () => {
+    const article = cand({ id: "a", title: "Upland Roads and Markets", type: "article-journal", creators: [{ given: "Virág", family: "Molnár", role: "author" }, { given: "Amara", family: "Okafor", role: "author" }] });
+    const other = cand({ id: "b", title: "Rivers of Memory", type: "book", creators: [{ given: "Amara", family: "Okafor", role: "author" }] });
+    const same = cand({ id: "c", title: "Upland Roads and Markets", type: "book", creators: [{ given: "Joan", family: "Rivers", role: "author" }] });
+    expect(decideMatch(ref("Okafor, Upland Roads and Markets"), [other, same, article])).toMatchObject({ kind: "choose", ids: ["a", "c", "b"] });
+  });
+});
+
 describe("titles with tags and coded signs (FR-1038)", () => {
   const work = (title: string, more: Record<string, unknown> = {}) => ({
     DOI: "10.5555/ao.find.hamra.2019",
