@@ -259,13 +259,14 @@ describe("download runs", { timeout: 120_000 }, () => {
     await setProfile(all);
     await runs.start(p.id, newRunId(), TT_PROFILE, OPTS, control().ctl);
     const numbered = (...ns: number[]) => new Set(ns.map(ttId));
-    const back = numbered(1, 2, 3, 4);
+    // Not the oldest one: a list does not prove a post gone that may lie beyond its end (FR-1006).
+    const back = numbered(2, 3, 4, 5);
     await setProfile({ ...all, items: all.items.filter((it) => !back.has(it.id)) });
     const second = newRunId();
     await runs.start(p.id, second, TT_PROFILE, OPTS, control().ctl);
     expect((await readRun(repo, p.id, second))!.record.run.counts).toEqual({ created: 0, removed: 4, back: 0, edited: 0, notSaved: 0 });
-    const removed = numbered(5, 6, 7);
-    const edited = numbered(8, 9, 10, 11, 12);
+    const removed = numbered(6, 7, 8);
+    const edited = numbered(1, 9, 10, 11, 12);
     const more = synthetic(15).items.slice(0, 3);
     more[1]!.noMedia = true;
     more[2]!.error = "private";
