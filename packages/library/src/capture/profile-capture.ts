@@ -260,21 +260,33 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
   let profile: ProfileMeta | undefined;
   const listed: ListedEntry[] = [];
   const listedIds = new Set<string>();
-  /** Listings that did not come back whole: cut short, nested, or shorter than the platform's own count. */
+  /** Listings that did not come back whole: cut short, nested, shorter than the platform's own count, or (Instagram) empty. */
   const incompleteListings = new Set<string>();
+  /**
+   * FR-1035: Instagram does not say how many reels or highlights there are, and the tool says nothing when such a list
+   * ends early. By listing, the time of the last post it shows (a pinned one comes first whatever its age, so it is no
+   * end): what is older may lie beyond the end of the list, which proves nothing about it.
+   */
+  const ends = new Map<string, number>();
   for (const res of results) {
     const en = readEnumeration(res.docs, c, tool);
     if (!profile || (!profile.handle && en.profile.handle)) profile = en.profile;
     const unique = en.entries.filter((e) => !listedIds.has(e.id));
-    if (res.partialCode || en.nested || (res.listing.main && en.reportedCount !== undefined && en.reportedCount > en.entries.length)) {
+    const reported = res.listing.main ? en.reportedCount : undefined;
+    // FR-1035: an empty Instagram list is what the tool also gives, without an error, for a profile it may not see.
+    const empty = tool === "gallery-dl" && en.entries.length === 0;
+    if (res.partialCode || en.nested || empty || (reported !== undefined && reported > en.entries.length)) {
       incompleteListings.add(res.listing.listing);
+    }
+    if (tool === "gallery-dl" && reported === undefined) {
+      ends.set(res.listing.listing, Math.min(...en.entries.filter((e) => !e.pinned).map((e) => e.timestamp ?? Infinity)));
     }
     for (const e of unique) {
       listedIds.add(e.id);
       listed.push({ ...e, listing: res.listing.listing });
     }
   }
-  return { profile: profile ?? { links: [] }, listed, listedIds, incompleteListings };
+  return { profile: profile ?? { links: [] }, listed, listedIds, incompleteListings, ends };
 }
 
 /** The listed posts within the date limits (`dated`), and also within the maximum (`entries`). */
@@ -568,7 +580,7 @@ export function createProfileCapture(core: CaptureCore) {
       if (hooked) resetWaits();
       break;
     }
-    const { profile, listedIds, incompleteListings, listed } = readListings(results, c, tool);
+    const { profile, listedIds, incompleteListings, ends, listed } = readListings(results, c, tool);
     const { dated, entries, filtered } = limitEntries(listed, opts);
 
     // 3. Batch record first, then the profile: record, source, collection, snapshot.
@@ -757,7 +769,10 @@ export function createProfileCapture(core: CaptureCore) {
       // below, without the run's dates and maximum, which no longer cut a Resume's listing (R677).
       // Otherwise an id not listed is told nothing: it stays to do, and the next Resume takes it.
       const provesGone = incompleteListings.size === 0 && plausible && !(listed.length === 0 && checked.length > 0);
-      if (provesGone) unlisted = ids.filter((id) => !listedIds.has(id)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: fallbackListing }));
+      // A list without a number (`ends`, FR-1035) proves an id gone only when one that was listed after it is still there.
+      const shown = new Set(listed.filter((e) => !e.pinned).map((e) => e.id));
+      const lookedFor = ends.size ? ids.slice(0, Math.max(0, ...ids.map((id, i) => (shown.has(id) ? i : 0)))) : ids;
+      if (provesGone) unlisted = lookedFor.filter((id) => !listedIds.has(id)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: fallbackListing }));
     }
     const freshIds = new Set(fresh.map((e) => e.id));
     check();
@@ -847,6 +862,8 @@ export function createProfileCapture(core: CaptureCore) {
     // 5–6. Known posts: edits, reappearance; removed detection only for whole lists.
     /** The whole profile was listed; the check for missing posts runs only when the run also completes. */
     const wholeList = !filtered && incompleteListings.size === 0 && plausible && !(entries.length === 0 && checked.length > 0);
+    /** FR-1035: a known post may lie beyond the end of its list, so the list cannot be called whole (until each is looked at, any that is missing). */
+    let beyondEnd = checked.some((id) => ends.has(knownBefore[id]!.listing) && !listedIds.has(id));
     if (!stopped && (await core.stillAllowed(projectId, platform))) {
       for (const e of entries) {
         check();
@@ -871,6 +888,7 @@ export function createProfileCapture(core: CaptureCore) {
         if (edit === "not-checked") report.editsNotChecked++;
       }
       if (!filtered && plausible && report.status === "completed") {
+        beyondEnd = false;
         for (const id of checked) {
           check();
           if (listedIds.has(id)) continue;
@@ -878,6 +896,14 @@ export function createProfileCapture(core: CaptureCore) {
           if (!sid) continue;
           const sf = await repo.getSource(projectId, sid);
           if (sf.source.availability.status === "unavailable-on-platform") continue; // noticed once
+          // Older than the last post its list shows (or of an unknown time): left as it is, not marked (FR-1035).
+          const end = ends.get(knownBefore[id]!.listing);
+          const snapshot = sf.source.provenance.platformSnapshot;
+          const time = isRecord(snapshot) && typeof snapshot.timestamp === "number" ? snapshot.timestamp : -Infinity;
+          if (end !== undefined && !(time > end)) {
+            beyondEnd = true;
+            continue;
+          }
           // The earlier availability (e.g. incomplete) is kept, to be restored if the post returns.
           knownPosts[id] = { ...knownPosts[id]!, previousAvailability: sf.source.availability };
           await save(recordFiles());
@@ -892,7 +918,7 @@ export function createProfileCapture(core: CaptureCore) {
     // 7. Report, batch record, audit (written after a stop too: they record what happened).
     check();
     // Only a completed run checked the posts missing from the list (R674 C2).
-    report.listComplete = wholeList && report.status === "completed";
+    report.listComplete = wholeList && !beyondEnd && report.status === "completed";
     const finishedAt = new Date().toISOString();
     rec.lastCapturedAt = finishedAt;
     const reportName = datedFileName("capture", new Date(finishedAt), "md", repoTz(repo));
@@ -901,7 +927,7 @@ export function createProfileCapture(core: CaptureCore) {
     await save([
       ...recordFiles(),
       batchFile(state, finishedAt),
-      { rel: `${dirRel}/reports/${reportName}`, data: reportText(platform, collectionLabel, report, at, finishedAt, wholeList), dated: true },
+      { rel: `${dirRel}/reports/${reportName}`, data: reportText(platform, collectionLabel, report, at, finishedAt, wholeList && !beyondEnd), dated: true },
     ]);
     return audited(projectId, platform, report);
   }

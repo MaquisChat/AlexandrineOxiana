@@ -91,7 +91,11 @@ each capture. Using these tools may conflict with platform terms of service.
   Posts missing from a list are marked `unavailable-on-platform` only for listings that came back
   whole in this run: not cut short, not nested, not shorter than the platform's own count, no
   date or number limit (gallery-dl's range counts files, not posts), the run not paused, and the
-  list sharing at least half of the known posts of those listings (sanity guard). Bookkeeping files
+  list sharing at least half of the known posts of those listings (sanity guard). Instagram does not
+  say how many reels or highlights there are, and the tool gives no error for a list that ends early
+  or for a profile it may not see (FR-1035): an empty list counts as not whole, and a missing reel or
+  highlight is marked only when it is newer than the last one listed (pinned ones, which come first
+  whatever their age, apart); an older one is left as it is. Bookkeeping files
   (`profile.json`, `archive.txt`, the batch record, the report) are still written after a run stops
   (rate limit, `POLICY_CHANGED`): they record what happened, not new captured data. The batch
   record is written first (`state: running`), before the profile source; a run interrupted later

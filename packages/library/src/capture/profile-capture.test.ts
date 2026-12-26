@@ -75,6 +75,8 @@ interface Item {
   timestamp: number;
   /** Instagram: the name of the post's place. */
   place?: string;
+  /** Instagram: pinned by the person: listed first, whatever its age. */
+  pinned?: boolean;
   /** Seconds, carried on the listing's entry (whole channels, Task 3). */
   duration?: number;
   /** The fake downloader fails this item with the matching error line (any other text: `ERROR: [x] id: <text>`). */
@@ -92,6 +94,8 @@ interface Profile {
   items: Item[];
   rateLimitAfter?: number;
   cutAfter?: number;
+  /** Instagram: shown only to followers. */
+  private?: boolean;
 }
 
 const ttId = (n: number) => `71000000000000000${String(n).padStart(2, "0")}`;
@@ -921,6 +925,91 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
     expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ newlyUnavailable: 1 });
     expect((await byPost(p.id, gone.id)).source.availability.status).toBe("unavailable-on-platform");
     expect((await byPost(p.id, items[0]!.id)).source.availability.status).toBe("available");
+  });
+
+  describe("FR-1035: a list proves that a post is gone only where it would have shown it", () => {
+    const REELS = { transcribe: false, contentTypes: ["reels" as const] };
+    const reels = () => synthetic("instagram").items.map((it) => ({ ...it, listing: "reels" }));
+    const NOT_WHOLE = "The profile was not listed completely (cut short, or limited by date, type or number), so no post was marked as no longer available.";
+    const lastReport = async (folder: string) => {
+      const dir = join(lib.root, folder, "profiles", "instagram-fake_photographer", "reports");
+      const texts = await Promise.all((await readdir(dir)).map((f) => readFile(join(dir, f), "utf8")));
+      return texts.sort((a, b) => /Finished: (.*)/.exec(a)![1]!.localeCompare(/Finished: (.*)/.exec(b)![1]!)).at(-1)!;
+    };
+    const gone = async (projectId: string) =>
+      (await posts(projectId)).filter((sf) => sf.source.availability.status === "unavailable-on-platform").map((sf) => sf.source.identifiers.platformPostId);
+
+    it("reels, whose number Instagram does not say: one missing between listed ones is marked, the older ones beyond the end of a list that stopped early are left", async () => {
+      const prof = synthetic("instagram");
+      const items = reels();
+      await setProfile({ ...prof, items });
+      const p = await project();
+      expect(await capture.captureProfile(p.id, IG_PROFILE, REELS)).toMatchObject({ created: 12, listComplete: true });
+      // The second newest is deleted, and the list stops after eight: the three oldest are not shown.
+      await setProfile({ ...prof, items: items.filter((it) => it !== items[1]), cutAfter: 8 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      const r = await capture.captureProfile(p.id, IG_PROFILE, REELS);
+      expect(r).toMatchObject({ status: "completed", listComplete: false, newlyUnavailable: 1 });
+      expect(await gone(p.id)).toEqual([items[1]!.id]);
+      expect(await lastReport(p.folder)).toContain(NOT_WHOLE);
+      // The whole list again: nothing more is missing, and nothing had to be taken back.
+      delete process.env.FAKE_TOOL_MODE;
+      expect(await capture.captureProfile(p.id, IG_PROFILE, REELS)).toMatchObject({ listComplete: true, newlyUnavailable: 0, reappeared: 0 });
+    });
+
+    it("a list that stops early and misses nothing it would have shown marks nothing; an old pinned reel at its head is not taken for its end", async () => {
+      const prof = synthetic("instagram");
+      const [newest, ...rest] = reels();
+      // The oldest one is pinned, and so listed first.
+      const items = [newest!, ...rest.slice(0, -1), { ...rest.at(-1)!, pinned: true }];
+      await setProfile({ ...prof, items });
+      const p = await project();
+      expect(await capture.captureProfile(p.id, IG_PROFILE, REELS)).toMatchObject({ created: 12, listComplete: true });
+      await setProfile({ ...prof, items, cutAfter: 8 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      expect(await capture.captureProfile(p.id, IG_PROFILE, REELS)).toMatchObject({ status: "completed", listComplete: false, newlyUnavailable: 0 });
+      expect(await gone(p.id)).toEqual([]);
+      const text = await lastReport(p.folder);
+      expect(text).toContain(NOT_WHOLE);
+      expect(text).not.toContain("The whole profile was listed");
+    });
+
+    it("a private profile, or one whose list comes back empty, is never taken for a whole list", async () => {
+      const prof = synthetic("instagram");
+      for (const none of [{ private: true }, { items: [] }]) {
+        await setProfile({ ...prof, ...none });
+        const p = await project();
+        const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
+        expect(r).toMatchObject({ status: "completed", created: 0, listComplete: false });
+        const text = await lastReport(p.folder);
+        expect(text).toContain(NOT_WHOLE);
+        expect(text).not.toContain("The whole profile was listed");
+        expect(await capture.listProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ status: "listed", entries: [], listComplete: false });
+      }
+      // Known posts are left as they are when the profile has become private.
+      await setProfile(prof);
+      const p = await project();
+      expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 12, listComplete: true });
+      await setProfile({ ...prof, private: true });
+      expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ listComplete: false, newlyUnavailable: 0 });
+      expect(await gone(p.id)).toEqual([]);
+    });
+
+    it("a Resume tells a reel as gone only when one listed after it is still there; those beyond the end stay to do", async () => {
+      const prof = synthetic("instagram");
+      const items = reels();
+      await setProfile({ ...prof, items: items.filter((it) => it !== items[2]), cutAfter: 8 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      const p = await project();
+      const told: Array<[string, string, string | undefined]> = [];
+      const ids = [items[2]!.id, items[5]!.id, items[10]!.id, items[11]!.id];
+      const r = await capture.captureProfile(p.id, IG_PROFILE, { ...REELS, onlyIds: ids }, undefined, { hooks: { afterItem: async (e, out) => void told.push([e.id, out.status, out.errorCode]) } });
+      expect(told).toEqual([
+        [ids[1], "created", undefined],
+        [ids[0], "failed", "NOT_FOUND_OR_REMOVED"],
+      ]);
+      expect(r).toMatchObject({ status: "completed", created: 1, failed: 1 });
+    });
   });
 
   it("I1: a list that barely overlaps the known posts marks nothing (sanity guard)", async () => {

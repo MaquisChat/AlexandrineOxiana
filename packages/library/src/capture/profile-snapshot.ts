@@ -40,6 +40,8 @@ export interface ProfileEntry {
   title?: string;
   /** Unix seconds, when listed. */
   timestamp?: number;
+  /** Instagram: the person pinned it, so it is listed first whatever its age. */
+  pinned?: true;
   /** The recording's length in seconds, when the listing gives one (a finite number above 0). */
   durationSec?: number;
   /** The listing's own JSON for this post. */
@@ -173,7 +175,14 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
       const url = id ? entryLink(platform, id, d.post_url, profile.handle) : undefined;
       if (!id || !url) continue;
       const ts = gdlTime(d.post_date) ?? gdlTime(d.date);
-      add({ id, url, ...(typeof captionOf(d) === "string" ? { caption: captionOf(d) } : {}), ...(ts !== undefined ? { timestamp: ts } : {}), raw: d });
+      add({
+        id,
+        url,
+        ...(typeof captionOf(d) === "string" ? { caption: captionOf(d) } : {}),
+        ...(ts !== undefined ? { timestamp: ts } : {}),
+        ...(Array.isArray(d.pinned) && d.pinned.length ? { pinned: true as const } : {}),
+        raw: d,
+      });
     }
   }
   if (tool === "gallery-dl") reportedCount = profile.posts;
