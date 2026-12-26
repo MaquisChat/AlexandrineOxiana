@@ -261,6 +261,8 @@ interface FileMiss {
   note: string;
   /** The version token is marked (`download-failed:<key>`), so a later run that stores the file sees the item as changed. */
   stamp: boolean;
+  /** Zotero's answer is final although the note is one of HOLDS_SINCE's: nothing waits for this file (FR-1021). */
+  final?: true;
 }
 const miss = (note: string, stamp: boolean): FileMiss => ({ note, stamp });
 
@@ -348,6 +350,11 @@ export interface ZoteroWebScanResult {
   refusedHosts: string[];
   /** Items yielded as gone: deleted in Zotero, or in Zotero's bin. */
   goneKeys: { deleted: number; bin: number };
+  /**
+   * Items (their scan keys) with the note `failed` for a file of a group library Zotero does not have, or gives to members
+   * only: a final answer, so that note holds nothing back (FR-1021). Absent when there is none.
+   */
+  filesNotGiven?: Set<string>;
   /** The scan ended on an error Zotero answered that no other reason covers (FR-1018); absent for every other end. */
   answeredWithError?: true;
 }
@@ -602,7 +609,11 @@ export class ZoteroApi {
       res = await this.get(new URL(`${prefix}/items/${attKey}/file`, zoteroApiOrigin()), true, (s) => s === 200 || (s >= 300 && s < 400));
     } catch (err) {
       if (err instanceof ZoteroWebError) {
-        if (err.reason === ZOTERO_WEB_REASONS.notFound) return note(ZOTERO_WEB_FILE_NOTES.notInStorage);
+        if (err.reason === ZOTERO_WEB_REASONS.notFound) {
+          // A group library cannot use a WebDAV server: the file was never uploaded, or is for the group's members only
+          // (a public closed group). As final as the answer for a personal library (FR-1021).
+          return prefix.startsWith("/groups/") ? { ...miss(ZOTERO_WEB_FILE_NOTES.failed, false), final: true } : note(ZOTERO_WEB_FILE_NOTES.notInStorage);
+        }
         if (err.reason === ZOTERO_WEB_REASONS.keyRefused) {
           // A key that may not read files, or a key revoked meanwhile: the library itself says which.
           try {
@@ -1106,6 +1117,7 @@ async function* scanWeb(
   delete result.libraryVersion;
   delete result.backoffUntil;
   delete result.answeredWithError;
+  delete result.filesNotGiven;
   if (!ctx) {
     yield fail(ZOTERO_WEB_REASONS.unavailable);
     return;
@@ -1316,7 +1328,8 @@ async function* scanWeb(
               // Not recorded as done: the token differs from a later successful run's, so that run retries it.
               if (got.stamp) stamp.push(`download-failed:${a.key}`);
               // A failure a later run may fix holds since back (R80 I1).
-              if (HOLDS_SINCE.has(got.note)) result.downloadsFailed++;
+              if (got.final) (result.filesNotGiven ??= new Set()).add(`zotero:${it.key}`);
+              else if (HOLDS_SINCE.has(got.note)) result.downloadsFailed++;
             }
             else {
               const st = await fsp.stat(got.path);
@@ -1672,7 +1685,7 @@ export function finishZoteroWebRun(deps: BulkImportDeps, projectId: string, adap
       const v = Math.min(...read);
       if (v === since) return r;
       // A download that failed before a resume is in the journal, not in this run's scan result.
-      for (const e of latestByKey(await readJournal(deps.repo, projectId, rec.dir)).values()) if (e.notes?.some((n) => HOLDS_SINCE.has(n))) return r;
+      for (const e of latestByKey(await readJournal(deps.repo, projectId, rec.dir)).values()) if (!s.filesNotGiven?.has(e.key) && e.notes?.some((n) => HOLDS_SINCE.has(n))) return r;
       const projectRel = deps.repo.getProject(projectId).folder;
       await deps.repo.mutate(projectId, BOOKKEEPING, (tx) => writeBatchRecord(tx, projectRel, { ...rec, recordedLibraryVersion: v }), { op: "import.batch.save" });
       await recordZoteroWebLibraryVersion(deps.repo, projectId, adapter.ref, v);

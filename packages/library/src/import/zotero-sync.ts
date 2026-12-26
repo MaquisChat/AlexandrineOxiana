@@ -136,14 +136,15 @@ export function zoteroSyncCounts(c: BatchCounts | ReturnType<typeof countOutcome
 /** The scan's own failure item (zotero-web.ts `fail`): one journal line with this key and outcome `failed`. */
 const SCAN_FAILURE_KEY = "zotero-web:";
 
-function batchCountsOf(lines: Iterable<JournalEntry>): { counts: ZoteroSyncCounts; scanFailure?: string; retryDownloads: boolean } {
+/** `notGiven`: items whose note `failed` waits for nothing (the scan's filesNotGiven, FR-1021). */
+function batchCountsOf(lines: Iterable<JournalEntry>, notGiven?: ReadonlySet<string>): { counts: ZoteroSyncCounts; scanFailure?: string; retryDownloads: boolean } {
   const latest = [...latestByKey([...lines]).values()];
   const scan = latest.find((e) => e.key === SCAN_FAILURE_KEY && e.outcome === "failed");
   const counts = zoteroSyncCounts(countOutcomes(latest));
   // The scan's failure is the run's reason, not an item that could not be brought in.
   if (scan) counts.failed = Math.max(0, counts.failed - 1);
   const retry = new Set<string>([ZOTERO_WEB_FILE_NOTES.failed, ZOTERO_WEB_FILE_NOTES.noSpace]);
-  return { counts, ...(scan ? { scanFailure: scan.reason ?? "" } : {}), retryDownloads: latest.some((e) => e.notes?.some((n) => retry.has(n))) };
+  return { counts, ...(scan ? { scanFailure: scan.reason ?? "" } : {}), retryDownloads: latest.some((e) => !notGiven?.has(e.key) && e.notes?.some((n) => retry.has(n))) };
 }
 
 /**
@@ -549,7 +550,7 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
     if (result.state === "finished") await setHint(undefined);
     let detail: ReturnType<typeof batchCountsOf> = { counts: zoteroSyncCounts(result.counts), retryDownloads: false };
     try {
-      if (rec) detail = batchCountsOf(await readJournal(deps.repo, link.projectId, rec.dir));
+      if (rec) detail = batchCountsOf(await readJournal(deps.repo, link.projectId, rec.dir), sr.filesNotGiven);
     } catch {
       // the journal cannot be read (the project locked under it): the run's own counts stand
     }

@@ -144,6 +144,8 @@ interface Library {
   groupType: "Private" | "PublicClosed" | "PublicOpen";
   /** Group only: anyone may read the library, key or no key. */
   publicRead?: boolean;
+  /** Group only: the account is no member of it. */
+  stranger?: boolean;
   version: number;
   items: Map<string, Item>;
   collections: Map<string, Collection>;
@@ -544,12 +546,13 @@ export class FakeZotero {
    * "Authentication is not required for read access to public libraries"). Which of the two the real service
    * does for a key WITHOUT permission is on the real-account list.
    */
-  addGroup(id: number, name: string, opts: { type?: "Private" | "PublicClosed" | "PublicOpen"; publicRead?: boolean } = {}): void {
+  addGroup(id: number, name: string, opts: { type?: "Private" | "PublicClosed" | "PublicOpen"; publicRead?: boolean; member?: boolean } = {}): void {
     const ref = `group:${id}`;
     if (this.libs.has(ref)) throw new Error(`FakeZotero: ${ref} exists`);
     const lib = this.newLib("group", id, name);
     lib.groupType = opts.type ?? "Private";
     if (opts.publicRead) lib.publicRead = true;
+    if (opts.member === false) lib.stranger = true;
     this.libs.set(ref, lib);
   }
 
@@ -705,6 +708,7 @@ export class FakeZotero {
   private mayRead(lib: Library): boolean {
     if (lib.publicRead) return true;
     if (lib.type === "user") return lib.id === this.userId && this.access.library;
+    if (lib.stranger) return false;
     return this.access.groups === "all" || this.access.groups[String(lib.id)]?.library === true;
   }
 
@@ -723,7 +727,7 @@ export class FakeZotero {
     if (Number(userId) !== this.userId) return text(403, "Forbidden");
     const rows: Row[] = [];
     for (const lib of this.libs.values()) {
-      if (lib.type !== "group") continue;
+      if (lib.type !== "group" || lib.stranger) continue;
       // [basics] /users/<id>/groups: "the set of groups the current API key has access to, including public
       // groups the key owner belongs to even if the key doesn't have explicit permissions for them".
       const isPublic = lib.groupType !== "Private";
@@ -952,12 +956,16 @@ export class FakeZotero {
   private file(lib: Library, key: string): FakeResponse {
     const it = lib.items.get(key);
     if (!it || !it.file) return text(404, "Not Found");
-    // UNCONFIRMED (a key's privileges for files): the key's `files` flag is enforced for the user library only.
+    // [server] (ItemsController::_handleFileRequest) The files of a public closed group are for its members: for anybody
+    // else each is a 404, though the items may be read (FR-1021).
+    if (lib.groupType === "PublicClosed" && lib.stranger) return text(404, "Not Found");
+    // INVENTED: Zotero's server has no key that may read a library but not its files (model/Key.inc.php); no real answer
+    // looks like this. Tests of the app's own words for it use it.
     if (lib.type === "user" && !this.access.files) return text(403, "Forbidden");
     const f = it.file;
     if (f.fail?.api !== undefined && this.spend(f.fail)) return text(f.fail.api, `FakeZotero: this file fails on purpose (${f.fail.api}).`);
-    // INFERRED (plan: what only a real account proves): a WebDAV-stored attachment answers 404, unless an
-    // older copy is set (`stale`), which is then served from Zotero storage.
+    // [server] A file that is not in Zotero's storage (on a WebDAV server, or never uploaded) is a 404, unless an older
+    // copy is set (`stale`), which is then served from Zotero storage. A group library cannot use a WebDAV server.
     if (f.storage === "webdav" && !f.stale) return text(404, "Not Found");
     const token = md5Hex(`${lib.ref}/${key}/${it.version}`);
     this.tokens.set(token, { ref: lib.ref, key });

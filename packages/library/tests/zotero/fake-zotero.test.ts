@@ -902,6 +902,17 @@ describe("fix round 2: errors are never mutated (I5), and the smaller findings",
     expect((await get("/users/42/items", { key: null })).status).toBe(403); // the personal library never
   });
 
+  it("FR-1021: a public closed group is read by anyone, but its files are a 404 for who is no member; the group list does not name it", async () => {
+    z.addGroup(9, "Closed public group", { type: "PublicClosed", publicRead: true, member: false });
+    z.addGroup(10, "The same, as a member", { type: "PublicClosed", publicRead: true });
+    const add = (ref: string) => z.addItem(ref, { itemType: "attachment", contentType: "application/pdf", filename: "a.pdf" }, { file: { bytes: Buffer.from("made-up bytes") } });
+    const [there, own] = [add("group:9"), add("group:10")];
+    expect((await get("/groups/9/items")).json()).toHaveLength(1);
+    expect((await get(`/groups/9/items/${there}/file`)).status).toBe(404);
+    expect((await get(`/groups/10/items/${own}/file`)).status).toBe(302);
+    expect(((await get("/users/42/groups")).json() as Array<{ id: number }>).map((g) => g.id)).toEqual([10]);
+  });
+
   it("the handler's answer is a FakeResponse (cut included) and storage cannot share the API origin", async () => {
     const k = att();
     z.failFile(U, k, { storage: "cut" });

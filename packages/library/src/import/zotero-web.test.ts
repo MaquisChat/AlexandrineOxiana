@@ -1538,6 +1538,18 @@ describe("unattended scans against the stand-in (Z2)", () => {
     expect(off.notes.filter((t) => /not fetched/u.test(t))).toEqual(["2 attached files were not fetched: the Zotero key may not read files."]);
   });
 
+  it("FR-1021: a group's file that Zotero does not give (a public closed group read by no member, or one never uploaded) could not be downloaded; a group has no WebDAV server", async () => {
+    const G = "group:9";
+    z.addGroup(9, "Closed public group", { type: "PublicClosed", publicRead: true, member: false });
+    const [p, q] = [z.addItem(G, art("One")), z.addItem(G, art("Two"))];
+    for (const parent of [p, q]) z.addItem(G, { itemType: "attachment", contentType: "application/pdf", filename: "a.pdf" }, { parent, file: { bytes: await buildPdf({ extra: parent }) } });
+    const { items, result } = await scanFake({ libraryType: "group", libraryId: "9" });
+    expect(items.map((i) => [i.key, i.files, i.fileNotes])).toEqual([q, p].map((k) => [`zotero:${k}`, [], ["attached file could not be downloaded"]]));
+    // Zotero's answer is final, as it is for a file on a WebDAV server: nothing waits for it.
+    expect(result).toMatchObject({ completed: true, downloadsFailed: 0 });
+    expect(z.requests.filter((r) => r.path.endsWith("/file"))).toHaveLength(2);
+  });
+
   it("a WebDAV library's items come in with their highlights, unanchored, and say the file is not in Zotero's online storage", async () => {
     expect(ZOTERO_WEB_FILE_NOTES.checksum).toBe(
       "attached file did not match Zotero's checksum after 3 tries and was not brought in (the copy in Zotero's storage may be damaged or out of date, or the file may be kept elsewhere, for example on a WebDAV server)",

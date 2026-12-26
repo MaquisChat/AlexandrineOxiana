@@ -1538,6 +1538,41 @@ describe("FR-1019: files under the storage bucket's regional name", () => {
   });
 });
 
+describe("FR-1021: a group library's file that is not in Zotero's storage", () => {
+  const filed = async (title: string, storage: "zotero" | "webdav") => {
+    const parent = z.addItem(G, { itemType: "journalArticle", title, creators: [{ creatorType: "author", firstName: "Ada", lastName: "Writer" }], date: "2021", publicationTitle: "Journal" });
+    const att = z.addItem(G, { itemType: "attachment", contentType: "application/pdf", filename: "a.pdf" }, { parent, file: { bytes: await buildPdf({ extra: title }), storage } });
+    return { parent, att };
+  };
+
+  it("holds nothing back: the sync is finished, the remembered version moves on, and the next sync finds nothing changed", async () => {
+    z.addGroup(9, "Fieldwork group");
+    const p = await project();
+    await filed("Never uploaded", "webdav");
+    const r = await sync(await linked(linkOf(p, G)));
+    expect(r).toMatchObject({ outcome: "finished", counts: { new: 1, failed: 0 } });
+    const report = await createBulkImport(bulkDeps()).batchReport(p.id, r.batchId!);
+    expect(report.fileNotes.map((n) => n.note)).toEqual(["attached file could not be downloaded"]);
+    expect(zoteroWebSince(repo, p.id, G)).toBe(z.libraryVersion(G));
+    expect((await sync(await stored(G))).outcome).toBe("up-to-date");
+  });
+
+  it("a download that failed on the way is still tried again by the next sync, beside such a file too", async () => {
+    z.addGroup(9, "Fieldwork group");
+    const p = await project();
+    await filed("Never uploaded", "webdav");
+    const { att } = await filed("Broken on the way", "zotero");
+    z.failFile(G, att, { storage: 500 });
+    expect(await sync(await linked(linkOf(p, G)))).toMatchObject({ outcome: "finished-with-problems", counts: { new: 2, failed: 0 } });
+    expect(zoteroWebSince(repo, p.id, G)).toBeUndefined();
+    z.failFile(G, att, null);
+    expect(await sync(await stored(G))).toMatchObject({ outcome: "finished" });
+    expect(zoteroWebSince(repo, p.id, G)).toBe(z.libraryVersion(G));
+    const all = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    expect(all.map((s) => s.assets.length).sort()).toEqual([0, 1]);
+  });
+});
+
 describe("FR-1018: a sync against what Zotero's own server answers", () => {
   const WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
   const word = buildZip([
