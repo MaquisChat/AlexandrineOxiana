@@ -1308,18 +1308,8 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
       (await notMatching(rec.oldRoot, verified, (rel) => (rel === "library.json" || rel === INDEX_FILE || SPLIT_MADE.has(rel) ? "present" : "same"))).length === 0;
     throw new MoveFinishRefusedError("files-differ", `${differ.length} file(s) at the new place no longer match the move's check`, { count: differ.length, oldRoot: rec.oldRoot, oldWhole });
   }
-  // A split marked part-way: the moved projects not yet marked could have been opened and changed in the old library.
-  if (markAgain && rec.split) {
-    const unmarked: string[] = [];
-    for (const f of sw.movedFolders) if (!(await markNames(join(rec.oldRoot, ...f.split("/"), MOVED_MARKER), j.libraryId))) unmarked.push(f);
-    const theirs = Object.fromEntries(Object.entries(verified).filter(([rel]) => unmarked.some((f) => rel.startsWith(`${f}/`))));
-    if ((await notMatching(rec.oldRoot, theirs, () => "same")).length > 0) {
-      throw new MoveFinishRefusedError("source-changed", "Projects not yet marked as moved were changed in the library they came from", { oldRoot: rec.oldRoot });
-    }
-  }
-
-  // The old copy's lock first, when it is to be marked again: refused before anything is written anywhere; released as
-  // soon as it is marked.
+  // The old copy's lock first, when it is to be marked again: refused before anything else is written anywhere; released
+  // as soon as it is marked.
   let oldLock = markAgain ? await takeOldCopyLock(rec.oldRoot, deps) : undefined;
   const releaseOld = async () => {
     const held = oldLock;
@@ -1328,6 +1318,10 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
   };
   let lib: Library | undefined;
   try {
+    // Only now that the lock is ours: whoever works there while the files are compared would be missed (FR-1151).
+    if (oldLock && (await changedSinceCopied(rec, j)).length > 0) {
+      throw new MoveFinishRefusedError("source-changed", "Projects not yet marked as moved were changed in the library they came from", { oldRoot: rec.oldRoot });
+    }
     lib = await openLibraryInternal(dest, deps, {}, { ignoreMoveJournal: true });
     if (lib.readOnlyReason === "locked-by-other-device") throw new MoveNotAllowedError("in-use", "The library's new place is open elsewhere");
     if (lib.readOnlyReason === "newer-format") throw new MoveNotAllowedError("newer-format", "The library at the new place was saved by a newer version of the app");
@@ -1340,6 +1334,18 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
     await lib?.close();
     await releaseOld();
   }
+}
+
+/**
+ * A split marked part-way: the moved projects not yet marked could have been opened and changed in the old library. Their
+ * files there that are no longer what was copied; none for a move of the whole library. Asked under the old copy's lock.
+ */
+async function changedSinceCopied(rec: PendingOldCopy, j: Journal): Promise<string[]> {
+  if (!rec.split) return [];
+  const unmarked: string[] = [];
+  for (const f of j.switch!.movedFolders) if (!(await markNames(join(rec.oldRoot, ...f.split("/"), MOVED_MARKER), j.libraryId))) unmarked.push(f);
+  const verified = (await readVerifiedHashes(rec)).files;
+  return notMatching(rec.oldRoot, Object.fromEntries(Object.entries(verified).filter(([rel]) => unmarked.some((f) => rel.startsWith(`${f}/`)))), () => "same");
 }
 
 /** Files a split writes at the new place from the old place's own (splitExtras): at the old place they differ by design. */
@@ -1574,6 +1580,8 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     if (oldLock || (ctx.source && resolve(ctx.source.root) === oldRoot && ctx.source.mode === "read-write" && !isClosed(ctx.source))) return markOld();
     const own = (oldLock = await takeOldCopyLock(oldRoot, deps));
     try {
+      const changed = await changedSinceCopied(rec, j);
+      if (changed.length > 0) throw new MoveVerificationError(changed.slice(0, MAX_LISTED), changed.length, VERIFICATION_FAILED);
       await markOld();
     } finally {
       oldLock = undefined;

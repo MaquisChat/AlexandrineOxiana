@@ -20,7 +20,7 @@ import { publishRecorded } from "./repo.js";
 import { restoreSeams } from "./restore.js";
 import type { RepoCore } from "./state.js";
 import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
-import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockOfB, log, makeProject, note, openLib, openRepoOn, root, said, silent, sleep10, start, text, w, wait } from "./sleep-test-kit.js";
+import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, log, makeProject, note, openLib, openRepoOn, root, said, silent, sleep10, start, text, w, wait } from "./sleep-test-kit.js";
 
 const env = { homeDir: "/nowhere", platform: "linux", mounts: [{ path: "/", removable: false, network: false }] } as never;
 const silentFor = (ms: number) => {
@@ -432,8 +432,8 @@ describe("a move of the library", () => {
 });
 
 describe("a split stopped after its first mark, finished at its new place, asleep before the next mark in the old place", () => {
-  /** The finishing by A, held directly before it writes the mark of `open`, the project that has none yet. */
-  async function finishing(over = {}) {
+  /** A's split of P1 and P2 (P3 stays), stopped after its first mark; `open` is the one of the two that has none yet. */
+  async function stopped(over = {}) {
     w.kit = await makeKit("ao-1151-");
     const two = [await makeProject(w.kit, OPEN_GOV, false, "P1"), await makeProject(w.kit, OPEN_GOV, false, "P2")];
     const stays = await makeProject(w.kit, OPEN_GOV, false, "P3");
@@ -446,12 +446,22 @@ describe("a split stopped after its first mark, finished at its new place, aslee
     const marked = (p: { folder: string }) => existsSync(at(p.folder, "MOVED.json"));
     expect(two.filter(marked).length).toBe(1);
     const open = two.find((p) => !marked(p))!;
-    const finish = () => finishMoveAt(dest, deps("A", over)).then((r) => (r?.verified ? "finished" : "nothing"), (e: Error & { code?: string; kind?: string }) => e.code ?? e.kind);
+    const told: unknown[] = [];
+    const finish = () => finishMoveAt(dest, deps("A", over)).then((r) => (r?.verified ? "finished" : "nothing"), (e: Error & { code?: string; kind?: string; detail?: unknown }) => {
+      told.push(e.detail);
+      return e.code ?? e.kind;
+    });
+    return { told, dest, stays, open, marked: () => marked(open), id: () => (JSON.parse(text("library.json")) as { libraryId: string }).libraryId, finish };
+  }
+  /** The finishing by A, held directly before it writes the mark of `open`. */
+  async function finishing(over = {}) {
+    const s = await stopped(over);
+    const { open, finish } = s;
     const h = holdAt((e) => e.name === "open" && e.path.startsWith(at(open.folder, "MOVED.json.tmp-")));
     const o = finish();
     await reached(h, o);
     await sleep10();
-    return { open, marked: () => marked(open), id: () => (JSON.parse(text("library.json")) as { libraryId: string }).libraryId, h, o, finish };
+    return { ...s, h, o };
   }
   it.each([["and goes on", false], ["and closes again", true]])("another computer works there %s: no mark, the old library keeps its id, and its work is not left behind", async (_name, closes) => {
     const { open, marked, id, h, o, finish } = await finishing();
@@ -472,11 +482,58 @@ describe("a split stopped after its first mark, finished at its new place, aslee
     h.go();
     expect([await o, marked(), holder()]).toEqual(["finished", true, "none"]);
   });
+  /** The finishing by A, asleep at the reading of the old place's lock before (`taken`: after) its own is written there. */
+  async function asleepAtLock(taken: boolean) {
+    const s = await stopped();
+    let written = false;
+    w.before = (e) => {
+      if (e.name === "rename" && e.path === lockFile()) written = true;
+    };
+    const h = holdAt((e) => written === taken && e.name === "readFile" && e.path === lockFile(), taken ? "after" : "before");
+    const o = s.finish();
+    await reached(h, o);
+    await sleep10();
+    return { ...s, h, o };
+  }
+  it("asleep before the old place's lock is taken, another computer saves and closes: no mark", async () => {
+    const { open, marked, h, o, finish } = await asleepAtLock(false);
+    const B = await computer("B");
+    expect(await said(note(B.repo, open, "B's work"))).toBe("saved");
+    await B.lib.close();
+    h.go();
+    expect([await o, marked(), holder()]).toEqual(["source-changed", false, "none"]);
+    expect([await finish(), marked(), holder()]).toEqual(["source-changed", false, "none"]);
+  });
+  it("asleep in the last reading as that lock is taken, another computer opens the old library: no mark, its lock stands", async () => {
+    const { open, marked, h, o } = await asleepAtLock(true);
+    const B = await computer("B");
+    h.go();
+    expect([await o, marked(), holder()]).toEqual(["old-copy-in-use", false, "dev-B"]);
+    expect(await said(note(B.repo, open, "B goes on"))).toBe("saved");
+    await B.lib.close();
+  });
+  it("another computer worked there and closed; the same move asked again from the old place: no mark", async () => {
+    const { dest, stays, open, marked, id } = await stopped();
+    const was = id();
+    const B = await computer("B");
+    expect(await said(note(B.repo, open, "B's work"))).toBe("saved");
+    await B.lib.close();
+    const lib = await openLib("A");
+    expect(await executeMove(lib, dest, { env, deps: deps("A"), excludeProjectIds: [stays.id] } as never).catch((e: Error) => e.name)).toBe("MoveVerificationError");
+    expect([marked(), id()]).toEqual([false, was]);
+    await lib.close();
+  });
+  it("the heartbeat on the old place ends with its lock", async () => {
+    let on = 0;
+    const { finish } = await stopped({ setInterval: () => (on++, {}), clearInterval: () => void on-- });
+    expect([await finish(), on, holder()]).toEqual(["finished", 0, "none"]);
+  });
   it("no answer from the old place: not marked; asked again when the drive answers, it ends", async () => {
-    const { marked, h, o, finish } = await finishing(SOON);
+    const { told, marked, h, o, finish } = await finishing(SOON);
     silentFor(600);
     h.go();
     expect([await o, marked(), holder()]).toEqual(["old-copy-unreachable", false, "none"]);
+    expect(told).toEqual([{ oldRoot: root() }]); // the sentence names the place
     expect([await finish(), marked()]).toEqual(["finished", true]);
   });
 });
