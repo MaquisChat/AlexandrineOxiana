@@ -1122,3 +1122,65 @@ def test_ffmpeg_catalogue_sentences_are_exactly_the_plans():
                          "and makes copies that leave out or coarsen a recorded location.")
     assert t.without == ("Videos can be downloaded only as ready-made, lower-quality files, and get no viewing copies. "
                          "Media that carries a location stays \"proxy pending\" and is left out of exports until ffmpeg is installed.")
+
+
+# ---------- programs installed with Homebrew on a Mac (FR-1059) ----------
+
+
+@pytest.fixture
+def homebrew(worker_env, monkeypatch, tmp_path):
+    """A Mac app opened from the Finder: PATH without Homebrew's folders, the programs in the second of the two."""
+    first, second = tmp_path / "opt-homebrew-bin", tmp_path / "usr-local-bin"
+    for d in (first, second):
+        d.mkdir()
+    for name, line in (("ffmpeg", "ffmpeg version 8.0"), ("ffprobe", "ffprobe version 8.0"), ("tesseract", "tesseract 5.5.1"), ("deno", "deno 2.9.0")):
+        (second / name).write_text(f"#!/bin/sh\n[ \"$1\" = --list-langs ] && printf 'List:\\neng\\n' || echo '{line}'\n")
+        (second / name).chmod(0o755)
+    empty = tmp_path / "finder-path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.setattr(tools, "HOMEBREW_FOLDERS", (str(first), str(second)), raising=False)
+    monkeypatch.setattr(tools.sys, "platform", "darwin")
+    return {"first": first, "second": second, "path": empty}
+
+
+def test_homebrews_two_folders_are_the_ones_looked_in():
+    assert tools.HOMEBREW_FOLDERS == ("/opt/homebrew/bin", "/usr/local/bin")
+
+
+def test_on_a_mac_programs_from_homebrew_are_found_without_path(homebrew):
+    second = homebrew["second"]
+    for name in ("ffmpeg", "ffprobe", "tesseract"):
+        assert tools.which(name) == str(second / name)
+    assert tools.deno_path() == str(second / "deno")
+    by = {t["id"]: t for t in tools.catalogue()["tools"]}
+    for tid in ("ocr", "ffmpeg"):
+        assert by[tid]["installed"] and by[tid]["usable"] and not by[tid]["managed"], by[tid]
+
+
+def test_path_comes_before_homebrews_folders_and_the_apps_own_copy_before_both(homebrew, worker_env):
+    for name in ("ffmpeg", "tesseract", "deno"):
+        on_path = homebrew["path"] / name
+        on_path.write_text("#!/bin/sh\n")
+        on_path.chmod(0o755)
+    assert tools.which("ffmpeg") == str(homebrew["path"] / "ffmpeg")
+    assert tools.which("tesseract") == str(homebrew["path"] / "tesseract")
+    assert tools.deno_path() == str(homebrew["path"] / "deno")
+    own = {}
+    for cid, prog in (("ffmpeg", "ffmpeg"), ("tesseract", "bin/tesseract"), ("deno", "deno")):
+        c = toolpins.COMPONENTS[cid]
+        p = worker_env["tools"] / c.folder / prog
+        p.parent.mkdir(parents=True)
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+        (worker_env["tools"] / c.folder / tools.MARKER).write_text("{}")
+        own[cid] = str(p)
+    assert (tools.which("ffmpeg"), tools.which("tesseract"), tools.deno_path()) == (own["ffmpeg"], own["tesseract"], own["deno"])
+
+
+def test_nothing_is_looked_for_in_homebrews_folders_on_linux(homebrew, monkeypatch):
+    monkeypatch.setattr(tools.sys, "platform", "linux")
+    for name in ("ffmpeg", "ffprobe", "tesseract"):
+        assert tools.which(name) is None
+    assert tools.deno_path() is None
+    assert not {t["id"]: t for t in tools.catalogue()["tools"]}["ocr"]["installed"]

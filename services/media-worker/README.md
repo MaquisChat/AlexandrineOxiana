@@ -12,7 +12,8 @@ The Node client is `packages/library/src/worker-client.ts` (`startWorker`, `Work
 
 Needs Python 3.12+. The optional tools (ffmpeg/ffprobe for video proxies, tesseract for OCR,
 yt-dlp with deno and gallery-dl for capture, the speech models) are installed by the first-use
-tools dialogue (`GET /tools`, below) or found on the system's PATH; in development and CI they
+tools dialogue (`GET /tools`, below) or found on the system's PATH (on a Mac also where Homebrew
+puts them, `/opt/homebrew/bin` and `/usr/local/bin`, which an app opened from the Finder has not on its PATH); in development and CI they
 come from the system (`tesseract-ocr ghostscript ffmpeg` from apt). Audio decoding for
 transcription uses the bundled PyAV, not ffmpeg.
 
@@ -271,7 +272,7 @@ that a pin set resolves to wheels for that Mac. Linux builds (CI's `worker-bundl
 **Smoke test** (`packaging/smoke_test.py`, run with `--smoke`): from a temporary folder with a
 clean environment (no venv, no `PYTHONPATH`/`PYTHONHOME`) it checks the self-check, the ready
 line, `/health`, and clear failures for OCR, video proxies and transcription with no tools or
-models; then, with this machine's ffmpeg, ffprobe and tesseract linked into `$AO_TOOLS_DIR/bin`
+models (on a Mac with Homebrew's ffmpeg or tesseract, that the worker finds them without PATH); then, with this machine's ffmpeg, ffprobe and tesseract linked into `$AO_TOOLS_DIR/bin`
 and the `tiny` model in `AO_MODELS_DIR`, the outputs themselves, checked independently of what
 the worker reports: HEIC and DNG proxies decoded with Pillow (JPEG, 1024 px, EXIF rotation
 applied, not blank), the video proxy probed and fully decoded with the supplied ffprobe/ffmpeg
