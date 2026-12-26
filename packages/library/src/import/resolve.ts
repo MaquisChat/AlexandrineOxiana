@@ -182,6 +182,22 @@ function mayBeAReview(r: LookupResult, own: Creator[]): boolean {
   return at > 0;
 }
 
+const NAME_SCRIPTS = [/\p{Script=Latin}/u, /\p{Script=Cyrillic}/u, /\p{Script=Greek}/u, /\p{Script=Arabic}/u, /\p{Script=Hebrew}/u, /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u];
+
+/**
+ * FR-1048: a work of the same title that is certainly by someone else, or of another year, than the item itself says.
+ * What either side leaves out contradicts nothing; names in different scripts cannot be compared; one year apart is the
+ * same work (online and in print), as in Find.
+ */
+function isAnother(r: LookupResult, own: { creators: Creator[]; years: number[] }): boolean {
+  // The script of the family name; none where nothing of the name can be compared ("Le").
+  const script = (c: Creator) => (nameWords(c.family ?? c.literal).length ? NAME_SCRIPTS.findIndex((s) => s.test(c.family ?? c.literal ?? "")) : -1);
+  const pairs = own.creators.flatMap((o) => r.creators.filter((c) => script(o) >= 0 && script(o) === script(c)).map((c) => [o, c] as const));
+  if (pairs.length && !pairs.some(([o, c]) => samePerson(o, c))) return true;
+  const year = Number(r.issued?.slice(0, 4));
+  return own.years.length > 0 && year > 0 && !own.years.some((y) => Math.abs(y - year) <= 1);
+}
+
 export interface ResolveInput {
   /** The file; absent for a metadata-only item (reference metadata, no file): nothing is extracted. */
   path?: string;
@@ -455,6 +471,13 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
   const ownCreators: Creator[] = [...(ref.creators ?? []), ...(extracted.creators ?? [])];
   const fileNameCreator = parsedName?.creator ? parseName(parsedName.creator) : undefined;
   if (fileNameCreator) ownCreators.push(fileNameCreator);
+  /** The years it names, from the same places. */
+  const ownYears: number[] = [];
+  const nameYear = (issued: string | undefined) => {
+    const y = /^\d{4}/u.exec(issued ?? "");
+    if (y) ownYears.push(Number(y[0]));
+  };
+  for (const y of [ref.issued, extracted.issued, parsedName?.year]) nameYear(y);
   const searched = new Set<string>();
   /**
    * R379 (i): an audio, video or image file is never searched for by title (steps 5 and 6): its
@@ -472,8 +495,8 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     const rs = await ask(() => searchTitle(title, creator, lookup), [] as LookupResult[], { title, ...(creator ? { creator } : {}) });
     const ranked = rs.map((r) => ({ r, sim: titleSimilarity(title, r.title) })).sort((a, b) => b.sim - a.sim);
     for (const { r } of ranked) addCandidate(r);
-    // The others stay suggestions (FR-1047).
-    const best = ranked.find(({ r }) => titlesAgree(title, r.title) && !mayBeAReview(r, ownCreators));
+    // The others stay suggestions (FR-1047, FR-1048).
+    const best = ranked.find(({ r }) => titlesAgree(title, r.title) && !mayBeAReview(r, ownCreators) && !isAnother(r, { creators: ownCreators, years: ownYears }));
     return best ? { best: best.r, sim: best.sim } : { sim: 0 };
   };
 
@@ -623,6 +646,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
       if (!m) continue;
       step(scoreConfidence({ method: "sidecar" }), { method: "sidecar" }, fromSidecar(m), { kind: "refman", ref: `sidecar${extname(p).toLowerCase()}` });
       ownCreators.push(...(m.creators ?? []));
+      nameYear(m.issued);
       if (m.doubt) doubts.push(m.doubt);
       break;
     }

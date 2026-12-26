@@ -152,3 +152,65 @@ describe("a review found by the title of the book it reviews (FR-1047)", () => {
     expect(r.candidates).toHaveLength(2);
   });
 });
+
+describe("a work of the same title that is another author's or another year's (FR-1048)", () => {
+  const T = "The Politics of Everyday Life";
+  const other = { title: T, by: ["John Smith"], year: 1987 };
+  const taken = (r: Awaited<ReturnType<typeof resolve>>) => r.fieldEvidence.some((e) => e.source.kind === "lookup");
+
+  it("another author than the file's own details name: the file's stay, the answer is offered", async () => {
+    openalexFinds = [found(other)];
+    const r = await resolve(await pdf({ title: T, author: "Ana Lopez" }));
+    expect(taken(r)).toBe(false);
+    expect(r.draft.creators).toEqual([{ given: "Ana", family: "Lopez", role: "author" }]);
+    expect(r.draft.issued).toBeUndefined();
+    expect(r.draft.container).toBeUndefined();
+    expect(r.evidence).toMatchObject({ method: "embedded" });
+    expect(r.candidates.map((c) => c.creators[0]!.family)).toEqual(["Smith"]);
+  });
+
+  it("another author or another year than the file's name says: the same", async () => {
+    openalexFinds = [found(other)];
+    const byName = await resolve(await pdf({ name: `Lopez - 2019 - ${T}.pdf` }));
+    expect(taken(byName)).toBe(false);
+    expect(byName.draft).toMatchObject({ creators: [{ literal: "Lopez" }], issued: "2019" });
+    expect(byName.candidates).toHaveLength(1);
+    openalexFinds = [found({ ...other, by: ["Ana Lopez"] })];
+    const byYear = await resolve(await pdf({ name: `Lopez - 2019 - ${T}.pdf` }));
+    expect(taken(byYear)).toBe(false);
+    expect(byYear.draft.issued).toBe("2019");
+    expect(byYear.candidates).toHaveLength(1);
+  });
+
+  it("the right work further down in the answer is taken", async () => {
+    openalexFinds = [found({ ...other, doi: "10.5555/ao.fixture.other" }), found({ title: T, by: ["Ana Lopez"], year: 2019, doi: "10.5555/ao.fixture.own" })];
+    const r = await resolve(await pdf({ name: `Lopez - 2019 - ${T}.pdf` }));
+    expect(r.draft).toMatchObject({ creators: [{ given: "Ana", family: "Lopez" }], issued: "2019-03-04" });
+    expect(r.candidates).toHaveLength(2);
+  });
+
+  it.each([
+    ["Lopez", ["Ana López García"], 2019],
+    ["Garcia Lopez", ["Ana García-López"], 2019],
+    ["Lopez & Smith", ["Ana Lopez", "John Smith"], 2019],
+    ["Lopez et al", ["Ana Lopez", "John Smith"], 2019],
+    ["van der Berg", ["Anna van der Berg"], 2019],
+    // The year of the printed issue beside the year online.
+    ["Lopez", ["Ana Lopez"], 2020],
+    // Names in different scripts cannot be compared; a work without a name or a year contradicts nothing.
+    ["Lopez", ["安娜"], 2019],
+    ["Le", ["Minh Le"], 2019],
+    ["Mueller", ["Eva Müller"], 2019],
+    ["Lopez", [], 2019],
+  ])("the file says %s, 2019; the work is by %j, %d: taken as before", async (name, by, year) => {
+    openalexFinds = [found({ title: T, by, year })];
+    expect(taken(await resolve(await pdf({ name: `${name} - 2019 - ${T}.pdf` })))).toBe(true);
+  });
+
+  it("a file that names no author and no year: taken as before", async () => {
+    openalexFinds = [found(other)];
+    const r = await resolve(await pdf({ title: T }));
+    expect(taken(r)).toBe(true);
+    expect(r.draft).toMatchObject({ creators: [{ given: "John", family: "Smith" }], issued: "1987-03-04" });
+  });
+});
