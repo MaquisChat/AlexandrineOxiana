@@ -6,13 +6,13 @@
  *
  *   accept            keep the source; with `draft`, its fields replace the source's (user evidence)
  *   accept-candidate  take the fields of candidate `index` (a lookup result) for the source
- *   merge             move the item's files and missing fields into `sourceId` (snapshotted first,
- *                     journaled in the batch so undo restores it) and remove the item's source
+ *   merge             move the item's files, what was made from them (carry.ts, FR-1011) and missing fields into
+ *                     `sourceId` (snapshotted first, journaled in the batch so undo restores it) and remove the item's source
  *   skip              remove the item's source (its files were copies; linked originals are kept)
  *   keep-both         keep the source as it is
  */
 import { join } from "node:path";
-import { BIBLIO_FIELDS, biblioOf, eventStamp, newId, primary, recheckSourceFile, type FieldEvidence, type LookupEvidence, type SourceDraft, type SourceFile, type SourceType } from "@ao/core";
+import { BIBLIO_FIELDS, biblioOf, eventStamp, primary, recheckSourceFile, type FieldEvidence, type LookupEvidence, type SourceDraft, type SourceFile, type SourceType } from "@ao/core";
 import { NotFoundError, isLockedRefusal } from "../../repo/errors.js";
 import type { ReviewEntry } from "../../repo/review.js";
 import { storeRequest } from "../../repo/sources.js";
@@ -21,6 +21,9 @@ import type { LookupResult } from "../../lookup/index.js";
 import { PRIVATE_MODE, appendJournal, fileName, findBatch, readJournal, runListeners, type JournalEntry } from "./batch.js";
 import { zoteroKeysOf } from "../../repo/tombstones.js";
 import { applyMerge, missingFields } from "./merge.js";
+import { carryOver } from "./carry.js";
+import { ocrQueueFor } from "../ocr.js";
+import { proxyQueueFor } from "../proxies.js";
 import { BatchRefusedError } from "./run.js";
 
 export type ReviewDecision =
@@ -157,6 +160,8 @@ export async function decideReview(repo: Repo, projectId: string, itemId: string
   const projectRel = repo.getProject(projectId).folder;
   const root = repoLibrary(repo).root;
   let journaled: JournalEntry | undefined;
+  /** FR-1011: the target as merged (its waiting viewing copies and text recognition are started after the change). */
+  let mergedInto: SourceFile | undefined;
   // "merge" and "skip" remove the item's source, which may write a queue entry's line: a torn last line of the
   // queue is cut first, by a change of its own (R503 a, R505 b).
   if (d.action === "merge" || d.action === "skip") await mendFindQueue(repo, projectId);
@@ -187,24 +192,18 @@ export async function decideReview(repo: Repo, projectId: string, itemId: string
           const name = fileName(snapshot.slice(snapshot.lastIndexOf("/") + 1), tx.encrypted);
           await tx.writeFile(`${projectRel}/${batchDir}/snapshots/${name}`, JSON.stringify(tgt), { encrypt: tx.encrypted, ...(tx.encrypted ? {} : { mode: PRIVATE_MODE }) });
         }
-        const have = new Set(tgt.assets.map((a) => a.sha256));
-        const added = [];
         const label = eventStamp(tx.at); // in UTC, saying so (FR-807, decision 37 c)
-        for (const a of cur.assets.filter((x) => x.role === "original")) {
-          if (have.has(a.sha256)) continue;
-          have.add(a.sha256);
-          if (a.linked) {
-            added.push({ ...a, id: newId(), sourceId: tgt.source.id });
-            continue;
-          }
+        // The files, and what was made from them or written on them (FR-1011).
+        const carried = await carryOver(ops, cur, tgt, (a) => {
           const ext = a.path.replace(/\.enc$/u, "").split(".").pop() ?? "bin";
-          added.push(await ops.copyOriginal(tgt, { fromPath: join(root, ...a.path.split("/")), kind: a.kind, ext, mime: a.mime, label: `${a.kind} added ${label}`, ...(a.encrypted ? { fromEncrypted: true } : {}) }));
-        }
+          return ops.copyOriginal(tgt, { fromPath: join(root, ...a.path.split("/")), kind: a.kind, ext, mime: a.mime, label: `${a.kind} added ${label}`, ...(a.encrypted ? { fromEncrypted: true } : {}) });
+        });
         // The Zotero items the reviewed source stands for are remembered on the target (R74 M5).
-        const merged = applyMerge(tgt, added, missingFields(tgt, cur.source as unknown as SourceDraft), cur.fieldEvidence, tx.at, tx.actor, [], zoteroKeysOf(cur));
-        await ops.writeSource(tgt, merged.next);
+        const merged = applyMerge(tgt, carried.added, missingFields(tgt, cur.source as unknown as SourceDraft), cur.fieldEvidence, tx.at, tx.actor, await ops.assignableTags(cur.source.tagIds), zoteroKeysOf(cur));
+        mergedInto = carried.apply(merged.next);
+        await ops.writeSource(tgt, mergedInto);
         const { tombstoned } = await ops.deleteSource(cur.source.id, { keepReview: entry.id });
-        line = { outcome: "merged", sourceId: tgt.source.id, mergedInto: tgt.source.id, ...(snapshot ? { snapshot } : {}), merge: merged.record, ...(tombstoned.length ? { tombstoned } : {}) };
+        line = { outcome: "merged", sourceId: tgt.source.id, mergedInto: tgt.source.id, ...(snapshot ? { snapshot } : {}), merge: { ...merged.record, ...carried.record }, ...(tombstoned.length ? { tombstoned } : {}) };
       } else if (d.action === "skip") {
         // A skip is the user's deletion: recorded (R73), and journaled so undo takes it back (R74 I3).
         const { tombstoned } = await ops.deleteSource(cur.source.id, { keepReview: entry.id });
@@ -218,6 +217,9 @@ export async function decideReview(repo: Repo, projectId: string, itemId: string
     },
     { op: "review.decide", entity: { type: "source", id: entry.sourceId } },
   );
+  // What waits on the target now is started, as a merge inside a run starts it (it stays pending without a worker).
+  if (mergedInto?.pendingProxies?.length) proxyQueueFor(repo).enqueue(projectId, mergedInto.source.id);
+  if (mergedInto?.pendingOcr?.length && ocrQueueFor(repo).available) ocrQueueFor(repo).resumePending(projectId).catch(() => {});
   // A run of this batch in progress: its counts follow the decision (the line is already journaled).
   if (journaled && entry.batchId) runListeners.get(entry.batchId)?.(journaled);
 }

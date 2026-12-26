@@ -1,6 +1,6 @@
 /** Duplicate detection against existing sources. Pure and platform-neutral. */
 import { toIsbn13 } from "./identifiers.js";
-import { normalizeTitle, titleSimilarity } from "../verify/evidence.js";
+import { normalizeTitle, readTitleNumbers, titleSimilarity } from "../verify/evidence.js";
 
 export type DupKey = {
   sha256s: string[];
@@ -42,9 +42,31 @@ function yearOf(y: string | undefined): number | null {
 }
 
 /**
+ * FR-695 (3): whether two titles surely hold different numbers (Volume 1 and Volume 2): as many in each, and of those that
+ * only one of them has, as many volume numbers in each, or as many years. Where it cannot be told, false: a number only
+ * one title has, one not read ("Volume XL"), a volume beside a year, a year written short ("1914-18").
+ */
+function numbersDiffer(a: string, b: string): boolean {
+  const x = readTitleNumbers(a), y = readTitleNumbers(b);
+  if (x.length !== y.length) return false;
+  const rest = [...y];
+  const own = x.filter((n) => {
+    const i = rest.findIndex((m) => m.value === n.value);
+    if (i >= 0) rest.splice(i, 1);
+    return i < 0;
+  });
+  type N = (typeof x)[number];
+  const isVolume = (n: N) => n.afterVolumeWord;
+  // Years of our calendar: one of another ("1402") may name the same year.
+  const isYear = (n: N) => !n.afterVolumeWord && n.value.length === 4 && n.value >= "1500" && n.value < "2200";
+  return [isVolume, isYear].some((kind) => own.some(kind) && own.filter(kind).length === rest.filter(kind).length);
+}
+
+/**
  * Finds the best duplicate. Precedence across all existing items: same-file > same-doi >
  * same-isbn > fuzzy (fuzzy is only ever `likely`). The first existing item wins within a reason.
- * Identifiers are canonicalised first; a fuzzy match is vetoed by conflicting DOIs or ISBNs.
+ * Identifiers are canonicalised first; a fuzzy match is vetoed by conflicting DOIs or ISBNs, and by titles whose
+ * numbers differ.
  */
 export function findDuplicate(candidate: DupKey, existing: Iterable<DupKey & { sourceId: string }>): DupMatch | null {
   const shas = new Set(canonShas(candidate.sha256s));
@@ -72,7 +94,8 @@ export function findDuplicate(candidate: DupKey, existing: Iterable<DupKey & { s
         ey !== null &&
         Math.abs(ey - year) <= 1 &&
         normalizeTitle(e.firstCreatorFamily) === family &&
-        titleSimilarity(candidate.title!, e.title) >= FUZZY_THRESHOLD
+        titleSimilarity(candidate.title!, e.title) >= FUZZY_THRESHOLD &&
+        !numbersDiffer(candidate.title!, e.title)
       ) fuzzyHit = e.sourceId;
     }
   }

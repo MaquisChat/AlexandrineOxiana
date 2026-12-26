@@ -1541,10 +1541,14 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     }
     // Moved project folders first (valid while library.json still names this library), then the
     // old folder becomes a separate library with its own id, remembering the one it was split from.
+    // FR-655 (WB2 M5): each says what its project.json was at the move, from the move's own record of what it verified (so
+    // also when the marking is finished later). Without that record the mark is an older build's, judged by the times.
+    const verified = (await readVerifiedHashes(rec).catch(() => undefined))?.files;
     for (const [i, f] of sw.movedFolders.entries()) {
       // FR-1138: with the project's id, so that a later split knows a copy of the mark laid into another project.
       const projectId = await projectIdIn(join(oldRoot, ...f.split("/")));
-      await oldWrite(`${f}/${MOVED_MARKER}`, JSON.stringify({ ...mark, projectId }, null, 2));
+      const projectSha256 = verified?.[`${f}/project.json`];
+      await oldWrite(`${f}/${MOVED_MARKER}`, JSON.stringify({ ...mark, projectId, ...(projectSha256 ? { projectSha256 } : {}) }, null, 2));
       failSeam("split-mark", i + 1);
     }
     // FR-729: the moved projects' kept warnings went with them; the old library keeps the rest (nothing is in both). Run

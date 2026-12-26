@@ -4,7 +4,7 @@
  * one transaction (R26: txn marker, change log, audit). Nothing here is part of the public Repo API.
  */
 import { isDeepStrictEqual } from "node:util";
-import { Asset, SourceFile, encName, newId, originalFileName, withCollisionSuffix } from "@ao/core";
+import { Asset, SourceFile, derivedFileName, encName, newId, originalFileName, sanitizeSegment, withCollisionSuffix } from "@ao/core";
 import { refuseUnknownTags } from "./collections.js";
 import { NotFoundError } from "./errors.js";
 import { decryptBytes, foldName, mimeFor, namesIn, readMaybe } from "./io.js";
@@ -34,6 +34,13 @@ export interface ImportOps {
   resetDeletions(): Promise<boolean>;
   /** Copies a file into the source's `original/` folder as a further original; returns the asset (not yet written to the source). */
   copyOriginal(sf: SourceFile, input: { fromPath: string; kind: string; ext: string; mime?: string; label: string; fromEncrypted?: boolean; noFollow?: boolean }): Promise<Asset>;
+  /**
+   * FR-1011: copies the derived file `from` of another source of this project into `sf`'s `derived/` folder, under a name
+   * of this source and with the derivation given; returns the asset with the id given (not yet written to the source).
+   */
+  copyDerived(sf: SourceFile, from: Asset, as: { id: string; derivation?: Asset["derivation"] }): Promise<Asset>;
+  /** FR-1011: those of these tags a source may be given now (by the rule every write of a source is held to). */
+  assignableTags(ids: readonly string[]): Promise<string[]>;
   /** Trashes one asset's file (a copied file inside the source folder; never a linked original). */
   trashAssetFile(a: Asset): Promise<void>;
   reviewEntries(): Promise<ReviewEntry[]>;
@@ -135,6 +142,49 @@ export function runImportChange<T>(
             bytes,
             mime: input.mime ?? mimeFor(ext),
           });
+        },
+        async copyDerived(sf, from, as) {
+          const folder = sf.source.folder;
+          const folderName = folder.slice(folder.lastIndexOf("/") + 1);
+          const oldName = from.path.slice(from.path.lastIndexOf("/") + 1).replace(/\.enc$/u, "");
+          // The name's own part between the kind and the time (the language and the tool) is kept as it is.
+          const kind = ` - ${sanitizeSegment(from.kind, 40)} - `;
+          const at = oldName.lastIndexOf(kind);
+          const end = oldName.lastIndexOf(" - modified ");
+          const made = from.derivation ? new Date(from.derivation.at) : tx.now;
+          let name = derivedFileName({
+            sourceName: folderName.replace(/\s*\[[^\]]*\](?: \(\d+\))?\s*$/, ""),
+            kind: from.kind,
+            tool: at >= 0 && end > at + kind.length ? oldName.slice(at + kind.length, end) : (from.derivation?.provider ?? from.kind),
+            modified: Number.isNaN(made.getTime()) ? tx.now : made,
+            ext: oldName.includes(".") ? oldName.slice(oldName.lastIndexOf(".") + 1) : "bin",
+            tz: core.zoneOf(st.project),
+          });
+          if (tx.encrypted) name = encName(name);
+          const dir = `${folder}/derived`;
+          await tx.mkdir(dir);
+          const taken = await namesIn(core.abs(dir));
+          name = withCollisionSuffix(name, (n) => taken.has(foldName(n)));
+          const rel = `${dir}/${name}`;
+          const { sha256, bytes } = await tx.copyFile(core.abs(from.path), rel, {
+            encrypt: tx.encrypted,
+            mode: fileMode(core, st, sf.source.provenance.identifiable),
+            ...(from.encrypted ? { sourceEncrypted: true } : {}),
+          });
+          const { derivation: _d, ...rest } = from;
+          return Asset.parse({ ...rest, id: as.id, sourceId: sf.source.id, path: rel, encrypted: tx.encrypted, sha256, bytes, ...(as.derivation ? { derivation: as.derivation } : {}) });
+        },
+        async assignableTags(ids) {
+          const out: string[] = [];
+          for (const t of ids) {
+            try {
+              await refuseUnknownTags(core, st, [], [t]);
+              out.push(t);
+            } catch (err) {
+              if (!(err instanceof NotFoundError)) throw err;
+            }
+          }
+          return out;
         },
         async trashAssetFile(a) {
           if (a.linked) return; // a linked original is the user's own file: never touched

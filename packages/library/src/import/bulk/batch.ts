@@ -12,6 +12,7 @@
  * are the record.
  */
 import { createHash, createHmac } from "node:crypto";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { ImportBatch, encName, type PolicyDecision } from "@ao/core";
 import type { MergeRecord } from "./merge.js";
@@ -331,6 +332,38 @@ export async function readJournal(repo: Repo, projectId: string, dir: string): P
     }
   }
   return out;
+}
+
+/**
+ * FR-1011: the merges other batches than `dir` made into a source, by reading their journals (each again only when it
+ * has changed). A batch whose record cannot be read counts as standing.
+ */
+export function mergesOfOthers(repo: Repo, projectId: string, dir: string): (sourceId: string) => Promise<Array<{ batchId: string; undone: boolean; merge: MergeRecord }>> {
+  const seen = new Map<string, { size: number; mtimeMs: number; batchId: string; undone: boolean; merges: JournalEntry[] }>();
+  return async (sourceId) => {
+    const out: Array<{ batchId: string; undone: boolean; merge: MergeRecord }> = [];
+    for (const d of await batchDirs(repo, projectId)) {
+      if (`imports/${d.name}` === dir) continue;
+      const journal = join(repoLibrary(repo).root, ...`${importsRel(repo.getProject(projectId).folder)}/${d.name}/journal.jsonl`.split("/"));
+      const st = await stat(journal).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") return undefined;
+        throw err;
+      });
+      if (!st) continue;
+      let b = seen.get(d.name);
+      if (!b || b.size !== st.size || b.mtimeMs !== st.mtimeMs) {
+        const rec = await readBatchAt(repo, projectId, d.name).catch((err: unknown) => {
+          if (isLockedRefusal(err)) throw err;
+          return undefined;
+        });
+        const merges = (await readJournal(repo, projectId, `imports/${d.name}`)).filter((e) => e.mergedInto && (e.merge?.found || e.merge?.left));
+        b = { size: st.size, mtimeMs: st.mtimeMs, batchId: rec?.id ?? d.name, undone: rec?.state === "undone", merges };
+        seen.set(d.name, b);
+      }
+      for (const e of b.merges) if (e.mergedInto === sourceId) out.push({ batchId: b.batchId, undone: b.undone, merge: e.merge! });
+    }
+    return out;
+  };
 }
 
 const SHA256 = /^[0-9a-f]{64}$/u;

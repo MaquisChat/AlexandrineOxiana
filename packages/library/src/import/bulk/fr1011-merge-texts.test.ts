@@ -1,0 +1,837 @@
+/**
+ * FR-1011: merging an item that waits for review into another source carries over everything that was made from its
+ * files or written on them (texts with their versions, highlights and notes, tags, participants, a session), in the one
+ * change the decision is; undoing the import takes back exactly that. Synthetic data only.
+ */
+import { existsSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { newId, type Annotation, type Asset, type Project, type SourceDraft, type SourceFile } from "@ao/core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEID_GOV, OPEN_GOV, PASS, makeKit, makeProject, plainOf, scratchFile, walk, type Kit } from "../../export/test-kit.js";
+import { deletedHere, projectReviewEntries } from "../../repo/repo.js";
+import { NotFoundError } from "../../repo/errors.js";
+import { SimulatedCrash, seams, type CrashPoint } from "../../repo/testing.js";
+import { destroyRaw } from "../../retention.js";
+import { readAssetText, transcriptVersions } from "../../source-actions.js";
+import { addTranscriptVersion, readTranscript } from "../../transcript-segments.js";
+import { ocrQueueFor } from "../ocr.js";
+import { proxyQueueFor } from "../proxies.js";
+import { appendJournal, readJournal } from "./batch.js";
+import { annotationHash, shareOut, unedited, type SharedParts } from "./merge.js";
+import { decideReview } from "./review.js";
+import { undoBatch } from "./undo.js";
+import { planAnnotations } from "./update.js";
+
+let kit: Kit;
+beforeEach(async () => {
+  kit = await makeKit("ao-fr1011-");
+});
+afterEach(async () => {
+  seams.crashAt = undefined;
+  await kit.close();
+});
+
+const NOW = "2026-11-10T09:30:00.000Z";
+const VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome to the market.\n";
+const EDITED = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome to the old market.\n";
+const SEGMENTS = JSON.stringify([{ start: 0, end: 2, text: "Welcome to the market.", lang: "en", flags: [] }]);
+const SCAN_TEXT = "The words of the scanned page.";
+const SHARED_TEXT = "The words of the file both have.";
+
+const draft = (title: string, extra: Partial<SourceDraft> = {}): SourceDraft => ({
+  projectIds: [],
+  type: "video",
+  title: { variants: [{ lang: "en", kind: "original", value: title }] },
+  creators: [],
+  identifiers: {},
+  caseAttributes: {},
+  availability: { status: "available" },
+  collectionIds: [],
+  tagIds: [],
+  participantIds: [],
+  ...extra,
+});
+const provenance = (extra: Record<string, unknown> = {}) => ({
+  captureMethod: "manual_upload" as const,
+  capturedAt: NOW,
+  tool: { name: "test", version: "1" },
+  fileHashes: {},
+  legal: { status: "public" as const, basis: "test basis" },
+  identifiable: false,
+  ...extra,
+});
+const file = async (name: string, data: string) => ({ path: await scratchFile(kit, name, data), role: "original" as const, handling: "copy" as const });
+
+async function derive(p: Project, sourceId: string, parents: string[], kind: string, name: string, text: string, over: Partial<NonNullable<Asset["derivation"]>> = {}, tool = "test-tool"): Promise<Asset> {
+  return kit.repo.addDerivedAsset(p.id, sourceId, {
+    fromPath: await scratchFile(kit, name, text),
+    kind,
+    tool,
+    ext: name.slice(name.lastIndexOf(".") + 1),
+    derivation: { parents, operation: kind, provider: "test", ranAt: "local", params: {}, at: NOW, triggeredBy: "user", ...over },
+  });
+}
+async function transcribed(p: Project, sourceId: string, media: string): Promise<Asset[]> {
+  const over = { operation: "transcribe", params: { model: "small", detectedLanguages: ["en"] } };
+  return [await derive(p, sourceId, [media], "transcript", "t.vtt", VTT, over, "whisper-small"), await derive(p, sourceId, [media], "transcript", "t.json", SEGMENTS, over, "whisper-small")];
+}
+
+/** An annotation as an import stores it: with its key and the hash of its content. */
+function imported(key: string, sourceId: string, assetId: string, quote: string): Annotation {
+  const a: Annotation = { id: newId(), sourceId, kind: "highlight", anchors: [{ kind: "pdf", id: newId(), assetId, page: 1, rects: [{ x: 1, y: 2, w: 3, h: 4 }], sortIndex: "00000|000010|00020" }], quote, color: "#ffd400", externalKey: key, createdAt: NOW };
+  return { ...a, externalHash: annotationHash(a) };
+}
+const hand = (assetId: string, body: string) => ({ kind: "note" as const, assetId, anchors: [{ page: 1, rects: [{ x: 1, y: 1, w: 1, h: 1 }] }], body, colorName: "yellow" as const });
+
+const BATCH = "01919999-0000-7000-8000-00000000b001";
+const BATCH2 = "01919999-0000-7000-8000-00000000b002";
+const BATCH3 = "01919999-0000-7000-8000-00000000b003";
+
+/** A batch as an import leaves it, whose one item waits for review. */
+async function batchOf(p: Project, sourceId: string, id = BATCH): Promise<void> {
+  const number = [BATCH, BATCH2, BATCH3].indexOf(id) + 1;
+  await kit.repo.mutate(p.id, { action: "store", store: { identifiable: false, hasLocation: false } }, async (tx) => {
+    const base = `${p.folder}/imports/batch-000${number}`;
+    await tx.mkdir(base);
+    const enc = tx.encrypted ? { encrypt: true } : {};
+    const n = (s: string) => `${base}/${s}${tx.encrypted ? ".enc" : ""}`;
+    await tx.writeFile(n("batch.json"), JSON.stringify({ id, projectId: p.id, number, source: { kind: "folder", location: "Papers" }, options: {}, notes: [], governance: [], startedAt: NOW, counts: { created: 0, merged: 0, skipped: 0, failed: 0, needsReview: 1 }, state: "finished", createdSourceIds: [sourceId], createdCollectionIds: [], createdTagIds: [] }), enc);
+    await appendJournal(tx, p.folder, `imports/batch-000${number}`, [{ key: "a.pdf", outcome: "needs-review", sourceId }]);
+  });
+}
+const journalOf = async (p: Project, id = BATCH) => readJournal(kit.repo, p.id, `imports/batch-000${[BATCH, BATCH2, BATCH3].indexOf(id) + 1}`);
+
+interface World {
+  p: Project;
+  reviewed: SourceFile;
+  target: SourceFile;
+  item: string;
+  tags: { shared: string; onlyReviewed: string };
+  people: { direct: string; bySession: string };
+  session: string;
+}
+
+/** A source that waits for review, with everything a person can have made on it, and the source it is merged into. */
+async function world(encrypted = false): Promise<World> {
+  const p = await makeProject(kit, OPEN_GOV, encrypted);
+  const shared = (await kit.repo.createTag(p.id, "both")).id;
+  const onlyReviewed = (await kit.repo.createTag(p.id, "field")).id;
+  const direct = (await kit.repo.createParticipant(p.id, {})).id;
+  const bySession = (await kit.repo.createParticipant(p.id, {})).id;
+  const session = (await kit.repo.createSession(p.id, { date: "2026-03-14", participantIds: [bySession], legalBasis: "consent" })).id;
+  const target = await kit.repo.createSource(p.id, draft("The one that stays", { tagIds: [shared] }), [await file("same.pdf", "%PDF-1.4 same")], {
+    provenance: provenance(),
+    annotations: (id: string, assets: Asset[]) => [imported("zotero:BOTH0001", id, assets[0]!.id, "both have it")],
+  });
+  await derive(p, target.source.id, [target.assets[0]!.id], "ocr-text", "own.txt", SHARED_TEXT, { operation: "ocr" });
+  const r = await kit.repo.createSource(
+    p.id,
+    draft("Waits for review", { tagIds: [shared, onlyReviewed], participantIds: [direct], sessionId: session }),
+    [await file("talk.mp4", "film"), await file("scan.pdf", "%PDF-1.4 scan"), await file("same.pdf", "%PDF-1.4 same"), await file("photo.jpg", "photo")],
+    {
+      provenance: provenance({ importBatchId: BATCH }),
+      reviewItem: { kind: "import", batchId: BATCH, fields: {}, reasons: ["It may be a duplicate."] },
+      annotations: (id: string, assets: Asset[]) => [
+        imported("zotero:BOTH0001", id, assets[2]!.id, "both have it"),
+        imported("zotero:KEPT0001", id, assets[1]!.id, "kept"),
+        imported("zotero:GONE0001", id, assets[1]!.id, "deleted by the person"),
+        imported("zotero:EDIT0001", id, assets[2]!.id, "given a note"),
+      ],
+    },
+  );
+  const id = r.source.id;
+  const [film, scan, same, photo] = r.assets as [Asset, Asset, Asset, Asset];
+  const [vtt] = await transcribed(p, id, film.id);
+  await addTranscriptVersion(kit.repo, p.id, id, { text: EDITED, format: "vtt", basedOn: vtt!.id });
+  await derive(p, id, [film.id], "platform-captions", "c.vtt", `${VTT}\n`, { operation: "platform-captions" }, "platform");
+  await derive(p, id, [scan.id], "ocr-text", "scan.txt", SCAN_TEXT, { operation: "ocr" });
+  await derive(p, id, [same.id], "ocr-text", "same.txt", SHARED_TEXT, { operation: "ocr" });
+  await derive(p, id, [same.id], "translation", "tr.txt", "In translation.");
+  await derive(p, id, [photo.id], "proxy", "proxy.jpg", "small photo", { operation: "image.proxy", params: { location: "strip" } });
+  const now = await kit.repo.getSource(p.id, id);
+  const byKey = (k: string) => now.annotations.find((a) => a.externalKey === k)!.id;
+  await kit.repo.deleteAnnotation(p.id, id, byKey("zotero:GONE0001"));
+  await kit.repo.updateAnnotation(p.id, id, byKey("zotero:EDIT0001"), { body: "my own words" });
+  await kit.repo.createAnnotation(p.id, id, hand(scan.id, "a note by hand"));
+  await batchOf(p, id);
+  const item = (await projectReviewEntries(kit.repo, p.id)).find((e) => e.kind === "import" && e.sourceId === id)!.id;
+  return { p, reviewed: await kit.repo.getSource(p.id, id), target: await kit.repo.getSource(p.id, target.source.id), item, tags: { shared, onlyReviewed }, people: { direct, bySession }, session };
+}
+
+type Annotated = (id: string, assets: Asset[]) => Annotation[];
+/** A source of an import that waits for review. */
+async function waiting(p: Project, files: Array<[string, string]>, extra: Partial<SourceDraft> = {}, o: { batch?: string; annotations?: Annotated; zoteroKey?: string } = {}): Promise<SourceFile> {
+  const batch = o.batch ?? BATCH;
+  return kit.repo.createSource(p.id, draft("Waits too", extra), await Promise.all(files.map(([n, d]) => file(n, d))), {
+    provenance: provenance({ importBatchId: batch, ...(o.zoteroKey ? { externalKeys: { zoteroKey: o.zoteroKey } } : {}) }),
+    reviewItem: { kind: "import", batchId: batch, fields: {}, reasons: ["It may be a duplicate."] },
+    ...(o.annotations ? { annotations: o.annotations } : {}),
+  });
+}
+/** A source it can be merged into. */
+const plain = async (p: Project, files: Array<[string, string]>, extra: Partial<SourceDraft> = {}, annotations?: Annotated) =>
+  kit.repo.createSource(p.id, draft("Another one that stays", extra), await Promise.all(files.map(([n, d]) => file(n, d))), { provenance: provenance(), ...(annotations ? { annotations } : {}) });
+async function mergeInto(p: Project, reviewed: string, target: string): Promise<SourceFile> {
+  const item = (await projectReviewEntries(kit.repo, p.id)).find((e) => e.kind === "import" && e.sourceId === reviewed)!.id;
+  await decideReview(kit.repo, p.id, item, { action: "merge", sourceId: target });
+  return kit.repo.getSource(p.id, target);
+}
+const settled = (t: SourceFile) => ({ ...t, source: { ...t.source, modifiedAt: "", modifiedBy: "" } });
+const withdrawals = async (p: Project, sourceId: string) =>
+  (await projectReviewEntries(kit.repo, p.id)).filter((e) => e.sourceId === sourceId && e.cause?.kind === "consent-withdrawal").map((e) => [e.status, e.decision]);
+
+const merge = (w: World) => decideReview(kit.repo, w.p.id, w.item, { action: "merge", sourceId: w.target.source.id });
+const targetNow = (w: World) => kit.repo.getSource(w.p.id, w.target.source.id);
+const textOf = async (w: World, a: Asset) => (await plainOf(kit, w.p, a.path)).toString("utf8");
+
+describe("a review merge carries over what was made from the files (FR-1011)", () => {
+  for (const encrypted of [false, true]) {
+    const where = encrypted ? "an encrypted project" : "an open project";
+    it(`${where}: the texts go along with their versions, their parents named by the new files; a viewing copy is made again`, async () => {
+      const w = await world(encrypted);
+      await merge(w);
+      expect(kit.repo.listSourceIds(w.p.id)).toEqual([w.target.source.id]);
+      const t = await targetNow(w);
+      const original = (sha: string) => t.assets.filter((a) => a.role === "original" && a.sha256 === sha);
+      const [film, scan, same, photo] = w.reviewed.assets.filter((a) => a.role === "original").map((a) => original(a.sha256)) as [Asset[], Asset[], Asset[], Asset[]];
+      expect([film.length, scan.length, same.length, photo.length]).toEqual([1, 1, 1, 1]);
+      expect(same[0]!.id).toBe(w.target.assets[0]!.id); // the target's own file
+
+      const derived = t.assets.filter((a) => a.role === "derived");
+      const of = (kind: string) => derived.filter((a) => a.kind === kind);
+      expect(of("transcript").map((a) => a.derivation!.parents)).toEqual([[film[0]!.id], [film[0]!.id], [film[0]!.id]]);
+      expect(of("platform-captions").map((a) => a.derivation!.parents)).toEqual([[film[0]!.id]]);
+      expect(of("translation").map((a) => a.derivation!.parents)).toEqual([[same[0]!.id]]);
+      // The text both had is there once.
+      expect(of("ocr-text").map((a) => a.derivation!.parents)).toEqual([[same[0]!.id], [scan[0]!.id]]);
+      expect(await readAssetText(kit.repo, w.p.id, t.source.id, of("ocr-text")[1]!.id)).toBe(SCAN_TEXT);
+
+      // The chain of versions is whole: the edited one names the machine's, by its new id.
+      const versions = transcriptVersions(t);
+      const machine = versions.find((a) => a.derivation!.operation === "transcribe" && a.path.includes(".vtt"))!;
+      const edit = versions.find((a) => a.derivation!.operation === "human-edit")!;
+      expect(edit.derivation!.params.basedOn).toBe(machine.id);
+      const read = await readTranscript(kit.repo, w.p.id, t.source.id, edit.id);
+      expect(read.segments).toMatchObject([{ text: "Welcome to the old market.", lang: "en", edit: "edited" }]);
+      expect((await readTranscript(kit.repo, w.p.id, t.source.id, machine.id)).segments).toMatchObject([{ text: "Welcome to the market.", lang: "en" }]);
+
+      // Every file of the target is in its folder, named after it; sealed in an encrypted project.
+      expect(new Set(t.assets.map((a) => a.id)).size).toBe(t.assets.length);
+      for (const a of t.assets) {
+        expect(a.sourceId).toBe(t.source.id);
+        expect(a.path.startsWith(`${t.source.folder}/${a.role === "derived" ? "derived" : "original"}/`)).toBe(true);
+        expect(a.encrypted).toBe(encrypted);
+        expect(a.path.endsWith(".enc")).toBe(encrypted);
+        const raw = await readFile(join(kit.lib.root, ...a.path.split("/")), "latin1");
+        if (encrypted) expect(raw).not.toMatch(/market|scanned page|translation/u);
+      }
+      expect(edit.path).toMatch(/The one that stays - transcript - .*human-edit - modified /u);
+
+      // The viewing copy is not copied: it waits to be made for the new original, under the rule it had.
+      expect(of("proxy")).toEqual([]);
+      expect(t.pendingProxies).toMatchObject([{ type: "image.proxy", assetId: photo[0]!.id, location: "strip" }]);
+      expect((await kit.repo.verifyAudit(w.p.id)).ok).toBe(true);
+    });
+
+    it(`${where}: highlights and notes go along on the new files; none is doubled, a deleted one stays deleted`, async () => {
+      const w = await world(encrypted);
+      await merge(w);
+      const t = await targetNow(w);
+      const scanId = t.assets.find((a) => a.sha256 === w.reviewed.assets[1]!.sha256)!.id;
+      const sameId = w.target.assets[0]!.id;
+      expect(t.annotations.map((a) => [a.externalKey, a.body, a.anchors[0]!.assetId])).toEqual([
+        ["zotero:BOTH0001", undefined, sameId],
+        ["zotero:KEPT0001", undefined, scanId],
+        ["zotero:EDIT0001", "my own words", sameId],
+        [undefined, "a note by hand", scanId],
+      ]);
+      expect(t.annotations.every((a) => a.sourceId === t.source.id)).toBe(true);
+      expect(new Set([...t.annotations, ...w.reviewed.annotations].map((a) => a.id)).size).toBe(8);
+      expect(t.annotations[1]!.anchors[0]).toMatchObject({ sortIndex: "00000|000010|00020" });
+      expect(t.deletedAnnotationKeys).toEqual(["zotero:GONE0001"]);
+      // Still as imported, or still the person's: a later import updates the one and keeps the other.
+      expect(t.annotations.slice(1, 3).map(unedited)).toEqual([true, false]);
+      const plan = planAnnotations(
+        t,
+        ["zotero:BOTH0001", "zotero:KEPT0001", "zotero:GONE0001", "zotero:EDIT0001"].map((key) => ({ key, kind: "highlight" as const })),
+        (s) => imported(s.key, t.source.id, scanId, s.key === "zotero:KEPT0001" ? "kept" : "changed at its source"),
+      );
+      expect(plan.added).toEqual([]);
+      expect(plan.updated.map((u) => u.before.externalKey)).toEqual(["zotero:BOTH0001"]);
+      expect(plan).toMatchObject({ kept: ["zotero:EDIT0001"], deletedHere: 1 });
+    });
+  }
+
+  it("tags, participants and the session go along; a later withdrawal reaches the target", async () => {
+    const w = await world();
+    const consent = await kit.repo.createConsent(w.p.id, { participantId: w.people.direct, scope: "video", date: "2026-03-14" });
+    await merge(w);
+    const t = await targetNow(w);
+    expect(t.source.tagIds).toEqual([w.tags.shared, w.tags.onlyReviewed]);
+    expect(t.source.participantIds).toEqual([w.people.direct]);
+    expect(t.source.sessionId).toBe(w.session);
+    expect((await kit.repo.withdrawConsent(w.p.id, consent.id)).flaggedSourceIds).toEqual([t.source.id]);
+  });
+
+  it("a target with a session keeps it: the people of the other session are linked to it by themselves", async () => {
+    const w = await world();
+    const own = await kit.repo.createSession(w.p.id, { date: "2026-04-01", legalBasis: "consent" });
+    await kit.repo.linkSourceToFieldwork(w.p.id, w.target.source.id, { sessionId: own.id });
+    const consent = await kit.repo.createConsent(w.p.id, { participantId: w.people.bySession, scope: "video", date: "2026-03-14" });
+    await merge(w);
+    const t = await targetNow(w);
+    expect(t.source.sessionId).toBe(own.id);
+    expect(t.source.participantIds).toEqual([w.people.direct, w.people.bySession]);
+    expect((await kit.repo.withdrawConsent(w.p.id, consent.id)).flaggedSourceIds).toEqual([t.source.id]);
+  });
+
+  it("a recording that was destroyed is not brought back: its record goes along as evidence, and the texts kept of it", async () => {
+    const w = await world();
+    const film = w.reviewed.assets[0]!;
+    await destroyRaw(kit.repo, w.p.id, [film.id], "tester");
+    const record = (await kit.repo.getSource(w.p.id, w.reviewed.source.id)).assets.find((a) => a.id === film.id)!;
+    expect(record.status).toBe("destroyed");
+    await merge(w);
+    const t = await targetNow(w);
+    expect(t.assets.filter((a) => a.sha256 === film.sha256)).toEqual([{ ...record, sourceId: t.source.id }]);
+    expect(existsSync(join(kit.lib.root, ...film.path.split("/")))).toBe(false);
+    expect(transcriptVersions(t).map((a) => a.derivation!.parents)).toEqual([[film.id], [film.id], [film.id]]);
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    expect((await targetNow(w)).assets).toEqual(w.target.assets);
+  });
+
+  it("text recognition and viewing copies still waiting on the reviewed source wait on the target", async () => {
+    const w = await world();
+    const { editPendingOcr, editPendingProxies } = await import("../../repo/repo.js");
+    const [film, scan] = w.reviewed.assets as [Asset, Asset];
+    await editPendingOcr(kit.repo, w.p.id, w.reviewed.source.id, (l) => [...l, { id: newId(), assetId: scan.id, queuedAt: NOW }]);
+    await editPendingProxies(kit.repo, w.p.id, w.reviewed.source.id, (l) => [...l, { id: newId(), type: "video.proxy", assetId: film.id, location: "coarsen", queuedAt: NOW }]);
+    await merge(w);
+    const t = await targetNow(w);
+    const at = (sha: string) => t.assets.find((a) => a.sha256 === sha)!.id;
+    expect(t.pendingOcr).toMatchObject([{ assetId: at(scan.sha256) }]);
+    expect(t.pendingProxies?.map((j) => [j.type, j.assetId, j.location])).toEqual([
+      ["video.proxy", at(film.sha256), "coarsen"],
+      ["image.proxy", at(w.reviewed.assets[3]!.sha256), "strip"],
+    ]);
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    const back = await targetNow(w);
+    expect([back.pendingOcr, back.pendingProxies]).toEqual([undefined, undefined]);
+  });
+
+  for (const point of ["before-changes", "before-audit", "between-audit", "before-marker-delete"] as CrashPoint[]) {
+    it(`a crash at ${point} leaves both sources or the merged one, whole`, async () => {
+      const w = await world(true);
+      seams.crashAt = point;
+      await expect(merge(w)).rejects.toBeInstanceOf(SimulatedCrash);
+      await kit.reopen();
+      if (!kit.repo.isUnlocked(w.p.id)) await kit.repo.unlockProject(w.p.id, PASS);
+      const ids = kit.repo.listSourceIds(w.p.id);
+      if (ids.length === 2) {
+        expect(point).not.toBe("before-marker-delete");
+        expect(await targetNow(w)).toEqual(w.target);
+        expect(await kit.repo.getSource(w.p.id, w.reviewed.source.id)).toEqual(w.reviewed);
+        for (const a of w.reviewed.assets) expect((await textOf(w, a)).length).toBeGreaterThan(0);
+        await merge(w);
+      }
+      const t = await targetNow(w);
+      expect(kit.repo.listSourceIds(w.p.id)).toEqual([t.source.id]);
+      expect(t.assets).toHaveLength(2 + 3 + 6);
+      expect(t.annotations).toHaveLength(4);
+      const onDisk = (await walk(join(kit.lib.root, t.source.folder))).filter((f) => /^(original|derived)\/./u.test(f)).map((f) => `${t.source.folder}/${f}`);
+      expect(onDisk.sort()).toEqual(t.assets.map((a) => a.path).sort());
+      expect((await kit.repo.verifyAudit(w.p.id)).ok).toBe(true);
+    });
+  }
+
+  it("undoing the import takes back exactly what the merge added", async () => {
+    const w = await world();
+    await merge(w);
+    const u = await undoBatch(kit.repo, w.p.id, BATCH);
+    expect(u).toMatchObject({ revertedMerges: 1, kept: [] });
+    const t = await targetNow(w);
+    expect({ ...t, source: { ...t.source, modifiedAt: "", modifiedBy: "" } }).toEqual({ ...w.target, source: { ...w.target.source, modifiedAt: "", modifiedBy: "" } });
+    const files = (await walk(join(kit.lib.root, t.source.folder))).filter((f) => /^(original|derived)\/./u.test(f));
+    expect(files).toHaveLength(2);
+  });
+
+  it("undo keeps what the person changed after the merge", async () => {
+    const w = await world();
+    await merge(w);
+    const t = await targetNow(w);
+    const note = t.annotations.find((a) => a.body === "a note by hand")!;
+    await kit.repo.updateAnnotation(w.p.id, t.source.id, note.id, { body: "changed after the merge" });
+    const u = await undoBatch(kit.repo, w.p.id, BATCH);
+    expect(u.kept).toEqual([{ kind: "annotation", id: note.id, sourceId: t.source.id, reason: "edited after the import; kept" }]);
+    const after = await targetNow(w);
+    expect(after.annotations.map((a) => a.body)).toEqual([undefined, "changed after the merge"]);
+    // The note may be about the person: the link stays, and with it a later withdrawal.
+    expect(after.source).toMatchObject({ participantIds: [w.people.direct], sessionId: w.session });
+  });
+
+  it("the record of a merge an older build wrote is undone as before", async () => {
+    const w = await world();
+    await merge(w);
+    const journal = join(kit.lib.root, w.p.folder, "imports", "batch-0001", "journal.jsonl");
+    const { writeFile } = await import("node:fs/promises");
+    const lines = (await readFile(journal, "utf8")).trim().split("\n").map((l) => JSON.parse(l) as { merge?: Record<string, unknown> });
+    const t = await targetNow(w);
+    const originals = t.assets.filter((a) => a.role === "original").map((a) => a.id);
+    for (const l of lines) if (l.merge) l.merge = { addedAssetIds: (l.merge.addedAssetIds as string[]).filter((x) => originals.includes(x)), filled: l.merge.filled, addedEvidence: l.merge.addedEvidence };
+    await writeFile(journal, lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    const after = await targetNow(w);
+    // The files it copied go, with what was made from them; nothing it did not record is touched.
+    expect(after.assets.map((a) => a.kind)).toEqual(["pdf", "ocr-text", "translation"]);
+    expect(after.source.tagIds).toEqual([w.tags.shared, w.tags.onlyReviewed]);
+    expect(after.source.participantIds).toEqual([w.people.direct]);
+  });
+
+  it("a file that cannot be read stops the merge: both sources stay", async () => {
+    const w = await world();
+    const { rm } = await import("node:fs/promises");
+    await rm(join(kit.lib.root, ...w.reviewed.assets.find((a) => a.kind === "translation")!.path.split("/")));
+    await expect(merge(w)).rejects.toThrow();
+    expect(await targetNow(w)).toEqual(w.target);
+    await expect(kit.repo.getSource(w.p.id, w.reviewed.source.id)).resolves.toEqual(w.reviewed);
+    await expect(kit.repo.getSource(w.p.id, newId())).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it("two imports merged into one source: undoing the first leaves what the second stands on, undoing both leaves nothing", async () => {
+    const w = await world();
+    const consent = await kit.repo.createConsent(w.p.id, { participantId: w.people.direct, scope: "video", date: "2026-03-14" });
+    const r2 = await waiting(w.p, [["talk.mp4", "film"], ["scan.pdf", "%PDF-1.4 scan"]], { participantIds: [w.people.direct], sessionId: w.session, tagIds: [w.tags.onlyReviewed] }, {
+      batch: BATCH2,
+      annotations: (id, assets) => [imported("zotero:KEPT0001", id, assets[1]!.id, "kept")],
+    });
+    await derive(w.p, r2.source.id, [r2.assets[0]!.id], "transcript", "t.vtt", VTT, { operation: "transcribe" });
+    await derive(w.p, r2.source.id, [r2.assets[0]!.id], "translation", "tr2.txt", "A second translation, by hand.");
+    await batchOf(w.p, r2.source.id, BATCH2);
+    await merge(w);
+    await mergeInto(w.p, r2.source.id, w.target.source.id);
+
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    const t = await targetNow(w);
+    const film = t.assets.find((a) => a.sha256 === r2.assets[0]!.sha256)!;
+    expect(t.assets.map((a) => a.kind)).toEqual(["pdf", "ocr-text", "video", "pdf", "transcript", "translation"]);
+    expect(t.assets.slice(4).map((a) => a.derivation!.parents)).toEqual([[film.id], [film.id]]);
+    for (const a of t.assets) expect((await textOf(w, a)).length).toBeGreaterThan(0);
+    expect(t.annotations.map((a) => a.externalKey)).toEqual(["zotero:BOTH0001", "zotero:KEPT0001"]);
+    expect(t.source).toMatchObject({ participantIds: [w.people.direct], sessionId: w.session, tagIds: [w.tags.shared, w.tags.onlyReviewed] });
+    expect((await kit.repo.withdrawConsent(w.p.id, consent.id)).flaggedSourceIds).toEqual([t.source.id]);
+
+    await undoBatch(kit.repo, w.p.id, BATCH2);
+    expect(settled(await targetNow(w))).toEqual(settled(w.target));
+    expect((await walk(join(kit.lib.root, t.source.folder))).filter((f) => /^(original|derived)\/./u.test(f))).toHaveLength(2);
+    // The person is no longer linked: the decision is not asked for any more.
+    expect(await withdrawals(w.p, t.source.id)).toEqual([["resolved", "undone"]]);
+  });
+
+  it("what the person linked by hand after undone imports is not taken by the undo of another", async () => {
+    const w = await world();
+    const t = w.target.source.id;
+    const people = async () => (await targetNow(w)).source.participantIds;
+    const r2 = await waiting(w.p, [["b.pdf", "%PDF-1.4 b"]], { participantIds: [w.people.direct] }, { batch: BATCH2 });
+    const r3 = await waiting(w.p, [["c.pdf", "%PDF-1.4 c"]], { participantIds: [w.people.direct] }, { batch: BATCH3 });
+    await batchOf(w.p, r2.source.id, BATCH2);
+    await batchOf(w.p, r3.source.id, BATCH3);
+    await merge(w);
+    await mergeInto(w.p, r2.source.id, t);
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    expect(await people()).toEqual([w.people.direct]); // the second import stands on it
+    await undoBatch(kit.repo, w.p.id, BATCH2);
+    expect(await people()).toEqual([]);
+    await kit.repo.linkSourceToFieldwork(w.p.id, t, { participantIds: [w.people.direct] });
+    await mergeInto(w.p, r3.source.id, t);
+    await undoBatch(kit.repo, w.p.id, BATCH3);
+    expect(await people()).toEqual([w.people.direct]);
+  });
+
+  it("undo keeps an edit of a carried transcript whole: the version it was made from, and the links to the people", async () => {
+    const w = await world();
+    const own = await plain(w.p, [["film.mp4", "film"]]);
+    const t = await mergeInto(w.p, w.reviewed.source.id, own.source.id);
+    const machine = transcriptVersions(t).find((a) => a.derivation!.operation === "transcribe" && a.path.includes(".vtt"))!;
+    const edit = await addTranscriptVersion(kit.repo, w.p.id, own.source.id, { text: EDITED.replace("old", "new"), format: "vtt", basedOn: machine.id });
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    const after = await kit.repo.getSource(w.p.id, own.source.id);
+    expect(after.assets.map((a) => a.id).sort()).toEqual([own.assets[0]!.id, edit.id, ...transcriptVersions(t).filter((a) => a.derivation!.operation === "transcribe").map((a) => a.id)].sort());
+    expect((await readTranscript(kit.repo, w.p.id, own.source.id, machine.id)).segments).toMatchObject([{ text: "Welcome to the market.", lang: "en" }]);
+    expect(after.source).toMatchObject({ participantIds: [w.people.direct], sessionId: w.session });
+  });
+
+  it.each(["transcript", "note"] as const)("undo keeps the link to a person while an edited %s of the merge stays for another import", async (what) => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const person = (await kit.repo.createParticipant(p.id, {})).id;
+    const own = await plain(p, [["film.mp4", "film"]]);
+    for (const [batch, participantIds] of [[BATCH, [person]], [BATCH2, []]] as Array<[string, string[]]>) {
+      const r = await waiting(p, [["film.mp4", "film"]], { participantIds }, { batch, annotations: (id, assets) => [imported("zotero:BOTH0002", id, assets[0]!.id, "both imports have it")] });
+      await transcribed(p, r.source.id, r.assets[0]!.id);
+      await batchOf(p, r.source.id, batch);
+      await mergeInto(p, r.source.id, own.source.id);
+    }
+    const t = await kit.repo.getSource(p.id, own.source.id);
+    if (what === "transcript") await addTranscriptVersion(kit.repo, p.id, own.source.id, { text: EDITED, format: "vtt", basedOn: transcriptVersions(t).find((a) => a.path.includes(".vtt"))!.id });
+    else await kit.repo.updateAnnotation(p.id, own.source.id, t.annotations[0]!.id, { body: "about this person" });
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect((await kit.repo.getSource(p.id, own.source.id)).source.participantIds).toEqual([person]);
+  });
+
+  it("undo takes the link to a person off when nothing of the merge was changed, also while its texts stay for another import", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const person = (await kit.repo.createParticipant(p.id, {})).id;
+    const own = await plain(p, [["film.mp4", "film"]]);
+    for (const [batch, participantIds] of [[BATCH, [person]], [BATCH2, []]] as Array<[string, string[]]>) {
+      const r = await waiting(p, [["film.mp4", "film"]], { participantIds }, { batch });
+      const [vtt] = await transcribed(p, r.source.id, r.assets[0]!.id);
+      await addTranscriptVersion(kit.repo, p.id, r.source.id, { text: EDITED, format: "vtt", basedOn: vtt!.id }); // both imports' own
+      await batchOf(p, r.source.id, batch);
+      await mergeInto(p, r.source.id, own.source.id);
+    }
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect((await kit.repo.getSource(p.id, own.source.id)).source.participantIds).toEqual([]);
+  });
+
+  it("undo keeps an edit of a carried edit with every version behind it", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["film.mp4", "film"]]);
+    const r = await waiting(p, [["film.mp4", "film"]]);
+    const [vtt] = await transcribed(p, r.source.id, r.assets[0]!.id);
+    const carried = await addTranscriptVersion(kit.repo, p.id, r.source.id, { text: EDITED, format: "vtt", basedOn: vtt!.id });
+    await batchOf(p, r.source.id);
+    const t = await mergeInto(p, r.source.id, own.source.id);
+    expect(t.assets).toHaveLength(4);
+    const mine = await addTranscriptVersion(kit.repo, p.id, own.source.id, { text: EDITED.replace("old", "new"), format: "vtt", basedOn: t.assets.find((a) => a.sha256 === carried.sha256)!.id });
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect((await kit.repo.getSource(p.id, own.source.id)).assets.map((a) => a.id)).toEqual([...t.assets.map((a) => a.id), mine.id]);
+  });
+
+  it("undo leaves another session the person chose since", async () => {
+    const w = await world();
+    await merge(w);
+    const other = await kit.repo.createSession(w.p.id, { date: "2026-04-01", legalBasis: "consent" });
+    await kit.repo.linkSourceToFieldwork(w.p.id, w.target.source.id, { sessionId: other.id });
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    expect((await targetNow(w)).source.sessionId).toBe(other.id);
+  });
+
+  it("work that waits for a file the target has itself waits there, unless the target has the result or the job", async () => {
+    const w = await world();
+    const { editPendingOcr, editPendingProxies } = await import("../../repo/repo.js");
+    const [film, scan, same] = w.reviewed.assets as [Asset, Asset, Asset];
+    await editPendingOcr(kit.repo, w.p.id, w.reviewed.source.id, (l) => [...l, ...[scan, same].map((a) => ({ id: newId(), assetId: a.id, queuedAt: NOW }))]);
+    await editPendingProxies(kit.repo, w.p.id, w.reviewed.source.id, (l) => [...l, { id: newId(), type: "video.proxy", assetId: film.id, location: "coarsen", queuedAt: NOW }]);
+    const own = await plain(w.p, [["scan.pdf", "%PDF-1.4 scan"], ["same.pdf", "%PDF-1.4 same"], ["photo.jpg", "photo"], ["film.mp4", "film"]]);
+    const [oScan, oSame, oPhoto, oFilm] = own.assets as [Asset, Asset, Asset, Asset];
+    await derive(w.p, own.source.id, [oSame.id], "ocr-text", "o.txt", "Read here already.", { operation: "ocr" });
+    await editPendingProxies(kit.repo, w.p.id, own.source.id, (l) => [...l, { id: newId(), type: "video.proxy", assetId: oFilm.id, location: "strip", queuedAt: NOW }]);
+    const before = await kit.repo.getSource(w.p.id, own.source.id);
+    const t = await mergeInto(w.p, w.reviewed.source.id, own.source.id);
+    expect(t.pendingOcr?.map((j) => j.assetId)).toEqual([oScan.id]);
+    expect(t.pendingProxies?.map((j) => [j.assetId, j.location])).toEqual([[oFilm.id, "strip"], [oPhoto.id, "strip"]]);
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    expect(settled(await kit.repo.getSource(w.p.id, own.source.id))).toEqual(settled(before));
+  });
+
+  it("the waiting viewing copies and text recognition are started after the merge", async () => {
+    const w = await world();
+    const { editPendingOcr } = await import("../../repo/repo.js");
+    await editPendingOcr(kit.repo, w.p.id, w.reviewed.source.id, (l) => [...l, { id: newId(), assetId: w.reviewed.assets[1]!.id, queuedAt: NOW }]);
+    const copies = vi.spyOn(proxyQueueFor(kit.repo), "enqueue").mockReturnValue(undefined);
+    const ocr = ocrQueueFor(kit.repo);
+    vi.spyOn(ocr, "available", "get").mockReturnValue(true);
+    const read = vi.spyOn(ocr, "resumePending").mockResolvedValue([]);
+    await merge(w);
+    expect(copies.mock.calls).toEqual([[w.p.id, w.target.source.id]]);
+    expect(read.mock.calls).toEqual([[w.p.id]]);
+  });
+
+  it("a viewing copy keeps the rule it was made under; one whose rule is not recorded is made without the place", async () => {
+    const w = await world();
+    const r = await waiting(w.p, [["a.jpg", "photo a"], ["b.jpg", "photo b"]]);
+    await derive(w.p, r.source.id, [r.assets[0]!.id], "proxy", "pa.jpg", "small a", { operation: "image.proxy" });
+    await derive(w.p, r.source.id, [r.assets[1]!.id], "proxy", "pb.jpg", "small b", { operation: "image.proxy", params: { location: "coarsen" } });
+    const t = await mergeInto(w.p, r.source.id, w.target.source.id);
+    expect(t.pendingProxies?.map((j) => j.location)).toEqual(["strip", "coarsen"]);
+  });
+
+  it("an equal text of another kind, or made from another file, is not the same text", async () => {
+    const w = await world();
+    const own = await plain(w.p, [["other.mp4", "another film"], ["film.mp4", "film"]]);
+    await derive(w.p, own.source.id, [own.assets[0]!.id], "transcript", "o.vtt", VTT, { operation: "transcribe" });
+    await derive(w.p, own.source.id, [own.assets[1]!.id], "platform-captions", "c.vtt", VTT, { operation: "platform-captions" });
+    const t = await mergeInto(w.p, w.reviewed.source.id, own.source.id);
+    const machine = transcriptVersions(t).filter((a) => a.sha256 === w.reviewed.assets.find((x) => x.kind === "transcript")!.sha256);
+    expect(machine.map((a) => a.derivation!.parents[0]).sort()).toEqual(own.assets.map((a) => a.id).sort());
+    const edit = transcriptVersions(t).find((a) => a.derivation!.operation === "human-edit")!;
+    expect(edit.derivation!.params.basedOn).toBe(machine.find((a) => a.derivation!.parents[0] === own.assets[1]!.id)!.id);
+  });
+
+  it("a highlight the person deleted in the target does not come back", async () => {
+    const w = await world();
+    const own = await plain(w.p, [["scan.pdf", "%PDF-1.4 scan"]], {}, (id, assets) => [imported("zotero:KEPT0001", id, assets[0]!.id, "kept")]);
+    await kit.repo.deleteAnnotation(w.p.id, own.source.id, own.annotations[0]!.id);
+    const t = await mergeInto(w.p, w.reviewed.source.id, own.source.id);
+    expect(t.annotations.map((a) => a.externalKey)).toEqual(["zotero:BOTH0001", "zotero:EDIT0001", undefined]);
+    expect(t.deletedAnnotationKeys).toEqual(["zotero:KEPT0001", "zotero:GONE0001"]);
+  });
+
+  it("a carried highlight with the person's note is still seen as unchanged at its source", async () => {
+    const w = await world();
+    await merge(w);
+    const t = await targetNow(w);
+    const plan = planAnnotations(t, [{ key: "zotero:EDIT0001", kind: "highlight" as const }], (s) => imported(s.key, t.source.id, w.target.assets[0]!.id, "given a note"));
+    expect(plan).toMatchObject({ added: [], updated: [], kept: [] });
+  });
+
+  it("a text carried into an identifiable source is readable by its owner only", async () => {
+    const p = await makeProject(kit, DEID_GOV);
+    const own = await kit.repo.createSource(p.id, draft("Identifiable"), [await file("x.pdf", "%PDF-1.4 x")], { provenance: provenance({ identifiable: true }) });
+    const r = await waiting(p, [["scan.pdf", "%PDF-1.4 scan"]]);
+    await derive(p, r.source.id, [r.assets[0]!.id], "ocr-text", "s.txt", SCAN_TEXT, { operation: "ocr" });
+    const t = await mergeInto(p, r.source.id, own.source.id);
+    expect(t.assets).toHaveLength(3);
+    for (const a of t.assets) expect((await stat(join(kit.lib.root, ...a.path.split("/")))).mode & 0o777).toBe(0o600);
+  });
+
+  it("a decision still open on a withdrawn consent stays open for what was merged, also when the target's own was settled", async () => {
+    const w = await world();
+    const own = await plain(w.p, [["o.pdf", "%PDF-1.4 o"]], { participantIds: [w.people.direct] });
+    const consent = await kit.repo.createConsent(w.p.id, { participantId: w.people.direct, scope: "video", date: "2026-03-14" });
+    await kit.repo.withdrawConsent(w.p.id, consent.id);
+    const entry = (await projectReviewEntries(kit.repo, w.p.id)).find((e) => e.sourceId === own.source.id)!;
+    await kit.repo.reviewedAfterWithdrawal(w.p.id, entry.id, "Looked at: it may stay.");
+    await mergeInto(w.p, w.reviewed.source.id, own.source.id);
+    expect(await withdrawals(w.p, own.source.id)).toEqual([["resolved", "reviewed-after-withdrawal"], ["pending", undefined]]);
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    expect(await withdrawals(w.p, own.source.id)).toEqual([["resolved", "reviewed-after-withdrawal"], ["resolved", "undone"]]);
+  });
+
+  it("undo takes back the question about a withdrawn consent with the link that raised it", async () => {
+    const w = await world();
+    const consent = await kit.repo.createConsent(w.p.id, { participantId: w.people.direct, scope: "video", date: "2026-03-14" });
+    await kit.repo.withdrawConsent(w.p.id, consent.id);
+    await merge(w);
+    expect(await withdrawals(w.p, w.target.source.id)).toEqual([["pending", undefined]]);
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    expect(await withdrawals(w.p, w.target.source.id)).toEqual([["resolved", "undone"]]);
+  });
+
+  for (const encrypted of [false, true]) {
+    for (const order of [[1, 2, 3], [3, 1, 2]]) {
+      it(`three imports merged into one source of ${encrypted ? "an encrypted" : "an open"} project, undone in the order ${order.join(", ")}: what they share stays to the last`, async () => {
+        const w = await world(encrypted);
+        const batches = [BATCH, BATCH2, BATCH3];
+        const items = [w.reviewed.source.id];
+        for (const batch of [BATCH2, BATCH3]) {
+          const r = await waiting(w.p, [["talk.mp4", "film"]], { participantIds: [w.people.direct] }, { batch });
+          await batchOf(w.p, r.source.id, batch);
+          items.push(r.source.id);
+        }
+        for (const id of items) await mergeInto(w.p, id, w.target.source.id);
+        const film = (await targetNow(w)).assets.find((a) => a.sha256 === w.reviewed.assets[0]!.sha256)!;
+        for (const [i, n] of order.entries()) {
+          expect(await undoBatch(kit.repo, w.p.id, batches[n - 1]!)).toMatchObject({ kept: [] });
+          const t = await targetNow(w);
+          if (i === 2) continue;
+          expect(t.assets.map((a) => a.id)).toContain(film.id);
+          expect(await textOf(w, film)).toBe("film");
+          expect(t.source.participantIds).toEqual([w.people.direct]);
+        }
+        expect(settled(await targetNow(w))).toEqual(settled(w.target));
+        expect((await kit.repo.verifyAudit(w.p.id)).ok).toBe(true);
+      });
+    }
+  }
+
+  it("a part that several standing imports found is left for each of them", () => {
+    const parts = (over: Partial<SharedParts>): SharedParts => ({ assetIds: [], annotationIds: [], deletedKeys: [], participantIds: [], sessionIds: [], tagIds: [], jobIds: [], reviewIds: [], ...over });
+    const standing = (batchId: string) => ({ batchId, undone: false, merge: { addedAssetIds: [], filled: [], addedEvidence: [], found: parts({ assetIds: ["film"] }) } });
+    const out = shareOut({ addedAssetIds: ["film", "scan"], filled: [], addedEvidence: [] }, BATCH, [standing(BATCH2), standing(BATCH3)]);
+    expect(out.rec.addedAssetIds).toEqual(["scan"]);
+    expect(out.left).toMatchObject({ assetIds: ["film"], forBatches: [BATCH2, BATCH3] });
+  });
+
+  it("two imports with one file, the first of which found nothing on the target: undoing both takes it away", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["o.pdf", "%PDF-1.4 o"]]);
+    for (const batch of [BATCH, BATCH2]) {
+      const r = await waiting(p, [["talk.mp4", "film"]], {}, { batch });
+      await batchOf(p, r.source.id, batch);
+      await mergeInto(p, r.source.id, own.source.id);
+    }
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect((await kit.repo.getSource(p.id, own.source.id)).assets).toHaveLength(2);
+    await undoBatch(kit.repo, p.id, BATCH2);
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
+  it("an undo cut short after a merge and run again takes each merge back once", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["o.pdf", "%PDF-1.4 o"]]);
+    // The person deleted the item once by hand; the merge records its deletion a second time.
+    const byHand = await kit.repo.createSource(p.id, draft("Deleted by hand"), [await file("h.pdf", "%PDF-1.4 h")], { provenance: provenance({ externalKeys: { zoteroKey: "K1" } }) });
+    const r = await waiting(p, [["talk.mp4", "film"]], {}, { zoteroKey: "K1", annotations: (id, assets) => [{ id: newId(), sourceId: id, kind: "note", anchors: [{ kind: "pdf", id: newId(), assetId: assets[0]!.id, page: 1, rects: [{ x: 1, y: 1, w: 1, h: 1 }] }], body: "a note", createdAt: NOW }] });
+    const r2 = await waiting(p, [["talk.mp4", "film"]], {}, { batch: BATCH2 });
+    await kit.repo.deleteSource(p.id, byHand.source.id);
+    await batchOf(p, r.source.id);
+    await batchOf(p, r2.source.id, BATCH2);
+    const t = await mergeInto(p, r.source.id, own.source.id);
+    await mergeInto(p, r2.source.id, own.source.id);
+    await kit.repo.updateAnnotation(p.id, own.source.id, t.annotations[0]!.id, { body: "changed after the merge" });
+    for (let i = 0; i < 2; i++) {
+      seams.crashAt = "before-marker-delete";
+      await expect(undoBatch(kit.repo, p.id, BATCH)).rejects.toBeInstanceOf(SimulatedCrash);
+      seams.crashAt = undefined;
+      await kit.reopen();
+    }
+    const u = await undoBatch(kit.repo, p.id, BATCH);
+    expect(u.kept.map((k) => k.id)).toEqual([t.annotations[0]!.id]);
+    expect(u).toMatchObject({ revertedMerges: 1, reverted: { merged: 1 } });
+    expect((await deletedHere(kit.repo, p.id))!("K1")).toBe(true);
+    const lines = (await journalOf(p)).filter((e) => e.outcome === "merged");
+    expect(lines.map((e) => [e.tombstoned, !!e.merge?.left])).toEqual([[["K1"], false], [undefined, true]]);
+    await undoBatch(kit.repo, p.id, BATCH2);
+    const after = await kit.repo.getSource(p.id, own.source.id);
+    expect(after.assets).toEqual(own.assets);
+  });
+
+  it("undo keeps an edit of a carried transcript also when the target's recording was destroyed", async () => {
+    const w = await world();
+    const own = await plain(w.p, [["film.mp4", "film"]]);
+    await destroyRaw(kit.repo, w.p.id, [own.assets[0]!.id], "tester");
+    const t = await mergeInto(w.p, w.reviewed.source.id, own.source.id);
+    const machine = transcriptVersions(t).filter((a) => a.derivation!.operation === "transcribe");
+    const edit = await addTranscriptVersion(kit.repo, w.p.id, own.source.id, { text: EDITED.replace("old", "new"), format: "vtt", basedOn: machine.find((a) => a.path.includes(".vtt"))!.id });
+    // An edit of the edit names the same kept version as its parent.
+    const again = await addTranscriptVersion(kit.repo, w.p.id, own.source.id, { text: EDITED.replace("old", "newer"), format: "vtt", basedOn: edit.id });
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    const after = await kit.repo.getSource(w.p.id, own.source.id);
+    expect(after.assets.map((a) => a.id).sort()).toEqual([own.assets[0]!.id, ...machine.map((a) => a.id), edit.id, again.id].sort());
+    expect((await readTranscript(kit.repo, w.p.id, own.source.id, again.id)).segments).toMatchObject([{ text: "Welcome to the newer market." }]);
+  });
+
+  it("an edit of a transcript whose recording the undo takes away goes with it, also when that recording was destroyed", async () => {
+    for (const destroyed of [false, true]) {
+      const p = await makeProject(kit, OPEN_GOV);
+      const own = await plain(p, [["o.pdf", "%PDF-1.4 o"]]);
+      const r = await waiting(p, [["talk.mp4", "film"]]);
+      const [vtt] = await transcribed(p, r.source.id, r.assets[0]!.id);
+      if (destroyed) await destroyRaw(kit.repo, p.id, [r.assets[0]!.id], "tester");
+      await batchOf(p, r.source.id);
+      const t = await mergeInto(p, r.source.id, own.source.id);
+      const machine = transcriptVersions(t).find((a) => a.sha256 === vtt!.sha256)!;
+      await addTranscriptVersion(kit.repo, p.id, own.source.id, { text: EDITED, format: "vtt", basedOn: machine.id });
+      await undoBatch(kit.repo, p.id, BATCH);
+      expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+    }
+  });
+
+  it("what was made from a carried transcript stays while that transcript stays", async () => {
+    const w = await world();
+    const own = await plain(w.p, [["film.mp4", "film"]]);
+    const t = await mergeInto(w.p, w.reviewed.source.id, own.source.id);
+    const machine = transcriptVersions(t).find((a) => a.derivation!.operation === "transcribe" && a.path.includes(".vtt"))!;
+    const made = await derive(w.p, own.source.id, [machine.id], "translation", "mine.txt", "Made after the merge.");
+    await addTranscriptVersion(kit.repo, w.p.id, own.source.id, { text: EDITED.replace("old", "new"), format: "vtt", basedOn: machine.id });
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    expect((await kit.repo.getSource(w.p.id, own.source.id)).assets.map((a) => a.id)).toContain(made.id);
+    expect(await readAssetText(kit.repo, w.p.id, own.source.id, made.id)).toBe("Made after the merge.");
+  });
+
+  it("a viewing copy still waiting stays with its file, and goes with it", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["o.pdf", "%PDF-1.4 o"]]);
+    const r = await waiting(p, [["b.jpg", "photo"]]);
+    await derive(p, r.source.id, [r.assets[0]!.id], "proxy", "x.jpg", "small", { operation: "image.proxy", params: { location: "strip" } });
+    const r2 = await waiting(p, [["b.jpg", "photo"]], {}, { batch: BATCH2 });
+    await batchOf(p, r.source.id);
+    await batchOf(p, r2.source.id, BATCH2);
+    await mergeInto(p, r.source.id, own.source.id);
+    const t = await mergeInto(p, r2.source.id, own.source.id);
+    expect(t.pendingProxies).toHaveLength(1);
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect((await kit.repo.getSource(p.id, own.source.id)).pendingProxies).toEqual(t.pendingProxies);
+    await undoBatch(kit.repo, p.id, BATCH2);
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
+  it("text recognition that waits for a file left to another import is left too", () => {
+    const parts = { assetIds: [], annotationIds: [], deletedKeys: [], participantIds: [], sessionIds: [], tagIds: [], jobIds: [], reviewIds: [] };
+    const rec = { addedAssetIds: ["scan", "mine"], filled: [], addedEvidence: [], addedJobIds: ["ocr-scan", "ocr-mine", "proxy-scan"] };
+    const job = (id: string, assetId: string) => ({ id, assetId }) as never;
+    const r = shareOut(rec, BATCH, [{ batchId: BATCH2, undone: false, merge: { addedAssetIds: [], filled: [], addedEvidence: [], found: { ...parts, assetIds: ["scan"] } } }], {
+      pendingOcr: [job("ocr-scan", "scan"), job("ocr-mine", "mine")],
+      pendingProxies: [job("proxy-scan", "scan")],
+    });
+    expect(r.rec).toMatchObject({ addedAssetIds: ["mine"], addedJobIds: ["ocr-mine"] });
+    expect(r.left).toMatchObject({ assetIds: ["scan"], forBatches: [BATCH2] });
+  });
+
+  it("an undo cut short, and an import merged before it runs again: what is left is noted for that import too", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["o.pdf", "%PDF-1.4 o"]]);
+    const add = async (batch: string) => {
+      const r = await waiting(p, [["talk.mp4", "film"]], {}, { batch });
+      await batchOf(p, r.source.id, batch);
+      await mergeInto(p, r.source.id, own.source.id);
+    };
+    await add(BATCH);
+    await add(BATCH2);
+    seams.crashAt = "before-marker-delete";
+    await expect(undoBatch(kit.repo, p.id, BATCH)).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.crashAt = undefined;
+    await kit.reopen();
+    await add(BATCH3);
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect((await journalOf(p)).filter((e) => e.merge?.left).at(-1)!.merge!.left!.forBatches.sort()).toEqual([BATCH2, BATCH3]);
+    await undoBatch(kit.repo, p.id, BATCH2);
+    expect((await kit.repo.getSource(p.id, own.source.id)).assets).toHaveLength(2);
+    await undoBatch(kit.repo, p.id, BATCH3);
+    expect((await kit.repo.getSource(p.id, own.source.id)).assets).toEqual(own.assets);
+  });
+
+  it("a viewing copy two imports wait for, of a file the target has itself, waits until both are undone", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["b.jpg", "photo"]]);
+    for (const batch of [BATCH, BATCH2]) {
+      const r = await waiting(p, [["b.jpg", "photo"]], {}, { batch });
+      await derive(p, r.source.id, [r.assets[0]!.id], "proxy", "x.jpg", "small", { operation: "image.proxy", params: { location: "strip" } });
+      await batchOf(p, r.source.id, batch);
+      await mergeInto(p, r.source.id, own.source.id);
+    }
+    const jobs = async () => (await kit.repo.getSource(p.id, own.source.id)).pendingProxies?.map((j) => j.assetId);
+    expect(await jobs()).toEqual([own.assets[0]!.id]);
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect(await jobs()).toEqual([own.assets[0]!.id]);
+    await undoBatch(kit.repo, p.id, BATCH2);
+    expect(await jobs()).toBeUndefined();
+  });
+
+  it("a carried highlight whose colour the person changed is still seen as unchanged at its source", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["scan.pdf", "%PDF-1.4 scan"]]);
+    const r = await waiting(p, [["scan.pdf", "%PDF-1.4 scan"]], {}, { annotations: (id, assets) => ["COL00001", "COL00002"].map((k) => imported(`zotero:${k}`, id, assets[0]!.id, "marked")) });
+    await kit.repo.updateAnnotation(p.id, r.source.id, r.annotations[0]!.id, { colorName: "green" });
+    await kit.repo.updateAnnotation(p.id, r.source.id, r.annotations[1]!.id, { colorName: "green", body: "my own words" });
+    const t = await mergeInto(p, r.source.id, own.source.id);
+    expect(t.annotations.map((a) => [a.colorName, a.body])).toEqual([["green", undefined], ["green", "my own words"]]);
+    const plan = planAnnotations(t, ["COL00001", "COL00002"].map((k) => ({ key: `zotero:${k}`, kind: "highlight" as const })), (s) => imported(s.key, t.source.id, own.assets[0]!.id, "marked"));
+    expect(plan).toMatchObject({ added: [], updated: [], kept: [] });
+  });
+
+  it("a question about a withdrawn consent stays open while an edited text of the merge stays", async () => {
+    const w = await world();
+    const own = await plain(w.p, [["film.mp4", "film"]], { participantIds: [w.people.direct] });
+    const consent = await kit.repo.createConsent(w.p.id, { participantId: w.people.direct, scope: "video", date: "2026-03-14" });
+    await kit.repo.withdrawConsent(w.p.id, consent.id);
+    const entry = (await projectReviewEntries(kit.repo, w.p.id)).find((e) => e.sourceId === own.source.id)!;
+    await kit.repo.reviewedAfterWithdrawal(w.p.id, entry.id, "Looked at: it may stay.");
+    const t = await mergeInto(w.p, w.reviewed.source.id, own.source.id);
+    const machine = transcriptVersions(t).find((a) => a.derivation!.operation === "transcribe" && a.path.includes(".vtt"))!;
+    await addTranscriptVersion(kit.repo, w.p.id, own.source.id, { text: EDITED.replace("old", "new"), format: "vtt", basedOn: machine.id });
+    await undoBatch(kit.repo, w.p.id, BATCH);
+    expect(await withdrawals(w.p, own.source.id)).toEqual([["resolved", "reviewed-after-withdrawal"], ["pending", undefined]]);
+  });
+});

@@ -82,9 +82,23 @@ export function stripVtt(vtt: string): string {
  */
 export type ExtractedText = { state: "read"; text: string } | { state: "none" } | { state: "unreadable" };
 
+/** The original a derived file was made from, through the versions between; itself when that is not known. */
+function originOf(sf: SourceFile, a: SourceFile["assets"][number]): string {
+  let at = a;
+  for (let i = 0; i < 16 && at.role === "derived"; i++) {
+    const parent = at.derivation?.parents[0];
+    if (parent === undefined) return "";
+    const next = sf.assets.find((x) => x.id === parent);
+    if (!next) return parent;
+    at = next;
+  }
+  return at.id;
+}
+
 /**
- * Text of the newest LIVE derived asset of kind `ocr-text` (plain text), of kind `transcript` (.vtt is stripped to
- * its words) and of kind `page-text` (a saved page's text, plain), decrypted when needed. A destroyed asset is never text (R863 1): its record stays as evidence, but it is
+ * For each original of the source, the text of the newest LIVE file made from it of kind `ocr-text` (plain text), of
+ * kind `transcript` (.vtt is stripped to its words) and of kind `page-text` (a saved page's text, plain), decrypted when
+ * needed (FR-1011: a source merged from two has a text for each file). A destroyed asset is never text (R863 1): its record stays as evidence, but it is
  * not a candidate. Unreadable assets are skipped.
  */
 export async function readExtractedText(root: string, sf: SourceFile, k: ProjectKey | null | undefined): Promise<ExtractedText> {
@@ -95,18 +109,25 @@ export async function readExtractedText(root: string, sf: SourceFile, k: Project
     const cands = sf.assets.filter((a) => a.role === "derived" && a.kind === kind && a.mime !== "application/json" && a.status !== "destroyed");
     if (cands.length === 0) continue;
     live = true;
-    const newest = cands.reduce((best, a) => ((a.derivation?.at ?? "") >= (best.derivation?.at ?? "") ? a : best));
-    try {
-      let raw = await readMaybe(join(root, ...newest.path.split("/")));
-      if (!raw) continue;
-      if (newest.encrypted) {
-        if (!k) continue;
-        raw = await decryptBytes((id) => (id === k.keyId ? k.key : undefined), raw);
+    const newestOf = new Map<string, (typeof cands)[number]>();
+    for (const a of cands) {
+      const origin = originOf(sf, a);
+      const best = newestOf.get(origin);
+      if (!best || (a.derivation?.at ?? "") >= (best.derivation?.at ?? "")) newestOf.set(origin, a);
+    }
+    for (const newest of newestOf.values()) {
+      try {
+        let raw = await readMaybe(join(root, ...newest.path.split("/")));
+        if (!raw) continue;
+        if (newest.encrypted) {
+          if (!k) continue;
+          raw = await decryptBytes((id) => (id === k.keyId ? k.key : undefined), raw);
+        }
+        const text = raw.toString("utf8");
+        parts.push(/\.vtt(\.enc)?$/i.test(newest.path) ? stripVtt(text) : text);
+      } catch {
+        // unreadable derived file: index the rest
       }
-      const text = raw.toString("utf8");
-      parts.push(/\.vtt(\.enc)?$/i.test(newest.path) ? stripVtt(text) : text);
-    } catch {
-      // unreadable derived file: index the rest
     }
   }
   if (parts.length) return { state: "read", text: parts.join("\n") };

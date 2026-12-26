@@ -1431,6 +1431,37 @@ describe("review round 1: concurrency and resume (R61)", () => {
       expect(yielded).toEqual([["A", "B", "C"], ["B"]]);
     });
 
+    it("FR-865: the items the rules refused in an earlier part stay counted, each once; one stored since is not", async () => {
+      const p = await project();
+      const govPath = join(lib.root, p.folder, "governance.yaml");
+      const rules = await readFile(govPath, "utf8");
+      const refusing = rules.replace("captureMethods: [manual_upload, refman_import, downloader]", "captureMethods: [manual_upload]");
+      expect(refusing).not.toBe(rules);
+      // The rules change after the start's own check: first every item is refused; then A is stored; then B and C are refused again.
+      const parts = [{ gov: refusing, keys: ["A", "B", "C"] }, { gov: rules, keys: ["A"] }, { gov: refusing, keys: ["A", "B", "C"] }];
+      let n = 0;
+      const adapter: ImportSourceAdapter = {
+        kind: "csl-json",
+        location: "synthetic-refused",
+        async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+          const part = parts[n++]!;
+          await writeFile(govPath, part.gov);
+          for (const it of [book("A", "Alpha only"), book("B", "Beta only"), book("C", "Gamma only")]) if (part.keys.includes(it.key) && !ctx?.skip?.(it.key)) yield it;
+        },
+      };
+      const refused = async (id: string) => (await bulk.batchReport(p.id, id)).governance.filter((g) => g.items !== undefined).map((g) => [g.result, g.items]);
+      const { batchId } = await (await bulk.startBatch(p.id, adapter)).done;
+      expect(await refused(batchId)).toEqual([["deny", 3]]);
+      for (const _ of [1, 2]) {
+        await writeFile(govPath, rules);
+        await interrupt(p);
+        const r = await (await bulk.resumeBatch(p.id, batchId, adapter)).done;
+        expect(r.counts).toMatchObject({ failed: 2, items: 3 });
+        expect(await refused(batchId)).toEqual([["deny", 2]]);
+      }
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+    });
+
     it("an item that failed is tried once in a run even where the source asks `skip` for it twice (its list read again)", async () => {
       const p = await project();
       const yielded: string[][] = [];

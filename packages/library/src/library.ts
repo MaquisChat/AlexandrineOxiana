@@ -222,13 +222,17 @@ export const MOVE_JOURNAL = ".move-journal.json";
  * it, with the library the marker names: an earlier split), and its
  * project.json has not changed since the marker was written.
  * Anything else is an ordinary project folder (governed, loaded, moved).
+ *
+ * FR-655 (WB2 M5): a marker with `projectSha256` (project.json's as it was at the move) is judged by that alone, so a
+ * copy that did not keep the files' times wakes nothing. One without it (an older build's), or a project.json that
+ * cannot be read now, is judged by the times. No project.json: moved.
  */
 export async function projectMovedAway(root: string, folderName: string): Promise<boolean> {
   const dir = join(root, "Projects", folderName);
   try {
     const mst = await lstat(join(dir, MOVED_MARKER));
     if (!mst.isFile()) return false;
-    const m = JSON.parse(await readFile(join(dir, MOVED_MARKER), "utf8")) as { libraryId?: unknown; movedAt?: unknown };
+    const m = JSON.parse(await readFile(join(dir, MOVED_MARKER), "utf8")) as { libraryId?: unknown; movedAt?: unknown; projectSha256?: unknown };
     if (typeof m.libraryId !== "string" || typeof m.movedAt !== "string" || Number.isNaN(Date.parse(m.movedAt))) return false;
     const meta = JSON.parse(await readFile(metaPath(root), "utf8")) as Partial<LibraryJson>;
     if (m.libraryId !== meta.libraryId && m.libraryId !== meta.splitFrom) {
@@ -238,6 +242,10 @@ export async function projectMovedAway(root: string, folderName: string): Promis
         const id = await projectIdIn(dir);
         if (id === undefined || !listed.includes(movedAwayKey(m.libraryId, { project: id }))) return false;
       }
+    }
+    if (typeof m.projectSha256 === "string") {
+      const now = await readFile(join(dir, "project.json")).catch(() => null);
+      if (now) return createHash("sha256").update(now).digest("hex") === m.projectSha256;
     }
     const pj = await lstat(join(dir, "project.json")).catch(() => null);
     return !(pj && pj.mtimeMs > Math.max(Date.parse(m.movedAt), mst.mtimeMs));

@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { IndexHandle } from "./index/db.js";
-import { createLibrary, isClosed, openLibrary, type Library } from "./library.js";
+import { createLibrary, isClosed, openLibrary, projectMovedAway, type Library } from "./library.js";
 import { classifyLocation, defaultLocationEnv, parseMacMount, parseProcMounts, parseWindowsDrives, type LocationEnv } from "./location.js";
 import {
   InvalidConfirmTokenError,
@@ -1542,6 +1542,53 @@ describe("review fixes round 2", () => {
     expect(await walkFiles(join(tmp, "Dest2", a.folder))).toEqual([]);
   });
 
+  describe("FR-655 (WB2 M5): the mark of a moved project holds what its project.json was", () => {
+    const later = new Date(Date.now() + 3600_000);
+    const markOf = async (root: string, folder: string) => JSON.parse(await readFile(join(root, folder, "MOVED.json"), "utf8")) as Record<string, unknown>;
+    const shaOf = async (root: string, folder: string) => createHash("sha256").update(await readFile(join(root, folder, "project.json"))).digest("hex");
+
+    it("a copy that did not keep the times stays moved; another content is an ordinary project; no project.json: moved", async () => {
+      const { rest, a, b } = await splitThenRest();
+      expect(await markOf(rest.root, a.folder)).toEqual({ libraryId: expect.any(String), movedAt: NOW, toHint: "host-A:Dest", moveId: expect.any(String), projectSha256: await shaOf(rest.root, a.folder) });
+      const pj = join(rest.root, a.folder, "project.json");
+      const name = basename(a.folder);
+      await utimes(pj, later, later);
+      expect(await projectMovedAway(rest.root, name)).toBe(true);
+      const plan = await planMove(rest, join(tmp, "Dest2"), env);
+      expect(plan.projectsMovedAway).toEqual([a.folder]);
+      expect(plan.perProject.map((p) => p.projectId)).toEqual([b.id]);
+      const was = await readFile(pj, "utf8");
+      await writeFile(pj, `${was}\n`);
+      await utimes(pj, new Date(0), new Date(0)); // older than the mark: the content alone decides
+      expect(await projectMovedAway(rest.root, name)).toBe(false);
+      await rm(pj);
+      expect(await projectMovedAway(rest.root, name)).toBe(true);
+      // Something there that cannot be read: judged by the times, as ever.
+      await mkdir(pj);
+      await utimes(pj, new Date(0), new Date(0));
+      expect(await projectMovedAway(rest.root, name)).toBe(true);
+      await utimes(pj, later, later);
+      expect(await projectMovedAway(rest.root, name)).toBe(false);
+    });
+
+    it("a mark without it (an older build's) keeps the rule of the times", async () => {
+      const { rest, a } = await splitThenRest();
+      const { projectSha256: _sha, ...older } = await markOf(rest.root, a.folder);
+      await writeFile(join(rest.root, a.folder, "MOVED.json"), JSON.stringify(older));
+      expect(await projectMovedAway(rest.root, basename(a.folder))).toBe(true);
+      await utimes(join(rest.root, a.folder, "project.json"), later, later);
+      expect(await projectMovedAway(rest.root, basename(a.folder))).toBe(false);
+    });
+
+    it("an encrypted project's mark holds it too", async () => {
+      const f = await fixture(HIPAA_GOV, true);
+      await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.a.id] });
+      expect((await markOf(f.lib.root, f.b.folder)).projectSha256).toBe(await shaOf(f.lib.root, f.b.folder));
+      await utimes(join(f.lib.root, f.b.folder, "project.json"), later, later);
+      expect(await projectMovedAway(f.lib.root, basename(f.b.folder))).toBe(true);
+    });
+  });
+
   it("N2: a marker from another library, or one older than its project.json, does not hide the project", async () => {
     const { lib, a } = await fixture();
     const markerPath = join(lib.root, a.folder, "MOVED.json");
@@ -2036,6 +2083,20 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     expect(await marked(f.lib.root, f.c.folder)).toBe(false);
     expect(await readdir(f.lib.root)).not.toContain(".lock");
   }
+
+  it("FR-655 (WB2 M5): finished at the next opening, every mark holds what was moved, also of a project changed in the old library since", async () => {
+    const f = await splitFixture();
+    moveSeams.fail = { at: "split-mark", afterFolders: 1 };
+    await expect(moveSplit(f)).rejects.toMatchObject({ code: "ENOSPC" });
+    await f.lib.close();
+    const folders = [f.a.folder, f.b.folder];
+    const moved = await Promise.all(folders.map(async (x) => createHash("sha256").update(await readFile(join(f.dest, x, "project.json"))).digest("hex")));
+    // The project already marked is changed by hand meanwhile: the finishing must not hide that change.
+    await writeFile(join(f.lib.root, f.a.folder, "project.json"), "{}");
+    expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+    expect(await Promise.all(folders.map(async (x) => (JSON.parse(await readFile(join(f.lib.root, x, "MOVED.json"), "utf8")) as { projectSha256?: string }).projectSha256))).toEqual(moved);
+    expect(await Promise.all(folders.map((x) => projectMovedAway(f.lib.root, basename(x))))).toEqual([false, true]);
+  });
 
   for (const n of [1, 2]) {
     it(`I1: a split whose marking stopped after ${n === 1 ? "the first" : "the last"} moved project is recognised and finished at the new place; the kept project is untouched`, async () => {
