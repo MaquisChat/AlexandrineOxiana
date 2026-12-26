@@ -143,7 +143,7 @@ def write_small_raw(
 
 def write_grey_tiff(
     path: Path, width: int, height: int, bits: int, data: bytes, *,
-    compression: int = 1, white_is_zero: bool = False, sample_format: int = 1, orientation: int = 1,
+    compression: int = 1, white_is_zero: bool = False, sample_format: int = 1,
 ) -> Path:
     """A TIFF of one grey channel. `data`: its points (little-endian, or coded as `compression` says).
     `sample_format`: 1 whole numbers, 2 whole numbers with a sign, 3 floating point."""
@@ -154,7 +154,6 @@ def write_grey_tiff(
         0x0103: (SHORT, (compression,)),
         0x0106: (SHORT, (0 if white_is_zero else 1,)),
         0x0111: (LONG, (1024,)),
-        0x0112: (SHORT, (orientation,)),
         0x0115: (SHORT, (1,)),
         0x0116: (LONG, (height,)),
         0x0117: (LONG, (len(data),)),

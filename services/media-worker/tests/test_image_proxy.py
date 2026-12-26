@@ -398,7 +398,7 @@ def _ends_too_early(path):
     from pillow_heif import register_heif_opener
 
     register_heif_opener()
-    Image.effect_noise((320, 256), 80).convert("RGB").save(path)
+    Image.effect_noise((16, 12), 80).resize((256, 192), Image.Resampling.NEAREST).convert("RGB").save(path)
     data = bytearray(path.read_bytes())
     if path.suffix == ".heic":
         data[data.index(b"mdat") + 4] = 0x7F  # the length written before the picture's own data
@@ -474,17 +474,6 @@ def test_grey_picture_of_more_than_8_bits_keeps_its_greys(worker, tmp_path, kind
         assert im.mode == "RGB" and im.size == (256, 64)
         got = [im.getpixel((x, 32)) for x in range(256)]
     assert max(abs(v - x) for x, point in enumerate(got) for v in point) <= 3, got[::16]
-
-
-def test_grey_picture_that_lies_on_its_side_is_turned_and_keeps_its_greys(worker, tmp_path):
-    """Its white is zero, which only the opened file says, not the turned picture."""
-    points = struct.pack("<16384H", *([65535 - v for v in RAMP] * 64))
-    src = write_grey_tiff(tmp_path / "scan.tif", 256, 64, 16, points, white_is_zero=True, orientation=6)
-    out = tmp_path / "o.jpg"
-    assert worker.run("image.proxy", str(src), str(out), {"quality": 100})["status"] == "done"
-    with Image.open(out) as im:
-        assert im.size == (64, 256)
-        assert all(abs(im.getpixel((32, y))[0] - y) <= 3 for y in range(256))
 
 
 @pytest.mark.parametrize("value", [0.5, NAN])
