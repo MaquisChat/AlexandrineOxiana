@@ -522,6 +522,32 @@ describe("calibreAdapter", () => {
     db.close();
   });
 
+  it("FR-1024 (4): the series and the book's number in it, a whole number without its \".0\"; a book in no series has neither", async () => {
+    const all = async () => (await collect(calibreAdapter(calibre.dir))).map((i) => i.referenceMetadata);
+    const [first, ...others] = await all();
+    expect(first).toMatchObject({ collectionTitle: "Urban Histories", collectionNumber: "2" });
+    for (const o of others) {
+      expect(o).not.toHaveProperty("collectionTitle");
+      expect(o).not.toHaveProperty("collectionNumber"); // though Calibre keeps the number 1 for each
+    }
+    const db = new Database(calibre.db);
+    for (const [kept, number] of [[1, "1"], [1.5, "1.5"], [0, "0"], [12, "12"]] as const) {
+      db.prepare("UPDATE books SET series_index = ? WHERE id = 1").run(kept);
+      expect((await all())[0], String(kept)).toMatchObject({ collectionTitle: "Urban Histories", collectionNumber: number });
+    }
+    db.close();
+  });
+
+  it("FR-1024 (4): a library without the series tables is read as before", async () => {
+    const db = new Database(calibre.db);
+    db.exec("DROP TABLE books_series_link; DROP TABLE series;");
+    db.close();
+    const items = await collect(calibreAdapter(calibre.dir));
+    expect(items.map(title)).toEqual(["Feeding the City", "Markets and Memory", "Outside the Library", "Absolute Path", "Sneaky Name", "Lost Format"]);
+    expect(items[0]!.referenceMetadata).not.toHaveProperty("collectionTitle");
+    expect(items[0]!.referenceMetadata).not.toHaveProperty("collectionNumber");
+  });
+
   it("R75 I1: a torn metadata.db is never read: the hot -journal is copied and rolled back", async () => {
     const seed = new Database(calibre.db);
     const ins = seed.prepare("INSERT INTO tags (name) VALUES (?)");
@@ -818,7 +844,7 @@ describe("review round 2 (R70)", () => {
     const db = new Database(c.db);
     db.exec("ALTER TABLE tags RENAME TO tags_old; CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT GENERATED ALWAYS AS (printf('%.*c', 200000000, 'x')) VIRTUAL, link TEXT NOT NULL DEFAULT ''); INSERT INTO tags (id) VALUES (1), (2); DROP TABLE tags_old; VACUUM;");
     db.close();
-    expect((await stat(c.db)).size).toBeLessThan(64 * 1024);
+    expect((await stat(c.db)).size).toBeLessThan(128 * 1024); // small, though each generated name is 200 MB
     const t = performance.now();
     const items = await collect(calibreAdapter(c.dir));
     expect(performance.now() - t).toBeLessThan(2000);
@@ -1215,6 +1241,8 @@ processing:
     const outside = sfs.find((sf) => sf.source.title.variants[0]?.value === "Outside the Library")!;
     expect(outside.assets).toHaveLength(0);
     expect(outside.source.creators).toEqual([]); // FR-1024 (3): never the author "Unknown"
+    const inSeries = sfs.find((sf) => sf.source.title.variants[0]?.value === "Feeding the City")!;
+    expect(inSeries.source).toMatchObject({ collectionTitle: "Urban Histories", collectionNumber: "2" }); // FR-1024 (4)
     const report = await bulkImport().batchReport(p.id, h.batchId);
     expect(report.fileNotes.filter((n) => n.note === "attached file is outside the Calibre library")).toHaveLength(3);
     expect(report.fileNotes.filter((n) => n.note === "attached file not found")).toHaveLength(1);

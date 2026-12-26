@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 // Builds a tiny Calibre library (the subset of metadata.db the importer reads: books, authors,
-// books_authors_link, identifiers, tags, books_tags_link, data) with the book files it names.
+// books_authors_link, identifiers, tags, books_tags_link, series, books_series_link, data) with the book files it names.
 // Nothing binary is committed: tests call `buildCalibreLibrary(dir)` into a temp folder, and
 // `node packages/library/tests/fixtures/refman/calibre.mjs <dir>` writes one for inspection.
 //
 // Dates have the form in which Calibre 9.21.0 itself writes them (FR-1024): the publication date is the computer's own
 // midnight of that day, written in UTC. This library was written in Lagos (UTC+1), so a test that looks at a book's date
 // sets the time zone Africa/Lagos. A comma in an author's name or in an identifier is kept as a bar. A book without an
-// author has the author "Unknown".
+// author has the author "Unknown". Every book has a number in a series, 1 for one that is in none.
 //
 // Books:
-//   1  "Feeding the City"   Ngozi Okafor, Jan Müller   1 March 2024; PDF + EPUB present, ISBN + DOI, two tags
+//   1  "Feeding the City"   Ngozi Okafor, Jan Müller   1 March 2024; PDF + EPUB present, ISBN + DOI, two tags; in a series
 //   2  "Markets and Memory" "Adebayo, Tunde"           1 January 2019; no formats (metadata only); a web address with a comma
 //   3  "Outside the Library" Unknown                   path "../outside" (traversal)
 //   4  "Absolute Path"      Unknown                    path is absolute
@@ -34,6 +34,8 @@ CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, 
 CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, type TEXT NOT NULL DEFAULT 'isbn' COLLATE NOCASE, val TEXT NOT NULL COLLATE NOCASE, UNIQUE(book, type));
 CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, link TEXT NOT NULL DEFAULT '', UNIQUE (name));
 CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, tag INTEGER NOT NULL, UNIQUE(book, tag));
+CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, sort TEXT COLLATE NOCASE, link TEXT NOT NULL DEFAULT '', UNIQUE (name));
+CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, series INTEGER NOT NULL, UNIQUE(book));
 CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, format TEXT NOT NULL COLLATE NOCASE, uncompressed_size INTEGER NOT NULL, name TEXT NOT NULL, UNIQUE(book, format));
 `;
 
@@ -59,6 +61,9 @@ export function buildCalibreLibrary(dir, files) {
     const ident = db.prepare("INSERT INTO identifiers (book, type, val) VALUES (?, ?, ?)");
     const tag = db.prepare("INSERT INTO tags (id, name) VALUES (?, ?)");
     const btl = db.prepare("INSERT INTO books_tags_link (book, tag) VALUES (?, ?)");
+    const series = db.prepare("INSERT INTO series (id, name, sort) VALUES (?, ?, ?)");
+    const bsl = db.prepare("INSERT INTO books_series_link (book, series) VALUES (?, ?)");
+    const numberInSeries = db.prepare("UPDATE books SET series_index = ? WHERE id = ?");
     const data = db.prepare("INSERT INTO data (book, format, uncompressed_size, name) VALUES (?, ?, ?, ?)");
     const ts = "2024-05-01 10:00:00.131361+00:00";
     db.transaction(() => {
@@ -68,6 +73,7 @@ export function buildCalibreLibrary(dir, files) {
       author.run(4, "Unknown", "Unknown");
       tag.run(1, "food systems");
       tag.run(2, "Lagos");
+      series.run(1, "Urban Histories", "Urban Histories");
 
       book.run(1, "Feeding the City", "Feeding the City", ts, "2024-02-29 23:00:00+00:00", "Okafor, Ngozi", "Ngozi Okafor/Feeding the City (1)", "11111111-1111-4111-8111-111111111111");
       bal.run(1, 1);
@@ -76,6 +82,8 @@ export function buildCalibreLibrary(dir, files) {
       ident.run(1, "doi", "10.5555/ao.urban.2024.017");
       btl.run(1, 1);
       btl.run(1, 2);
+      bsl.run(1, 1);
+      numberInSeries.run(2.0, 1);
       data.run(1, "PDF", files.pdf.length, "Feeding the City - Ngozi Okafor");
       data.run(1, "EPUB", (files.epub ?? files.pdf).length, "Feeding the City - Ngozi Okafor");
 

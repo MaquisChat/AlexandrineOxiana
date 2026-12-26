@@ -5,8 +5,9 @@
  * private (0700) folder inside the batch's work folder (`<Library>/.tmp/batch-<id>/`, swept on
  * startup as a `batch-*` leftover), opened read-only, read in full, closed, and deleted before the
  * first item is yielded; a failed copy or query deletes it too. The join: `books`, `authors`
- * (through `books_authors_link`), `identifiers`, `tags` (through `books_tags_link`) and `data`,
- * whose rows name the format files at `<library>/<books.path>/<data.name>.<format in lower case>`.
+ * (through `books_authors_link`), `identifiers`, `tags` (through `books_tags_link`), `series`
+ * (through `books_series_link`; an old library may lack it) and `data`, whose rows name the format
+ * files at `<library>/<books.path>/<data.name>.<format in lower case>`.
  *
  * `books.path` and `data.name` come from a file anyone could edit, so each format file must
  * resolve inside the Calibre library folder, lexically and after following symbolic links: an
@@ -27,7 +28,7 @@ import type { ImportSourceAdapter, ScanContext, ScanItem } from "./bulk/scan.js"
 import { folderListing, scanRead } from "./bulk/scan-read.js";
 import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
 import { isDiskFull } from "./bulk/space.js";
-import { CopyNoSpace, CopyTooLarge, CopyUnstable, CopyUnusual, UNUSUAL_STATE_REASON, cappedRows, copyDatabases, openCopy, plainTables, t64 } from "./sqlite-copy.js";
+import { CopyNoSpace, CopyTooLarge, CopyUnstable, CopyUnusual, UNUSUAL_STATE_REASON, cappedRows, columnsOf, copyDatabases, openCopy, plainTables, t64 } from "./sqlite-copy.js";
 import { arxivOf, exportIdentity, isbnsOf, recordItem, skippedNote, tagList, text, doiOf, issnOf, type RecordFields } from "./refman.js";
 
 export const CALIBRE_REASONS = {
@@ -126,7 +127,7 @@ interface CalibreBook {
 function readBooks(dbPath: string): CalibreBook[] {
   const db = openCopy(dbPath);
   try {
-    const tables = plainTables(db, [...REQUIRED_TABLES, "publishers", "books_publishers_link"]);
+    const tables = plainTables(db, [...REQUIRED_TABLES, "publishers", "books_publishers_link", "series", "books_series_link"]);
     for (const t of REQUIRED_TABLES) if (!tables.has(t)) throw new CalibreUnreadable(CALIBRE_REASONS.unreadable);
     const rows = <T>(sql: string, max: number): T[] => cappedRows<T>(db, sql, max, () => new CalibreUnreadable(CALIBRE_REASONS.tooLarge));
     const books = rows<BookRow>(`SELECT id, ${t64("title", "title")}, ${t64("path", "path")}, ${t64("pubdate", "pubdate")}, ${t64("uuid", "uuid")} FROM books ORDER BY id`, MAX_BOOKS);
@@ -147,6 +148,11 @@ function readBooks(dbPath: string): CalibreBook[] {
       tables.has("books_publishers_link") && tables.has("publishers")
         ? group(rows<{ book: number; name: string }>(`SELECT l.book AS book, ${t64("p.name", "name")} FROM books_publishers_link l JOIN publishers p ON p.id = l.publisher ORDER BY l.book, l.id`, MAX_LINK_ROWS))
         : new Map<number, Array<{ name: string }>>();
+    const numberInSeries = columnsOf(db, "books").has("series_index") ? t64("b.series_index", "number") : "NULL AS number";
+    const series =
+      tables.has("books_series_link") && tables.has("series")
+        ? group(rows<{ book: number; name: string; number: string | null }>(`SELECT l.book AS book, ${t64("s.name", "name")}, ${numberInSeries} FROM books_series_link l JOIN series s ON s.id = l.series JOIN books b ON b.id = l.book ORDER BY l.book, l.id`, MAX_LINK_ROWS))
+        : new Map<number, Array<{ name: string; number: string | null }>>();
 
     return books.map((b): CalibreBook => {
       const f: RecordFields = { type: "book" };
@@ -160,6 +166,14 @@ function readBooks(dbPath: string): CalibreBook[] {
       if (issued) f.issued = issued;
       const publisher = text(publishers.get(b.id)?.[0]?.name);
       if (publisher) f.publisher = publisher;
+      const inSeries = series.get(b.id)?.[0];
+      const seriesTitle = text(inSeries?.name);
+      if (seriesTitle) {
+        f.collectionTitle = seriesTitle;
+        // Only with a series: Calibre keeps the number 1 for a book in none too.
+        const number = text(inSeries?.number);
+        if (number && Number.isFinite(Number(number))) f.collectionNumber = String(Number(number)); // "1.0" is written 1; 1.5 stays
+      }
       for (const i of ids.get(b.id) ?? []) {
         const type = text(i.type).toLowerCase();
         const kept = text(i.val);
