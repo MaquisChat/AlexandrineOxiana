@@ -25,9 +25,11 @@
  *  - Europe PMC, by DOI: a result with the same DOI, `isOpenAccess` "Y" and a `pmcid` matching `^PMC\d{1,9}$`
  *    gives `https://europepmc.org/articles/<pmcid>?pdf=render` (UNVERIFIED address form: the owner's first run).
  *  - Semantic Scholar, by DOI: `openAccessPdf.url`.
- *  - DOAB (books only), by title: bitstreams (`retrieveLink`, resolved against the DOAB host) and
- *    `oapen.identifier.downloadUrl` values of a PDF or EPUB.
- *  - The Internet Archive (books only), by title and family name: identifiers checked (`^[A-Za-z0-9._-]{1,100}$`),
+ *  - DOAB (books only), by the title before its subtitle: the addresses among the record's `dc.identifier` values
+ *    (FR-1040: beside numbers, pages and shops). One whose path ends in .pdf or .epub is a file; every other is a page,
+ *    only ever a link. `http:` becomes `https:` for library.oapen.org alone. The record's bitstreams are not asked for:
+ *    they hold a cover and export files, never the book.
+ *  - The Internet Archive (books only), by the title before its subtitle and family name: identifiers checked (`^[A-Za-z0-9._-]{1,100}$`),
  *    each item's metadata read, and only an item that is not access-restricted (lending), not in a lending
  *    collection, and under a public-domain or Creative Commons licence address or a copyright status saying it is
  *    not in copyright gives its file (name ≤ 200 characters, no `/` or `\`) at
@@ -39,6 +41,9 @@
  *    without the plan's small joining words (F2's `STOP_WORDS` in search.ts: and, et, al, by, the, of, in) — are the
  *    same sequence (same words, same order), nothing extra on either side (R261); AND one of its creators' names holds a family name of the record. A
  *    near match is neither offered nor linked. A copy found by DOI needs no such check.
+ *  - For DOAB (which keeps a subtitle apart, in `dc.title.alternative`) and the Internet Archive a subtitle that only
+ *    one side gives makes no other book (`sameBookTitle`, FR-1040), unless it names a volume, a part, an edition or a
+ *    work about the book; two different subtitles are two books.
  *  - Every address loses its fragment when it is parsed (R257 e); only offers that are kept count as already offered.
  *
  * Every request carries the client's User-Agent (no `mailto`), no cookie and no key. A service that fails, answers
@@ -60,7 +65,7 @@ import { EMAIL_RE, LookupHttpError, type GetOptions } from "../lookup/http.js";
 import type { WorkCandidate } from "./candidates.js";
 import { FIND_DOI_MAX } from "./types.js";
 import { segmentTokens, segmentsOf } from "./reference.js";
-import { STOP_WORDS } from "./search.js";
+import { STOP_WORDS, VOLUME_WORDS, numberValue } from "./search.js";
 
 /** The largest free copy the app downloads (100 MiB). */
 export const FREE_COPY_MAX_BYTES = 104_857_600;
@@ -71,10 +76,11 @@ export const FREE_COPY_OFFERS_MAX = 12;
 export const FREE_COPY_ELSEWHERE_MAX = 10;
 /** Locations read from one answer (OpenAlex, Unpaywall). */
 const LOCATIONS_READ = 20;
-/** Search results read from one answer (arXiv entries, Europe PMC results, DOAB items, Internet Archive items). */
+/** Search results read from one answer (arXiv entries, Europe PMC results, Internet Archive items). */
 const RESULTS_READ = 5;
+/** Records asked for and read from DOAB, in its one request: a title without its subtitle brings many. */
+const DOAB_RESULTS_READ = 25;
 const DOAB_METADATA_READ = 200;
-const DOAB_BITSTREAMS_READ = 20;
 const IA_FILES_READ = 500;
 const LICENCE_MAX = 100;
 const TITLE_QUERY_MAX = 300;
@@ -187,6 +193,9 @@ function titleWords(w: WorkCandidate): string | undefined {
   return cut.slice(0, cut.lastIndexOf(" ") > 0 ? cut.lastIndexOf(" ") : TITLE_QUERY_MAX);
 }
 
+/** What DOAB and the Internet Archive are asked for: the words of the title before its subtitle (FR-1040). */
+const mainTitleWords = (w: WorkCandidate) => titleWords(typeof w.title === "string" ? { ...w, title: titleParts(w.title).main } : w);
+
 const familyOf = (c: Creator | undefined) => (c && typeof c.family === "string" ? normalizeTitle(c.family) : "");
 /** The first author's family name as words (the first creator with a family name, an author before others). */
 function firstFamily(w: WorkCandidate): string | undefined {
@@ -205,9 +214,37 @@ export function sameTitle(a: string, b: string): boolean {
   return A.length > 0 && A.length === B.length && A.every((x, i) => x === B[i]);
 }
 
-/** True when the found item is the record's work: the same title (`sameTitle`) and a creator holding a family name of the record. */
-function sameWork(w: WorkCandidate, foundTitle: string | undefined, foundNames: string[]): boolean {
-  if (!foundTitle || typeof w.title !== "string" || !sameTitle(foundTitle, w.title)) return false;
+/** A title before and after its first colon, one between two digits ("3:10 to Yuma") not counted; `sub` is "" without a subtitle. */
+function titleParts(t: string): { main: string; sub: string } {
+  const at = t.search(/(?<!\d)[:：]|[:：](?!\d)/u);
+  const main = t.slice(0, Math.max(at, 0));
+  const sub = t.slice(at + 1);
+  return contentWords(main).length && contentWords(sub).length ? { main, sub } : { main: t, sub: "" };
+}
+
+/** Beside F2's volume words: what says that a title is of another volume, part or edition, or of a work about the book. */
+const OTHER_BOOK_WORDS: ReadonlySet<string> = new Set(["volumes", "vols", "parts", "bd", "teil", "auflage", "edn", "revised", "abridged", "review", "reviews", "supplement", "erratum", "errata", "corrigendum", "companion", "workbook", "index"]);
+/** True when a subtitle holds one of those words, or a number that is not a year (1000 to 2099). */
+function namesOtherBook(sub: string): boolean {
+  const words = segmentsOf(sub.slice(0, 4000)).flatMap(segmentTokens);
+  return words.some((x, i) => VOLUME_WORDS.has(x) || OTHER_BOOK_WORDS.has(x) || (!/^(?:1\d|20)\d\d$/u.test(x) && numberValue(x, words[i - 1]) !== undefined));
+}
+
+/**
+ * True when two titles are of one book (FR-1040): the same title (`sameTitle`), or the same title before the subtitle
+ * where only one of the two gives a subtitle and that names no other book. Two different subtitles are two books.
+ */
+function sameBookTitle(a: string, b: string): boolean {
+  if (sameTitle(a, b)) return true;
+  const A = titleParts(a);
+  const B = titleParts(b);
+  if (!A.sub === !B.sub) return false;
+  return sameTitle(A.main, B.main) && !namesOtherBook(A.sub || B.sub);
+}
+
+/** True when the found item is the record's work: the same title (`same`: `sameTitle` or, for a book, `sameBookTitle`) and a creator holding a family name of the record. */
+function sameWork(w: WorkCandidate, foundTitle: string | undefined, foundNames: string[], same: (a: string, b: string) => boolean = sameTitle): boolean {
+  if (!foundTitle || typeof w.title !== "string" || !same(foundTitle, w.title)) return false;
   const families = (Array.isArray(w.creators) ? w.creators.slice(0, 100) : []).map(familyOf).filter((f) => f.length >= 2);
   return foundNames.some((name) => {
     const words = ` ${normalizeTitle(name.slice(0, 1000))} `;
@@ -218,7 +255,8 @@ function sameWork(w: WorkCandidate, foundTitle: string | undefined, foundNames: 
 // ---------------------------------------------------------------------------------------------------------------
 // Asking
 
-type Raw = { url: string; base?: URL; kind: "pdf" | "epub"; version?: CopyOffer["version"]; licence?: string; built?: true };
+/** An address a service gave; without a `kind` it is a page, not a file: only ever a link. */
+type Raw = { url: string; kind?: "pdf" | "epub"; version?: CopyOffer["version"]; licence?: string; built?: true };
 
 /** An answer that is not of the expected shape: never cached, the service skipped. */
 class BadAnswer extends Error {}
@@ -387,25 +425,25 @@ async function fromSemanticScholar(w: WorkCandidate, ctx: LookupContext): Promis
   return url ? [{ url, kind: "pdf", licence: licenceOf(j.openAccessPdf.license) }] : [];
 }
 
-const DOAB_BASE = new URL("https://directory.doabooks.org/");
-const kindOf = (mime: unknown, name: unknown): "pdf" | "epub" | undefined => {
-  if (mime === "application/pdf") return "pdf";
-  if (mime === "application/epub+zip") return "epub";
-  if (typeof name === "string" && name.length <= 300) {
-    if (/\.pdf$/iu.test(name)) return "pdf";
-    if (/\.epub$/iu.test(name)) return "epub";
-  }
-  return undefined;
-};
+/**
+ * The titles a DOAB record goes by: `dc.title` with each `dc.title.alternative` as its subtitle. A `dc.title` that holds
+ * a subtitle of its own stands alone (the alternative is then a translation, say), unless an alternative names a volume,
+ * a part or an edition: that always counts.
+ */
+function doabTitles(title: string, alternatives: string[]): string[] {
+  const other = alternatives.filter(namesOtherBook);
+  const subs = other.length ? other : titleParts(title).sub ? [] : alternatives;
+  return subs.length ? subs.map((x) => `${title}: ${x}`) : [title];
+}
 
 async function fromDoab(w: WorkCandidate, ctx: LookupContext): Promise<Raw[]> {
-  const title = titleWords(w);
+  const title = mainTitleWords(w);
   if (w.type !== "book" || !title || !firstFamily(w)) return [];
   const q = `dc.title:"${title}"`;
-  const items = await ask(ctx, `https://directory.doabooks.org/rest/search?query=${enc(q)}&expand=metadata,bitstreams`, `free-copy:doab:${title}`, (b) => {
+  const items = await ask(ctx, `https://directory.doabooks.org/rest/search?query=${enc(q)}&expand=metadata&limit=${DOAB_RESULTS_READ}`, `free-copy:doab:${title}`, (b) => {
     const j = jsonOf(b);
     if (!Array.isArray(j)) throw new Error("shape");
-    return j.slice(0, RESULTS_READ);
+    return j.slice(0, DOAB_RESULTS_READ);
   });
   const out: Raw[] = [];
   for (const item of items ?? []) {
@@ -414,13 +452,13 @@ async function fromDoab(w: WorkCandidate, ctx: LookupContext): Promise<Raw[]> {
     const values = (key: string) => meta.filter((m) => m.key === key).flatMap((m) => (typeof m.value === "string" ? [m.value.slice(0, 4000)] : []));
     const foundTitle = values("dc.title")[0] ?? text(item.name);
     const names = [...values("dc.contributor.author"), ...values("dc.contributor.editor"), ...values("dc.creator")];
-    if (!sameWork(w, foundTitle, names)) continue;
-    for (const url of values("oapen.identifier.downloadUrl")) if (url.length <= FREE_COPY_ADDRESS_MAX) out.push({ url, kind: "pdf" });
-    for (const b of list(item.bitstreams, DOAB_BITSTREAMS_READ)) {
-      if (!isRecord(b)) continue;
-      const kind = kindOf(b.mimeType, b.name);
-      const url = text(b.retrieveLink, FREE_COPY_ADDRESS_MAX);
-      if (kind && url) out.push({ url, base: DOAB_BASE, kind });
+    if (!foundTitle || !doabTitles(foundTitle, values("dc.title.alternative")).some((t) => sameWork(w, t, names, sameBookTitle))) continue;
+    for (const v of values("dc.identifier")) {
+      const u = parseFreeCopyAddress(v.trim());
+      if (!u) continue;
+      if (u.protocol === "http:" && u.hostname === "library.oapen.org" && u.port === "") u.protocol = "https:";
+      const end = /\.(pdf|epub)$/iu.exec(u.pathname)?.[1]?.toLowerCase();
+      out.push({ url: u.href, ...(end === "pdf" || end === "epub" ? { kind: end } : {}) });
     }
   }
   return out;
@@ -479,7 +517,7 @@ function iaFiles(files: unknown): { pdf?: string; epub?: string } {
 }
 
 async function fromInternetArchive(w: WorkCandidate, ctx: LookupContext): Promise<Raw[]> {
-  const title = titleWords(w);
+  const title = mainTitleWords(w);
   const family = firstFamily(w);
   if (w.type !== "book" || !title || !family) return [];
   const q = `title:("${title}") AND creator:(${family}) AND mediatype:texts`;
@@ -507,7 +545,7 @@ async function fromInternetArchive(w: WorkCandidate, ctx: LookupContext): Promis
       continue;
     }
     if (!item || !isRecord(item.metadata) || !iaItemOpen(item.metadata)) continue;
-    if (!sameWork(w, text(item.metadata.title), names(item.metadata.creator))) continue;
+    if (!sameWork(w, text(item.metadata.title), names(item.metadata.creator), sameBookTitle)) continue;
     const { pdf, epub } = iaFiles(item.files);
     if (pdf) out.push({ url: `https://archive.org/download/${id}/${encodeURIComponent(pdf)}`, kind: "pdf", built: true });
     if (epub) out.push({ url: `https://archive.org/download/${id}/${encodeURIComponent(epub)}`, kind: "epub", built: true });
@@ -584,9 +622,9 @@ export async function findFreeCopies(
     const mine: CopyOffer[] = [];
     const seen = new Set<string>();
     for (const r of raws[i] ?? []) {
-      const u = parseFreeCopyAddress(r.url, r.base);
+      const u = parseFreeCopyAddress(r.url);
       if (!u) continue;
-      if (fileHostAllowed(u)) {
+      if (r.kind && fileHostAllowed(u)) {
         if (offered.has(u.href) || seen.has(u.href)) continue;
         seen.add(u.href);
         mine.push({ source, url: u.href, kind: r.kind, ...(r.version ? { version: r.version } : {}), ...(r.licence ? { licence: r.licence } : {}) });
