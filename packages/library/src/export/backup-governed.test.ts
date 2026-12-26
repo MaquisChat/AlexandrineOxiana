@@ -769,7 +769,7 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
     });
   });
 
-  it("listed, and its temporary file is there with other bytes: it goes where the listed archive is whole, and stays where it is not", async () => {
+  it("listed, and its temporary file is there with other bytes: it goes where the listed archive is whole or where it was cut off, and stays otherwise", async () => {
     const w = await whole();
     await writeFile(w.at.state, w.begun);
     await writeFile(w.tmp, "torn");
@@ -780,10 +780,15 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
 
     await writeFile(w.at.state, w.begun);
     await rm(w.r.path);
+    const whole2 = await readFile(join(backupsDir(), (await backupFiles())[0]!));
+    await writeFile(w.tmp, whole2);
+    await kit.reopen();
+    expect(await readFile(w.tmp)).toEqual(whole2);
+    expect(await pending()).toEqual(["create"]);
     await writeFile(w.tmp, "torn");
     await kit.reopen();
-    expect(await readFile(w.tmp, "utf8")).toBe("torn");
-    expect(await pending()).toEqual(["create"]);
+    expect(await backupFiles()).not.toContain(w.tmp.slice(backupsDir().length + 1));
+    expect(await pending()).toEqual([]);
   });
 
   it("an entry of the list with other bytes, or of another project, proves nothing: an unfinished backup is cleared", async () => {

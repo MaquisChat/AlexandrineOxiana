@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@ao/core";
 import { destroyRaw, destroyRawHeld } from "../retention.js";
-import { SimulatedCrash } from "../repo/testing.js";
+import { SimulatedCrash, seams } from "../repo/testing.js";
 import { BACKUPS_MANIFEST, BACKUPS_STATE, BackupDiscardedError, backupFailure, backupProject, backupSeams, listBackups, unresolvedBackupsOf } from "./backup.js";
 import { OPEN_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "./test-kit.js";
 
@@ -19,6 +19,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   syncBuiltinESMExports();
+  seams.failAuditAppendFor = undefined;
   for (const k of Object.keys(backupSeams)) delete (backupSeams as Record<string, unknown>)[k];
   await kit.close();
 });
@@ -214,5 +215,123 @@ describe("FR-1142: an older log, record and list beside an archive", () => {
     await kit.reopen();
     expect(await files()).toEqual([]);
     expect((await readFile(elsewhere)).equals(bytes)).toBe(true);
+  });
+
+  it.each(["loops", "is never answered for by the disk"])("an entry of nobody's or of another project that %s, in a list made anew: it stops no destruction of this one", async (how) => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    const other = await makeProject(kit, OPEN_GOV, false, "Other");
+    const raw = await recording(p);
+    await backupProject(kit.repo, p.id);
+    const theirs = (await backupProject(kit.repo, other.id)).path;
+    const loop = "Zzz - backup - modified 2026-01-01 0101.zip";
+    if (how === "loops") await symlink(loop, join(B(), loop));
+    else {
+      await writeFile(theirs, "damaged");
+      noAnswer((path) => path === theirs);
+    }
+    await rm(listFile());
+    await kit.reopen();
+    await listBackups(kit.repo, p.id);
+    expect((JSON.parse(await readFile(listFile(), "utf8")) as { unresolved: string[] }).unresolved).toHaveLength(1);
+    expect((await destroyRaw(kit.repo, p.id, [raw], "tester")).status).toBe("deleted");
+  });
+
+  it.each(["gone", "another file"])("the list names a backup whose file is %s, and its temporary file was cut off: that is removed, and stops no destruction", async (how) => {
+    const x = await twoBackups();
+    if (how === "gone") await rm(x.path);
+    else await writeFile(x.path, "other");
+    await writeFile(x.tmp, x.bytes.subarray(0, x.bytes.length - 400));
+    await writeFile(stateFile(), x.whole);
+    await kit.reopen();
+    expect(await files()).not.toContain(x.tmp.slice(B().length + 1));
+    expect((await destroyRaw(kit.repo, x.p.id, [x.raw], "tester")).status).toBe(how === "gone" ? "none" : "deleted"); // the older backup is from before the recording
+  });
+
+  it("a destruction that cannot go on for an interrupted backup names its file", async () => {
+    const x = await twoBackups();
+    await rm(x.path);
+    // Whole, and not the listed one.
+    const another = await readFile(join(B(), (await files())[0]!));
+    await writeFile(x.tmp, another);
+    await writeFile(stateFile(), x.whole);
+    await kit.reopen();
+    await expect(destroyRaw(kit.repo, x.p.id, [x.raw], "tester")).rejects.toThrow(x.tmp.slice(B().length + 1));
+    expect(await readFile(x.tmp)).toEqual(another);
+  });
+
+  it.each(["after-zip", "before-commit"] as const)("a drive without hard links: what a crash (%s) leaves of an unfinished backup goes at the next opening", async (point) => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    await backupProject(kit.repo, p.id);
+    const before = await files();
+    vi.spyOn(fsp, "link").mockRejectedValue(Object.assign(new Error("ENOTSUP"), { code: "ENOTSUP", syscall: "link" }));
+    syncBuiltinESMExports();
+    clock("10:30");
+    backupSeams.crashAt = point;
+    await expect(backupProject(kit.repo, p.id, { prune: false })).rejects.toBeInstanceOf(SimulatedCrash);
+    delete backupSeams.crashAt;
+    await kit.reopen();
+    expect(await files()).toEqual(before);
+    expect(await pending()).toEqual([]);
+  });
+
+  it.each([1, 2, 3, 4, 5])("a finished backup beside an older record, list and log: %s looks at it that the disk does not answer remove nothing", async (times) => {
+    const x = await twoBackups();
+    await writeFile(stateFile(), x.whole);
+    await writeFile(listFile(), x.list);
+    await writeFile(logOf(x.p), x.logBegun);
+    const answers = noAnswer((path) => path === x.path, times);
+    await kit.reopen();
+    await listBackups(kit.repo, x.p.id).catch(() => {});
+    answers();
+    await kit.reopen();
+    expect(await readFile(x.path)).toEqual(x.bytes);
+  });
+
+  it("another caller is settling an interrupted backup: a destruction waits for it, and names and removes it", async () => {
+    const x = await twoBackups();
+    await rename(x.path, x.tmp); // finished by the log
+    await writeFile(stateFile(), x.whole);
+    await writeFile(listFile(), x.list);
+    const real = fsp.link;
+    let [go, came] = [() => {}, () => {}];
+    const gate = new Promise<void>((r) => (go = r));
+    const reached = new Promise<void>((r) => (came = r));
+    let named = 0;
+    vi.spyOn(fsp, "link").mockImplementation(async (a, b) => {
+      if (String(a) === x.tmp) {
+        named++;
+        came();
+        await gate;
+      }
+      return real(a, b);
+    });
+    syncBuiltinESMExports();
+    const listing = listBackups(kit.repo, x.p.id);
+    await reached;
+    const destruction = destroyRaw(kit.repo, x.p.id, [x.raw], "tester");
+    const early = await Promise.race([destruction, new Promise((r) => setTimeout(() => r("waits"), 500))]);
+    go();
+    await listing;
+    expect(early).toBe("waits");
+    expect(named).toBe(1); // settled once, not by both
+    expect(containing(await destruction)).toContain(`Backups/${x.name}`);
+    expect(await files()).not.toContain(x.name);
+  });
+
+  it("the audit entry could not be written and the archive could not be taken back: it goes at the next opening", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    let answers = () => {};
+    backupSeams.beforeCommit = async () => {
+      delete backupSeams.beforeCommit;
+      answers = noAnswer((path) => path.startsWith(join(B(), "Sure - ")) && !path.includes(".tmp-"));
+      seams.failAuditAppendFor = p.id;
+    };
+    await expect(backupProject(kit.repo, p.id)).rejects.toThrow();
+    seams.failAuditAppendFor = undefined;
+    answers();
+    expect(await pending()).toHaveLength(1);
+    await kit.reopen();
+    expect(await files()).toEqual([]);
+    expect(await pending()).toEqual([]);
   });
 });
