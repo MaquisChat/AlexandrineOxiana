@@ -284,3 +284,38 @@ describe("the videos a YouTube channel shows (FR-1083)", () => {
     expect(collectPostLinks(doc, "https://www.youtube.com/@coastlab.example/shorts", selectors)).toEqual(["https://www.youtube.com/watch?v=FAKEsho0001"]);
   });
 });
+
+describe("YouTube channels under every address the app knows (FR-1083)", () => {
+  const YT = "https://www.youtube.com/";
+  const at = (path: string, doc = page("")) => extractPage(doc, YT + path, selectors);
+
+  it("a name of any alphabet and of one or two letters, written out or with percent escapes", () => {
+    for (const [name, path] of [["\u5b57", "@%E5%AD%97"], ["ab", "@ab/videos"], ["\u6d77\u5cb8\u7814\u7a76", "@\u6d77\u5cb8\u7814\u7a76/community"], ["coastlab.example", "@coastlab.example"]]) {
+      expect(at(path!), path).toMatchObject({ kind: "channel", handle: name });
+    }
+    expect(at("@%E5%AD%97/videos").canonicalUrl).toBe(`${YT}@%E5%AD%97`);
+    // Malformed escapes name nobody, and "@" alone is no name.
+    for (const path of ["@%E5%AD", "@"]) expect(at(path)).toMatchObject({ kind: "page", mediaUrls: [] });
+  });
+
+  it("/c/, /user/ and /channel/ are channels without a handle; a canonical link to another one does not count", () => {
+    for (const path of ["c/CoastLab", "user/coastlab", "channel/UCFAKEchannel00000000001"]) {
+      const r = at(`${path}/videos`);
+      expect(r, path).toEqual({ platform: "youtube", kind: "channel", canonicalUrl: YT + path, mediaUrls: [] });
+    }
+    expect(at("c/CoastLab", page("", `<link rel="canonical" href="${YT}c/AnotherLab">`)).canonicalUrl).toBe(`${YT}c/CoastLab`);
+    expect(at("about/")).toMatchObject({ kind: "page" });
+  });
+
+  it("a video's channel is read from its link in the same way, and the name a present channel page shows", () => {
+    const watch = (href: string) => page(`<ytd-watch-metadata><ytd-channel-name><a href="${href}">Coast Lab</a></ytd-channel-name></ytd-watch-metadata>`);
+    expect(at("watch?v=FAKEvid0001", watch("/@%E5%AD%97")).handle).toBe("\u5b57");
+    expect(at("watch?v=FAKEvid0001", watch("/@ab")).handle).toBe("ab");
+    for (const href of ["/@%E5%AD", "/channel/UCFAKEchannel00000000001"]) {
+      const r = at("watch?v=FAKEvid0001", watch(href));
+      expect(r.displayName, href).toBe("Coast Lab");
+      expect(r, href).not.toHaveProperty("handle");
+    }
+    expect(at("c/CoastLab", fixture("youtube-channel.html")).displayName).toBe("Coast Lab Example");
+  });
+});

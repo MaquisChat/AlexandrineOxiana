@@ -15,3 +15,12 @@ export interface PlatformExtractor {
   /** A link to one of the platform's posts/videos, in its plain form; undefined for anything else. */
   postLink(u: URL): string | undefined;
 }
+
+/** A path segment or handle without its percent escapes; undefined when they are malformed (then it names nobody). */
+export function decoded(s: string): string | undefined {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return undefined;
+  }
+}

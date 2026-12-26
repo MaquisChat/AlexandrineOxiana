@@ -5,6 +5,7 @@
  *  - values are checked for their kind (counts are plain whole numbers, dates are ISO 8601, links
  *    are http(s)); anything else is left out, never reinterpreted ("12.4K" is not 12,400).
  */
+import { decoded } from "./platform.js";
 import type { Alternative, FieldName, PageSelectors } from "../selectors-schema.js";
 
 const MAX_TEXT = 20_000;
@@ -140,7 +141,8 @@ export function readCommon(doc: Document, url: string, page: PageSelectors | und
   const f = page?.fields ?? {};
   const one = (name: FieldName) => readOne(doc, f[name], shown);
   const out: CommonFields = { mediaUrls: [] };
-  const handle = one("handle")?.replace(/^@/, "");
+  // A name read from a link may stand there with percent escapes.
+  const handle = decoded(one("handle")?.replace(/^@/, "") ?? "");
   if (handle) out.handle = handle;
   const displayName = one("displayName");
   if (displayName) out.displayName = displayName;

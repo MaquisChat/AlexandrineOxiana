@@ -476,3 +476,17 @@ describe("a page that moved inside itself since it was loaded (FR-1082)", () => 
     expect(sf.source.provenance.platformSnapshot).toBeUndefined();
   });
 });
+
+it("a post without a handle has the shown channel name as its author, in the source and as evidence (FR-1083)", async () => {
+  const p = await makeProject(kit, GOV);
+  const save = async (extracted: Record<string, unknown>) => {
+    const r = await captureBrowserPage(kit.repo, p.id, { url: "https://www.youtube.com/watch?v=FAKEvid0001", screenshotPng: PNG, extracted });
+    const sf = await kit.repo.getSource(p.id, r.sourceId);
+    return [sf.source.creators, sf.fieldEvidence.filter((e) => e.field === "/creators").map((e) => e.value)];
+  };
+  const named = [{ literal: "Coast Lab Example", role: "author" }];
+  expect(await save({ displayName: "Coast Lab Example" })).toEqual([named, [named]]);
+  const both = [{ handle: "coastlab.example", literal: "Coast Lab Example", role: "author" }];
+  expect(await save({ handle: "coastlab.example", displayName: "Coast Lab Example" })).toEqual([both, [both]]);
+  expect(await save({})).toEqual([[], []]);
+});

@@ -136,12 +136,19 @@ function extensionDay(ex: ExtractedPage): string | undefined {
   return day && EdtfLite.safeParse(day).success ? day : undefined;
 }
 
+/** The account the extension read: its handle and shown name, or the shown name alone where the page gives no handle (FR-1083). */
+function extensionAuthor(ex: ExtractedPage): Creator[] | undefined {
+  if (ex.handle) return [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }];
+  return ex.displayName ? [{ literal: ex.displayName, role: "author" }] : undefined;
+}
+
 /** The page's data as `page-dom` field evidence (only what the extension read; nothing guessed). */
 function pageEvidence(ex: ExtractedPage, at: string): FieldEvidence[] {
   const src = { kind: "page-dom" as const, provider: "browser-extension" };
   const out: FieldEvidence[] = [];
   if (ex.caption) out.push({ field: "/title", value: ex.caption.split("\n")[0]!.slice(0, 500), source: src, quote: ex.caption.slice(0, 2000), at });
-  if (ex.handle) out.push({ field: "/creators", value: [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }], source: src, at });
+  const author = extensionAuthor(ex);
+  if (author) out.push({ field: "/creators", value: author, source: src, at });
   const day = extensionDay(ex);
   if (day) out.push({ field: "/issued", value: day, source: src, at });
   return out;
@@ -363,7 +370,7 @@ async function storeBrowserPage(
       projectIds: [projectId],
       type: social ? "social-post" : "webpage",
       title: { variants: [{ lang: "und", kind: "original", value: title }] },
-      creators: ex.handle ? [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }] : (declared?.creators ?? []),
+      creators: extensionAuthor(ex) ?? declared?.creators ?? [],
       ...(day ? { issued: day } : {}),
       ...(declared?.site ? { container: { variants: [{ lang: "und", kind: "original" as const, value: declared.site }] } } : {}),
       // The platform from the URL ("other" for a web page), so a protocol's platform list applies (R99 I8).

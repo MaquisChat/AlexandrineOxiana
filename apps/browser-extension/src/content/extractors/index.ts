@@ -31,6 +31,7 @@ function sameItem(platform: PlatformExtractor, canonical: string | undefined, id
   const c = canonical ? platform.identify(new URL(canonical)) : undefined;
   if (!c || c.kind !== id.kind || c.postId !== id.postId) return undefined;
   if (id.postId === undefined && c.handle?.toLowerCase() !== id.handle?.toLowerCase()) return undefined;
+  if (id.postId === undefined && id.handle === undefined && c.canonical !== id.canonical) return undefined;
   return canonical;
 }
 

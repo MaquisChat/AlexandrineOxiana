@@ -1,10 +1,9 @@
 /** YouTube: which page this is comes from the address; everything else from selectors.json. */
-import type { PlatformExtractor } from "./platform.js";
+import { decoded, type PageIdentity, type PlatformExtractor } from "./platform.js";
 
 const HOSTS = ["youtube.com", "www.youtube.com", "m.youtube.com"];
 const ID = /^[A-Za-z0-9_-]{11}$/;
 const SHORTS = /^\/shorts\/([A-Za-z0-9_-]{11})\/?$/;
-const CHANNEL = /^\/(@[A-Za-z0-9._-]{3,30}|channel\/UC[A-Za-z0-9_-]{22})(\/(videos|shorts|streams|featured))?\/?$/;
 
 function videoId(u: URL): string | undefined {
   if (u.pathname === "/watch") {
@@ -14,15 +13,22 @@ function videoId(u: URL): string | undefined {
   return SHORTS.exec(u.pathname)?.[1];
 }
 
+/** A channel by the rule of the app (packages/core/src/capture/platforms.ts): a name of any alphabet and length, or /channel/, /c/ and /user/. */
+function channel(u: URL): PageIdentity | undefined {
+  const [first = "", second] = u.pathname.split("/").filter(Boolean);
+  const handle = first.startsWith("@") && first.length > 1 ? decoded(first.slice(1)) : undefined;
+  if (handle !== undefined) return { kind: "channel", handle, canonical: `https://www.youtube.com/${first}` };
+  if ((first === "channel" || first === "c" || first === "user") && second) return { kind: "channel", canonical: `https://www.youtube.com/${first}/${second}` };
+  return undefined;
+}
+
 export const youtube: PlatformExtractor = {
   name: "youtube",
   hosts: HOSTS,
   identify(u) {
     const id = videoId(u);
     if (id) return { kind: "video", postId: id, canonical: `https://www.youtube.com/watch?v=${id}` };
-    const c = CHANNEL.exec(u.pathname);
-    if (c) return { kind: "channel", ...(c[1]!.startsWith("@") ? { handle: c[1]!.slice(1) } : {}), canonical: `https://www.youtube.com/${c[1]}` };
-    return undefined;
+    return channel(u);
   },
   postLink(u) {
     if (!HOSTS.includes(u.hostname)) return undefined;

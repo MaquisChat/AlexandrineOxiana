@@ -54,7 +54,7 @@
         "video": {
           "fields": {
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }],
-            "handle": [{ "css": "ytd-watch-metadata ytd-channel-name a[href]", "read": "attr:href", "pattern": "^/@([A-Za-z0-9._-]{3,30})$" }],
+            "handle": [{ "css": "ytd-watch-metadata ytd-channel-name a[href]", "read": "attr:href", "pattern": "^/@([^/?#]+)/?$" }],
             "displayName": [{ "css": "ytd-watch-metadata ytd-channel-name a" }],
             "caption": [{ "css": "ytd-watch-metadata h1 yt-formatted-string" }],
             "postedAt": [{ "css": "[itemtype$='VideoObject'][itemid*='{postId}'] meta[itemprop='datePublished']", "read": "attr:content" }, { "css": "[itemtype$='VideoObject']:not([itemid]) meta[itemprop='datePublished']", "read": "attr:content", "loaded": true }],
@@ -67,7 +67,7 @@
         "channel": {
           "fields": {
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }],
-            "displayName": [{ "css": "#page-header h1 .yt-core-attributed-string" }]
+            "displayName": [{ "css": "#page-header h1 .yt-core-attributed-string" }, { "css": "yt-page-header-view-model h1 > span.ytAttributedStringHost" }]
           },
           "postLinks": [{ "css": "ytd-rich-grid-renderer ytd-rich-item-renderer:not(ytd-rich-section-renderer *) a[href]", "read": "attr:href", "card": "ytd-rich-item-renderer" }, { "css": "ytd-rich-grid-media:not(ytd-rich-section-renderer *) a[href]", "read": "attr:href", "card": "ytd-rich-grid-media" }]
         }
