@@ -16,7 +16,7 @@ import { PolicyDeniedError, type Repo } from "../repo/index.js";
 import { setProjectTimeZone, updateSourceRechecked } from "../repo/repo.js";
 import { decryptBytes } from "../repo/io.js";
 import { openTestRepo } from "../repo/testing.js";
-import { destroyRaw } from "../retention.js";
+import { destroyRaw, retentionDue } from "../retention.js";
 import { WorkerClient, WorkerUnavailableError, devWorkerPython, publishSeams, startWorker } from "../worker-client.js";
 import { AcknowledgementRequiredError, COOKIES_ACKNOWLEDGEMENT, plainReason, toolMissingReason } from "./errors.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
@@ -43,6 +43,17 @@ const NO_DOWNLOADER_GOV = `identifiability:
 encryption:
   atRest: optional
 captureMethods: [manual_upload]
+`;
+const RAW_DUE_GOV = `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: false
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+retention:
+  rawDataDestroyAfter: 2026-01-01
+captureMethods: [downloader]
 `;
 const YT = "https://www.youtube.com/watch?v=aoTest00001&si=trackme&utm_source=share";
 const YT_CONFLICT = "https://youtu.be/aoTest00002";
@@ -1437,6 +1448,36 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
         ["platform-metadata", "destroyed", false],
         ["platform-captions", includeDerived ? "destroyed" : undefined, !includeDerived],
       ]);
+    });
+
+    it.each([["an open project", false], ["an encrypted one", true]] as const)("nothing else was saved with them (FR-1166), in %s: they are kept as the raw files of the source, are on the list of raw data that is due, and go with it", async (_what, encrypted) => {
+      const p = await project(RAW_DUE_GOV, encrypted);
+      process.env.FAKE_TOOL_MODE = "live"; // the tool ends well and brings nothing more
+      const w = await startToolWorker({
+        beforeCapture: async (job) => {
+          await mkdir(job.output, { recursive: true });
+          for (const t of ["en", "de"]) await writeFile(join(job.output, `aoTest00001.${t}.vtt`), `WEBVTT\n\n00:00.000 --> 00:01.000\ncaption words ${t}\n`);
+        },
+      });
+      closers.push(() => w.close());
+      const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
+      const out = await c.captureUrl(p.id, YT, { transcribe: false });
+      expect(out).toMatchObject({ status: "incomplete" });
+      const sf = await repo.getSource(p.id, out.sourceId!);
+      expect(sf.assets.map((a) => [a.role, a.kind, / - platform-captions - (\S+)\.vtt(\.enc)?$/.exec(base(a.path))?.[1]])).toEqual([["original", "platform-captions", "de"], ["original", "platform-captions", "en"]]);
+      const ids = sf.assets.map((a) => a.id);
+      expect(Object.keys(sf.source.provenance.fileHashes).sort()).toEqual([...ids].sort());
+      expect(sf.assets.every((a) => a.encrypted === encrypted)).toBe(true);
+      // Sealed once: opened with the project's key, each holds its words.
+      const words = async (a: (typeof sf.assets)[number]) => {
+        const raw = await readFile(join(lib.root, a.path));
+        return (encrypted ? await decryptBytes((id) => ring.get(id), raw) : raw).toString("utf8");
+      };
+      expect(await Promise.all(sf.assets.map(words))).toEqual(["de", "en"].map((t) => `WEBVTT\n\n00:00.000 --> 00:01.000\ncaption words ${t}\n`));
+      expect(await retentionDue(repo, p.id, new Date("2099-01-01T00:00:00Z"))).toEqual([{ sourceId: sf.source.id, assetIds: ids }]);
+      await destroyRaw(repo, p.id, ids, "tester");
+      expect(sf.assets.some((a) => existsSync(join(lib.root, a.path)))).toBe(false);
+      expect((await readdir(join(lib.root, ".tmp"))).filter((n) => n.startsWith("capture-"))).toEqual([]);
     });
 
     it("a comments file was saved with them too: they name that, as before", async () => {

@@ -40,6 +40,7 @@ import { createHash } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import {
+  Annotation,
   evaluate,
   newId,
   parseGovernance,
@@ -61,6 +62,7 @@ import { appendLibraryRefusal } from "./library-audit.js";
 import { pausedSchedulesText } from "./schedules.js";
 import { SEALED_LINE_PURPOSES } from "./sealed-purposes.js";
 import { loadProjectFolder, parseProjectJson, type Manifest, type ProjectState, type RepoCore } from "./state.js";
+import { SET_ASIDE } from "./joined-annotations.js";
 import { listSourceIds, readSourceFile } from "./sources.js";
 
 /**
@@ -563,6 +565,20 @@ export async function adoptRestoredProject(
         const b = await fsp.readFile(abs);
         return abs.endsWith(".enc") ? (await decryptBytes(getKey, b)).toString("utf8") : b.toString("utf8");
       };
+      /**
+       * The highlights in a source's own file; undefined: the file is damaged, by the rule a source is read by (it cannot be
+       * opened, or does not hold them). A disk that does not give it says nothing of that: the restore fails (FR-1164).
+       */
+      const readAnnotations = async (abs: string): Promise<Array<{ id: string }> | undefined> => {
+        const b = await fsp.readFile(abs);
+        try {
+          const held: unknown = JSON.parse((abs.endsWith(".enc") ? await decryptBytes(getKey, b) : b).toString("utf8"));
+          Annotation.array().parse(held);
+          return held as Array<{ id: string }>;
+        } catch {
+          return undefined;
+        }
+      };
       const writeText = async (abs: string, text: string) => {
         await writeFileAtomic(abs, abs.endsWith(".enc") ? await encryptBytes(key!, keyId!, text) : text, { mode: 0o600 });
       };
@@ -579,6 +595,8 @@ export async function adoptRestoredProject(
       const files = await walkFiles(staging);
       const sourceFiles = files.filter((f) => /^Sources\/[^/]+\/source\.json(\.enc)?$/u.test(f));
       const parsedSources = new Map<string, Record<string, unknown>>();
+      /** The damaged highlights files (FR-1164). */
+      const damaged = new Set<string>();
       for (const f of sourceFiles) {
         const sf = JSON.parse(await readText(join(staging, f))) as { source: { id: string }; assets: Array<{ id: string }>; annotations: Array<{ id: string }> };
         parsedSources.set(f, sf as unknown as Record<string, unknown>);
@@ -588,7 +606,11 @@ export async function adoptRestoredProject(
         // Pending viewing-proxy jobs (R31's file record of worker jobs).
         for (const j of (sf as { pendingProxies?: Array<{ id: string }> }).pendingProxies ?? []) ids.set(j.id, newId());
         const annFile = f.replace(/source\.json(\.enc)?$/u, (_m, enc: string | undefined) => `annotations.json${enc ?? ""}`);
-        if (files.includes(annFile)) for (const a of JSON.parse(await readText(join(staging, annFile))) as Array<{ id: string }>) ids.set(a.id, newId());
+        if (files.includes(annFile)) {
+          const annotations = await readAnnotations(join(staging, annFile));
+          if (annotations) for (const a of annotations) ids.set(a.id, newId());
+          else damaged.add(annFile);
+        }
       }
       // Import batches and review entries (R92: no id is shared with the original in the index).
       for (const f of files.filter((x) => /(^|\/)batch\.json(\.enc)?$/u.test(x))) {
@@ -720,7 +742,19 @@ export async function adoptRestoredProject(
         const sf = map(parsedSources.get(f)) as Record<string, unknown>;
         written.push(sf as unknown as (typeof written)[number]);
         const annFile = f.replace(/source\.json(\.enc)?$/u, (_m, enc: string | undefined) => `annotations.json${enc ?? ""}`);
-        if (files.includes(annFile)) {
+        if (damaged.has(annFile)) {
+          // Set aside byte for byte, as the next change of the source would do (writeSourceFile, FR-1005): the record goes on
+          // counting its highlights, so the copy says that they could not be read, as the original does. Where the record has
+          // lost its count and one was set aside earlier, only the file under its own name says so (readSourcePair): it stays
+          // there, and the next change of the source sets it aside.
+          const enc = annFile.endsWith(".enc") ? ".enc" : "";
+          const folder = annFile.slice(0, annFile.lastIndexOf("/"));
+          let at = core.clock().getTime();
+          const aside = () => `${folder}/annotations.unreadable-${new Date(at).toISOString().replace(/[:.]/gu, "-")}.json${enc}`;
+          while (files.includes(aside())) at++; // one set aside earlier keeps its name
+          const earlier = files.some((x) => x.startsWith(`${folder}/`) && SET_ASIDE.test(x.slice(folder.length + 1)));
+          if (sf.annotationCount || !earlier) await renameWithRetry(join(staging, annFile), join(staging, aside()));
+        } else if (files.includes(annFile)) {
           const annJson = JSON.stringify(map(JSON.parse(await readText(join(staging, annFile)))));
           await writeText(join(staging, annFile), annJson);
           if (sf.annotationsSha256) sf.annotationsSha256 = createHash("sha256").update(annJson).digest("hex");

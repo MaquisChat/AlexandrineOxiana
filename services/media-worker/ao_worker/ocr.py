@@ -143,7 +143,7 @@ def run(job: Job, ctx: JobContext) -> dict:
     if tessdata:
         extra_env["TESSDATA_PREFIX"] = tessdata
     sidecar = Path(str(out) + ".txt")
-    out.parent.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(exist_ok=True)
     argv = lambda way, given: [  # noqa: E731
         *ocrmypdf_cmd(),
         *way, "--output-type", "pdf", "--sidecar", str(sidecar),

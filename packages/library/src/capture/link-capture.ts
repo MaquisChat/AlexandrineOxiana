@@ -44,7 +44,7 @@ import { dropStoredCopies } from "../stored-copies.js";
 import { decryptBytes, encryptBytes, makeInside } from "../repo/io.js";
 import { addLocatedDetails, authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoClock, repoLibrary, wouldRefuse, type Repo } from "../repo/repo.js";
 import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
-import { freshComments, type SourceInputFile } from "../repo/sources.js";
+import { freshComments, pageLabel, type SourceInputFile } from "../repo/sources.js";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { WorkerJobError, WorkerToolError, WorkerUnavailableError, type JobResult, type WorkerClient } from "../worker-client.js";
 import { AcknowledgementRequiredError, CaptureCancelledError, incompleteReason, noteHeldSecret, plainReason, toolMissingReason, transcriptToolMissingNote } from "./errors.js";
@@ -700,6 +700,13 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
           path, role: "original", handling: "copy", kind: "platform-comments", metadata: { capturedAt: at }, ...enc,
           ...(item?.includeComments === true && toolFor(c) === "yt-dlp" && toolName === "yt-dlp" ? { [freshComments]: true } : {}),
         });
+      }
+      // FR-1166: subtitles that arrive with nothing else have no file to name as their origin. They are then the raw files of
+      // this source: its provenance names them as it names any other, and they are on the list of raw data that is due.
+      if (!inputs.length) {
+        for (const path of captions.splice(0).sort()) {
+          inputs.push({ path, role: "original", handling: "copy", kind: "platform-captions", metadata: { capturedAt: at }, [pageLabel]: `platform-captions - ${captionTrack(path) || "und"}`, ...enc });
+        }
       }
       // FR-848: the raw comment lists (their stripped forms are written) and the downloaded files nothing stores leave
       // before the source exists. A path that is also an input or a caption is never handed in.

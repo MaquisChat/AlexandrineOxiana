@@ -119,7 +119,7 @@ def run(job: Job, ctx: JobContext) -> dict:
     tags = info.get("format", {}).get("tags", {}) or {}
     max_h = int(p["maxHeight"])
 
-    out.parent.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(exist_ok=True)
     tmp = out.with_name(f".{out.name}.{os.getpid()}.part.mp4")
     movflags = "+faststart+use_metadata_tags"
     argv = [

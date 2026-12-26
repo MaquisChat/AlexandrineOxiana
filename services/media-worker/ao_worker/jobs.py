@@ -137,7 +137,9 @@ class JobContext:
         with self.job.lock:
             if self.job.workdir is None:
                 d = Path(self.job.output).parent / f".work-{self.job.id}"
-                d.parent.mkdir(parents=True, exist_ok=True)
+                # Here and in every job: only the last folder is made, inside one that is there. The output lies in the
+                # library, and a library that was moved meanwhile must not get its old folder back (FR-1165).
+                d.parent.mkdir(exist_ok=True)
                 d.mkdir(mode=0o700, exist_ok=True)
                 if os.name != "nt":
                     os.chmod(d, 0o700)

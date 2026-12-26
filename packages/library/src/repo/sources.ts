@@ -48,7 +48,7 @@ import { SOURCE_CHANGE_UNFINISHED, SOURCE_CHANGE_UNFINISHED_READ_ONLY } from "@a
 /** Only link capture sets this. A JSON file or an import's metadata cannot opt a thread in. */
 export const freshComments = Symbol("freshComments");
 
-/** Only the app's page capture supplies dated file labels, never imported metadata. */
+/** Only the app's own captures supply file labels (a saved page's date, a subtitle track), never imported metadata. */
 export const pageLabel = Symbol("pageLabel");
 
 export interface SourceInputFile {
