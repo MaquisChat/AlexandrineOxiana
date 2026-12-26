@@ -316,6 +316,31 @@ describe("checkZoteroKey", () => {
     expect(sleeps).toEqual([]);
   });
 
+  it("FR-1021: after too many refused keys Zotero answers 429 to the right key too, with no waiting time: the check says it answered with an error, not that it could not be reached", async () => {
+    await setSecret("zotero-api-key", "WrongWrongWrongWrong0000");
+    for (let i = 0; i < 6; i++) expect((await caught(check())).reason).toBe("key-refused");
+    await setSecret("zotero-api-key", KEY);
+    expect(sleeps).toEqual([]);
+    const e = await caught(check());
+    expect(e.reason).toBe("zotero-error");
+    expect(e.message).toBe("Zotero's online service answered with an error. Try again later.");
+    expect(Object.keys(e)).toEqual(["reason"]);
+    expect(sleeps).toEqual([1000, 2000]); // asked again first, as before
+    // The question a sync asks (did the library change?) stays as it was.
+    expect((await caught(unchanged("user:42", 1))).reason).toBe("offline");
+  });
+
+  it("FR-1021: a 429 that is over at the next try, and one on the group list that stays", async () => {
+    z.failNext(1, 429);
+    expect((await check()).userId).toBe("42");
+    const m = new MockAgent();
+    m.disableNetConnect();
+    toClose.push(m);
+    m.get(API).intercept({ path: "/keys/current", method: "GET" }).reply(200, JSON.stringify({ userID: 42, access: { user: { library: true }, groups: { all: { library: true, write: false } } } }), { headers: { "content-type": "application/json" } }).persist();
+    m.get(API).intercept({ path: /^\/users\/42\/groups/u, method: "GET" }).reply(429, "made-up words of the server").persist();
+    expect((await caught(checkZoteroKey({ dispatcher: m, sleep }))).reason).toBe("zotero-error");
+  });
+
   it("a transient 503 is retried and the check succeeds", async () => {
     z.failNext(1, 503);
     expect((await check()).userId).toBe("42");

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fetch, getGlobalDispatcher, request } from "undici";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { useMemorySecrets } from "../../src/secrets-testing.js";
 import { setSecret } from "../../src/secrets.js";
 import type { ScanContext, ScanItem } from "../../src/import/bulk/index.js";
@@ -243,8 +243,37 @@ describe("FakeZotero: keys and permissions", () => {
       expect((await get(p)).status, p).toBe(200);
     }
     z.revokeKey();
-    for (const p of ["/keys/current", "/users/42/groups", "/users/42/items", "/users/42/items/top", "/users/42/collections", "/users/42/deleted", "/users/42/settings/tagColors", "/groups/7/items"]) {
-      expect((await get(p)).status, p).toBe(403);
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      for (const p of ["/keys/current", "/users/42/groups", "/users/42/items", "/users/42/items/top", "/users/42/collections", "/users/42/deleted", "/users/42/settings/tagColors", "/groups/7/items"]) {
+        expect((await get(p)).status, p).toBe(403);
+        now += 300_000; // each on its own: from the seventh refusal in five minutes on it would be a 429 (the next test)
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("FR-1021: after six refused keys every request with a key is a 429, the right key's too, with no waiting time named, until five minutes have passed since the first", async () => {
+    const wrong = "WrongWrongWrongWrong0000";
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      for (let i = 0; i < 6; i++) {
+        expect((await get("/keys/current", { key: wrong })).status).toBe(403);
+        now += 10_000;
+      }
+      for (const a of [await get("/keys/current", { key: wrong }), await get("/keys/current"), await get("/users/42/items")]) {
+        expect([a.status, a.text, a.headers["retry-after"]]).toEqual([429, "Too many authentication failures", undefined]);
+      }
+      expect((await get("/keys/current", { key: null })).status).toBe(403); // no key: none refused
+      now += 239_999;
+      expect((await get("/keys/current")).status).toBe(429);
+      now += 1;
+      expect((await get("/keys/current")).status).toBe(200);
+    } finally {
+      clock.mockRestore();
     }
   });
 

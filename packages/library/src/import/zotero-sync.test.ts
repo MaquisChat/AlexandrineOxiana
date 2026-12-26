@@ -1636,6 +1636,19 @@ describe("FR-1018: a sync against what Zotero's own server answers", () => {
     expect(zoteroWebSince(repo, p.id, U)).toBe(z.libraryVersion(U));
   });
 
+  it("FR-1021: a 429 that stays at the sync's own check of the key is an error Zotero answered; at the cheap question it stays as it was", async () => {
+    const p = await project();
+    await articles(1);
+    let undo = answers("/keys/current", { status: 429 });
+    expect(await sync(await linked(linkOf(p)))).toMatchObject({ outcome: "failed", reason: "zotero-error" });
+    undo();
+    expect((await sync(await stored())).outcome).toBe("finished");
+    undo = answers("/users/42/items/top?", { status: 429 });
+    expect(await sync(await stored())).toMatchObject({ outcome: "failed", reason: "offline" });
+    undo();
+    expect((await sync(await stored())).outcome).toBe("up-to-date");
+  });
+
   it.each<[string, Partial<FakeResponse>]>([
     ["429", { status: 429 }],
     ["500", { status: 500 }],

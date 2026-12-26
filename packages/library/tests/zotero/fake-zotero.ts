@@ -275,6 +275,8 @@ export class FakeZotero {
   private readonly libs = new Map<string, Library>();
   private counter = 0;
   private revoked = false;
+  /** [server] The refused keys of the last while, all from one address (see `api`): how many, and when the first one was. */
+  private refusedKeys = { count: 0, since: 0 };
   private access: { library: boolean; files: boolean; notes: boolean; write: boolean; groups: Record<string, { library: boolean; write: boolean }> | "all" } = {
     library: true,
     files: true,
@@ -602,7 +604,7 @@ export class FakeZotero {
     this.access = { ...this.access, ...Object.fromEntries(Object.entries(a).filter(([, x]) => x !== undefined)) };
   }
 
-  /** From now on the key is refused with 403 everywhere. */
+  /** From now on the key is refused with 403 everywhere (with 429 once the server has refused more than five: see `api`). */
   revokeKey(): void {
     this.revoked = true;
   }
@@ -674,7 +676,17 @@ export class FakeZotero {
     // `publicRead` answers a request that carries no key at all. (A key that is given but wrong or revoked is
     // still 403: UNCONFIRMED.)
     const anonymous = given === undefined && seg[0] === "groups" && this.libs.get(`group:${seg[1]}`)?.publicRead === true;
-    if (!anonymous && (this.revoked || given === undefined || given !== this.key)) return text(403, "Forbidden");
+    if (!anonymous && given === undefined) return text(403, "Forbidden");
+    if (!anonymous) {
+      // [server] (ApiController::init) More than five refused keys within five minutes of the first, from one address: until
+      // those are over every request that carries a key, the right one too, is a 429, with no waiting time named (FR-1021).
+      if (Date.now() - this.refusedKeys.since >= 300_000) this.refusedKeys = { count: 0, since: Date.now() };
+      if (this.refusedKeys.count > 5) return text(429, "Too many authentication failures");
+      if (this.revoked || given !== this.key) {
+        if (this.refusedKeys.count++ === 0) this.refusedKeys.since = Date.now();
+        return text(403, "Invalid key");
+      }
+    }
     if (seg[0] === "keys" && seg[1] === "current" && seg.length === 2) return this.keyInfo(url);
     if (seg[0] === "users" && seg[2] === "groups" && seg.length === 3) return this.groups(url, seg[1]!);
     if ((seg[0] === "users" || seg[0] === "groups") && /^\d+$/u.test(seg[1] ?? "")) {
