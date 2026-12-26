@@ -21,6 +21,7 @@ import { ZoteroSyncScheduler, type ZoteroSyncSchedulerOptions } from "./zotero-s
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
+const STEP = MIN / 2;
 
 // ------------------------------------------------------------------------------------------
 // 1. The scheduler alone.
@@ -607,6 +608,8 @@ describe("the scheduler in the service", () => {
   let seen: string[];
   let events: Array<{ type: string; data: any }>;
   let offEvents: (() => void) | undefined;
+  /** The heartbeats of the libraries that are open. */
+  const beats = new Set<() => void>();
 
   beforeAll(() => {
     unguard = guardNetwork();
@@ -617,7 +620,13 @@ describe("the scheduler in the service", () => {
     // Every timer of the service is a fake one (the clock also moves on with real time, so the service works).
     vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
     tmp = await mkdtemp(join(tmpdir(), "ao-zsched-"));
-    deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
+    beats.clear();
+    deps = {
+      ...deviceDeps(join(tmp, "config")),
+      settleMs: 0,
+      setInterval: (beat) => (beats.add(beat), beat),
+      clearInterval: (beat) => void beats.delete(beat as () => void),
+    };
     z = new FakeZotero({ key: KEY });
     secrets = useMemorySecrets();
     await setSecret("zotero-api-key", z.key);
@@ -688,10 +697,20 @@ describe("the scheduler in the service", () => {
   const history = async () => (await call({ url: "/zotero/sync/history" })).json.runs as ZoteroSyncRun[];
   const historyFile = () => readFile(join(deps.appConfigDir, "zotero-sync-history.json"), "utf8").catch(() => undefined);
   const sourceCount = async (pid: string) => (await call({ url: `/projects/${pid}/sources?limit=100` })).json.total as number;
+  /**
+   * Moves the clock on as far as the lock's next heartbeat, and lets the real disk answer that one: to the lock a jump by
+   * minutes is a computer that slept, or a drive that is silent (FR-1151).
+   */
+  const goOn = async (ms: number) => {
+    for (let left = ms; left > 0; left -= STEP) {
+      await vi.advanceTimersByTimeAsync(STEP);
+      for (const beat of [...beats]) await beat();
+    }
+  };
   /** Moves the clock on by whole ticks (each tick's pass, and the sync it starts, are waited for; a held import is not). */
   const ticks = async (n: number) => {
     for (let i = 0; i < n; i++) {
-      await vi.advanceTimersByTimeAsync(MIN);
+      await goOn(MIN);
       await svc.state.zoteroSync.scheduler?.idle();
       await svc.state.zoteroSync.idle();
     }
@@ -785,7 +804,8 @@ describe("the scheduler in the service", () => {
     await saveSettings([linkOf(U, pid)]);
     await ticks(1);
     // The tick first (its run claims the Zotero library before anything is awaited), the import in the same moment.
-    const [, imp] = await Promise.all([vi.advanceTimersByTimeAsync(MIN), call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: ADAPTER } })]);
+    await goOn(MIN - STEP);
+    const [, imp] = await Promise.all([goOn(STEP), call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: ADAPTER } })]);
     await svc.state.zoteroSync.idle();
     await svc.state.idle();
     const ran = finished().filter((r) => r.outcome !== "failed");
@@ -803,7 +823,7 @@ describe("the scheduler in the service", () => {
     await saveSettings([linkOf(U, pid)]);
     await ticks(1);
     const begun = nextEvent((e) => e.type === "zotero.sync" && e.data.state === "checking");
-    await vi.advanceTimersByTimeAsync(MIN);
+    await goOn(MIN);
     await begun;
     const imp = await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: ADAPTER } });
     expect([imp.status, imp.json.error?.message]).toEqual([409, "Another import from this Zotero library is running."]);
@@ -839,7 +859,7 @@ describe("the scheduler in the service", () => {
     await saveSettings([linkOf(U, pid)]);
     await ticks(1);
     const holding = holdSync();
-    await vi.advanceTimersByTimeAsync(MIN);
+    await goOn(MIN);
     await holding;
     expect(svc.state.zoteroSync.running).toMatchObject({ ref: U });
     const r = await call({ method: "POST", url: "/zotero/sync/run", body: {} });
@@ -857,7 +877,7 @@ describe("the scheduler in the service", () => {
     await saveSettings([linkOf(U, pid)], { everyMinutes: 30 });
     await ticks(1);
     const holding = holdSync();
-    await vi.advanceTimersByTimeAsync(MIN);
+    await goOn(MIN);
     await holding;
     expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
     // The held batch goes on to its next item, which finds the project locked.
@@ -955,7 +975,7 @@ describe("the scheduler in the service", () => {
     await saveSettings([linkOf(U, p1), linkOf("group:9", p2)]);
     await ticks(1);
     const holding = holdSync();
-    await vi.advanceTimersByTimeAsync(MIN);
+    await goOn(MIN);
     await holding;
     const stop = await call({ method: "POST", url: "/zotero/sync/stop", body: {} });
     expect(stop.json.run).toMatchObject({ ref: U, trigger: "automatic", outcome: "stopped", reason: "stopped-by-you" });
