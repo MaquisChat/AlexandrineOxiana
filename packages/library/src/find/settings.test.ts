@@ -224,7 +224,7 @@ describe("an e-mail goes only to its own service (R290 e)", () => {
     agent.get("https://api.openalex.org").intercept({ path: (p) => p.startsWith("/works"), method: "GET" }).reply(200, JSON.stringify({ results: [] }), JSON_H).persist();
     agent.get("https://api.unpaywall.org").intercept({ path: (p) => p.startsWith("/v2/"), method: "GET" }).reply(200, JSON.stringify({ is_oa: false }), JSON_H);
     const http = client({ contactEmailFor: (h) => searchContactEmail(s, h) });
-    await searchWorks(parseReference("Bourdieu Distinction 1984")!, ctx(http), { sources: ["crossref", "openalex"] });
+    await searchWorks(parseReference("Bourdieu Distinction")!, ctx(http), { sources: ["crossref", "openalex"] });
     await findFreeCopies({ id: "w1", title: "A Made-up Title", creators: [{ family: "Quill", role: "author" as const }], type: "article-journal", identifiers: { doi: "10.5555/made.up" }, providers: ["crossref"] }, ctx(http), ["openalex", "unpaywall"], s.unpaywallEmail);
     expect(requests.map((r) => r.origin).sort()).toEqual(["https://api.crossref.org", "https://api.openalex.org", "https://api.openalex.org", "https://api.unpaywall.org"]);
     for (const r of requests) {

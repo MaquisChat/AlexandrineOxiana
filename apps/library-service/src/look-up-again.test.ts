@@ -229,8 +229,8 @@ describe("the automatic pass (R566 3, R577 i)", () => {
     answer = () => NO_RESULTS;
     await reopen(lib, 16 * MIN);
     await svc!.state.idle();
-    // One request per entry, in the order the files came in.
-    expect(sent).toEqual([1, 2, 3].map((i) => `api.openalex.org ${titleOf(i)} Souza`));
+    // One request per entry, in the order the files came in; with the title alone, without the author (FR-1040).
+    expect(sent).toEqual([1, 2, 3].map((i) => `api.openalex.org ${titleOf(i)}`));
     // Strictly one after another: each entry's send is audited, then its result written, before the next is sent.
     const entries = await storedEntries(lib.pid);
     const ids = lib.sources.map((sid) => entries.find((e) => e.sourceId === sid)!.id);
@@ -282,9 +282,9 @@ describe("the automatic pass (R566 3, R577 i)", () => {
     answer = () => NO_RESULTS;
     await reopen(lib, 16 * MIN);
     await svc!.state.idle();
-    expect(sent).toEqual(Array.from({ length: LOOK_UP_AGAIN_PASS_MAX }, (_, i) => `api.openalex.org ${titleOf(i + 1)} Souza`));
+    expect(sent).toEqual(Array.from({ length: LOOK_UP_AGAIN_PASS_MAX }, (_, i) => `api.openalex.org ${titleOf(i + 1)}`));
     await svc!.state.runLookUpAgain();
-    expect(sent.slice(LOOK_UP_AGAIN_PASS_MAX)).toEqual([`api.openalex.org ${titleOf(LOOK_UP_AGAIN_PASS_MAX + 1)} Souza`, `api.openalex.org ${titleOf(LOOK_UP_AGAIN_PASS_MAX + 2)} Souza`]);
+    expect(sent.slice(LOOK_UP_AGAIN_PASS_MAX)).toEqual([`api.openalex.org ${titleOf(LOOK_UP_AGAIN_PASS_MAX + 1)}`, `api.openalex.org ${titleOf(LOOK_UP_AGAIN_PASS_MAX + 2)}`]);
   });
 
   it("a service that asks to wait again is left alone for the rest of the pass (R566 5, R411)", async () => {
@@ -293,7 +293,7 @@ describe("the automatic pass (R566 3, R577 i)", () => {
     answer = () => WAIT_HOUR;
     await reopen(lib, 16 * MIN);
     await svc!.state.idle();
-    expect(sent).toEqual([`api.openalex.org ${titleOf(1)} Souza`]);
+    expect(sent).toEqual([`api.openalex.org ${titleOf(1)}`]);
     const items = await queue(lib.pid);
     // The first was tried (one try, still waiting); the others were not asked and are as they were.
     expect(bySource(items, lib.sources[0]!).lookUp).toMatchObject({ state: "waiting", tries: 1, canLookUpNow: false, notBefore: expect.any(String) });
@@ -323,7 +323,7 @@ describe("the automatic pass (R566 3, R577 i)", () => {
     const u = await call({ method: "POST", url: `/projects/${lib.pid}/unlock`, body: { secret: PASS } });
     expect(u.status, u.body).toBe(200);
     await svc!.state.idle();
-    expect(sent).toEqual([1, 2].map((i) => `api.openalex.org ${titleOf(i)} Souza`));
+    expect(sent).toEqual([1, 2].map((i) => `api.openalex.org ${titleOf(i)}`));
   });
 
   it("a read-only library: nothing is asked", async () => {
@@ -373,7 +373,7 @@ describe("the automatic pass (R566 3, R577 i)", () => {
       expect(sent).toEqual([]);
       vi.advanceTimersByTime(1);
       await svc!.state.idle();
-      expect(sent).toEqual([1, 2].map((i) => `api.openalex.org ${titleOf(i)} Souza`));
+      expect(sent).toEqual([1, 2].map((i) => `api.openalex.org ${titleOf(i)}`));
       // Closed: the timer is gone.
       expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
       expect(vi.getTimerCount()).toBe(0);
@@ -400,7 +400,7 @@ describe("the automatic pass (R566 3, R577 i)", () => {
       expect(sent).toEqual([]);
       vi.advanceTimersByTime(1);
       await svc!.state.idle();
-      expect(sent).toEqual([`api.openalex.org ${titleOf(1)} Souza`]);
+      expect(sent).toEqual([`api.openalex.org ${titleOf(1)}`]);
     } finally {
       await svc?.close();
       svc = undefined;
@@ -513,7 +513,7 @@ describe("POST /review/:itemId/look-up-again (R577 iii)", () => {
     answer = () => FOUND;
     const r = await lookUpAgain(lib.pid, id);
     expect(r.status, r.body).toBe(200);
-    expect(sent).toEqual([`api.openalex.org ${titleOf(1)} Souza`]);
+    expect(sent).toEqual([`api.openalex.org ${titleOf(1)}`]);
     expect(r.json.outcome).toEqual({ kind: "found", found: 2 });
     expect(r.json.entry).toMatchObject({ id, sourceId: lib.sources[0], kind: "import", group: "attach" });
     expect(r.json.entry.reasons[0]).toBe(LOOK_UP_AGAIN_TEXT.found);
@@ -594,7 +594,7 @@ describe("POST /review/:itemId/look-up-again (R577 iii)", () => {
     answer = () => FOUND;
     const r = await lookUpAgain(lib.pid, e.id);
     expect([r.status, r.json.outcome]).toEqual([200, { kind: "found", found: 2 }]);
-    expect(sent).toEqual([`api.openalex.org ${titleOf(1)} Souza`]);
+    expect(sent).toEqual([`api.openalex.org ${titleOf(1)}`]);
   });
 
   it('R585 (3), R592: the library\'s "under-way" (a look-up of this entry is already under way) answers the entry as it stands, not an error', async () => {
@@ -714,7 +714,7 @@ describe("joined to the fixed engine (R592)", () => {
     answer = () => FOUND;
     const r = await lookUpAgain(lib.pid, e.id);
     expect([r.status, r.json.outcome]).toEqual([200, { kind: "found", found: 2 }]);
-    expect(sent).toEqual([`api.openalex.org ${titleOf(1)} Souza`]);
+    expect(sent).toEqual([`api.openalex.org ${titleOf(1)}`]);
   });
 
   it('point 3: a lookup the rules denied at send time, with another service answering nothing, is answered "not allowed" (the entry\'s state), not "nothing"', async () => {
@@ -777,7 +777,7 @@ describe("joined to the fixed engine (R592)", () => {
     held.release();
     await svc!.state.idle();
     // Only the pass's own requests: one per entry; nothing of the researcher's press was sent or audited.
-    expect(sent).toEqual([1, 2].map((i) => `api.openalex.org ${titleOf(i)} Souza`));
+    expect(sent).toEqual([1, 2].map((i) => `api.openalex.org ${titleOf(i)}`));
     expect((await lookUpAudit(lib.pid)).filter((a) => a.by === "researcher")).toEqual([]);
   });
 
@@ -796,7 +796,7 @@ describe("joined to the fixed engine (R592)", () => {
     const other = engineLookUpAgain(s.repo, s.http, lib.pid, a!.id, { by: "automatic", closing: s.closing.signal, now: new Date(clock) });
     await held.atGate;
     expect(await svc!.state.runLookUpAgain()).toBe(1);
-    expect(sent).toEqual([`api.openalex.org ${titleOf(2)} Souza`]);
+    expect(sent).toEqual([`api.openalex.org ${titleOf(2)}`]);
     held.release();
     expect(await other).toMatchObject({ done: true, sent: 1 });
     expect(sent).toHaveLength(2);
@@ -810,7 +810,7 @@ describe("fix round (R600)", () => {
     answer = () => WAIT_HOUR;
     await reopen(lib, 16 * MIN);
     await svc!.state.idle();
-    expect(sent).toEqual([`api.openalex.org ${titleOf(1)} Souza`]);
+    expect(sent).toEqual([`api.openalex.org ${titleOf(1)}`]);
     // A minute later, a fresh client: the time OpenAlex named (an hour) is kept on entry 1 only.
     await reopen(lib, MIN);
     await svc!.state.idle();
@@ -837,7 +837,7 @@ describe("fix round (R600)", () => {
     await reopen(lib, 16 * MIN);
     expect((await call({ method: "POST", url: `/projects/${lib.pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
     await svc!.state.idle();
-    expect(sent).toEqual([`api.openalex.org ${titleOf(1)} Souza`]);
+    expect(sent).toEqual([`api.openalex.org ${titleOf(1)}`]);
     // Reopened a minute later: the project is locked (nothing of it is read), then unlocked.
     await reopen(lib, MIN);
     await svc!.state.idle();
@@ -925,7 +925,7 @@ describe("fix round (R600)", () => {
     held.release();
     expect((await press).json.outcome).toEqual({ kind: "nothing" });
     await svc!.state.idle();
-    expect(sent).toEqual([1, 3, 2].map((i) => `api.openalex.org ${titleOf(i)} Souza`));
+    expect(sent).toEqual([1, 3, 2].map((i) => `api.openalex.org ${titleOf(i)}`));
   });
 
   it("m4: a \"not yet\" (or a refusal) reads only its own entry — the queue is read for the entry's source, not whole", async () => {
@@ -959,7 +959,7 @@ describe("fix round (R600)", () => {
     svc!.state.session!.http.holdUntil("api.crossref.org", Date.now() + 30 * MIN);
     clock += 16 * MIN;
     expect(await svc!.state.runLookUpAgain()).toBe(2);
-    expect(sent).toEqual([LOOK_UP_AGAIN_PASS_MAX + 1, LOOK_UP_AGAIN_PASS_MAX + 2].map((i) => `api.openalex.org ${titleOf(i)} Souza`));
+    expect(sent).toEqual([LOOK_UP_AGAIN_PASS_MAX + 1, LOOK_UP_AGAIN_PASS_MAX + 2].map((i) => `api.openalex.org ${titleOf(i)}`));
   });
 
   it("m6, m7: a timer tick during a pass is dropped; an unlock during a pass is followed by a pass of that project only", { timeout: 30_000 }, async () => {
@@ -981,7 +981,7 @@ describe("fix round (R600)", () => {
     held.release();
     await svc!.state.idle();
     expect(passes).toEqual([undefined, [sealed]]);
-    expect(sent).toEqual([1, 2].map((i) => `api.openalex.org ${titleOf(i)} Souza`));
+    expect(sent).toEqual([1, 2].map((i) => `api.openalex.org ${titleOf(i)}`));
   });
 
   it("m7: an old session's pass, when the library is closed and opened again, sends and writes nothing more; the new session's pass takes the entries once", { timeout: 30_000 }, async () => {
@@ -999,7 +999,7 @@ describe("fix round (R600)", () => {
     const r = await call({ method: "POST", url: "/libraries/open", body: { path: lib.path } });
     expect(r.status, r.body).toBe(200);
     await svc!.state.idle();
-    expect(sent).toEqual([1, 2].map((i) => `api.openalex.org ${titleOf(i)} Souza`));
+    expect(sent).toEqual([1, 2].map((i) => `api.openalex.org ${titleOf(i)}`));
     const entries = await storedEntries(lib.pid);
     const ids = lib.sources.map((sid) => entries.find((e) => e.sourceId === sid)!.id);
     // One outcome per entry, each the new session's (the old one's send was cut before its request left).
@@ -1043,7 +1043,7 @@ describe("second look (R608)", () => {
     answer = () => WAIT_HOUR;
     await reopen(lib, 16 * MIN);
     await svc!.state.idle();
-    expect(sent).toEqual([`api.openalex.org ${titleOf(1)} Souza`]);
+    expect(sent).toEqual([`api.openalex.org ${titleOf(1)}`]);
     const dir = join(tmp, "drive", "Inbox");
     await mkdir(dir, { recursive: true });
     const grantId = randomBytes(16).toString("hex");

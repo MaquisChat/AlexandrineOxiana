@@ -80,7 +80,7 @@ import {
 } from "@ao/core";
 import { extractMetadata, type Extracted } from "../extract/index.js";
 import { parseName } from "../extract/names.js";
-import { LookupHttpError, LookupLeftOutError, failedServicesOf, lookupDoi, lookupIsbn, searchTitle, type LookupContext, type LookupResult } from "../lookup/index.js";
+import { LookupHttpError, LookupLeftOutError, byCreator, failedServicesOf, lookupDoi, lookupIsbn, searchTitle, type LookupContext, type LookupResult } from "../lookup/index.js";
 import { candidateKeyOf } from "./look-up-state.js";
 import type { LeftOutLookup } from "../repo/review.js";
 import { readSidecar, type SidecarMetadata } from "./sidecar.js";
@@ -431,7 +431,10 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
    * project's rules say it holds no identifiable data). Identifier look-ups (step 3) stay.
    */
   const titleSearch = lookup?.titleSearchAllowed === true && !LOCATED_MEDIA.test(mime);
-  /** Title search; returns the best result and its similarity (results kept as candidates, best first). */
+  /**
+   * Title search; returns the best result and its similarity (results kept as candidates, best first). FR-1040: a work by
+   * somebody else than `creator` is only a candidate, never the best result; one by them goes before one that names nobody.
+   */
   const search = async (title: string, creator: string | undefined): Promise<{ best?: LookupResult; sim: number }> => {
     const q = `${title}\u0000${creator ?? ""}`.toLowerCase();
     if (!lookup || !titleSearch || searched.has(q)) return { sim: 0 };
@@ -439,7 +442,9 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     const rs = await ask(() => searchTitle(title, creator, lookup), [] as LookupResult[], { title, ...(creator ? { creator } : {}) });
     const ranked = rs.map((r) => ({ r, sim: titleSimilarity(title, r.title) })).sort((a, b) => b.sim - a.sim);
     for (const { r } of ranked) addCandidate(r);
-    return ranked[0] ? { best: ranked[0].r, sim: ranked[0].sim } : { sim: 0 };
+    const agreeing = ranked.filter(({ r }) => titlesAgree(title, r.title));
+    const own = agreeing.find(({ r }) => byCreator(creator, r) === true) ?? agreeing.find(({ r }) => byCreator(creator, r) === undefined);
+    return own ? { best: own.r, sim: own.sim } : { sim: 0 };
   };
 
   // 1. Reference metadata.
@@ -604,7 +609,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     step(scoreConfidence({ method: "filename" }), { method: "filename" }, fields, { kind: "filename" });
     if (parsedName.title) {
       const { best, sim } = await search(parsedName.title, parsedName.creator);
-      if (best && titlesAgree(parsedName.title, best.title)) {
+      if (best) {
         const e: Evidence = { method: "filename+lookup", titleSimilarity: sim };
         // A title search never names the item's identifiers (R57): they stay with the candidate.
         const { doi: _d, isbn: _i, issn: _s, ...rest } = fromLookup(best);
@@ -619,7 +624,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
   //    identifier, which would only find the cited work again (FR-123).
   if (!done() && !titleConflict && values.title && values.title !== textLookupTitle) {
     const { best, sim } = await search(values.title, firstCreatorName(values.creators));
-    if (best && titlesAgree(values.title, best.title)) {
+    if (best) {
       const e: Evidence = { method: "lookup-title-match", titleSimilarity: sim };
       const { doi: _d, isbn: _i, issn: _s, ...rest } = fromLookup(best);
       step(scoreConfidence(e), e, rest, { kind: "lookup", provider: best.provider });

@@ -1002,7 +1002,8 @@ describe("R297 c: an OpenAlex key saved wakes the entries waiting for the allowa
     const done = await until(async () => ((e) => (e && e.state !== "looking-up" ? e : undefined))(await entryOf(pid, id)), "the entry to go on");
     expect(done.state).toBe("not-found");
     expect(done.reason).toBeUndefined();
-    expect(searches().map((r) => r.headers.authorization)).toEqual([undefined, `Bearer ${OA_KEY}`]);
+    // The whole line, then (it brought nothing) the words that can be its title (FR-1040); both with the key.
+    expect(searches().map((r) => [new URL(r.path, r.origin).searchParams.get("search"), r.headers.authorization])).toEqual([[WAITING_LINE, undefined], [WAITING_LINE, `Bearer ${OA_KEY}`], ["Grammar of Habitus", `Bearer ${OA_KEY}`]]);
     expect(await entryOf(pid, other.id)).toEqual(otherBefore);
     expect(JSON.stringify(requests)).not.toContain("Another Typed Line");
   });

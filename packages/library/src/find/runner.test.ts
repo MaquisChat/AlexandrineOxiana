@@ -986,7 +986,8 @@ describe("the rules decide, and fail closed; settings only narrow", () => {
     const r = runner();
     const { added } = await r.add(p.id, [LINE]);
     await settled(p, added[0]!.id);
-    expect(asked.map((a) => a.service)).toEqual(["openalex"]);
+    // The line, and (it found nothing) the words that can be its title (FR-1040).
+    expect(asked).toEqual([LINE, "Zorblatt Grammar of Habitus"].map((text) => ({ service: "openalex", text })));
   });
 
   it("no lookup service allowed by the rules: failed, by rules, nothing asked", async () => {
@@ -2005,7 +2006,7 @@ describe("last round", () => {
     expect(openAlexAsked()).toBe(before);
     timers.advance(1);
     await settled(p, id);
-    expect(openAlexAsked()).toBe(before + 1);
+    expect(openAlexAsked()).toBe(before + 2); // the line, then the words that can be its title (FR-1040)
     expect((await entryOf(p, id))!.state).toBe("not-found");
     expect((await entryOf(p, id))!.reason).toBeUndefined();
   });
@@ -5291,7 +5292,7 @@ describe("R297 c: a key added wakes the entries waiting for OpenAlex's daily all
     expect(timers.now).toBe(at);
     expect((await entryOf(p, id))!).toMatchObject({ state: "not-found" });
     expect((await entryOf(p, id))!.reason).toBeUndefined();
-    expect(oaAuth).toEqual(["", `Bearer ${KEY}`]);
+    expect(oaAuth).toEqual(["", `Bearer ${KEY}`, `Bearer ${KEY}`]); // the line, then the words that can be its title (FR-1040)
     expect(timers.pending.size).toBe(0);
   });
 

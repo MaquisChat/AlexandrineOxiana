@@ -290,7 +290,8 @@ function toCandidate(r: LookupResult, provider: SearchSource): WorkCandidate | n
 // ---------------------------------------------------------------------------------------------
 // Asking the services
 
-type Asked = { found: WorkCandidate[]; note?: SearchNote };
+/** `answered`: the service was asked and gave an answer of the expected shape (with works in it or none). */
+type Asked = { found: WorkCandidate[]; note?: SearchNote; answered?: true };
 
 function failed(ctx: LookupContext, provider: SearchSource, e: unknown): Asked {
   // The note names the provider and an HTTP status only: never the address or the typed words.
@@ -353,7 +354,7 @@ async function askCrossref(ref: Reference, ctx: LookupContext): Promise<Asked> {
   return { found };
 }
 
-async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
+async function askOpenAlex(words: string, ctx: LookupContext): Promise<Asked> {
   if (!providerAllowed(ctx, "openalex")) return { found: [] };
   const until = pauseOf(ctx.http);
   if (until !== undefined) {
@@ -367,8 +368,8 @@ async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
   try {
     results = await fetchItems(
       ctx,
-      openAlexSearchUrl(ref.text),
-      { cacheKey: `find:openalex:works:${ref.text}`, ttlDays: SEARCH_TTL_DAYS, sensitive: isSensitive(ctx), final429: (a) => isOpenAlexBudgetSpent(a, nowOf(ctx)) },
+      openAlexSearchUrl(words),
+      { cacheKey: `find:openalex:works:${words}`, ttlDays: SEARCH_TTL_DAYS, sensitive: isSensitive(ctx), final429: (a) => isOpenAlexBudgetSpent(a, nowOf(ctx)) },
       openAlexResults,
     );
   } catch (e) {
@@ -381,7 +382,7 @@ async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
     }
     return failed(ctx, "openalex", e);
   }
-  if (results === null) return { found: [] };
+  if (results === null) return { found: [], answered: true };
   const found: WorkCandidate[] = [];
   for (const item of results.slice(0, PER_SERVICE)) {
     const w = openAlexItem(item);
@@ -389,7 +390,34 @@ async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
     const c = r ? toCandidate(r, "openalex") : null;
     if (c) found.push(c);
   }
-  return { found };
+  return { found, answered: true };
+}
+
+const YEAR_WORD = /\b(?:1\d{3}|20\d{2})[a-z]?\b/gu;
+/**
+ * FR-1040: the words of a typed line that can be its title, or undefined when the line gives none but itself: the quoted
+ * phrase; else the sentence after the year of a full reference ("Willis, P. (1977). Learning to Labour. Saxon House");
+ * else the longest part between commas, full stops, brackets, dashes, without the year and a "by Paul Willis" at the end
+ * (of two as long, the later: a name usually comes first). OpenAlex knows no name, publisher or year in a work's words and wants every word
+ * there; a part of a title is enough for it.
+ */
+export function titleWordsOf(ref: Reference): string | undefined {
+  const words = (s: string) => tokensOf(s).filter((t) => !STOP_WORDS.has(t)).length;
+  const partsOf = (s: string, at: RegExp) => s.split(at).map((x) => cleanText(x.replace(YEAR_WORD, " ")).replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, ""));
+  const comma = /[,;，、；。()[\]]|[.?!](?:\s+|$)|\s[–—-]\s/u;
+  let found = ref.quoted;
+  if (!found) {
+    const after = /\b(?:1\d{3}|20\d{2})[a-z]?(?:\)[.,:]?|\.)\s+(.+)$/u.exec(ref.text)?.[1];
+    if (after && /[.?!]\s/u.test(after)) found = partsOf(after, /[.?!]\s+/u).find((x) => words(x) > 0);
+    else {
+      const parts = partsOf((after && words(after) ? after : ref.text).replace(/(?<=\S)\sby\s+\p{Lu}.*$/u, ""), comma);
+      const most = Math.max(...parts.map(words));
+      const at = parts.map(words).lastIndexOf(most);
+      // One word before all others is a name ("Orwell, 1984"), not a title.
+      if (most > 1 || (most === 1 && (at > 0 || after))) found = parts[at];
+    }
+  }
+  return found && words(found) > 0 && found !== ref.text ? found : undefined;
 }
 
 /**
@@ -485,7 +513,7 @@ function withIds(list: WorkCandidate[]): WorkCandidate[] {
 
 /**
  * Works for a typed reference from Crossref and OpenAlex (in `opts.sources`, each asked at most
- * once and only when the project's rules allow it): merged, at most 10, the likeliest first.
+ * once, OpenAlex once more with the title's words when nothing fits (FR-1040), and only when the project's rules allow it): merged, at most 10, the likeliest first.
  * Never throws for a service's failure or a broken answer: those become `notes` (in source order).
  * The reference is parsed again from its `text` (M5): a Reference built elsewhere (a stored queue
  * entry) whose text is over 500 characters or has no words sends nothing.
@@ -500,20 +528,33 @@ export async function searchWorks(
   // F12: Elicit only with its key (else it is not asked at all, as if it were off).
   const sources = [...new Set(opts.sources)].filter((s): s is SearchSource => s === "crossref" || s === "openalex" || (s === "elicit" && typeof opts.elicitKey === "string" && opts.elicitKey !== ""));
   const asked = await Promise.all(
-    sources.map((s) => (s === "crossref" ? askCrossref(ref, ctx) : s === "openalex" ? askOpenAlex(ref, ctx) : askElicit(ref, opts.elicitKey!, ctx, opts.elicitTimeoutMs))),
+    sources.map((s) => (s === "crossref" ? askCrossref(ref, ctx) : s === "openalex" ? askOpenAlex(ref.text, ctx) : askElicit(ref, opts.elicitKey!, ctx, opts.elicitTimeoutMs))),
   );
   // R298 a: Crossref and OpenAlex first, in the settings' order (the first one's values win, gaps filled from the
   // other); Elicit always last, whatever the order: it adds a candidate of its own, or only its name to theirs.
-  const merged: WorkCandidate[] = [];
   const isElicit = (c: WorkCandidate) => c.providers.length === 1 && c.providers[0] === "elicit";
-  const found = asked.flatMap((a) => a.found);
-  for (const c of [...found.filter((x) => !isElicit(x)), ...found.filter(isElicit)]) {
-    const i = merged.findIndex((m) => sameWork(m, c));
-    if (i < 0) merged.push(c);
-    else if (isElicit(c) && !isElicit(merged[i]!)) merged[i] = joinedByElicit(merged[i]!);
-    else merged[i] = merge(merged[i]!, c);
-  }
+  const mergeAll = () => {
+    const merged: WorkCandidate[] = [];
+    const found = asked.flatMap((a) => a.found);
+    for (const c of [...found.filter((x) => !isElicit(x)), ...found.filter(isElicit)]) {
+      const i = merged.findIndex((m) => sameWork(m, c));
+      if (i < 0) merged.push(c);
+      else if (isElicit(c) && !isElicit(merged[i]!)) merged[i] = joinedByElicit(merged[i]!);
+      else merged[i] = merge(merged[i]!, c);
+    }
+    return merged;
+  };
+  let merged = mergeAll();
   const prep = prepare(ref);
+  // FR-1040: nothing fits (no work whose title and creator were typed): OpenAlex, which wants every word of the line in
+  // the work's own text, is asked once more with the words that can be the title. `decideMatch` judges as before.
+  const at = sources.indexOf("openalex");
+  const title = asked[at]?.answered && !merged.some((c) => fits(prep, c)) ? titleWordsOf(ref) : undefined;
+  if (title) {
+    const more = await askOpenAlex(title, ctx);
+    asked[at] = { ...more, found: [...asked[at]!.found, ...more.found] };
+    merged = mergeAll();
+  }
   const ranked = merged
     .map((c, i) => ({ c, i, s: scoreWith(prep, c).score }))
     .sort((x, y) => y.s - x.s || y.c.providers.length - x.c.providers.length || x.i - y.i)
@@ -702,6 +743,12 @@ function scoreWith(p: Prepared, c: WorkCandidate, t: TitleInfo = titleInfo(c)): 
   const year = yearMatches(p, c);
   const score = Math.round((0.6 * titleCover + 0.3 * (creator ? 1 : 0) + 0.1 * (year ? 1 : 0)) * 1e6) / 1e6;
   return { score, titleCover: Math.round(titleCover * 1e6) / 1e6, creator, year };
+}
+
+/** FR-1040: a candidate whose title (rule 1's 90%) and creator were both typed. */
+function fits(p: Prepared, c: WorkCandidate): boolean {
+  const s = scoreWith(p, c);
+  return s.titleCover >= 0.9 && s.creator;
 }
 
 /**

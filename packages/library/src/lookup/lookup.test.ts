@@ -16,7 +16,8 @@ import { openTestRepo } from "../repo/testing.js";
 import { datePartsToEdtf, mapCrossref } from "./crossref.js";
 import { mapLocMods } from "./loc.js";
 import { DEFAULT_ATTEMPT_TIMEOUT_MS, HttpClient, LookupHttpError, USER_AGENT } from "./http.js";
-import { lookupContextFor, lookupDoi, lookupIsbn, searchTitle, type LookupContext } from "./index.js";
+import { byCreator, lookupContextFor, lookupDoi, lookupIsbn, searchTitle, type LookupContext } from "./index.js";
+import { openAlexSearchAnswer } from "../../tests/stand-ins/openalex-words.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/lookup");
 const fixture = (n: string) => readFileSync(join(FIX, n), "utf8");
@@ -492,19 +493,24 @@ describe("lookupIsbn", () => {
 });
 
 describe("searchTitle", () => {
-  it("returns OpenAlex candidates", async () => {
-    let seen = "";
+  /** OpenAlex as it is: it finds a work only when every word asked for stands in its title or abstract. The questions asked. */
+  const knows = (works: unknown[]): string[] => {
+    const seen: string[] = [];
     openalex()
-      .intercept({
-        path: (p: string) => {
-          seen = p;
-          return p.startsWith("/works?");
-        },
-        method: "GET",
+      .intercept({ path: (p: string) => p.startsWith("/works?"), method: "GET" })
+      .reply((o) => {
+        seen.push(new URL(String(o.path), "https://x").searchParams.get("search") ?? "");
+        return { statusCode: 200, data: openAlexSearchAnswer(String(o.path), works), responseOptions: JSON_HEADERS };
       })
-      .reply(200, fixture("openalex-search.json"), JSON_HEADERS);
+      .persist();
+    return seen;
+  };
+  const work = (title: string, ...authors: string[]) => ({ title, publication_year: 1977, type: "book", authorships: authors.map((a) => ({ author: { display_name: a } })) });
+
+  it("asks OpenAlex with the title alone: its word search knows no authors' names (FR-1040)", async () => {
+    const seen = knows((JSON.parse(fixture("openalex-search.json")) as { results: unknown[] }).results);
     const rs = await searchTitle("Rivers and Memory", "Okafor", ctx(client()));
-    expect(new URL(seen, "https://x").searchParams.get("search")).toBe("Rivers and Memory Okafor");
+    expect(seen).toEqual(["Rivers and Memory"]);
     expect(rs.map((r) => [r.title, r.type, r.identifiers.doi, r.issued])).toEqual([
       ["Rivers and Memory in Upland Villages", "article-journal", DOI, "2021-03-04"],
       ["Rivers of Memory", "book", undefined, "1999-01-01"],
@@ -512,8 +518,47 @@ describe("searchTitle", () => {
     expect(rs[1]!.creators).toEqual([{ given: "Joan", family: "Rivers", role: "author" }]);
   });
 
+  it("the works of the creator the file names come first, the others after them, each in the service's order (FR-1040)", async () => {
+    knows([work("Learning the Loom", "Ada Brackwater"), work("Learning the Loom in the Uplands", "Verena Holm"), work("Learning the Loom: A Study", "Mirabel Quillfeather"), work("On Learning the Loom", "Mirabel Quillfeather", "Ada Brackwater")]);
+    const http = client();
+    const titles = async (creator: string | undefined) => (await searchTitle("Learning the Loom", creator, ctx(http))).map((r) => r.title);
+    expect(await titles("Quillfeather")).toEqual(["Learning the Loom: A Study", "On Learning the Loom", "Learning the Loom", "Learning the Loom in the Uplands"]);
+    // Nobody named, or a name that is none of theirs: the service's order.
+    const asGiven = ["Learning the Loom", "Learning the Loom in the Uplands", "Learning the Loom: A Study", "On Learning the Loom"];
+    expect(await titles(undefined)).toEqual(asGiven);
+    expect(await titles("Lindqvist")).toEqual(asGiven);
+  });
+
   it("OpenAlex denied → no candidates, no request", async () => {
     expect(await searchTitle("Anything", undefined, ctx(client(), ["crossref"]))).toEqual([]);
+  });
+});
+
+describe("byCreator: whether a work is by the creator a file names (FR-1040)", () => {
+  const person = (given: string, family: string) => ({ given, family, role: "author" as const });
+  const QUILL = person("Mirabel", "Quillfeather");
+  it.each([
+    ["Quillfeather", [QUILL], true],
+    ["QUILLFEATHER, M.", [QUILL], true],
+    ["Mirabel Quillfeather", [person("Ada", "Brackwater"), QUILL], true],
+    ["Quillfeather et al.", [QUILL], true],
+    ["Holm & Quillfeather", [QUILL], true],
+    ["Mueller-Quillfeather", [QUILL], true],
+    ["Müller", [person("Ida", "Muller")], true],
+    ["O’Loomis", [person("Finn", "O'Loomis")], true],
+    // A name kept whole (an organisation), or taken apart as if it were a person's.
+    ["World Loom Society", [{ literal: "World Loom Society", role: "author" as const }], true],
+    ["World Loom", [person("World Loom", "Society")], true],
+    // Somebody else; what many names share ("van", an initial) says nothing.
+    ["Quillfeather", [person("Ada", "Brackwater")], false],
+    ["van Gemstone", [person("Jan", "van Tidewater")], false],
+    ["M. Quillfeather", [person("M.", "Brackwater")], false],
+    // Nobody on one of the two sides: it cannot be told.
+    [undefined, [QUILL], undefined],
+    ["M.", [QUILL], undefined],
+    ["Quillfeather", [], undefined],
+  ])("%s: %j → %s", (name, creators, is) => {
+    expect(byCreator(name, { creators })).toBe(is);
   });
 });
 
