@@ -50,7 +50,7 @@ export const ERROR_PATTERNS: Array<[string, RegExp]> = [
   ["DISK_FULL", /No space left on device|ENOSPC|disk (is )?full/i],
   [
     "NETWORK_LOST",
-    /urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|Got error: \d+ bytes read|Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo failed|Remote end closed connection|IncompleteRead|Did not get any data blocks|fragment \d+ not found|Network is down|curl: \((?:6|7|16|28|35|52|55|56|92)\)/i,
+    /urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|Got error: \d+ bytes read|Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo failed|Remote end closed connection|IncompleteRead|Did not get any data blocks|fragment \d+ not found|Network is down|curl: \((?:6|7|16|18|28|35|52|55|56|92)\)/i,
   ],
   ["NOT_FOUND_OR_REMOVED", /video unavailable|requested post not available|has been removed|\b404\b|not found|does not exist|no longer available|has been deleted|account (has been )?(terminated|suspended)|unavailable/i],
 ];

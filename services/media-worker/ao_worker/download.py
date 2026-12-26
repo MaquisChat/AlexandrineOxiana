@@ -100,8 +100,8 @@ _ERROR_PATTERNS = [
         r"Temporary failure in name resolution|Name or service not known|nodename nor servname|"
         r"getaddrinfo failed|Remote end closed connection|IncompleteRead|"
         r"Did not get any data blocks|fragment \d+ not found|Network is down|"
-        # yt-dlp's curl part (TikTok): no name, no connection, one that broke or stood still. (A file cut off, curl's 18, it says as "bytes read".)
-        r"curl: \((?:6|7|16|28|35|52|55|56|92)\)", re.I)),
+        # yt-dlp's curl part (TikTok): no name, no connection, one that broke or stood still. (A file cut off while it is read, curl's 18, it says as "bytes read".)
+        r"curl: \((?:6|7|16|18|28|35|52|55|56|92)\)", re.I)),
     ("NOT_FOUND_OR_REMOVED", re.compile(
         r"video unavailable|requested post not available|has been removed|\b404\b|not found|does not exist|no longer available|"
         r"has been deleted|account (has been )?(terminated|suspended)|unavailable", re.I)),
