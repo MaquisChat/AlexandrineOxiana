@@ -159,9 +159,8 @@ export class PageScroller {
   private readonly atStart = new Map<Element, { top: number; height: number; place: Element | null }>();
   private waitLeft = PICTURES_WAIT_MS;
   private boxLifted = false;
-  /** Sees what is put into the lifted box, and how often text came first in each of its parts. */
-  private loads: MutationObserver | undefined;
-  private readonly putFirst = new Map<Element, number>();
+  /** Where the last frame stands in the picture. */
+  private standsAt = 0;
   private over = false;
 
   constructor(private readonly win: Window) {
@@ -208,11 +207,17 @@ export class PageScroller {
   }
 
   /**
+   * In a box laid out in full, the mark by which a chat knows that its top is in view stays in view, so it can load
+   * message after message above the text. There the browser keeps the text of the last frame where it is in the window
+   * (scroll anchoring), and the next frame follows on that one: what is put above it meanwhile is passed over.
+   *
    * Scrolls to `y` and waits for the page to paint, and for the pictures that are on their way in the window; returns
-   * where the page actually is, and the height of the page now (see ownHeight).
+   * where the page actually is, and the height of the page now (see ownHeight), both without what was passed over.
    */
   async scrollTo(y: number): Promise<ScrolledTo> {
-    this.win.scrollTo({ left: 0, top: y, behavior: "instant" });
+    const top = this.boxLifted && y > 0 ? this.win.scrollY + y - this.standsAt : y;
+    this.win.scrollTo({ left: 0, top, behavior: "instant" });
+    const stands = this.boxLifted ? y + this.win.scrollY - top : undefined;
     await this.painted();
     await new Promise((r) => setTimeout(r, 60));
     if (this.picturesUnderWay()) {
@@ -225,7 +230,8 @@ export class PageScroller {
     // The page was put back while this step waited (a hidden tab paints nothing): it is not changed again.
     if (this.over) throw new Error("No screenshot in progress.");
     this.unstick(); // what the page has added since
-    return { y: this.win.scrollY, height: this.ownHeight() };
+    this.standsAt = stands ?? this.win.scrollY;
+    return { y: this.standsAt, height: this.ownHeight() - (this.win.scrollY - this.standsAt) };
   }
 
   private painted(): Promise<void> {
@@ -324,7 +330,7 @@ export class PageScroller {
       const s = this.css(el);
       const outer = around(el);
       const row = outer && this.css(outer);
-      const values: Record<string, string> = { height: "auto", "max-height": "none" };
+      const values: Record<string, string> = { height: "auto", "max-height": "none", "overflow-anchor": "auto" }; // see scrollTo
       if (s.contain !== "none") values.contain = "none";
       if (s.containerType === "size") values["container-type"] = "inline-size";
       if (el === this.root || el === this.body) {
@@ -345,8 +351,6 @@ export class PageScroller {
     }
     for (const [el, values] of changes) this.put(el, values);
     this.boxLifted = true;
-    this.loads = new MutationObserver((records) => this.stopLoading(records));
-    this.loads.observe(box, { childList: true, subtree: true });
   }
 
   /** What stands first in a scrolled box as the reader sees it, to find the place again if the page puts more above it. */
@@ -362,30 +366,6 @@ export class PageScroller {
       if (!at) return undefined;
     }
     return undefined;
-  }
-
-  /**
-   * In a box laid out in full, the mark by which a chat knows that its top is in view stays in view: it would load
-   * message after message, and the picture would run after the text. So the third time that text is put above all else in
-   * the same part of the box, and from then on, it is not shown until the picture is taken. Anything else that the page
-   * adds is left alone. Called before the browser paints.
-   */
-  private stopLoading(records: MutationRecord[]): void {
-    for (const parent of new Set(records.map((r) => r.target as Element))) {
-      if (!this.atStart.has(parent)) continue;
-      // A list that draws only the rows near the reader takes others away for them.
-      if (records.some((r) => r.target === parent && Array.from(r.removedNodes).some((n) => this.atStart.has(n as Element)))) continue;
-      const now = new Set(records.filter((r) => r.target === parent).flatMap((r) => Array.from(r.addedNodes)));
-      const shown = (Array.from(childrenOf(parent)).filter((n) => typeOf(n) === 1) as Element[])
-        .filter((el) => el.getClientRects().length && !/^(?:absolute|fixed)$/.test(this.css(el).position) && lettersIn(el));
-      if (!shown.some((el) => this.atStart.has(el))) continue;
-      const highest = Math.min(...shown.filter((el) => !now.has(el)).map((el) => this.topOf(el)));
-      const first = shown.filter((el) => now.has(el) && !this.atStart.has(el) && this.topOf(el) < highest);
-      if (!first.length) continue;
-      const times = (this.putFirst.get(parent) ?? 0) + 1;
-      this.putFirst.set(parent, times);
-      if (times > 2) for (const el of first) this.put(el, { display: "none" });
-    }
   }
 
   /**
@@ -472,7 +452,6 @@ export class PageScroller {
 
   restore(): void {
     this.over = true;
-    this.loads?.disconnect();
     const all = [...this.changed.values()];
     const untouched = all.filter((c) => !c.touched && c.style.cssText === c.after);
     // Only the capture's own values are taken back: what the page has replaced or removed since stays so.

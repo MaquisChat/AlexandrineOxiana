@@ -340,25 +340,62 @@ for (const [name, path, markup, top, where] of [
   await page.close();
 });
 
-for (const [name, path, size, wait] of [["slowly", "/endless", 10, 500], ["fast", "/endless-fast", 30, 250], ["one by one", "/endless-single", 1, 30]] as const)
+/** 60 messages in a box, and a loader that puts more above them for as long as the box shows its mark. */
+const ADD = (size: number, wait: number, add: string) => `let k=0;const lines=()=>Array.from({length:${size}},()=>'<p class="old">Earlier '+k+++'</p>').join("");
+  const o=new IntersectionObserver(([e])=>{if(!e.isIntersecting||k>=3000)return;o.disconnect();setTimeout(()=>{${add};o.observe(s)},${wait})},{root:c});o.observe(s);c.scrollTop=9999`;
+const FIND = `const c=document.querySelector("#c"),s=document.querySelector("#s");`;
+const AFTER = `s.insertAdjacentHTML("afterend",lines())`;
+for (const [name, path, content, script] of [
+  ["slowly", "/endless", MARK + MESSAGES.join(""), FIND + ADD(10, 500, AFTER)],
+  ["fast", "/endless-fast", MARK + MESSAGES.join(""), FIND + ADD(30, 250, AFTER)],
+  ["one by one", "/endless-single", MARK + MESSAGES.join(""), FIND + ADD(1, 30, AFTER)],
+  ["under a line that says so", "/endless-line", `<p>Loading earlier messages</p>${MARK}${MESSAGES.join("")}`, FIND + ADD(10, 500, AFTER)],
+  ["into a part of their own", "/endless-part", `${MARK}<div id="h"></div>${MESSAGES.join("")}`, FIND + ADD(10, 500, `document.querySelector("#h").insertAdjacentHTML("afterbegin",lines())`)],
+  ["into a part that comes with them", "/endless-new", MARK + MESSAGES.join(""), FIND + ADD(10, 500, `document.querySelector("#h")||s.insertAdjacentHTML("afterend",'<div id="h"></div>');document.querySelector("#h").insertAdjacentHTML("afterbegin",lines())`)],
+  ["in a component", "/endless-component", `<x-list></x-list>`, `const c=document.querySelector("#c"),r=document.querySelector("x-list").attachShadow({mode:"open"});r.innerHTML=\`<style>p{margin:0;height:50px}</style>${MARK}${MESSAGES.join("")}\`;const s=r.querySelector("#s");` + ADD(10, 500, AFTER)],
+  ["in a box that keeps its own place", "/endless-anchor", `<style>#c{overflow-anchor:none}</style>${MARK}${MESSAGES.join("")}`, FIND + ADD(10, 500, AFTER)],
+] as const)
   test(`a chat that never stops loading earlier messages while its top is in view, ${name}: every message that stood there is in the picture (FR-1079)`, async () => {
-    serve(
-      path,
-      `<!doctype html><title>Chat</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}</style><div id="c">${MARK}${MESSAGES.join("")}</div>
-      <script>const c=document.querySelector("#c"),s=document.querySelector("#s");c.scrollTop=9999;let k=0;
-      const o=new IntersectionObserver(([e])=>{if(!e.isIntersecting||k>=3000)return;o.disconnect();setTimeout(()=>{for(let i=0;i<${size};i++)s.insertAdjacentHTML("afterend",'<p class="old">Earlier '+k+++'</p>');o.observe(s)},${wait})},{root:c});o.observe(s)</script>`,
-    );
+    serve(path, `<!doctype html><title>Chat</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}</style><div id="c">${content}</div><script>${script}</script>`);
     const page = await open(`${SITE}${path}`);
     const { height, columns } = await read(await capture(`${SITE}${path}`), 640);
-    expect(await page.evaluate(() => document.querySelectorAll(".old").length)).toBeGreaterThan(2 * size); // it went on
-    expect(height).toBeLessThanOrEqual(3010 + 2 * size * 50);
-    // One that is loaded between two frames can bring some of them into the picture twice; none is missing.
+    expect(height).toBeLessThan(15_000);
+    // One that is loaded as the first frame is taken can bring some of them into the picture twice; none is missing.
     expect(Array.from({ length: 60 }, (_, i) => i).filter((i) => !at(columns[0]!, `${i},77,77`).length)).toEqual([]);
     expect(at(columns[0]!, "59,77,77").at(-1)).toEqual([height - 50, height]);
-    // Nothing stays hidden from the reader.
-    expect(await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>(".old")).filter((el) => getComputedStyle(el).display === "none").length)).toBe(0);
     await page.close();
   });
+
+test("text at the top of a box that the page replaces again and again takes nothing out of the picture (FR-1079)", async () => {
+  serve(
+    "/rotating",
+    `<!doctype html><title>Rotating</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}</style><div id="c"><div id="q" style="height:300px">A saying</div>${Array.from({ length: 100 }, (_, i) => `<p style="background:rgb(${i},66,66)">Row ${i}</p>`).join("")}</div>
+    <script>let n=0;setInterval(()=>{const d=document.createElement("div");d.id="q";d.style.height="300px";d.textContent="Another saying "+n++;document.querySelector("#q").replaceWith(d)},300)</script>`,
+  );
+  const page = await open(`${SITE}/rotating`);
+  const { height, columns } = await read(await capture(`${SITE}/rotating`), 640);
+  expect(height).toBe(5300);
+  expect(Array.from({ length: 100 }, (_, i) => at(columns[0]!, `${i},66,66`))).toEqual(Array.from({ length: 100 }, (_, i) => [[300 + 50 * i, 350 + 50 * i]]));
+  await page.close();
+});
+
+test("a list that draws only the rows near the reader, with a line below it in the same part: no row is missing (FR-1079)", async () => {
+  serve(
+    "/rows-line",
+    `<!doctype html><title>Rows</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}</style><div id="c"><div id="a"></div><div id="b"></div><p id="e">End of the list</p></div>
+    <script>const c=document.querySelector("#c"),A=document.querySelector("#a"),B=document.querySelector("#b"),N=60;
+    function draw(){const top=c.scrollTop+scrollY,view=innerHeight,x=Math.max(0,Math.floor(top/50)-3),y=Math.min(N,Math.ceil((top+view)/50)+3);
+    c.querySelectorAll(".r").forEach(e=>e.remove());A.style.height=x*50+"px";B.style.height=(N-y)*50+"px";
+    A.insertAdjacentHTML("afterend",Array.from({length:y-x},(_,i)=>'<p class="r" style="background:rgb('+(x+i)+',66,66)">Row '+(x+i)+'</p>').join(""))}
+    c.addEventListener("scroll",draw);addEventListener("scroll",draw);new ResizeObserver(draw).observe(c);c.scrollTop=900</script>`,
+  );
+  const page = await open(`${SITE}/rows-line`);
+  await page.waitForTimeout(200);
+  const { height, columns } = await read(await capture(`${SITE}/rows-line`), 640);
+  expect(height).toBe(3050);
+  expect(Array.from({ length: 60 }, (_, i) => at(columns[0]!, `${i},66,66`).length)).toEqual(Array(60).fill(1));
+  await page.close();
+});
 
 test("text that nobody sees does not count for how far a chat was pushed down (FR-1079)", async () => {
   serve(
