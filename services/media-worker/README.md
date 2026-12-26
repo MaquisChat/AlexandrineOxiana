@@ -128,7 +128,7 @@ At most 2 jobs run at once; more are queued. A transcription counts as one job a
 
 | Type | Params (defaults) | Output | `meta` |
 | --- | --- | --- | --- |
-| `audio.transcribe` | `model: large-v3\|medium\|small\|tiny` (`large-v3`), `language: 'auto'\|one of faster-whisper's codes`, `multilingual` (true), `vad` (true), `computeType: int8\|float16` (`int8`), `wordTimestamps` (true), `returnText` (false) | dir with `transcript.vtt`, `segments.json`; with `returnText`, nothing is written and the result carries `texts: { "segments.json", "transcript.vtt" }` (the two files' texts; the app asks for it in an encrypted project and seals them from memory) | `{ model, detectedLanguages, durationSec, flaggedCount }` |
+| `audio.transcribe` | `model: large-v3\|medium\|small\|tiny` (`medium`), `language: 'auto'\|one of faster-whisper's codes`, `multilingual` (true), `vad` (true), `computeType: int8\|float16` (`int8`), `wordTimestamps` (true), `returnText` (false) | dir with `transcript.vtt`, `segments.json`; with `returnText`, nothing is written and the result carries `texts: { "segments.json", "transcript.vtt" }` (the two files' texts; the app asks for it in an encrypted project and seals them from memory) | `{ model, detectedLanguages, durationSec, flaggedCount }` |
 | `capture.download` | `tool: yt-dlp\|gallery-dl`, `cookiesFromBrowser?`, `archiveFile?`, `flatList?`, `maxItems?`, `dateAfter?`/`dateBefore?` (`YYYYMMDD`), `metadataOnly?`, `quality?: best\|1080p\|720p` (yt-dlp `-f`), `includeComments?` (yt-dlp `--write-comments`, moved to `<id>.comments.json`; gallery-dl: ignored, `commentsUnsupported: true`) | dir | `{ files, infoJson, comments, commentsUnsupported?, tool, toolVersion, partial, errorCode?, errorDetail? }` (an enumeration — `flatList`/`metadataOnly` — cut short after writing metadata is `partial`, not failed) |
 | `image.proxy` | `maxEdge` (2560), `quality` (85), `location: keep\|coarsen\|strip` (`keep`) | JPEG file | `{ width, height, sourceFormat, location }` |
 | `video.proxy` | `maxHeight` (1080), `crf` (23), `location` (`keep`) | MP4 file | `{ durationSec, width, height, location }` |
@@ -147,11 +147,14 @@ Capture errors map to `LOGIN_REQUIRED`, `RATE_LIMITED`, `NOT_FOUND_OR_REMOVED`, 
 fails after downloading some media is `done` with `partial: true` and the code in `errorCode`.
 
 Image proxies keep the source's ICC profile. Capture metadata (time, device) of RAW files comes
-from Pillow reading them as TIFF, which works for DNG, CR2, NEF and ARW; **CR3, RAF and ORF
-proxies carry no capture metadata** (rawpy exposes none).
+from Pillow reading them as TIFF, which works for CR2, NEF and most DNG; **ARW, CR3, RAF, ORF, RW2,
+PEF and some DNG proxies carry no capture metadata** (Pillow cannot open them, and rawpy exposes
+none). Pictures of up to 300 million points are opened; larger ones, and files whose reader finds them damaged or
+cut off, are `UNSUPPORTED_INPUT`. Grey pictures of 16 bits are scaled to 8; those with floating-point,
+signed or 32-bit values go from their smallest to their largest value.
 
 Location: `coarsen` rounds GPS to one decimal (≈ city level) and drops altitude and the other GPS
-fields; `strip` removes them. Video `strip`/`coarsen` drop all container metadata and rewrite
+fields (a place with any part missing or unreadable is dropped whole); `strip` removes them. Video `strip`/`coarsen` drop all container metadata and rewrite
 only creation time and device make/model (and, for `coarsen`, the rounded ISO 6709 location; the
 MP4 muxer writes it with four decimals, e.g. `+40.7000-074.0000/`).
 
