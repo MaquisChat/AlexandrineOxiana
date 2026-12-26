@@ -1035,7 +1035,7 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
       const kept = `${w.at.log}.kept`;
       await fsp.rename(w.at.log, kept);
       await mkdir(w.at.log);
-      await unresolvedBackupsOf(kit.repo, w.p.id); // settles what waits
+      await expect(unresolvedBackupsOf(kit.repo, w.p.id)).rejects.toThrow("cannot be settled now"); // a destruction may not pass it over
       expect(await archives(w.bytes)).toHaveLength(1);
       expect(await pending()).toHaveLength(1);
       await rm(w.at.log, { recursive: true });
