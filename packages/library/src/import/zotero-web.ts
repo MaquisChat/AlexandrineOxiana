@@ -745,8 +745,8 @@ const isItem = (x: unknown): x is WebItem => {
 const PARSED_DATE = /^(?!0000)\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?$/u;
 /** Where an item type keeps its date (Zotero's `date` and the fields that stand for it). */
 const DATE_FIELDS = ["date", "dateDecided", "dateEnacted", "issueDate"] as const;
-/** The first number of a text begins a date in numbers whose year is not first. Zotero's server reads it as month, day, year. */
-const NUMERIC_DATE = /^(?:\D|\B\d)*\b(\d{1,2})([-/.])(\d{1,2})\2\d{1,4}(?!\d)/u;
+/** The first number of a text (one of five or more digits passed over, as the server does) begins a date in numbers whose year is not first. Zotero's server reads it as month, day, year. */
+const NUMERIC_DATE = /^(?:\D|\B\d|\b\d{5,}(?!\d))*\b(\d{1,2})([-/.])(\d{1,2})\2\d{1,4}(?!\d)/u;
 /** Whether "03/04/2021" is 3 April or March 4 cannot be told: both could be the month, and they differ (FR-1021). */
 const dayOrMonthFirst = (typed: string): boolean => {
   const m = NUMERIC_DATE.exec(typed);
