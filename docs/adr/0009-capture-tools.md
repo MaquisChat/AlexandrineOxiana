@@ -125,6 +125,10 @@ each capture. Using these tools may conflict with platform terms of service.
   before any download; the worker's yt-dlp `--write-comments` output is moved to
   `<id>.comments.json` and stored, stripped, as a separate `platform-comments` original (gallery-dl:
   unsupported, `commentsUnsupported`). Comments a site sends unasked are kept nowhere (FR-1007).
+  yt-dlp asks Instagram once and gets the first part of a post's comments, without replies, and then
+  writes the number it fetched over Instagram's own `comment_count`. The worker sets Instagram's number
+  aside before that (`--parse-metadata`, no further request) and puts it back; when it is larger than
+  what came, the post's result says how many of how many were saved (FR-840).
 
 ### Optional tools on first use (Task 48a, R126, R133)
 

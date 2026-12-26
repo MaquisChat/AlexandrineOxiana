@@ -9,6 +9,7 @@ world = {"channels": {"<handle>": {"name", "videos": [video], "shorts": [video],
          "playlists": {"<id>": {"title", "owner": "<handle>", "videos": ["<video id>"], "gone": {"<video id>": "[Deleted video]"}}},
          "tiktok": {"<handle>": {"name", "posts": [{"id", "text", "date"}]}},
          "reels": {"<code>": {"number", "text", "date", "count", "comments": [{"name", "text"}]}},
+         "signedIn": true (Instagram: as with the cookies of a signed-in browser; "number" must then be the code's own),
          "now": "YYYY-MM-DDTHH:MM+00:00" (the clock of this program; without it the machine's), "refuse": {"<video id>": 429}}
 video = {"id" (11 characters), "title", "date" ("YYYY-MM-DD"), "dayOnly": true (its page says the day and no time)}. Lists stand newest first, as the sites give them.
 "breaks": what the second page of the list answers. SECRET marks what must never reach a library (signed addresses)."""
@@ -201,19 +202,21 @@ def tiktok(path, query):
     return 404
 
 
-# ---------- Instagram: a reel, nobody signed in, so its comments come with it ----------
+# ---------- Instagram: a reel. Nobody signed in: its comments come with it; signed in: they are asked for by themselves ----------
 def instagram(path, body):
     if path == "/":
         return script('id="__eqmc" type="application/json"', {"l": "invented"})
     if path == "/api/v1/web/get_ruling_for_content/":
         return {"status": "ok"}
-    reel = next((r for code, r in WORLD["reels"].items() if code in path or r["number"] in urllib.parse.unquote((body or b"").decode())), None)
+    reel = next((r for code, r in WORLD["reels"].items() if code in path or r["number"] in path + urllib.parse.unquote((body or b"").decode())), None)
     if not reel:
         return 404
     post = {"pk": reel["number"], "user": {"pk": "1", "username": "invented", "full_name": "Invented Person"}, "caption": {"text": reel["text"]}, "taken_at": seconds(reel["date"]), "comment_count": reel["count"],
             "video_versions": [{"url": "https://scontent.cdninstagram.com/reel.mp4?oh=SECRET", "type": 101, "width": 640, "height": 1136}], "video_duration": 5.0, "has_audio": True,
             "image_versions2": {"candidates": [{"url": "https://scontent.cdninstagram.com/reel.jpg?oh=SECRET", "width": 640, "height": 1136}]}}
     rows = [{"node": {"pk": str(100 + i), "text": c["text"], "created_at": seconds(reel["date"]) + i, "user": {"pk": str(900 + i), "username": c["name"]}}} for i, c in enumerate(reel["comments"])]
+    if path.startswith("/api/v1/media/"):
+        return {"items": [post], "status": "ok"} if path.endswith("/info/") else {"comments": [r["node"] for r in rows], "comment_count": reel["count"], "has_more_comments": True, "status": "ok"}
     data = {"data": {"xig_polaris_media": {"if_not_gated_logged_out": post, "comments_connection": {"edges": rows}}}}
     if path == "/api/graphql":
         return data
@@ -257,6 +260,10 @@ from yt_dlp.networking.common import RequestDirector  # noqa: E402
 
 assert yt_dlp.__file__.startswith(WHEEL), yt_dlp.__file__
 RequestDirector.send = send
+if WORLD.get("signedIn"):
+    from yt_dlp.extractor.instagram import InstagramBaseIE
+
+    InstagramBaseIE._is_logged_in = True
 if NOW:  # "3 weeks ago" becomes a date in yt_dlp.utils._utils, by its own `now`
     import types
 

@@ -22,6 +22,7 @@ import { WorkerClient, startWorker, type WorkerHandle } from "../worker-client.j
 import { estimateCapture } from "./estimate.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
 import { span } from "./profile-capture.js";
+import { FAKE_TOOLS_DIR } from "./testing.js";
 
 const ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
 const WHEEL = join(ROOT, "tests/fixtures/downloaded/yt_dlp-2026.11.23-py3-none-any.whl");
@@ -62,7 +63,11 @@ describe.runIf(HERE)("the real downloader", { timeout: 240_000 }, () => {
     const tool = join(tmp, "yt-dlp");
     await writeFile(tool, `#!/bin/sh\nexec '${devWorkerPython()}' -I '${OFFLINE}' '${WHEEL}' '${join(tmp, "world.json")}' "$@"\n`);
     await chmod(tool, 0o755);
-    worker = await startWorker({ env: { AO_YTDLP_BIN: tool, AO_MODELS_DIR: join(tmp, "models"), AO_TOOLS_DIR: join(tmp, "tools") } });
+    // Instagram's lists come from the other downloader, which is a stand-in here.
+    const lister = join(tmp, "gallery-dl");
+    await writeFile(lister, `#!/bin/sh\nFAKE_PROFILE_FILE='${join(tmp, "profile.json")}' exec '${join(FAKE_TOOLS_DIR, "gallery-dl")}' "$@"\n`);
+    await chmod(lister, 0o755);
+    worker = await startWorker({ env: { AO_YTDLP_BIN: tool, AO_GALLERYDL_BIN: lister, AO_MODELS_DIR: join(tmp, "models"), AO_TOOLS_DIR: join(tmp, "tools") } });
     const client = new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 20 });
     const submit = client.submit.bind(client);
     asked = [];
@@ -175,6 +180,20 @@ describe.runIf(HERE)("the real downloader", { timeout: 240_000 }, () => {
     expect(await run(p, DANCER)).toEqual({ status: "completed", created: 3, newlyUnavailable: 0, listComplete: true });
     const profile = (await Promise.all(repo.listSourceIds(p).map((id) => repo.getSource(p, id)))).find((sf) => sf.source.caseAttributes.genre === "profile")!;
     expect(profile.source.creators).toEqual([expect.objectContaining({ literal: "Invented Dancer", handle: "@invented.dancer" })]);
+  });
+
+  it("an Instagram reel, signed in: 15 of its 500 comments come, and the post's result says so (FR-840)", async () => {
+    const gov = `${GOV.replace("encryption:", "  pseudonymizeFileNames: false\nencryption:")}consent:\n  requireLegalBasis: true\n  defaultLegalBasis:\n    social-media: "consent (Art. 6(1)(a))"\n`;
+    const p = (await repo.createProject({ name: "P", governanceYaml: gov, encryption: { enabled: false } })).project.id;
+    const comments = Array.from({ length: 15 }, (_, i) => ({ name: `invented_person_${i}`, text: `Invented remark ${i}` }));
+    await world({ signedIn: true, reels: { CinventedR2: { number: "2929518895037011062", text: "An invented reel", date: "2026-03-03", count: 500, comments } } });
+    await writeFile(join(tmp, "profile.json"), JSON.stringify({ platform: "instagram", handle: "invented", displayName: "Invented Person", bio: "", links: [], avatar: "", followers: 1, following: 1, items: [{ id: "CinventedR2", caption: "An invented reel", timestamp: Date.parse("2026-03-03T12:00:00Z") / 1000, listing: "reels" }] }));
+    const { items } = await capture.captureProfile(p, "https://www.instagram.com/invented/", { transcribe: false, includeComments: true, contentTypes: ["reels"] });
+    expect(items.map((o) => [o.status, o.reason])).toEqual([["created", "15 of 500 comments were saved: Instagram sends only the first part of a post's comments."]]);
+    const { assets } = await repo.getSource(p, items[0]!.sourceId!);
+    const stored = async (kind: string) => JSON.parse(await readFile(join(lib.root, assets.find((a) => a.kind === kind)!.path), "utf8")) as unknown;
+    expect(await stored("platform-comments")).toHaveLength(15);
+    expect(await stored("platform-metadata")).toMatchObject({ comment_count: 500 });
   });
 
   it.each([

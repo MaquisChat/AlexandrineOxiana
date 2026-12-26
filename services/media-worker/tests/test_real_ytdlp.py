@@ -201,3 +201,15 @@ def test_a_reel_s_comments_are_kept_only_when_asked_for(ask, wanted):
     else:
         [comments] = meta["comments"]
         assert held == [Path(comments).name] and len(json.loads(Path(comments).read_text(encoding="utf-8"))) == 12
+
+
+@pytest.mark.parametrize("count,sent", [(500, 15), (5, 5)])
+def test_signed_in_instagram_s_own_count_stays_beside_the_comments(ask, count, sent):
+    """FR-840: the real tool then writes the number it fetched over Instagram's own, after `--parse-metadata` has read that."""
+    reel = {**REEL["reels"]["CinventedR1"], "number": "2929518895037011062", "count": count, "comments": [{"name": f"invented_person_{n}", "text": f"Invented remark {n}"} for n in range(sent)]}
+    job = ask("https://www.instagram.com/reel/CinventedR2/", {"signedIn": True, "reels": {"CinventedR2": reel}}, metadataOnly=True, includeComments=True)
+    assert job["status"] == "done", job
+    [details], [comments] = job["result"]["meta"]["infoJson"], job["result"]["meta"]["comments"]
+    info = json.loads(Path(details).read_text(encoding="utf-8"))
+    assert (info["id"], info["comment_count"], len(json.loads(Path(comments).read_text(encoding="utf-8")))) == ("CinventedR2", count, sent)
+    assert not [k for k in info if k == "comments" or k.startswith("ao_")]

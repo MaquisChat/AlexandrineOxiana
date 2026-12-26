@@ -1094,6 +1094,60 @@ def test_ytdlp_without_comments_writes_no_comments_file(worker, tmp_path):
     assert not list((tmp_path / "c").glob("*.comments.json"))
 
 
+# ---------- FR-840: the number of comments Instagram reports ----------
+
+
+def _with_comments(worker, monkeypatch, out, extractor_key, reported, rows, **params):
+    """A capture with comments from a site that reports `reported` comments (None: no number) and sends `rows` of them."""
+    sent = None if rows is None else [{"id": f"c{i}", "author": f"person{i}", "text": f"comment {i}"} for i in range(rows)]
+    monkeypatch.setenv("FAKE_YTDLP_COMMENTS", json.dumps({"extractor_key": extractor_key, "reported": reported, "rows": sent}))
+    job = worker.run("capture.download", URL, str(out), {"tool": "yt-dlp", "includeComments": True, **params})
+    assert job["status"] == "done", job
+    meta = job["result"]["meta"]
+    info = json.loads((out / "abc123.info.json").read_text())
+    assert "comments" not in info and "ao_reported_comment_count" not in info  # the worker's own name is never handed on
+    assert [json.loads(Path(f).read_text()) for f in meta["comments"]] == ([] if sent is None else [sent])
+    assert [Path(f).name for f in meta["infoJson"]] == ["abc123.info.json"]
+    assert {Path(f).suffix for f in meta["files"]} <= {".vtt", ".mp4", ".webp"}  # no further file
+    return info
+
+
+def test_only_a_capture_with_comments_sets_the_reported_count_aside():
+    args = build_ytdlp_args("https://x.test/p", "/out", {"includeComments": True, "metadataOnly": True})
+    at = args.index("--write-comments")
+    assert args[at + 1:at + 3] == ["--parse-metadata", r"%(comment_count)s:^(?P<ao_reported_comment_count>\d+)$"]
+    assert at + 2 < args.index("--")
+    for params in ({}, {"metadataOnly": True}, {"flatList": True, "metadataOnly": True}):
+        assert "--parse-metadata" not in build_ytdlp_args("https://x.test/p", "/out", params)
+
+
+@pytest.mark.parametrize("reported,rows,params", [
+    (5000, 15, {}),
+    (5000, 15, {"metadataOnly": True}),
+    (15, 15, {}),
+    (12, 15, {}),  # fewer than were sent: Instagram's number all the same
+    (5000, 0, {}),  # none came
+    (0, 0, {}),
+])
+def test_instagrams_own_comment_count_stays_beside_the_comments(worker, tmp_path, monkeypatch, reported, rows, params):
+    count = _with_comments(worker, monkeypatch, tmp_path / "c", "Instagram", reported, rows, **params)["comment_count"]
+    assert count == reported and type(count) is int
+
+
+def test_without_a_reported_count_the_number_fetched_stays(worker, tmp_path, monkeypatch):
+    assert _with_comments(worker, monkeypatch, tmp_path / "c", "Instagram", None, 3)["comment_count"] == 3
+
+
+@pytest.mark.parametrize("extractor_key", ["Youtube", "InstagramStory", None])
+def test_the_count_of_every_other_site_is_left_as_ytdlp_writes_it(worker, tmp_path, monkeypatch, extractor_key):
+    assert _with_comments(worker, monkeypatch, tmp_path / "c", extractor_key, 5000, 3)["comment_count"] == 3
+
+
+def test_the_count_set_aside_is_taken_out_when_no_comments_came_at_all(worker, tmp_path, monkeypatch):
+    """TikTok: yt-dlp has no comments step for it, so the info file has a count and no `comments`."""
+    assert _with_comments(worker, monkeypatch, tmp_path / "c", "TikTok", 5000, None)["comment_count"] == 5000
+
+
 def test_gallerydl_comments_are_unsupported_and_flagged(worker, tmp_path, monkeypatch):
     from conftest import FAKE_BIN
 
