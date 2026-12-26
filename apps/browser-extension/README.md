@@ -213,10 +213,12 @@ publication time.
 
 `content/screenshot.ts` takes the screenshot in these steps:
 
-1. Scroll one viewport at a time and take `tabs.captureVisibleTab` at most twice a second (the browser's
+1. Sticky headings and table heads get their ordinary place in the page for the time of the picture, so that each
+   appears once, where it belongs.
+2. Scroll one viewport at a time and take `tabs.captureVisibleTab` at most twice a second (the browser's
    limit, through one limiter shared by every capture the extension runs).
-2. Hide fixed and sticky bars after the first frame, so they appear once.
-3. Stitch the frames on an `OffscreenCanvas`.
+3. Hide what is fixed to the window after the first frame, so it appears once.
+4. Stitch the frames on an `OffscreenCanvas`.
 
 Size limits:
 
@@ -225,8 +227,8 @@ Size limits:
   limit. If the page would exceed it, the image is scaled down.
 - The PNG is kept under 18 MB to fit the service's request limit.
 
-The scroll position and anything hidden are restored afterwards, also on error. If another tab comes to
-the front during the capture, the capture stops.
+The scroll position and everything changed for the picture are put back afterwards, also on error, and after 30
+seconds without a next step. If another tab comes to the front during the capture, the capture stops.
 
 ## Profile as I scroll
 

@@ -1,0 +1,224 @@
+/**
+ * What "Capture this page" keeps of pages of the shapes that real sites have (FR-1079, FR-1086, FR-1087): the built
+ * extension in Chromium, with a stand-in for the app and made-up pages from a server of this test's own. The picture is
+ * read by its colours: every part of a page has one of its own. Unlike in the other end-to-end tests the browser draws
+ * its scroll bars, as it does on Windows, on Linux and on a Mac with a mouse.
+ */
+import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium, expect, test, type BrowserContext, type CDPSession, type Page } from "@playwright/test";
+import { startStubService, type StubService } from "./stub-service.js";
+
+const DIST = process.env.AO_E2E_EXTENSION_DIR || fileURLToPath(new URL("../dist", import.meta.url));
+const SITE = "http://pages.example";
+const H = 720;
+
+type Answer = string | { type: string; body: Buffer; after?: number };
+/** What the server answers, by host and path; set by each test. */
+const answers = new Map<string, Answer>();
+const serve = (path: string, answer: Answer, host = "pages.example") => void answers.set(host + path, answer);
+
+let stub: StubService;
+let server: http.Server;
+let ctx: BrowserContext;
+let reader: Page;
+let profileDir: string;
+let extensionId: string;
+let browserSession: CDPSession;
+
+test.beforeAll(async () => {
+  stub = await startStubService();
+  server = http.createServer((req, res) => {
+    const answer = answers.get((req.headers.host ?? "").split(":")[0] + (req.url ?? "").split("?")[0]!);
+    if (answer === undefined) return void res.writeHead(404).end();
+    if (typeof answer === "string") return void res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(answer);
+    setTimeout(() => res.writeHead(200, { "content-type": answer.type, "cache-control": "no-store" }).end(answer.body), answer.after ?? 0);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  profileDir = mkdtempSync(join(tmpdir(), "ao-ext-picture-"));
+  ctx = await chromium.launchPersistentContext(profileDir, {
+    channel: "chromium",
+    headless: true,
+    viewport: { width: 1280, height: H },
+    deviceScaleFactor: 1,
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+    args: [
+      `--disable-extensions-except=${DIST}`,
+      `--load-extension=${DIST}`,
+      "--enable-unsafe-extension-debugging",
+      "--no-proxy-server",
+      `--host-resolver-rules=MAP *.example 127.0.0.1:${(server.address() as AddressInfo).port}, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`,
+    ],
+  });
+  const worker = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent("serviceworker"));
+  extensionId = new URL(worker.url()).host;
+  browserSession = await ctx.browser()!.newBrowserCDPSession();
+  reader = await ctx.newPage();
+
+  const popupTab = await ctx.newPage();
+  await popupTab.goto(`chrome-extension://${extensionId}/popup.html`);
+  await popupTab.getByLabel("Port").fill(String(stub.port));
+  await popupTab.getByLabel("Pairing code").fill(stub.code);
+  await popupTab.getByRole("button", { name: "Pair" }).click();
+  await expect(popupTab.getByText("Paired with the desktop app")).toBeVisible();
+  await popupTab.close();
+});
+
+test.afterAll(async () => {
+  await ctx?.close();
+  await stub?.close();
+  server?.closeAllConnections();
+  await new Promise((resolve) => (server ? server.close(resolve) : resolve(undefined)));
+  if (profileDir) rmSync(profileDir, { recursive: true, force: true });
+});
+
+type TargetInfo = { targetId: string; type: string; url: string };
+const targets = async () => ((await browserSession.send("Target.getTargets", { filter: [{}] })) as { targetInfos: TargetInfo[] }).targetInfos;
+
+/** Evaluates `expression` in a target the test is not attached to (the toolbar popup). */
+async function evaluateIn(targetId: string, expression: string): Promise<unknown> {
+  const { sessionId } = (await browserSession.send("Target.attachToTarget", { targetId, flatten: false })) as { sessionId: string };
+  try {
+    return await new Promise((resolve) => {
+      const onMessage = (m: { sessionId: string; message: string }) => {
+        const msg = JSON.parse(m.message) as { id?: number; result?: { result?: { value?: unknown } } };
+        if (m.sessionId !== sessionId || msg.id !== 1) return;
+        browserSession.off("Target.receivedMessageFromTarget", onMessage);
+        resolve(msg.result?.result?.value);
+      };
+      browserSession.on("Target.receivedMessageFromTarget", onMessage);
+      void browserSession.send("Target.sendMessageToTarget", { sessionId, message: JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true, userGesture: true } }) });
+    });
+  } finally {
+    await browserSession.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+  }
+}
+
+const button = `[...document.querySelectorAll("button")].find((b) => b.textContent === "Capture this page")`;
+
+/** Opens the popup on the tab that shows `url` and presses "Capture this page"; what is returned reads the popup's reply. */
+async function press(url: string): Promise<() => Promise<unknown>> {
+  const before = new Set((await targets()).map((t) => t.targetId));
+  const tab = (await targets()).find((t) => t.type === "tab" && t.url === url);
+  expect(tab, `a tab showing ${url}`).toBeDefined();
+  await browserSession.send("Extensions.triggerAction", { id: extensionId, targetId: tab!.targetId });
+  let popup: TargetInfo | undefined;
+  await expect.poll(async () => (popup = (await targets()).find((t) => !before.has(t.targetId) && t.type === "page" && t.url === `chrome-extension://${extensionId}/popup.html`))).toBeDefined();
+  await expect.poll(() => evaluateIn(popup!.targetId, `(() => { const b = ${button}; return !!b && !b.disabled; })()`), { timeout: 15_000 }).toBe(true);
+  await evaluateIn(popup!.targetId, `${button}.click()`);
+  return () => evaluateIn(popup!.targetId, `document.querySelector('[role="status"], [role="alert"]')?.textContent ?? ""`);
+}
+
+async function open(url: string): Promise<Page> {
+  const page = await ctx.newPage();
+  await page.goto(url);
+  // Every style attribute as the browser itself writes it, so that a page can be compared with itself, letter by letter.
+  await page.evaluate(() => {
+    for (const el of document.querySelectorAll<HTMLElement>("[style]")) el.style.cssText = `${el.style.cssText}`;
+  });
+  await page.bringToFront();
+  return page;
+}
+
+interface Sent {
+  url: string;
+  html: string;
+  screenshotPng: string;
+}
+
+/** Captures the page shown at `url`; what the app received, once the popup says that it is saved. */
+async function capture(url: string): Promise<Sent> {
+  const count = stub.captures.length;
+  const reply = await press(url);
+  await expect.poll(reply, { timeout: 60_000 }).toBe("Captured: saved to your library.");
+  expect(stub.captures.length).toBe(count + 1);
+  return stub.captures.at(-1)!.body as Sent;
+}
+
+/** One colour down a column of the picture: "r,g,b" ("none" where nothing was drawn) from row to row. */
+interface Stripe {
+  colour: string;
+  from: number;
+  to: number;
+}
+
+/** The picture's size and its columns at `xs`, each as stripes of one colour. */
+async function read(sent: Sent, ...xs: number[]): Promise<{ width: number; height: number; columns: Stripe[][] }> {
+  return reader.evaluate(
+    async ({ png, xs }) => {
+      const bmp = await createImageBitmap(await (await fetch(`data:image/png;base64,${png}`)).blob());
+      const g = new OffscreenCanvas(bmp.width, bmp.height).getContext("2d")!;
+      g.drawImage(bmp, 0, 0);
+      const columns = xs.map((x) => {
+        const { data } = g.getImageData(x, 0, 1, bmp.height);
+        const out: Array<{ colour: string; from: number; to: number }> = [];
+        for (let y = 0; y < bmp.height; y++) {
+          const colour = data[4 * y + 3] === 0 ? "none" : `${data[4 * y]},${data[4 * y + 1]},${data[4 * y + 2]}`;
+          if (out.at(-1)?.colour === colour) out.at(-1)!.to = y + 1;
+          else out.push({ colour, from: y, to: y + 1 });
+        }
+        return out;
+      });
+      return { width: bmp.width, height: bmp.height, columns };
+    },
+    { png: sent.screenshotPng, xs },
+  );
+}
+
+/** Where `colour` stands in a column. */
+const at = (column: Stripe[], colour: string) => column.filter((s) => s.colour === colour).map((s) => [s.from, s.to]);
+const everything = (page: Page) => page.evaluate(() => document.documentElement.outerHTML);
+const words = (n: number) => `<p>${"Notes on tide levels and the light over the estuary. ".repeat(n)}</p>`;
+
+const day = (i: number) => `rgb(${i},100,200)`;
+const days = Array.from({ length: 7 }, (_, i) => `<section style="height:500px"><h2${i === 3 ? ` style="top: 0px; position: sticky !important; background: ${day(i)}"` : ` style="background:${day(i)}"`}>Day</h2></section>`).join("");
+const STICKY = `<!doctype html><title>Days</title><style>
+    body{margin:0;background:#fff} h2{position:sticky;top:0;height:40px;margin:0;transition:all .4s}
+    th{text-align:left;position:sticky;top:0;height:30px;padding:0;background:rgb(9,9,200)} td{height:900px;padding:0} table{border-spacing:0;width:100%}
+    #bar{position:fixed;left:0;top:50px;width:100%;height:20px;background:rgb(200,9,9)}
+    #part{position:relative;height:100px;transform:translate(0)} #part div{position:fixed;top:10px;left:0;width:100%;height:20px;background:rgb(9,200,9)}
+    #small{height:200px;overflow:auto;background:#fff} #small div{position:sticky;top:0;height:20px;background:rgb(200,200,9)} #small p{height:900px;margin:0}
+  </style><div id="bar"></div>${days}<table><tr><th>Head</th></tr><tr><td></td></tr></table><div id="part"><div></div></div>
+  <div id="small"><div></div><p></p></div><x-days></x-days>
+  <script>document.querySelector("x-days").attachShadow({mode:"open"}).innerHTML='<div style="height:900px"><b style="display:block;position:sticky;top:0;height:25px;background:rgb(200,9,200)"></b></div>';</script>`;
+
+test("sticky headings and table heads appear once, at their own place; bars fixed to the window once, at the top (FR-1086)", async () => {
+  serve("/sticky", STICKY);
+  const page = await open(`${SITE}/sticky`);
+  await page.evaluate(() => {
+    document.querySelector("#small")!.scrollTop = 150;
+    window.scrollTo(0, 333);
+  });
+  const before = await everything(page);
+  const { height, columns } = await read(await capture(`${SITE}/sticky`), 640);
+  const column = columns[0]!;
+  expect(height).toBe(3500 + 930 + 100 + 200 + 900);
+  for (let i = 0; i < 7; i++) expect(at(column, `${i},100,200`), `day ${i + 1}`).toEqual(i === 0 ? [[0, 40]] : [[500 * i, 500 * i + 40]]);
+  expect(at(column, "200,9,9")).toEqual([[50, 70]]);
+  expect(at(column, "9,9,200")).toEqual([[3500, 3530]]);
+  expect(at(column, "9,200,9")).toEqual([[4440, 4460]]); // fixed to its own part of the page, not to the window
+  expect(at(column, "200,200,9")).toEqual([[4530, 4550]]); // sticks to the small box, which stays scrolled as it was
+  expect(at(column, "200,9,200")).toEqual([[4730, 4755]]);
+  expect(await everything(page)).toBe(before);
+  expect(await page.evaluate(() => [window.scrollY, document.querySelector("#small")!.scrollTop])).toEqual([333, 150]);
+  await page.close();
+});
+
+test("a capture that stops in the middle leaves the page as it was", async () => {
+  serve("/sticky", STICKY);
+  const page = await open(`${SITE}/sticky`);
+  const before = await everything(page);
+  const count = stub.captures.length;
+  await press(`${SITE}/sticky`);
+  await page.waitForFunction(() => window.scrollY > 700, undefined, { polling: 20 });
+  expect(await everything(page)).not.toBe(before);
+  await reader.bringToFront();
+  await expect.poll(() => everything(page), { timeout: 15_000 }).toBe(before);
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+  expect(stub.captures.length).toBe(count);
+  await page.close();
+});

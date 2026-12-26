@@ -37,6 +37,12 @@ export function snapshotHtml(doc: Document): string {
   return `<!DOCTYPE html>\n${root.outerHTML}`;
 }
 
+/**
+ * When no next step of a screenshot comes for so long, the page is put back without being asked: the extension's worker
+ * was stopped or reloaded in the middle.
+ */
+export const SCREENSHOT_STEP_LONGEST_MS = 30_000;
+
 export interface Collected {
   url: string;
   extracted: ExtractedPage;
@@ -69,6 +75,7 @@ export interface PageMessenger {
 
 export function createContentApi(win: Window, messenger: PageMessenger): ContentApi {
   let scroller: PageScroller | undefined;
+  let giveUp: ReturnType<typeof setTimeout> | undefined;
   let profile: { collector: ProfileCollector; overlay: ProfileOverlay } | undefined;
 
   const endProfile = (): string[] => {
@@ -77,6 +84,16 @@ export function createContentApi(win: Window, messenger: PageMessenger): Content
     profile.overlay.remove();
     profile = undefined;
     return urls;
+  };
+
+  const endScreenshot = (): void => {
+    clearTimeout(giveUp);
+    scroller?.restore();
+    scroller = undefined;
+  };
+  const stepTaken = (): void => {
+    clearTimeout(giveUp);
+    giveUp = setTimeout(endScreenshot, SCREENSHOT_STEP_LONGEST_MS);
   };
 
   return {
@@ -89,21 +106,20 @@ export function createContentApi(win: Window, messenger: PageMessenger): Content
       return html.length <= MAX_HTML_CHARS ? { url, extracted, html } : { url, extracted, htmlNote: "The page's HTML is larger than 5 MB, so only the screenshot was kept." };
     },
     screenshotStart() {
-      scroller?.restore();
+      endScreenshot();
       scroller = new PageScroller(win);
+      stepTaken();
       return scroller.metrics();
     },
     screenshotScroll(y) {
       if (!scroller) throw new Error("No screenshot in progress.");
+      stepTaken();
       return scroller.scrollTo(y);
     },
     screenshotHideFixed() {
       scroller?.hideFixed();
     },
-    screenshotRestore() {
-      scroller?.restore();
-      scroller = undefined;
-    },
+    screenshotRestore: endScreenshot,
     profileStart(selectors) {
       const s = validateSelectors(selectors);
       if (!profile) {

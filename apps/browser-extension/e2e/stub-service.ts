@@ -7,6 +7,7 @@
  *  - Origin: every request carries the paired chrome-extension:// origin (pairing: any extension
  *    origin), except GET /projects, where Chrome sends none for a host-permitted request — there a
  *    missing Origin is accepted, a present but different one is not;
+ *  - POST /capture/browser takes a page address of at most 2,048 characters, as the real service does (routes/capture.ts);
  *  - POST bodies are JSON (content-type application/json) of at most 32 MB (bytes);
  *  - Find and acquire (R348 f, as F20a built it): POST /find/browser/waiting takes exactly `{}` and answers
  *    `{ waiting }` (settable); POST /find/browser/file/<ticket> takes ONLY `application/pdf` (any other type gets the
@@ -162,6 +163,7 @@ export async function startStubService(): Promise<StubService> {
         return send(res, 200, { waiting: self.waiting }, origin);
       }
       if (route === "POST /capture/browser") {
+        if (((body as { url?: string })?.url ?? "").length > 2048) return refuse(res, 400, "VALIDATION", '"url" is too long.');
         captures.push(r);
         return send(res, 200, { sourceId: "src-0001", status: "created" }, origin);
       }

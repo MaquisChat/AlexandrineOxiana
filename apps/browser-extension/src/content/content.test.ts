@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import rawSelectors from "./selectors.json";
 import { validateSelectors } from "./selectors-schema.js";
-import { createContentApi, snapshotHtml } from "./index.js";
+import { SCREENSHOT_STEP_LONGEST_MS, createContentApi, snapshotHtml } from "./index.js";
 import { ProfileCollector } from "./profile-scroll.js";
 
 const selectors = validateSelectors(rawSelectors);
@@ -143,4 +143,40 @@ describe("ProfileCollector (profile as I scroll)", () => {
     expect(c.full).toBe(true);
     c.stop();
   });
+});
+
+it("a page whose screenshot was given up in the middle is put back by itself", () => {
+  vi.useFakeTimers();
+  try {
+    document.open();
+    document.write(`<style>*{overflow-x:visible;overflow-y:visible}</style><h2 id="day" style="top: 1px; color: red; position: sticky;">Day 1</h2><p>text</p>`);
+    document.close();
+    vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    const before = document.documentElement.outerHTML;
+    const api = createContentApi(window, { finish: async () => undefined, cancel: () => {} });
+    api.screenshotStart();
+    expect(document.getElementById("day")!.style.position).toBe("relative");
+    vi.advanceTimersByTime(SCREENSHOT_STEP_LONGEST_MS - 1);
+    expect(document.documentElement.outerHTML).not.toBe(before);
+    vi.advanceTimersByTime(1);
+    expect(document.documentElement.outerHTML).toBe(before);
+    expect(() => api.screenshotScroll(0)).toThrow("No screenshot in progress.");
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+it("a change that the page makes to its own style during the screenshot stays", () => {
+  document.open();
+  document.write(`<style>*{overflow-x:visible;overflow-y:visible}</style><h2 id="day" style="top: 1px; position: sticky;">Day 1</h2>`);
+  document.close();
+  vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+  const api = createContentApi(window, { finish: async () => undefined, cancel: () => {} });
+  api.screenshotStart();
+  const { style } = document.getElementById("day")!;
+  style.color = "blue";
+  api.screenshotRestore();
+  expect([style.color, style.position, style.getPropertyPriority("position"), style.top]).toEqual(["blue", "sticky", "", "1px"]);
+  vi.restoreAllMocks();
 });

@@ -168,7 +168,21 @@ function pageAddress(address: string): string {
 /** A page as it was read in its tab: what goes to the app, and what is said beside the result. */
 interface PageRead {
   body: BrowserCaptureBody;
+  /** The tab's own address, which is not always the one that is sent (sentAddress). */
+  address: string;
   notes: string[];
+}
+
+/** The service takes a page's address up to this length. */
+const MAX_ADDRESS = 2048;
+
+/**
+ * The address the app gets: the tab's own. Where that is longer than the app accepts, as library searches, sign-in links
+ * and shared maps have it, the page's canonical address goes instead if it is short enough (FR-1087). The extractors
+ * give a canonical address of the page's own site only.
+ */
+function sentAddress(url: string, canonical: string): string {
+  return url.length > MAX_ADDRESS && canonical.length <= MAX_ADDRESS ? canonical : url;
 }
 
 /**
@@ -201,7 +215,7 @@ async function readPage(tabId: number, projectId: string, alsoDownload: boolean)
   // Within the service's 32 MB, in bytes: HTML, then media links are dropped, else refused here.
   const fitted = fitCaptureBody({
     projectId,
-    url: collected.url,
+    url: sentAddress(collected.url, collected.extracted.canonicalUrl),
     extracted: collected.extracted,
     screenshotPng: bytesToBase64(shot.png),
     ...(collected.html ? { html: collected.html } : {}),
@@ -210,7 +224,7 @@ async function readPage(tabId: number, projectId: string, alsoDownload: boolean)
   notes.push(...fitted.notes);
   if (shot.truncated) notes.push("The page is very long: the screenshot stops after 30,000 pixels.");
   else if (shot.scaled) notes.push("The screenshot was made smaller to fit in memory.");
-  return { body: fitted.body, notes };
+  return { body: fitted.body, address: collected.url, notes };
 }
 
 async function capturePage(tabId: number, projectId: string, alsoDownload: boolean): Promise<CaptureReply> {
@@ -228,10 +242,10 @@ async function capturePage(tabId: number, projectId: string, alsoDownload: boole
     const page = await readPage(tabId, projectId, alsoDownload);
     // Asked once more, now of the page that was read: the tab may have moved to an awaited page since the press, or the
     // browser gave no address then, or another than the page's own. Nothing is sent; the capture that waits stays.
-    if (held((c) => c.awaits === pageAddress(page.body.url))) return { ok: false, message: ALREADY_CAPTURED };
+    if (held((c) => c.awaits === pageAddress(page.address))) return { ok: false, message: ALREADY_CAPTURED };
     // From here on only the answer is awaited: the tab is free for another page. Held is the page that is sent, whatever
     // the tab has moved on to since it was read.
-    mine.awaits = pageAddress(page.body.url);
+    mine.awaits = pageAddress(page.address);
     // Kept awake for the answer, the popup open or not (keep-alive.ts): the calls are under way before the POST is sent.
     const r = await withKeepAlive(() => api.captureBrowser(page.body), keepAlive, { every: FIND_WAITS.keepAlive, longest: CAPTURE_ANSWER_LONGEST });
     return { ok: true, sourceId: r.sourceId, message: captureMessage(r, page.notes) };

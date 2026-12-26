@@ -6,9 +6,11 @@
  *  - The image is at most 30,000 pixels high (longer pages are cut, and the reply says so).
  *  - Its area stays inside a budget derived from the device's memory and the canvas area limit; a
  *    larger page is scaled down rather than failing.
- *  - The scroll position, smooth-scrolling setting and anything hidden while capturing (fixed and
- *    sticky bars, which would otherwise repeat on every frame) are restored afterwards, also on error.
+ *  - Bars fixed to the window are hidden after the first frame; they would repeat on every frame. Sticky headings and
+ *    table heads stand at their ordinary place in the page meanwhile.
+ *  - Everything that is changed for the picture is put back afterwards, with the scroll position, also on error.
  */
+import { around, shownElements } from "./page-elements.js";
 
 export const MAX_SCREENSHOT_HEIGHT = 30_000;
 /** chrome.tabs.captureVisibleTab allows two calls per second. */
@@ -104,63 +106,145 @@ export function base64ToBytes(b64: string): Uint8Array {
 
 // ---- in the page (run by the content script) ----
 
-interface Hidden {
-  el: HTMLElement;
-  value: string;
-  priority: string;
+/** One element's own style before and after the capture's changes, to put it back exactly. */
+interface Changed {
+  el: Element;
+  style: CSSStyleDeclaration;
+  hadAttribute: boolean;
+  before: string;
+  after: string;
+  /** The page itself changed the style between two changes of the capture. */
+  touched?: true;
+  values: Array<{ name: string; value: string; priority: string }>;
 }
 
 /** Page-side steps of a screenshot; one instance per capture. */
 export class PageScroller {
   private readonly startX: number;
   private readonly startY: number;
-  private readonly behaviour: string;
-  private hidden: Hidden[] = [];
+  private readonly root: HTMLElement;
+  private readonly body: HTMLElement | null;
+  private readonly changed = new Map<Element, Changed>();
 
   constructor(private readonly win: Window) {
     this.startX = win.scrollX;
     this.startY = win.scrollY;
-    const root = win.document.documentElement;
-    this.behaviour = root.style.scrollBehavior;
-    root.style.scrollBehavior = "auto";
+    this.root = win.document.documentElement;
+    this.body = win.document.body;
+    try {
+      this.put(this.root, { "scroll-behavior": "auto" });
+      this.unstick();
+    } catch (e) {
+      this.restore();
+      throw e;
+    }
   }
 
   metrics(): PageMetrics {
-    const d = this.win.document;
     return {
-      scrollHeight: Math.max(d.documentElement.scrollHeight, d.body?.scrollHeight ?? 0),
+      scrollHeight: this.fullHeight(),
       viewportHeight: this.win.innerHeight,
       viewportWidth: this.win.innerWidth,
       dpr: this.win.devicePixelRatio || 1,
     };
   }
 
+  private fullHeight(): number {
+    return Math.max(this.root.scrollHeight, this.body?.scrollHeight ?? 0);
+  }
+
   /** Scrolls to `y` and waits for the page to paint; returns where the page actually is. */
   async scrollTo(y: number): Promise<number> {
-    this.win.scrollTo(0, y);
-    await new Promise<void>((r) => this.win.requestAnimationFrame(() => this.win.requestAnimationFrame(() => r())));
+    this.win.scrollTo({ left: 0, top: y, behavior: "instant" });
+    await this.painted();
     await new Promise((r) => setTimeout(r, 60));
     return this.win.scrollY;
   }
 
-  /** Hides fixed and sticky elements (after the first frame, so they appear once, at the top). */
+  private painted(): Promise<void> {
+    return new Promise((r) => this.win.requestAnimationFrame(() => this.win.requestAnimationFrame(() => r())));
+  }
+
+  /**
+   * Hides what is fixed to the window (after the first frame, so it appears once, where the reader saw it). What is
+   * fixed to a part of the page only (one that is moved or turned, for example) scrolls with the page and stays.
+   */
   hideFixed(): void {
-    for (const el of Array.from(this.win.document.querySelectorAll<HTMLElement>("body *"))) {
-      const pos = this.win.getComputedStyle(el).position;
-      if (pos !== "fixed" && pos !== "sticky") continue;
-      this.hidden.push({ el, value: el.style.getPropertyValue("visibility"), priority: el.style.getPropertyPriority("visibility") });
-      el.style.setProperty("visibility", "hidden", "important");
-    }
+    const fixed = shownElements(this.root).filter((el) => el !== this.body && this.css(el).position === "fixed" && !this.heldByPart(el));
+    for (const el of fixed) this.put(el, { visibility: "hidden" });
+  }
+
+  /**
+   * Sticky elements (day headings, table heads, bars) get their ordinary place in the page, so that each appears once,
+   * where it belongs. One in a small scrolling box is left alone: it sticks to that box, which stays as it is.
+   */
+  private unstick(): void {
+    const sticky = shownElements(this.root).filter((el) => this.css(el).position === "sticky" && this.scrollsWithWindow(el));
+    // `relative` without offsets: what is placed inside such a heading keeps its place.
+    for (const el of sticky) this.put(el, { position: "relative", top: "auto", right: "auto", bottom: "auto", left: "auto" });
   }
 
   restore(): void {
-    for (const h of this.hidden) {
-      if (h.value) h.el.style.setProperty("visibility", h.value, h.priority);
-      else h.el.style.removeProperty("visibility");
+    for (const c of this.changed.values()) {
+      if (!c.touched && c.style.cssText === c.after) c.style.cssText = c.before;
+      else {
+        // Only the capture's own values are taken back: the page's change stays.
+        for (const v of c.values) {
+          if (v.value) c.style.setProperty(v.name, v.value, v.priority);
+          else c.style.removeProperty(v.name);
+        }
+      }
+      // Read first: Chromium does not remove an attribute that it has not written out yet.
+      if (!c.hadAttribute && c.el.getAttribute("style") === "") c.el.removeAttribute("style");
     }
-    this.hidden = [];
-    this.win.scrollTo(this.startX, this.startY);
-    this.win.document.documentElement.style.scrollBehavior = this.behaviour;
+    this.changed.clear();
+    this.win.scrollTo({ left: this.startX, top: this.startY, behavior: "instant" });
+  }
+
+  private css(el: Element): CSSStyleDeclaration {
+    return this.win.getComputedStyle(el);
+  }
+
+  /** Style values that win over the page's own rules, its animations and its transitions; noted for restore(). */
+  private put(el: Element, values: Record<string, string>): void {
+    const type = [HTMLElement, SVGElement].find((t) => el instanceof t);
+    if (!type) return;
+    const style = Reflect.get(type.prototype, "style", el) as CSSStyleDeclaration;
+    let c = this.changed.get(el);
+    if (!c) this.changed.set(el, (c = { el, style, hadAttribute: el.hasAttribute("style"), before: style.cssText, after: "", values: [] }));
+    else if (style.cssText !== c.after) c.touched = true;
+    for (const [name, value] of Object.entries({ "transition-property": "none", ...values })) {
+      if (!c.values.some((v) => v.name === name)) c.values.push({ name, value: style.getPropertyValue(name), priority: style.getPropertyPriority(name) });
+      style.setProperty(name, value, "important");
+    }
+    c.after = style.cssText;
+  }
+
+  /** Whether a part of the page around `el` holds fixed elements to itself instead of to the window. */
+  private heldByPart(el: Element): boolean {
+    if (el.matches(":modal, :popover-open")) return false; // shown above the page, whatever stands around it
+    for (let at = around(el); at; at = around(at)) {
+      const s = this.css(at);
+      if (
+        [s.transform, s.translate, s.rotate, s.scale, s.perspective].some((v) => v && v !== "none") ||
+        (at !== this.root && [s.filter, s.backdropFilter].some((v) => v && v !== "none")) ||
+        /transform|translate|rotate|scale|perspective|filter/.test(s.willChange) ||
+        /layout|paint|strict|content/.test(s.contain)
+      )
+        return true;
+    }
+    return false;
+  }
+
+  /** Whether `el` scrolls with the window: no box around it scrolls, or cuts off, by itself. */
+  private scrollsWithWindow(el: Element): boolean {
+    const free = (at: Element) => [this.css(at).overflowX, this.css(at).overflowY].every((v) => v === "visible" || v === "clip");
+    for (let at = around(el); at && at !== this.root; at = around(at)) {
+      // The body's own overflow is the window's, unless the document element has one too.
+      if (at === this.body && free(this.root)) continue;
+      if (!free(at)) return false;
+    }
+    return true;
   }
 }
 
