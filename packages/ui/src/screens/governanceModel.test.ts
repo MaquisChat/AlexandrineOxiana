@@ -289,6 +289,8 @@ describe("a rules file with an empty or unusual line (FR-1170)", () => {
     ["an alias", "protocol:\n  number: &n A1 # ours\ndmp:\n  repository: *n # the same\n", "dmp.repository", "Zenodo", "protocol:\n  number: &n A1 # ours\ndmp:\n  repository: Zenodo # the same\n"],
     ["a list with an anchor, whose lines have comments", "processing:\n  ocr: &l\n    - local # here\n    - acme # agreed\n  translation: *l\n", "processing.ocr", ["local"], "processing:\n  ocr: &l\n    - local # here\n  translation:\n    - local # here\n    - acme # agreed\n"],
     ["a list that names one of its own entries twice", "processing:\n  ocr: [ &v acme, *v, local ]\n", "processing.ocr", ["acme", "local"], "processing:\n  ocr: [ &v acme, local ]\n"],
+    ["a list with an entry that is an alias", "base: &g gdpr\nprofiles:\n  - *g # ours\n", "profiles", ["gdpr", "hipaa"], "base: &g gdpr\nprofiles:\n  - gdpr # ours\n  - hipaa\n"],
+    ["a list whose entry repeats one that goes", "exceptions:\n  - &m { a: 1 }\n  - *m # mine\n  - { b: 2 }\n", "exceptions", [{ b: 2 }, { a: 1 }], "exceptions:\n  - { b: 2 }\n  - &m { a: 1 }\n"],
     ["a section that is an alias", "base: &c\n  requireStatus: true # yes\nconsent: *c # as above\n", "consent.requireStatus", false, "base: &c\n  requireStatus: true # yes\nconsent:\n  requireStatus: false # yes\n  # as above\n"],
     ["a section that another line repeats", "consent: &c\n  requireStatus: true # yes\nother: *c\n", "consent.requireStatus", false, "consent: &c\n  requireStatus: false # yes\nother:\n  requireStatus: true # yes\n"],
   ])("a field is set beside every other line as it was: %s", (_, before, path, value, after) => {

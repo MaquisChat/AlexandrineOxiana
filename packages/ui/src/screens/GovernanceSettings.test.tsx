@@ -2445,6 +2445,27 @@ describe("a rules file with an empty or unusual line: the screen stays (FR-1170)
     expect(raw().value).toBe(after);
   });
 
+  it.each([
+    ["vendors: &v\n  - id: elicit\n    dpa: true\nother: *v\n"],
+    ["ours: &v\n  - id: elicit\n    dpa: true # signed\nvendors: *v\n"],
+  ])("Elicit is ticked where it is declared already: the vendors stay letter for letter, and so do the lines that share them: %j", async (vendors) => {
+    await open(`processing:\n  metadata_lookup: [ crossref ]\n${vendors}`);
+    fireEvent.click(box(/^Elicit/));
+    record();
+    stands();
+    expect(raw().value).toBe(`processing:\n  metadata_lookup: [ crossref, elicit ]\n${vendors}`);
+  });
+
+  it("an empty list of vendors in the saved file is still there when Elicit is ticked and unticked", async () => {
+    const yaml = "processing:\n  metadata_lookup: [ crossref ]\nvendors: []\n";
+    await open(yaml);
+    fireEvent.click(box(/^Elicit/));
+    record();
+    expect(raw().value).toContain("id: elicit");
+    fireEvent.click(box(/^Elicit/));
+    expect(raw().value).toBe(yaml);
+  });
+
   it("Elicit is unticked where another line points to its entry", async () => {
     await open("processing:\n  metadata_lookup: [ crossref, &e elicit ]\nvendors:\n  - id: *e\n");
     fireEvent.click(box(/^Elicit/));

@@ -1376,9 +1376,11 @@ function writeElicit(text: string, on: boolean, current: string[], savedVendors:
       else vendors.items = vendors.items.filter((v) => !isBoxEntry(v));
       return;
     }
+    // FR-1170: Elicit is declared already, however the line is written: nothing there changes.
+    if (vendorDeclared((doc.toJS() as { vendors?: unknown } | null)?.vendors)) return;
     const vendors = ownLine(doc, ["vendors"], "add");
     if (isSeq(vendors)) {
-      if (!vendorDeclared(vendors.toJS(doc))) vendors.add(doc.createNode({ id: ELICIT }));
+      vendors.add(doc.createNode({ id: ELICIT }));
     } else if (vendors === undefined || vendors === null || (isScalar(vendors) && vendors.value === null)) {
       setLine(doc, ["vendors"], [{ id: ELICIT }]);
     }
