@@ -327,7 +327,7 @@ describe("FakeZotero: files", () => {
     expect(r.status).toBe(302);
     const loc = new URL(r.headers["location"]!);
     expect(loc.protocol).toBe("https:");
-    expect(loc.hostname).toBe("zoterofilestorage.s3.amazonaws.com");
+    expect(loc.hostname).toBe("zoterofilestorage.s3.us-east-1.amazonaws.com");
     expect(loc.pathname).toMatch(/^\/zoterofilestorage\/[0-9a-f]{32}$/u);
     const file = await get(loc.pathname + loc.search, { key: null, origin: loc.origin });
     expect(file.status).toBe(200);
@@ -541,10 +541,10 @@ describe("fix round 1: where the redirect points (I2)", () => {
   const add = (redirect?: string) => z.addItem(U, { itemType: "attachment", linkMode: "imported_file", filename: "a.pdf" }, { file: { bytes, ...(redirect ? { redirect } : {}) } });
   const locationOf = async (att: string) => (await get(`/users/42/items/${att}/file`)).headers["location"]!;
 
-  it("defaults to the bucket host; the account's base can be path-style, another bucket, files.zotero.net or an unlisted host", async () => {
+  it("defaults to the bucket's regional host; the account's base can be the bucket's old name, path-style, another bucket, files.zotero.net or an unlisted host", async () => {
     const att = add();
-    expect(await locationOf(att)).toMatch(/^https:\/\/zoterofilestorage\.s3\.amazonaws\.com\/zoterofilestorage\/[0-9a-f]{32}\?sig=x$/u);
-    for (const base of ["https://s3.amazonaws.com/zoterofilestorage/", "https://s3.amazonaws.com/otherbucket/", "https://files.zotero.net/", "https://unlisted.example.net/files/"]) {
+    expect(await locationOf(att)).toMatch(/^https:\/\/zoterofilestorage\.s3\.us-east-1\.amazonaws\.com\/zoterofilestorage\/[0-9a-f]{32}\?sig=x$/u);
+    for (const base of ["https://zoterofilestorage.s3.amazonaws.com/", "https://s3.amazonaws.com/zoterofilestorage/", "https://s3.amazonaws.com/otherbucket/", "https://files.zotero.net/", "https://unlisted.example.net/files/"]) {
       z.redirectBase = base;
       const loc = new URL(await locationOf(att));
       expect(loc.href.startsWith(base)).toBe(true);
@@ -557,7 +557,7 @@ describe("fix round 1: where the redirect points (I2)", () => {
     const own = add("http://127.0.0.1:8123/blobs/");
     const other = add();
     expect((await locationOf(own)).startsWith("http://127.0.0.1:8123/blobs/")).toBe(true);
-    expect((await locationOf(other)).startsWith("https://zoterofilestorage.s3.amazonaws.com/")).toBe(true);
+    expect((await locationOf(other)).startsWith("https://zoterofilestorage.s3.us-east-1.amazonaws.com/")).toBe(true);
     const loc = new URL(await locationOf(own));
     expect((await get(loc.pathname + loc.search, { key: null, origin: loc.origin })).text).toBe(bytes.toString());
     // the pure handler, one origin for both, finds storage by the configured path

@@ -1525,6 +1525,19 @@ describe("R781 (Minor 7): a sync with too little room says the disk is full", ()
   });
 });
 
+describe("FR-1019: files under the storage bucket's regional name", () => {
+  it("a sync brings the files in: it is finished, names no refused server, and the next one finds nothing changed", async () => {
+    const p = await project();
+    await articles(2, U, true);
+    const r = await sync(await linked(linkOf(p)));
+    expect(r).toMatchObject({ outcome: "finished", counts: { new: 2, failed: 0 } });
+    expect(r.refusedHosts).toBeUndefined();
+    const all = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    expect(all.map((s) => s.assets.length)).toEqual([1, 1]);
+    expect((await sync(await stored())).outcome).toBe("up-to-date");
+  });
+});
+
 describe("FR-1018: a sync against what Zotero's own server answers", () => {
   const WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
   const word = buildZip([

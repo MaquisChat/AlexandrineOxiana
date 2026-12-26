@@ -1338,6 +1338,81 @@ describe("unattended scans against the stand-in (Z2)", () => {
     expect(z.requests.filter((r) => !/^\/(users|groups|keys)\//u.test(r.path)).every((r) => r.headers["zotero-api-key"] === undefined)).toBe(true);
   });
 
+  it("FR-1019: the storage bucket is followed under its regional name too, and no look-alike of it is", async () => {
+    const no: Record<string, string[]> = {
+      "another bucket": ["https://otherbucket.s3.us-east-1.amazonaws.com/abc", "https://zoterofilestoragetest.s3.us-east-1.amazonaws.com/abc", "https://zoteroproxycheck.s3.us-east-1.amazonaws.com/abc"],
+      "the bucket's name as a part of another name": [
+        "https://xzoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+        "https://my-zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+        "https://zoterofilestorage-copy.s3.us-east-1.amazonaws.com/abc",
+        // A bucket called "zoterofilestorage.s3" (a bucket's name may hold a dot), under the forms without a region of its own.
+        "https://zoterofilestorage.s3.s3.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.s3-us-west-2.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.s3-accelerate.amazonaws.com/abc",
+      ],
+      "a further label before": ["https://a.zoterofilestorage.s3.us-east-1.amazonaws.com/abc", "https://.zoterofilestorage.s3.us-east-1.amazonaws.com/abc"],
+      "a further label inside": ["https://zoterofilestorage.a.s3.us-east-1.amazonaws.com/abc", "https://zoterofilestorage.s3.us-east-1.a.amazonaws.com/abc", "https://zoterofilestorage.s3.dualstack.us-east-1.amazonaws.com/abc"],
+      "a further label after": ["https://zoterofilestorage.s3.us-east-1.amazonaws.com.evil.example/abc", "https://zoterofilestorage.s3.cn-north-1.amazonaws.com.cn/abc", "https://zoterofilestorage.s3.us-east-1.amazonaws.com-evil.example/abc"],
+      "a trailing dot": ["https://zoterofilestorage.s3.us-east-1.amazonaws.com./abc"],
+      "the address in the path, the query or the fragment": [
+        "https://evil.example/zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+        "https://evil.example/?zoterofilestorage.s3.us-east-1.amazonaws.com",
+        "https://evil.example/#https://zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+        "https://evil.example\\@zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+      ],
+      "the address in the user part, or any user part": [
+        "https://zoterofilestorage.s3.us-east-1.amazonaws.com@evil.example/abc",
+        "https://zoterofilestorage.s3.us-east-1.amazonaws.com:443@evil.example/abc",
+        "https://user:pw@zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+        "https://user@zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+      ],
+      "not https": ["http://zoterofilestorage.s3.us-east-1.amazonaws.com/abc", "http://zoterofilestorage.s3.us-east-1.amazonaws.com:443/abc", "ftp://zoterofilestorage.s3.us-east-1.amazonaws.com/abc"],
+      "another port": ["https://zoterofilestorage.s3.us-east-1.amazonaws.com:8443/abc", "https://zoterofilestorage.s3.us-east-1.amazonaws.com:80/abc"],
+      "no region, or none of the form Amazon uses": [
+        "https://zoterofilestorage.s3..amazonaws.com/abc",
+        "https://zoterofilestorage.s3.us--east-1.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.-us-east-1.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.us-east-1-.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.us_east_1.amazonaws.com/abc",
+        "https://zoterofilestorage.s3-us-west-2.amazonaws.com/abc",
+        "https://zoterofilestorage.s3-accelerate.amazonaws.com/abc",
+        "https://zoterofilestorage.s3-website-us-east-1.amazonaws.com/abc",
+        "https://zoterofilestorage.us-east-1.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.us-east-1.amazonaws.org/abc",
+      ],
+      "the bucket in the path of a regional host": ["https://s3.us-east-1.amazonaws.com/zoterofilestorage/abc", "https://s3-us-east-1.amazonaws.com/zoterofilestorage/abc"],
+    };
+    const wrong = Object.entries(no).flatMap(([why, urls]) => urls.filter((u) => zoteroFileHostAllowed(new URL(u))).map((u) => `${why}: ${u}`));
+    expect(wrong).toEqual([]);
+    const yes = [
+      "https://zoterofilestorage.s3.us-east-1.amazonaws.com/0123456789abcdef?X-Amz-Expires=60",
+      "https://zoterofilestorage.s3.us-east-1.amazonaws.com:443/abc",
+      "https://ZoteroFileStorage.S3.US-East-1.AmazonAWS.com/abc", // names do not know capitals
+      "https://zoterofilestorage.s3.eu-central-1.amazonaws.com/abc",
+      "https://zoterofilestorage.s3.ap-southeast-2.amazonaws.com/abc",
+      "https://zoterofilestorage.s3.us-gov-west-1.amazonaws.com/abc",
+      "https://zoterofilestorage.s3.amazonaws.com/abc", // the old name, as before
+    ];
+    expect(yes.filter((u) => !zoteroFileHostAllowed(new URL(u)))).toEqual([]);
+  });
+
+  it("FR-1019: files come in from the bucket's regional name (where Zotero's server sends them) and from its old one, and the key goes to neither", async () => {
+    expect(z.redirectHost).toBe("zoterofilestorage.s3.us-east-1.amazonaws.com");
+    const p = z.addItem(U, art("Regional"));
+    await pdfAttachment(p);
+    const q = z.addItem(U, art("Old name"));
+    await pdfAttachment(q, { redirect: "https://zoterofilestorage.s3.amazonaws.com/" });
+    const { items, result } = await scanFake();
+    for (const k of [p, q]) {
+      const got = items.find((i) => i.key === `zotero:${k}`)!;
+      expect([k, got.files.length, got.fileNotes]).toEqual([k, 1, undefined]);
+    }
+    expect(result.refusedHosts).toEqual([]);
+    const storage = z.requests.filter((r) => r.path.includes("?sig="));
+    expect(storage).toHaveLength(2);
+    expect(storage.map((r) => Object.keys(r.headers).filter((h) => /key|authorization|cookie/iu.test(h)))).toEqual([[], []]);
+  });
+
   it("refused hosts are names only, at most 5", async () => {
     for (let i = 0; i < 7; i++) {
       const p = z.addItem(U, art(`Elsewhere ${i}`));

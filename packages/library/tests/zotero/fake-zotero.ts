@@ -61,7 +61,11 @@ export function guardNetwork(): () => void {
 
 export const KEY_MARKER = "[key]";
 const API_ORIGIN = "https://api.zotero.org";
-const DEFAULT_REDIRECT_HOST = "zoterofilestorage.s3.amazonaws.com";
+/**
+ * [server] the 302 points at a signed address of the bucket "zoterofilestorage"; its host is the bucket's regional name in
+ * the addresses people have posted (FR-1019). The old name without a region is the same bucket (set `redirectHost`).
+ */
+const DEFAULT_REDIRECT_HOST = "zoterofilestorage.s3.us-east-1.amazonaws.com";
 const STORAGE_PREFIX = "/zoterofilestorage/";
 const DEFAULT_KEY = "FakeZoteroKeyAbCd0123456";
 /** Zotero's item/collection key alphabet (no 0, 1, O, I-lookalikes: this is the set the real service uses). */
@@ -302,7 +306,7 @@ export class FakeZotero {
 
   /**
    * Where the 302 points: scheme, host, port and path prefix; the file's token and `?sig=x` follow it.
-   * Default `https://zoterofilestorage.s3.amazonaws.com/zoterofilestorage/`. Setting it mounts that origin on
+   * Default `https://zoterofilestorage.s3.us-east-1.amazonaws.com/zoterofilestorage/`. Setting it mounts that origin on
    * the agent and teaches the handler the path prefix (a prefix of "/" is served by the agent only, because a
    * single-origin server could not tell it from the API). A file can override it (addItem `file.redirect`).
    */

@@ -110,23 +110,33 @@ export const ZOTERO_API_ORIGIN = "https://api.zotero.org";
  * Hosts a file download may be redirected to (https only; see zoteroFileHostAllowed for the exact
  * rule). Zotero's file endpoint answers 302 with a pre-signed URL on its Amazon S3 storage
  * (zotero/dataserver `Zotero_Storage::getDownloadURL`; the client's zfs.js reads the `Location`).
- * UNVERIFIED (R79 open): the bucket host could not be observed without a key; these are the
- * documented S3 forms plus Zotero's file host (kept by R206/A1). If a run records a refused host,
- * add it to zoteroFileHostAllowed after the owner's report.
+ * What is known of the host (FR-1019; the service itself was never asked, which needs a key): the signed addresses
+ * and error messages people posted in Zotero's forum and its developers' group (October 2023 to August 2026) name the
+ * bucket "zoterofilestorage" under its regional name, zoterofilestorage.s3.us-east-1.amazonaws.com; Zotero's own
+ * program knows that name and the one without a region; and the storage library the server uses gives either, by its
+ * settings. files.zotero.net and the path form are kept by R206/A1.
  */
-export const ZOTERO_STORAGE_HOSTS: readonly string[] = ["files.zotero.net", "zoterofilestorage.s3.amazonaws.com", "s3.amazonaws.com"];
+export const ZOTERO_STORAGE_HOSTS: readonly string[] = ["files.zotero.net", "zoterofilestorage.s3.us-east-1.amazonaws.com", "zoterofilestorage.s3.amazonaws.com", "s3.amazonaws.com"];
 
 const STORAGE_PATH = "/zoterofilestorage/";
 
 /**
- * Whether a file redirect may be followed (R206 (3), Amendment A1): https on port 443, no
- * credentials, and host `zoterofilestorage.s3.amazonaws.com`, `files.zotero.net` (any path), or
- * `s3.amazonaws.com` with a path under `/zoterofilestorage/`. Everything else is refused.
+ * The same bucket under its regional name, `zoterofilestorage.s3.<region>.amazonaws.com` (FR-1019). A region is words and
+ * a number joined by single hyphens (`us-east-1`, `us-gov-west-1`), without a dot; so nothing but Amazon's own name
+ * matches, not even a bucket called "zoterofilestorage.s3" under its old name.
+ */
+const REGIONAL_STORAGE_HOST = /^zoterofilestorage\.s3\.[a-z]+(?:-[a-z]+)+-[0-9]+\.amazonaws\.com$/u;
+
+/**
+ * Whether a file redirect may be followed (R206 (3), Amendment A1; FR-1019): https on port 443, no
+ * credentials, and host `zoterofilestorage.s3.amazonaws.com`, the same bucket's regional name
+ * (REGIONAL_STORAGE_HOST), `files.zotero.net` (any path), or `s3.amazonaws.com` with a path under
+ * `/zoterofilestorage/`. Everything else is refused.
  */
 export function zoteroFileHostAllowed(u: URL): boolean {
   if (u.protocol !== "https:" || u.username || u.password || (u.port !== "" && u.port !== "443")) return false;
   const h = u.hostname.toLowerCase();
-  if (h === "zoterofilestorage.s3.amazonaws.com" || h === "files.zotero.net") return true;
+  if (h === "zoterofilestorage.s3.amazonaws.com" || h === "files.zotero.net" || REGIONAL_STORAGE_HOST.test(h)) return true;
   return h === "s3.amazonaws.com" && u.pathname.startsWith(STORAGE_PATH) && u.pathname.length > STORAGE_PATH.length;
 }
 

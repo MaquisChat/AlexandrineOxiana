@@ -34,7 +34,6 @@ consent:
 `;
 const U = "user:42";
 const ZOTERO_API = "https://api.zotero.org";
-const STORAGE = "https://zoterofilestorage.s3.amazonaws.com";
 /** The engine stores the items of a run in groups of this many (bulk/run.ts GROUP). */
 const GROUP = 32;
 
@@ -179,7 +178,7 @@ async function zoteroLibrary(): Promise<string> {
   return att;
 }
 
-const toZotero = (sent: string[]) => sent.filter((u) => u.startsWith(ZOTERO_API) || u.startsWith(STORAGE));
+const toZotero = (sent: string[]) => sent.filter((u) => u.startsWith(ZOTERO_API) || u.startsWith(`https://${z.redirectHost}/`));
 const isFile = (att: string) => (origin: string, path: string) => origin.startsWith(ZOTERO_API) && path.startsWith(`/users/42/items/${att}/file`);
 const isListing = (origin: string, path: string) => origin.startsWith(ZOTERO_API) && /^\/users\/42\/items(\/top)?\?/u.test(path) && path.includes("format=json");
 const ZOTERO = { kind: "zotero-web", libraryType: "user", libraryId: "42" };
