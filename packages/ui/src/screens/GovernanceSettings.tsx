@@ -94,8 +94,10 @@ import {
   RESIDENCY_KINDS,
   RESIDENCY_LABEL,
   addException,
+  asText,
   belowProfile,
   editPictureComments,
+  forProfile,
   getPath,
   hasException,
   isLooser,
@@ -1150,7 +1152,7 @@ function Required({ cfg, control }: { cfg: Config | null; control: string }) {
 
 /** Profile rules that are not a single value (vendor agreements, cloud folders), for the selected profiles. */
 function ProfileNotes({ cfg, rules }: { cfg: Config | null; rules: Partial<Record<Profile, string>> }) {
-  const list = (cfg?.profiles ?? []).filter((p) => rules[p]);
+  const list = (cfg?.profiles ?? []).filter((p) => forProfile(rules, p));
   if (!list.length) return null;
   return (
     <ul className="ao-list">
@@ -1450,7 +1452,7 @@ function FindAcquireWays({
     onChange("processing.metadata_lookup", next, `${checked ? "Allowing" : "Not allowing"} Elicit`, (t) => writeElicit(t, checked, lookups, savedVendors));
   };
   // The general note on GDPR and HIPAA is said only while the box is unticked: once ticked, the verdict below says it.
-  const profileNotes = elicitOn ? [] : (cfg?.profiles ?? []).flatMap((p) => (ELICIT_PROFILE_NOTE[p] ? [ELICIT_PROFILE_NOTE[p]!] : []));
+  const profileNotes = elicitOn ? [] : (cfg?.profiles ?? []).flatMap((p) => forProfile(ELICIT_PROFILE_NOTE, p) ?? []);
   const refusals = elicitRefusals(violations);
   const reasons = refusals.filter(Boolean).join(" ");
   const verdict: ReactNode = !elicitOn ? null : unsaved ? (
@@ -1610,7 +1612,7 @@ function TextField({ label, value, onChange, disabled, type = "text" }: { label:
  */
 function ListInput({ label, value, onCommit, disabled, reset, describedBy }: { label: string; value: string[]; onCommit: (v: string[]) => void; disabled?: boolean; reset: number; describedBy?: string }) {
   const id = useId();
-  const joined = value.join(", ");
+  const joined = value.map((entry) => asText(entry) ?? "[object Object]").join(", "); // FR-1170: as any other mapping is shown
   const [draft, setDraft] = useState(joined);
   useLayoutEffect(() => setDraft(joined), [joined, reset]);
   const commit = () => {

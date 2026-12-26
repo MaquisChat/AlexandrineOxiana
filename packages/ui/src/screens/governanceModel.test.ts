@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { parseGovernance, parseGovernanceWithWarnings } from "@ao/core/governance/schema";
-import { DEFAULTS, PASTED_PAGE_NEED, addException, captureNeeds, hasException, isLooser, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
+import { DEFAULTS, PASTED_PAGE_NEED, addException, captureNeeds, editPictureComments, hasException, isLooser, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
 
 describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () => {
   it("sets several controls in one edit, keeping comments", () => {
@@ -359,5 +359,52 @@ describe("a rules file with an empty or unusual line (FR-1170)", () => {
 
   it("no exception is written over something else", () => {
     for (const yaml of ["exceptions: text\n", "exceptions: { a: 1 }\n"]) expect(() => addException(yaml, e)).toThrow();
+  });
+
+  it.each<[string, string, unknown]>([
+    ["profiles: gdpr\n", "profiles", ["irb"]],
+    ["processing:\n  ocr: { acme: true }\n", "processing.ocr", ["local"]],
+    ["dmp:\n  repository: [ a ]\n", "dmp.repository", "Zenodo"],
+    ["dmp:\n  repository: { a: 1 }\n", "dmp.repository", null],
+    ["base: &b { a: 1 }\nprofiles: *b\n", "profiles", ["irb"]],
+  ])("a line that holds something else is not written over: %j", (yaml, path, value) => {
+    expect(() => setIn(yaml, path, value)).toThrow();
+  });
+
+  it.each([
+    ["a section", "a: &k consent\n\n# Ours\n*k : { requireStatus: false } # agreed\n", "consent.requireLegalBasis", false, "a: &k consent\n\n# Ours\nconsent: { requireStatus: false, requireLegalBasis: false } # agreed\n"],
+    ["a field", "a: &k number\nprotocol:\n  *k : A1 # ours\n  expires: null\n", "protocol.number", "B2", "a: &k number\nprotocol:\n  number: B2 # ours\n  expires: null\n"],
+  ])("%s whose name is an alias is changed where it stands", (_, before, path, value, after) => {
+    expect(setIn(before, path, value)).toBe(after);
+  });
+
+  it("a field whose name is an alias is taken out", () => {
+    expect(removeIn("a: &k web-page\nconsent:\n  defaultLegalBasis:\n    *k : Public\n    x: y\n", "consent.defaultLegalBasis.web-page")).toBe("a: &k web-page\nconsent:\n  defaultLegalBasis:\n    x: y\n");
+  });
+
+  it("the default for files is changed and taken out where its name is an alias", () => {
+    const yaml = (line: string) => `a: &k manual-upload\nconsent:\n  defaultLegalBasis:\n${line}    x: y\n`;
+    expect(writeFilesBasis(yaml("    *k : Old # ours\n"), "New")).toBe(yaml("    manual-upload: New # ours\n"));
+    expect(writeFilesBasis(yaml("    *k : Old\n"), null)).toBe(yaml(""));
+  });
+
+  it("a line that the file names twice, once by an alias, is not changed", () => {
+    const yaml = "a: &k consent\nconsent: { requireStatus: false }\n*k : { requireStatus: true }\n";
+    expect(() => setIn(yaml, "consent.requireStatus", false)).toThrow();
+    expect(() => removeIn(yaml, "consent.requireStatus")).toThrow();
+  });
+
+  it.each([
+    ["in the section", "n1: &x one\nbase: &c { k: *x }\nn2: &x two\nconsent: *c\n", "n1: &x one\nbase: &c { k: *x }\nn2: &x two\nconsent: { k: one, requireStatus: false }\n"],
+    // The YAML writer gives a name that is an alias its long form ("? *x").
+    ["in a name", "n1: &x one\nbase: &c\n  *x : 1\nn2: &x two\nconsent: *c\n", "n1: &x one\nbase: &c\n  ? *x\n  : 1\nn2: &x two\nconsent:\n  one: 1\n  requireStatus: false\n"],
+    ["further in, in a list", "n1: &x one\nm: &y [ *x ]\nbase: &c { k: *y }\nn2: &x two\nn3: &y 3\nconsent: *c\n", "n1: &x one\nm: &y [ *x ]\nbase: &c { k: *y }\nn2: &x two\nn3: &y 3\nconsent: { k: [ one ], requireStatus: false }\n"],
+  ])("a section written out keeps its values where an anchor is used twice: %s", (_, before, after) => {
+    expect(setIn(before, "consent.requireStatus", false)).toBe(after);
+  });
+
+  it("the picture-comments edit leaves a comment below an empty line where it is", () => {
+    const yaml = (added: string) => `consent:\n  requireStatus: true\n  defaultLegalBasis:\n${added}# Kept\naudit: {}\n`;
+    expect(editPictureComments(yaml(""), true)).toBe(yaml("  instagramPictureComments: true\n"));
   });
 });

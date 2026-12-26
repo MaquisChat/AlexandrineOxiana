@@ -4,7 +4,7 @@
  * authority and reports violations on save), which direction is "looser" for each control, and
  * edits to the YAML text that keep its comments.
  */
-import { isAlias, isCollection, isMap, isNode, isPair, isScalar, isSeq, parseDocument, visit, type Alias, type Document, type Node, type Scalar } from "yaml";
+import { isAlias, isCollection, isMap, isNode, isPair, isScalar, isSeq, parseDocument, visit, type Alias, type Document, type Node, type Pair, type Scalar, type YAMLMap } from "yaml";
 import { captureBasis } from "@ao/core/blank";
 import { effectivePolicy } from "@ao/core/governance/merge";
 import { ACQUIRE_METHODS, CAPTURE_METHODS, DEFAULT_GOVERNANCE, PartialGovernanceSchema } from "@ao/core/governance/schema";
@@ -221,7 +221,8 @@ export function readConfig(text: string): Config {
 /**
  * FR-1170: the rules as the screen can show them. An empty or unusual line (`consent:` with nothing under it, a text where
  * a list belongs) is for the service to refuse and for the person to correct here, so it must not stop the screen: a
- * section that is none counts as not written, a list that is none as empty, a legal basis that is no text as not there.
+ * section that is none counts as not written, a list that is none as empty, a legal basis that is no text as not there,
+ * a value that cannot be made into a text as empty.
  */
 function shaped(cfg: Config): Config {
   const out: Record<string, unknown> = { ...cfg };
@@ -230,7 +231,11 @@ function shaped(cfg: Config): Config {
       if (!Array.isArray(out[name])) out[name] = [];
     } else {
       const section: Record<string, unknown> = { ...(isObj(out[name]) ? (out[name] as Record<string, unknown>) : (preset as Record<string, unknown>)) };
-      for (const [key, value] of Object.entries(preset as Record<string, unknown>)) if (Array.isArray(value) && !Array.isArray(section[key])) section[key] = [];
+      for (const [key, value] of Object.entries(preset as Record<string, unknown>)) {
+        if (Array.isArray(value)) {
+          if (!Array.isArray(section[key])) section[key] = [];
+        } else if (asText(section[key]) === null) section[key] = null;
+      }
       out[name] = section;
     }
   }
@@ -241,12 +246,25 @@ function shaped(cfg: Config): Config {
   return out as unknown as Config;
 }
 
+/** `value` as a field shows it; null when it has no text (a mapping with a line named `toString`). */
+export function asText(value: unknown): string | null {
+  try {
+    return [value].join();
+  } catch {
+    return null;
+  }
+}
+
+/** What `table` holds for a profile the rules name, which can be any word or no word at all (`profiles: [__proto__]`). */
+export const forProfile = <T>(table: Partial<Record<Profile, T>>, profile: unknown): T | undefined =>
+  typeof profile === "string" && Object.hasOwn(table, profile) ? table[profile as Profile] : undefined;
+
 /** `readConfig`, as the screen can show it (`shaped`). */
 export const readRules = (text: string): Config => shaped(readConfig(text));
 
 /** Profiles (selected) that require something of `control`. */
 export function requiredBy(cfg: Config, control: string): Array<{ profile: Profile; req: Requirement }> {
-  return cfg.profiles.flatMap((profile) => (Object.hasOwn(PROFILE_REQUIREMENTS, profile) ? PROFILE_REQUIREMENTS[profile] : []).filter((r) => r.control === control).map((req) => ({ profile, req })));
+  return cfg.profiles.flatMap((profile) => (forProfile(PROFILE_REQUIREMENTS, profile) ?? []).filter((r) => r.control === control).map((req) => ({ profile, req })));
 }
 
 const rank = (order: readonly string[], v: unknown) => order.indexOf(v as string); // lower index = stricter
@@ -367,11 +385,50 @@ export function opened(text: string): Document {
 /** `node`, with the comments of what it takes the place of. */
 const instead = <T extends Node>(was: unknown, node: T): T => (isNode(was) ? Object.assign(node, { commentBefore: was.commentBefore, comment: was.comment }) : node);
 
-/** What `alias` points to, written out in its place. */
-function writtenOut(alias: Alias, value: Node): Node {
+/** Whether more than one line of the file has the anchor `name`: an alias then means the last one before it. */
+function usedTwice(doc: Document, name: string): boolean {
+  let times = 0;
+  visit(doc, { Value: (_, part) => void (part.anchor === name && times++) });
+  return times > 1;
+}
+
+/**
+ * What `alias` points to, written out in its place. An alias within it stays one, unless its anchor is used twice in the
+ * file and could mean another line here: that is written out too, but not where it points to what it stands in (`within`).
+ */
+function writtenOut(doc: Document, alias: Alias, value: Node, within: Node[] = [value]): Node {
+  const inner: Alias[] = [];
+  visit(value, { Alias: (_, part) => void inner.push(part) });
   const copy = value.clone() as Node;
-  visit(copy, { Value: (_key, part) => void delete part.anchor });
-  return instead(alias, copy);
+  visit(copy, {
+    Value: (_, part) => void delete part.anchor,
+    Alias(key, part, path) {
+      const target = inner.shift()?.resolve(doc);
+      if (!target || within.includes(target) || !usedTwice(doc, part.source)) return undefined;
+      const out = writtenOut(doc, part, target, [...within, target]);
+      const parent = path.at(-1);
+      if (isPair(parent)) parent[key as "key" | "value"] = out;
+      else if (isCollection(parent)) parent.items[key as number] = out;
+      return visit.SKIP;
+    },
+  });
+  return Object.assign(instead(alias, copy), { spaceBefore: alias.spaceBefore });
+}
+
+/**
+ * The line of `map` named `name`. A name that is an alias is written out, so that the line is found by it. A name that
+ * stands there twice (once as an alias) is an error: which of the two lines counts is not for the screen to say.
+ */
+function lineNamed(doc: Document, map: YAMLMap, name: string): Pair | undefined {
+  const named = map.items.filter(({ key }) => {
+    const node = isAlias(key) ? key.resolve(doc) : key;
+    return isScalar(node) && node.value === name;
+  });
+  if (named.length > 1) throw new Error(`${name} is there twice`);
+  const [pair] = named;
+  const word = isAlias(pair?.key) ? pair.key.resolve(doc) : undefined;
+  if (pair && word) pair.key = writtenOut(doc, pair.key as Alias, word);
+  return pair;
 }
 
 /**
@@ -397,7 +454,7 @@ function releaseAliases(doc: Document, parts: unknown[], holders: Node[] = []): 
     Alias(_, alias, path) {
       const value = going.has(alias) ? undefined : alias.resolve(doc);
       if (!value || !(going.has(value) || (shared.has(value) && !path.includes(value)))) return undefined;
-      return writtenOut(alias, value); // visited next, so an alias inside it is written out too
+      return writtenOut(doc, alias, value); // visited next, so an alias inside it is written out too
     },
   });
 }
@@ -415,9 +472,9 @@ export function ownLine(doc: Document, path: string[], to: "set" | "add" | "look
   for (const name of path) {
     if (!isMap(at)) break;
     holders.push(at);
-    const pair = at.items.find((item) => isScalar(item.key) && item.key.value === name);
+    const pair = lineNamed(doc, at, name);
     const value = pair && isAlias(pair.value) ? pair.value.resolve(doc) : undefined;
-    if (pair && value) pair.value = writtenOut(pair.value as Alias, value);
+    if (pair && value) pair.value = writtenOut(doc, pair.value as Alias, value);
     key = pair?.key;
     at = pair?.value ?? undefined;
     if (!pair) break;
@@ -434,9 +491,21 @@ export function ownLine(doc: Document, path: string[], to: "set" | "add" | "look
   return whole ? at : undefined;
 }
 
+/**
+ * An error when `was` is something the field for `value` does not show as it is (a text or a mapping where a list belongs,
+ * a list or a mapping where a single value belongs): it is not written over unseen. A default legal basis that is no text
+ * is another matter: its field shows none, and the text typed there takes its place, with a reason (FR-845).
+ */
+function refuseUnseen(was: unknown, value: unknown, path: string[]): void {
+  if (was === undefined || (isScalar(was) && was.value === null)) return;
+  if (path[1] === "defaultLegalBasis") return;
+  if (Array.isArray(value) ? !isSeq(was) : !isScalar(was)) throw new Error(`${path.join(".")} holds something else`);
+}
+
 /** Sets `path` to `value`, with the comments of its line; in a list, the entries that stay keep theirs. */
 export function setLine(doc: Document, path: string[], value: unknown): void {
   const was = ownLine(doc, path, "set");
+  refuseUnseen(was, value, path);
   if (!Array.isArray(value) || !isSeq(was)) return doc.setIn(path, instead(was, doc.createNode(value) as Node));
   const rest = [...was.items];
   was.items = value.map((entry) => {
@@ -524,7 +593,7 @@ export function writeFilesBasis(text: string, basis: string | null): string {
   const path = FILES_BASIS_PATH.split(".");
   const section = path.slice(0, -1);
   const bases = ownLine(doc, section, basis === null ? "look" : "add");
-  const line = (name: string) => (isMap(bases) ? bases.items.find(({ key }) => isScalar(key) && key.value === name) : undefined);
+  const line = (name: string) => (isMap(bases) ? lineNamed(doc, bases, name) : undefined);
   const now = line(FILES_LEGAL_CATEGORY);
   const old = line(OLD_FILES_LEGAL_CATEGORY);
   releaseAliases(doc, [basis === null ? now?.key : null, now?.value, old?.key, old?.value, isScalar(bases) ? bases : null]);

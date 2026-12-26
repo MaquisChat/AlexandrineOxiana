@@ -11,7 +11,7 @@ import { CAPTURE_METHODS, parseGovernanceWithWarnings } from "@ao/core/governanc
 import { GovernanceSettings, type GovernanceSettingsProps } from "./GovernanceSettings";
 import { CAPTURE_LABEL, DEFAULTS } from "./governanceModel";
 import { ACQUIRE_LABEL } from "./governanceModel";
-import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_NOTE_LINES, GOVERNANCE_NOTE_UNKNOWN_TEXT, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT, andMoreText } from "@ao/shared";
+import { SOCIAL_MEDIA_BASIS_LABEL, WEB_PAGE_BASIS_LABEL, GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_NOTE_LINES, GOVERNANCE_NOTE_UNKNOWN_TEXT, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT, andMoreText } from "@ao/shared";
 
 useMsw();
 
@@ -2450,5 +2450,80 @@ describe("a rules file with an empty or unusual line: the screen stays (FR-1170)
     fireEvent.click(box(/^Elicit/));
     stands();
     expect(raw().value).toBe("processing:\n  metadata_lookup: [ crossref ]\nvendors:\n  - id: elicit\n");
+  });
+
+  it.each<[string, string, () => void]>([
+    ["profiles", "profiles: gdpr # agreed\n", () => fireEvent.click(box("University IRB"))],
+    ["profiles", "profiles:\n  gdpr: true # agreed\n", () => fireEvent.click(box("HIPAA"))],
+    ["where the library may be stored", "residency:\n  allowed: device\n", () => fireEvent.click(box("Network storage"))],
+    ["a list of vendors", "processing:\n  ocr: acme # agreed\n", () => leave(field("Text recognition (OCR)"), "local")],
+    ["the lookups", "processing: { metadata_lookup: crossref }\n", () => fireEvent.click(box(/^Elicit/))],
+    ["the platforms", "protocol:\n  platforms: { mastodon: yes }\n", () => leave(field("Platforms"), "youtube")],
+    ["the formats", "dmp:\n  formats: 5\n", () => leave(field("Formats"), "csv")],
+    ["the capture methods", "captureMethods: text\n", () => fireEvent.click(box(CAPTURE_LABEL.manual_upload))],
+    ["the ways to get works", "acquireMethods: { a: 1 }\n", () => fireEvent.click(box(/^Free legal copies/))],
+    ["a choice that is a list", "encryption:\n  atRest: [ required ]\n", () => fireEvent.change(screen.getByRole("combobox", { name: "Encryption at rest" }), { target: { value: "off" } })],
+  ])("what the screen cannot show is not written over, and the screen says so: %s, %j", async (_, yaml, edit) => {
+    await open(yaml);
+    edit();
+    stands();
+    expect(raw().value).toBe(yaml);
+    expect(screen.queryAllByRole("dialog")).toEqual([]);
+    expect(screen.getByText("The rules could not be saved.")).toBeTruthy();
+  });
+
+  it("a text that the rules did not take leaves the field, which shows the rules again", async () => {
+    await open("protocol: text\nconsent: [ a ]\n");
+    leave(field("Platforms"), "youtube");
+    expect(field("Platforms").value).toBe("");
+    leave(field(WEB_PAGE_BASIS_LABEL), "Public");
+    expect(field(WEB_PAGE_BASIS_LABEL).value).toBe("");
+  });
+
+  it("a list that is a text is shown as empty, not as the defaults", async () => {
+    await open("captureMethods: text\nacquireMethods: text\n");
+    for (const m of CAPTURE_METHODS) expect(box(CAPTURE_LABEL[m]).checked, m).toBe(false);
+    expect(box(/^Free legal copies/).checked).toBe(false);
+  });
+
+  it("a legal basis that is no text is shown as not there", async () => {
+    await open("consent:\n  defaultLegalBasis: { web-page: 5, social-media: [ a ], reference-lookup: { a: 1 } }\n");
+    expect([WEB_PAGE_BASIS_LABEL, SOCIAL_MEDIA_BASIS_LABEL, /typed references/].map((name) => field(name).value)).toEqual(["", "", ""]);
+  });
+
+  it.each([
+    "profiles: [ __proto__ ]\n",
+    "profiles: [ constructor, toString ]\n",
+    "profiles: [ { toString: 1 }, null ]\n",
+    "processing: { ocr: [ { toString: 1 } ] }\n",
+    "protocol: { number: { toString: 1 }, expires: [ { toString: 1 } ] }\n",
+    "encryption: { atRest: { toString: 1 } }\n",
+  ])("names that every JavaScript object has are names like any other: %j", async (yaml) => {
+    await open(yaml);
+    stands();
+    expect(raw().value).toBe(yaml);
+  });
+
+  it("an Elicit entry with an anchor is not the box's own, and stays when the box is unticked", async () => {
+    await open("# Ours\n");
+    fireEvent.change(raw(), { target: { value: "processing:\n  metadata_lookup: [ elicit ]\nvendors:\n  - &v { id: elicit }\n" } });
+    await waitFor(() => expect(box(/^Elicit/).checked).toBe(true));
+    fireEvent.click(box(/^Elicit/));
+    expect(raw().value).toBe("processing:\n  metadata_lookup: []\nvendors:\n  - &v { id: elicit }\n");
+  });
+
+  it("a profile is not turned off where the file names the list twice", async () => {
+    const yaml = "was: &k profiles\nprofiles: [ irb ]\n*k : [ gdpr ]\n";
+    await open(yaml);
+    fireEvent.click(box("GDPR"));
+    expect(screen.getByText("The rules could not be saved.")).toBeTruthy();
+    expect([screen.queryAllByRole("dialog").length, raw().value]).toEqual([0, yaml]);
+  });
+
+  it("a field whose name is an alias is emptied", async () => {
+    await open("a: &k web-page\nconsent:\n  defaultLegalBasis:\n    *k : Public\n    x: y\n");
+    expect(field(WEB_PAGE_BASIS_LABEL).value).toBe("Public");
+    leave(field(WEB_PAGE_BASIS_LABEL), "");
+    expect([field(WEB_PAGE_BASIS_LABEL).value, raw().value]).toEqual(["", "a: &k web-page\nconsent:\n  defaultLegalBasis:\n    x: y\n"]);
   });
 });
