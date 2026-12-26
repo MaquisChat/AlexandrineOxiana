@@ -1103,6 +1103,173 @@ describe("unattended scans against the stand-in (Z2)", () => {
     });
   });
 
+  describe("FR-1020: a listing with more entries than Zotero's server lets one page through", () => {
+    /** The largest `start` the stand-in allows and the scan reckons with, made small together (50,000 in life). */
+    const upTo = (maxStart: number) => {
+      z.maxStart = maxStart;
+      return { maxStart };
+    };
+    const books = (n: number, from = 0) => Array.from({ length: n }, (_, i) => z.addItem(U, art(`Book ${from + i}`)));
+    /** The requests to a listing, in words: a page by its start, the list of keys, or how many entries were asked for by key. */
+    const asked = (list = "/users/42/items") =>
+      z.requests
+        .filter((r) => r.path.startsWith(`${list}?`))
+        .map((r) => {
+          const q = page(r.path);
+          const keys = q.get("itemKey") ?? q.get("collectionKey");
+          return q.get("format") === "versions" ? "keys" : keys !== null ? `${keys.split(",").length} by key` : `from ${q.get("start")}`;
+        });
+
+    it("a whole library is read: the first page as ever, the list of its keys, then every other entry by its key, 50 at a time", async () => {
+      const all = books(190);
+      const noted = all.filter((_, i) => i % 10 === 0);
+      for (const b of noted) z.addItem(U, { itemType: "note", note: `<p>about ${b}</p>` }, { parent: b });
+      const binned = z.addItem(U, art("In the bin"));
+      z.trash(U, binned);
+      const told: number[] = [];
+      const { items, result } = await scanFake(upTo(60), { knownIds: known(all[0]!, binned, "GONEGONE"), listing: (n) => told.push(n) });
+      expect(items.filter((i) => i.unreadable)).toEqual([]);
+      expect(contentOf(items).sort()).toEqual(all.map((k) => `zotero:${k}`).sort());
+      expect(items.filter((i) => i.annotations?.length).map((i) => [i.key, i.annotations![0]!.body]).sort()).toEqual(noted.map((k) => [`zotero:${k}`, `about ${k}`]).sort());
+      // The bin and "gone by absence" as on every whole read.
+      expect(goneOf(items).sort()).toEqual([[`zotero:${binned}`, "bin"], ["zotero:GONEGONE", "deleted"]].sort());
+      expect(result).toMatchObject({ completed: true, libraryVersion: z.libraryVersion(U) });
+      // 210 entries. The last list of keys is the one that says who is gone.
+      expect(asked()).toEqual(["from 0", "keys", "50 by key", "50 by key", "10 by key", "keys"]);
+      const sent = z.requests.filter((r) => r.path.startsWith("/users/42/items?"));
+      expect(sent.every((r) => page(r.path).get("includeTrashed") === "1")).toBe(true);
+      expect(sent.slice(1).every((r) => r.headers["if-unmodified-since-version"] === String(z.libraryVersion(U)))).toBe(true);
+      expect(told).toEqual([0, 100, 150, 200, 210]); // the progress goes on
+    });
+
+    it("a listing no longer than that is asked for as ever; one entry more, and it is read by its keys", async () => {
+      const limit = upTo(130);
+      books(130);
+      expect((await scanFake(limit)).items).toHaveLength(130);
+      expect(asked()).toEqual(["from 0", "from 100"]);
+      z.requests.length = 0;
+      books(1, 130);
+      expect((await scanFake(limit)).items).toHaveLength(131);
+      expect(asked()).toEqual(["from 0", "keys", "31 by key"]);
+    });
+
+    it("the number is 50,000; more than 500,000 entries are refused at once, as too many", async () => {
+      books(120);
+      const serve = z.serve.bind(z);
+      const says = async (total: number) => {
+        z.requests.length = 0;
+        z.serve = (req, host) => {
+          const r = serve(req, host);
+          return req.path.startsWith("/users/42/items?") && page(req.path).get("format") === "json" ? { ...r, headers: { ...r.headers, "total-results": String(total) } } : r;
+        };
+        const { items } = await scanFake();
+        return [asked().slice(0, 2), items.filter((i) => i.unreadable).map((i) => i.unreadable)];
+      };
+      expect(await says(50_000)).toEqual([["from 0", "from 100"], []]);
+      expect(await says(50_001)).toEqual([["from 0", "keys"], []]);
+      expect(await says(500_000)).toEqual([["from 0", "keys"], []]);
+      expect(await says(500_001)).toEqual([["from 0"], [ZOTERO_WEB_REASONS.tooLarge]]);
+    });
+
+    it("the same for what changed since the last sync, a changed note of an unchanged item and an item in the bin included", async () => {
+      const old = z.addItem(U, art("Not changed"));
+      const oldNote = z.addItem(U, { itemType: "note", note: "<p>first</p>" }, { parent: old });
+      const binned = z.addItem(U, art("Binned meanwhile"));
+      const since = z.libraryVersion(U);
+      z.trash(U, binned);
+      const changed = books(159);
+      z.editItem(U, oldNote, { note: "<p>second</p>" });
+      const { items, result } = await scanFake({ since, ...upTo(60) }, { knownIds: known(old, binned) });
+      expect(items.filter((i) => i.unreadable)).toEqual([]);
+      expect(contentOf(items).sort()).toEqual([old, ...changed].map((k) => `zotero:${k}`).sort());
+      expect(items.find((i) => i.key === `zotero:${old}`)!.annotations!.map((a) => a.body)).toEqual(["second"]);
+      expect(goneOf(items)).toEqual([[`zotero:${binned}`, "bin"]]);
+      expect(result).toMatchObject({ completed: true, libraryVersion: z.libraryVersion(U) });
+      expect(asked()).toEqual(["from 0", "keys", "50 by key", "11 by key", "1 by key"]); // the last: the unchanged item itself
+      const lists = z.requests.filter((r) => r.path.startsWith("/users/42/items?") && page(r.path).get("format") === "versions");
+      expect(lists.map((r) => [page(r.path).get("since"), page(r.path).get("includeTrashed")])).toEqual([[String(since), "1"]]);
+    });
+
+    it.each([true, false])("a library that changes while its entries are read by key is read again from the start, and whole (the pinned version honoured: %s)", async (honoured) => {
+      z.honourIfUnmodifiedSince = honoured;
+      const all = books(160);
+      const serve = z.serve.bind(z);
+      let late: string | undefined;
+      z.serve = (req, host) => {
+        if (late === undefined && page(req.path).get("itemKey")?.split(",").length === 10) {
+          z.remove(U, all[0]!);
+          late = z.addItem(U, art("Added meanwhile"));
+        }
+        return serve(req, host);
+      };
+      const { items, result } = await scanFake(upTo(60));
+      expect(contentOf(items).sort()).toEqual([...all.slice(1), late!].map((k) => `zotero:${k}`).sort());
+      expect(result).toMatchObject({ completed: true, libraryVersion: z.libraryVersion(U) });
+      expect(asked()).toEqual(["from 0", "keys", "50 by key", "10 by key", "from 0", "keys", "50 by key", "10 by key"]);
+    });
+
+    describe("a listing that is not whole: what came is brought in, nobody is gone by absence, and the version is not recorded", () => {
+      const onAnswers = (to: (q: URLSearchParams) => boolean, change: (r: FakeResponse) => FakeResponse) => {
+        const serve = z.serve.bind(z);
+        z.serve = (req, host) => (to(page(req.path)) ? change(serve(req, host)) : serve(req, host));
+      };
+      /** Changes the entries in every answer to a request by key. */
+      const onEntries = (change: (entry: { key: string }) => unknown[]) =>
+        onAnswers((q) => q.has("itemKey"), (r) => ({ ...r, body: JSON.stringify((JSON.parse(String(r.body)) as Array<{ key: string }>).flatMap(change)) }));
+      /** `one` was added first, so it is on no first page (the newest come first). */
+      it.each<[string, number, (one: string) => void]>([
+        ["the listing does not say how many entries it holds", 160, () => onAnswers((q) => q.has("start"), (r) => withoutHeader(r, "total-results"))],
+        ["the list of keys does not say how many it holds", 160, () => onKeyList((r) => withoutHeader(r, "total-results"))],
+        ["the list of keys holds fewer than it says", 159, (one) => onKeyList((r) => keysOnly(r, (k) => k !== one, 160))],
+        ["the list of keys holds fewer than the listing said", 159, (one) => onKeyList((r) => keysOnly(r, (k) => k !== one))],
+        ["an answer lacks an entry that was asked for", 159, (one) => onEntries((e) => (e.key === one ? [] : [e]))],
+        ["an answer holds something else instead of an entry", 159, (one) => onEntries((e) => [e.key === one ? "made-up words" : e])],
+      ])("%s", async (_why, come, spoil) => {
+        const [one] = books(160);
+        spoil(one!);
+        const { items, result } = await scanFake(upTo(60), { knownIds: known("GONEGONE") });
+        expect(items.filter((i) => i.unreadable)).toEqual([]);
+        expect(contentOf(items)).toHaveLength(come);
+        expect(goneOf(items)).toEqual([]);
+        expect(result.completed).toBe(false);
+      });
+    });
+
+    it("a list of keys may be longer than a page of entries (10 MB), as that of a large library is, and has its own limit", async () => {
+      books(160);
+      const serve = z.serve.bind(z);
+      const longer = (mb: number) => {
+        z.serve = (req, host) => {
+          const r = serve(req, host);
+          return page(req.path).get("format") === "versions" && !page(req.path).has("limit") ? { ...r, body: " ".repeat(mb * 1024 * 1024) + String(r.body) } : r;
+        };
+      };
+      longer(11);
+      // Both lists: the one the entries are read by, and the one that says who is gone.
+      const { items, result } = await scanFake(upTo(60), { knownIds: known("GONEGONE") });
+      expect(contentOf(items)).toHaveLength(160);
+      expect([goneOf(items), result.completed]).toEqual([[["zotero:GONEGONE", "deleted"]], true]);
+      longer(20);
+      expect((await scanFake(upTo(60))).items).toEqual([{ key: "zotero-web:", files: [], unreadable: ZOTERO_WEB_REASONS.tooLarge }]);
+    });
+
+    it("collections and the children of one item too", async () => {
+      const root = z.addCollection(U, "Root");
+      const shelves = Array.from({ length: 159 }, (_, i) => z.addCollection(U, `Shelf ${i}`, root));
+      const book = z.addItem(U, art("Filed twice, with many notes", { collections: [shelves[0], shelves[158]] }));
+      const since = z.libraryVersion(U);
+      z.editItem(U, book, { title: "Changed" });
+      for (let i = 0; i < 120; i++) z.addItem(U, { itemType: "note", note: `<p>note ${i}</p>` }, { parent: book });
+      const { items, result } = await scanFake({ since, ...upTo(60) });
+      expect(items).toHaveLength(1);
+      expect([items[0]!.folderPath, ...(items[0]!.moreFolderPaths ?? [])]).toEqual([["Root", "Shelf 0"], ["Root", "Shelf 158"]]);
+      expect(items[0]!.annotations!.map((a) => a.body).sort()).toEqual(Array.from({ length: 120 }, (_, i) => `note ${i}`).sort());
+      expect(result.completed).toBe(true);
+      expect(asked("/users/42/collections")).toEqual(["from 0", "keys", "50 by key", "10 by key"]);
+      expect(asked(`/users/42/items/${book}/children`)).toEqual(["from 0", "keys", "20 by key"]);
+    });
+  });
+
   it("a page cut in the middle of its body is read again (M7)", async () => {
     for (let i = 0; i < 250; i++) z.addItem(U, art(`Item ${i}`));
     z.dropConnectionOnPage(2, { mode: "midBody" });

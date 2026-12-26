@@ -259,6 +259,11 @@ export class FakeZotero {
    * notices a change through Last-Modified-Version.
    */
   honourIfUnmodifiedSince = true;
+  /**
+   * [server] The largest `start` a list request may ask for (ApiController::MAX_START, since November 2026): beyond it the
+   * server answers 400 and points to version-based syncing (FR-1020). A test makes it small instead of adding 50,000 entries.
+   */
+  maxStart = 50_000;
   /** Every request seen (API and storage), key values replaced by KEY_MARKER. */
   readonly requests: Array<{ method: string; path: string; headers: Record<string, string> }> = [];
 
@@ -786,10 +791,14 @@ export class FakeZotero {
     if (a === "collections" && (rest.length === 1 || (b === "top" && rest.length === 2))) {
       const pre = notModified();
       if (pre) return pre;
+      // [server] `collectionKey` picks collections by their keys, as `itemKey` does items (at most 50 here, as there).
+      const wanted = url.searchParams.get("collectionKey")?.split(",");
+      if (wanted && wanted.length > 50) return text(400, "FakeZotero: at most 50 collectionKey values.");
       const rows = [...lib.collections.values()]
-        .filter((x) => b !== "top" || x.data.parentCollection === false)
+        .filter((x) => (b !== "top" || x.data.parentCollection === false) && (!wanted || wanted.includes(x.key)))
         .map((x) => ({ key: x.key, version: x.version, obj: this.collJson(lib, x) }));
-      return stamped(this.list(url, rows, multi, { sinceFilter: true }));
+      const listed = this.list(url, rows, [...multi, "collectionKey"], { sinceFilter: true });
+      return listed.status === 200 ? stamped(listed) : listed;
     }
     if (a === "deleted" && rest.length === 1) {
       const pre = notModified();
@@ -860,7 +869,8 @@ export class FakeZotero {
       }
     }
     const res = this.list(url, rows, allowed, { sinceFilter: true });
-    res.headers["last-modified-version"] = String(lib.version);
+    // [server] An error (but 412) carries no Last-Modified-Version.
+    if (res.status === 200) res.headers["last-modified-version"] = String(lib.version);
     if (cut) res.cut = true;
     return res;
   }
@@ -871,7 +881,7 @@ export class FakeZotero {
    * is added when results exceed the limit. [syncing] `format=versions` is "not limited by a maximum number of
    * results and returns all matching objects by default"; [basics] `format=keys` has no limit. UNCONFIRMED:
    * a limit above 100 is clamped to 100 (the page says only 1-100), and an explicit limit on versions/keys
-   * is honoured.
+   * is honoured. [server] A `start` above `maxStart` is a 400 for every list and format.
    */
   private list(url: URL, all: Row[], allowed: string[], o: { sinceFilter?: boolean }): FakeResponse {
     const bad = this.badParams(url, allowed);
@@ -882,6 +892,9 @@ export class FakeZotero {
     if (since instanceof Object) return since;
     const startP = this.intParam(url, "start");
     if (startP instanceof Object) return startP;
+    if (startP !== undefined && startP > this.maxStart) {
+      return text(400, `'start' cannot be greater than ${this.maxStart}. To retrieve all data in a library, use version-based syncing: https://www.zotero.org/support/dev/web_api/v3/syncing`);
+    }
     const limitP = this.intParam(url, "limit");
     if (limitP instanceof Object) return limitP;
     if (limitP !== undefined && limitP < 1) return text(400, "FakeZotero: limit must be 1 to 100.");

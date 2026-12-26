@@ -8,6 +8,8 @@
  *     `Zotero-API-Key` header. The key is read from the OS keyring (secrets.ts) when the scan starts
  *     and is never written anywhere, put in a URL, an error, a report or a log;
  *   - API responses are never redirected; a JSON page is at most 10 MB; pages of `limit=100`;
+ *   - a listing of more than 50,000 entries is read by its keys, because the server refuses a `start` beyond that
+ *     (FR-1020): the first page, the list of its keys (`format=versions`), then the other entries by `itemKey`, 50 at a time;
  *   - `Backoff: <s>` makes the next request wait (capped, default 2 min); 429 and 5xx are retried
  *     (5 times) after `Retry-After` (capped) or 1 s, 2 s, 4 s …; 403 and 404 stop with a plain reason;
  *   - only GET is ever sent, to any host (one way: nothing in Zotero is ever changed);
@@ -43,8 +45,9 @@
  * reports its stored files in `version.parts` (attachment version and file hash; a failed download has
  * no part); the engine journals only those the source holds.
  *
- * A complete scan: every paged listing carried Total-Results and added up to it, no page failed or
- * was cut for good (a page cut in mid-body is asked for again), the tag colours came in or are not
+ * A complete scan: every paged listing carried Total-Results and added up to it (one read by its keys, FR-1020: the
+ * list of keys was whole and every entry it names came), no page failed or was cut for good (a page cut in mid-body is
+ * asked for again), the tag colours came in or are not
  * set, and the read ended in one whole read at one library version (a restart after the library
  * changed, R80, that then read everything is complete; the restart limit is not). A Backoff or
  * Retry-After that was waited out changes nothing; the longest wait asked for (at most a day) is
@@ -200,6 +203,12 @@ export const MAX_ZOTERO_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_ITEMS = 500_000;
 const MAX_COLLECTIONS = 100_000;
 const PAGE = 100;
+/** The largest `start` Zotero's server takes in a listing (since November 2026; a 400 beyond it): a longer one is read by its keys (FR-1020). */
+const MAX_START = 50_000;
+/** Entries asked for by their keys in one request (the most Zotero's documentation allows). */
+const KEYS_AT_ONCE = 50;
+/** The largest list of keys read: a key and its version take about 25 bytes of it, and it may name MAX_ITEMS entries. */
+const MAX_KEY_LIST_BYTES = 40 * MAX_ITEMS;
 const MAX_WAIT_MS = 120_000;
 const MAX_RETRIES = 5;
 const MAX_REDIRECTS = 2;
@@ -312,6 +321,8 @@ export interface ZoteroWebOptions {
   /** Cap on Backoff / Retry-After waits (default 2 min). */
   maxWaitMs?: number;
   maxPageBytes?: number;
+  /** The longest listing read page by page (default MAX_START). */
+  maxStart?: number;
   maxFileBytes?: number;
   /** Free bytes in a folder (default: statfs), checked before each download. */
   freeSpace?: (dir: string) => Promise<number>;
@@ -377,6 +388,8 @@ export class ZoteroApi {
   private readonly sleep: ((ms: number) => Promise<void>) | undefined;
   private readonly maxRetries: number;
   private readonly maxWait: number;
+  /** The longest listing read page by page (FR-1020). */
+  readonly maxStart: number;
 
   constructor(
     private readonly apiKey: string,
@@ -388,6 +401,7 @@ export class ZoteroApi {
     this.sleep = o.sleep;
     this.maxRetries = o.maxRetries ?? MAX_RETRIES;
     this.maxWait = o.maxWaitMs ?? MAX_WAIT_MS;
+    this.maxStart = o.maxStart ?? MAX_START;
   }
 
   /**
@@ -490,14 +504,14 @@ export class ZoteroApi {
     }
   }
 
-  /** A JSON document from the API, with its headers. */
-  async json(path: string, query: Record<string, string | number> = {}, versioned = false): Promise<{ body: unknown; headers: Headers }> {
+  /** A JSON document from the API, with its headers; `max` is the most bytes read of it. */
+  async json(path: string, query: Record<string, string | number> = {}, versioned = false, max = this.o.maxPageBytes ?? MAX_ZOTERO_PAGE_BYTES): Promise<{ body: unknown; headers: Headers }> {
     const url = new URL(path, zoteroApiOrigin());
     for (const [k, v] of Object.entries(query)) url.searchParams.set(k, String(v));
     // An answer cut in the middle of its body (or unreadable as JSON) is asked for again, like a dropped one (M7).
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.jsonOnce(url, versioned);
+        return await this.jsonOnce(url, versioned, max);
       } catch (err) {
         if (!(err instanceof CutAnswer)) throw err;
         if (this.signal.aborted) throw this.signal.reason ?? err;
@@ -507,7 +521,7 @@ export class ZoteroApi {
     }
   }
 
-  private async jsonOnce(url: URL, versioned: boolean): Promise<{ body: unknown; headers: Headers }> {
+  private async jsonOnce(url: URL, versioned: boolean, max: number): Promise<{ body: unknown; headers: Headers }> {
     const pinned: Record<string, string> = versioned && this.scanVersion !== undefined ? { "if-unmodified-since-version": String(this.scanVersion) } : {};
     const res = await this.get(url, true, (s) => s === 200, pinned);
     if (versioned) {
@@ -520,7 +534,6 @@ export class ZoteroApi {
         }
       }
     }
-    const max = this.o.maxPageBytes ?? MAX_ZOTERO_PAGE_BYTES;
     const len = Number(header(res.headers, "content-length"));
     if (Number.isFinite(len) && len > max) {
       res.body.destroy();
@@ -731,11 +744,13 @@ const mayHaveChildren = (i: WebItem): boolean =>
 
 async function* pages(api: ZoteroApi, path: string, query: Record<string, string | number>): AsyncGenerator<{ items: WebItem[]; headers: Headers }> {
   let start = 0;
+  const read = new Set<string>();
   for (;;) {
     const { body, headers } = await api.json(path, { format: "json", include: "data", limit: PAGE, start, ...query }, true);
     if (!Array.isArray(body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
     const items = body.filter(isItem).map(asItem);
     if (items.length !== body.length) api.lossy = true; // something on the page was not an item: not a whole picture
+    for (const i of items) read.add(i.key);
     yield { items, headers };
     start += body.length;
     const total = Number(header(headers, "total-results"));
@@ -754,7 +769,36 @@ async function* pages(api: ZoteroApi, path: string, query: Record<string, string
       api.lossy = true;
       if (body.length < PAGE) return;
     }
-    if (start >= MAX_ITEMS) throw new ZoteroWebError(ZOTERO_WEB_REASONS.tooLarge);
+    if (start >= MAX_ITEMS || total > MAX_ITEMS) throw new ZoteroWebError(ZOTERO_WEB_REASONS.tooLarge);
+    if (start > api.maxStart || total > api.maxStart) {
+      yield* restByKey(api, path, query, read, total);
+      return;
+    }
+  }
+}
+
+/**
+ * What `pages` has not read of a listing longer than the server's largest `start` (FR-1020): the list of all its keys, then
+ * the entries by their keys. Every request is pinned like a page, so a library that changes meanwhile restarts the read
+ * (R80). As with pages, a listing that is not whole is read as far as it goes and leaves the scan incomplete: the list of
+ * keys is not whole by its own evidence (wholeKeys) or not as long as the listing said (`total`), or an entry asked for
+ * did not come.
+ */
+async function* restByKey(api: ZoteroApi, path: string, query: Record<string, string | number>, read: ReadonlySet<string>, total: number): AsyncGenerator<{ items: WebItem[]; headers: Headers }> {
+  const list = await api.json(path, { format: "versions", ...query }, true, MAX_KEY_LIST_BYTES);
+  if (!list.body || typeof list.body !== "object" || Array.isArray(list.body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
+  if (wholeKeys(list.body, list.headers, read)?.size !== total) api.lossy = true;
+  const keys = Object.keys(list.body).filter((k) => KEY.test(k) && !read.has(k));
+  if (read.size + keys.length > MAX_ITEMS) throw new ZoteroWebError(ZOTERO_WEB_REASONS.tooLarge);
+  const by = path.endsWith("/collections") ? "collectionKey" : "itemKey";
+  for (let i = 0; i < keys.length; i += KEYS_AT_ONCE) {
+    const asked = keys.slice(i, i + KEYS_AT_ONCE);
+    const { body, headers } = await api.json(path, { format: "json", include: "data", [by]: asked.join(","), limit: KEYS_AT_ONCE, ...query }, true);
+    if (!Array.isArray(body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
+    const items = body.filter(isItem).map(asItem);
+    const came = new Set(items.map((x) => x.key));
+    if (items.length !== body.length || asked.some((k) => !came.has(k))) api.lossy = true;
+    yield { items, headers };
   }
 }
 
@@ -1376,27 +1420,27 @@ async function completeKeyList(api: ZoteroApi, prefix: string, seen: Tree): Prom
     if (attempt) await api.pause(attempt - 1);
     let got: { body: unknown; headers: Headers };
     try {
-      got = await api.json(`${prefix}/items`, { format: "versions", ...WITH_BIN }, true);
+      got = await api.json(`${prefix}/items`, { format: "versions", ...WITH_BIN }, true, MAX_KEY_LIST_BYTES);
     } catch (err) {
       if (err instanceof ZoteroWebError && (err.reason === ZOTERO_WEB_REASONS.keyRefused || err.reason === ZOTERO_WEB_REASONS.notFound)) throw err;
       if (!(err instanceof ZoteroWebError)) throw err;
       continue;
     }
-    const keys = wholeKeys(got.body, got.headers, seen);
+    const keys = wholeKeys(got.body, got.headers, [...seen.byKey.keys(), ...seen.trashed.keys()]);
     if (keys) return keys;
   }
   return undefined;
 }
 
-function wholeKeys(body: unknown, headers: Headers, seen: Tree): Set<string> | undefined {
+/** The keys of a list of keys, when it is whole by its own evidence (completeKeyList) and holds every key of `seen`. */
+function wholeKeys(body: unknown, headers: Headers, seen: Iterable<string>): Set<string> | undefined {
   if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
   const total = header(headers, "total-results");
   if (total === undefined || !/^\d{1,9}$/u.test(total.trim())) return undefined;
   const keys = Object.keys(body as Record<string, unknown>);
   if (Number(total) !== keys.length || keys.some((k) => !KEY.test(k))) return undefined;
   const set = new Set(keys);
-  for (const k of seen.byKey.keys()) if (!set.has(k)) return undefined;
-  for (const k of seen.trashed.keys()) if (!set.has(k)) return undefined;
+  for (const k of seen) if (!set.has(k)) return undefined;
   return set;
 }
 

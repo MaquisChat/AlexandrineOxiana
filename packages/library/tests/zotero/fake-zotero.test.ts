@@ -96,6 +96,28 @@ describe("FakeZotero: versions and since", () => {
     expect((await get("/users/42/items?limit=0")).status).toBe(400);
   });
 
+  it("FR-1020: a list request with a start above the server's limit is a 400 with its sentence, on every list; the key list needs none", async () => {
+    expect(z.maxStart).toBe(50_000);
+    expect((await get("/users/42/items?start=50000")).status).toBe(200);
+    const deep = await get("/users/42/items?start=50001");
+    expect([deep.status, deep.text]).toEqual([
+      400,
+      "'start' cannot be greater than 50000. To retrieve all data in a library, use version-based syncing: https://www.zotero.org/support/dev/web_api/v3/syncing",
+    ]);
+    expect(deep.headers["last-modified-version"]).toBeUndefined(); // no error but a 412 carries it
+    z.maxStart = 3;
+    const books = Array.from({ length: 5 }, (_, i) => z.addItem(U, { itemType: "book", title: `B${i}` }));
+    const shelves = Array.from({ length: 5 }, (_, i) => z.addCollection(U, `C${i}`));
+    for (const list of ["items", "items/top", "items?since=0", `items/${books[0]}/children`, "collections"]) {
+      const at = (start: number) => get(`/users/42/${list}${list.includes("?") ? "&" : "?"}limit=1&start=${start}`);
+      expect([list, (await at(3)).status, (await at(4)).status]).toEqual([list, 200, 400]);
+    }
+    // One list of keys, whatever their number; and entries by their keys, collections included.
+    expect(Object.keys((await get("/users/42/items?format=versions")).json()).sort()).toEqual([...books].sort());
+    const some = (await get(`/users/42/collections?collectionKey=${shelves[1]},${shelves[4]}&limit=50`)).json() as Array<{ key: string }>;
+    expect(some.map((c) => c.key).sort()).toEqual([shelves[1], shelves[4]].sort());
+  });
+
   it("generates 8-character keys in Zotero's alphabet from a counter, the same on every run", async () => {
     const keys = Array.from({ length: 50 }, (_, i) => z.addItem(U, article(`t${i}`)));
     expect(new Set(keys).size).toBe(50);
