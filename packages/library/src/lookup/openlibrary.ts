@@ -1,8 +1,9 @@
 /** Open Library: `https://openlibrary.org/isbn/{isbn}.json` (redirects to the edition) + author records. */
 import { biblioOf, toIsbn13, type Creator } from "@ao/core";
-import { clean, normalizeDate, parseName } from "../extract/names.js";
+import { normalizeDate, parseName } from "../extract/names.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 import { cleanBiblio } from "./crossref.js";
+import { plainText } from "./plain-text.js";
 
 interface Edition {
   title?: string;
@@ -25,7 +26,7 @@ const AUTHOR_KEY = /^\/authors\/OL\d+A$/u;
 export async function openLibraryIsbn(isbn13: string, ctx: LookupContext): Promise<LookupResult | null> {
   const opts = { ttlDays: 30, ...requestRules(ctx) };
   const ed = await ctx.http.getJson<Edition>(`https://openlibrary.org/isbn/${isbn13}.json`, { ...opts, cacheKey: `openlibrary:isbn:${isbn13}` });
-  const title = clean(ed?.title ?? "");
+  const title = plainText(ed?.title ?? "");
   if (!ed || !title) return null;
 
   const creators: Creator[] = [];
@@ -35,18 +36,18 @@ export async function openLibraryIsbn(isbn13: string, ctx: LookupContext): Promi
       ...opts,
       cacheKey: `openlibrary:author:${a.key}`,
     });
-    const c = parseName(rec?.name ?? rec?.personal_name ?? "");
+    const c = parseName(plainText(rec?.name ?? rec?.personal_name ?? ""));
     if (c) creators.push(c);
   }
 
   const isbns = [...new Set([isbn13, ...(ed.isbn_13 ?? []), ...(ed.isbn_10 ?? [])].map((i) => toIsbn13(i)).filter((i): i is string => !!i))];
   const issued = normalizeDate(ed.publish_date);
-  const sub = clean(ed.subtitle ?? "");
+  const sub = plainText(ed.subtitle ?? "");
   return {
     title: sub ? `${title}: ${sub}` : title,
     creators,
     ...(issued ? { issued } : {}),
-    ...(ed.publishers?.[0] ? { publisher: clean(ed.publishers[0]) } : {}),
+    ...(ed.publishers?.[0] ? { publisher: plainText(ed.publishers[0]) } : {}),
     ...cleanBiblio(
       biblioOf({
         publisherPlace: ed.publish_places?.[0],

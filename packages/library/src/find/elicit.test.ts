@@ -130,6 +130,11 @@ describe("elicitSearch", () => {
     expect(JSON.stringify(got)).not.toMatch(/elicit-fulltext|abstract/u);
   });
 
+  it("titles, venues and names are plain text (FR-1038)", async () => {
+    elicitReply(200, JSON.stringify({ papers: [{ title: "The Upland<i>Hamra</i>Trade", authors: ["Amara <scp>Okafor</scp>"], year: 2019, venue: "Journal of Race &amp; Class" }] }));
+    expect((await elicitSearch(ref(LINE), ELICIT_KEY, ctx()))[0]).toMatchObject({ title: "The Upland Hamra Trade", creators: [{ given: "Amara", family: "Okafor" }], container: "Journal of Race & Class" });
+  });
+
   it("a hostile or malformed answer gives no candidates and a debug note; strings are cut and at most 10 papers read", async () => {
     for (const bad of ["not json", JSON.stringify({ papers: "x" }), JSON.stringify([1, 2]), JSON.stringify({ nothing: [] })]) {
       notes = [];

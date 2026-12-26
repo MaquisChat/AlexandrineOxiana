@@ -15,6 +15,7 @@ import { createLibrary } from "../library.js";
 import { openTestRepo } from "../repo/testing.js";
 import { datePartsToEdtf, mapCrossref } from "./crossref.js";
 import { mapLocMods } from "./loc.js";
+import { mapOpenAlex } from "./openalex.js";
 import { DEFAULT_ATTEMPT_TIMEOUT_MS, HttpClient, LookupHttpError, USER_AGENT } from "./http.js";
 import { lookupContextFor, lookupDoi, lookupIsbn, searchTitle, type LookupContext } from "./index.js";
 
@@ -514,6 +515,76 @@ describe("searchTitle", () => {
 
   it("OpenAlex denied → no candidates, no request", async () => {
     expect(await searchTitle("Anything", undefined, ctx(client(), ["crossref"]))).toEqual([]);
+  });
+});
+
+describe("titles and names are stored as plain text (FR-1038)", () => {
+  const titleOf = (title: string) => mapCrossref({ title: [title] }, "10.1/x")?.title;
+
+  it("the tags that Crossref keeps in titles go; between two letters a tag was a blank, but sub and sup were nothing", () => {
+    // Crossref gives the words around a tag without their blanks, as in a real title in its answers.
+    expect(titleOf("The Upland<i>Hamra</i>Trade at 50")).toBe("The Upland Hamra Trade at 50");
+    expect(titleOf("Reading <i>Standing Stones</i> in Madrid")).toBe("Reading Standing Stones in Madrid");
+    expect(titleOf("<i>Evicted Twice: Rent in Upland Towns</i>. By Joan Rivers")).toBe("Evicted Twice: Rent in Upland Towns. By Joan Rivers");
+    expect(titleOf("A history of village\n                    <scp>Bahamian</scp>\n                    islanders: insights from <scp>DNA</scp>")).toBe("A history of village Bahamian islanders: insights from DNA");
+    for (const tag of ["b", "i", "u", "ovl", "scp", "tt"]) expect(titleOf(`Old<${tag}>and</${tag}>New`)).toBe("Old and New");
+    expect(titleOf("H<sub>2</sub>O and CO<sub>2</sub><i>in</i>Wells of 10 m<sup>2</sup>")).toBe("H2O and CO2 in Wells of 10 m2");
+    expect(titleOf("Rivers,<b>Roads</b>: a “<i>Map</i>”")).toBe("Rivers, Roads: a “Map”");
+    // A script written without blanks gets none.
+    expect(titleOf("山村<i>户口</i>制度")).toBe("山村户口制度");
+  });
+
+  it("MathML goes, its signs stay", () => {
+    const math = '<mml:math xmlns:mml="http://www.w3.org/1998/Math/MathML" altimg="si1.gif"><mml:msup><mml:mi>x</mml:mi><mml:mn>2</mml:mn></mml:msup><mml:mo>+</mml:mo><mml:mi>y</mml:mi></mml:math>';
+    expect(titleOf(`A Test of${math}in Villages`)).toBe("A Test of x2+y in Villages");
+  });
+
+  it("a coded sign becomes the sign, also where the code itself was coded, and a coded tag is a tag", () => {
+    expect(titleOf("Race, Class &amp; Gender in the City")).toBe("Race, Class & Gender in the City");
+    expect(titleOf("Race, Class &amp;amp; Gender")).toBe("Race, Class & Gender");
+    expect(titleOf("The &lt;i&gt;Hamra&lt;/i&gt; Trade&#8217;s Fifty&nbsp;Years")).toBe("The Hamra Trade’s Fifty Years");
+  });
+
+  it("a sign that begins no such tag is the title's own", () => {
+    expect(titleOf("Why p < .05 Is Not Enough")).toBe("Why p < .05 Is Not Enough");
+    expect(titleOf("Why p &lt; .05 and q &gt; 3 Are Not Enough")).toBe("Why p < .05 and q > 3 Are Not Enough");
+    expect(titleOf("When a<b and c>d")).toBe("When a<b and c>d");
+    expect(titleOf("The <canvas> and the <super> Element")).toBe("The <canvas> and the <super> Element");
+  });
+
+  it("subtitles, journals', books' and publishers' names and people's names are cleaned too, from both services", () => {
+    const cr = mapCrossref(
+      {
+        title: ["The<i>Hamra</i>Trade"],
+        subtitle: ["Roads &amp; Rivers in<i>Upland</i>Towns"],
+        "container-title": ["Journal of Race &amp; Class"],
+        publisher: "Harbour &amp; Sons",
+        author: [{ given: "Amara&nbsp;B.", family: "<scp>Okafor</scp>" }, { name: "Rivers &amp; Roads<i>Collective</i>" }],
+      },
+      "10.1/x",
+    );
+    expect(cr).toMatchObject({
+      title: "The Hamra Trade: Roads & Rivers in Upland Towns",
+      container: "Journal of Race & Class",
+      publisher: "Harbour & Sons",
+      creators: [{ given: "Amara B.", family: "Okafor", role: "author" }, { literal: "Rivers & Roads Collective", role: "author" }],
+    });
+    const oa = mapOpenAlex({
+      title: "<i>Hamra</i>, a Trade of Roads &amp; Rivers",
+      type: "article",
+      authorships: [{ author: { display_name: "Amara <scp>Okafor</scp>" } }],
+      primary_location: { source: { display_name: "Journal of Race &amp; Class", type: "journal", host_organization_name: "Harbour &amp; Sons" } },
+    } as Parameters<typeof mapOpenAlex>[0]);
+    expect(oa).toMatchObject({ title: "Hamra, a Trade of Roads & Rivers", container: "Journal of Race & Class", publisher: "Harbour & Sons", creators: [{ given: "Amara", family: "Okafor", role: "author" }] });
+    // A recorded real answer holds a coded sign in a book's name.
+    const item = (JSON.parse(fixture("crossref-find-lamont-boundaries.json")) as { message: { items: Array<Parameters<typeof mapCrossref>[0]> } }).message.items.find((w) => w["container-title"]?.[0]?.includes("&amp;"))!;
+    expect(mapCrossref(item, "10.1/x")?.container).toBe("International Encyclopedia of the Social & Behavioral Sciences");
+  });
+
+  it("is linear on hostile titles", () => {
+    const t0 = performance.now();
+    for (const s of ["<i", "<i a=", "<i>a", "</sup>a<sup>", "&amp;", "<mml:mi ", '<b a="']) titleOf(s.repeat(200_000));
+    expect(performance.now() - t0).toBeLessThan(5000);
   });
 });
 

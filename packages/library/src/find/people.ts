@@ -20,6 +20,7 @@ import { parseName } from "../extract/names.js";
 import { isSensitive, providerAllowed, stopOf, type LookupContext } from "../lookup/context.js";
 import { LookupHttpError } from "../lookup/http.js";
 import { mapOpenAlex } from "../lookup/openalex.js";
+import { plainText } from "../lookup/plain-text.js";
 import type { WorkCandidate } from "./candidates.js";
 import { cleanText, segmentsOf, tokensOf, type Reference } from "./reference.js";
 import { BadAnswer, canonDoi, decideMatch, fetchItems, isOpenAlexBudgetSpent, openAlexCandidate, openAlexSearchPaused, pauseOpenAlexSearches, scoreCandidate } from "./search.js";
@@ -99,10 +100,10 @@ function cut(s: string, max: number): string {
   if (c >= 0xd800 && c <= 0xdbff) end--;
   return s.slice(0, end).trimEnd();
 }
-/** A string from the service: cut, cleaned of control and invisible characters, cut again; undefined when empty. */
+/** A string from the service: cut, cleaned of tags (FR-1038), control and invisible characters, cut again; undefined when empty. */
 function text(v: unknown, max: number): string | undefined {
   if (typeof v !== "string") return undefined;
-  const t = cut(cleanText(cut(v, RAW_MAX)), max);
+  const t = cut(cleanText(plainText(cut(v, RAW_MAX))), max);
   return t || undefined;
 }
 const firstRecord = (v: unknown): Record<string, unknown> | undefined => (Array.isArray(v) ? v.slice(0, 5).find(isRecord) : undefined);
@@ -550,13 +551,13 @@ export function sameWork(kept: WorkCandidate, fresh: WorkCandidate): boolean {
   const keptDoi = kept.identifiers.doi?.toLowerCase();
   if (keptDoi && fresh.identifiers.doi?.toLowerCase() !== keptDoi) return false;
   const words = (s: string) => normalizeTitle(s.replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")).split(" ").filter(Boolean);
-  const keptTitle = cleanText(kept.title);
-  const a = words(keptTitle);
+  // FR-1038: a title kept from before titles were cleaned may still hold its tags.
+  const a = words(cleanText(plainText(kept.title)));
   const b = words(cleanText(fresh.title));
   if (!a.length) return false;
   // R273 I2: whole titles, word for word. Only a kept title that was cut at the stored limit is compared on its words:
   // without its last word (the cut may have split it) it must be the first words of the fresh title.
-  if (Array.from(keptTitle).length < FIND_PERSON_TITLE_MAX) return a.length === b.length && a.every((w, i) => w === b[i]);
+  if (Array.from(cleanText(kept.title)).length < FIND_PERSON_TITLE_MAX) return a.length === b.length && a.every((w, i) => w === b[i]);
   const head = a.slice(0, -1);
   return head.length > 0 && head.every((w, i) => w === b[i]);
 }

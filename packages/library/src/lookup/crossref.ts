@@ -2,6 +2,7 @@
 import { biblioOf, toIsbn13, type Biblio, type Creator, type SourceType } from "@ao/core";
 import { clean } from "../extract/names.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
+import { plainText } from "./plain-text.js";
 
 interface CrossrefPerson {
   given?: string;
@@ -65,10 +66,10 @@ export function datePartsToEdtf(dp: Array<Array<number | null>> | undefined): st
 
 function people(list: CrossrefPerson[] | undefined, role: Creator["role"]): Creator[] {
   return (list ?? []).flatMap((p): Creator[] => {
-    const family = p.family ? clean(p.family) : undefined;
-    const given = p.given ? clean(p.given) : undefined;
+    const family = p.family ? plainText(p.family) : undefined;
+    const given = p.given ? plainText(p.given) : undefined;
     if (family) return [{ ...(given ? { given } : {}), family, role }];
-    if (p.name) return [{ literal: clean(p.name), role }];
+    if (p.name) return [{ literal: plainText(p.name), role }];
     return [];
   });
 }
@@ -84,19 +85,19 @@ export function cleanBiblio(b: Biblio): Biblio {
 }
 
 export function mapCrossref(w: CrossrefWork, doi: string): LookupResult | null {
-  const title = clean(w.title?.[0] ?? "");
+  const title = plainText(w.title?.[0] ?? "");
   if (!title) return null;
-  const sub = clean(w.subtitle?.[0] ?? "");
+  const sub = plainText(w.subtitle?.[0] ?? "");
   const issn = w.ISSN?.[0];
   const isbns = [...new Set((w.ISBN ?? []).map((i) => toIsbn13(i)).filter((i): i is string => !!i))];
   const issued = datePartsToEdtf(w.issued?.["date-parts"]) ?? datePartsToEdtf(w.published?.["date-parts"]);
-  const container = clean(w["container-title"]?.[0] ?? "");
+  const container = plainText(w["container-title"]?.[0] ?? "");
   return {
     title: sub ? (/[:?!]$/.test(title.trimEnd()) ? `${title.trimEnd()} ${sub}` : `${title}: ${sub}`) : title,
     creators: [...people(w.author, "author"), ...people(w.editor, "editor"), ...people(w.translator, "translator")],
     ...(issued ? { issued } : {}),
     ...(container ? { container } : {}),
-    ...(w.publisher ? { publisher: clean(w.publisher) } : {}),
+    ...(w.publisher ? { publisher: plainText(w.publisher) } : {}),
     ...cleanBiblio(
       biblioOf({ volume: w.volume, issue: w.issue, page: w.page || w["article-number"], edition: w["edition-number"] ?? w.edition, publisherPlace: w["publisher-location"] }),
     ),

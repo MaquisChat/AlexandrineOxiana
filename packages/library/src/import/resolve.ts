@@ -21,7 +21,7 @@
  * R49(e): an identifier lookup scores 0.97 only when its title agrees (titleSimilarity ≥ 0.9) with
  * at least one local title (reference, embedded, file name), when any exists. An identifier found
  * in the file (not given as reference metadata) is confirmed by an embedded or file-name title only
- * when the two are equal after normalizeTitle (R58: a review titled "Review: <work>" citing the
+ * when the two are equal after normalizeTitle, blanks aside (FR-1038; R58: a review titled "Review: <work>" citing the
  * work's DOI is not the work); a reference title keeps the ≥ 0.9 rule. A near match (≥ 0.9, not
  * equal) keeps the local values, leaves the identifier a hint and caps the confidence at 0.6, so
  * the item goes to review. Otherwise the local
@@ -62,6 +62,7 @@ import {
   normalizeTitle,
   parseFileName,
   primary,
+  sameLetters,
   scoreConfidence,
   titleSimilarity,
   titlesAgree,
@@ -504,11 +505,10 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
           if (localTitles.some((l) => titlesAgree(l, r.title))) {
             // R58: an identifier from the file needs a reference title that agrees, or an embedded
             // or file-name title equal to the lookup's after normalization.
-            const lookupNorm = normalizeTitle(r.title);
             const confirmedBy =
               id.trusted ||
               (!!refFields.title && titlesAgree(refFields.title, r.title)) ||
-              fileTitles.some((t) => normalizeTitle(t) === lookupNorm);
+              fileTitles.some((t) => sameLetters(t, r.title));
             if (confirmedBy) {
               accepted = hit;
               break;

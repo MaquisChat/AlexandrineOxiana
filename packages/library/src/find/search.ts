@@ -29,7 +29,7 @@
  * while another source answered).
  */
 import { createHash } from "node:crypto";
-import { normalizeTitle, titleSimilarity, type Creator } from "@ao/core";
+import { normalizeTitle, sameLetters, titleSimilarity, type Creator } from "@ao/core";
 import { isSensitive, providerAllowed, stopOf, type LookupContext, type LookupResult } from "../lookup/context.js";
 import { mapCrossref } from "../lookup/crossref.js";
 import { LookupHttpError, retryAfterMs, type GetOptions, type HttpClient, type RateLimitAnswer } from "../lookup/http.js";
@@ -467,7 +467,7 @@ function sameWork(a: WorkCandidate, b: WorkCandidate): boolean {
   const ia = a.identifiers.isbn ?? [];
   const ib = b.identifiers.isbn ?? [];
   if (ia.length && ib.length && disjoint(ia, ib)) return false;
-  return normalizeTitle(a.title) !== "" && firstFamily(a) !== "" && mergeKey(a) === mergeKey(b);
+  return sameLetters(a.title, b.title) && firstFamily(a) !== "" && firstFamily(a) === firstFamily(b) && yearOf(a.issued) === yearOf(b.issued);
 }
 
 /** `a` with what only `b` knows: the first service's values win. */
@@ -646,13 +646,38 @@ interface TitleInfo {
   numbers: Set<number>;
   /** The values of the numbers in the part after the main title (empty without a subtitle). */
   subtitleNumbers: Set<number>;
+  /** See joinedWords. */
+  joined: string[];
+  /** The typed words, and `joined`. */
+  typed: Set<string>;
 }
 
-function titleInfo(c: WorkCandidate): TitleInfo {
+/**
+ * FR-1038: the typed words that neighbouring words of the title make when written together, each with those words
+ * ("postmodernism" for "Post modern ism"). Where a service's title held a tag the app put a blank; that the word was one
+ * counts as the same title.
+ */
+function joinedWords(segs: Segment[], typed: ReadonlySet<string>): string[] {
+  const longest = Math.max(0, ...[...typed].map((w) => w.length));
+  const out: string[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    let run = "";
+    for (let j = i; j < segs.length && run.length < longest; j++) {
+      const seg = segs[j]!;
+      if (!("word" in seg)) break;
+      run += seg.word;
+      if (j > i && typed.has(run)) out.push(run, ...segs.slice(i, j + 1).map((s) => (s as { word: string }).word));
+    }
+  }
+  return out;
+}
+
+function titleInfo(c: WorkCandidate, p: Prepared): TitleInfo {
   const full = cut(c.title, FIND_TITLE_MAX);
   const main = mainTitle(full);
   const segs = segmentsOf(full);
   const subtitle = main ? full.slice(full.indexOf(main) + main.length) : "";
+  const joined = joinedWords(segs, p.typed);
   return {
     full,
     main,
@@ -662,6 +687,8 @@ function titleInfo(c: WorkCandidate): TitleInfo {
     numbers: new Set(numbersIn(segs).map((n) => n.value)),
     // A 4-digit number from 1000 to 2099 in a subtitle is a year, not a volume (M1).
     subtitleNumbers: new Set(subtitle ? numbersIn(segmentsOf(subtitle)).filter((n) => !isYearWord(n.word)).map((n) => n.value) : []),
+    joined,
+    typed: new Set([...p.typed, ...joined]),
   };
 }
 
@@ -724,8 +751,8 @@ function yearMatches(p: Prepared, c: WorkCandidate): boolean {
   return y !== undefined && Math.abs(y - p.year) <= 1;
 }
 
-function scoreWith(p: Prepared, c: WorkCandidate, t: TitleInfo = titleInfo(c)): CandidateScore {
-  const titleCover = Math.max(coverOf(t.fullTokens, p.typed), t.mainTokens ? coverOf(t.mainTokens, p.typed) : 0);
+function scoreWith(p: Prepared, c: WorkCandidate, t: TitleInfo = titleInfo(c, p)): CandidateScore {
+  const titleCover = Math.max(coverOf(t.fullTokens, t.typed), t.mainTokens ? coverOf(t.mainTokens, t.typed) : 0);
   const creator = creatorTyped(p, c, t);
   const year = yearMatches(p, c);
   const score = Math.round((0.6 * titleCover + 0.3 * (creator ? 1 : 0) + 0.1 * (year ? 1 : 0)) * 1e6) / 1e6;
@@ -758,7 +785,7 @@ const ROLE_WORDS: ReadonlySet<string> = new Set(["ed", "eds", "editor", "editors
  * Typed numbers are judged separately (see isSure), by their value.
  */
 function unexplained(p: Prepared, c: WorkCandidate, t: TitleInfo): { count: number; contradiction: boolean } {
-  const known = new Set<string>([...t.fullTokens, ...STOP_WORDS]);
+  const known = new Set<string>([...t.fullTokens, ...t.joined, ...STOP_WORDS]);
   const byFamily = new Map<string, Creator[]>();
   for (const person of creatorsOf(c)) {
     for (const n of [person.family, person.given, person.literal]) if (n) for (const tok of tokensOf(cut(n, FIND_NAME_MAX))) known.add(tok);
@@ -861,7 +888,7 @@ function isSure(p: Prepared, best: Scored, all: Scored[]): boolean {
   const { c, s, t } = best;
   if (!c.providers.length || c.providers.every((x) => x === "elicit")) return false;
   if (s.titleCover < 0.9) return false; // 1
-  const byMainTitleOnly = coverOf(t.fullTokens, p.typed) < 0.9;
+  const byMainTitleOnly = coverOf(t.fullTokens, t.typed) < 0.9;
   if (!s.creator) return false; // 2
   const u = unexplained(p, c, t);
   if (u.contradiction) return false; // negations, a word beside the name
@@ -896,7 +923,7 @@ export function decideMatch(ref: Reference, candidates: WorkCandidate[]): MatchD
   const p = prepare(ref);
   const scored: Scored[] = candidates
     .map((c, i) => {
-      const t = titleInfo(c);
+      const t = titleInfo(c, p);
       return { c, i, s: scoreWith(p, c, t), t };
     })
     .sort((x, y) => y.s.score - x.s.score || x.i - y.i);

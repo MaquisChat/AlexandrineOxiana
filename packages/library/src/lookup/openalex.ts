@@ -3,6 +3,7 @@ import { biblioOf, type SourceType } from "@ao/core";
 import { clean, normalizeDate, parseName } from "../extract/names.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 import { cleanBiblio, encodeDoi } from "./crossref.js";
+import { plainText } from "./plain-text.js";
 
 interface OpenAlexWork {
   doi?: string | null;
@@ -30,13 +31,13 @@ const TYPES: Record<string, SourceType> = {
 };
 
 export function mapOpenAlex(w: OpenAlexWork): LookupResult | null {
-  const title = clean(w.title ?? w.display_name ?? "");
+  const title = plainText(w.title ?? w.display_name ?? "");
   if (!title) return null;
   const doi = w.doi ? w.doi.replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "").toLowerCase() : undefined;
   const issued = normalizeDate(w.publication_date) ?? (w.publication_year ? String(w.publication_year) : undefined);
   const source = w.primary_location?.source;
   const creators = (w.authorships ?? []).flatMap((a) => {
-    const c = parseName(a.author?.display_name ?? a.raw_author_name ?? "");
+    const c = parseName(plainText(a.author?.display_name ?? a.raw_author_name ?? ""));
     return c ? [c] : [];
   });
   const b = w.biblio;
@@ -49,8 +50,8 @@ export function mapOpenAlex(w: OpenAlexWork): LookupResult | null {
     creators,
     ...(issued ? { issued } : {}),
     ...cleanBiblio(biblioOf({ volume: b?.volume, issue: b?.issue, page })),
-    ...(source?.display_name ? { container: clean(source.display_name) } : {}),
-    ...(source?.host_organization_name ? { publisher: clean(source.host_organization_name) } : {}),
+    ...(source?.display_name ? { container: plainText(source.display_name) } : {}),
+    ...(source?.host_organization_name ? { publisher: plainText(source.host_organization_name) } : {}),
     // An own property only: a kind such as "constructor" or "__proto__" is "other" (R271 M1).
     type: typeof w.type === "string" && Object.hasOwn(TYPES, w.type) ? TYPES[w.type]! : "other",
     identifiers: { ...(doi ? { doi } : {}), ...(issn ? { issn } : {}) },

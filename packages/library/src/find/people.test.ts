@@ -301,6 +301,12 @@ describe("worksOf and fetchWork", () => {
     expect([...dates].sort().reverse()).toEqual(dates);
   });
 
+  it("a work's title and where it was published are plain text (FR-1038)", async () => {
+    answer(pathOf(personWorksUrl("A1", 1)), page([oaWork({ n: 1, title: "The Upland<i>Hamra</i>Trade", date: "2001-02-03", venue: "Journal of Race &amp; Class", author: "Arlie <scp>Hochschild</scp>" })], 1));
+    const r = await worksOf("A1", ctx());
+    expect(r.works[0]).toMatchObject({ title: "The Upland Hamra Trade", container: "Journal of Race & Class", creators: [{ family: "Hochschild" }] });
+  });
+
   it("one page that is not full: one request only", async () => {
     answer(pathOf(personWorksUrl("A1", 1)), page([oaWork({ n: 1, title: "Only Work", date: "2001-02-03", type: "book" })], 1));
     const r = await worksOf("A1", ctx());
@@ -542,6 +548,9 @@ describe("round 2: a single work (R271 M3, M4)", () => {
     expect(sameWork({ ...kept, title: cutKept }, { ...fresh, title: `Another Title ${long}` })).toBe(false);
     // Punctuation and case are not a difference.
     expect(sameWork(kept, { ...fresh, title: "the managed heart." })).toBe(true);
+    // FR-1038: a title kept with its tags, from before titles were cleaned, is still the work's.
+    expect(sameWork({ ...kept, title: "The Managed<i>Heart</i>&amp; Other Essays" }, { ...fresh, title: "The Managed Heart & Other Essays" })).toBe(true);
+    expect(sameWork({ ...kept, title: `<i>${long}</i>`.slice(0, 300) }, { ...fresh, title: long })).toBe(true);
   });
   it("sameWork (R273 I2): titles are compared whole; only a title cut at the stored limit is compared on its words", () => {
     const kept: WorkCandidate = { id: "W1", title: "The State", creators: [], type: "book", identifiers: {}, providers: ["openalex"] };

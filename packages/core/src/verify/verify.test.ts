@@ -34,6 +34,13 @@ function ev(field: string, value: unknown, kind: string, extra: Record<string, u
 const TEXT = "Rivers of Memory: oral histories. By Ada Okafor, 2020.";
 
 describe("normalizeTitle / titleSimilarity", () => {
+  it("a blank more or less makes no other title: a service's tag stands for a blank or for nothing (FR-1038)", () => {
+    expect(titleSimilarity("The Upland Hamra Trade at 50", "The UplandHamraTrade at 50")).toBe(1);
+    expect(titlesAgree("T he D istinction of Upland Towns", "The Distinction of Upland Towns")).toBe(true);
+    // The numbers must still match.
+    expect(titlesAgree("Upland Towns, Report 2 3", "Upland Towns, Report 23")).toBe(false);
+    expect(titlesAgree("Upland Towns", "Upland Rivers")).toBe(false);
+  });
   it("normalizes accents, case, punctuation and whitespace", () => {
     expect(normalizeTitle("  Café—Société:  Étude! ")).toBe("cafesociete etude");
   });
@@ -42,6 +49,7 @@ describe("normalizeTitle / titleSimilarity", () => {
     expect(titleSimilarity("alpha beta", "gamma delta")).toBe(0);
     expect(titleSimilarity("a b c", "a b d")).toBeCloseTo(2 / 3);
     expect(titleSimilarity("", "")).toBe(0);
+    expect(titleSimilarity("…", "—")).toBe(0);
   });
   it("uses character bigrams for scripts written without spaces", () => {
     expect(titleSimilarity("河流的记忆研究", "河流的记忆研究")).toBe(1);

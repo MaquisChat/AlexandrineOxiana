@@ -691,6 +691,48 @@ describe("where an article stands: volume, issue, pages, ISSN (FR-1038)", () => 
   });
 });
 
+describe("titles with tags and coded signs (FR-1038)", () => {
+  const work = (title: string, more: Record<string, unknown> = {}) => ({
+    DOI: "10.5555/ao.find.hamra.2019",
+    type: "journal-article",
+    title: [title],
+    author: [{ given: "Amara", family: "Okafor", sequence: "first", affiliation: [] }],
+    issued: { "date-parts": [[2019, 5]] },
+    "container-title": ["Journal of Race &amp; Class"],
+    publisher: "Harbour &amp; Sons",
+    ...more,
+  });
+  const oaWork = (title: string) => ({ id: "https://openalex.org/W2000000050", doi: null, title, publication_date: "2019-05-06", publication_year: 2019, type: "article", authorships: [{ author: { display_name: "Amara Okafor" } }], primary_location: null });
+  const openalexSays = (text: string, ...results: unknown[]) => answer("https://api.openalex.org", oaPath(text), JSON.stringify({ meta: { count: results.length }, results }));
+
+  it.each([
+    ["Okafor, The Upland Hamra Trade at 50", "The Upland<i>Hamra</i>Trade at 50", "The Upland Hamra Trade at 50"],
+    ["Okafor, Reading Standing Stones in Madrid", "Reading <i>Standing Stones</i> in Madrid", "Reading Standing Stones in Madrid"],
+    ["Okafor, Race, Class & Gender in Upland Towns", "Race, Class &amp; Gender in Upland Towns", "Race, Class & Gender in Upland Towns"],
+    // The service's tag stood inside a word: the other reading counts as the same title.
+    ["Okafor, Postmodernism in Upland Towns", "Post<i>modern</i>ism in Upland Towns", "Post modern ism in Upland Towns"],
+  ])("%s: found and sure, and the record's title is plain text", async (line, given, plain) => {
+    crossrefSays(line, { message: { items: [work(given)] } });
+    const { candidates } = await search(line, ctx(client()), ["crossref"]);
+    expect(candidates[0]).toMatchObject({ title: plain, container: "Journal of Race & Class", publisher: "Harbour & Sons" });
+    expect(decideMatch(ref(line), candidates)).toEqual({ kind: "sure", id: candidates[0]!.id });
+  });
+
+  it("the same work from both services is one candidate, whichever of them kept the blanks", async () => {
+    const line = "Okafor, Hamra Trade 2019";
+    crossrefSays(line, { message: { items: [work("Old Up<i>land</i>Hamra Trade", { DOI: undefined })] } });
+    openalexSays(line, oaWork("Old Upland <i>Hamra</i> Trade"));
+    const { candidates } = await search(line, ctx(client()));
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]!.providers).toEqual(["crossref", "openalex"]);
+  });
+
+  it("a typed word is not explained by title words that stand apart from each other", () => {
+    const c = cand({ title: "The Post in Modern Towns", creators: [{ given: "Amara", family: "Okafor", role: "author" }] });
+    expect(scoreCandidate(ref("Okafor, Postmodern Towns"), c).titleCover).toBeCloseTo(1 / 5);
+  });
+});
+
 describe("OpenAlex's daily allowance", () => {
   const budget429 = (headers: Record<string, string> = {}) =>
     answer("https://api.openalex.org", oaPath("Bourdieu, Distinction"), fixture("openalex-budget-429.json"), 429, headers);

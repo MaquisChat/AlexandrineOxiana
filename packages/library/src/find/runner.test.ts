@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { DEFAULT_GOVERNANCE, findDuplicate, newId, type Project, type SourceDraft } from "@ao/core";
+import { DEFAULT_GOVERNANCE, findDuplicate, newId, primary, type Project, type SourceDraft } from "@ao/core";
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { crossrefSearchAnswer } from "../../tests/crossref-double.js";
@@ -505,6 +505,18 @@ describe("a typed line becomes a record", () => {
     const [picked] = await sourcesOf(q);
     expect(picked!.source).toMatchObject({ volume: "8", page: "2378023120", identifiers: { doi: numbered.doi, issn: "2378-024X" } });
     expect(picked!.source.issue).toBeUndefined();
+  });
+
+  it("a title that comes with tags and coded signs is stored as plain text, and completes by itself (FR-1038)", async () => {
+    const line = "Quillfeather, Race & Habitus in the Zorblatt Grammar 1998";
+    know(line, cr({ ...ZORBLATT, title: "Race &amp;<i>Habitus</i>in the Zorblatt<b>Grammar</b>", more: { "container-title": ["Journal of Race &amp; Class"], publisher: "Harbour &amp; Sons" } }));
+    const p = await project();
+    const e = (await runner().add(p.id, [line])).added[0]!;
+    await settled(p, e.id);
+    const [sf] = await sourcesOf(p);
+    expect(primary(sf!.source.title)).toBe("Race & Habitus in the Zorblatt Grammar");
+    expect(primary(sf!.source.container!)).toBe("Journal of Race & Class");
+    expect(sf!.source.publisher).toBe("Harbour & Sons");
   });
 
   it("identical normalised lines in one Add give one entry; a bad line or more than 50 lines are refused with nothing written", async () => {
