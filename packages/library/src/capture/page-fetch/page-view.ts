@@ -445,3 +445,58 @@ export const COPY_PAGE = String.raw`(() => {
     return text.trim();
   };
 })()`;
+
+/** Whether the first window shows a question in place of the page (FR-1081). `ao.words()` must be there. */
+export const LOOKS_BLOCKED = String.raw`(() => {
+  const { root, body, shadowOf, nameOf, rectOf, up, flat, fixedToWindow } = ao;
+  const text = ao.words();
+  if (text.length < 200) return true;
+
+  // A short page with a button to accept or to agree: English, German, French, Spanish, Russian, Persian, Arabic, Turkish.
+  const AGREE = new RegExp("(?<!\\p{L})(?:accept|agree|allow all|" +
+    "akzeptieren|akzeptiere|annehmen|zustimmen|stimme\\b.{0,20}\\bzu|einverstanden|" +
+    "accepter|accepte|d'accord|aceptar|acepto|de acuerdo|" +
+    "принять|принимаю|согласен|согласна|согласиться|соглашаюсь|" +
+    "می ?پذیرم|پذیرفتن|پذیرش|موافقم|قبول|" +
+    "اقبل|أقبل|اوافق|أوافق|(?:ال)?موافق[ةه]?|" +
+    "kabul|onaylıyorum)(?!\\p{L})", "u");
+  const label = el => (Reflect.get(HTMLElement.prototype, "innerText", el) || el.getAttribute("value") || el.getAttribute("aria-label") || "")
+    .normalize("NFKC").toLowerCase().replace(/[\u200c\u0307]/g, "").replace(/’/g, "'").replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/\s+/g, " ").trim();
+  const seen = el => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+  if (text.length <= 1500) {
+    for (const el of flat(root)) {
+      if (!(el instanceof HTMLElement) || !el.matches("button, [role=button], input[type=button], input[type=submit], a[class*=btn i], a[class*=button i]")) continue;
+      const words = label(el);
+      if (words.length <= 60 && AGREE.test(words) && seen(el) && rectOf(el).width) return true;
+    }
+  }
+
+  // Something fixed, or a dialog, over most of the first window. What holds most of the text is the page itself.
+  const covers = new Map();
+  const isCover = el => {
+    const dialog = el.matches("dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]");
+    if (el === root || el === body || !dialog && !fixedToWindow(el) || !seen(el)) return false;
+    const style = getComputedStyle(el);
+    const words = ao.words(el).length;
+    if (style.zIndex < 0 || !dialog && words > text.length / 2) return false;
+    // An empty layer covers nothing, and a picture behind the text is no question.
+    return words > 0 || nameOf(el) === "iframe" || style.backgroundImage === "none" && !/^(?:transparent|.*[,/] ?0\))$/.test(style.backgroundColor);
+  };
+  const at = (x, y) => {
+    let el = document.elementFromPoint(x, y);
+    for (let shadow; el && (shadow = shadowOf(el));) {
+      const inner = shadow.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+  let covered = 0;
+  for (let row = 0; row < 10; row++) for (let column = 0; column < 16; column++) {
+    for (let el = at(innerWidth * (column + 0.5) / 16, innerHeight * (row + 0.5) / 10); el; el = up(el)) {
+      if (!covers.has(el)) covers.set(el, isCover(el));
+      if (covers.get(el)) { covered++; break; }
+    }
+  }
+  return covered > 80;
+})()`;

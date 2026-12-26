@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { CDPSession, Page } from "playwright-core";
 import { BROWSER_CAPTURE_LIMITS } from "../browser-capture.js";
-import { COPY_PAGE, FIND_BOX, LIFT_BOX, PAGE_TOOLS, PLACE_FIXED_ONCE, WATCH_PARTS } from "./page-view.js";
+import { COPY_PAGE, FIND_BOX, LIFT_BOX, LOOKS_BLOCKED, PAGE_TOOLS, PLACE_FIXED_ONCE, WATCH_PARTS } from "./page-view.js";
 
 const PAGE_SCROLL_MS = 10_000;
 // More time than that, for all that a scrolled page is still waiting for together.
@@ -168,7 +168,7 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
       const markup = root ? ao.copy().outerHTML : "";
       return {
         title: field("title").slice(0, ${BROWSER_CAPTURE_LIMITS.fieldChars}),
-        blocked: ao.words().length < 200,
+        blocked: ${LOOKS_BLOCKED},
         html: prefix.length + markup.length > ${BROWSER_CAPTURE_LIMITS.htmlChars} ? null : prefix + markup
       };
     })()`);
