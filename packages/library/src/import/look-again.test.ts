@@ -432,6 +432,32 @@ describe("lookUpAgain refuses early and writes nothing", () => {
     expect(await snapshot(lib.root)).toEqual(snap);
   });
 
+  it("FR-1039: OpenAlex's free allowance of the day spent — an attached file's title waits, nothing is asked before OpenAlex's own time, by nobody; then it is found", async () => {
+    const { daily } = JSON.parse(readFileSync(join(FIX, "../find/openalex-429s-handbuilt.json"), "utf8")) as { daily: { headers: Record<string, string>; body: unknown } };
+    const p = await project();
+    const http = client();
+    const start = now;
+    answers["api.openalex.org"] = () => ({ statusCode: 429, data: JSON.stringify(daily.body), headers: daily.headers });
+    const attach = createAttach({ repo, http });
+    const [first] = await attach.attachFiles(p.id, [await put("a.pdf", await notesPdf())]);
+    expect(first).toMatchObject({ outcome: "needs-review", reason: LOOKUP_WAITING_TEXT });
+    expect(sent).toHaveLength(1);
+    // An hour later the client's hold on the service has ended; the day's allowance is still spent: nothing is asked.
+    now = start + 61 * MIN;
+    const [second] = await attach.attachFiles(p.id, [await put("b.pdf", await notesPdf("Market days in the northern valleys"))]);
+    expect(second).toMatchObject({ outcome: "needs-review", reason: LOOKUP_WAITING_TEXT });
+    const e = (await entries(p)).find((x) => x.sourceId === first!.sourceId)!;
+    expect(await lookUpAgain(repo, http, p.id, e.id, { by: "automatic", now: new Date(now) })).toEqual({ done: false, why: "not-due" });
+    expect(await lookUpAgain(repo, http, p.id, e.id, { by: "researcher", now: new Date(now) })).toMatchObject({ done: false, why: "not-yet" });
+    expect(sent).toHaveLength(1);
+    // What was left out is not lost: once the allowance is back it is looked up.
+    now = start + 52_020_000 + MIN;
+    answers["api.openalex.org"] = () => SEARCH;
+    expect((await dueLookUps(repo, p.id, new Date(now))).map((d) => d.entryId)).toContain(e.id);
+    expect(await lookUpAgain(repo, http, p.id, e.id, { by: "automatic", now: new Date(now) })).toMatchObject({ done: true, sent: 1 });
+    expect(sent).toHaveLength(2);
+  });
+
   it("a closing session, or an entry that is not there: refused before anything is sent", async () => {
     const p = await project();
     const http = client();

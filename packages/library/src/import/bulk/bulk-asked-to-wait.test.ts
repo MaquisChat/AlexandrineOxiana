@@ -3,6 +3,7 @@
  * (no `askedToWait`), so a "too many requests" answer is waited out as before (the Retry-After honoured), and nothing of
  * the attach's "left out" reaches its items: no LOOKUP_WAITING_TEXT, no `leftOut` on a review entry.
  */
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,7 @@ import { buildPdf } from "../../../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "../../crypto/keys.js";
 import type { Deps } from "../../deps.js";
 import { shutdownExtractors } from "../../extract/index.js";
+import { openAlexSearchPausedUntil } from "../../find/search.js";
 import { IndexHandle } from "../../index/db.js";
 import { createIndexSink } from "../../index/sink.js";
 import { createLibrary, type Library } from "../../library.js";
@@ -100,5 +102,36 @@ describe("Bulk Import waits as before (decision 31 b, R556 2 v)", () => {
     expect(entries.length).toBe(1);
     expect(entries[0]!.reasons).not.toContain(LOOKUP_WAITING_TEXT);
     expect(entries[0]!.leftOut).toBeUndefined();
+  }, 60_000);
+
+  it("FR-1039: OpenAlex's free allowance of the day spent — one question, no waiting, and the later files' titles are not asked", async () => {
+    // OpenAlex's refusal as its published request code builds it: headers and body (see the file).
+    const { daily } = JSON.parse(readFileSync(new URL("../../../tests/fixtures/find/openalex-429s-handbuilt.json", import.meta.url), "utf8")) as { daily: { headers: Record<string, string>; body: unknown } };
+    const { project: p } = await repo.createProject({ name: "Study", governanceYaml: GOV, encryption: { enabled: false } });
+    const dir = join(tmp, "Papers");
+    await mkdir(dir, { recursive: true });
+    for (const [i, title] of ["Harbour ledgers of the northern coast", "Market days in the upper valleys", "Letters about a river crossing", "Songs of the salt workers", "Lamp makers and their guilds"].entries())
+      await writeFile(join(dir, `scan-${i + 1}.pdf`), await buildPdf({ title, author: "Ana Souza", lines: [`${title}.`] }));
+    let n = 0;
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: () => true, method: "GET" })
+      .reply(() => (n++, { statusCode: 429, data: JSON.stringify(daily.body), responseOptions: { headers: daily.headers } }))
+      .persist();
+    const sleeps: number[] = [];
+    const http = new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async (ms) => void sleeps.push(ms) });
+    const r = await createBulkImport({ repo, http, index: handle }).startBatch(p.id, folderAdapter(dir)).then((h) => h.done);
+    expect(r.state).toBe("finished");
+    expect(repo.listSourceIds(p.id)).toHaveLength(5);
+    expect(n).toBe(1);
+    expect(sleeps.filter((ms) => ms >= 1000)).toEqual([]);
+    // The one pause: Find and acquire leaves OpenAlex alone as long.
+    expect(openAlexSearchPausedUntil(http)).toBeGreaterThan(Date.now() + 14 * 3_600_000);
+    // Nothing new is said.
+    const text = await readFile(join(lib.root, (await repo.getProject(p.id)).folder, ...REVIEW_FILE.split("/")), "utf8").catch(() => "");
+    for (const e of parseReviewFile(text, p.id, null).entries) {
+      expect(e.reasons).not.toContain(LOOKUP_WAITING_TEXT);
+      expect(e.leftOut).toBeUndefined();
+    }
   }, 60_000);
 });

@@ -241,6 +241,8 @@ export interface GetOptions {
   final429?: (answer: RateLimitAnswer) => boolean;
   /** True: a 5xx answer is final for this request (not retried). Free-copy lookups set it (R257 i). */
   final5xx?: boolean;
+  /** FR-1039: called when no kept answer serves and the service would be asked; what it throws ends the lookup, nothing asked. */
+  beforeAsking?: () => void;
   /**
    * Decision 31 (b), R556 (2): "leave-out" — a service that asks to wait (429, or 503 with a wait asked), or whose
    * "not before" has not passed, is not waited for: the call ends at once with LookupLeftOutError. Default "wait"
@@ -404,6 +406,7 @@ export class HttpClient {
       }
     }
 
+    opts.beforeAsking?.();
     const res = await this.fetchWithRetries(url, opts.final429, opts.query, opts.final5xx === true, opts.askedToWait === "leave-out", opts.onSend, opts.signal);
     if (res.body !== null) validate?.(res.body); // throws: nothing is cached
     const entry: CacheEntry = { v: 1, storedAt: this.clock(), status: res.status, body: res.body };
@@ -886,15 +889,17 @@ export class HttpClient {
         // R556 (2) i, R563 I1: a 429 (a minute when it names no time), or a 503 that asks for a wait, sets the host's
         // hold, whoever received it; a call with the choice is then left out at once, any other goes on as before.
         const holdMs = holdAskedMs(res.status, res.retryAfter, this.clock());
+        // FR-1039: a 429 the caller judges final (OpenAlex's day spent) is told to every caller as that, so that it can
+        // pause its searches.
+        const final = res.rateLimit !== undefined && final429?.(res.rateLimit) === true;
         if (holdMs !== undefined) {
           const t = this.holdHost(host, holdMs);
-          if (leaveOut) throw new LookupLeftOutError(host, t);
+          if (leaveOut && !final) throw new LookupLeftOutError(host, t);
         }
         if (res.status === 429 && res.rateLimit) {
           // The answer (body included) is shown to the caller's decision and then dropped: only
           // the parsed numbers and the decision stay on the error.
           const { remaining, reset } = res.rateLimit;
-          const final = final429?.(res.rateLimit) === true;
           lastError = new LookupHttpError(`The metadata service answered HTTP 429`, 429, {
             ...(remaining !== undefined ? { remaining } : {}),
             ...(reset !== undefined ? { reset } : {}),

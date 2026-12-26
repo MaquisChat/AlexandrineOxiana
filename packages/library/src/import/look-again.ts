@@ -31,6 +31,8 @@
  * One look-up of an entry at a time (R585 3): a second call for the same entry while one is under way answers
  * "under-way" at once, doing nothing.
  */
+import { openAlexSearchPaused, openAlexSearchPausedUntil } from "../find/search.js";
+import { MAX_HOLD_MS } from "../lookup/http.js";
 import { LookupCancelledError, LookupHttpError, LookupLeftOutError, PROVIDER_HOSTS, failedServicesOf, isSensitive, lookupContextFor, lookupDoi, lookupIsbn, providerAllowed, searchTitle, type HttpClient, type LookupContext, type LookupResult, type Provider } from "../lookup/index.js";
 import { isClosed, whileOpen } from "../library.js";
 import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
@@ -356,9 +358,12 @@ async function run(repo: Repo, http: HttpClient, projectId: string, entryId: str
     if (s === "loc" && isSensitive(ctx)) return false; // plain HTTP: never for an encrypted project (R52)
     return providerAllowed(ctx, s as Provider);
   };
+  // FR-1039: a title is not asked either while OpenAlex's free allowance of the day is spent (never further ahead than a
+  // hold: a later time kept on the entry would count as a wrong clock's).
+  const pausedTitles = (l: LeftOutLookup): number | undefined => (!l.identifier && openAlexSearchPaused(ctx) ? Math.min(openAlexSearchPausedUntil(http)!, t + MAX_HOLD_MS) : undefined);
   const plans: Plan[] = chosen.map(({ l, at }) => {
     const ok = l.services.filter((s) => allowed(l, s));
-    const holds = ok.map((s) => [s, http.heldUntil(PROVIDER_HOSTS[s as Provider])] as const);
+    const holds = ok.map((s) => [s, http.heldUntil(PROVIDER_HOSTS[s as Provider]) ?? pausedTitles(l)] as const);
     const held = holds.filter(([, h]) => h !== undefined);
     return {
       at,
