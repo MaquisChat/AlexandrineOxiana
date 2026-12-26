@@ -153,14 +153,20 @@ export class PageScroller {
   private readonly body: HTMLElement | null;
   private readonly changed = new Map<Element, Changed>();
   /** Where the boxes inside the page were scrolled to, and what stood at the top of each, how far down. */
-  private scrolled: Array<{ el: Element; left: number; top: number; seen?: { el: Element; top: number } }> = [];
+  private scrolled: Array<{ el: Element; left: number; top: number; seen?: { el: Element; top: number; text: string } }> = [];
   private firstHeight = 0;
   /** The place in the page (NaN: not shown), the height and the element around it, at the start, of all that stood in the page then. */
   private readonly atStart = new Map<Element, { top: number; height: number; place: Element | null }>();
   private waitLeft = PICTURES_WAIT_MS;
   private boxLifted = false;
-  /** Where the last frame stands in the picture. */
-  private standsAt = 0;
+  /** What a lifted box is passed over: how far the text has moved down since the first frame (see hold). */
+  private passedOver = 0;
+  /** Where the window was scrolled to for this frame. */
+  private placed = 0;
+  /** The text in the window, and where it stands in the page. */
+  private lastSeen: Array<{ node: Node; text: string | null; top: number }> = [];
+  private moves: MutationObserver | undefined;
+  private sizes: ResizeObserver | undefined;
   private over = false;
 
   constructor(private readonly win: Window) {
@@ -207,18 +213,16 @@ export class PageScroller {
   }
 
   /**
-   * In a box laid out in full, the mark by which a chat knows that its top is in view stays in view, so it can load
-   * message after message above the text. There the browser keeps the text of the last frame where it is in the window
-   * (scroll anchoring), and the next frame follows on that one: what is put above it meanwhile is passed over.
-   *
    * Scrolls to `y` and waits for the page to paint, and for the pictures that are on their way in the window; returns
    * where the page actually is, and the height of the page now (see ownHeight), both without what was passed over.
    */
   async scrollTo(y: number): Promise<ScrolledTo> {
-    const top = this.boxLifted && y > 0 ? this.win.scrollY + y - this.standsAt : y;
-    this.win.scrollTo({ left: 0, top, behavior: "instant" });
-    const stands = this.boxLifted ? y + this.win.scrollY - top : undefined;
+    if (this.boxLifted) this.hold();
+    if (y <= 0) [this.passedOver, this.lastSeen] = [0, []];
+    this.win.scrollTo({ left: 0, top: y + this.passedOver, behavior: "instant" });
+    this.placed = this.win.scrollY;
     await this.painted();
+    if (this.boxLifted) this.lastSeen = this.textInWindow();
     await new Promise((r) => setTimeout(r, 60));
     if (this.picturesUnderWay()) {
       const from = Date.now();
@@ -230,9 +234,65 @@ export class PageScroller {
     // The page was put back while this step waited (a hidden tab paints nothing): it is not changed again.
     if (this.over) throw new Error("No screenshot in progress.");
     this.unstick(); // what the page has added since
-    this.standsAt = stands ?? this.win.scrollY;
-    return { y: this.standsAt, height: this.ownHeight() - (this.win.scrollY - this.standsAt) };
+    if (this.boxLifted) {
+      const was = this.win.scrollY;
+      this.hold();
+      if (this.win.scrollY !== was) await this.painted();
+      this.lastSeen = this.textInWindow();
+    }
+    return { y: this.win.scrollY - this.passedOver, height: this.ownHeight() - this.passedOver };
   }
+
+  /** The text in the window now, from top to bottom: that of the column which takes most of it, without small labels. */
+  private textInWindow(): PageScroller["lastSeen"] {
+    const found: Array<PageScroller["lastSeen"][number] & { left: number; right: number; height: number }> = [];
+    for (const el of shownElements(this.root)) {
+      const nodes = Array.from(childrenOf(el)).filter((node) => typeOf(node) === 3 && node.nodeValue?.trim());
+      if (!nodes.length || !el.checkVisibility({ visibilityProperty: true })) continue;
+      const { left, right } = el.getBoundingClientRect();
+      for (const node of nodes) {
+        const { top, bottom } = this.placeOf(node);
+        const height = Math.min(bottom, this.win.innerHeight) - Math.max(top, 0);
+        if (height > 0) found.push({ node, text: node.nodeValue, top: top + this.win.scrollY, left, right, height });
+      }
+    }
+    const crosses = (one: { left: number; right: number }) => found.filter(({ left, right }) => left < one.right && right > one.left);
+    const area = (all: typeof found) => all.reduce((sum, { left, right, height }) => sum + (right - left) * height, 0);
+    // A column is all that stands above or below its widest piece.
+    let column: typeof found = [];
+    let most = 0;
+    for (const one of new Map(found.map((each) => [`${each.left} ${each.right}`, each])).values()) {
+      const all = crosses(one).filter(({ left, right }) => right - left <= one.right - one.left && 2 * (right - left) >= one.right - one.left);
+      if (area(all) > most) [column, most] = [all, area(all)];
+    }
+    return column.sort((a, b) => a.top - b.top);
+  }
+
+  private placeOf(node: Node): DOMRect {
+    const range = this.win.document.createRange();
+    range.selectNodeContents(node);
+    return range.getBoundingClientRect();
+  }
+
+  /**
+   * In a box laid out in full, the mark by which a chat knows that its top is in view stays in view, so it can load
+   * message after message above the text. The text at the top of a frame keeps its place in the window: what is put above
+   * it is passed over. The page's own scrolling, to a message that has just come, is taken back. Called before the browser
+   * paints, so no frame shows the text elsewhere. The browser's own way to do so (`overflow-anchor`) follows whatever
+   * stands first in the page, such as a list beside the text.
+   * A list that has drawn its rows anew has nothing left to go by, and is not followed.
+   */
+  private readonly hold = (): void => {
+    if (this.over) return;
+    const first = this.lastSeen.find(({ node, text }) => node.isConnected && node.nodeValue === text && this.placeOf(node).height);
+    const by = first ? this.placeOf(first.node).top + this.win.scrollY - first.top : 0;
+    if (Math.abs(by) >= 1) {
+      for (const seen of this.lastSeen) seen.top += by;
+      this.passedOver += by;
+      this.placed += by;
+    }
+    if (Math.abs(this.win.scrollY - this.placed) >= 1) this.win.scrollTo({ left: 0, top: this.placed, behavior: "instant" });
+  };
 
   private painted(): Promise<void> {
     return new Promise((r) => this.win.requestAnimationFrame(() => this.win.requestAnimationFrame(() => r())));
@@ -330,7 +390,7 @@ export class PageScroller {
       const s = this.css(el);
       const outer = around(el);
       const row = outer && this.css(outer);
-      const values: Record<string, string> = { height: "auto", "max-height": "none", "overflow-anchor": "auto" }; // see scrollTo
+      const values: Record<string, string> = { height: "auto", "max-height": "none" };
       if (s.contain !== "none") values.contain = "none";
       if (s.containerType === "size") values["container-type"] = "inline-size";
       if (el === this.root || el === this.body) {
@@ -351,10 +411,15 @@ export class PageScroller {
     }
     for (const [el, values] of changes) this.put(el, values);
     this.boxLifted = true;
+    this.moves = new MutationObserver(this.hold);
+    this.moves.observe(box, { childList: true, subtree: true, characterData: true });
+    this.sizes = new ResizeObserver(this.hold);
+    this.sizes.observe(box);
+    this.win.addEventListener("scroll", this.hold);
   }
 
   /** What stands first in a scrolled box as the reader sees it, to find the place again if the page puts more above it. */
-  private seenFirst(all: Element[], box: Element): { el: Element; top: number } | undefined {
+  private seenFirst(all: Element[], box: Element): { el: Element; top: number; text: string } | undefined {
     const edge = box.getBoundingClientRect().top;
     for (let i = all.indexOf(box) + 1; i < all.length; i++) {
       const el = all[i]!;
@@ -362,7 +427,7 @@ export class PageScroller {
       if (!r.height || r.top < edge) continue;
       let at: Element | null = el;
       while (at && at !== box && !/^(?:sticky|fixed)$/.test(this.css(at).position)) at = around(at);
-      if (at === box) return { el, top: r.top - edge };
+      if (at === box) return { el, top: r.top - edge, text: Reflect.get(Node.prototype, "textContent", el) as string };
       if (!at) return undefined;
     }
     return undefined;
@@ -452,6 +517,9 @@ export class PageScroller {
 
   restore(): void {
     this.over = true;
+    this.moves?.disconnect();
+    this.sizes?.disconnect();
+    this.win.removeEventListener("scroll", this.hold);
     const all = [...this.changed.values()];
     const untouched = all.filter((c) => !c.touched && c.style.cssText === c.after);
     // Only the capture's own values are taken back: what the page has replaced or removed since stays so.
@@ -481,7 +549,7 @@ export class PageScroller {
     for (const { el, left, top, seen } of this.scrolled) {
       el.scrollTo({ left, top, behavior: "instant" });
       // Where the page has put more above it meanwhile, the reader still stands at the same text.
-      const moved = seen?.el.isConnected ? seen.el.getBoundingClientRect().top - el.getBoundingClientRect().top - seen.top : 0;
+      const moved = seen?.el.isConnected && Reflect.get(Node.prototype, "textContent", seen.el) === seen.text ? seen.el.getBoundingClientRect().top - el.getBoundingClientRect().top - seen.top : 0;
       if (Math.abs(moved) >= 1) el.scrollTo({ left, top: el.scrollTop + moved, behavior: "instant" });
     }
     this.scrolled = [];
