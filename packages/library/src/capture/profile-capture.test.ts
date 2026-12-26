@@ -122,7 +122,7 @@ let client: WorkerClient;
 let capture: LinkCapture;
 let waits: number[];
 let profileFile: string;
-const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_PROFILE_FILE: process.env.FAKE_PROFILE_FILE };
+const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_PROFILE_FILE: process.env.FAKE_PROFILE_FILE, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
 const closers: Array<() => Promise<void> | void> = [];
 
 function deps(): Deps {
@@ -191,6 +191,8 @@ beforeEach(async () => {
   delete process.env.FAKE_TOOL_MODE;
   profileFile = join(tmp, "profile.json");
   process.env.FAKE_PROFILE_FILE = profileFile;
+  // Where the picture tool would keep its own file (FR-1033).
+  process.env.XDG_CACHE_HOME = join(tmp, "cache");
   await setProfile(synthetic());
   worker = await startToolWorker();
   client = new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 });
@@ -741,6 +743,25 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     const record = JSON.parse(await readFile(join(lib.root, p.folder, "profiles", "fake_photographer".replace(/^/, "instagram-"), "profile.json"), "utf8")) as { knownPostIds: string[] };
     expect(record.knownPostIds).toHaveLength(12);
     expect((await posts(p.id)).every((sf) => sf.source.identifiers.platform === "instagram")).toBe(true);
+  });
+
+  it("FR-1033: a later capture of an Instagram profile holds what the profile says then and notices a removed post; the tool keeps no file about the person", async () => {
+    const before = synthetic("instagram");
+    await setProfile(before);
+    const p = await project();
+    await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
+    // The owner changes name, text, link and counts, and deletes one post.
+    const gone = before.items[4]!;
+    await setProfile({ ...before, displayName: "New Name", bio: "Moved to another town.", links: ["https://example.org/new"], followers: 5000, following: 700, items: before.items.filter((it) => it !== gone) });
+    const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
+    expect(r).toMatchObject({ status: "completed", listComplete: true, created: 0, newlyUnavailable: 1 });
+    expect((await byPost(p.id, gone.id)).source.availability.status).toBe("unavailable-on-platform");
+    const copies = (await repo.getSource(p.id, r.profileSourceId!)).assets.filter((a) => a.kind === "profile-snapshot").sort((a, b) => a.metadata!.capturedAt!.localeCompare(b.metadata!.capturedAt!));
+    expect(copies).toHaveLength(2);
+    const [one, two] = await Promise.all(copies.map(async (a) => JSON.parse(await readFile(join(lib.root, a.path), "utf8")) as Record<string, unknown>));
+    expect(one).toMatchObject({ displayName: "Fake Photographer", followers: 1200, following: 34, posts: 12 });
+    expect(two).toMatchObject({ displayName: "New Name", bio: "Moved to another town.", links: ["https://example.org/new"], followers: 5000, following: 700, posts: 11 });
+    expect(await walk(join(tmp, "cache"))).toEqual([]);
   });
 
   it("a YouTube channel: chosen content types list each tab once, posts are not repeated", async () => {

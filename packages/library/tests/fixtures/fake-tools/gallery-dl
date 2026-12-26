@@ -3,7 +3,15 @@
 // notfound. Writes one image plus one metadata JSON (gallery-dl --write-metadata) per item of the
 // matching fixture (see below).
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON.
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+// As the real tool does (1.32.19, run offline beside this one, FR-1033):
+// - it remembers what it learned about a person, without an end, and Instagram's query numbers in its own file
+//   (XDG_CACHE_HOME, else ~/.cache)/gallery-dl/cache.sqlite3, and takes the person from there at the next run, unless it
+//   is told not to: `-o user-cache=memory` (the person), `-o cache.file=<path>` (another file; ":memory:": none at all).
+//   (Here the file holds JSON; a file of the real tool is left alone.)
+// - with --sleep it waits before every file, also when nothing is downloaded: the waits are not slept but counted, one
+//   JSON line per run in FAKE_WAITS_FILE (optional).
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,6 +26,40 @@ mkdirSync(out, { recursive: true });
 const url = args[args.length - 1];
 const mode = process.env.FAKE_TOOL_MODE || "ok";
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "..", "capture");
+/** The settings given with `-o name=value`. */
+const settings = Object.fromEntries(args.flatMap((a, i) => (args[i - 1] === "-o" ? [[a.slice(0, a.indexOf("=")), a.slice(a.indexOf("=") + 1)]] : [])));
+
+/** The tool's own file (see above). */
+const memory = (() => {
+  const file = settings["cache.file"] ?? join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "gallery-dl", "cache.sqlite3");
+  let kept = {};
+  let usable = file !== ":memory:";
+  try {
+    if (usable && existsSync(file)) kept = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    usable = false; // the real tool's own file
+  }
+  return {
+    get: (key) => kept[key],
+    set(key, value) {
+      kept[key] = value;
+      if (!usable) return;
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify(kept), { mode: 0o600 });
+    },
+  };
+})();
+
+let waits = 0;
+/** One file of the listing or the post, with its details beside it (`bytes` undefined: nothing is downloaded). */
+function put(name, details, bytes) {
+  if (args.includes("--sleep")) waits++;
+  if (bytes !== undefined) writeFileSync(join(out, name), Buffer.from(bytes, "latin1"));
+  writeFileSync(join(out, `${name}.json`), JSON.stringify(details));
+}
+process.on("exit", () => {
+  if (process.env.FAKE_WAITS_FILE) appendFileSync(process.env.FAKE_WAITS_FILE, `${JSON.stringify({ url, waits })}\n`);
+});
 
 if (mode === "login") {
   console.error("[instagram][error] HttpError: 'Redirect to login page' - login required");
@@ -35,17 +77,27 @@ if (process.env.FAKE_PROFILE_FILE) {
   if (prof.platform === "instagram") profileRun(prof);
 }
 
-function profileRun(prof) {
+/** The person of a list, as the platform shows it now or as the tool remembers it from an earlier run. */
+function person(prof) {
+  memory.set("instagram query numbers", { PolarisProfilePostsTabContentQuery_connection: "1000" });
+  const ofThisRun = settings["user-cache"] === "memory";
+  const known = ofThisRun ? undefined : memory.get(`instagram user ${prof.handle}`);
+  if (known) return known;
   const user = {
     username: prof.handle, full_name: prof.displayName, biography: prof.bio, external_url: (prof.links ?? [])[0],
     follower_count: prof.followers, following_count: prof.following, media_count: prof.items.filter((it) => (it.listing ?? "posts") === "posts").length,
     profile_pic_url: prof.avatar, is_verified: prof.verified ?? false,
   };
+  if (!ofThisRun) memory.set(`instagram user ${prof.handle}`, user);
+  return user;
+}
+
+function profileRun(prof) {
   const date = (ts) => new Date(ts * 1000).toISOString().slice(0, 19).replace("T", " ");
-  const meta = (it) => ({
+  const meta = (it, user) => ({
     category: "instagram", subcategory: "post", post_shortcode: it.id, shortcode: it.id, post_id: `3${it.id.length}000`, description: it.caption,
     username: prof.handle, fullname: prof.displayName, owner_id: "9990001", post_date: date(it.timestamp), date: date(it.timestamp),
-    post_url: `https://www.instagram.com/p/${it.id}/`, display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", user,
+    post_url: `https://www.instagram.com/p/${it.id}/`, display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", ...(user ? { user } : {}),
   });
   const code = /\/p\/([\w-]+)/.exec(url)?.[1];
   if (code) {
@@ -56,8 +108,7 @@ function profileRun(prof) {
       process.exit(4);
     }
     const it = prof.items[pos];
-    if (!args.includes("--no-download")) writeFileSync(join(out, `${it.id}_1.jpg`), Buffer.from(`\xff\xd8\xff\xe0 fake jpeg ${it.id}`, "latin1"));
-    writeFileSync(join(out, `${it.id}_1.jpg.json`), JSON.stringify({ ...meta(it), num: 1 }));
+    put(`${it.id}_1.jpg`, { ...meta(it), num: 1 }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${it.id}`);
     process.exit(0);
   }
   if (!url.includes(`instagram.com/${prof.handle}/`)) return;
@@ -69,7 +120,8 @@ function profileRun(prof) {
   let files = items.flatMap((it) => Array.from({ length: it.count ?? 1 }, (_, i) => [it, i + 1]));
   const range = args.indexOf("--range");
   if (range >= 0) files = files.slice(0, Number(args[range + 1].split("-")[1]));
-  for (const [it, n] of files) writeFileSync(join(out, `${it.id}_${n}.jpg.json`), JSON.stringify({ ...meta(it), num: n }));
+  const user = person(prof);
+  for (const [it, n] of files) put(`${it.id}_${n}.jpg`, { ...meta(it, user), num: n });
   if (mode === "enumpartial" || mode === "enumratelimit") {
     console.error("[instagram][error] HttpError: '429 Too Many Requests'");
     process.exit(4);
@@ -94,9 +146,8 @@ const total = post.count ?? 1;
 const n = mode === "partial" ? 1 : total;
 for (let i = 1; i <= n; i++) {
   const name = `${key}_${i}.jpg`;
-  writeFileSync(join(out, name), Buffer.from(`\xff\xd8\xff\xe0 fake jpeg ${i}`, "latin1"));
   const extra = post.post_shortcode ? { shortcode: `${key}x${i}` } : {};
-  writeFileSync(join(out, `${name}.json`), JSON.stringify({ ...post, ...extra, num: i, filename: `${key}_${i}` }));
+  put(name, { ...post, ...extra, num: i, filename: `${key}_${i}` }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${i}`);
   console.log(join(out, name));
 }
 if (mode === "partial") {

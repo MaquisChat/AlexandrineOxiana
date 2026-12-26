@@ -457,6 +457,9 @@ def _gdl_date(d: str, plus_days: int = 0) -> str:
 
 def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
     args = ["--config-ignore", "--write-metadata", "--sleep", "3-8", "-D", out]
+    # The tool keeps what it learned about a person without an end, and answers every later list from there, in a file of
+    # its own outside the job's folder: nothing is kept for a later run, and there is no file at all (FR-1033).
+    args += ["-o", "user-cache=memory", "-o", "cache.file=:memory:"]
     if params.get("archiveFile"):
         args += ["--download-archive", params["archiveFile"]]
     if params.get("maxItems"):

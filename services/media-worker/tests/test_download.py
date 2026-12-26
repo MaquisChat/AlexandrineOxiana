@@ -72,6 +72,34 @@ def test_gallery_dl_via_env_binary(worker, tmp_path, monkeypatch):
     assert args[args.index("--download-archive") + 1] == str(archive)
 
 
+@pytest.mark.parametrize("url,params", [
+    ("https://www.instagram.com/someone/", {"metadataOnly": True}),
+    ("https://www.instagram.com/someone/highlights/", {"metadataOnly": True}),
+    ("https://www.instagram.com/stories/highlights/17900000000000001/", {}),
+    ("https://www.instagram.com/p/XYZ/", {}),
+    ("https://www.tiktok.com/@someone/photo/7000000000000000002", {}),
+])
+def test_gallery_dl_keeps_nothing_it_learned_about_a_person(worker, tmp_path, monkeypatch, url, params):
+    """FR-1033: the real tool writes what Instagram says about a person into ~/.cache/gallery-dl/cache.sqlite3, in clear
+    and without an end, and answers every later list from there."""
+    from conftest import FAKE_BIN
+
+    monkeypatch.setenv("AO_GALLERYDL_BIN", str(FAKE_BIN / "gallery-dl"))
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    names = []
+    for n, name in enumerate(("Old Name", "New Name")):
+        monkeypatch.setenv("FAKE_PERSON", json.dumps({"full_name": name}))
+        job = worker.run("capture.download", url, str(tmp_path / f"g{n}"), {"tool": "gallery-dl", **params})
+        assert job["status"] == "done", job
+        details = json.loads(Path(job["result"]["meta"]["infoJson"][0]).read_text())
+        names += [details["user"]["full_name"]] if "user" in details else []
+    assert names in ([], ["Old Name", "New Name"])
+    assert [str(p.relative_to(home)) for p in home.rglob("*")] == []
+
+
 def test_build_ytdlp_args_params():
     args = build_ytdlp_args("https://x.test/p", "/out", {
         "cookiesFromBrowser": "firefox", "archiveFile": "/a.txt", "flatList": True, "dateBefore": "20261231", "metadataOnly": True,

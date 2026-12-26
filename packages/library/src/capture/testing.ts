@@ -128,6 +128,8 @@ function gdlDate(d: string, plusDays = 0): string {
 /** The worker's `build_gallerydl_args`. */
 export function gallerydlArgs(url: string, out: string, p: Record<string, unknown>): string[] {
   const args = ["--config-ignore", "--write-metadata", "--sleep", "3-8", "-D", out];
+  // Nothing the tool learned about a person is kept for a later run, and it has no file of its own (FR-1033).
+  args.push("-o", "user-cache=memory", "-o", "cache.file=:memory:");
   if (p.archiveFile) args.push("--download-archive", String(p.archiveFile));
   if (p.maxItems) args.push("--range", `1-${Math.trunc(Number(p.maxItems))}`);
   const filters: string[] = [];
