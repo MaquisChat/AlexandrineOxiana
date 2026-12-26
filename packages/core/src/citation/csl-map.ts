@@ -139,6 +139,13 @@ const BIBLIO_CSL: ReadonlyArray<[BiblioField, keyof CslItem]> = [
   ["number", "number"],
 ];
 
+/**
+ * A number for citeproc, which takes a bare hyphen for a range: "88-352" would print as "Nos. 88–352" (FR-1022). The
+ * hyphens inside a word get its sign for a plain one (`\-`), which it takes off again. A list of three numbers or more
+ * stays as it is: with that sign in it, citeproc loses the marks between its last ones.
+ */
+const plainHyphens = (v: string) => ((v.match(/[,;&]|\sand\s/gu)?.length ?? 0) > 1 ? v : v.replace(/(?<=\S)-(?=\S)/gu, "\\-"));
+
 const PLATFORM_NAMES: Readonly<Record<string, string>> = { youtube: "YouTube", instagram: "Instagram", tiktok: "TikTok" };
 
 type Role = "author" | "editor" | "translator" | "interviewer" | "contributor";
@@ -382,7 +389,7 @@ export function toCslItem(sf: CitationSource, opts: ToCslOptions): CslItem {
   else if (s.publisher) item.publisher = scrub(s.publisher);
   for (const [field, csl] of BIBLIO_CSL) {
     const v = s[field]?.trim();
-    if (v) (item as unknown as Record<string, string>)[csl] = scrub(v);
+    if (v) (item as unknown as Record<string, string>)[csl] = field === "number" ? plainHyphens(scrub(v)) : scrub(v);
   }
   if (s.type === "social-post" && !mapped.genre && isVideoPost(sf)) item.genre = "Video";
   if (s.genre?.trim()) item.genre = scrub(s.genre.trim());

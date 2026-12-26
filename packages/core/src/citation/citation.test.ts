@@ -280,7 +280,7 @@ describe("toCslItem", () => {
       }),
       OPTS,
     );
-    expect(all.number).toBe("WP-17");
+    expect(all.number).toBe("WP\\-17"); // citeproc's own sign for a hyphen that is no range (FR-1022): it prints WP-17
     expect(all).toMatchObject({
       volume: "3", issue: "1", page: "9", edition: "2nd", "number-of-pages": "312", "publisher-place": "London",
       "collection-title": "Studies in Food", "collection-number": "7", genre: "Cookbook", medium: "Print",
@@ -646,6 +646,22 @@ describe.skipIf(!HAVE_BUNDLE)("rendering with the bundled styles", () => {
     expect(harvard).not.toContain("[Preprint]");
     expect(harvard).toContain("41(2), pp. 115–134");
     expect(renderBibliography([items.journalArticle], "apa", "text")).toContain("Journal of Ethnobiology, 41(2), 115–134.");
+  });
+
+  it("FR-1022: a number with a hyphen in it is one number, not a range (Public Law 88-352)", () => {
+    const law = (number: string) => toCslItem(source("other", mt(["en", "original", "Street Trading Act"]), [], { issued: "2003-07-01", number }), OPTS);
+    for (const style of ["apa", "chicago-author-date", "modern-language-association"]) {
+      for (const number of ["88-352", "S. Hrg. 108-12"]) {
+        const bib = renderBibliography([law(number)], style, "text");
+        expect(bib, style).toContain(number);
+        expect(bib, style).not.toMatch(/nos\.|[\u2013\\]/iu);
+      }
+      expect(renderBibliography([law("88-352")], style, "rtf"), style).toContain("88-352");
+      // Two numbers, and a range somebody typed as one, stay what they are; so does a longer list, whole.
+      expect(renderBibliography([law("88-352, 88-353")], style, "text"), style).toContain("88-352, 88-353");
+      expect(renderBibliography([law("7 - 12")], style, "text"), style).toContain("7\u201312");
+      expect(renderBibliography([law("7-1, 7-2, 7-3, 7-4")], style, "text"), style).toContain("7\u20131, 7\u20132, 7\u20133, 7\u20134");
+    }
   });
 
   it("APA cites a YouTube video as \"[Video]. YouTube.\" and a reel as \"[Video]. Instagram.\"", () => {
