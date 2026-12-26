@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { CDPSession, Page } from "playwright-core";
+import type { CDPSession, Page, Request } from "playwright-core";
 import { BROWSER_CAPTURE_LIMITS } from "../browser-capture.js";
 import { COPY_PAGE, FIND_BOX, LIFT_BOX, LOOKS_BLOCKED, PAGE_TOOLS, PLACE_FIXED_ONCE, WATCH_PARTS } from "./page-view.js";
 
@@ -80,6 +80,27 @@ async function scroll(session: CDPSession, evaluate: (expression: string) => Pro
   }
   await move(0);
   await visit(late + PAGE_TOP_MS);
+  return { until, late };
+}
+
+// Pictures that a page fetches only when a reader comes to them (FR-1080). The scroll begins to load them and passes on
+// before they have arrived. Count what is on its way from now on.
+function watchPictures(page: Page) {
+  const underway = new Set<Request>();
+  let last = 0;
+  const begun = (request: Request) => { if (request.resourceType() === "image") underway.add(request); };
+  const ended = (request: Request) => { if (underway.delete(request)) last = performance.now(); };
+  page.on("request", begun).on("requestfinished", ended).on("requestfailed", ended);
+  return {
+    // As long as pictures keep arriving, the scroll's own time may be used up. One that never comes costs `late` at most.
+    async arrive(until: number, late: number, stop: AbortSignal) {
+      const from = performance.now();
+      const more = () => performance.now() < Math.min(Math.max(from, last) + late, Math.max(from, until) + late);
+      // A page often shows a picture only once it has it, and may then ask for it a second time: wait for a short quiet.
+      while ((underway.size || performance.now() < last + 300) && more()) await delay(50, undefined, { signal: stop });
+    },
+    done() { page.off("request", begun).off("requestfinished", ended).off("requestfailed", ended); },
+  };
 }
 
 // page.pdf() buffers the entire result. Read Chromium's print stream in
@@ -144,12 +165,14 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
   stop.throwIfAborted();
   const session = await page.context().newCDPSession(page);
   const result: RenderedPage = { title: "", notes: [] };
+  const pictures = watchPictures(page);
   try {
     await page.emulateMedia({ media: "screen" });
     const evaluate = await isolatedWorld(session, stop);
     await evaluate(PAGE_TOOLS);
     await evaluate(WATCH_PARTS);
-    await scroll(session, evaluate, stop);
+    const { until, late } = await scroll(session, evaluate, stop);
+    await pictures.arrive(until, PAGE_LATE_MS - late, stop);
     // Freeze site handlers after lazy loading. A beforeprint or afterprint
     // rewrite could otherwise change the page count or the archived DOM.
     await session.send("Emulation.setScriptExecutionDisabled", { value: true }, { signal: stop });
@@ -218,6 +241,7 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
 
     return result;
   } finally {
+    pictures.done();
     await session.detach().catch(() => {});
     stop.throwIfAborted();
   }
