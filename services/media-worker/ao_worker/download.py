@@ -71,8 +71,10 @@ QUALITY_EXTRA_ARGS = {"audio": ["-x", "--audio-format", "m4a"]}
 # Only "ready" (a file already joined by the platform) can be saved without ffmpeg: the others join
 # picture and sound, or extract the sound, and refuse to run rather than save a lower quality silently.
 QUALITY_WITHOUT_FFMPEG = ("ready",)
-# Asked for nothing and ffmpeg is there: the default quality of the app.
+# Asked for nothing: the default quality of the app, and without ffmpeg the ready-made file that the tools screen promises
+# (yt-dlp's own choice would be picture and sound as two files, when no ready-made one is offered).
 DEFAULT_QUALITY = "720p"
+READY_MADE = "ready"
 DATE_RE = re.compile(r"^\d{8}$")
 YTDLP_RELEASES = "https://github.com/yt-dlp/yt-dlp/releases/"
 # Hosts the release files may come from (GitHub redirects downloads to its file host): the
@@ -438,8 +440,8 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
     if params.get("cookiesFromBrowser"):
         args += ["--cookies-from-browser", params["cookiesFromBrowser"]]
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
-    quality = params.get("quality") or (DEFAULT_QUALITY if ffmpeg else None)
-    if quality and not enumeration:
+    quality = params.get("quality") or (DEFAULT_QUALITY if ffmpeg else READY_MADE)
+    if not enumeration:
         args += ["-f", TIKTOK_FORMATS.get(quality, "b") if _on_tiktok(url) else QUALITY_FORMATS[quality]]
         if quality in QUALITY_SORT:
             args += ["-S", QUALITY_SORT[quality]]
@@ -736,7 +738,9 @@ def run(job: Job, ctx: JobContext) -> dict:
             log.warning("capture job %s partial code=%s", job.id, code)
             meta.update(partial=True, errorCode=code, errorDetail=detail)
         else:
-            if code == "TOOL_NOT_INSTALLED":  # ffmpeg went away while the job ran
+            # ffmpeg went away while the job ran, or it is missing and no ready-made file is offered in place of the default quality.
+            no_ready_made = tool == "yt-dlp" and ffmpeg is None and not params.get("quality") and "Requested format is not available" in stderr
+            if code == "TOOL_NOT_INSTALLED" or no_ready_made:
                 raise not_installed("ffmpeg")
             raise JobError(code, f"{tool} failed ({code})", detail, platform_reason=platform_reason(stderr) if code in PLATFORM_REASON_CODES else None)
     log.info("capture job %s finished files=%d", job.id, len(files))

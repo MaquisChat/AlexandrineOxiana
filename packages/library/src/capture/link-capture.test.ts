@@ -1179,6 +1179,16 @@ describe("R116: one per-platform lane per library", () => {
 });
 
 describe("a missing tool (Task 48a, R126)", () => {
+  it("FR-1025: without the video tools a video that has no ready-made file is not saved as a silent picture and a sound; the tool is named", async () => {
+    process.env.FAKE_TOOL_MODE = "noready";
+    const w = await startToolWorker({ ffmpeg: false });
+    closers.push(() => w.close());
+    const p = await project();
+    const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
+    expect(await c.captureUrl(p.id, YT, { transcribe: false })).toEqual({ url: YT, status: "failed", errorCode: "TOOL_NOT_INSTALLED", tool: "ffmpeg", reason: toolMissingReason("ffmpeg") });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
   async function withMissing(...missing: string[]): Promise<LinkCapture> {
     const w = await startToolWorker({ missing });
     closers.push(() => w.close());

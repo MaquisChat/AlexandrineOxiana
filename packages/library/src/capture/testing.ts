@@ -85,7 +85,7 @@ const QUALITY_SORT: Record<string, string> = { best: `res,fps,${H264_AAC}`, "108
 const QUALITY_EXTRA_ARGS: Record<string, string[]> = { audio: ["-x", "--audio-format", "m4a"] };
 /** Only "ready" can be saved without ffmpeg; the others refuse to run. */
 const QUALITY_WITHOUT_FFMPEG = new Set(["ready"]);
-/** Asked for nothing and ffmpeg is there: the app's default quality. */
+/** Asked for nothing and ffmpeg is there: the app's default quality; without ffmpeg "ready". */
 const DEFAULT_QUALITY = "720p";
 
 /** The worker's `_on_tiktok`. */
@@ -109,8 +109,8 @@ export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, 
   if (p.includeComments) args.push("--write-comments");
   if (p.cookiesFromBrowser) args.push("--cookies-from-browser", String(p.cookiesFromBrowser));
   const enumeration = !!(p.flatList || p.metadataOnly);
-  const quality = (typeof p.quality === "string" && p.quality) || (ffmpeg ? DEFAULT_QUALITY : undefined);
-  if (quality && !enumeration && QUALITY_FORMATS[quality]) {
+  const quality = (typeof p.quality === "string" && p.quality) || (ffmpeg ? DEFAULT_QUALITY : "ready");
+  if (!enumeration && QUALITY_FORMATS[quality]) {
     args.push("-f", (onTikTok(url) ? TIKTOK_FORMATS : QUALITY_FORMATS)[quality]!);
     if (QUALITY_SORT[quality]) args.push("-S", QUALITY_SORT[quality]!);
     args.push(...(QUALITY_EXTRA_ARGS[quality] ?? []));
@@ -303,8 +303,8 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   if (r.code !== 0) {
     const code = mapError(r.stderr);
     if (!downloadKept(tool, p, code, files, infos)) {
-      // ffmpeg went away while the job ran: named as the missing tool.
-      if (code === "TOOL_NOT_INSTALLED") return { status: "failed", error: { code, message: "ffmpeg is not installed", tool: "ffmpeg" } };
+      // ffmpeg went away while the job ran, or no ready-made file is offered without it: named as the missing tool.
+      if (code === "TOOL_NOT_INSTALLED" || (!ffmpeg && !p.quality && r.stderr.includes("Requested format is not available"))) return { status: "failed", error: { code: "TOOL_NOT_INSTALLED", message: "ffmpeg is not installed", tool: "ffmpeg" } };
       const reason = platformReason(r.stderr, code);
       const detail = downloaderLines(r.stderr.trim()).slice(-20).join("\n").replace(URL_RE, (u) => u.split(/[?#]/)[0]!);
       return { status: "failed", error: { code, message: `${tool} failed (${code})`, detail, ...(reason ? { platformReason: reason } : {}) } };

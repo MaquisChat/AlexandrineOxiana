@@ -2,7 +2,8 @@
 """Fake yt-dlp for tests. Mode from FAKE_YTDLP_MODE: ok (default), login, ratelimit-video (the post's last video is
 refused with 429), ratelimit-flat (a list: its info JSON, then 429), ratelimit-comments (a page of comments is refused),
 hang, hang-caption (the run by an info JSON hangs), live (a stream that is live now: it ends only when the stream does),
-broken-ffmpeg (an ffmpeg that is there and cannot start: picture and sound stay two files, and the run ends well);
+broken-ffmpeg (an ffmpeg that is there and cannot start: picture and sound stay two files, and the run ends well),
+no-ready-made (the platform offers picture and sound apart, and no file ready-made);
 FAKE_YTDLP_STDERR (fail with that stderr); FAKE_ENV_FILE dumps the env; FAKE_ARGV_FILE receives the arguments (those of a
 run by an info JSON go to `<that file>.caption`). With --write-comments the info JSON carries `comments` (as yt-dlp's does).
 
@@ -103,6 +104,8 @@ def write_captions(info):
 
 def write_post(info, refused=False):
     global failed
+    if mode == "no-ready-made" and "-f" in args and args[args.index("-f") + 1] == "b":
+        fail(f"ERROR: [youtube] {info['id']}: Requested format is not available. Use --list-formats for a list of available formats")
     if mode == "live" and "!is_live" in args:  # looked at before anything is written
         print("[download] Test video does not pass filter (!is_live), skipping ..")
         return

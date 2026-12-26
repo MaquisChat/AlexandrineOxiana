@@ -26,7 +26,7 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(fmt({ quality: "ready" })).toEqual(["b", undefined, false, undefined, true]);
     // nothing asked and ffmpeg found: the 720p default; ffmpeg not found: no format at all
     expect(fmt({})).toEqual(["bv*+ba/b", "res:720,fps,vcodec:h264,acodec:m4a", false, "mp4", true]);
-    expect(fmt({}, false)).toEqual([undefined, undefined, false, undefined, true]);
+    expect(fmt({}, false)).toEqual(["b", undefined, false, undefined, true]);
     expect(fmt({ quality: "ready" }, false)).toEqual(["b", undefined, false, undefined, true]);
     // an enumeration asks for no format and never aborts on fragments
     expect(fmt({ flatList: true })).toEqual([undefined, undefined, false, undefined, false]);
@@ -54,7 +54,7 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
       "--ignore-config", "--newline", "--no-color", "-o", join("/out", "%(id)s.%(ext)s"),
       "--write-info-json", "--write-thumbnail", "--no-overwrites",
       "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
-      "--retries", "3", "--no-playlist", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",
+      "--retries", "3", "--no-playlist", "-f", "b", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",
       "--abort-on-unavailable-fragments", "--", "https://x.test/p",
     ]);
     for (const p of [{ flatList: true }, { metadataOnly: true }]) {

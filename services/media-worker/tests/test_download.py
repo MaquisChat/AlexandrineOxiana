@@ -231,7 +231,8 @@ def test_ytdlp_quality_selects_a_format(monkeypatch):
     from ao_worker.download import validate_params
     # The four better choices need ffmpeg, so the job's lookup finds a fake one here.
     monkeypatch.setattr(tools, "which", lambda program: "/fake/ffmpeg")
-    assert "-f" not in build_ytdlp_args("https://x.test/p", "/out", {})
+    bare = build_ytdlp_args("https://x.test/p", "/out", {})
+    assert bare[bare.index("-f") + 1] == "b"
     best = build_ytdlp_args("https://x.test/p", "/out", {"quality": "best"})
     assert best[best.index("-f") + 1] == "bv*+ba/b"
     hd = build_ytdlp_args("https://x.test/p", "/out", {"quality": "720p"})
@@ -489,18 +490,30 @@ def test_a_tiktok_thumbnail_is_named_after_what_it_is(worker, tmp_path, monkeypa
     assert Path(pictures[0]).read_bytes() == head
 
 
-def test_no_quality_with_ffmpeg_asks_for_720p_and_without_ffmpeg_for_nothing():
+def test_without_ffmpeg_a_video_without_a_ready_made_file_needs_the_tool(worker, tmp_path, monkeypatch):
+    """yt-dlp's own choice would save a picture without sound and the sound as a second file."""
+    from ao_worker import tools
+    monkeypatch.setattr(tools, "which", lambda program: None)
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "no-ready-made")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    assert job["status"] == "failed" and job["error"]["code"] == "TOOL_NOT_INSTALLED" and job["error"]["tool"] == "ffmpeg", job
+    # who chose the ready-made file would get none with the tool either
+    job = worker.run("capture.download", URL, str(tmp_path / "d"), {"tool": "yt-dlp", "quality": "ready"})
+    assert job["status"] == "failed" and job["error"]["code"] == "EXTRACTOR_ERROR", job
+
+
+def test_no_quality_with_ffmpeg_asks_for_720p_and_without_ffmpeg_for_the_ready_made_file():
     with720 = build_ytdlp_args("https://x.test/p", "/out", {"quality": "720p"}, ffmpeg="/fake/ffmpeg")
     assert build_ytdlp_args("https://x.test/p", "/out", {}, ffmpeg="/fake/ffmpeg") == with720
     bare = build_ytdlp_args("https://x.test/p", "/out", {})
-    for flag in ("-f", "-S", "--ffmpeg-location", "-x"):
+    for flag in ("-S", "--ffmpeg-location", "-x"):
         assert flag not in bare
     # byte for byte, beside the fragments rule
     before = [
         "--ignore-config", "--newline", "--no-color", "-o", os.path.join("/out", "%(id)s.%(ext)s"),
         "--write-info-json", "--write-thumbnail", "--no-overwrites",
         "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
-        "--retries", "3", "--no-playlist", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",
+        "--retries", "3", "--no-playlist", "-f", "b", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",
         "--", "https://x.test/p",
     ]
     assert [a for a in bare if a != "--abort-on-unavailable-fragments"] == before
