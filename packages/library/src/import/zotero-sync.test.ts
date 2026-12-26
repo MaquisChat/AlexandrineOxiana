@@ -1571,6 +1571,23 @@ describe("FR-1021: a group library's file that is not in Zotero's storage", () =
     const all = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
     expect(all.map((s) => s.assets.length).sort()).toEqual([0, 1]);
   });
+
+  it.each(["added before", "added after"])("the same where both files are of one item, the failed one %s the other: the next sync fetches it", async (when) => {
+    z.addGroup(9, "Fieldwork group");
+    const p = await project();
+    const first = when === "added before";
+    const { parent, att: one } = await filed("Two files", first ? "zotero" : "webdav");
+    const two = z.addItem(G, { itemType: "attachment", contentType: "application/pdf", filename: "b.pdf" }, { parent, file: { bytes: await buildPdf({ extra: "the second file" }), storage: first ? "webdav" : "zotero" } });
+    const att = first ? one : two;
+    z.failFile(G, att, { storage: 500 });
+    expect(await sync(await linked(linkOf(p, G)))).toMatchObject({ outcome: "finished-with-problems", counts: { new: 1, failed: 0 } });
+    expect(zoteroWebSince(repo, p.id, G)).toBeUndefined();
+    z.failFile(G, att, null);
+    expect(await sync(await stored(G))).toMatchObject({ outcome: "finished" });
+    expect(zoteroWebSince(repo, p.id, G)).toBe(z.libraryVersion(G));
+    const all = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    expect(all.map((s) => s.assets.length)).toEqual([1]);
+  });
 });
 
 describe("FR-1021: an item deleted for good just before the app asks for its children", () => {

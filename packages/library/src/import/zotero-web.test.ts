@@ -821,11 +821,10 @@ describe("unattended scans against the stand-in (Z2)", () => {
   /** Known here: ids of this library ("user:42/<key>") unless given in full. */
   const known = (...ids: string[]) => () => new Set(ids.map((k) => (k.includes("/") ? k : `${U}/${k}`)));
 
-  async function scanFake(opts: Partial<ZoteroWebOptions> = {}, ctx: Partial<ScanContext> = {}): Promise<{ items: ScanItem[]; notes: string[]; result: ZoteroWebScanResult }> {
+  async function scanFake(opts: Partial<ZoteroWebOptions> = {}, ctx: Partial<ScanContext> = {}, a = zoteroWebAdapter({ libraryType: "user", libraryId: "42", dispatcher: z.agent, sleep: async () => {}, ...opts })): Promise<{ items: ScanItem[]; notes: string[]; result: ZoteroWebScanResult }> {
     const work = join(tmp, `work-${++n}`);
     await mkdir(work, { recursive: true, mode: 0o700 });
     const notes: string[] = [];
-    const a = zoteroWebAdapter({ libraryType: "user", libraryId: "42", dispatcher: z.agent, sleep: async () => {}, ...opts });
     const items: ScanItem[] = [];
     for await (const i of a.scan(new AbortController().signal, { workDir: async () => work, note: (t) => notes.push(t), ...ctx })) items.push(i);
     return { items, notes, result: a.scanResult() };
@@ -1089,10 +1088,10 @@ describe("unattended scans against the stand-in (Z2)", () => {
 
     it("an error answer nothing here covers ends the scan with the one-time import's own sentence, and the result tells it from a service that could not be reached", async () => {
       z.addItem(U, art("A"));
-      const ends = async (status: number | "drop") => {
+      const ends = async (status: number | "drop", again?: ReturnType<typeof zoteroWebAdapter>) => {
         const orig = z.serve.bind(z);
         z.serve = (req, host) => (req.path.startsWith("/users/42/items?") ? { status: status === "drop" ? 0 : status, headers: {}, body: "made-up words", ...(status === "drop" ? { drop: true as const } : {}) } : orig(req, host));
-        const { items, result } = await scanFake();
+        const { items, result } = await scanFake({}, {}, again);
         z.serve = orig;
         expect(items).toEqual([{ key: "zotero-web:", files: [], unreadable: "Zotero's online service could not be reached or answered with an error, so nothing was imported. Try again later." }]);
         return result.answeredWithError;
@@ -1100,7 +1099,12 @@ describe("unattended scans against the stand-in (Z2)", () => {
       for (const s of [400, 405, 413, 422]) expect([s, await ends(s)]).toEqual([s, true]);
       for (const s of [429, 500, 503, "drop"] as const) expect([s, await ends(s)]).toEqual([s, undefined]);
       // A later scan of the same adapter starts anew: nothing is kept from the one before.
-      const { result } = await scanFake();
+      const same = zoteroWebAdapter({ libraryType: "user", libraryId: "42", dispatcher: z.agent, sleep: async () => {} });
+      expect(await ends(400, same)).toBe(true);
+      expect(await ends("drop", same)).toBeUndefined();
+      expect(await ends(400, same)).toBe(true);
+      const { result } = await scanFake({}, {}, same);
+      expect(result.completed).toBe(true);
       expect(result).not.toHaveProperty("answeredWithError");
     });
   });
@@ -1570,6 +1574,20 @@ describe("unattended scans against the stand-in (Z2)", () => {
     // Zotero's answer is final, as it is for a file on a WebDAV server: nothing waits for it.
     expect(result).toMatchObject({ completed: true, downloadsFailed: 0 });
     expect(z.requests.filter((r) => r.path.endsWith("/file"))).toHaveLength(2);
+  });
+
+  it("FR-1021: which of a group's files Zotero does not give is said anew by each scan of the same adapter", async () => {
+    const G = "group:9";
+    z.addGroup(9, "Fieldwork group");
+    const p = z.addItem(G, art("One"));
+    const att = z.addItem(G, { itemType: "attachment", contentType: "application/pdf", filename: "a.pdf" }, { parent: p, file: { bytes: await buildPdf({ extra: p }) } });
+    const same = zoteroWebAdapter({ libraryType: "group", libraryId: "9", dispatcher: z.agent, sleep: async () => {} });
+    z.failFile(G, att, { api: 404 });
+    expect((await scanFake({}, {}, same)).result.filesNotGiven).toEqual(new Set([`zotero:${p}`]));
+    z.failFile(G, att, null);
+    const { items, result } = await scanFake({}, {}, same);
+    expect(items.map((i) => i.files.length)).toEqual([1]);
+    expect(result).not.toHaveProperty("filesNotGiven");
   });
 
   it("a WebDAV library's items come in with their highlights, unanchored, and say the file is not in Zotero's online storage", async () => {
