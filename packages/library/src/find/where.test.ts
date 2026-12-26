@@ -63,6 +63,22 @@ describe("deriveLibraryAccess: the four forms, in the plan's order", () => {
     expect(deriveLibraryAccessWhy("https://my-library.edu/catalogue?q=x")).toEqual({ refused: "not-library" });
   });
 
+  it("two other sign-in forms are not EZproxy's: a host that begins with 0-, and any host under openathens.net (FR-1040)", () => {
+    for (const link of [
+      "https://0-www-jstor-org.library.example.edu/stable/123",
+      "https://0-www.jstor.org.library.example.edu/stable/123",
+      "https://0-www.jstor.org.library.example.edu/login?url=https://x.example.org/",
+      "https://www-jstor-org.eu1.proxy.openathens.net/stable/123",
+      "https://proxy.openathens.net/login?qurl=https%3A%2F%2Fwww.jstor.org%2Fstable%2F1",
+      "https://proxy.openathens.net/login?url=https://www.jstor.org/stable/1",
+    ]) expect(deriveLibraryAccessWhy(link), link).toEqual({ refused: "not-library" });
+    // Look-alikes are read as before.
+    expect(deriveLibraryAccess("https://www-jstor-org.proxy.xopenathens.net/stable/1")).toEqual({ kind: "ezproxy-login", base: "https://proxy.xopenathens.net/login?url=" });
+    expect(deriveLibraryAccess("https://10-www-jstor-org.ezproxy.lib.example.edu/stable/1")).toEqual(EZ);
+    // An address that was stored before stays.
+    expect(isLibraryAccess({ kind: "ezproxy-login", base: "https://eu1.proxy.openathens.net/login?url=" })).toBe(true);
+  });
+
   it("an OpenAthens redirector link gives its redirector (UNVERIFIED form)", () => {
     expect(deriveLibraryAccess("https://go.openathens.net/redirector/example.edu?url=https%3A%2F%2Fwww.jstor.org%2Fstable%2F1")).toEqual(OA);
     expect(deriveLibraryAccess("https://go.openathens.net/redirector/not_a_host?url=x")).toBeNull();

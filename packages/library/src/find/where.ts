@@ -18,6 +18,8 @@
  *      labels (R328 a), as `www-jstor-org.ezproxy.lib.edu` (EZproxy "HttpsHyphens"; `--` stands for a hyphen of the
  *      original host) → `https://<the rest>/login?url=`;
  *   4. `go.openathens.net/redirector/<domain>?url=` (UNVERIFIED against a real institution) → that redirector.
+ * Forms 1 and 3 are never read from a host that begins with `0-` or lies under openathens.net: those sign-in forms are
+ * others than EZproxy's, and the app does not know them (FR-1040).
  * A link is refused, with a code the service says in words (`YOUR_LIBRARY_DERIVE_TEXT`), when it is over
  * LIBRARY_LINK_MAX characters, holds a control character or a space (outside the spaces and line ends around it, which
  * a paste brings), cannot be read as an address, is not https, holds a user name or password, or names its host by a
@@ -162,8 +164,10 @@ export function deriveLibraryAccessWhy(link: unknown): { access: LibraryAccess }
   if (typeof u === "string") return { refused: u };
   const q = u.searchParams;
   const keys = [...q.keys()];
+  // FR-1040: neither is EZproxy: a host that begins with "0-" (Innovative's proxy), and OpenAthens' managed proxy.
+  const otherProxy = u.hostname.startsWith("0-") || `.${u.hostname}`.endsWith(".openathens.net");
   // 1. EZproxy's starting point.
-  if (u.pathname.toLowerCase() === "/login" && (q.has("url") || q.has("qurl"))) return { access: { kind: "ezproxy-login", base: `https://${authorityOf(u)}/login?url=` } };
+  if (!otherProxy && u.pathname.toLowerCase() === "/login" && (q.has("url") || q.has("qurl"))) return { access: { kind: "ezproxy-login", base: `https://${authorityOf(u)}/login?url=` } };
   // 2. An OpenURL resolver.
   if (q.get("url_ver") === "Z39.88-2004" || q.has("ctx_ver") || keys.some((k) => k === "rft_id" || k.startsWith("rft."))) {
     const path = u.pathname
@@ -178,7 +182,7 @@ export function deriveLibraryAccessWhy(link: unknown): { access: LibraryAccess }
   // 3. EZproxy's hyphenated host (R328 a): the rest must itself be a host of at least THREE labels (more than a
   // registrable name such as `stanford.edu`, `co.uk` or `github.io`), and the first label must read as a host.
   const [first, ...rest] = u.hostname.split(".");
-  if (first && rest.length >= 3 && hyphenHost(first) && hostOk(rest.join("."))) {
+  if (!otherProxy && first && rest.length >= 3 && hyphenHost(first) && hostOk(rest.join("."))) {
     return { access: { kind: "ezproxy-login", base: `https://${rest.join(".")}${u.port ? `:${u.port}` : ""}/login?url=` } };
   }
   // 4. OpenAthens' redirector (UNVERIFIED form).
