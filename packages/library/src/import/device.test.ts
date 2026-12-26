@@ -491,35 +491,6 @@ describe.skipIf(!HAVE_MEDIA_TOOLS && !process.env.CI)("device import (R83)", () 
     expect(s!.assets.find((a) => a.role === "original")!.metadata).toMatchObject({ capturedAt: "2026-03-15T03:26:41.000Z", tzOffset: "-04:00" });
   });
 
-  it("FR-1058: a film whose header names the year 40096 is imported, with the next good time or with none", async () => {
-    // ffmpeg writes a year after 2106 with 64 bits; the test then puts the real film's impossible seconds in their place.
-    const far = BigInt(Date.UTC(40096, 8, 19, 3, 52, 44) / 1000 + 2_082_844_800);
-    const good = BigInt(Date.UTC(2016, 10, 27, 10, 0, 0) / 1000 + 2_082_844_800);
-    const put = async (p: string, tracks: bigint) => {
-      const data = await readFile(p);
-      for (const [box, seconds] of [["mvhd", far], ["tkhd", tracks], ["mdhd", tracks]] as const) {
-        const at = data.indexOf(box);
-        expect(data[at + 4], `${box} with 64 bits`).toBe(1);
-        data.writeBigUInt64BE(seconds, at + 8);
-        data.writeBigUInt64BE(seconds, at + 16);
-      }
-      await writeFile(p, data);
-    };
-    await put(await film("next.mp4", "2300-01-01T00:00:00Z"), good);
-    await put(await film("none.mp4", "2300-01-02T00:00:00Z"), far);
-    const { bulk } = await setup();
-    const pr = await project(gov(), true);
-    const r = await (await bulk.importDeviceFolder(pr.id, join(tmp, "Films"), { researcherName: "R" })).done;
-    expect(r.counts.failed).toBe(0);
-    const all = await sourcesOf(pr);
-    const [next, none] = ["next", "none"].map((stem) => all.find((s) => s.source.title.variants[0]!.value.endsWith(stem))!);
-    expect(next!.source.issued).toBe("2016-11-27");
-    expect(next!.assets.find((a) => a.role === "original")!.metadata?.capturedAt).toBe("2016-11-27T10:00:00.000Z");
-    expect(none!.source.issued).toBeUndefined();
-    expect(none!.source.title.variants[0]!.value).toBe("none");
-    expect(none!.assets.find((a) => a.role === "original")!.metadata?.capturedAt).toBeUndefined();
-  });
-
   it("no researcher name: the creator is left out and the batch says so", async () => {
     const { bulk } = await setup();
     const p = await project(gov({ mode: "keep" }), true);

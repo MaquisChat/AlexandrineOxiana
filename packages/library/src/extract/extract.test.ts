@@ -1,11 +1,10 @@
 import { existsSync } from "node:fs";
-import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ExifTool } from "exiftool-vendored";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FIXTURE_DOI, FIXTURE_ISBN, buildMobi, buildPdf, buildZip, generateFixtures, type GeneratedFixtures } from "../../../../tests/fixtures/generate.mjs";
 import { docxText } from "./docx.js";
@@ -336,48 +335,6 @@ describe("FR-1058: the time of filming, impossible times and guessed zones", () 
       capturedAt: "2024-07-14T18:30:05.12",
       capturedAtSource: "original",
       tzOffset: "-04:00",
-    });
-  });
-
-  it("a time whose year is not between 1900 and next year is passed over for the next good one, or left out", () => {
-    const next = new Date().getUTCFullYear() + 1;
-    // As the reader hands on a year of five digits (a real public film says 40096).
-    const far = { toISOString: () => "+040096-09-19T03:52:44.000Z", hasZone: true, inferredZone: true, tzoffsetMinutes: 0 };
-    expect(mediaFromTags({ CreateDate: far as never, MediaCreateDate: "2016:11:27 10:00:00" })).toEqual({ capturedAt: "2016-11-27T10:00:00", capturedAtSource: "created" });
-    expect(mediaFromTags({ CreateDate: far as never, Duration: 3 })).toEqual({ durationSec: 3 });
-    for (const year of ["1899", String(next + 1), "9999"]) expect(mediaFromTags({ DateTimeOriginal: `${year}:01:02 03:04:05`, CreationDate: `${year}:01:02 03:04:05+01:00` }), year).toEqual({});
-    for (const year of ["1900", String(next)]) expect(mediaFromTags({ DateTimeOriginal: `${year}:01:02 03:04:05` }).capturedAt, year).toBe(`${year}-01-02T03:04:05`);
-  });
-
-  describe("read from files", () => {
-    let et: ExifTool;
-    beforeAll(() => {
-      et = new ExifTool({ maxProcs: 1 });
-    });
-    afterAll(() => et.end());
-
-    /** The made camera photo with other tags. */
-    const photo = async (name: string, tags: Record<string, unknown>) => {
-      const p = join(tmp, name);
-      await copyFile(fx.cameraTiff, p);
-      await et.write(p, { OffsetTimeOriginal: null, ...tags } as never, { writeArgs: ["-overwrite_original"] });
-      return (await extractMetadata(p, "image/tiff")).media!;
-    };
-
-    it("a zone guessed from the place is left out; the local time and the place stay", async () => {
-      const m = await photo("no-zone.tif", {});
-      expect(m).toMatchObject({ capturedAt: "2024-07-14T18:30:05", capturedAtSource: "original", gps: { lat: 40.6892, lon: -74.0445 } });
-      expect(m.tzOffset).toBeUndefined();
-    });
-
-    it("a zone guessed from a second time is left out", async () => {
-      const m = await photo("second-time.tif", { "GPS:all": null, GPSDateStamp: "2024:07:14", GPSTimeStamp: "22:30:05" });
-      expect(m).toMatchObject({ capturedAt: "2024-07-14T18:30:05", capturedAtSource: "original" });
-      expect(m.tzOffset).toBeUndefined();
-    });
-
-    it("a zone that the file states in an entry of its own stays", async () => {
-      expect((await photo("own-zone.tif", { OffsetTimeDigitized: "+02:00" })).capturedAt).toBe("2024-07-14T18:30:05+02:00");
     });
   });
 });

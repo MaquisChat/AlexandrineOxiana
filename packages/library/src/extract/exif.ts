@@ -75,11 +75,15 @@ const PLACE_TAG = /^(?:City|Sub-?location|Province-?State|State|Country|Country-
 /** Maps ExifTool tags to MediaMetadata (pure; exported for tests). */
 export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): MediaMetadata {
   const m: MediaMetadata = {};
-  // Capture time: EXIF original, then creation, then QuickTime creation, then the IFD0 date
-  // (on files straight from a camera, such as many DNGs, that is the capture time).
+  // Capture time: EXIF original, then a film's time of filming (QuickTime CreationDate, when it states its zone:
+  // CreateDate and MediaCreateDate are when that file was written, on a copied or converted film a later day, FR-1058),
+  // then creation, then the IFD0 date (on files straight from a camera, such as many DNGs, that is the capture time).
+  const creation: unknown = t.CreationDate;
+  const filmedInZone = /(?:Z|[+-]\d{2}:\d{2})$/u.test(dateOf(creation)?.iso ?? "") && !(creation as DateLike).inferredZone ? creation : undefined;
   const candidates: Array<[unknown, NonNullable<MediaMetadata["capturedAtSource"]>]> = [
     [t.SubSecDateTimeOriginal, "original"],
     [t.DateTimeOriginal, "original"],
+    [filmedInZone, "created"],
     [t.SubSecCreateDate, "created"],
     [t.CreateDate, "created"],
     [t.CreationDate, "created"],
@@ -87,20 +91,21 @@ export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): Media
     [t.ModifyDate, "modified"],
   ];
   let captured: { iso: string; zone?: string } | undefined;
+  let from: unknown;
   for (const [v, source] of candidates) {
     captured = dateOf(v);
     if (captured) {
+      from = v;
       m.capturedAtSource = source;
       break;
     }
   }
   if (captured) m.capturedAt = captured.iso;
+  // The zone goes with the time it belongs to: a film's own zone only beside its time of filming.
   const offset = text(t.OffsetTimeOriginal);
-  if (offset && OFFSET_RE.test(offset)) m.tzOffset = offset;
-  else if (!t.OffsetTimeOriginal) {
-    const qt = dateOf(t.CreationDate);
-    if (qt?.zone) m.tzOffset = qt.zone;
-  }
+  if (filmedInZone !== undefined && from === filmedInZone) {
+    if (captured?.zone) m.tzOffset = captured.zone;
+  } else if (offset && OFFSET_RE.test(offset)) m.tzOffset = offset;
 
   const make = text(t.Make);
   const model = text(t.Model);
