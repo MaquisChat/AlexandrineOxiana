@@ -131,6 +131,7 @@ import {
   forgetMissingBackups,
   inFlight,
   isBackupFileName,
+  isBackupTempName,
   listBackups,
   noteDestruction,
   oldCopiesNotes,
@@ -144,6 +145,7 @@ import {
   setOldCopiesNotes,
   setRetentionRetry,
   sealedWithKey,
+  tempOwnerAt,
   unresolvedBackupsOf,
   withProjectMaintenance,
   DEFAULT_KEEP,
@@ -1357,12 +1359,14 @@ const readJson = (p: string): Promise<Record<string, unknown> | undefined> =>
  * project and the assets it holds), else by the owner the backups' state file records, else (in
  * `mine`) by the key a sealed backup is sealed with or by the backup's name. Only files named as the
  * app names its backups. Read only: nothing is rebuilt or written there.
+ * FR-1163: also one that has only its temporary name (`temporary`): it may be whole, or cut off with raw data in it, and no
+ * opening settles it there. What is certain of it is told by `tempOwnerAt`.
  */
-async function oldBackupsLook(root: string, mine: (owner: { projectId?: string; assets?: unknown; absent?: unknown; file: string; abs: string }) => boolean | "cannot-tell" | Promise<boolean | "cannot-tell">): Promise<OldPlaceLook> {
+async function oldBackupsLook(root: string, mine: (owner: { projectId?: string; assets?: unknown; absent?: unknown; file: string; abs: string; temporary?: true }) => boolean | "cannot-tell" | Promise<boolean | "cannot-tell">): Promise<OldPlaceLook> {
   const dir = join(root, "Backups");
   let files: string[];
   try {
-    files = (await fsp.readdir(dir)).filter(isBackupFileName);
+    files = (await fsp.readdir(dir)).filter((n) => isBackupFileName(n) || isBackupTempName(n));
   } catch (e) {
     return ENOENT_LIKE.has((e as NodeJS.ErrnoException).code ?? "") ? "none" : "cannot-tell";
   }
@@ -1375,7 +1379,7 @@ async function oldBackupsLook(root: string, mine: (owner: { projectId?: string; 
   for (const f of files) {
     const e = entries.find((x) => x?.file === f);
     const abs = join(dir, f);
-    const owner = e && typeof e.projectId === "string" ? { projectId: e.projectId, assets: e.assets, absent: e.absent, file: f, abs } : typeof owners[f] === "string" && Object.hasOwn(owners, f) ? { projectId: owners[f] as string, file: f, abs } : { file: f, abs };
+    const owner = isBackupTempName(f) ? { ...(await tempOwnerAt(dir, f, state?.pending)), file: f, abs, temporary: true as const } : e && typeof e.projectId === "string" ? { projectId: e.projectId, assets: e.assets, absent: e.absent, file: f, abs } : typeof owners[f] === "string" && Object.hasOwn(owners, f) ? { projectId: owners[f] as string, file: f, abs } : { file: f, abs };
     const m = await mine(owner);
     if (m === true) return "holds";
     if (m === "cannot-tell") unsure = true;
@@ -1459,6 +1463,8 @@ async function lookAtPlace(root: string, what: DestroyedData): Promise<OldPlaceL
     if (o.projectId !== undefined && Array.isArray(o.assets)) return mayHoldDestroyed(o, what.assetIds);
     // Without the list of its assets, what the backup holds is not known: no proof against a certificate already made (FR-1132).
     if (what.missed) return "cannot-tell";
+    // Nor whether one with only its temporary name was finished (FR-1163): it may hold them.
+    if (o.temporary) return "cannot-tell";
     if (o.projectId !== undefined) return true;
     if (o.file.startsWith(`${stem} - modified `)) return true;
     if (o.file.endsWith(".enc") && (await sealedWithKey(o.abs, what.keyId))) return true;
