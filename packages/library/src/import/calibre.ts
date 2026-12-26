@@ -28,7 +28,7 @@ import { folderListing, scanRead } from "./bulk/scan-read.js";
 import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
 import { isDiskFull } from "./bulk/space.js";
 import { CopyNoSpace, CopyTooLarge, CopyUnstable, CopyUnusual, UNUSUAL_STATE_REASON, cappedRows, copyDatabases, openCopy, plainTables, t64 } from "./sqlite-copy.js";
-import { exportIdentity, isbnsOf, recordItem, skippedNote, tagList, text, doiOf, issnOf, type RecordFields } from "./refman.js";
+import { arxivOf, exportIdentity, isbnsOf, recordItem, skippedNote, tagList, text, doiOf, issnOf, type RecordFields } from "./refman.js";
 
 export const CALIBRE_REASONS = {
   unreadable: "The Calibre library could not be read (its metadata.db is missing or damaged), so nothing was imported from it.",
@@ -72,6 +72,12 @@ function issuedOf(stored: string): string | undefined {
   const read = at && !Number.isNaN(at.getTime()) ? `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}` : stored.slice(0, 7);
   return isRealDate(read) ? read : undefined;
 }
+
+/** Calibre keeps a comma in an author's name and in an identifier as a bar, because it parts lists of them with commas. */
+const withCommas = (kept: string) => kept.replaceAll("|", ",");
+
+/** A web address: a bar in its first eight characters is the colon, which older versions of Calibre kept as a bar too. */
+const addressOf = (kept: string) => withCommas(kept.slice(0, 8).replaceAll("|", ":") + kept.slice(8));
 
 export interface CalibreCopy {
   path: string;
@@ -143,7 +149,7 @@ function readBooks(dbPath: string): CalibreBook[] {
       const f: RecordFields = { type: "book" };
       const title = text(b.title);
       if (title) f.title = title;
-      const creators = (authors.get(b.id) ?? []).map((a) => parseName(text(a.name))).filter((c): c is Creator => !!c);
+      const creators = (authors.get(b.id) ?? []).map((a) => parseName(withCommas(text(a.name)))).filter((c): c is Creator => !!c);
       if (creators.length) f.creators = creators;
       const issued = issuedOf(text(b.pubdate));
       if (issued) f.issued = issued;
@@ -151,10 +157,12 @@ function readBooks(dbPath: string): CalibreBook[] {
       if (publisher) f.publisher = publisher;
       for (const i of ids.get(b.id) ?? []) {
         const type = text(i.type).toLowerCase();
-        if (type === "isbn") f.isbn = isbnsOf([...(f.isbn ?? []), i.val]);
-        else if (type === "doi") f.doi ??= doiOf(i.val);
-        else if (type === "issn") f.issn ??= issnOf(i.val);
-        else if (type === "url" && !f.url) f.url = text(i.val);
+        const kept = text(i.val);
+        if (type === "isbn") f.isbn = isbnsOf([...(f.isbn ?? []), withCommas(kept)]);
+        else if (type === "doi") f.doi ??= doiOf(withCommas(kept));
+        else if (type === "arxiv") f.arxiv ??= arxivOf(kept);
+        else if (type === "issn") f.issn ??= issnOf(withCommas(kept));
+        else if (type === "url" && !f.url) f.url = addressOf(kept);
       }
       if (!f.isbn?.length) delete f.isbn;
       const t = tagList((tags.get(b.id) ?? []).map((x) => x.name));

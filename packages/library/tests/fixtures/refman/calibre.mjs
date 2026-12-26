@@ -6,11 +6,11 @@
 //
 // Dates have the form in which Calibre 9.21.0 itself writes them (FR-1024): the publication date is the computer's own
 // midnight of that day, written in UTC. This library was written in Lagos (UTC+1), so a test that looks at a book's date
-// sets the time zone Africa/Lagos.
+// sets the time zone Africa/Lagos. A comma in an author's name or in an identifier is kept as a bar.
 //
 // Books:
 //   1  "Feeding the City"   Ngozi Okafor, Jan Müller   1 March 2024; PDF + EPUB present, ISBN + DOI, two tags
-//   2  "Markets and Memory" Tunde Adebayo              1 January 2019; no formats (metadata only)
+//   2  "Markets and Memory" "Adebayo, Tunde"           1 January 2019; no formats (metadata only); a web address with a comma
 //   3  "Outside the Library"                           path "../outside" (traversal)
 //   4  "Absolute Path"                                 path is absolute
 //   5  "Sneaky Name"                                   data.name "../../escape"
@@ -63,7 +63,7 @@ export function buildCalibreLibrary(dir, files) {
     db.transaction(() => {
       author.run(1, "Ngozi Okafor", "Okafor, Ngozi");
       author.run(2, "Jan Müller", "Müller, Jan");
-      author.run(3, "Tunde Adebayo", "Adebayo, Tunde");
+      author.run(3, "Adebayo| Tunde", "Adebayo, Tunde");
       tag.run(1, "food systems");
       tag.run(2, "Lagos");
 
@@ -77,8 +77,9 @@ export function buildCalibreLibrary(dir, files) {
       data.run(1, "PDF", files.pdf.length, "Feeding the City - Ngozi Okafor");
       data.run(1, "EPUB", (files.epub ?? files.pdf).length, "Feeding the City - Ngozi Okafor");
 
-      book.run(2, "Markets and Memory", "Markets and Memory", ts, "2018-12-31 23:00:00+00:00", "Adebayo, Tunde", "Tunde Adebayo/Markets and Memory (2)", "22222222-2222-4222-8222-222222222222");
+      book.run(2, "Markets and Memory", "Markets and Memory", ts, "2018-12-31 23:00:00+00:00", "Adebayo, Tunde", "Adebayo, Tunde/Markets and Memory (2)", "22222222-2222-4222-8222-222222222222");
       bal.run(2, 3);
+      ident.run(2, "url", "https://example.org/markets|memory");
 
       book.run(3, "Outside the Library", "Outside the Library", ts, UNDEFINED_DATE, "", "../outside", "33333333-3333-4333-8333-333333333333");
       data.run(3, "PDF", files.pdf.length, "secret");

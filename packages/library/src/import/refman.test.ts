@@ -468,6 +468,45 @@ describe("calibreAdapter", () => {
     });
   });
 
+  it("FR-1024 (2): the bar that Calibre keeps for a comma is a comma again before a name is taken apart", async () => {
+    const book = byTitle(await collect(calibreAdapter(calibre.dir)), "Markets and Memory")!;
+    expect(book.referenceMetadata?.creators).toEqual([{ family: "Adebayo", given: "Tunde", role: "author" }]);
+  });
+
+  it("FR-1024 (2): the bar that Calibre keeps for a comma is a comma again in identifiers", async () => {
+    const identifiers = async () => byTitle(await collect(calibreAdapter(calibre.dir)), "Markets and Memory")!.referenceMetadata?.identifiers;
+    expect(await identifiers()).toEqual({ url: "https://example.org/markets,memory" });
+    const db = new Database(calibre.db);
+    const ident = db.prepare("INSERT OR REPLACE INTO identifiers (book, type, val) VALUES (2, ?, ?)");
+    ident.run("doi", "10.5555/ao.2019|markets");
+    ident.run("isbn", "9780306406157|9780262533058");
+    // Older versions of Calibre kept the colon of an address as a bar too; Calibre reads one near the front as a colon.
+    ident.run("url", "https|//example.org/markets|memory");
+    db.close();
+    expect(await identifiers()).toEqual({
+      doi: "10.5555/ao.2019,markets",
+      isbn: ["9780306406157", "9780262533058"],
+      url: "https://example.org/markets,memory",
+    });
+  });
+
+  it("FR-1024 (2): the arXiv number of a book is read", async () => {
+    const db = new Database(calibre.db);
+    db.exec("INSERT INTO identifiers (book, type, val) VALUES (2, 'arxiv', '2101.00001')");
+    db.close();
+    const book = byTitle(await collect(calibreAdapter(calibre.dir)), "Markets and Memory")!;
+    expect(book.referenceMetadata?.identifiers).toMatchObject({ arxiv: "2101.00001" });
+  });
+
+  it("FR-1024 (2): a bar in a title or a tag is a bar: Calibre keeps those as they were typed", async () => {
+    const db = new Database(calibre.db);
+    db.exec("UPDATE books SET title = 'Markets | Memory' WHERE id = 1; UPDATE tags SET name = 'food|street' WHERE id = 1;");
+    db.close();
+    const [book] = await collect(calibreAdapter(calibre.dir));
+    expect(title(book)).toBe("Markets | Memory");
+    expect(book!.tags).toEqual(["food|street", "Lagos"]);
+  });
+
   it("R75 I1: a torn metadata.db is never read: the hot -journal is copied and rolled back", async () => {
     const seed = new Database(calibre.db);
     const ins = seed.prepare("INSERT INTO tags (name) VALUES (?)");
