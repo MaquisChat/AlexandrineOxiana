@@ -41,6 +41,8 @@ const PUBLISHER_FIELDS = ["publisher", "university", "institution", "label", "co
 const GENRE_FIELDS = ["genre", "type", "thesisType", "reportType", "websiteType", "letterType", "manuscriptType", "presentationType", "postType", "mapType"];
 const MEDIUM_FIELDS = ["medium", "videoRecordingFormat", "audioRecordingFormat", "audioFileType", "artworkMedium", "interviewMedium"];
 const TITLE_FIELDS = ["title", "caseName", "nameOfAct", "subject"];
+/** "date", or the name a case, a statute and a patent keep their date under (no other type has one of its own, FR-1022). */
+const DATE_FIELDS = ["date", "dateDecided", "dateEnacted", "issueDate"];
 
 /** Zotero annotation types (itemAnnotations.type). */
 export const ANNOTATION_KINDS: Readonly<Record<number, ScanAnnotation["kind"]>> = { 1: "highlight", 2: "note", 3: "image", 4: "ink", 5: "underline", 6: "note" };
@@ -200,7 +202,7 @@ export function recordFields(type: string, f: Map<string, string>, creators: Cre
   const title = first(TITLE_FIELDS);
   if (title) out.title = title;
   if (creators.length) out.creators = creators;
-  const date = zoteroDate(text(f.get("date")));
+  const date = zoteroDate(first(DATE_FIELDS));
   if (date) out.issued = date;
   const container = first(CONTAINER_FIELDS);
   if (container) out.container = container;

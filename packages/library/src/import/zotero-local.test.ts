@@ -583,6 +583,16 @@ describe("FR-1022: what Zotero holds and the app has a place for", () => {
     expect(meta(items, "BBBB2222").citationKey).toBe("adebayo2019markets"); // the line in Extra
     expect(meta(items, "CCCC3333").citationKey).toBeUndefined(); // generated when stored
   });
+
+  it("a case, a statute and a patent bring the date their type keeps under a name of its own", async () => {
+    await withMore();
+    const items = await collect(zoteroLocalAdapter(dataDir));
+    expect(meta(items, "CASE2222").issued).toBe("1998-02-24"); // dateDecided
+    expect(meta(items, "STATUTE2").issued).toBe("2003-07"); // dateEnacted
+    expect(meta(items, "PATENT22").issued).toBe("2005-11-08"); // issueDate, not the date it was filed
+    expect(meta(items, "BILL2222").issued).toBe("2011-03-02"); // "date", as before
+    expect(recordFields("patent", new Map([["issueDate", "2005"], ["date", "2004"]]), [], []).fields.issued).toBe("2004"); // "date" counts first
+  });
 });
 
 describe("Zotero RDF wording (R71)", () => {
