@@ -618,6 +618,21 @@ describe("FR-1022: what Zotero holds and the app has a place for", () => {
       else expect(fields, role).not.toHaveProperty("formerCreators");
     }
   });
+
+  it("the number an item type keeps under a name of its own comes along, and the date of access", async () => {
+    await withMore();
+    const items = await collect(zoteroLocalAdapter(dataDir));
+    const numbers = ["CASE2222", "STATUTE2", "PATENT22", "BILL2222", "HEARING2", "RADIO222", "PODCAST2", "STANDRD2"].map((k) => meta(items, k).number);
+    expect(numbers).toEqual(["LD/417/97", "12-2003", "NG 2005/117", "HB 42", "7-12", "12", "7", "NIS 123:2015"]);
+    expect(recordFields("report", new Map([["number", "7"], ["reportNumber", "WHO/2021/3"]]), [], []).fields.number).toBe("WHO/2021/3"); // a report's own counts first
+    expect(meta(items, "WEBPAGE2").accessed).toBe("2023-02-01T09:30:00.000Z");
+    expect(meta(items, "ARTICLE2").accessed).toBe("2022-11-05T00:00:00.000Z"); // a day without its time
+    expect(meta(items, "CASE2222")).not.toHaveProperty("accessed");
+    const accessed = (v: string) => recordFields("webpage", new Map([["accessDate", v]]), [], []).fields.accessed;
+    expect(accessed("2021-07-01T10:11:12Z")).toBe("2021-07-01T10:11:12.000Z"); // as Zotero's server writes it
+    // Less than a day, or no day at all: nothing is made up.
+    for (const v of ["2021-07", "2021", "2021-02-30", "2021-07-01 25:00:00", "2021-07-01T10:11:12+02:00", "yesterday"]) expect(accessed(v), v).toBeUndefined();
+  });
 });
 
 describe("Zotero RDF wording (R71)", () => {
@@ -1096,6 +1111,18 @@ processing:
     expect(report.keptFields).toEqual([{ item: "zotero:AAAA1111", fields: ["highlight on page 1 (changed here, kept)"] }]);
     expect(report.annotationsDeletedHere).toBe(1);
     expect(await readFile(join(lib.root, p.folder, "imports", "batch-0002", "report.md"), "utf8")).toMatch(/- Annotations deleted here — not re-imported: 1/u);
+  });
+
+  it("FR-1022: what an item type keeps under names of its own is stored with the source", async () => {
+    await withMore();
+    const p = await project();
+    const r = await (await bulkImport().startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    expect(r.counts).toMatchObject({ items: 16, failed: 0 });
+    const sfs = await sources(p);
+    expect(byZoteroKey(sfs, "CASE2222").source).toMatchObject({ citationKey: "okaforIsland1998", issued: "1998-02-24", number: "LD/417/97" });
+    expect(byZoteroKey(sfs, "HEARING2").source).toMatchObject({ creators: [{ literal: "Committee on Urban Affairs", role: "author" }], issued: "2012-05", number: "7-12" });
+    expect(byZoteroKey(sfs, "WEBPAGE2").source.accessed).toBe("2023-02-01T09:30:00.000Z");
+    expect(byZoteroKey(sfs, "AAAA1111").source).not.toHaveProperty("accessed");
   });
 
   /** An item changed in Zotero: `fn` makes the change; its version and times say so. */

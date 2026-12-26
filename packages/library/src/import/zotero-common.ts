@@ -43,6 +43,8 @@ const MEDIUM_FIELDS = ["medium", "videoRecordingFormat", "audioRecordingFormat",
 const TITLE_FIELDS = ["title", "caseName", "nameOfAct", "subject"];
 /** "date", or the name a case, a statute and a patent keep their date under (no other type has one of its own, FR-1022). */
 const DATE_FIELDS = ["date", "dateDecided", "dateEnacted", "issueDate"];
+/** The number of a report, a bill, a case, a statute, a patent, a hearing, a broadcast or podcast, a standard or manuscript (FR-1022). */
+const NUMBER_FIELDS = ["reportNumber", "billNumber", "docketNumber", "publicLawNumber", "patentNumber", "documentNumber", "episodeNumber", "number"];
 
 /** Zotero annotation types (itemAnnotations.type). */
 export const ANNOTATION_KINDS: Readonly<Record<number, ScanAnnotation["kind"]>> = { 1: "highlight", 2: "note", 3: "image", 4: "ink", 5: "underline", 6: "note" };
@@ -65,6 +67,17 @@ export function zoteroDate(v: string): string | undefined {
   if (m[2] === "00") return m[1];
   if (m[3] === "00") return `${m[1]}-${m[2]}`;
   return `${m[1]}-${m[2]}-${m[3]}`;
+}
+
+/**
+ * Zotero's date of access → the timestamp the app keeps (FR-1022): "2021-07-01 10:11:12" in the data folder and
+ * "2021-07-01T10:11:12Z" on the server, both UTC, or a day alone (from its start). Less than a day, or a day that never was: none.
+ */
+function zoteroAccessed(v: string): string | undefined {
+  const m = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2})Z?)?$/u.exec(v);
+  const d = m && new Date(`${m[1]}T${m[2] ?? "00:00:00"}Z`);
+  // An impossible day (February 30) reads as one in the next month: not the day that was written.
+  return d && !Number.isNaN(d.getTime()) && d.toISOString().startsWith(m[1]!) ? d.toISOString() : undefined;
 }
 
 /** The "Citation Key: …" line of Extra (Better BibTeX's convention, also Zotero 7's), else a legacy "bibtex: …" line. */
@@ -229,9 +242,11 @@ export function recordFields(type: string, f: Map<string, string>, creators: Zot
       // R88: the item type's own "type" field is its genre; recording and artwork formats its medium.
       genre: first(GENRE_FIELDS),
       medium: first(MEDIUM_FIELDS),
-      number: first(["reportNumber"]),
+      number: first(NUMBER_FIELDS),
     }),
   );
+  const accessed = zoteroAccessed(text(f.get("accessDate")));
+  if (accessed) out.accessed = accessed;
   let doi = doiOf(f.get("DOI"));
   if (!doi) {
     // Item types without a DOI field keep it in Extra ("DOI: 10…").

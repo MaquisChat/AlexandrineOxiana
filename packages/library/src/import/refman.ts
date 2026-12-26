@@ -216,6 +216,8 @@ export interface RecordFields extends Biblio {
   /** The creators as imports before FR-1022 read them, where that differs (ScanItem.referenceMetadata). */
   formerCreators?: Creator[];
   issued?: string;
+  /** When its page was looked at (an ISO timestamp, UTC). */
+  accessed?: string;
   container?: string;
   publisher?: string;
   doi?: string;
@@ -242,6 +244,7 @@ export function referenceMetadata(f: RecordFields): NonNullable<ScanItem["refere
     ...(f.creators?.length ? { creators: f.creators } : {}),
     ...(f.formerCreators ? { formerCreators: f.formerCreators } : {}),
     ...(issued ? { issued } : {}),
+    ...(f.accessed ? { accessed: f.accessed } : {}),
     ...(f.container ? { container: mt(f.container) } : {}),
     ...(f.publisher ? { publisher: f.publisher } : {}),
     ...biblioOf(f),
