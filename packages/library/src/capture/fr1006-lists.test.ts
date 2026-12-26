@@ -178,6 +178,17 @@ describe("what a list proves (R1168, ruling 4)", { timeout: 60_000 }, () => {
     expect((await run()).said).toEqual({ ...done, newlyUnavailable: 1 });
     expect(await marked()).toEqual([far.id]);
   });
+
+  it("an Instagram list that ends early: several images of one post are one post, so the list is not whole and the missing post is not marked", async () => {
+    const shot = (n: number, count = 1) => ({ id: `CfAkEpRoF0${n}`, caption: `Photo ${n}`, timestamp: 1_767_312_000 + n * DAY, count });
+    const photographer = (...items: object[]) => ({ platform: "instagram", handle: "fake_photographer", displayName: "Fake Photographer", bio: "", links: [], avatar: "https://p16.example/a.jpg", followers: 1, following: 1, items, mediaCount: 3 });
+    const url = "https://www.instagram.com/fake_photographer/";
+    await site(photographer(shot(3), shot(2, 2), shot(1)));
+    expect((await run(url)).said).toEqual({ ...done, created: 3 });
+    await site(photographer(shot(3), shot(2, 2))); // three files of two posts; Instagram says three posts
+    expect((await run(url)).said).toEqual({ ...done, listComplete: false });
+    expect(await marked()).toEqual([]);
+  });
 });
 
 describe("a playlist is captured as itself, not as its maker's channel", { timeout: 60_000 }, () => {
@@ -236,6 +247,12 @@ describe("a playlist is captured as itself, not as its maker's channel", { timeo
     // Repeats do not hide a real cut: YouTube says four, three places came.
     await site({ ...playlist("PLfakeCooking01", "Cooking", videos(1, 2, 1)), count: 4 });
     expect(await capture.listProfile(project, url, { transcribe: false })).toMatchObject({ listComplete: false });
+  });
+
+  it("an entry without an id is no place: the list counts as cut short", async () => {
+    const url = list("PLfakeCooking01");
+    await site(playlist("PLfakeCooking01", "Cooking", [video(1), video(2), video(3, { id: "" })])); // YouTube says three
+    expect(await capture.listProfile(project, url, { transcribe: false })).toMatchObject({ status: "listed", listComplete: false, entries: [{ id: video(1).id }, { id: video(2).id }] });
   });
 
   it("a video that its maker named [Private video] is there as long as it has a length", async () => {
@@ -341,8 +358,14 @@ describe("the names of collections, and folders that are there already", { timeo
     const own = await run(CHANNEL);
     expect(own.said).toEqual({ ...done, created: 5 });
     expect(own.profileSourceId).not.toBe(old);
+    // Its maker has another handle by now, which has no code: the code is the one of the maker that its own source names.
+    await site({ ...playlist("PLfakeCooking01", "Cooking", videos(1, 2)), handle: "newname" }, channel(videos(5, 4, 3, 2, 1)));
     const again = await run(url);
     expect([again.said, again.duplicates, again.profileSourceId]).toEqual([done, 2, old]);
+    if (withCodes) {
+      expect((await readdir(join(lib.root, repo.getProject(project).folder, "profiles"))).sort()).toEqual(["youtube-P-001", `youtube-P-001-${old}`]);
+      expect([...new Set(await collections())]).toEqual(["Profile: P-001"]);
+    }
     // From here on nothing is new to either, and neither takes the other's posts for removed.
     for (const [address, id] of [[CHANNEL, own.profileSourceId], [url, old]] as const) {
       const r = await run(address);

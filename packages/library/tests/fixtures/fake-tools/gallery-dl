@@ -38,7 +38,7 @@ if (process.env.FAKE_PROFILE_FILE) {
 function profileRun(prof) {
   const user = {
     username: prof.handle, full_name: prof.displayName, biography: prof.bio, external_url: (prof.links ?? [])[0],
-    follower_count: prof.followers, following_count: prof.following, media_count: prof.items.filter((it) => (it.listing ?? "posts") === "posts").length,
+    follower_count: prof.followers, following_count: prof.following, media_count: prof.mediaCount ?? prof.items.filter((it) => (it.listing ?? "posts") === "posts").length,
     profile_pic_url: prof.avatar, is_verified: prof.verified ?? false,
   };
   const date = (ts) => new Date(ts * 1000).toISOString().slice(0, 19).replace("T", " ");
@@ -61,6 +61,7 @@ function profileRun(prof) {
     process.exit(0);
   }
   if (!url.includes(`instagram.com/${prof.handle}/`)) return;
+  // `mediaCount`: Instagram's own number of posts, when the list ends before it without a word.
   // `listing`: posts (default) or reels (`/<handle>/reels/`); `count`: images of a carousel. Like
   // gallery-dl, --range counts files, not posts.
   const listing = /\/reels\/?$/.test(url) ? "reels" : "posts";
