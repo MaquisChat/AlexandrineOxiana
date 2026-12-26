@@ -60,7 +60,7 @@ Both run on untrusted input and both can leak. A file can carry scripts, links t
   - A lookup throws `LookupHttpError` only when every permitted provider failed to answer.
 - **HTTP (`HttpClient`, undici):**
   - **User-Agent:** `AlexandrineOxiana/<version> (+https://github.com/maquiscatta-sys/AlexandrineOxiana)`. The user's contact email is added as `; mailto:<email>` only when it is set in settings, and only if it is a plain address.
-  - **Rate limits per host:** Crossref 5/s, OpenAlex 5/s, Open Library 1/s, LoC 1/s, and 1/s for any other host.
+  - **Rate limits per host:** Crossref 5/s (its searches 1/s, or 3/s with a contact email), OpenAlex 5/s, Open Library 1/s, LoC 1/s, and 1/s for any other host.
   - **Retries:** 3 retries on 429, 5xx or network errors. The backoff is 0.5 s, 1 s, then 2 s, or the server's Retry-After, capped at 60 s.
   - **Deadline:** each attempt, redirects and body included, is aborted after 60 s (`AbortSignal.timeout`). The deadline starts once the attempt's first rate-limit slot is granted, so time spent queued behind other requests to the same host does not count.
   - **Redirects:** followed only within the same origin, at most 3 times.
