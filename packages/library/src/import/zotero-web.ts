@@ -55,7 +55,7 @@
  * reported in `backoffUntil` for the scheduler.
  *
  * Items: the same mapping as the local import (zotero-common.ts): item types, creators, the date as Zotero read what
- * was typed (`meta.parsedDate`, FR-1021; else the typed text), collections
+ * was typed (`meta.parsedDate`, FR-1021; else, and where day and month could be exchanged, the typed text), collections
  * (folderPath), tags (+ colours from /settings/tagColors), child notes (note-html.ts → Markdown),
  * stored attachments (downloaded), linked files (linked in place, R67/R24 as for the local import)
  * and reader annotations (`itemType: annotation`, anchored in their attachment). Standalone notes,
@@ -743,6 +743,15 @@ const isItem = (x: unknown): x is WebItem => {
   return typeof o.key === "string" && KEY.test(o.key) && !!o.data && typeof o.data === "object" && !Array.isArray(o.data);
 };
 const PARSED_DATE = /^(?!0000)\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?$/u;
+/** Where an item type keeps its date (Zotero's `date` and the fields that stand for it). */
+const DATE_FIELDS = ["date", "dateDecided", "dateEnacted", "issueDate"] as const;
+/** The first number of a text begins a date in numbers whose year is not first. Zotero's server reads it as month, day, year. */
+const NUMERIC_DATE = /^(?:\D|\B\d)*\b(\d{1,2})([-/.])(\d{1,2})\2\d{1,4}(?!\d)/u;
+/** Whether "03/04/2021" is 3 April or March 4 cannot be told: both could be the month, and they differ (FR-1021). */
+const dayOrMonthFirst = (typed: string): boolean => {
+  const m = NUMERIC_DATE.exec(typed);
+  return !!m && Number(m[1]) <= 12 && Number(m[3]) <= 12 && Number(m[1]) !== Number(m[3]);
+};
 const asItem = (x: WebItem & { meta?: unknown }): WebItem => {
   const date = (x.meta as { parsedDate?: unknown } | null | undefined)?.parsedDate;
   return {
@@ -1384,7 +1393,10 @@ async function* scanWeb(
 
       const fieldMap = fieldsOf(d);
       // FR-1021: "15/06/2021" is the day Zotero read in it, as in the local import, not only its year.
-      if (it.parsedDate) fieldMap.set("date", it.parsedDate);
+      // The server always takes the month first, whatever the person's own Zotero does: where the day could be first,
+      // the typed text stays, and with it only the year.
+      const typedDate = DATE_FIELDS.map((f) => fieldMap.get(f)?.trim()).find(Boolean) ?? "";
+      if (it.parsedDate) fieldMap.set("date", dayOrMonthFirst(typedDate) ? typedDate : it.parsedDate);
       const creators = isAtt
         ? []
         : (Array.isArray(d.creators) ? d.creators.slice(0, 1000) : []).flatMap((c: unknown) => {

@@ -1363,6 +1363,28 @@ describe("unattended scans against the stand-in (Z2)", () => {
     for (const r of rows.slice(0, 8)) expect([r.typed, referenceMetadata(local(r.typed, r.parsed as string)).issued]).toEqual([r.typed, r.date]);
   });
 
+  it("FR-1021: a date in numbers that could be read day first or month first keeps the typed text (its year), because Zotero's server always takes the month first", async () => {
+    const rows: Array<{ typed: string; parsed: string; date: string | undefined; field?: string }> = [
+      // 3 April to most who type it; the server's own locale is en-US.
+      { typed: "03/04/2021", parsed: "2021-03-04", date: "2021" },
+      { typed: "3.4.2021", parsed: "2021-03-04", date: "2021" },
+      { typed: "12-11-2020", parsed: "2020-12-11", date: "2020" },
+      { typed: "Accessed 3/4/2021", parsed: "2021-03-04", date: "2021" },
+      { typed: "3/4/2021 (online)", parsed: "2021-03-04", date: "2021" },
+      { typed: "03/04/2021", parsed: "2021-03-04", date: "2021", field: "dateDecided" },
+      // Only one reading.
+      { typed: "03/03/2021", parsed: "2021-03-03", date: "2021-03-03" },
+      { typed: "15/06/2021", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "6/15/2021", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "2021/03/04", parsed: "2021-03-04", date: "2021-03-04" },
+      { typed: "2021 March 4", parsed: "2021-03-04", date: "2021-03-04" },
+      { typed: "15/06/2021", parsed: "2021-06-15", date: "2021-06-15", field: "dateDecided" },
+    ];
+    const keys = rows.map((r) => z.addItem(U, r.field ? { itemType: "case", caseName: "A case", [r.field]: r.typed } : art("Typed", { date: r.typed }), { parsedDate: r.parsed }));
+    const { items } = await scanFake();
+    expect(rows.map((r, i) => ({ ...r, date: items.find((x) => x.key === `zotero:${keys[i]}`)!.referenceMetadata!.issued }))).toEqual(rows);
+  });
+
   it("a page cut in the middle of its body is read again (M7)", async () => {
     for (let i = 0; i < 250; i++) z.addItem(U, art(`Item ${i}`));
     z.dropConnectionOnPage(2, { mode: "midBody" });
