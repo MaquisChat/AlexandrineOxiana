@@ -16,7 +16,7 @@ import { PolicyDeniedError } from "./errors.js";
 import { runMutation } from "./mutate.js";
 import { onProjectOpened } from "./repo.js";
 import type { RepoCore } from "./state.js";
-import { openTestRepo } from "./testing.js";
+import { openTestRepo, seams } from "./testing.js";
 
 const FAST = 2 ** 10;
 const PASS = "correct horse battery staple";
@@ -44,6 +44,7 @@ beforeEach(async () => {
   ring = new KeyRing();
 });
 afterEach(async () => {
+  seams.crashAt = undefined;
   ring.clear();
   await rm(tmp, { recursive: true, force: true });
 });
@@ -177,12 +178,43 @@ describe("a project's log that is not here, in a library several computers use (
     if (!encrypted) await o.repo.createTag(projectId, "boat");
     await o.lib.close();
     const log = (await readFile((await segments(root, folder))[0]!, "utf8")).trim().split("\n").map((l) => JSON.parse(l) as { action: string; details?: object; decision?: { result: string } });
-    expect(log[0]).toMatchObject({ action: "audit.anchor-mismatch", details: { kind: "empty" } });
+    expect(log[0]).toMatchObject({ action: "audit.anchor-mismatch" });
+    expect(log[0]!.details).toEqual({ kind: "empty", detail: "the audit log is empty; the audit log changed outside the app" });
     expect(log.filter((e) => e.action.startsWith("audit."))).toHaveLength(1);
     expect(log[1]).toMatchObject(what === "an unlock" ? { action: "key.unlock" } : { decision: { result: what === "a change" ? "allow" : "deny" } });
     ring.clear();
     o = await open(root, "dev-B");
     expect(await o.repo.verifyAudit(projectId)).toMatchObject({ ok: false, events: log.length, alteredAt: [expect.any(String)] });
+    await o.lib.close();
+  });
+
+  it.each(["fails", "is cut off by a crash"])("the first change %s: what the opening found stands before it all the same, once, and changes go on", async (what) => {
+    const { root, projectId, folder } = await late();
+    const crash = what !== "fails";
+    let o = await open(root, "dev-B");
+    const { core } = o.repo as unknown as { core: RepoCore };
+    if (crash) seams.crashAt = "before-audit";
+    const first = runMutation(core, projectId, { action: "store", store: { identifiable: false, hasLocation: false } }, async (tx) => {
+      await tx.writeFile(`${folder}/half.txt`, "x");
+      if (!crash) throw new Error("disk full");
+    });
+    await expect(first).rejects.toThrow(crash ? "simulated crash at before-audit" : "disk full");
+    seams.crashAt = undefined;
+    if (crash) {
+      await o.lib.close();
+      o = await open(root, "dev-B");
+      expect(o.repo.integrityWarnings.map((w) => w.kind)).toEqual(["rolled-back-incomplete-write"]);
+    }
+    expect(await readdir(join(root, folder))).not.toContain("half.txt");
+    await o.repo.createTag(projectId, "harbour");
+    await o.lib.close();
+    const files = await segments(root, folder);
+    expect(files).toHaveLength(1);
+    const log = (await readFile(files[0]!, "utf8")).trim().split("\n").map((l) => JSON.parse(l) as { seq: number; action: string });
+    expect(log.map((e) => [e.seq, e.action])).toEqual([[1, "audit.anchor-mismatch"], [2, "store"]]);
+    if (crash) return; // its warning is kept
+    o = await open(root, "dev-B");
+    expect(o.repo.integrityWarnings).toEqual([]);
     await o.lib.close();
   });
 

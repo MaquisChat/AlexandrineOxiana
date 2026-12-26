@@ -188,6 +188,18 @@ describe("FR-1065 (fault 22): an older rules file that comes back after a later 
     expect((await readDestruction(kit.repo, p.id, r.certificatePath)).certificate).toMatchObject({ rule: { rawDataDestroyAfter: "2027-01-01" } });
   });
 
+  it("a destruction that is not asked for as due: the certificate names the day in the rules file, as before", async () => {
+    const { p, asset, rules } = await setup();
+    await as("dev-B");
+    await save(p, LATER.replace("2030", "2027"));
+    await as("dev-A");
+    await writeFile(rules, OLD);
+    kit.clock.now = new Date("2027-02-01T00:00:00.000Z");
+    expect(await retentionDay(kit.repo, p.id, kit.clock.now)).toBe("2027-01-01");
+    const r = await destroyRaw(kit.repo, p.id, [asset], "tester");
+    expect((await readDestruction(kit.repo, p.id, r.certificatePath)).certificate).toMatchObject({ rule: { rawDataDestroyAfter: "2026-12-01" } });
+  });
+
   it("the other computer's entry arrives while the library is open here: nothing is due by the older file", async () => {
     const { p, asset } = await setup();
     await olderEntry(p, { device: "dev-B", details: { op: "project.governance", destroyAfter: "2030-01-01" } });
