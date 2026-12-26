@@ -1680,6 +1680,8 @@ Found 25 December 2026 UTC by reading; the coordinator read it again. The form i
 
 **25 December 2026 UTC.** Left as it is (older): when a save was stored but its answer was lost, and the page has not read the record again, the first text typed back equals the old record on the screen and is not sent. A repair would send a field once more after a failed save. Next small repair for this screen.
 
+**26 December 2026 UTC (R1174).** Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. `wip/r1166-screens`, with FR-873 and FR-884.
+
 ### FR-998 — A Mac's companion file could be taken for a helper's result
 
 Found 25 December 2026 UTC by reading. On a disk without the Mac's own file system the Mac keeps extra details in a file `._<name>` beside the real one. `walkFiles` (`packages/library/src/worker-client.ts`, about 1660) would take it over, and it sorts first, so a few bytes of the Mac's own data could be stored as a viewing copy or as recognised text. Never seen; it needs a Mac with such a disk. R778 dealt with these files inside the library's folders only. Being repaired on `wip/r1166-files`.
@@ -1728,6 +1730,8 @@ Found 25 December 2026 UTC while FR-840 was planned; the coordinator ran it. **S
 
 **25 December 2026 UTC (R1172).** The plan was checked. Its way to get the whole list is sound. Its limits by date are not: posts can be left out without a word, one post without a date makes the app ask for every post, and a slow-down is not waited for. So the list and FR-1007 are built first, and the limits by date become a step of their own with a plan of their own.
 
+**26 December 2026 UTC (R1174).** Ruled: a playlist filed under a code before its maker was known keeps its folder. A missing post of Instagram's Reels or Highlights is marked only when its date is surely later than the last one of the list. A playlist's title stands in folder names also where codes replace names: question G9. **No build goes to the owner with this first part alone:** until the limits by date (part 1b) are in, every scheduled YouTube check that was set up with "Posts from" is refused.
+
 ### FR-1007 — An Instagram reel's comments are stored although nobody asked for them
 
 Found 25 December 2026 UTC with FR-1006, run offline with invented answers. **Private data.** Without a sign-in, Instagram's answer for a reel already carries comments, and yt-dlp writes them into the post's information file. The helper takes them out only when comments were asked for (`services/media-worker/ao_worker/download.py:618-620`). So the commenters' names, account numbers and texts are stored in the post's data file and in its record, for a single link too, without "Include comments" and without the question for a legal basis that comments always need (`profile-capture.ts:459-463`). How often Instagram still shows a reel without a sign-in is not known. Records made so far may hold such comments. The repair is being planned with FR-1006.
@@ -1749,6 +1753,8 @@ Found 25 December 2026 UTC, by reading. Each check of a profile stores a dated c
 Found 25 December 2026 UTC, by reading (`packages/library/src/import/bulk/review.ts:193-210`). When a source that waits for review is merged into another, only its raw files are carried over. A transcript or a scan's text that was made while it waited is deleted. "Skip" deletes the whole source with its texts. Not repaired.
 
 **Rulings of the coordinator, 26 December 2026, 01:23 UTC, for the repair after the first reviews.** (1) Undo: each merge also records what it relied on and found already there (links, tags, files, texts); an undo takes a thing off only when no other merge that still stands added it or relies on it. An undo also takes back the review entry that the merge raised. (2) A text counts as doubled only when hash, kind AND the file it was made from match (after renaming). (3) The search holds the newest text of each kind for each FILE of a source, not for the source; as a commit of its own, before the merge change. If that is more than a small change, stop, say so, and leave it out. (4) The duplicate question (FR-695): numbers keep two titles apart only where they can be compared surely: both follow a word for volume, part or number, or the titles are the same word for word but for one single number in the same place that is neither a year nor a range. Everywhere else today's answer stays. (5) An open entry about a withdrawn consent goes to the target in a merge. (6) Waiting text recognition and viewing copies go along when the target has neither the result nor a waiting job. (7) Whether the target becomes identifiable is a question for the owner and is not built here. (8) A synced copy whose new mark came before the last project.json counts as ordinary until the sync is done: accepted.
+
+**26 December 2026 UTC (R1174).** What a merge still loses is FR-1160; that the search holds one text of each kind is FR-1159. Whether the merged source is marked as identifiable when only one of the two was: question G8.
 
 ### FR-1012 — A restore leaves out a file that equals any file destroyed earlier
 
@@ -1981,6 +1987,8 @@ Found 25 December 2026 UTC by reading, by several readers; nothing was run. A pr
 ### FR-1066 — Synced folders: a list that has not arrived counts as empty, and the next entry begins a new one
 
 Found with FR-1065. The sources of an encrypted project, the names and codes, the library's tags, the scheduled checks, deleted Zotero items, watched folders, captured profiles, typed reasons, the review queue. FR-1005 and FR-820 (3) are of this kind. Faults 3, 6, 7, 10 and 12.
+
+**26 December 2026 UTC (R1174).** `wip/fr1066-late-quick`, second repair done. Ruled: an opening adds nothing to a review list while the project's log names an entry or a decision that the list lacks. The cost: if such a line is lost for good, late sources of that project are not put up by themselves. A list that is missing whole and held only entries of single captures is left for the central guards.
 
 ### FR-1067 — Synced folders: what has not arrived counts as removed, for good
 
@@ -2220,6 +2228,8 @@ Found 25 December 2026 UTC by the repairer of FR-977 with trial programs, and re
 
 **25 December 2026 UTC.** Done: `wip/fr1113-stuck-moves` `f06064dd`, reviewed twice, repaired twice, ready; pushed and in the joined line `017dafc4` (1,205 tests there). The limit named above is closed too: a cut-off line after a full log file now refuses the next entry. Libraries that are already stuck stay as they are.
 
+**26 December 2026 UTC (R1174).** Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. `wip/fr1113-stuck-moves` `f06064dd`.
+
 ### FR-1114 — "Reconnect" and a move drop warnings that "open" shows
 
 Found 25 December 2026 UTC while the follow-up of FR-1105 (1) was planned; by reading, not run for each kind. "Reconnect" opens the library twice, and nobody reads the warnings of the first opening. What that opening mends or records at once is not found again by the second. So eight existing sentences never show after a "Reconnect" for writing: no record to check the audit log against, a log that does not match, is shorter, is empty, or whose record cannot be read; a cut-off last entry that was removed; a damaged record of earlier warnings; a recovery key file that was removed. The openings that a move makes for itself drop them too. The audit screen still shows what is recorded in the log. No new word would be needed, but existing sentences would show at new moments. Needs a plan. Not repaired.
@@ -2296,11 +2306,15 @@ Found 25 December 2026 UTC. By two reviewers of FR-967, reproduced. Older. **It 
 
 **25 December 2026 UTC.** Being built with FR-1137 on `wip/fr1131-opening-ends`, from the joined line that holds FR-1113.
 
+**26 December 2026 UTC (R1174).** `wip/fr1131-opening-ends`, with FR-1137. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. An opening asks before each step that writes, and never between a cut and its entry; closing the library waits for the opening. Left alone by ruling: `finishUnlock` with `noHeal`, and `pendingWrites` after the handle came back; no app reaches either today. FR-1151 stays open.
+
 ### FR-1132 — After a split, older old copies are forgotten when raw data is destroyed
 
 Found 25 December 2026 UTC. By the planner of FR-1111; run through the library and the service. **Private data.** This computer's list of old copies stands under the library's old number. After a split the part that stays has a new one. When raw data of a project there is destroyed, an old copy of an earlier move still holds it, while the certificate says that no such copy is known. Plan written, check running. It also looks once more at destructions already made in such a library. No new word. Not repaired.
 
 **25 December 2026 UTC.** The plan is checked (`docs/handoff/briefs/plans-r1173/FR-1132-old-copies.md`). The cause and the way hold, but the trial of both commits brought four new faults, one of them grave; the corrected form is in the paper. Its gravest point exists today and is FR-1152, which is built first.
+
+**26 December 2026 UTC (R1174).** Built on `wip/fr1132-older-copies` in two commits, reviewed twice and repaired; a second look is running. Limits: the warning of a copy restored in another library stays; one old folder can be named twice under two dates; the later look costs up to about 1.4 seconds in each pass for 200 destructions (accepted).
 
 ### FR-1133 — After a split another computer still writes its own false "found altered"
 
@@ -2324,9 +2338,13 @@ Found 25 December 2026 UTC. By the planner of FR-1131. An opening cuts a damaged
 
 **25 December 2026 UTC.** Built together with FR-1131. Otherwise "The removal is recorded." could be shown when it is not.
 
+**26 December 2026 UTC (R1174).** Done in the same branch: cut, entry, next line, the audit log's own line first. What is left is FR-1158.
+
 ### FR-1138 — A second split brings the projects of the first split back, open for changes
 
 Found 25 December 2026 UTC. By the checker of FR-1111's plan; run through the library and the service. Older, since 10 November 2026. **Grave; it touches data.** A project that was moved out leaves a mark with the library's number. The mark counts only when it names the present number or the one before (`packages/library/src/library.ts`, `projectMovedAway`), and each split overwrites the one before. After a second split the projects of the first one stand in the old library again, as outdated copies, without a warning. Work done there never reaches the real project, and a later move takes the copies along. The plan is checked (`docs/handoff/briefs/plans-r1173/second-split.md`): `library.json` also keeps which projects were moved away, and a late finishing of an earlier split no longer writes over a later one. In 14 made-up libraries with 54 splits the app gave 66 wrong lists of projects without the repair and none with it. The list holds check numbers, not names, but a guessed name can be confirmed with them; accepted. No new word. It is built directly after FR-1111 and before FR-1132. A library that was split twice before the repair is question G5 of the owner's list. Not repaired.
+
+**26 December 2026 UTC (R1174).** `wip/fr1138-second-split` `b6be044e`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. The mark of a moved project now carries the project's own number, and the library keeps the list of all projects that left (ADR 0008). Limits: see FR-1146.
 
 ### FR-1139 — A log cut back to the moment of a split can go unnoticed
 
@@ -2343,6 +2361,8 @@ Found 25 December 2026 UTC. By the same planner; run. The certificate says that 
 ### FR-1142 — A split can remove a finished backup, and drops a waiting entry about removed backups
 
 Found 25 December 2026 UTC. By the planner of FR-1113. When the entry for removed backups could not be written and still waits, a split loses it in both libraries (`packages/library/src/move.ts:681`). Worse, found by the second reader and run: a finished backup whose listing was cut short is deleted by the split's own opening of the old library, because the project is gone there and the backup counts as unfinished (`packages/library/src/export/backup.ts`). Of three backups two were left, and nothing was said. The project's own data is safe. It needs a backup that failed between its entry and its listing, with no opening since. **It touches data.** Next in line after FR-1138. Not repaired.
+
+**26 December 2026 UTC (R1174).** Built on `wip/fr1142-split-backups`; both reviews and a second look sent it back, the last look is running. Rulings: a backup of which nobody can tell whether it was finished stays, goes along in a split, and is named by a destruction (never "none"); one that certainly was not finished is cleared as before; a finished backup is never deleted because its listing could not be written. Limits: an archive that can get no name at all; a log cut short while the library is open is noticed at the next opening.
 
 ### FR-1143 — A Finder file in the new place can stop the finishing of a cut move
 
@@ -2390,6 +2410,8 @@ Found 25 December 2026 UTC by the second reader of FR-1132's plan; run on the co
 
 **Ruling of the coordinator, 25 December 2026, 22:20 UTC.** One rule for every kind of move: a folder is named as one to delete only while it carries the mark of a move, so never a library or a project in use. This also covers two cases the builder named by reading: a whole move that has not finished while the old library is still open, and a project that lives in the old library again. When the drive is not connected, the place is given as before. Built in the same branch.
 
+**26 December 2026 UTC (R1174).** `wip/fr1152-split-copy-place` `c95f751d`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. The last part (a folder that came into use again, also through a split; paths compared without letter case) is by the coordinator and was not seen by a second reader; it can only name fewer folders. Limits: "Delete the old copy" in the app also removes the evidence; the same folder reached through a link.
+
 ### FR-1153 — Deleting an older old copy after a split leaves no audit entry
 
 By the same reader; run through the library only. The function that deletes an old copy works for the older copy too, but its entry in the audit log is not written, with a warning for each project. No screen reaches this today. Not repaired.
@@ -2402,6 +2424,8 @@ By the builder of FR-1152. (1) When the app cannot give the folder to delete, it
 
 By the first reviewer of FR-1005, by reading. With that repair, a new highlight is refused while the source's highlights file is missing, so that a late file is not lost. If the file is gone for good, nothing ends the refusal, also for Zotero items that bring highlights. A person needs a way to say that the file is lost and to start anew. It needs words: a question for the owner. Before the repair the app started a new list in silence and lost the late one.
 
+**26 December 2026 UTC (R1174).** Question G11 of the owner's list, with a proposal.
+
 ### FR-1156 — Details of a deleted participant can come back with an older sealed file
 
 By the builder of FR-1066, by reading. **Private data.** If an older sealed file of participants arrives after a participant or a session was deleted, the deleted details stand in the file again. After that repair nothing removes them, because no record names them; before it, the next change dropped them, together with details that had only come late. It belongs to the design for files that arrive late (part (c)). Not repaired.
@@ -2409,3 +2433,43 @@ By the builder of FR-1066, by reading. **Private data.** If an older sealed file
 ### FR-1157 — Tests: the lock scenario asks the service too early
 
 Found 25 December 2026 UTC on GitHub: [the run of `wip/fr984-partial-folder`](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51846781939) failed once, in WebKit only (`e2e/library.spec.ts:226`; 263 others passed). The screen shows a project as locked at the press, by design (FR-828), and the test asked the service before the request had arrived. Not a fault of the app. Repaired in the joined line: the test waits for the service's answer.
+
+### FR-1158 — A crash between a cut and its entry still loses that entry
+
+Found 25 and 26 December 2026 UTC. What is left of FR-1137. A cut-off line is removed, and the entry about it follows directly after. A crash exactly in between loses the entry, and with it at most the one about a missing record. The order cannot be turned round, because a log with a cut-off line takes no entry. No repair planned. A test is missing, too: nothing holds the sentence for a cut-off line at the library's root in a move's own opening (`packages/library/src/repo/repo.ts`).
+
+### FR-1159 — The search finds only the newest text of each kind of a source
+
+Found 25 and 26 December 2026 UTC. By the reviewers of FR-1011; older. `packages/library/src/index/load.ts:83-88`. If a source holds two recordings, each with a transcript, only one transcript can be found. After a merge the target's own text can disappear from the search. To be built with FR-1011 if it stays small, else by itself.
+
+### FR-1160 — What a merge of two sources still loses
+
+Found 25 and 26 December 2026 UTC. By the builder and the reviewers of FR-1011; older. The collections of the merged source, its case attributes and the details of its capture do not go along. Its comments are hidden, and one without a time of capture can stop the target's own from being shown (`comment-original.ts:169`). A consent whose signed form it was points to a file that is gone. A transcription that is running ends without a result. Not repaired.
+
+### FR-1161 — A channel saved by its /channel/ address is lost to the app when its handle changes
+
+Found 25 and 26 December 2026 UTC. By the second reader of FR-1006; older. `packages/library/src/capture/profile-capture.ts:678` and `:775`. The folder is found by today's handle. With codes in place of names the capture breaks off with an error; without them it makes a second folder and a second collection, and the known posts are not checked in that run. Not repaired.
+
+### FR-1162 — Another file under the name of a finished backup is overwritten, and the real archive is lost
+
+Found 25 and 26 December 2026 UTC. By the repairer of FR-1142, by reading; older. `packages/library/src/export/backup.ts`, `settleCreate`, the branch for a backup that is certainly finished. The way out exists there for undecided ones: a free name. **It touches data.** Not repaired.
+
+### FR-1163 — A destruction does not see a backup under its temporary name in an old copy
+
+Found 25 and 26 December 2026 UTC. By the same repairer, by reading. `packages/library/src/retention.ts`, `oldBackupsLook`, reads only finished names. It needs a project folder removed by hand beside a `Backups` folder that was not. **Private data.** Not repaired.
+
+### FR-1164 — A backup of a project with a damaged highlights file cannot be restored
+
+Found 25 and 26 December 2026 UTC. By the builder of FR-1005, by reading; older. `packages/library/src/repo/restore.ts`, near line 757. **It touches data.** Not repaired.
+
+### FR-1165 — The media helper can make a library's old folder again
+
+Found 25 and 26 December 2026 UTC. By both reviewers of FR-946, by reading: the rest of FR-795 (7). `services/media-worker/ao_worker/jobs.py:140`, `download.py:576`, `transcribe.py:274`, `ocr.py:61`, `image_proxy.py:140`, `video_proxy.py:94`, `unpack.py:90` make folders with all their parents, and their output lies in the library. Not repaired.
+
+### FR-1166 — Subtitles that arrive with no other file name no origin
+
+Found 25 and 26 December 2026 UTC. What is left of FR-839, task 4. `packages/library/src/capture/link-capture.ts:669`. They are therefore never on the list of raw data that is due. Not repaired.
+
+### FR-1167 — Three small gaps in tests and order
+
+Found 25 and 26 December 2026 UTC. (1) Two destructions in the same minute are listed by name, not by time (`packages/library/src/retention.ts:760`). (2) A slow first look over a page's start tags would pass the timing test of `html-strip`. (3) On GitHub, run [#661](https://github.com/MaquisChat/AlexandrineOxiana/actions) failed one of 17,904 tests: "M1: a suspend that lands after the timeout" ran out of its 60 seconds. The cause is unknown; it has not come again so far.

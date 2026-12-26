@@ -207,3 +207,7 @@ Then 22 more, small unless marked: FR-695 (3) · FR-695 (4): the app asks where 
 
 - G5: `briefs/plans-r1173/second-split.md`, its questions, and `split-records.md`, C6. G6: FR-984 in the list.
 - Not asked yet, because the build has to show it first: the points of `briefs/plans-r1173/FR-1006.md`, section 10 (live streams, channels without videos, names of collections, Instagram's estimate, commenters' names in reels captured earlier).
+
+## Added 26 December 2026 UTC (R1174)
+
+- G7: FR-1154. G8: FR-1011 and FR-1160 in the list (`packages/library/src/import/bulk/merge.ts`). G9: FR-1006. G10: FR-1142 (`packages/library/src/export/backup.ts`, `BackupNotRecordedError`). G11: FR-1155 and the rulings under FR-1005. The proposed sentences are by the coordinator; none is approved.

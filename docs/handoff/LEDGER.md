@@ -6451,4 +6451,19 @@ Next ruling R1173. Next list number FR-1130.
 10. **A rule for helpers:** stop only processes that you started, by their number. A helper stopped its own search by a file name on 25 December at 16:56 UTC, which could have hit others. No damage is known; the owner was told.
 11. **Listed:** FR-1130 to FR-1150. **For the owner:** G5 and G6. 58 questions wait. The question whether unfinished work may be kept on a backup branch is still open.
 
-Next ruling R1174. Next list number FR-1158.
+## R1174 — Openings, second splits and the place of old copies are repaired and joined; rulings of the night (26 December 2026 UTC)
+
+Written 02:19 UTC, from the coordinator's notes since R1173.
+
+1. **Joined and pushed:** FR-1113, FR-1152, FR-1138, FR-1131 with FR-1137, FR-997 with FR-873 and FR-884, and the test repairs. The joined line is `wip/r1166-join` at `02f9a7ab`. On this machine, on that state: types without an error; 345 tests of moves, 1,964 of `repo/` (1 skipped, `lock-mid-read.test.ts` left out), 862 of exports, backups and destructions, 191 of the service (1 skipped), all passed. GitHub's whole run passed for an earlier state of the line (#666) and for three of the branches (#665, #667, #668). The full verification alone is still owed.
+2. **A backup of which nobody can tell whether it was finished** stays, goes along in a split, and is named by a destruction. Certainty comes from its record and an intact log only (FR-1142).
+3. **A later look at an older destruction** adds to a certificate only when it is certain whose file it found; a match by name in the trash of a library in use is not enough (FR-1132).
+4. **Lists that may not have arrived whole:** an opening adds nothing by itself while the log names an entry the list lacks. What a person asks for still goes on (FR-1066).
+5. **An undo of an import** takes a thing off only when no other merge relies on it (FR-1011).
+6. **A resumed run is not the scheduled check's own outcome**, however it ends (FR-946).
+7. **38 (b), task 1:** `capture-profile` prints the approved notice too, because it makes the same copy.
+8. **FR-1005 (1) stands:** a damaged highlights file that was set aside does not block new highlights. The first repair had left it out, and the owner was told so.
+9. **FR-1151** (a computer that wakes from sleep) is being planned, with two readers, before anything is built.
+10. **Listed:** FR-1158 to FR-1167. **For the owner:** G8 to G11. 63 questions wait. G7's three sentences, a backup branch for unfinished work and the question about earlier splits are still unanswered.
+
+Next ruling R1175. Next list number FR-1168.

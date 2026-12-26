@@ -4,7 +4,7 @@
 
 This is one list of everything that waits for your answer, from November until this morning. What you have answered already, and what became pointless because the app changed, is left out. The app is still being compared with the real tools and services it works with. The new questions from that are not ready yet; the end of part E names them.
 
-**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds seven new questions.
+**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds eleven new questions.
 
 ## Read this first: until a newer build
 
@@ -12,8 +12,8 @@ Some things can lose or show research data today, and some do not work properly 
 
 **Your data**
 
-- **A message that tells you to delete a folder by hand:** if you moved some projects out of a library that you still use, and later destroyed the raw data of one of them, the app can name the whole library as the folder to delete. Please do not delete it. Under repair. (FR-1152)
-- **Moving only some projects out of a library:** please do not do it a second time with the same library. The projects of the first time then stand in the old library again, as outdated copies that can be changed, and nothing warns you. After any such move the audit check of the projects that stayed says “found altered”, though nobody altered them. Under repair. (FR-1138, FR-1111)
+- **A message that tells you to delete a folder by hand:** if you moved some projects out of a library that you still use, and later destroyed the raw data of one of them, the app can name the whole library as the folder to delete. Please do not delete it. Repaired now, but not in a build you have. (FR-1152)
+- **Moving only some projects out of a library:** please do not do it a second time with the same library. The projects of the first time then stand in the old library again, as outdated copies that can be changed, and nothing warns you. After any such move the audit check of the projects that stayed says “found altered”, though nobody altered them. Repaired now, but not in a build you have. (FR-1138, FR-1111)
 - **A library in a cloud folder,** or in any folder that another computer fills too: use it on one computer at a time. Close it there, and wait until every file has arrived before you open it on another. Otherwise the app can take a missing file for an empty one, or write its older state over newer files. Highlights, people, consents and collections from the other computer can then be lost, and in an encrypted project sources can drop out of the list. Under repair. (FR-1005, FR-1065)
 - **“Destroy raw data” takes more than recordings.** In a project about people it takes every file you added or captured: signed consent forms, articles and books, and transcripts that came as PDF or Word files. Only files that stay outside the library are left alone. Keep a copy of what you must keep (B2, C3, C4).
 - **Names in file names.** Before you add a file, take people's names out of its name. The app makes the title and the folder's name from it, and a folder's name can be read without the passphrase (C5, C12).
@@ -1127,7 +1127,7 @@ These will come to you later, each with its own choices.
 
 ## Part G. New on 25 December
 
-G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services. G5, G6 and G7 are older faults that the reviews found.
+G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services. G5 to G11 are older faults and gaps that the reviews found.
 
 ### G1. Text you are typing into the rules disappears
 
@@ -1192,7 +1192,7 @@ Small, each. Since 25 December. (FR-1040, FR-1050, FR-1127)
 
 Have you ever moved only some projects out of a library, and later some more out of the same library?
 
-*Today:* The projects of the first time then stand in the old library again. They are outdated copies, and they can be changed. The app is being repaired so that this cannot happen any more. But it cannot know whether you have worked in such a copy since, or whether the project's new place still exists.
+*Today:* The projects of the first time then stand in the old library again. They are outdated copies, and they can be changed. The app is repaired so that this cannot happen any more, but not yet in a build you have. But it cannot know whether you have worked in such a copy since, or whether the project's new place still exists.
 
 - **(a) Leave such libraries as they are (recommended, if you have none that matters).** Nothing is built.
 - **(b) Show the copies as copies, and offer to put them away.** It needs new sentences, which you read first.
@@ -1225,6 +1225,54 @@ May the app say it correctly when only some projects were moved out?
 - **(b) Other words.** Tell me yours.
 
 Small. Since 25 December. (FR-1154)
+
+### G8. Merging a source about identifiable people into one that is not marked
+
+When you merge two sources and only one is marked as identifiable, should the merged one be marked?
+
+*Today:* The mark of the source you keep decides. If that one is not marked, the files of the other lose the protection that the mark gives.
+
+- **(a) Marked as soon as one of the two was (recommended).** You can take the mark off afterwards. No new words.
+- **(b) As today.**
+
+Small. Since 25 December. (FR-1011)
+
+### G9. The title of a playlist where codes replace names
+
+In a project where codes stand in place of names, may the title of a playlist stand in the name of its folder?
+
+*Today:* The title of a video stands there, and so does that of a playlist. A title can hold a person's name.
+
+- **(a) Yes, as with a video (recommended).** The two then follow one rule. C5 and C12 ask about names in folder names as a whole.
+- **(b) No.** The folder gets the playlist's number at its platform.
+
+Small. Since 26 December. (FR-1006)
+
+### G10. A backup of which the app cannot tell whether it was finished
+
+May the app say it, when it cannot tell whether your last backup was finished?
+
+*Today:* This needs two things at once: the app ended in the middle of a backup, and the project's audit log is damaged. The app then keeps the file, but no screen says so. In one rare case it even says that the backup was not kept, although the file may still be there.
+
+- **(a) These two new sentences (recommended).**
+  1. On the project, after such an opening: "The app cannot tell whether the last backup was finished. Make a new one."
+  2. Only where the file may have stayed, instead of "…, so it was not kept.": "The backup could not be recorded in the audit log. Its file may still be in the Backups folder."
+- **(b) Say nothing.**
+- **(c) Other words.** Tell me yours.
+
+Small. Since 26 December. (FR-1142)
+
+### G11. Highlights whose file never comes back
+
+If the file with a source's highlights is missing for good, how do you go on?
+
+*Today:* The highlights lie in a file beside the source. While it is missing, the repaired app will take no new highlight for this source, so that nothing is written over. If the file never comes back, you cannot highlight in this source any more.
+
+- **(a) A button "Start a new list" beside the refusal (recommended).** It shows this first: "The file with this source's highlights is missing. If you start a new list and the file comes back later, the app joins the two."
+- **(b) No way out in the app.** You would have to add the source again.
+- **(c) Other words.** Tell me yours.
+
+Small. Since 25 December. (FR-1155)
 
 ---
 
