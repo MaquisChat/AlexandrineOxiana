@@ -400,7 +400,7 @@ describe("decision 38 (b): while a helper job of an encrypted project runs, no f
     const capture = createLinkCapture({ repo: kit.repo, worker: client(worker), index: handle });
     const out = await capture.captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" });
     expect(out).toMatchObject({ status: "created" });
-    expect([...plain.keys()].sort()).toEqual(["aoTest00001.en.vtt", "aoTest00001.info.json", "aoTest00001.mp4", "aoTest00001.webp", "segments.json", "transcript.vtt"]);
+    expect([...plain.keys()].sort()).toEqual(["aoTest00001.en-orig.vtt", "aoTest00001.en.vtt", "aoTest00001.info.json", "aoTest00001.jpg", "aoTest00001.mp4", "segments.json", "transcript.vtt"]);
     await look();
     expect([...met].sort()).toEqual([]);
     expect(worker.submitted.map((j) => j.type)).toEqual(["capture.download", "audio.transcribe"]);
