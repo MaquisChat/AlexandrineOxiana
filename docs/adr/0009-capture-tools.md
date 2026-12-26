@@ -100,7 +100,7 @@ each capture. Using these tools may conflict with platform terms of service.
   an id was found in (a reel can stand in the posts list and in the reels list), so it tells a missing
   one as removed only when every list asked, that of the highlights apart, proves it: none cut, empty
   or shorter than the platform's count, and the reels list still showing an older reel, not pinned,
-  that stood after it. It never tells a missing highlight as removed. What is not told stays to do.
+  whether or not that one is still to do. It never tells a missing highlight as removed. What is not told stays to do.
   Bookkeeping files
   (`profile.json`, `archive.txt`, the batch record, the report) are still written after a run stops
   (rate limit, `POLICY_CHANGED`): they record what happened, not new captured data. The batch

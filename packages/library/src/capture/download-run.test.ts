@@ -792,6 +792,23 @@ describe("download runs", { timeout: 120_000 }, () => {
     expect((await runs.problems(p.id, id)).problems.map((x) => x.reason)).toEqual(["This video is private."]);
   });
 
+  it.each([
+    ["reels", ["reels"]],
+    ["posts and reels", ["posts", "reels"]],
+  ] as const)("FR-1035: of an Instagram run of %s, one deleted before its download is told as removed by a Resume, though the older ones that prove it are done already", async (_name, types) => {
+    const prof = synthetic(6);
+    const all = prof.items.map((it, i) => ({ ...it, id: `CfAkEpRoF0${9 - i}` }));
+    const put = (its: typeof all) =>
+      writeFile(profileFile, JSON.stringify({ ...prof, platform: "instagram", handle: "fake_photographer", items: [...(types.length > 1 ? its : []), ...its.map((it) => ({ ...it, listing: "reels" }))] }));
+    await put(all);
+    const p = await project();
+    const id = newRunId();
+    const gone = all[2]!.id;
+    onDownloadOf(gone, () => put(all.filter((it) => it.id !== gone)));
+    expect(await runs.start(p.id, id, "https://www.instagram.com/fake_photographer/", { ...OPTS, contentTypes: [...types] }, control().ctl)).toMatchObject({ done: 5, failed: 1 });
+    expect(await runs.resume(p.id, id, "researcher", control().ctl)).toMatchObject({ state: "finished", done: 5, failed: 1 });
+  });
+
   it("FR-1035: an Instagram run whose list an error cut does not end as finished; what was listed is saved, and it says why", async () => {
     const prof = synthetic(6);
     await writeFile(profileFile, JSON.stringify({ ...prof, platform: "instagram", handle: "fake_photographer", items: prof.items.map((it, i) => ({ ...it, id: `CfAkEpRoF0${i}`, listing: "reels" })), cutAfter: 4 }));

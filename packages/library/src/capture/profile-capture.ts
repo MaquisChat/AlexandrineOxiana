@@ -786,14 +786,14 @@ export function createProfileCapture(core: CaptureCore) {
        * posts list shows reels too), so its neighbours do not tell. Every list asked must prove the id gone, but that of
        * the highlights (`readListings`): it proves nothing, and a highlight, known by its number, is never told. A list
        * that did not come back whole proves nothing either. One without a number (`ends`) does so only when it still
-       * shows a post that stood after the id and is older: an old one that was or is pinned stands first whatever its age.
+       * shows an older post, whether or not that one is still to do; a pinned one stands first whatever its age, so it does not count.
        */
-      const goneFrom = (id: string, i: number): boolean => {
+      const goneFrom = (id: string): boolean => {
         if (tool !== "gallery-dl") return incompleteListings.size === 0;
         if (/^\d{14,}$/.test(id) || !lists.length) return false;
-        return lists.every((l) => !incompleteListings.has(l) && (!ends.has(l) || ids.slice(i + 1).some((x) => unpinned.get(l)?.has(x) && madeBefore(x, id))));
+        return lists.every((l) => !incompleteListings.has(l) && (!ends.has(l) || [...(unpinned.get(l) ?? [])].some((x) => madeBefore(x, id))));
       };
-      if (provesGone) unlisted = ids.filter((id, i) => !listedIds.has(id) && goneFrom(id, i)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: fallbackListing }));
+      if (provesGone) unlisted = ids.filter((id) => !listedIds.has(id) && goneFrom(id)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: fallbackListing }));
     }
     const freshIds = new Set(fresh.map((e) => e.id));
     check();
