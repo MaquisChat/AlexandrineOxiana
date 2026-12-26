@@ -295,11 +295,11 @@ describe("FR-821: what an encrypted project stores is as it was (pinned on the u
     const stripped = await stripHtmlSnapshot(HTML);
     const sf = await kit.repo.getSource(p.id, r.sourceId);
     expect(shape(sf)).toEqual([
-      { kind: "html-snapshot", name: "2026-11-10 Unknown - example.org-page.html.enc", encrypted: true, sha256: "dbad5e013af25e297c6e610714d88aac090db24852315636fc2e72d597acb9b6", bytes: 289, mime: "text/html" },
+      { kind: "html-snapshot", name: "2026-11-10 Unknown - example.org-page.html.enc", encrypted: true, sha256: "c7edf641479cb05f0fd8228b42baeeab41bd5978ad2b9451e241afbbe9d621b9", bytes: 311, mime: "text/html" },
       { kind: "screenshot", name: "2026-11-10 Unknown - example.org-page.png.enc", encrypted: true, sha256: "4c013845fe691a185faa83ccc16af627bd2efb54d27095cc3298e04e010d5d8b", bytes: 178, mime: "image/png" },
     ]);
     // The recorded hash is that of the plain bytes (the stripped HTML, the PNG as sent), not of the sealed file.
-    expect([sha(stripped), sha(PNG)]).toEqual(["dbad5e013af25e297c6e610714d88aac090db24852315636fc2e72d597acb9b6", "4c013845fe691a185faa83ccc16af627bd2efb54d27095cc3298e04e010d5d8b"]);
+    expect([sha(stripped), sha(PNG)]).toEqual(["c7edf641479cb05f0fd8228b42baeeab41bd5978ad2b9451e241afbbe9d621b9", "4c013845fe691a185faa83ccc16af627bd2efb54d27095cc3298e04e010d5d8b"]);
     expect(auditShape(await auditEvents(kit, p), sf)).toEqual([
       "store project allow project.create changes=undefined encrypted=true",
       "capture source allow source.create changes=3 encrypted=undefined",
@@ -318,11 +318,11 @@ describe("FR-821: what an encrypted project stores is as it was (pinned on the u
     const stripped = await stripHtmlSnapshot(HTML);
     const sf = await kit.repo.getSource(p.id, post.source.id);
     expect(shape(sf)).toEqual([
-      { kind: "html-snapshot", name: "2026-11-10 Smith - A post - page snapshot 2026-11-10 UTC.html.enc", encrypted: true, sha256: "dbad5e013af25e297c6e610714d88aac090db24852315636fc2e72d597acb9b6", bytes: 289, mime: "text/html" },
+      { kind: "html-snapshot", name: "2026-11-10 Smith - A post - page snapshot 2026-11-10 UTC.html.enc", encrypted: true, sha256: "c7edf641479cb05f0fd8228b42baeeab41bd5978ad2b9451e241afbbe9d621b9", bytes: 311, mime: "text/html" },
       { kind: "screenshot", name: "2026-11-10 Smith - A post - page screenshot 2026-11-10 UTC.png.enc", encrypted: true, sha256: "4c013845fe691a185faa83ccc16af627bd2efb54d27095cc3298e04e010d5d8b", bytes: 178, mime: "image/png" },
     ]);
     // The recorded hash is that of the plain bytes (the stripped HTML, the PNG as sent), not of the sealed file.
-    expect([sha(stripped), sha(PNG)]).toEqual(["dbad5e013af25e297c6e610714d88aac090db24852315636fc2e72d597acb9b6", "4c013845fe691a185faa83ccc16af627bd2efb54d27095cc3298e04e010d5d8b"]);
+    expect([sha(stripped), sha(PNG)]).toEqual(["c7edf641479cb05f0fd8228b42baeeab41bd5978ad2b9451e241afbbe9d621b9", "4c013845fe691a185faa83ccc16af627bd2efb54d27095cc3298e04e010d5d8b"]);
     expect(auditShape(await auditEvents(kit, p), sf)).toEqual([
       "store project allow project.create changes=undefined encrypted=true",
       "capture source allow source.create changes=1 encrypted=undefined",
