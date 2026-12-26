@@ -295,18 +295,53 @@ function broughtAlong(rec: MergeRecord, to: string, m: MovedOn, moved: Moves): b
   );
 }
 
+/** FR-1169: the merge `m` without what the source it went into no longer has: taken off there by hand, or by an undo cut short. */
+function stillThere(m: MergeRecord, sf: SourceFile): MergeRecord {
+  const { source } = sf;
+  const unread = sf.annotationCount !== undefined && !sf.annotationsSha256; // which highlights are left cannot be told
+  const has: Record<keyof SharedParts, (id: string) => boolean> = {
+    assetIds: (id) => sf.assets.some((a) => a.id === id),
+    annotationIds: (id) => unread || sf.annotations.some((a) => a.id === id),
+    deletedKeys: (k) => !!sf.deletedAnnotationKeys?.includes(k),
+    participantIds: (id) => source.participantIds.includes(id),
+    sessionIds: (id) => source.sessionId === id,
+    tagIds: (id) => source.tagIds.includes(id),
+    jobIds: () => true,
+    reviewIds: () => true,
+  };
+  const found = m.found && (Object.fromEntries(Object.entries(m.found).map(([k, ids]) => [k, ids.filter(has[k as keyof SharedParts])])) as unknown as SharedParts);
+  const { addedSessionId, ...rest } = m;
+  return {
+    ...rest,
+    addedAssetIds: m.addedAssetIds.filter(has.assetIds),
+    addedAnnotationIds: (m.addedAnnotationIds ?? []).filter(has.annotationIds),
+    addedDeletedKeys: (m.addedDeletedKeys ?? []).filter(has.deletedKeys),
+    addedParticipantIds: (m.addedParticipantIds ?? []).filter(has.participantIds),
+    addedTagIds: (m.addedTagIds ?? []).filter(has.tagIds),
+    ...(addedSessionId !== undefined && has.sessionIds(addedSessionId) ? { addedSessionId } : {}),
+    addedMergedKeys: (m.addedMergedKeys ?? []).filter((k) => sf.mergedExternalKeys?.zotero?.includes(k)),
+    filled: m.filled.filter((f) => getAt(source, f.path) !== undefined),
+    ...(found ? { found } : {}),
+  };
+}
+
 /**
  * FR-1169: the source that holds now what the merge `rec` brought into `sourceId`, which is no longer there: followed
  * from merge to merge, each measured by `rec` itself: what the sources between had of their own is not of it.
- * Undefined when nothing of it is anywhere, when the merge that took it on is taken back (its own undo takes away
+ * Undefined when nothing of it is anywhere (the last source is asked what it still has, if it can be read), when the merge that took it on is taken back (its own undo takes away
  * all it brought), or when no journal says where it went.
  */
-function holderNow(repo: Repo, projectId: string, sourceId: string, rec: MergeRecord, moved: Moves): string | undefined {
+async function holderNow(repo: Repo, projectId: string, sourceId: string, rec: MergeRecord, moved: Moves): Promise<string | undefined> {
   let at = sourceId;
   const seen = new Set<string>();
   while (!hasSource(repo, projectId, at)) {
     const m = seen.has(at) ? undefined : moved.on.get(at);
-    if (!m || m.own || m.undone || !broughtAlong(rec, sourceId, m, moved)) return undefined;
+    if (!m || m.own || m.undone) return undefined;
+    const last = !hasSource(repo, projectId, m.to) ? undefined : await repo.getSource(projectId, m.to).catch((err: unknown) => {
+      if (isLockedRefusal(err)) throw err;
+      return undefined;
+    });
+    if (!broughtAlong(rec, sourceId, last ? { ...m, merge: stillThere(m.merge, last) } : m, moved)) return undefined;
     seen.add(at);
     at = m.to;
   }
@@ -351,7 +386,7 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
       moved ??= await movedOn(repo, projectId, rec.dir);
       // For the undo of an import whose merge went into this one's: this undo took nothing back there.
       if (moved.on.has(e.mergedInto) && !rec.passedOn?.includes(e.mergedInto)) rec.passedOn = [...(rec.passedOn ?? []), e.mergedInto];
-      const at = holderNow(repo, projectId, e.mergedInto, e.merge, moved);
+      const at = await holderNow(repo, projectId, e.mergedInto, e.merge, moved);
       if (at === undefined || kept.some((k) => k.kind === "field" && k.id === "" && k.sourceId === at)) continue;
       const deleted = await repo.getSource(projectId, at).then(goes, (err: unknown) => {
         if (isLockedRefusal(err)) throw err;
