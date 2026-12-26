@@ -550,8 +550,16 @@ function saysListed(e: AuditEvent): boolean {
   return (typeof d.op === "string" && (d.op.startsWith("review.") || d.op === FIND_HELD_OPS.hold)) || Number(d.flaggedSources ?? 0) > 0 || d.reviewQueued !== undefined || d.reviewResolved !== undefined;
 }
 
-/** Whether the journal of an import says that it put an item up for review as it made its source (the audit log does not say so). */
-async function importSaysListed(core: RepoCore, st: ProjectState): Promise<boolean> {
+/**
+ * Whether the journal of an import names a source that it put up for review as it made it (the audit log does not say so),
+ * and the review list has no entry for it, open or decided. A source is made by one import only, so an entry is that
+ * import's by its source; its batch is not compared, since a profile's capture journals here too and its entries are a
+ * capture's, without a batch. The entries of a withdrawal and of a file held for a check say nothing of the import's.
+ * No entry ever leaves the list: one that was decided, merged into another source or undone with its import is still on
+ * it. A restored copy gives a source the same new id in both files (one that was removed keeps its old id in both).
+ */
+async function importNamesUnlisted(core: RepoCore, st: ProjectState, entries: readonly ReviewEntry[]): Promise<boolean> {
+  const listed = new Set(entries.filter((e) => e.kind === "import" || !e.cause || e.cause.kind === "capture-conflict").map((e) => e.sourceId));
   const dir = core.abs(`${st.rel}/imports`);
   const key = core.encrypted(st) ? core.key(st).key : null;
   for (const n of await fsp.readdir(dir).catch(() => [] as string[])) {
@@ -559,7 +567,9 @@ async function importSaysListed(core: RepoCore, st: ProjectState): Promise<boole
     for (const line of ((await readMaybe(join(dir, n, "journal.jsonl")))?.toString("utf8") ?? "").split("\n")) {
       if (!line.trim()) continue;
       try {
-        if ((JSON.parse(key ? openLine(key, st.project.id, line, PURPOSE_IMPORT_JOURNAL) : line) as { outcome?: unknown }).outcome === "needs-review") return true;
+        const e = JSON.parse(key ? openLine(key, st.project.id, line, PURPOSE_IMPORT_JOURNAL) : line) as { outcome?: unknown; sourceId?: string };
+        // A line that names no source can only say that there was a list.
+        if (e.outcome === "needs-review" && (e.sourceId ? !listed.has(e.sourceId) : !entries.length)) return true;
       } catch (err) {
         if (err instanceof KeyNotAvailableError) throw err; // locked meanwhile: nothing is known
         // a line cut off or damaged: left out
@@ -608,11 +618,14 @@ class NothingLate extends Error {}
  *
  * Left for a later opening while the project's own files are not all here: both logs must name the withdrawal, and the
  * review list must hold as many entries for it as the audit log says were made, and an entry for each link that the change
- * log says was made after a withdrawal, and every other entry and decision that the audit log names. A list that is
- * missing is begun only when neither the audit log, nor the journal of an import, nor a source with a field in conflict
- * (always listed, R193 b) says that there was one. Otherwise this would begin a new list over one that
- * is still on its way, and ask again what was decided there. A source that cannot be read is left out. Rules that refuse
- * the change leave it for a later opening too, without an entry in the log: nobody asked for it.
+ * log says was made after a withdrawal, every other entry and decision that the audit log names, and an entry for each
+ * source that an import's journal names as waiting for review. A list that is missing is begun only when neither the audit
+ * log, nor the journal of an import, nor a source with a field in conflict (always listed, R193 b) says that there was one.
+ * Otherwise this would begin a new list over one that is still on its way, and ask again what was decided there. A list
+ * that is not empty is not compared with the fields in conflict: a source from before R193 can hold a conflict that was
+ * never listed, and would hold its project back for ever; so an older list that lacks only the entry of such a conflict,
+ * named nowhere else, is still written into. A source that cannot be read is left out. Rules that refuse the change leave
+ * it for a later opening too, without an entry in the log: nobody asked for it.
  */
 export async function flagLateLinkedSources(core: RepoCore, projectId: string): Promise<void> {
   const st = core.state(projectId);
@@ -648,8 +661,8 @@ export async function flagLateLinkedSources(core: RepoCore, projectId: string): 
   if (!late.size) return;
   const made = new Map<string, number>();
   const { events } = await AuditStore.readMatching(st.audit.dir, ["consent.withdraw", '"review.', '"reviewQueued"', '"reviewResolved"', '"reviewEntry"', '"project.restored"', FIND_HELD_OPS.hold]);
-  if (!entries.length && (inConflict || events.some(saysListed) || (await importSaysListed(core, st)))) return;
-  if (reviewListIsOlder(entries, events)) return;
+  if (!entries.length && (inConflict || events.some(saysListed))) return;
+  if (reviewListIsOlder(entries, events) || (await importNamesUnlisted(core, st, entries))) return;
   const { named, put } = await linkedAfterWithdrawal(core, st, withdrawn);
   if (put.some((x) => !x.anyOf.some((id) => seen.get(x.consentId)!.has(id)))) return;
   for (const e of events) {

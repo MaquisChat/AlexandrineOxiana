@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,8 +24,9 @@ import { createLibrary, openLibrary, type Library } from "../../library.js";
 import { HttpClient } from "../../lookup/index.js";
 import { decryptBytes } from "../../repo/io.js";
 import type { Repo } from "../../repo/repo.js";
-import { importChange, projectCollectionsAndTags, projectDataKey, setProjectTimeZone } from "../../repo/repo.js";
+import { importChange, projectCollectionsAndTags, projectDataKey, projectReviewEntries, setProjectTimeZone } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
+import { backupProject, restoreBackup } from "../../export/backup.js";
 import { BatchRefusedError, DISK_FULL_NOTE, createBulkImport, folderAdapter, zipAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { useMemorySecrets } from "../../secrets-testing.js";
 import { setSecret } from "../../secrets.js";
@@ -2949,4 +2950,123 @@ describe("FR-807: the label of an original added by a merge", () => {
       expect(fileName(moved[0]!.path)).toMatch(new RegExp(` - ${moved[0]!.kind} added ${c.stamp}\\.[a-z0-9]+$`, "u"));
     });
   }
+});
+
+describe("FR-1067: a source that comes after the withdrawal of a consent, in a project with a real import", () => {
+  const PEOPLE_GOV = (encrypted: boolean) => `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: ${encrypted}
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+captureMethods: [manual_upload]
+processing:
+  metadata_lookup: []
+`;
+  const abs = (rel: string) => join(lib.root, ...rel.split("/"));
+  const reopen = async () => {
+    repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+    bulk = createBulkImport({ repo, http, index: handle });
+  };
+  const listOf = (id: string) => abs(`${repo.getProject(id).folder}/review/pending.jsonl`);
+  const entriesFor = async (id: string, sourceId: string) => (await projectReviewEntries(repo, id)).filter((e) => e.sourceId === sourceId);
+
+  /** A source's folder, and in an encrypted project its line in the list of sources, taken away; the answer puts them back. */
+  async function takeAway(id: string, sourceId: string): Promise<() => Promise<void>> {
+    const rel = (await repo.getSource(id, sourceId)).source.folder;
+    const manifest = abs(`${repo.getProject(id).folder}/manifest.json`);
+    const read = async () => JSON.parse(await readFile(manifest, "utf8")) as { sources: Array<{ id: string }> };
+    const encrypted = existsSync(manifest);
+    const row = encrypted ? (await read()).sources.find((s) => s.id === sourceId)! : undefined;
+    const write = async (change: (rows: Array<{ id: string }>) => Array<{ id: string }>) => {
+      if (!encrypted) return;
+      const j = await read();
+      await writeFile(manifest, JSON.stringify({ ...j, sources: change(j.sources) }));
+    };
+    await write((rows) => rows.filter((s) => s.id !== sourceId));
+    await rename(abs(rel), join(tmp, "away"));
+    await reopen();
+    return async () => {
+      await rename(join(tmp, "away"), abs(rel));
+      await write((rows) => [...rows, row!]);
+    };
+  }
+
+  /** A participant with a consent and two sources of theirs. */
+  async function withPerson(encrypted: boolean) {
+    const p = await project(PEOPLE_GOV(encrypted), encrypted);
+    const person = await repo.createParticipant(p.id, { legalBasis: "consent" });
+    const consent = async (scope: string) => (await repo.createConsent(p.id, { participantId: person.id, scope, date: "2026-03-14" })).id;
+    const theirs = async () =>
+      (
+        await repo.createSource(
+          p.id,
+          { projectIds: [p.id], type: "interview", title: { variants: [{ lang: "en", kind: "original", value: "Interview" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [person.id] },
+          [],
+          { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "ao", version: "0" }, fileHashes: {}, legal: { status: "consented", basis: "consent" }, identifiable: true } },
+        )
+      ).source.id;
+    return { p, consent, here: await theirs(), late: await theirs() };
+  }
+
+  it.each([false, true])("the review list is older than the import and not empty: an opening adds nothing to it; once the whole list is here, the late source is put up (encrypted: %s)", async (encrypted) => {
+    const { p, consent, here, late } = await withPerson(encrypted);
+    const c = await consent("audio");
+    const back = await takeAway(p.id, late);
+    expect((await repo.withdrawConsent(p.id, c)).flaggedSourceIds).toEqual([here]);
+    const older = await readFile(listOf(p.id), "utf8");
+    expect((await run(p, folderAdapter(folder))).result.counts.needsReview).toBeGreaterThan(1);
+    const whole = await readFile(listOf(p.id), "utf8");
+    // All but the last item's entry: one that is missing is enough.
+    const cut = `${whole.trimEnd().split("\n").slice(0, -1).join("\n")}\n`;
+    await back();
+    const events = (await auditEvents(p)).length;
+    for (const text of [older, cut]) {
+      await writeFile(listOf(p.id), text);
+      await reopen();
+      expect(await readFile(listOf(p.id), "utf8")).toBe(text);
+      expect(await auditEvents(p)).toHaveLength(events);
+    }
+    await writeFile(listOf(p.id), whole);
+    await reopen();
+    expect((await readFile(listOf(p.id), "utf8")).startsWith(whole)).toBe(true);
+    expect(await entriesFor(p.id, late)).toHaveLength(1);
+  });
+
+  it.each([false, true])("nothing is held back for ever: items decided in every way, one merged, the import undone, and a restored copy of each (encrypted: %s)", async (encrypted) => {
+    const { p, consent, late } = await withPerson(encrypted);
+    const consents = [await consent("audio"), await consent("photos"), await consent("video"), await consent("notes")];
+    /** The next consent is withdrawn while the source is away: it is put up at the opening after it came. */
+    const comesLate = async (id: string, sourceId: string, consentId: string) => {
+      const back = await takeAway(id, sourceId);
+      await repo.withdrawConsent(id, consentId);
+      const n = (await entriesFor(id, sourceId)).length;
+      await back();
+      await reopen();
+      expect(await entriesFor(id, sourceId)).toHaveLength(n + 1);
+    };
+    /** The same in a copy: every id there is new. */
+    const inCopy = async (scope: string) => {
+      const { projectId: copy } = await restoreBackup(repo, (await backupProject(repo, p.id)).path);
+      await reopen();
+      const c = (await repo.getFieldwork(copy)).consents.find((x) => x.scope === scope)!;
+      const of = (await Promise.all(repo.listSourceIds(copy).map((id) => repo.getSource(copy, id)))).filter((x) => x.source.participantIds.includes(c.participantId));
+      expect(of).toHaveLength(2);
+      expect(c.withdrawn).toBeUndefined();
+      await comesLate(copy, of[1]!.source.id, c.id);
+    };
+    const { handle: h } = await run(p, folderAdapter(folder));
+    const items = await bulk.listReview(p.id, h.batchId);
+    expect(items.length).toBeGreaterThan(4);
+    await bulk.decideReview(p.id, items[0]!.id, { action: "accept" });
+    await bulk.decideReview(p.id, items[1]!.id, { action: "skip" });
+    await bulk.decideReview(p.id, items[2]!.id, { action: "merge", sourceId: items[0]!.sourceId! });
+    await bulk.decideReview(p.id, items[3]!.id, { action: "keep-both" });
+    await comesLate(p.id, late, consents[0]!);
+    await inCopy("video");
+    await bulk.undoBatch(p.id, h.batchId);
+    await comesLate(p.id, late, consents[1]!);
+    await inCopy("notes");
+  });
 });

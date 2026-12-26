@@ -27,7 +27,7 @@ import { decideReview } from "../import/bulk/review.js";
 import { flagLateLinkedSources, reviewListIsOlder } from "./fieldwork.js";
 import type { RepoCore } from "./state.js";
 import { runMutation } from "./mutate.js";
-import { projectDataKey, projectReviewEntries, setProjectTimeZone } from "./repo.js";
+import { projectDataKey, projectReviewEntries, setProjectTimeZone, updateSourceRechecked } from "./repo.js";
 import { openTestRepo } from "./testing.js";
 
 const FAST = 2 ** 10;
@@ -670,6 +670,78 @@ describe("FR-1067: a source that arrives after the withdrawal (a folder that a s
     await writeFile(listPath(), whole);
     await reopen();
     expect((await readFile(listPath(), "utf8")).startsWith(whole)).toBe(true);
+    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+  });
+
+  it.each(["put on the list", "settled by an edit"])("the review list is older than a conflict that was %s, which only the log's entry of the source's change says: an opening adds nothing to it", async (what) => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const settled = what.startsWith("settled");
+    const fields = { "/publisher": "conflict" };
+    const s = await repo.createSource(pid, draft({ publisher: "Rivers Press" }), [], {
+      provenance: provenance(),
+      verification: { "/publisher": { status: "conflict", checks: ["sources-agree"], reason: "Two publishers." } },
+      ...(settled ? { reviewItem: { fields, reasons: ["Two publishers."], cause: { kind: "capture-conflict" as const } } } : {}),
+    });
+    const older = await readFile(listPath(), "utf8");
+    if (settled) await repo.updateSource(pid, s.source.id, { publisher: "" });
+    else await updateSourceRechecked(repo, pid, s.source.id, {}, { fieldEvidence: (cur) => cur.fieldEvidence, verification: (next) => next.verification });
+    expect((await auditEvents(folder())).at(-1)!.details).toMatchObject({ op: "source.update", [settled ? "reviewResolved" : "reviewQueued"]: expect.anything() });
+    const whole = await readFile(listPath(), "utf8");
+    expect(whole).not.toBe(older);
+    const log = await logText();
+    await writeFile(listPath(), older);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    await reopen();
+    expect(await readFile(listPath(), "utf8")).toBe(older);
+    expect(await logText()).toBe(log);
+    await writeFile(listPath(), whole);
+    await reopen();
+    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+  });
+
+  it("the journal of a profile's capture names a source whose entry is that of its capture: one not on the list holds the opening back, one that is does not", async () => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const older = await readFile(listPath(), "utf8");
+    // As a profile's capture leaves it: the entry has no batch and is no import's; the journal's line names the source.
+    const post = await repo.createSource(pid, draft(), [], { provenance: provenance(), reviewItem: { fields: { "/title": "unverified" }, reasons: ["Check the title."], cause: { kind: "capture-conflict" } } });
+    await mkdir(path(`${folder()}/imports/batch-0001`), { recursive: true });
+    await writeFile(path(`${folder()}/imports/batch-0001/journal.jsonl`), `${JSON.stringify({ key: "post-1", outcome: "needs-review", sourceId: post.source.id })}\n`);
+    const whole = await readFile(listPath(), "utf8");
+    // An entry that a withdrawal made for the post says nothing of the capture's.
+    const ofWithdrawal = `${JSON.stringify({ id: "w", projectId: pid, sourceId: post.source.id, kind: "verification", status: "pending", createdAt: NOW, fields: {}, reasons: [], cause: { kind: "consent-withdrawal", consentIds: ["another"] } })}\n`;
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    for (const text of [older, older + ofWithdrawal]) {
+      await writeFile(listPath(), text);
+      await reopen();
+      expect(await readFile(listPath(), "utf8")).toBe(text);
+    }
+    await writeFile(listPath(), whole);
+    await reopen();
+    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+  });
+
+  it("a library that is not open for writing is left alone, without an error", async () => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    const list = await readFile(listPath(), "utf8");
+    const log = await logText();
+    const readOnly = await openTestRepo({ ...lib, mode: "read-only", readOnlyReason: "locked-by-other-device" }, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: FAST });
+    const core = (readOnly as unknown as { core: RepoCore }).core;
+    expect(core.state(pid).sources.has(late[0]!.id)).toBe(true);
+    await expect(flagLateLinkedSources(core, pid)).resolves.toBeUndefined();
+    expect(await readFile(listPath(), "utf8")).toBe(list);
+    expect(await logText()).toBe(log);
+    // Open for writing, the same source is put up.
+    await reopen();
     expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
   });
 
