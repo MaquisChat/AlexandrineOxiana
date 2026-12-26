@@ -363,7 +363,7 @@ describe("Governance settings", () => {
   describe("FR-655: the retention card's old errors", () => {
     const failed = (message: string) => HttpResponse.json({ error: { code: "INTERNAL", message } }, { status: 500 });
     /** The project's list and destruction, each failing once for every answer put in line, and working otherwise. */
-    async function retention(o: { nextLists?: Response[]; nextPresses?: Response[] } = {}) {
+    async function retention(o: { nextLists?: Array<Response | Promise<Response>>; nextPresses?: Response[] } = {}) {
       serve();
       const svc = { nextLists: o.nextLists ?? [], nextPresses: o.nextPresses ?? [], lists: 0, presses: 0, left: true };
       server.use(
@@ -454,6 +454,41 @@ describe("Governance settings", () => {
       await press();
       await certificate();
       await waitFor(() => expect(errors()).toEqual(["What is due could not be read."]));
+    });
+
+    /** The interview is listed, and another read of the list is out: it is answered only by `release`. */
+    async function heldRead() {
+      const svc = await retention();
+      await ret().findByText("Interview");
+      let answer!: (r: Response) => void;
+      svc.nextLists.push(new Promise<Response>((resolve) => { answer = resolve; }));
+      await readAgain(svc);
+      const release = async (r: Response) => {
+        answer(r);
+        await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+      };
+      return { svc, release };
+    }
+
+    it("the read after a destruction fails, and an older read answers last: the error is still true and stays, and the older list does not come back", async () => {
+      const { svc, release } = await heldRead();
+      svc.nextLists.push(failed("What is due could not be read."));
+      await press();
+      await certificate();
+      await waitFor(() => expect(errors()).toEqual(["What is due could not be read."]));
+      await release(HttpResponse.json({ destroyAfter: "2026-01-01", timeZone: null, due: [{ sourceId: "s1", title: "Interview as it was", assetIds: ["a1"] }] }));
+      expect(errors()).toEqual(["What is due could not be read."]);
+      expect(ret().queryByText("Interview as it was")).toBeNull();
+    });
+
+    it("the list is read after a destruction, and an older read fails last: no error stands beside the newer list", async () => {
+      const { release } = await heldRead();
+      await press();
+      await certificate();
+      await ret().findByText("Nothing is due for destruction.");
+      await release(failed("What is due could not be read."));
+      expect(errors()).toEqual([]);
+      expect(ret().getByText("Nothing is due for destruction.")).toBeTruthy();
     });
   });
 

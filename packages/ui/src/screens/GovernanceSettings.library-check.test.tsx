@@ -840,7 +840,7 @@ describe("FR-839: the library whose raw files a press destroys", () => {
     /** The library whose files each press destroyed. */
     destroyed: string[];
     /** Answers given once each, ahead of the model's own; a promise holds the answer until it settles, then the model answers. */
-    nextLists: Array<Response | Promise<void>>;
+    nextLists: Array<Response | Promise<void | Response>>;
     nextPresses: Array<Response | Promise<void>>;
   }
 
@@ -850,9 +850,8 @@ describe("FR-839: the library whose raw files a press destroys", () => {
     server.use(
       http.get(url("/projects/p/retention"), async () => {
         d.lists++;
-        const next = d.nextLists.shift();
+        const next = await d.nextLists.shift();
         if (next instanceof Response) return next;
-        await next;
         return HttpResponse.json({
           destroyAfter: "2020-01-01",
           timeZone: null,
@@ -967,6 +966,27 @@ describe("FR-839: the library whose raw files a press destroys", () => {
     expect(d.presses[0]).toMatchObject({ libraryId: "lib-a" });
     expect(alerts()).toEqual([closedText]);
     expect(route.refused).toHaveBeenCalledOnce();
+  });
+
+  it("the list read again while the window is open names more files: the window and the press keep to the files of the list the window was opened on", async () => {
+    const svc = serve();
+    const d = due(svc);
+    route.library = "lib-a";
+    const { raw, save } = await open();
+    await screen.findByText("Interview in lib-a");
+    const second = gate();
+    d.nextLists.push(second.promise.then(() => HttpResponse.json({ destroyAfter: "2020-01-01", timeZone: null, libraryId: "lib-b", due: [{ sourceId: "s1", title: "Interview in lib-b", assetIds: ["a1", "a2", "a3"] }] })));
+    fireEvent.change(raw(), { target: { value: base + "# synthetic edit\n" } });
+    fireEvent.click(save());
+    await waitFor(() => expect(d.lists).toBe(2));
+    const dialog = openWindow();
+    // Another library is opened and answers the read, and the first one is open again at the press.
+    second.release();
+    await screen.findByText("Interview in lib-b");
+    expect(dialog.getByText(/^2 raw originals will be overwritten/)).toBeTruthy();
+    confirm(dialog);
+    await waitFor(() => expect(d.destroyed).toEqual(["lib-a"]));
+    expect(d.presses).toEqual([{ assetIds: ["a1", "a2"], confirm: true, libraryId: "lib-a" }]);
   });
 
   it("the list cannot be read again after the refusal: the refusal's sentence stays, with the list's own beside it", async () => {
