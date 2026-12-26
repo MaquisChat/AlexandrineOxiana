@@ -642,8 +642,8 @@ const readJsonMaybe = (p: string): Promise<unknown> =>
  * it names another project: it may be that archive, changed since. A
  * manifest or state that cannot be read or parsed is as one that is absent (`manifest`/`state` undefined).
  */
-async function backupOwnersAt(root: string): Promise<{ dir: string; names: string[]; ownerOf: (n: string) => string | undefined; manifest: unknown; listed?: Record<string, unknown>[]; state: unknown }> {
-  const { isBackupFileName, finishedByLog, isOurs, mayBeBackupOf, pendingOf, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
+async function backupOwnersAt(root: string): Promise<{ dir: string; names: string[]; ownerOf: (n: string) => string | undefined; manifest: unknown; listed?: Record<string, unknown>[]; state: unknown; proven: Map<string, Record<string, unknown>> }> {
+  const { isBackupFileName, isOurs, mayBeBackupOf, pendingOf, proofOf, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
   const dir = join(root, "Backups");
   const names = (await fsp.readdir(dir).catch(() => [] as string[])).filter(isBackupFileName).sort();
   const manifest = await readJsonMaybe(join(dir, BACKUPS_MANIFEST));
@@ -651,13 +651,21 @@ async function backupOwnersAt(root: string): Promise<{ dir: string; names: strin
   const state = await readJsonMaybe(join(dir, BACKUPS_STATE));
   const owners = isRecord(state) && isRecord(state.owners) ? state.owners : {};
   const unsettled = new Map<string, string>();
+  const proven = new Map<string, Record<string, unknown>>();
   for (const [id, op] of Object.entries(isRecord(state) ? pendingOf(state.pending) : {})) {
-    if (op.kind !== "create" || !op.file) continue;
-    const own = await isOurs(join(dir, op.file), op.tmp ? join(dir, op.tmp) : undefined, op.entry?.sha256).catch(() => false);
-    const finished = await finishedByLog(root, id, op).catch(() => undefined);
+    if (op.kind !== "create") continue;
+    const proof = await proofOf(root, id, op, (listed ?? []) as unknown as import("./export/backup.js").BackupEntry[]).catch(() => ({ finished: undefined, file: op.file, sha256: op.entry?.sha256, listed: undefined }));
+    if (!proof.file || proof.finished === false) continue;
+    const entry = op.entry ?? proof.listed;
+    // The list that proves it may stay behind: the record says it from here on (FR-1142).
+    if (proof.listed) proven.set(id, { ...op, file: proof.file, entry: { ...entry, file: proof.file }, commits: true });
+    const final = join(dir, proof.file);
+    const own = await isOurs(final, op.tmp ? join(dir, op.tmp) : undefined, proof.sha256).catch(() => false);
     const temp = !own && op.tmp !== undefined && (await isFile(join(dir, op.tmp))) ? op.tmp : undefined;
-    const at = temp ?? (own || (finished === undefined && op.entry && (await mayBeBackupOf(join(dir, op.file), op.entry))) ? op.file : undefined);
-    if (!at || finished === false) continue;
+    // Not the archive as recorded: it goes along where it may be that one, or, of a backup known to be finished, where it
+    // names the project itself (changed since).
+    const at = temp ?? (own || (entry && (await isFile(final)) && (await mayBeBackupOf(final, entry, proof.finished === undefined))) ? proof.file : undefined);
+    if (!at) continue;
     unsettled.set(at, op.projectId);
     if (temp) names.push(temp);
   }
@@ -665,7 +673,7 @@ async function backupOwnersAt(root: string): Promise<{ dir: string; names: strin
     const entry = listed?.find((e) => e.file === n);
     return typeof entry?.projectId === "string" ? entry.projectId : Object.hasOwn(owners, n) && typeof owners[n] === "string" ? owners[n] : unsettled.get(n);
   };
-  return { dir, names, ownerOf, manifest, ...(listed ? { listed } : {}), state };
+  return { dir, names, ownerOf, manifest, ...(listed ? { listed } : {}), state, proven };
 }
 
 /**
@@ -684,7 +692,7 @@ async function backupOwnersAt(root: string): Promise<{ dir: string; names: strin
  */
 async function backupsSplit(root: string, movedProjectIds: readonly string[], extras: SplitExtras): Promise<void> {
   const { pendingOf, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
-  const { dir, names, ownerOf, manifest, listed, state } = await backupOwnersAt(root);
+  const { dir, names, ownerOf, manifest, listed, state, proven } = await backupOwnersAt(root);
   const moved = new Set(movedProjectIds);
   const moving = new Set<string>();
   for (const n of names) {
@@ -696,7 +704,9 @@ async function backupsSplit(root: string, movedProjectIds: readonly string[], ex
     extras.files.push({ rel: `Backups/${n}`, size: st.size, mode: st.mode });
   }
   if (listed && isRecord(manifest)) {
-    const backups = listed.filter((e) => typeof e.file === "string" && moving.has(e.file));
+    // An entry whose archive has only its temporary name goes with that (FR-1142): the new place gives it its name.
+    const byTemp = (e: Record<string, unknown>) => [...proven.values()].some((op) => op.file === e.file && op.projectId === e.projectId && typeof op.tmp === "string" && moving.has(op.tmp));
+    const backups = listed.filter((e) => typeof e.file === "string" && (moving.has(e.file) || byTemp(e)));
     const unresolved = Array.isArray(manifest.unresolved) ? (manifest.unresolved as unknown[]).filter((f): f is string => typeof f === "string" && moving.has(f)) : [];
     if (backups.length || unresolved.length) {
       extras.made.set(`Backups/${BACKUPS_MANIFEST}`, Buffer.from(`${JSON.stringify({ formatVersion: 1, backups, ...(unresolved.length ? { unresolved } : {}) }, null, 2)}
@@ -708,7 +718,7 @@ async function backupsSplit(root: string, movedProjectIds: readonly string[], ex
     const ofMoved = (k: string) => moved.has(k);
     // A removal's record without the files still here that do not go along: they were not removed.
     const pending = Object.entries(pendingOf(state.pending)).flatMap(([id, op]) =>
-      moved.has(op.projectId) ? [[id, op.kind === "prune" ? { ...op, files: op.files.filter((f) => moving.has(f) || !names.includes(f)) } : op] as const] : [],
+      moved.has(op.projectId) ? [[id, op.kind === "prune" ? { ...op, files: op.files.filter((f) => moving.has(f) || !names.includes(f)) } : (proven.get(id) ?? op)] as const] : [],
     );
     const out = {
       formatVersion: 1,

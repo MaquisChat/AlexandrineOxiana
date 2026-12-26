@@ -712,7 +712,209 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
     await writeFile(state, kept);
     await writeFile(f.log, whole.replace(/^.*"action":"backup\.create".*$/mu, "{ damaged"));
     expect(await unresolvedBackupsOf(again, f.p.id)).toEqual([]);
+    expect(await pending()).toEqual([]); // the list is proof enough
+    expect((await listBackups(again, f.p.id)).map((b) => b.file)).toEqual(f.files);
+  });
+
+  /** A finished backup, and what the Backups folder and the log held before its commit, right before it and now. */
+  async function whole(sealed = false) {
+    const p = await makeProject(kit, sealed ? PSEUDO_GOV : OPEN_GOV, sealed, "Sure");
+    await backupProject(kit.repo, p.id);
+    kit.clock.now = new Date("2026-11-10T10:30:00.000Z");
+    const at = { state: join(backupsDir(), BACKUPS_STATE), list: join(backupsDir(), BACKUPS_MANIFEST), log: join(kit.lib.root, ...p.folder.split("/"), "audit", "0001.jsonl") };
+    const before = { state: await readFile(at.state, "utf8"), list: await readFile(at.list, "utf8") };
+    let bare = "";
+    let begun = "";
+    backupSeams.zipChunk = async () => void (bare ||= await readFile(at.state, "utf8"));
+    backupSeams.beforeCommit = async () => void (begun = await readFile(at.state, "utf8"));
+    const r = await backupProject(kit.repo, p.id, { prune: false });
+    delete backupSeams.zipChunk;
+    delete backupSeams.beforeCommit;
+    const tmp = join(backupsDir(), Object.values((JSON.parse(begun) as { pending: Record<string, { tmp: string }> }).pending)[0]!.tmp);
+    const log = await readFile(at.log, "utf8");
+    const lines = log.trimEnd().split("\n");
+    const made = lines.map((l) => l.includes('"action":"backup.create"')).lastIndexOf(true);
+    lines[made] = "{ damaged";
+    return { p, r, at, tmp, bytes: await readFile(r.path), file: r.path.slice(backupsDir().length + 1), before, bare, begun, logWithout: `${lines.join("\n")}\n` };
+  }
+  const archives = async (bytes: Buffer) => {
+    const out: string[] = [];
+    for (const n of await backupFiles()) if ((await readFile(join(backupsDir(), n))).equals(bytes)) out.push(n);
+    return out;
+  };
+
+  describe.each([false, true])("an older record, and the bytes only under the temporary name (sealed and locked: %s)", (sealed) => {
+    it.each([
+      ["bare", "nothing"],
+      ["begun", "nothing"],
+      ["bare", "another file"],
+      ["begun", "another file"],
+    ] as const)("a list that names it proves that it was finished, also where the log cannot be read there (record: %s; under its name: %s)", async (record, there) => {
+      const w = await whole(sealed);
+      await fsp.rename(w.r.path, w.tmp);
+      if (there === "another file") await writeFile(w.r.path, there);
+      await writeFile(w.at.state, w[record]);
+      await writeFile(w.at.log, w.logWithout);
+      if (sealed) kit.ring.clear();
+      const again = await kit.reopen();
+      await listBackups(again, w.p.id);
+      const next = w.file.replace(/\.zip/u, " (2).zip");
+      expect(await archives(w.bytes)).toEqual([there === "nothing" ? w.file : next]);
+      if (there !== "nothing") expect(await readFile(w.r.path, "utf8")).toBe(there);
+      expect((await listBackups(again, w.p.id)).map((b) => b.file)[0]).toBe(there === "nothing" ? w.file : next);
+      expect(await pending()).toEqual([]);
+      expect(await backupFailure(again, w.p.id)).toBeUndefined();
+    });
+  });
+
+  it("listed, and its temporary file is there with other bytes: it goes where the listed archive is whole, and stays where it is not", async () => {
+    const w = await whole();
+    await writeFile(w.at.state, w.begun);
+    await writeFile(w.tmp, "torn");
+    await kit.reopen();
+    expect(await backupFiles()).not.toContain(w.tmp.slice(backupsDir().length + 1));
+    expect(await archives(w.bytes)).toEqual([w.file]);
+    expect(JSON.parse(await readFile(w.at.state, "utf8"))).toMatchObject({ owners: { [w.file]: w.p.id }, pending: {} });
+
+    await writeFile(w.at.state, w.begun);
+    await rm(w.r.path);
+    await writeFile(w.tmp, "torn");
+    await kit.reopen();
+    expect(await readFile(w.tmp, "utf8")).toBe("torn");
     expect(await pending()).toEqual(["create"]);
+  });
+
+  it("an entry of the list with other bytes, or of another project, proves nothing: an unfinished backup is cleared", async () => {
+    const other = await makeProject(kit, OPEN_GOV, false, "Other");
+    for (const wrong of ["bytes", "project"] as const) {
+      const c = await cut("before-commit");
+      const op = Object.values((JSON.parse(await readFile(join(backupsDir(), BACKUPS_STATE), "utf8")) as { pending: Record<string, { entry: { file: string; sha256: string; projectId: string } }> }).pending)[0]!;
+      const entry = { ...op.entry, ...(wrong === "bytes" ? { sha256: "0".repeat(64) } : { projectId: other.id }) };
+      await writeFile(join(backupsDir(), BACKUPS_MANIFEST), JSON.stringify({ formatVersion: 1, backups: [entry] }));
+      await kit.reopen();
+      expect(await backupFiles()).toEqual([]);
+      expect((await backupFailure(kit.repo, c.p.id))?.reason).toContain("nothing of it was kept");
+    }
+  });
+
+  it("a listed backup made after a failed one ends the warning, also where its record was left behind; a later failure stays", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    seams.failAuditAppendFor = p.id;
+    await expect(backupProject(kit.repo, p.id)).rejects.toThrow();
+    seams.failAuditAppendFor = undefined;
+    const failed = await backupFailure(kit.repo, p.id);
+    expect(failed).toBeDefined();
+    kit.clock.now = new Date("2026-11-10T10:30:00.000Z");
+    const state = join(backupsDir(), BACKUPS_STATE);
+    let begun = "";
+    backupSeams.beforeCommit = async () => void (begun = await readFile(state, "utf8"));
+    await backupProject(kit.repo, p.id);
+    delete backupSeams.beforeCommit;
+    await writeFile(state, begun);
+    expect(await backupFailure(await kit.reopen(), p.id)).toBeUndefined();
+    const later = JSON.parse(begun) as { failures: Record<string, { at: string }> };
+    later.failures[p.id]!.at = "2026-11-10T11:00:00.000Z";
+    await writeFile(state, JSON.stringify(later));
+    expect((await backupFailure(await kit.reopen(), p.id))?.at).toBe("2026-11-10T11:00:00.000Z");
+  });
+
+  it.each([false, true])("a record from before the archive was complete, an older list and a whole log: it is listed, with what the archive says of itself (sealed: %s)", async (sealed) => {
+    const w = await whole(sealed);
+    const entry = (await listBackups(kit.repo, w.p.id)).find((b) => b.file === w.file);
+    await writeFile(w.at.state, w.bare);
+    await writeFile(w.at.list, w.before.list);
+    const again = await kit.reopen();
+    expect((await listBackups(again, w.p.id)).find((b) => b.file === w.file)).toEqual(entry);
+    expect(await pending()).toEqual([]);
+  });
+
+  it("the file in its place is replaced by the right one, of the same size and time: it is listed", async () => {
+    // One listed backup first, so that the list is there and is not made from the files again.
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    const first = (await backupProject(kit.repo, p.id)).path.slice(backupsDir().length + 1);
+    backupSeams.crashAt = "before-manifest";
+    await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(SimulatedCrash);
+    const [second] = (await backupFiles()).filter((n) => n !== first);
+    const path = join(backupsDir(), second!);
+    const bytes = await readFile(path);
+    const { mtime } = await stat(path);
+    await rm(path);
+    await writeFile(path, Buffer.alloc(bytes.length));
+    await fsp.utimes(path, mtime, mtime);
+    expect((await listBackups(await kit.reopen(), p.id)).map((b) => b.file)).toEqual([first]);
+    await writeFile(path, bytes);
+    await fsp.utimes(path, mtime, mtime);
+    expect((await listBackups(await kit.reopen(), p.id)).map((b) => b.file).sort()).toEqual([first, second].sort());
+  });
+
+  describe("the record of a finished backup was lost, and its temporary name is still there", () => {
+    const names = ["the state file is gone", "the state file is damaged", "the state file is older"] as const;
+    async function lost(how: (typeof names)[number], both: boolean, list: "now" | "older") {
+      const w = await whole();
+      if (both) await fsp.link(w.r.path, w.tmp);
+      else await fsp.rename(w.r.path, w.tmp);
+      if (list === "older") await writeFile(w.at.list, w.before.list);
+      if (how === "the state file is gone") await rm(w.at.state);
+      else await writeFile(w.at.state, how === "the state file is damaged" ? "{ torn" : w.before.state);
+      return w;
+    }
+    const next = async (p: Project) => {
+      const again = await kit.reopen();
+      kit.clock.now = new Date("2026-11-10T11:30:00.000Z");
+      await backupProject(again, p.id, { prune: false });
+      return again;
+    };
+
+    it.each(names.flatMap((how) => [true, false].flatMap((both) => (["now", "older"] as const).map((list) => [how, both, list] as const))))("%s (its own name there too: %s; the list: %s): the next backup destroys nothing of it, and it is listed", async (how, both, list) => {
+      const w = await lost(how, both, list);
+      const again = await next(w.p);
+      expect(await archives(w.bytes)).toEqual([w.file]);
+      expect((await listBackups(again, w.p.id)).map((b) => b.file)).toContain(w.file);
+      expect(await pending()).toEqual([]);
+    });
+
+    it("only the list knows it: it is kept too", async () => {
+      const w = await lost("the state file is gone", false, "now");
+      await writeFile(w.at.log, w.logWithout);
+      const again = await next(w.p);
+      expect(await archives(w.bytes)).toEqual([w.file]);
+      expect((await listBackups(again, w.p.id)).map((b) => b.file)).toContain(w.file);
+    });
+
+    it("a line of its project's log cannot be read and the list does not know it: it stays as it is; with a whole log that does not know it, it goes", async () => {
+      const w = await lost("the state file is gone", false, "older");
+      const whole = await readFile(w.at.log, "utf8");
+      await writeFile(w.at.log, w.logWithout);
+      const tmp = w.tmp.slice(backupsDir().length + 1);
+      await next(w.p);
+      expect(await archives(w.bytes)).toEqual([tmp]);
+      // Another project's unreadable line says nothing of it.
+      const o = await makeProject(kit, OPEN_GOV, false, "Other");
+      await damage(join(kit.lib.root, ...o.folder.split("/"), "audit", "0001.jsonl"), "last");
+      await writeFile(w.at.log, whole.replace(/^.*"action":"backup\.create".*\n/gmu, ""));
+      await next(w.p);
+      expect(await archives(w.bytes)).toEqual([]);
+    });
+
+    it("a torn one is no backup, whatever the log lacks: it goes", async () => {
+      const w = await lost("the state file is gone", true, "now");
+      await writeFile(w.at.log, w.logWithout);
+      const torn = join(backupsDir(), `${w.file}.tmp-0a1b2c`);
+      await writeFile(torn, "torn");
+      const o = await makeProject(kit, OPEN_GOV, false, "Other");
+      await writeFile(join(kit.lib.root, ...o.folder.split("/"), "project.json"), "{ torn");
+      await next(w.p);
+      expect(await backupFiles()).not.toContain(`${w.file}.tmp-0a1b2c`);
+    });
+
+    it.each(["its backup was removed", "data of the project was destroyed"] as const)("%s after it was made: nothing of it is brought back", async (what) => {
+      const w = await lost("the state file is gone", false, "older");
+      const last = JSON.parse((await readFile(w.at.log, "utf8")).trimEnd().split("\n").at(-1)!) as AuditEvent;
+      const ev = what === "its backup was removed" ? { action: "backup.prune", details: { files: [w.file] } } : { action: "delete", details: { op: "retention.destroy" } };
+      await fsp.appendFile(w.at.log, `${JSON.stringify({ ...last, ...ev })}\n`);
+      await next(w.p);
+      expect(await archives(w.bytes)).toEqual([]);
+    });
   });
 
   it("a log that had lost its end before the backup began: an unfinished one is still cleared", async () => {
