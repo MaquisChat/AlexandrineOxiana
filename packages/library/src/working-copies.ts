@@ -296,9 +296,24 @@ async function clear(): Promise<Cleared> {
   const done: Cleared = { removed: 0, left: 0 };
   try {
     const base = await fsp.realpath(tmpdir());
-    for (const name of await fsp.readdir(base)) {
-      const m = NAME.exec(name);
-      if (m) await clearOne(join(base, name), Number(m[1]), m[2]!, done).catch(() => done.left++);
+    // Read again until nothing new is there: another copy of the app that clears at the same time may have moved a
+    // leftover to a new name since (`moveOut`).
+    const met = new Set<string>();
+    const apps = new Set<string>();
+    for (let first = true; ; first = false) {
+      const found = (await fsp.readdir(base)).filter((n) => NAME.test(n) && !met.has(n) && (first || !movedOut.has(join(base, n))));
+      if (found.length === 0) break;
+      for (const name of found) {
+        // A new name of an app already met: moved out of its helper's reach by that other copy. It is removed where it is:
+        // two copies that took it from each other again and again would never end.
+        const movedAlready = !first && apps.has(name.slice(0, -6));
+        const m = NAME.exec(name)!;
+        await clearOne(join(base, name), Number(m[1]), m[2]!, movedAlready, done).catch(() => done.left++);
+      }
+      for (const name of found) {
+        met.add(name);
+        apps.add(name.slice(0, -6));
+      }
     }
   } catch {
     // no temporary place, or it cannot be read: nothing of ours can be reached there
@@ -313,9 +328,10 @@ async function clear(): Promise<Cleared> {
   return done;
 }
 
-async function clearOne(path: string, pid: number, moment: string, done: Cleared): Promise<void> {
+async function clearOne(path: string, pid: number, moment: string, movedAlready: boolean, done: Cleared): Promise<void> {
   const st = await look(path);
   if (!st || !mine(st) || (!st.isDirectory() && !st.isFile())) return;
+  if (pid === process.pid) await making; // one being made now is in `made` after this
   const own = made.get(path);
   if (own !== undefined) {
     if (st.isDirectory() && sameFile(st, own)) await clearOwn(path, done);
@@ -323,16 +339,16 @@ async function clearOne(path: string, pid: number, moment: string, done: Cleared
   }
   if (placed.has(path)) return;
   const holder = await momentOf(pid);
-  // Another copy of the app that runs, or one of which the system does not say when it was started.
-  if (holder !== GONE && (holder === UNKNOWN || moment === UNKNOWN_IN_NAME || holder === moment)) return;
+  // Another copy of the app that runs, or one of which the system does not say when it was started. With this process's own
+  // number nothing need be said: it did not make the folder, so an earlier program did.
+  if (holder !== GONE && (holder === moment || (pid !== process.pid && (holder === UNKNOWN || moment === UNKNOWN_IN_NAME)))) return;
   if (st.isFile()) {
     if (st.size !== 0n || Date.now() - Number(st.mtimeMs) < KEEP_PLACE_MS) return;
     await fsp.unlink(path);
     return;
   }
   if (testing()) await workingCopySeams.beforeClearing?.();
-  await removeLeftover(path, idOf(st));
-  done.removed++;
+  if (await removeLeftover(path, idOf(st), movedAlready || movedOut.has(path))) done.removed++;
 }
 
 /** This app's own folder: whatever no job uses goes (a removal at a job's end that the system refused). */
@@ -363,17 +379,27 @@ async function clearOwn(path: string, done: Cleared): Promise<void> {
  * A leftover of an app that is gone: moved to a new name of the same kind and an empty file put in its place, in one
  * step, so that a helper that outlives the crash can neither write on in it by its path nor make it again; then what a
  * destruction had set aside is overwritten, every file of it, and everything is removed. Throws when something is left:
- * its name still says whose it was, and the next clearing tries again.
+ * its name still says whose it was, and the next clearing tries again. False when the folder is not there any more:
+ * another copy of the app has removed it, or has moved it to a new name, which this clearing meets when it reads again.
  */
-async function removeLeftover(path: string, id: FileId): Promise<void> {
-  const at = movedOut.has(path) ? path : moveOut(path, id);
-  for (const name of await fsp.readdir(at)) {
-    await folderStill(at, id); // never through something put in its place
-    await removeStaleEntry(join(at, name)); // carries on: one that is refused does not keep the others
+async function removeLeftover(path: string, id: FileId, movedAlready: boolean): Promise<boolean> {
+  let at = path;
+  try {
+    if (!movedAlready) at = moveOut(path, id);
+    for (const name of await fsp.readdir(at)) {
+      await folderStill(at, id); // never through something put in its place
+      await removeStaleEntry(join(at, name)); // carries on: one that is refused does not keep the others
+    }
+    await folderStill(at, id);
+    await fsp.rmdir(at);
+  } catch (err) {
+    const st = await look(at);
+    if (st?.isDirectory() && sameFile(st, id)) throw err;
+    movedOut.delete(at);
+    return false;
   }
-  await folderStill(at, id);
-  await fsp.rmdir(at);
   movedOut.delete(at);
+  return true;
 }
 
 /** Moves a private folder to a new name of the same kind and keeps its place with an empty file (synchronous). The new path. */

@@ -7,7 +7,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { chmod, chown, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -320,6 +320,15 @@ describe("the clearing: whose folder it is", () => {
     expect(await isEmptyFile(gone)).toBe(true);
   });
 
+  it("a folder with this process's own number that it did not make goes, also when its name does not say when its program was started; the one it made stays", async () => {
+    const dir = await copies.privateFolder(library());
+    const path = await leftover(process.pid, "0");
+    expect(await copies.clearWorkingCopies()).toEqual({ removed: 1, left: 0 });
+    expect(await readable()).toEqual([]);
+    expect(await isEmptyFile(path)).toBe(true);
+    expect((await lstat(dir)).isDirectory()).toBe(true);
+  });
+
   it("nothing else is touched: a link with such a name (and what it leads to), a file with something in it, names that are only like it", async () => {
     const pid = await ended();
     const target = join(own, "my papers");
@@ -468,10 +477,46 @@ describe("the clearing: how it removes", () => {
       late = await leftover(pid);
       second = copies.clearWorkingCopies();
     };
-    expect(await copies.clearWorkingCopies()).toEqual({ removed: 1, left: 0 });
-    expect(await second).toEqual({ removed: 1, left: 0 });
+    // The first one meets it when it reads the temporary place again; the second finds nothing more.
+    expect(await copies.clearWorkingCopies()).toEqual({ removed: 2, left: 0 });
+    expect(await second).toEqual({ removed: 0, left: 0 });
     expect(await isEmptyFile(late)).toBe(true);
     expect(await readable()).toEqual([]);
+  });
+
+  /** What another running copy of the app does first with a leftover it clears: a new name of the same kind, an empty file in its place. */
+  const movedByAnother = (path: string) => {
+    renameSync(path, `${path.slice(0, -6)}cccccc`);
+    writeFileSync(path, "");
+  };
+
+  it("another copy of the app clears at the same time: a later leftover it has moved to a new name is not missed, and is not moved again", async () => {
+    const paths = [await leftover(await ended()), await leftover(await ended())];
+    let moved = false;
+    copies.workingCopySeams.beforeClearing = async () => {
+      if (moved) return;
+      moved = true;
+      movedByAnother(join(temp, (await readdir(temp))[1]!)); // in the order in which the clearing takes them
+    };
+    expect(await copies.clearWorkingCopies()).toEqual({ removed: 2, left: 0 });
+    expect(await readable()).toEqual([]);
+    expect(await names()).toEqual(paths.map((p) => basename(p)).sort());
+    for (const p of paths) expect(await isEmptyFile(p)).toBe(true);
+  });
+
+  it.each(["before its first file goes", "while its files go"])("another copy of the app takes the leftover in hand %s: it is found under its new name, and nothing counts as left", async (when) => {
+    await leftover(await ended());
+    let moved = false;
+    const once = (path: string) => {
+      if (!moved) movedByAnother(path);
+      moved = true;
+    };
+    if (when === "before its first file goes") copies.workingCopySeams.beforeClearing = async () => once(join(temp, (await readdir(temp))[0]!));
+    else fsHooks.refuse = (p) => (once(join(p, "..")), false);
+    expect(await copies.clearWorkingCopies()).toEqual({ removed: 1, left: 0 });
+    expect(moved).toBe(true);
+    expect(await readable()).toEqual([]);
+    for (const n of await names()) expect(await isEmptyFile(join(temp, n))).toBe(true);
   });
 
   it("an opening of a library for writing waits for it", async () => {
