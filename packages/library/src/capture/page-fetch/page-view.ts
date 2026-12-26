@@ -172,3 +172,70 @@ export const PLACE_FIXED_ONCE = String.raw`(() => {
     if (Math.abs(off) > 0.5) put(el, { top: parseFloat(values.top) + off + "px" });
   }
 })()`;
+
+/**
+ * The one box that scrolls most of the page's text while the window stands still (FR-1079), or null. Small scrolling
+ * boxes (code, a chat, a list) are none. `overflow: hidden` counts for the body only: there a dialog holds the page
+ * still; elsewhere it hides what a reader does not see either.
+ */
+export const FIND_BOX = String.raw`(() => {
+  const { typeOf, childrenOf, nameOf, root, body, rectOf, up, flat } = ao;
+  const all = flat(root);
+  const held = body && getComputedStyle(body);
+  // The body's own overflow is the window's, unless the document element has one too.
+  const bodyScrolls = held && getComputedStyle(root).overflowY !== "visible" && held.overflowY !== "visible" && held.overflowY !== "clip";
+  const boxes = all.filter(el => {
+    if (el === root) return false;
+    if (el === body && held.position === "fixed") return Math.max(rectOf(el).height, el.scrollHeight) > innerHeight + 1;
+    if (el.scrollHeight <= el.clientHeight + 1) return false;
+    if (el === body) return bodyScrolls;
+    return el.clientHeight >= innerHeight / 2 && el.clientWidth >= innerWidth / 4 && /^(?:auto|scroll)$/.test(getComputedStyle(el).overflowY);
+  });
+  ao.box = null;
+  if (!boxes.length) return false;
+  const amount = new Map(all.map(el => {
+    let own = 0;
+    if (!/^(?:script|style|noscript|template|title)$/.test(nameOf(el))) {
+      for (const node of childrenOf(el)) if (typeOf(node) === 3) own += node.data.replace(/\s+/g, "").length;
+    }
+    return [el, own && el.checkVisibility({ visibilityProperty: true }) ? own : 0];
+  }));
+  for (let i = all.length - 1; i > 0; i--) {
+    const outer = up(all[i]);
+    if (outer) amount.set(outer, (amount.get(outer) ?? 0) + amount.get(all[i]));
+  }
+  // At most one box, or several inside each other, can hold more than half. The innermost of them scrolls the text.
+  ao.box = boxes.filter(el => amount.get(el) > amount.get(root) / 2).at(-1) ?? null;
+  return !!ao.box;
+})()`;
+
+/** Lets that box, and all around it, grow to the height of the text. Everything else keeps its size. */
+export const LIFT_BOX = String.raw`(() => {
+  const { box, root, body, up, flat, put } = ao;
+  if (!box) return;
+  const around = [];
+  for (let at = box; at; at = up(at)) around.push(at);
+  const small = flat(root).filter(el => !around.includes(el) && el.clientHeight && el.scrollHeight > el.clientHeight + 1 &&
+    /^(?:auto|scroll)$/.test(getComputedStyle(el).overflowY)).map(el => [el, getComputedStyle(el).height]);
+  const changes = around.map(el => {
+    const style = getComputedStyle(el);
+    const outer = up(el);
+    const row = outer && getComputedStyle(outer);
+    const values = { height: "auto", "max-height": "none" };
+    if (style.contain !== "none") values.contain = "none";
+    if (style.containerType === "size") values["container-type"] = "inline-size";
+    if (el === root || el === body) {
+      if (style.position === "fixed") Object.assign(values, { position: "static" });
+    } else if (style.position === "fixed" || style.position === "absolute") {
+      Object.assign(values, { position: "absolute", top: style.top, bottom: "auto" });
+    }
+    // Wide things stay cut at the box's sides, as they were.
+    if (el !== root && style.overflowY !== "visible") Object.assign(values, { "overflow-x": "clip", "overflow-y": "visible" });
+    if (row && /flex$/.test(row.display) && row.flexDirection.startsWith("column")) values.flex = "0 0 auto";
+    if (/grid$/.test(style.display)) values["grid-template-rows"] = style.gridTemplateRows.replace(/[\d.]+px/g, "minmax($&, auto)");
+    return [el, values];
+  });
+  box.scrollTop = 0;
+  for (const [el, height] of small) put(el, { height, "min-height": height, "max-height": height });
+  for (const [el, values] of changes) put(el, values);
+})()`;

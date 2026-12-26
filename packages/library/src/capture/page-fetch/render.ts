@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { CDPSession, Page } from "playwright-core";
 import { BROWSER_CAPTURE_LIMITS } from "../browser-capture.js";
-import { PAGE_TOOLS, PLACE_FIXED_ONCE } from "./page-view.js";
+import { FIND_BOX, LIFT_BOX, PAGE_TOOLS, PLACE_FIXED_ONCE } from "./page-view.js";
 
 const PAGE_SCROLL_MS = 10_000;
 const PAGE_PICTURE_MAX_HEIGHT_PX = 16_384;
@@ -41,16 +41,27 @@ async function scroll(session: CDPSession, evaluate: (expression: string) => Pro
   const until = performance.now() + PAGE_SCROLL_MS;
   const height = async () => (await session.send("Page.getLayoutMetrics", {}, { signal: stop })).cssContentSize.height;
   const move = (top: number) => evaluate(`window.scrollTo({left:0, top:${top}, behavior:"instant"})`);
+  // The text may scroll in a box of its own (FR-1079): then that box is scrolled as well, after the window.
+  const hasBox = await evaluate(FIND_BOX);
+  const boxHeight = async () => Number(await evaluate("ao.box.scrollHeight - ao.box.clientHeight")) + 800;
+  const moveBox = (top: number) => evaluate(`Element.prototype.scrollTo.call(ao.box, {left:0, top:${top}, behavior:"instant"})`);
   // The viewport is 800px tall. Overlap each visit and give observers a turn.
   // Absolute targets bound the work even on pages that keep growing or snap back.
   const end = PAGE_PICTURE_MAX_HEIGHT_PX - 800;
-  let top = 0;
-  while (top < end) {
-    const bottom = Math.ceil(await height()) - 800;
-    if (top >= bottom || performance.now() >= until) break;
-    top = Math.min(top + 640, bottom, end);
-    await move(top);
-    await delay(Math.min(120, Math.max(0, until - performance.now())), undefined, { signal: stop });
+  const through = async (height: () => Promise<number>, move: (top: number) => Promise<unknown>, step: number) => {
+    let top = 0;
+    while (top < end) {
+      const bottom = Math.ceil(await height()) - 800;
+      if (top >= bottom || performance.now() >= until) break;
+      top = Math.min(top + step, bottom, end);
+      await move(top);
+      await delay(Math.min(120, Math.max(0, until - performance.now())), undefined, { signal: stop });
+    }
+  };
+  await through(height, move, 640);
+  if (hasBox) {
+    await through(boxHeight, moveBox, Math.max(320, Math.floor(0.8 * Number(await evaluate("Math.min(ao.box.clientHeight, 800)")))));
+    await moveBox(0);
   }
   await move(0);
 }
@@ -150,6 +161,8 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
     if (snapshot.html === null) result.notes.push("html-too-large");
     else result.html = snapshot.html;
 
+    await evaluate(FIND_BOX);
+    await evaluate(LIFT_BOX);
     const { cssContentSize: { height } } = await session.send("Page.getLayoutMetrics", {}, { signal: stop });
     const clip = { x: 0, y: 0, width: 1280, height: Math.min(Math.ceil(height), PAGE_PICTURE_MAX_HEIGHT_PX) };
     // Playwright waits for a body when measuring a full-page screenshot.
