@@ -1319,7 +1319,8 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
   const tz = repoTz(repo);
   const warnings: string[] = [];
   const backupId = newId();
-  let made: { entry: BackupEntry; project: Project };
+  /** Set at the commit point: from there on the backup is made, whatever happens to its listing (FR-1142). */
+  let made: { entry: BackupEntry; project: Project } | undefined;
   /** The pending record exists. */
   let recorded = false;
   /** There was no state file before this backup's pending record (R560 M4). */
@@ -1457,6 +1458,7 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
       if (outcome === "unsettled") undecided = true;
       if (outcome !== "committed") throw new BackupNotRecordedError({ cause: err.cause });
     });
+    made = { project: snap.project, entry };
     crashPoint("after-commit");
 
     // 5. The temp name goes; the manifest lists it.
@@ -1472,11 +1474,13 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
       delete s.failures[projectId];
       delete s.pending[backupId];
     });
-    made = { project: snap.project, entry };
   } catch (err) {
     if (err instanceof SimulatedCrash) throw err; // tests: the process "died" here
+    // FR-1142: committed, but it could not be listed (a full disk, a refused write): it is made. Its archive and its record
+    // stay, and the next backup operation or opening lists it; the older backups are left for the next backup.
+    if (made) return { path: join(dir, made.entry.file), sha256: made.entry.sha256, bytes: made.entry.bytes, pruned: [], warnings };
     if (recorded && !undecided) {
-      // Nothing was committed (a committed backup does not get here): anything left of it goes.
+      // Nothing was committed: anything left of it goes.
       const p = (await readState(dir)).pending[backupId];
       if (p?.kind === "create") await discardArchive(dir, p).catch(() => {});
       // R560 M4: cut by the close where there was no state file before: none is left.

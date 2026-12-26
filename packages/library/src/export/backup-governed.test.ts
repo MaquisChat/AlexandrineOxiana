@@ -2,7 +2,7 @@
  * R125: a backup is evaluated by the policy engine and audited; its commit point; refusals and the
  * `backup-failed` warning; pruning audited by file name.
  */
-import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AuditEvent, Project } from "@ao/core";
@@ -35,6 +35,8 @@ afterEach(async () => {
   backupSeams.crashAt = undefined;
   backupSeams.afterSnapshot = undefined;
   backupSeams.beforePruneAudit = undefined;
+  backupSeams.beforeCommit = undefined;
+  backupSeams.stateWrite = undefined;
   seams.failAuditAppendFor = undefined;
   await kit.close();
 });
@@ -293,6 +295,31 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
     await rm(f.folder, { recursive: true });
     await kit.reopen();
     expect(await backupFiles()).toEqual(f.files);
+  });
+
+  const pending = async () => Object.values((JSON.parse(await readFile(join(backupsDir(), BACKUPS_STATE), "utf8")) as { pending: Record<string, { kind: string }> }).pending).map((op) => op.kind);
+
+  it.each(["the listing is refused", "the disk is full"] as const)("%s after its entry was written: the backup is made, stays, and is listed at the next opening", async (what) => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    const manifest = join(backupsDir(), BACKUPS_MANIFEST);
+    if (what === "the listing is refused") backupSeams.beforeCommit = async () => void (await mkdir(manifest));
+    else {
+      backupSeams.stateWrite = async () => {
+        if ((await events(p, "backup.create")).length) throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+      };
+    }
+    const r = await backupProject(kit.repo, p.id);
+    expect(await events(p, "backup.create")).toHaveLength(1);
+    expect(await backupFiles()).toHaveLength(1);
+    expect((await stat(r.path)).size).toBe(r.bytes);
+    expect(r.pruned).toEqual([]);
+    expect(await pending()).toEqual(["create"]);
+    backupSeams.stateWrite = undefined;
+    if (what === "the listing is refused") await rm(manifest, { recursive: true });
+    const again = await kit.reopen();
+    expect((await listBackups(again, p.id)).map((b) => b.sha256)).toEqual([r.sha256]);
+    expect(await pending()).toEqual([]);
+    expect(await projectWarnings(again, p.id)).not.toContain("backup-failed");
   });
 });
 
