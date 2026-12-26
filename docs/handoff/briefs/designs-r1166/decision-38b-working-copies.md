@@ -318,3 +318,10 @@ Tasks 1 to 4 change the same files, so they follow each other. They go out in on
 - Whether FR-892 can happen with real queues.
 - Whether the app's own window, or the helper's tools, keep pieces of an opened file somewhere of their own (picture and media caches, crash reports).
 - How much scratch room the scan tool needs for a long scan.
+
+## Rulings of the coordinator after the first reviews of task 1 (26 December 2026, 02:09 UTC; they count most)
+
+1. The command line's `capture-profile` runs the same jobs with the same copies, so it prints the same approved notice, under the same conditions.
+2. The four test files that still make a private folder in the machine's own `/tmp` (bulk, watch, zotero-local, profile-checks-service) each get a temporary place of their own.
+3. A leftover that carries this app's own process number, and that this app did not make, is a leftover also when the moment of its start is not known.
+4. A test for each rule named as missed by both reviews.
