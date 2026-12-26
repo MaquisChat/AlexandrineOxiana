@@ -116,6 +116,18 @@ describe.runIf(HERE)("the real downloader", { timeout: 240_000 }, () => {
     expect(profiles.map((sf) => sf.source.title.variants[0]!.value).sort()).toEqual(["Invented channel", "Invented playlist"]);
   });
 
+  it("a playlist that holds a video twice is whole: the estimate does not say it was cut short, and a video that is gone is marked", async () => {
+    const p = await project();
+    const PLAYLIST = "https://www.youtube.com/playlist?list=PLinvented01";
+    const list = (gone: object) => ({ playlists: { PLinvented01: { title: "Invented playlist", owner: "invented", videos: videos(1, 2, 1).map((v) => v.id), gone } } });
+    await world({ ...channel(videos(2, 1)), ...list({}) });
+    const e = await estimateCapture(await capture.listProfile(p, PLAYLIST, { transcribe: false }), { transcribe: false }, { freeBytes: 1e12, diskName: null });
+    expect([estimateText.count(e), estimateText.cutShort(e)]).toEqual(["2 videos, about 1 minute.", undefined]);
+    expect(await run(p, PLAYLIST)).toEqual({ status: "completed", created: 2, newlyUnavailable: 0, listComplete: true });
+    await world({ ...channel(videos(2, 1)), ...list({ [video(2).id]: "[Private video]" }) });
+    expect(await run(p, PLAYLIST)).toEqual({ status: "completed", created: 0, newlyUnavailable: 1, listComplete: true });
+  });
+
   it("a TikTok profile: its posts are saved under the person's name", async () => {
     const p = await project();
     await world(dancer(3, 2, 1));

@@ -139,14 +139,15 @@ function profileRun(prof) {
   const named = { channel: prof.displayName, channel_id: "UCfakeProfile0000000001", channel_url: "https://www.youtube.com/channel/UCfakeProfile0000000001", uploader: prof.displayName, uploader_id: `@${prof.handle}`, uploader_url: `https://www.youtube.com/@${prof.handle}` };
   const nobody = Object.fromEntries(Object.keys(named).map((k) => [k, null]));
   const channel = prof.makerless ? nobody : named;
-  const maker = (it) => (/^\[(Deleted|Private) video\]$/.test(it.caption) ? nobody : channel);
+  const away = (it) => it.duration === undefined && /^\[(Deleted|Private) video\]$/.test(it.caption); // only the place is left: YouTube gives it no length
+  const maker = (it) => (away(it) ? nobody : channel);
   const entry = (it) => {
     const short = it.listing === "shorts";
     return {
       _type: "url", ie_key: yt ? "Youtube" : "TikTok", id: it.id, url: yt && short ? `https://www.youtube.com/shorts/${it.id}` : itemUrl(it), title: it.caption.split("\n")[0], __x_forwarded_for_ip: null, view_count: 1200,
       thumbnails: [{ url: yt ? `https://i.ytimg.example/${it.id}.jpg?sqp=SIGNED` : `https://p16.example/${it.id}.jpg?x-expires=1&signature=SECRET` }],
       ...(yt && short ? {} : { duration: it.duration ?? null }),
-      ...(yt && !short ? { timestamp: args.includes("youtubetab:approximate_date") && !/^\[(Deleted|Private) video\]$/.test(it.caption) ? roughDate(it.timestamp) : null, availability: null, live_status: null, channel_url: null, uploader_url: null } : {}),
+      ...(yt && !short ? { timestamp: args.includes("youtubetab:approximate_date") && !away(it) ? roughDate(it.timestamp) : null, availability: null, live_status: null, channel_url: null, uploader_url: null } : {}),
       ...(prof.playlist ? { ...maker(it), description: null, release_timestamp: null, channel_is_verified: null } : yt && !short ? { creators: null } : {}),
       ...(yt && prof.snippets && !short ? { description: `${it.caption.slice(0, 12)}…` } : {}),
       ...(yt ? {} : {

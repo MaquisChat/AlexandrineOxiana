@@ -100,11 +100,14 @@ export interface Enumeration {
   nested: boolean;
   /** The platform's own count of this listing's posts, when it gives one. */
   reportedCount?: number;
+  /** How many places the list gave, to compare with that count: a playlist may hold a video twice, and YouTube counts both. */
+  places: number;
 }
 
 export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: CaptureTool): Enumeration {
   let nested = false;
   let reportedCount: number | undefined;
+  let places = 0;
   const platform = c.platform;
   const entries: ProfileEntry[] = [];
   const seen = new Set<string>();
@@ -155,6 +158,7 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
         const id = str(e.id);
         const url = id ? entryLink(platform, id, e.url ?? e.webpage_url, handle) : undefined;
         if (!id || !url) continue;
+        places++;
         const ts = num(e.timestamp);
         const dur = num(e.duration);
         add({
@@ -195,8 +199,11 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
       add({ id, url, ...(typeof captionOf(d) === "string" ? { caption: captionOf(d) } : {}), ...(ts !== undefined ? { timestamp: ts } : {}), raw: d });
     }
   }
-  if (tool === "gallery-dl") reportedCount = profile.posts;
-  return { profile, entries, nested, ...(reportedCount !== undefined ? { reportedCount } : {}) };
+  if (tool === "gallery-dl") {
+    reportedCount = profile.posts;
+    places = entries.length; // one file per image: a repeat is no second place
+  }
+  return { profile, entries, nested, places, ...(reportedCount !== undefined ? { reportedCount } : {}) };
 }
 
 /** The stored, dated profile snapshot (stripped). */

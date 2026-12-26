@@ -35,7 +35,7 @@ const CHANNEL = "https://www.youtube.com/@fakechannel";
 const list = (id: string) => `https://www.youtube.com/playlist?list=${id}`;
 const DAY = 86_400;
 
-interface Item { id: string; caption: string; timestamp: number; listing?: "videos" | "shorts"; error?: string; dayOnly?: boolean }
+interface Item { id: string; caption: string; timestamp: number; listing?: "videos" | "shorts"; error?: string; dayOnly?: boolean; duration?: number }
 /** Video n is one day younger than video n - 1; the newest stands first, as on YouTube. */
 const video = (n: number, more: Partial<Item> = {}): Item => ({ id: `fakevid${String(n).padStart(4, "0")}`, caption: `Invented video ${n}`, timestamp: 1_767_312_000 + n * DAY, ...more });
 const videos = (...ns: number[]) => ns.map((n) => video(n));
@@ -163,6 +163,21 @@ describe("what a list proves (R1168, ruling 4)", { timeout: 60_000 }, () => {
     expect((await run()).said).toEqual({ ...done, newlyUnavailable: 2 });
     expect(await marked()).toEqual([video(2).id, video(3).id]);
   });
+
+  it("a list that ends on a post with a day and no time: a post up to a day younger than that day may lie beyond the end", async () => {
+    // The start of the last post's day is known, not its hour, and the day may be one of another time zone.
+    const last = video(1, { dayOnly: true });
+    const near = video(2, { timestamp: last.timestamp + 1.5 * DAY });
+    const far = video(3, { timestamp: last.timestamp + 2.5 * DAY });
+    await site(channel([video(5), far, near, last]));
+    expect((await run()).said).toEqual({ ...done, created: 4 });
+    await site(channel([video(5), far, last]));
+    expect((await run()).said).toEqual({ ...done, listComplete: false });
+    expect(await marked()).toEqual([]);
+    await site(channel([video(5), last]));
+    expect((await run()).said).toEqual({ ...done, newlyUnavailable: 1 });
+    expect(await marked()).toEqual([far.id]);
+  });
 });
 
 describe("a playlist is captured as itself, not as its maker's channel", { timeout: 60_000 }, () => {
@@ -184,6 +199,10 @@ describe("a playlist is captured as itself, not as its maker's channel", { timeo
     const { folder } = repo.getProject(project);
     expect((await readdir(join(lib.root, folder, "profiles"))).sort()).toEqual(["youtube-fakechannel", "youtube-plfakecooking01", "youtube-plfakewalks0001"]);
     expect((await repo.listCollectionsAndTags(project)).collections.map((c) => c.name).sort()).toEqual(["Profile: @fakechannel", "Profile: Cooking", "Profile: Walks"]);
+    // Its dated copy says whose playlist it is, and does not give the maker's handle as its own.
+    const copy = JSON.parse(await newest("youtube-plfakecooking01", "snapshots")) as object;
+    expect(copy).toMatchObject({ displayName: "Cooking", owner: { name: "Fake Channel", handle: "@fakechannel" } });
+    expect(copy).not.toHaveProperty("handle");
     expect(await marked()).toEqual([]);
   });
 
@@ -201,6 +220,60 @@ describe("a playlist is captured as itself, not as its maker's channel", { timeo
     await site(playlist("PLfakeCooking01", "Cooking", videos(7, 8)));
     expect((await run(url)).said).toEqual({ ...done, created: 2 });
     expect(await marked()).toEqual([video(1).id]);
+  });
+
+  it("a video that stands in it twice does not make the list look cut short", async () => {
+    const url = list("PLfakeCooking01");
+    await site(playlist("PLfakeCooking01", "Cooking", videos(1, 2, 1)), channel(videos(3, 2, 1))); // YouTube says three
+    expect(await capture.listProfile(project, url, { transcribe: false })).toMatchObject({ status: "listed", listComplete: true, entries: [{ id: video(1).id }, { id: video(2).id }] });
+    expect((await run(url)).said).toEqual({ ...done, created: 2 });
+    await site(playlist("PLfakeCooking01", "Cooking", [video(1), gone(2, "Private"), video(1)]), channel(videos(3, 2, 1)));
+    expect((await run(url)).said).toEqual({ ...done, newlyUnavailable: 1 });
+    expect(await marked()).toEqual([video(2).id]);
+    // A Resume tells of every video it was asked for: the one that no longer stands there is tried by its own address.
+    const r = await run(url, { onlyIds: [video(3).id, video(1).id] });
+    expect([r.said.created, r.duplicates, r.items.length]).toEqual([1, 1, 2]);
+    // Repeats do not hide a real cut: YouTube says four, three places came.
+    await site({ ...playlist("PLfakeCooking01", "Cooking", videos(1, 2, 1)), count: 4 });
+    expect(await capture.listProfile(project, url, { transcribe: false })).toMatchObject({ listComplete: false });
+  });
+
+  it("a video that its maker named [Private video] is there as long as it has a length", async () => {
+    const url = list("PLfakeCooking01");
+    await site(playlist("PLfakeCooking01", "Cooking", [video(1), video(2, { caption: "[Private video]", duration: 42 })]));
+    expect((await run(url)).said).toEqual({ ...done, created: 2 });
+    expect((await run(url)).said).toEqual(done);
+    expect(await marked()).toEqual([]);
+  });
+
+  it("with codes in place of names, a playlist keeps its folder, its collection and its record when its maker takes another handle, or is not named, or is named only later", async () => {
+    project = (await repo.createProject({ name: "Coded", governanceYaml: CODED_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    const folders = async () => (await readdir(join(lib.root, repo.getProject(project).folder, "profiles"))).sort();
+    const collections = async () => (await repo.listCollectionsAndTags(project)).collections.map((c) => c.name).sort();
+    const url = list("PLfakeCooking01");
+    await site(A);
+    const first = await run(url);
+    expect(first.said).toEqual({ ...done, created: 2 });
+    const own = `youtube-P-001-${first.profileSourceId!}`;
+    // The maker's new handle has no code; and a video is gone since.
+    await site({ ...playlist("PLfakeCooking01", "Cooking", [gone(1, "Private"), video(2)]), handle: "newname" });
+    const second = await run(url);
+    expect([second.said, second.duplicates]).toEqual([{ ...done, newlyUnavailable: 1 }, 0]);
+    expect(await marked()).toEqual([video(1).id]);
+    await site({ ...A, makerless: true });
+    const third = await run(url);
+    expect([third.said, third.duplicates]).toEqual([{ ...done, reappeared: 1 }, 0]);
+    expect([await folders(), await collections()]).toEqual([[own], ["Profile: P-001"]]);
+
+    // The other way round: no maker at first, then one with a code.
+    const walks = list("PLfakeWalks0001");
+    await site({ ...B, makerless: true }, A);
+    const nameless = await run(walks);
+    expect(nameless.said).toEqual({ ...done, created: 2 });
+    await site(B, A);
+    const named = await run(walks);
+    expect([named.said, named.duplicates]).toEqual([done, 0]);
+    expect([await folders(), await collections()]).toEqual([[own, `youtube-${nameless.profileSourceId!}`].sort(), ["Profile: P-001", `Profile: ${nameless.profileSourceId!}`].sort()]);
   });
 
   it("with codes in place of names, no name of a file, a folder or a collection holds the maker's name or the playlist's id; its title names only its own source, as a video's does", async () => {
@@ -357,6 +430,12 @@ describe("a person's own limits (FR-1006)", { timeout: 60_000 }, () => {
     process.env.FAKE_TOOL_MODE = "enumbroken";
     expect(await estimate(CHANNEL, { maxItems: 3 })).toEqual(["listed", 2, false]);
     expect(await estimate(DANCER, { since: "2026-01-05" })).toEqual(["listed", 2, false]);
+  });
+
+  it("a TikTok profile with a date and a maximum: the maximum counts the posts within the date, so the tool is not asked to stop at it", async () => {
+    await site(dancer);
+    expect((await run(DANCER, { until: "2026-01-04", maxItems: 2 })).said).toEqual({ ...done, created: 2, listComplete: false }); // the two oldest of five
+    expect(worker.submitted.filter((j) => j.params.flatList).map((j) => j.params.maxItems)).toEqual([undefined]);
   });
 
   it("a YouTube link with dates is refused before anything is asked, a TikTok profile is not", async () => {

@@ -275,7 +275,7 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
     if (tool === "gallery-dl" && res.listing.main && en.reportedCount !== undefined) counted.add(res.listing.listing);
     if (!profile || (!profile.handle && en.profile.handle)) profile = en.profile;
     const unique = en.entries.filter((e) => !listedIds.has(e.id));
-    if (res.partialCode || en.nested || (res.listing.main && en.reportedCount !== undefined && en.reportedCount > en.entries.length)) {
+    if (res.partialCode || en.nested || (res.listing.main && en.reportedCount !== undefined && en.reportedCount > en.places)) {
       incompleteListings.add(res.listing.listing);
     }
     for (const e of unique) {
@@ -661,8 +661,21 @@ export function createProfileCapture(core: CaptureCore) {
       return sourceId ? `${code ? folderOf(code, true) : platform}-${sourceId}` : undefined;
     };
     let profileSourceId = pseudonymize && isPlaylist ? await findProfileSource(projectId, c) : undefined;
+    // A playlist that is here already keeps its folder and its maker's code, whatever YouTube says of the maker now (another
+    // handle, or nobody).
+    let ownFolder: string | undefined;
+    if (profileSourceId) {
+      const id = profileSourceId;
+      const key = (await repo.getSource(projectId, id)).source.creators.map(creatorKey).find(Boolean);
+      if (key) names.splice(0, 1, key);
+      const there = await fsp.readdir(join(root, ...projectRel.split("/"), "profiles")).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") return [];
+        throw err;
+      });
+      ownFolder = there.find((n) => n.startsWith(`${platform}-`) && n.endsWith(`-${id}`));
+    }
     let code = pseudonymize ? await pseudonymCodeFor(repo, projectId, names) : undefined;
-    let folderName = pseudonymize ? codedFolder(code, profileSourceId) : folderOf(handle ?? linkKey(c), false);
+    let folderName = pseudonymize ? (ownFolder ?? codedFolder(code, profileSourceId)) : folderOf(handle ?? linkKey(c), false);
     /**
      * The folder's record, when it is this link's. A build before FR-1006 filed a playlist under its maker's name: such a
      * record belongs to the playlist's source, not to the maker's channel. (Two addresses of one channel share a record.)
@@ -757,7 +770,7 @@ export function createProfileCapture(core: CaptureCore) {
     report.profileSourceId = profileSourceId;
     if (pseudonymize) {
       code ??= await pseudonymCodeFor(repo, projectId, names);
-      folderName = codedFolder(code, profileSourceId);
+      folderName ??= codedFolder(code, profileSourceId);
       // Fail closed: never fall back to the handle in a name.
       if (!folderName) throw new Error("the profile has no participant code, so its folder cannot be named");
       record ??= await readRecord(folderName);

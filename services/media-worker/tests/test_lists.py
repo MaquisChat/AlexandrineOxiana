@@ -51,6 +51,16 @@ def test_a_list_inside_a_list_is_cleaned_too(worker, tmp_path, monkeypatch):
     assert "SECRET" not in text
 
 
+def test_cookies_and_comments_of_a_post_in_a_list_are_not_handed_on(worker, tmp_path, monkeypatch):
+    post = {"id": "post1", "cookies": "SECRET", "comment_count": 1, "comments": [{"id": "c1", "author": "invented_commenter", "text": "An invented remark"}]}
+    monkeypatch.setenv("FAKE_YTDLP_INFO", json.dumps({"entries": [post]}))
+    job = _list(worker, tmp_path / "c")
+    info, text = _read(job)
+    assert info["entries"] == [{"id": "post1", "comment_count": 1}]
+    assert "SECRET" not in text and "invented_commenter" not in text
+    assert job["result"]["meta"]["comments"] == []
+
+
 def test_a_list_that_breaks_off_keeps_the_posts_it_has(worker, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_YTDLP_MODE", "ratelimit-flat")
     job = _list(worker, tmp_path / "c")
