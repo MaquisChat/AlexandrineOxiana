@@ -1039,6 +1039,70 @@ describe("unattended scans against the stand-in (Z2)", () => {
     expect(goneOf(retried.items)).toEqual([["zotero:GONEGONE", "deleted"]]);
   });
 
+  describe("FR-1018: what Zotero's server lets one ask, and an error it answers", () => {
+    const childrenAsked = () => z.requests.flatMap((r) => /^\/users\/42\/items\/([A-Z0-9]+)\/children\?/u.exec(r.path)?.[1] ?? []);
+    const bytes = Buffer.from("made-up bytes");
+    const stored = (contentType: string, parent?: string, data: Record<string, unknown> = {}) =>
+      z.addItem(U, { itemType: "attachment", title: `A ${contentType}`, contentType, filename: "f.bin", ...data }, { ...(parent ? { parent } : {}), file: { bytes } });
+    const link = (contentType: string, parent?: string) => z.addItem(U, { itemType: "attachment", title: "A link", linkMode: "linked_url", url: "https://example.org/", contentType }, parent ? { parent } : {});
+
+    it("an incremental run asks an item, a PDF, an EPUB and a kept web page for their children, and no other attachment", async () => {
+      const since = z.libraryVersion(U);
+      const book = z.addItem(U, { itemType: "book", title: "Book" });
+      const readable = [stored("application/pdf", book), stored("application/epub+zip", book), stored("text/html", book, { linkMode: "imported_url" })];
+      readable.push(z.addItem(U, { itemType: "attachment", linkMode: "linked_file", path: "/nowhere/linked.pdf", contentType: "application/pdf" }, { parent: book }));
+      for (const [i, a] of readable.entries()) highlight(a, `marked in ${i}`);
+      for (const t of ["application/msword", "image/png", "audio/mpeg", "text/plain", "application/zip", "", "text/html; charset=utf-8"]) stored(t, book);
+      link("application/pdf", book);
+      link("text/html", book);
+      const { items, result } = await scanFake({ since });
+      expect(contentOf(items)).toEqual([`zotero:${book}`]);
+      // Nothing a reader can mark up is lost: the highlights of all four came in.
+      expect(items[0]!.annotations!.map((a) => a.quote).sort()).toEqual(["marked in 0", "marked in 1", "marked in 2", "marked in 3"]);
+      expect(childrenAsked().sort()).toEqual([book, ...readable].sort());
+      expect(result.completed).toBe(true);
+    });
+
+    it("a changed note that stands alone is asked for its children, the picture it holds is not", async () => {
+      const since = z.libraryVersion(U);
+      const note = z.addItem(U, { itemType: "note", note: "<p>with a picture</p>" });
+      stored("image/png", note, { linkMode: "embedded_image" });
+      const { items, result } = await scanFake({ since });
+      expect(items).toEqual([]);
+      expect(childrenAsked()).toEqual([note]);
+      expect(result.completed).toBe(true);
+    });
+
+    it("the same where an attachment is itself the top item", async () => {
+      const since = z.libraryVersion(U);
+      const readable = [stored("application/pdf"), stored("application/epub+zip")];
+      for (const a of readable) highlight(a, "marked alone");
+      const others = [stored("application/msword"), stored("image/png"), link("text/html")];
+      const { items, result } = await scanFake({ since });
+      expect(contentOf(items).sort()).toEqual([...readable, ...others].map((k) => `zotero:${k}`).sort());
+      expect(items.filter((i) => i.annotations?.length === 1).map((i) => i.key).sort()).toEqual(readable.map((k) => `zotero:${k}`).sort());
+      expect(childrenAsked().sort()).toEqual([...readable].sort());
+      expect(result.completed).toBe(true);
+    });
+
+    it("an error answer nothing here covers ends the scan with the one-time import's own sentence, and the result tells it from a service that could not be reached", async () => {
+      z.addItem(U, art("A"));
+      const ends = async (status: number | "drop") => {
+        const orig = z.serve.bind(z);
+        z.serve = (req, host) => (req.path.startsWith("/users/42/items?") ? { status: status === "drop" ? 0 : status, headers: {}, body: "made-up words", ...(status === "drop" ? { drop: true as const } : {}) } : orig(req, host));
+        const { items, result } = await scanFake();
+        z.serve = orig;
+        expect(items).toEqual([{ key: "zotero-web:", files: [], unreadable: "Zotero's online service could not be reached or answered with an error, so nothing was imported. Try again later." }]);
+        return result.answeredWithError;
+      };
+      for (const s of [400, 405, 413, 422]) expect([s, await ends(s)]).toEqual([s, true]);
+      for (const s of [429, 500, 503, "drop"] as const) expect([s, await ends(s)]).toEqual([s, undefined]);
+      // A later scan of the same adapter starts anew: nothing is kept from the one before.
+      const { result } = await scanFake();
+      expect(result).not.toHaveProperty("answeredWithError");
+    });
+  });
+
   it("a page cut in the middle of its body is read again (M7)", async () => {
     for (let i = 0; i < 250; i++) z.addItem(U, art(`Item ${i}`));
     z.dropConnectionOnPage(2, { mode: "midBody" });

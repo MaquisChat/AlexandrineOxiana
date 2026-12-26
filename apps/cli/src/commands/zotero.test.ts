@@ -238,6 +238,14 @@ describe("ao zotero check-key", () => {
     }
   });
 
+  it("FR-1018: an error Zotero answers that nothing here covers (a 400) is said as such, not as a service that could not be reached", async () => {
+    z.failNext(1, 400);
+    const r = await ao(["zotero", "check-key"]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("Zotero's online service answered with an error. Try again later.");
+    expect(r.stderr).not.toContain("on purpose");
+  });
+
   it("FR-507: a key check that works clears the pauses Zotero's refusals set, as the app's does; an undo's pause stays", async () => {
     z.addGroup(9, "Fieldwork group");
     const other = "group:10";

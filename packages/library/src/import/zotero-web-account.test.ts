@@ -301,6 +301,21 @@ describe("checkZoteroKey", () => {
     expect(JSON.stringify([e.message, e.stack])).not.toContain(KEY);
   });
 
+  it.each([400, 405, 413, 302])("FR-1018: an answer nothing here covers (%d) is zotero-error, with the sync's own sentence and nothing Zotero said, for both questions", async (status) => {
+    const m = new MockAgent();
+    m.disableNetConnect();
+    toClose.push(m);
+    m.get(API).intercept({ path: () => true, method: "GET" }).reply(status, "made-up words of the server", { headers: { "content-type": "text/plain" } }).persist();
+    for (const ask of [() => checkZoteroKey({ dispatcher: m, sleep }), () => zoteroLibraryUnchanged({ ref: "user:42", since: 1, dispatcher: m, sleep })]) {
+      const e = await caught(ask());
+      expect(e.reason).toBe("zotero-error");
+      expect(e.message).toBe("Zotero's online service answered with an error. Try again later.");
+      expect(e.backoffUntil).toBeUndefined();
+    }
+    // Such an answer is final: nothing is asked twice.
+    expect(sleeps).toEqual([]);
+  });
+
   it("a transient 503 is retried and the check succeeds", async () => {
     z.failNext(1, 503);
     expect((await check()).userId).toBe("42");

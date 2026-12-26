@@ -60,7 +60,8 @@
  * Incremental (R72, R73): items carry `version` (`<user|group>:<id>/<key>`, a token over the
  * versions of the item and everything under it). `since` asks Zotero only for what changed after
  * that library version (`/items?since=`), then fetches each changed item's parent and children so
- * the whole item is compared; `/deleted?since=` is counted and its known keys yielded as gone (above;
+ * the whole item is compared (an attachment is asked for its children only where Zotero's server allows it: a PDF,
+ * an EPUB or a kept web page, FR-1018); `/deleted?since=` is counted and its known keys yielded as gone (above;
  * nothing is deleted here). startZoteroWebImport reads `since` from the project's import settings
  * and, when the batch finished, records the library version Zotero reported (a governed, audited
  * write); resumeZoteroWebImport resumes a batch with the `since` and files mode it started with and
@@ -258,10 +259,23 @@ export const ZOTERO_WEB_NOTES = {
 
 /** Package-internal (zotero-web-account.ts). */
 export class ZoteroWebError extends Error {
-  constructor(readonly reason: string) {
+  /**
+   * @param status With the reason `unavailable`: the status of the answer the question ended on (FR-1018); absent when no
+   *   answer came (Zotero could not be reached, or its answer broke off).
+   */
+  constructor(
+    readonly reason: string,
+    readonly status?: number,
+  ) {
     super(reason);
   }
 }
+
+/**
+ * FR-1018: Zotero did answer, but with an error no other reason covers (a 400, say). Not so when it could not be reached,
+ * nor when it still answered 429 or 5xx after the last try. Package-internal (zotero-web-account.ts).
+ */
+export const answeredWithError = (err: unknown): boolean => err instanceof ZoteroWebError && err.status !== undefined && err.status !== 429 && err.status < 500;
 
 /** The library changed while the scan read it (412, or a different Last-Modified-Version). */
 class LibraryChanged extends Error {}
@@ -311,6 +325,8 @@ export interface ZoteroWebScanResult {
   refusedHosts: string[];
   /** Items yielded as gone: deleted in Zotero, or in Zotero's bin. */
   goneKeys: { deleted: number; bin: number };
+  /** The scan ended on an error Zotero answered that no other reason covers (FR-1018); absent for every other end. */
+  answeredWithError?: true;
 }
 
 export interface ZoteroWebAdapter extends ImportSourceAdapter {
@@ -460,7 +476,7 @@ export class ZoteroApi {
       if (s === 412) throw new LibraryChanged();
       if (s === 403 || s === 401) throw new ZoteroWebError(ZOTERO_WEB_REASONS.keyRefused);
       if (s === 404) throw new ZoteroWebError(ZOTERO_WEB_REASONS.notFound);
-      throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
+      throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable, s);
     }
   }
 
@@ -693,6 +709,16 @@ const asItem = (x: WebItem): WebItem => ({ key: x.key, version: Number.isInteger
 /** Item listings ask for the bin too (an item in Zotero's bin carries `data.deleted`). */
 const WITH_BIN = { includeTrashed: 1 } as const;
 
+/** The types of attachment Zotero's server lists children (annotations) for, compared exactly, as it does (FR-1018). */
+const ANNOTATED_TYPES: ReadonlySet<string> = new Set(["application/pdf", "application/epub+zip", "text/html"]);
+
+/**
+ * FR-1018: whether `/items/<key>/children` may be asked for this item. Zotero's server answers 400 for an attachment that
+ * is a linked address or a file of any other type; none of these can have an annotation.
+ */
+const mayHaveChildren = (i: WebItem): boolean =>
+  i.data.itemType !== "attachment" || (str(i.data.linkMode) !== "linked_url" && ANNOTATED_TYPES.has(str(i.data.contentType)));
+
 async function* pages(api: ZoteroApi, path: string, query: Record<string, string | number>): AsyncGenerator<{ items: WebItem[]; headers: Headers }> {
   let start = 0;
   for (;;) {
@@ -820,12 +846,14 @@ async function changedTree(api: ZoteroApi, prefix: string, since: number, result
     const t = topOf(i.key);
     if (t && !skip(t)) tops.add(t);
   }
-  // The whole of each changed item: its children, and the children of its attachments.
+  // The whole of each changed item: its children, and the children of its attachments (of those that may have any).
   for (const t of tops) {
+    const top = tree.byKey.get(t);
+    if (top && !mayHaveChildren(top)) continue;
     for await (const p of pages(api, `${prefix}/items/${t}/children`, WITH_BIN)) {
       for (const c of p.items) {
         tree.add(c);
-        if (c.data.itemType === "attachment" && !c.data.deleted) {
+        if (c.data.itemType === "attachment" && !c.data.deleted && mayHaveChildren(c)) {
           for await (const q of pages(api, `${prefix}/items/${c.key}/children`, WITH_BIN)) for (const a of q.items) tree.add(a);
         }
       }
@@ -958,6 +986,11 @@ async function* scanWeb(
   readVersions: { zoteroReadVersions?: number[] },
 ): AsyncGenerator<ScanItem> {
   const fail = (reason: string): ScanItem => ({ key: "zotero-web:", files: [], unreadable: reason });
+  /** The scan ends on `err`: its reason, and in the result whether Zotero answered with an error no reason covers (FR-1018). */
+  const failOn = (err: unknown): ScanItem => {
+    if (answeredWithError(err)) result.answeredWithError = true;
+    return fail(err instanceof ZoteroWebError ? err.reason : ZOTERO_WEB_REASONS.unavailable);
+  };
   result.completed = false;
   result.deletedInZotero = 0;
   result.downloadsFailed = 0;
@@ -965,6 +998,7 @@ async function* scanWeb(
   result.goneKeys = { deleted: 0, bin: 0 };
   delete result.libraryVersion;
   delete result.backoffUntil;
+  delete result.answeredWithError;
   if (!ctx) {
     yield fail(ZOTERO_WEB_REASONS.unavailable);
     return;
@@ -1056,7 +1090,7 @@ async function* scanWeb(
     }
   } catch (err) {
     if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.reason ?? err;
-    yield fail(err instanceof ZoteroWebError ? err.reason : ZOTERO_WEB_REASONS.unavailable);
+    yield failOn(err);
     return;
   }
 
@@ -1283,7 +1317,7 @@ async function* scanWeb(
     // scan ends and the engine stops the batch, resumable; nothing of the item in hand was yielded.
     if (isDiskFull(err)) throw err;
     // A refused key mid-scan (revoked while importing): the rest cannot be read.
-    yield fail(err instanceof ZoteroWebError ? err.reason : ZOTERO_WEB_REASONS.unavailable);
+    yield failOn(err);
     return;
   }
 
@@ -1293,7 +1327,7 @@ async function* scanWeb(
       await api.checkLibrary(prefix);
     } catch (err) {
       if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.reason ?? err;
-      yield fail(err instanceof ZoteroWebError ? err.reason : ZOTERO_WEB_REASONS.unavailable);
+      yield failOn(err);
       return;
     }
     for (const [k, g] of gone) {

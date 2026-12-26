@@ -282,6 +282,39 @@ describe("FakeZotero: back-off and failures", () => {
   });
 });
 
+describe("FakeZotero: children (FR-1018)", () => {
+  it("an attachment may be asked for its children only as a PDF, an EPUB or a kept web page; any other is a 400 with the server's sentence", async () => {
+    const book = z.addItem(U, { itemType: "book", title: "B" });
+    const bytes = Buffer.from("made-up bytes");
+    const stored = (contentType: string, data: Record<string, unknown> = {}) => z.addItem(U, { itemType: "attachment", contentType, ...data }, { parent: book, file: { bytes } });
+    const link = (contentType: string, linkMode = "linked_url") => z.addItem(U, { itemType: "attachment", linkMode, contentType, url: "https://example.org/" }, { parent: book });
+    const asked = async (key: string) => {
+      const r = await get(`/users/42/items/${key}/children?format=json`);
+      return { status: r.status, says: r.status === 200 ? r.json() : r.text, version: r.headers["last-modified-version"] };
+    };
+    const allowed = [stored("application/pdf"), stored("application/epub+zip"), stored("text/html", { linkMode: "imported_url" }), link("application/pdf", "linked_file")];
+    const refused = [
+      stored("application/msword"),
+      stored("image/png"),
+      stored("image/png", { linkMode: "embedded_image" }),
+      stored("audio/mpeg"),
+      stored("text/plain"),
+      stored("application/xhtml+xml"),
+      stored("text/html; charset=utf-8"), // compared exactly
+      stored(""),
+      link("text/html"),
+      link("application/pdf"),
+    ];
+    const v = String(z.libraryVersion(U));
+    for (const k of allowed) expect(await asked(k)).toEqual({ status: 200, says: [], version: v });
+    // An error carries no Last-Modified-Version.
+    for (const k of refused) expect(await asked(k)).toEqual({ status: 400, says: "/children can only be called on PDF, EPUB, and snapshot attachments", version: undefined });
+    // A regular item and a note are asked as ever.
+    expect((await asked(book)).says).toHaveLength(allowed.length + refused.length);
+    expect(await asked(z.addItem(U, { itemType: "note", note: "<p>n</p>" }))).toMatchObject({ status: 200, says: [] });
+  });
+});
+
 describe("FakeZotero: files", () => {
   const bytes = Buffer.from("%PDF-1.4 fake bytes");
   const md5 = createHash("md5").update(bytes).digest("hex");

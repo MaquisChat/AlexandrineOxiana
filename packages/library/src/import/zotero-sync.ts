@@ -33,7 +33,8 @@
  *        finished                 the batch finished, nothing failed, no refused host, no download to retry;
  *        finished-with-problems   the batch finished with failed items, refused hosts or downloads to retry;
  *        failed                   a refusal (1.), the cheap check or the key check failed, the scan failed (its
- *                                 failure item: offline, key-refused, library-gone, too-large, library-changing …),
+ *                                 failure item: offline, zotero-error (Zotero answered with an error no other reason
+ *                                 covers, FR-1018), key-refused, library-gone, too-large, library-changing …),
  *                                 or anything threw (`error`); since and fullDone as they were;
  *        stopped                  aborted (`o.signal`: its reason when it is "app-closed" or "project-locked", else
  *                                 `stopped-by-you`), the batch suspended by someone else (closing the library:
@@ -214,11 +215,15 @@ const ACCOUNT_REASON: Record<ZoteroAccountReason, ZoteroSyncReason> = {
   "key-refused": "key-refused",
   "library-gone": "library-gone",
   offline: "offline",
+  "zotero-error": "zotero-error",
   "backing-off": "backing-off",
 };
 
-/** The scan's failure sentence (ZOTERO_WEB_REASONS) as a reason. */
-function scanReason(sentence: string): ZoteroSyncReason {
+/**
+ * The scan's failure sentence (ZOTERO_WEB_REASONS) as a reason. One sentence says both that Zotero could not be reached
+ * and that it answered with an error: `answered` (the scan's result, FR-1018) tells which.
+ */
+function scanReason(sentence: string, answered: boolean): ZoteroSyncReason {
   switch (sentence) {
     case ZOTERO_WEB_REASONS.noKey:
       return "key-missing";
@@ -229,7 +234,7 @@ function scanReason(sentence: string): ZoteroSyncReason {
     case ZOTERO_WEB_REASONS.notFound:
       return "library-gone";
     case ZOTERO_WEB_REASONS.unavailable:
-      return "offline";
+      return answered ? "zotero-error" : "offline";
     case ZOTERO_WEB_REASONS.tooLarge:
       return "too-large";
     case ZOTERO_WEB_REASONS.changing:
@@ -568,7 +573,7 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
     }
     if (result.state !== "finished") throw new Ending("failed", "error");
     if (detail.scanFailure !== undefined) {
-      const reason = scanReason(detail.scanFailure);
+      const reason = scanReason(detail.scanFailure, sr.answeredWithError === true);
       throw new Ending("failed", reason === "key-refused" ? await refusedFor() : reason);
     }
     // R244 a (A7, R214, R215): the scan did not see the whole picture — the batch's own note (a full run whose key list

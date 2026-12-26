@@ -14,7 +14,8 @@
  *   [basics]  https://www.zotero.org/support/dev/web_api/v3/basics
  *   [syncing] https://www.zotero.org/support/dev/web_api/v3/syncing
  *   [upload]  https://www.zotero.org/support/dev/web_api/v3/file_upload  (the part on downloading)
- * Where the documents are silent the comment says "INFERRED" (what the existing client in
+ *   [server]  Zotero's own server program (github.com/zotero/dataserver), as read in December 2026
+ * Where these are silent the comment says "INFERRED" (what the existing client in
  * src/import/zotero-web.ts expects, or what the live service is known to do) or "UNCONFIRMED".
  *
  * Safety: every request is recorded in `requests` with the key's value replaced by KEY_MARKER; any
@@ -67,6 +68,8 @@ const DEFAULT_KEY = "FakeZoteroKeyAbCd0123456";
 const KEY_ALPHABET = "23456789ABCDEFGHIJKLMNPQRSTUVWXYZ";
 const DEFAULT_LIMIT = 25; // [basics] limit: default 25
 const MAX_LIMIT = 100; // [basics] limit: 1-100
+/** [server] The types of attachment that may have children (their annotations), compared exactly. */
+const CHILD_TYPES: readonly unknown[] = ["application/pdf", "application/epub+zip", "text/html"];
 
 /** The fields of an item's `data` that tests commonly set; any other field passes through. */
 export interface ZoteroItemData {
@@ -266,7 +269,7 @@ export class FakeZotero {
     groups: "all",
   };
   private pendingBackoff: number | undefined;
-  private failing: { left: number; status: 429 | 500 | 503; retryAfter?: number } | undefined;
+  private failing: { left: number; status: 400 | 429 | 500 | 503; retryAfter?: number } | undefined;
   private dropPage: { n: number; path?: string; mode: "before" | "midBody" } | undefined;
   private storageFailure: { mode: StorageFailure; left: number } | undefined;
   /** The redirect base of the account: scheme, host and path prefix, ending in "/". */
@@ -592,8 +595,8 @@ export class FakeZotero {
     this.pendingBackoff = seconds;
   }
 
-  /** The next `n` API requests answer `status`, with `Retry-After` when given ([basics]: 429 and 503 may carry it). */
-  failNext(n: number, status: 429 | 500 | 503, retryAfter?: number): void {
+  /** The next `n` API requests answer `status`, with `Retry-After` when given ([basics]: 429 and 503 may carry it; a 400 never does). */
+  failNext(n: number, status: 400 | 429 | 500 | 503, retryAfter?: number): void {
     this.failing = { left: n, status, ...(retryAfter !== undefined ? { retryAfter } : {}) };
   }
 
@@ -759,8 +762,17 @@ export class FakeZotero {
       return stamped(json(200, this.itemJson(lib, it)), it.version);
     }
     if (a === "items" && b && c === "children" && rest.length === 3) {
-      if (!lib.items.has(b)) return text(404, "Not Found");
-      return notModified() ?? this.itemsList(url, lib, itemQ, b);
+      const it = lib.items.get(b);
+      if (!it) return text(404, "Not Found");
+      const pre = notModified();
+      if (pre) return pre;
+      // [server] ItemsController: an attachment may be asked for its children only when it is a file (not a linked
+      // address) of one of three types; any other is a 400 with this sentence (and, as every error but 412, without
+      // Last-Modified-Version).
+      if (it.data.itemType === "attachment" && (it.data.linkMode === "linked_url" || !CHILD_TYPES.includes(it.data.contentType))) {
+        return text(400, "/children can only be called on PDF, EPUB, and snapshot attachments");
+      }
+      return this.itemsList(url, lib, itemQ, b);
     }
     if (a === "items" && b && c === "file" && rest.length === 3) {
       const bad = this.badParams(url, base);

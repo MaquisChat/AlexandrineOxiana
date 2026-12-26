@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@ao/core";
 import { zoteroSyncReasonText } from "@ao/shared";
-import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
+import { buildPdf, buildZip, tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { deviceNoticesIdle, readDeviceNotices } from "../device-notices.js";
@@ -1522,5 +1522,119 @@ describe("R781 (Minor 7): a sync with too little room says the disk is full", ()
     const r = await sync(await linked(linkOf(p)), {}, { index });
     expect(r).toMatchObject({ outcome: "failed", reason: "error" });
     expect(zoteroSyncReasonText(r.reason, new Date())).toBe("Something went wrong during the sync.");
+  });
+});
+
+describe("FR-1018: a sync against what Zotero's own server answers", () => {
+  const WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  const word = buildZip([
+    { name: "[Content_Types].xml", data: `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="${WORD}.main+xml"/></Types>` },
+    { name: "word/document.xml", data: "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body/></w:document>" },
+  ]);
+  /** Attachments whose `/children` Zotero's server refuses (400): a linked address, and a file that is no PDF, EPUB or kept page. */
+  const CHILDLESS: Array<[string, Record<string, unknown>, Uint8Array | undefined]> = [
+    ["only a link", { title: "A link", linkMode: "linked_url", url: "https://example.org/paper.pdf", contentType: "application/pdf" }, undefined],
+    ["a Word file", { title: "Notes", contentType: WORD, filename: "notes.docx" }, word],
+    ["a picture", { title: "Map", contentType: "image/png", filename: "map.png" }, tinyPng()],
+    ["a recording", { title: "Talk", contentType: "audio/mpeg", filename: "talk.mp3" }, Buffer.from("a made-up recording")],
+    ["a text file", { title: "Log", contentType: "text/plain", filename: "log.txt" }, Buffer.from("a made-up log")],
+  ];
+  const addedBook = { itemType: "book", title: "Added book", creators: [{ creatorType: "author", firstName: "Ada", lastName: "Writer" }], date: "2021", publisher: "A press" };
+  const attach = (data: Record<string, unknown>, bytes: Uint8Array | undefined, parent?: string) =>
+    z.addItem(U, { itemType: "attachment", ...data }, { ...(parent ? { parent } : {}), ...(bytes ? { file: { bytes } } : {}) });
+
+  it.each(CHILDLESS)("a book added with %s: the sync brings the book in and moves the remembered version on, and the next syncs work", async (_name, data, bytes) => {
+    const p = await project();
+    await articles(2);
+    await sync(await linked(linkOf(p)));
+    const before = zoteroWebSince(repo, p.id, U);
+    const book = z.addItem(U, addedBook);
+    attach(data, bytes, book);
+    expect(await sync(await stored())).toMatchObject({ outcome: "finished", counts: { new: 1, failed: 0 } });
+    expect(sourceCount(p)).toBe(3);
+    const after = zoteroWebSince(repo, p.id, U);
+    expect(after).toBe(z.libraryVersion(U));
+    expect(after).not.toBe(before);
+    // The next syncs: nothing changed; then the book itself.
+    expect((await sync(await stored())).outcome).toBe("up-to-date");
+    z.editItem(U, book, { title: "Added book, second edition" });
+    expect(await sync(await stored())).toMatchObject({ outcome: "finished", counts: { new: 0, changed: 1, failed: 0 } });
+    expect(zoteroWebSince(repo, p.id, U)).toBe(z.libraryVersion(U));
+    expect(sourceCount(p)).toBe(3);
+  });
+
+  it("the same attachments standing alone, each its own top item, hold no sync up either", async () => {
+    const p = await project();
+    await articles(1);
+    await sync(await linked(linkOf(p)));
+    for (const [, data, bytes] of CHILDLESS) attach(data, bytes);
+    expect(await sync(await stored())).toMatchObject({ outcome: "finished", counts: { new: CHILDLESS.length, failed: 0 } });
+    expect(zoteroWebSince(repo, p.id, U)).toBe(z.libraryVersion(U));
+    expect((await sync(await stored())).outcome).toBe("up-to-date");
+  });
+
+  it("a note that stands alone and holds a picture (Zotero keeps it as an attachment of the note) holds no sync up, nor does an attachment without a type", async () => {
+    const p = await project();
+    await articles(1);
+    await sync(await linked(linkOf(p)));
+    const before = zoteroWebSince(repo, p.id, U);
+    const note = z.addItem(U, { itemType: "note", note: "<p>a made-up note with a picture</p>" });
+    attach({ linkMode: "embedded_image", contentType: "image/png", filename: "image.png" }, tinyPng(), note);
+    const book = z.addItem(U, addedBook);
+    attach({ title: "No type", contentType: "", filename: "thing" }, Buffer.from("made-up bytes"), book);
+    expect(await sync(await stored())).toMatchObject({ outcome: "finished", counts: { new: 1, failed: 0 } });
+    expect(zoteroWebSince(repo, p.id, U)).toBe(z.libraryVersion(U));
+    expect(zoteroWebSince(repo, p.id, U)).not.toBe(before);
+    expect((await sync(await stored())).outcome).toBe("up-to-date");
+    // The note itself is changed: the same.
+    z.editItem(U, note, { note: "<p>changed</p>" });
+    expect(["finished", "up-to-date"]).toContain((await sync(await stored())).outcome);
+    expect(zoteroWebSince(repo, p.id, U)).toBe(z.libraryVersion(U));
+  });
+
+  /** From now on the requests whose path begins with `path` get `answer` (Zotero's own errors are plain text); returns the undo. */
+  function answers(path: string, answer: Partial<FakeResponse>): () => void {
+    const orig = z.serve.bind(z);
+    z.serve = (req, host) => (req.path.startsWith(path) ? { status: 0, headers: {}, body: "a made-up refusal", ...answer } : orig(req, host));
+    return () => void (z.serve = orig);
+  }
+
+  it.each([
+    ["the cheap question", "/users/42/items/top?"],
+    ["the question about the key", "/keys/current"],
+    ["the listing", "/users/42/items?"],
+    ["a later request of the scan", "/users/42/collections?"],
+    ["the list of what was deleted", "/users/42/deleted?"],
+  ])("Zotero answers %s with an error nothing here covers (a 400): the status says it answered with an error, not that it could not be reached", async (_name, path) => {
+    const p = await project();
+    const [a] = await articles(2);
+    await sync(await linked(linkOf(p)));
+    const since = zoteroWebSince(repo, p.id, U);
+    z.editItem(U, a!, { title: "Article 0, revised" });
+    const undo = answers(path, { status: 400 });
+    const r = await sync(await stored());
+    undo();
+    expect(r).toMatchObject({ outcome: "failed", reason: "zotero-error" });
+    expect(zoteroSyncReasonText(r.reason, new Date())).toBe("Zotero's online service answered with an error. Try again later.");
+    expect((await history())[0]).toMatchObject({ id: r.id, outcome: "failed", reason: "zotero-error" });
+    expect(zoteroWebSince(repo, p.id, U)).toBe(since);
+    expect((await stored()).paused).toBeUndefined();
+    expect(await sync(await stored())).toMatchObject({ outcome: "finished", counts: { changed: 1 } });
+    expect(zoteroWebSince(repo, p.id, U)).toBe(z.libraryVersion(U));
+  });
+
+  it.each<[string, Partial<FakeResponse>]>([
+    ["429", { status: 429 }],
+    ["500", { status: 500 }],
+    ["503", { status: 503 }],
+    ["a connection that breaks", { drop: true }],
+  ])("a scan that gave up after its tries at %s stays as it was: could not be reached", async (_name, answer) => {
+    const p = await project();
+    await articles(1);
+    const undo = answers("/users/42/items?", answer);
+    const r = await sync(await linked(linkOf(p)));
+    undo();
+    expect(r).toMatchObject({ outcome: "failed", reason: "offline" });
+    expect(zoteroSyncReasonText(r.reason, new Date())).toBe("Zotero could not be reached; check the internet connection.");
   });
 });
