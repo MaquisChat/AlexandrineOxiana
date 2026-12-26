@@ -269,6 +269,8 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
    * of Instagram's own, which the tool's files do not tell: nothing says that a missing one lies before the end.
    */
   const ends = new Map<string, number>();
+  /** Of the same lists, the posts each shows that are not pinned, also those that an earlier list showed already. */
+  const unpinned = new Map<string, Set<string>>();
   for (const res of results) {
     const en = readEnumeration(res.docs, c, tool);
     if (!profile || (!profile.handle && en.profile.handle)) profile = en.profile;
@@ -281,13 +283,14 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
     }
     if (tool === "gallery-dl" && reported === undefined) {
       ends.set(res.listing.listing, res.listing.listing === "highlights" ? Infinity : Math.min(...en.entries.filter((e) => !e.pinned).map((e) => e.timestamp ?? Infinity)));
+      unpinned.set(res.listing.listing, new Set(en.entries.filter((e) => !e.pinned).map((e) => e.id)));
     }
     for (const e of unique) {
       listedIds.add(e.id);
       listed.push({ ...e, listing: res.listing.listing });
     }
   }
-  return { profile: profile ?? { links: [] }, listed, listedIds, incompleteListings, ends };
+  return { profile: profile ?? { links: [] }, listed, listedIds, incompleteListings, ends, unpinned };
 }
 
 /** Instagram's letters for a post are a number that grows with time (a private account's have more behind them). */
@@ -588,7 +591,7 @@ export function createProfileCapture(core: CaptureCore) {
       if (hooked) resetWaits();
       break;
     }
-    const { profile, listedIds, incompleteListings, ends, listed } = readListings(results, c, tool);
+    const { profile, listedIds, incompleteListings, ends, unpinned, listed } = readListings(results, c, tool);
     const { dated, entries, filtered } = limitEntries(listed, opts);
 
     // 3. Batch record first, then the profile: record, source, collection, snapshot.
@@ -777,22 +780,18 @@ export function createProfileCapture(core: CaptureCore) {
       // below, without the run's dates and maximum, which no longer cut a Resume's listing (R677).
       // Otherwise an id not listed is told nothing: it stays to do, and the next Resume takes it.
       const provesGone = plausible && !(listed.length === 0 && checked.length > 0);
-      const lists = results.map((r) => r.listing.listing);
+      const lists = results.map((r) => r.listing.listing).filter((l) => l !== "highlights");
       /**
-       * FR-1035: Instagram's lists are looked at one by one. The ids stand list after list, so one that is missing is of
-       * the list of its listed neighbours, or of one between them (a highlight, known by its number, of none of these),
-       * and each of these must prove it gone. A list without a number (`ends`) does so only when a post it listed after
-       * the id is still there, and is older: an old one that was pinned then stands first too.
+       * FR-1035: a run does not keep which of Instagram's lists an id was found in, and one reel can stand in two (the
+       * posts list shows reels too), so its neighbours do not tell. Every list asked must prove the id gone, but that of
+       * the highlights (`readListings`): it proves nothing, and a highlight, known by its number, is never told. A list
+       * that did not come back whole proves nothing either. One without a number (`ends`) does so only when it still
+       * shows a post that stood after the id and is older: an old one that was or is pinned stands first whatever its age.
        */
       const goneFrom = (id: string, i: number): boolean => {
         if (tool !== "gallery-dl") return incompleteListings.size === 0;
-        if (/^\d{14,}$/.test(id)) return false; // a highlight: see `readListings`
-        const after = ids.slice(i + 1).flatMap((x) => pool.get(x) ?? []);
-        const before = ids.slice(0, i).filter((x) => pool.has(x)).at(-1);
-        const from = before === undefined ? 0 : lists.indexOf(pool.get(before)!.listing);
-        const to = after.length ? lists.indexOf(after[0]!.listing) : lists.length - 1;
-        const its = lists.slice(from, to + 1).filter((l) => l !== "highlights");
-        return its.length > 0 && its.every((l) => !incompleteListings.has(l) && (!ends.has(l) || after.some((e) => e.listing === l && !e.pinned && madeBefore(e.id, id))));
+        if (/^\d{14,}$/.test(id) || !lists.length) return false;
+        return lists.every((l) => !incompleteListings.has(l) && (!ends.has(l) || ids.slice(i + 1).some((x) => unpinned.get(l)?.has(x) && madeBefore(x, id))));
       };
       if (provesGone) unlisted = ids.filter((id, i) => !listedIds.has(id) && goneFrom(id, i)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: fallbackListing }));
     }

@@ -1133,6 +1133,76 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
       expect(await resumed(["reels"], ids)).toEqual(told(items.slice(0, 6).map((it) => it.id), "created"));
     });
 
+    it("a Resume of posts and reels tells nothing of a post beyond the end of a posts list that was cut, though reels of the grid before and after it are still there", async () => {
+      const prof = synthetic("instagram");
+      // Everything exists. 0 to 7 are in the grid, of which 5 and 7 are reels too; 8 and 9 are only reels. Instagram counts 8 posts, 5 come.
+      const reel = (i: number) => ({ ...prof.items[i]!, listing: "reels" });
+      await setProfile({ ...prof, items: [...prof.items.slice(0, 8), ...[5, 7, 8, 9].map(reel)], cutAfter: 5 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      const ids = prof.items.slice(0, 10).map((it) => it.id);
+      expect(await resumed(["posts", "reels"], ids)).toEqual(told(ids.filter((_, i) => i !== 6), "created"));
+      expect(await resumed(["reels", "posts"], [5, 7, 8, 9, 0, 1, 2, 3, 4, 6].map((i) => ids[i]!))).toEqual(told(ids.filter((_, i) => i !== 6), "created"));
+    });
+
+    it("a Resume of posts and reels tells a deleted post as gone when both lists went past its place, also when every reel is in the grid too", async () => {
+      const prof = synthetic("instagram");
+      const items = [...prof.items, ...[5, 9].map((i) => ({ ...prof.items[i]!, listing: "reels" }))];
+      await setProfile({ ...prof, items: items.filter((it) => it.id !== prof.items[3]!.id) });
+      const ids = prof.items.map((it) => it.id);
+      expect(await resumed(["posts", "reels"], ids)).toEqual({ ...told(ids, "created"), [ids[3]!]: "NOT_FOUND_OR_REMOVED" });
+    });
+
+    it("a Resume of posts tells nothing of those beyond the end of a list that is shorter than Instagram's own count", async () => {
+      const prof = synthetic("instagram");
+      await setProfile({ ...prof, cutAfter: 5 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      const ids = prof.items.map((it) => it.id);
+      expect(await resumed(["posts"], ids)).toEqual(told(ids.slice(0, 5), "created"));
+    });
+
+    it("a Resume tells nothing of a missing reel between the last post and the next listed reel: the whole list of the posts alone proves nothing about it", async () => {
+      const prof = synthetic("instagram");
+      const items = prof.items.map((it, i) => (i < 4 ? it : { ...it, listing: "reels" }));
+      await setProfile({ ...prof, items, cutAfter: 5 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      // The oldest reel was pinned when the run began, and is no longer.
+      const ids = [...items.slice(0, 4), items[11]!, ...items.slice(4, 9)].map((it) => it.id);
+      expect(await resumed(["posts", "reels"], ids)).toEqual(told(ids.filter((id) => id !== items[11]!.id), "created"));
+    });
+
+    it("a Resume does not take an old reel that is pinned now, and so listed first, for proof that the list went past a missing one", async () => {
+      const prof = synthetic("instagram");
+      const items = reels();
+      await setProfile({ ...prof, items: items.map((it, i) => (i === 11 ? { ...it, pinned: true } : it)), cutAfter: 6 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      const ids = items.map((it) => it.id);
+      expect(await resumed(["reels"], ids)).toEqual(told([0, 1, 2, 3, 4, 11].map((i) => ids[i]!), "created"));
+    });
+
+    it("a Resume of posts and highlights tells nothing of a missing highlight, though the list of the posts was whole; nor of a post when only highlights are asked", async () => {
+      const prof = synthetic("instagram");
+      const highlights = [0, 1, 2].map((i) => ({ id: `1790000000000005${i}`, title: `Highlight ${i}`, pictures: [{ id: `310000000000000005${i}`, timestamp: T0 + i * 86400 }] }));
+      const [first, second, third] = highlights.map((h) => h.id);
+      const posts = prof.items.slice(0, 2);
+      await setProfile({ ...prof, items: posts, highlights, cutAfter: 2 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      const ids = [...posts.map((it) => it.id), third!, first!, second!];
+      expect(await resumed(["posts", "highlights"], ids)).toEqual(told(ids.filter((id) => id !== third), "created"));
+      expect(await resumed(["highlights"], [posts[0]!.id, first!])).toEqual(told([first!], "created"));
+    });
+
+    it("a Resume tells nothing of a missing post when most of the posts known before are not in the list either", async () => {
+      const prof = synthetic("instagram");
+      await setProfile(prof);
+      const p = await project();
+      expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 12 });
+      await setProfile({ ...prof, items: prof.items.slice(0, 4) });
+      const seen: string[] = [];
+      const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false, onlyIds: [prof.items[0]!.id, igId(99)] }, undefined, { hooks: { afterItem: async (e) => void seen.push(e.id) } });
+      expect(r).toMatchObject({ status: "completed", failed: 0, newlyUnavailable: 0 });
+      expect(seen).toEqual([prof.items[0]!.id]);
+    });
+
     it("a profile without highlights: its posts, whose number Instagram says, are still judged, in a Resume too", async () => {
       const prof = synthetic("instagram");
       await setProfile({ ...prof, items: prof.items.filter((_, i) => i !== 4) });
