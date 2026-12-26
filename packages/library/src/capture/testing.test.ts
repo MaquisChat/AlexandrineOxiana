@@ -26,11 +26,17 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(fmt({ quality: "ready" })).toEqual(["b", undefined, false, undefined, true]);
     // nothing asked and ffmpeg found: the 720p default; ffmpeg not found: no format at all
     expect(fmt({})).toEqual(["bv*+ba/b", "res:720,fps,vcodec:h264,acodec:m4a", false, "mp4", true]);
-    expect(fmt({}, false)).toEqual([undefined, undefined, false, undefined, true]);
+    expect(fmt({}, false)).toEqual(["b", undefined, false, undefined, true]);
     expect(fmt({ quality: "ready" }, false)).toEqual(["b", undefined, false, undefined, true]);
     // an enumeration asks for no format and never aborts on fragments
     expect(fmt({ flatList: true })).toEqual([undefined, undefined, false, undefined, false]);
     expect(fmt({ metadataOnly: true, quality: "720p" })).toEqual([undefined, undefined, false, undefined, false]);
+    // TikTok: a finished file first, for its own sound (FR-1027; test_a_tiktok_video_is_asked_for_with_its_own_sound)
+    for (const [quality, f] of Object.entries({ best: "b/bv*+ba", "1080p": "b/bv*+ba", "720p": "b/bv*+ba", audio: "b/ba", ready: "b" })) {
+      const args = ytdlpArgs("https://vm.tiktok.com/ZMabc/", "/out", { quality }, true);
+      expect([quality, after(args, "-f"), args.includes("-x")]).toEqual([quality, f, quality === "audio"]);
+      expect(after(args, "--playlist-items")).toBe("0"); // test_nothing_of_a_tiktok_list_is_downloaded_but_its_details
+    }
     const a = ytdlpArgs("https://x.test/p", "/out", { quality: "720p" }, true);
     expect(a.indexOf("-f")).toBeLessThan(a.indexOf("--"));
     expect(a.at(-1)).toBe("https://x.test/p");
@@ -41,6 +47,24 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(after(g, "--filter")).toBe("date >= datetime(2026, 1, 1) and date < datetime(2027, 1, 1)");
     expect(after(g, "--range")).toBe("1-3");
     expect(after(g, "--sleep")).toBe("3-8");
+  });
+
+  it("a download only lists the captions, for a run of their own; none in a listing or for the details alone (FR-1025)", () => {
+    // Without ffmpeg and a quality: the worker's list byte for byte (test_download.py, `before`).
+    expect(ytdlpArgs("https://x.test/p", "/out", {}, false)).toEqual([
+      "--ignore-config", "--newline", "--no-color", "-o", join("/out", "%(id)s.%(ext)s"),
+      "--write-info-json", "--write-thumbnail", "--no-overwrites",
+      "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
+      "--retries", "3", "--no-playlist", "-f", "b", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",
+      "--abort-on-unavailable-fragments", "--", "https://x.test/p",
+    ]);
+    // Instagram's posts have parts: one that fails does not end the run.
+    expect(ytdlpArgs("https://www.instagram.com/reel/post9/", "/out", {}, false)).not.toContain("--abort-on-error");
+    for (const p of [{ flatList: true }, { metadataOnly: true }]) {
+      const args = ytdlpArgs("https://x.test/p", "/out", p, true);
+      expect(args.filter((a) => a.includes("sub") || a === "--abort-on-error" || a === "!is_live")).toEqual([]);
+      expect(args.filter((a) => a.endsWith("-playlist"))).toEqual([p.flatList ? "--flat-playlist" : "--no-playlist"]); // FR-1026
+    }
   });
 
   it("a failure in the middle of a download is a failure unless a finished media file was written", () => {
@@ -60,6 +84,11 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     // an enumeration keeps what it listed, a yt-dlp list only with a post in it (FR-1006); gallery-dl keeps any file
     expect(downloadKept("yt-dlp", { flatList: true }, "RATE_LIMITED", [], ["/o/p.info.json"], 1)).toBe(true);
     expect(downloadKept("yt-dlp", { flatList: true }, "RATE_LIMITED", [], ["/o/p.info.json"], 0)).toBe(false);
+    // details asked for and none written: nothing of what was asked, whatever else came (FR-1028)
+    for (const tool of ["yt-dlp", "gallery-dl"]) {
+      expect([tool, downloadKept(tool, { metadataOnly: true }, "EXTRACTOR_ERROR", ["/o/a.webp"], [])]).toEqual([tool, false]);
+      expect([tool, downloadKept(tool, { metadataOnly: true }, "EXTRACTOR_ERROR", ["/o/a.webp"], ["/o/a.info.json"])]).toEqual([tool, true]);
+    }
     expect(downloadKept("gallery-dl", {}, "NETWORK_LOST", ["/o/1.jpg"], [])).toBe(true);
   });
 
@@ -132,14 +161,20 @@ describe("the stand-in worker's jobs (R674 B)", () => {
     expect(asked).toEqual(["best", "1080p", "720p", "audio", "ready", "720p"]);
   });
 
-  it("a failure carries the platform's reason for the codes about the video", async () => {
+  it("a failure carries the tool's last lines, and the platform's reason for the codes about the video", async () => {
     w = await startToolWorker();
     process.env.FAKE_TOOL_MODE = "notfound";
     try {
       expect((await job(w, { tool: "yt-dlp" })).error).toEqual({
         code: "NOT_FOUND_OR_REMOVED",
         message: "yt-dlp failed (NOT_FOUND_OR_REMOVED)",
+        detail: "ERROR: [youtube] aoTest00001: Video unavailable. This video has been removed by the uploader",
         platformReason: "Video unavailable. This video has been removed by the uploader",
+      });
+      delete process.env.FAKE_TOOL_MODE;
+      // The addresses in it without their queries, as the worker's `redact` leaves them.
+      expect((await job(w, { tool: "yt-dlp" }, "https://www.tiktok.com/@fake.dancer/photo/7000000000000000002?_r=1")).error).toEqual({
+        code: "EXTRACTOR_ERROR", message: "yt-dlp failed (EXTRACTOR_ERROR)", detail: "ERROR: Unsupported URL: https://www.tiktok.com/@fake.dancer/photo/7000000000000000002",
       });
     } finally {
       delete process.env.FAKE_TOOL_MODE;

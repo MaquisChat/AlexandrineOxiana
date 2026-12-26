@@ -229,6 +229,12 @@ describe("grounding: creators", () => {
     const r = verifyDraft(d, [ev("/creators", d.creators, "platform-json")], { platformSnapshot: { uploader_id: "ama_k" } });
     expect(r.fields["/creators"]!.status).toBe("verified");
   });
+  it("where the platform names the account, its number is not its handle (FR-1030)", () => {
+    const snap = { platformSnapshot: { uploader_id: "2815873", owner_username: "river.person" } };
+    const status = (handle: string) => verifyDraft(draft({ type: "social-post", creators: [{ handle, role: "uploader" }] }), [], snap).fields["/creators"]!;
+    expect(status("@River.Person")).toMatchObject({ status: "verified", checks: ["platform-handle"] });
+    expect(status("2815873")).toMatchObject({ status: "conflict", reason: 'The handle "2815873" does not match the account recorded by the platform.' });
+  });
   it("is single-source for one trustworthy source with no grounding", () => {
     const r = verifyDraft(draft(), [ev("/creators", [{ family: "Okafor", role: "author" }], "zotero")], {});
     expect(r.fields["/creators"]!.status).toBe("single-source");

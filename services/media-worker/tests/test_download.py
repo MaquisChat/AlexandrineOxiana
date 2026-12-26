@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -20,13 +21,15 @@ def test_capture_download_with_fake_ytdlp_lists_files(worker, tmp_path, monkeypa
     assert job["result"]["output"] == str(out)
     assert meta["tool"] == "yt-dlp" and meta["toolVersion"] == "2026.10.22" and meta["partial"] is False
     assert sorted(Path(f).name for f in meta["infoJson"]) == ["abc123.info.json"]
-    assert sorted(Path(f).name for f in meta["files"]) == ["abc123.en.vtt", "abc123.mp4", "abc123.webp"]
+    # the author's captions in every language, and the automatic one in the language that is spoken
+    assert sorted(Path(f).name for f in meta["files"]) == ["abc123.de.vtt", "abc123.en-orig.vtt", "abc123.en.vtt", "abc123.mp4", "abc123.webp"]
     assert all(Path(f).parent == out for f in meta["files"])
     assert job["progress"] == 1
     args = json.loads(argv_file.read_text())
-    for flag in ("--write-info-json", "--write-subs", "--write-auto-subs", "--write-thumbnail", "--no-overwrites"):
+    for flag in ("--write-info-json", "--write-subs", "--abort-on-error", "--write-thumbnail", "--no-overwrites"):
         assert flag in args
-    assert args[args.index("--sub-langs") + 1] == "all"
+    assert "--write-auto-subs" not in args
+    assert args[args.index("--sub-langs") + 1] == "-all"  # they are listed, and fetched once the video is there
     assert args[args.index("--sleep-requests") + 1] == "2"
     assert args[args.index("--playlist-end") + 1] == "5"
     assert args[args.index("--dateafter") + 1] == "20260101"
@@ -42,13 +45,188 @@ def test_login_required_is_mapped(worker, tmp_path, monkeypatch):
 
 
 def test_partial_capture_is_kept_and_labeled(worker, tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_YTDLP_MODE", "ratelimit-partial")
-    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    # a post with two videos whose second is refused
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "ratelimit-video")
+    job = worker.run("capture.download", "https://www.instagram.com/reel/post9/", str(tmp_path / "c"), {"tool": "yt-dlp"})
     assert job["status"] == "done"
     meta = job["result"]["meta"]
     assert meta["partial"] is True
     assert meta["errorCode"] == "RATE_LIMITED"
-    assert [Path(f).name for f in meta["files"]] == ["abc123.mp4"]
+    assert [Path(f).name for f in meta["files"]] == ["part1.mp4", "part1.webp", "part2.webp"]
+
+
+@pytest.mark.parametrize("mode,code,first", [("ratelimit-first", "RATE_LIMITED", ["part1.webp"]), ("picture-first", "EXTRACTOR_ERROR", [])])
+def test_a_first_part_that_fails_does_not_cost_the_others(worker, tmp_path, monkeypatch, mode, code, first):
+    monkeypatch.setenv("FAKE_YTDLP_MODE", mode)
+    job = worker.run("capture.download", "https://www.instagram.com/reel/post9/", str(tmp_path / "c"), {"tool": "yt-dlp"})
+    assert job["status"] == "done", job
+    assert (job["result"]["meta"]["partial"], job["result"]["meta"]["errorCode"]) == (True, code)
+    assert _names(job) == [*first, "part2.mp4", "part2.webp"]
+
+
+# ---------- FR-1025: a caption never costs the video ----------
+
+
+def _names(job):
+    return [Path(f).name for f in job["result"]["meta"]["files"]]
+
+
+@pytest.mark.parametrize("refused,captions", [
+    ("translated", ["abc123.de.vtt", "abc123.en-orig.vtt", "abc123.en.vtt"]),  # the machine translations are never asked for
+    ("de", ["abc123.en-orig.vtt", "abc123.en.vtt"]),  # one of the author's own
+    ("en-orig", ["abc123.de.vtt", "abc123.en.vtt"]),  # the automatic one
+    ("de,en,en-orig", []),
+])
+def test_a_refused_caption_never_costs_the_video(worker, tmp_path, monkeypatch, refused, captions):
+    monkeypatch.setenv("FAKE_YTDLP_REFUSED_CAPTIONS", refused)
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    assert job["status"] == "done", job
+    meta = job["result"]["meta"]
+    assert meta["partial"] is False and "errorCode" not in meta
+    assert _names(job) == sorted([*captions, "abc123.mp4", "abc123.webp"])
+    assert [Path(f).name for f in meta["infoJson"]] == ["abc123.info.json"]
+
+
+def test_the_captions_come_by_the_details_file_in_a_run_of_their_own(worker, tmp_path, monkeypatch):
+    argv_file = tmp_path / "argv.json"
+    monkeypatch.setenv("FAKE_ARGV_FILE", str(argv_file))
+    out = tmp_path / "c"
+    job = worker.run("capture.download", URL, str(out), {"tool": "yt-dlp", "cookiesFromBrowser": "firefox", "includeComments": True, "quality": "ready"})
+    assert job["status"] == "done", job
+    assert json.loads(Path(f"{argv_file}.caption").read_text()) == [
+        "--ignore-config", "--newline", "--no-color", "-o", os.path.join(out, "%(id)s.%(ext)s"),
+        "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "de,en,en-orig",
+        "--sleep-subtitles", "2", "--retries", "3", "--load-info-json", os.path.join(out, "abc123.info.json"),
+    ]
+
+
+def test_only_a_finished_download_asks_for_captions(worker, tmp_path, monkeypatch):
+    argv_file = tmp_path / "argv.json"
+    monkeypatch.setenv("FAKE_ARGV_FILE", str(argv_file))
+    second = Path(f"{argv_file}.caption")
+    for flat in ("flatList", "metadataOnly"):
+        assert worker.run("capture.download", URL, str(tmp_path / flat), {"tool": "yt-dlp", flat: True})["status"] == "done"
+        args = json.loads(argv_file.read_text())
+        assert not [a for a in args if "sub" in a], flat  # and no other caption either
+        assert not second.exists(), flat
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "ratelimit-video")
+    assert worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})["status"] == "failed"
+    assert not second.exists()
+    # Nor does one that ended well without a video, though its details list captions.
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "no-video")
+    out = tmp_path / "e"
+    assert worker.run("capture.download", URL, str(out), {"tool": "yt-dlp"})["status"] == "done"
+    assert json.loads((out / "abc123.info.json").read_text())["subtitles"]
+    assert not second.exists()
+    # Nor does one that ended with an error after its video was finished: the platform may be refusing requests just then.
+    out = tmp_path / "d"
+    out.mkdir()
+    (out / "listed.info.json").write_text(json.dumps({"id": "listed", "subtitles": {"en": SPOKEN}}))
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: HTTP Error 429: Too Many Requests")
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "listed.mp4")
+    job = worker.run("capture.download", URL, str(out), {"tool": "yt-dlp"})
+    assert job["status"] == "done" and job["result"]["meta"]["partial"] is True, job
+    assert not second.exists()
+
+
+@pytest.mark.parametrize("limits", [(0.4, 0.2, 120.0), (60.0, 20.0, 1.0)])  # a time for each caption, and never more than the most
+def test_a_caption_that_never_comes_is_given_up(worker, tmp_path, monkeypatch, limits):
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "hang-caption")
+    monkeypatch.setenv("FAKE_CHILD_PID_FILE", str(tmp_path / "child.pid"))
+    monkeypatch.setattr(download, "CAPTIONS_SEC", limits)
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"}, timeout=30)
+    assert job["status"] == "done", job
+    assert job["result"]["meta"]["partial"] is False
+    assert _names(job) == ["abc123.mp4", "abc123.webp"]
+
+
+def test_a_cancel_while_the_captions_are_fetched_ends_the_job(worker, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "hang-caption")
+    pid_file = tmp_path / "child.pid"
+    monkeypatch.setenv("FAKE_CHILD_PID_FILE", str(pid_file))
+    job_id = worker.submit("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    deadline = time.monotonic() + 15
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pid_file.exists()
+    worker.request("POST", f"/jobs/{job_id}/cancel")
+    assert worker.wait(job_id, 15)["status"] == "cancelled"
+
+
+def test_tiktok_captions_come_without_a_pause(worker, tmp_path, monkeypatch):
+    """They lie on its file servers, and there may be dozens: its machine translations cannot be told apart."""
+    argv_file = tmp_path / "argv.json"
+    monkeypatch.setenv("FAKE_ARGV_FILE", str(argv_file))
+    job = worker.run("capture.download", "https://vm.tiktok.com/ZMabc/", str(tmp_path / "c"), {"tool": "yt-dlp"})
+    assert job["status"] == "done", job
+    assert "--sleep-subtitles" not in json.loads(Path(f"{argv_file}.caption").read_text())
+
+
+def test_a_stream_that_is_live_ends_at_once_with_nothing(worker, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "live")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"}, timeout=30)
+    assert job["status"] == "done", job
+    assert (job["result"]["meta"]["files"], job["result"]["meta"]["infoJson"]) == ([], [])
+
+
+@pytest.mark.parametrize("url", [URL, "https://www.instagram.com/reel/post9/"])
+def test_an_ffmpeg_that_cannot_start_is_a_missing_tool_not_a_silent_video(worker, tmp_path, monkeypatch, url):
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "broken-ffmpeg")
+    job = worker.run("capture.download", url, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    assert job["status"] == "failed", job
+    assert job["error"]["code"] == "TOOL_NOT_INSTALLED" and job["error"]["tool"] == "ffmpeg"
+
+
+SPOKEN = [{"url": "https://yt.test/tt?kind=asr&lang=x"}]
+TRANSLATED = [{"url": "https://yt.test/tt?kind=asr&lang=x&tlang=y"}]
+
+
+@pytest.mark.parametrize("info,name", [
+    ({"language": "en", "automatic_captions": {"de": TRANSLATED, "en-orig": SPOKEN, "en": SPOKEN}}, "en-orig"),
+    ({"automatic_captions": {"de": TRANSLATED, "en": SPOKEN, "en-orig": SPOKEN}}, "en-orig"),
+    # a dubbed video has one for each of its sound tracks: the video's own language
+    ({"language": "es", "automatic_captions": {"en-orig": SPOKEN, "en": SPOKEN, "es": TRANSLATED, "es-orig": SPOKEN}}, "es-orig"),
+    ({"language": "zh-TW", "automatic_captions": {"en-orig": SPOKEN, "zh-Hant-orig": SPOKEN}}, "zh-Hant-orig"),
+    # a language that YouTube does not translate has no "-orig" name
+    ({"automatic_captions": {"de": TRANSLATED, "tlh": SPOKEN}}, "tlh"),
+    ({"automatic_captions": {"de": TRANSLATED}}, None),
+    # never a name that the tool would read as a pattern
+    ({"automatic_captions": {".*": SPOKEN, "-en": SPOKEN, "all": SPOKEN, "en,all": SPOKEN}}, None),
+    ({"automatic_captions": {}}, None), ({"automatic_captions": None}, None), ({"automatic_captions": ["en"]}, None),
+    ({"automatic_captions": {"en-orig": [], "en": None, "fr": ["x"]}}, None), ({}, None), ([], None), (None, None),
+])
+def test_which_automatic_caption_is_the_original(info, name):
+    assert download.original_caption(info) == name
+
+
+@pytest.mark.parametrize("info,names", [
+    # an author's second track of a language is named after its number at YouTube
+    ({"subtitles": {"en-eEY6_-papPo": SPOKEN, "de": SPOKEN, "live_chat": []}, "automatic_captions": {"en-orig": SPOKEN, "fr": TRANSLATED}}, ["en-eEY6_-papPo", "de", "en-orig"]),
+    ({"subtitles": {"tlh": SPOKEN}, "automatic_captions": {"tlh": SPOKEN}}, ["tlh"]),
+    ({"subtitles": {".*": SPOKEN, "-en": SPOKEN, "all": SPOKEN}}, []),
+    ({"subtitles": None}, []), ({"subtitles": ["en"]}, []), ({}, []), ([], []), (None, []),
+])
+def test_which_captions_are_fetched(info, names):
+    assert download.captions_to_fetch(info) == names
+
+
+@pytest.mark.parametrize("params", [{}, {"metadataOnly": True}])
+def test_a_link_to_one_video_of_a_list_is_that_one_video(worker, tmp_path, params):
+    """FR-1026. A post that holds several videos keeps them all (test_partial_capture_is_kept_and_labeled)."""
+    job = worker.run("capture.download", URL + "&list=PLlist", str(tmp_path / "c"), {"tool": "yt-dlp", **params})
+    assert job["status"] == "done", job
+    assert [Path(f).name for f in job["result"]["meta"]["infoJson"]] == ["abc123.info.json"]
+    assert not [n for n in _names(job) if not n.startswith("abc123.")]
+
+
+def test_nothing_of_a_tiktok_list_is_downloaded_but_its_details():
+    """FR-1026: a short link may lead to a whole profile. An Instagram post is a list to the tool when it has several videos."""
+    for url in ("https://vm.tiktok.com/ZMabc/", "https://www.tiktok.com/@someone/video/7000000000000000001"):
+        args = build_ytdlp_args(url, "/out", {})
+        assert args[args.index("--playlist-items") + 1] == "0"
+    assert "--playlist-items" not in build_ytdlp_args("https://www.tiktok.com/@someone", "/out", {"flatList": True})
+    for url in ("https://www.instagram.com/reel/post9/", "https://nottiktok.com/x", "https://tiktok.com.example.org/x"):
+        assert "--playlist-items" not in build_ytdlp_args(url, "/out", {})
 
 
 def test_gallery_dl_via_env_binary(worker, tmp_path, monkeypatch):
@@ -78,7 +256,7 @@ def test_build_ytdlp_args_params():
     })
     assert args[args.index("--cookies-from-browser") + 1] == "firefox"
     assert args[args.index("--download-archive") + 1] == "/a.txt"
-    assert "--flat-playlist" in args and "--skip-download" in args
+    assert "--flat-playlist" in args and "--skip-download" in args and "--no-playlist" not in args
     assert args[args.index("--datebefore") + 1] == "20261231"
     assert args[args.index("--retries") + 1] == "3"
     assert args[args.index("--sleep-interval") + 1] == "3" and args[args.index("--max-sleep-interval") + 1] == "8"
@@ -89,7 +267,8 @@ def test_ytdlp_quality_selects_a_format(monkeypatch):
     from ao_worker.download import validate_params
     # The four better choices need ffmpeg, so the job's lookup finds a fake one here.
     monkeypatch.setattr(tools, "which", lambda program: "/fake/ffmpeg")
-    assert "-f" not in build_ytdlp_args("https://x.test/p", "/out", {})
+    bare = build_ytdlp_args("https://x.test/p", "/out", {})
+    assert bare[bare.index("-f") + 1] == "b"
     best = build_ytdlp_args("https://x.test/p", "/out", {"quality": "best"})
     assert best[best.index("-f") + 1] == "bv*+ba/b"
     hd = build_ytdlp_args("https://x.test/p", "/out", {"quality": "720p"})
@@ -318,19 +497,60 @@ def test_each_quality_asks_for_exactly_its_format_arguments(quality):
     assert sorted(_format_args(args)) == sorted(want)
 
 
-def test_no_quality_with_ffmpeg_asks_for_720p_and_without_ffmpeg_for_nothing():
+@pytest.mark.parametrize("url", ["https://www.tiktok.com/@someone/video/7000000000000000001", "https://vm.tiktok.com/ZMabc/"])
+@pytest.mark.parametrize("quality,fmt", [("best", "b/bv*+ba"), ("1080p", "b/bv*+ba"), ("720p", "b/bv*+ba"), ("audio", "b/ba"), ("ready", "b"), (None, "b/bv*+ba")])
+def test_a_tiktok_video_is_asked_for_with_its_own_sound(url, quality, fmt):
+    """FR-1027. The only sound that TikTok offers apart is the music record: picture and sound asked for apart gave the song."""
+    args = build_ytdlp_args(url, "/out", {"quality": quality} if quality else {}, ffmpeg="/fake/ffmpeg")
+    assert _format_args(args) == ["-f", fmt, *_FORMAT_ROWS[quality or "720p"][2:]]
+
+
+@pytest.mark.parametrize("head,ending", [
+    (b"\xff\xd8\xff\xe0\x00\x10JFIF", "jpg"),
+    (b"RIFF\x0a\x00\x00\x00WEBPVP8 ", "webp"),  # its length holds a line end
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"GIF89a", "gif"),
+    (b"\x00\x00\x00\x1cftypavif", "avif"),
+    (b"\x00\x00\x00\x18ftypheic", "heic"),
+    (b"<!DOCTYPE html>", "image"),
+    (b"", "image"),
+])
+@pytest.mark.parametrize("params", [{}, {"metadataOnly": True}])
+def test_a_tiktok_thumbnail_is_named_after_what_it_is(worker, tmp_path, monkeypatch, params, head, ending):
+    """FR-1027. TikTok's picture addresses end in `.image`, and so does the file that yt-dlp writes."""
+    monkeypatch.setenv("FAKE_YTDLP_THUMBNAIL", head.hex())
+    job = worker.run("capture.download", "https://www.tiktok.com/@someone/video/7000000000000000001", str(tmp_path / "c"), {"tool": "yt-dlp", **params})
+    assert job["status"] == "done", job
+    pictures = [f for f in job["result"]["meta"]["files"] if not f.endswith((".mp4", ".vtt"))]
+    assert [Path(f).name for f in pictures] == [f"abc123.{ending}"]
+    assert Path(pictures[0]).read_bytes() == head
+
+
+def test_without_ffmpeg_a_video_without_a_ready_made_file_needs_the_tool(worker, tmp_path, monkeypatch):
+    """yt-dlp's own choice would save a picture without sound and the sound as a second file."""
+    from ao_worker import tools
+    monkeypatch.setattr(tools, "which", lambda program: None)
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "no-ready-made")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    assert job["status"] == "failed" and job["error"]["code"] == "TOOL_NOT_INSTALLED" and job["error"]["tool"] == "ffmpeg", job
+    # who chose the ready-made file would get none with the tool either
+    job = worker.run("capture.download", URL, str(tmp_path / "d"), {"tool": "yt-dlp", "quality": "ready"})
+    assert job["status"] == "failed" and job["error"]["code"] == "EXTRACTOR_ERROR", job
+
+
+def test_no_quality_with_ffmpeg_asks_for_720p_and_without_ffmpeg_for_the_ready_made_file():
     with720 = build_ytdlp_args("https://x.test/p", "/out", {"quality": "720p"}, ffmpeg="/fake/ffmpeg")
     assert build_ytdlp_args("https://x.test/p", "/out", {}, ffmpeg="/fake/ffmpeg") == with720
     bare = build_ytdlp_args("https://x.test/p", "/out", {})
-    for flag in ("-f", "-S", "--ffmpeg-location", "-x"):
+    for flag in ("-S", "--ffmpeg-location", "-x"):
         assert flag not in bare
-    # byte for byte what the worker sent before this branch, plus the fragments rule
+    # byte for byte, beside the fragments rule
     before = [
         "--ignore-config", "--newline", "--no-color", "-o", os.path.join("/out", "%(id)s.%(ext)s"),
-        "--write-info-json", "--write-subs", "--write-auto-subs", "--sub-langs", "all",
-        "--write-thumbnail", "--no-overwrites",
+        "--write-info-json", "--write-thumbnail", "--no-overwrites",
         "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
-        "--retries", "3", "--", "https://x.test/p",
+        "--retries", "3", "--no-playlist", "-f", "b", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",
+        "--", "https://x.test/p",
     ]
     assert [a for a in bare if a != "--abort-on-unavailable-fragments"] == before
 
@@ -436,15 +656,16 @@ def test_a_failed_join_leaves_no_finished_recording(worker, tmp_path, monkeypatc
 
 
 def test_a_finished_mp4_then_a_429_is_still_partial(worker, tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: [youtube] abc123: HTTP Error 429: Too Many Requests")
-    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.info.json,abc.mp4")
+    # a post with two videos: the second is refused
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: unable to download video data: HTTP Error 429: Too Many Requests")
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "post9.info.json,part1.webp,part1.info.json,part1.mp4,part2.webp,part2.info.json")
     job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
     assert job["status"] == "done" and job["result"]["meta"]["partial"] is True
 
 
 def test_a_finished_media_file_keeps_a_failed_download_partial(worker, tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: [youtube] abc123: HTTP Error 429: Too Many Requests")
-    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.info.json,abc123.mp4,abc123.f140.m4a")
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: unable to download video data: HTTP Error 429: Too Many Requests")
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "part1.info.json,part1.mp4,part2.info.json,part2.f137.mp4")
     job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
     assert job["status"] == "done" and job["result"]["meta"]["partial"] is True
     # unjoined streams alone are not a finished file
@@ -546,6 +767,13 @@ def test_ytdlp_comments_go_to_a_separate_json_file(worker, tmp_path):
     assert "commentsUnsupported" not in meta
 
 
+def test_a_refused_page_of_comments_still_fails_the_download(worker, tmp_path, monkeypatch):
+    """A whole-channel run then waits, and asks again."""
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "ratelimit-comments")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", "includeComments": True})
+    assert job["status"] == "failed" and job["error"]["code"] == "RATE_LIMITED"
+
+
 def test_ytdlp_without_comments_writes_no_comments_file(worker, tmp_path):
     job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
     meta = job["result"]["meta"]
@@ -577,8 +805,20 @@ def test_an_enumeration_cut_short_is_partial_not_failed(worker, tmp_path, monkey
     assert meta["files"] == []
 
 
+def test_details_only_without_a_details_file_has_failed(worker, tmp_path, monkeypatch):
+    """FR-1028: on a full disk the thumbnail is there and the details file, written after it, is not. Nothing asked for came."""
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: Cannot write video metadata to JSON file /somewhere/abc123.info.json")
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.webp")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", "metadataOnly": True})
+    assert job["status"] == "failed" and job["error"]["code"] == "EXTRACTOR_ERROR"
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.webp,abc123.info.json")
+    job = worker.run("capture.download", URL, str(tmp_path / "d"), {"tool": "yt-dlp", "metadataOnly": True})
+    assert job["status"] == "done" and job["result"]["meta"]["partial"] is True
+
+
 def test_a_single_item_with_only_its_info_json_still_fails(worker, tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_YTDLP_MODE", "ratelimit-flat")
+    # its captions, thumbnail and info JSON are there; the video is refused
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "ratelimit-video")
     job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
     assert job["status"] == "failed"
     assert job["error"]["code"] == "RATE_LIMITED"

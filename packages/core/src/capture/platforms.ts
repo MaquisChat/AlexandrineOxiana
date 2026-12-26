@@ -51,11 +51,35 @@ export function isPostLink(c: ClassifiedUrl): boolean {
   return c.platform !== "other" && POST_KINDS.has(c.kind);
 }
 
+/**
+ * The `unknown` addresses that still lead to one post, which only the download tool can find: a short link, a share
+ * link, a clip, an older or embedded form of a video's address, a story by its number (without one the address means
+ * all the stories of the person), a stream.
+ */
+const LEADS_TO_A_POST: Record<Exclude<Platform, "other">, RegExp> = {
+  youtube: /^\/(clip|e|v)\/(?!videoseries|live_stream)[\w-]|^\/(movie|watch_popup|watch\.php)?\/?\?(.*&)?v=[\w-]{6}/,
+  instagram: /^\/(s|share)\/[^/]|^\/stories\/[^/]+\/\d|^\/[^/]+\/tv\/[^/]/,
+  tiktok: /^\/(t\/\w|embed\/(v\d\/)?\d|share\/(live|photo|video)\/|v\/\d)|^\/@[^/]*\/(live|photo|video)(\/|$)/,
+};
+
+/**
+ * Whether the download tool may be asked for the address as ONE post (FR-1026). Every other `unknown` address of the
+ * three platforms (a search, a feed, a hashtag, a sound, a home page) it takes for a list, and would save the posts of
+ * many people as one source.
+ */
+export function leadsToOnePost(c: ClassifiedUrl): boolean {
+  if (c.platform === "other") return false;
+  if (c.kind !== "unknown") return !isCollectionLink(c);
+  const u = new URL(c.canonicalUrl);
+  if (u.hostname === "vm.tiktok.com" || u.hostname === "vt.tiktok.com") return u.pathname !== "/";
+  return LEADS_TO_A_POST[c.platform].test(u.pathname + u.search);
+}
+
 /** Query parameters that only track how a link was shared. */
 const TRACKING = /^(utm_.*|igsh|igshid|si|feature|fbclid|gclid|mc_cid|mc_eid|is_from_webapp|sender_device|sender_web_id|_r|_t)$/i;
 
 /** Instagram paths that are not profiles. */
-const IG_RESERVED = new Set(["p", "reel", "reels", "tv", "stories", "explore", "accounts", "direct", "about", "developer", "legal", "web", "api"]);
+const IG_RESERVED = new Set(["p", "reel", "reels", "tv", "stories", "share", "explore", "accounts", "direct", "about", "developer", "legal", "web", "api"]);
 const YT_ID = /^[\w-]{6,}$/;
 
 function hostOf(u: URL): string {
@@ -196,11 +220,12 @@ function youtube(u: URL, host: string): ClassifiedUrl {
 function instagram(u: URL): ClassifiedUrl {
   const seg = u.pathname.split("/").filter(Boolean);
   const unknown: ClassifiedUrl = { platform: "instagram", kind: "unknown", canonicalUrl: stripTracking(u) };
-  // `/<handle>/p/<code>/` and `/<handle>/reel/<code>/` are newer forms of the same links.
-  const i = seg[1] === "p" || seg[1] === "reel" || seg[1] === "reels" ? 1 : 0;
+  // `/<handle>/p/<code>/` and `/<handle>/reel/<code>/` are newer forms of the same links. In `/share/reel/<code>` the code
+  // is not the post's: only the tool that follows the link finds the post. `/reels/audio/<id>/` is a sound (FR-1031).
+  const i = seg[0]?.toLowerCase() !== "share" && (seg[1] === "p" || seg[1] === "reel" || seg[1] === "reels") ? 1 : 0;
   const [a, b] = [seg[i], seg[i + 1]];
   if ((a === "p" || a === "tv") && b) return { platform: "instagram", kind: a === "tv" ? "video" : "post", canonicalUrl: `https://www.instagram.com/${a}/${b}/`, postId: b };
-  if ((a === "reel" || a === "reels") && b) return { platform: "instagram", kind: "reel", canonicalUrl: `https://www.instagram.com/reel/${b}/`, postId: b };
+  if ((a === "reel" || a === "reels") && b && b.toLowerCase() !== "audio") return { platform: "instagram", kind: "reel", canonicalUrl: `https://www.instagram.com/reel/${b}/`, postId: b };
   if (seg[0] === "stories" && seg[1] === "highlights" && seg[2]) {
     return { platform: "instagram", kind: "story-highlight", canonicalUrl: `https://www.instagram.com/stories/highlights/${seg[2]}/`, postId: seg[2] };
   }

@@ -37,13 +37,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from . import fetch, toolpins
-from .jobs import Job, JobCancelled, JobContext, JobError, child_env
+from .jobs import Job, JobCancelled, JobContext, JobError, child_env, kill_tree
 
 log = logging.getLogger("ao_worker.download")
 
@@ -58,6 +59,9 @@ QUALITY_FORMATS = {
     "audio": "ba[ext=m4a]/ba/b",
     "ready": "b",
 }
+# TikTok offers some videos without their sound, and the only sound it offers apart is the music record: picture and sound
+# asked for apart would give the song in place of the post's own sound. A finished file goes first (FR-1027).
+TIKTOK_FORMATS = {"best": "b/bv*+ba", "1080p": "b/bv*+ba", "720p": "b/bv*+ba", "audio": "b/ba"}
 # Format sorting per quality choice. `res:N` takes the best picture whose SMALLER side is at most N (an
 # upright video is not thrown out by a height filter) and never fails for lack of a match; the H.264/AAC
 # preference comes after the size, so the codec never lowers the size, and yt-dlp joins that pair into an
@@ -72,8 +76,10 @@ QUALITY_EXTRA_ARGS = {"audio": ["-x", "--audio-format", "m4a"]}
 # Only "ready" (a file already joined by the platform) can be saved without ffmpeg: the others join
 # picture and sound, or extract the sound, and refuse to run rather than save a lower quality silently.
 QUALITY_WITHOUT_FFMPEG = ("ready",)
-# Asked for nothing and ffmpeg is there: the default quality of the app.
+# Asked for nothing: the default quality of the app, and without ffmpeg the ready-made file that the tools screen promises
+# (yt-dlp's own choice would be picture and sound as two files, when no ready-made one is offered).
 DEFAULT_QUALITY = "720p"
+READY_MADE = "ready"
 DATE_RE = re.compile(r"^\d{8}$")
 YTDLP_RELEASES = "https://github.com/yt-dlp/yt-dlp/releases/"
 # Hosts the release files may come from (GitHub redirects downloads to its file host): the
@@ -90,7 +96,7 @@ ERROR_CODES = ("NO_SUCH_TAB", "LOGIN_REQUIRED", "RATE_LIMITED", "NOT_FOUND_OR_RE
 _ERROR_PATTERNS = [
     # A YouTube channel without the type of video that was asked for (the library lists its other types).
     ("NO_SUCH_TAB", re.compile(r"This channel does not have a \w+ tab")),
-    ("TOOL_NOT_INSTALLED", re.compile(r"ffmpeg not found", re.I)),
+    ("TOOL_NOT_INSTALLED", re.compile(r"ffmpeg not found|ffmpeg is not installed", re.I)),
     ("PRIVATE", re.compile(r"private video|this (account|profile|user) is private|is private\b|private (account|profile|post)", re.I)),
     ("GEO_BLOCKED", re.compile(r"not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)", re.I)),
     # 5xx: the server asks to be tried later. Placed before NOT_FOUND_OR_REMOVED ("Service Unavailable").
@@ -410,12 +416,20 @@ def update_tools() -> dict:
 # ---------- arguments ----------
 
 
+def _on(site: str, url: str) -> bool:
+    host = urlsplit(url).hostname or ""
+    return host == site or host.endswith(f".{site}")
+
+
+def _on_tiktok(url: str) -> bool:
+    return _on("tiktok.com", url)
+
+
 def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = None, ffmpeg: str | None = None) -> list[str]:
     args = [
         "--ignore-config", "--newline", "--no-color",
         "-o", os.path.join(out, "%(id)s.%(ext)s"),
-        "--write-info-json", "--write-subs", "--write-auto-subs", "--sub-langs", "all",
-        "--write-thumbnail", "--no-overwrites",
+        "--write-info-json", "--write-thumbnail", "--no-overwrites",
         "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
         "--retries", "3",
     ]
@@ -425,6 +439,13 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
         args += ["--flat-playlist", "--no-clean-info-json"]  # cleaned by _clean_lists (FR-1006)
         # YouTube's lists give no date but "3 weeks ago": asked for as a rough one (the library's date limits use it).
         args += ["--extractor-args", "youtubetab:approximate_date"]
+    else:
+        # One post is asked for: an address that names a list as well (`watch?v=…&list=…`) gives its one video, and one filmed
+        # with several cameras one view (FR-1026). A post that holds several videos keeps them all.
+        args.append("--no-playlist")
+    if _on_tiktok(url) and not params.get("flatList"):
+        # A short link may lead to a whole profile. No post of TikTok's is a list: of a list only its own info JSON comes.
+        args += ["--playlist-items", "0"]
     if params.get("maxItems"):
         args += ["--playlist-end", str(int(params["maxItems"]))]
     if params.get("dateAfter"):
@@ -438,9 +459,9 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
     if params.get("cookiesFromBrowser"):
         args += ["--cookies-from-browser", params["cookiesFromBrowser"]]
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
-    quality = params.get("quality") or (DEFAULT_QUALITY if ffmpeg else None)
-    if quality and not enumeration:
-        args += ["-f", QUALITY_FORMATS[quality]]
+    quality = params.get("quality") or (DEFAULT_QUALITY if ffmpeg else READY_MADE)
+    if not enumeration:
+        args += ["-f", TIKTOK_FORMATS.get(quality, "b") if _on_tiktok(url) else QUALITY_FORMATS[quality]]
         if quality in QUALITY_SORT:
             args += ["-S", QUALITY_SORT[quality]]
         args += QUALITY_EXTRA_ARGS.get(quality, [])
@@ -449,6 +470,16 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
             # a file the app cannot play; mp4 always.
             args += ["--merge-output-format", "mp4"]
     if not enumeration:
+        # No caption yet: yt-dlp fetches them before the video, and one refused would end the run with nothing saved. They
+        # are only listed in the info JSON (without --write-subs TikTok's are not); _fetch_captions gets them (FR-1025).
+        args += ["--write-subs", "--sub-langs", "-all"]
+        # An ffmpeg that cannot start ends the run before the download; without this, picture and sound stay two files.
+        # Not for Instagram: a post there may have several parts, and one that fails (a picture does) would end the run
+        # before the others are saved; run() looks for the tool's warning instead.
+        if not _on("instagram.com", url):
+            args.append("--abort-on-error")
+        # A stream that is live now would keep the job until it ends: nothing is saved of it.
+        args += ["--match-filters", "!is_live"]
         # A video whose pieces could not all be fetched fails; it is never stored cut short.
         args.append("--abort-on-unavailable-fragments")
     if ffmpeg:
@@ -457,6 +488,64 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
         # Named explicitly (ADR 0014, R133): yt-dlp needs a JavaScript runtime for YouTube.
         args += ["--js-runtimes", f"deno:{js_runtime}"]
     return [*args, "--", url]
+
+
+# The longest the second run of a download, for the captions, may take: at the start, for each caption, and at most.
+CAPTIONS_SEC = (60.0, 5.0, 300.0)
+# A caption's name that --sub-langs takes as it stands (it reads patterns, lists and "all").
+_CAPTION_NAME_RE = re.compile(r"(?!all$)[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def original_caption(info: object) -> str | None:
+    """The name of the automatic caption in the language that is spoken (YouTube: `en-orig`), or None. The others are
+    machine translations (`tlang` in their address). A dubbed video has one for each of its sound tracks: the video's
+    own language goes first."""
+    captions = info.get("automatic_captions") if isinstance(info, dict) else None
+    if not isinstance(captions, dict):
+        return None
+    own = str(info.get("language") or "").split("-")[0]
+    spoken = [name for name, forms in captions.items() if _CAPTION_NAME_RE.fullmatch(name) and isinstance(forms, list)
+              and forms and isinstance(forms[0], dict) and "tlang=" not in str(forms[0].get("url"))]
+    return min(spoken, key=lambda n: (n.split("-")[0] != own, not n.endswith("-orig")), default=None)
+
+
+def captions_to_fetch(info: object) -> list[str]:
+    """The names of the captions the author gave, in every language, then of the automatic one in the language that is
+    spoken; never a live chat (it lasts as long as the stream), nor YouTube's machine translations (about 157 for one
+    video; it refuses them after a few)."""
+    given = info.get("subtitles") if isinstance(info, dict) else None
+    names = [n for n in (given if isinstance(given, dict) else ()) if n != "live_chat" and _CAPTION_NAME_RE.fullmatch(n)]
+    spoken = original_caption(info)
+    return names if spoken is None or spoken in names else [*names, spoken]
+
+
+def _fetch_captions(ctx: JobContext, cmd: list[str], out: Path, url: str) -> None:
+    """After a finished download, by a run of its own: the captions. It reads the first run's info JSON, so it asks for no
+    page again. A caption that is refused, late or missing leaves the download as it is (FR-1025); a cancel ends the job,
+    as at any other moment."""
+    start, each, most = CAPTIONS_SEC
+    for info in sorted(out.glob("*.info.json")):
+        try:
+            names = captions_to_fetch(json.loads(info.read_text(encoding="utf-8")))
+            if not names:
+                continue
+            proc = ctx.popen([
+                *cmd, "--ignore-config", "--newline", "--no-color", "-o", os.path.join(out, "%(id)s.%(ext)s"),
+                "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", ",".join(names),
+                # TikTok's lie on its file servers, often dozens: no pause between them.
+                *([] if _on_tiktok(url) else ["--sleep-subtitles", "2"]), "--retries", "3", "--load-info-json", str(info),
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            late = threading.Timer(min(start + each * len(names), most), kill_tree, [proc])
+            late.start()
+            try:
+                rc = ctx.wait(proc)
+            finally:
+                late.cancel()
+            stem = info.name.removesuffix("info.json")
+            came = sum(any(p.name.startswith(f"{stem}{n}.") for p in out.iterdir()) for n in names)
+            log.info("capture job %s captions rc=%s kept=%d of %d", ctx.job.id, rc, came, len(names))
+        except (OSError, ValueError) as e:
+            log.warning("capture job %s captions: %s", ctx.job.id, type(e).__name__)
 
 
 def _gdl_date(d: str, plus_days: int = 0) -> str:
@@ -548,6 +637,28 @@ def _list_outputs(out: Path, tool: str, archive: str | None) -> tuple[list[str],
     return files, infos, comments
 
 
+# What a picture's first bytes say it is.
+_PICTURE_STARTS = [(re.compile(start, re.S), ending) for start, ending in (
+    (rb"\xff\xd8\xff", "jpg"), (rb"RIFF....WEBP", "webp"), (rb"\x89PNG", "png"), (rb"GIF8", "gif"),
+    (rb"....ftypavi[fs]", "avif"), (rb"....ftyp(hei[cx]|mif1)", "heic"))]
+
+
+def _name_thumbnails(out: Path) -> None:
+    """TikTok's picture addresses end in `.image`, and yt-dlp names the thumbnail so: it gets its true ending (FR-1027)."""
+    for p in out.glob("*.image"):
+        try:
+            with p.open("rb") as f:
+                head = f.read(12)
+            for start, ending in _PICTURE_STARTS:
+                if start.match(head):
+                    p.rename(p.with_suffix(f".{ending}"))
+                    break
+        except OSError as e:
+            log.warning("a thumbnail kept its name: %s", type(e).__name__)
+
+
+# yt-dlp's warning when picture and sound stay two files because ffmpeg cannot start.
+_NOT_JOINED = "merging of multiple formats but ffmpeg is not installed"
 # After these a download never counts as partial, whatever was written.
 DOWNLOAD_FAILS_ALWAYS = ("NETWORK_LOST", "DISK_FULL", "TOOL_NOT_INSTALLED")
 _MEDIA_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg",
@@ -677,11 +788,16 @@ def run(job: Job, ctx: JobContext) -> dict:
         errf.seek(0)
         stderr = errf.read()
 
+    if tool == "yt-dlp" and downloads and _NOT_JOINED in stderr:
+        raise not_installed("ffmpeg")
+    if tool == "yt-dlp" and downloads and rc == 0 and any(_is_finished_media(str(f)) for f in out.iterdir()):
+        _fetch_captions(ctx, cmd, out, job.input)
     comments_wanted = bool(params.get("includeComments"))
     is_list = tool == "yt-dlp" and bool(params.get("flatList"))
     posts = _clean_lists(out) if is_list else None
     if tool == "yt-dlp":
         _take_out_comments(out, comments_wanted)
+        _name_thumbnails(out)
     files, infos, comments = _list_outputs(out, tool, params.get("archiveFile"))
     meta = {"files": files, "infoJson": infos, "comments": comments, "tool": tool, "toolVersion": version, "partial": False}
     if comments_wanted and tool != "yt-dlp":
@@ -696,19 +812,22 @@ def run(job: Job, ctx: JobContext) -> dict:
             code = "RATE_LIMITED"
         detail = redact("\n".join(stderr.strip().splitlines()[-20:]))
         if tool == "yt-dlp" and not enumeration:
-            # Info JSON, captions and the thumbnail are written before the picture and sound, so they
+            # Info JSON and the thumbnail are written before the picture and sound, so they
             # prove nothing. A lost connection, a full disk or a vanished ffmpeg always fails; any other
             # failure is partial only when a finished video or audio file was written.
             keep = code not in DOWNLOAD_FAILS_ALWAYS and any(_is_finished_media(f) for f in files)
         elif is_list:
             keep = bool(posts)  # nothing listed: the list failed, with its own reason
         else:
-            keep = bool(files or (enumeration and infos))
+            # Asked for a list or for details, only a details file is an answer (FR-1028).
+            keep = bool(infos if enumeration else files)
         if keep:
             log.warning("capture job %s partial code=%s", job.id, code)
             meta.update(partial=True, errorCode=code, errorDetail=detail)
         else:
-            if code == "TOOL_NOT_INSTALLED":  # ffmpeg went away while the job ran
+            # ffmpeg went away while the job ran, or it is missing and no ready-made file is offered in place of the default quality.
+            no_ready_made = tool == "yt-dlp" and ffmpeg is None and not params.get("quality") and "Requested format is not available" in stderr
+            if code == "TOOL_NOT_INSTALLED" or no_ready_made:
                 raise not_installed("ffmpeg")
             raise JobError(code, f"{tool} failed ({code})", detail, platform_reason=platform_reason(stderr) if code in PLATFORM_REASON_CODES else None)
     log.info("capture job %s finished files=%d", job.id, len(files))

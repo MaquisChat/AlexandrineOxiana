@@ -1,0 +1,127 @@
+{
+  "_type": "playlist",
+  "id": "CrEeLmany0z",
+  "title": "Post by fake.filmer",
+  "description": "Two short films from a synthetic river\nsecond line of a synthetic caption",
+  "channel": "fake.filmer",
+  "uploader_id": "100000002",
+  "uploader": "Fake Filmer",
+  "timestamp": 1604916000,
+  "like_count": 5,
+  "comment_count": 2,
+  "http_headers": {
+    "Referer": "https://www.instagram.com/"
+  },
+  "webpage_url": "https://www.instagram.com/reel/CrEeLmany0z/",
+  "webpage_url_basename": "CrEeLmany0z",
+  "extractor": "Instagram",
+  "extractor_key": "Instagram",
+  "upload_date": "20201109",
+  "playlist_count": 2,
+  "entries": [
+    {
+      "id": "CrEeLmany00",
+      "title": "Video by fake.filmer",
+      "description": "Two short films from a synthetic river\nsecond line of a synthetic caption",
+      "channel": "fake.filmer",
+      "uploader_id": "100000002",
+      "uploader": "Fake Filmer",
+      "timestamp": 1604916000,
+      "like_count": 5,
+      "comment_count": 2,
+      "http_headers": {
+        "Referer": "https://www.instagram.com/",
+        "Cookie": "sessionid=FAKECOOKIE"
+      },
+      "formats": [
+        {
+          "format_id": "0",
+          "url": "https://scontent.cdninstagram.example/o1/v/t16/f2/m86/fake1.mp4?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
+          "width": 720,
+          "height": 1280,
+          "ext": "mp4"
+        }
+      ],
+      "duration": 12.5,
+      "thumbnails": [
+        {
+          "url": "https://scontent.cdninstagram.example/v/t51.71878-15/fake1_n.jpg?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
+          "width": 640,
+          "height": 1136,
+          "id": "0"
+        }
+      ],
+      "playlist_count": 2,
+      "playlist": "Post by fake.filmer",
+      "playlist_id": "CrEeLmany0z",
+      "playlist_title": "Post by fake.filmer",
+      "n_entries": 2,
+      "playlist_index": 1,
+      "webpage_url": "https://www.instagram.com/reel/CrEeLmany0z/",
+      "webpage_url_basename": "CrEeLmany0z",
+      "extractor": "Instagram",
+      "extractor_key": "Instagram",
+      "display_id": "CrEeLmany00",
+      "upload_date": "20201109",
+      "url": "https://scontent.cdninstagram.example/o1/v/t16/f2/m86/fake1.mp4?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
+      "width": 720,
+      "height": 1280,
+      "ext": "mp4",
+      "resolution": "720x1280",
+      "format_id": "0",
+      "_type": "video"
+    },
+    {
+      "id": "CrEeLmany01",
+      "title": "Video by fake.filmer",
+      "description": "Two short films from a synthetic river\nsecond line of a synthetic caption",
+      "channel": "fake.filmer",
+      "uploader_id": "100000002",
+      "uploader": "Fake Filmer",
+      "timestamp": 1604916000,
+      "like_count": 5,
+      "comment_count": 2,
+      "http_headers": {
+        "Referer": "https://www.instagram.com/",
+        "Cookie": "sessionid=FAKECOOKIE"
+      },
+      "formats": [
+        {
+          "format_id": "0",
+          "url": "https://scontent.cdninstagram.example/o1/v/t16/f2/m86/fake2.mp4?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
+          "width": 720,
+          "height": 1280,
+          "ext": "mp4"
+        }
+      ],
+      "duration": 12.5,
+      "thumbnails": [
+        {
+          "url": "https://scontent.cdninstagram.example/v/t51.71878-15/fake2_n.jpg?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
+          "width": 640,
+          "height": 1136,
+          "id": "0"
+        }
+      ],
+      "playlist_count": 2,
+      "playlist": "Post by fake.filmer",
+      "playlist_id": "CrEeLmany0z",
+      "playlist_title": "Post by fake.filmer",
+      "n_entries": 2,
+      "playlist_index": 2,
+      "webpage_url": "https://www.instagram.com/reel/CrEeLmany0z/",
+      "webpage_url_basename": "CrEeLmany0z",
+      "extractor": "Instagram",
+      "extractor_key": "Instagram",
+      "display_id": "CrEeLmany01",
+      "upload_date": "20201109",
+      "url": "https://scontent.cdninstagram.example/o1/v/t16/f2/m86/fake2.mp4?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
+      "width": 720,
+      "height": 900,
+      "ext": "mp4",
+      "resolution": "720x900",
+      "format_id": "0",
+      "_type": "video"
+    }
+  ]
+}

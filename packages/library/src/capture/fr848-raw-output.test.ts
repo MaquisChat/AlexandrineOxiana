@@ -590,7 +590,7 @@ describe("FR-848: the raw comment lists and the unclassified downloads leave bef
     const outcome = (await h.release()) as CaptureOutcome;
     expect(outcome.status).toBe(ref.outcome.status);
     expect(await kindsOf(p.id)).toEqual(ref.kinds);
-    expect(ref.kinds.filter((k) => k === "derived/platform-captions")).toHaveLength(1);
+    expect(ref.kinds.filter((k) => k === "derived/platform-captions")).toHaveLength(2);
   });
 
   it("T8 (R906 3). a person's file outside the library, and a symbolic link in the folder leading to it, listed as info, comments and an unknown download: the person's file is untouched (bytes, inode, size, time), with and without a destruction", async () => {

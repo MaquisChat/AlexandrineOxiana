@@ -83,6 +83,8 @@ export const Asset = z
       flaggedSegments: z.number().int().min(0).optional(),
       /** Captured recordings: the quality asked of the video downloader (whole channels, R668). */
       requestedQuality: z.enum(["best", "1080p", "720p", "audio", "ready"]).optional(),
+      /** Captured videos: the height in pixels that the downloader says the saved file has (FR-1030). */
+      savedHeight: z.number().int().positive().optional(),
     })
     .optional(),
   })

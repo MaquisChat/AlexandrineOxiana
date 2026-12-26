@@ -1,7 +1,14 @@
 #!/usr/bin/env node
-// Fake yt-dlp for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, partial,
-// notfound, infoonly. FAKE_FIXTURE names the fixture for links without an id (short links). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
-// FAKE_ARGV_FILE (optional) receives the arguments as JSON (FAKE_ARGV_LOG: appended, one line per run).
+// Fake yt-dlp for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, notfound, partial (the post's
+// last video is refused with 429: a post with several videos keeps the others), partial-first (its first video is: the tool goes on
+// to the next one, unless --abort-on-error is given), infoonly (no video comes),
+// live (the post is a stream that is live now: with the filter "!is_live" the run ends well and writes nothing),
+// noready (the platform offers picture and sound apart, and no file ready-made).
+// FAKE_REFUSED_CAPTIONS: names of captions, comma-separated, or "translated" (the machine translations): refused with 429.
+// FAKE_FIXTURE names the fixture for links without one of their own (short links; `tiktok-pictures.info.json`: a picture post; a film
+// that must be paid, for which the real tool goes to the trailer; `profile`: a short link that leads to a whole TikTok profile). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
+// FAKE_ARGV_FILE (optional) receives the arguments as JSON (FAKE_ARGV_LOG: appended, one line per run); those of a run by
+// a details file (--load-info-json) go to `<that file>.caption`.
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +18,8 @@ if (args.includes("--version")) {
   console.log("2026.10.22");
   process.exit(0);
 }
-if (process.env.FAKE_ARGV_FILE) writeFileSync(process.env.FAKE_ARGV_FILE, JSON.stringify(args));
+const byDetails = args.includes("--load-info-json") ? args[args.indexOf("--load-info-json") + 1] : undefined;
+if (process.env.FAKE_ARGV_FILE) writeFileSync(process.env.FAKE_ARGV_FILE + (byDetails ? ".caption" : ""), JSON.stringify(args));
 if (process.env.FAKE_ARGV_LOG) appendFileSync(process.env.FAKE_ARGV_LOG, JSON.stringify(args) + "\n");
 const template = args[args.indexOf("-o") + 1];
 const out = dirname(template);
@@ -27,6 +35,84 @@ const cleaned = (v) =>
   : v;
 const writeInfo = (id, info) => writeFileSync(join(out, `${id}.info.json`), JSON.stringify(args.includes("--no-clean-info-json") ? info : cleaned(info)));
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "..", "capture");
+
+// ---- One post in the real tool's order (yt-dlp 2026.11.23, YoutubeDL.process_info): the captions asked for, the
+// thumbnail, the details file; with --skip-download the run ends there; then the video. The first caption that is refused
+// ends the run with exit 1 before anything else is written, unless --ignore-errors makes it a warning.
+
+function fail(line) {
+  console.error(line);
+  process.exit(1);
+}
+let partFailed = false;
+
+/** The names --sub-langs asks for: "all" or a pattern matched whole, in any case; "-" before it takes away. */
+function captionsAsked(names) {
+  let asked = [];
+  for (const part of args.includes("--sub-langs") ? args[args.indexOf("--sub-langs") + 1].split(",") : []) {
+    const want = part.replace(/^-/, "");
+    const hit = names.filter((n) => want === "all" || new RegExp(`^(?:${want})$`, "i").test(n));
+    asked = part.startsWith("-") ? asked.filter((n) => !hit.includes(n)) : [...asked, ...hit.filter((n) => !asked.includes(n))];
+  }
+  return asked;
+}
+
+/**
+ * Whose sound a TikTok file holds. Some of its videos are offered without their sound, and the only sound offered apart is
+ * the music record: whoever asks for picture and sound apart (`bv*+ba`), or for the sound (`ba`), gets the song. A finished
+ * file (`b`) has the post's own sound; a picture post has the music alone (extractor/tiktok.py, 611-654).
+ */
+function soundOf(info) {
+  if (info.extractor !== "TikTok") return "";
+  const wish = args.includes("-f") ? args[args.indexOf("-f") + 1].split("/")[0] : "b";
+  return info.vcodec === "none" || wish !== "b" ? " with the song" : " with its own sound";
+}
+
+/** `info`: what the platform says of the post; `noMedia`: no video comes; `refused`: the video is refused with 429; `noDetails`: the disk is full before the details file. */
+function savePost(info, { noMedia = false, refused = false, noDetails = false, bytes = "fake video bytes " } = {}) {
+  if (mode === "noready" && args.includes("-f") && args[args.indexOf("-f") + 1] === "b") fail(`ERROR: [youtube] ${info.id}: Requested format is not available. Use --list-formats for a list of available formats`);
+  if (mode === "live" && args.includes("!is_live")) return console.log(`[download] ${info.title} does not pass filter (!is_live), skipping ..`);
+  const captions = args.includes("--write-subs") ? { ...info.subtitles } : {};
+  // The author's caption goes before the automatic one of the same name.
+  if (args.includes("--write-auto-subs")) for (const [name, forms] of Object.entries(info.automatic_captions ?? {})) captions[name] ??= forms;
+  const no = (process.env.FAKE_REFUSED_CAPTIONS ?? "").split(",");
+  for (const name of captionsAsked(Object.keys(captions))) {
+    if (no.includes(name) || (no.includes("translated") && captions[name][0].url.includes("tlang="))) {
+      const why = `Unable to download video subtitles for '${name}': HTTP Error 429: Too Many Requests`;
+      if (!args.includes("--ignore-errors")) fail(`ERROR: ${why}`);
+      console.error(`WARNING: ${why}`);
+    } else if (name === "live_chat") writeFileSync(join(out, `${info.id}.live_chat.json`), '{"replayChatItemAction":{}}\n');
+    else writeFileSync(join(out, `${info.id}.${name}.vtt`), "WEBVTT\n\n00:00.000 --> 00:01.000\nplatform caption words\n");
+  }
+  // The file's ending is the ending of the picture's address, whatever the picture is.
+  const picture = info.thumbnails?.at(-1)?.url ?? info.thumbnail;
+  if (args.includes("--write-thumbnail") && picture) {
+    const ending = /\.([A-Za-z0-9]+)$/.exec(picture.split("?")[0])?.[1] ?? "jpg";
+    writeFileSync(join(out, `${info.id}.${ending}`), Buffer.from("\xff\xd8\xff\xe0 fake thumbnail", "latin1"));
+  }
+  if (noDetails) fail(`ERROR: Cannot write video metadata to JSON file ${join(out, `${info.id}.info.json`)}`);
+  if (args.includes("--write-info-json")) writeInfo(info.id, info);
+  if (args.includes("--skip-download") || noMedia) return;
+  if (refused) {
+    const why = "ERROR: unable to download video data: HTTP Error 429: Too Many Requests";
+    if (args.includes("--abort-on-error")) fail(why);
+    console.error(why);
+    partFailed = true;
+    return;
+  }
+  for (const pct of [25, 50, 100]) console.log(`[download] ${pct.toFixed(1).padStart(5)}% of 1.00MiB at 1.00MiB/s ETA 00:00`);
+  const ending = args.includes("-x") || info.vcodec === "none" ? "m4a" : "mp4";
+  writeFileSync(join(out, `${info.id}.${ending}`), Buffer.from(`\0\0\0\x18ftypmp42 ${bytes}${info.id}${soundOf(info)}`));
+}
+
+if (byDetails) {
+  // What an earlier run wrote down, without asking the platform for the post again.
+  savePost(JSON.parse(readFileSync(byDetails, "utf8")));
+  process.exit(0);
+}
+
+// No reader of the tool takes the address of a TikTok picture post, given as it is or reached by a short link (below).
+if (/^https:\/\/www\.tiktok\.com\/@[^/]*\/photo\//.test(url)) fail(`ERROR: Unsupported URL: ${url}`);
 
 if (mode === "login") {
   console.log(`[youtube] Extracting URL`);
@@ -44,11 +130,15 @@ if (mode === "notfound") {
 // neither date nor length; no post has a description (`snippets`: YouTube's older page, with the first words of it); a TikTok
 // list has the user's name and nothing else about the profile; `playlist_count` is the number of entries the tool got itself,
 // and none when --playlist-end cut the list. TikTok's posts say nothing about "public" and give no comments (FR-1129).
-// Modes: ratelimit (items from position `rateLimitAfter`, default 3, fail with 429), enumpartial
+// Modes: ratelimit (items from position `rateLimitAfter`, default 3, fail with 429), ratelimit-comments (their
+// comments are refused after the first page: with --ignore-errors the real tool goes on, without their count, and ends with exit 1), enumpartial
 // (only the first `cutAfter` entries, default 7, then 429), enumbroken (the same, then an extractor
 // error), enumnetpart (the same, then a lost connection), enumshort (the same, but no error: a list silently shorter than the
 // profile; YouTube's is told by a warning), enumratelimit
 // (the enumeration fails with 429), enumnetwork (the enumeration fails with a lost connection). Items may have `listing` (YouTube: videos | shorts) and `noMedia`,
+// `spoken` (YouTube made an automatic caption of it, with its machine translations),
+// `pictures` (TikTok: a picture post, listed as a video like every post, of which only the music comes),
+// `noDetails` (the disk is full when the details file is to be written: the thumbnail before it is there),
 // `duration` (seconds, carried on the flat entry), `dayOnly` (its details say the day and no time) and `error` (private | removed |
 // network | disk: the item's download prints the matching ERROR line and exits 1; `limited`: 429 as the real tool tells it for
 // one video, in a warning, with other words in the ERROR line). With `-x` (audio only) an item
@@ -111,8 +201,14 @@ function profileRun(prof) {
       timestamp: it.timestamp, webpage_url: itemUrl(it), original_url: `${itemUrl(it)}?is_from_webapp=1`, availability: yt ? "public" : null,
       extractor: yt ? "youtube" : "TikTok", extractor_key: yt ? "Youtube" : "TikTok", language: "en",
       http_headers: { Cookie: "sessionid=FAKECOOKIE" }, formats: [{ url: "https://v16.example/v.mp4?x-expires=1&signature=SECRET" }],
+      thumbnail: `https://p16.example/${it.id}.${yt ? "jpg" : "image"}?x-expires=1&signature=SECRET`,
+      ...(it.pictures ? { vcodec: "none" } : {}),
     };
     if (it.dayOnly) Object.assign(info, { timestamp: null, upload_date: new Date(it.timestamp * 1000).toISOString().slice(0, 10).replaceAll("-", "") });
+    if (it.spoken) {
+      const asr = `https://www.youtube.com/api/timedtext?v=${it.id}&caps=asr&kind=asr&lang=en&signature=SECRET&fmt=vtt`;
+      info.automatic_captions = Object.fromEntries([["ab", `${asr}&tlang=ab`], ["en-orig", asr], ["en", asr]].map(([n, u]) => [n, [{ ext: "vtt", url: u }]]));
+    }
     if (yt && args.includes("--write-comments")) {
       info.comment_count = 2;
       info.comments = [
@@ -120,10 +216,15 @@ function profileRun(prof) {
         { id: "c2", author: "commenter_two", author_id: "222", text: "Where is this?", timestamp: it.timestamp + 120 },
       ];
     }
-    writeInfo(it.id, info);
-    if (it.noMedia) process.exit(0);
-    if (!args.includes("--skip-download")) writeFileSync(join(out, `${it.id}.${args.includes("-x") ? "m4a" : "mp4"}`), Buffer.from("\0\0\0\x18ftypmp42 fake profile video " + it.id));
-    process.exit(0);
+    const commentsRefused = yt && args.includes("--write-comments") && mode === "ratelimit-comments" && pos >= (prof.rateLimitAfter ?? 3);
+    if (commentsRefused) {
+      const why = "ERROR: Unable to download API page: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)";
+      if (!args.includes("--ignore-errors")) fail(why);
+      console.error(why);
+      delete info.comment_count;
+    }
+    savePost(info, { noMedia: it.noMedia, noDetails: it.noDetails, bytes: "fake profile video " });
+    process.exit(commentsRefused ? 1 : 0);
   }
   if (mode === "enumratelimit") {
     console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: HTTP Error 429: Too Many Requests`);
@@ -197,12 +298,46 @@ function profileRun(prof) {
   process.exit(0);
 }
 
-let info;
-for (const f of readdirSync(fixtures).filter((n) => n.endsWith(".info.json"))) {
-  const j = JSON.parse(readFileSync(join(fixtures, f), "utf8"));
-  if (url.includes(String(j.id))) info = j;
+const known = readdirSync(fixtures).filter((n) => n.endsWith(".info.json")).sort().map((f) => JSON.parse(readFileSync(join(fixtures, f), "utf8")));
+// A list of videos, all of which the real tool takes: a page of YouTube that is neither a video nor a clip (a search, a feed,
+// a hashtag, the home page, a channel's name), a sound or hashtag of TikTok, and a YouTube video's address that names a list
+// too unless --no-playlist is given. (A channel that is to be listed is one of FAKE_PROFILE_FILE's, above.) The list's own details file is written first, then each video as a post of its own.
+const { hostname, pathname, search } = new URL(url);
+const list = args.includes("--flat-playlist") ? undefined :
+  (/youtube\.com$/.test(hostname) && !/^\/(watch|shorts|clip|live|embed|v|e)\b/.test(pathname)) || (/tiktok\.com$/.test(hostname) && /^\/(music|sticker|tag)\//.test(pathname))
+    ? { id: "a-page-of-videos", title: "A page of many people's videos" }
+    : /[?&]list=/.test(search) && !args.includes("--no-playlist")
+      ? { id: "PLfake123", title: "A made-up list" }
+      : undefined;
+if (list) {
+  writeFileSync(join(out, `${list.id}.info.json`), JSON.stringify({ _type: "playlist", ...list, webpage_url: url, extractor_key: "YoutubeTab" }));
+  for (const j of known.filter((x) => x.webpage_url?.includes(hostname))) savePost(j);
+  process.exit(0);
 }
-if (!info && process.env.FAKE_FIXTURE) info = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8")); // short links
+
+// Instagram's stories are asked for by one address each; of a story that is a picture this tool finds nothing, and ends well.
+if (/^\/stories\/(?!highlights\/)[^/]+\/\d+/.test(pathname) && !/\.info\.json$/.test(process.env.FAKE_FIXTURE ?? "")) {
+  console.error("WARNING: Extractor instagram:story returned nothing");
+  process.exit(0);
+}
+if (process.env.FAKE_FIXTURE === "profile") {
+  writeFileSync(join(out, "MS4wFAKE.info.json"), JSON.stringify({ _type: "playlist", id: "MS4wFAKE", title: "fake.dancer", webpage_url: "https://www.tiktok.com/@fake.dancer", extractor_key: "TikTokUser" }));
+  if (!args.includes("--playlist-items")) for (const j of known.filter((x) => x.extractor === "TikTok")) savePost(j);
+  process.exit(0);
+}
+let info = known.find((j) => url.includes(String(j.id)));
+if (!info && process.env.FAKE_FIXTURE) {
+  // A short link: the tool follows it.
+  info = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8"));
+  if (info.vcodec === "none") fail(`ERROR: Unsupported URL: ${info.webpage_url.replace("/video/", "/photo/")}?_r=1&_t=ZM-fake`);
+}
+// One story, by its number: the real tool gives it that number in letters (extractor/instagram.py, _pk_to_id).
+const story = /^\/stories\/(?!highlights\/)[^/]+\/(\d+)/.exec(pathname)?.[1];
+if (info && story) {
+  let id = "";
+  for (let x = BigInt(story); x > 0n; x /= 64n) id = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[Number(x % 64n)] + id;
+  info = { ...info, id, webpage_url: url };
+}
 const goneYt = /[?&]v=([\w-]+)/.exec(url)?.[1];
 const goneTt = /tiktok\.com\/@[^/]+\/video\/(\d+)/.exec(url)?.[1];
 if (!info && process.env.FAKE_PROFILE_FILE && (goneYt || goneTt)) {
@@ -213,16 +348,10 @@ if (!info) {
   console.error("ERROR: Unsupported URL: no fake fixture for this link");
   process.exit(1);
 }
-const id = info.id;
-writeInfo(id, info);
-if (args.includes("--skip-download")) process.exit(0);
-if (mode === "infoonly") process.exit(0); // the post's data but no media file
-writeFileSync(join(out, `${id}.${args.includes("-x") ? "m4a" : "mp4"}`), Buffer.from("\0\0\0\x18ftypmp42 fake video bytes " + id));
-for (const pct of [25, 50, 100]) console.log(`[download] ${pct.toFixed(1).padStart(5)}% of 1.00MiB at 1.00MiB/s ETA 00:00`);
-if (mode === "partial") {
-  console.error(`ERROR: [youtube] ${id}: HTTP Error 429: Too Many Requests`);
-  process.exit(1);
-}
-writeFileSync(join(out, `${id}.en.vtt`), "WEBVTT\n\n00:00.000 --> 00:01.000\nplatform caption words\n");
-writeFileSync(join(out, `${id}.webp`), Buffer.from("RIFF\0\0\0\0WEBPfake thumbnail"));
-process.exit(0);
+// A post with several videos (`_type: playlist`): the real tool writes the post's own details file first, then each part
+// as a post of its own (Instagram: `<part id>.*`, with the post's address in it).
+const { entries, ...post } = info;
+if (entries && args.includes("--write-info-json")) writeInfo(info.id, post);
+const parts = entries ?? [info];
+for (const [i, part] of parts.entries()) savePost(part, { noMedia: mode === "infoonly", refused: (mode === "partial" && i === parts.length - 1) || (mode === "partial-first" && i === 0) });
+process.exit(partFailed ? 1 : 0);

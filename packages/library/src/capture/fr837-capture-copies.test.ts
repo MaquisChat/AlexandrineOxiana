@@ -176,14 +176,14 @@ describe("FR-837 (R896 1c): a link capture's stored files leave its work folder 
     const sf = await repo.getSource(p.id, sid!);
     const originals = sf.assets.filter((a) => a.role === "original");
     expect(originals.map((a) => a.kind).sort()).toEqual(["platform-metadata", "thumbnail", "video"]);
-    expect(sf.assets.filter((a) => a.kind === "platform-captions")).toHaveLength(1);
+    expect(sf.assets.filter((a) => a.kind === "platform-captions")).toHaveLength(2);
     expect(await copiesIn(work, sf.assets)).toEqual([]);
 
     go.open();
     const r = await out;
     expect(r).toMatchObject({ status: "created", sourceId: sid });
     const after = await repo.getSource(p.id, sid!);
-    expect(after.assets.filter((a) => a.kind === "platform-captions")).toHaveLength(1);
+    expect(after.assets.filter((a) => a.kind === "platform-captions")).toHaveLength(2);
     expect((await readdir(join(lib.root, ".tmp"))).filter((n) => n.startsWith("capture-"))).toEqual([]);
   });
 

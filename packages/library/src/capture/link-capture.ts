@@ -49,9 +49,9 @@ import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { WorkerJobError, WorkerToolError, WorkerUnavailableError, type JobResult, type WorkerClient } from "../worker-client.js";
 import { AcknowledgementRequiredError, CaptureCancelledError, incompleteReason, noteHeldSecret, plainReason, toolMissingReason, transcriptToolMissingNote } from "./errors.js";
 import { storeTranscript } from "../transcript-store.js";
-import { addressHeldSecret, classifyUrl, isCollectionLink, type ClassifiedUrl, type Platform } from "./platforms.js";
+import { addressHeldSecret, classifyUrl, isCollectionLink, leadsToOnePost, type ClassifiedUrl, type Platform } from "./platforms.js";
 import { createProfileCapture, type ProfileCaptureOptions, type ProfileCaptureReport, type ProfileListing, type RunHooks } from "./profile-capture.js";
-import { buildDraft, stripSnapshot, verificationSnapshot, type CaptureTool } from "./snapshot.js";
+import { buildDraft, storyNumber, stripSnapshot, verificationSnapshot, type CaptureTool } from "./snapshot.js";
 
 export type BrowserName = "chrome" | "firefox" | "safari" | "edge" | "brave";
 
@@ -216,14 +216,40 @@ const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typ
 function toolFor(c: ClassifiedUrl): CaptureTool {
   if (c.platform === "instagram" && (c.kind === "post" || c.kind === "story-highlight")) return "gallery-dl";
   if (c.platform === "tiktok" && c.kind === "carousel") return "gallery-dl";
+  // Instagram's share links, by what they say they lead to: a reel goes where reels go, a post or a highlight to the
+  // picture tool, which alone reads a shared highlight (FR-1031).
+  if (c.platform === "instagram" && c.kind === "unknown" && /^\/(share\/(?!(reels?|tv)\/)|s\/)/.test(new URL(c.canonicalUrl).pathname)) return "gallery-dl";
   return "yt-dlp";
 }
 
-/** A BCP-47-looking language segment of a caption file name (`<id>.<lang>.vtt`). */
-function captionLang(file: string): string {
+/** The address of its own that a TikTok picture post has, which only the picture tool reads; undefined for anything else (FR-1027). */
+function picturePost(address: unknown): ClassifiedUrl | undefined {
+  const c = classifyUrl(String(address).replace("/video/", "/photo/").replace("/@/", "/@_/"));
+  return c.platform === "tiktok" && c.kind === "carousel" ? c : undefined;
+}
+
+/** One Instagram story, by an address of a kind that `toolFor` gives to the picture tool; undefined for anything else (FR-1026). */
+function pictureStory(c: ClassifiedUrl): ClassifiedUrl | undefined {
+  return storyNumber(c) ? { ...c, kind: "story-highlight" } : undefined;
+}
+
+/** Of a post with several parts the video tool writes details of every part and of the post itself: the post's are the ones to read (FR-1030). */
+function detailsOfPost(details: Array<Record<string, unknown> | undefined>, c: ClassifiedUrl): Record<string, unknown> | undefined {
+  return details.find((d) => d && d.id === c.postId) ?? details.find((d) => d?._type === "playlist") ?? details[0];
+}
+
+/** The name the platform gives a caption track (`<id>.<track>.vtt`). */
+function captionTrack(file: string): string {
   const parts = basename(file).split(".");
-  const lang = parts.length >= 3 ? parts[parts.length - 2]! : "";
-  return /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$/.test(lang) ? lang : "und";
+  return parts.length >= 3 ? parts[parts.length - 2]! : "";
+}
+
+/**
+ * The language in a caption track's name: with its script and region, else its first part alone. `en-orig` is YouTube's
+ * automatic caption in the language that is spoken, `en-eEY6OEpapPo` an author's second English track (FR-1025).
+ */
+function captionLang(track: string): string {
+  return /^[A-Za-z]{2,3}(-[A-Za-z]{4})?(-([A-Za-z]{2}|\d{3}))?$/.test(track.replace(/-orig$/, "")) ? track.replace(/-orig$/, "") : (/^[A-Za-z]{2,3}(?=-)/.exec(track)?.[0] ?? "und");
 }
 
 /** The `consent.defaultLegalBasis` category link capture uses. */
@@ -490,16 +516,24 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     }
   }
 
-  async function captureOne(projectId: string, url: string, c: ClassifiedUrl, opts: CaptureOptions, item?: ItemContext, control?: CaptureControl): Promise<CaptureOutcome> {
+  async function captureOne(
+    projectId: string,
+    url: string,
+    c: ClassifiedUrl,
+    opts: CaptureOptions,
+    item?: ItemContext,
+    control?: CaptureControl,
+    decided: Pick<ItemContext, "identifiable" | "legalBasis"> | undefined = item,
+  ): Promise<CaptureOutcome> {
     const platform = c.platform;
     /** Ended from outside (a lock, a close): checked when the download comes back and before each store. */
     const cancelled = () => !!(control?.cancelled?.() || item?.cancelled?.());
     const cookies = !!opts.cookiesFromBrowser;
     let identifiable: boolean;
     let legalBasis: string | undefined;
-    if (item) {
-      // A profile run: its one audited capture decision and the store checks are already made.
-      ({ identifiable, legalBasis } = item);
+    if (decided) {
+      // A profile run, or the second tool for one link: its one audited capture decision and the store checks are already made.
+      ({ identifiable, legalBasis } = decided);
     } else {
       // 2. Policy before anything is downloaded. The capture decision is audited here, once, whatever
       //    happens next (a deny is thrown); storing the result does not evaluate `capture` again.
@@ -531,6 +565,9 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     let existing = c.postId ? await findExisting(projectId, platform, c.postId) : undefined;
     if (existing && !opts.refreshIfExists) return { url, status: "duplicate", sourceId: existing };
 
+    /** The same link once more: what it leads to is a picture post of TikTok (by the post's own address, FR-1027) or a picture story, so the picture tool is asked. */
+    const withPictureTool = (post: ClassifiedUrl) => captureOne(projectId, url, post, opts, item, control, { identifiable, ...(legalBasis ? { legalBasis } : {}) });
+
     const root = repoLibrary(repo).root;
     const { work, done } = await makeWork();
     try {
@@ -539,7 +576,11 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       try {
         result = await download(projectId, c, opts, work, !!existing || !!item?.metadataOnly, !existing && !!item?.includeComments, control?.signal ?? item?.signal);
       } catch (err) {
-        if (err instanceof WorkerJobError) return workerFailed(url, err);
+        if (err instanceof WorkerJobError) {
+          // A short link to a picture post: the video tool names the post's address, and stops.
+          const post = picturePost(/Unsupported URL: (\S+)/.exec(err.detail ?? "")?.[1]);
+          return post && toolFor(c) === "yt-dlp" ? await withPictureTool(post) : workerFailed(url, err);
+        }
         if (err instanceof WorkerUnavailableError) return failed(url, "WORKER_UNAVAILABLE");
         throw err;
       }
@@ -552,7 +593,10 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const toolName = typeof meta.tool === "string" ? meta.tool : toolFor(c);
       const toolVersion = typeof meta.toolVersion === "string" && meta.toolVersion ? meta.toolVersion : "unknown";
       const tool = (toolName === "gallery-dl" ? "gallery-dl" : "yt-dlp") as CaptureTool;
-      const raw = infoFiles.length ? await readJson(infoFiles[0]!, result.encrypted, projectId) : undefined;
+      const details = await Promise.all((tool === "yt-dlp" ? infoFiles : infoFiles.slice(0, 1)).map((f) => readJson(f, result.encrypted, projectId)));
+      const raw = detailsOfPost(details, c);
+      // A short link of TikTok's that leads to a whole profile, or to a sound: no post (FR-1026).
+      if (tool === "yt-dlp" && platform === "tiktok" && raw?._type === "playlist") return failed(url, "UNSUPPORTED_URL");
       // FR-848: the raw info has been read for the last time (into memory); every info file leaves the work folder now,
       // read or not, and whether it could be read or not.
       await dropStoredCopies({ root, projectId, work, paths: infoFiles });
@@ -560,9 +604,11 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const stored = stripSnapshot(raw ?? {}, { localPrefixes: [root] });
       const snap = verificationSnapshot(stored, c, tool);
 
-      // Post id known only now (short links): the duplicate check again.
-      const postId = c.postId ?? (typeof snap.id === "string" || typeof snap.id === "number" ? String(snap.id) : undefined);
-      if (!existing && postId) existing = await findExisting(projectId, platform, postId);
+      // The post's own id is known only now: a short link names none, and a private reel's long link or a paid film's (its
+      // trailer comes) names another than the one that is stored; a highlight comes back under its number in
+      // letters, and an earlier version stored a story under its letters. The duplicate check again, for all of them (FR-1030).
+      const returned = typeof snap.id === "string" || typeof snap.id === "number" ? String(snap.id) : undefined;
+      for (const id of new Set([c.postId, returned, typeof raw?.id === "string" ? raw.id : undefined])) if (!existing && id) existing = await findExisting(projectId, platform, id);
       if (existing) {
         if (!opts.refreshIfExists) return { url, status: "duplicate", sourceId: existing };
         if (!raw) return failed(url, partialCode ?? "NOTHING_SAVED");
@@ -571,7 +617,21 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
         await refresh(projectId, existing, stored, work, result.encrypted);
         return { url, status: "refreshed", sourceId: existing };
       }
-      if (!raw && files.length === 0) return failed(url, partialCode ?? "NOTHING_SAVED");
+      // Behind a `/video/` address, of a picture post TikTok gives the video tool only the music. Nothing of it is kept, also
+      // when the picture tool fails: a source without the pictures would stand in the way of the whole post later.
+      const kinds = files.map(extOf);
+      if (tool === "yt-dlp" && opts.quality !== "audio" && kinds.some((x) => AUDIO_EXT.has(x)) && !kinds.some((x) => VIDEO_EXT.has(x))) {
+        const post = picturePost(raw?.webpage_url) ?? picturePost(c.canonicalUrl);
+        if (post) {
+          await dropStoredCopies({ root, projectId, work, paths: files });
+          return await withPictureTool(post);
+        }
+      }
+      if (!raw && files.length === 0) {
+        // A story that is a picture gives the video tool nothing, and no error.
+        const story = tool === "yt-dlp" && !partialCode ? pictureStory(c) : undefined;
+        return story ? await withPictureTool(story) : failed(url, partialCode ?? "NOTHING_SAVED");
+      }
 
       // 6. Draft, evidence, verification.
       const at = repoClock(repo)().toISOString();
@@ -583,18 +643,22 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const captions: string[] = [];
       /** FR-848: the downloads the capture stores as nothing (removed before the store, call B below). */
       const others: string[] = [];
-      const hasAV = files.some((f) => VIDEO_EXT.has(extOf(f)) || AUDIO_EXT.has(extOf(f)));
       for (const f of files) {
         const ext = extOf(f);
         if (CAPTION_EXT.has(ext)) captions.push(f);
         else if (VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext)) media.push(f);
-        else if (IMAGE_EXT.has(ext)) (tool === "yt-dlp" && hasAV ? thumbs : media).push(f);
+        else if (IMAGE_EXT.has(ext)) (tool === "yt-dlp" ? thumbs : media).push(f);
         else others.push(f);
       }
       const enc = result.encrypted ? { encrypted: true } : {};
       // The quality asked for is recorded with the recording itself (only when it was asked of the downloader).
       const asked = opts.quality && toolFor(c) === "yt-dlp" ? opts.quality : undefined;
-      const qualityOf = (path: string) => (asked && (VIDEO_EXT.has(extOf(path)) || AUDIO_EXT.has(extOf(path))) ? { metadata: { requestedQuality: asked } } : {});
+      /** That, and beside it the height the saved video really has: from the details of the same name. */
+      const qualityOf = (path: string) => {
+        const height = VIDEO_EXT.has(extOf(path)) ? details.find((d) => d && basename(path, extname(path)) === d.id)?.height : undefined;
+        const facts = { ...(asked ? { requestedQuality: asked } : {}), ...(Number.isInteger(height) && Number(height) > 0 ? { savedHeight: Number(height) } : {}) };
+        return (VIDEO_EXT.has(extOf(path)) || AUDIO_EXT.has(extOf(path))) && Object.keys(facts).length ? { metadata: facts } : {};
+      };
       const inputs: SourceInputFile[] = [
         ...media.map((path) => ({ path, role: "original" as const, handling: "copy" as const, ...qualityOf(path), ...enc })),
         ...thumbs.map((path) => ({ path, role: "original" as const, handling: "copy" as const, kind: "thumbnail", ...enc })),
@@ -621,7 +685,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const provenance: Provenance = {
         captureMethod: "downloader",
         capturedAt: at,
-        originalUrl: c.canonicalUrl,
+        originalUrl: classifyUrl(url).canonicalUrl,
         tool: { name: toolName, version: toolVersion },
         fileHashes: {},
         ...(item ? { importBatchId: item.importBatchId } : {}),
@@ -665,16 +729,21 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       if (item?.includeComments && meta.commentsUnsupported === true) notes.push(COMMENTS_UNSUPPORTED_NOTE);
       const firstMedia = sf.assets.find((a) => a.role === "original" && (a.kind === "video" || a.kind === "audio"));
       // The subtitles' origin, which a destruction of the post's files follows (FR-839): when nothing else was saved with
-      // them, the platform's data file.
-      const parent = firstMedia ?? sf.assets.find((a) => a.role === "original" && a.kind !== "platform-metadata") ?? sf.assets.find((a) => a.role === "original");
+      // them, the platform's data file. The little preview picture is not where they come from.
+      const parent = firstMedia ?? sf.assets.find((a) => a.role === "original" && a.kind !== "platform-metadata" && a.kind !== "thumbnail") ?? sf.assets.find((a) => a.kind === "platform-metadata") ?? sf.assets.find((a) => a.role === "original");
       let captionsFailed = false;
       for (const f of captions) {
         checkOpen();
+        const track = captionTrack(f);
+        const about = details.find((d) => d && basename(f).startsWith(`${String(d.id)}.`));
+        const forms = (key: string) => (isRecord(about?.[key]) ? about[key][track] : undefined);
+        const [given, spoken] = [forms("subtitles"), forms("automatic_captions")];
+        const named = Array.isArray(given) && isRecord(given[0]) && typeof given[0].name === "string" ? given[0].name : undefined;
         try {
           await repo.addDerivedAsset(projectId, sf.source.id, {
             fromPath: f,
             kind: "platform-captions",
-            lang: captionLang(f),
+            lang: captionLang(track),
             tool: "platform",
             ext: extOf(f),
             ...(result.encrypted ? { fromEncrypted: true } : {}),
@@ -683,7 +752,8 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
               operation: "platform-captions",
               provider: "platform",
               ranAt: platform,
-              params: { tool: toolName },
+              // The stored details list no captions: what the author called this one, or that a machine made it.
+              params: { tool: toolName, track, ...(named ? { name: named } : {}), ...(!given && spoken ? { automatic: true } : {}) },
               at,
               triggeredBy: "capture",
             },
@@ -768,7 +838,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
         throw err;
       }
     }
-    if (c.platform === "other") return failed(url, "UNSUPPORTED_URL");
+    if (!leadsToOnePost(c)) return failed(url, "UNSUPPORTED_URL");
     return inLane(c.platform, () => captureOne(projectId, url, c, opts, undefined, control));
   }
 

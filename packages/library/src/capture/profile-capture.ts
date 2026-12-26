@@ -831,7 +831,8 @@ export function createProfileCapture(core: CaptureCore) {
     const putBack = (out: CaptureOutcome): boolean => {
       const code = out.errorCode;
       if (code === "DISK_FULL") Object.assign(report, { status: "paused-disk" as const, errorCode: code, reason: plainReason("DISK_FULL") });
-      else if (code === "TOOL_NOT_INSTALLED") Object.assign(report, { status: "paused-tool" as const, errorCode: code, reason: out.reason ?? toolMissingReason(out.tool), ...(out.tool ? { tool: out.tool } : {}) });
+      // (Only the picture posts of a TikTok profile need the picture tool: without it those fail, and the videos go on, FR-1027.)
+      else if (code === "TOOL_NOT_INSTALLED" && (out.tool !== "image-downloader" || tool === "gallery-dl")) Object.assign(report, { status: "paused-tool" as const, errorCode: code, reason: out.reason ?? toolMissingReason(out.tool), ...(out.tool ? { tool: out.tool } : {}) });
       else if (code === "WORKER_UNAVAILABLE") Object.assign(report, { status: "failed" as const, errorCode: code, reason: plainReason(code) });
       else if (code === "POLICY_DENIED") Object.assign(report, { status: "failed" as const, errorCode: code, reason: out.reason ?? plainReason(code) });
       else return false;

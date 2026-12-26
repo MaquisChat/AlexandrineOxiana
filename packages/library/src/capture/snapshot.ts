@@ -110,23 +110,51 @@ function gdlTimestamp(v: unknown): number | undefined {
 }
 
 /**
+ * The number of the one story that an Instagram address names (`/stories/<name>/<number>/`, or one shared out of a
+ * highlight), or undefined. The picture tool gives every story the id and the day of the person or the highlight it is
+ * taken from (`post_shortcode`, `post_date`); its own are `media_id` and `date`. The video tool gives the number in letters.
+ */
+export function storyNumber(c: ClassifiedUrl): string | undefined {
+  if (c.platform !== "instagram" || c.postId) return undefined;
+  const u = new URL(c.canonicalUrl);
+  return /^\/stories\/[^/]+\/(\d+)/.exec(u.pathname)?.[1] ?? (u.pathname.startsWith("/s/") ? /^\?story_media_id=(\d+)/.exec(u.search)?.[1] : undefined);
+}
+
+/** An Instagram number as Instagram writes it in letters. */
+function inLetters(number: string): string {
+  let s = "";
+  for (let n = BigInt(number); n > 0n; n /= 64n) s = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[Number(n % 64n)]! + s;
+  return s;
+}
+
+/**
  * The snapshot used for verification and kept in provenance: the stripped platform JSON plus the
  * identity keys the checks read (`id`, `owner_username`, `timestamp`) when the tool names them
- * differently. Added keys are derived only from the tool's own fields, and never overwrite.
+ * differently. Added keys are derived only from the tool's own fields, and never overwrite. Two exceptions: the id of the
+ * Instagram story that was asked for is its number, as in its address, also when the tool gives it in letters; and the day a
+ * YouTube premiere or past stream was shown (`release_timestamp`) takes the place of the day it was put in, which may
+ * differ by days or years; that one stays in the stored details.
  */
 export function verificationSnapshot(stripped: Record<string, unknown>, c: ClassifiedUrl, tool: CaptureTool): Record<string, unknown> {
   const s: Record<string, unknown> = { ...stripped };
   const add = (k: string, v: unknown) => {
     if (s[k] === undefined && v !== undefined) s[k] = v;
   };
+  const story = storyNumber(c);
   if (tool === "gallery-dl") {
     const author = isRecord(s.author) ? s.author : {};
-    add("id", str(s.post_shortcode) ?? (c.kind === "story-highlight" ? c.postId : undefined) ?? str(s.shortcode) ?? str(s.id));
+    add("id", (story ? str(s.media_id) : undefined) ?? str(s.post_shortcode) ?? (c.kind === "story-highlight" ? c.postId : undefined) ?? str(s.shortcode) ?? str(s.id));
     add("owner_username", str(s.username) ?? str(author.uniqueId));
-    add("timestamp", gdlTimestamp(s.post_date) ?? gdlTimestamp(s.date) ?? (typeof s.createTime === "number" ? s.createTime : undefined));
+    add("timestamp", (story ? gdlTimestamp(s.date) : undefined) ?? gdlTimestamp(s.post_date) ?? gdlTimestamp(s.date) ?? (typeof s.createTime === "number" ? s.createTime : undefined));
     add("description", str(s.desc));
   }
+  if (story && s.id === inLetters(story)) s.id = story;
+  if (c.platform === "youtube" && typeof s.release_timestamp === "number") {
+    s.timestamp = s.release_timestamp;
+    delete s.upload_date;
+  }
   if (c.platform === "tiktok") add("owner_username", str(s.uploader)); // TikTok's uploader is the handle; uploader_id is numeric
+  if (c.platform === "instagram") add("owner_username", str(s.channel)); // yt-dlp's channel is the handle; uploader_id is numeric
   return s;
 }
 
@@ -206,17 +234,20 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
     [handle, handleRef] = pick(["username", "owner_username"]);
   } else {
     [name, nameRef] = pick(["uploader"]);
-    [handle, handleRef] = pick(["uploader_id", "owner_username", "channel"]);
+    [handle, handleRef] = pick(["channel", "owner_username"]);
   }
   const creators: SourceDraft["creators"] = [];
   if (name || handle) {
     creators.push({ ...(name ? { literal: name } : {}), role: p === "youtube" ? "channel" : "uploader", ...(handle ? { handle } : {}) });
+    // A video of several channels together names them all, its own first (`creators` also holds the artists of a song).
+    const together = p === "youtube" && Array.isArray(raw.creators) ? raw.creators.map(str) : [];
+    if (together.length > 1 && together[0] === name) for (const other of together.slice(1)) if (other) creators.push({ literal: other, role: "channel" });
     ev("/creators", creators, handleRef ?? nameRef!);
   }
 
   // Date: the timestamp (UTC), else upload_date; every date the platform gives is evidence.
   let issued: string | undefined;
-  const tsKey = typeof raw.timestamp === "number" ? "timestamp" : raw.post_date ? "post_date" : raw.date ? "date" : typeof raw.createTime === "number" ? "createTime" : undefined;
+  const tsKey = p === "youtube" && typeof raw.release_timestamp === "number" ? "release_timestamp" : typeof raw.timestamp === "number" ? "timestamp" : raw.post_date && !(tool === "gallery-dl" && storyNumber(c) && gdlTimestamp(raw.date) !== undefined) ? "post_date" : raw.date ? "date" : typeof raw.createTime === "number" ? "createTime" : undefined;
   const ts = typeof snap.timestamp === "number" ? snap.timestamp : undefined;
   if (ts !== undefined && tsKey) {
     issued = utcDate(ts);
@@ -230,16 +261,20 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
   }
 
   // Identity: the post id and the link.
-  const idRef = tool === "gallery-dl" ? (str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
-  const postId = str(snap.id) ?? c.postId;
-  if (postId && str(snap.id)) ev("/identifiers/platformPostId", postId, idRef);
+  const idRef = tool === "gallery-dl" ? (storyNumber(c) && str(raw.media_id) ? "/media_id" : str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
+  const given = str(snap.id);
+  // For a film that must be paid YouTube's answer is another video, its trailer. The source keeps the id that was asked
+  // for, and the platform's is the evidence beside it, so that the check finds the difference (FR-1030).
+  const postId = (p === "youtube" ? c.postId : undefined) ?? given ?? c.postId;
+  if (given) ev("/identifiers/platformPostId", given, idRef);
   let url = c.canonicalUrl;
   const pageKey = str(raw.webpage_url) ? "webpage_url" : str(raw.post_url) ? "post_url" : undefined;
   if (pageKey) {
     const page = classifyUrl(raw[pageKey] as string);
-    if (page.platform === c.platform && page.postId && page.postId === postId) url = page.canonicalUrl;
+    const found = page.platform === c.platform && page.postId && page.postId === (given ?? postId) ? page.canonicalUrl : url;
+    if (page.postId === postId) url = found;
+    ev("/identifiers/url", found, `/${pageKey}`);
   }
-  if (pageKey) ev("/identifiers/url", url, `/${pageKey}`);
 
   const type: SourceDraft["type"] = p === "instagram" || c.kind === "carousel" ? "social-post" : "video";
   const draft: SourceDraft = {

@@ -7,7 +7,7 @@
  * transcript (one of two segments flagged).
  */
 import { spawn } from "node:child_process";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,15 +35,15 @@ export interface ToolWorker {
 // ---- The worker's own rules (services/media-worker/ao_worker/download.py at worker commit 6814636,
 // the integration branch, R674 B and R678): the error patterns in the same order with the same HTTP-answer guard,
 // the arguments per quality, the ffmpeg refusal, when a failed download is kept as partial, and the
-// platform's reason. Not copied: the worker's redaction of the reason and of the error detail, the
-// progress lines, the JavaScript runtime argument, and its recursive output listing.
+// platform's reason. Not copied: the worker's redaction of the reason, all of the redaction of the error detail but the
+// queries of its addresses, the progress lines, the JavaScript runtime argument, and its recursive output listing.
 
 // First match wins; the order matters ("Private video. Sign in if ..." is PRIVATE, not LOGIN_REQUIRED).
 // Its cases, shared with the worker's tests: services/media-worker/tests/fixtures/download-error-cases.json (FR-773).
 export const ERROR_PATTERNS: Array<[string, RegExp]> = [
   // A YouTube channel without the type of video that was asked for (the library lists its other types).
   ["NO_SUCH_TAB", /This channel does not have a \w+ tab/],
-  ["TOOL_NOT_INSTALLED", /ffmpeg not found/i],
+  ["TOOL_NOT_INSTALLED", /ffmpeg not found|ffmpeg is not installed/i],
   ["PRIVATE", /private video|this (account|profile|user) is private|is private\b|private (account|profile|post)/i],
   ["GEO_BLOCKED", /not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)/i],
   // 5xx: the server asks to be tried later (before NOT_FOUND_OR_REMOVED: "Service Unavailable").
@@ -81,25 +81,32 @@ export function mapError(stderr: string): string {
 
 const H264_AAC = "vcodec:h264,acodec:m4a";
 const QUALITY_FORMATS: Record<string, string> = { best: "bv*+ba/b", "1080p": "bv*+ba/b", "720p": "bv*+ba/b", audio: "ba[ext=m4a]/ba/b", ready: "b" };
+/** TikTok's only sound apart is the music record: a finished file goes first (FR-1027). */
+const TIKTOK_FORMATS: Record<string, string> = { best: "b/bv*+ba", "1080p": "b/bv*+ba", "720p": "b/bv*+ba", audio: "b/ba", ready: "b" };
 const QUALITY_SORT: Record<string, string> = { best: `res,fps,${H264_AAC}`, "1080p": `res:1080,fps,${H264_AAC}`, "720p": `res:720,fps,${H264_AAC}` };
 const QUALITY_EXTRA_ARGS: Record<string, string[]> = { audio: ["-x", "--audio-format", "m4a"] };
 /** Only "ready" can be saved without ffmpeg; the others refuse to run. */
 const QUALITY_WITHOUT_FFMPEG = new Set(["ready"]);
-/** Asked for nothing and ffmpeg is there: the app's default quality. */
+/** Asked for nothing and ffmpeg is there: the app's default quality; without ffmpeg "ready". */
 const DEFAULT_QUALITY = "720p";
+
+/** The worker's `_on_tiktok`. */
+const onTikTok = (url: string) => /^(.+\.)?tiktok\.com$/.test(new URL(url).hostname);
+const onInstagram = (url: string) => /^(.+\.)?instagram\.com$/.test(new URL(url).hostname);
 
 /** The worker's `build_ytdlp_args` (`ffmpeg`: whether ffmpeg was found; the stand-in names no path). */
 export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, ffmpeg: boolean): string[] {
   const args = [
     "--ignore-config", "--newline", "--no-color",
     "-o", join(out, "%(id)s.%(ext)s"),
-    "--write-info-json", "--write-subs", "--write-auto-subs", "--sub-langs", "all",
-    "--write-thumbnail", "--no-overwrites",
+    "--write-info-json", "--write-thumbnail", "--no-overwrites",
     "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
     "--retries", "3",
   ];
   if (p.archiveFile) args.push("--download-archive", String(p.archiveFile));
   if (p.flatList) args.push("--flat-playlist", "--no-clean-info-json", "--extractor-args", "youtubetab:approximate_date");
+  else args.push("--no-playlist");
+  if (onTikTok(url) && !p.flatList) args.push("--playlist-items", "0");
   if (p.maxItems) args.push("--playlist-end", String(Math.trunc(Number(p.maxItems))));
   if (p.dateAfter) args.push("--dateafter", String(p.dateAfter));
   if (p.dateBefore) args.push("--datebefore", String(p.dateBefore));
@@ -107,18 +114,39 @@ export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, 
   if (p.includeComments) args.push("--write-comments");
   if (p.cookiesFromBrowser) args.push("--cookies-from-browser", String(p.cookiesFromBrowser));
   const enumeration = !!(p.flatList || p.metadataOnly);
-  const quality = (typeof p.quality === "string" && p.quality) || (ffmpeg ? DEFAULT_QUALITY : undefined);
-  if (quality && !enumeration && QUALITY_FORMATS[quality]) {
-    args.push("-f", QUALITY_FORMATS[quality]!);
+  const quality = (typeof p.quality === "string" && p.quality) || (ffmpeg ? DEFAULT_QUALITY : "ready");
+  if (!enumeration && QUALITY_FORMATS[quality]) {
+    args.push("-f", (onTikTok(url) ? TIKTOK_FORMATS : QUALITY_FORMATS)[quality]!);
     if (QUALITY_SORT[quality]) args.push("-S", QUALITY_SORT[quality]!);
     args.push(...(QUALITY_EXTRA_ARGS[quality] ?? []));
     // Joined picture and sound are always mp4.
     if (QUALITY_SORT[quality]) args.push("--merge-output-format", "mp4");
   }
-  // A video whose pieces could not all be fetched fails; it is never stored cut short.
-  if (!enumeration) args.push("--abort-on-unavailable-fragments");
+  if (!enumeration) {
+    // The captions are only listed here; a run of its own fetches them once the video is there (FR-1025).
+    args.push("--write-subs", "--sub-langs", "-all", ...(onInstagram(url) ? [] : ["--abort-on-error"]), "--match-filters", "!is_live");
+    // A video whose pieces could not all be fetched fails; it is never stored cut short.
+    args.push("--abort-on-unavailable-fragments");
+  }
   if (ffmpeg) args.push("--ffmpeg-location", "ffmpeg");
   return [...args, "--", url];
+}
+
+/** The worker's `original_caption`: the automatic caption in the language that is spoken, or undefined. */
+function originalCaption(info: Record<string, unknown>): string | undefined {
+  const own = String(info.language ?? "").split("-")[0];
+  const rank = (n: string) => (n.split("-")[0] === own ? 0 : 2) + (n.endsWith("-orig") ? 0 : 1);
+  return Object.entries((info.automatic_captions ?? {}) as Record<string, Array<{ url?: string }>>)
+    .filter(([n, forms]) => /^(?!all$)[A-Za-z0-9][\w-]*$/.test(n) && !String(forms[0]?.url).includes("tlang="))
+    .map(([n]) => n)
+    .sort((a, b) => rank(a) - rank(b))[0];
+}
+
+/** The worker's `captions_to_fetch`: the author's captions in every language, then the automatic one that is spoken. */
+function captionsToFetch(info: Record<string, unknown>): string[] {
+  const names = Object.keys((info.subtitles ?? {}) as object).filter((n) => n !== "live_chat" && /^(?!all$)[A-Za-z0-9][\w-]*$/.test(n));
+  const spoken = originalCaption(info);
+  return spoken === undefined || names.includes(spoken) ? names : [...names, spoken];
 }
 
 /** gallery-dl's `datetime(Y, M, D)`, `plusDays` later. */
@@ -166,7 +194,19 @@ export function downloadKept(tool: string, p: Record<string, unknown>, code: str
   const enumeration = !!(p.flatList || p.metadataOnly);
   if (tool === "yt-dlp" && !enumeration) return !DOWNLOAD_FAILS_ALWAYS.has(code) && files.some(isFinishedMedia);
   if (tool === "yt-dlp" && p.flatList) return !!posts;
-  return files.length > 0 || (enumeration && infos.length > 0);
+  return (enumeration ? infos : files).length > 0;
+}
+
+/** The worker's `_name_thumbnails`: TikTok's `<id>.image` gets the ending of what it is. */
+async function nameThumbnails(out: string): Promise<void> {
+  const starts: Array<[RegExp, string]> = [
+    [/^\xff\xd8\xff/, "jpg"], [/^RIFF.{4}WEBP/s, "webp"], [/^\x89PNG/, "png"], [/^GIF8/, "gif"], [/^.{4}ftypavi[fs]/s, "avif"], [/^.{4}ftyp(hei[cx]|mif1)/s, "heic"],
+  ];
+  for (const n of (await readdir(out)).filter((x) => x.endsWith(".image"))) {
+    const head = (await readFile(join(out, n))).toString("latin1");
+    const ending = starts.find(([re]) => re.test(head))?.[1];
+    if (ending) await rename(join(out, n), join(out, n.replace(/image$/, ending)));
+  }
 }
 
 const PLATFORM_REASON_RE = /ERROR: \[[^\]]+\] [^:]+: (.+)/;
@@ -272,9 +312,22 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   const args = tool === "yt-dlp" ? ytdlpArgs(body.input, out, p, ffmpeg) : gallerydlArgs(body.input, out, p);
   const version = (await run(tool, ["--version"])).stdout.trim().split("\n")[0] ?? null;
   const r = await run(tool, args);
+  if (tool === "yt-dlp" && !enumeration && r.code === 0 && (await readdir(out)).some(isFinishedMedia)) {
+    // As the worker's `_fetch_captions` (its time limit and its log line are not copied).
+    for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
+      const names = captionsToFetch(JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>);
+      if (!names.length) continue;
+      await run(tool, [
+        "--ignore-config", "--newline", "--no-color", "-o", join(out, "%(id)s.%(ext)s"),
+        "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", names.join(","),
+        ...(onTikTok(body.input) ? [] : ["--sleep-subtitles", "2"]), "--retries", "3", "--load-info-json", join(out, n),
+      ]);
+    }
+  }
   const isList = tool === "yt-dlp" && !!p.flatList;
   const posts = isList ? await cleanLists(out) : undefined;
   if (tool === "yt-dlp") await takeOutComments(out, !!p.includeComments);
+  if (tool === "yt-dlp") await nameThumbnails(out);
   const files: string[] = [];
   const infos: string[] = [];
   const comments: string[] = [];
@@ -294,10 +347,11 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
     const mapped = unread ? "EXTRACTOR_ERROR" : mapError(r.stderr);
     const code = tool === "yt-dlp" && mapped === "EXTRACTOR_ERROR" && LIMITED_WARNING_RE.test(r.stderr) ? "RATE_LIMITED" : mapped;
     if (!downloadKept(tool, p, code, files, infos, posts)) {
-      // ffmpeg went away while the job ran: named as the missing tool.
-      if (code === "TOOL_NOT_INSTALLED") return { status: "failed", error: { code, message: "ffmpeg is not installed", tool: "ffmpeg" } };
+      // ffmpeg went away while the job ran, or no ready-made file is offered without it: named as the missing tool.
+      if (code === "TOOL_NOT_INSTALLED" || (!ffmpeg && !p.quality && r.stderr.includes("Requested format is not available"))) return { status: "failed", error: { code: "TOOL_NOT_INSTALLED", message: "ffmpeg is not installed", tool: "ffmpeg" } };
       const reason = platformReason(r.stderr, code);
-      return { status: "failed", error: { code, message: `${tool} failed (${code})`, ...(reason ? { platformReason: reason } : {}) } };
+      const detail = downloaderLines(r.stderr.trim()).slice(-20).join("\n").replace(URL_RE, (u) => u.split(/[?#]/)[0]!);
+      return { status: "failed", error: { code, message: `${tool} failed (${code})`, detail, ...(reason ? { platformReason: reason } : {}) } };
     }
     Object.assign(meta, { partial: true, errorCode: code, errorDetail: "redacted" });
   }

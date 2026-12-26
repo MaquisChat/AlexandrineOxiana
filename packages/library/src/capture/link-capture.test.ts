@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { HELD_SECRET_NOTE, REQUIRED_FIELDS, type AuditEvent, type SourceFile } from "@ao/core";
+import { HELD_SECRET_NOTE, REQUIRED_FIELDS, recheckSourceFile, type AuditEvent, type SourceFile } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -13,7 +13,7 @@ import { createIndexSink } from "../index/sink.js";
 import { appendJobRecords } from "../job-journal.js";
 import { createLibrary, type Library } from "../library.js";
 import { PolicyDeniedError, type Repo } from "../repo/index.js";
-import { setProjectTimeZone } from "../repo/repo.js";
+import { setProjectTimeZone, updateSourceRechecked } from "../repo/repo.js";
 import { decryptBytes } from "../repo/io.js";
 import { openTestRepo } from "../repo/testing.js";
 import { destroyRaw } from "../retention.js";
@@ -48,6 +48,8 @@ const YT = "https://www.youtube.com/watch?v=aoTest00001&si=trackme&utm_source=sh
 const YT_CONFLICT = "https://youtu.be/aoTest00002";
 const IG = "https://www.instagram.com/p/CfAkEcArO01/?igsh=abcdef";
 const TT = "https://www.tiktok.com/@fake.dancer/video/7000000000000000001?is_from_webapp=1";
+/** A post with two videos. */
+const IG_TWO = "https://www.instagram.com/reel/CrEeLmany0z/";
 const LOGIN_SENTENCE = "This post needs a signed-in session. Try again with 'Use my browser session'.";
 
 let tmp: string;
@@ -58,7 +60,7 @@ let handle: IndexHandle;
 let worker: ToolWorker;
 let client: WorkerClient;
 let capture: LinkCapture;
-const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_ARGV_FILE: process.env.FAKE_ARGV_FILE, FAKE_FIXTURE: process.env.FAKE_FIXTURE };
+const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_ARGV_FILE: process.env.FAKE_ARGV_FILE, FAKE_FIXTURE: process.env.FAKE_FIXTURE, FAKE_REFUSED_CAPTIONS: process.env.FAKE_REFUSED_CAPTIONS };
 const closers: Array<() => Promise<void> | void> = [];
 
 function deps(): Deps {
@@ -91,6 +93,9 @@ async function project(gov = GOV, encrypted = false) {
 
 const fileOf = (sf: SourceFile, kind: string) => sf.assets.filter((a) => a.kind === kind);
 const base = (p: string) => p.slice(p.lastIndexOf("/") + 1);
+/** A source's captions: the language in the file's name, and the platform's name of the track; "by a machine" when one made it. */
+const captionLangs = (sf: SourceFile) =>
+  fileOf(sf, "platform-captions").map((a) => [/ - platform-captions - (\S+) - platform - modified .*\.vtt$/.exec(base(a.path))?.[1], a.derivation?.params.track, ...(a.derivation?.params.automatic ? ["by a machine"] : [])].join(" ")).sort();
 
 /** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
 let temp: OwnTempPlace;
@@ -106,6 +111,7 @@ beforeEach(async () => {
   delete process.env.FAKE_TOOL_MODE;
   delete process.env.FAKE_ARGV_FILE;
   delete process.env.FAKE_FIXTURE;
+  delete process.env.FAKE_REFUSED_CAPTIONS;
   worker = await startToolWorker();
   client = new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 });
   capture = createLinkCapture({ repo, worker: client, index: handle });
@@ -180,10 +186,9 @@ describe("captureUrl", () => {
     const originals = sf.assets.filter((a) => a.role === "original");
     expect(originals.map((a) => a.kind).sort()).toEqual(["platform-metadata", "thumbnail", "video"]);
     expect(base(fileOf(sf, "video")[0]!.path)).toMatch(/\.mp4$/);
-    const captions = fileOf(sf, "platform-captions");
-    expect(captions).toHaveLength(1);
-    expect(base(captions[0]!.path)).toMatch(/ - platform-captions - en - platform - modified .*\.vtt$/);
-    expect(captions[0]!.derivation).toMatchObject({ provider: "platform", parents: [fileOf(sf, "video")[0]!.id] });
+    // The author's captions, and the automatic one in the language that is spoken; no machine translation (FR-1025).
+    expect(captionLangs(sf)).toEqual(["en en", "en en-orig by a machine"]);
+    for (const c of fileOf(sf, "platform-captions")) expect(c.derivation).toMatchObject({ provider: "platform", parents: [fileOf(sf, "video")[0]!.id] });
     const transcripts = fileOf(sf, "transcript");
     const vtt = transcripts.find((a) => a.path.endsWith(".vtt"))!;
     const json = transcripts.find((a) => a.path.endsWith(".json"))!;
@@ -361,10 +366,61 @@ describe("captureUrl", () => {
     }
   });
 
-  it("a partial download (media saved, then an error) creates an incomplete source", async () => {
+  it("FR-1025: a live stream's chat is not asked for; the author's second track of a language keeps the language and its name", async () => {
     const p = await project();
-    process.env.FAKE_TOOL_MODE = "partial";
-    const out = await capture.captureUrl(p.id, YT, { transcribe: false });
+    const listed: string[][] = [];
+    const submit = client.submit.bind(client);
+    vi.spyOn(client, "submit").mockImplementation(async (...args) => {
+      const r = await submit(...args);
+      listed.push((r.meta.files as string[]).map(base).sort());
+      return r;
+    });
+    const out = await capture.captureUrl(p.id, YT_CONFLICT, { transcribe: false });
+    expect(listed).toEqual([["aoTest00002.en-nP7-2PuUl7o.vtt", "aoTest00002.en.vtt", "aoTest00002.mp4"]]);
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(captionLangs(sf)).toEqual(["en en", "en en-nP7-2PuUl7o"]);
+    expect(fileOf(sf, "platform-captions").map((a) => a.derivation!.params.name).sort()).toEqual(["English", "English - Commentary"]);
+  });
+
+  it("FR-1025: a stream that is live now is not waited for: nothing is stored, with the general sentence", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "live";
+    expect(await capture.captureUrl(p.id, YT, { transcribe: false })).toEqual({ url: YT, status: "failed", errorCode: "NOTHING_SAVED", reason: "The downloader finished but saved no media or platform data for this link." });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  describe("FR-1025: a refused caption never costs the video", () => {
+    it.each([
+      ["the machine translations", "translated", ["en en", "en en-orig by a machine"]],
+      ["the author's caption", "en", ["en en-orig by a machine"]],
+      ["the automatic caption", "en-orig", ["en en"]],
+      ["every caption", "translated,en,en-orig", []],
+    ])("YouTube refuses %s: the video is saved, and nothing is said", async (_what, refused, langs) => {
+      process.env.FAKE_REFUSED_CAPTIONS = refused;
+      const p = await project();
+      const out = await capture.captureUrl(p.id, YT, { transcribe: false });
+      expect(out).toEqual({ url: YT, status: "created", sourceId: expect.any(String) });
+      const sf = await repo.getSource(p.id, out.sourceId!);
+      expect(fileOf(sf, "video")).toHaveLength(1);
+      expect(captionLangs(sf)).toEqual(langs);
+      expect(sf.source.availability.status).toBe("available");
+    });
+
+    it("a refresh asks for no captions, so refused ones do not stop it", async () => {
+      const p = await project();
+      const first = await capture.captureUrl(p.id, YT, { transcribe: false });
+      process.env.FAKE_REFUSED_CAPTIONS = "translated,en,en-orig";
+      expect(await capture.captureUrl(p.id, YT, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: first.sourceId });
+      const sf = await repo.getSource(p.id, first.sourceId!);
+      expect(fileOf(sf, "platform-metadata")).toHaveLength(2);
+      expect(captionLangs(sf)).toEqual(["en en", "en en-orig by a machine"]);
+    });
+  });
+
+  it.each(["partial", "partial-first"])("a partial download (media saved, and an error) creates an incomplete source (%s)", async (mode) => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = mode; // the second of the post's two videos is refused, or the first
+    const out = await capture.captureUrl(p.id, IG_TWO, { transcribe: false });
     expect(out).toMatchObject({ status: "incomplete", errorCode: "RATE_LIMITED" });
     expect(out.reason).toMatch(/^Only part of this post was saved\./);
     const sf = await repo.getSource(p.id, out.sourceId!);
@@ -496,6 +552,363 @@ describe("captureUrl", () => {
   });
 });
 
+describe("FR-1026: one link, one post", () => {
+  it("a link to one video of a list saves that one video, and a refresh asks for it alone", async () => {
+    const p = await project();
+    const url = "https://www.youtube.com/watch?v=aoTest00001&list=PLfake123&index=2";
+    const out = await capture.captureUrl(p.id, url, { transcribe: false });
+    expect(out).toMatchObject({ status: "created" });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(fileOf(sf, "video")).toHaveLength(1);
+    expect(sf.source.title.variants[0]!.value).toBe("Market day in Kumasi: a walk through the stalls");
+    expect(sf.source.identifiers.platformPostId).toBe("aoTest00001");
+    expect(await capture.captureUrl(p.id, url, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: out.sourceId });
+    const kept = fileOf(await repo.getSource(p.id, out.sourceId!), "platform-metadata");
+    expect(JSON.parse(await readFile(join(lib.root, kept[1]!.path), "utf8"))).toMatchObject({ id: "aoTest00001" });
+  });
+
+  it("a TikTok short link that leads to a whole profile is no post: refused, and none of its videos is downloaded", async () => {
+    process.env.FAKE_FIXTURE = "profile";
+    const p = await project();
+    const listed: unknown[] = [];
+    const submit = client.submit.bind(client);
+    vi.spyOn(client, "submit").mockImplementation(async (...args) => {
+      const r = await submit(...args);
+      listed.push(r.meta.files);
+      return r;
+    });
+    const url = "https://vm.tiktok.com/ZMfake789/";
+    expect(await capture.captureUrl(p.id, url, { transcribe: false })).toEqual({
+      url, status: "failed", errorCode: "UNSUPPORTED_URL", reason: "This link is not a YouTube, Instagram or TikTok post, so the downloader cannot capture it.",
+    });
+    expect(listed).toEqual([[]]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("a story that is a picture is asked of the picture tool, by the same address; a story that is a video is not", async () => {
+    const story = "https://www.instagram.com/stories/fake.photographer/3100000000000000001/";
+    const asked = () => worker.submitted.map((j) => [j.params.tool, j.input]);
+    const p = await project();
+    const out = await capture.captureUrl(p.id, story, { transcribe: false });
+    expect(out).toMatchObject({ sourceId: expect.any(String) });
+    expect(asked()).toEqual([["yt-dlp", story], ["gallery-dl", story]]);
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(sf.source.provenance).toMatchObject({ originalUrl: story, tool: { name: "gallery-dl" } });
+    expect(fileOf(sf, "image")).toHaveLength(1);
+    worker.submitted.length = 0;
+    process.env.FAKE_FIXTURE = "instagram-reel.info.json";
+    const video = "https://www.instagram.com/stories/fake.photographer/3100000000000000002/";
+    expect(await capture.captureUrl(p.id, video, { transcribe: false })).toMatchObject({ status: "created" });
+    expect(asked()).toEqual([["yt-dlp", video]]);
+  });
+
+  it("a video story that an earlier version stored under its number in letters is a duplicate", async () => {
+    process.env.FAKE_FIXTURE = "instagram-reel.info.json";
+    const p = await project();
+    const url = "https://www.instagram.com/stories/fake.photographer/3100000000000000001/";
+    const { sourceId } = await capture.captureUrl(p.id, url, { transcribe: false });
+    await repo.updateSource(p.id, sourceId!, { identifiers: { platform: "instagram", platformPostId: "CsFaZNTtgAB", url } });
+    expect(await capture.captureUrl(p.id, url, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId });
+  });
+
+  it.each([["its own address first", 0], ["the shared link first", 1]])("a video story by its own address and shared out of a highlight is one source (%s)", async (_, first) => {
+    process.env.FAKE_FIXTURE = "instagram-reel.info.json";
+    const links = ["https://www.instagram.com/stories/fake.photographer/3100000000000000001/", "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTAwMDAwMDAwMDAwMDAy?story_media_id=3100000000000000001"];
+    const p = await project();
+    const out = await capture.captureUrl(p.id, links[first]!, { transcribe: false });
+    expect(out).toMatchObject({ sourceId: expect.any(String) });
+    expect(await capture.captureUrl(p.id, links[1 - first]!, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(worker.submitted.map((j) => j.params.tool)).toEqual(first ? ["gallery-dl", "yt-dlp"] : ["yt-dlp", "gallery-dl"]);
+  });
+
+  it.each([
+    ["by the person", (n: string) => `https://www.instagram.com/stories/fake.photographer/${n}/`],
+    ["shared out of one highlight", (n: string) => `https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTAwMDAwMDAwMDAwMDAy?story_media_id=${n}`],
+  ])("two picture stories of one person are two sources, each with its own number and day (%s); the same link again is a duplicate, or refreshes it", async (_, linkOf) => {
+    const p = await project();
+    const numbers = ["3100000000000000001", "3100000000000000002"];
+    const days = ["2020-11-01", "2020-11-02"];
+    const ids: string[] = [];
+    for (const [i, n] of numbers.entries()) {
+      const out = await capture.captureUrl(p.id, linkOf(n), { transcribe: false });
+      expect(out).toMatchObject({ sourceId: expect.any(String) });
+      expect(out.status).not.toBe("duplicate");
+      const sf = await repo.getSource(p.id, out.sourceId!);
+      expect(sf.source.identifiers).toEqual({ platform: "instagram", platformPostId: n, url: linkOf(n) });
+      expect([sf.verification["/identifiers/platformPostId"]?.status, sf.verification["/identifiers/url"]?.status]).toEqual(["verified", "verified"]);
+      expect(sf.fieldEvidence.find((e) => e.field === "/identifiers/platformPostId")).toMatchObject({ value: n, source: { ref: "/media_id" } });
+      // Not the day of the whole that the story is taken from.
+      expect([sf.source.issued, sf.verification["/issued"]?.status]).toEqual([days[i], "verified"]);
+      expect(sf.fieldEvidence.filter((e) => e.field === "/issued")).toMatchObject([{ value: days[i], source: { ref: "/date" } }]);
+      ids.push(out.sourceId!);
+    }
+    expect(new Set(ids).size).toBe(2);
+    for (const [i, n] of numbers.entries()) {
+      expect(await capture.captureUrl(p.id, linkOf(n), { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: ids[i] });
+      expect(await capture.captureUrl(p.id, linkOf(n), { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: ids[i] });
+    }
+  });
+
+  it("a highlight that holds a story of the project is a source of its own, and so is a second highlight; the same highlight again is a duplicate", async () => {
+    const p = await project();
+    const links = ["https://www.instagram.com/stories/fake.photographer/3100000000000000001/", "https://www.instagram.com/stories/highlights/17900000000000001/", "https://www.instagram.com/stories/highlights/17900000000000002/"];
+    const ids: Array<string | undefined> = [];
+    for (const url of links) ids.push((await capture.captureUrl(p.id, url, { transcribe: false })).sourceId);
+    expect(new Set(ids).size).toBe(3);
+    expect([...repo.listSourceIds(p.id)].sort()).toEqual([...ids].sort());
+    for (const [i, url] of links.entries()) expect(await capture.captureUrl(p.id, url, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: ids[i] });
+  });
+
+  it.each([
+    "https://www.youtube.com/results?search_query=market+dance", "https://www.youtube.com/feed/trending", "https://www.youtube.com/hashtag/market", "https://www.youtube.com/",
+    "https://www.tiktok.com/tag/market", "https://www.instagram.com/explore/tags/market/", "https://www.instagram.com/reels/audio/123456/", "https://www.instagram.com/stories/fake.photographer/",
+  ])("%s holds many people's posts: refused, and the platform is asked nothing", async (url) => {
+    const p = await project();
+    expect(await capture.captureUrl(p.id, url, { transcribe: false })).toEqual({
+      url, status: "failed", errorCode: "UNSUPPORTED_URL", reason: "This link is not a YouTube, Instagram or TikTok post, so the downloader cannot capture it.",
+    });
+    expect(worker.submitted).toEqual([]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+});
+
+describe("FR-1027: TikTok", () => {
+  /** A picture post by the address that TikTok's own lists give every post, and by its own. */
+  const [AS_VIDEO, AS_PHOTO] = ["video", "photo"].map((x) => `https://www.tiktok.com/@fake.dancer/${x}/7000000000000000002`) as [string, string];
+  const SHORT = "https://vm.tiktok.com/ZMfake456/";
+  const asked = () => worker.submitted.map((j) => [j.params.tool, j.input, ...(j.params.metadataOnly ? ["details only"] : [])]);
+  const bytesOf = async (sf: SourceFile, kind: string) => Promise.all(fileOf(sf, kind).map(async (a) => (await readFile(join(lib.root, a.path))).toString("latin1")));
+  const picturesSaved = async (projectId: string, id: string, given: string) => {
+    const sf = await repo.getSource(projectId, id);
+    expect(sf.source).toMatchObject({ type: "social-post", identifiers: { platform: "tiktok", platformPostId: "7000000000000000002", url: AS_PHOTO }, provenance: { originalUrl: given, tool: { name: "gallery-dl" } } });
+    expect(sf.source.title.variants[0]!.value).toBe("Market colours in three photos #market");
+    expect(sf.assets.map((a) => a.kind).sort()).toEqual(["image", "image", "image", "platform-metadata"]);
+  };
+
+  it.each([undefined, "best", "1080p", "720p", "audio", "ready"] as const)("a video keeps its own sound, not the song beside it (quality %s), and its thumbnail", async (quality) => {
+    const p = await project();
+    const out = await capture.captureUrl(p.id, TT, { transcribe: false, ...(quality ? { quality } : {}) });
+    expect(out.status).toBe("created");
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    const [sound, ...more] = await bytesOf(sf, quality === "audio" ? "audio" : "video");
+    expect(sound).toMatch(/ with its own sound$/);
+    expect(more).toEqual([]);
+    expect(fileOf(sf, "thumbnail").map((a) => a.path.slice(a.path.lastIndexOf(".")))).toEqual([".jpg"]);
+  });
+
+  it("a picture post behind a /video/ address is saved with its pictures; its own address is then the same post", async () => {
+    const p = await project();
+    // The song and the thumbnail of the first answer are gone before the picture tool runs.
+    const left: string[][] = [];
+    const first: string[] = [];
+    const submit = client.submit.bind(client);
+    vi.spyOn(client, "submit").mockImplementation(async (projectId, job) => {
+      if (job.params?.tool === "gallery-dl" && !job.params.metadataOnly) left.push(first.filter((f) => existsSync(f)));
+      const r = await submit(projectId, job);
+      if (job.params?.tool === "yt-dlp") first.push(...(r.meta.files as string[]));
+      return r;
+    });
+    const out = await capture.captureUrl(p.id, AS_VIDEO, { transcribe: true, quality: "1080p" });
+    expect([first.length, left]).toEqual([2, [[]]]);
+    expect(out).toEqual({ url: AS_VIDEO, status: "created", sourceId: expect.any(String) });
+    expect(asked()).toEqual([["yt-dlp", AS_VIDEO], ["gallery-dl", AS_PHOTO]]);
+    await picturesSaved(p.id, out.sourceId!, AS_VIDEO);
+    expect((await auditEvents(p.folder)).filter((e) => e.action === "capture")).toHaveLength(1);
+    for (const url of [AS_PHOTO, AS_VIDEO]) expect(await capture.captureUrl(p.id, url, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(worker.submitted).toHaveLength(2);
+    expect(await capture.captureUrl(p.id, AS_VIDEO, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: out.sourceId });
+  });
+
+  it("who asks for the sound alone gets the sound", async () => {
+    const p = await project();
+    const out = await capture.captureUrl(p.id, AS_VIDEO, { transcribe: false, quality: "audio" });
+    expect(out.status).toBe("created");
+    expect(asked()).toEqual([["yt-dlp", AS_VIDEO]]);
+    expect(await bytesOf(await repo.getSource(p.id, out.sourceId!), "audio")).toEqual([expect.stringMatching(/ with the song$/)]);
+  });
+
+  it("a short link that leads to a picture post saves it; the same link again is a duplicate, or refreshes it", async () => {
+    const p = await project();
+    process.env.FAKE_FIXTURE = "tiktok-pictures.info.json";
+    const out = await capture.captureUrl(p.id, SHORT, { transcribe: false });
+    expect(out).toEqual({ url: SHORT, status: "created", sourceId: expect.any(String) });
+    expect(asked()).toEqual([["yt-dlp", SHORT], ["gallery-dl", AS_PHOTO]]);
+    await picturesSaved(p.id, out.sourceId!, SHORT);
+    expect((await auditEvents(p.folder)).filter((e) => e.action === "capture")).toHaveLength(1);
+    worker.submitted.length = 0;
+    expect(await capture.captureUrl(p.id, SHORT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(asked()).toEqual([["yt-dlp", SHORT]]);
+    worker.submitted.length = 0;
+    expect(await capture.captureUrl(p.id, SHORT, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: out.sourceId });
+    expect(asked()).toEqual([["yt-dlp", SHORT], ["gallery-dl", AS_PHOTO, "details only"]]);
+  });
+
+  it.each([[AS_VIDEO], [SHORT]])("the picture tool is missing: %s says so and stores nothing, so that it can be saved later", async (url) => {
+    const p = await project();
+    process.env.FAKE_FIXTURE = "tiktok-pictures.info.json";
+    const w = await startToolWorker({ missing: ["image-downloader"] });
+    closers.push(() => w.close());
+    const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
+    expect(await c.captureUrl(p.id, url, { transcribe: false })).toEqual({ url, status: "failed", errorCode: "TOOL_NOT_INSTALLED", tool: "image-downloader", reason: toolMissingReason("image-downloader") });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await capture.captureUrl(p.id, url, { transcribe: false })).toMatchObject({ status: "created" });
+  });
+
+  it("ended while the video tool ran: the picture tool is not asked", async () => {
+    const p = await project();
+    let ended = false;
+    const submit = client.submit.bind(client);
+    vi.spyOn(client, "submit").mockImplementation(async (...args) => submit(...args).finally(() => (ended = true)));
+    expect(await capture.captureUrls(p.id, [AS_VIDEO], { transcribe: false }, () => {}, { cancelled: () => ended })).toMatchObject([{ status: "failed", errorCode: "CANCELLED" }]);
+    expect(asked()).toEqual([["yt-dlp", AS_VIDEO]]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+});
+
+describe("FR-1031: Instagram's share links", () => {
+  const asked = () => worker.submitted.map((j) => [j.params.tool, j.input]);
+
+  it.each([
+    ["https://www.instagram.com/share/reel/BALfake123X", "yt-dlp", "instagram-reel.info.json", "https://www.instagram.com/reel/CrEeLsolo0z/"],
+    ["https://www.instagram.com/share/p/BACfake12QV/", "gallery-dl", "instagram-carousel.json", "https://www.instagram.com/p/CfAkEcArO01/"],
+    ["https://www.instagram.com/share/BAfakecode12", "gallery-dl", "instagram-carousel.json", "https://www.instagram.com/p/CfAkEcArO01/"],
+  ])("%s goes unchanged to the tool that follows it (%s); the post's own number is known after the download", async (link, tool, fixture, post) => {
+    process.env.FAKE_FIXTURE = fixture;
+    const p = await project();
+    const out = await capture.captureUrl(p.id, `${link}?igsh=abcdef`, { transcribe: false });
+    expect(out).toMatchObject({ status: "created" });
+    expect(asked()).toEqual([[tool, link]]);
+    const { source } = await repo.getSource(p.id, out.sourceId!);
+    expect(source).toMatchObject({ type: "social-post", identifiers: { platform: "instagram", platformPostId: post.split("/").at(-2), url: post }, provenance: { originalUrl: link } });
+    // The post by its own address is the same one, and so is the share link once the tool has followed it.
+    for (const again of [post, link]) expect(await capture.captureUrl(p.id, again, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(asked()).toEqual([[tool, link], [tool, link]]);
+  });
+
+  it("a shared highlight goes unchanged to the picture tool, the one that reads it", async () => {
+    const p = await project();
+    const link = "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTAwMDAwMDAwMDAwMDAy?story_media_id=3100000000000000001";
+    expect(await capture.captureUrl(p.id, `${link}&igsh=abcdef`, { transcribe: false })).toMatchObject({ sourceId: expect.any(String) });
+    expect(asked()).toEqual([["gallery-dl", link]]);
+  });
+});
+
+describe("FR-1030: what is stored of a post", () => {
+  const verified = (sf: SourceFile) => Object.fromEntries(Object.entries(sf.verification).map(([field, v]) => [field, v.status]));
+
+  it("a reel's author is stored by the name of the account, not by its number, and the check agrees, also with the page", async () => {
+    const p = await project();
+    const url = "https://www.instagram.com/reel/CrEeLsolo0z/";
+    const out = await capture.captureUrl(p.id, url, { transcribe: false });
+    expect(out).toEqual({ url, status: "created", sourceId: expect.any(String) });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    // This person gave no name beside the account's.
+    expect(sf.source.creators).toEqual([{ role: "uploader", handle: "fake.walker" }]);
+    expect(sf.verification["/creators"]).toMatchObject({ status: "verified", checks: ["platform-handle"] });
+    for (const a of sf.assets) expect(a.path).not.toContain("100000003");
+    // What the browser extension reads on the post's page is the account's name too.
+    await updateSourceRechecked(repo, p.id, out.sourceId!, {}, {
+      fieldEvidence: (cur) => [...cur.fieldEvidence, { field: "/creators", value: [{ handle: "fake.walker", role: "author" }], source: { kind: "page-dom", provider: "browser-extension" }, at: "2026-12-25T06:00:00.000Z" }],
+      verification: (next) => recheckSourceFile(next, {}).verification,
+    });
+    expect((await repo.getSource(p.id, out.sourceId!)).verification["/creators"]!.status).toBe("verified");
+  });
+
+  it("of a post with several videos the post's own details are read, not a part's; the same link is then a duplicate, or refreshes it", async () => {
+    const p = await project();
+    const out = await capture.captureUrl(p.id, IG_TWO, { transcribe: false });
+    expect(out).toEqual({ url: IG_TWO, status: "created", sourceId: expect.any(String) });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(sf.source.identifiers).toMatchObject({ platformPostId: "CrEeLmany0z", url: IG_TWO });
+    expect(sf.source.creators).toEqual([{ literal: "Fake Filmer", role: "uploader", handle: "fake.filmer" }]);
+    expect(new Set(Object.values(verified(sf)))).toEqual(new Set(["verified"]));
+    expect(fileOf(sf, "video")).toHaveLength(2);
+    expect(await capture.captureUrl(p.id, IG_TWO, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(await capture.captureUrl(p.id, IG_TWO, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: out.sourceId });
+    const saved = await Promise.all(fileOf(await repo.getSource(p.id, out.sourceId!), "platform-metadata").map(async (a) => (JSON.parse(await readFile(join(lib.root, a.path), "utf8")) as { id: string }).id));
+    expect(saved).toEqual(["CrEeLmany0z", "CrEeLmany0z"]);
+  });
+
+  it("a share link to a post with several videos is stored as that post, not as its first video", async () => {
+    process.env.FAKE_FIXTURE = "instagram-two-videos.info.json";
+    const p = await project();
+    const out = await capture.captureUrl(p.id, "https://www.instagram.com/share/reel/BALfake123X", { transcribe: false });
+    expect(out).toMatchObject({ status: "created" });
+    expect((await repo.getSource(p.id, out.sourceId!)).source.identifiers).toMatchObject({ platformPostId: "CrEeLmany0z", url: IG_TWO });
+    expect(await capture.captureUrl(p.id, IG_TWO, { transcribe: false })).toEqual({ url: IG_TWO, status: "duplicate", sourceId: out.sourceId });
+  });
+
+  it("of a post with several details files a caption's name is read from those of its own video", async () => {
+    // No reader of the tool gives such a post captions today; the files are put beside its answer here.
+    const p = await project();
+    const submit = client.submit.bind(client);
+    vi.spyOn(client, "submit").mockImplementation(async (projectId, job) => {
+      const r = await submit(projectId, job);
+      const info = (r.meta.infoJson as string[]).find((f) => f.endsWith("CrEeLmany01.info.json"))!;
+      await writeFile(info, JSON.stringify({ ...(JSON.parse(await readFile(info, "utf8")) as object), subtitles: { en: [{ ext: "vtt", name: "For the hard of hearing" }] } }));
+      const file = info.replace(/info\.json$/, "en.vtt");
+      await writeFile(file, "WEBVTT\n\n00:00.000 --> 00:01.000\nmade-up words\n");
+      (r.meta.files as string[]).push(file);
+      return r;
+    });
+    const out = await capture.captureUrl(p.id, IG_TWO, { transcribe: false });
+    const [caption] = fileOf(await repo.getSource(p.id, out.sourceId!), "platform-captions");
+    expect(caption!.derivation?.params).toMatchObject({ track: "en", name: "For the hard of hearing" });
+  });
+
+  it("a private reel's long link names more than the post's id: the same link is then a duplicate, or refreshes it; so is the short one", async () => {
+    const p = await project();
+    const long = "https://www.instagram.com/reel/CrEeLsolo0zAbCdEfGhIjKlMnOpQrStUvWxYz12/";
+    const out = await capture.captureUrl(p.id, long, { transcribe: false });
+    expect(out).toMatchObject({ status: "created" });
+    expect((await repo.getSource(p.id, out.sourceId!)).source.identifiers.platformPostId).toBe("CrEeLsolo0z");
+    for (const url of [long, "https://www.instagram.com/reel/CrEeLsolo0z/"]) expect(await capture.captureUrl(p.id, url, { transcribe: false })).toEqual({ url, status: "duplicate", sourceId: out.sourceId });
+    expect(await capture.captureUrl(p.id, long, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: out.sourceId });
+    expect(repo.listSourceIds(p.id)).toEqual([out.sourceId]);
+  });
+
+  it("a paid film whose trailer is in the project already is not stored as a second source of the trailer", async () => {
+    process.env.FAKE_FIXTURE = "youtube-video.info.json";
+    const p = await project();
+    const trailer = await capture.captureUrl(p.id, YT, { transcribe: false });
+    const film = "https://www.youtube.com/watch?v=aoPaidFilm1";
+    expect(await capture.captureUrl(p.id, film, { transcribe: false })).toEqual({ url: film, status: "duplicate", sourceId: trailer.sourceId });
+  });
+
+  it("the height that each saved video really has is stored beside the quality that was asked for", async () => {
+    const p = await project();
+    const facts = async (url: string, quality?: "1080p" | "audio") => {
+      const out = await capture.captureUrl(p.id, url, { transcribe: false, ...(quality ? { quality } : {}) });
+      return (await repo.getSource(p.id, out.sourceId!)).assets.filter((a) => a.kind !== "platform-metadata" && a.metadata).map((a) => [a.kind, a.metadata]);
+    };
+    expect(await facts(YT, "1080p")).toEqual([["video", { requestedQuality: "1080p", savedHeight: 360 }]]); // only the small file was offered
+    expect(await facts(IG_TWO)).toEqual([["video", { savedHeight: 1280 }], ["video", { savedHeight: 900 }]]);
+    expect(await facts(TT, "audio")).toEqual([["audio", { requestedQuality: "audio" }]]);
+  });
+
+  it("YouTube answers with another video (a film that must be paid: its trailer): kept under the id that was asked for, and marked for review", async () => {
+    process.env.FAKE_FIXTURE = "youtube-video.info.json";
+    const film = "https://www.youtube.com/watch?v=aoPaidFilm1";
+    const p = await project();
+    const out = await capture.captureUrl(p.id, film, { transcribe: false });
+    expect(out).toMatchObject({ status: "needs-review", sourceId: expect.any(String) });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(sf.source.identifiers).toMatchObject({ platformPostId: "aoPaidFilm1", url: film });
+    const [entry] = (await readFile(join(lib.root, p.folder, "review", "pending.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l) as { fields: Record<string, string>; reasons: string[] });
+    expect(entry!.fields).toEqual({ "/identifiers/platformPostId": "conflict", "/identifiers/url": "conflict" });
+    expect(entry!.reasons).toEqual([
+      'The post ID "aoPaidFilm1" does not match the ID recorded when the post was captured ("aoTest00001").',
+      'The link does not contain the post ID recorded when the post was captured ("aoTest00001").',
+    ]);
+    // What the platform said stands beside it.
+    const said = Object.fromEntries(sf.fieldEvidence.filter((e) => e.field.startsWith("/identifiers/")).map((e) => [e.field, e.value]));
+    expect(said).toEqual({ "/identifiers/platformPostId": "aoTest00001", "/identifiers/url": "https://www.youtube.com/watch?v=aoTest00001" });
+    worker.submitted.length = 0;
+    expect(await capture.captureUrl(p.id, film, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(worker.submitted).toEqual([]);
+  });
+});
+
 describe("plain-language reasons", () => {
   it("never contain URLs, paths, cookies or tokens", () => {
     for (const code of ["LOGIN_REQUIRED", "RATE_LIMITED", "NOT_FOUND_OR_REMOVED", "GEO_BLOCKED", "PRIVATE", "EXTRACTOR_ERROR", "WORKER_UNAVAILABLE", "SOMETHING_ELSE"]) {
@@ -570,7 +983,7 @@ describe("with the real Python media worker", () => {
     expect(out.status).toBe("created");
     const sf = await repo.getSource(p.id, out.sourceId!);
     expect(sf.source.provenance.tool).toEqual({ name: "yt-dlp", version: "2026.10.22" });
-    expect(fileOf(sf, "platform-captions")).toHaveLength(1);
+    expect(captionLangs(sf)).toEqual(["en en", "en en-orig by a machine"]);
     await wrap("login");
     expect(await real.captureUrl(p.id, YT_CONFLICT, { transcribe: false })).toMatchObject({ status: "failed", errorCode: "LOGIN_REQUIRED", reason: LOGIN_SENTENCE });
   }, 60_000);
@@ -721,7 +1134,7 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
       before = evs.length;
       const last = evs.at(-1)!;
       expect(last.decision?.result).toBe("allow");
-      expect(last.details).toMatchObject({ op: "capture.link", platform: "youtube", cookies: false });
+      expect(last.details).toMatchObject({ op: "capture.link", platform: url === IG_TWO ? "instagram" : "youtube", cookies: false });
       return out;
     };
     // Needs review: the source is stored with its review entry; still one capture decision.
@@ -729,10 +1142,9 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     expect((await repo.getSource(p.id, review.sourceId!)).verification["/issued"]!.status).toBe("conflict");
     // Incomplete: media saved, then an error.
     process.env.FAKE_TOOL_MODE = "partial";
-    const partial = await once(p.id, p.folder, YT, "incomplete", "RATE_LIMITED");
+    const partial = await once(p.id, p.folder, IG_TWO, "incomplete", "RATE_LIMITED");
     expect((await repo.getSource(p.id, partial.sourceId!)).source.availability.status).toBe("incomplete");
     // Incomplete: the post's data without any media file.
-    await repo.deleteSource(p.id, partial.sourceId!);
     process.env.FAKE_TOOL_MODE = "infoonly";
     const noMedia = await once(p.id, p.folder, YT, "incomplete", "NO_MEDIA");
     expect((await repo.getSource(p.id, noMedia.sourceId!)).source.availability.status).toBe("incomplete");
@@ -852,7 +1264,7 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     expect(out).toMatchObject({ status: "incomplete", errorCode: "NO_MEDIA" });
     const sf = await repo.getSource(p.id, out.sourceId!);
     expect(sf.source.availability.status).toBe("incomplete");
-    expect(sf.assets.map((a) => a.kind)).toEqual(["platform-metadata"]);
+    expect(sf.assets.map((a) => a.kind)).toEqual(["thumbnail", "platform-metadata"]);
   });
 
   // FR-839: a destruction with its texts follows the file that each text says it was made from, so subtitles must name one.
@@ -880,14 +1292,15 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
       ["keeps them without it", false],
     ] as const)("only the platform's data file was saved with them: they name it, and its destruction %s", async (_what, includeDerived) => {
       const { p, sf } = await withoutRecording();
-      expect(sf.assets.map((a) => [a.role, a.kind])).toEqual([["original", "platform-metadata"], ["derived", "platform-captions"]]);
-      const data = sf.assets[0]!;
-      const captions = sf.assets[1]!;
-      expect(captions.derivation).toEqual({ parents: [data.id], operation: "platform-captions", provider: "platform", ranAt: "youtube", params: { tool: "yt-dlp" }, at: expect.any(String), triggeredBy: "capture" });
+      expect(sf.assets.map((a) => [a.role, a.kind])).toEqual([["original", "thumbnail"], ["original", "platform-metadata"], ["derived", "platform-captions"]]);
+      const data = fileOf(sf, "platform-metadata")[0]!;
+      const captions = fileOf(sf, "platform-captions")[0]!;
+      expect(captions.derivation).toEqual({ parents: [data.id], operation: "platform-captions", provider: "platform", ranAt: "youtube", params: { tool: "yt-dlp", track: "en", name: "English" }, at: expect.any(String), triggeredBy: "capture" });
       const { certificate } = await destroyRaw(repo, p.id, [data.id], "tester", { includeDerived });
       expect((certificate.assets as Array<{ assetId: string }>).map((a) => a.assetId)).toEqual(includeDerived ? [data.id, captions.id] : [data.id]);
       const after = await repo.getSource(p.id, sf.source.id);
       expect(after.assets.map((a) => [a.kind, a.status, existsSync(join(lib.root, a.path))])).toEqual([
+        ["thumbnail", undefined, true],
         ["platform-metadata", "destroyed", false],
         ["platform-captions", includeDerived ? "destroyed" : undefined, !includeDerived],
       ]);
@@ -895,7 +1308,7 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
 
     it("a comments file was saved with them too: they name that, as before", async () => {
       const { sf } = await withoutRecording({ comments: true });
-      expect(sf.assets.map((a) => a.kind).sort()).toEqual(["platform-captions", "platform-comments", "platform-metadata"]);
+      expect(sf.assets.map((a) => a.kind).sort()).toEqual(["platform-captions", "platform-comments", "platform-metadata", "thumbnail"]);
       expect(fileOf(sf, "platform-captions")[0]!.derivation?.parents).toEqual([fileOf(sf, "platform-comments")[0]!.id]);
     });
   });
@@ -969,6 +1382,16 @@ describe("R116: one per-platform lane per library", () => {
 });
 
 describe("a missing tool (Task 48a, R126)", () => {
+  it("FR-1025: without the video tools a video that has no ready-made file is not saved as a silent picture and a sound; the tool is named", async () => {
+    process.env.FAKE_TOOL_MODE = "noready";
+    const w = await startToolWorker({ ffmpeg: false });
+    closers.push(() => w.close());
+    const p = await project();
+    const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
+    expect(await c.captureUrl(p.id, YT, { transcribe: false })).toEqual({ url: YT, status: "failed", errorCode: "TOOL_NOT_INSTALLED", tool: "ffmpeg", reason: toolMissingReason("ffmpeg") });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
   async function withMissing(...missing: string[]): Promise<LinkCapture> {
     const w = await startToolWorker({ missing });
     closers.push(() => w.close());

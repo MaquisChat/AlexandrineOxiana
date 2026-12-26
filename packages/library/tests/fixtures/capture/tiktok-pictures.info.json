@@ -1,0 +1,38 @@
+{
+  "id": "7000000000000000002",
+  "title": "Market colours in three photos #market second line of a synthetic caption",
+  "description": "Market colours in three photos #market\nsecond line of a synthetic caption",
+  "uploader": "fake.dancer",
+  "uploader_id": "6800000000000000000",
+  "channel": "Fake Dancer",
+  "channel_id": "MS4wLjABAAAAfakefakefake",
+  "timestamp": 1604916000,
+  "upload_date": "20201109",
+  "webpage_url": "https://www.tiktok.com/@fake.dancer/video/7000000000000000002",
+  "extractor": "TikTok",
+  "extractor_key": "TikTok",
+  "uploader_url": "https://www.tiktok.com/@fake.dancer",
+  "track": "original sound - fake.dancer",
+  "artists": [
+    "Fake Dancer"
+  ],
+  "formats": [
+    {
+      "format_id": "audio",
+      "ext": "m4a",
+      "vcodec": "none",
+      "acodec": "aac",
+      "url": "https://sf16.tiktokcdn.example/obj/fake.mp3?x-expires=1767225600&x-signature=FAKE"
+    }
+  ],
+  "format_id": "audio",
+  "ext": "m4a",
+  "vcodec": "none",
+  "acodec": "aac",
+  "resolution": "audio only",
+  "thumbnail": "https://p16-sign-va.tiktokcdn.example/obj/fake2~tplv-photomode-image.image?x-expires=1767225600&x-signature=FAKE%3D",
+  "http_headers": {
+    "Referer": "https://www.tiktok.com/",
+    "Cookie": "tt_chain_token=FAKECOOKIE"
+  }
+}
