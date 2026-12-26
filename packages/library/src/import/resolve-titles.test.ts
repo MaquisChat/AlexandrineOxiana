@@ -341,6 +341,12 @@ describe("FR-1040: the title is asked alone, and the author is compared in the a
     expect(noName.evidence.method).toBe("lookup-title-match");
   });
 
+  it("the author's own work goes before one that names nobody, although that one's title is nearer", async () => {
+    const r = await resolveWith([work("Learning the Loom in the Upland Villages", 1981), work("On Learning the Loom in the Upland Villages", 1977, "Mirabel Quillfeather")], "Quillfeather - 1977 - Learning the Loom in the Upland Villages.pdf");
+    expect(r.draft.creators).toEqual([{ given: "Mirabel", family: "Quillfeather", role: "author" }]);
+    expect(r.draft.issued).toBe("1977");
+  });
+
   it("a work that names no author is taken by its title, as before", async () => {
     const r = await resolveWith([work("Learning the Loom", 1977)], "Quillfeather - 1977 - Learning the Loom.pdf");
     expect(r.evidence.method).toBe("filename+lookup");

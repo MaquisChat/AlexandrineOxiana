@@ -938,6 +938,12 @@ describe("a book with a subtitle: DOAB and the Internet Archive", () => {
     [`${MAIN}: ${SUB}`, MAIN, ["Die Laternenwächter von Ostrava", SUB], true],
     [`${MAIN}: ${SUB}`, `${MAIN}: ${SUB}`, ["Die Laternenwächter von Ostrava"], true],
     [MAIN, MAIN, [SUB], true],
+    // An alternative that repeats the whole title.
+    [`${MAIN}: ${SUB}`, MAIN, [`${MAIN}: ${SUB}`], true],
+    [`${MAIN}: ${SUB}`, MAIN, [`${MAIN}: Songs of the Morning Shift`], false],
+    [MAIN, MAIN, [`${MAIN}: Volume Two`], false],
+    // An alternative that names a volume counts beside a subtitle of the title's own.
+    [`${MAIN}: ${SUB}`, `${MAIN}: ${SUB}`, ["Volume Two"], false],
     [MAIN, `${MAIN}: ${SUB}`, [], true],
     [MAIN, `${MAIN}: Night Work, 1870-1914`, [], true],
     // Two different subtitles are two books: the volumes of a series are named like that.

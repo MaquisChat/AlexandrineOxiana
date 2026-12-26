@@ -394,30 +394,60 @@ async function askOpenAlex(words: string, ctx: LookupContext): Promise<Asked> {
 }
 
 const YEAR_WORD = /\b(?:1\d{3}|20\d{2})[a-z]?\b/gu;
+/** The end of a sentence: not the full stop of an abbreviation, nor of an initial or "U.S." (the letters of roman numbers end one). */
+const SENTENCE_END = /(?<!(?:^|[\s(])(?:Dr|Mrs?|Ms|St|Prof|Jr|Sr|vs|Vols?|Pt|No(?=\.\s\d))|(?:^|[\s.(])[A-HJ-UWYZ])[.?!]\s+/u;
+const WORD = String.raw`[\p{L}\p{M}'’-]+`;
+const NAME = String.raw`\p{Lu}[\p{L}\p{M}'’-]*`;
+const GIVEN = String.raw`(?:${NAME}(?: ${NAME})?(?: \p{Lu}\.)*|\p{Lu}\.(?:[ -]?\p{Lu}\.)*)`;
+const PERSON = String.raw`(?:(?:\p{Lu}\.|${NAME}) ){0,3}${NAME}`;
+/** The authors at the start of a bibliography's entry, and what follows: "Willis, Paul, and Ann Lee. Learning to Labour. Saxon House, 1977". */
+const ENTRY = new RegExp(String.raw`^(?:${WORD} ){0,3}${WORD}, (${GIVEN})(?:(?:, ${PERSON}){0,5},? (?:and|&) ${PERSON})?(?:\.|(?<=\.))\s+(.+)$`, "u");
+/** A family name and a given name with an initial, with or without a year, and nothing else: "Scott, James C. (1998)". */
+const NAME_ONLY = new RegExp(String.raw`^(?:${WORD} ){0,3}${WORD}, (?:${NAME} ){0,2}\p{Lu}\.(?:[ -]?\p{Lu}\.)*,?(?: \(?\d{4}[a-z]?\)?\.?)?$`, "u");
+/** "Willis, Paul." or "Willis, P." with nothing after it. */
+const AUTHOR_ONLY = new RegExp(String.raw`^(?:${WORD} ){0,3}${WORD}, (?:${NAME}(?: \p{Lu}\.)*|\p{Lu}\.(?:[ -]?\p{Lu}\.)*)\.?$`, "u");
+/** "Saxon House, 1977": a sentence that ends like the publisher's, not a title. */
+const IMPRINT = /,\s*\(?(?:1\d{3}|20\d{2})[a-z]?\)?[\s.]*$/u;
+/** "(New York: Routledge, 1990)" at the end, or "New York: Routledge, 1990" after a full stop. */
+const PLACE_AND_PUBLISHER = /\s\([^()]*\b(?:1\d{3}|20\d{2})\)[\s.]*$|(?<=[.?!])\s+(?:\p{Lu}[^\s:.?!]*,? ){0,3}\p{Lu}[^\s:.?!]*: [^:.?!]*,\s*(?:1\d{3}|20\d{2})[\s.]*$/u;
 /**
  * FR-1040: the words of a typed line that can be its title, or undefined when the line gives none but itself: the quoted
- * phrase; else the sentence after the year of a full reference ("Willis, P. (1977). Learning to Labour. Saxon House");
- * else the longest part between commas, full stops, brackets, dashes, without the year and a "by Paul Willis" at the end
- * (of two as long, the later: a name usually comes first). OpenAlex knows no name, publisher or year in a work's words and wants every word
- * there; a part of a title is enough for it.
+ * phrase; else the sentence after the authors of a bibliography's entry, or after the year of a full reference ("Willis, P.
+ * (1977). Learning to Labour. Saxon House"); else the longest part between commas, full stops, brackets, dashes, without
+ * the year, the place and publisher, and a "by Paul Willis" at the end (of two as long, the later: a name usually comes
+ * first). One word is a title only in quotes or where a full reference has its title: "Weber, Max" is a person. OpenAlex
+ * knows no name, publisher or year in a work's words and wants every word there; a part of a title is enough for it.
  */
 export function titleWordsOf(ref: Reference): string | undefined {
   const words = (s: string) => tokensOf(s).filter((t) => !STOP_WORDS.has(t)).length;
-  const partsOf = (s: string, at: RegExp) => s.split(at).map((x) => cleanText(x.replace(YEAR_WORD, " ")).replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, ""));
+  const trim = (s: string) => cleanText(s).replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "");
+  const sentences = (s: string) => s.split(SENTENCE_END).map((x) => x.trim());
   const comma = /[,;，、；。()[\]]|[.?!](?:\s+|$)|\s[–—-]\s/u;
-  let found = ref.quoted;
-  if (!found) {
+  const entryTitle = (): string | undefined => {
+    const [, given = "", rest = ""] = ENTRY.exec(ref.text) ?? [];
+    const dated = /^\(?(?:1\d{3}|20\d{2})[a-z]?(?:\)[.,:]?|\.)\s+(.+)$/u.exec(rest)?.[1];
+    const [first = "", second] = sentences(dated ?? rest);
+    if (second === undefined || IMPRINT.test(first)) return undefined;
+    const title = trim(first.replace(/\s*\((?:1\d{3}|20\d{2})[a-z]?\)/gu, ""));
+    // "Getty, J. Paul. …": one word after an initial can be a name still.
+    return !dated && /(?:^|\P{L})\p{Lu}\.?$/u.test(given) && words(title) < 2 ? undefined : title;
+  };
+  let found = ref.quoted ?? entryTitle();
+  if (!found && !NAME_ONLY.test(ref.text)) {
     const after = /\b(?:1\d{3}|20\d{2})[a-z]?(?:\)[.,:]?|\.)\s+(.+)$/u.exec(ref.text)?.[1];
-    if (after && /[.?!]\s/u.test(after)) found = partsOf(after, /[.?!]\s+/u).find((x) => words(x) > 0);
+    const all = after ? sentences(after) : [];
+    if (all.length > 1) found = all.map(trim).find((x) => words(x) > 0);
     else {
-      const parts = partsOf((after && words(after) ? after : ref.text).replace(/(?<=\S)\sby\s+\p{Lu}.*$/u, ""), comma);
+      const whole = after && words(after) ? after : ref.text;
+      const bare = whole.replace(PLACE_AND_PUBLISHER, "");
+      // "Willis, Paul. Learning: A Study, 1977" has its title there, not a place.
+      const line = (AUTHOR_ONLY.test(bare) ? whole : bare).replace(/(?<=\S)\sby\s+\p{Lu}.*$/u, "");
+      const parts = line.split(comma).map((x) => trim(x.replace(YEAR_WORD, " ")));
       const most = Math.max(...parts.map(words));
-      const at = parts.map(words).lastIndexOf(most);
-      // One word before all others is a name ("Orwell, 1984"), not a title.
-      if (most > 1 || (most === 1 && (at > 0 || after))) found = parts[at];
+      if (most > 1 || (most === 1 && after)) found = parts[parts.map(words).lastIndexOf(most)];
     }
   }
-  return found && words(found) > 0 && found !== ref.text ? found : undefined;
+  return found && words(found) > 0 && tokensOf(found).join(" ") !== tokensOf(ref.text).join(" ") ? found : undefined;
 }
 
 /**

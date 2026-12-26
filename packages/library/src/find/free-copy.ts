@@ -430,12 +430,12 @@ async function fromSemanticScholar(w: WorkCandidate, ctx: LookupContext): Promis
 /**
  * The titles a DOAB record goes by: `dc.title` with each `dc.title.alternative` as its subtitle. A `dc.title` that holds
  * a subtitle of its own stands alone (the alternative is then a translation, say), unless an alternative names a volume,
- * a part or an edition: that always counts.
+ * a part or an edition: that always counts. An alternative that begins with the title itself is the whole title.
  */
 function doabTitles(title: string, alternatives: string[]): string[] {
   const other = alternatives.filter(namesOtherBook);
   const subs = other.length ? other : titleParts(title).sub ? [] : alternatives;
-  return subs.length ? subs.map((x) => `${title}: ${x}`) : [title];
+  return subs.length ? subs.map((x) => (sameTitle(titleParts(x).main, title) ? x : `${title}: ${x}`)) : [title];
 }
 
 async function fromDoab(w: WorkCandidate, ctx: LookupContext): Promise<Raw[]> {
