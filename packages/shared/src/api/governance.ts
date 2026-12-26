@@ -5,6 +5,8 @@ export const WEB_PAGE_BASIS_BORROWED_TEXT = "Web pages use this project's social
 export const WEB_PAGE_BASIS_CAPTURE_NOTE = "This page was saved under the project's legal basis for social media, because none is set for web pages yet. Set one on the project's Governance screen in the app.";
 export const WEB_PAGE_BASIS_LABEL = "Default legal basis for web pages (saved with the browser extension or from a pasted address; recorded with each page that gives none)";
 export const SOCIAL_MEDIA_BASIS_LABEL = "Default legal basis for social-media captures (recorded with each capture that gives none)";
+/** FR-845: the field on the Governance screen and in the "New project" box. */
+export const FILES_BASIS_LABEL = "Default legal basis for files you add yourself";
 export const WEB_PAGE_BASIS_REASON_PREFIX = "Setting the default legal basis for web pages to “";
 export const SOCIAL_MEDIA_BASIS_REASON_PREFIX = "Setting the default legal basis for social-media captures to “";
 export const WEB_PAGE_BASIS_GOVERNANCE_WARNING = "Web pages saved with the browser extension are recorded under the social-media basis above, because no basis for web pages is set. The extension says so with each page. Set a basis for web pages to stop this.";

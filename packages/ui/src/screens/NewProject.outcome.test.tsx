@@ -7,6 +7,8 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parse } from "yaml";
+import { FILES_BASIS_LABEL } from "@ao/shared";
 import { App } from "../App";
 import { BASE, CURRENT_RW, LIBRARIES, libraryHandlers, PROJECTS, server, testApi, TOKEN, url, useMockService } from "../test/service";
 import { DEFAULT_APPEARANCE } from "../theme/appearance";
@@ -20,6 +22,7 @@ const NEW_ENC = { id: "p4", name: "Clinic follow-up", folder: "Projects/Clinic f
 
 interface Posted {
   name: string;
+  governanceYaml: string;
   encryption: { enabled: boolean; passphrase?: string };
 }
 
@@ -202,6 +205,26 @@ describe("New project dialog: the answer is lost (R134 I1)", () => {
     await waitFor(() => expect(create).toHaveProperty("disabled", false));
     await user.click(create);
     await waitFor(() => expect(svc.posted).toHaveLength(2));
+  });
+
+  it("the default legal basis typed for files stays when the answer is lost, and goes into the second create too (FR-845)", async () => {
+    const svc = serveLost(null);
+    const user = userEvent.setup();
+    render(<Routed onSelected={() => {}} />);
+    const dialog = await openDialog(user);
+    const basis = within(dialog).getByRole<HTMLInputElement>("textbox", { name: FILES_BASIS_LABEL });
+    await user.type(basis, "Public task");
+    await fillEncrypted(dialog, user);
+    const create = within(dialog).getByRole("button", { name: "Create project" });
+    await user.click(create);
+    await waitFor(() => expect(within(dialog).getByRole("alert").textContent).toMatch(/was not created/i));
+    await waitFor(() => expect(create).toHaveProperty("disabled", false));
+    expect([basis.value, within(dialog).getByLabelText<HTMLInputElement>("Passphrase").value]).toEqual(["Public task", ""]);
+    await user.type(within(dialog).getByLabelText("Passphrase"), "correct horse battery");
+    await user.type(within(dialog).getByLabelText("Passphrase again"), "correct horse battery");
+    await user.click(create);
+    await waitFor(() => expect(svc.posted).toHaveLength(2));
+    for (const p of svc.posted) expect(parse(p.governanceYaml).consent).toEqual({ defaultLegalBasis: { "manual-upload": "Public task" } });
   });
 
   it("when the list cannot be read again, does not resend: it cannot tell, and offers Check again", async () => {

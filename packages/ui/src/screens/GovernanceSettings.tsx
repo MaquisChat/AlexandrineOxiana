@@ -26,6 +26,7 @@ import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import {
   AUTOMATION_TEXT,
   CERTIFICATE_READING_TEXT,
+  FILES_BASIS_LABEL,
   GOVERNANCE_NOTE_CODES,
   GOVERNANCE_NOTE_LINES,
   GOVERNANCE_NOTE_UNKNOWN_TEXT,
@@ -59,6 +60,7 @@ import { FileDrop } from "../components/FileDrop";
 import { SavedSwitch } from "../components/SavedSwitch";
 import { useLatestRead } from "../components/leaveSignals";
 import { usePageRead } from "../components/PageReads";
+import { READABLE_SCOPE_TEXT, useReadableNote } from "../components/ReadableNameNote";
 import { TryAgain } from "../components/TryAgain";
 import { ConfirmDialog, ReasonDialog } from "../components/ReasonDialog";
 import { UserText } from "../components/UserText";
@@ -73,6 +75,8 @@ import {
   WEB_CAPTURE_METHODS,
   WEB_LEGAL_CATEGORY,
   PAGE_LEGAL_CATEGORY,
+  FILES_BASIS_HINT,
+  FILES_BASIS_PATH,
   PASTED_PAGE_NEED,
   pageBasisBorrowed,
   captureNeeds,
@@ -101,6 +105,7 @@ import {
   requiredBy,
   setIn,
   setManyIn,
+  writeFilesBasis,
   type Config,
 } from "./governanceModel";
 import "./GovernanceScreens.css";
@@ -767,9 +772,9 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             cancelled={cancelled}
             projectZone={projectZone}
             onChange={change}
-            onClearDefault={(path) => {
+            onClearDefault={(path, write) => {
               setStatus(null);
-              setText((t) => removeIn(t, path));
+              setText((t) => (write ? write(t) : removeIn(t, path)));
             }}
           />
         </ControlCard>
@@ -1158,7 +1163,8 @@ function ControlCard({ title, controls, children, violations }: { title: string;
  * The project's capture methods (D11): every method the rules know, in plain words, written to
  * `captureMethods` through the same governed change as the other controls. Next to the methods that
  * capture from the web it says what else a capture needs before it will run (R41), and offers the
- * default legal bases those captures use when none is given with them.
+ * default legal bases those captures use when none is given with them. Under the methods for files and other programs it
+ * offers the default for files a person adds themselves (FR-845).
  */
 function CaptureMethods({
   cfg,
@@ -1179,10 +1185,13 @@ function CaptureMethods({
   whyId?: string;
   /** Changes when a reason dialog is cancelled: the default legal basis field is reset from the rules. */
   cancelled: number;
-  onChange: (control: string, value: unknown, said?: ReactNode) => void;
-  onClearDefault: (path: string) => void;
+  onChange: (control: string, value: unknown, said?: ReactNode, write?: (text: string) => string) => void;
+  /** `write`, when given, makes the edit in place of taking `path` out. */
+  onClearDefault: (path: string, write?: (text: string) => string) => void;
 }) {
   const id = useId();
+  const readable = useReadableNote(encrypted, READABLE_SCOPE_TEXT);
+  const filesBasis = getPath(cfg, FILES_BASIS_PATH);
   const on = new Set(cfg?.captureMethods ?? []);
   const allNeeds = cfg ? captureNeeds(cfg, protocolToday(projectZone)) : [];
   // The extension guidance points down to the defaults. Pasted addresses point back up to them.
@@ -1264,6 +1273,19 @@ function CaptureMethods({
       <fieldset className="ao-fieldset" aria-describedby={whyId}>
         <legend>How sources may come in from files and other programs</legend>
         {CAPTURE_METHODS.filter((m) => !WEB_CAPTURE_METHODS.includes(m)).map((m) => box(m))}
+        <CommitInput
+          reset={cancelled}
+          label={FILES_BASIS_LABEL}
+          hint={FILES_BASIS_HINT}
+          {...readable}
+          disabled={disabled}
+          value={typeof filesBasis === "string" ? filesBasis : ""}
+          onCommit={(v) => {
+            if (!captureBasis(v)) return onClearDefault(FILES_BASIS_PATH, (t) => writeFilesBasis(t, null));
+            // The words of the general line, with the text typed through UserText.
+            onChange(FILES_BASIS_PATH, v, <>Setting {FILES_BASIS_PATH} to <UserText>{describe(v)}</UserText></>, (t) => writeFilesBasis(t, v));
+          }}
+        />
       </fieldset>
     </>
   );
@@ -1492,8 +1514,11 @@ function FindAcquireWays({
   );
 }
 
-/** One line of text, committed when the field loses focus or on Enter (a loosening asks for a reason once, not per keystroke). */
-function CommitInput({ label, hint, value, onCommit, disabled, reset }: { label: string; hint: string; value: string; onCommit: (v: string) => void; disabled?: boolean; reset: number }) {
+/**
+ * One line of text, committed when the field loses focus or on Enter (a loosening asks for a reason once, not per
+ * keystroke). `note` stands under the hint and is read out after it by its id, `describedBy` (useReadableNote).
+ */
+function CommitInput({ label, hint, describedBy, note, value, onCommit, disabled, reset }: { label: string; hint: string; describedBy?: string | undefined; note?: ReactNode; value: string; onCommit: (v: string) => void; disabled?: boolean; reset: number }) {
   const id = useId();
   const [draft, setDraft] = useState(value);
   // `reset` (the count of cancelled reason dialogs, and of resets when other rules are shown): the draft goes back to the
@@ -1513,7 +1538,7 @@ function CommitInput({ label, hint, value, onCommit, disabled, reset }: { label:
         dir="auto"
         maxLength={2000}
         disabled={disabled}
-        aria-describedby={`${id}-hint`}
+        aria-describedby={describedBy ? `${id}-hint ${describedBy}` : `${id}-hint`}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
@@ -1524,6 +1549,7 @@ function CommitInput({ label, hint, value, onCommit, disabled, reset }: { label:
       <p id={`${id}-hint`} className="ao-hint">
         {hint}
       </p>
+      {note}
     </div>
   );
 }

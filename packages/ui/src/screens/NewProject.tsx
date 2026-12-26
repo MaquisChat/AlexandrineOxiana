@@ -1,9 +1,10 @@
 /**
  * "New project" (Task 60): a modal dialog on the library screen that creates a project through
  * POST /projects. The researcher names it, turns on the compliance profiles that apply (each says
- * what it requires), says whether it holds identifiable information, and chooses encryption with a
- * passphrase entered twice. The rules sent are written the way the governance screen writes them
- * (profileOnEntries, setManyIn), so that screen later shows exactly what was chosen here.
+ * what it requires), says whether it holds identifiable information (and may then give a default legal
+ * basis for the files they add themselves, FR-845), and chooses encryption with a passphrase entered
+ * twice. The rules sent are written the way the governance screen writes them (profileOnEntries,
+ * setManyIn), so that screen later shows exactly what was chosen here.
  *
  * Encryption is switched on, and cannot be switched off, whenever the rules would require it: that
  * is decided by @ao/core's own governance code on the rules as they would be sent without
@@ -31,15 +32,18 @@
  */
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { captureBasis } from "@ao/core/blank";
 import { effectivePolicy } from "@ao/core/governance/merge";
 import { parseGovernance } from "@ao/core/governance/schema";
+import { FILES_BASIS_LABEL } from "@ao/shared";
 import { ApiClientError } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firstRead";
 import type { Profile } from "../api/governance";
 import { errorText, type LibraryApi, type ProjectSummary } from "../api/library";
+import { READABLE_SCOPE_TEXT, useReadableNote } from "../components/ReadableNameNote";
 import { RecoveryCodeStep } from "../components/RecoveryCodeStep";
 import { UserText } from "../components/UserText";
-import { PROFILE_LABEL, PROFILE_REQUIREMENTS, PROFILE_VENDOR_RULES, PROFILES, profileOnEntries, readConfig, setManyIn } from "./governanceModel";
+import { FILES_BASIS_EXAMPLE, FILES_BASIS_PATH, PROFILE_LABEL, PROFILE_REQUIREMENTS, PROFILE_VENDOR_RULES, PROFILES, profileOnEntries, readConfig, setManyIn } from "./governanceModel";
 import "../components/library.css";
 import "./NewProject.css";
 
@@ -48,6 +52,8 @@ export interface ProjectChoice {
   profiles: Profile[];
   identifiable: boolean;
   encrypt: boolean;
+  /** FR-845: the default legal basis for files the researcher adds themselves, as typed; asked, and sent, only with identifiable information. */
+  filesBasis?: string | undefined;
 }
 
 /** The service's limit on a project name (routes/projects.ts). */
@@ -56,7 +62,8 @@ const NAME_MAX = 200;
 /**
  * The governance.yaml for a new project: each chosen profile turned on as the governance screen
  * turns it on, then what the dialog asked. Encryption off is written as `encryption.atRest:
- * optional`; with nothing chosen the rules are the defaults ("").
+ * optional`; with nothing chosen the rules are the defaults (""). A default legal basis with nothing
+ * in it a reader would see counts as none (one of spaces would make the rules unreadable).
  */
 export function newProjectRules(choice: ProjectChoice): string {
   let text = "";
@@ -64,6 +71,8 @@ export function newProjectRules(choice: ProjectChoice): string {
   const extra: Array<[string, unknown]> = [];
   if (!choice.identifiable) extra.push(["identifiability.containsIdentifiable", false]);
   if (!choice.encrypt) extra.push(["encryption.atRest", "optional"]);
+  const filesBasis = choice.identifiable ? captureBasis(choice.filesBasis) : undefined;
+  if (filesBasis) extra.push([FILES_BASIS_PATH, filesBasis]);
   return extra.length ? setManyIn(text, extra) : text;
 }
 
@@ -218,6 +227,8 @@ export function NewProject({ api, onCreated, onCancel, returnFocusTo, onRecovery
   const [name, setName] = useState("");
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [identifiable, setIdentifiable] = useState(true);
+  /** Kept while the box above it is unticked, and after a refused or lost create. */
+  const [filesBasis, setFilesBasis] = useState("");
   const [encryptChoice, setEncryptChoice] = useState(true);
   /** The service said these rules need encryption, whatever the dialog worked out. */
   const [serviceNeedsEncryption, setServiceNeedsEncryption] = useState(false);
@@ -312,6 +323,7 @@ export function NewProject({ api, onCreated, onCancel, returnFocusTo, onRecovery
   const requirement = encryptionRequirement({ profiles, identifiable });
   const mandatory = requirement.required || serviceNeedsEncryption;
   const encrypt = mandatory || encryptChoice;
+  const readable = useReadableNote(encrypt, READABLE_SCOPE_TEXT);
   /** Nothing can be changed or sent while a request is in flight or a lost answer is unresolved. */
   const locked = busy || uncertain !== null;
 
@@ -392,7 +404,7 @@ export function NewProject({ api, onCreated, onCancel, returnFocusTo, onRecovery
       try {
         const r = await api.projects.create({
           name: trimmed,
-          governanceYaml: newProjectRules({ profiles, identifiable, encrypt }),
+          governanceYaml: newProjectRules({ profiles, identifiable, encrypt, filesBasis }),
           encryption: encrypt ? { enabled: true, passphrase: secret } : { enabled: false },
         });
         if (r.recoveryCode) setMade({ project: r.project, code: r.recoveryCode });
@@ -603,6 +615,25 @@ export function NewProject({ api, onCreated, onCancel, returnFocusTo, onRecovery
                 <p id={`${id}-ident`} className="ao-muted ao-newproject__needs">
                   Names, faces, voices or anything else that identifies a person. File and folder names are then pseudonymised, and the list of pseudonyms is kept encrypted.
                 </p>
+                {identifiable && (
+                  <div className="ao-newproject__field">
+                    <label htmlFor={`${id}-basis`}>{FILES_BASIS_LABEL}</label>
+                    <input
+                      id={`${id}-basis`}
+                      type="text"
+                      dir="auto"
+                      autoComplete="off"
+                      maxLength={2000}
+                      value={filesBasis}
+                      onChange={(e) => setFilesBasis(e.target.value)}
+                      aria-describedby={readable.describedBy ? `${id}-basis-hint ${readable.describedBy}` : `${id}-basis-hint`}
+                    />
+                    <p id={`${id}-basis-hint`} className="ao-muted ao-newproject__needs">
+                      {FILES_BASIS_EXAMPLE}
+                    </p>
+                    {readable.note}
+                  </div>
+                )}
                 <label className="ao-newproject__choice">
                   <input type="checkbox" checked={encrypt} disabled={mandatory} onChange={(e) => setEncryptChoice(e.target.checked)} aria-describedby={`${id}-enc`} />
                   Encrypt this project

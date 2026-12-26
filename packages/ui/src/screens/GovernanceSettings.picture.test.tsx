@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { WEB_PAGE_BASIS_LABEL } from "@ao/shared";
+import { FILES_BASIS_LABEL, WEB_PAGE_BASIS_LABEL } from "@ao/shared";
 import { ApiClientError } from "../api/client";
 import type { GovernanceApi, GovernanceFile, GovernanceSaved } from "../api/governance";
 import { makeApi } from "../test/msw-governance";
@@ -202,6 +202,32 @@ describe("Governance approval for Instagram picture comments", () => {
     expect(putGovernance.mock.calls).toEqual([
       ["p", draft, sha, undefined, { action: "carry" }, expect.any(AbortSignal), "l1"],
       ["p", corrected, sha, undefined, { action: "carry" }, expect.any(AbortSignal), "l1"],
+    ]);
+    expect(box.checked).toBe(true);
+  });
+
+  it("carries the approval over a save of the default legal basis for files a person adds themselves (FR-845)", async () => {
+    const { box, raw, save, putGovernance } = await open(file(enabled, true));
+    putGovernance.mockResolvedValue(saved(true));
+    const field = screen.getByLabelText<HTMLInputElement>(FILES_BASIS_LABEL);
+    const type = (value: string) => {
+      fireEvent.change(field, { target: { value } });
+      fireEvent.blur(field);
+    };
+    type("Public task");
+    confirm(screen.getByRole("dialog", { name: "Record a reason" }), "Our own files", "Reviewer");
+    const filled = enabled + "  defaultLegalBasis:\n    manual-upload: Public task\n";
+    expect(raw.value).toBe(filled);
+    fireEvent.click(save);
+    await screen.findByText("Saved.");
+    expect(box.checked).toBe(true);
+    type("");
+    const emptied = enabled + "  defaultLegalBasis: {}\n";
+    fireEvent.click(save);
+    await screen.findByText("Saved.");
+    expect(putGovernance.mock.calls).toEqual([
+      ["p", filled, sha, "Our own files (Reviewer)", { action: "carry" }, expect.any(AbortSignal), "l1"],
+      ["p", emptied, saved(true).sha256, undefined, { action: "carry" }, expect.any(AbortSignal), "l1"],
     ]);
     expect(box.checked).toBe(true);
   });

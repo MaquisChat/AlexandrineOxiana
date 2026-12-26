@@ -10,7 +10,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { SOCIAL_MEDIA_BASIS_LABEL, WEB_PAGE_BASIS_LABEL } from "@ao/shared";
+import { FILES_BASIS_LABEL, SOCIAL_MEDIA_BASIS_LABEL, WEB_PAGE_BASIS_LABEL } from "@ao/shared";
 import { createClient } from "../api/client";
 import { navigate, useLocation } from "../navigation";
 import { PROCESSING_LABEL, PROCESSING_OPS } from "../screens/governanceModel";
@@ -43,6 +43,8 @@ const LEFT: Array<[string, string]> = [
 const field = (name: string) => screen.getByRole("textbox", { name }) as HTMLInputElement;
 const page = () => field(WEB_PAGE_BASIS_LABEL);
 const social = () => field(SOCIAL_MEDIA_BASIS_LABEL);
+/** The default for files a person adds themselves (FR-845). */
+const files = () => field(FILES_BASIS_LABEL);
 /** An edit that needs no reason: a language taken out. */
 const dropDari = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.type(field("Languages"), "{Backspace>6/}{Tab}");
@@ -175,6 +177,21 @@ it.each(["{Tab}", "{Enter}", "{Enter}{Tab}"])("%s during the second read asks fo
   expect(dialogs()).toBe(0);
   expect(raw().value.match(/Public task/g)).toHaveLength(1);
   expect(page().value).toBe("Public task");
+  expect(save().disabled).toBe(false);
+});
+
+it("the default for files, left during the second read, asks for its reason once and is written once; the read's end keeps the dialog", async () => {
+  const { user, reread, finish } = await open();
+  await user.type(files(), "Public");
+  await reread();
+  expect(document.activeElement).toBe(files());
+  await user.keyboard(" task{Tab}");
+  expect(dialogs()).toBe(1);
+  await finish();
+  await record(user, "Public task");
+  expect([dialogs(), files().value, page().value, social().value]).toEqual([0, "Public task", "", ""]);
+  expect(raw().value.match(/Public task/g)).toHaveLength(1);
+  expect(raw().value).toContain("\n    manual-upload: Public task\n");
   expect(save().disabled).toBe(false);
 });
 
@@ -315,6 +332,8 @@ it("no control that is on as the page opens goes off during the second read; the
 it.each([
   ["a legal basis, with no other edit", false, page, "Public task{Tab}", ""],
   ["a legal basis, with an edit in the form", true, page, "Public task{Tab}", ""],
+  ["the default for files, with no other edit", false, files, "Public task{Tab}", ""],
+  ["the default for files, with an edit in the form", true, files, "Public task{Tab}", ""],
   ["a list, with no other edit", false, platforms, "{Backspace>5/}{Tab}", "forum"],
   ["a list, with an edit in the form", true, platforms, "{Backspace>5/}{Tab}", "forum"],
   // Not left: no dialog is open to be closed, and the field, turned off with the form, still shows the rules.
@@ -355,45 +374,51 @@ it("text still being typed when other rules arrive never goes into them: the fie
 });
 
 it.each([
-  ["with no other edit", false, "{Tab}"],
-  ["with an edit in the form", true, "{Tab}"],
-  ["with an edit in the form, still typing", true, ""],
-])("a second read that fails commits nothing and leaves no entry showing (%s)", async (_what, edited, keys) => {
+  ["with no other edit", false, "{Tab}", page],
+  ["with an edit in the form", true, "{Tab}", page],
+  ["with an edit in the form, still typing", true, "", page],
+  ["the default for files, with an edit in the form", true, "{Tab}", files],
+  ["the default for files, with an edit in the form, still typing", true, "", files],
+])("a second read that fails commits nothing and leaves no entry showing (%s)", async (_what, edited, keys, input) => {
   const { user, reread, finish } = await open();
   if (edited) await dropDari(user);
   await reread();
-  await user.type(page(), `Public task${keys}`);
+  await user.type(input(), `Public task${keys}`);
   await finish(HttpResponse.json({ error: { code: "INTERNAL", message: "The rules could not be read." } }, { status: 500 }));
   expect(await screen.findByRole("alert")).toBeTruthy();
   expect(dialogs()).toBe(0);
   expect(screen.queryByDisplayValue("Public task")).toBeNull();
   if (edited) {
     await user.click(screen.getByRole("button", { name: "Reload" }));
-    await waitFor(() => expect(page().disabled).toBe(false));
-    expect([page().value, dialogs()]).toEqual(["", 0]);
+    await waitFor(() => expect(input().disabled).toBe(false));
+    expect([input().value, dialogs()]).toEqual(["", 0]);
   }
 });
 
 it.each([
-  ["locked", "left", "{Tab}"],
-  ["read-only", "left", "{Tab}"],
-  ["locked", "still typed in", ""],
-  ["read-only", "still typed in", ""],
-])("a project that becomes %s during the second read drops the entry of a field %s for good", async (state, _what, keys) => {
+  ["locked", "left", "{Tab}", page],
+  ["read-only", "left", "{Tab}", page],
+  ["locked", "still typed in", "", page],
+  ["read-only", "still typed in", "", page],
+  ["locked", "for files left", "{Tab}", files],
+  ["read-only", "for files left", "{Tab}", files],
+  ["locked", "for files still typed in", "", files],
+  ["read-only", "for files still typed in", "", files],
+])("a project that becomes %s during the second read drops the entry of a field %s for good", async (state, _what, keys, input) => {
   const { user, reread, finish, lock, mode, reads } = await open();
   await reread();
-  await user.type(page(), `Public task${keys}`);
+  await user.type(input(), `Public task${keys}`);
   if (state === "locked") lock(true);
   else mode("read-only");
-  await waitFor(() => expect(page().disabled).toBe(true));
-  expect(page().value).toBe("");
+  await waitFor(() => expect(input().disabled).toBe(true));
+  expect(input().value).toBe("");
   await finish();
   expect(dialogs()).toBe(0);
   if (state === "locked") lock(false);
   else mode("read-write");
-  await waitFor(() => expect(page().disabled).toBe(false));
+  await waitFor(() => expect(input().disabled).toBe(false));
   expect(reads()).toBe(3);
-  expect([page().value, dialogs(), raw().value]).toEqual(["", 0, RULES]);
+  expect([input().value, dialogs(), raw().value]).toEqual(["", 0, RULES]);
 });
 
 it("a project that locks during the second read keeps an entry whose reason is recorded, with that reason, and drops the one still typed in", async () => {
@@ -529,15 +554,18 @@ it.each(LEFT)("“%s”: what is typed in it goes back to the rules when its rea
   expect([input().value, dialogs(), raw().value, save().disabled]).toEqual([rules, 0, OTHERS, true]);
 });
 
-it("another project, chosen during the second read, never receives the entry left meanwhile, nor does the first on return", async () => {
+it.each([
+  ["a legal basis", page],
+  ["the default for files", files],
+])("another project, chosen during the second read, never receives the entry left meanwhile, nor does the first on return (%s)", async (_what, input) => {
   const { user, reread, finish } = await open();
   await reread();
-  await user.type(page(), "Public task{Tab}");
+  await user.type(input(), "Public task{Tab}");
   for (const id of ["p2", "p1"]) {
     act(() => navigate(`/governance?project=${id}`));
-    await waitFor(() => expect(page().disabled).toBe(false));
+    await waitFor(() => expect(input().disabled).toBe(false));
     await finish();
-    expect([page().value, dialogs(), save().disabled]).toEqual(["", 0, true]);
+    expect([input().value, dialogs(), save().disabled]).toEqual(["", 0, true]);
   }
 });
 
