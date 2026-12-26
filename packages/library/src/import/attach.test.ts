@@ -1557,6 +1557,25 @@ describe("FR-845: a watched folder's file says what the rules refused it as", ()
     const path = await put("notes.pdf", await slidesPdf());
     expect(await attach.attachFiles(p.id, [path], watched)).toStrictEqual([{ path, outcome: "failed", reason: ATTACH_REASONS.locked }]);
 
+    // Locked while the rules are being asked: the way in is allowed, then the store meets the locked project.
+    await repo.unlockProject(p.id, "pw");
+    const rules = join(lib.root, p.folder, "governance.yaml");
+    const real = fsp.readFile;
+    let locks = 0;
+    const spy = vi.spyOn(fsp, "readFile").mockImplementation((async (...a: Parameters<typeof real>) => {
+      const read = await real(...a);
+      if (a[0] === rules && locks++ === 0) repo.lockProject(p.id);
+      return read;
+    }) as typeof real);
+    syncBuiltinESMExports();
+    try {
+      expect(await attach.attachFiles(p.id, [path], watched)).toStrictEqual([{ path, outcome: "failed", reason: ATTACH_REASONS.locked }]);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(locks).toBeGreaterThan(0);
+
     const open = await project(NO_LOOKUP_GOV);
     const [made] = await attach.attachFiles(open.id, [path]);
     await writeFile(join(lib.root, open.folder, "governance.yaml"), NO_UPLOAD_GOV);

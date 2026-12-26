@@ -9,9 +9,10 @@ import { join } from "node:path";
 import { LOCATION_NEEDS_ENCRYPTION, LOCATION_REFUSAL, type Project } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { OPEN_GOV, auditEvents, makeKit, makeProject, type Kit } from "../export/test-kit.js";
+import { ProjectLockedError } from "../repo/errors.js";
 import type { MutateRequest } from "../repo/mutate.js";
 import { whyRefused, wouldRefuse } from "../repo/repo.js";
-import { onlyDefaultMissing, storeInputs } from "./common.js";
+import { missingDefaultBasis, onlyDefaultMissing, storeInputs } from "./common.js";
 
 let kit: Kit;
 beforeEach(async () => {
@@ -85,6 +86,23 @@ describe("onlyDefaultMissing: a new file is refused only because no default lega
     expect(await missing(p)).toBe(false);
     await setRules(p, basis("\\u200b"));
     expect(await missing(p)).toBe(true);
+  });
+
+  it("looks at the default of its own kind of import: one set for another kind does not count", async () => {
+    const only = (category: string) => `${USUAL}  defaultLegalBasis: { ${category}: "consent" }\n`;
+    const p = await makeProject(kit, only("manual-upload"), true);
+    const both = async () => [await missing(p), await missing(p, { method: "zotero_import" }, "zotero-import")];
+    expect(await both()).toEqual([false, true]);
+    await setRules(p, only("zotero-import"));
+    expect(await both()).toEqual([true, false]);
+  });
+
+  it("the mark never throws: for a project locked before it is worked out there is none, so the refusal itself is what is said", async () => {
+    const p = await makeProject(kit, USUAL, true);
+    expect(await missingDefaultBasis(kit.repo, p.id, "manual-upload", upload)).toBe("manual-upload");
+    kit.repo.lockProject(p.id);
+    await expect(missing(p)).rejects.toThrow(ProjectLockedError);
+    expect(await missingDefaultBasis(kit.repo, p.id, "manual-upload", upload)).toBeUndefined();
   });
 
   it("is not said when the requirement is off, nor for a file that identifies nobody", async () => {
