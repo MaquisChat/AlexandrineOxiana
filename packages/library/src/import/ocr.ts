@@ -20,7 +20,8 @@ import { enterJob, storeSeam } from "../destroy-jobs.js";
 import { WorkerJobError, WorkerUnavailableError, type WorkerClient } from "../worker-client.js";
 
 export const OCR_ATTEMPTS = 3;
-const FINAL_CODES = new Set(["POLICY_DENIED", "ORIGINAL_GONE", "PENDING", "ALREADY_RECORDED", "CANCELLED", "ENCRYPTION_REQUIRED", "INPUT_NOT_DECRYPTABLE", "NO_TEXT"]);
+/** Failures that another attempt cannot fix (a password, a broken file, a missing program or language file; FR-1059): recorded at once. */
+const FINAL_CODES = new Set(["POLICY_DENIED", "ORIGINAL_GONE", "PENDING", "ALREADY_RECORDED", "CANCELLED", "ENCRYPTION_REQUIRED", "INPUT_NOT_DECRYPTABLE", "NO_TEXT", "UNSUPPORTED_INPUT", "ENCRYPTED_PDF", "MISSING_DEPENDENCY", "TOOL_NOT_INSTALLED"]);
 
 export interface OcrResult {
   projectId: string;

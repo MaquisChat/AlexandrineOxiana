@@ -192,3 +192,61 @@ def test_the_program_is_told_that_a_signature_need_not_hold(worker, tmp_path, mo
     calls = stand_in(monkeypatch, tmp_path, REFUSES_FORM, {"exit": 0, "text": "read"})
     assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["status"] == "done"
     assert ["--invalidate-digital-signatures" in c for c in calls()] == [True, True]
+
+
+LANGUAGE_MISSING = {"exit": 3, "stderr": "OCR engine does not have language data for the following requested languages: \neng\n"}
+
+
+def test_missing_language_data_is_not_called_a_missing_program(worker, tmp_path, monkeypatch):
+    """Exit code 3 of the program stands for several cases: what is there tells them apart."""
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    calls = stand_in(monkeypatch, tmp_path, LANGUAGE_MISSING)
+    monkeypatch.setenv("FAKE_TESSERACT_LANGS", "osd")
+    error = worker.run("pdf.ocr", str(src), str(tmp_path / "a.pdf"))["error"]
+    assert (error["code"], error["message"]) == ("MISSING_DEPENDENCY", "OCR configuration error (missing language data?)")
+    assert "language data" in error["detail"]
+    assert len(calls()) == 1
+
+    # Tesseract and its data are there, and the program still ends with 3 (a tesseract too old for it).
+    monkeypatch.setenv("FAKE_TESSERACT_LANGS", "eng osd")
+    Path(os.environ["FAKE_OCR_ANSWERS"]).write_text(json.dumps([{"exit": 3, "stderr": "tesseract 3.04 is too old"}]))
+    error = worker.run("pdf.ocr", str(src), str(tmp_path / "b.pdf"))["error"]
+    assert (error["code"], error["message"]) == ("MISSING_DEPENDENCY", "OCR failed")
+
+    # It does not run at all.
+    (tmp_path / "bin" / "tesseract").write_text("#!/bin/sh\nexit 1\n")
+    error = worker.run("pdf.ocr", str(src), str(tmp_path / "c.pdf"))["error"]
+    assert (error["code"], error["message"]) == ("MISSING_DEPENDENCY", "a program OCR needs (tesseract) was not found")
+
+
+def test_the_real_program_without_its_language_data(worker, tmp_path, monkeypatch):
+    require_binaries("tesseract")
+    empty = tmp_path / "tessdata"
+    empty.mkdir()
+    monkeypatch.setenv("TESSDATA_PREFIX", str(empty))
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    error = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]
+    assert (error["code"], error["message"]) == ("MISSING_DEPENDENCY", "OCR configuration error (missing language data?)")
+
+
+def test_a_password_and_a_broken_file_are_told_apart_from_a_failed_run(worker, tmp_path):
+    require_binaries("tesseract")
+    import pikepdf
+
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    locked = tmp_path / "locked.pdf"
+    with pikepdf.open(src) as pdf:
+        pdf.save(locked, encryption=pikepdf.Encryption(owner="owner-secret", user="reader", R=6))
+    assert worker.run("pdf.ocr", str(locked), str(tmp_path / "a.pdf"))["error"]["code"] == "ENCRYPTED_PDF"
+    # Cut off in the middle, as a broken download is: the program opens it and fails later, with an exit code for anything.
+    half = tmp_path / "half.pdf"
+    half.write_bytes(src.read_bytes()[: src.stat().st_size // 2])
+    error = worker.run("pdf.ocr", str(half), str(tmp_path / "b.pdf"))["error"]
+    assert (error["code"], error["message"]) == ("UNSUPPORTED_INPUT", "the input is not a readable PDF")
+
+
+def test_a_failed_run_on_a_good_file_stays_a_failed_run(worker, tmp_path, monkeypatch):
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    stand_in(monkeypatch, tmp_path, {"exit": 15, "stderr": "out of memory"})
+    error = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]
+    assert (error["code"], error["message"]) == ("OCR_FAILED", "OCR failed")

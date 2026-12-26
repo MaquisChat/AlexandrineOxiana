@@ -67,6 +67,33 @@ def valid_languages(langs) -> bool:
     return isinstance(langs, list) and 0 < len(langs) <= 8 and all(isinstance(x, str) and LANG_RE.match(x) for x in langs)
 
 
+def _missing(tesseract: str, languages: list[str], tessdata: str | None, said: tuple[str, str]) -> tuple[str, str]:
+    """What is not there when ocrmypdf ends with 3, 7 or 9. It ends with 3 for a missing program, for missing language
+    data and for a program too old for it alike, and with 7 where there is no language data at all: so look at what is
+    there (FR-1059). `said`: what the exit code stands for otherwise."""
+    from .tools import list_langs
+
+    langs = list_langs(tesseract, tessdata)
+    if langs is None:
+        return EXIT_CODES[3]
+    if not set(languages) <= set(langs):
+        return "MISSING_DEPENDENCY", EXIT_CODES[9][1]
+    return ("MISSING_DEPENDENCY", "OCR failed") if said == EXIT_CODES[3] else said
+
+
+def _readable(src: Path) -> bool:
+    """Whether the file opens as a PDF with at least one page and its end. The program ends a file cut off in the middle
+    with an exit code that stands for anything (FR-1059); such a file is mended on opening, but its trailer, whose /Size
+    every PDF must have, is gone."""
+    import pikepdf
+
+    try:
+        with pikepdf.open(src) as pdf:
+            return len(pdf.pages) > 0 and "/Size" in pdf.trailer
+    except Exception:  # noqa: BLE001 - whatever pikepdf says of it, it cannot be read
+        return False
+
+
 def run(job: Job, ctx: JobContext) -> dict:
     p = {**DEFAULTS, **job.params}
     src = Path(job.input)
@@ -110,6 +137,10 @@ def run(job: Job, ctx: JobContext) -> dict:
             break
     if rc != 0:
         code, message = EXIT_CODES.get(rc, ("OCR_FAILED", "OCR failed"))
+        if rc in (3, 7, 9):
+            code, message = _missing(tesseract, p["languages"], tessdata, (code, message))
+        elif code == "OCR_FAILED" and not _readable(src):
+            code, message = EXIT_CODES[2]
         detail = redact("\n".join(stderr.strip().splitlines()[-10:]).replace(str(src), "<input>"))
         raise JobError(code, message, detail or None)
     text = ""

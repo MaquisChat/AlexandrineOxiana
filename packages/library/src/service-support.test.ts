@@ -88,6 +88,15 @@ describe("ProxyQueue retries (R96)", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it.each(["UNSUPPORTED_INPUT", "MISSING_DEPENDENCY", "TOOL_NOT_INSTALLED"])("tries once what another attempt cannot make better (FR-1059): %s", async (code) => {
+    await photoWithPendingProxy();
+    const { worker, calls } = fakeWorker({ fail: 99, code });
+    const q = new ProxyQueue({ repo: kit.repo, worker, sleep: async () => {} });
+    await q.resumePending(p.id);
+    expect(calls).toHaveLength(1);
+    expect(await q.failures(p.id)).toEqual([expect.objectContaining({ attempts: 1, code })]);
+  });
+
   it("is disposed of on library close: a new queue afterwards, and the old one takes no work", async () => {
     const q = proxyQueueFor(kit.repo);
     await disposeProxyQueue(kit.repo);
@@ -151,6 +160,20 @@ describe("OcrQueue", () => {
       ["original", sf.assets[0]!.kind ?? "", "application/pdf"],
       ["derived", "ocr-text", "text/plain"],
     ]);
+  });
+
+  it.each(["ENCRYPTED_PDF", "UNSUPPORTED_INPUT", "MISSING_DEPENDENCY", "TOOL_NOT_INSTALLED"])("tries once what another attempt cannot make better (FR-1059): %s", async (code) => {
+    const sf = await pdfSource();
+    const { worker, calls } = fakeWorker({ fail: 1, code, ok: okOcr });
+    const q = new OcrQueue({ repo: kit.repo, worker, sleep: async () => {} });
+    await q.enqueue(p.id, sf.source.id);
+    await q.idle();
+    expect(calls).toHaveLength(1);
+    expect(await q.failures(p.id)).toEqual([expect.objectContaining({ sourceId: sf.source.id, attempts: 1, code })]);
+    // Asked for again (the program is there now, say), it runs.
+    await q.retryFailed(p.id, sf.source.id);
+    expect(calls).toHaveLength(2);
+    expect(await q.failures(p.id)).toEqual([]);
   });
 
   it("records a job failed after 3 attempts and lists it", async () => {

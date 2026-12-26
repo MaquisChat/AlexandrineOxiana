@@ -398,7 +398,7 @@ def component_status(c: Component, base: Path | None = None) -> Status:
         t = system_program("tesseract")
         if t and _managed(toolpins.COMPONENTS["tesseract"]) is None:
             # A system tesseract brings its own language data.
-            langs = _list_langs(t)
+            langs = list_langs(t)
             if langs is not None and "eng" in langs:
                 return Status(True, True, "system", None)
         return Status()
@@ -416,8 +416,11 @@ def component_status(c: Component, base: Path | None = None) -> Status:
     return Status()
 
 
-def _list_langs(tesseract: str) -> list[str] | None:
+def list_langs(tesseract: str, tessdata: str | None = None) -> list[str] | None:
+    """The languages `tesseract` has data for (in `tessdata`, else where it looks itself); None when it does not run."""
     env = child_env()
+    if tessdata:
+        env["TESSDATA_PREFIX"] = tessdata
     try:
         r = subprocess.run([tesseract, "--list-langs"], capture_output=True, text=True, timeout=CHECK_TIMEOUT_SEC, env=env, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
