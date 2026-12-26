@@ -43,6 +43,15 @@ def _register_heif() -> None:
         _heif_registered = True
 
 
+def _inner_part(exif: Image.Exif, tag: int) -> dict:
+    """An inner part of the picture's details (EXIF, GPS); empty when it is missing or cannot be read. Pillow reads it
+    from the file at the first call and remembers it, so that call must come while the file is open."""
+    try:
+        return dict(exif.get_ifd(tag))
+    except Exception:  # a damaged part: Pillow raises many kinds of error, and the picture itself can still be good
+        return {}
+
+
 def _open(path: Path) -> tuple[Image.Image, Image.Exif, str]:
     """(RGB-ish image with orientation still unapplied, source EXIF, source format)."""
     ext = path.suffix.lower()
@@ -59,6 +68,8 @@ def _open(path: Path) -> tuple[Image.Image, Image.Exif, str]:
         try:  # DNG and most RAWs are TIFF-based: read their EXIF with Pillow when it can
             with Image.open(path) as tiff:
                 exif = tiff.getexif()
+                for part in (IFD_EXIF, IFD_GPS):
+                    _inner_part(exif, part)
         except Exception:
             pass
         # rawpy already rotates the pixels by the raw orientation flag
@@ -99,12 +110,12 @@ def build_exif(src: Image.Exif, mode: str) -> Image.Exif:
     for tag in KEEP_IFD0:
         if tag in src:
             out[tag] = src[tag]
-    src_exif = src.get_ifd(IFD_EXIF)
+    src_exif = _inner_part(src, IFD_EXIF)
     dst_exif = {t: src_exif[t] for t in KEEP_EXIF if t in src_exif}
     if dst_exif:
         ifd = out.get_ifd(IFD_EXIF)
         ifd.update(dst_exif)
-    gps = _gps_out(dict(src.get_ifd(IFD_GPS)), mode)
+    gps = _gps_out(_inner_part(src, IFD_GPS), mode)
     if gps:
         out.get_ifd(IFD_GPS).update(gps)
     return out

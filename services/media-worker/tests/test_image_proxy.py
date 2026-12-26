@@ -1,7 +1,12 @@
+import struct
+
 import pytest
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from conftest import DNG_FILE, need_download
+from picture_files import (
+    ASCII, BYTE, DOUBLE, LENS, RATIONAL, RAW_SIZE, SHORT, SRATIONAL, TAKEN, write_grey_tiff, write_photo, write_small_raw,
+)
 
 GPS = 0x8825
 EXIF_IFD = 0x8769
@@ -248,3 +253,46 @@ def test_dpi_and_jfif_extras_do_not_break_the_proxy(worker, tmp_path):
     with Image.open(out) as im:
         assert im.format == "JPEG" and im.size == (120, 80)
     _no_free_text(out)
+
+
+# ---------- FR-1055: the raw files of most cameras and phones ----------
+# They are TIFF files: the time of capture and the place lie in inner parts, which Pillow reads only when it is asked.
+
+GOOD_PLACE = {1: (ASCII, "N"), 2: (RATIONAL, (40, 42, 46.08)), 3: (ASCII, "W"), 4: (RATIONAL, (74, 0, 21.6))}
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_raw_photo_with_its_details_in_inner_parts_gets_a_copy(worker, tmp_path, mode):
+    src = write_small_raw(tmp_path / "IMG_0001.DNG", GOOD_PLACE)
+    with Image.open(src) as im:  # the kind of file that matters here: Pillow opens it and finds both inner parts
+        assert im.format == "TIFF" and im.getexif().get_ifd(EXIF_IFD) and im.getexif().get_ifd(GPS)
+    out = tmp_path / "proxy.jpg"
+    job = worker.run("image.proxy", str(src), str(out), {"location": mode})
+    assert job["status"] == "done", job
+    assert job["result"]["meta"]["sourceFormat"] == "RAW"
+    with Image.open(out) as im:
+        assert im.size == RAW_SIZE  # the photo, not the small preview inside the file
+        exif = im.getexif()
+        assert exif[0x010F] == "Apple" and exif[0x0110] == "iPhone 15 Pro"
+        inner = exif.get_ifd(EXIF_IFD)
+        assert inner[0x9003] == TAKEN and inner[0x9011] == "-04:00" and inner[0xA434] == LENS
+        gps = exif.get_ifd(GPS)
+        if mode == "strip":
+            assert GPS not in exif and not gps
+        elif mode == "coarsen":
+            assert set(gps) == {0, 1, 2, 3, 4} and _gps_decimal(gps) == (40.7, -74.0)
+        else:
+            assert _gps_decimal(gps) == (40.7128, -74.006)
+
+
+@pytest.mark.parametrize("place", [{}, {"gps": GOOD_PLACE, "gps_at": 10**6}, {"gps": GOOD_PLACE, "gps_at": 4700}], ids=["none", "outside the file", "among the raw points"])
+def test_raw_photo_without_a_readable_place_part_gets_a_copy_too(worker, tmp_path, place):
+    src = write_small_raw(tmp_path / "IMG_0001.DNG", **place)
+    for mode in MODES:
+        out = tmp_path / f"{mode}.jpg"
+        job = worker.run("image.proxy", str(src), str(out), {"location": mode})
+        assert job["status"] == "done", (mode, job)
+        with Image.open(out) as im:
+            exif = im.getexif()
+            assert exif[0x0110] == "iPhone 15 Pro" and exif.get_ifd(EXIF_IFD)[0x9003] == TAKEN
+            assert not exif.get_ifd(GPS)
