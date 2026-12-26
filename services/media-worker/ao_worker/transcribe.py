@@ -38,16 +38,20 @@ MIN_WINDOW_SPEECH_SEC = 1.0
 # pieces: each is cut in a silence between these two lengths. A recording no longer than the second one is one piece.
 PIECE_MIN_SEC = 20 * 60
 PIECE_MAX_SEC = 25 * 60
-# FR-1051: speech of at least this length without a line of text is read once more, in pieces of WINDOW_SEC at most. The
-# second reading may take this many times as long as the first one took (and MIN_AGAIN_SEC in any case).
+# FR-1051: speech of at least this length (its pauses not counted) without a line of text is read once more, in pieces of
+# WINDOW_SEC at most. The second reading may take this many times as long as the first one took (and MIN_AGAIN_SEC in any case).
 MIN_UNREAD_SEC = 2.0
 AGAIN_SHARE = 2.0
 # The language of such a stretch is found without the bit of speech, up to MAX_EDGE_SEC and a pause, next to another line.
 MAX_EDGE_SEC = 1.5
 PAUSE_SEC = 0.3
+# Such a stretch is read from so much before its voice to so much after it.
+VOICE_PAD_SEC = 0.2
 MIN_AGAIN_SEC = 60.0
 # A line is split where two of its words lie further apart than this (FR-1051).
 MAX_WORD_GAP_SEC = 3.0
+# The least length of a part of such a line: the speech library gives some words the same begin and end.
+MIN_PART_SEC = 0.1
 _now = time.monotonic
 
 _model_lock = threading.Lock()
@@ -253,15 +257,18 @@ def split_at_pauses(line: dict) -> list[dict]:
     out = []
     for a, b in zip([0, *cuts], [*cuts, len(words)]):
         part = words[a:b]
-        out.append({**line, "text": "".join(w["word"] for w in part).strip(), "words": part,
-                    "start": part[0]["start"] if a else line["start"], "end": part[-1]["end"] if b < len(words) else line["end"]})
+        start, end = part[0]["start"] if a else line["start"], part[-1]["end"] if b < len(words) else line["end"]
+        if end - start < MIN_PART_SEC:  # it is made longer into the pause beside it, where no line is
+            start, end = (round(end - MIN_PART_SEC, 3), end) if a else (start, round(start + MIN_PART_SEC, 3))
+        out.append({**line, "text": "".join(w["word"] for w in part).strip(), "words": part, "start": start, "end": end})
     return out
 
 
 def unread_stretches(audio, regions, lines: list[dict]) -> list[tuple[float, float, bool, bool]]:
-    """The stretches of MIN_UNREAD_SEC or more in which the voice filter heard speech and no line lies, in seconds, and
-    whether a line lies right before and right after. One longer than WINDOW_SEC, the most the model takes at once, is cut
-    at its quietest places."""
+    """The stretches with MIN_UNREAD_SEC or more of speech and no line, in seconds, and whether a line lies right before and
+    right after. The voice filter's `regions` join speech over pauses of up to 2 seconds, and a model that is given a pause
+    writes sentences that nobody said; so the voice in the stretch itself is measured, and the stretch is cut to it. One
+    longer than WINDOW_SEC, the most the model takes at once, is cut at its quietest places."""
     free = []
     taken = sorted((s["start"], s["end"]) for s in lines)
     for begin, end in regions:
@@ -276,6 +283,11 @@ def unread_stretches(audio, regions, lines: list[dict]) -> list[tuple[float, flo
     for a, b, after_line, before_line in free:
         if b - a < MIN_UNREAD_SEC:
             continue
+        voice = speech_with_pauses(audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)])
+        if sum(y - x for x, y in voice) < MIN_UNREAD_SEC:
+            continue
+        after_line, before_line = after_line and voice[0][1] < MAX_EDGE_SEC, before_line and b - a - voice[-1][0] < MAX_EDGE_SEC
+        a, b = max(a, a + voice[0][0] - VOICE_PAD_SEC), min(b, a + voice[-1][1] + VOICE_PAD_SEC)
         while b - a > WINDOW_SEC:
             cut = quietest(audio, a + WINDOW_SEC * 2 / 3, a + WINDOW_SEC) / SAMPLE_RATE
             out.append((a, cut, after_line, False))

@@ -137,6 +137,46 @@ def test_a_recording_in_one_language_is_read_once(write):
     assert len(model.calls) == 1
 
 
+def test_a_pause_between_two_lines_is_not_read_again(write):
+    """The voice filter joins speech over pauses of less than 2 seconds, so such a pause lies in heard speech. Read alone,
+    it got sentences that nobody said (seen with real models on a lecture in one language)."""
+
+    class Invents(Interpreter):
+        def transcribe(self, audio, **how):
+            first = not self.calls
+            lines, info = super().transcribe(audio, **how)
+            return (lines if first else iter([line(0.0, 1.0, "Thank you.")])), info
+
+    model = Invents()
+    turns = [(0.0, 10.0, "en"), (11.0, 11.3, "xx"), (12.1, 20.0, "en")]
+    got = write(talk(20, turns), model, regions=[(0.0, 20.0)])
+    assert spans(got.lines) == [turns[0], turns[2]]
+    assert len(model.calls) == 1
+
+
+def test_a_stretch_is_read_again_only_where_its_voice_is(write):
+    model = Interpreter()
+    turns = [(0.0, 10.0, "de"), (11.5, 14.0, "en"), (15.5, 29.0, "de")]  # 2.5 s of voice in 5.5 s
+    got = write(talk(30, turns), model, regions=[(0.0, 29.0)])
+    assert spans(got.lines) == turns
+    assert [round(c["seconds"], 1) for c in model.calls] == [30.0, 2.9]
+
+
+def test_the_second_reading_uses_the_language_that_a_person_named_and_not_the_one_it_hears(write):
+    model = Interpreter()
+    got = write(talk(30, INTERVIEW[:3]), model, language="de")
+    assert [c["language"] for c in model.calls] == ["de", "de"]
+    assert spans(got.lines) == [INTERVIEW[0], INTERVIEW[2]]
+
+
+def test_with_one_language_for_all_the_one_found_first_is_kept(write, short_pieces):
+    """`multilingual` off: one language for the whole recording, in the second reading and in every later piece."""
+    model = Interpreter()
+    turns = [(0.0, 20.0, "de"), (21.0, 29.0, "en"), (30.0, 49.0, "de"), (51.0, 69.0, "en"), (71.0, 79.0, "de")]
+    write(talk(80, turns), model, multilingual=False)
+    assert [c["language"] for c in model.calls] == [None, "de", "de", "de"]
+
+
 def test_a_language_that_a_person_named_is_used_for_the_second_reading_too(write):
     model = Interpreter()
 
@@ -190,6 +230,9 @@ def test_a_word_of_the_next_line_does_not_decide_the_language_of_a_stretch(write
     German stood at the end of the stretch, and the whole stretch was taken for German: one invented line."""
 
     class BeginsLate(Interpreter):
+        def detect_language(self, audio):
+            return "de" if any(t[2] == "de" for t in turns_in(audio)) else "en", 0.99, []
+
         def transcribe(self, audio, **how):
             if not self.calls:
                 super().transcribe(audio, **how)
@@ -213,6 +256,33 @@ def test_the_second_reading_ends_when_its_time_is_used_up(write, monkeypatch, ca
     assert 1 < len(model.calls) < 10
     assert [s for s in spans(got.lines)] == [t for t in turns if t[2] == "en"]
     assert any("left unread" in r.getMessage() for r in caplog.records)
+
+
+def test_the_longest_stretches_are_read_first(write):
+    model = Interpreter()
+    turns = [(0.0, 5.0, "xx"), (6.0, 14.0, "en"), (15.0, 24.0, "xx"), (25.0, 33.0, "en"), (34.0, 37.0, "xx")]
+    write(talk(40, turns), model)
+    assert [round(c["seconds"]) for c in model.calls[1:]] == [9, 5, 3]
+
+
+def test_a_cancel_after_the_last_line_of_a_stretch_is_noticed_before_the_next_stretch(write):
+    class Cancels(Interpreter):
+        job = None
+
+        def transcribe(self, audio, **how):
+            lines, info = super().transcribe(audio, **how)
+
+            def then_cancelled():
+                yield from lines
+                if len(self.calls) == 2:
+                    self.job.cancel_event.set()
+
+            return then_cancelled(), info
+
+    model = Cancels()
+    with pytest.raises(JobCancelled):
+        write(talk(60, INTERVIEW), model, on_progress=lambda job, _v: setattr(model, "job", job))
+    assert len(model.calls) == 2
 
 
 def test_a_cancel_is_noticed_before_each_stretch_of_the_second_reading(write):
@@ -266,6 +336,27 @@ def test_a_line_with_short_pauses_stays_one_line(write):
     assert [(s["start"], s["end"], s["text"]) for s in got.lines] == [(0.8, 9.7, "Well, yes indeed.")]
 
 
+def test_a_pause_of_a_little_more_than_three_seconds_splits_a_line(write):
+    said = words((1.0, 2.0, " Well,"), (5.2, 6.0, " yes"))
+    got = write(np.zeros(20 * RATE, dtype=np.int16), Says(line(0.8, 6.1, " Well, yes", said)), regions=[(0.8, 6.1)])
+    assert [(s["start"], s["end"], s["text"]) for s in got.lines] == [(0.8, 2.0, "Well,"), (5.2, 6.1, "yes")]
+
+
+def test_a_line_whose_words_are_not_its_text_is_not_split(write):
+    said = words((1.0, 2.0, " Well,"), (15.0, 16.0, " yes"))
+    got = write(np.zeros(20 * RATE, dtype=np.int16), Says(line(1.0, 16.0, " Well, oh yes", said)), regions=[(1.0, 16.0)])
+    assert [(s["start"], s["end"], s["text"]) for s in got.lines] == [(1.0, 16.0, "Well, oh yes")]
+
+
+def test_no_part_of_a_split_line_is_without_length(write):
+    """The speech library gives some words the same begin and end. A line without length is no valid cue and is never the
+    line that is playing. The part reaches a little into the pause beside it, where no other line is."""
+    said = words((1.0, 1.0, " Yes."), (9.0, 9.0, " a"), (20.0, 20.0, " b"))
+    got = write(np.zeros(30 * RATE, dtype=np.int16), Says(line(1.0, 20.0, " Yes. a b", said)), regions=[(1.0, 20.0)])
+    assert [(s["start"], s["end"], s["text"]) for s in got.lines] == [(1.0, 1.1, "Yes."), (8.9, 9.0, "a"), (19.9, 20.0, "b")]
+    assert [(w["start"], w["end"]) for s in got.lines for w in s["words"]] == [(1.0, 1.0), (9.0, 9.0), (20.0, 20.0)]
+
+
 # ---------- a long recording is worked on in pieces ----------
 
 
@@ -301,6 +392,12 @@ def test_the_words_and_the_heard_speech_of_a_later_piece_have_the_times_of_the_r
     got = write(talk(200, turns), WithWords())
     assert [(w["start"], w["end"]) for s in got.lines for w in s["words"]] == [(a, b) for a, b, _ in turns]
     assert {f for s in got.lines for f in s["flags"]} == {"repetition"}  # heard as speech, in every piece
+
+
+def test_heard_speech_that_crosses_the_cut_ends_there(short_pieces):
+    audio = talk(60, [(0.0, 50.0, "en"), (50.4, 60.0, "en")]).astype(np.float32) / 32768
+    cut, heard = transcribe.cut_piece(audio, [(0.0, 60.0)])
+    assert 50.0 < cut / RATE < 50.4 and heard == [(0.0, cut / RATE)]
 
 
 def test_a_line_repeated_across_a_cut_is_marked(write, short_pieces):

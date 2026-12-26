@@ -147,8 +147,9 @@ library needs about 3.3 GB of memory for each hour that it is given at once.
 
 `segments.json` is `Array<{ start, end, text, lang, avgLogprob, noSpeechProb, compressionRatio, flags, words? }>`.
 Language is detected per 30 s window of VAD speech (faster-whisper's `multilingual` mode decodes
-each window in its own language). Speech of 2 seconds or more that got no line is read once more on
-its own, and its lines carry the language found in it (or the one named in `language`). A line
+each window in its own language). Speech of 2 seconds or more (pauses of 0.3
+seconds not counted) that got no line is read once more on its own, and its lines carry the
+language found in it (or the one named in `language`). A line
 is split where two of its words lie more than 3 seconds apart. `flags` (see `hallucination.py`): `low-confidence`
 (avgLogprob < -1.0), `no-speech` (noSpeechProb > 0.6 with text, and < 50 % overlap
 with Silero VAD speech), `repetition` (compression ratio

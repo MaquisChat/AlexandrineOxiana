@@ -26,6 +26,8 @@ def test_no_speech_needs_text_and_a_voice_filter_that_hears_little_voice():
     heard = lambda share: [(0.0, 10.0 * share)]  # noqa: E731
     assert flags([seg(0, 10, nsp=0.74)], heard(1.0)) == [[]]
     assert flags([seg(0, 10, nsp=0.74)], heard(0.72)) == [[]]  # the least of the ten lines measured, all rightly written
+    assert flags([seg(0, 10, nsp=0.74)], heard(0.55)) == [[]]
+    assert flags([seg(0, 10, nsp=0.74)], heard(0.45)) == [["no-speech"]]
     assert flags([seg(0, 10, nsp=0.74)], heard(0.4)) == [["no-speech"]]
     assert flags([seg(0, 10, nsp=0.74)], heard(0.0)) == [["no-speech", "outside-speech"]]
     assert flags([seg(0, 10, nsp=0.74, text="  ")], heard(0.4)) == [[]]
