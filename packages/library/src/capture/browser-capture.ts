@@ -137,13 +137,14 @@ const MOMENT = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?) ?
 
 /**
  * The UTC day of a page's date that has a time and a zone (FR-1085), as the video tool gives the same post's; undefined
- * for a date without them, which stays as the page wrote it, and for one that is no moment (2019-02-30).
+ * for a date without them, which stays as the page wrote it, for one that is no moment (2019-02-30), and for one whose UTC
+ * day lies outside the four-digit years (9999-12-31T23:59:59-05:00), which the source model would refuse.
  */
 function utcDay(v: string): string | undefined {
   const m = MOMENT.exec(v.trim());
   if (!m || !EdtfLite.safeParse(m[1]).success) return undefined;
   const at = Date.parse(`${m[1]}T${m[2]}${m[3] ? `${m[3]}:${m[4]}` : "Z"}`);
-  return Number.isNaN(at) ? undefined : new Date(at).toISOString().slice(0, 10);
+  return Number.isNaN(at) ? undefined : DAY.exec(new Date(at).toISOString())?.[1];
 }
 
 /**

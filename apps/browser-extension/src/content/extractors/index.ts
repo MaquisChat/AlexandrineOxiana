@@ -35,14 +35,26 @@ function sameItem(platform: PlatformExtractor, canonical: string | undefined, id
   return canonical;
 }
 
+/** Words in an address that only say where the reader came from; pages take them out of it themselves. */
+const TRACKING = /^(?:utm_[^=]*|fbclid|gclid|igsh|igshid|mc_cid|mc_eid)(?:=|$)/i;
+
+/** What an address says about which page it is: without tracking words, a closing slash and the part after "#", unless the site holds its pages there ("#/…", "#!…"). */
+function whichPage(address: string): string | undefined {
+  const u = absoluteUrl(address, address);
+  if (!u) return undefined;
+  const query = u.search.slice(1).split("&").filter((p) => p && !TRACKING.test(p));
+  const { hash } = new URL(address);
+  return `${u.origin}${u.pathname.replace(/\/$/, "")}?${query.join("&")}${/^#[/!]\/?[^/]/.test(hash) ? hash : ""}`;
+}
+
 /**
- * Whether the page moved inside itself since it was loaded: its address, without the part after "#", is no longer the one
- * it was loaded with. Its head may then still speak of the page before. Not known → not moved.
+ * Whether the page moved inside itself since it was loaded: its address is no longer that of the page it was loaded as.
+ * Its head may then still speak of the page before. Not known → not moved.
  */
 export function movedInside(url: string, loadedUrl: string | undefined): boolean {
-  const now = absoluteUrl(url, url);
-  const first = loadedUrl ? absoluteUrl(loadedUrl, loadedUrl) : undefined;
-  return !!now && !!first && now.href !== first.href;
+  const now = whichPage(url);
+  const first = loadedUrl ? whichPage(loadedUrl) : undefined;
+  return !!now && !!first && now !== first;
 }
 
 /** `loadedUrl`: the address the browser loaded this document with; a page that moves inside its site keeps it (FR-1082). */

@@ -244,6 +244,26 @@ describe("a page that moved inside its site keeps nothing of the post before (FR
   });
 });
 
+describe("TikTok: markup that stands in no layer (FR-1082)", () => {
+  const VIDEO = "https://www.tiktok.com/@second.example/video/7300000000000000002";
+  const block = (player: string) =>
+    page(`<div>${player}<video poster="/media/a.jpg"></video><span data-e2e="browse-username">first.example</span><span data-e2e="browser-nickname"><span>First</span></span><div data-e2e="browse-video-desc">First words</div><strong data-e2e="like-count">10</strong><strong data-e2e="comment-count">11</strong><strong data-e2e="share-count">12</strong></div>`);
+  const nothing = { platform: "tiktok", kind: "video", canonicalUrl: VIDEO, postId: "7300000000000000002", handle: "second.example", mediaUrls: [] };
+  const all = { handle: "first.example", displayName: "First", caption: "First words", counts: { likes: 10, comments: 11, shares: 12 }, mediaUrls: ["https://www.tiktok.com/media/a.jpg"] };
+
+  it("a player of another video, or none on a page loaded for another one, gives nothing but the address's account", () => {
+    expect(extractPage(block(`<div id="xgwrapper-0-7300000000000000001"></div>`), VIDEO, selectors, VIDEO)).toEqual(nothing);
+    expect(extractPage(block(""), VIDEO, selectors, "https://www.tiktok.com/@first.example/video/7300000000000000001")).toEqual(nothing);
+    expect(extractPage(block(""), VIDEO, selectors)).toEqual(nothing);
+  });
+
+  it("the player of this video, or a page loaded for it, or a layer that names no player, is read", () => {
+    expect(extractPage(block(`<div id="xgwrapper-0-7300000000000000002"></div>`), VIDEO, selectors)).toMatchObject(all);
+    expect(extractPage(block(""), VIDEO, selectors, VIDEO)).toMatchObject(all);
+    expect(extractPage(page(`<div role="dialog">${block("").body.innerHTML}</div>`), VIDEO, selectors)).toMatchObject(all);
+  });
+});
+
 describe("any other site: a page that moved inside itself, and a repeated og:title (FR-1082)", () => {
   const HEAD = `<title>The second story - Tide News</title><link rel="canonical" href="https://news.example/story/1"><meta property="og:title" content="The first story"><meta property="article:published_time" content="2026-01-05T10:00:00Z"><meta property="og:image" content="https://news.example/img/first.jpg">`;
 
@@ -256,6 +276,17 @@ describe("any other site: a page that moved inside itself, and a repeated og:tit
   it("a jump inside the page, and a page of which nothing is known, are read as before", () => {
     for (const loaded of ["https://news.example/story/1#comments", undefined, "not an address"]) {
       expect(extractPage(page("<p>x</p>", HEAD), "https://news.example/story/1#top", selectors, loaded)).toMatchObject({ caption: "The first story", postedAt: "2026-01-05T10:00:00Z" });
+    }
+  });
+
+  it("an address that the page only tidied is no move; another query or another page behind \"#/\" is one", () => {
+    const at = (loaded: string, now: string) => extractPage(page("<p>x</p>", HEAD), now, selectors, loaded).postedAt !== undefined;
+    const S = "https://news.example/story/1";
+    for (const [loaded, now] of [[`${S}?utm_source=nl&utm_medium=mail`, S], [`${S}?a=1&fbclid=x`, `${S}?a=1`], [S, `${S}/`], [S, `${S}#/`], [`${S}#top`, `${S}#two`], [`${S}#/story/1`, `${S}#/story/1`]] as const) {
+      expect(at(loaded, now), `${loaded} -> ${now}`).toBe(true);
+    }
+    for (const [loaded, now] of [["https://news.example/a?id=1", "https://news.example/a?id=2"], [`${S}#/story/1`, `${S}#/story/2`], [`${S}#!one`, `${S}#!two`], [S, `${S}#/story/2`]] as const) {
+      expect(at(loaded, now), `${loaded} -> ${now}`).toBe(false);
     }
   });
 
@@ -277,6 +308,18 @@ describe("the videos a YouTube channel shows (FR-1083)", () => {
     const own = "/channel/UCFAKEchannel00000000001";
     const doc = cards(`<a href="/watch?v=FAKEvid0001">a</a>`, `<a href="/watch?v=FAKEvid0002">b</a><a href="${own}">Own</a>`, `<a href="/watch?v=FAKEoth0001">c</a><a href="/channel/UCFAKEchannel00000000002">Other</a>`, `<a href="/watch?v=FAKEoth0002">d</a><a href="/@another.channel">Other</a>`);
     expect(collectPostLinks(doc, `https://www.youtube.com${own}`, selectors)).toEqual(OWN.slice(0, 1).concat("https://www.youtube.com/watch?v=FAKEvid0002"));
+  });
+
+  it("opened by its name: a card that names the channel by the number in the canonical link is its own", () => {
+    const doc = cards(`<a href="/watch?v=FAKEvid0001">a</a><a href="/channel/UCFAKEchannel00000000001">Own</a>`);
+    doc.head.innerHTML = `<link rel="canonical" href="https://www.youtube.com/channel/UCFAKEchannel00000000001">`;
+    expect(collectPostLinks(doc, "https://www.youtube.com/@coastlab.example/videos", selectors)).toEqual(OWN.slice(0, 1));
+  });
+
+  it("a card of a playlist, a podcast or a release gives no link: its first video may be another channel's", () => {
+    const list = `<a href="/watch?v=FAKEoth0001&amp;list=PLfake">Films</a><a href="/watch?v=FAKEoth0001&amp;pp=abc">Films</a><a href="/playlist?list=PLfake">View full playlist</a>`;
+    const doc = cards(list, `<ytd-rich-grid-media>${list}</ytd-rich-grid-media>`, `<a href="/watch?v=FAKEvid0001&amp;pp=abc">a</a>`);
+    expect(collectPostLinks(doc, "https://www.youtube.com/@coastlab.example/podcasts", selectors)).toEqual(OWN.slice(0, 1));
   });
 
   it("keeps nothing but links to videos and Shorts", () => {
@@ -340,6 +383,14 @@ describe("an Instagram post opened by its own address stands in no article (FR-1
     const plain = own.replace("/fieldnotes.example/p/", "/p/");
     expect(at(row("fieldnotes.example") + plain + more)).toMatchObject({ handle: "fieldnotes.example", postedAt: "2026-03-14T08:21:05.000Z" });
     expect(at(row("fieldnotes.example", "partner.example") + plain + more)).not.toHaveProperty("handle");
+  });
+
+  it("a row above a line that holds a comment, or that follows another link of the post, names no author", () => {
+    const plain = own.replace("/fieldnotes.example/p/", "/p/");
+    const author = `<div><a href="/fieldnotes.example/">fieldnotes.example</a></div>`;
+    expect(at(`${author}<div>${comment}</div><hr>${plain}`)).not.toHaveProperty("handle");
+    expect(at(`<div>${comment}</div><hr>${plain}`)).not.toHaveProperty("handle");
+    expect(at(`<div>${author}</div><section><div><a href="/friend.example/">friend.example</a></div><hr></section>${plain}`)).not.toHaveProperty("handle");
   });
 
   it("leaves everything out rather than take it from another post, a comment or a quoted post", () => {
@@ -467,5 +518,17 @@ it("the number of YouTube likes does not depend on the language of the page, and
     ["12 of 110,191 people", "110K", undefined],
     ["110,191 of 200,000 people", "110K", undefined],
     ["I like this", "Like", undefined],
+    // A whole-looking number before a word for thousand or million is not whole.
+    ["igual que a 1.234 mil personas", "1,2 M", undefined],
+    ["1.234 M", "1.234 M", undefined],
+    ["1.234 tis.", "1,2 mil.", undefined],
+    ["1,234 crore other people", "1.2K crore", undefined],
+    ["\u092a\u0938\u0902\u0926 1,234 \u0939\u091c\u093c\u093e\u0930", "12 \u0932\u093e\u0916", undefined],
+    ["1 234 \u0442\u044b\u0441.", "1,2 \u043c\u043b\u043d", undefined],
+    ["1.234 Tsd. andere", "1,2 Mio.", undefined],
+    // Words that begin alike are not such words.
+    ["1 234 muuta", "1,2 t.", 1234],
+    ["1.234 ki\u015fi", "1,2 B", 1234],
+    ["1,234 \u0932\u094b\u0917\u094b\u0902", "1.2 \u0939\u091c\u093c\u093e\u0930", 1234],
   ] as const) expect(likes(label, shown), label).toBe(want);
 });

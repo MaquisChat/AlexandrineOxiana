@@ -375,6 +375,14 @@ describe("Ruling R879: an impossible day read by the extension (postedAt) never 
     expect(issuedEvidence(sf)).toEqual([]);
   });
 
+  it("a moment whose UTC day lies outside the calendar's four-digit years keeps the day as written", async () => {
+    for (const [postedAt, day] of [["9999-12-31T23:59:59-05:00", "9999-12-31"], ["0000-01-01T00:00:00+01:00", "0000-01-01"]] as const) {
+      const { sf } = await capture(page(meta("citation_title", "A page")), { extracted: { postedAt } });
+      expect(sf.source.issued).toBe(day);
+      expect(issuedEvidence(sf).map((e) => e.value)).toEqual([day]);
+    }
+  });
+
   it("the same web page with a valid declared date takes that date, with page-declared evidence only", async () => {
     const { sf } = await capture(page(meta("citation_title", "A page") + meta("citation_publication_date", "2018-07-09")), { extracted: { postedAt: BAD } });
     expect(sf.source.issued).toBe("2018-07-09");
@@ -467,6 +475,12 @@ describe("a page that moved inside itself since it was loaded (FR-1082)", () => 
     expect(sf.source.container?.variants[0]!.value).toBe("Field Notes Review");
     expect(declaredOf(sf).map((e) => e.field)).toEqual(["/title", "/container"]);
     expect(sf.source.provenance.platformSnapshot).toEqual({ movedInside: true });
+  });
+
+  it("a social post keeps no mark: nothing of it is read from the head", async () => {
+    const p = await makeProject(kit, GOV);
+    const r = await captureBrowserPage(kit.repo, p.id, { url: "https://www.youtube.com/watch?v=FAKEvid0002", screenshotPng: PNG, html: FULL, movedInside: true, extracted: { caption: "The second film" } });
+    expect((await kit.repo.getSource(p.id, r.sourceId)).source.provenance.platformSnapshot).toBeUndefined();
   });
 
   it("without the mark, as an older extension sends it, the head counts as before and nothing is noted", async () => {
