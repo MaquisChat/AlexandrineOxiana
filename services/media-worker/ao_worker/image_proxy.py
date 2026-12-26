@@ -116,6 +116,12 @@ def _alone(size: tuple[int, int], ctx: JobContext, held: ExitStack) -> None:
     held.callback(_large.release)
 
 
+def _may_pass(e: Exception) -> bool:
+    """A failed read, or too little memory, says nothing about the picture, and another attempt may go well (FR-1059: the
+    library makes none after UNSUPPORTED_INPUT). Pillow's own errors about a picture are OSErrors without a number."""
+    return isinstance(e, MemoryError) or (isinstance(e, OSError) and e.errno is not None) or type(e).__name__ == "LibRawUnsufficientMemoryError"
+
+
 def _open(path: Path, before_load: Callable[[tuple[int, int]], None]) -> tuple[Image.Image, Image.Exif, str]:
     """(RGB-ish image with orientation still unapplied, source EXIF with its inner parts read, source format)."""
     ext = path.suffix.lower()
@@ -126,6 +132,8 @@ def _open(path: Path, before_load: Callable[[tuple[int, int]], None]) -> tuple[I
             with rawpy.imread(str(path)) as raw:
                 rgb = raw.postprocess(use_camera_wb=True, output_bps=8)
         except Exception as e:  # rawpy raises LibRawError subclasses and OSErrors
+            if _may_pass(e):
+                raise
             raise JobError("UNSUPPORTED_INPUT", "the input is not a readable camera raw file") from e
         img = Image.fromarray(rgb)
         exif = Image.Exif()
@@ -148,6 +156,8 @@ def _open(path: Path, before_load: Callable[[tuple[int, int]], None]) -> tuple[I
         before_load(img.size)
         img.load()
     except NOT_A_PICTURE as e:
+        if _may_pass(e):
+            raise
         raise JobError("UNSUPPORTED_INPUT", "the input is not a supported image") from e
     exif = img.getexif()
     for part in (IFD_EXIF, IFD_GPS):

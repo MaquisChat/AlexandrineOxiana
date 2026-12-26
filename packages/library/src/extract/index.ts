@@ -15,12 +15,12 @@ import { extractEpub } from "./epub.js";
 import { extractExif, shutdownExif } from "./exif.js";
 import { extractHtml } from "./html.js";
 import { extractMobi } from "./mobi.js";
-import { extractPdf } from "./pdf.js";
+import { extractPdf, type PdfOptions } from "./pdf.js";
 import { MAX_TEXT_CHARS, type Extracted, type RawExtract } from "./types.js";
 
 export { UnsafeFileError, type UnsafeFileCode } from "./errors.js";
 export { mediaFromTags } from "./exif.js";
-export { MAX_TEXT_CHARS, OCR_THRESHOLD_CHARS, type Extracted, type MediaMetadata } from "./types.js";
+export { MAX_TEXT_CHARS, type Extracted, type MediaMetadata } from "./types.js";
 export { ZIP_LIMITS } from "./zip.js";
 
 type Kind = "pdf" | "epub" | "mobi" | "docx" | "html" | "media";
@@ -56,13 +56,13 @@ function kindOf(path: string, mime: string): Kind | undefined {
   return undefined;
 }
 
-const EXTRACTORS: Record<Kind, (path: string) => Promise<RawExtract>> = {
+const EXTRACTORS: Record<Kind, (path: string, opts?: PdfOptions) => Promise<RawExtract>> = {
   pdf: extractPdf,
   epub: extractEpub,
   mobi: extractMobi,
   docx: extractDocx,
   html: extractHtml,
-  media: extractExif,
+  media: (path) => extractExif(path),
 };
 
 function mergeIdentifiers(raw: RawExtract, text: string | undefined): FoundIdentifiers {
@@ -83,11 +83,11 @@ function capText(t: string): string {
   return /[\uD800-\uDBFF]$/u.test(s) && t.length > MAX_TEXT_CHARS ? s.slice(0, -1) : s;
 }
 
-export async function extractMetadata(path: string, mime: string): Promise<Extracted> {
+export async function extractMetadata(path: string, mime: string, opts: PdfOptions = {}): Promise<Extracted> {
   const kind = kindOf(path, mime);
   if (!kind) return { identifiers: { dois: [], isbns: [], arxiv: [] } };
   // Video: embedded and timed metadata too (-ee), e.g. a GPS track recorded with the frames (R85).
-  const raw = kind === "media" && /^video\//iu.test(mime) ? await extractExif(path, { embedded: true }) : await EXTRACTORS[kind](path);
+  const raw = kind === "media" && /^video\//iu.test(mime) ? await extractExif(path, { embedded: true }) : await EXTRACTORS[kind](path, opts);
   const text = raw.text ? capText(raw.text) : undefined;
   // The embedded title as found is for the file check alone (R410 b): the import reads the filtered `title`. An HTML
   // page's `site` and `declared` are for the browser capture alone (stage 2, Task 3).

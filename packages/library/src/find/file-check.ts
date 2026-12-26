@@ -466,7 +466,7 @@ function labelledDois(fullText: string): string[] {
 
 async function extract(path: string, kind: "pdf" | "epub"): Promise<RawExtract | null> {
   try {
-    const raw = kind === "pdf" ? await extractPdf(path) : await extractEpub(path);
+    const raw = kind === "pdf" ? await extractPdf(path, { needsOcr: false }) : await extractEpub(path);
     return raw.readFailed ? null : raw;
   } catch {
     // Beyond the zip limits, not an archive, unreadable: the extraction cannot read it.

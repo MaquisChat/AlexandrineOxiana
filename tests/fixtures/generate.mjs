@@ -347,6 +347,113 @@ export async function buildMultiPagePdf(pages) {
 }
 
 /**
+ * One page of each kind given, in this order, as archives, offices and older programs put them together (FR-1059):
+ * `typed` (two lines of text), `heading` (two words), `scan` (a picture over the page), `stamped scan` and `scan
+ * with a long line` (the same with a short or a long typed line on it, as libraries and courts add), `scan in
+ * strips` (twenty strips and a typed line), `read scan` (a scan with a few words a recognition put over it
+ * invisibly), `read scan, words beneath` (the same words visible, under the picture), `logo` (a few words and a
+ * small picture), `figure page` (two words and a picture over a third of the page), `fax stencil` (a black and white
+ * scan stored as a stencil in fax coding), `scan in a form` (a scanned page of another document, put in whole),
+ * `empty` (nothing drawn), `heading above a scan` (a typed line and a lone space, then a picture over most of the
+ * page: it covers the space, not the line), `moved heading above a scan` (three lines put in their place by moves of
+ * the line, not by a matrix; without any of the moves they would stand beneath the picture), `receipt` (a small picture on a white page), `small mark` (a very small
+ * one), `gradient` (two words on a page filled with a colour gradient), `read scan, words as a clip` (as `read
+ * scan`, with the other way to write unseen words), `scan in a scaled form` (a small form with a picture, which its
+ * own matrix stretches over the page), `heading with a picture note` (two words, and a reader's note that shows a
+ * picture over most of the page below them), `spaces` (only spaces are written), `frame` (only a frame is drawn),
+ * `letters as shapes` (forty letters drawn as their outlines, no text).
+ * @param {string[]} kinds
+ * @param {string} [title]
+ */
+export async function buildMixedPdf(kinds, title = "Pages of several kinds") {
+  const { PDFDocument, PDFName, StandardFonts, concatTransformationMatrix, drawObject, popGraphicsState, pushGraphicsState, setTextRenderingMode, TextRenderingMode } = requireLib("pdf-lib");
+  const doc = await readerDoc(title);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const picture = await doc.embedPng(tinyPng());
+  const other = await PDFDocument.create({ updateMetadata: false });
+  other.addPage([595, 842]).drawImage(await other.embedPng(tinyPng()), { x: 0, y: 0, width: 595, height: 842 });
+  const [form] = await doc.embedPdf(await other.save());
+  // A white page of 1,728 x 2,200 dots in fax coding (group 4): one bit for each row that is like the row above it, then the end mark.
+  const fax = doc.context.register(
+    doc.context.stream(Buffer.concat([Buffer.alloc(2200 / 8, 0xff), Buffer.from([0x00, 0x10, 0x01])]), {
+      Type: "XObject", Subtype: "Image", Width: 1728, Height: 2200, BitsPerComponent: 1, ImageMask: true,
+      Filter: "CCITTFaxDecode", DecodeParms: { K: -1, Columns: 1728, Rows: 2200 },
+    }),
+  );
+  const letter = "M 0 5 C 0 2 2 0 5 0 C 8 0 10 2 10 5 C 10 8 8 10 5 10 C 2 10 0 8 0 5 Z M 2 5 C 2 7 3 8 5 8 C 7 8 8 7 8 5 C 8 3 7 2 5 2 C 3 2 2 3 2 5 Z";
+  for (const kind of kinds) {
+    const page = doc.addPage([595, 842]);
+    if (kind === "typed") {
+      page.drawText("The archive of the town council was opened to readers", { x: 50, y: 780, size: 11, font });
+      page.drawText("in the spring of 1921. Letters, maps and minutes were kept.", { x: 50, y: 760, size: 11, font });
+    } else if (kind === "heading") page.drawText("Market days", { x: 50, y: 780, size: 28, font });
+    else if (kind === "scan") page.drawImage(picture, { x: 0, y: 0, width: 595, height: 842 });
+    else if (kind === "stamped scan" || kind === "scan with a long line") {
+      page.drawImage(picture, { x: 20, y: 30, width: 555, height: 790 });
+      page.drawText(kind === "stamped scan" ? "Digitised by the town library, 2019" : "Downloaded from the digital collection of the town library on 3 May 2021. For private study only.", { x: 50, y: 14, size: 9, font });
+    } else if (kind === "scan in strips") {
+      for (let i = 0; i < 20; i++) page.drawImage(picture, { x: 0, y: i * 42.1, width: 595, height: 42.1 });
+      page.drawText("Case 12/1921, page 4", { x: 50, y: 14, size: 9, font });
+    } else if (kind === "read scan") {
+      page.drawImage(picture, { x: 0, y: 0, width: 595, height: 842 });
+      page.pushOperators(pushGraphicsState(), setTextRenderingMode(TextRenderingMode.Invisible));
+      page.drawText("Letters from the upland villages", { x: 50, y: 700, size: 20, font });
+      page.pushOperators(popGraphicsState());
+    } else if (kind === "read scan, words beneath") {
+      page.drawText("Letters from the upland villages", { x: 50, y: 700, size: 20, font });
+      page.drawImage(picture, { x: 0, y: 0, width: 595, height: 842 });
+    } else if (kind === "read scan, words as a clip") {
+      page.drawImage(picture, { x: 0, y: 0, width: 595, height: 842 });
+      page.pushOperators(pushGraphicsState(), setTextRenderingMode(TextRenderingMode.Clip));
+      page.drawText("Letters from the upland villages", { x: 50, y: 700, size: 20, font });
+      page.pushOperators(popGraphicsState());
+    } else if (kind === "heading above a scan") {
+      page.drawText("Annex 2: letter of 3 May 1921", { x: 50, y: 800, size: 14, font });
+      page.drawText(" ", { x: 50, y: 500, size: 14, font });
+      page.drawImage(picture, { x: 37, y: 60, width: 520, height: 700 });
+    } else if (kind === "moved heading above a scan") {
+      const f = page.node.newFontDictionary("F", font.ref);
+      const lines = ["0 45 TD T* (Annex 2) Tj", "-100 TL T* (letter of) Tj", "-120 TL (3 May 1921) '"];
+      page.node.addContentStream(doc.context.register(doc.context.stream(lines.map((l) => `BT ${f} 11 Tf 50 700 Td ${l} ET\n`).join(""))));
+      page.drawImage(picture, { x: 0, y: 0, width: 595, height: 760 });
+    } else if (kind === "receipt") page.drawImage(picture, { x: 200, y: 400, width: 150, height: 300 });
+    else if (kind === "small mark") page.drawImage(picture, { x: 200, y: 400, width: 60, height: 30 });
+    else if (kind === "gradient") {
+      const shading = { ShadingType: 2, ColorSpace: "DeviceRGB", Coords: [0, 0, 1, 0], Extend: [true, true], Function: { FunctionType: 2, Domain: [0, 1], C0: [1, 1, 1], C1: [0.6, 0.7, 0.9], N: 1 } };
+      page.node.normalizedEntries().Resources.set(PDFName.of("Shading"), doc.context.obj({ Sh1: shading }));
+      page.node.addContentStream(doc.context.register(doc.context.stream("q 595 0 0 842 0 0 cm /Sh1 sh Q\n")));
+      page.drawText("Market days", { x: 50, y: 600, size: 30, font });
+    } else if (kind === "scan in a scaled form" || kind === "heading with a picture note") {
+      const scaled = kind === "scan in a scaled form";
+      const small = doc.context.register(
+        doc.context.stream(scaled ? "q 100 0 0 100 0 0 cm /Im Do Q" : "q 595 0 0 700 0 0 cm /Im Do Q", {
+          Type: "XObject", Subtype: "Form", BBox: scaled ? [0, 0, 100, 100] : [0, 0, 595, 700], Resources: { XObject: { Im: picture.ref } }, ...(scaled ? { Matrix: [5.95, 0, 0, 8.42, 0, 0] } : {}),
+        }),
+      );
+      if (scaled) page.pushOperators(drawObject(page.node.newXObject("Fm", small)));
+      else {
+        page.drawText("Market days", { x: 50, y: 780, size: 28, font });
+        page.node.addAnnot(doc.context.register(doc.context.obj({ Type: "Annot", Subtype: "Stamp", Rect: [0, 0, 595, 700], F: 4, AP: { N: small } })));
+      }
+    } else if (kind === "logo") {
+      page.drawImage(picture, { x: 400, y: 740, width: 120, height: 60 });
+      page.drawText("Office of the town clerk", { x: 50, y: 780, size: 14, font });
+    } else if (kind === "figure page") {
+      page.drawImage(picture, { x: 60, y: 300, width: 475, height: 350 });
+      page.drawText("Figure 3", { x: 50, y: 280, size: 11, font });
+    } else if (kind === "fax stencil") {
+      page.node.setXObject(PDFName.of("Fax"), fax);
+      page.pushOperators(pushGraphicsState(), concatTransformationMatrix(595, 0, 0, 842, 0, 0), drawObject("Fax"), popGraphicsState());
+    } else if (kind === "scan in a form") page.drawPage(form);
+    else if (kind === "spaces") page.drawText("   ", { x: 50, y: 780, size: 11, font });
+    else if (kind === "frame") page.drawRectangle({ x: 20, y: 20, width: 555, height: 802, borderWidth: 1 });
+    else if (kind === "letters as shapes") for (let i = 0; i < 40; i++) page.drawSvgPath(letter, { x: 50 + i * 12, y: 780 });
+    else if (kind !== "empty") throw new Error(`unknown kind of page: ${kind}`);
+  }
+  return Buffer.from(await doc.save({ useObjectStreams: false }));
+}
+
+/**
  * A PDF read in many ranges (Task R6): `pages` pages (an even number, at least 4), each with ~560 KB
  * of filler and then the words "Quote on page N" in its content. The page tree has two halves (two
  * /Pages nodes with their /Count), and the page objects of pages 2 to pages/2 are written halfway
@@ -428,6 +535,35 @@ export async function buildCjkPdf() {
   const hex = [...text].map((c) => c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")).join("");
   const content = ctx.register(ctx.flateStream(`BT /FJ 24 Tf 50 720 Td <${hex}> Tj ET`));
   page.node.addContentStream(content);
+  return Buffer.from(await doc.save({ useObjectStreams: false }));
+}
+
+/**
+ * One line each as older Chinese, Japanese and Korean programs write it (FR-1059): the font is only named, and the
+ * letters stand in the country's own coding (`hex`), which a reader understands only with the predefined character map
+ * `map`. `text` is what the line says.
+ */
+export const OLDER_CJK = {
+  "Chinese in GBK": { map: "GBK-EUC-H", ordering: "GB1", font: "STSong-Light", text: "社会科学研究方法论的若干问题与反思", hex: "C9E7BBE1BFC6D1A7D1D0BEBFB7BDB7A8C2DBB5C4C8F4B8C9CECACCE2D3EBB7B4CBBC" },
+  "Chinese in Big5": { map: "ETen-B5-H", ordering: "CNS1", font: "MSung-Light", text: "社會科學研究方法論的若干問題與反思", hex: "AAC0B77CACECBEC7ACE3A873A4E8AA6BBDD7AABAAD59A47AB0DDC344BB50A4CFABE4" },
+  "Japanese in Shift-JIS": { map: "90ms-RKSJ-H", ordering: "Japan1", font: "HeiseiMin-W3", text: "社会調査における聞き取り資料の整理と分析", hex: "8ED089EF92B28DB882C982A882AF82E995B782AB8EE682E88E9197BF82CC90AE979D82C695AA90CD" },
+  "Korean in its own coding (UHC)": { map: "KSCms-UHC-H", ordering: "Korea1", font: "HYSMyeongJo-Medium", text: "사회조사에서 면접 자료의 정리와 분석에 관한 연구", hex: "BBE7C8B8C1B6BBE7BFA1BCAD20B8E9C1A220C0DAB7E1C0C720C1A4B8AEBFCD20BAD0BCAEBFA120B0FCC7D120BFACB1B8" },
+};
+
+/** @param {string} kind a name in OLDER_CJK */
+export async function buildOlderCjkPdf(kind) {
+  const { PDFName, PDFString } = requireLib("pdf-lib");
+  const { map, ordering, font, hex } = OLDER_CJK[kind];
+  const doc = await readerDoc();
+  const ctx = doc.context;
+  const descriptor = ctx.register(ctx.obj({ Type: "FontDescriptor", FontName: font, Flags: 6, FontBBox: [-25, -254, 1000, 880], ItalicAngle: 0, Ascent: 880, Descent: -120, CapHeight: 880, StemV: 93 }));
+  const cidFont = ctx.register(
+    ctx.obj({ Type: "Font", Subtype: "CIDFontType0", BaseFont: font, CIDSystemInfo: { Registry: PDFString.of("Adobe"), Ordering: PDFString.of(ordering), Supplement: 0 }, FontDescriptor: descriptor, DW: 1000 }),
+  );
+  const type0 = ctx.register(ctx.obj({ Type: "Font", Subtype: "Type0", BaseFont: `${font}-${map}`, Encoding: map, DescendantFonts: [cidFont] }));
+  const page = doc.addPage([595, 842]);
+  page.node.setFontDictionary(PDFName.of("F1"), type0);
+  page.node.addContentStream(ctx.register(ctx.flateStream(`BT /F1 14 Tf 60 780 Td <${hex}> Tj ET`)));
   return Buffer.from(await doc.save({ useObjectStreams: false }));
 }
 

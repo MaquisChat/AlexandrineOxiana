@@ -118,6 +118,19 @@ def _managed(c: Component) -> Path | None:
     return folder if (folder / MARKER).is_file() else None
 
 
+# FR-1059: where Homebrew puts its programs (Apple Silicon, Intel). An app opened from the Finder or the Dock has neither
+# folder on its PATH (docs.brew.sh/FAQ).
+HOMEBREW_FOLDERS = ("/opt/homebrew/bin", "/usr/local/bin")
+
+
+def system_program(name: str) -> str | None:
+    """A program already on this computer: on PATH, then, on a Mac alone, where Homebrew puts it."""
+    found = shutil.which(name)
+    if found is None and sys.platform == "darwin" and HOMEBREW_FOLDERS:
+        found = shutil.which(name, path=os.pathsep.join(HOMEBREW_FOLDERS))
+    return found
+
+
 def which(program: str) -> str | None:
     """ffmpeg, ffprobe or tesseract: the app's own copy in the tools folder, else the system's."""
     comp = {"ffmpeg": "ffmpeg", "ffprobe": "ffmpeg", "tesseract": "tesseract"}[program]
@@ -126,7 +139,7 @@ def which(program: str) -> str | None:
         p = m / ("bin/tesseract" if program == "tesseract" else program)
         if p.is_file():
             return str(p)
-    return shutil.which(program)
+    return system_program(program)
 
 
 def managed_tessdata() -> str | None:
@@ -137,11 +150,11 @@ def managed_tessdata() -> str | None:
 
 
 def deno_path() -> str | None:
-    """The JavaScript runtime yt-dlp is told to use: the app's own deno, else one on PATH."""
+    """The JavaScript runtime yt-dlp is told to use: the app's own deno, else the system's."""
     m = _managed(toolpins.COMPONENTS["deno"])
     if m is not None and (m / "deno").is_file():
         return str(m / "deno")
-    return shutil.which("deno")
+    return system_program("deno")
 
 
 def gallerydl_lib() -> str | None:
@@ -202,7 +215,7 @@ def clear_checks() -> None:
 class Status:
     installed: bool = False
     usable: bool = False
-    # "managed" (installed by the app), "system" (found on PATH), "override" (named by an AO_*_BIN variable)
+    # "managed" (installed by the app), "system" (found on PATH, or where Homebrew puts it on a Mac), "override" (named by an AO_*_BIN variable)
     source: str | None = None
     version: str | None = None
     outdated: bool = False
@@ -357,7 +370,7 @@ def component_status(c: Component, base: Path | None = None) -> Status:
         source = "managed" if r[1] else ("override" if os.environ.get("AO_YTDLP_BIN") else "system")
         return Status(True, line is not None, source, line)
     if c.id == "deno":
-        p = str(managed / "deno") if managed else shutil.which("deno")
+        p = str(managed / "deno") if managed else system_program("deno")
         if not p:
             return Status()
         v = _version_word(run_version([p, "--version"]))
@@ -366,14 +379,14 @@ def component_status(c: Component, base: Path | None = None) -> Status:
         if managed:
             ff, fp = str(managed / "ffmpeg"), str(managed / "ffprobe")
         else:
-            ff, fp = shutil.which("ffmpeg"), shutil.which("ffprobe")
+            ff, fp = system_program("ffmpeg"), system_program("ffprobe")
             if not ff or not fp:
                 return Status()
         v = _version_word(run_version([ff, "-hide_banner", "-version"]))
         ok = v is not None and run_version([fp, "-hide_banner", "-version"]) is not None
         return Status(True, ok, "managed" if managed else "system", v, bool(managed) and ok and v != c.version)
     if c.id == "tesseract":
-        p = str(managed / "bin" / "tesseract") if managed else shutil.which("tesseract")
+        p = str(managed / "bin" / "tesseract") if managed else system_program("tesseract")
         if not p:
             return Status()
         v = _version_word(run_version([p, "--version"]))
@@ -382,10 +395,10 @@ def component_status(c: Component, base: Path | None = None) -> Status:
         if managed:
             ok = (managed / "eng.traineddata").is_file()
             return Status(ok, ok, "managed", c.version)
-        t = shutil.which("tesseract")
+        t = system_program("tesseract")
         if t and _managed(toolpins.COMPONENTS["tesseract"]) is None:
             # A system tesseract brings its own language data.
-            langs = _list_langs(t)
+            langs = list_langs(t)
             if langs is not None and "eng" in langs:
                 return Status(True, True, "system", None)
         return Status()
@@ -403,12 +416,25 @@ def component_status(c: Component, base: Path | None = None) -> Status:
     return Status()
 
 
-def _list_langs(tesseract: str) -> list[str] | None:
-    env = child_env()
+def list_langs(tesseract: str, tessdata: str | None = None) -> list[str] | None:
+    """The languages `tesseract` has data for (in `tessdata`, else where it looks itself); None when it does not run."""
     try:
-        r = subprocess.run([tesseract, "--list-langs"], capture_output=True, text=True, timeout=CHECK_TIMEOUT_SEC, env=env, stdin=subprocess.DEVNULL)
+        return ask_langs(tesseract, tessdata)
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+def ask_langs(tesseract: str, tessdata: str | None = None) -> list[str] | None:
+    """As `list_langs`, but raises when there is no answer just now: too slow, stopped, or it could not be started."""
+    env = child_env()
+    if tessdata:
+        env["TESSDATA_PREFIX"] = tessdata
+    try:
+        r = subprocess.run([tesseract, "--list-langs"], capture_output=True, text=True, timeout=CHECK_TIMEOUT_SEC, env=env, stdin=subprocess.DEVNULL)
+    except (FileNotFoundError, PermissionError):
+        return None
+    if r.returncode < 0:
+        raise ChildProcessError("tesseract was stopped")
     if r.returncode != 0:
         return None
     return [l.strip() for l in r.stdout.splitlines()[1:] if l.strip()]

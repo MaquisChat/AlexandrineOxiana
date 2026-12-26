@@ -8,7 +8,7 @@ import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ExifTool } from "exiftool-vendored";
 import { LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, primary, type AuditEvent, type Project, type SourceDraft } from "@ao/core";
-import { FIXTURE_DOI, buildCameraTiff, buildImportFolder, buildPdf, buildZip, type ImportFolderFixture } from "../../../../../tests/fixtures/generate.mjs";
+import { FIXTURE_DOI, buildCameraTiff, buildImportFolder, buildMixedPdf, buildPdf, buildZip, type ImportFolderFixture } from "../../../../../tests/fixtures/generate.mjs";
 import { LOCATION_REASON, LOCATION_UNREAD_REASON, createAttach } from "../attach.js";
 import { setExifReaderForTests } from "../../extract/exif.js";
 import { HALF_PLACE, placePhoto } from "../../extract/place-testing.js";
@@ -19,6 +19,7 @@ import { stubWorker } from "../../worker-testing.js";
 import { KeyRing } from "../../crypto/keys.js";
 import type { Deps } from "../../deps.js";
 import { shutdownExtractors } from "../../extract/index.js";
+import { pdfSeams } from "../../extract/pdf.js";
 import { IndexHandle } from "../../index/db.js";
 import { createIndexSink } from "../../index/sink.js";
 import { createLibrary, openLibrary, type Library } from "../../library.js";
@@ -310,6 +311,31 @@ describe("startBatch", () => {
     expect(await readProjectFile(p, "imports/batch-0001/report.md")).toContain("Created: ");
     const again = await run(p, folderAdapter(src));
     expect(again.result.counts.duplicates).toBe(3);
+  });
+});
+
+describe("FR-1059: the PDFs an import queues for text recognition", () => {
+  it("a typed cover sheet before scans and a scan before typed pages, not typed pages with an empty one", async () => {
+    const dir = join(tmp, "Archive");
+    await mkdir(dir);
+    await writeFile(join(dir, "a.pdf"), await buildMixedPdf(["typed", "scan", "scan"], "Council minutes behind a cover sheet"));
+    await writeFile(join(dir, "b.pdf"), await buildMixedPdf(["scan", "typed", "typed"], "Letter book with a scanned title page"));
+    await writeFile(join(dir, "c.pdf"), await buildMixedPdf(["typed", "empty", "typed"], "Typed report with an empty page"));
+    const queued: string[] = [];
+    const withOcr = createBulkImport({ repo, http, index: handle, queueOcr: (_p, ids) => void queued.push(...ids) });
+    const p = await project();
+    const looked: number[] = [];
+    pdfSeams.onPage = (n) => looked.push(n);
+    onTestFinished(() => void delete pdfSeams.onPage);
+    // The wizard's scan of the folder and an import without the option read the files, and do not look for scanned pages.
+    await withOcr.dryRun(p.id, folderAdapter(dir));
+    await (await withOcr.startBatch((await project()).id, folderAdapter(dir), { ocr: false })).done;
+    expect(looked).toEqual([]);
+    expect(queued).toEqual([]);
+
+    await (await withOcr.startBatch(p.id, folderAdapter(dir), { ocr: true })).done;
+    const titles = await Promise.all(queued.map(async (id) => primary((await repo.getSource(p.id, id)).source.title)));
+    expect(titles.sort()).toEqual(["Council minutes behind a cover sheet", "Letter book with a scanned title page"]);
   });
 });
 

@@ -11,9 +11,15 @@ export declare function buildTwoColumnPdf(): Promise<Buffer>;
 export declare function buildScanPdf(pages: number): Promise<Buffer>;
 export declare function buildRotatedCropPdf(): Promise<Buffer>;
 export declare function buildMultiPagePdf(pages: number): Promise<Buffer>;
+export type MixedPage = "typed" | "heading" | "scan" | "stamped scan" | "scan with a long line" | "scan in strips" | "read scan" | "read scan, words beneath" | "logo" | "figure page" | "fax stencil" | "scan in a form" | "heading above a scan" | "moved heading above a scan" | "receipt" | "small mark" | "gradient" | "read scan, words as a clip" | "scan in a scaled form" | "heading with a picture note" | "empty" | "spaces" | "frame" | "letters as shapes";
+/** Pages of several kinds in one document (FR-1059): see generate.mjs for what each kind is. */
+export declare function buildMixedPdf(kinds: MixedPage[], title?: string): Promise<Buffer>;
 export declare function buildDamagedPdf(): Buffer;
 export declare function buildRangeReadPdf(pages: number): Promise<Buffer>;
 export declare function buildCjkPdf(): Promise<Buffer>;
+/** Lines as older Chinese, Japanese and Korean programs write them (FR-1059): what each says, by the kind's name. */
+export declare const OLDER_CJK: Record<string, { map: string; ordering: string; font: string; text: string; hex: string }>;
+export declare function buildOlderCjkPdf(kind: string): Promise<Buffer>;
 export declare function buildCameraTiff(path: string): Promise<void>;
 export interface GeneratedFixtures {
   doiPdf: string;

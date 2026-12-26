@@ -2039,7 +2039,7 @@ class Run {
     const resolveIt = async () =>
       resolveItem(
         {
-          ...(primaryFile ? { path: primaryFile.path, mime, sidecarPaths: await findSidecars(names[0]!), fileName: name } : {}),
+          ...(primaryFile ? { path: primaryFile.path, mime, sidecarPaths: await findSidecars(names[0]!), fileName: name, needsOcr: opts.ocr === true } : {}),
           ...(item.referenceMetadata ? { referenceMetadata: item.referenceMetadata } : {}),
           ...(item.referenceSource ? { referenceSource: item.referenceSource } : {}),
           ...(item.doubts?.length ? { doubts: item.doubts } : {}),
@@ -3628,7 +3628,7 @@ export async function dryRun(
       }
       summary.byType[stored.kind] = (summary.byType[stored.kind] ?? 0) + 1;
       if (stored.mime === "application/pdf") {
-        if ((await extractMetadata(f.path, stored.mime)).readFailed) summary.unreadable.push({ path: item.key, reason: REASONS.unreadable });
+        if ((await extractMetadata(f.path, stored.mime, { needsOcr: false })).readFailed) summary.unreadable.push({ path: item.key, reason: REASONS.unreadable });
       }
       const sha = await shaOf(await fsp.realpath(f.path).catch(() => resolve(f.path)));
       if (isKnown || (await dedupe.bySha(sha))) summary.alreadyImported++;

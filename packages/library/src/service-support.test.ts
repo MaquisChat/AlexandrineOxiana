@@ -88,6 +88,15 @@ describe("ProxyQueue retries (R96)", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it.each(["UNSUPPORTED_INPUT", "MISSING_DEPENDENCY", "TOOL_NOT_INSTALLED"])("tries once what another attempt cannot make better (FR-1059): %s", async (code) => {
+    await photoWithPendingProxy();
+    const { worker, calls } = fakeWorker({ fail: 99, code });
+    const q = new ProxyQueue({ repo: kit.repo, worker, sleep: async () => {} });
+    await q.resumePending(p.id);
+    expect(calls).toHaveLength(1);
+    expect(await q.failures(p.id)).toEqual([expect.objectContaining({ attempts: 1, code })]);
+  });
+
   it("is disposed of on library close: a new queue afterwards, and the old one takes no work", async () => {
     const q = proxyQueueFor(kit.repo);
     await disposeProxyQueue(kit.repo);
@@ -127,6 +136,44 @@ describe("OcrQueue", () => {
     expect(await readAssetText(kit.repo, p.id, sf.source.id, ocr.id)).toBe("Recognised text of the scanned page");
     // Done: enqueueing again adds nothing.
     expect(await later.enqueue(p.id, sf.source.id)).toBe(0);
+  });
+
+  it("keeps the text alone: the original stays byte for byte as it was, and the PDF the program changed is thrown away (FR-1059)", async () => {
+    const sf = await pdfSource();
+    const stored = join(kit.lib.root, sf.assets[0]!.path);
+    const before = await readFile(stored);
+    const { worker, calls } = fakeWorker({
+      fail: 0,
+      ok: async (job) => {
+        const r = await okOcr(job);
+        await writeFile(job.output, "%PDF-1.4 changed: its signature no longer holds");
+        return r;
+      },
+    });
+    const q = new OcrQueue({ repo: kit.repo, worker });
+    await q.enqueue(p.id, sf.source.id);
+    await q.idle();
+    expect(await readFile(stored)).toEqual(before);
+    await expect(stat(dirname(calls[0]!.output))).rejects.toMatchObject({ code: "ENOENT" });
+    const after = await kit.repo.getSource(p.id, sf.source.id);
+    expect(after.assets.map((a) => [a.role, a.kind ?? "", a.mime])).toEqual([
+      ["original", sf.assets[0]!.kind ?? "", "application/pdf"],
+      ["derived", "ocr-text", "text/plain"],
+    ]);
+  });
+
+  it.each(["ENCRYPTED_PDF", "UNSUPPORTED_INPUT", "MISSING_DEPENDENCY", "TOOL_NOT_INSTALLED"])("tries once what another attempt cannot make better (FR-1059): %s", async (code) => {
+    const sf = await pdfSource();
+    const { worker, calls } = fakeWorker({ fail: 1, code, ok: okOcr });
+    const q = new OcrQueue({ repo: kit.repo, worker, sleep: async () => {} });
+    await q.enqueue(p.id, sf.source.id);
+    await q.idle();
+    expect(calls).toHaveLength(1);
+    expect(await q.failures(p.id)).toEqual([expect.objectContaining({ sourceId: sf.source.id, attempts: 1, code })]);
+    // Asked for again (the program is there now, say), it runs.
+    await q.retryFailed(p.id, sf.source.id);
+    expect(calls).toHaveLength(2);
+    expect(await q.failures(p.id)).toEqual([]);
   });
 
   it("records a job failed after 3 attempts and lists it", async () => {

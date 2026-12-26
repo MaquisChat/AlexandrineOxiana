@@ -12,7 +12,8 @@ The Node client is `packages/library/src/worker-client.ts` (`startWorker`, `Work
 
 Needs Python 3.12+. The optional tools (ffmpeg/ffprobe for video proxies, tesseract for OCR,
 yt-dlp with deno and gallery-dl for capture, the speech models) are installed by the first-use
-tools dialogue (`GET /tools`, below) or found on the system's PATH; in development and CI they
+tools dialogue (`GET /tools`, below) or found on the system's PATH (on a Mac also where Homebrew
+puts them, `/opt/homebrew/bin` and `/usr/local/bin`, which an app opened from the Finder has not on its PATH); in development and CI they
 come from the system (`tesseract-ocr ghostscript ffmpeg` from apt). Audio decoding for
 transcription uses the bundled PyAV, not ffmpeg.
 
@@ -132,7 +133,7 @@ At most 2 jobs run at once; more are queued. A transcription counts as one job a
 | `capture.download` | `tool: yt-dlp\|gallery-dl`, `cookiesFromBrowser?`, `archiveFile?`, `flatList?` (only the list: yt-dlp `--flat-playlist`; gallery-dl without `--sleep`), `maxItems?`, `dateAfter?`/`dateBefore?` (`YYYYMMDD`), `metadataOnly?`, `quality?: best\|1080p\|720p` (yt-dlp `-f`), `includeComments?` (yt-dlp `--write-comments`, moved to `<id>.comments.json`; comments that a site sends unasked are not kept; gallery-dl: ignored, `commentsUnsupported: true`) | dir | `{ files, infoJson, comments, commentsUnsupported?, signInNotUsed?, tool, toolVersion, partial, errorCode?, errorDetail? }` (an enumeration — `flatList`/`metadataOnly` — cut short after writing metadata is `partial`, not failed, except on a full disk; a yt-dlp list only when at least one post came. A list that yt-dlp calls whole but warns about is `partial` too, with `EXTRACTOR_ERROR`; `signInNotUsed: true`: the browser's sign-in was asked for and the tool said that it did not use it) |
 | `image.proxy` | `maxEdge` (2560), `quality` (85), `location: keep\|coarsen\|strip` (`keep`) | JPEG file | `{ width, height, sourceFormat, location }` |
 | `video.proxy` | `maxHeight` (1080), `crf` (23), `location` (`keep`) | MP4 file | `{ durationSec, width, height, location }` |
-| `pdf.ocr` | `languages` (`['eng']`) | PDF file, plus `<output>.txt` | `{ sidecarText, pages }` |
+| `pdf.ocr` | `languages` (`['eng']`) | PDF file, plus `<output>.txt` (the text of the scanned parts; typed pages may be left out, without ocrmypdf's remarks about them) | `{ sidecarText, pages }` |
 
 The sound is read by the worker's own loop (`sound.py`, FR-1051), packet by packet to the end of the file: damaged packets
 are passed over, and where the time stamps show that time is missing, silence stands in its place, so the times are those
@@ -292,7 +293,7 @@ that a pin set resolves to wheels for that Mac. Linux builds (CI's `worker-bundl
 **Smoke test** (`packaging/smoke_test.py`, run with `--smoke`): from a temporary folder with a
 clean environment (no venv, no `PYTHONPATH`/`PYTHONHOME`) it checks the self-check, the ready
 line, `/health`, and clear failures for OCR, video proxies and transcription with no tools or
-models; then, with this machine's ffmpeg, ffprobe and tesseract linked into `$AO_TOOLS_DIR/bin`
+models (on a Mac with Homebrew's ffmpeg or tesseract, that the worker finds them without PATH); then, with this machine's ffmpeg, ffprobe and tesseract linked into `$AO_TOOLS_DIR/bin`
 and the `tiny` model in `AO_MODELS_DIR`, the outputs themselves, checked independently of what
 the worker reports: HEIC and DNG proxies decoded with Pillow (JPEG, 1024 px, EXIF rotation
 applied, not blank), the video proxy probed and fully decoded with the supplied ffprobe/ffmpeg

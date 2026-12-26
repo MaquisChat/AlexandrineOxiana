@@ -2,8 +2,6 @@ import type { Creator, FoundIdentifiers } from "@ao/core";
 
 /** Text kept from a file: its first 3 pages / sections, at most this many characters. */
 export const MAX_TEXT_CHARS = 20_000;
-/** A PDF whose first page has fewer characters of text than this needs OCR. */
-export const OCR_THRESHOLD_CHARS = 50;
 
 export interface MediaMetadata {
   /** ISO 8601 local time as recorded, with its offset when the file gives one. */
@@ -45,6 +43,7 @@ export interface Extracted {
   language?: string;
   identifiers: FoundIdentifiers;
   text?: string;
+  /** A page of the PDF is a scan whose words are not in the file as text (pdf-scan.ts); absent when not asked for. */
   needsOcr?: boolean;
   media?: MediaMetadata;
   /** A document (PDF) that could not be parsed at all: damaged, truncated or password-protected. */

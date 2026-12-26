@@ -119,7 +119,7 @@ export interface ProxyQueueOptions {
 /** Attempts of a viewing-proxy job (a transient worker failure is retried with backoff) before it is recorded as failed (R96). */
 export const PROXY_ATTEMPTS = 3;
 /** Failures that another attempt cannot fix: recorded at once. */
-const FINAL_CODES = new Set(["LOCATION_MISMATCH", "POLICY_DENIED", "NOT_DECRYPTABLE", "ORIGINAL_GONE", "PENDING", "ALREADY_RECORDED", "RULE_CHANGED", "CANCELLED", "ENCRYPTION_REQUIRED", "INPUT_NOT_DECRYPTABLE"]);
+const FINAL_CODES = new Set(["LOCATION_MISMATCH", "POLICY_DENIED", "NOT_DECRYPTABLE", "ORIGINAL_GONE", "PENDING", "ALREADY_RECORDED", "RULE_CHANGED", "CANCELLED", "ENCRYPTION_REQUIRED", "INPUT_NOT_DECRYPTABLE", "UNSUPPORTED_INPUT", "MISSING_DEPENDENCY", "TOOL_NOT_INSTALLED"]);
 
 /** A job recorded as failed (after its attempts), for the researcher to see and retry. */
 export interface ProxyFailure {

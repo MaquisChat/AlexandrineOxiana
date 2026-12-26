@@ -1,9 +1,26 @@
 #!/usr/bin/env python3
-"""Fake ocrmypdf for tests: copies the input under $TMPDIR (as the real one does), records where, then hangs."""
-import os, shutil, sys, time
+"""Fake ocrmypdf for tests: copies the input under $TMPDIR (as the real one does), records where, then hangs.
+
+With FAKE_OCR_ANSWERS (a JSON file: one {"exit", "stderr", "text"} for each call, the last one again for any further
+call) it ends as told instead, and adds its arguments to that file's `.calls` (one JSON list on each line): `text` goes
+to the sidecar file, and the output is a copy of the input with a line added.
+"""
+import json, os, shutil, sys, time
 from pathlib import Path
 
 src = sys.argv[-2]
+if os.environ.get("FAKE_OCR_ANSWERS"):
+    answers = json.loads(Path(os.environ["FAKE_OCR_ANSWERS"]).read_text())
+    with open(os.environ["FAKE_OCR_ANSWERS"] + ".calls", "a+") as calls:
+        calls.seek(0)
+        n = len(calls.readlines())
+        calls.write(json.dumps(sys.argv[1:]) + "\n")
+    a = answers[min(n, len(answers) - 1)]
+    sys.stderr.write(a.get("stderr", ""))
+    if a["exit"] == 0:
+        Path(sys.argv[-1]).write_bytes(Path(src).read_bytes() + b"\n% changed\n")
+        Path(sys.argv[sys.argv.index("--sidecar") + 1]).write_text(a["text"], encoding="utf-8")
+    sys.exit(a["exit"])
 tmp = Path(os.environ["TMPDIR"]) / "ocrmypdf.io.fake" / "origin.pdf"
 tmp.parent.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(src, tmp)

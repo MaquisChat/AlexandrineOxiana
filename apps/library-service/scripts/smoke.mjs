@@ -21,7 +21,7 @@
 //    use.) The child's environment names no path in the repository (PATH entries inside it are
 //    dropped). The guard observes each helper's spawn. A second style runs with assertions inside
 //    the copied host and worker because child processes do not inherit the guard. Run offline;
-// 5. over HTTP: creates a library and a project, attaches a PDF, renders a citation with a bundled
+// 5. over HTTP: creates a library and a project, attaches a PDF and one that is read only with pdf.js's character maps, renders a citation with a bundled
 //    style and with an imported one (the sandbox worker and citeproc from the folder), cleans an
 //    HTML snapshot (the cleaner's helper), makes a saved page's text (the page helper, with jsdom
 //    and Readability from the folder), and searches for a word of the PDF's text;
@@ -177,16 +177,31 @@ function passToken(env, token) {
   return { env, stdin: `${token}\n` };
 }
 
+/**
+ * An identifier written the way older Japanese programs write (FR-1059): the font is only named, and the letters are read
+ * only with pdf.js's character maps, which must be in the folder.
+ */
+const CMAP_DOI = "10.5555/quillwort.cmaps";
+const CMAP_CONTENT = `BT /F1 18 Tf 72 720 Td <${[...`doi:${CMAP_DOI}`].map((c) => c.charCodeAt(0).toString(16).padStart(4, "0")).join("")}> Tj ET`;
+const CMAP_FONT =
+  "<< /Type /Font /Subtype /Type0 /BaseFont /KozMinPr6N-Regular-UniJIS-UCS2-H /Encoding /UniJIS-UCS2-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /KozMinPr6N-Regular /DW 1000 " +
+  "/CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> /FontDescriptor 7 0 R >>] >>";
+const CMAP_DESCRIPTOR = "<< /Type /FontDescriptor /FontName /KozMinPr6N-Regular /Flags 6 /FontBBox [-195 -272 1110 1075] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 740 /StemV 80 >>";
+
 /** A one-page PDF whose Info title and author are set and whose page text contains `text`. */
 function makePdf(text) {
-  const content = `BT /F1 18 Tf 72 720 Td (${text}) Tj ET`;
+  return pdfOf(`BT /F1 18 Tf 72 720 Td (${text}) Tj ET`, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", TITLE);
+}
+
+function pdfOf(content, font, title, ...more) {
   const objs = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
     `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    `<< /Title (${TITLE}) /Author (Ada Quillfeather) >>`,
+    font,
+    `<< /Title (${title}) /Author (Ada Quillfeather) >>`,
+    ...more,
   ];
   let pdf = "%PDF-1.4\n";
   const offsets = [];
@@ -416,6 +431,19 @@ async function main() {
     const sourceId = attached.items?.[0]?.sourceId;
     check(sourceId, `the PDF was not attached: ${JSON.stringify(attached).slice(0, 500)}`);
     step("PDF attached");
+
+    const cmapPath = join(tmp, "in", "older-japanese.pdf");
+    writeFileSync(cmapPath, pdfOf(CMAP_CONTENT, CMAP_FONT, "An older Japanese article", CMAP_DESCRIPTOR));
+    const older = await call("POST", `/projects/${project.id}/attach`, { paths: [cmapPath] });
+    check(older.items?.[0]?.sourceId, `the older Japanese PDF was not attached: ${JSON.stringify(older).slice(0, 500)}`);
+    // The identifier is not looked up (the project allows no lookup); it is noted beside the item for its review.
+    const noted = (d) =>
+      readdirSync(d, { withFileTypes: true }).some((e) => {
+        const p = join(d, e.name);
+        return e.isDirectory() ? noted(p) : /\.jsonl?$/.test(e.name) && readFileSync(p, "utf8").includes(CMAP_DOI);
+      });
+    check(noted(join(tmp, "library")), "the text of a PDF that needs pdf.js's character maps was not read: are they in the folder?");
+    step("older Japanese PDF read (pdf.js's character maps from the folder)");
 
     // A photo: its metadata is read by ExifTool, run with Perl from the folder's exiftool-vendored.pl.
     const jpgPath = join(tmp, "in", "photo.jpg");

@@ -1,5 +1,8 @@
 import json
+import os
 import subprocess
+
+import pytest
 
 
 def probe(path):
@@ -113,3 +116,74 @@ def test_apple_location_key_stripped(worker, tmp_path):
     t = tags(probe(out))
     assert not any("location" in k or "xyz" in k for k in t), t
     assert b"+40.7128" not in out.read_bytes()
+
+
+@pytest.mark.parametrize("ends, code", [
+    ("kill -9 $$", "FFMPEG_FAILED"),
+    ("echo 'a.mov: Cannot allocate memory' >&2; exit 1", "FFMPEG_FAILED"),
+    ("echo 'a.mov: Invalid data found when processing input' >&2; exit 1", "UNSUPPORTED_INPUT"),
+])
+def test_only_a_file_that_cannot_be_read_is_called_unreadable(worker, tmp_path, monkeypatch, ends, code):
+    """FR-1059: UNSUPPORTED_INPUT is final in the library; what may pass gets another attempt."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    for name in ("ffmpeg", "ffprobe"):
+        (bin_ / name).write_text(f"#!/bin/sh\n{ends}\n")
+        (bin_ / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+    src = tmp_path / "a.mov"
+    src.write_bytes(b"video")
+    job = worker.run("video.proxy", str(src), str(tmp_path / "o.mp4"), {})
+    assert job["error"]["code"] == code, job
+
+
+IO_ERROR = "echo 'a.mkv: Input/output error' >&2; exit 1"
+
+
+def _ffprobe(monkeypatch, tmp_path, script: str) -> None:
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "ffprobe").write_text(f"#!/bin/sh\n{script}\n")
+    (bin_ / "ffprobe").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_a_video_cut_off_near_its_start_is_unreadable(worker, tmp_path):
+    """FR-1059: of such a file, on a sound disk, the real ffprobe says "Input/output error"."""
+    whole = tmp_path / "whole.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=d=1:s=64x48:r=5", "-c:v", "mpeg4", str(whole)], check=True)
+    src = tmp_path / "cut.mkv"
+    src.write_bytes(whole.read_bytes()[:200])
+    said = subprocess.run(["ffprobe", "-v", "error", str(src)], capture_output=True, text=True).stderr
+    assert "Input/output error" in said
+    assert worker.run("video.proxy", str(src), str(tmp_path / "o.mp4"), {})["error"]["code"] == "UNSUPPORTED_INPUT"
+
+
+def test_a_video_the_disk_does_not_give_out_is_not_called_unreadable(worker, tmp_path, monkeypatch):
+    from ao_worker import video_proxy
+
+    _ffprobe(monkeypatch, tmp_path, IO_ERROR)
+
+    def fails(*_a, **_k):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(video_proxy, "open", fails, raising=False)
+    src = tmp_path / "a.mkv"
+    src.write_bytes(b"video")
+    assert worker.run("video.proxy", str(src), str(tmp_path / "o.mp4"), {})["error"]["code"] == "FFMPEG_FAILED"
+
+
+def test_a_read_error_that_has_passed_is_not_held_against_the_video(worker_env, tmp_path, monkeypatch):
+    from ao_worker import video_proxy
+
+    _ffprobe(monkeypatch, tmp_path, f"[ -e '{tmp_path}/once' ] && {{ echo '{{}}'; exit 0; }}\ntouch '{tmp_path}/once'\n{IO_ERROR}")
+    src = tmp_path / "a.mkv"
+    src.write_bytes(b"video")
+    assert video_proxy.probe(src) == {}
+
+
+def test_a_second_look_that_was_stopped_does_not_make_the_failure_final(worker, tmp_path, monkeypatch):
+    _ffprobe(monkeypatch, tmp_path, f"[ -e '{tmp_path}/once' ] && kill -9 $$\ntouch '{tmp_path}/once'\n{IO_ERROR}")
+    src = tmp_path / "a.mkv"
+    src.write_bytes(b"video")
+    assert worker.run("video.proxy", str(src), str(tmp_path / "o.mp4"), {})["error"]["code"] == "FFMPEG_FAILED"

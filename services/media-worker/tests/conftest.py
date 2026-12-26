@@ -84,9 +84,11 @@ def worker_env(tmp_path, monkeypatch):
     monkeypatch.delenv("AO_GALLERYDL_BIN", raising=False)
     monkeypatch.delenv("FAKE_YTDLP_MODE", raising=False)
     # Child tools get an allowlisted environment; let the fakes' FAKE_* controls through.
-    from ao_worker import jobs
+    from ao_worker import jobs, tools as tools_module
 
     monkeypatch.setattr(jobs, "CHILD_ENV_PREFIXES", (*jobs.CHILD_ENV_PREFIXES, "FAKE_"))
+    # On a Mac with Homebrew: a test says itself which programs there are.
+    monkeypatch.setattr(tools_module, "HOMEBREW_FOLDERS", (), raising=False)
     return {"models": models, "tools": tools}
 
 

@@ -1193,6 +1193,11 @@ def sigterm_check(res: Results, w: Worker, label: str, job_id: str | None) -> No
     res.check(f"{label}: no child process left behind", not left, f"left: {sorted(left)}" if left else None)
 
 
+def homebrew_has(name: str) -> bool:
+    """On a Mac the worker also looks where Homebrew puts its programs, whatever PATH says (FR-1059): GitHub's Macs have them there."""
+    return sys.platform == "darwin" and shutil.which(name, path="/opt/homebrew/bin:/usr/local/bin") is not None
+
+
 def run_without_tools(res: Results, exe: Path, root: Path, fx: dict) -> None:
     print("run 1: no tools, no models", flush=True)
     sentinel = Sentinel()
@@ -1211,8 +1216,11 @@ def run_without_tools(res: Results, exe: Path, root: Path, fx: dict) -> None:
                   all(v.get(k) for k in ("python", "faster_whisper", "pillow", "pillow_heif", "rawpy", "ocrmypdf")),
                   {k: v.get(k) for k in ("python", "faster_whisper", "pillow_heif", "rawpy", "ocrmypdf")})
         # gallery-dl is not inside the worker any more (GPL-2.0-only): a first-use download (Task 48a).
-        res.check("/health reports ffmpeg, tesseract, yt-dlp and gallery-dl as absent",
-                  all(v.get(k) is None for k in ("ffmpeg", "tesseract", "yt_dlp", "gallery_dl")),
+        # Without Homebrew's: with neither on PATH, as in an app opened from the Finder, the worker must find those.
+        brew = {k for k in ("ffmpeg", "tesseract") if homebrew_has(k)}
+        res.info["foundWhereHomebrewPutsThem"] = sorted(brew)
+        res.check("/health reports ffmpeg, tesseract, yt-dlp and gallery-dl as absent (on a Mac: those Homebrew has as found)",
+                  all((v.get(k) is not None) == (k in brew) for k in ("ffmpeg", "tesseract", "yt_dlp", "gallery_dl")),
                   {k: v.get(k) for k in ("ffmpeg", "tesseract", "yt_dlp", "gallery_dl")})
         status, cat = w.request("GET", "/tools")
         res.check("/tools lists the optional tools with nothing downloaded",
@@ -1245,14 +1253,20 @@ def run_without_tools(res: Results, exe: Path, root: Path, fx: dict) -> None:
                   j["status"] == "failed" and err.get("code") == "TOOL_NOT_INSTALLED" and err.get("tool") == "video-downloader", err)
 
         j = w.run("pdf.ocr", fx["pdf"], out / "ocr.pdf")
-        res.check("OCR without tesseract fails clearly, naming the tool (TOOL_NOT_INSTALLED, ocr)",
-                  j["status"] == "failed" and j["error"]["code"] == "TOOL_NOT_INSTALLED" and j["error"].get("tool") == "ocr", j.get("error"))
+        if "tesseract" in brew:
+            res.check("OCR with Homebrew's tesseract, which is not on PATH", j["status"] == "done", j.get("error"))
+        else:
+            res.check("OCR without tesseract fails clearly, naming the tool (TOOL_NOT_INSTALLED, ocr)",
+                      j["status"] == "failed" and j["error"]["code"] == "TOOL_NOT_INSTALLED" and j["error"].get("tool") == "ocr", j.get("error"))
         res.info["ocrWithoutTesseract"] = j.get("error")
 
         name = "video proxy without ffmpeg fails (no crash)"
         if "clip" in fx:
             j = w.run("video.proxy", fx["clip"], out / "clip.mp4")
-            res.check(name, j["status"] == "failed" and (j.get("error") or {}).get("tool") == "ffmpeg", j.get("error"))
+            if "ffmpeg" in brew:
+                res.check("video proxy with Homebrew's ffmpeg, which is not on PATH", j["status"] == "done", j.get("error"))
+            else:
+                res.check(name, j["status"] == "failed" and (j.get("error") or {}).get("tool") == "ffmpeg", j.get("error"))
             res.info["videoWithoutFfmpeg"] = j.get("error")
         else:
             res.missing(name, "ffmpeg", "no test video: this machine has no ffmpeg to make one")
