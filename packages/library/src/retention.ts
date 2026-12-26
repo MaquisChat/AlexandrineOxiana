@@ -162,6 +162,7 @@ import {
   amendProjectDestruction,
   appendLibraryEvent,
   auditEventsMentioning,
+  destroyDayOf,
   destroyProjectAssets,
   inTurnWithAuditEventsMentioning,
   lookupPolicyInfo,
@@ -189,10 +190,15 @@ export interface DueItem {
 
 const destroyable = (a: Asset) => a.role === "original" && a.status !== "destroyed" && !a.linked;
 
+/** The day from which the project's raw data may be destroyed, as it counts at `now` (`destroyDay`); null: none. */
+export async function retentionDay(repo: Repo, projectId: string, now: Date): Promise<string | null> {
+  const { policy } = await lookupPolicyInfo(repo, projectId);
+  return destroyDayOf(repo, projectId, policy?.retention.rawDataDestroyAfter ?? null, now, projectTimeZone(repo, projectId));
+}
+
 /** Raw originals of identifiable sources due for destruction under the project's retention rule. */
 export async function retentionDue(repo: Repo, projectId: string, now: Date): Promise<DueItem[]> {
-  const { policy } = await lookupPolicyInfo(repo, projectId);
-  const date = policy?.retention.rawDataDestroyAfter ?? null;
+  const date = await retentionDay(repo, projectId, now);
   if (!date || !isDue(date, now, projectTimeZone(repo, projectId))) return [];
   const out: DueItem[] = [];
   for (const id of repo.listSourceIds(projectId)) {
@@ -453,6 +459,8 @@ async function destroyRawPlanned(
     coverPlan(ending, planned);
 
     const { tz, policy } = await lookupPolicyInfo(repo, projectId);
+    // The day by which they are due (FR-1065, fault 22: it can be later than the file's); the file's where none is asked for.
+    const dueDay = opts.onlyDue ? await retentionDay(repo, projectId, opts.onlyDue) : (policy?.retention.rawDataDestroyAfter ?? null);
     const strays = await strayCopies(root, names);
     const allIds = new Set([...plan.values()].flatMap((s) => [...s]));
     // Decided once, here (R147): the backups that hold any of these files, and those that cannot be read.
@@ -484,7 +492,7 @@ async function destroyRawPlanned(
         projectId,
         at,
         actor: by,
-        rule: { rawDataDestroyAfter: policy?.retention.rawDataDestroyAfter ?? null },
+        rule: { rawDataDestroyAfter: dueDay },
         method: "overwrite-then-unlink",
         includeDerived: opts.includeDerived === true,
         assets: destroyed.map(({ asset: a, sourceId }) => ({

@@ -339,8 +339,20 @@ export interface ProjectState {
    * change whose roll-back failed here, or a marker found pending at open. Until it is, those files are half changed.
    */
   unfinished?: Set<string>;
+  /**
+   * R1176 (changes R82): at the opening the log was missing or empty, this computer has no record of its head, and several
+   * computers use the library: it has not arrived yet, and the app writes nothing into it by itself (`logNotHere`).
+   */
+  logAwaited?: boolean;
+  /** What that opening found, for `RepoCore.recordLogFinding`. */
+  logFinding?: Pick<AuditInput, "action" | "entity" | "details">;
   /** The project's audit log did not verify when opened: marks cannot be recorded in it (Task 50). */
   auditUnverified?: boolean;
+}
+
+/** Whether the project's log is still awaited (`logAwaited`): until an entry stands in it, such as one of the person's change. */
+export function logNotHere(st: ProjectState): boolean {
+  return st.logAwaited === true && st.audit.head === null;
 }
 
 /** One turn of a repo's write queue. */
@@ -425,6 +437,8 @@ export class RepoCore {
   libraryAuditLast?: AuditEvent | null;
   /** The library log's entries of its latest day, for dropping a repeated refusal (N6). */
   libraryAuditRecent?: AuditEvent[];
+  /** Times (ms) of each computer's first and last entry in the logs of this library, by device id (`noteDevices`). */
+  readonly devices = new Map<string, { first: number; last: number }>();
   /** The write queue: turns waiting, those asked to go next (`serialNext`) ahead of the rest. */
   private readonly waiting: Array<() => void> = [];
   private readonly urgent: Array<() => void> = [];
@@ -757,8 +771,19 @@ export class RepoCore {
 
   /** Appends one audit event and records the new head as the external anchor. */
   async auditNow(st: ProjectState, input: AuditInput): Promise<void> {
+    await this.recordLogFinding(st, input.at);
     await st.audit.append(input);
     await this.updateAnchor(st, input.at);
+  }
+
+  /**
+   * What the opening found in a log it left empty (`logNotHere`) goes into it directly before its first entry, such as one
+   * of the person's change or of an unlock: after that entry nothing else would say that a log had been there.
+   */
+  async recordLogFinding(st: ProjectState, at: string): Promise<void> {
+    if (!st.logFinding || !logNotHere(st)) return;
+    await st.audit.append({ ...this.auditBase(st, at), ...st.logFinding });
+    await this.updateAnchor(st, at);
   }
 
   /** Best effort: a failed anchor write must not undo a committed mutation; the next open re-checks. */
@@ -770,6 +795,29 @@ export class RepoCore {
       // ignored: the anchor lives outside the library and is advisory
     }
   }
+}
+
+/** Notes which computers wrote these entries, and when: at an opening from all logs of the library, for `severalComputers`. */
+export function noteDevices(core: RepoCore, events: ReadonlyArray<AuditEvent | null>): void {
+  for (const e of events) {
+    const at = Date.parse(e?.at ?? "");
+    if (!e?.device || Number.isNaN(at)) continue;
+    const seen = core.devices.get(e.device);
+    core.devices.set(e.device, seen ? { first: Math.min(seen.first, at), last: Math.max(seen.last, at) } : { first: at, last: at });
+  }
+}
+
+const RECENT_MS = 30 * 86_400_000;
+
+/**
+ * Whether several computers use this library, by the entries of its logs (FR-1065): another one has an entry later than
+ * this computer's first, or one of the last 30 days, or it has one at all while this computer has none. So a computer that
+ * replaced an older one counts as the only one after a month.
+ */
+export function severalComputers(core: RepoCore): boolean {
+  const own = core.devices.get(core.device);
+  const recent = core.clock().getTime() - RECENT_MS;
+  return [...core.devices].some(([device, seen]) => device !== core.device && (!own || seen.last > own.first || seen.last >= recent));
 }
 
 /** Reads every project folder under `Projects/` (skipping staging folders that start with "."). */

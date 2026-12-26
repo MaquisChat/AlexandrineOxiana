@@ -97,7 +97,7 @@ import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegi
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, noteOpening, pendingReason, runOpening, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
+import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, logNotHere, noteDevices, noteOpening, pendingReason, runOpening, severalComputers, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
@@ -119,6 +119,7 @@ import {
   type StagedRestore,
 } from "./restore.js";
 import { amendDestruction, destroyAssets, type AmendInput, type DestroyInput } from "./destroy.js";
+import { destroyDay } from "./destroy-day.js";
 import { setBackupSettings as setBackupSettingsIn, type BackupSettings } from "./backup-settings.js";
 import { setTimeZone as setTimeZoneIn } from "./time-zone.js";
 import { setProjectAutomation as setProjectAutomationIn } from "./automation.js";
@@ -873,6 +874,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   await checkLibraryAudit(core, anchors[libraryAnchorKey(core)], mayWrite, (lines) => reportIncompleteLines(core, "*", lines, tidy()), compareAnchors, tidy);
   // Every log is read as if its cut-off line were not there (AuditStore.read); nothing is cut before all projects are read.
   const loaded = await loadProjects(core);
+  for (const { events } of loaded) noteDevices(core, events);
 
   for (const { st, events, verify } of loaded) {
     core.projects.set(st.project.id, st);
@@ -882,6 +884,10 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     const pending = isPending({ id: st.project.id, rel: st.rel });
     const anchor = anchors[core.anchorKey(st.project.id)];
     const problem = await unlessAsMoved(library, `${st.rel}/audit`, checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined));
+    if (events.length === 0 && !anchor && severalComputers(core)) {
+      st.logAwaited = true;
+      if (problem) st.logFinding = { action: "audit.anchor-mismatch", entity: { type: "project", id: st.project.id }, details: { kind: problem.kind, detail: problem.detail } };
+    }
     const at = core.clock().toISOString();
     let appended = false;
     let problemToRecord = problem;
@@ -903,8 +909,9 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     // the first of these entries: after them, the record of the head would hide it.
     let failed: { err: unknown } | undefined;
     const lines = await scanIncompleteLines(core.root, st.rel, () => tidy() && !unattributed && !pending, async (l) => {
-      // Only a chain that verifies gets the trim recorded in it; otherwise the warning stands alone.
-      if (!verify.ok) return undefined;
+      // Only a chain that verifies gets the trim recorded in it; otherwise the warning stands alone. So it does for a log
+      // that has not arrived.
+      if (!verify.ok || logNotHere(st)) return undefined;
       // No entry can be written: the lines after this one stay, and the next opening tries again.
       if (!l.trimmed) return l.file.startsWith(`${st.rel}/audit/`) ? l.error : undefined;
       try {
@@ -943,6 +950,9 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
       });
     }
     if ((!mayWrite() || blocked) && !failed) continue;
+    // The log that arrives would no longer fit: neither the finding (until an entry goes into it, `recordLogFinding`) nor a
+    // waiting note goes into it. The warning stands.
+    if (logNotHere(st)) continue;
     // Such a log takes no entry about its head either: that too is recorded at the first ordinary opening (FR-1113).
     const auditCutOff = lines.some((l) => !l.trimmed && l.file.startsWith(`${st.rel}/audit/`));
     // A failed append here must never keep the whole library from opening: it blocks this project only.
@@ -993,7 +1003,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   // Package-internal reconcilers (e.g. consent forms whose link to the consent was interrupted, R117 I5).
   for (const h of libraryOpenHooks) if (tidy()) await h(repo).catch(() => {});
   for (const st of core.projects.values()) {
-    if (st.recoveryPending || (core.encrypted(st) && !isUnlocked(core, st.project.id))) continue;
+    if (st.recoveryPending || logNotHere(st) || (core.encrypted(st) && !isUnlocked(core, st.project.id))) continue;
     for (const h of openHooks) if (tidy()) await h(repo, st.project.id).catch(() => {});
   }
   core.openedInPart = began && !mayWrite();
@@ -1955,6 +1965,22 @@ export function destroyProjectAssets(repo: Repo, projectId: string, input: Destr
 /** Package-internal (retention, R147): the governed change that writes an amendment beside a destruction certificate. */
 export function amendProjectDestruction(repo: Repo, projectId: string, input: AmendInput): ReturnType<typeof amendDestruction> {
   return amendDestruction(cores.get(repo)!, projectId, input);
+}
+
+/** Package-internal (the automatic backup): the project's log has not arrived yet, so nothing is written into it (R1176). */
+export function auditLogNotHere(repo: Repo, projectId: string): boolean {
+  return logNotHere(cores.get(repo)!.state(projectId));
+}
+
+/** Whether several computers use the repository's library, by the entries of its logs (FR-1065). */
+export function usedBySeveralComputers(repo: Repo): boolean {
+  return severalComputers(cores.get(repo)!);
+}
+
+/** Package-internal (retention, FR-1065): the day that counts for a destruction, given the one the rules file names. */
+export function destroyDayOf(repo: Repo, projectId: string, inFile: string | null, now: Date, tz: string): Promise<string | null> {
+  const core = cores.get(repo)!;
+  return destroyDay(core, core.state(projectId), inFile, now, tz);
 }
 
 /**

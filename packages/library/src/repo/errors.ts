@@ -254,6 +254,9 @@ export class InvalidInputError extends Error {
   override name = "InvalidInputError";
 }
 
+/** The data changed between the policy check and the change itself, or while a file was copied: nothing was written. */
+export const CHANGED_MEANWHILE = "This record changed while it was being saved; nothing was changed. Try again";
+
 /** A participant or session is still linked to (consent records, sessions, sources): nothing was deleted (R97). */
 export class FieldworkInUseError extends Error {
   override name = "FieldworkInUseError";

@@ -22,8 +22,8 @@ import {
   type Provenance,
   type SourceFile,
 } from "@ao/core";
-import { DerivedTextRefusedError, DestroyedParentError, MissingParentError, ProxyRecordRefusedError } from "./errors.js";
-import { deepEqual, foldName, mimeFor, namesIn, readMaybe } from "./io.js";
+import { CHANGED_MEANWHILE, DerivedTextRefusedError, DestroyedParentError, InvalidInputError, MissingParentError, ProxyRecordRefusedError } from "./errors.js";
+import { deepEqual, foldName, mimeFor, readMaybe, takenNames } from "./io.js";
 import { runMutation, type RefuseHook, type MutateRequest, type Tx } from "./mutate.js";
 import { fileMode, readSourceFile, storeRequest, writeSourceFile } from "./sources.js";
 import type { RepoCore } from "./state.js";
@@ -215,7 +215,7 @@ async function deriveAssets(
       const sourceName = folderName.replace(/\s*\[[^\]]*\](?: \(\d+\))?\s*$/, "");
       const dir = `${folder}/derived`;
       await tx.mkdir(dir);
-      const taken = await namesIn(core.abs(dir));
+      const taken = await takenNames(core.root, dir, cur.assets);
       const identifiable = cur.source.provenance.identifiable;
       for (const input of inputs) {
         let name = derivedFileName({
@@ -483,7 +483,7 @@ export async function addOriginalAsset(
  */
 export async function addOriginalInTx(core: RepoCore, tx: Tx, sourceId: string, input: OriginalAssetInput, pendingProxies?: (asset: Asset) => PendingProxy[]): Promise<Asset> {
   const st = tx.state;
-  const cur = await readSourceFile(core, st, sourceId);
+  let cur = await readSourceFile(core, st, sourceId);
   const folder = cur.source.folder;
   const folderName = folder.slice(folder.lastIndexOf("/") + 1);
   const sourceName = folderName.replace(/\s*\[[^\]]*\](?: \(\d+\))?\s*$/, "");
@@ -492,7 +492,7 @@ export async function addOriginalInTx(core: RepoCore, tx: Tx, sourceId: string, 
   if (tx.encrypted) name = encName(name);
   const dir = `${folder}/original`;
   await tx.mkdir(dir);
-  const taken = await namesIn(core.abs(dir));
+  const taken = await takenNames(core.root, dir, cur.assets);
   name = withCollisionSuffix(name, (n) => taken.has(foldName(n)));
   const rel = `${dir}/${name}`;
   if (input.fromEncrypted && !tx.encrypted) throw new TypeError("an encrypted input file needs an encrypted project");
@@ -502,6 +502,10 @@ export async function addOriginalInTx(core: RepoCore, tx: Tx, sourceId: string, 
     ...(input.fromEncrypted ? { sourceEncrypted: true } : {}),
     ...(input.noFollow ? { noFollow: true } : {}),
   });
+  // Fault 26: the copy can take long, and a synced folder can bring a newer record meanwhile. The file is added to that one.
+  cur = await readSourceFile(core, st, sourceId);
+  // Nor may it take the name that record gives another file by then: two entries of the source would name one file.
+  if (cur.source.folder !== folder || cur.assets.some((a) => foldName(a.path) === foldName(rel))) throw new InvalidInputError(CHANGED_MEANWHILE);
   const asset = Asset.parse({
     id: newId(),
     sourceId,

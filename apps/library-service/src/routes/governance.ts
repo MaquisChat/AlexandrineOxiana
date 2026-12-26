@@ -32,6 +32,7 @@ import {
   listDestructions,
   listProtocolDocuments,
   researcherName,
+  retentionDay,
   retentionDue,
   scrubPaths,
   setProjectTimeZone,
@@ -299,7 +300,10 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     } catch {
       // unreadable rules: nothing is listed as due (retentionDue fails closed the same way)
     }
-    const due = await retentionDue(s.repo, projectId, state.deps.clock());
+    const now = state.deps.clock();
+    // FR-1065 (fault 22): the later day of the rules saved last, where an older file has come back over them.
+    if (destroyAfter) destroyAfter = await retentionDay(s.repo, projectId, now);
+    const due = await retentionDue(s.repo, projectId, now);
     const out = [];
     for (const d of due) {
       const sf = await s.repo.getSource(projectId, d.sourceId);

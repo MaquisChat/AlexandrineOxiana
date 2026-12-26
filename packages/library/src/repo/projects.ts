@@ -33,7 +33,7 @@ import { GOVERNANCE_LOOSENING_REASON } from "./governance-edit.js";
 import { decryptBytes, foldName, makeInside, namesIn, openLine, readMaybe, sealLine } from "./io.js";
 import { CHANGE_LOG_MODE, runMutation, type Tx } from "./mutate.js";
 import { SimulatedCrash, failLookIn, maybeCrash, seams } from "./seams.js";
-import { lockPurges, pendingReason, type Manifest, type ProjectJson, type ProjectState, type RepoCore } from "./state.js";
+import { lockPurges, pendingReason, severalComputers, type Manifest, type ProjectJson, type ProjectState, type RepoCore } from "./state.js";
 
 export interface CreateProjectInput {
   name: string;
@@ -575,6 +575,7 @@ export async function completeRecoveryActivation(
     return;
   }
   const staged = JSON.parse(raw.toString("utf8")) as StagedKeyFile;
+  if (await othersToFinish(core, st, staged, events, at)) return;
   // FR-784 (R736 3): before anything is written; one that cannot be removed fails the activation as a file it cannot
   // write does (the caller keeps the project from changes until the next open, which tries again).
   await removeKeyFileTemps(core, st);
@@ -588,6 +589,18 @@ export async function completeRecoveryActivation(
   });
   await fsp.rm(stagedAbs, { force: true });
   await removeKeyFileTemps(core, st).catch(() => {}); // FR-784 (R736 3): again after the last write (best effort)
+}
+
+/**
+ * Fault 34: another computer issued the code, and its files arrive one by one. Is its key file in use already, that computer
+ * finishes the rest, or the removal of the waiting one is still to arrive: the code was shown there. Has only the waiting one
+ * arrived, it gets a day. A code this computer issued is finished here: it was never shown.
+ */
+async function othersToFinish(core: RepoCore, st: ProjectState, staged: StagedKeyFile, events: ReadonlyArray<AuditEvent | null>, at: string): Promise<boolean> {
+  const issue = events.find((e) => e?.details?.op === ISSUE_OP && e.details.issueId === staged.issueId && e.decision?.result !== "deny");
+  if (!issue || issue.device === core.device || !severalComputers(core)) return false;
+  const active = await readMaybe(core.abs(`${st.rel}/keys/project-key.json`));
+  return (active !== null && isDeepStrictEqual(JSON.parse(active.toString("utf8")), staged.keyFile)) || Date.parse(at) - Date.parse(issue.at) < 86_400_000;
 }
 
 /** Why a staged key file is not the committed one (R148 conditions 1–3), or null when it is. */
@@ -835,7 +848,17 @@ export async function writeProjectData(core: RepoCore, tx: Tx, full: ProjectJson
       plain.sessions.some((s) => !!s.place?.trim() || !!s.notes?.trim()) ||
       plain.consents.some((c) => !!c.withdrawn?.reason));
   await tx.writeFile(`${st.rel}/project.json`, JSON.stringify(plain, null, 2), identifying ? { mode: 0o600 } : {});
+  pendingRecord.set(tx, structuredClone(full));
   tx.onCommit(() => {
     st.data = plain;
   });
+}
+
+/** The full record a running change wrote last (state is only updated on commit). */
+const pendingRecord = new WeakMap<Tx, ProjectJson>();
+
+/** FR-1181: `readFullData` within a change that may have written the record before: then from what it wrote last. */
+export async function fullDataInChange(core: RepoCore, tx: Tx): Promise<ProjectJson> {
+  const written = pendingRecord.get(tx);
+  return written ? structuredClone(written) : readFullData(core, tx.state);
 }

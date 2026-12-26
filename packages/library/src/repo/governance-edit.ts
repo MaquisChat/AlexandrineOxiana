@@ -344,6 +344,8 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
     if (!result) return {};
     if (action) checkApprovalState(core, st, locks);
     return {
+      // FR-1065 (fault 22): the day of destruction these rules name (`destroyDay`); a day only, no checksum.
+      destroyAfter: effective.policy.retention.rawDataDestroyAfter,
       ...(action ? { pictureComments: { v: 1, action, beforeSha256: baseSha256, afterSha256 } } : {}),
       // Keep the original field boundary even when either text includes " (".
       ...(fields.action === "enable" ? { pictureCommentFields: pictureCommentFields(core, st, fields.why, fields.by) } : {}),

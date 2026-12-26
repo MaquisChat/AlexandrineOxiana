@@ -333,7 +333,7 @@ export {
 export type { BackupEntry, BackupFailure, BackupOptions, BackupResult, RestoreOptions, RestoreResult } from "./export/backup.js";
 export { ExportCancelledError, ExportDestinationError, ExportFailedError, PROJECT_EXPORT_UNFINISHED_NOTE, escapeMarkdown, exportProjectOpenFormats } from "./export/project-export.js";
 export type { ProjectExportResult } from "./export/project-export.js";
-export { DESTROY_PLAN_RETRIES, DESTRUCTION_NOTICE, backupsAwaitingRemoval, destroyRaw, listDestructions, oldCopiesAwaitingDeletion, oldCopiesBehindWarning, readDestruction, resumeDestruction, retentionDue } from "./retention.js";
+export { DESTROY_PLAN_RETRIES, DESTRUCTION_NOTICE, backupsAwaitingRemoval, destroyRaw, listDestructions, oldCopiesAwaitingDeletion, oldCopiesBehindWarning, readDestruction, resumeDestruction, retentionDay, retentionDue } from "./retention.js";
 export type { BackupsStepStatus, DestroyOptions, DestroyResult, DestructionAmendment, DestructionRecord, DueItem, PendingRemoval } from "./retention.js";
 export { addProtocolDocuments, listProtocolDocuments } from "./protocol-docs.js";
 export type { ProtocolDocument, ProtocolDocumentResult } from "./protocol-docs.js";
@@ -370,6 +370,7 @@ export {
 export type { FolderWatch, WatchDeps, WatchEvent, WatchSettingsDeps } from "./import/watch.js";
 export { FolderNotAnsweringError, WatchFileNotLocalError, WatchStoppedError, bringInNewVersion, folderCallOutstanding, noteFolderCallOutstanding, settleWatchedFile } from "./import/watch.js";
 export { updateWatchedFolderEntry } from "./repo/repo.js";
+export { usedBySeveralComputers } from "./repo/repo.js";
 export { WHOLE_DRIVE_REASON, WINDOWS_CLOUD_REASON, folderRuleRefusal } from "./import/watch-local.js";
 export { WATCH_DOWNLOAD_CONFIRM_BYTES, WATCH_DOWNLOAD_RETRY_MS, WATCH_FETCH_TIMEOUT_MS, sizeText, withProvider, withService } from "./import/watch.js";
 export type { WatchFileKind, WatchFileProblem, WatchStatus } from "./import/watch.js";

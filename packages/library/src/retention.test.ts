@@ -10,8 +10,10 @@ import { SimulatedCrash, seams } from "./repo/testing.js";
 import { findSourceBy, indexSource, openIndex } from "./index/db.js";
 import { shredSeams } from "./fs/shred.js";
 import { backupSeams } from "./export/backup.js";
-import { DESTRUCTION_NOTICE, destroyRaw, destroyRawHeld, readDestruction, resumeDestruction, retentionDue } from "./retention.js";
+import { DESTRUCTION_NOTICE, destroyRaw, destroyRawHeld, readDestruction, resumeDestruction, retentionDay, retentionDue } from "./retention.js";
 import { editPendingProxies, setProjectTimeZone } from "./repo/repo.js";
+import type { AuditInput } from "./repo/audit-store.js";
+import type { RepoCore } from "./repo/state.js";
 
 let kit: Kit;
 beforeEach(async () => {
@@ -121,6 +123,149 @@ describe("retentionDue", () => {
     const p = await makeProject(kit, GOV(false).replace("  rawDataDestroyAfter: 2026-12-01\n", "  rawDataDestroyAfter: null\n"));
     await rawSource(p);
     expect(await retentionDue(kit.repo, p.id, new Date("2099-01-01T00:00:00Z"))).toEqual([]);
+  });
+});
+
+describe("FR-1065 (fault 22): an older rules file that comes back after a later day was saved", () => {
+  const OLD = GOV(false);
+  const LATER = OLD.replace("2026-12-01", "2030-01-01");
+  const DAY = new Date("2026-12-02T00:00:00.000Z");
+  const setup = async () => {
+    const p = await makeProject(kit, OLD);
+    return { p, asset: (await rawSource(p)).assets[0]!.id, rules: abs(`${p.folder}/governance.yaml`) };
+  };
+  /** The library is opened on that computer, an hour later. */
+  const as = (device: string) => {
+    kit.clock.now = new Date(kit.clock.now.getTime() + 3_600_000);
+    return kit.reopen({ device });
+  };
+  const save = async (p: Project, yaml: string) => {
+    await kit.repo.setGovernance(p.id, yaml, { baseSha256: (await kit.repo.getGovernance(p.id)).sha256, reason: "agreed with the board" });
+  };
+  const stated = async (p: Project) => (await auditEvents(kit, p)).filter((e) => e.details?.op === "project.governance").map((e) => e.details!.destroyAfter);
+  const refuses = async (p: Project, asset: string, now: Date) => {
+    kit.clock.now = now;
+    expect(await retentionDue(kit.repo, p.id, now)).toEqual([]);
+    await expect(destroyRaw(kit.repo, p.id, [asset], "tester", { onlyDue: now })).rejects.toThrow("These files are not due for destruction under the project's retention rule now; nothing was destroyed");
+  };
+  /** An entry as an older version of the app writes it, without the day. */
+  const olderEntry = async (p: Project, over: Partial<AuditInput> = {}) => {
+    const { core } = kit.repo as unknown as { core: RepoCore };
+    await core.auditNow(core.state(p.id), { ...core.auditBase(core.state(p.id), kit.clock.now.toISOString()), action: "store", entity: { type: "project", id: p.id }, decision: { result: "allow" }, details: { op: "project.governance" }, ...over });
+  };
+
+  it("a save records the day the rules name, or that they name none", async () => {
+    const { p } = await setup();
+    await save(p, LATER);
+    await save(p, OLD.replace("2026-12-01", "null"));
+    expect(await stated(p)).toEqual(["2030-01-01", null]);
+    expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+  });
+
+  it("another computer saved a later day: nothing is due by the older file, also a month later; by the later day it is", async () => {
+    const { p, asset, rules } = await setup();
+    await as("dev-B");
+    await save(p, LATER);
+    await as("dev-A");
+    await writeFile(rules, OLD);
+    await refuses(p, asset, DAY);
+    await refuses(p, asset, new Date("2027-02-01T00:00:00.000Z"));
+    expect(await retentionDay(kit.repo, p.id, DAY)).toBe("2030-01-01");
+    expect(await retentionDue(kit.repo, p.id, new Date("2030-01-01T00:00:00.000Z"))).toHaveLength(1);
+  });
+
+  it("both days have passed: due, and the later one is the day that is answered and stands on the certificate", async () => {
+    const { p, asset, rules } = await setup();
+    await as("dev-B");
+    await save(p, OLD.replace("2026-12-01", "2027-01-01"));
+    await as("dev-A");
+    await writeFile(rules, OLD);
+    const now = new Date("2027-02-01T00:00:00.000Z");
+    kit.clock.now = now;
+    expect(await retentionDay(kit.repo, p.id, now)).toBe("2027-01-01");
+    expect(await retentionDue(kit.repo, p.id, now)).toHaveLength(1);
+    const r = await destroyRaw(kit.repo, p.id, [asset], "tester", { onlyDue: now });
+    expect((await readDestruction(kit.repo, p.id, r.certificatePath)).certificate).toMatchObject({ rule: { rawDataDestroyAfter: "2027-01-01" } });
+  });
+
+  it("a destruction that is not asked for as due: the certificate names the day in the rules file, as before", async () => {
+    const { p, asset, rules } = await setup();
+    await as("dev-B");
+    await save(p, LATER.replace("2030", "2027"));
+    await as("dev-A");
+    await writeFile(rules, OLD);
+    kit.clock.now = new Date("2027-02-01T00:00:00.000Z");
+    expect(await retentionDay(kit.repo, p.id, kit.clock.now)).toBe("2027-01-01");
+    const r = await destroyRaw(kit.repo, p.id, [asset], "tester");
+    expect((await readDestruction(kit.repo, p.id, r.certificatePath)).certificate).toMatchObject({ rule: { rawDataDestroyAfter: "2026-12-01" } });
+  });
+
+  it("the other computer's entry arrives while the library is open here: nothing is due by the older file", async () => {
+    const { p, asset } = await setup();
+    await olderEntry(p, { device: "dev-B", details: { op: "project.governance", destroyAfter: "2030-01-01" } });
+    await refuses(p, asset, DAY);
+  });
+
+  it("this computer saved last, and the other computer's older file is laid over it: nothing is due", async () => {
+    const { p, asset, rules } = await setup();
+    await as("dev-B");
+    await kit.repo.createTag(p.id, "harbour");
+    await as("dev-A");
+    await save(p, LATER);
+    await writeFile(rules, OLD);
+    await refuses(p, asset, DAY);
+  });
+
+  it("the rules saved last name no day: nothing is due by a file that names one", async () => {
+    const { p, asset, rules } = await setup();
+    await as("dev-B");
+    await save(p, OLD.replace("2026-12-01", "null"));
+    await as("dev-A");
+    await writeFile(rules, OLD);
+    await refuses(p, asset, DAY);
+    expect(await retentionDay(kit.repo, p.id, DAY)).toBeNull();
+  });
+
+  it("the last save was by an older version of the app: nothing is due until the rules are saved here", async () => {
+    const { p, asset } = await setup();
+    await as("dev-B");
+    await save(p, OLD.replace("2026-12-01", "2026-11-20"));
+    await olderEntry(p);
+    await as("dev-A");
+    await refuses(p, asset, DAY);
+    await save(p, OLD);
+    expect(await retentionDue(kit.repo, p.id, DAY)).toHaveLength(1);
+    await destroyRaw(kit.repo, p.id, [asset], "tester", { onlyDue: DAY });
+  });
+
+  it("a save that was refused says nothing, and a restore begins anew", async () => {
+    const { p } = await setup();
+    await as("dev-B");
+    await olderEntry(p, { decision: { result: "deny" }, details: { op: "project.governance", destroyAfter: "2030-01-01" } });
+    await as("dev-A");
+    expect(await retentionDue(kit.repo, p.id, DAY)).toHaveLength(1);
+    await save(p, LATER);
+    await olderEntry(p, { action: "project.restored", details: {} });
+    await writeFile(abs(`${p.folder}/governance.yaml`), OLD);
+    expect(await retentionDue(kit.repo, p.id, DAY)).toHaveLength(1);
+  });
+
+  it("no entry names a day: as before", async () => {
+    const { p } = await setup();
+    await as("dev-B");
+    await olderEntry(p);
+    await as("dev-A");
+    expect(await retentionDue(kit.repo, p.id, DAY)).toHaveLength(1);
+  });
+
+  it("one computer: a day changed by hand in the file counts, as before", async () => {
+    const { p, asset, rules } = await setup();
+    await save(p, LATER);
+    await writeFile(rules, OLD);
+    kit.clock.now = DAY;
+    expect(await retentionDue(kit.repo, p.id, DAY)).toHaveLength(1);
+    expect(await retentionDay(kit.repo, p.id, DAY)).toBe("2026-12-01");
+    await destroyRaw(kit.repo, p.id, [asset], "tester", { onlyDue: DAY });
   });
 });
 

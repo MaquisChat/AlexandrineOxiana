@@ -142,6 +142,16 @@ export async function namesIn(dir: string): Promise<Set<string>> {
   }
 }
 
+/**
+ * The names taken in a source's folder `dir` (library-relative): those there, and those the source's record gives a file
+ * in it, which can be missing just now (fault 37: a synced folder brings the record first).
+ */
+export async function takenNames(root: string, dir: string, recorded: ReadonlyArray<{ path: string }>): Promise<Set<string>> {
+  const taken = await namesIn(absPath(root, dir));
+  for (const { path } of recorded) if (path.startsWith(`${dir}/`)) taken.add(foldName(path.slice(dir.length + 1)));
+  return taken;
+}
+
 /** How file systems on macOS/Windows compare names: case- and normalization-insensitive. */
 export function foldName(name: string): string {
   return name.normalize("NFC").toLowerCase();

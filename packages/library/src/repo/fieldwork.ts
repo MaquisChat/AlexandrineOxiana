@@ -1,6 +1,6 @@
 /** Fieldwork entities (spec 3.6): participants, sessions, consent records, source links. */
 import { ConsentRecord, Participant, Session, newId, type Change, type SourceFile } from "@ao/core";
-import { FieldworkInUseError, InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError } from "./errors.js";
+import { CHANGED_MEANWHILE, FieldworkInUseError, InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError } from "./errors.js";
 import { runMutation, type MutateRequest } from "./mutate.js";
 import { FIND_HELD_OPS, WITHDRAWAL_REVIEWED_OP, appendReviewEntry, readReviewEntries, reviewCauseOf, type ReviewEntry } from "./review.js";
 import { isUnlocked, readFullData, writeProjectData } from "./projects.js";
@@ -196,8 +196,6 @@ function storeOf(identifiable: boolean, legalBasis: string | undefined): MutateR
   return { action: "store", store: { identifiable, hasLocation: false, ...(legalBasis ? { legalBasis } : {}) } };
 }
 
-/** The data changed between the policy check and the change itself: nothing was written. */
-const CHANGED_MEANWHILE = "This record changed while it was being saved; nothing was changed. Try again";
 
 /** Changes to a participant: `null` clears the identifying details. The code never changes (R117 C1). */
 export interface ParticipantPatch {

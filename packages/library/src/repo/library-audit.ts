@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
 import { AuditStore, checkAnchor, unlessAsMoved, type AuditInput, type Head } from "./audit-store.js";
 import { scanIncompleteLines, type IncompleteLine } from "./incomplete-lines.js";
-import type { RepoCore } from "./state.js";
+import { noteDevices, type RepoCore } from "./state.js";
 import { LIBRARY_AUDIT_REASONS_FILE, libraryReasonLine, reasonMac } from "./audit-reasons.js";
 import { appendDurable, assertContained, incompleteTail, truncateDurable, undoAppend } from "./io.js";
 import { SimulatedCrash, maybeCrash } from "./seams.js";
@@ -141,6 +141,7 @@ export async function readLibraryAudit(root: string): Promise<{ events: AuditEve
  */
 export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined, writable: () => boolean, report: (lines: IncompleteLine[]) => void, compareAnchors = true, tidy = writable): Promise<void> {
   const { store: s, events, verify } = await AuditStore.load(dirOf(core.root), core.auditSegmentSize);
+  noteDevices(core, events);
   core.libraryAudit = s;
   core.libraryAuditLast = [...events].reverse().find((e): e is AuditEvent => e !== null) ?? null;
   core.libraryAuditRecent = events.filter((e): e is AuditEvent => e !== null && e.at.slice(0, 10) === core.libraryAuditLast?.at.slice(0, 10));

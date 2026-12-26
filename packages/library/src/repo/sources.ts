@@ -33,7 +33,7 @@ import { SET_ASIDE, joinAnnotations, setAsideFiles } from "./joined-annotations.
 import { decryptBytes, deepEqual, foldName, kindFor, mimeFor, namesIn, readMaybe } from "./io.js";
 import { runMutation, type RefuseHook, type InternalMutateOptions, type MutateRequest, type Tx } from "./mutate.js";
 import { legalBasisFor, pastedPageBasis, type LegalChoice } from "../capture/legal-basis.js";
-import { readFullData, writeProjectData } from "./projects.js";
+import { fullDataInChange, readFullData, writeProjectData } from "./projects.js";
 import { assignableWorkspaceTags, refuseUnknownTags } from "./collections.js";
 import { assignCodes, loadPseudonyms, participantNames, savePseudonyms } from "./pseudonyms.js";
 import { flagIfWithdrawn } from "./withdrawn.js";
@@ -674,7 +674,7 @@ async function writeNewSource(
   const participantIds = [...draft.participantIds];
   if (tx.pseudonymize) {
     const map = await loadPseudonyms(core, st);
-    const data = await readFullData(core, st);
+    const data = await fullDataInChange(core, tx);
     const { codes, participantIds: ids, changed } = assignCodes(draft.creators, map, data, tx);
     for (const pid of ids) if (!participantIds.includes(pid)) participantIds.push(pid);
     if (changed) {

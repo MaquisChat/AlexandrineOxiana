@@ -19,7 +19,7 @@ import { SimulatedCrash, seams, type CrashPoint } from "./testing.js";
 const io = vi.hoisted(() => ({ blindNames: false }));
 vi.mock("./io.js", async (orig) => {
   const real = await orig<typeof import("./io.js")>();
-  return { ...real, namesIn: async (dir: string) => (io.blindNames ? new Set<string>() : real.namesIn(dir)) };
+  return { ...real, takenNames: async (...a: Parameters<typeof real.takenNames>) => (io.blindNames ? new Set<string>() : real.takenNames(...a)) };
 });
 
 const TEXT = "Derivedtextqz: a page's words, café and naïve.\nA second line.";

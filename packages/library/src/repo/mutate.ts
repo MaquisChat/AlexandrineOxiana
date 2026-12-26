@@ -574,6 +574,9 @@ export async function runMutation<T>(
       for (const c of d.conditions) if (!conditions.some((x) => JSON.stringify(x) === JSON.stringify(c))) conditions.push(c);
     }
 
+    // Before the change's marker: a roll-back expects only the change's own entries after its start.
+    await core.recordLogFinding(st, at);
+
     // 2–4. Files, change log, audit (commit point); roll everything back on failure.
     const headBefore = st.audit.head;
     const log = new TxnLog(core.root, projectId, st.rel, allowed.length, st.audit.head?.seq ?? 0);

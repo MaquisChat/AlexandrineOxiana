@@ -467,6 +467,70 @@ describe("a staged file is activated only when it is the committed one (R148)", 
   });
 });
 
+describe("a new code another computer issued is still being put in place (fault 34)", () => {
+  /** Opens the library as another computer, `hours` after the code was issued. */
+  async function asOther(hours = 1): Promise<void> {
+    await lib.close();
+    ring.clear();
+    const clock = () => new Date(Date.parse(NOW) + hours * 3_600_000);
+    lib = await openLibrary(lib.root, mkDeps({ deviceId: "dev-B", appConfigDir: join(tmp, "config-B"), clock }));
+    repo = await openTestRepo(lib, ring, { clock, tz: "UTC", actor: "tester", scryptN: 2 ** 10 });
+  }
+  const unshown = async (pid: string) => (await projectWarnings(repo, pid)).includes(RECOVERY_CODE_UNSHOWN_WARNING);
+  async function stopped(at: CrashPoint): Promise<string> {
+    const { pid } = await encrypted();
+    seams.crashAt = at;
+    await expect(repo.issueRecoveryCode(pid, PASS)).rejects.toBeInstanceOf(SimulatedCrash);
+    return pid;
+  }
+
+  it("the key file in use already equals the waiting one: nothing is done, however late; the computer that issued it finishes it as before", async () => {
+    const pid = await stopped("recovery-mid-activate");
+    const [staged, log] = [await readFile(stagingPath(pid)), await audit(pid)];
+    for (const hours of [1, 100]) {
+      await asOther(hours);
+      expect(await unshown(pid)).toBe(false);
+      expect((await readFile(stagingPath(pid))).equals(staged)).toBe(true);
+      expect(await audit(pid)).toEqual(log);
+      expect(warningKinds()).toEqual([]);
+    }
+    await repo.unlockProject(pid, PASS);
+    await repo.createTag(pid, "harbour"); // so that the issuing computer knows of this one
+    await reopen(); // the computer that issued it
+    expect(await unshown(pid)).toBe(true);
+    expect(await exists(stagingPath(pid))).toBe(false);
+    expect((await audit(pid)).at(-1)!.action).toBe("key.recovery-activated");
+  });
+
+  it("the computer that issued it was replaced long ago: this one, alone now, finishes it and says that the code was not shown", async () => {
+    const pid = await stopped("recovery-mid-activate");
+    await asOther(1);
+    await repo.unlockProject(pid, PASS);
+    await repo.createTag(pid, "harbour");
+    expect(await exists(stagingPath(pid))).toBe(true);
+    await asOther(24 * 40);
+    expect(await unshown(pid)).toBe(true);
+    expect(await exists(stagingPath(pid))).toBe(false);
+    expect((await audit(pid)).at(-1)!.action).toBe("key.recovery-activated");
+  });
+
+  it("the waiting file came first: nothing is done for a day, then as before", async () => {
+    const pid = await stopped("recovery-before-activate");
+    const [staged, active, log] = [await readFile(stagingPath(pid)), await keyFileBytes(pid), await audit(pid)];
+    for (const hours of [1, 23]) {
+      await asOther(hours);
+      expect(await unshown(pid)).toBe(false);
+      expect((await readFile(stagingPath(pid))).equals(staged)).toBe(true);
+      expect((await keyFileBytes(pid)).equals(active)).toBe(true);
+      expect(await audit(pid)).toEqual(log);
+    }
+    await asOther(25);
+    expect(await unshown(pid)).toBe(true);
+    expect(await exists(stagingPath(pid))).toBe(false);
+    expect((await keyFileBytes(pid)).equals(active)).toBe(false);
+  });
+});
+
 describe("issueRecoveryCode and backups (R91, R92)", () => {
   it("a backup made before the change still opens with the OLD recovery code, not the new one", async () => {
     const { pid, code } = await encrypted();
