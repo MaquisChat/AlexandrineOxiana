@@ -62,6 +62,14 @@ export function captionOf(raw: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+/**
+ * FR-1036: a reel with its own sound is listed by gallery-dl as a post, under /p/, because it counts the sound as a second
+ * file. One place (no `sidecar_media_id`) with a video is a reel, whatever its address says, and is asked for as one.
+ */
+function reelLink(d: Record<string, unknown>, url: string): string {
+  return d.type === "post" && str(d.video_url) && !str(d.sidecar_media_id) ? url.replace("instagram.com/p/", "instagram.com/reel/") : url;
+}
+
 /** A post's canonical link from its id when the listing's own link is not usable. */
 export function postUrl(platform: Platform, id: string, handle: string | undefined): string | undefined {
   if (platform === "youtube") return `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
@@ -164,7 +172,8 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
           ...(handle ? { handle } : {}),
           ...(str(user.full_name) ?? str(d.fullname) ? { displayName: str(user.full_name) ?? str(d.fullname) } : {}),
           ...(typeof user.biography === "string" ? { bio: user.biography } : {}),
-          links: linksOf(user.external_url ?? user.bio_links),
+          // One link, and all of them, which may hold it as well; either may be empty.
+          links: linksOf([user.external_url, ...(Array.isArray(user.bio_links) ? (user.bio_links as unknown[]) : [])]),
           ...(str(user.profile_pic_url_hd) ?? str(user.profile_pic_url) ? { avatar: str(user.profile_pic_url_hd) ?? str(user.profile_pic_url) } : {}),
           ...(count("follower_count", "edge_followed_by") !== undefined ? { followers: count("follower_count", "edge_followed_by") } : {}),
           ...(count("following_count", "edge_follow") !== undefined ? { following: count("following_count", "edge_follow") } : {}),
@@ -181,7 +190,7 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
       const ts = highlight ? (Number.isFinite(newest) ? newest : undefined) : (gdlTime(d.post_date) ?? gdlTime(d.date));
       add({
         id,
-        url,
+        url: reelLink(d, url),
         ...(typeof captionOf(d) === "string" ? { caption: captionOf(d) } : {}),
         ...(highlight && str(d.highlight_title) ? { title: str(d.highlight_title) } : {}),
         ...(ts !== undefined ? { timestamp: ts } : {}),
@@ -200,7 +209,7 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
 
 /** The stored, dated profile snapshot (stripped). */
 export function profileSnapshot(platform: Platform, p: ProfileMeta, capturedAt: string, localPrefixes: string[]): Record<string, unknown> {
-  return stripSnapshot(
+  const stored = stripSnapshot<Record<string, unknown> & { links: string[] }>(
     {
       platform,
       capturedAt,
@@ -216,4 +225,5 @@ export function profileSnapshot(platform: Platform, p: ProfileMeta, capturedAt: 
     },
     { localPrefixes },
   );
+  return { ...stored, links: [...new Set(stored.links)] }; // each once, as they are stored
 }

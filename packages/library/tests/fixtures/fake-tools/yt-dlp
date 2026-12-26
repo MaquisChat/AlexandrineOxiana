@@ -43,7 +43,20 @@ if (mode === "notfound") {
 // The file may hold one profile or a list of them (two channels at once); the first that knows the link answers.
 if (process.env.FAKE_PROFILE_FILE) {
   const read = JSON.parse(readFileSync(process.env.FAKE_PROFILE_FILE, "utf8"));
-  for (const prof of Array.isArray(read) ? read : [read]) if (prof.platform !== "instagram") profileRun(prof);
+  for (const prof of Array.isArray(read) ? read : [read]) prof.platform === "instagram" ? reelRun(prof) : profileRun(prof);
+}
+
+// One reel of an Instagram profile, by its own address (the lists are gallery-dl's).
+function reelRun(prof) {
+  const it = prof.items.find((x) => url === `https://www.instagram.com/reel/${x.id}/`);
+  if (!it) return;
+  const info = {
+    id: it.id, title: `Video by ${prof.handle}`, description: it.caption, channel: prof.handle, uploader: prof.displayName, uploader_id: "9990001",
+    timestamp: it.timestamp, webpage_url: url, original_url: url, extractor: "Instagram", extractor_key: "Instagram", ext: "mp4",
+  };
+  writeFileSync(join(out, `${it.id}.info.json`), JSON.stringify(info));
+  if (!args.includes("--skip-download")) writeFileSync(join(out, `${it.id}.mp4`), Buffer.from("\0\0\0\x18ftypmp42 fake reel " + it.id));
+  process.exit(0);
 }
 
 function profileRun(prof) {

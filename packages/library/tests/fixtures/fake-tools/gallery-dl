@@ -112,7 +112,9 @@ function person(prof) {
   const known = ofThisRun ? undefined : memory.get(`instagram user ${prof.handle}`);
   if (known) return known;
   const user = {
-    username: prof.handle, full_name: prof.displayName, biography: prof.bio, external_url: (prof.links ?? [])[0],
+    username: prof.handle, full_name: prof.displayName, biography: prof.bio,
+    // One link, and all of them (which hold it as well); the one may be empty.
+    external_url: prof.externalUrl ?? (prof.links ?? [])[0], bio_links: (prof.links ?? []).map((link) => ({ title: "", url: link, link_type: "external" })),
     follower_count: prof.followers, following_count: prof.following, media_count: prof.items.filter((it) => (it.listing ?? "posts") === "posts").length,
     profile_pic_url: prof.avatar, is_verified: prof.verified ?? false,
     // What it says of the signed-in person.
@@ -149,12 +151,16 @@ function highlightFiles(prof, h, user) {
 }
 
 function profileRun(prof) {
-  // `place`: the name of the post's place, when it has one.
+  // `place`: the name of the post's place, when it has one. A reel (`listing`) is listed with a video and its /reel/
+  // address; one with its own sound (`ownSound`) as a post of two files under /p/, of which the sound is not written.
+  const video = (it) => it.listing === "reels" || it.ownSound;
+  const kind = (it) => (video(it) && !it.ownSound ? "reel" : "post");
   const meta = (it, user) => ({
     category: "instagram", subcategory: "post", post_shortcode: it.id, shortcode: it.id, post_id: `3${it.id.length}000`, likes: 7, liked: true, pinned: it.pinned ? [9990001] : [], description: it.caption,
     ...(it.place ? placeOf(it.place) : {}),
-    username: prof.handle, fullname: prof.displayName, owner_id: "9990001", post_date: date(it.timestamp), date: date(it.timestamp), type: "post",
-    post_url: `https://www.instagram.com/p/${it.id}/`, display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", tagged_users: [], ...(user ? { user } : {}),
+    username: prof.handle, fullname: prof.displayName, owner_id: "9990001", post_date: date(it.timestamp), date: date(it.timestamp), type: kind(it), count: it.ownSound ? 2 : (it.count ?? 1),
+    ...((it.count ?? 1) > 1 ? { sidecar_media_id: `3${it.id.length}000`, sidecar_shortcode: it.id } : {}), video_url: video(it) ? "https://scontent.example/v.mp4?_nc_ht=SECRET&oh=1&oe=2" : null,
+    post_url: `https://www.instagram.com/${kind(it) === "reel" ? "reel" : "p"}/${it.id}/`, display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", tagged_users: [], ...(user ? { user } : {}),
   });
   const highlights = prof.highlights ?? [];
   const highlight = highlights.find((h) => url.includes(`/stories/highlights/${h.id}/`));

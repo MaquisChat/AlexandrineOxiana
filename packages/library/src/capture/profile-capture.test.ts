@@ -96,6 +96,8 @@ interface Profile {
   cutAfter?: number;
   /** Instagram: shown only to followers. */
   private?: boolean;
+  /** Instagram: the one link beside the list of all (default: the first of them). */
+  externalUrl?: string;
   /** Instagram's highlights: number, title, the number and time of each picture, and when the signed-in person last watched it. */
   highlights?: Array<{ id: string; title: string; pictures: Array<{ id: string; timestamp: number }>; seen?: number }>;
 }
@@ -1103,6 +1105,31 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
     const p = await project();
     expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 5 });
     expect(worker.submitted.slice(1).map((j) => new URL(j.input).pathname)).toEqual([9, 12, 11, 10, 8].map((n) => `/p/${igId(n)}/`));
+  });
+
+  it("FR-1036: a reel with its own sound, which is listed as a post, is saved as the reel it is; pictures and posts of several parts stay posts", async () => {
+    const prof = synthetic("instagram");
+    const [a, b, c, d] = prof.items;
+    await setProfile({ ...prof, items: [{ ...a!, ownSound: true }, { ...b!, listing: "reels" }, c!, { ...d!, ownSound: true, count: 2 }] as Item[] });
+    const p = await project();
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false, contentTypes: ["posts", "reels"] })).toMatchObject({ created: 4, failed: 0 });
+    const asked = Object.fromEntries(worker.submitted.filter((j) => !j.params.flatList).map((j) => [new URL(j.input).pathname, j.params.tool]));
+    expect(asked).toEqual({ [`/reel/${a!.id}/`]: "yt-dlp", [`/p/${c!.id}/`]: "gallery-dl", [`/p/${d!.id}/`]: "gallery-dl", [`/reel/${b!.id}/`]: "yt-dlp" });
+    const reel = await byPost(p.id, a!.id);
+    expect(reel.source.identifiers.url).toBe(`https://www.instagram.com/reel/${a!.id}/`);
+    expect(reel.source.title.variants[0]!.value).toBe("Dance number 12 at the market");
+    expect(reel.assets.some((x) => x.kind === "video")).toBe(true);
+  });
+
+  it("FR-1036: all links of an Instagram profile are kept, each once, also when the one apart is empty", async () => {
+    const links = ["https://example.org/shop?utm_source=ig", "https://example.org/songs"];
+    for (const externalUrl of ["https://example.org/shop?utm_source=bio", ""]) {
+      await setProfile({ ...synthetic("instagram"), items: [item(1, "instagram")], links, externalUrl });
+      const p = await project();
+      const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
+      const copy = (await repo.getSource(p.id, r.profileSourceId!)).assets.find((x) => x.kind === "profile-snapshot")!;
+      expect((JSON.parse(await readFile(join(lib.root, copy.path), "utf8")) as { links: string[] }).links).toEqual(["https://example.org/shop", "https://example.org/songs"]);
+    }
   });
 
   it("I1: a list that barely overlaps the known posts marks nothing (sanity guard)", async () => {
