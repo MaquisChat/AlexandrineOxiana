@@ -321,6 +321,8 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
   }, [focusOnOpen, sourceId]);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState({ title: "", issued: "", publisher: "" });
+  /** FR-997: what the form was filled with when it was opened (the record on screen may change under the open form). */
+  const filled = useRef<Partial<typeof draft>>(draft);
   const [saving, setSaving] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const [recheckNote, setRecheckNote] = useState<string | undefined>();
@@ -373,6 +375,18 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     // R29-H M1: every path that shows a record passes here.
     menuFollowsRecord(f);
   };
+  /**
+   * FR-873: the answer of a change outranks every read asked before it: such a read may hold the record from before the
+   * change, however late it answers. `changes` counts the changes' answers shown; a read notes it when it is sent, and
+   * is not drawn once it has moved on.
+   */
+  const changes = useRef(0);
+  /** Shows a change's answer. A read of the page still out is replaced by a new one (the saved comments wait for it). */
+  const showChange = (f: VerifiedSource) => {
+    changes.current++;
+    showFile(f);
+    if (recordOut.current) setReloads((n) => n + 1);
+  };
   useEffect(
     () => () => {
       gen.current++;
@@ -405,20 +419,21 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
       putLineMenu(undefined);
     }
     const g = gen.current;
+    const c = changes.current;
     let live = true;
     // FR-756: given up after `firstReadMs` (its request cancelled), and cancelled when the panel is closed.
     const ac = new AbortController();
     recordOut.current = true;
     readWithin((signal) => api.sources.get(projectId, sourceId, { signal }), firstReadMs, ac.signal)
       .then((f) => {
-        if (!live || g !== gen.current) return;
+        if (!live || g !== gen.current || c !== changes.current) return;
         recordOut.current = false;
         setUnanswered(undefined);
         setConfirmedRecord(requestedRecord);
         showFile(f as VerifiedSource);
       })
       .catch((err: unknown) => {
-        if (!live || g !== gen.current) return;
+        if (!live || g !== gen.current || c !== changes.current) return;
         recordOut.current = false;
         // No answer: its own sentence alone, with "Try again"; an answer the panel handles as before. R623 (Minor 1): the
         // alert of the read before (a refusal) is replaced when this read settles, as a failure replaced it before.
@@ -516,7 +531,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
       const f = await api.verification.confirmField(projectId, sourceId, field, value);
       if (g !== gen.current) return;
       refocus.current = field;
-      showFile(f as VerifiedSource);
+      showChange(f as VerifiedSource);
       onChanged?.();
     } catch (err) {
       throw new Error(failed(err, "The library service did not answer."));
@@ -540,7 +555,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     try {
       const f = await api.verification.recheckSource(projectId, sourceId);
       if (g !== gen.current) return;
-      showFile(f as VerifiedSource);
+      showChange(f as VerifiedSource);
       setRecheckNote("Rechecked. The badges show the result.");
       onChanged?.();
     } catch (err) {
@@ -595,11 +610,13 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     const g = gen.current;
     const t = setTimeout(
       () => {
+        const c = changes.current;
         apiRef.current.sources
           .get(projectId, sourceId)
           .then((f) => {
             if (g !== gen.current) return;
-            showFile(f as VerifiedSource);
+            // FR-873: a change answered since: not drawn, but counted as a read, so that the follow-up goes on.
+            if (c === changes.current) showFile(f as VerifiedSource);
             setRetry((r) => (r.state === "started" ? { ...r, reads: r.reads + 1 } : r));
           })
           .catch((err: unknown) => {
@@ -620,7 +637,9 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
 
   // ---- editing ----
   const startEdit = () => {
-    setDraft({ title, issued: typeof src?.issued === "string" ? src.issued : "", publisher: typeof src?.publisher === "string" ? src.publisher : "" });
+    const now = { title, issued: typeof src?.issued === "string" ? src.issued : "", publisher: typeof src?.publisher === "string" ? src.publisher : "" };
+    filled.current = now;
+    setDraft(now);
     setEditing(true);
   };
 
@@ -628,21 +647,33 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     e.preventDefault();
     if (!src || readOnly) return;
     const patch: SourcePatch = {};
-    const t = draft.title.trim();
-    if (t && t !== title) {
+    // FR-997: the text the person gave a field; undefined where that is still what the form was filled with (the record
+    // may hold a newer value by now, which stays), or what the record says already.
+    const given = (field: keyof typeof draft, recorded: unknown): string | undefined => {
+      const text = draft[field].trim();
+      const before = filled.current[field];
+      return draft[field] === before || text === before || text === recorded ? undefined : text;
+    };
+    const t = given("title", title);
+    if (t) {
       const first = variants[0] ?? { kind: "original", value: "" };
       patch.title = { variants: [{ ...first, value: t }, ...variants.slice(1)] };
     }
-    if (draft.issued.trim() !== (src.issued ?? "")) patch.issued = draft.issued.trim();
-    if (draft.publisher.trim() !== (src.publisher ?? "")) patch.publisher = draft.publisher.trim();
+    const issued = given("issued", src.issued ?? "");
+    if (issued !== undefined) patch.issued = issued;
+    const publisher = given("publisher", src.publisher ?? "");
+    if (publisher !== undefined) patch.publisher = publisher;
     if (!Object.keys(patch).length) return setEditing(false);
+    // A field once sent is the person's own from here on: should the answer be lost, the record may hold what was sent,
+    // and the first text typed back is then a change like any other.
+    filled.current = Object.fromEntries(Object.entries(filled.current).filter(([field]) => !(field in patch)));
     const g = gen.current;
     setSaving(true);
     setError(undefined);
     try {
       const f = await api.sources.update(projectId, sourceId, patch);
       if (g !== gen.current) return;
-      showFile(f as VerifiedSource);
+      showChange(f as VerifiedSource);
       setEditing(false);
       onChanged?.();
     } catch (err) {
@@ -721,7 +752,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     try {
       const f = await call();
       if (g !== gen.current) return;
-      showFile(f as VerifiedSource);
+      showChange(f as VerifiedSource);
       headingIfLost();
       onChanged?.();
     } catch (err) {

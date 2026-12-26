@@ -1,9 +1,11 @@
+import { COMMENTS_TEXT } from "@ao/shared";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { server, serviceError, SOURCE_FILE, STYLES, testApi, TOKEN, url, useMockService } from "../test/service";
 import {
+  CROSSREF,
   FIELD_CREATORS_UNVERIFIED,
   FIELD_DOI_CONFIRMED,
   FIELD_ISSUED_CONFLICT,
@@ -1335,6 +1337,236 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     });
   }
 
+  // ---- FR-873: the answer of a change outranks every read that was asked before it ----
+  /**
+   * One source, kept by the handlers: one destroyed file's line is listed and one is hidden, it has checked fields, saved
+   * comments and a viewing copy that failed. Every change is made at once and answered with the record. A read takes the
+   * record as it is when the request arrives, as the service does; the one after `holdNextRead` then waits with it, a
+   * slow older read, until the test lets it go.
+   */
+  function serveChanges() {
+    type Rec = Record<string, unknown> & { source: Record<string, unknown>; assets: Array<Record<string, unknown>>; fields: Array<Record<string, unknown> & { field: string }> };
+    const comments = { ...SOURCE_FILE.assets[0]!, id: "comments", kind: "platform-comments", path: "Dissertation/Sources/s1/comments.json", mime: "application/json" };
+    let rec: Rec = {
+      ...PROXY_FAILED_SOURCE,
+      fields: FIELDS.map((f) => ({ ...f })),
+      assets: [...PROXY_FAILED_SOURCE.assets, comments, gone("g1", "one.m4a"), gone("g0", "zero.m4a", { hiddenFromListAt: HID })],
+    };
+    const asked = { reads: 0 };
+    let hold: Promise<void> | undefined;
+    const change = (next: Partial<Rec>) => {
+      rec = { ...rec, ...next } as Rec;
+      return HttpResponse.json(rec);
+    };
+    server.use(
+      http.get(url("/projects/:id/sources/:sid"), async () => {
+        asked.reads++;
+        const now = rec;
+        const wait = hold;
+        hold = undefined;
+        await wait;
+        return HttpResponse.json(now);
+      }),
+      http.get(url("/styles"), () => HttpResponse.json(STYLES)),
+      http.post(url("/projects/:id/sources/:sid/assets/:aid/hide-row"), ({ params }) => change({ assets: rec.assets.map((a) => (a.id === params.aid ? { ...a, hiddenFromListAt: HID } : a)) })),
+      http.post(url("/projects/:id/sources/:sid/show-rows"), () => change({ assets: rec.assets.map((a) => Object.fromEntries(Object.entries(a).filter(([k]) => k !== "hiddenFromListAt"))) })),
+      http.patch(url("/projects/:id/sources/:sid"), async ({ request }) => {
+        const patch = (await request.json()) as Record<string, unknown>;
+        return change({ source: { ...rec.source, ...patch } });
+      }),
+      http.post(url("/projects/:id/sources/:sid/recheck"), () => change({ fields: rec.fields.map((f) => (f.field === "/title" ? { ...f, status: "conflict", reason: "The DOI resolves to a different work." } : f)) })),
+      http.patch(url("/projects/:id/sources/:sid/fields"), async ({ request }) => {
+        const { field, value } = (await request.json()) as { field: string; value: unknown };
+        return change({ source: { ...rec.source, [field.slice(1)]: value }, fields: rec.fields.map((f) => (f.field === field ? { ...f, status: "user-confirmed", checks: ["user"] } : f)) });
+      }),
+      http.post(url("/jobs/retry"), () => HttpResponse.json({ retrying: true })),
+    );
+    return {
+      asked,
+      change,
+      holdNextRead() {
+        const g = gate();
+        hold = g.held;
+        return g;
+      },
+    };
+  }
+  /** Each kind of change the panel draws the answer of: how it is made, and what is then on the screen. */
+  const CHANGES: Array<{ what: string; make(region: HTMLElement): void; shown(region: HTMLElement): void }> = [
+    {
+      what: "a hidden line",
+      make: (region) => {
+        fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+        fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
+      },
+      shown: (region) => {
+        expect(lineOf(region, "one.m4a")).toBeUndefined();
+        expect(notListed(region)?.querySelector(".ao-files-hidden__count")?.textContent).toBe("2 destroyed files are not listed.");
+      },
+    },
+    {
+      what: "List again",
+      make: (region) => void fireEvent.click(listAgainOf(region)),
+      shown: (region) => {
+        expect(lineOf(region, "zero.m4a")).toBeTruthy();
+        expect(notListed(region)).toBeNull();
+      },
+    },
+    {
+      what: "a saved title",
+      make: (region) => {
+        fireEvent.click(within(region).getByRole("button", { name: "Edit details" }));
+        fireEvent.change(within(region).getByLabelText("Title"), { target: { value: "Ethnography at Work, revised" } });
+        fireEvent.click(within(region).getByRole("button", { name: "Save" }));
+      },
+      shown: (region) => {
+        expect(within(region).getByRole("heading", { level: 2 }).textContent).toBe("Ethnography at Work, revised");
+        expect(within(region).queryByRole("button", { name: "Save" })).toBeNull();
+      },
+    },
+    {
+      what: "a recheck",
+      make: (region) => void fireEvent.click(within(region).getByRole("button", { name: "Recheck" })),
+      shown: (region) => void expect(within(region).queryByRole("button", { name: "Title: Conflict" })).not.toBeNull(),
+    },
+    {
+      what: "a confirmed value",
+      make: (region) => {
+        fireEvent.click(within(region).getByRole("button", { name: "Publication date: Conflict" }));
+        fireEvent.click(screen.getByRole("radio", { name: /2018/ }));
+        fireEvent.click(screen.getByRole("button", { name: "Confirm this value" }));
+      },
+      shown: (region) => {
+        expect(within(region).queryByRole("button", { name: "Publication date: Confirmed by you" })).not.toBeNull();
+        expect(within(region).queryByText("2018")).not.toBeNull();
+      },
+    },
+  ];
+  const commentsOf = (region: HTMLElement) => within(region).queryByRole("region", { name: COMMENTS_TEXT.heading });
+  /** Waits until every read the panel asked for has ended, then one more turn for the panel to draw. */
+  async function readsEnded(called: Record<string, number>, settled: Record<string, number>) {
+    await waitFor(() => expect(settled.get).toBe(called.get));
+    await act(() => new Promise<void>((r) => setTimeout(r, 0)));
+  }
+
+  for (const c of CHANGES) {
+    it(`FR-873: ${c.what}, made while the source is read again: the older read, answered last, does not take it back; one more read brings the saved comments back`, async () => {
+      const service = serveChanges();
+      const { api, called, settled } = countedApi();
+      const view = render(<SourceDetail {...props(api)} sourceId="s1" refreshKey={0} />);
+      const region = await screen.findByRole("region", { name: "Source details" });
+      await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+      expect(commentsOf(region)).not.toBeNull();
+      // A second read goes out (a project check finished): it holds the record from before the change.
+      const older = service.holdNextRead();
+      view.rerender(<SourceDetail {...props(api)} sourceId="s1" refreshKey={1} />);
+      await waitFor(() => expect(service.asked.reads).toBe(2));
+      c.make(region);
+      await waitFor(() => c.shown(region));
+      older.open();
+      await readsEnded(called, settled);
+      c.shown(region);
+      await waitFor(() => expect(commentsOf(region)).not.toBeNull());
+      c.shown(region);
+      expect(called.get).toBe(3);
+    });
+
+    it(`FR-873: ${c.what}, made while a read of the 'Try again' follow-up is out: that read, answered last, does not take it back, and the follow-up goes on to its end`, async () => {
+      const service = serveChanges();
+      const { api, called, settled } = countedApi();
+      render(<SourceDetail {...props(api)} sourceId="s1" retryPollMs={20} />);
+      const region = await screen.findByRole("region", { name: "Source details" });
+      await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+      const work = () => within(region).queryByRole("region", { name: "Viewing copies and text recognition" });
+      const older = service.holdNextRead();
+      fireEvent.click(within(work()!).getByRole("button", { name: "Try again" }));
+      await waitFor(() => expect(service.asked.reads).toBe(2));
+      c.make(region);
+      await waitFor(() => c.shown(region));
+      // The next read of the follow-up is held too: what is on the screen until then is what the older one left there.
+      const next = service.holdNextRead();
+      older.open();
+      await waitFor(() => expect(service.asked.reads).toBe(3));
+      c.shown(region);
+      // The work finishes: the follow-up reads on until it sees that, and then stops.
+      service.change({ pendingProxies: [] });
+      next.open();
+      await waitFor(() => expect(work()).toBeNull());
+      await readsEnded(called, settled);
+      c.shown(region);
+      expect(commentsOf(region)).not.toBeNull();
+      expect(called.get).toBe(4);
+    });
+  }
+
+  it("FR-873: the changes made while no read is out ask for no read", async () => {
+    serveChanges();
+    const { api, called } = countedApi();
+    render(<SourceDetail {...props(api)} sourceId="s1" />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    for (const c of CHANGES) {
+      c.make(region);
+      await waitFor(() => c.shown(region));
+    }
+    expect(called.get).toBe(1);
+    expect(commentsOf(region)).not.toBeNull();
+  });
+
+  it.each(["answers", "fails"])("FR-873: the older read %s just after the change, before the screen is redrawn: nothing of it is shown, not even until the next read is answered", async (end) => {
+    const before = { ...SOURCE_FILE, assets: [gone("g1", "one.m4a")] };
+    const after = { ...SOURCE_FILE, assets: [gone("g1", "one.m4a", { hiddenFromListAt: HID })] };
+    server.use(http.get(url("/styles"), () => HttpResponse.json(STYLES)));
+    let hidden!: (f: unknown) => void;
+    let older!: (f: unknown) => void;
+    let reads = 0;
+    const real = testApi();
+    const answers = [Promise.resolve<unknown>(before), new Promise<unknown>((answer, fail) => (older = end === "fails" ? () => fail(new Error("The older read failed.")) : answer))];
+    const sources = {
+      ...real.sources,
+      // The third read, the one the change asks for, is never answered here.
+      get: (() => answers[reads++] ?? new Promise(() => undefined)) as unknown as typeof real.sources.get,
+      hideRow: (() => new Promise((r) => (hidden = r))) as unknown as typeof real.sources.hideRow,
+    };
+    const api = { ...real, sources };
+    const view = render(<SourceDetail {...props(api)} sourceId="s1" refreshKey={0} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    view.rerender(<SourceDetail {...props(api)} sourceId="s1" refreshKey={1} />);
+    expect(reads).toBe(2);
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
+    // React redraws only at the end of `act`: the two answers arrive one after the other before that.
+    await act(async () => {
+      hidden(after);
+      await new Promise((r) => setTimeout(r, 0));
+      older(before);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(lineOf(region, "one.m4a")).toBeUndefined();
+    expect(notListed(region)?.querySelector(".ao-files-hidden__count")?.textContent).toBe(ONE);
+    expect(within(region).queryByRole("alert")).toBeNull();
+    expect(reads).toBe(3);
+  });
+
+  it("FR-873: a change made between two reads of the 'Try again' follow-up: the next one, asked for after it, is drawn", async () => {
+    const service = serveChanges();
+    const { api, called, settled } = countedApi();
+    render(<SourceDetail {...props(api)} sourceId="s1" retryPollMs={1500} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    fireEvent.click(within(region).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(called.get).toBe(2));
+    await readsEnded(called, settled);
+    CHANGES[0]!.make(region);
+    await waitFor(() => CHANGES[0]!.shown(region));
+    expect(called.get, "the follow-up still waits").toBe(2);
+    service.change({ source: { ...PROXY_FAILED_SOURCE.source, publisher: "Harbour Press" } });
+    await waitFor(() => expect(within(region).queryByText("Harbour Press")).not.toBeNull(), { timeout: 4000 });
+    expect(called.get, "drawn from the very next read").toBe(3);
+    CHANGES[0]!.shown(region);
+  });
+
   // ---- R29-H fixes: the open menu does not outlive the record it was opened on (H-2) ----
   // R29-H M2 (replaces H-2's "closed when the panel reads its record again"): a read that still draws the line keeps it.
   it("R29-H M2: a re-read the person did not start (refreshKey) that still draws the line leaves the menu open: the same element, the focus still on its item", async () => {
@@ -1666,5 +1898,178 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(lineOf(region, "interview.vtt")!.textContent).toBe(words);
     expect(screen.getByRole("link", { name: "Open the transcript" }).getAttribute("href")).toBe(href);
     expect(notListed(region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe(ONE);
+  });
+});
+
+// FR-997: the record under the open form can change (a value confirmed in its box, a project check that finished). Save
+// sends what the person changed in the form, never the text that a field was filled with and nobody touched.
+describe("SourceDetail: \"Edit details\" while the record under it changes (FR-997)", () => {
+  const OTHER_TITLE = "Ethnography at Work: A Study";
+  const TITLE_CONFLICT = {
+    ...FIELD_TITLE_VERIFIED, status: "conflict" as const, checks: ["draft-vs-evidence"], reason: "The title recorded here does not match what an online lookup (crossref) says.", current: "Ethnography at Work", values: [{ value: OTHER_TITLE, from: CROSSREF }],
+  };
+
+  /** The panel over a record the handlers keep (`first`: fields of it that differ), its form open. `saved`: the body of each save. */
+  async function openForm(first: Record<string, unknown> = {}) {
+    let rec = withFields([FIELD_ISSUED_CONFLICT, FIELD_PUBLISHER_SINGLE, TITLE_CONFLICT], { source: { ...SOURCE_FILE.source, ...first } }) as ReturnType<typeof withFields> & { source: Record<string, unknown> };
+    const change = (source: Record<string, unknown>) => {
+      rec = { ...rec, source: { ...rec.source, ...source } };
+      return HttpResponse.json(rec);
+    };
+    const saved: Array<Record<string, unknown>> = [];
+    server.use(
+      http.get(url("/projects/:id/sources/:sid"), () => HttpResponse.json(rec)),
+      http.get(url("/styles"), () => HttpResponse.json(STYLES)),
+      http.patch(url("/projects/:id/sources/:sid"), async ({ request }) => {
+        const patch = (await request.json()) as Record<string, unknown>;
+        saved.push(patch);
+        return change(patch);
+      }),
+      http.patch(url("/projects/:id/sources/:sid/fields"), async ({ request }) => {
+        const { field, value } = (await request.json()) as { field: string; value: unknown };
+        rec = { ...rec, fields: rec.fields.map((f) => (f.field === field ? { ...f, status: "user-confirmed" as const, checks: ["user"] } : f)) };
+        return change({ [field.slice(1)]: value });
+      }),
+    );
+    const at = (refreshKey: number) => <SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} refreshKey={refreshKey} />;
+    const view = render(at(0));
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await within(region).findByRole("heading", { level: 2, name: "Ethnography at Work" });
+    const edit = () => void fireEvent.click(within(region).getByRole("button", { name: "Edit details" }));
+    edit();
+    const input = (name: "Title" | "Date" | "Publisher") => within(region).getByLabelText(name) as HTMLInputElement;
+    return {
+      region, saved, edit, input,
+      type: (name: "Title" | "Date" | "Publisher", value: string) => void fireEvent.change(input(name), { target: { value } }),
+      /** Presses Save and waits until the form is closed. */
+      async save() {
+        fireEvent.click(within(region).getByRole("button", { name: "Save" }));
+        await waitFor(() => expect(within(region).queryByRole("button", { name: "Save" })).toBeNull());
+      },
+      /** The record changes elsewhere, and the panel reads it again under the open form (a project check finished). */
+      async changedElsewhere(source: Record<string, unknown>, seen: string) {
+        change(source);
+        view.rerender(at(1));
+        expect(await within(region).findByText(seen)).toBeTruthy();
+      },
+    };
+  }
+
+  it("a title confirmed in its box while the form is open, then only the publisher changed: the save carries the publisher alone, and the confirmed title stays", async () => {
+    const { region, saved, edit, input, type, save } = await openForm();
+    fireEvent.click(within(region).getByRole("button", { name: "Title: Conflict" }));
+    fireEvent.click(screen.getByRole("radio", { name: /A Study/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm this value" }));
+    await within(region).findByRole("heading", { level: 2, name: OTHER_TITLE });
+    // The form keeps the text it was filled with.
+    expect(input("Title").value).toBe("Ethnography at Work");
+    type("Publisher", "Harbour Press");
+    await save();
+    expect(saved).toEqual([{ publisher: "Harbour Press" }]);
+    expect(within(region).getByRole("heading", { level: 2 }).textContent).toBe(OTHER_TITLE);
+    // Opened again, it is filled with the record as it is now.
+    edit();
+    expect([input("Title").value, input("Date").value, input("Publisher").value]).toEqual([OTHER_TITLE, "2019", "Harbour Press"]);
+  });
+
+  it("the record read again under the open form, then only the title changed: the newer date and publisher are not sent back, and the title's other versions are those on the screen", async () => {
+    const { region, saved, input, type, save, changedElsewhere } = await openForm();
+    const original = { lang: "en", kind: "original", value: "Ethnography at Work" };
+    const translation = { lang: "ar", kind: "translation", value: "إثنوغرافيا في العمل" };
+    await changedElsewhere({ issued: "2018", publisher: "Polity", title: { variants: [original, translation] } }, "Polity");
+    expect([input("Title").value, input("Date").value, input("Publisher").value]).toEqual(["Ethnography at Work", "2019", "University Press"]);
+    type("Title", "Ethnography at Work, revised");
+    await save();
+    expect(saved).toEqual([{ title: { variants: [{ ...original, value: "Ethnography at Work, revised" }, translation] } }]);
+    expect(within(region).getByText("2018")).toBeTruthy();
+    expect(within(region).getByText("Polity")).toBeTruthy();
+  });
+
+  it("a field the person did change wins over the newer record; one typed as the record already says it is not sent", async () => {
+    const { region, saved, type, save, changedElsewhere } = await openForm();
+    await changedElsewhere({ issued: "2018", publisher: "Polity" }, "Polity");
+    type("Date", "2020");
+    type("Publisher", "Polity");
+    await save();
+    expect(saved).toEqual([{ issued: "2020" }]);
+    expect(within(region).getByText("2020")).toBeTruthy();
+  });
+
+  it("a stored publisher with a space at its end, untouched in the form, is not sent back without it", async () => {
+    const { saved, input, type, save } = await openForm({ publisher: "University Press " });
+    expect(input("Publisher").value).toBe("University Press ");
+    type("Date", "2020");
+    await save();
+    expect(saved).toEqual([{ issued: "2020" }]);
+  });
+
+  it("nothing changed in the form but a space at an end, the record changed under it: Save closes the form and sends nothing", async () => {
+    const { region, saved, type, save, changedElsewhere } = await openForm();
+    await changedElsewhere({ issued: "2018", publisher: "Polity", title: { variants: [{ lang: "en", kind: "original", value: OTHER_TITLE }] } }, "Polity");
+    type("Publisher", "University Press ");
+    await save();
+    expect(saved).toEqual([]);
+    expect(within(region).getByRole("heading", { level: 2 }).textContent).toBe(OTHER_TITLE);
+    expect(within(region).getByText("2018")).toBeTruthy();
+  });
+
+  it("a save whose answer is lost, the record then read again with what it saved: the first text typed back is sent; a field that save did not carry, and nobody touched, is not", async () => {
+    const { region, saved, type, save, changedElsewhere } = await openForm();
+    server.use(http.patch(url("/projects/:id/sources/:sid"), () => HttpResponse.error(), { once: true }));
+    type("Publisher", "Harbour Press");
+    fireEvent.click(within(region).getByRole("button", { name: "Save" }));
+    await within(region).findByRole("alert");
+    await changedElsewhere({ issued: "2018", publisher: "Harbour Press" }, "Harbour Press");
+    type("Publisher", "University Press");
+    await save();
+    expect(saved).toEqual([{ publisher: "University Press" }]);
+    expect(within(region).getByText("2018")).toBeTruthy();
+  });
+
+  it("a save that failed is sent again, the same, when Save is pressed again with nothing typed in between", async () => {
+    const { region, saved, type, save } = await openForm();
+    type("Publisher", "Harbour Press");
+    let refused: unknown;
+    server.use(
+      http.patch(
+        url("/projects/:id/sources/:sid"),
+        async ({ request }) => {
+          refused = await request.json();
+          return HttpResponse.json({ error: { code: "INTERNAL", message: "It could not be saved." } }, { status: 500 });
+        },
+        { once: true },
+      ),
+    );
+    fireEvent.click(within(region).getByRole("button", { name: "Save" }));
+    await within(region).findByRole("alert");
+    await save();
+    expect([refused, ...saved]).toEqual([{ publisher: "Harbour Press" }, { publisher: "Harbour Press" }]);
+  });
+
+  it("a record without a date: the untouched empty date is not sent; a date typed and taken away again is not either", async () => {
+    const { region, saved, type, save } = await openForm({ issued: undefined });
+    type("Date", "2020");
+    type("Date", "");
+    type("Publisher", "Harbour Press");
+    await save();
+    expect(saved).toEqual([{ publisher: "Harbour Press" }]);
+    expect(region).toBeTruthy();
+  });
+
+  it("an emptied title is not sent", async () => {
+    const { region, saved, type, save } = await openForm();
+    type("Title", "");
+    type("Date", "2020");
+    await save();
+    expect(saved).toEqual([{ issued: "2020" }]);
+    expect(within(region).getByRole("heading", { level: 2 }).textContent).toBe("Ethnography at Work");
+  });
+
+  it("an emptied date and an emptied publisher are sent, so that a wrong value can be taken away", async () => {
+    const { saved, type, save } = await openForm();
+    type("Date", "");
+    type("Publisher", " ");
+    await save();
+    expect(saved).toEqual([{ issued: "", publisher: "" }]);
   });
 });
