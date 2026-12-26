@@ -163,6 +163,8 @@ export interface ZoteroAnnotationRow {
   key: string;
   type: number;
   authorName?: string | null;
+  /** The member of a group library who made it: its name where it has none of its own (FR-1022). */
+  madeBy?: string | null;
   text?: string | null;
   comment?: string | null;
   color?: string | null;
@@ -183,7 +185,7 @@ export function zoteroAnnotation(row: ZoteroAnnotationRow, file: string | undefi
   const body = row.type === 6 ? quote || comment : comment;
   const color = text(row.color);
   const pageLabel = text(row.pageLabel).slice(0, 64);
-  const author = text(row.authorName).slice(0, 200);
+  const author = (text(row.authorName) || text(row.madeBy)).slice(0, 200);
   const createdAt = zoteroTimestamp(row.dateAdded);
   const found = anchorOf(row.position);
   const sortIndex = sortIndexOf(row.sortIndex);

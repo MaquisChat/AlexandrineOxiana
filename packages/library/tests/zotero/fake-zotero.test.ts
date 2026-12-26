@@ -198,6 +198,18 @@ describe("FakeZotero: the bin and deletions", () => {
   });
 });
 
+describe("FakeZotero: who made an item", () => {
+  it("a group library's items name their maker, with an empty name where the account has no display name; a person's own do not", async () => {
+    z.addGroup(7, "Reading group");
+    const meta = async (ref: string, path: string, by?: { id: number; username: string; name?: string }) => ((await get(`${path}/items/${z.addItem(ref, article("A"), by ? { by } : {})}`)).json() as { meta: Record<string, unknown> }).meta;
+    expect(await meta("group:7", "/groups/7", { id: 501, username: "ada_n", name: "Ada Nwosu" })).toEqual({
+      createdByUser: { id: 501, username: "ada_n", name: "Ada Nwosu", links: { alternate: { href: "https://www.zotero.org/ada_n", type: "text/html" } } },
+    });
+    expect(await meta("group:7", "/groups/7")).toMatchObject({ createdByUser: { id: 42, username: "fake-user", name: "" } });
+    expect(await meta(U, "/users/42")).toEqual({});
+  });
+});
+
 describe("FakeZotero: keys and permissions", () => {
   it("a revoked key is 403 everywhere", async () => {
     z.addItem(U, article("A"));

@@ -633,6 +633,20 @@ describe("FR-1022: what Zotero holds and the app has a place for", () => {
     // Less than a day, or no day at all: nothing is made up.
     for (const v of ["2021-07", "2021", "2021-02-30", "2021-07-01 25:00:00", "2021-07-01T10:11:12+02:00", "yesterday"]) expect(accessed(v), v).toBeUndefined();
   });
+
+  it("in a group library a highlight or comment without a name of its own has the name of the member who made it", async () => {
+    await withMore();
+    const names = async (libraryId?: number) =>
+      Object.fromEntries((await collect(zoteroLocalAdapter(dataDir, libraryId ? { libraryId } : {}))).flatMap((i) => i.annotations ?? []).map((a) => [a.key.slice("zotero:".length), a.author]));
+    // GRPANN33 has a name of its own; GRPANN55 was written by another program, GRPANN66 by nobody Zotero recorded: as in Zotero, no name.
+    expect(await names(2)).toEqual({ GRPANN22: "Ada Nwosu", GRPANN33: "Fieldwork Desk", GRPANN44: "femi_o", GRPANN55: undefined, GRPANN66: undefined });
+    // A person's own library: no name, whatever the table held.
+    zoteroEdit((db) => db.prepare("INSERT INTO groupItems (itemID, createdByUserID) VALUES (113, 501)").run());
+    expect((await names()).ANNOMMM2).toBeUndefined();
+    // A file without the table is read as before.
+    zoteroEdit((db) => db.exec("DROP TABLE groupItems"));
+    expect(await names(2)).toEqual({ GRPANN22: undefined, GRPANN33: "Fieldwork Desk", GRPANN44: undefined, GRPANN55: undefined, GRPANN66: undefined });
+  });
 });
 
 describe("Zotero RDF wording (R71)", () => {

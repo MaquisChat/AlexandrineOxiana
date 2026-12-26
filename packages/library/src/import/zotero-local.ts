@@ -31,7 +31,8 @@
  *     outside the storage folder needs the user's approval (R67, the dry run lists it); linked URLs
  *     and embedded images are not files and are skipped;
  *   - reader annotations (highlight, underline, note, image, ink, text) → annotations anchored in
- *     their PDF (page = position.pageIndex + 1, rectangles) or EPUB (CFI) — zoteroAnnotation();
+ *     their PDF (page = position.pageIndex + 1, rectangles) or EPUB (CFI) — zoteroAnnotation(); in a group
+ *     library, one without a name of its own has the name of the member who made it (`groupItems`, `users`; FR-1022);
  *   - citation key: the one Zotero itself holds (its field `citationKey`), then Better BibTeX's database
  *     (the file of an older version can lie beside Zotero's own key, FR-1022), then a "Citation Key:" line in
  *     Extra, else none (the library generates family + year + first title word, unique within the project).
@@ -120,7 +121,7 @@ const REQUIRED_TABLES = [
   "collections", "collectionItems", "tags", "itemTags", "itemNotes", "itemAttachments", "itemAnnotations", "deletedItems",
   "itemRelations", "relationPredicates",
 ];
-const OPTIONAL_TABLES = ["syncedSettings", "deletedCollections"];
+const OPTIONAL_TABLES = ["syncedSettings", "deletedCollections", "users", "groupItems"];
 
 class ZoteroUnreadable extends Error {
   constructor(readonly reason: string) {
@@ -205,6 +206,8 @@ interface Snapshot {
   collectionPaths: Map<number, string[][]>;
   tagColors: Map<string, string>;
   bbt: Map<string, string>;
+  /** A group library whose file records which member made each item (FR-1022). */
+  makers: boolean;
 }
 
 function readSnapshot(db: Database.Database, libraryId: number, bbtDb: Database.Database | undefined, note: (t: string) => void): Snapshot {
@@ -358,11 +361,12 @@ function readSnapshot(db: Database.Database, libraryId: number, bbtDb: Database.
       note(ZOTERO_NOTES.bbt);
     }
   }
-  return { items, byId, deleted, attachments, childAttachments, childNotes, childNoteIds, attachmentNotes, notes, annotations, annotationIds, collectionPaths, tagColors, bbt };
+  const makers = tables.has("users") && tables.has("groupItems") && db.prepare("SELECT 1 FROM libraries WHERE libraryID = ? AND type = 'group'").get(libraryId) !== undefined;
+  return { items, byId, deleted, attachments, childAttachments, childNotes, childNoteIds, attachmentNotes, notes, annotations, annotationIds, collectionPaths, tagColors, bbt, makers };
 }
 
-/** Per-item reads (prepared once): fields, creators, tags, relations, note text, annotation rows. */
-function itemQueries(db: Database.Database) {
+/** Per-item reads (prepared once): fields, creators, tags, relations, note text, annotation rows and (`makers`) who made them. */
+function itemQueries(db: Database.Database, makers: boolean) {
   const fields = db.prepare(
     `SELECT ${t64("f.fieldName", "name")}, ${t64("v.value", "value")} FROM itemData d JOIN fields f ON f.fieldID = d.fieldID
        JOIN itemDataValues v ON v.valueID = d.valueID WHERE d.itemID = ? LIMIT ${MAX_FIELDS}`,
@@ -383,6 +387,13 @@ function itemQueries(db: Database.Database) {
     `SELECT ${int("type", "type")}, ${t64("authorName", "authorName")}, ${t64("text", "text")}, ${t64("comment", "comment")}, ${t64("color", "color")},
             ${t64("pageLabel", "pageLabel")}, ${t64("sortIndex", "sortIndex")}, ${t64("position", "position")} FROM itemAnnotations WHERE itemID = ?`,
   );
+  // `users.name` is the display name, else the user name. Like Zotero, nobody for one another program wrote into the file.
+  const maker = makers
+    ? db.prepare(
+        `SELECT ${t64("u.name", "name")} FROM itemAnnotations a JOIN groupItems g ON g.itemID = a.itemID JOIN users u ON u.userID = g.createdByUserID
+          WHERE a.itemID = ? AND a.isExternal = 0`,
+      )
+    : undefined;
   return {
     fields: (id: number) => {
       const m = new Map<string, string>();
@@ -412,7 +423,11 @@ function itemQueries(db: Database.Database) {
       const r = note.get(id) as { note: unknown } | undefined;
       return typeof r?.note === "string" ? r.note : "";
     },
-    annotation: (id: number) => annotation.get(id) as Omit<ZoteroAnnotationRow, "key" | "dateAdded"> | undefined,
+    annotation: (id: number) => {
+      const row = annotation.get(id) as Omit<ZoteroAnnotationRow, "key" | "dateAdded" | "madeBy"> | undefined;
+      const by = row && (maker?.get(id) as { name: unknown } | undefined)?.name;
+      return row && { ...row, madeBy: typeof by === "string" ? by : null };
+    },
   };
 }
 
@@ -470,7 +485,7 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
       snap = readSnapshot(db, o.libraryId, bbtDb, (t) => ctx.note?.(t));
       bbtDb?.close();
       bbtDb = undefined;
-      q = itemQueries(db);
+      q = itemQueries(db, snap.makers);
     } catch (err) {
       if ((err as Error)?.name === "AbortError") throw err;
       yield fail(err instanceof ZoteroUnreadable ? err.reason : ZOTERO_REASONS.unreadable);
