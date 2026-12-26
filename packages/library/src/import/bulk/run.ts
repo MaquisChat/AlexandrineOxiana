@@ -808,10 +808,18 @@ const GROUP = 32;
 const PLACEHOLDER = "pending:";
 const isPlaceholder = (id: string | undefined) => !!id && id.startsWith(PLACEHOLDER);
 
+/** A file that is gone or may not be opened gives no hash; any other failure (a stop) is the caller's. */
+const unreadable = (err: unknown): undefined => {
+  if (["ENOENT", "EACCES", "EPERM"].includes(String((err as NodeJS.ErrnoException).code))) return undefined;
+  throw err;
+};
+
 /** An item's checked files (prepareFiles). */
 interface Prepared {
   inputs: SourceInputFile[];
   shas: string[];
+  /** The hashes of the item's `knownFiles`: they find its source, and are no files of it (set by importItem). */
+  knownShas: string[];
   kept: ScanItem["files"];
   /** The primary file's path as found (its name, and its sidecars, are where the item was found). */
   names: string[];
@@ -1865,7 +1873,7 @@ class Run {
   private async prepareFiles(item: ScanItem): Promise<Prepared> {
     const opts = this.rec.options;
     const fromArchive = item.key.includes("!/");
-    const out: Prepared = { inputs: [], shas: [], kept: [], names: [], mime: "", dropped: [], copiedLinks: 0, realOf: new Map(), shaOf: new Map(), plan: { located: false, proxies: [] }, copyBytes: 0 };
+    const out: Prepared = { inputs: [], shas: [], knownShas: [], kept: [], names: [], mime: "", dropped: [], copiedLinks: 0, realOf: new Map(), shaOf: new Map(), plan: { located: false, proxies: [] }, copyBytes: 0 };
     for (const f of item.files) {
       // FR-780 (R715): every read below is let go at once at a cancel or the lock; none starts in a folder whose earlier
       // read was let go and has not answered yet.
@@ -1923,6 +1931,31 @@ class Run {
     }
     if (out.copyBytes) await this.roomFor(out.copyBytes);
     return out;
+  }
+
+  /**
+   * The hashes of the files that only say which item this is (ScanItem.knownFiles), read under the same rules as its own
+   * files (prepareFiles): one that may not be read, or cannot be, is passed by without a note.
+   */
+  private async hashesOfKnown(item: ScanItem): Promise<string[]> {
+    const shas: string[] = [];
+    for (const path of item.knownFiles ?? []) {
+      Run.notAnswering(path);
+      const outside = this.outside;
+      const { real, ok } = await this.read("realpath", path, async () => (outside ? await outside.check(path) : { real: await fsp.realpath(path).catch(() => resolve(path)), ok: true }));
+      if (real !== resolve(path)) Run.notAnswering(real);
+      if (!ok || (await this.read("realpath", real, () => this.inLibrary({ path }, real)))) continue;
+      const st = await this.read("stat", real, () => fsp.stat(real).catch(() => null));
+      if (!st?.isFile()) continue;
+      const atOnce = this.atOnce;
+      const sha = this.cancelled
+        ? await this.read("hash", real, () => sha256File(real).catch(unreadable))
+        : await sha256File(real, { ...(atOnce ? { stop: atOnce } : {}) }).catch(unreadable).catch((err: unknown) => {
+            throw this.stopCondition(err);
+          });
+      if (sha) shas.push(sha);
+    }
+    return shas;
   }
 
   /**
@@ -2005,7 +2038,8 @@ class Run {
     const r = primaryFile ? await this.read("metadata", [primaryFile.path, ...(names[0] ? [resolve(names[0])] : [])], resolveIt) : await resolveIt();
     if (r.unreadable) return this.queue({ key: item.key, outcome: "failed", reason: REASONS.unreadable });
 
-    const key = candidateKey(r, shas);
+    prep.knownShas = await this.hashesOfKnown(item);
+    const key = candidateKey(r, [...shas, ...prep.knownShas]);
     let dup: DupMatch | null = findDuplicate(key, await dedupe.candidates(key));
     if (dup && isPlaceholder(dup.sourceId)) {
       // A match with a source queued in this group: store the group, then look again.
@@ -2221,7 +2255,7 @@ class Run {
     const sha = q.prep.shas[0];
     const same = sha ? await dedupe.storedBySha(sha) : undefined;
     if (same) return this.queue({ key: q.item.key, outcome: "duplicate", sourceId: same, reason: REASONS.duplicateFile });
-    const key = candidateKey(q.r, q.prep.shas);
+    const key = candidateKey(q.r, [...q.prep.shas, ...q.prep.knownShas]);
     const dup = findDuplicate(key, (await dedupe.candidates(key)).filter((e) => !isPlaceholder(e.sourceId)));
     if (dup?.certainty !== "certain") return null;
     if (dup.reason === "same-file") return this.queue({ key: q.item.key, outcome: "duplicate", sourceId: dup.sourceId, reason: REASONS.duplicateFile });
@@ -3415,6 +3449,15 @@ export async function dryRun(
     if (h === undefined) shas.set(real, (h = await sha256File(real)));
     return h;
   };
+  /** Whether the project holds one of the files that only say which item this is (as the run, `hashesOfKnown`). */
+  const known = async (item: ScanItem, readable: (path: string) => Promise<string | undefined>): Promise<boolean> => {
+    for (const path of item.knownFiles ?? []) {
+      const real = await readable(path);
+      const sha = real && (await fsp.stat(real).catch(() => null))?.isFile() ? await shaOf(real).catch(unreadable) : undefined;
+      if (sha && (await dedupe.bySha(sha))) return true;
+    }
+    return false;
+  };
   const ac = new AbortController();
   lockStop.addEventListener("abort", atLock, { once: true });
   try {
@@ -3502,6 +3545,10 @@ export async function dryRun(
       // R436 b: the total counts only what the run would copy (prepareFiles, importItem): files of a kind that is
       // imported, each real file once over the scan, and nothing of an item whose first such file is already in the
       // project or is a second copy of a file earlier in the scan (the run takes it for a duplicate and copies nothing).
+      const isKnown = await known(item, async (path) => {
+        const { real, ok } = policy ? await policy.check(path) : { real: await realOrNearest(path), ok: true };
+        return ok && !(await inLibrary({ path }, real)) ? real : undefined;
+      });
       const counted: Array<{ path: string; bytes: number; link: boolean }> = [];
       for (const x of item.files) {
         const st = await fsp.stat(x.path).catch(() => null);
@@ -3516,7 +3563,7 @@ export async function dryRun(
       }
       if (counted.length) {
         const sha = await shaOf(counted[0]!.path);
-        if (!(await dedupe.bySha(sha)) && !copiedShas.has(sha)) {
+        if (!isKnown && !(await dedupe.bySha(sha)) && !copiedShas.has(sha)) {
           copiedShas.add(sha);
           for (const c of counted) {
             summary.totalBytes += c.bytes;
@@ -3535,7 +3582,7 @@ export async function dryRun(
         if ((await extractMetadata(f.path, stored.mime)).readFailed) summary.unreadable.push({ path: item.key, reason: REASONS.unreadable });
       }
       const sha = await shaOf(await fsp.realpath(f.path).catch(() => resolve(f.path)));
-      if (await dedupe.bySha(sha)) summary.alreadyImported++;
+      if (isKnown || (await dedupe.bySha(sha))) summary.alreadyImported++;
       else if (seenSha.has(sha)) summary.likelyDuplicates++;
       seenSha.add(sha);
     }

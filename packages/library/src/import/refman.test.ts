@@ -1325,6 +1325,40 @@ processing:
     });
   });
 
+  it("FR-1024 (5): a book converted after it came in is known by the original that Calibre keeps, which is never stored", async () => {
+    const calibre = buildCalibreLibrary(join(tmp, "Calibre Library"), { pdf: pdfs["files/okafor2024feeding.pdf"]! });
+    const db = new Database(calibre.db);
+    db.exec(`DELETE FROM books WHERE id <> 6; UPDATE books SET title = 'Harbour Songs', path = 'x/Harbour Songs (6)';
+      DELETE FROM data; INSERT INTO data (book, format, uncompressed_size, name) VALUES (6, 'EPUB', 1, 'Harbour Songs');`);
+    const epub = join(calibre.dir, "x", "Harbour Songs (6)", "Harbour Songs.epub");
+    const original = epub.replace(/epub$/u, "original_epub");
+    await mkdir(dirname(epub), { recursive: true });
+    await writeFile(epub, pdfs["files/13/okafor2024feeding.pdf"]!);
+    const p = await project();
+    const bulk = bulkImport();
+    const again = async () => {
+      const dry = await bulk.dryRun(p.id, calibreAdapter(calibre.dir));
+      const h = await bulk.startBatch(p.id, calibreAdapter(calibre.dir));
+      const { counts } = await h.done;
+      const files = await Promise.all(repo.listSourceIds(p.id).map(async (id) => (await repo.getSource(p.id, id)).assets.length));
+      return { dry: [dry.alreadyImported, dry.totalBytes], duplicates: counts.duplicates, failed: counts.failed, files, notes: (await bulk.batchReport(p.id, h.batchId)).fileNotes };
+    };
+    expect(await again()).toEqual({ dry: [0, pdfs["files/13/okafor2024feeding.pdf"]!.length], duplicates: 0, failed: 0, files: [1], notes: [] });
+
+    // Calibre converts it: the file from before is the original now, and a new one has its place.
+    await writeFile(original, await readFile(epub));
+    await writeFile(epub, pdfs["files/15/adebayo2019markets.pdf"]!);
+    db.exec("INSERT INTO data (book, format, uncompressed_size, name) VALUES (6, 'ORIGINAL_EPUB', 1, 'Harbour Songs')");
+    expect(await again()).toEqual({ dry: [1, 0], duplicates: 1, failed: 0, files: [1], notes: [] });
+
+    // An original no source holds says nothing: the book comes in, with the converted file alone.
+    await writeFile(original, pdfs["files/15/adebayo2019markets.pdf"]!.subarray(0, 400));
+    db.close();
+    const came = await again();
+    expect(came).toMatchObject({ dry: [0, pdfs["files/15/adebayo2019markets.pdf"]!.length], duplicates: 0, failed: 0, notes: [] });
+    expect(came.files).toEqual([1, 1]);
+  });
+
   it("R69: a Latin-1 .bib imports with the right names, and the Windows-1252 note is in the dry run and the report", async () => {
     const bib = join(exp, "latin1.bib");
     await writeFile(bib, Buffer.from("@article{mueller2020, title={Caf\u00e9 Society}, author={M\u00fcller, Jan}, year={2020}}\n", "latin1"));

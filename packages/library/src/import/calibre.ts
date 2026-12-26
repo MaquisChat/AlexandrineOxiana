@@ -225,10 +225,11 @@ const inside = (root: string, p: string) => {
 
 /**
  * Absolute paths of a book's files inside the library, and how many resolve (lexically or through links) outside it.
- * The original that Calibre kept of a converted book is no second file of it: left out while the converted file is there.
+ * The original that Calibre kept of a converted book is no second file of it: left out while the converted file is there
+ * (`originals`: a source that came in before the conversion holds only that one, so the book is still known by it).
  * FR-780 (R724 I1): each realpath is let go at once at the scan's stop.
  */
-async function locate(root: string, realRoot: string, rels: Array<string | null>, signal: AbortSignal): Promise<{ paths: string[]; outside: number }> {
+async function locate(root: string, realRoot: string, rels: Array<string | null>, signal: AbortSignal): Promise<{ paths: string[]; originals: string[]; outside: number }> {
   const paths: string[] = [];
   const there = new Set<string>();
   let outside = 0;
@@ -244,7 +245,7 @@ async function locate(root: string, realRoot: string, rels: Array<string | null>
     if (real !== undefined) there.add(formatOf(p));
   }
   const converted = (p: string) => formatOf(p).startsWith(KEPT_ORIGINAL) && there.has(formatOf(p).slice(KEPT_ORIGINAL.length));
-  return { paths: paths.filter((p) => !converted(p)), outside };
+  return { paths: paths.filter((p) => !converted(p)), originals: paths.filter(converted), outside };
 }
 
 async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanContext | undefined): AsyncGenerator<ScanItem> {
@@ -288,9 +289,9 @@ async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanCo
     signal.throwIfAborted();
     const key = `${prefix}#book-${b.id}`;
     const externalKeys = { "calibre-book": String(b.id), ...(b.uuid ? { "calibre-uuid": b.uuid } : {}) };
-    const { paths, outside } = await locate(root, realRoot, b.files, signal);
+    const { paths, originals, outside } = await locate(root, realRoot, b.files, signal);
     const item = await recordItem(key, b.fields, paths.map((p) => ({ paths: [p] })), { externalKeys, notes: Array<string>(outside).fill(CALIBRE_FILE_NOTE), signal });
-    if (item) yield item;
+    if (item) yield { ...item, ...(originals.length ? { knownFiles: originals } : {}) };
     else {
       skipped++;
       ctx.total?.(--told);
