@@ -349,7 +349,8 @@ function withoutArticlePlace(c: WorkCandidate): WorkCandidate {
 // ---------------------------------------------------------------------------------------------
 // Asking the services
 
-type Asked = { found: WorkCandidate[]; note?: SearchNote };
+/** `answered`: the service was asked and gave an answer of the expected shape (with works in it or none). */
+type Asked = { found: WorkCandidate[]; note?: SearchNote; answered?: true };
 
 function failed(ctx: LookupContext, provider: SearchSource, e: unknown): Asked {
   // The note names the provider and an HTTP status only: never the address or the typed words.
@@ -413,7 +414,7 @@ async function askCrossref(ref: Reference, ctx: LookupContext): Promise<Asked> {
   return { found };
 }
 
-async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
+async function askOpenAlex(words: string, typed: string, ctx: LookupContext): Promise<Asked> {
   if (!providerAllowed(ctx, "openalex")) return { found: [] };
   const until = pauseOf(ctx.http);
   if (until !== undefined) {
@@ -427,8 +428,8 @@ async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
   try {
     results = await fetchItems(
       ctx,
-      openAlexSearchUrl(ref.text),
-      { cacheKey: `find:openalex:works:${withoutCommands(ref.text)}`, ttlDays: SEARCH_TTL_DAYS, sensitive: isSensitive(ctx), final429: (a) => isOpenAlexBudgetSpent(a, nowOf(ctx)) },
+      openAlexSearchUrl(words),
+      { cacheKey: `find:openalex:works:${withoutCommands(words)}`, ttlDays: SEARCH_TTL_DAYS, sensitive: isSensitive(ctx), final429: (a) => isOpenAlexBudgetSpent(a, nowOf(ctx)) },
       openAlexResults,
     );
   } catch (e) {
@@ -441,15 +442,102 @@ async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
     }
     return failed(ctx, "openalex", e);
   }
-  if (results === null) return { found: [] };
+  if (results === null) return { found: [], answered: true };
   const found: WorkCandidate[] = [];
   for (const item of results.slice(0, PER_SERVICE)) {
     const w = openAlexItem(item);
-    const r = w ? mapOpenAlex(w, ref.text) : null;
+    const r = w ? mapOpenAlex(w, typed) : null;
     const c = r ? toCandidate(r, "openalex") : null;
     if (c) found.push(c);
   }
-  return { found };
+  return { found, answered: true };
+}
+
+const YEAR_WORD = /\b(?:1\d{3}|20\d{2})[a-z]?\b/gu;
+/** The end of a sentence: not the full stop of an abbreviation, nor of an initial or "U.S." (the letters of roman numbers end one). */
+const SENTENCE_END = /(?<!(?:^|[\s(])(?:Dr|Mrs?|Ms|St|Prof|Jr|Sr|vs|Vols?|Pt|No(?=\.\s\d))|(?:^|[\s.(])[A-HJ-UWYZ])[.?!]\s+/u;
+/** The end of a sentence after a single capital that a word stands before: "Plan B. Tidewater House". */
+const LETTER_END = /(?<=\p{L}{2}\s[A-HJ-UWYZ])\.\s+/u;
+const WORD = String.raw`[\p{L}\p{M}'’-]+`;
+const NAME = String.raw`\p{Lu}[\p{L}\p{M}'’-]*`;
+// A single letter with a full stop is an initial, never a name ("Hobsbawm, E. J.").
+const GIVEN = String.raw`(?:(?!\p{Lu}\.)${NAME}(?: (?!\p{Lu}\.)${NAME})?(?: \p{Lu}\.)*|\p{Lu}\.(?:[ -]?\p{Lu}\.)*)`;
+const PERSON = String.raw`(?:(?:\p{Lu}\.|${NAME}) ){0,3}${NAME}`;
+/** The authors at the start of a bibliography's entry, and what follows: "Willis, Paul, and Ann Lee. Learning to Labour. Saxon House, 1977". */
+const ENTRY = new RegExp(String.raw`^(?:${WORD} ){0,3}${WORD}, (${GIVEN})(?:(?:, ${PERSON}){0,5},? (?:and|&) ${PERSON})?(?:\.|(?<=\.))\s+(.+)$`, "u");
+/** A family name and a given name with an initial, with or without a year, and nothing else: "Scott, James C. (1998)". */
+const NAME_ONLY = new RegExp(String.raw`^(?:${WORD} ){0,3}${WORD}, (?:${NAME} ){0,2}\p{Lu}\.(?:[ -]?\p{Lu}\.)*,?(?: \(?\d{4}[a-z]?\)?\.?)?$`, "u");
+/** "Willis, Paul." or "Willis, P." with nothing after it. */
+const AUTHOR_ONLY = new RegExp(String.raw`^(?:${WORD} ){0,3}${WORD}, (?:${NAME}(?: \p{Lu}\.)*|\p{Lu}\.(?:[ -]?\p{Lu}\.)*)\.?$`, "u");
+/** What may stand before or after a person's name without being a part of it. */
+const beside = () => `(?:${[...ROLE_WORDS, "jr", "sr", "i{2,3}", "iv"].join("|")})`;
+/**
+ * "King, Martin Luther" (or all in small letters), "Van Dyke, Dick Wayne", "Garcia Marquez, Gabriel Jose (ed.)": a family
+ * name (with its particles) and two or three words that can be given names as well as a title ("Goffman, Frame Analysis").
+ * No digit, so a year or a number says it is a work.
+ */
+function maybePerson(text: string): boolean {
+  const line = cleanText(text)
+    .replace(new RegExp(String.raw`(?:[\s,;(]+${beside()}\b[.)]*)*[\s\p{P}]*$`, "iu"), "")
+    .replace(new RegExp(String.raw`(?<=[,;，])\s*(?:${beside()}\b\.?\s+)+`, "iu"), " ");
+  const [family = "", given = "", ...more] = line.split(/[,;，]/u).map((x) => x.trim().split(/\s+/u));
+  if (!given || more.length || given.length < 2 || given.length > 3) return false;
+  const names = [...family].filter((w) => !PARTICLES.has(w.toLowerCase()));
+  if (names.length < 1 || names.length > 3) return false;
+  const all = [...names, ...given];
+  return all.every((w) => new RegExp(`^${NAME}$`, "u").test(w)) || (!/\p{Lu}/u.test(line) && all.every((w) => new RegExp(`^${WORD}$`, "u").test(w) && !STOP_WORDS.has(w)));
+}
+/** ", 1977" at the end of a title: the year of the reference. */
+const YEAR_AT_END = /,\s*\(?(?:1\d{3}|20\d{2})[a-z]?\)?[\s.]*$/u;
+/** "(New York: Routledge, 1990)" at the end, or "New York: Routledge, 1990" after a full stop. */
+const PLACE_AND_PUBLISHER = /\s\([^()]*\b(?:1\d{3}|20\d{2})\)[\s.]*$|(?<=[.?!])\s+(?:\p{Lu}[^\s:.?!]*,? ){0,3}\p{Lu}[^\s:.?!]*: [^:.?!]*,\s*(?:1\d{3}|20\d{2})[\s.]*$/u;
+/** The line as far as a title that ends in a year of its own ("… since 1945.", "… 1875-1914."), where the reference's year ends the line. */
+const TITLE_WITH_YEAR = /^(?=.*\p{Lu})(.*?(?:(?<![\p{L}\p{M}'’-])(?!(?:al|others|\p{Ll}+(?<=, \d{1,2} \p{Ll}+))\s)\p{Ll}[\p{L}\p{M}'’-]*\s|\d{4}\s?[–—-]\s?)(?:1\d{3}|20\d{2}))\.\s.*\b(?:1\d{3}|20\d{2})[\s.]*$/u;
+/**
+ * FR-1040: the words of a typed line that can be its title, or undefined when the line gives none but itself: the quoted
+ * phrase; else the sentence after the authors of a bibliography's entry, or after the year of a full reference ("Willis, P.
+ * (1977). Learning to Labour. Saxon House"); else the longest part between commas, full stops, brackets, dashes, without
+ * the year, the place and publisher, and a "by Paul Willis" at the end (of two as long, the later: a name usually comes
+ * first). One word is a title only in quotes or where a full reference has its title: "Weber, Max" is a person. OpenAlex
+ * knows no name, publisher or year in a work's words and wants every word there; a part of a title is enough for it.
+ */
+export function titleWordsOf(ref: Reference): string | undefined {
+  const words = (s: string) => tokensOf(s).filter((t) => !STOP_WORDS.has(t)).length;
+  const trim = (s: string) => cleanText(s).replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "");
+  const sentences = (s: string) => {
+    const [first = "", ...others] = s.split(SENTENCE_END);
+    // A single capital may end the title, when only words with capitals follow it in that sentence (a publisher).
+    const [title = "", ...rest] = first.split(LETTER_END);
+    const publisher = rest.length > 0 && !rest.join(" ").split(/\s+/u).some((w) => /^\p{Ll}/u.test(w) && !STOP_WORDS.has(w));
+    return [...(publisher ? [title, ...rest] : [first]), ...others].map((x) => x.trim());
+  };
+  const comma = /[,;，、；。()[\]]|[.?!](?:\s+|$)|\s[–—-]\s/u;
+  const entryTitle = (): string | undefined => {
+    const [, given = "", rest = ""] = ENTRY.exec(ref.text) ?? [];
+    const dated = /^\(?(?:1\d{3}|20\d{2})[a-z]?(?:\)[.,:]?|\.)\s+(.+)$/u.exec(rest)?.[1];
+    const [first = "", second] = sentences(dated ?? rest);
+    if (second === undefined) return undefined;
+    const title = trim(first.replace(/\s*\((?:1\d{3}|20\d{2})[a-z]?\)/gu, "").replace(YEAR_AT_END, ""));
+    // "Getty, J. Paul. …": one word after an initial can be a name still.
+    return !dated && /(?:^|\P{L})\p{Lu}\.?$/u.test(given) && words(title) < 2 ? undefined : title;
+  };
+  let found = ref.quoted ?? entryTitle();
+  if (!found && !NAME_ONLY.test(ref.text)) {
+    const upToTitle = TITLE_WITH_YEAR.exec(ref.text)?.[1];
+    const after = upToTitle ? undefined : /\b(?:1\d{3}|20\d{2})[a-z]?(?:\)[.,:]?|\.)\s+(.+)$/u.exec(ref.text)?.[1];
+    const all = after ? sentences(after) : [];
+    if (all.length > 1) found = all.map(trim).find((x) => words(x) > 0);
+    else {
+      const whole = after && words(after) ? after : (upToTitle ?? ref.text);
+      const bare = whole.replace(PLACE_AND_PUBLISHER, "");
+      // "Willis, Paul. Learning: A Study, 1977" has its title there, not a place.
+      const line = (AUTHOR_ONLY.test(bare) ? whole : bare).replace(/(?<=\S)\sby\s+\p{Lu}.*$/u, "");
+      const parts = line.split(comma).map((x) => trim(x.replace(YEAR_WORD, " ")));
+      const most = Math.max(...parts.map(words));
+      if (most > 1 || (most === 1 && after)) found = parts[parts.map(words).lastIndexOf(most)];
+    }
+  }
+  return found && words(found) > 0 && tokensOf(found).join(" ") !== tokensOf(ref.text).join(" ") ? found : undefined;
 }
 
 /**
@@ -569,35 +657,51 @@ function withIds(list: WorkCandidate[]): WorkCandidate[] {
 
 /**
  * Works for a typed reference from Crossref and OpenAlex (in `opts.sources`, each asked at most
- * once and only when the project's rules allow it): merged, at most 10, the likeliest first.
+ * once, OpenAlex once more with the title's words when nothing fits (FR-1040), and only when the project's rules allow it): merged, at most 10, the likeliest first.
  * Never throws for a service's failure or a broken answer: those become `notes` (in source order).
  * The reference is parsed again from its `text` (M5): a Reference built elsewhere (a stored queue
  * entry) whose text is over 500 characters or has no words sends nothing.
+ * `byTitle`: the works that only the second question found, by their ids, where the line may be a person's name.
  */
 export async function searchWorks(
   given: Reference,
   ctx: LookupContext,
   opts: { sources: SearchSource[]; elicitKey?: string; elicitTimeoutMs?: number },
-): Promise<{ candidates: WorkCandidate[]; notes: SearchNote[] }> {
+): Promise<{ candidates: WorkCandidate[]; notes: SearchNote[]; byTitle?: string[] }> {
   const ref = typeof given?.text === "string" ? parseReference(given.text) : null;
   if (!ref || !ref.tokens.length) return { candidates: [], notes: [] };
   // F12: Elicit only with its key (else it is not asked at all, as if it were off).
   const sources = [...new Set(opts.sources)].filter((s): s is SearchSource => s === "crossref" || s === "openalex" || (s === "elicit" && typeof opts.elicitKey === "string" && opts.elicitKey !== ""));
   const asked = await Promise.all(
-    sources.map((s) => (s === "crossref" ? askCrossref(ref, ctx) : s === "openalex" ? askOpenAlex(ref, ctx) : askElicit(ref, opts.elicitKey!, ctx, opts.elicitTimeoutMs))),
+    sources.map((s) => (s === "crossref" ? askCrossref(ref, ctx) : s === "openalex" ? askOpenAlex(ref.text, ref.text, ctx) : askElicit(ref, opts.elicitKey!, ctx, opts.elicitTimeoutMs))),
   );
   // R298 a: Crossref and OpenAlex first, in the settings' order (the first one's values win, gaps filled from the
   // other); Elicit always last, whatever the order: it adds a candidate of its own, or only its name to theirs.
-  const merged: WorkCandidate[] = [];
   const isElicit = (c: WorkCandidate) => c.providers.length === 1 && c.providers[0] === "elicit";
-  const found = asked.flatMap((a) => a.found);
-  for (const c of [...found.filter((x) => !isElicit(x)), ...found.filter(isElicit)]) {
-    const i = merged.findIndex((m) => sameWork(m, c));
-    if (i < 0) merged.push(c);
-    else if (isElicit(c) && !isElicit(merged[i]!)) merged[i] = joinedByElicit(merged[i]!);
-    else merged[i] = merge(merged[i]!, c);
-  }
+  const mergeAll = () => {
+    const merged: WorkCandidate[] = [];
+    const found = asked.flatMap((a) => a.found);
+    for (const c of [...found.filter((x) => !isElicit(x)), ...found.filter(isElicit)]) {
+      const i = merged.findIndex((m) => sameWork(m, c));
+      if (i < 0) merged.push(c);
+      else if (isElicit(c) && !isElicit(merged[i]!)) merged[i] = joinedByElicit(merged[i]!);
+      else merged[i] = merge(merged[i]!, c);
+    }
+    return merged;
+  };
+  let merged = mergeAll();
   const prep = prepare(ref);
+  // FR-1040: nothing fits (no work whose title and creator were typed): OpenAlex, which wants every word of the line in
+  // the work's own text, is asked once more with the words that can be the title. `decideMatch` judges as before.
+  const at = sources.indexOf("openalex");
+  const title = asked[at]?.answered && !merged.some((c) => fits(prep, c)) ? titleWordsOf(ref) : undefined;
+  let before: WorkCandidate[] | undefined;
+  if (title) {
+    if (maybePerson(ref.text)) before = merged.filter((c) => c.creators.length > 0); // one without an author made nobody sure
+    const more = await askOpenAlex(title, ref.text, ctx);
+    asked[at] = { ...more, found: [...asked[at]!.found, ...more.found] };
+    merged = mergeAll();
+  }
   const scored = merged
     .map((c, i) => {
       const t = titleInfo(c, prep);
@@ -607,7 +711,9 @@ export async function searchWorks(
   const ranked = booksFirst(scored)
     .slice(0, FIND_MAX_CANDIDATES)
     .map((x) => x.c);
-  return { candidates: withIds(ranked), notes: asked.flatMap((a) => (a.note ? [a.note] : [])) };
+  const candidates = withIds(ranked);
+  const byTitle = before ? candidates.filter((c) => !before.some((b) => sameWork(b, c))).map((c) => c.id) : [];
+  return { candidates, notes: asked.flatMap((a) => (a.note ? [a.note] : [])), ...(byTitle.length ? { byTitle } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -626,7 +732,7 @@ interface Prepared {
 }
 
 /** After one of these, a roman numeral (of any length) is a number. */
-const VOLUME_WORDS: ReadonlySet<string> = new Set(["volume", "vol", "part", "book", "edition", "ed", "band", "tome", "tomo"]);
+export const VOLUME_WORDS: ReadonlySet<string> = new Set(["volume", "vol", "part", "book", "edition", "ed", "band", "tome", "tomo"]);
 const ROMAN = /^[ivxlcdm]{1,15}$/u;
 /** Roman numerals that are numbers wherever they stand: two or more letters, ii to xx (never i, v, x: initials and names). */
 const BARE_ROMAN: ReadonlySet<string> = new Set(["ii", "iii", "iv", "vi", "vii", "viii", "ix", "xi", "xii", "xiii", "xiv", "xv", "xvi", "xvii", "xviii", "xix", "xx"]);
@@ -819,6 +925,12 @@ function scoreWith(p: Prepared, c: WorkCandidate, t: TitleInfo = titleInfo(c, p)
   return { score, titleCover: Math.round(titleCover * 1e6) / 1e6, creator, year };
 }
 
+/** FR-1040: a candidate whose title (rule 1's 90%) and creator were both typed. */
+function fits(p: Prepared, c: WorkCandidate): boolean {
+  const s = scoreWith(p, c);
+  return s.titleCover >= 0.9 && s.creator;
+}
+
 /**
  * How well a candidate fits the typed reference. `titleCover` is the share of the candidate's
  * title tokens that were typed, taken over the whole title or, when it has one, the title before
@@ -994,9 +1106,10 @@ function isSure(p: Prepared, best: Scored, all: Scored[]): boolean {
 
 /**
  * Sure (complete the record without asking), choose (the candidates, likeliest first), or none
- * (no candidate scores 0.4). Pure: it reads only the reference and the candidates given.
+ * (no candidate scores 0.4). Pure: it reads only the reference and the candidates given. Never sure of a work in
+ * `byTitle` (see `searchWorks`): the words that found it may be a person's given names.
  */
-export function decideMatch(ref: Reference, candidates: WorkCandidate[]): MatchDecision {
+export function decideMatch(ref: Reference, candidates: WorkCandidate[], byTitle: readonly string[] = []): MatchDecision {
   if (!candidates.length) return { kind: "none" };
   const p = prepare(ref);
   const scored: Scored[] = candidates
@@ -1007,6 +1120,6 @@ export function decideMatch(ref: Reference, candidates: WorkCandidate[]): MatchD
     .sort((x, y) => y.s.score - x.s.score || x.i - y.i);
   const best = scored[0]!;
   if (best.s.score < 0.4) return { kind: "none" };
-  if (isSure(p, best, scored)) return { kind: "sure", id: best.c.id };
+  if (!byTitle.includes(best.c.id) && isSure(p, best, scored)) return { kind: "sure", id: best.c.id };
   return { kind: "choose", ids: booksFirst(scored).map((x) => x.c.id) };
 }

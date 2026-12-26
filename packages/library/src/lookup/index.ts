@@ -13,7 +13,7 @@
  * Decision 31 (b), R556 (2): with `ctx.askedToWait: "leave-out"`, a provider that asks to wait is left out (no wait) and
  * the next one is asked; when none gave the item and at least one was left out, LookupLeftOutError names those left out.
  */
-import { toIsbn13 } from "@ao/core";
+import { normalizeTitle, toIsbn13, type Creator } from "@ao/core";
 import { isSensitive, providerAllowed, type LookupContext, type LookupResult, type Provider } from "./context.js";
 import { crossrefWork } from "./crossref.js";
 import { LookupHttpError, LookupLeftOutError } from "./http.js";
@@ -137,12 +137,33 @@ export async function lookupIsbn(isbn: string, ctx: LookupContext, opts: LookupO
   );
 }
 
-/** Candidate matches for a title (and optionally a creator name) from OpenAlex. */
+/** What many names share ("van", "et al.") names nobody. */
+const NAME_FILLERS: ReadonlySet<string> = new Set("and et al de da di du del della der den des van von la le y bin ibn el ten ter".split(" "));
+/** The words of a name that tell people apart: folded, without a single Latin letter (an initial) and without the fillers. */
+const nameWords = (s: string | undefined): string[] =>
+  normalizeTitle((s ?? "").slice(0, 1000).replace(/[‘’ʻʼ]/gu, "'").replace(/[^\p{L}\p{N}\p{M}']+/gu, " "))
+    .split(" ")
+    .filter((w) => w !== "" && !/^\p{Script=Latin}$/u.test(w) && !NAME_FILLERS.has(w));
+
+/**
+ * FR-1040: whether a work is by the creator a file names. True when a family name of the work stands in `name`, or one of
+ * the two names holds the whole of the other; undefined when it cannot be told (one of the two sides names nobody).
+ */
+export function byCreator(name: string | undefined, work: Pick<LookupResult, "creators">): boolean | undefined {
+  const named = nameWords(name);
+  const people = work.creators.map((c: Creator) => ({ family: nameWords(c.family), all: [c.given, c.family, c.literal].flatMap(nameWords) })).filter((p) => p.all.length > 0);
+  if (!named.length || !people.length) return undefined;
+  return people.some((p) => p.family.some((w) => named.includes(w)) || p.all.every((w) => named.includes(w)) || named.every((w) => p.all.includes(w)));
+}
+
+/** Candidate matches for a title from OpenAlex, asked with the title alone; those by `creator`, when one is named, come first (FR-1040). */
 export async function searchTitle(title: string, creator: string | undefined, ctx: LookupContext, opts: LookupOnly = {}): Promise<LookupResult[]> {
   if (opts.only && !opts.only.includes("openalex")) return [];
   if (!providerAllowed(ctx, "openalex")) return [];
   try {
-    return await openAlexSearch(title, creator, ctx);
+    const rs = await openAlexSearch(title, ctx);
+    const theirs = rs.filter((r) => byCreator(creator, r));
+    return [...theirs, ...rs.filter((r) => !theirs.includes(r))];
   } catch (e) {
     if (e instanceof LookupLeftOutError) throw new LookupLeftOutError(e.host, e.notBefore, ["openalex"]);
     if (e instanceof LookupHttpError) throw withFailed(e, ["openalex"]);

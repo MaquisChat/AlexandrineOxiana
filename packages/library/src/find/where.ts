@@ -5,29 +5,34 @@
  *
  * Working out the library's address from ONE pasted link (`deriveLibraryAccess`). The forms, in this order:
  *   1. a path `/login` with a `url=` or `qurl=` parameter (EZproxy's starting point) → `https://<host>/login?url=`;
- *   2. a host whose first label holds hyphens and reads as a host with dots, and whose rest has at least three
- *      labels (R328 a), as `www-jstor-org.ezproxy.lib.edu` (EZproxy "HttpsHyphens"; `--` stands for a hyphen of the
- *      original host) → `https://<the rest>/login?url=`;
- *   3. `go.openathens.net/redirector/<domain>?url=` (UNVERIFIED against a real institution) → that redirector;
- *   4. a query with `url_ver=Z39.88-2004`, `ctx_ver=`, `rft_id=` or an `rft.` key (an OpenURL resolver) → its origin
- *      and path, every path parameter (`;…` in any segment, as `;jsessionid=…`) dropped (R328 b); a path one of whose
+ *   2. a query with `url_ver=Z39.88-2004`, `ctx_ver=`, `rft_id=` or an `rft.` key (an OpenURL resolver), before the form
+ *      with hyphens, which some resolvers' hosts have (FR-1040) → its origin and path, every path parameter (`;…` in any
+ *      segment, as `;jsessionid=…`) dropped (R328 b), and of its query only the names that say which library it is
+ *      (`LIBRARY_NAMES`: institution, vid, custid, groupid, authtype, profile), each once and in a strict form
+ *      (`libraryNameOk`; one in another form is left out); a path one of whose
  *      segments looks like a session's key (16 or more hexadecimal digits alone; or 20 or more characters of letters,
  *      digits, `-` and `_` holding a lower-case letter, an upper-case letter and a digit; or ASP.NET's cookieless form,
  *      a segment wholly one parenthesised group of parts `<upper-case letter>(<characters but parentheses and slashes>)`,
- *      as `(S(…))` or `(A(…)S(…))`) is refused (R333 b).
+ *      as `(S(…))` or `(A(…)S(…))`) is refused (R333 b);
+ *   3. a host whose first label holds hyphens and reads as a host with dots, and whose rest has at least three
+ *      labels (R328 a), as `www-jstor-org.ezproxy.lib.edu` (EZproxy "HttpsHyphens"; `--` stands for a hyphen of the
+ *      original host) → `https://<the rest>/login?url=`;
+ *   4. `go.openathens.net/redirector/<domain>?url=` (UNVERIFIED against a real institution) → that redirector.
+ * Forms 1 and 3 are never read from a host that begins with `0-` or lies under openathens.net: those sign-in forms are
+ * others than EZproxy's, and the app does not know them (FR-1040).
  * A link is refused, with a code the service says in words (`YOUR_LIBRARY_DERIVE_TEXT`), when it is over
  * LIBRARY_LINK_MAX characters, holds a control character or a space (outside the spaces and line ends around it, which
  * a paste brings), cannot be read as an address, is not https, holds a user name or password, or names its host by a
  * number (IPv4, IPv6), a single label, a name ending in a dot or `localhost` (or a name under it), or gives port 0.
  * Anything else is "not a library link".
  * The link itself is NEVER kept, returned, logged or put in an error: only the `base` built here, which holds nothing
- * of the link's query but the name of its target parameter (`url=`), and nothing of its path but `/login` (forms 1, 2),
- * the redirector's domain (form 3) or the resolver's path (form 4). Only https addresses are ever produced.
+ * of the link's query but the name of its target parameter (`url=`) and a resolver's library names (form 2), and nothing of its
+ * path but `/login` (forms 1, 3), the redirector's domain (form 4) or the resolver's path (form 2). Only https addresses are ever produced.
  *
  * The address for a work (`libraryAddressFor`): the target is `https://doi.org/<doi>` for a DOI of the shape the app
  * accepts (`canonDoi`, the search's own check), percent-encoded so that the target is ONE address before it is
  * appended — no `#`, `&`, `?`, `%` or space of a DOI can cut or extend the library's address. EZproxy: the target after
- * `url=`; OpenAthens: the target `encodeURIComponent`-ed; OpenURL: `?url_ver=Z39.88-2004&rft_id=info:doi/<doi encoded>`
+ * `url=`; OpenAthens: the target `encodeURIComponent`-ed; OpenURL: `?url_ver=Z39.88-2004&rft_id=info:doi/<doi encoded>` (after the library's names, when it has them)
  * and `&rft.isbn=<isbn-13>` for a work with an ISBN. An ISBN alone gives an address only through an OpenURL resolver
  * (EZproxy and OpenAthens need a target address, and an ISBN has none: null). Null without a DOI or ISBN, for an access
  * that this module could not have produced, and for a result over LIBRARY_LINK_MAX or off the library's origin.
@@ -40,7 +45,7 @@
  * host parsed from the address itself — never taken from a service's answer or a setting — and at most
  * WHERE_TO_GET_IT_MAX links in all.
  */
-import { sessionLike } from "@ao/core";
+import { keyLikeValue, sessionLike } from "@ao/core";
 import { normalizeIsbn13 } from "../index/db.js";
 import type { WorkCandidate } from "./candidates.js";
 import { canonDoi } from "./search.js";
@@ -98,6 +103,21 @@ const authorityOf = (u: URL): string => u.host;
  */
 const holdsSessionKey = (path: string): boolean => path.split("/").some(sessionLike);
 
+/** FR-1040: the names after the question mark that say which library a resolver works for. Nothing else of a query is kept. */
+const LIBRARY_NAMES: ReadonlySet<string> = new Set(["institution", "vid", "custid", "groupid", "authtype", "profile"]);
+/** Such a name's value: at most 64 letters, digits and the few signs real ones have ("01ABC_INST:V1", "ip,guest"), never a session's key. */
+const libraryNameOk = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_.:,-]{0,63}$/u.test(value) && !keyLikeValue(value);
+
+/** The library's names in a query, as the address keeps them ("?institution=…&vid=…"), or "" when it has none. */
+function libraryNames(q: URLSearchParams): string {
+  const kept = new Map<string, string>();
+  for (const [k, v] of q) {
+    const name = k.toLowerCase();
+    if (LIBRARY_NAMES.has(name) && !kept.has(name) && libraryNameOk(v)) kept.set(name, `${k}=${v}`);
+  }
+  return kept.size ? `?${[...kept.values()].join("&")}` : "";
+}
+
 /** The labels of an EZproxy hyphenated first label, or null when it does not read as a host with dots. */
 function hyphenHost(label: string): string[] | null {
   if (!label.includes("-") || label.startsWith("xn--")) return null;
@@ -144,31 +164,33 @@ export function deriveLibraryAccessWhy(link: unknown): { access: LibraryAccess }
   if (typeof u === "string") return { refused: u };
   const q = u.searchParams;
   const keys = [...q.keys()];
+  // FR-1040: neither is EZproxy: a host that begins with "0-" (Innovative's proxy), and OpenAthens' managed proxy.
+  const otherProxy = u.hostname.startsWith("0-") || `.${u.hostname}`.endsWith(".openathens.net");
   // 1. EZproxy's starting point.
-  if (u.pathname.toLowerCase() === "/login" && (q.has("url") || q.has("qurl"))) return { access: { kind: "ezproxy-login", base: `https://${authorityOf(u)}/login?url=` } };
-  // 2. EZproxy's hyphenated host (R328 a): the rest must itself be a host of at least THREE labels (more than a
-  // registrable name such as `stanford.edu`, `co.uk` or `github.io`), and the first label must read as a host.
-  const [first, ...rest] = u.hostname.split(".");
-  if (first && rest.length >= 3 && hyphenHost(first) && hostOk(rest.join("."))) {
-    return { access: { kind: "ezproxy-login", base: `https://${rest.join(".")}${u.port ? `:${u.port}` : ""}/login?url=` } };
-  }
-  // 3. OpenAthens' redirector (UNVERIFIED form).
+  if (!otherProxy && u.pathname.toLowerCase() === "/login" && (q.has("url") || q.has("qurl"))) return { access: { kind: "ezproxy-login", base: `https://${authorityOf(u)}/login?url=` } };
+  // 2. OpenAthens' redirector (UNVERIFIED form): before the resolver, for its target may hold a resolver's names.
   const redirector = /^\/redirector\/([^/]+)$/u.exec(u.pathname);
   if (u.hostname === OPENATHENS_HOST && u.port === "" && redirector && q.has("url")) {
     const domain = redirector[1]!.toLowerCase();
     if (hostOk(domain)) return { access: { kind: "openathens", base: `https://${OPENATHENS_HOST}/redirector/${domain}?url=` } };
     return { refused: "not-library" };
   }
-  // 4. An OpenURL resolver.
+  // 3. An OpenURL resolver.
   if (q.get("url_ver") === "Z39.88-2004" || q.has("ctx_ver") || keys.some((k) => k === "rft_id" || k.startsWith("rft."))) {
     const path = u.pathname
       .split("/")
       .map((seg) => seg.split(";")[0])
       .join("/");
     if (holdsSessionKey(path)) return { refused: "session-key" };
-    const base = `https://${authorityOf(u)}${path || "/"}`;
+    const base = `https://${authorityOf(u)}${path || "/"}${libraryNames(q)}`;
     if (base.length <= LIBRARY_BASE_MAX && isLibraryAccess({ kind: "openurl", base })) return { access: { kind: "openurl", base } };
     return { refused: "not-library" };
+  }
+  // 4. EZproxy's hyphenated host (R328 a): the rest must itself be a host of at least THREE labels (more than a
+  // registrable name such as `stanford.edu`, `co.uk` or `github.io`), and the first label must read as a host.
+  const [first, ...rest] = u.hostname.split(".");
+  if (!otherProxy && first && rest.length >= 3 && hyphenHost(first) && hostOk(rest.join("."))) {
+    return { access: { kind: "ezproxy-login", base: `https://${rest.join(".")}${u.port ? `:${u.port}` : ""}/login?url=` } };
   }
   return { refused: "not-library" };
 }
@@ -205,7 +227,7 @@ export function isLibraryAccess(v: unknown): v is LibraryAccess {
       return !!m && hostOk(m[1]!);
     }
     case "openurl":
-      return u.search === "" && u.hash === "" && !base.includes("?") && !base.includes("#") && !u.pathname.includes(";") && !holdsSessionKey(u.pathname) && base === `https://${authorityOf(u)}${u.pathname}`;
+      return !base.includes("#") && !u.pathname.includes(";") && !holdsSessionKey(u.pathname) && base === `https://${authorityOf(u)}${u.pathname}${libraryNames(u.searchParams)}`;
     default:
       return false;
   }
@@ -222,7 +244,7 @@ export function libraryAccessHost(a: LibraryAccess): string {
 
 /**
  * What the derive sentence names (R328 b): the host (and port, when not 443) of the library's address, and for a link
- * resolver, whose address keeps its path, the path as well.
+ * resolver, whose address keeps its path, the path as well (never the library's names after it).
  */
 export function libraryAccessPlace(a: LibraryAccess): string {
   try {
@@ -271,7 +293,7 @@ export function libraryAddressFor(a: LibraryAccess, work: WorkCandidate): string
       break;
     case "openurl":
       if (!doi && !isbn) return null;
-      out = `${a.base}?url_ver=Z39.88-2004${doi ? `&rft_id=info:doi/${strictEncode(doi)}` : ""}${isbn ? `&rft.isbn=${isbn}` : ""}`;
+      out = `${a.base}${a.base.includes("?") ? "&" : "?"}url_ver=Z39.88-2004${doi ? `&rft_id=info:doi/${strictEncode(doi)}` : ""}${isbn ? `&rft.isbn=${isbn}` : ""}`;
       break;
   }
   if (out.length > LIBRARY_LINK_MAX || CONTROL_OR_SPACE.test(out)) return null;

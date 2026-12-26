@@ -521,7 +521,7 @@ export interface FindProgressEvent {
 //
 // Every route is for the desktop app's token only. The pasted link is never stored, logged or repeated in an answer:
 // only the address worked out from it (`LibraryAccess.base`) is kept, and that holds nothing of the link's query but
-// the name of its target parameter. The service never fetches anything from the library: a start answers the
+// the name of its target parameter and, for a link resolver, the names that say which library it is. The service never fetches anything from the library: a start answers the
 // library's address for the work and a one-time ticket, which the sign-in window (Task F16) opens. Neither is in any
 // log line, audit entry, event, error or file. Every entry resting as R324 a names carries "Where to get it" in
 // `offers` (the copy services' links first, then the publisher's page, the catalogue, Open Library and WorldCat).

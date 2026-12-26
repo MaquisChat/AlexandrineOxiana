@@ -177,6 +177,17 @@ describe("fetchFile: success", () => {
     pdfAt("https://ia800000.us.archive.org", "/1/items/x/x.pdf");
     expect((await get("https://ia800000.us.archive.org/1/items/x/x.pdf")).mime).toBe("application/pdf");
   });
+
+  // FR-1040: archive.org/download/… answers with a redirect to one of its own hosts, ia<number>.us or dn<number>.ca, by chance.
+  it("a file of the Internet Archive is stored from whichever of its hosts it is sent on to", async () => {
+    for (const host of ["https://ia800409.us.archive.org", "https://dn720303.ca.archive.org"]) {
+      reply("https://archive.org", "/download/item1/x.pdf", 302, "", { location: `${host}/0/items/item1/x.pdf` });
+      pdfAt(host, "/0/items/item1/x.pdf");
+      expect((await get("https://archive.org/download/item1/x.pdf")).mime, host).toBe("application/pdf");
+      await rm(into);
+    }
+    expect(requests.map((r) => r.origin)).toEqual(["https://archive.org", "https://ia800409.us.archive.org", "https://archive.org", "https://dn720303.ca.archive.org"]);
+  });
 });
 
 describe("fetchFile: refusals leave the folder empty", () => {
@@ -212,6 +223,22 @@ describe("fetchFile: refusals leave the folder empty", () => {
       expect((await refusal(get("https://arxiv.org/pdf/r"))).code).toBe("redirect-refused");
     }
     expect(new Set(requests.map((r) => r.origin))).toEqual(new Set(["https://arxiv.org"]));
+    await empty();
+  });
+
+  it("a redirect of the Internet Archive to a look-alike of its hosts is not followed", async () => {
+    for (const loc of [
+      "https://archive.org.example/0/items/item1/x.pdf",
+      "https://xarchive.org/0/items/item1/x.pdf",
+      "https://dn1.ca.archive.org.example/0/items/item1/x.pdf",
+      "https://dn720303.ca.archive.org:8443/0/items/item1/x.pdf",
+      "http://dn720303.ca.archive.org/0/items/item1/x.pdf",
+      "https://reader@dn720303.ca.archive.org/0/items/item1/x.pdf",
+    ]) {
+      reply("https://archive.org", "/download/item1/x.pdf", 302, "", { location: loc });
+      expect((await refusal(get("https://archive.org/download/item1/x.pdf"))).code, loc).toBe("redirect-refused");
+    }
+    expect(new Set(requests.map((r) => r.origin))).toEqual(new Set(["https://archive.org"]));
     await empty();
   });
 

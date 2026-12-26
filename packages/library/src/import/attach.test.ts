@@ -24,6 +24,7 @@ import { kindFor, mimeFor, openLine } from "../repo/io.js";
 import type { Repo } from "../repo/repo.js";
 import { projectDataKey, setProjectTimeZone } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
+import { openAlexSearchAnswer } from "../../tests/stand-ins/openalex-words.js";
 import { WorkerClient } from "../worker-client.js";
 import { stubWorker } from "../worker-testing.js";
 import { decryptBytes } from "../repo/io.js";
@@ -137,6 +138,8 @@ const sha256 = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 const crossref = () => agent.get("https://api.crossref.org");
 const openalex = () => agent.get("https://api.openalex.org");
 const searchPath = (p: string) => p.startsWith("/works?");
+/** OpenAlex's search as it is (FR-1040), knowing the works of openalex-search.json: only what holds every word asked for. */
+const knownWorks = (o: { path: string }) => openAlexSearchAnswer(String(o.path), (JSON.parse(fixture("openalex-search.json")) as { results: unknown[] }).results);
 
 function crossrefFor(doi: string): string {
   const j = JSON.parse(fixture("crossref-work.json")) as { message: Record<string, unknown> };
@@ -541,7 +544,7 @@ describe("resolveItem", () => {
     const lookup = await lookupContextFor(repo, p.id, http);
     openalex()
       .intercept({ path: searchPath, method: "GET" })
-      .reply(200, searchResults(["Field Notes on Market Days", "Field Notes", "Market Days", "Notes on Markets", "Days"]), JSON_HEADERS)
+      .reply(200, searchResults(["Field Notes on Market Days", "Market Days: Field Notes of a Summer", "Field Notes on Market Days and Nights", "On Market Days, in Field Notes", "Days at the Market: Field Notes"]), JSON_HEADERS)
       .times(1);
     const path = await put("conference_slides.pdf", await slidesPdf());
     const r = await resolveItem({ path, mime: "application/pdf" }, { projectId: p.id, patterns: [], lookup });
@@ -924,7 +927,7 @@ describe("review round 2 (R57)", () => {
     const p = await project();
     crossref().intercept({ path: `/works/${FIXTURE_DOI}`, method: "GET" }).reply(200, fixture("crossref-work.json"), JSON_HEADERS).times(1);
     // A title search with the cited work's title would find that work again.
-    openalex().intercept({ path: searchPath, method: "GET" }).reply(200, fixture("openalex-search.json"), JSON_HEADERS).persist();
+    openalex().intercept({ path: searchPath, method: "GET" }).reply(200, knownWorks, JSON_HEADERS).persist();
     const lookup = await lookupContextFor(repo, p.id, http);
     const r = await resolveItem({ path: await put("scan0008.pdf", await scan0008()), mime: "application/pdf" }, { projectId: p.id, patterns: [], lookup });
     expect(r.draft.title.variants[0]!.value).toBe("Rivers and Memory in Upland Villages");
@@ -943,7 +946,7 @@ describe("review round 2 (R57)", () => {
     const OWN = "10.5555/ao.own.missing";
     crossref().intercept({ path: `/works/${OWN}`, method: "GET" }).reply(404, "Resource not found.").times(1);
     crossref().intercept({ path: `/works/${FIXTURE_DOI}`, method: "GET" }).reply(200, fixture("crossref-work.json"), JSON_HEADERS).times(1);
-    openalex().intercept({ path: searchPath, method: "GET" }).reply(200, fixture("openalex-search.json"), JSON_HEADERS).persist();
+    openalex().intercept({ path: searchPath, method: "GET" }).reply(200, knownWorks, JSON_HEADERS).persist();
     const lookup = await lookupContextFor(repo, p.id, http);
     const r = await resolveItem(
       { path: await put("scan0008.pdf", await scan0008()), mime: "application/pdf", referenceMetadata: { identifiers: { doi: OWN } } },
@@ -998,7 +1001,7 @@ describe("review round 2 (R57)", () => {
 
   it("C1: a file named after a work gets no DOI from the title search (step 5)", async () => {
     const p = await project();
-    openalex().intercept({ path: searchPath, method: "GET" }).reply(200, fixture("openalex-search.json"), JSON_HEADERS).persist();
+    openalex().intercept({ path: searchPath, method: "GET" }).reply(200, knownWorks, JSON_HEADERS).persist();
     const path = await put("Okafor - 2021 - Rivers and Memory in Upland Villages.pdf", await buildPdf({ lines: ["Scanned pages without a usable text layer title."] }));
     const [r] = await attach.attachFiles(p.id, [path]);
     expect(r!.outcome).toBe("needs-review");
@@ -1701,7 +1704,9 @@ describe("R379 (FR-A12): a title search never carries what may be a participant'
     const open = await project();
     await resolveIn(open, { path: await put(`open/${RECORDING}.pdf`, pdf), mime: "application/pdf" });
     expect(seen).toHaveLength(1);
-    expect(seen[0]).toContain("search=Interview+about+her+eviction+Gonzalez");
+    // The title alone (FR-1040): the person the file is named after is not sent.
+    expect(new URLSearchParams(seen[0]!.split("?")[1]).get("search")).toBe("Interview about her eviction");
+    expect(seen[0]).not.toContain("Gonzalez");
   });
 
   it("a PDF with a DOI in a default project: the DOI is still looked up", async () => {
@@ -1750,7 +1755,7 @@ describe("R379 (FR-A12): a title search never carries what may be a participant'
     const ris = await put("record.ris", "TY  - JOUR\nTI  - Weaving and Kinship in Highland Markets\nAU  - Adebayo, Ngozi\nPY  - 2009\nER  - \n");
     await resolveIn(p, { sidecarPaths: [ris] });
     expect(seen).toHaveLength(1);
-    expect(seen[0]).toContain("search=Weaving+and+Kinship+in+Highland+Markets");
+    expect(new URLSearchParams(seen[0]!.split("?")[1]).get("search")).toBe("Weaving and Kinship in Highland Markets");
   });
 
   it("FR-658: a dropped document in a default project says why its title was not looked up online", async () => {

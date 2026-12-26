@@ -1135,7 +1135,8 @@ describe("the rules decide, and fail closed; settings only narrow", () => {
     const r = runner();
     const { added } = await r.add(p.id, [LINE]);
     await settled(p, added[0]!.id);
-    expect(asked.map((a) => a.service)).toEqual(["openalex"]);
+    // The line, and (it found nothing) the words that can be its title (FR-1040).
+    expect(asked).toEqual([LINE, "Zorblatt Grammar of Habitus"].map((text) => ({ service: "openalex", text })));
   });
 
   it("no lookup service allowed by the rules: failed, by rules, nothing asked", async () => {
@@ -2160,7 +2161,7 @@ describe("last round", () => {
     expect(openAlexAsked()).toBe(before);
     timers.advance(1);
     await settled(p, id);
-    expect(openAlexAsked()).toBe(before + 1);
+    expect(openAlexAsked()).toBe(before + 2); // the line, then the words that can be its title (FR-1040)
     expect((await entryOf(p, id))!.state).toBe("not-found");
     expect((await entryOf(p, id))!.reason).toBeUndefined();
   });
@@ -2178,7 +2179,7 @@ describe("last round", () => {
     expect(e.reason?.code).not.toBe("budget");
     timers.advance(FIND_RETRY_DELAYS_MS[0]!);
     await settled(p, id);
-    expect(gated.sent.filter((x) => x.service === "openalex")).toHaveLength(2);
+    expect(gated.sent.filter((x) => x.service === "openalex")).toHaveLength(3); // refused; then the line, and the words that can be its title (FR-1040)
     expect((await entryOf(p, id))!.state).toBe("not-found");
   });
 
@@ -2617,6 +2618,37 @@ describe("F8: an author alone — the person, then their works", () => {
     expect([...dates].sort().reverse()).toEqual(dates);
     expect(e.moreWorks).toBeUndefined();
     expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("FR-1040: two given names after the family name: a work called like them does not hide the person; with nobody of that name it is a choice", async () => {
+    const p = await project();
+    const r = runner();
+    const typed = async (given: string, people: unknown[]) => {
+      const line = `Brackwater, ${given}`;
+      know(line, cr(), OA_EMPTY);
+      know(given, cr(), { ...OA_EMPTY, results: [{ ...oaWork(900, given, "1990-01-01"), authorships: [{ author: { display_name: "Anna Brackwater" } }] }] });
+      peopleAnswers.set(line, peopleOf(people));
+      return (await r.add(p.id, [line])).added[0]!.id;
+    };
+    personWorks.set("A5001", worksFor(3));
+    const known = await typed("Ottoline Maud", [oaPerson(5001, "Ottoline Maud Brackwater", AFFIL)]);
+    await stateIs(p, known, "choose-works");
+    expect((await entryOf(p, known))!.chosen).toBe("A5001");
+    const nobody = await typed("Frame Ledgers", []);
+    await stateIs(p, nobody, "choose");
+    expect((await entryOf(p, nobody))!.candidates!.map((c) => c.title)).toEqual(["Frame Ledgers"]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("FR-1040: the people search for two given names fails: the work called like them is offered at once, saying so", async () => {
+    const p = await project();
+    const line = "Brackwater, Frame Ledgers";
+    know(line, cr(), OA_EMPTY);
+    know("Frame Ledgers", cr(), { ...OA_EMPTY, results: [{ ...oaWork(900, "Frame Ledgers", "1990-01-01"), authorships: [{ author: { display_name: "Anna Brackwater" } }] }] });
+    peopleAnswers.set(line, "fail");
+    const id = (await runner().add(p.id, [line])).added[0]!.id;
+    await stateIs(p, id, "choose");
+    expect((await entryOf(p, id))!).toMatchObject({ reason: { code: "people-unavailable" }, attempts: 0 });
   });
 
   it("forty people: 20 listed, morePeople said, nothing added and no works asked", async () => {
@@ -5508,7 +5540,7 @@ describe("R297 c: a key added wakes the entries waiting for OpenAlex's daily all
     expect(timers.now).toBe(at);
     expect((await entryOf(p, id))!).toMatchObject({ state: "not-found" });
     expect((await entryOf(p, id))!.reason).toBeUndefined();
-    expect(oaAuth).toEqual(["", `Bearer ${KEY}`]);
+    expect(oaAuth).toEqual(["", `Bearer ${KEY}`, `Bearer ${KEY}`]); // the line, then the words that can be its title (FR-1040)
     expect(timers.pending.size).toBe(0);
   });
 

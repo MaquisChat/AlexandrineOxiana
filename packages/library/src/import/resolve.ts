@@ -82,7 +82,7 @@ import {
 } from "@ao/core";
 import { extractMetadata, type Extracted } from "../extract/index.js";
 import { parseName } from "../extract/names.js";
-import { LookupHttpError, LookupLeftOutError, failedServicesOf, lookupDoi, lookupIsbn, searchTitle, type LookupContext, type LookupResult } from "../lookup/index.js";
+import { LookupHttpError, LookupLeftOutError, byCreator, failedServicesOf, lookupDoi, lookupIsbn, searchTitle, type LookupContext, type LookupResult } from "../lookup/index.js";
 import { candidateKeyOf } from "./look-up-state.js";
 import type { LeftOutLookup } from "../repo/review.js";
 import { readSidecar, type SidecarMetadata } from "./sidecar.js";
@@ -489,7 +489,11 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
    * project's rules say it holds no identifiable data). Identifier look-ups (step 3) stay.
    */
   const titleSearch = lookup?.titleSearchAllowed === true && !LOCATED_MEDIA.test(mime);
-  /** Title search; returns the best result that may be the item, and its similarity (results kept as candidates, best first). */
+  /**
+   * Title search; returns the best result and its similarity (results kept as candidates, best first). FR-1040: a work by
+   * somebody else than `creator` is only a candidate, never the best result; one by them goes before one that names nobody.
+   * The others stay suggestions (FR-1047, FR-1048).
+   */
   const search = async (title: string, creator: string | undefined): Promise<{ best?: LookupResult; sim: number }> => {
     const q = `${title}\u0000${creator ?? ""}`.toLowerCase();
     if (!lookup || !titleSearch || searched.has(q)) return { sim: 0 };
@@ -497,11 +501,12 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     const rs = await ask(() => searchTitle(title, creator, lookup), [] as LookupResult[], { title, ...(creator ? { creator } : {}) });
     const ranked = rs.map((r) => ({ r, sim: titleSimilarity(title, r.title) })).sort((a, b) => b.sim - a.sim);
     for (const { r } of ranked) addCandidate(r);
-    // The others stay suggestions (FR-1047, FR-1048).
-    const best = ranked.find(({ r }) => titlesAgree(title, r.title) && !mayBeAReview(r, ownCreators) && !isAnother(r, { creators: ownCreators, years: ownYears }));
-    if (!best) return { sim: 0 };
-    taken.push(best.r);
-    return { best: best.r, sim: best.sim };
+    const agreeing = ranked.filter(({ r }) => titlesAgree(title, r.title) && !mayBeAReview(r, ownCreators) && !isAnother(r, { creators: ownCreators, years: ownYears }));
+    const by = (is: boolean | undefined) => agreeing.find(({ r }) => byCreator(creator, r) === is);
+    // Names that only look different (another script, "Mueller" for "Müller") are `isAnother`'s to judge, where the item names its creators.
+    const own = by(true) ?? by(undefined) ?? (ownCreators.length ? agreeing[0] : undefined);
+    if (own) taken.push(own.r);
+    return own ? { best: own.r, sim: own.sim } : { sim: 0 };
   };
 
   // 1. Reference metadata.

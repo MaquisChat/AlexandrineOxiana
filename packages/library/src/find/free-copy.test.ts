@@ -101,6 +101,37 @@ const arxiv = (query: string, xml: string) =>
   agent.get("https://export.arxiv.org").intercept({ path: (p) => p.startsWith("/api/query?") && queryParam("search_query", query)(p), method: "GET" }).reply(200, xml, { headers: { "content-type": "application/atom+xml" } });
 const doab = (title: string, body: unknown) =>
   json("https://directory.doabooks.org", (p) => p.startsWith("/rest/search?") && queryParam("query", `dc.title:"${title}"`)(p), body);
+/**
+ * One book as the Directory of Open Access Books answers it (FR-1040). The form is the one public programs read in 2026
+ * (Calibre's DOAB plugin, JabRef's fetcher and its live tests, Open Library's importer, doab-check's stored records); the
+ * book, its people and its addresses are made up. The file's address is one of several `dc.identifier` values, beside
+ * numbers, pages and shops; the subtitle stands apart in `dc.title.alternative`; the bitstreams hold a cover and export
+ * files, never the book, and are left out (null) unless they are asked for.
+ */
+const DOAB_FILE = "https://library.oapen.org/bitstream/20.500.99999/1/1/lantern.pdf";
+const doabBook = (o: { title?: string; alternative?: string[]; authors?: string[]; editors?: string[]; ids?: string[]; bitstreams?: unknown[] | null } = {}) => {
+  const title = o.title ?? "The Lantern Keepers of Ostrava";
+  const meta = (key: string, values: string[]) => values.map((value) => ({ key, value, language: null }));
+  return {
+    handle: "20.500.99999/1",
+    name: title,
+    type: "item",
+    metadata: [
+      ...meta("dc.contributor.author", o.authors ?? (o.editors ? [] : ["Halloway, Mira"])),
+      ...meta("dc.contributor.editor", o.editors ?? []),
+      ...meta("dc.date.issued", ["2019"]),
+      ...meta("dc.identifier", o.ids ?? ["1000231", DOAB_FILE]),
+      ...meta("dc.identifier.uri", ["https://directory.doabooks.org/handle/20.500.99999/1"]),
+      ...meta("dc.language", ["English"]),
+      ...meta("dc.title", [title]),
+      ...meta("dc.title.alternative", o.alternative ?? []),
+      ...meta("dc.type", ["book"]),
+      ...meta("oapen.identifier.doi", ["10.5555/lantern.2019"]),
+      ...meta("publisher.name", ["Made-up University Press"]),
+    ],
+    bitstreams: o.bitstreams === undefined ? null : o.bitstreams,
+  };
+};
 const iaSearch = (q: string, ids: unknown[]) => json("https://archive.org", (p) => p.startsWith("/advancedsearch.php?") && queryParam("q", q)(p), { responseHeader: { status: 0 }, response: { numFound: ids.length, start: 0, docs: ids.map((identifier) => ({ identifier })) } });
 const iaMeta = (id: string, body: unknown) => json("https://archive.org", `/metadata/${id}`, body);
 
@@ -179,8 +210,9 @@ describe("fileHostAllowed: one rule, on the parsed address", () => {
     ["https://arxiv.org/pdf/2101.00001", true],
     ["https://export.arxiv.org/pdf/2101.00001", true],
     ["https://europepmc.org/articles/PMC1?pdf=render", true],
-    ["https://pmc.ncbi.nlm.nih.gov/articles/PMC1/pdf/", true],
-    ["https://www.ncbi.nlm.nih.gov/pmc/articles/PMC1/pdf/", true],
+    // FR-1040: PubMed Central answers a program with a web page and allows no such downloads: a link only.
+    ["https://pmc.ncbi.nlm.nih.gov/articles/PMC1/pdf/", false],
+    ["https://www.ncbi.nlm.nih.gov/pmc/articles/PMC1/pdf/", false],
     ["https://library.oapen.org/bitstream/x.pdf", true],
     ["https://directory.doabooks.org/rest/bitstreams/x/retrieve", true],
     ["https://archive.org/download/x/x.pdf", true],
@@ -209,6 +241,31 @@ describe("fileHostAllowed: one rule, on the parsed address", () => {
     ["https://ia1234567.us.archive.org/", false],
     ["https://xia800.us.archive.org/", false],
     ["https://web.archive.org/web/x", false],
+    // FR-1040: archive.org/download/… also leads to dn<number>.ca.archive.org (public reports of December 2026).
+    ["https://dn720303.ca.archive.org/0/items/x/x.pdf", true],
+    ["https://dn721905.ca.archive.org/0/items/x/x.epub", true],
+    ["https://dn123.ca.archive.org/x", true],
+    ["https://DN12345678.CA.ARCHIVE.ORG:443/x", true],
+    ["https://archive.org.example/x.pdf", false],
+    ["https://xarchive.org/x.pdf", false],
+    ["https://dn1.ca.archive.org.example/x.pdf", false],
+    ["https://dn720303.ca.archive.org.example/x.pdf", false],
+    ["https://dn720303.ca.archive.org@evil.example/x.pdf", false],
+    ["https://dn720303.ca.archive.org:8443/x.pdf", false],
+    ["http://dn720303.ca.archive.org/x.pdf", false],
+    ["https://reader@dn720303.ca.archive.org/x.pdf", false],
+    ["https://reader:pw@dn720303.ca.archive.org/x.pdf", false],
+    ["https://dn720303.ca.archive.org./x.pdf", false],
+    ["https://evil.dn720303.ca.archive.org/x.pdf", false],
+    ["https://xdn720303.ca.archive.org/x.pdf", false],
+    ["https://dn720303x.ca.archive.org/x.pdf", false],
+    ["https://dn.ca.archive.org/x.pdf", false],
+    ["https://dn12.ca.archive.org/x.pdf", false],
+    ["https://dn123456789.ca.archive.org/x.pdf", false],
+    ["https://dn720303.us.archive.org/x.pdf", false],
+    ["https://ia800409.ca.archive.org/x.pdf", false],
+    ["https://dn720303.archive.org/x.pdf", false],
+    ["https://ca.archive.org/x.pdf", false],
   ];
   it.each(rows)("%s → %s", (raw, allowed) => {
     const u = parseFreeCopyAddress(raw);
@@ -224,7 +281,7 @@ describe("fileHostAllowed: one rule, on the parsed address", () => {
   });
 
   it("the listed hosts are exactly the plan's", () => {
-    expect([...FREE_COPY_FILE_HOSTS]).toEqual(["arxiv.org", "export.arxiv.org", "europepmc.org", "pmc.ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov", "library.oapen.org", "directory.doabooks.org", "archive.org"]);
+    expect([...FREE_COPY_FILE_HOSTS]).toEqual(["arxiv.org", "export.arxiv.org", "europepmc.org", "library.oapen.org", "directory.doabooks.org", "archive.org"]);
     expect(Object.isFrozen(FREE_COPY_FILE_HOSTS)).toBe(true);
   });
 });
@@ -256,14 +313,14 @@ describe("findFreeCopies: the services", () => {
       locations: [
         { is_oa: false, pdf_url: "https://europepmc.org/closed.pdf", version: "publishedVersion" },
         { is_oa: true, pdf_url: "https://europepmc.org/articles/PMC77?pdf=render", version: "publishedVersion", license: "x".repeat(101) },
-        { is_oa: true, pdf_url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC77/pdf/a.pdf", version: "acceptedVersion", license: "cc-by-nc" },
-        { is_oa: true, pdf_url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC77/pdf/b.pdf", version: "draft-of-sorts" },
+        { is_oa: true, pdf_url: "https://library.oapen.org/bitstream/77/a.pdf", version: "acceptedVersion", license: "cc-by-nc" },
+        { is_oa: true, pdf_url: "https://library.oapen.org/bitstream/77/b.pdf", version: "draft-of-sorts" },
       ],
     });
     const got = await findFreeCopies(ARTICLE, ctx(), ["openalex"]);
     expect(got.offers).toEqual([
       { source: "openalex", url: "https://europepmc.org/articles/PMC77?pdf=render", kind: "pdf", version: "published" },
-      { source: "openalex", url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC77/pdf/a.pdf", kind: "pdf", version: "accepted", licence: "cc-by-nc" },
+      { source: "openalex", url: "https://library.oapen.org/bitstream/77/a.pdf", kind: "pdf", version: "accepted", licence: "cc-by-nc" },
       { source: "openalex", url: "https://arxiv.org/pdf/2101.00001v1", kind: "pdf", version: "submitted", licence: "cc-by" },
     ]);
     expect(got.elsewhere).toEqual([]);
@@ -396,40 +453,91 @@ describe("findFreeCopies: the services", () => {
   });
 
   it("Semantic Scholar: openAccessPdf, through the host rule", async () => {
-    s2({ paperId: "abc", openAccessPdf: { url: "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5/pdf/x.pdf", status: "GREEN", license: "CCBY" } });
+    s2({ paperId: "abc", openAccessPdf: { url: "https://arxiv.org/pdf/2101.00005", status: "GREEN", license: "CCBY" } });
     expect((await findFreeCopies(ARTICLE, ctx(), ["semanticscholar"])).offers).toEqual([
-      { source: "semanticscholar", url: "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5/pdf/x.pdf", kind: "pdf", licence: "CCBY" },
+      { source: "semanticscholar", url: "https://arxiv.org/pdf/2101.00005", kind: "pdf", licence: "CCBY" },
     ]);
   });
 
-  it("DOAB (books, by title): a bitstream on a file host is offered, one elsewhere is a link, another work is not", async () => {
+  it("a copy in PubMed Central is a link, on either of its hosts; the file is offered from Europe PMC, which has it (FR-1040)", async () => {
+    openalex({ locations: [{ is_oa: true, pdf_url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/pdf/x.pdf", version: "publishedVersion" }] });
+    s2({ openAccessPdf: { url: "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC7654321/pdf/x.pdf" } });
+    epmc({ resultList: { result: [{ doi: DOI, pmcid: "PMC7654321", isOpenAccess: "Y" }] } });
+    expect(await findFreeCopies(ARTICLE, ctx(), ["openalex", "europepmc", "semanticscholar"])).toEqual({
+      offers: [{ source: "europepmc", url: "https://europepmc.org/articles/PMC7654321?pdf=render", kind: "pdf" }],
+      elsewhere: [
+        { host: "pmc.ncbi.nlm.nih.gov", url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/pdf/x.pdf" },
+        { host: "www.ncbi.nlm.nih.gov", url: "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC7654321/pdf/x.pdf" },
+      ],
+      failed: [],
+    });
+  });
+
+  it("DOAB (books, by title): the file's address stands in dc.identifier; every other address there is a link, another work is not", async () => {
     doab(BOOK_TITLE, [
-      {
-        name: "The Lantern Keepers of Ostrava",
-        metadata: [
-          { key: "dc.title", value: "The Lantern Keepers of Ostrava" },
-          { key: "dc.contributor.author", value: "Halloway, Mira" },
-          { key: "oapen.identifier.downloadUrl", value: "https://library.oapen.org/bitstream/20.500/1/lantern.pdf" },
+      doabBook({
+        ids: [
+          "1000231",
+          "OCN: 100200300",
+          "http://library.oapen.org/handle/20.500.99999/1",
+          DOAB_FILE,
+          DOAB_FILE,
+          "https://library.oapen.org/bitstream/20.500.99999/1/2/lantern.EPUB?sequence=2",
+          "https://press.example.org/book/lantern-keepers",
+          "https://press.example.org/files/lantern.pdf",
         ],
-        bitstreams: [
-          { name: "lantern.epub", mimeType: "application/epub+zip", retrieveLink: "/rest/bitstreams/b1/retrieve" },
-          { name: "cover.jpg", mimeType: "image/jpeg", retrieveLink: "/rest/bitstreams/b2/retrieve" },
-          { name: "lantern-mirror.pdf", mimeType: "application/pdf", retrieveLink: "https://mirror.example.org/lantern.pdf" },
-        ],
-      },
-      {
-        name: "The Lantern Keepers of Ostrava",
-        metadata: [{ key: "dc.contributor.author", value: "Somebody, Else" }],
-        bitstreams: [{ name: "other.pdf", mimeType: "application/pdf", retrieveLink: "/rest/bitstreams/b9/retrieve" }],
-      },
+      }),
+      doabBook({ authors: ["Somebody, Else"], ids: ["https://library.oapen.org/bitstream/20.500.99999/9/1/other.pdf"] }),
     ]);
     const got = await findFreeCopies(BOOK, ctx(), ["doab"]);
     expect(got.offers).toEqual([
-      { source: "doab", url: "https://library.oapen.org/bitstream/20.500/1/lantern.pdf", kind: "pdf" },
-      { source: "doab", url: "https://directory.doabooks.org/rest/bitstreams/b1/retrieve", kind: "epub" },
+      { source: "doab", url: DOAB_FILE, kind: "pdf" },
+      { source: "doab", url: "https://library.oapen.org/bitstream/20.500.99999/1/2/lantern.EPUB?sequence=2", kind: "epub" },
     ]);
-    expect(got.elsewhere).toEqual([{ host: "mirror.example.org", url: "https://mirror.example.org/lantern.pdf" }]);
-    expect(JSON.stringify(got)).not.toContain("b9");
+    // A page is never offered as a file, not even one on a host the app downloads from.
+    expect(got.elsewhere).toEqual([
+      { host: "library.oapen.org", url: "https://library.oapen.org/handle/20.500.99999/1" },
+      { host: "press.example.org", url: "https://press.example.org/book/lantern-keepers" },
+      { host: "press.example.org", url: "https://press.example.org/files/lantern.pdf" },
+    ]);
+    expect(got.failed).toEqual([]);
+    // Only what is read is asked for: the records' own details, at most 25 of them.
+    const [asked] = requests.map((r) => new URL(r.path, r.origin).searchParams);
+    expect({ requests: requests.length, expand: asked!.get("expand"), limit: asked!.get("limit") }).toEqual({ requests: 1, expand: "metadata", limit: "25" });
+  });
+
+  it("DOAB: an http address of library.oapen.org is taken over https; any other http address is dropped", async () => {
+    doab(BOOK_TITLE, [
+      doabBook({
+        ids: [
+          "http://library.oapen.org/bitstream/20.500.99999/1/1/lantern.pdf",
+          "http://press.example.org/files/lantern.pdf",
+          "http://shop.example.org/livre/1",
+          "http://library.oapen.org.example/bitstream/1/lantern.pdf",
+          "http://library.oapen.org:8080/bitstream/1/lantern.pdf",
+          "http://reader:pw@library.oapen.org/bitstream/1/lantern.pdf",
+          "ftp://library.oapen.org/bitstream/1/lantern.pdf",
+        ],
+      }),
+    ]);
+    expect(await findFreeCopies(BOOK, ctx(), ["doab"])).toEqual({ offers: [{ source: "doab", url: DOAB_FILE, kind: "pdf" }], elsewhere: [], failed: [] });
+  });
+
+  it("DOAB: what stands among the bitstreams is a cover or an export file, never the book", async () => {
+    const at = (name: string, mimeType: string, bundleName: string) => ({ name, mimeType, bundleName, retrieveLink: `/rest/bitstreams/${name}/retrieve`, metadata: [] });
+    doab(BOOK_TITLE, [
+      doabBook({
+        ids: ["1000231", "https://press.example.org/book/lantern-keepers"],
+        bitstreams: [at("cover.pdf", "application/pdf", "THUMBNAIL"), at("lantern.pdf.jpg", "image/jpeg", "THUMBNAIL"), at("20.500.99999-1.ris", "application/x-research-info-systems", "EXPORT")],
+      }),
+    ]);
+    expect(await findFreeCopies(BOOK, ctx(), ["doab"])).toEqual({ offers: [], elsewhere: [{ host: "press.example.org", url: "https://press.example.org/book/lantern-keepers" }], failed: [] });
+  });
+
+  it("DOAB: the right book is found beyond the first five of the answer (a short title brings many)", async () => {
+    const others = Array.from({ length: 8 }, (_, i) => doabBook({ title: `The Lantern Keepers of Ostrava and Their Songs ${i}`, ids: [`https://library.oapen.org/bitstream/20.500.99999/5${i}/1/songs.pdf`] }));
+    doab(BOOK_TITLE, [...others, doabBook()]);
+    expect((await findFreeCopies(BOOK, ctx(), ["doab"])).offers.map((o) => o.url)).toEqual([DOAB_FILE]);
   });
 
   it("DOAB and the Internet Archive are asked only for books; a title only to arXiv, DOAB and the Internet Archive", async () => {
@@ -548,7 +656,7 @@ describe("findFreeCopies: bounds, failures and order", () => {
     unpaywall({ oa_locations: many("europepmc.org") });
     arxiv(ARTICLE_TITLE_Q, atom([1, 2, 3, 4].map((n) => ({ id: `2101.0000${n}`, title: "x", authors: ["y"], doi: DOI }))));
     epmc({ resultList: { result: [9, 10, 11, 12].map((n) => ({ doi: DOI, pmcid: `PMC${n}`, isOpenAccess: "Y" })) } });
-    s2({ openAccessPdf: { url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC9/pdf/s.pdf" } });
+    s2({ openAccessPdf: { url: "https://library.oapen.org/bitstream/9/s.pdf" } });
     const got = await findFreeCopies(ARTICLE, ctx(), [...ALL].reverse(), EMAIL);
     expect(got.offers).toHaveLength(FREE_COPY_OFFERS_MAX);
     expect(got.offers.map((o) => o.source)).toEqual([...Array(3).fill("openalex"), ...Array(3).fill("unpaywall"), ...Array(3).fill("arxiv"), ...Array(3).fill("europepmc")]);
@@ -667,7 +775,7 @@ describe("round 2 (R256, R257)", () => {
   const LONG_T = "rivers lanterns and keepers of the old upland mills in northern moravia";
   const LONG_Q = `title:("${LONG_T}") AND creator:(halloway) AND mediatype:texts`;
 
-  it("a title search offers only the same title: no volume, review, edition or one-sided subtitle; case and punctuation do not matter", async () => {
+  it("a title search offers only the same title: no volume, review or edition; case and punctuation do not matter; a subtitle on one side only is no other book (FR-1040)", async () => {
     const titles: Array<[string, string]> = [
       ["vol2", "Rivers Lanterns and Keepers of the Old Upland Mills in Northern Moravia, Volume 2"],
       ["review", "Rivers Lanterns and Keepers of the Old Upland Mills in Northern Moravia (review)"],
@@ -678,24 +786,12 @@ describe("round 2 (R256, R257)", () => {
     iaSearch(LONG_Q, titles.map(([id]) => id));
     for (const [id, title] of titles) iaMeta(id, openIaItem(id, { title }));
     const got = await findFreeCopies(LONG, ctx(), ["internetarchive"]);
-    expect(got).toEqual({ offers: [{ source: "internetarchive", url: "https://archive.org/download/same/same.pdf", kind: "pdf" }], elsewhere: [], failed: [] });
-  });
-
-  it("a subtitle on the record's side only is not the same title either", async () => {
-    const withSub = { ...BOOK, title: "The Lantern Keepers of Ostrava: Night Work in a Mining Town" };
-    iaSearch(`title:("the lantern keepers of ostrava night work in a mining town") AND creator:(halloway) AND mediatype:texts`, ["nosub"]);
-    iaMeta("nosub", openIaItem("nosub"));
-    expect(await findFreeCopies(withSub, ctx(), ["internetarchive"])).toEqual({ offers: [], elsewhere: [], failed: [] });
+    expect(got.offers.map((o) => o.url)).toEqual(["https://archive.org/download/subtitle/subtitle.pdf", "https://archive.org/download/same/same.pdf"]);
+    expect({ elsewhere: got.elsewhere, failed: got.failed }).toEqual({ elsewhere: [], failed: [] });
   });
 
   it("a near match is not made an elsewhere link either (DOAB)", async () => {
-    doab(LONG_T, [
-      {
-        name: "Rivers Lanterns and Keepers of the Old Upland Mills in Northern Moravia, Volume 2",
-        metadata: [{ key: "dc.contributor.author", value: "Halloway, Mira" }],
-        bitstreams: [{ name: "v2.pdf", mimeType: "application/pdf", retrieveLink: "https://mirror.example.org/v2.pdf" }],
-      },
-    ]);
+    doab(LONG_T, [doabBook({ title: "Rivers Lanterns and Keepers of the Old Upland Mills in Northern Moravia, Volume 2", ids: ["https://press.example.org/files/v2.pdf"] })]);
     expect(await findFreeCopies(LONG, ctx(), ["doab"])).toEqual({ offers: [], elsewhere: [], failed: [] });
   });
 
@@ -824,5 +920,76 @@ describe("round 2 (R256, R257)", () => {
   it("an arXiv answer that is not well-formed gives nothing and throws nothing", async () => {
     arxiv(ARTICLE_TITLE_Q, "<feed><entry><id>http://arxiv.org/abs/2101.00009</id>");
     expect(await findFreeCopies(ARTICLE, ctx(), ["arxiv"])).toEqual({ offers: [], elsewhere: [], failed: ["arxiv"] });
+  });
+});
+
+// FR-1040: the directory keeps a subtitle apart (`dc.title.alternative`), the Archive's items have one or not. Both are
+// asked with the part before the colon; a subtitle that only one side gives is no other book when the author fits.
+describe("a book with a subtitle: DOAB and the Internet Archive", () => {
+  const MAIN = "The Lantern Keepers of Ostrava";
+  const SUB = "Night Work in a Mining Town";
+  const book = (title: string): WorkCandidate => ({ ...BOOK, title });
+  /** [the record's title, the found title, its `dc.title.alternative` values, whether it is the record's book] */
+  const rows: Array<[string, string, string[], boolean]> = [
+    [`${MAIN}: ${SUB}`, MAIN, [SUB], true],
+    [`${MAIN}: ${SUB}`, `${MAIN}: ${SUB}`, [], true],
+    [`${MAIN}: ${SUB}`, `${MAIN} : ${SUB.toLowerCase()}`, [], true],
+    [`${MAIN}: ${SUB}`, MAIN, [], true],
+    [`${MAIN}: ${SUB}`, MAIN, ["Die Laternenwächter von Ostrava", SUB], true],
+    [`${MAIN}: ${SUB}`, `${MAIN}: ${SUB}`, ["Die Laternenwächter von Ostrava"], true],
+    [MAIN, MAIN, [SUB], true],
+    // An alternative that repeats the whole title.
+    [`${MAIN}: ${SUB}`, MAIN, [`${MAIN}: ${SUB}`], true],
+    [`${MAIN}: ${SUB}`, MAIN, [`${MAIN}: Songs of the Morning Shift`], false],
+    [MAIN, MAIN, [`${MAIN}: Volume Two`], false],
+    // An alternative that names a volume counts beside a subtitle of the title's own.
+    [`${MAIN}: ${SUB}`, `${MAIN}: ${SUB}`, ["Volume Two"], false],
+    [MAIN, `${MAIN}: ${SUB}`, [], true],
+    [MAIN, `${MAIN}: Night Work, 1870-1914`, [], true],
+    // Two different subtitles are two books: the volumes of a series are named like that.
+    [`${MAIN}: ${SUB}`, MAIN, ["Songs of the Morning Shift"], false],
+    [`${MAIN}: ${SUB}`, `${MAIN}: Songs of the Morning Shift`, [], false],
+    // An extra part that names another volume, part, edition or a work about the book.
+    [MAIN, MAIN, ["Volume Two of the Northern Cycle"], false],
+    [MAIN, `${MAIN}: Part Three`, [], false],
+    [MAIN, `${MAIN}: 2`, [], false],
+    [MAIN, `${MAIN}: The Later Years II`, [], false],
+    [MAIN, `${MAIN}: Second Edition`, [], false],
+    [MAIN, `${MAIN}: A Review`, [], false],
+    [`${MAIN}: Volume Two`, MAIN, [], false],
+    // Another main title.
+    [`${MAIN}: ${SUB}`, SUB, [], false],
+    [`${MAIN}: ${SUB}`, "The Lantern Keepers", ["of Ostrava"], false],
+  ];
+
+  it.each(rows)("DOAB: the record %j, the directory's %j with %j: %s", async (title, found, alternative, same) => {
+    doab(BOOK_TITLE, [doabBook({ title: found, alternative })]);
+    expect(await findFreeCopies(book(title), ctx(), ["doab"])).toEqual({ offers: same ? [{ source: "doab", url: DOAB_FILE, kind: "pdf" }] : [], elsewhere: [], failed: [] });
+  });
+
+  it.each(rows.filter(([, , alternative]) => !alternative.length))("the Internet Archive: the record %j, the item %j %j: %s", async (title, found, _none, same) => {
+    iaSearch(Q2, ["lantern"]);
+    iaMeta("lantern", openIaItem("lantern", { title: found }));
+    expect(await findFreeCopies(book(title), ctx(), ["internetarchive"])).toEqual({
+      offers: same ? [{ source: "internetarchive", url: "https://archive.org/download/lantern/lantern.pdf", kind: "pdf" }] : [],
+      elsewhere: [],
+      failed: [],
+    });
+  });
+
+  it("the author must fit all the same; an editor counts as an author does", async () => {
+    doab(BOOK_TITLE, [doabBook({ alternative: [SUB], authors: ["Brook, Tamsin"] }), doabBook({ alternative: [SUB], editors: ["Halloway, Mira (Hrsg.)"], ids: ["https://library.oapen.org/bitstream/20.500.99999/7/1/edited.pdf"] })]);
+    iaSearch(Q2, ["otherauthor"]);
+    iaMeta("otherauthor", openIaItem("otherauthor", { creator: "Brook, Tamsin" }));
+    const got = await findFreeCopies(book(`${MAIN}: ${SUB}`), ctx(), ["doab", "internetarchive"]);
+    expect(got).toEqual({ offers: [{ source: "doab", url: "https://library.oapen.org/bitstream/20.500.99999/7/1/edited.pdf", kind: "pdf" }], elsewhere: [], failed: [] });
+  });
+
+  it("a colon between two digits begins no subtitle; arXiv is asked with the whole title and keeps the strict rule", async () => {
+    doab("the 310 from ostrava", [doabBook({ title: "The 3:10 from Ostrava" })]);
+    expect((await findFreeCopies(book("The 3:10 from Ostrava"), ctx(), ["doab"])).offers).toHaveLength(1);
+    arxiv(`au:quill AND ti:"rivers and memory in upland villages"`, atom([{ id: "1901.30001", title: "Rivers and Memory in Upland Villages: A Survey", authors: ["Ada Quill"] }]));
+    arxiv(`au:quill AND ti:"rivers and memory in upland villages a survey"`, atom([{ id: "1901.30002", title: "Rivers and Memory in Upland Villages", authors: ["Ada Quill"] }]));
+    for (const title of [ARTICLE.title, `${ARTICLE.title}: A Survey`]) expect((await findFreeCopies({ ...ARTICLE, title, identifiers: {} }, ctx(), ["arxiv"])).offers, title).toEqual([]);
   });
 });

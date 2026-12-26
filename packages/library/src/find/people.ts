@@ -198,18 +198,19 @@ function personWorkOf(v: unknown): WorkCandidate | null {
  * author costs one people request more (accepted). What the people found then decide is the runner's (R279 b, c:
  * `fitPeople` and `titleCovered`). The runner also asks only when OpenAlex is both on in the settings and allowed by
  * the project's rules.
+ * `byTitle` (FR-1040, see `searchWorks`): works that say nothing against a person; the works rule is never sure of one.
  */
-export function peopleSearchWanted(ref: Reference, candidates: WorkCandidate[]): boolean {
+export function peopleSearchWanted(ref: Reference, candidates: WorkCandidate[], byTitle: readonly string[] = []): boolean {
   if (!ref.tokens.length || /\p{Nd}/u.test(ref.text)) return false;
   if (segmentsOf(ref.text).length > FIND_PEOPLE_WORDS_MAX) return false;
-  return decideMatch(ref, candidates).kind !== "sure";
+  return decideMatch(ref, candidates, byTitle).kind !== "sure";
 }
 
 export type PersonDecision = { kind: "one"; person: PersonCandidate; byInitial: boolean } | { kind: "several"; people: PersonCandidate[] } | { kind: "none" };
 
-/** R279: a work candidate has a title cover of FIND_PEOPLE_TITLE_COVER (0.6) or more: a title may be what was meant. */
-export function titleCovered(ref: Reference, works: WorkCandidate[]): boolean {
-  return works.some((c) => scoreCandidate(ref, c).titleCover >= FIND_PEOPLE_TITLE_COVER);
+/** R279: a work candidate has a title cover of FIND_PEOPLE_TITLE_COVER (0.6) or more: a title may be what was meant (never one of `byTitle`). */
+export function titleCovered(ref: Reference, works: WorkCandidate[], byTitle: readonly string[] = []): boolean {
+  return works.some((c) => !byTitle.includes(c.id) && scoreCandidate(ref, c).titleCover >= FIND_PEOPLE_TITLE_COVER);
 }
 
 /** A typed single letter ("J." is the token "j"): always an initial (R270 d, R273 M10). */

@@ -3,7 +3,7 @@
  * evidence, nor a conflict; an embedded title that is only a part of the reference manager's title agrees with it; an
  * embedded title of another work stays a conflict. No lookups (lookup: null), nothing reaches the network.
  */
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockAgent } from "undici";
@@ -13,6 +13,7 @@ import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { shutdownExtractors } from "../extract/index.js";
 import { HttpClient, type LookupContext } from "../lookup/index.js";
 import { AUTO_ACCEPT_THRESHOLD, resolveItem } from "./resolve.js";
+import { openAlexSearchAnswer } from "../../tests/stand-ins/openalex-words.js";
 
 const ZOTERO_TITLE = "Subsistence and persistence: agriculture in the Central Plains of China through the Neolithic to Bronze Age transition";
 const ctx = { projectId: "p", patterns: [], lookup: null };
@@ -262,5 +263,93 @@ describe("FR-695 (R425): a title whose numbers differ does not agree, however si
     expect(r.verification.fields["/title"]?.status).toBe("conflict");
     expect(r.verification.overall).toBe("needs-review");
     expect(titleEvidence(r).map((e) => e.source.kind).sort()).toEqual(["embedded", "zotero"]);
+  });
+});
+
+describe("FR-1040: the title is asked alone, and the author is compared in the app", () => {
+  let agent: MockAgent;
+  let asked: string[];
+  beforeEach(() => {
+    agent = new MockAgent();
+    agent.disableNetConnect();
+    asked = [];
+  });
+  afterEach(async () => {
+    await agent.close();
+  });
+  const work = (title: string, year: number, ...authors: string[]) => ({ doi: null as string | null, title, publication_year: year, type: "book", authorships: authors.map((a) => ({ author: { display_name: a } })), primary_location: null });
+  const REVIEW = { ...work("Learning the Loom", 1979, "Ada Brackwater"), doi: "https://doi.org/10.5555/ao.loom.review" };
+  const BOOK = work("Learning the Loom", 1977, "Mirabel Quillfeather");
+  /** OpenAlex as it is: a work is found only when every word asked for stands in its title or abstract; no name is looked at. */
+  async function resolveWith(works: unknown[], file: string, embedded: { title?: string; author?: string } = {}) {
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: (p: string) => p.startsWith("/works?"), method: "GET" })
+      .reply((o) => {
+        asked.push(new URL(String(o.path), "https://x").searchParams.get("search") ?? "");
+        return { statusCode: 200, data: openAlexSearchAnswer(String(o.path), works), responseOptions: { headers: { "content-type": "application/json" } } };
+      })
+      .persist();
+    const lookup: LookupContext = {
+      http: new HttpClient({ libraryRoot: join(tmp, `Lib-${Math.random().toString(36).slice(2)}`), dispatcher: agent, sleep: async () => {}, maxRetries: 0 }),
+      policy: { ...DEFAULT_GOVERNANCE, processing: { ...DEFAULT_GOVERNANCE.processing, metadata_lookup: ["openalex"] } },
+      projectId: "p",
+      actor: "tester",
+      sensitive: false,
+      titleSearchAllowed: true,
+    };
+    const dir = join(tmp, Math.random().toString(36).slice(2));
+    await mkdir(dir);
+    const path = join(dir, file);
+    await writeFile(path, await buildPdf({ ...embedded, lines: ["Scanned pages without a usable title."] }));
+    return resolveItem({ path, mime: "application/pdf" }, { projectId: "p", patterns: [], lookup });
+  }
+  const offered = (r: Resolved) => r.candidates.map((c) => [c.title, c.creators[0]?.family]);
+
+  it("the work by the author the file names is found by its title and taken; the same title by somebody else is only offered, after it", async () => {
+    const r = await resolveWith([REVIEW, BOOK], "Quillfeather - 1977 - Learning the Loom.pdf");
+    expect([...new Set(asked)]).toEqual(["Learning the Loom"]);
+    expect(r.evidence.method).toBe("filename+lookup");
+    expect(r.draft.creators).toEqual([{ given: "Mirabel", family: "Quillfeather", role: "author" }]);
+    expect(r.draft.issued).toBe("1977");
+    expect(offered(r)).toEqual([["Learning the Loom", "Quillfeather"], ["Learning the Loom", "Brackwater"]]);
+  });
+
+  it("only somebody else's work has that title: the file's own details stay, and the work is offered", async () => {
+    const r = await resolveWith([REVIEW], "Quillfeather - 1977 - Learning the Loom.pdf");
+    expect([...new Set(asked)]).toEqual(["Learning the Loom"]);
+    expect(r.evidence.method).toBe("filename");
+    expect(r.draft.creators).toEqual([{ literal: "Quillfeather", role: "author" }]);
+    expect(r.draft.issued).toBe("1977");
+    expect(r.fieldEvidence.some((e) => e.source.kind === "lookup")).toBe(false);
+    expect(offered(r)).toEqual([["Learning the Loom", "Brackwater"]]);
+    expect(r.confidence).toBeLessThan(AUTO_ACCEPT_THRESHOLD);
+  });
+
+  it("the same for the title and author inside the file (the last step)", async () => {
+    const own = { title: "Learning the Loom", author: "Mirabel Quillfeather" };
+    const other = await resolveWith([REVIEW], "scan_0042.pdf", own);
+    expect(other.evidence.method).toBe("embedded");
+    expect(other.draft.creators).toEqual([{ given: "Mirabel", family: "Quillfeather", role: "author" }]);
+    expect(other.fieldEvidence.some((e) => e.source.kind === "lookup")).toBe(false);
+    expect(offered(other)).toEqual([["Learning the Loom", "Brackwater"]]);
+  });
+
+  it("no author is known on one of the two sides: the title decides, as before", async () => {
+    const noName = await resolveWith([REVIEW], "scan_0042.pdf", { title: "Learning the Loom" });
+    expect(noName.draft.creators).toEqual([{ given: "Ada", family: "Brackwater", role: "author" }]);
+    expect(noName.evidence.method).toBe("lookup-title-match");
+  });
+
+  it("the author's own work goes before one that names nobody, although that one's title is nearer", async () => {
+    const r = await resolveWith([work("Learning the Loom in the Upland Villages", 1981), work("On Learning the Loom in the Upland Villages", 1977, "Mirabel Quillfeather")], "Quillfeather - 1977 - Learning the Loom in the Upland Villages.pdf");
+    expect(r.draft.creators).toEqual([{ given: "Mirabel", family: "Quillfeather", role: "author" }]);
+    expect(r.draft.issued).toBe("1977");
+  });
+
+  it("a work that names no author is taken by its title, as before", async () => {
+    const r = await resolveWith([work("Learning the Loom", 1977)], "Quillfeather - 1977 - Learning the Loom.pdf");
+    expect(r.evidence.method).toBe("filename+lookup");
+    expect(r.draft.creators).toEqual([{ literal: "Quillfeather", role: "author" }]);
   });
 });

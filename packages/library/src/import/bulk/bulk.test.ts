@@ -2633,7 +2633,7 @@ describe("R379 (FR-A12): a title search never carries what may be a participant'
     const p = await project(GOV.replace("metadata_lookup: []", "metadata_lookup: [openalex]"));
     const seen = recordSearches();
     const { handle: h } = await run(p, folderAdapter(await interviews()));
-    expect(seen).toEqual(["/works?search=Interview+about+her+eviction+Gonzalez&per-page=5"]);
+    expect(seen).toEqual(["/works?search=Interview+about+her+eviction&per-page=5"]);
     expect((await bulk.batchReport(p.id, h.batchId)).notes.filter((n) => n.startsWith("Titles were not looked up"))).toEqual([]);
   });
 
@@ -2684,7 +2684,7 @@ describe("R379 (FR-A12): a title search never carries what may be a participant'
       },
     };
     const { handle: h } = await run(p, adapter);
-    expect(seen).toEqual(["/works?search=Interview+about+her+eviction+Gonzalez&per-page=5"]);
+    expect(seen).toEqual(["/works?search=Interview+about+her+eviction&per-page=5"]);
     expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(NOTE);
   });
 
@@ -2714,7 +2714,7 @@ describe("R379 (FR-A12): a title search never carries what may be a participant'
     };
     try {
       await run(p, adapter);
-      expect(seen).toEqual(["/works?search=Interview+about+her+eviction+Gonzalez&per-page=5"]);
+      expect(seen).toEqual(["/works?search=Interview+about+her+eviction&per-page=5"]);
     } finally {
       await rm(govPath, { recursive: true, force: true });
       await writeFile(govPath, yaml);

@@ -137,8 +137,9 @@ export async function openAlexWork(doi: string, ctx: LookupContext): Promise<Loo
   return w ? mapOpenAlex(w, ctx.ownTitle) : null;
 }
 
-export async function openAlexSearch(title: string, creator: string | undefined, ctx: LookupContext): Promise<LookupResult[]> {
-  const q = withoutCommands(clean([title, creator].filter(Boolean).join(" ")));
+/** Asked with the title alone (FR-1040): the service wants every word in the title, abstract or full text, and knows no name there. */
+export async function openAlexSearch(title: string, ctx: LookupContext): Promise<LookupResult[]> {
+  const q = withoutCommands(clean(title));
   if (!q) return [];
   const url = `https://api.openalex.org/works?${new URLSearchParams({ search: q, "per-page": "5" })}`;
   // FR-1039: an answer kept before these words were asked in small letters may be a wrong "nothing", and the key ignores

@@ -1945,11 +1945,11 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     /** R283 a: the people search could not be had, but the works rule offers a choice: "choose" at once, saying so. */
     let note: Partial<FindEntry> = {};
     const worksChoice = (): WorkCandidate[] => {
-      const d = decideMatch(ref, res.candidates);
+      const d = decideMatch(ref, res.candidates, res.byTitle);
       const byId = new Map(res.candidates.map((c) => [c.id, c]));
       return d.kind === "choose" ? d.ids.map((id) => byId.get(id)!).filter(Boolean) : [];
     };
-    if (sources.includes("openalex") && peopleSearchWanted(ref, res.candidates)) {
+    if (sources.includes("openalex") && peopleSearchWanted(ref, res.candidates, res.byTitle)) {
       let found: Awaited<ReturnType<typeof searchPeople>> | undefined;
       try {
         found = await guard(r, searchPeople(ref, ctx), FIND_LOOKUP_TIMEOUT_MS);
@@ -1964,7 +1964,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
       const fits = found ? fitPeople(ref, found.people) : ({ kind: "none" } as const);
       // R279 b, c: a person fits and no work's title is covered: the author's flow as built (below). A person fits AND a
       // work's title is covered: the works' outcome as built, carrying the people as an offer (never a guess either way).
-      let who = titleCovered(ref, res.candidates) ? ({ kind: "none" } as PersonDecision) : fits;
+      let who = titleCovered(ref, res.candidates, res.byTitle) ? ({ kind: "none" } as PersonDecision) : fits;
       if (fits.kind !== "none" && who.kind === "none") {
         offer = { people: fits.kind === "one" ? [fits.person] : fits.people, ...(found?.more ? { morePeople: true as const } : {}) };
         // R285 b: an offer whose stored line would keep no work candidate is never made: the author's flow instead.
@@ -2005,7 +2005,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     const budget = sources.includes("openalex") && res.notes.includes("openalex-budget");
     /** Every source asked answered: the list is complete (one source left by the rules or the settings counts). */
     const complete = failed.length === 0 && !budget;
-    const decision = decideMatch(ref, res.candidates);
+    const decision = decideMatch(ref, res.candidates, res.byTitle);
     if (decision.kind === "none" && !complete) {
       // "Not found" only when every source that may be asked has answered (N3).
       if (failed.length > 0) {
