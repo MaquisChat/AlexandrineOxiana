@@ -456,6 +456,8 @@ async function destroyRawPlanned(
     coverPlan(ending, planned);
 
     const { tz, policy } = await lookupPolicyInfo(repo, projectId);
+    // The day by which they are due (FR-1065, fault 22: it can be later than the file's); the file's where none is asked for.
+    const dueDay = opts.onlyDue ? await retentionDay(repo, projectId, opts.onlyDue) : (policy?.retention.rawDataDestroyAfter ?? null);
     const strays = await strayCopies(root, names);
     const allIds = new Set([...plan.values()].flatMap((s) => [...s]));
     // Decided once, here (R147): the backups that hold any of these files, and those that cannot be read.
@@ -487,7 +489,7 @@ async function destroyRawPlanned(
         projectId,
         at,
         actor: by,
-        rule: { rawDataDestroyAfter: policy?.retention.rawDataDestroyAfter ?? null },
+        rule: { rawDataDestroyAfter: dueDay },
         method: "overwrite-then-unlink",
         includeDerived: opts.includeDerived === true,
         assets: destroyed.map(({ asset: a, sourceId }) => ({

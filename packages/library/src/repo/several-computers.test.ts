@@ -22,6 +22,9 @@ describe("severalComputers", () => {
   it("another computer has an entry of the last 30 days: yes", () => {
     expect(several("B 2026-10-20", "A 2026-11-09")).toBe(true);
   });
+  it("another computer whose first entry is old and whose last is of these 30 days: yes", () => {
+    expect(several("B 2026-01-01", "A 2026-11-10", "B 2026-11-09")).toBe(true);
+  });
   it("another computer is there and this one has no entry yet: yes", () => {
     expect(several("B 2024-10-20")).toBe(true);
   });

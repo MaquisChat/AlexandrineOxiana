@@ -174,6 +174,26 @@ describe("FR-1065 (fault 22): an older rules file that comes back after a later 
     expect(await retentionDue(kit.repo, p.id, new Date("2030-01-01T00:00:00.000Z"))).toHaveLength(1);
   });
 
+  it("both days have passed: due, and the later one is the day that is answered and stands on the certificate", async () => {
+    const { p, asset, rules } = await setup();
+    await as("dev-B");
+    await save(p, OLD.replace("2026-12-01", "2027-01-01"));
+    await as("dev-A");
+    await writeFile(rules, OLD);
+    const now = new Date("2027-02-01T00:00:00.000Z");
+    kit.clock.now = now;
+    expect(await retentionDay(kit.repo, p.id, now)).toBe("2027-01-01");
+    expect(await retentionDue(kit.repo, p.id, now)).toHaveLength(1);
+    const r = await destroyRaw(kit.repo, p.id, [asset], "tester", { onlyDue: now });
+    expect((await readDestruction(kit.repo, p.id, r.certificatePath)).certificate).toMatchObject({ rule: { rawDataDestroyAfter: "2027-01-01" } });
+  });
+
+  it("the other computer's entry arrives while the library is open here: nothing is due by the older file", async () => {
+    const { p, asset } = await setup();
+    await olderEntry(p, { device: "dev-B", details: { op: "project.governance", destroyAfter: "2030-01-01" } });
+    await refuses(p, asset, DAY);
+  });
+
   it("this computer saved last, and the other computer's older file is laid over it: nothing is due", async () => {
     const { p, asset, rules } = await setup();
     await as("dev-B");

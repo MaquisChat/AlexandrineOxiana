@@ -763,13 +763,13 @@ describe("background work (R96 carry-overs)", () => {
   describe("the first automatic work of an opening in a library several computers use (R1176, changes R99 I7)", () => {
     const TEN = 10 * 60_000;
     const HOUR = 60 * 60_000;
-    /** A library this computer made, with a backup `hours` old; `other`: another computer wrote to it since. */
-    async function library(hours: number | undefined, other: boolean, encrypted = false): Promise<{ path: string; pid: string }> {
+    /** A library this computer made `made` hours ago, with a backup `hours` old; `other`: another computer wrote to it since. */
+    async function library(hours: number | undefined, other: boolean, encrypted = false, made = 100): Promise<{ path: string; pid: string }> {
       const path = join(tmp, "Lib");
       const at = (h: number) => () => new Date(Date.now() - h * HOUR);
       const ring = new KeyRing();
       let lib = await createLibrary(path, "Lib", deps);
-      let repo = await openRepo(lib, ring, { clock: at(hours ?? 100) });
+      let repo = await openRepo(lib, ring, { clock: at(hours ?? made) });
       const pid = (await repo.createProject({ name: "Study", governanceYaml: OPEN_GOV, encryption: encrypted ? { enabled: true, passphrase: PASS } : { enabled: false } })).project.id;
       if (hours !== undefined) await backupProject(repo, pid);
       await lib.close();
@@ -786,6 +786,7 @@ describe("background work (R96 carry-overs)", () => {
     /** Opens it, with the ten-minute timer in the test's hand. */
     async function opened(path: string) {
       await start();
+      vi.mocked(resumeDestruction).mockClear();
       const looked = vi.spyOn(svc.state as unknown as { runLookUpAgain(): Promise<void> }, "runLookUpAgain");
       const [set, clear] = [vi.spyOn(globalThis, "setTimeout"), vi.spyOn(globalThis, "clearTimeout")];
       onTestFinished(() => void [set, clear].forEach((s) => s.mockRestore()));
@@ -793,7 +794,7 @@ describe("background work (R96 carry-overs)", () => {
       await svc.state.idle();
       const timers = set.mock.calls.flatMap((c, i) => (c[1] === TEN ? [{ fire: c[0] as () => void, timer: set.mock.results[i]!.value as unknown }] : []));
       const backups = async (pid: string) => (await listBackups(svc.state.session!.repo, pid)).length;
-      return { looked, timers, backups, cleared: () => clear.mock.calls.map((c) => c[0] as unknown) };
+      return { looked, timers, backups, waits: () => set.mock.calls.filter((c) => c[1] === TEN).length, cleared: () => clear.mock.calls.map((c) => c[0] as unknown) };
     }
 
     it("a backup of yesterday: none at the opening nor at a pass within ten minutes, one after them, and the lookups wait too", async () => {
@@ -831,6 +832,34 @@ describe("background work (R96 carry-overs)", () => {
     it.each([["the last backup is over three days old", 73, 2], ["there is none, and the project is older than that", undefined, 1]] as const)("%s: made at once", async (_what, hours, n) => {
       const { path, pid } = await library(hours, true);
       expect(await (await opened(path)).backups(pid)).toBe(n);
+    });
+
+    it("a project of today without a backup: none at the opening, one after the ten minutes", async () => {
+      const { path, pid } = await library(undefined, true, false, 2);
+      const o = await opened(path);
+      expect(await o.backups(pid)).toBe(0);
+      o.timers[0]!.fire();
+      await svc.state.idle();
+      expect(await o.backups(pid)).toBe(1);
+    });
+
+    it("an unfinished destruction is taken up at the opening, before the ten minutes have passed", async () => {
+      const { path, pid } = await library(26, true);
+      const o = await opened(path);
+      expect(o.timers).toHaveLength(1);
+      expect(vi.mocked(resumeDestruction)).toHaveBeenCalledWith(svc.state.session!.repo, pid);
+      expect(await o.backups(pid)).toBe(1);
+    });
+
+    it("the work begins again after the ten minutes (a move that was not made): no second wait", async () => {
+      const { path } = await library(26, true);
+      const o = await opened(path);
+      o.timers[0]!.fire();
+      await svc.state.idle();
+      svc.state.activate(svc.state.session!);
+      await svc.state.idle();
+      expect(o.waits()).toBe(1);
+      expect(o.looked).toHaveBeenCalledTimes(2);
     });
 
     it("one computer: at once, and no timer", async () => {
