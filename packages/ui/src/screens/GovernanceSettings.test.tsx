@@ -1020,6 +1020,21 @@ protocol:
     expect(warnings).toEqual([]);
   });
 
+  it.each(["manual-upload", "manual_upload"])("a text under %s that another line of the file points to can be emptied or changed: the screen stays, and so does the other line's text", async (key) => {
+    const file = (own: string) => `consent:\n  defaultLegalBasis:\n${own}    web-page: Consent form\n`;
+    const yaml = `consent:\n  defaultLegalBasis:\n    ${key}: &b Consent form\n    web-page: *b\n`;
+    await open(yaml);
+    expect(field().value).toBe("Consent form");
+    enter("Public task");
+    record("Public task");
+    expect([field().value, raw().value]).toEqual(["Public task", file("    manual-upload: Public task\n")]);
+    fireEvent.change(raw(), { target: { value: yaml } });
+    await waitFor(() => expect(field().value).toBe("Consent form"));
+    enter("");
+    expect(screen.getByRole("heading", { name: "Governance" })).toBeTruthy();
+    expect([field().value, dialogs(), raw().value]).toEqual(["", 0, file("")]);
+  });
+
   it("a value that is not a text shows as none, and a text typed takes its place", async () => {
     await open("consent:\n  defaultLegalBasis:\n    manual-upload: 6\n");
     expect(field().value).toBe("");

@@ -177,6 +177,8 @@ localNote: { a: 1 }
     ["a file of comments", "# To be filled in\n", "# To be filled in\n\nconsent:\n  defaultLegalBasis:\n    manual-upload: Public task\n"],
     ["other rules only", "encryption:\n  atRest: optional\n", "encryption:\n  atRest: optional\nconsent:\n  defaultLegalBasis:\n    manual-upload: Public task\n"],
     ["defaults not filled in", "consent:\n  defaultLegalBasis:\n  requireStatus: true\n", "consent:\n  defaultLegalBasis:\n    manual-upload: Public task\n  requireStatus: true\n"],
+    ["defaults not filled in, with a comment", "consent:\n  defaultLegalBasis: # to be agreed\n  requireStatus: true\n", "consent:\n  defaultLegalBasis:\n    manual-upload: Public task\n    # to be agreed\n  requireStatus: true\n"],
+    ["a comment on a line of its own before the text", "consent:\n  defaultLegalBasis:\n    manual-upload:\n      # why\n      Old\n", "consent:\n  defaultLegalBasis:\n    manual-upload:\n      # why\n      Public task\n"],
   ])("writes the one line and keeps every other, comments included: %s", (_, before, after) => {
     expect(writeFilesBasis(before, "Public task")).toBe(after);
   });
@@ -220,9 +222,27 @@ localNote: { a: 1 }
     }
   });
 
+  it.each([
+    ["a text", "    manual-upload: &b Shared # ours\n    web-page: *b # as above\n    social-media: *b\n", "    web-page: Shared # as above\n    social-media: Shared\n"],
+    ["a text under the old name", "    manual_upload: &b Shared # ours\n    web-page: *b # as above\n    social-media: *b\n", "    web-page: Shared # as above\n    social-media: Shared\n"],
+    ["the old name's text, used by the new one too", "    manual_upload: &b Shared\n    manual-upload: *b # ours\n    web-page: *b\n", "    web-page: Shared\n"],
+    ["an anchor of the same name set again further down", "    manual-upload: &b Shared # ours\n    web-page: *b\n    social-media: &b Other\n    reference-lookup: *b\n", "    web-page: Shared\n    social-media: &b Other\n    reference-lookup: *b\n"],
+    ["a value that is not a text", "    manual-upload: &b [&c One, *c] # ours\n    web-page: *c\n    social-media: *b\n", "    web-page: One\n    social-media: [ One, One ]\n"],
+  ])("a value other lines point to stays in them when it is changed or taken out here: %s", (_, lines, others) => {
+    const file = (l: string) => `consent:\n  defaultLegalBasis:\n${l}`;
+    expect(writeFilesBasis(file(lines), null)).toBe(file(others));
+    expect(writeFilesBasis(file(lines), "Public task")).toBe(file(`    manual-upload: Public task # ours\n${others}`));
+  });
+
+  it("defaults not filled in that another line points to are filled in here alone", () => {
+    expect(writeFilesBasis("consent:\n  defaultLegalBasis: &d\nretention: *d\n", "Public task")).toBe("consent:\n  defaultLegalBasis:\n    manual-upload: Public task\nretention:\n");
+  });
+
   it("refuses a file that is too large, holds an error or expands too many aliases, as every other edit does", () => {
     expect(() => writeFilesBasis(`# ${"x".repeat(64 * 1024)}`, "Public task")).toThrow(/larger than 64 KB/);
     expect(() => writeFilesBasis("consent: {", "Public task")).toThrow();
     expect(() => writeFilesBasis("a: &a [x, x]\nb: &b [*a, *a, *a, *a]\nc: &c [*b, *b, *b, *b]\nd: [*c, *c, *c, *c, *c, *c]\n", "Public task")).toThrow(/alias/);
+    // A value that holds itself has no end to write out for the line that points to it.
+    expect(() => writeFilesBasis("consent: {defaultLegalBasis: {manual-upload: &b [*b], web-page: *b}}\n", null)).toThrow(/alias/);
   });
 });

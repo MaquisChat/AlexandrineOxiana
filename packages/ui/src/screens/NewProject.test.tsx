@@ -540,6 +540,30 @@ describe("New project dialog: the default legal basis for files a person adds th
     expect([encrypt().checked, field()]).toEqual([true, null]);
   });
 
+  it("says what can be read without the passphrase whenever the project will be encrypted, also when “Encrypt this project” was unticked before", async () => {
+    serveCreate(() => HttpResponse.json({ project: NEW_OPEN }));
+    const user = await open();
+    await user.click(identifiable());
+    await user.click(encrypt());
+    expect(encrypt().checked).toBe(false);
+    await user.click(identifiable());
+    expect(encrypt().checked).toBe(true);
+    expect(screen.getByRole("textbox", { name: LABEL, description: `${HINT} ${READABLE}` })).toBe(field());
+  });
+
+  it("stays with its text when a profile is ticked, and both go into the rules", async () => {
+    const posted = serveCreate(() => HttpResponse.json({ project: NEW_ENC, recoveryCode: RECOVERY }));
+    const user = await open();
+    await user.type(name(), "Clinic follow-up");
+    await user.type(field()!, "Public task");
+    await user.click(screen.getByRole("checkbox", { name: "GDPR" }));
+    expect(field()?.value).toBe("Public task");
+    for (const input of passphrases()) await user.type(input, "correct horse battery");
+    await user.click(create());
+    await screen.findByRole("heading", { name: "Save the recovery code" });
+    expect(posted.map((p) => parse(p.governanceYaml))).toEqual([{ profiles: ["gdpr"], consent: { defaultLegalBasis: { "manual-upload": "Public task" } } }]);
+  });
+
   it("its text goes into the rules the project is made with, as typed; a space typed first does not break the dialog", async () => {
     const posted = serveCreate(() => HttpResponse.json({ project: NEW_ENC, recoveryCode: RECOVERY }));
     const user = await open();

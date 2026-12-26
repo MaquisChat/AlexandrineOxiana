@@ -4,7 +4,7 @@
  * authority and reports violations on save), which direction is "looser" for each control, and
  * edits to the YAML text that keep its comments.
  */
-import { isMap, isNode, isScalar, parseDocument, type Document, type Node, type Scalar } from "yaml";
+import { isAlias, isMap, isNode, isScalar, parseDocument, visit, type Document, type Node, type Scalar } from "yaml";
 import { captureBasis } from "@ao/core/blank";
 import { effectivePolicy } from "@ao/core/governance/merge";
 import { ACQUIRE_METHODS, CAPTURE_METHODS, DEFAULT_GOVERNANCE, PartialGovernanceSchema } from "@ao/core/governance/schema";
@@ -356,7 +356,8 @@ export function setIn(text: string, path: string, value: unknown): string {
  * FR-845: writes the default legal basis for files a person adds themselves, or takes it out (null), in one edit with the
  * line under the old name: left there, it would keep its note on the screen, or come back into use. Alone, that line is
  * renamed where it stands. A changed text keeps the comments at its line; a line taken out takes its own along. Every
- * other line stays, and with nothing to take out the file stays letter for letter.
+ * other line stays, and with nothing to take out the file stays letter for letter. A line that points to a value replaced
+ * or taken out here (a YAML alias) gets that value written out: without its anchor the file could not be written.
  */
 export function writeFilesBasis(text: string, basis: string | null): string {
   if (new TextEncoder().encode(text).length > GOVERNANCE_MAX_BYTES) throw new Error("governance.yaml is larger than 64 KB");
@@ -370,13 +371,33 @@ export function writeFilesBasis(text: string, basis: string | null): string {
   const line = (name: string) => (isMap(bases) ? bases.items.find(({ key }) => isScalar(key) && key.value === name) : undefined);
   const now = line(FILES_LEGAL_CATEGORY);
   const old = line(OLD_FILES_LEGAL_CATEGORY);
+  /** `node`, with the comments of what it takes the place of. */
+  const instead = (was: unknown, node: Node) => (isNode(was) ? Object.assign(node, { commentBefore: was.commentBefore, comment: was.comment }) : node);
+  const going = new Set<unknown>();
+  for (const node of [now?.value, old?.key, old?.value, isScalar(bases) ? bases : null]) {
+    if (!isNode(node)) continue;
+    visit(node, {
+      Node(_, part, path) {
+        going.add(part);
+        const value = isAlias(part) ? part.resolve(doc) : undefined;
+        if (value && path.includes(value)) going.delete(value); // it holds itself, so it has no end to write out
+      },
+    });
+  }
+  visit(doc, {
+    Alias(_, alias) {
+      const value = going.has(alias) ? undefined : alias.resolve(doc);
+      if (!value || !going.has(value)) return undefined;
+      const copy = value.clone() as Node;
+      visit(copy, { Value: (_key, part) => void delete part.anchor });
+      return instead(alias, copy); // visited next, so an alias inside it is written out too
+    },
+  });
   if (basis === null) {
     if (!now && !old) return text;
     for (const name of [FILES_LEGAL_CATEGORY, OLD_FILES_LEGAL_CATEGORY]) doc.deleteIn([...section, name]);
     return String(doc);
   }
-  /** `node`, with the comments of what it takes the place of. */
-  const instead = (was: unknown, node: Node) => (isNode(was) ? Object.assign(node, { commentBefore: was.commentBefore, comment: was.comment }) : node);
   if (now && old) doc.deleteIn([...section, OLD_FILES_LEGAL_CATEGORY]);
   else if (old) (old.key as Scalar).value = FILES_LEGAL_CATEGORY;
   else if (isScalar(bases) && bases.value === null) doc.setIn(section, instead(bases, doc.createNode({}))); // "defaultLegalBasis:" not filled in
