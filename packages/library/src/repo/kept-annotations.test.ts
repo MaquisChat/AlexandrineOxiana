@@ -728,6 +728,50 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       expect(await shown(g)).toEqual(["numbat", "bilby"]);
     });
 
+    it.each([
+      ["cut off", BAD],
+      ["no list of highlights", '{"a":1}'],
+      ["a list of something else", "[null]"],
+    ])("a backup whose highlights file is damaged (%s) is restored: the file comes back as it is, set aside, and its highlights stay counted and are said to be unread (FR-1164)", async (_what, bad) => {
+      const f = await fixture(encrypted, ["quokka", "wombat"]);
+      const was = await counted(f);
+      // Sealed as it should be, with damaged content: opened, it cannot be read either.
+      await store(f, f.file, bad);
+      const bytes = await readFile(f.file);
+      const saved = await backupProject(repo, f.pid, {});
+      const { projectId } = await restoreBackup(repo, saved.path);
+      if (encrypted) await repo.unlockProject(projectId, PASS);
+      const sid = repo.listSourceIds(projectId)[0]!;
+      const sf = await repo.getSource(projectId, sid);
+      const dir = join(lib.root, sf.source.folder);
+      const g: Fx = { pid: projectId, sid, assetId: sf.assets[0]!.id, dir, file: join(dir, f.file.slice(f.dir.length + 1)) };
+      expect((await readdir(dir)).filter((n) => n.startsWith("annotations."))).toEqual([`annotations.unreadable-2026-11-13T10-00-00-000Z.json${encrypted ? ".enc" : ""}`]);
+      expect(await readFile(join(dir, `annotations.unreadable-2026-11-13T10-00-00-000Z.json${encrypted ? ".enc" : ""}`))).toEqual(bytes);
+      expect(await counted(g)).toEqual(was);
+      expect(sf.annotations).toEqual([]);
+      expect(repo.integrityWarnings.filter((w) => w.kind === "annotations-unreadable" && w.projectId === projectId)).toHaveLength(1);
+      // The original is as it was, and in the copy a new list may be begun.
+      expect(await readFile(f.file)).toEqual(bytes);
+      await mark(g, "numbat");
+      expect(await shown(g)).toEqual(["numbat"]);
+      expect(await counted(g)).toEqual(was);
+    });
+
+    it("a damaged file beside one set aside earlier at the same moment: both come back (FR-1164)", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      await writeFile(f.file, BAD);
+      await mark(f, "numbat");
+      await writeFile(f.file, "[{ damaged again");
+      const { projectId } = await restoreBackup(repo, (await backupProject(repo, f.pid, {})).path);
+      if (encrypted) await repo.unlockProject(projectId, PASS);
+      const sf = await repo.getSource(projectId, repo.listSourceIds(projectId)[0]!);
+      const dir = join(lib.root, sf.source.folder);
+      const names = (await readdir(dir)).filter((n) => n.startsWith("annotations."));
+      expect(names.every((n) => n.startsWith("annotations.unreadable-"))).toBe(true);
+      expect((await Promise.all(names.map((n) => readFile(join(dir, n), "utf8")))).sort()).toEqual([BAD, "[{ damaged again"].sort());
+      expect(sf.annotations.map((a) => a.quote)).toEqual(["numbat"]);
+    });
+
     it("an index made while the new list stood alone is made again when the good copy is back, and not before", async () => {
       const f = await fixture(encrypted, ["quokka"]);
       const bytes = await readFile(f.file);
