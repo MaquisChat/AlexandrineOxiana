@@ -528,6 +528,26 @@ def test_a_failure_without_a_cause_is_a_full_disk_when_little_space_is_free(work
         assert job["status"] == "failed" and job["error"]["code"] == code
 
 
+NOT_JOINED = "WARNING: You have requested merging of multiple formats but ffmpeg is not installed. The formats won't be merged"
+
+
+@pytest.mark.parametrize("stderr,written,missing", [
+    (NOT_JOINED, "abc123.info.json,abc123.f136.mp4,abc123.f140.m4a", True),
+    ("WARNING: something else", "abc123.info.json,abc123.f136.mp4,abc123.f140.m4a", True),
+    (NOT_JOINED, "abc123.info.json,abc123.mp4", True),
+    ("WARNING: something else", "abc123.info.json,abc123.mp4,abc123.fr.vtt", False),  # French captions are no stream
+])
+def test_an_ffmpeg_that_cannot_start_is_a_missing_tool_never_a_silent_video(worker, tmp_path, monkeypatch, stderr, written, missing):
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", stderr)
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", written)
+    monkeypatch.setenv("FAKE_YTDLP_EXIT", "0")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    if missing:
+        assert job["status"] == "failed" and (job["error"]["code"], job["error"]["tool"]) == ("TOOL_NOT_INSTALLED", "ffmpeg")
+    else:
+        assert job["status"] == "done"
+
+
 def test_a_list_of_the_picture_tool_says_more_and_only_its_error_lines_are_kept(worker, tmp_path, monkeypatch, caplog):
     from ao_worker.download import build_gallerydl_args
 

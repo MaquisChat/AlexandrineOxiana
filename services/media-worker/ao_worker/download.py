@@ -633,7 +633,13 @@ DOWNLOAD_FAILS_ALWAYS = ("NETWORK_LOST", "DISK_FULL", "TOOL_NOT_INSTALLED")
 PICTURES_FAIL_ALWAYS = ("RATE_LIMITED", "NETWORK_LOST", "DISK_FULL")
 _MEDIA_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg",
                    ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".oga", ".wav", ".flac", ".weba"}
+_NOT_JOINED = "but ffmpeg is not installed. The formats won't be merged"
 _UNJOINED_RE = re.compile(r"\.f[^.]+\.[^.]+$")  # abc.f137.mp4, abc.fhls-720p.mp4: one stream, not yet joined
+
+
+def _is_unjoined(path: str) -> bool:
+    """One stream of a recording, picture or sound (captions have such names too: abc.fr.vtt)."""
+    return Path(path).suffix.lower() in _MEDIA_SUFFIXES and _UNJOINED_RE.search(Path(path).name) is not None
 
 
 def _is_finished_media(path: str) -> bool:
@@ -728,6 +734,9 @@ def run(job: Job, ctx: JobContext) -> dict:
     if comments_wanted and tool != "yt-dlp":
         meta["commentsUnsupported"] = True
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
+    if tool == "yt-dlp" and rc == 0 and not enumeration and (_NOT_JOINED in stderr or any(_is_unjoined(f) for f in files)):
+        # An ffmpeg that is there but cannot start: picture and sound stay two files, and yt-dlp ends with 0.
+        raise not_installed("ffmpeg")
     # A post that TikTok refuses ends gallery-dl with exit status 0: only its error line says so.
     refused = tool == "gallery-dl" and not files and not infos and any(_GDL_ERROR_RE.match(l) for l in stderr.splitlines())
     if rc != 0 or refused:

@@ -167,6 +167,13 @@ const id = info.id;
 writeFileSync(join(out, `${id}.info.json`), JSON.stringify(info));
 if (args.includes("--skip-download")) process.exit(0);
 if (mode === "infoonly") process.exit(0); // the post's data but no media file
+if (mode === "unjoined") {
+  // an ffmpeg that is there but cannot start: picture and sound stay two files, exit status 0
+  writeFileSync(join(out, `${id}.f136.mp4`), Buffer.from("\0\0\0\x18ftypmp42 fake silent picture " + id));
+  writeFileSync(join(out, `${id}.f140.m4a`), Buffer.from("\0\0\0\x18ftypM4A fake sound " + id));
+  console.error("WARNING: You have requested merging of multiple formats but ffmpeg is not installed. The formats won't be merged");
+  process.exit(0);
+}
 writeFileSync(join(out, `${id}.${args.includes("-x") ? "m4a" : "mp4"}`), Buffer.from("\0\0\0\x18ftypmp42 fake video bytes " + id));
 for (const pct of [25, 50, 100]) console.log(`[download] ${pct.toFixed(1).padStart(5)}% of 1.00MiB at 1.00MiB/s ETA 00:00`);
 if (mode === "partial") {

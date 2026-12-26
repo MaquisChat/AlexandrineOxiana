@@ -185,6 +185,7 @@ const PICTURES_FAIL_ALWAYS = new Set(["RATE_LIMITED", "NETWORK_LOST", "DISK_FULL
 const MEDIA_SUFFIXES = new Set([".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg", ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".oga", ".wav", ".flac", ".weba"]);
 /** abc.f137.mp4, abc.fhls-720p.mp4: one stream, not yet joined. */
 const UNJOINED_RE = /\.f[^.]+\.[^.]+$/;
+const NOT_JOINED = "but ffmpeg is not installed. The formats won't be merged";
 const SKIP_SUFFIXES = [".part", ".ytdl", ".temp", ".tmp"];
 
 function isFinishedMedia(path: string): boolean {
@@ -302,6 +303,11 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   }
   const meta: Record<string, unknown> = { files, infoJson: infos, comments, tool, toolVersion: version, partial: false };
   if (p.includeComments && tool !== "yt-dlp") meta.commentsUnsupported = true;
+  // An ffmpeg that is there but cannot start: picture and sound stay two files, and yt-dlp ends with 0.
+  const unjoined = files.some((f) => MEDIA_SUFFIXES.has(f.slice(f.lastIndexOf(".")).toLowerCase()) && UNJOINED_RE.test(basename(f)));
+  if (tool === "yt-dlp" && r.code === 0 && !enumeration && (r.stderr.includes(NOT_JOINED) || unjoined)) {
+    return { status: "failed", error: { code: "TOOL_NOT_INSTALLED", message: "ffmpeg is not installed", tool: "ffmpeg" } };
+  }
   const refused = tool === "gallery-dl" && !files.length && !infos.length && downloaderLines(r.stderr).some((l) => GDL_ERROR_RE.test(l));
   if (r.code !== 0 || refused) {
     const code = mapError(r.stderr, !!p.cookiesFromBrowser);

@@ -356,6 +356,14 @@ describe("captureUrl", () => {
     expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
+  it("video tools that are there but cannot start: the silent video is not saved, the missing tool is named (FR-1029)", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "unjoined";
+    const out = await capture.captureUrl(p.id, YT, { transcribe: false });
+    expect(out).toMatchObject({ status: "failed", errorCode: "TOOL_NOT_INSTALLED", tool: "ffmpeg", reason: toolMissingReason("ffmpeg") });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
   it("FR-665: a link whose address held a secret the app does not keep: its fetch's failure says so; the secret is kept nowhere", async () => {
     const p = await project();
     const SECRET = "SeCrEtVaLuE0123456789abcdefXYZ";
