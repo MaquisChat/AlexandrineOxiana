@@ -709,6 +709,18 @@ describe("FR-1167: the list is in the order of time", () => {
     await writeFile(join(kit.lib.root, kit.repo.getProject(p.id).folder, "retention", `destruction-2026-12-02 ${between}.json`), "not to be read");
     expect((await listDestructions(kit.repo, p.id)).map((d) => basename(d.certificateFile))).toEqual([first, between, last].map((m) => `destruction-2026-12-02 ${m}.json`));
   });
+
+  it("so does one named just after the clock was put forward", async () => {
+    const p = await makeProject(kit, RETAIN, false, "Elsewhere");
+    await setProjectTimeZone(kit.repo, p.id, "America/New_York"); // 2027-03-14: from 02:00 to 03:00, at 07:00 UTC
+    for (const at of ["07:00", "07:30"]) {
+      const sf = await rawSource(p, `Interview at ${at}`);
+      kit.clock.now = new Date(`2027-03-14T${at}:00.000Z`);
+      await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester");
+    }
+    await writeFile(join(kit.lib.root, kit.repo.getProject(p.id).folder, "retention", "destruction-2027-03-14 0310.json"), "not to be read");
+    expect((await listDestructions(kit.repo, p.id)).map((d) => basename(d.certificateFile))).toEqual(["0300", "0310", "0330"].map((m) => `destruction-2027-03-14 ${m}.json`));
+  });
 });
 
 describe("M2: the audit log is read outside the write queue", () => {
