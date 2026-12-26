@@ -174,7 +174,7 @@ describe("a project's own places", () => {
   });
   it("an opening that puts a recovery code in place: the same", async () => {
     const p = await start(true);
-    const K = await computer("K");
+    const K = await computer("A");
     await K.repo.unlockProject(p.id, PASS);
     seams.crashAt = "recovery-before-activate";
     await expect(K.repo.issueRecoveryCode(p.id, PASS)).rejects.toBeInstanceOf(SimulatedCrash);

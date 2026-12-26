@@ -3,7 +3,7 @@
  * files or written on them (texts with their versions, highlights and notes, tags, participants, a session), in the one
  * change the decision is; undoing the import takes back exactly that. Synthetic data only.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { newId, type Annotation, type Asset, type Project, type SourceDraft, type SourceFile } from "@ao/core";
@@ -1289,7 +1289,9 @@ describe("an undo that stopped after the deletion records and is run again (FR-1
   /** Cuts the undo at the first change that begins once the record counts `n`, then opens the library again. */
   async function cutOnce(p: Project, n: number): Promise<void> {
     const now = kit.clock.now;
-    Object.defineProperty(kit.clock, "now", { configurable: true, get: () => (counted(p) === n && (seams.crashAt = "before-changes"), now) });
+    // The clock is also read within a change, for the lock (FR-1151): a change that has not ended does not count.
+    const ended = () => !readdirSync(join(kit.lib.root, ".tmp")).some((f) => f.startsWith("txn-"));
+    Object.defineProperty(kit.clock, "now", { configurable: true, get: () => (ended() && counted(p) === n && (seams.crashAt = "before-changes"), now) });
     await expect(undoBatch(kit.repo, p.id, BATCH)).rejects.toBeInstanceOf(SimulatedCrash);
     Object.defineProperty(kit.clock, "now", { configurable: true, writable: true, value: now });
     seams.crashAt = undefined;
