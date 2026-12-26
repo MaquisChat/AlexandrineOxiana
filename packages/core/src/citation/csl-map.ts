@@ -141,10 +141,14 @@ const BIBLIO_CSL: ReadonlyArray<[BiblioField, keyof CslItem]> = [
 
 /**
  * A number for citeproc, which takes a bare hyphen for a range: "88-352" would print as "Nos. 88–352" (FR-1022). The
- * hyphens inside a word get its sign for a plain one (`\-`), which it takes off again. A list of three numbers or more
- * stays as it is: with that sign in it, citeproc loses the marks between its last ones.
+ * hyphens inside a word get its sign for a plain one (`\-`), which it takes off again. With that sign in the text,
+ * citeproc knows only the first mark between numbers and puts it in place of the second. So a number with two of its
+ * marks or more (comma, semicolon, "&", "and", or the dash of a range) stays as it is.
  */
-const plainHyphens = (v: string) => ((v.match(/[,;&]|\sand\s/gu)?.length ?? 0) > 1 ? v : v.replace(/(?<=\S)-(?=\S)/gu, "\\-"));
+const plainHyphens = (v: string) => {
+  const signed = v.replace(/(?<=\S)-(?=\S)/gu, "\\-");
+  return (signed.match(/&|,?\s+and\s+|[,;]\s+|(?<!\\)[-\u2013]+/gu)?.length ?? 0) > 1 ? v : signed;
+};
 
 const PLATFORM_NAMES: Readonly<Record<string, string>> = { youtube: "YouTube", instagram: "Instagram", tiktok: "TikTok" };
 
