@@ -95,13 +95,13 @@ _ERROR_PATTERNS = [
     ("DISK_FULL", re.compile(r"No space left on device|ENOSPC|disk (is )?full", re.I)),
     ("NETWORK_LOST", re.compile(
         r"urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|"
-        r"Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|"
+        r"Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|Got error: \d+ bytes read|"
         r"Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|"
         r"Temporary failure in name resolution|Name or service not known|nodename nor servname|"
         r"getaddrinfo failed|Remote end closed connection|IncompleteRead|"
         r"Did not get any data blocks|fragment \d+ not found|Network is down|"
-        # yt-dlp's curl part (TikTok): no name, no connection, or one that broke; "timed out" stands above.
-        r"curl: \((?:6|7|16|18|35|52|55|56|92)\)", re.I)),
+        # yt-dlp's curl part (TikTok): no name, no connection, one that broke or stood still. (A file cut off, curl's 18, it says as "bytes read".)
+        r"curl: \((?:6|7|16|28|35|52|55|56|92)\)", re.I)),
     ("NOT_FOUND_OR_REMOVED", re.compile(
         r"video unavailable|requested post not available|has been removed|\b404\b|not found|does not exist|no longer available|"
         r"has been deleted|account (has been )?(terminated|suspended)|unavailable", re.I)),
@@ -163,6 +163,8 @@ _CAUSE_RE = re.compile(
     r"(?:\[downloader\.\w+\]\[warning\]|gallery_dl\.exception\.HttpError:|"
     r"WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$")
 # Another address of the same picture is tried: what stopped the one before is a cause of that picture too.
+# Not seen: that the other address worked, which the tool does not say. The next picture that fails without another address
+# then has the cause of that one too; the careful side, since a slow-down asks for the whole post again.
 _FALLBACK_RE = re.compile(r"\[download\]\[info\] Trying fallback URL #(\d+)")
 
 
@@ -175,7 +177,7 @@ _IG_400_RE = re.compile(r"\[instagram\]\[error\] HttpError: '400 Bad Request' fo
 # Addresses, the name or number after yt-dlp's "ERROR: [site]", and the file that a system's error names are words of the
 # person or of the post, and the name of a membership level is the channel owner's: they never decide what a line means.
 # (Python writes a file's name in double quotes when an apostrophe is in it.)
-_NOT_THE_TOOLS_RE = re.compile(r"https?://[^\s'\"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )['\"]/.*|(?<=members on level: ).*")
+_NOT_THE_TOOLS_RE = re.compile(r"https?://[^\s'\"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )['\"](?:/|\\\\|[A-Za-z]:\\).*|(?<=members on level: ).*")
 
 
 # What shows that the browser's sign-in was not used, although it was asked for: the password store refused, the platform
@@ -219,7 +221,6 @@ def map_error(stderr: str, signed_in: bool = False) -> str:
         elif _NAMELESS_RE.match(l):
             picture = "[error] Failed to download " in l
             causes |= {cause, *before} if picture or not slowed else {"RATE_LIMITED"}
-            before = set()
     return next((c for c in ("RATE_LIMITED", "NETWORK_LOST") if c in causes), code)
 
 

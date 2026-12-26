@@ -50,7 +50,7 @@ export const ERROR_PATTERNS: Array<[string, RegExp]> = [
   ["DISK_FULL", /No space left on device|ENOSPC|disk (is )?full/i],
   [
     "NETWORK_LOST",
-    /urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo failed|Remote end closed connection|IncompleteRead|Did not get any data blocks|fragment \d+ not found|Network is down|curl: \((?:6|7|16|18|35|52|55|56|92)\)/i,
+    /urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|Got error: \d+ bytes read|Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo failed|Remote end closed connection|IncompleteRead|Did not get any data blocks|fragment \d+ not found|Network is down|curl: \((?:6|7|16|28|35|52|55|56|92)\)/i,
   ],
   ["NOT_FOUND_OR_REMOVED", /video unavailable|requested post not available|has been removed|\b404\b|not found|does not exist|no longer available|has been deleted|account (has been )?(terminated|suspended)|unavailable/i],
 ];
@@ -77,7 +77,7 @@ const FALLBACK_RE = /^\[download\]\[info\] Trying fallback URL #(\d+)/;
 const GONE_WORDS_RE = /^\[[^\]\s]+\]\[error\] .*Requested post not available$/;
 const IG_401_RE = /^(?:\[instagram\]\[error\] |gallery_dl\.exception\.)HttpError: '401 Unauthorized'/;
 const IG_400_RE = /^\[instagram\]\[error\] HttpError: '400 Bad Request' for 'https:\/\/www\.instagram\.com\/api\/v1\/media\/\d+\/info\/'/;
-const NOT_THE_TOOLS_RE = /https?:\/\/[^\s'"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )['"]\/.*|(?<=members on level: ).*/g;
+const NOT_THE_TOOLS_RE = /https?:\/\/[^\s'"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )['"](?:\/|\\\\|[A-Za-z]:\\).*|(?<=members on level: ).*/g;
 
 const NO_COOKIES_RE = /^(?:\[cookies\]\[info\] )?Extracted 0 cookies from /m;
 const NOT_SIGNED_IN_RE = /^WARNING: (?:find-generic-password failed|cannot decrypt v10 cookies|.*account cookies are no longer valid)|^\[[^\]\s]+\]\[warning\] cookies: /m;
@@ -109,7 +109,6 @@ export function mapError(stderr: string, signedIn = false): string {
     else if (NAMELESS_RE.test(l)) {
       const picture = l.includes("[error] Failed to download ");
       for (const c of picture || !slowed ? [cause, ...before] : ["RATE_LIMITED"]) causes.add(c);
-      before = [];
     }
   }
   return ["RATE_LIMITED", "NETWORK_LOST"].find((c) => causes.has(c)) ?? code;
