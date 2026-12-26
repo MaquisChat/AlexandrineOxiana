@@ -97,7 +97,7 @@ import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegi
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, noteOpening, pendingReason, runOpening, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
+import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, noteDevices, noteOpening, pendingReason, runOpening, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
@@ -119,6 +119,7 @@ import {
   type StagedRestore,
 } from "./restore.js";
 import { amendDestruction, destroyAssets, type AmendInput, type DestroyInput } from "./destroy.js";
+import { destroyDay } from "./destroy-day.js";
 import { setBackupSettings as setBackupSettingsIn, type BackupSettings } from "./backup-settings.js";
 import { setTimeZone as setTimeZoneIn } from "./time-zone.js";
 import { setProjectAutomation as setProjectAutomationIn } from "./automation.js";
@@ -873,6 +874,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   await checkLibraryAudit(core, anchors[libraryAnchorKey(core)], mayWrite, (lines) => reportIncompleteLines(core, "*", lines, tidy()), compareAnchors, tidy);
   // Every log is read as if its cut-off line were not there (AuditStore.read); nothing is cut before all projects are read.
   const loaded = await loadProjects(core);
+  for (const { events } of loaded) noteDevices(core, events);
 
   for (const { st, events, verify } of loaded) {
     core.projects.set(st.project.id, st);
@@ -1955,6 +1957,12 @@ export function destroyProjectAssets(repo: Repo, projectId: string, input: Destr
 /** Package-internal (retention, R147): the governed change that writes an amendment beside a destruction certificate. */
 export function amendProjectDestruction(repo: Repo, projectId: string, input: AmendInput): ReturnType<typeof amendDestruction> {
   return amendDestruction(cores.get(repo)!, projectId, input);
+}
+
+/** Package-internal (retention, FR-1065): the day that counts for a destruction, given the one the rules file names. */
+export function destroyDayOf(repo: Repo, projectId: string, inFile: string | null, now: Date, tz: string): Promise<string | null> {
+  const core = cores.get(repo)!;
+  return destroyDay(core, core.state(projectId), inFile, now, tz);
 }
 
 /**

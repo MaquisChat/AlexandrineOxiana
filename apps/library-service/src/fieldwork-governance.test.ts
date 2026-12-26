@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SourceDraft } from "@ao/core";
-import { deviceDeps, type Deps } from "@ao/library";
+import { KeyRing, deviceDeps, openLibrary, openRepo, type Deps } from "@ao/library";
 import { createService, type LibraryService } from "./server.js";
 import { DESTROY_PLAN_RETRIES, retentionSeams } from "../../../packages/library/src/retention.js";
 
@@ -206,6 +206,24 @@ describe("retention (spec 6.3(5))", () => {
     expect(r.json.certificateFile).toMatch(/^Projects\/.+\/retention\/destruction-.+\.json$/);
     expect(JSON.stringify(r.json)).not.toContain(tmp);
     expect((await call({ url: `/projects/${pid}/retention` })).json.due).toEqual([]);
+  });
+
+  it("FR-1065: another computer saved a later day and the older rules file came back: the later day is answered, and nothing is due", async () => {
+    const { assetId } = await newSource();
+    const root = join(tmp, "Lib");
+    const rules = join(root, svc.state.session!.repo.getProject(pid).folder, "governance.yaml");
+    const older = await readFile(rules, "utf8");
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    const lib = await openLibrary(root, { ...deps, deviceId: "dev-B", appConfigDir: join(tmp, "config-B") });
+    const repo = await openRepo(lib, new KeyRing(), {});
+    const { sha256 } = await repo.getGovernance(pid);
+    await repo.setGovernance(pid, older.replace("2020-01-01", "2999-01-01"), { baseSha256: sha256, reason: "agreed with the board" });
+    await lib.close();
+    await writeFile(rules, older);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: root } })).status).toBe(200);
+    expect((await call({ url: `/projects/${pid}/retention` })).json).toMatchObject({ destroyAfter: "2999-01-01", due: [] });
+    const r = await call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [assetId], confirm: true } });
+    expect(r.status, r.body).toBe(400);
   });
 
   it("FR-832: a plan made stale on every attempt (a derived file stored each time) answers the generic 500 and destroys nothing", async () => {

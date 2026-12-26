@@ -27,6 +27,7 @@ import { readExtractedText, textAtDestruction } from "../index/load.js";
 import { effectivePolicy, parseGovernance } from "@ao/core";
 import { isDue } from "../retention-date.js";
 import { DestroyPlanStaleError, InvalidInputError, NotFoundError } from "./errors.js";
+import { destroyDay } from "./destroy-day.js";
 import { readGovernance } from "./governance-edit.js";
 import type { ProjectState } from "./state.js";
 import { foldName, namesIn } from "./io.js";
@@ -307,6 +308,7 @@ async function assertDue(core: RepoCore, projectId: string, st: ProjectState, du
   } catch {
     date = null; // unreadable rules: nothing is due
   }
+  date = await destroyDay(core, st, date, due.now, due.tz);
   if (!date || !isDue(date, due.now, due.tz)) throw new InvalidInputError(NOT_DUE);
   const seen = new Set<string>();
   for (const item of plan) {

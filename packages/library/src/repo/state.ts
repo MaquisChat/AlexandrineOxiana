@@ -425,6 +425,8 @@ export class RepoCore {
   libraryAuditLast?: AuditEvent | null;
   /** The library log's entries of its latest day, for dropping a repeated refusal (N6). */
   libraryAuditRecent?: AuditEvent[];
+  /** Times (ms) of each computer's first and last entry in the logs of this library, by device id (`noteDevices`). */
+  readonly devices = new Map<string, { first: number; last: number }>();
   /** The write queue: turns waiting, those asked to go next (`serialNext`) ahead of the rest. */
   private readonly waiting: Array<() => void> = [];
   private readonly urgent: Array<() => void> = [];
@@ -770,6 +772,29 @@ export class RepoCore {
       // ignored: the anchor lives outside the library and is advisory
     }
   }
+}
+
+/** Notes which computers wrote these entries, and when: at an opening from all logs of the library, for `severalComputers`. */
+export function noteDevices(core: RepoCore, events: ReadonlyArray<AuditEvent | null>): void {
+  for (const e of events) {
+    const at = Date.parse(e?.at ?? "");
+    if (!e?.device || Number.isNaN(at)) continue;
+    const seen = core.devices.get(e.device);
+    core.devices.set(e.device, seen ? { first: Math.min(seen.first, at), last: Math.max(seen.last, at) } : { first: at, last: at });
+  }
+}
+
+const RECENT_MS = 30 * 86_400_000;
+
+/**
+ * Whether several computers use this library, by the entries of its logs (FR-1065): another one has an entry later than
+ * this computer's first, or one of the last 30 days, or it has one at all while this computer has none. So a computer that
+ * replaced an older one counts as the only one after a month.
+ */
+export function severalComputers(core: RepoCore): boolean {
+  const own = core.devices.get(core.device);
+  const recent = core.clock().getTime() - RECENT_MS;
+  return [...core.devices].some(([device, seen]) => device !== core.device && (!own || seen.last > own.first || seen.last >= recent));
 }
 
 /** Reads every project folder under `Projects/` (skipping staging folders that start with "."). */
