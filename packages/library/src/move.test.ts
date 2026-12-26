@@ -440,6 +440,28 @@ describe("planMove", () => {
       expect(asked).toBe(0);
     });
 
+    it("the change waited for fails and is not undone, and its marker is gone: refused, for the open repo knows it as interrupted", async () => {
+      const { lib, repo, a } = await fixture();
+      const dir = join(lib.root, a.folder);
+      const month = (await readdir(join(dir, "changes")))[0]!;
+      await rm(join(dir, "changes", month));
+      await mkdir(join(dir, "changes", month));
+      await writeFile(join(lib.root, ".tmp", "txn-01JX0000000000000000000000.json"), "{}");
+      let asked = 0;
+      const inWriteTurn = async (look: () => Promise<number>) => {
+        asked++;
+        seams.failUndo = "dir";
+        await expect(repo.createSource(a.id, draft("X"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() })).rejects.toThrow();
+        seams.failUndo = undefined;
+        for (const n of await readdir(join(lib.root, ".tmp"))) await rm(join(lib.root, ".tmp", n), { recursive: true });
+        const found = await look();
+        expect(found).toBe(0);
+        return found;
+      };
+      await expect(planMove(lib, join(tmp, "Dest"), env, { sourceRepo: repo, inWriteTurn })).rejects.toMatchObject({ code: "pending-writes" });
+      expect(asked).toBe(1);
+    });
+
     it("a marker that no change is writing is still refused, in the order of R513 M2: before the destination is looked at", async () => {
       const { lib, repo } = await fixture();
       await writeFile(join(lib.root, ".tmp", "txn-01JX0000000000000000000000.json"), "{}");

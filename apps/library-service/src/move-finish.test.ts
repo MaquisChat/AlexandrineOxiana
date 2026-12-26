@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acquireLock, deviceDeps, openLibrary, type Deps } from "@ao/library";
 import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT, MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, MOVE_STOPPED_BEFORE_SWITCH_REASON, moveNotFinishedSplitText, moveNotFinishedText, moveStoppedBeforeSwitchText } from "@ao/shared";
 import { backupSeams } from "../../../packages/library/src/export/backup.js";
@@ -808,12 +808,16 @@ describe("FR-947: the dialog's plan asked for while a change is being written", 
     await svc!.state.idle();
     const change = await changeBeingWritten(pid);
     try {
+      const timers = vi.spyOn(globalThis, "setTimeout");
       const from = performance.now();
       const plan = await call({ method: "POST", url: "/libraries/move/plan", body: { dest } });
+      const limits = timers.mock.calls.map((c) => Number(c[1] ?? 0));
+      timers.mockRestore();
       const took = performance.now() - from;
       expect([plan.status, plan.json.error]).toEqual([409, PENDING]);
       expect(took).toBeGreaterThan(1_900);
-      expect(took).toBeLessThan(20_000);
+      // Two seconds at most: by the timers set, not by the time a busy machine took.
+      expect(limits).toContain(2_000);
     } finally {
       change.end();
       await change.done;
