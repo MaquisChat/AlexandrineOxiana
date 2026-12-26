@@ -7,11 +7,12 @@ import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { newId, type Annotation, type Asset, type Project, type SourceDraft, type SourceFile } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEID_GOV, OPEN_GOV, PASS, makeKit, makeProject, plainOf, scratchFile, walk, type Kit } from "../../export/test-kit.js";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { DEID_GOV, FAST, OPEN_GOV, PASS, makeKit, makeProject, plainOf, scratchFile, walk, type Kit } from "../../export/test-kit.js";
 import { deletedHere, projectReviewEntries } from "../../repo/repo.js";
 import { NotFoundError } from "../../repo/errors.js";
-import { SimulatedCrash, seams, type CrashPoint } from "../../repo/testing.js";
+import { openLibrary } from "../../library.js";
+import { SimulatedCrash, openTestRepo, seams, type CrashPoint } from "../../repo/testing.js";
 import { destroyRaw } from "../../retention.js";
 import { readAssetText, transcriptVersions } from "../../source-actions.js";
 import { addTranscriptVersion, readTranscript } from "../../transcript-segments.js";
@@ -833,5 +834,98 @@ describe("a review merge carries over what was made from the files (FR-1011)", (
     await addTranscriptVersion(kit.repo, w.p.id, own.source.id, { text: EDITED.replace("old", "new"), format: "vtt", basedOn: machine.id });
     await undoBatch(kit.repo, w.p.id, BATCH);
     expect(await withdrawals(w.p, own.source.id)).toEqual([["resolved", "reviewed-after-withdrawal"], ["pending", undefined]]);
+  });
+});
+
+/** Two imports merged into one source, which found the same film: a part of the first that the second stands on. */
+async function twoOnOne(p: Project): Promise<SourceFile> {
+  const own = await plain(p, [["o.pdf", "%PDF-1.4 o"]]);
+  for (const batch of [BATCH, BATCH2]) {
+    const r = await waiting(p, [["talk.mp4", "film"]], {}, { batch });
+    await batchOf(p, r.source.id, batch);
+    await mergeInto(p, r.source.id, own.source.id);
+  }
+  return own;
+}
+
+describe("undos of merges in one project run one after the other (FR-1169)", () => {
+  /** Nothing stays held when a test fails: the batches' ids are the same in every test. */
+  let letGo = () => {};
+  afterEach(() => letGo());
+
+  /** Holds the first undo asked, before it has changed anything, until it is let go (with a failure, when given). */
+  function holdFirst(): { reached: Promise<void>; release: (failure?: Error) => void } {
+    const get = kit.repo.getSource.bind(kit.repo);
+    let release!: (failure?: Error) => void;
+    let here!: () => void;
+    const reached = new Promise<void>((r) => (here = r));
+    const gate = new Promise<Error | undefined>((r) => (release = r));
+    letGo = release;
+    let first = true;
+    vi.spyOn(kit.repo, "getSource").mockImplementation(async (...a) => {
+      if (first) {
+        first = false;
+        here();
+        const failure = await gate;
+        if (failure) throw failure;
+      }
+      return get(...a);
+    });
+    return { reached, release };
+  }
+
+  it.each([[[BATCH, BATCH2]], [[BATCH2, BATCH]]])("two undos asked at once, in the order %j, leave nothing for each other", async (order) => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await twoOnOne(p);
+    await Promise.all(order.map((b) => undoBatch(kit.repo, p.id, b)));
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
+  it("an undo begins only when the one before it has ended, also when that one failed; another project's does not wait", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const other = await makeProject(kit, OPEN_GOV);
+    const own = await twoOnOne(p);
+    const elsewhere = await plain(other, [["o.pdf", "%PDF-1.4 o"]]);
+    const r = await waiting(other, [["talk.mp4", "film"]], {}, { batch: BATCH3 });
+    await batchOf(other, r.source.id, BATCH3);
+    await mergeInto(other, r.source.id, elsewhere.source.id);
+    const held = holdFirst();
+    const first = undoBatch(kit.repo, p.id, BATCH);
+    await held.reached;
+    const second = undoBatch(kit.repo, p.id, BATCH2);
+    await undoBatch(kit.repo, other.id, BATCH3);
+    expect(settled(await kit.repo.getSource(other.id, elsewhere.source.id))).toEqual(settled(elsewhere));
+    // The second has not looked at a source yet.
+    expect(vi.mocked(kit.repo.getSource).mock.calls.filter(([id]) => id === p.id)).toHaveLength(1);
+    held.release(new Error("synthetic read failure"));
+    await expect(first).rejects.toThrow("synthetic read failure");
+    await second;
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
+  it.each(["lock", "close"] as const)("a %s ends the wait of an undo at once, nothing of it done; both can be asked again", async (what) => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    const own = await twoOnOne(p);
+    const held = holdFirst();
+    const first = undoBatch(kit.repo, p.id, BATCH).catch(() => undefined);
+    await held.reached;
+    const second = undoBatch(kit.repo, p.id, BATCH2);
+    const refused = expect(second).rejects.toMatchObject({ name: what === "lock" ? "ProjectLockedError" : "LibraryClosedError" });
+    const third = undoBatch(kit.repo, p.id, BATCH3).catch((e: Error) => e.name);
+    if (what === "lock") await kit.repo.lockProject(p.id);
+    else await kit.lib.close();
+    await refused; // while the first is still held
+    expect(await third).toBe(what === "lock" ? "ProjectLockedError" : "LibraryClosedError");
+    held.release();
+    await first;
+    if (what === "close") {
+      const again = await openLibrary(kit.lib.root, { clock: () => kit.clock.now, deviceId: "dev-A", hostname: "host-A", pid: process.pid, isPidAlive: () => true, appConfigDir: join(kit.tmp, "config"), settleMs: 0, setInterval: () => ({}), clearInterval: () => {} });
+      onTestFinished(() => again.close());
+      kit.repo = await openTestRepo(again, kit.ring, { clock: () => kit.clock.now, tz: "UTC", actor: "tester", scryptN: FAST });
+    }
+    if (!kit.repo.isUnlocked(p.id)) await kit.repo.unlockProject(p.id, PASS);
+    for (const b of [BATCH, BATCH2]) await undoBatch(kit.repo, p.id, b);
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
   });
 });

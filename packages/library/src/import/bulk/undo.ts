@@ -23,7 +23,8 @@
  * user's files outside the library are never touched.
  */
 import { appendLibraryEvent, clearZoteroWebVersion, hasSource, holdsUnknownSource, importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
-import { AnnotationsUnreadableError, NotFoundError } from "../../repo/errors.js";
+import { AnnotationsUnreadableError, LibraryClosedError, NotFoundError } from "../../repo/errors.js";
+import { onClose } from "../../library.js";
 import { encName, type Change, type SourceFile } from "@ao/core";
 import { decryptBytes, openLine, readMaybe } from "../../repo/io.js";
 import { projectDataKey } from "../../repo/repo.js";
@@ -133,12 +134,56 @@ async function resolveUndoneWithdrawals(ops: ImportOps, before: SourceFile, afte
   }
 }
 
+/** FR-1169: per repository, the last undo asked of each project (settled once it and every one before it have ended), and what the library's close aborts. */
+const undoTurns = new WeakMap<Repo, { closed: AbortController; last: Map<string, Promise<void>> }>();
+
+/**
+ * FR-1169: the undos of one project run one after the other, each whole: of two at once, one could leave a part for the
+ * other's import, which had passed it already. An undo that waits has done nothing yet: a lock of the project or the
+ * library's close ends its wait at once (it is refused, as its first change would be), and it can be asked for again.
+ */
+async function inUndoTurn<T>(repo: Repo, projectId: string, undo: () => Promise<T>): Promise<T> {
+  let turns = undoTurns.get(repo);
+  if (!turns) {
+    const closed = new AbortController();
+    turns = { closed, last: new Map() };
+    undoTurns.set(repo, turns);
+    onClose(repoLibrary(repo), { drain: async () => closed.abort(new LibraryClosedError()), holdsTurn: () => false });
+  }
+  const { closed, last } = turns;
+  const before = last.get(projectId);
+  let ended!: () => void;
+  const mine = new Promise<void>((r) => (ended = r));
+  // Behind this one the next waits for those before it too: this one may give up its wait.
+  const all = Promise.all([before, mine]).then(() => {
+    if (last.get(projectId) === all) last.delete(projectId);
+  });
+  last.set(projectId, all);
+  try {
+    if (before) {
+      const stop = AbortSignal.any([closed.signal, repo.lockStopOf(projectId)]);
+      await new Promise<void>((go, refuse) => {
+        const stopped = () => refuse(stop.reason);
+        if (stop.aborted) return stopped();
+        stop.addEventListener("abort", stopped, { once: true });
+        void before.then(() => {
+          stop.removeEventListener("abort", stopped);
+          go();
+        });
+      });
+    }
+    return await undo();
+  } finally {
+    ended();
+  }
+}
+
 export async function undoBatch(repo: Repo, projectId: string, batchId: string): Promise<UndoResult> {
   // The batch's slot is taken before anything is awaited (R63): no resume, start or second undo meanwhile.
   if (activeBatches.has(batchId)) throw new BatchRefusedError("This import is running or being undone; try again when it has stopped.", false, "running");
   activeBatches.add(batchId);
   try {
-    return await undoHeld(repo, projectId, batchId);
+    return await inUndoTurn(repo, projectId, () => undoHeld(repo, projectId, batchId));
   } finally {
     activeBatches.delete(batchId);
   }
