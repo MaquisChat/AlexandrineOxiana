@@ -586,6 +586,25 @@ describe("the snapshot's address cleaner reads an address as a browser does befo
   });
 });
 
+describe("FR-1081 (2): the kept file names the character set it is written in", () => {
+  const title = "Статья о болоте";
+  it.each([
+    ["a meta line", `<meta charset="windows-1251">`],
+    ["an http-equiv line", `<meta http-equiv="Content-Type" content="text/html; charset=windows-1256">`],
+    ["both, in capitals", `<META HTTP-EQUIV=" Content-Type " CONTENT="text/html; charset=koi8-r"><META CHARSET="windows-1251">`],
+    ["none", ""],
+    ["utf-8 already", `<meta charset="UTF-8">`],
+  ])("in one place, where the page had %s", (_, line) => {
+    const out = stripHtml(`<!doctype html><html><head><title>${title}</title>${line}</head><body><p>x</p>${line}</body></html>`);
+    expect(out.match(/charset/gi)).toHaveLength(1);
+    expect(out.match(/<meta charset="utf-8">/g)).toHaveLength(1);
+    // Where a browser looks for it: in the first 1024 bytes.
+    expect(Buffer.from(out).subarray(0, 1024).toString()).toContain(`<meta charset="utf-8">`);
+    expect(out).toContain(title);
+    expect(stripHtml(out)).toBe(out);
+  });
+});
+
 describe("FR-836: lone surrogates in a page are replaced by U+FFFD before it is cleaned", () => {
   const CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">`;
 
@@ -604,7 +623,7 @@ describe("FR-836: lone surrogates in a page are replaced by U+FFFD before it is 
   it("a well-formed page with real emoji (surrogate pairs) comes out as before", () => {
     const page = `<!doctype html><html><head><title>Smile \u{1F600}</title></head><body><p title="\u{1F44D} ok">Hello \u{1F600} world \u{1F30D}</p></body></html>`;
     expect(stripHtml(page)).toBe(
-      `<!DOCTYPE html><html><head>${CSP_META}<title>Smile \u{1F600}</title></head><body><p title="\u{1F44D} ok">Hello \u{1F600} world \u{1F30D}</p></body></html>`,
+      `<!DOCTYPE html><html><head>${CSP_META}<meta charset="utf-8"><title>Smile \u{1F600}</title></head><body><p title="\u{1F44D} ok">Hello \u{1F600} world \u{1F30D}</p></body></html>`,
     );
   });
 });

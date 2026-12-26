@@ -8,7 +8,7 @@ const posix = process.platform === "linux" || process.platform === "darwin";
 const hello = "1 strip 0 hello none 0\n";
 const page = "<p>smoke &#38; tea</p><script>discard()</script>";
 const policy = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
-const html = `<html><head><meta http-equiv="Content-Security-Policy" content="${policy}"></head><body><p>smoke &amp; tea</p></body></html>`;
+const html = `<html><head><meta http-equiv="Content-Security-Policy" content="${policy}"><meta charset="utf-8"></head><body><p>smoke &amp; tea</p></body></html>`;
 const body = `1 strip 1 html l1 ${html.length}\n${html}`;
 const end = "1 strip 1 end-exit none 0\n";
 

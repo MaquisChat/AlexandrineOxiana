@@ -1,5 +1,5 @@
 import { afterEach, expect, it, onTestFinished } from "vitest";
-import { PRESCAN_LIMITS, SNAPSHOT_CSP } from "./capture/html-strip.mjs";
+import { PRESCAN_LIMITS, SNAPSHOT_CHARSET, SNAPSHOT_CSP } from "./capture/html-strip.mjs";
 import { stripInputBody } from "./helper-frames.mjs";
 import { HelperError, startHelper } from "./helper-process.js";
 import { sourceResolver, useResolverForTests } from "./resources.js";
@@ -32,7 +32,7 @@ it("cleans and escapes a page without resolving any citation worker or anchor", 
   const reply = await cleanOnce("<p>caf&eacute; &#38; tea</p><script>discard()</script>");
   expect(reply).toEqual({
     id: 1, op: "html",
-    body: `<html><head>${SNAPSHOT_CSP}</head><body><p>café &amp; tea</p></body></html>`,
+    body: `<html><head>${SNAPSHOT_CSP}${SNAPSHOT_CHARSET}</head><body><p>café &amp; tea</p></body></html>`,
   });
 });
 
@@ -42,7 +42,7 @@ it("preserves a direct import over 10 Mi UTF-16 units with the first wide charac
   expect(page.length).toBe(10_485_761);
   expect(await cleanOnce(page)).toEqual({
     id: 1, op: "html",
-    body: `<html><head>${SNAPSHOT_CSP}</head><body><p>漢</p></body></html>`,
+    body: `<html><head>${SNAPSHOT_CSP}${SNAPSHOT_CHARSET}</head><body><p>漢</p></body></html>`,
   });
 });
 

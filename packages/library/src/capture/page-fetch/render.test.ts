@@ -55,6 +55,12 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN)("offline page rendering", () =
     expect(pdf.getPage(0).getHeight()).toBeCloseTo(842, -1);
   });
 
+  it("still pictures and prints a page that has taken its document element away", async () => {
+    await page.setContent("<!doctype html><title>N</title><p>x");
+    await page.evaluate("document.documentElement.remove()");
+    expect(await render()).toMatchObject({ pngSize: { width: 1280, height: 800 }, pdfPages: 1 });
+  });
+
   it("does not trust page overrides, hidden text or title length", async () => {
     await page.setContent(`<title>${"t".repeat(25_000)}</title><body>${"a".repeat(199)}<span hidden>hidden</span>
       <script>
@@ -165,6 +171,15 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN)("offline page rendering", () =
     expect(result.html?.length).toBe(extra ? undefined : BROWSER_CAPTURE_LIMITS.htmlChars);
     expect(result.png).toBeDefined();
     expect(result.pdf).toBeDefined();
+  });
+
+  // FR-1081 (1): scripts are never kept, so they do not count.
+  it("keeps the HTML of a short page that carries much data in its scripts", async () => {
+    await page.setContent("<body>text<script type='application/json'></script></body>");
+    await page.evaluate(`document.querySelector("script").textContent = "x".repeat(${BROWSER_CAPTURE_LIMITS.htmlChars});void 0`);
+    const result = await render();
+    expect(result.notes).not.toContain("html-too-large");
+    expect(result.html).toBe("<html><head></head><body>text</body></html>");
   });
 
   it.each([0, 1])("omits only a PNG above the byte limit (extra bytes %i)", async extra => {

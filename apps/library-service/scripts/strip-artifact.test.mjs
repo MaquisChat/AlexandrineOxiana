@@ -65,7 +65,7 @@ it("checks the relocated page text helper before starting the service and restor
   writeFileSync(join(app, "workers/helper-host.mjs"), `
     if (process.argv[2] === "strip") {
       const policy = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
-      const html = '<html><head><meta http-equiv="Content-Security-Policy" content="' + policy + '"></head><body><p>smoke &amp; tea</p></body></html>';
+      const html = '<html><head><meta http-equiv="Content-Security-Policy" content="' + policy + '"><meta charset="utf-8"></head><body><p>smoke &amp; tea</p></body></html>';
       process.stdout.write("1 strip 0 hello none 0\\n");
       process.stdin.once("data", () => {
         process.stdout.write("1 strip 1 html l1 " + html.length + "\\n" + html + "1 strip 1 end-exit none 0\\n", () => process.exit(1));

@@ -8,7 +8,7 @@ import { AuditStore } from "../repo/audit-store.js";
 import { seams, SimulatedCrash } from "../repo/testing.js";
 import { readAssetText } from "../source-actions.js";
 import { captureBrowserPage, PAGE_DECLARED } from "./browser-capture.js";
-import { SNAPSHOT_CSP } from "./html-strip.mjs";
+import { SNAPSHOT_CHARSET, SNAPSHOT_CSP } from "./html-strip.mjs";
 import { capturePastedPage, NoPagePartsError, PagePlatformError } from "./page-capture.js";
 import type { FetchedPage } from "./page-fetch/fetch.js";
 import { addPageText } from "./page-text-backfill.js";
@@ -154,7 +154,7 @@ it.each([false, true])("reopens direct HTML still over 5 Mi UTF-16 units after c
   await kit.reopen();
   if (encrypted) await kit.repo.unlockProject(p.id, PASS);
   const sf = await kit.repo.getSource(p.id, sourceId);
-  const expected = Buffer.from(`<html><head>${SNAPSHOT_CSP}</head><body>${body}</body></html>`);
+  const expected = Buffer.from(`<html><head>${SNAPSHOT_CSP}${SNAPSHOT_CHARSET}</head><body>${body}</body></html>`);
   expect(sf.assets).toMatchObject([{ kind: "html-snapshot", role: "original", encrypted, bytes: expected.length }]);
   const snapshot = sf.assets[0]!;
   if (encrypted) expect(snapshot.path).toMatch(/\.enc$/);

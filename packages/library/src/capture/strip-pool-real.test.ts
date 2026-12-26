@@ -3,13 +3,13 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { HelperBudget, helperUsage } from "../citation/sandbox-input.js";
 import { STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, type BoundedStripFrame } from "../helper-frames.mjs";
 import * as helpers from "../helper-process.js";
-import { PRESCAN_LIMITS, SNAPSHOT_CSP } from "./html-strip.mjs";
+import { PRESCAN_LIMITS, SNAPSHOT_CHARSET, SNAPSHOT_CSP } from "./html-strip.mjs";
 import { StripPool } from "./strip-pool.js";
 
 function expected(text: string) {
   return {
     id: 1, op: "html",
-    body: `<html><head>${SNAPSHOT_CSP}</head><body><p>${text}</p></body></html>`,
+    body: `<html><head>${SNAPSHOT_CSP}${SNAPSHOT_CHARSET}</head><body><p>${text}</p></body></html>`,
   };
 }
 

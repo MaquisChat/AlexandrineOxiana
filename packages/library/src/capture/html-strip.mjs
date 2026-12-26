@@ -8,7 +8,8 @@
 // attribute, srcdoc, nonce and integrity; attributes whose name or JSON value carries a token-like
 // key; meta tags and form fields that carry a token or a password; javascript:, vbscript: and
 // data: URLs in every URL attribute; CSS expression().
-// Removed too: meta refresh and set-cookie (R107).
+// Removed too: meta refresh and set-cookie (R107), and what the page says of its character set: the copy is
+// written as UTF-8 and says so itself (FR-1081).
 // Cleaned: every URL (absolute, protocol-relative or relative) loses its query, fragment, user
 // information and path parameters (R391 d, R415 a) — in
 // URL attributes, srcset, meta content (og:image …), URL-like data-* values, and CSS url()/@import,
@@ -221,6 +222,8 @@ function cleanMeta(el) {
   const equiv = (attr(el, "http-equiv") ?? "").trim().toLowerCase();
   // A stored copy never navigates by itself, nor sets cookies (R107).
   if (equiv === "refresh" || equiv === "set-cookie") return false;
+  // The page's own character set is not the stored copy's (SNAPSHOT_CHARSET).
+  if (equiv === "content-type" || attr(el, "charset") !== undefined) return false;
   for (const a of el.attrs) {
     if (a.name.toLowerCase() !== "content") continue;
     if (/^\s*(?:https?:)?\/\//i.test(a.value) || /^\s*\//.test(a.value)) {
@@ -467,29 +470,27 @@ export function stripOnce(html) {
 export const SNAPSHOT_CSP_POLICY =
   "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 export const SNAPSHOT_CSP = `<meta http-equiv="Content-Security-Policy" content="${SNAPSHOT_CSP_POLICY}">`;
+/** Second in every stored snapshot's head: the copy is written as UTF-8, whatever the page was (FR-1081). */
+export const SNAPSHOT_CHARSET = `<meta charset="utf-8">`;
 
 /**
- * `html` (a fixpoint of stripOnce) with SNAPSHOT_CSP inserted as the first child of its head.
- * The final size check includes the added meta element, so it can reject output near the cap
+ * `html` (a fixpoint of stripOnce) with SNAPSHOT_CSP and SNAPSHOT_CHARSET inserted first in its head.
+ * The final size check includes the added meta elements, so it can reject output near the cap
  * even if the previous round's output fit.
  */
-function withCsp(html) {
+function withHead(html) {
   const doc = parse(html);
   const root = doc.childNodes.find((n) => n.tagName === "html");
   const head = root?.childNodes.find((n) => n.tagName === "head");
-  if (!head) return SNAPSHOT_CSP + html; // parse5 always makes a head; kept only as a fallback
-  const meta = {
-    nodeName: "meta",
-    tagName: "meta",
-    namespaceURI: HTML_NS,
-    attrs: [
+  if (!head) return SNAPSHOT_CSP + SNAPSHOT_CHARSET + html; // parse5 always makes a head; kept only as a fallback
+  const meta = (attrs) => ({ nodeName: "meta", tagName: "meta", namespaceURI: HTML_NS, attrs, childNodes: [], parentNode: head });
+  head.childNodes.unshift(
+    meta([
       { name: "http-equiv", value: "Content-Security-Policy" },
       { name: "content", value: SNAPSHOT_CSP_POLICY },
-    ],
-    childNodes: [],
-    parentNode: head,
-  };
-  head.childNodes.unshift(meta);
+    ]),
+    meta([{ name: "charset", value: "utf-8" }]),
+  );
   return serializeBounded(doc, html);
 }
 
@@ -1188,7 +1189,7 @@ export class SnapshotRefused extends Error {}
 /**
  * The HTML snapshot as stored (see the module comment): pre-scanned, then stripped until a round
  * changes nothing (at most 3 rounds, R104 I1 — markup that keeps changing is refused), then
- * prefixed with SNAPSHOT_CSP. Throws SnapshotRefused when the page is refused.
+ * prefixed with SNAPSHOT_CSP and SNAPSHOT_CHARSET. Throws SnapshotRefused when the page is refused.
  */
 export function stripHtml(html) {
   // A byte order mark is not content (a browser's decoder drops it); left in, it would make text before the doctype.
@@ -1199,7 +1200,7 @@ export function stripHtml(html) {
   let cur = stripOnce(page);
   for (let round = 1; ; round++) {
     const next = stripOnce(cur);
-    if (next === cur) return withCsp(cur);
+    if (next === cur) return withHead(cur);
     if (round >= 3) throw new SnapshotRefused("its markup does not settle");
     cur = next;
   }
