@@ -289,17 +289,9 @@ export function revertMerge(
 } {
   const ids = new Set(rec.addedAssetIds);
   // FR-1011: a version edited from one the merge brought stays, with the versions it was edited from (a machine's with its
-  // segments: the other file of the same run) — unless the file they were all made from goes. An edit made after that
-  // file was destroyed names the version edited as its parent (FR-842), so the versions between are followed.
+  // segments: the other file of the same run) — unless the file they were made from goes (below). Before anything
+  // made from a file goes: an edit made after its recording was destroyed names the version edited as its parent (FR-842).
   const brought = new Set(rec.addedAssetIds);
-  const byId = new Map(cur.assets.map((a) => [a.id, a]));
-  const fromRemoved = (a: Asset, seen = new Set<string>()): boolean =>
-    (a.derivation?.parents ?? []).some((p) => {
-      const parent = byId.get(p);
-      if (!parent || seen.has(p)) return false;
-      seen.add(p);
-      return parent.kind === "transcript" && parent.role === "derived" ? fromRemoved(parent, seen) : brought.has(p);
-    });
   const keepBase = (a: Asset): void => {
     const base = cur.assets.find((b) => b.id === a.derivation?.params.basedOn && ids.has(b.id));
     if (!base) return;
@@ -307,8 +299,8 @@ export function revertMerge(
     for (const b of cur.assets) if (b.id === base.id || (b.role === "derived" && brought.has(b.id) && run(b) === run(base))) ids.delete(b.id);
     keepBase(base);
   };
-  for (const a of cur.assets) if (!brought.has(a.id) && !fromRemoved(a)) keepBase(a);
-  // Derived assets made from a removed file (its viewing proxy, R85 I1) go with it.
+  for (const a of cur.assets) if (!brought.has(a.id)) keepBase(a);
+  // Derived assets made from a removed file (its viewing proxy, R85 I1) go with it, the versions kept above too.
   for (const a of cur.assets) if (a.derivation?.parents.some((p) => ids.has(p))) ids.add(a.id);
   const carriedStays =
     cur.assets.some((a) => brought.has(a.id) && !ids.has(a.id)) ||
