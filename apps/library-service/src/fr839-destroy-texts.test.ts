@@ -319,7 +319,8 @@ describe("FR-839: the raw files of an encrypted project destroyed with the texts
       page: { sid: saved.sourceId, file: oneText(await source(pid, saved.sourceId), "page-text"), word: "Fernhollow" },
     };
 
-    await call("POST", `/projects/${pid}/backups`);
+    // Two backups hold the texts, so that it shows whether every one of them goes.
+    for (let n = 0; n < 2; n++) await call("POST", `/projects/${pid}/backups`);
     await svc.state.idle();
     files = new Map();
     for (const sid of repo.listSourceIds(pid)) {
@@ -351,10 +352,11 @@ describe("FR-839: the raw files of an encrypted project destroyed with the texts
     expect.soft((await source(pid, sid)).assets.find((a) => a.id === file.id), "its record").toEqual({ ...file, status: "destroyed", destroyedAt: certificate.at });
     expect.soft(certificate.assets, "the certificate").toContainEqual({ assetId: file.id, sourceId: sid, role: "derived", kind: file.kind, path: file.path, sha256: file.sha256, bytes: file.bytes, encrypted: true });
     expect.soft((await audited(pid)).destroyedAssets, "the audit log").toContain(file.id);
-    // (Subtitles are in no search today; every other word was found when its text had been made.)
+    // Only the scan's and the page's words can still be in the search here: subtitles are in no search today, and the
+    // interview's earlier transcript takes the place of its later ones. A transcript that is a source's last text: below.
     expect.soft(await found(pid, word), "found by the search").toEqual([]);
     const held = [...heldBefore].filter(([, names]) => names.includes(inProject(file))).map(([name]) => name);
-    expect.soft(held, "a backup held it").not.toEqual([]);
+    expect.soft(held, "the backups that held it").toHaveLength(2);
     expect.soft(held.filter((name) => existsSync(at(`Backups/${name}`))), "old backups that hold it").toEqual([]);
     expect.soft([...heldAfter].filter(([, names]) => names.includes(inProject(file))).map(([name]) => name), "backups that hold it now").toEqual([]);
   });
@@ -407,6 +409,18 @@ describe("FR-839: the raw files of an encrypted project destroyed with the texts
     expect(Object.keys(profileFolder).filter((f) => /[\\/]snapshots[\\/]/.test(f))).toHaveLength(1);
     expect(await hashes(at(`${folder}/profiles`))).toEqual(profileFolder);
   });
+});
+
+it("FR-839: a transcript, or its correction, that was a source's last text leaves the search with it", async () => {
+  const pid = await newProject("Slipway");
+  const plain = (await newSource(pid, "Interview", [["talk.mp3", "It says Nettlewhimbrel"]])).source.id;
+  await transcribed(pid, plain);
+  const edited = (await newSource(pid, "Corrected interview", [["more.mp3", "It says Ospreythistle"]])).source.id;
+  await corrected(pid, edited, (await transcribed(pid, edited)).text, "Pebblegannet");
+  expect(await found(pid, "Nettlewhimbrel")).toEqual([plain]);
+  expect(await found(pid, "Pebblegannet")).toEqual([edited]);
+  await destroy(pid, await allDue(pid), true);
+  for (const word of ["Nettlewhimbrel", "Ospreythistle", "Pebblegannet"]) expect(await found(pid, word), word).toEqual([]);
 });
 
 it("FR-839: a text that is missing on the disk stops nothing: the destruction succeeds, and marks it like the others", async () => {
