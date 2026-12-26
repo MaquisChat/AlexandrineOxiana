@@ -18,6 +18,8 @@ let agent: MockAgent;
 /** Crossref's works by DOI; what OpenAlex's search of works finds; anything else is not known to them. */
 let crossref: Map<string, Record<string, unknown>>;
 let openalexFinds: unknown[];
+/** What OpenAlex answers to a DOI; undefined: it does not know it. */
+let openalexDoi: unknown;
 
 beforeAll(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr1038-"));
@@ -29,6 +31,7 @@ afterAll(async () => {
 beforeEach(() => {
   crossref = new Map();
   openalexFinds = [];
+  openalexDoi = undefined;
   agent = new MockAgent();
   agent.disableNetConnect();
   const json = (statusCode: number, body: unknown) => ({ statusCode, data: JSON.stringify(body), responseOptions: { headers: { "content-type": "application/json" } } });
@@ -43,7 +46,7 @@ beforeEach(() => {
   agent
     .get("https://api.openalex.org")
     .intercept({ path: () => true, method: "GET" })
-    .reply((o) => (String(o.path).startsWith("/works?") ? json(200, { meta: { count: openalexFinds.length }, results: openalexFinds }) : json(404, { error: "Not Found" })))
+    .reply((o) => (String(o.path).startsWith("/works?") ? json(200, { meta: { count: openalexFinds.length }, results: openalexFinds }) : openalexDoi ? json(200, openalexDoi) : json(404, { error: "Not Found" })))
     .persist();
 });
 afterEach(async () => {
@@ -119,6 +122,15 @@ describe("a word that only the file's name writes as one (FR-1038)", () => {
     crossref.set(DOI, article({ title: ["Latin<i>x</i> Lives in Upland Towns"] }));
     const r = await resolve(await pdf({ name: "Okafor - 2019 - Latinx Lives in Upland Towns.pdf", title: "Latin x Lives in Upland Towns", lines: ["Amara Okafor", `https://doi.org/${DOI}`] }));
     expect(r.candidates.map((c) => c.title)).toEqual(["Latinx Lives in Upland Towns"]);
+  });
+});
+
+describe("a DOI that only OpenAlex knows (FR-1038)", () => {
+  it("its answer too is read by the file's own title", async () => {
+    openalexDoi = found({ title: "Latin<i>x</i> Lives in Upland Towns", by: ["Amara Okafor"], year: 2019, doi: "10.5555/ao.fixture.only" });
+    const r = await resolve(await pdf({ title: "Latinx Lives in Upland Towns", lines: ["Amara Okafor", "https://doi.org/10.5555/ao.fixture.only"] }));
+    expect([primary(r.draft.title), ...r.candidates.map((c) => c.title)]).toContain("Latinx Lives in Upland Towns");
+    expect(JSON.stringify(r)).not.toContain("Latin x");
   });
 });
 

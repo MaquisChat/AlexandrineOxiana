@@ -743,6 +743,11 @@ describe("what a book and a chapter appeared in (FR-1038)", () => {
     }
   });
 
+  it("a report's series stays a series where OpenAlex, asked first, calls it a book", async () => {
+    const m = await both(cr("report", [SERIES]), oa("book", null), ["openalex", "crossref"]);
+    expect([m.type, m.container, m.collectionTitle]).toEqual(["book", undefined, SERIES]);
+  });
+
   it("a series that no service gives a book for is kept once, as the series; a whole book stands in nothing", async () => {
     const series = { display_name: SERIES, type: "book series" };
     for (const [c, o, type, container] of [

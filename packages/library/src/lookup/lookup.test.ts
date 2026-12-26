@@ -620,6 +620,12 @@ describe("lookupIsbn", () => {
     expect(mods(body("Bureau of Upland Affairs"))).toEqual([["Bureau of Upland Affairs", "author"]]);
   });
 
+  it("Library of Congress: the ISBN of a related work is not the book's (FR-1038)", () => {
+    const id = (isbn: string) => `<identifier type="isbn">${isbn} (pbk.)</identifier>`;
+    const xml = `<mods><titleInfo><title>Upland Roads</title></titleInfo><relatedItem type="series">${id("9780306406157")}</relatedItem>${id("9781861972712")}</mods>`;
+    expect(mapLocMods(xml, ISBN)!.identifiers.isbn).toEqual([ISBN, "9781861972712"]);
+  });
+
   it("Library of Congress: a publisher's name of many commas is read in linear time (FR-1038)", () => {
     const t0 = performance.now();
     expect(mapLocMods(`<mods><titleInfo><title>Upland Roads</title></titleInfo><publisher>${",".repeat(200_000)}x , ,</publisher></mods>`, ISBN)!.publisher).toHaveLength(200_001);
@@ -684,6 +690,11 @@ describe("titles and names are stored as plain text (FR-1038)", () => {
     // A small letter before a capital at the tag: a file's title that lost its blanks as the service's did is no witness.
     expect(read("The Upland<i>Hamra</i>Trade", "The UplandHamraTrade")).toBe("The Upland Hamra Trade");
     expect(read("The Upland<i>Hamra</i>Trade of Latin<i>x</i> Towns", "The UplandHamraTrade of Latinx Towns")).toBe("The Upland Hamra Trade of Latinx Towns");
+    // After "Mc" and "Mac" a capital does stand within a word.
+    for (const [cut, own] of [["M<scp>c</scp>Donald's World", "McDonald's World"], ["Roads of Mac<i>Intyre</i>", "Roads of MacIntyre"], ["“M<scp>ac</scp>Intyre” Again", "“MacIntyre” Again"]] as const) expect(read(cut, own)).toBe(own);
+    expect(read("The Tarmac<i>Roads</i>", "The TarmacRoads")).toBe("The Tarmac Roads");
+    expect(read("Re\u0301<i>Hamra</i>", "Re\u0301Hamra")).toBe("Re\u0301 Hamra");
+    expect(mapCrossref({ title: ["Upland Roads"], subtitle: ["Latin<i>x</i> Lives"] }, "10.1/x", "Upland Roads: Latinx Lives")?.title).toContain("Latinx Lives");
     expect(read("Now Here", "Nowhere")).toBe("Now Here");
     expect(mapOpenAlex({ title: "Latin<i>x</i> Workers" }, "Latinx")?.title).toBe("Latinx Workers");
   });

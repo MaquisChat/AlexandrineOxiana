@@ -94,7 +94,8 @@ export function mapLocMods(xml: string, isbn13: string): LookupResult | null {
     if (c) creators.push(c);
   }
 
-  const isbns = all(mods, "identifier")
+  // The same for the numbers: one in a <relatedItem> is that of another edition or of the series.
+  const isbns = direct(mods, "identifier")
     .filter((i) => /type="isbn"/u.test(i.attrs))
     .map((i) => toIsbn13(clean(textOf(i.inner)).split(/\s/u)[0] ?? ""))
     .filter((i): i is string => !!i);
