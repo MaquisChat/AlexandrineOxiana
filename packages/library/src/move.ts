@@ -675,7 +675,9 @@ async function backupOwnersAt(root: string): Promise<{ dir: string; names: strin
     const temp = !own && op.tmp !== undefined && (await isFile(join(dir, op.tmp))) ? op.tmp : undefined;
     // Not the archive as recorded: it goes along where it may be that one, or, of a backup known to be finished, where it
     // names the project itself (changed since).
-    const at = temp ?? (own || (entry && (await isFile(final)) && (await mayBeBackupOf(final, entry, proof.finished === undefined))) ? file : undefined);
+    // One without an entry in its record goes along too where it cannot be told, unless the list says whose that file is.
+    const named = entry ?? (proof.finished === undefined && !(listed ?? []).some((b) => b.file === file) ? ({ projectId: op.projectId } as import("./export/backup.js").BackupEntry) : undefined);
+    const at = temp ?? (own || (named && (await isFile(final)) && (await mayBeBackupOf(final, named, proof.finished === undefined))) ? file : undefined);
     if (!at) continue;
     unsettled.set(at, op.projectId);
     if (temp) names.push(temp);

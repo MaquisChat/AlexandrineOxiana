@@ -5005,6 +5005,37 @@ describe("FR-1142: a split loses no finished backup that was not listed yet, and
   }
   const split = (f: Fixture, dest: string) => executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
 
+  it.each(["with", "without"])("a finished backup under its own name, while its record (%s its entry), the list and the log are older copies: it goes along, and is overwritten nowhere", async (how) => {
+    const f = await fixture();
+    for (const id of [f.a.id, f.b.id]) {
+      later();
+      await backupProject(f.repo, id, { locationEnv: env });
+    }
+    const older = [join(dirOf(f.lib.root), "backups-manifest.json"), join(f.lib.root, ...f.a.folder.split("/"), "audit", "0001.jsonl")];
+    const state = join(dirOf(f.lib.root), "backups-state.json");
+    const texts = new Map([[older[0]!, await readFile(older[0]!, "utf8")]]);
+    later();
+    backupSeams.beforeCommit = async () => {
+      texts.set(state, await readFile(state, "utf8"));
+      texts.set(older[1]!, await readFile(older[1]!, "utf8"));
+    };
+    const { path } = await backupProject(f.repo, f.a.id, { locationEnv: env, prune: false });
+    backupSeams.beforeCommit = undefined;
+    const was = await sha(path);
+    if (how === "without") {
+      const s = JSON.parse(texts.get(state)!) as { pending: Record<string, { entry?: unknown }> };
+      for (const op of Object.values(s.pending)) delete op.entry;
+      texts.set(state, JSON.stringify(s));
+    }
+    for (const [file, text] of texts) await writeFile(file, text);
+    await f.lib.close();
+    const again = await openAgain(f.lib.root);
+    const dest = join(tmp, "Dest");
+    await split({ ...f, lib: again.lib }, dest);
+    expect(await sha(join(dirOf(dest), basename(path)))).toBe(was);
+    if ((await filesOf(f.lib.root)).includes(basename(path))) expect(await sha(path)).toBe(was);
+  });
+
   it.each(["after-commit", "before-manifest"] as const)("(a) a finished backup whose listing was cut short (%s) goes with its project, stays at the old place until 'Delete the old copy', and is listed at the new one", async (point) => {
     const f = await fixture();
     await cutBackup(f, point);
