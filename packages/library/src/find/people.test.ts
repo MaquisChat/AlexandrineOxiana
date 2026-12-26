@@ -93,7 +93,7 @@ const oaWork = (w: W) => ({
   publication_date: w.date,
   type: w.type ?? "article",
   ...(w.doi ? { doi: `https://doi.org/${w.doi}` } : {}),
-  primary_location: { source: { display_name: w.venue ?? "Journal of Invented Studies" } },
+  primary_location: { source: { display_name: w.venue ?? "Journal of Invented Studies", type: "journal" } },
   authorships: [{ author: { display_name: w.author ?? "Arlie Hochschild" } }],
 });
 const page = (list: unknown[], count: number, n = 1) => ({ meta: { count, page: n, per_page: 100 }, results: list });
@@ -305,6 +305,15 @@ describe("worksOf and fetchWork", () => {
     answer(pathOf(personWorksUrl("A1", 1)), page([oaWork({ n: 1, title: "The Upland<i>Hamra</i>Trade", date: "2001-02-03", venue: "Journal of Race &amp; Class", author: "Arlie <scp>Hochschild</scp>" })], 1));
     const r = await worksOf("A1", ctx());
     expect(r.works[0]).toMatchObject({ title: "The Upland Hamra Trade", container: "Journal of Race & Class", creators: [{ family: "Hochschild" }] });
+  });
+
+  it("the website that hosts a book is not where it was published; a chapter names its book (FR-1038)", async () => {
+    const hosted = (n: number, type: string, source: object, over: object = {}) => ({ ...oaWork({ n, title: `Work ${n}`, date: `200${9 - n}-02-03`, type }), primary_location: { source }, ...over });
+    const platform = { display_name: "Invented University Press eBooks", type: "ebook platform" };
+    const parents = [{ id: "https://openalex.org/W5", display_name: "The Handbook of Upland Studies", link_type: "subwork" }];
+    answer(pathOf(personWorksUrl("A1", 1)), page([hosted(1, "book", platform), hosted(2, "book-chapter", platform, { parent_works: parents }), hosted(3, "book-chapter", { display_name: "Studies in Upland Life", type: "book series" }), hosted(4, "report", { display_name: "Invented Repository", type: "repository" })], 4));
+    const r = await worksOf("A1", ctx());
+    expect(r.works.map((w) => w.container)).toEqual([undefined, "The Handbook of Upland Studies", undefined, undefined]);
   });
 
   it("one page that is not full: one request only", async () => {

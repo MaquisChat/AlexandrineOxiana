@@ -1259,7 +1259,7 @@ describe("F8: an author alone", () => {
     publication_date: date,
     type: "article",
     doi: `https://doi.org/10.5555/ao.f8.r${n}`,
-    primary_location: { source: { display_name: "Vexmoor Review of Invented Studies" } },
+    primary_location: { source: { display_name: "Vexmoor Review of Invented Studies", type: "journal" } },
     authorships: [{ author: { display_name: NAME } }],
   });
   /** Two people of that name: A5001 with 60 works, A5002 with 3. */
@@ -1429,7 +1429,7 @@ describe("F8b: a name that is also a title", () => {
     publication_date: date,
     type: "article",
     doi: `https://doi.org/10.5555/ao.f8b.r${n}`,
-    primary_location: { source: { display_name: "Journal of Invented Studies" } },
+    primary_location: { source: { display_name: "Journal of Invented Studies", type: "journal" } },
     authorships: [{ author: { display_name: NAME } }],
   });
   const waitState = (pid: string, eid: string, s: string) => until(async () => ((e) => (e?.state === s ? e : undefined))(await entry(pid, eid)), `the entry to be ${s}`);

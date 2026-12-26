@@ -213,7 +213,7 @@ function crossrefItem(v: unknown): CrossrefWorkIn | null {
     Array.isArray(a) ? a.slice(0, FIND_CREATORS_MAX).map(crossrefPerson).filter((p): p is NonNullable<typeof p> => p !== null) : undefined;
   const title = firstStr(v.title);
   const subtitle = firstStr(v.subtitle);
-  const container = firstStr(v["container-title"]);
+  const containers = Array.isArray(v["container-title"]) ? v["container-title"].slice(0, 5).flatMap((x) => str(x) ?? []) : [];
   const issued = isRecord(v.issued) && Array.isArray(v.issued["date-parts"]) && Array.isArray(v.issued["date-parts"][0])
     ? [(v.issued["date-parts"][0] as unknown[]).slice(0, 3).map((n) => (typeof n === "number" ? n : null))]
     : undefined;
@@ -227,7 +227,7 @@ function crossrefItem(v: unknown): CrossrefWorkIn | null {
     author: people(v.author),
     editor: people(v.editor),
     issued: issued ? { "date-parts": issued } : undefined,
-    "container-title": container ? [container] : undefined,
+    "container-title": containers.length ? containers : undefined,
     publisher: str(v.publisher),
     volume: short(v.volume, WORK_DETAIL_MAX.volume),
     issue: short(v.issue, WORK_DETAIL_MAX.issue),
@@ -248,6 +248,7 @@ function openAlexItem(v: unknown): OpenAlexWorkIn | null {
     : undefined;
   const source = isRecord(v.primary_location) && isRecord(v.primary_location.source) ? v.primary_location.source : undefined;
   const b = isRecord(v.biblio) ? v.biblio : undefined;
+  const parents = Array.isArray(v.parent_works) ? v.parent_works.slice(0, 10).filter(isRecord) : undefined;
   return defined({
     doi: short(v.doi, DOI_MAX),
     title: str(v.title),
@@ -264,8 +265,9 @@ function openAlexItem(v: unknown): OpenAlexWorkIn | null {
           last_page: short(b.last_page, WORK_DETAIL_MAX.page) ?? null,
         }
       : undefined,
+    parent_works: parents?.map((p) => ({ display_name: str(p.display_name) ?? null, link_type: short(p.link_type, 60) ?? null })),
     primary_location: source
-      ? { source: { display_name: str(source.display_name) ?? null, host_organization_name: str(source.host_organization_name) ?? null, issn_l: short(source.issn_l, ISSN_MAX) ?? null } }
+      ? { source: { display_name: str(source.display_name) ?? null, type: short(source.type, 60) ?? null, host_organization_name: str(source.host_organization_name) ?? null, issn_l: short(source.issn_l, ISSN_MAX) ?? null } }
       : undefined,
   });
 }
@@ -470,6 +472,19 @@ function sameWork(a: WorkCandidate, b: WorkCandidate): boolean {
   return sameLetters(a.title, b.title) && firstFamily(a) !== "" && firstFamily(a) === firstFamily(b) && yearOf(a.issued) === yearOf(b.issued);
 }
 
+/**
+ * FR-1038: a chapter's book and series, where Crossref gives as the book what OpenAlex calls the book series (one real
+ * answer names the two the other way round): then OpenAlex's word counts. Empty when it has nothing to correct.
+ */
+function bookAndSeries(a: WorkCandidate, b: WorkCandidate): Pick<WorkCandidate, "container" | "collectionTitle"> {
+  const only = (c: WorkCandidate, p: SearchSource) => c.providers.length === 1 && c.providers[0] === p;
+  const [cr, oa] = only(a, "crossref") ? [a, b] : [b, a];
+  if (!only(cr, "crossref") || !only(oa, "openalex")) return {};
+  const book = cr.collectionTitle ?? oa.container;
+  if (!cr.container || !oa.collectionTitle || !book || !sameLetters(cr.container, oa.collectionTitle)) return {};
+  return { container: book, collectionTitle: cr.container };
+}
+
 /** `a` with what only `b` knows: the first service's values win. */
 function merge(a: WorkCandidate, b: WorkCandidate): WorkCandidate {
   const isbn = [...new Set([...(a.identifiers.isbn ?? []), ...(b.identifiers.isbn ?? [])])].slice(0, ISBN_MAX);
@@ -487,6 +502,7 @@ function merge(a: WorkCandidate, b: WorkCandidate): WorkCandidate {
     ...(publisher ? { publisher } : {}),
     ...detailsOf(b),
     ...detailsOf(a),
+    ...bookAndSeries(a, b),
     identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}), ...(issn ? { issn } : {}) },
     providers: [...new Set([...a.providers, ...b.providers])],
   };

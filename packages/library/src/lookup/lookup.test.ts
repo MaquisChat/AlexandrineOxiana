@@ -588,6 +588,68 @@ describe("titles and names are stored as plain text (FR-1038)", () => {
   });
 });
 
+describe("what a work appeared in (FR-1038)", () => {
+  const chapter = (over: object) => mapCrossref({ type: "book-chapter", title: ["Upland Roads"], ...over }, "10.1/x");
+  type OpenAlexIn = Parameters<typeof mapOpenAlex>[0];
+  const oa = (type: string, source: object | null, over: object = {}) => mapOpenAlex({ title: "Upland Roads", type, primary_location: source ? { source } : null, ...over } as OpenAlexIn)!;
+  const BOOK = [{ id: "https://openalex.org/W5", display_name: "The Handbook of <i>Upland</i> Studies", link_type: "subwork" }];
+
+  it("OpenAlex: a journal or a conference is what a work appeared in; a book series is its series; an ebook platform, a repository or a source of no stated kind is neither", () => {
+    for (const type of ["journal", "conference"]) {
+      const r = oa("article", { display_name: "Upland Studies", type });
+      expect(r.container).toBe("Upland Studies");
+      expect(r.collectionTitle).toBeUndefined();
+    }
+    const series = oa("book-chapter", { display_name: "Studies in Upland Life", type: "book series" });
+    expect(series.collectionTitle).toBe("Studies in Upland Life");
+    expect(series.container).toBeUndefined();
+    for (const [kind, type] of [["book", "ebook platform"], ["report", "repository"], ["other", "other"], ["article", null], ["article", "metadata"]] as const) {
+      const r = oa(kind, { display_name: "Invented University Press eBooks", type, host_organization_name: "Invented University Press" });
+      expect(r.container).toBeUndefined();
+      expect(r.collectionTitle).toBeUndefined();
+      expect(r.publisher).toBe("Invented University Press");
+    }
+  });
+
+  it("OpenAlex: a chapter appeared in the book it names as its parent, whatever hosts it", () => {
+    expect(oa("book-chapter", { display_name: "Invented eBooks", type: "ebook platform" }, { parent_works: BOOK })).toMatchObject({ type: "chapter", container: "The Handbook of Upland Studies" });
+    expect(oa("book-chapter", { display_name: "Studies in Upland Life", type: "book series" }, { parent_works: BOOK })).toMatchObject({ container: "The Handbook of Upland Studies", collectionTitle: "Studies in Upland Life" });
+    expect(oa("book-chapter", null, { parent_works: BOOK }).container).toBe("The Handbook of Upland Studies");
+    // Another kind of link (a figure, a data file) names no book, and a whole book stands in none.
+    expect(oa("book-chapter", null, { parent_works: [{ ...BOOK[0], link_type: "component" }] }).container).toBeUndefined();
+    expect(oa("book", null, { parent_works: BOOK }).container).toBeUndefined();
+  });
+
+  it("Crossref: a whole book's container title is its series", () => {
+    for (const type of ["book", "monograph", "edited-book", "reference-book"]) {
+      const r = mapCrossref({ type, title: ["Upland Roads"], "container-title": ["Studies in Upland Life"] }, "10.1/x")!;
+      expect(r.collectionTitle).toBe("Studies in Upland Life");
+      expect(r.container).toBeUndefined();
+    }
+  });
+
+  it("Crossref: of two container titles of a chapter or a conference paper the last is the book and the first the series", () => {
+    for (const type of ["book-chapter", "proceedings-article"]) {
+      expect(mapCrossref({ type, title: ["Upland Roads"], "container-title": ["Studies in Upland Life", "The Handbook of Upland Studies"] }, "10.1/x")).toMatchObject({ container: "The Handbook of Upland Studies", collectionTitle: "Studies in Upland Life" });
+    }
+    const one = chapter({ "container-title": ["The Handbook of Upland Studies"] })!;
+    expect(one.container).toBe("The Handbook of Upland Studies");
+    expect(one.collectionTitle).toBeUndefined();
+    expect(chapter({ "container-title": ["Upland Studies", "Upland Studies"] })!.collectionTitle).toBeUndefined();
+    // A journal's second name is no book.
+    const article = mapCrossref({ type: "journal-article", title: ["Upland Roads"], "container-title": ["Upland Studies", "Upl. Stud."] }, "10.1/x")!;
+    expect(article.container).toBe("Upland Studies");
+    expect(article.collectionTitle).toBeUndefined();
+  });
+
+  it("Crossref: a work of the kind \"other\" with an ISBN and a container is a chapter", () => {
+    const other = { type: "other", title: ["Upland Roads"], ISBN: ["9780262033848"], "container-title": ["Studies in Upland Life", "The Handbook of Upland Studies"] };
+    expect(mapCrossref(other, "10.1/x")).toMatchObject({ type: "chapter", container: "The Handbook of Upland Studies", collectionTitle: "Studies in Upland Life" });
+    expect(mapCrossref({ ...other, ISBN: [] }, "10.1/x")!.type).toBe("other");
+    expect(mapCrossref({ ...other, "container-title": [] }, "10.1/x")!.type).toBe("other");
+  });
+});
+
 describe("lookupContextFor", () => {
   it("takes the project's policy, and marks encrypted projects sensitive", async () => {
     const deps: Deps = {

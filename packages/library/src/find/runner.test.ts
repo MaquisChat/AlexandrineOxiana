@@ -507,6 +507,25 @@ describe("a typed line becomes a record", () => {
     expect(picked!.source.issue).toBeUndefined();
   });
 
+  it("a chapter's record holds its book and the book's series; a whole book's holds its series and no container (FR-1038)", async () => {
+    const two = ["Studies in Invented Life", "The Handbook of Invented Grammar"];
+    know(LINE, cr({ ...ZORBLATT, type: "book-chapter", more: { "container-title": two } }));
+    const [p, q] = [await project(), await project()];
+    const r = runner();
+    await settled(p, (await r.add(p.id, [LINE])).added[0]!.id);
+    const [chapter] = await sourcesOf(p);
+    expect(primary(chapter!.source.container!)).toBe(two[1]);
+    expect(chapter!.source.collectionTitle).toBe(two[0]);
+    expect(chapter!.fieldEvidence.filter((f) => f.field === "/collectionTitle").map((f) => [f.value, f.source.provider])).toEqual([[two[0], "crossref"]]);
+    const line = "Quillfeather, Zorblatt Book of Habitus 1998";
+    know(line, cr({ ...ZORBLATT, title: "Zorblatt Book of Habitus", doi: "10.5555/ao.f4.zorblatt.book", type: "monograph", more: { "container-title": [two[0]] } }));
+    await settled(q, (await r.add(q.id, [line])).added[0]!.id);
+    const [book] = await sourcesOf(q);
+    expect(book!.source.type).toBe("book");
+    expect(book!.source.container).toBeUndefined();
+    expect(book!.source.collectionTitle).toBe(two[0]);
+  });
+
   it("a title that comes with tags and coded signs is stored as plain text, and completes by itself (FR-1038)", async () => {
     const line = "Quillfeather, Race & Habitus in the Zorblatt Grammar 1998";
     know(line, cr({ ...ZORBLATT, title: "Race &amp;<i>Habitus</i>in the Zorblatt<b>Grammar</b>", more: { "container-title": ["Journal of Race &amp; Class"], publisher: "Harbour &amp; Sons" } }));
@@ -2404,7 +2423,7 @@ describe("F8: an author alone — the person, then their works", () => {
     publication_date: date,
     type: "article",
     ...(doi ? { doi: `https://doi.org/${doi}` } : {}),
-    primary_location: { source: { display_name: "Journal of Invented Studies" } },
+    primary_location: { source: { display_name: "Journal of Invented Studies", type: "journal" } },
     authorships: [{ author: { display_name: NAME } }],
   });
   /** A person's works, newest first: W1000 is the newest. */

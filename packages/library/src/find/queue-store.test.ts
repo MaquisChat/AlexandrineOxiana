@@ -810,7 +810,7 @@ describe("fix round 1 (R226): nothing unreadable is destroyed, a caller cannot c
     expect(raw).not.toContain('"hidden"');
     expect((await read(p)).get(exact.id)?.candidates?.[0]?.title).toHaveLength(1000);
     // FR-1038: volume, issue, pages and ISSN are kept as given.
-    const where = candidate({ type: "article-journal", container: "Journal of Invented Studies", volume: "28", issue: "1", page: "167-195", identifiers: { doi: "10.9999/zorblatt", issn: "2378-0231" } });
+    const where = candidate({ type: "article-journal", container: "Journal of Invented Studies", volume: "28", issue: "1", page: "167-195", collectionTitle: "Studies in Invented Life", identifiers: { doi: "10.9999/zorblatt", issn: "2378-0231" } });
     const article = entry(p, { state: "choose", candidates: [where] });
     await append(p, [article]);
     expect((await read(p)).get(article.id)?.candidates).toEqual([where]);

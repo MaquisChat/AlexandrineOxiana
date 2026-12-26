@@ -309,6 +309,8 @@ export type FindWorkCandidate = {
   volume?: string;
   issue?: string;
   page?: string;
+  /** The series of a book, or of a chapter's book. */
+  collectionTitle?: string;
   identifiers: { doi?: string; isbn?: string[]; issn?: string };
   providers: string[];
 };

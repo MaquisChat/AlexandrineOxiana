@@ -84,6 +84,18 @@ export function cleanBiblio(b: Biblio): Biblio {
   return out;
 }
 
+/**
+ * FR-1038: what the work appeared in, and the series. Crossref names the outermost first: a whole book's container title
+ * is its series; of the two of a chapter or a conference paper the last is the book and the first the series.
+ */
+function appearedIn(w: CrossrefWork, type: SourceType): { container?: string; collectionTitle?: string } {
+  const names = [...new Set((w["container-title"] ?? []).map(plainText).filter(Boolean))];
+  if (!names.length) return {};
+  if (type === "book") return { collectionTitle: names[0]! };
+  if (names.length > 1 && (type === "chapter" || w.type === "proceedings-article")) return { container: names.at(-1)!, collectionTitle: names[0]! };
+  return { container: names[0]! };
+}
+
 export function mapCrossref(w: CrossrefWork, doi: string): LookupResult | null {
   const title = plainText(w.title?.[0] ?? "");
   if (!title) return null;
@@ -91,7 +103,9 @@ export function mapCrossref(w: CrossrefWork, doi: string): LookupResult | null {
   const issn = w.ISSN?.[0];
   const isbns = [...new Set((w.ISBN ?? []).map((i) => toIsbn13(i)).filter((i): i is string => !!i))];
   const issued = datePartsToEdtf(w.issued?.["date-parts"]) ?? datePartsToEdtf(w.published?.["date-parts"]);
-  const container = plainText(w["container-title"]?.[0] ?? "");
+  // A part of a book may come as "other": with an ISBN and a container it is a chapter (FR-1038).
+  const type = w.type === "other" && isbns.length && w["container-title"]?.length ? "chapter" : (TYPES[w.type ?? ""] ?? "other");
+  const { container, collectionTitle } = appearedIn(w, type);
   return {
     title: sub ? (/[:?!]$/.test(title.trimEnd()) ? `${title.trimEnd()} ${sub}` : `${title}: ${sub}`) : title,
     creators: [...people(w.author, "author"), ...people(w.editor, "editor"), ...people(w.translator, "translator")],
@@ -99,9 +113,9 @@ export function mapCrossref(w: CrossrefWork, doi: string): LookupResult | null {
     ...(container ? { container } : {}),
     ...(w.publisher ? { publisher: plainText(w.publisher) } : {}),
     ...cleanBiblio(
-      biblioOf({ volume: w.volume, issue: w.issue, page: w.page || w["article-number"], edition: w["edition-number"] ?? w.edition, publisherPlace: w["publisher-location"] }),
+      biblioOf({ volume: w.volume, issue: w.issue, page: w.page || w["article-number"], edition: w["edition-number"] ?? w.edition, publisherPlace: w["publisher-location"], collectionTitle }),
     ),
-    type: TYPES[w.type ?? ""] ?? "other",
+    type,
     identifiers: { doi: (w.DOI ?? doi).toLowerCase(), ...(isbns.length ? { isbn: isbns } : {}), ...(issn ? { issn } : {}) },
     provider: "crossref",
   };

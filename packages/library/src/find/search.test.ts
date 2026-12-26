@@ -691,6 +691,49 @@ describe("where an article stands: volume, issue, pages, ISSN (FR-1038)", () => 
   });
 });
 
+describe("what a book and a chapter appeared in (FR-1038)", () => {
+  const LINE = "Okafor, Roads and Markets of Upland Towns 2019";
+  const SERIES = "Studies in Upland Life";
+  const BOOK = "The Handbook of Upland Studies";
+  const DOI = "10.5555/ao.find.roads.2019";
+  const cr = (type: string, containers: string[]) => ({ DOI, type, title: ["Roads and Markets of Upland Towns"], author: [{ given: "Amara", family: "Okafor" }], issued: { "date-parts": [[2019]] }, "container-title": containers, publisher: "Invented University Press", ISBN: ["9780000000002"] });
+  const oa = (type: string, source: object | null, over: object = {}) => ({ id: "https://openalex.org/W2000000060", doi: `https://doi.org/${DOI}`, title: "Roads and Markets of Upland Towns", publication_date: "2019-05-06", publication_year: 2019, type, authorships: [{ author: { display_name: "Amara Okafor" } }], primary_location: source ? { source } : null, ...over });
+  const both = async (c: unknown, o: unknown, sources?: Parameters<typeof search>[2]) => {
+    crossrefSays(LINE, { message: { items: [c] } });
+    answer("https://api.openalex.org", oaPath(LINE), JSON.stringify({ meta: { count: 1 }, results: [o] }));
+    const { candidates } = await search(LINE, ctx(client()), ...(sources ? [sources] : []));
+    expect(candidates).toHaveLength(1);
+    return candidates[0]!;
+  };
+
+  it("a whole book from both services stands in nothing, and keeps its series", async () => {
+    const platform = { display_name: "Invented University Press eBooks", type: "ebook platform", host_organization_name: "Invented University Press" };
+    const plain = await both(cr("monograph", []), oa("book", platform));
+    expect(plain.container).toBeUndefined();
+    expect(plain.collectionTitle).toBeUndefined();
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    const inSeries = await both(cr("monograph", [SERIES]), oa("book", platform));
+    expect(inSeries.container).toBeUndefined();
+    expect(inSeries.collectionTitle).toBe(SERIES);
+  });
+
+  it("a chapter with two container titles: the last is the book, unless OpenAlex names that one as the series, whichever service comes first", async () => {
+    const series = { display_name: SERIES, type: "book series" };
+    const parents = { parent_works: [{ id: "https://openalex.org/W5", display_name: BOOK, link_type: "subwork" }] };
+    for (const [containers, more, sources] of [
+      [[SERIES, BOOK], {}, undefined],
+      [[BOOK, SERIES], {}, undefined],
+      [[BOOK, SERIES], {}, ["openalex", "crossref"]],
+      [[SERIES], parents, undefined],
+      [[SERIES], parents, ["openalex", "crossref"]],
+    ] as Array<[string[], object, Parameters<typeof search>[2]]>) {
+      const c = await both(cr("book-chapter", containers), oa("book-chapter", series, more), sources);
+      expect([containers, c.container, c.collectionTitle]).toEqual([containers, BOOK, SERIES]);
+      await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    }
+  });
+});
+
 describe("titles with tags and coded signs (FR-1038)", () => {
   const work = (title: string, more: Record<string, unknown> = {}) => ({
     DOI: "10.5555/ao.find.hamra.2019",

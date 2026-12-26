@@ -19,7 +19,6 @@ import { InvalidInputError } from "../repo/errors.js";
 import { parseName } from "../extract/names.js";
 import { isSensitive, providerAllowed, stopOf, type LookupContext } from "../lookup/context.js";
 import { LookupHttpError } from "../lookup/http.js";
-import { mapOpenAlex } from "../lookup/openalex.js";
 import { plainText } from "../lookup/plain-text.js";
 import type { WorkCandidate } from "./candidates.js";
 import { cleanText, segmentsOf, tokensOf, type Reference } from "./reference.js";
@@ -157,9 +156,9 @@ function personWorkOf(v: unknown): WorkCandidate | null {
   if (!id || !title) return null;
   const date = typeof v.publication_date === "string" && DATE.test(v.publication_date) ? v.publication_date : undefined;
   const year = typeof v.publication_year === "number" && Number.isInteger(v.publication_year) && v.publication_year >= 1000 && v.publication_year <= 9999 ? String(v.publication_year) : undefined;
-  const type = mapOpenAlex({ title: "x", type: typeof v.type === "string" && v.type.length <= 60 ? v.type : null })!.type;
-  const source = isRecord(v.primary_location) && isRecord(v.primary_location.source) ? v.primary_location.source : undefined;
-  const container = text(source?.display_name, FIND_PERSON_VENUE_MAX);
+  // Its kind and where it was published are read as a search's are.
+  const read = openAlexCandidate({ title: "x", type: v.type, primary_location: v.primary_location, parent_works: v.parent_works })!;
+  const container = text(read.container, FIND_PERSON_VENUE_MAX);
   const doi = typeof v.doi === "string" ? canonDoi(v.doi.slice(0, FIND_DOI_MAX + 32).replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "")) : undefined;
   const a = firstRecord(v.authorships);
   const raw = a ? (text(isRecord(a.author) ? a.author.display_name : undefined, RAW_MAX) ?? text(a.raw_author_name, RAW_MAX)) : undefined;
@@ -171,7 +170,7 @@ function personWorkOf(v: unknown): WorkCandidate | null {
     title,
     creators: family ? [{ family, role: "author" }] : literal ? [{ literal, role: "author" }] : [],
     ...(date ?? year ? { issued: (date ?? year)! } : {}),
-    type,
+    type: read.type,
     ...(container ? { container } : {}),
     identifiers: doi && doi.length <= FIND_DOI_MAX ? { doi } : {},
     providers: ["openalex"],
