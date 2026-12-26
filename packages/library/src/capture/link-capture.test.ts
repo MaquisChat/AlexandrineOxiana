@@ -349,6 +349,13 @@ describe("captureUrl", () => {
     expect(fileOf(sf, "image")).toHaveLength(2);
   });
 
+  it("a disk that becomes full in the middle of a picture post keeps nothing of it (FR-1029)", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "diskfull";
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toEqual({ url: IG, status: "failed", errorCode: "DISK_FULL", reason: plainReason("DISK_FULL") });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
   it("FR-665: a link whose address held a secret the app does not keep: its fetch's failure says so; the secret is kept nowhere", async () => {
     const p = await project();
     const SECRET = "SeCrEtVaLuE0123456789abcdefXYZ";

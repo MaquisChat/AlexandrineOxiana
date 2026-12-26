@@ -609,8 +609,8 @@ def _list_outputs(out: Path, tool: str, archive: str | None) -> tuple[list[str],
 # After these a download never counts as partial, whatever was written.
 DOWNLOAD_FAILS_ALWAYS = ("NETWORK_LOST", "DISK_FULL", "TOOL_NOT_INSTALLED")
 # The same for the picture tool's posts: a post saved in part is never completed later, so after a slow-down or a lost
-# connection the whole post is to be asked for again (FR-1029).
-PICTURES_FAIL_ALWAYS = ("RATE_LIMITED", "NETWORK_LOST")
+# connection the whole post is to be asked for again (FR-1029). Nothing is kept on a full disk either.
+PICTURES_FAIL_ALWAYS = ("RATE_LIMITED", "NETWORK_LOST", "DISK_FULL")
 _MEDIA_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg",
                    ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".oga", ".wav", ".flac", ".weba"}
 _UNJOINED_RE = re.compile(r"\.f[^.]+\.[^.]+$")  # abc.f137.mp4, abc.fhls-720p.mp4: one stream, not yet joined
@@ -622,6 +622,21 @@ def _is_finished_media(path: str) -> bool:
     if ".temp." in name or ".part" in name or name.endswith(".ytdl"):  # a join or download still in progress
         return False
     return Path(name).suffix.lower() in _MEDIA_SUFFIXES and not _UNJOINED_RE.search(name)
+
+
+# Two failures that name no cause and are a full disk when little space is left: ffmpeg's last line after a join, and
+# yt-dlp's own start, which unpacks about 90 MB into the job's folder.
+_DISK_PERHAPS_RE = re.compile(r"^ERROR: Postprocessing: Conversion failed!|^\[PYI-\d+:ERROR\] Failed to extract ", re.M)
+LITTLE_SPACE = 200 * 1024 * 1024
+
+
+def _little_space(folders: list[Path], files: list[str]) -> bool:
+    """Whether a folder's disk has less free than the start of yt-dlp needs, or less than a join of these files would."""
+    try:
+        needed = max(LITTLE_SPACE, sum(os.path.getsize(f) for f in files))
+        return any(shutil.disk_usage(f).free < needed for f in folders)
+    except OSError:
+        return False
 
 
 def _split_comments(out: Path) -> None:
@@ -697,6 +712,8 @@ def run(job: Job, ctx: JobContext) -> dict:
     refused = tool == "gallery-dl" and not files and not infos and any(_GDL_ERROR_RE.match(l) for l in stderr.splitlines())
     if rc != 0 or refused:
         code = map_error(stderr, signed_in=bool(params.get("cookiesFromBrowser")))
+        if code == "EXTRACTOR_ERROR" and _DISK_PERHAPS_RE.search(stderr) and _little_space([out, Path(ctx.workdir)], files):
+            code = "DISK_FULL"
         said = stderr.strip().splitlines()
         if "--verbose" in argv:  # it also writes whole pages, tokens and the browser's folders: only its error lines are kept
             said = [l for l in said if _GDL_ERROR_RE.match(l)]
@@ -707,7 +724,7 @@ def run(job: Job, ctx: JobContext) -> dict:
             # failure is partial only when a finished video or audio file was written.
             keep = code not in DOWNLOAD_FAILS_ALWAYS and any(_is_finished_media(f) for f in files)
         elif enumeration:
-            keep = bool(files or infos)
+            keep = code != "DISK_FULL" and bool(files or infos)
         else:
             keep = code not in PICTURES_FAIL_ALWAYS and bool(files)
         if keep:

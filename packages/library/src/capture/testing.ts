@@ -35,7 +35,7 @@ export interface ToolWorker {
 // ---- The worker's own rules (services/media-worker/ao_worker/download.py as of FR-1029, R674 B and R678):
 // how the downloaders' lines are read (the error patterns in the same order with the same guards),
 // the arguments per quality, the ffmpeg refusal, when a failed download is kept as partial, and the
-// platform's reason. Not copied: the worker's redaction of the reason and of the error detail, the
+// platform's reason. Not copied: the worker's redaction of the reason and of the error detail, its look at the disk's free space, the
 // progress lines, the JavaScript runtime argument, and its recursive output listing.
 
 // First match wins; the order matters ("Private video. Sign in if ..." is PRIVATE, not LOGIN_REQUIRED).
@@ -181,7 +181,7 @@ export function gallerydlArgs(url: string, out: string, p: Record<string, unknow
 /** After these a download never counts as partial, whatever was written. */
 const DOWNLOAD_FAILS_ALWAYS = new Set(["NETWORK_LOST", "DISK_FULL", "TOOL_NOT_INSTALLED"]);
 /** The same for the picture tool's posts: the whole post is asked for again. */
-const PICTURES_FAIL_ALWAYS = new Set(["RATE_LIMITED", "NETWORK_LOST"]);
+const PICTURES_FAIL_ALWAYS = new Set(["RATE_LIMITED", "NETWORK_LOST", "DISK_FULL"]);
 const MEDIA_SUFFIXES = new Set([".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg", ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".oga", ".wav", ".flac", ".weba"]);
 /** abc.f137.mp4, abc.fhls-720p.mp4: one stream, not yet joined. */
 const UNJOINED_RE = /\.f[^.]+\.[^.]+$/;
@@ -199,12 +199,12 @@ function isFinishedMedia(path: string): boolean {
  * Whether a job that ended with an error keeps what it wrote (partial) or fails (the worker's rule):
  * a yt-dlp download is kept only when a finished video or audio file was written and the failure is
  * not a lost connection, a full disk or a missing ffmpeg; a picture post is kept unless it was slowed down
- * or lost its connection; an enumeration keeps what it listed.
+ * or lost its connection, or the disk is full; an enumeration keeps what it listed, but not on a full disk.
  */
 export function downloadKept(tool: string, p: Record<string, unknown>, code: string, files: string[], infos: string[]): boolean {
   const enumeration = !!(p.flatList || p.metadataOnly);
   if (tool === "yt-dlp" && !enumeration) return !DOWNLOAD_FAILS_ALWAYS.has(code) && files.some(isFinishedMedia);
-  if (enumeration) return files.length > 0 || infos.length > 0;
+  if (enumeration) return code !== "DISK_FULL" && (files.length > 0 || infos.length > 0);
   return !PICTURES_FAIL_ALWAYS.has(code) && files.length > 0;
 }
 

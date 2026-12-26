@@ -116,6 +116,10 @@ const key = post.post_shortcode ?? post.id;
 const total = post.count ?? 1;
 for (let i = 1; i <= total; i++) {
   const name = `${key}_${i}.jpg`;
+  if (mode === "diskfull" && i === 2) {
+    console.error("[instagram][error] Unable to download data:  OSError: [Errno 28] No space left on device");
+    process.exit(128);
+  }
   if (mode === "missingmedia" && i === 2) {
     console.error(`[instagram][warning] Missing media in post ${key}`); // no address for it: the others are saved, exit status 0
     continue;

@@ -478,6 +478,30 @@ def test_a_picture_without_an_address_makes_the_post_incomplete(worker, tmp_path
     assert listed["result"]["meta"]["partial"] is False
 
 
+FULL = "[instagram][error] Unable to download data:  OSError: [Errno 28] No space left on device"
+
+
+@pytest.mark.parametrize("params", [{}, {"metadataOnly": True}])
+def test_a_full_disk_keeps_nothing_of_the_picture_tool(worker, tmp_path, monkeypatch, params):
+    job = picture_job(worker, monkeypatch, tmp_path / "c", FULL, exit_code=128, written="1.jpg,1.jpg.json", **params)
+    assert job["status"] == "failed" and job["error"]["code"] == "DISK_FULL"
+
+
+@pytest.mark.parametrize("line", [
+    "ERROR: Postprocessing: Conversion failed!",
+    "[PYI-17410:ERROR] Failed to extract curl_cffi/_wrapper.abi3.so: decompression resulted in return code -1!\n[PYI-17410:ERROR] Failed to extract entry: curl_cffi/_wrapper.abi3.so.",
+])
+def test_a_failure_without_a_cause_is_a_full_disk_when_little_space_is_free(worker, tmp_path, monkeypatch, line):
+    import collections
+    usage = collections.namedtuple("usage", "total used free")
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", line)
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.info.json,abc123.f137.mp4,abc123.f140.m4a")
+    for free, code in ((60 * 1024 * 1024, "DISK_FULL"), (50 * 1024 ** 3, "EXTRACTOR_ERROR")):
+        monkeypatch.setattr(download.shutil, "disk_usage", lambda p, free=free: usage(10 ** 12, 10 ** 12 - free, free))
+        job = worker.run("capture.download", URL, str(tmp_path / code), {"tool": "yt-dlp"})
+        assert job["status"] == "failed" and job["error"]["code"] == code
+
+
 def test_a_list_of_the_picture_tool_says_more_and_only_its_error_lines_are_kept(worker, tmp_path, monkeypatch, caplog):
     from ao_worker.download import build_gallerydl_args
 
