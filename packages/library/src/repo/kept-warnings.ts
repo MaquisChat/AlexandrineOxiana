@@ -28,7 +28,7 @@ import { randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { isId, newId } from "@ao/core";
-import { renameWithRetry, writeSmallFileAtomic } from "../fs/atomic.js";
+import { beforePlace, renameWithRetry, writeSmallFileAtomic } from "../fs/atomic.js";
 import type { IntegrityWarning } from "./audit-store.js";
 import { NotFoundError } from "./errors.js";
 import { makeInside } from "./io.js";
@@ -108,9 +108,9 @@ export async function readKeptWarnings(root: string): Promise<KeptRecord | "dama
 }
 
 /** Writes the record whole: another build's entries first, as they were (R528 M6), then this build's. */
-async function writeKeptWarnings(root: string, rec: KeptRecord, list: KeptWarning[]): Promise<void> {
+async function writeKeptWarnings(core: RepoCore, rec: KeptRecord, list: KeptWarning[]): Promise<void> {
   if (rec.newer) throw new Error("a record of a later format is never rewritten");
-  await writeSmallFileAtomic(pathOf(root), JSON.stringify({ formatVersion: 1, warnings: [...rec.others, ...list] }), { mode: 0o600 });
+  await writeSmallFileAtomic(pathOf(core.root), JSON.stringify({ formatVersion: 1, warnings: [...rec.others, ...list] }), { mode: 0o600, [beforePlace]: () => core.holdLock() }); // FR-1151
 }
 
 /** The integrity warning a kept one is shown as. */
@@ -131,6 +131,7 @@ export async function keepRecoveryWarnings(core: RepoCore, writable: boolean, ra
       const stamp = core.clock().toISOString().replace(/[:.]/g, "-");
       try {
         await makeInside(core.root, join(core.root, ".tmp"));
+        await core.holdLock();
         await renameWithRetry(pathOf(core.root), join(core.root, ".tmp", `recovery-warnings.damaged-${stamp}-${randomBytes(4).toString("hex")}.json`));
         detail += "; it was set aside in the library's work folder and a new record was started";
       } catch {
@@ -153,7 +154,7 @@ export async function keepRecoveryWarnings(core: RepoCore, writable: boolean, ra
   const at = core.clock().toISOString();
   const added = fresh.map((w) => ({ w, k: { id: newId(), kind: w.kind, projectId: w.projectId, at } satisfies KeptWarning }));
   try {
-    await writeKeptWarnings(core.root, rec, [...list, ...added.map((a) => a.k)]);
+    await writeKeptWarnings(core, rec, [...list, ...added.map((a) => a.k)]);
     for (const a of added) a.w.keptId = a.k.id;
   } catch {
     // Not kept this time: shown for this session, as before FR-729; the recovery itself is in the audit log.
@@ -167,7 +168,7 @@ export async function keepWarning(core: RepoCore, w: IntegrityWarning): Promise<
   if (kept === "damaged" || kept.newer) return;
   const k: KeptWarning = { id: newId(), kind: w.kind, projectId: w.projectId, at: core.clock().toISOString(), ...(w.rollback === "unconfirmed" ? { rollback: w.rollback } : {}) };
   try {
-    await writeKeptWarnings(core.root, kept, [...kept.list, k]);
+    await writeKeptWarnings(core, kept, [...kept.list, k]);
     w.keptId = k.id;
   } catch {
     // Shown for this session only.
@@ -182,7 +183,7 @@ export async function dismissKeptWarning(core: RepoCore, id: string): Promise<vo
     const kept = await readKeptWarnings(core.root);
     const rec = kept === "damaged" ? { list: [], others: [], newer: true as const } : kept;
     if (typeof id !== "string" || !rec.list.some((w) => w.id === id)) throw new NotFoundError("Warning", String(id));
-    await writeKeptWarnings(core.root, rec, rec.list.filter((w) => w.id !== id));
+    await writeKeptWarnings(core, rec, rec.list.filter((w) => w.id !== id));
     for (let k = core.integrityWarnings.length - 1; k >= 0; k--) if (core.integrityWarnings[k]!.keptId === id) core.integrityWarnings.splice(k, 1);
   });
 }

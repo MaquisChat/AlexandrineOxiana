@@ -84,7 +84,7 @@ import { UnsafeFileError } from "../../extract/errors.js";
 import { extractMetadata } from "../../extract/index.js";
 import type { IndexHandle } from "../../index/db.js";
 import { LookupCancelledError, TITLES_WITHHELD_NOTE, forgetSensitiveIfLocked, lookupContextFor, titlesWithheld, type HttpClient, type LookupContext } from "../../lookup/index.js";
-import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError, isLockedRefusal } from "../../repo/errors.js";
+import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError, RecoveryPendingError, isLockedRefusal } from "../../repo/errors.js";
 import type { CreateSourceOptions, SourceInputFile } from "../../repo/sources.js";
 import { storeRequest } from "../../repo/sources.js";
 import {
@@ -748,9 +748,10 @@ export const bulkRunTest: { atOnce?: AbortSignal } = {};
 const sleepTurn = () => new Promise<void>((r) => setImmediate(r));
 /**
  * FR-749 (R551 I1): the library is being closed — a lookup its closing cut short (`LookupCancelledError`) or a write the
- * closed library refused (`LibraryClosedError`). A condition of the batch, never a failure of an item.
+ * closed library refused (`LibraryClosedError`). A condition of the batch, never a failure of an item. FR-1151: the same of
+ * a library that turned read-only, or whose drive gave no answer about its lock.
  */
-const isClosingCut = (err: unknown): boolean => err instanceof LookupCancelledError || err instanceof LibraryClosedError || err instanceof BatchSuspendedError;
+const isClosingCut = (err: unknown): boolean => err instanceof LookupCancelledError || err instanceof LibraryClosedError || err instanceof BatchSuspendedError || err instanceof ReadOnlyLibraryError;
 
 /**
  * FR-780 (R715): the stop a run's `suspend` (the library's close or move) gives the copies inside its changes: their stall

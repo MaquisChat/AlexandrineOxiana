@@ -24,9 +24,9 @@ import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT } from "@ao/sh
 import { scrubPaths } from "./app-settings.js";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
-import { copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
+import { beforePlace, copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
-import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, isClosed, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
+import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdsLibrary, isClosed, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
 import { acquireLock, peekLock, readLock, releaseLock } from "./lock.js";
 import {
@@ -1528,18 +1528,27 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
       throw new SimulatedMoveCrash(`simulated crash after ${name}`);
     }
   };
+  /**
+   * FR-1151: asleep since the check, another computer may have worked in the old place: what was verified is not what is
+   * there, so the old place is not marked and stays the library.
+   */
+  const sourceHeld = async () => {
+    if (!ctx.source || resolve(ctx.source.root) !== oldRoot || isClosed(ctx.source)) return;
+    if (!(await holdsLibrary(ctx.source))) throw new MoveVerificationError(["library.json"], 1, VERIFICATION_FAILED);
+  };
   /** Writes in the old folder stay inside it; with a split, only library.json and Projects/<moved>/ may be touched. */
   const oldWrite = async (rel: string, data: string, mode?: number) => {
     if (rec.split && rel !== "library.json" && rel !== KEPT_WARNINGS_FILE && !sw.movedFolders.some((f) => rel.startsWith(`${f}/`))) throw new PathEscapeError(rel);
     const p = abs(oldRoot, rel);
     await assertContained(oldRoot, p);
-    await writeFileAtomic(p, data, mode === undefined ? {} : { mode });
+    await writeFileAtomic(p, data, { ...(mode === undefined ? {} : { mode }), [beforePlace]: sourceHeld });
   };
 
   // The old copy is marked first, so it can never be opened read-write after the switch began.
   // Written only under the old copy's lock (R247 c): the source's, when this process has it open; otherwise its own,
   // taken for this step and released after it (refused when another holds it).
   await step("mark-old", async () => {
+    await sourceHeld();
     if (ctx.oldLockHeld || (ctx.source && resolve(ctx.source.root) === oldRoot && ctx.source.mode === "read-write" && !isClosed(ctx.source))) return markOld();
     await takeOldCopyLock(oldRoot, deps);
     try {

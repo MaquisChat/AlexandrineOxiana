@@ -182,6 +182,8 @@ export async function appendDurable(
   text: string,
   mode?: number,
   onPlan?: (u: AppendUndo) => Promise<void>,
+  /** FR-1151: asked before a line whose writing failed is cut off again; false leaves it. */
+  mayUndo?: () => Promise<boolean>,
 ): Promise<AppendUndo> {
   // Small appends (log lines) are done with synchronous calls: one thread-pool round trip per
   // call would cost more than the write itself. The steps and guarantees are the same.
@@ -217,7 +219,7 @@ export async function appendDurable(
     } catch {
       // closing failed too
     }
-    await undoAppend(undo).catch(() => {});
+    if (!mayUndo || (await mayUndo())) await undoAppend(undo).catch(() => {});
     throw err;
   }
   fs.closeSync(fd);

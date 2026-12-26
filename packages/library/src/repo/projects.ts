@@ -14,7 +14,7 @@ import {
   withCollisionSuffix,
   type Project,
 } from "@ao/core";
-import { removeTempFilesOf, renameWithRetry, writeFileAtomic } from "../fs/atomic.js";
+import { beforePlace, removeTempFilesOf, renameWithRetry, writeFileAtomic } from "../fs/atomic.js";
 import {
   WrongPassphraseError,
   createRecoveryFile,
@@ -28,7 +28,7 @@ import {
 import { AuditStore } from "./audit-store.js";
 import { appendLibraryRefusal } from "./library-audit.js";
 import { appendChanges } from "./changelog-store.js";
-import { GovernanceViolationError, InvalidInputError, KeyFileChangedError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
+import { GovernanceViolationError, InvalidInputError, KeyFileChangedError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError, RecoveryPendingError } from "./errors.js";
 import { GOVERNANCE_LOOSENING_REASON } from "./governance-edit.js";
 import { decryptBytes, foldName, makeInside, namesIn, openLine, readMaybe, sealLine } from "./io.js";
 import { CHANGE_LOG_MODE, runMutation, type Tx } from "./mutate.js";
@@ -194,6 +194,7 @@ export async function createProject(
         details: { op: "project.create", encrypted: enc.enabled },
       });
 
+      await core.holdLock(); // FR-1151
       await renameWithRetry(staging, join(projectsDir, folderName));
       audit.dir = join(projectsDir, folderName, "audit");
       if (keyMaterial) core.keyRing.add(keyMaterial.keyId, keyMaterial.key);
@@ -310,13 +311,22 @@ async function finishUnlock(
   if (addedAt === undefined) throw new ProjectLockedError(projectId);
   // The unlock took effect (the key was in the ring), so it is audited even when a lock overtakes it now.
   if (core.writable) {
-    await core.serial(async () => {
+    const recorded = core.serial(async () => {
+      if (!core.writable) return; // FR-1151: lost meanwhile: unlocked, and not recorded, as in any read-only library
       // Timed when written, as every entry (R445); one a lock overtook says so, and when its key entered the ring.
       const at = core.clock().toISOString();
       // R801: an unlock by a key carried over a reopen says so (`how`): no passphrase was entered.
       const details = { ...how, ...(overtaken() ? { overtakenByLock: true, keyAddedAt: addedAt } : {}) };
       const late = Object.keys(details).length ? { details } : {};
       await core.auditNow(st, { ...core.auditBase(st, at), action: "key.unlock", entity: { type: "project", id: projectId }, ...late });
+    });
+    // FR-1151: an unlock that cannot be recorded (the lock file gives no answer) is no unlock: refused, and locked again.
+    await recorded.catch(async (err: unknown) => {
+      if (err instanceof ReadOnlyLibraryError) {
+        if (!core.writable) return; // lost in that very moment
+        await lockAtOnce(core, projectId, st).catch(() => {});
+      }
+      throw err;
     });
   }
   // Overtaken by a lock: no reload (a reload a lock cuts short ends as a locked project's, R404), and locked.
@@ -523,8 +533,13 @@ class ActivationIncomplete extends Error {
 
 /** Makes a staged key file active: the active file replaced atomically (0600), then the staged one removed. Idempotent. */
 async function activateStaged(core: RepoCore, st: ProjectState, staged: StagedKeyFile): Promise<void> {
-  await writeFileAtomic(core.abs(`${st.rel}/keys/project-key.json`), JSON.stringify(staged.keyFile, null, 2), { mode: KEY_FILE_MODE });
+  // FR-1151: lost here, the opening that took the library over has put this code in place itself (or the next one does).
+  const ask = async () => {
+    if (!(await core.keepsLock())) throw new ActivationIncomplete("the library is no longer this computer's");
+  };
+  await writeFileAtomic(core.abs(`${st.rel}/keys/project-key.json`), JSON.stringify(staged.keyFile, null, 2), { mode: KEY_FILE_MODE, [beforePlace]: ask });
   maybeCrash("recovery-mid-activate");
+  await ask();
   try {
     if (seams.failRecoveryCleanup) throw new Error("simulated failure removing the staged key file");
     await fsp.rm(core.abs(`${st.rel}/${STAGED_KEY_FILE}`), { force: true });
@@ -570,6 +585,7 @@ export async function completeRecoveryActivation(
   }
   const why = await stagedProblem(core, st, raw, events);
   if (why) {
+    await core.holdLock();
     await fsp.rm(stagedAbs, { force: true });
     report("recovery-staging-discarded", `a key file waiting to be put in place was removed and not used (${why}); the current recovery code and passphrase are unchanged`);
     return;
@@ -577,15 +593,18 @@ export async function completeRecoveryActivation(
   const staged = JSON.parse(raw.toString("utf8")) as StagedKeyFile;
   // FR-784 (R736 3): before anything is written; one that cannot be removed fails the activation as a file it cannot
   // write does (the caller keeps the project from changes until the next open, which tries again).
+  await core.holdLock();
   await removeKeyFileTemps(core, st);
-  await writeFileAtomic(core.abs(`${st.rel}/${UNSHOWN_FILE}`), JSON.stringify({ formatVersion: 1, issueId: staged.issueId, activatedAt: at }), { mode: KEY_FILE_MODE });
-  await writeFileAtomic(core.abs(`${st.rel}/keys/project-key.json`), JSON.stringify(staged.keyFile, null, 2), { mode: KEY_FILE_MODE });
+  const place = { mode: KEY_FILE_MODE, [beforePlace]: () => core.holdLock() }; // FR-1151
+  await writeFileAtomic(core.abs(`${st.rel}/${UNSHOWN_FILE}`), JSON.stringify({ formatVersion: 1, issueId: staged.issueId, activatedAt: at }), place);
+  await writeFileAtomic(core.abs(`${st.rel}/keys/project-key.json`), JSON.stringify(staged.keyFile, null, 2), place);
   await core.auditNow(st, {
     ...core.auditBase(st, at),
     action: "key.recovery-activated",
     entity: { type: "project", id: st.project.id },
     details: { issueId: staged.issueId, reason: "a new recovery code was issued, but the app stopped before it could be shown; it was put in place when the library was next opened" },
   });
+  await core.holdLock();
   await fsp.rm(stagedAbs, { force: true });
   await removeKeyFileTemps(core, st).catch(() => {}); // FR-784 (R736 3): again after the last write (best effort)
 }

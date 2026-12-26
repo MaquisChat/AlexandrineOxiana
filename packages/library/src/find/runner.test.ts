@@ -1953,6 +1953,25 @@ describe("R237 (d): when nothing can be written for a project, the runner says s
     r2.resume(q.id);
     expect(r2.stoppedFor(q.id)).toEqual({ code: "read-only" });
   });
+
+  it("no answer from the drive about the library's lock (FR-1151): stopped as read-only, and it goes on by itself once the lock is good", async () => {
+    know(LINE, cr(ZORBLATT));
+    const p = await project();
+    const release = gated.hold(parseReference(LINE)!.text);
+    const r = runner();
+    const { added } = await r.add(p.id, [LINE]);
+    await until(() => gated.sent.length > 0, "the search to be sent");
+    // The next turn is refused without a reason: nobody took the library.
+    const refusal = vi.spyOn(coreOf(), "serial").mockRejectedValueOnce(new ReadOnlyLibraryError());
+    release();
+    await until(() => r.stoppedFor(p.id) !== null, "the runner to say so");
+    expect(r.stoppedFor(p.id)).toEqual({ code: "read-only" });
+    refusal.mockRestore();
+    timers.advance(5_000);
+    await settled(p, added[0]!.id);
+    expect((await entryOf(p, added[0]!.id))!.state).toBe("record-complete");
+    expect(r.stoppedFor(p.id)).toBeNull();
+  });
 });
 
 describe("R237 (g): minors", () => {

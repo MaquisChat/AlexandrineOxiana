@@ -49,7 +49,7 @@ async function store(core: RepoCore): Promise<AuditStore> {
 /** Appends one event and moves the anchor (serialised by the caller's write queue). */
 export async function appendLibraryAudit(core: RepoCore, input: AuditInput): Promise<AuditEvent> {
   const s = await store(core);
-  const { event } = await s.append(input);
+  const { event } = await s.append(input, () => core.holdLock(), () => core.keepsLock());
   core.libraryAuditLast = event;
   const day = event.at.slice(0, 10);
   core.libraryAuditRecent = [...(core.libraryAuditRecent ?? []).filter((e) => e.at.slice(0, 10) === day), event];
@@ -79,13 +79,14 @@ export async function appendLibraryAuditWithReason(core: RepoCore, input: AuditI
   const next = s.peek(input);
   const path = join(core.root, LIBRARY_AUDIT_REASONS_FILE);
   await assertContained(core.root, path);
-  const u = await appendDurable(path, `${libraryReasonLine(k.key, k.keyId, input.projectId, { seq: next.seq, hash: next.hash, reasonMac: mac, text })}\n`, 0o600);
+  const u = await appendDurable(path, `${libraryReasonLine(k.key, k.keyId, input.projectId, { seq: next.seq, hash: next.hash, reasonMac: mac, text })}\n`, 0o600, () => core.holdLock(), () => core.keepsLock());
   try {
     maybeCrash("library-reason-before-entry");
     return await appendLibraryAudit(core, input);
   } catch (err) {
     // In-process failure: the line goes again (after a crash it stays, FR-1066).
-    if (!(err instanceof SimulatedCrash)) await undoAppend(u).catch(() => {});
+    // FR-1151: never in a library that is another computer's by now (a line without its entry is not shown).
+    if (!(err instanceof SimulatedCrash) && (await core.keepsLock())) await undoAppend(u).catch(() => {});
     throw err;
   }
 }
@@ -139,7 +140,7 @@ export async function readLibraryAudit(root: string): Promise<{ events: AuditEve
  * recorded directly after it (FR-1137), only after what the comparison found. `writable` and `tidy` are asked before each
  * step (FR-1131), never between a cut and its entry: once false, what is left stays for the next opening.
  */
-export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined, writable: () => boolean, report: (lines: IncompleteLine[]) => void, compareAnchors = true, tidy = writable): Promise<void> {
+export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined, writable: () => Promise<boolean>, report: (lines: IncompleteLine[], tidied: boolean) => void, compareAnchors = true, tidy = writable): Promise<void> {
   const { store: s, events, verify } = await AuditStore.load(dirOf(core.root), core.auditSegmentSize);
   core.libraryAudit = s;
   core.libraryAuditLast = [...events].reverse().find((e): e is AuditEvent => e !== null) ?? null;
@@ -175,15 +176,16 @@ export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined
       }
       return undefined; // the workspace change log has no audit log: its line goes in any case
     }),
+    await tidy(),
   );
   if (problem) core.integrityWarnings.push({ projectId: "*", kind: problem.kind, detail: `the library's audit log: ${problem.detail}` });
   // An entry that failed as the library was lost is still said.
-  if (!writable() && !failed) return;
+  if (!(await writable()) && !failed) return;
   // `tidy` false (FR-1113, the opening a move makes of its own new place): it stays for the next ordinary opening.
-  if (tidy()) await trimBrokenLastReason(core).catch(() => {});
+  if (await tidy()) await trimBrokenLastReason(core).catch(() => {});
   try {
     if (failed) throw (failed as { err: unknown }).err;
-    if (!writable()) return;
+    if (!(await writable())) return;
     await recordProblem();
     if (!problem && !appended && s.head && (anchor?.seq !== s.head.seq || anchor.hash !== s.head.hash)) {
       await core.anchors.set(libraryAnchorKey(core), s.head, at).catch(() => {});

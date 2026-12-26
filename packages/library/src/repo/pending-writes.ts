@@ -27,7 +27,7 @@ import { evaluate, parseGovernance, verifyChain, type AuditEvent } from "@ao/cor
 import { CLOSABLE_ROLLBACK, CLOSE_COPIES_LEFT_TEXT, ROLLBACK_INCOMPLETE_ANSWER, incompleteRollbackOf, type IncompleteRollback } from "@ao/shared";
 import { AuditStore, auditSegments, checkAnchor, type Head } from "./audit-store.js";
 import { assertContained, incompleteTail, readMaybe, truncateDurable } from "./io.js";
-import { NotFoundError, PendingWriteChoiceError, PendingWriteIncompleteError, PolicyDeniedError } from "./errors.js";
+import { NotFoundError, PendingWriteChoiceError, PendingWriteIncompleteError, PolicyDeniedError, ReadOnlyLibraryError } from "./errors.js";
 import { appendLibraryAudit } from "./library-audit.js";
 import { keepWarning } from "./kept-warnings.js";
 import { scanIncompleteLines } from "./incomplete-lines.js";
@@ -233,6 +233,7 @@ async function trimTornAuditLine(core: RepoCore, projectFolder: string): Promise
   await assertContained(core.abs(projectFolder), path);
   const found = await incompleteTail(path);
   if (!found) return undefined;
+  await core.holdLock();
   await truncateDurable(path, found.keep);
   return { bytes: found.tail.length, sha256: createHash("sha256").update(found.tail).digest("hex") };
 }
@@ -250,11 +251,13 @@ async function carryOut(
   audit: (details: Record<string, unknown>) => Promise<void>,
 ): Promise<void> {
   const m = i.marker!;
+  await core.holdLock();
   if (!m.resolve) await recordResolve(core.root, m, { choice, status: i.status === "committed" ? "committed" : "uncommitted", at: core.clock().toISOString() });
   const rec = m.resolve!;
   if (!i.resolveAudited) {
     maybeCrash("before-changes");
-    const undone = choice === "keep" ? { ok: await finishCommittedSteps(core.root, m), causes: [] } : await undoEntries(core.root, m.entries);
+    const undone = choice === "keep" ? { ok: await finishCommittedSteps(core.root, m), causes: [] } : await undoEntries(core.root, m.entries, () => core.keepsLock());
+    if ("stopped" in undone && undone.stopped) throw new ReadOnlyLibraryError(core.library.readOnlyReason); // FR-1151
     if (!undone.ok) {
       // FR-736: the answer says the state of the undo; the list says what is in the way, from this attempt.
       const stepFailed = "stepFailed" in undone && undone.stepFailed === true;
@@ -275,6 +278,7 @@ async function carryOut(
     await audit({ txn: m.txn, choice, status: rec.status, steps: m.entries.length, ...(trimmed ? { trimmedIncompleteLine: trimmed } : {}) });
     maybeCrash("before-marker-delete");
   }
+  await core.holdLock();
   await removeMarker(core.root, m);
 }
 
@@ -483,9 +487,11 @@ export async function closePendingWrite(core: RepoCore, txn: string, projectId: 
     if (!st) throw new NotFoundError("Project", m.projectId);
     if (await keptCopiesLeft(core.root, m)) throw new PendingWriteIncompleteError(txn, CLOSE_COPIES_LEFT_TEXT);
     await decideClose(core, st, txn);
+    await core.holdLock(); // FR-1151, here and before each later step that writes
     if (!m.resolve?.close) await recordResolve(core.root, m, { choice: "roll-back", status: "uncommitted", at: core.clock().toISOString(), close: true });
     maybeCrash("before-changes");
-    const undone = await undoEntries(core.root, m.entries);
+    const undone = await undoEntries(core.root, m.entries, () => core.keepsLock());
+    if (undone.stopped) throw new ReadOnlyLibraryError(core.library.readOnlyReason); // FR-1151
     const attempt: RollbackAttempt = { causes: undone.causes, stepFailed: undone.stepFailed === true, ...((await copyKeptOf(core.root, m, undone)) ? { copyKept: true as const } : {}) };
     const state = undone.ok ? undefined : stateOf(attempt);
     if (state !== undefined && !CLOSABLE_ROLLBACK.has(state)) {
@@ -505,6 +511,7 @@ export async function closePendingWrite(core: RepoCore, txn: string, projectId: 
       { result: "allow" },
     );
     maybeCrash("before-marker-delete");
+    await core.holdLock();
     await removeMarker(core.root, m);
     await afterResolved(core, st, txn, held);
     // What was lost is said until the researcher dismisses it (FR-729); no path here (R503 d: the audit log names it).
@@ -567,10 +574,10 @@ export async function completeRecordedResolves(
   /** FR-803 (R796): a marker left as it is (a project whose record is damaged). */
   leave?: (i: MarkerInspection) => boolean,
   /** FR-1131: asked before each marker; false stops here, and the choices not reached stay recorded. */
-  goOn: () => boolean = () => true,
+  goOn: () => Promise<boolean> = async () => true,
 ): Promise<void> {
   for (const i of await inspectMarkers(core.root, anchorOf)) {
-    if (!goOn()) return;
+    if (!(await goOn())) return;
     if (leave?.(i)) continue;
     const rec = i.marker?.resolve;
     if (!rec || !allowed(i).includes(rec.choice)) continue;
@@ -579,7 +586,7 @@ export async function completeRecordedResolves(
       await carryOut(core, i, rec.choice, async (details) => {
         const { store } = await AuditStore.load(core.abs(`${m.projectFolder}/audit`), core.auditSegmentSize);
         const at = core.clock().toISOString();
-        await store.append({ at, actor: core.actor, device: core.device, projectId: m.projectId, action: "txn.resolve", entity: { type: "project", id: m.projectId }, details });
+        await store.append({ at, actor: core.actor, device: core.device, projectId: m.projectId, action: "txn.resolve", entity: { type: "project", id: m.projectId }, details }, () => core.holdLock(), () => core.keepsLock());
       });
     } catch (err) {
       if (err instanceof SimulatedCrash) throw err;

@@ -86,7 +86,10 @@ async function withHeldFileRetry<T>(op: () => Promise<T>): Promise<T> {
 
 /** Package-internal: a temporary output can lose permission to write while awaiting I/O (FR-969). */
 export const checkWrite = Symbol("checkWrite");
+/** FR-1151: awaited once, directly before the file goes to its place. A throw leaves the place as it was. */
+export const beforePlace = Symbol("beforePlace");
 interface AsyncWriteGuard {
+  [beforePlace]?: () => Promise<void>;
   [checkWrite]?: () => void;
 }
 
@@ -146,6 +149,7 @@ export async function writeFileAtomic(
     } finally {
       await fh.close();
     }
+    await opts[beforePlace]?.();
     await commit(tmp, path, check);
   } catch (err) {
     await removeQuietly(tmp);
@@ -201,8 +205,9 @@ class SyncRenameUnavailable extends Error {}
  * Writes `path` atomically, synchronously where the platform allows (see writeFileAtomicSync),
  * else through writeFileAtomic (Windows: rename retries).
  */
-export async function writeSmallFileAtomic(path: string, data: Uint8Array | string, opts: WriteOptions = {}): Promise<void> {
+export async function writeSmallFileAtomic(path: string, data: Uint8Array | string, opts: WriteOptions & AsyncWriteGuard = {}): Promise<void> {
   if (process.platform === "win32" || _renameRetry.force) return writeFileAtomic(path, data, opts);
+  await opts[beforePlace]?.();
   writeFileAtomicSync(path, data, opts);
 }
 
@@ -331,6 +336,7 @@ export async function copyFileAtomic(
     await fh.sync();
     await fh.close();
     fh = undefined;
+    await opts[beforePlace]?.();
     await commit(tmp, dest, check);
     return { sha256: hash.digest("hex"), bytes, storedSha256: stored.digest("hex") };
   } catch (err) {

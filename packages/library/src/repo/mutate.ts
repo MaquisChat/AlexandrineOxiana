@@ -40,15 +40,16 @@ import {
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON } from "@ao/shared";
 import type { Readable } from "node:stream";
 import { decryptStream, encryptStream } from "../crypto/format.js";
-import { copyFileAtomic, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
+import { beforePlace, copyFileAtomic, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { shredPath } from "../fs/shred.js";
+import { giveUpLock } from "../library.js";
 import { currentSourceStop, withSourceWaitReport } from "../fs/source-stop.js";
 
 const SMALL_FILE_BYTES = 256 * 1024;
 import type { AuditInput, Head, PictureCommentUpdate } from "./audit-store.js";
 import { appendChanges } from "./changelog-store.js";
 import { AuditStore } from "./audit-store.js";
-import { GovernanceViolationError, PolicyDeniedError, RecoveryPendingError } from "./errors.js";
+import { GovernanceViolationError, PolicyDeniedError, ReadOnlyLibraryError, RecoveryPendingError } from "./errors.js";
 import { appendDurable, assertContained, encryptBytes, exists, makeInside, readMaybe, sealLine, type AppendUndo, type ContainmentCache } from "./io.js";
 import { SimulatedCrash, maybeCrash, seams } from "./seams.js";
 import { AUDIT_REASONS_FILE, reasonMac, sealedReasonLine } from "./audit-reasons.js";
@@ -240,6 +241,7 @@ class TxImpl implements Tx {
   private readonly containment: ContainmentCache = { dirs: new Set() };
   /** PathEscapeError unless `abs` stays inside the project folder (no symlink escapes). */
   async guard(abs: string, inPlace = false): Promise<void> {
+    await this.core.holdLock(); // FR-1151: every step of a change begins here
     const base = this.core.abs(this.state.rel);
     await assertContained(base, abs, this.containment);
     // Public callers may choose their own op name. Only the internal rules editor may replace
@@ -278,6 +280,7 @@ class TxImpl implements Tx {
       if (!first) return;
       await this.log.createdDir(first);
       await seams.beforeMkdir?.(first);
+      await this.core.holdLock();
       try {
         await fsp.mkdir(first);
       } catch (err) {
@@ -314,8 +317,9 @@ class TxImpl implements Tx {
     } else await this.log.created(abs, sha256);
     // Small files (source.json, project.json, batch records) are written synchronously: cheaper
     // than the thread-pool round trips of the asynchronous path, with the same guarantees.
+    await this.core.holdLock();
     if (bytes.length <= SMALL_FILE_BYTES) await writeSmallFileAtomic(abs, bytes, { mode: opts.mode });
-    else await writeFileAtomic(abs, bytes, { mode: opts.mode });
+    else await writeFileAtomic(abs, bytes, { mode: opts.mode, [beforePlace]: () => this.core.holdLock() });
     // Inside a folder this change created there is no line before the write: its completion line says the file
     // holds these bytes once they are durable (R503 c 1, R519 (2)).
     if (this.log.inCreatedDir(abs)) await this.log.completed(abs, sha256);
@@ -333,7 +337,8 @@ class TxImpl implements Tx {
     }
     // FR-780: the copy reads the source inside the change: given up under a stop once its source stops answering.
     const stop = this.sourceStop();
-    const nf = { ...(opts.noFollow ? { noFollow: true } : {}), ...(stop ? { stop } : {}) };
+    // FR-1151: a long copy may be slept through: the lock is asked again before the file goes to its place.
+    const nf = { [beforePlace]: () => this.core.holdLock(), ...(opts.noFollow ? { noFollow: true } : {}), ...(stop ? { stop } : {}) };
     let copied: { sha256: string; bytes: number; storedSha256: string };
     if (!opts.encrypt) copied = await copyFileAtomic(src, abs, { mode: opts.mode, ...nf, ...(decode ? { decode } : {}) });
     else {
@@ -351,7 +356,10 @@ class TxImpl implements Tx {
     const abs = this.core.abs(rel);
     await this.mkdir(rel.slice(0, rel.lastIndexOf("/")));
     await this.guard(abs, true);
-    await appendDurable(abs, `${line}\n`, opts.mode, (u) => this.log.append(u));
+    await appendDurable(abs, `${line}\n`, opts.mode, async (u) => {
+      await this.log.append(u);
+      await this.core.holdLock();
+    }, () => this.core.keepsLock());
   }
 
   trash(rel: string): Promise<void> {
@@ -374,6 +382,7 @@ class TxImpl implements Tx {
     // (R519 (3), R526); none when the file system gives no time of birth.
     const identity = await identityOf(from, "trash-before");
     await this.log.trashed(from, to, shred, identity);
+    await this.core.holdLock();
     await renameWithRetry(from, to);
     this.trashed.push(to);
     if (shred) this.shred.push(to);
@@ -576,13 +585,14 @@ export async function runMutation<T>(
 
     // 2–4. Files, change log, audit (commit point); roll everything back on failure.
     const headBefore = st.audit.head;
-    const log = new TxnLog(core.root, projectId, st.rel, allowed.length, st.audit.head?.seq ?? 0);
+    const log = new TxnLog(core.root, projectId, st.rel, allowed.length, st.audit.head?.seq ?? 0, () => core.holdLock());
     const tx = new TxImpl(core, st, conditions, now, log, opts.publicMutation === true, opts.governanceEdit);
     if (opts.entity) tx.entity(opts.entity.type, opts.entity.id);
     // appendDurable writes synchronously after recording the undo. Check even between the two
     // decisions, while throwing still undoes the source, changes and any first audit entry together.
     const onPlan = async (u: AppendUndo) => {
       await log.append(u);
+      await core.holdLock(); // FR-1151: the commit point; nothing is awaited between this and the line
       opts.pageCaptureStop?.throwIfAborted();
     };
     let result: T;
@@ -605,7 +615,7 @@ export async function runMutation<T>(
       if (core.index.forChange && (tx.changes.length || tx.indexHooks.length)) {
         stampBefore = await stampFor(core.root, st.rel, st.data, core.keyRing).catch(() => undefined);
       }
-      await appendChanges(core.abs(`${st.rel}/changes`), tx.changes, seal, seal ? undefined : CHANGE_LOG_MODE, onPlan);
+      await appendChanges(core.abs(`${st.rel}/changes`), tx.changes, seal, seal ? undefined : CHANGE_LOG_MODE, onPlan, () => core.keepsLock());
       maybeCrash("before-audit");
       const sealedReason = seal && opts.sealedReason ? opts.sealedReason : undefined;
       for (const [i, { req, d }] of allowed.entries()) {
@@ -627,7 +637,7 @@ export async function runMutation<T>(
           await tx.appendLine(`${st.rel}/${AUDIT_REASONS_FILE}`, sealedReasonLine(key, keyId, projectId, { seq: next.seq, hash: next.hash, reasonMac: mac, text: sealedReason }));
           maybeCrash("after-sealed-reason");
         }
-        const { event } = await st.audit.append(input, onPlan);
+        const { event } = await st.audit.append(input, onPlan, () => core.keepsLock());
         const edit = opts.governanceEdit;
         if (edit && op === "project.governance" && allowed.length === 1 && stampedPictureComments(event, projectId, edit)) {
           pictureComments = edit.carry ? edit.prior ?? "clear" : "enable";
@@ -636,7 +646,16 @@ export async function runMutation<T>(
       maybeCrash("before-marker-delete");
     } catch (err) {
       if (err instanceof SimulatedCrash) throw err; // tests: the process "died" here
-      const undone = await log.undo();
+      // FR-1151: the library is another computer's by now. This change is not undone here: what it did is undone (or has
+      // been already) by the opening of whoever holds the library, from the marker; an undo here could cut that one's lines.
+      // A step refused for want of an answer has asked already: not a second time.
+      const undone = (err instanceof ReadOnlyLibraryError ? core.lockHeld() : await core.keepsLock()) ? await log.undo(() => core.keepsLock()) : undefined;
+      if (undone === undefined || undone.stopped) {
+        giveUpLock(core.library);
+        st.audit.head = headBefore;
+        st.recoveryPending = true;
+        throw new ReadOnlyLibraryError(core.library.readOnlyReason);
+      }
       if (undone.ok) {
         st.audit.head = headBefore;
         await log.finish().catch(() => {});

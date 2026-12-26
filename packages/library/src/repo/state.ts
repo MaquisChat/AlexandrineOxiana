@@ -17,7 +17,7 @@ import {
 } from "@ao/core";
 import type { KeyRing } from "../crypto/keys.js";
 import { SourceWaitStoppedError, sourceWaitTracker, type SilentRead, type SourceWaitReport, type SourceWaitTracker } from "../fs/source-stop.js";
-import { MOVED_MARKER, closingSignal, isClosed, onClose, projectMovedAway, type Library } from "../library.js";
+import { MOVED_MARKER, closingSignal, confirmLock, lockLost, lockSure, isClosed, onClose, projectMovedAway, type Library } from "../library.js";
 import { AnchorStore, AuditStore, type AuditInput, type IntegrityWarning, type PictureCommentUpdate } from "./audit-store.js";
 import { LibraryClosedError, NotFoundError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
 import { absPath, maySourceFolder, readEntryRecord, readMaybe, readSourceRecord } from "./io.js";
@@ -630,6 +630,26 @@ export class RepoCore {
     if (!this.writable || this.noHeal) throw new ReadOnlyLibraryError(this.noHeal ? "not-writable" : this.library.readOnlyReason);
   }
 
+  /**
+   * FR-1151: awaited directly before each step that writes. Costs two looks at a clock while the last good check of the
+   * lock is recent; else (the computer slept) the lock file is asked first. A lock that is lost refuses the step.
+   */
+  async holdLock(): Promise<void> {
+    await confirmLock(this.library);
+    if (!this.lockHeld()) throw new ReadOnlyLibraryError(this.library.readOnlyReason);
+  }
+
+  /** `holdLock` for a caller that stops instead of failing. */
+  async keepsLock(): Promise<boolean> {
+    await confirmLock(this.library);
+    return this.lockHeld();
+  }
+
+  /** Neither lost nor in doubt still (the drive was taken out while it was asked: the heartbeat is stopped). */
+  lockHeld(): boolean {
+    return !lockLost(this.library) && lockSure(this.library);
+  }
+
   /** Runs write operations one at a time, so audit sequence numbers and files never interleave. */
   serial<T>(fn: () => Promise<T>): Promise<T> {
     return this.enqueue(fn, false);
@@ -674,7 +694,14 @@ export class RepoCore {
         this.running = turn;
         let run: Promise<T>;
         try {
-          run = Promise.resolve(inTurn.run(turn, fn));
+          // FR-1151: after a gap the turn asks for the lock before anything in it reads or writes. Not a project's lock
+          // (`next`): its key is wiped whatever the drive says.
+          const first = next || lockSure(this.library) ? fn : async () => {
+            await confirmLock(this.library);
+            if (this.library.mode === "read-write" && !isClosed(this.library) && !this.lockHeld()) throw new ReadOnlyLibraryError(); // no answer
+            return fn();
+          };
+          run = Promise.resolve(inTurn.run(turn, first));
         } catch (err) {
           run = Promise.reject(err);
         }
@@ -757,7 +784,7 @@ export class RepoCore {
 
   /** Appends one audit event and records the new head as the external anchor. */
   async auditNow(st: ProjectState, input: AuditInput): Promise<void> {
-    await st.audit.append(input);
+    await st.audit.append(input, () => this.holdLock(), () => this.keepsLock());
     await this.updateAnchor(st, input.at);
   }
 

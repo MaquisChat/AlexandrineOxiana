@@ -15,6 +15,8 @@ export async function appendChanges(
   seal?: (json: string) => string,
   mode?: number,
   onPlan?: (u: AppendUndo) => Promise<void>,
+  /** FR-1151: see `appendDurable`; asked before each of the undos here too. */
+  mayUndo?: () => Promise<boolean>,
 ): Promise<() => Promise<void>> {
   const byMonth = new Map<string, string[]>();
   for (const c of changes) {
@@ -26,12 +28,12 @@ export async function appendChanges(
   }
   const undos: AppendUndo[] = [];
   const undo = async () => {
-    for (const u of undos.reverse()) await undoAppend(u).catch(() => {});
+    for (const u of undos.reverse()) if (!mayUndo || (await mayUndo())) await undoAppend(u).catch(() => {});
   };
   try {
     if (byMonth.size > 0) await makeInside(dirname(dir), dir);
     for (const [month, lines] of byMonth) {
-      undos.push(await appendDurable(join(dir, `${month}.jsonl`), `${lines.join("\n")}\n`, mode, onPlan));
+      undos.push(await appendDurable(join(dir, `${month}.jsonl`), `${lines.join("\n")}\n`, mode, onPlan, mayUndo));
     }
   } catch (err) {
     await undo();

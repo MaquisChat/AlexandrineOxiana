@@ -39,7 +39,7 @@ import { createHash } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { LibraryRelativePath, isId, newId, verifyChain, type AuditEvent } from "@ao/core";
-import { copyFileAtomic, isTempNameOf, removeTempFilesIn, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
+import { beforePlace, copyFileAtomic, isTempNameOf, removeTempFilesIn, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { AuditStore, auditSegments, type Head } from "./audit-store.js";
 import { PathEscapeError } from "./errors.js";
 import { shredPath } from "../fs/shred.js";
@@ -154,6 +154,8 @@ export class TxnLog {
     projectFolder: string,
     auditEvents: number,
     auditSeqBefore: number,
+    /** FR-1151: awaited before each line of the marker is written; throws when the library is no longer this computer's. */
+    private readonly hold?: () => Promise<void>,
   ) {
     this.marker = { formatVersion: 1, txn: newId(), projectId, projectFolder, auditEvents, auditSeqBefore, entries: [] };
   }
@@ -172,6 +174,7 @@ export class TxnLog {
 
   /** Durably records a step before it is taken. */
   async add(entry: MarkerEntry): Promise<void> {
+    await this.hold?.();
     this.marker.entries.push(entry);
     if (!this.dirReady) {
       await makeInside(this.root, this.dir);
@@ -253,6 +256,7 @@ export class TxnLog {
     let i = this.marker.entries.length - 1;
     while (i >= 0 && !(this.marker.entries[i]!.kind === "dir" && (this.marker.entries[i] as { path: string }).path === rel)) i--;
     if (i < 0) return;
+    await this.hold?.();
     this.marker.entries.splice(i, 1);
     const j = this.newDirs.lastIndexOf(rel);
     if (j >= 0) this.newDirs.splice(j, 1);
@@ -288,8 +292,8 @@ export class TxnLog {
   }
 
   /** Undoes every recorded step in reverse; `ok` is false if any step failed or was left (R519). */
-  undo(): Promise<UndoResult> {
-    return undoEntries(this.root, this.marker.entries);
+  undo(goOn?: () => Promise<boolean>): Promise<UndoResult> {
+    return undoEntries(this.root, this.marker.entries, goOn);
   }
 
   /** Removes the marker and its backup copies (after commit, or after a complete rollback). */
@@ -338,6 +342,8 @@ export interface UndoResult {
   causes: UndoCause[];
   /** A step failed for no cause the undo can name (FR-736: such a roll-back may complete when tried again). */
   stepFailed?: true;
+  /** FR-1151: the lock was lost: the rest is for whoever holds the library (the marker is still there). */
+  stopped?: true;
 }
 
 /** What is at a path: nothing, a regular file (with the hash of its bytes), a folder, or something else. Throws when it cannot be looked at. */
@@ -473,7 +479,7 @@ function knowsBytes(entries: MarkerEntry[], i: number): boolean {
  * the change names (a "created" or "replaced" line) is taken as the app's own leftover of a write killed before its
  * rename, and removed (best effort; `removeTempFilesNamed`).
  */
-export async function undoEntries(root: string, entries: MarkerEntry[]): Promise<UndoResult> {
+export async function undoEntries(root: string, entries: MarkerEntry[], goOn: () => Promise<boolean> = async () => true): Promise<UndoResult> {
   let ok = true;
   const causes: UndoCause[] = [];
   let stepFailed = false;
@@ -488,6 +494,11 @@ export async function undoEntries(root: string, entries: MarkerEntry[]): Promise
         ...(copyUnread ? { copyUnread: true as const } : {}),
       });
     }
+  };
+  class Stopped extends Error {}
+  /** Asked again directly before a step touches anything: what it looked at, or copied, may have taken long. */
+  const still = async () => {
+    if (!(await goOn())) throw new Stopped();
   };
   const done = new Set<number>();
   /** Paths where something not of the change, or not known to be, was left as it is (R519). */
@@ -586,6 +597,8 @@ export async function undoEntries(root: string, entries: MarkerEntry[]): Promise
   };
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]!;
+    // FR-1151: asked before every step. Another computer may have undone this change already and gone on working.
+    if (!(await goOn())) return { ok: false, causes, stopped: true };
     if (cut()) return { ok: false, causes };
     steps++;
     if (done.has(i)) continue;
@@ -614,6 +627,7 @@ export async function undoEntries(root: string, entries: MarkerEntry[]): Promise
           block("hand-changed-file", e.path);
           continue;
         }
+        await still();
         await fsp.rm(fromRel(root, e.path), { force: true });
       } else if (e.kind === "dir") {
         // R526 M2 as R527 rules it: with a recorded identity, the folder is removed only when it is the change's own.
@@ -634,6 +648,7 @@ export async function undoEntries(root: string, entries: MarkerEntry[]): Promise
             continue;
           }
         }
+        await still();
         await fsp.rm(fromRel(root, e.path), { recursive: true, force: true });
       }
       else if (e.kind === "replaced") {
@@ -660,7 +675,7 @@ export async function undoEntries(root: string, entries: MarkerEntry[]): Promise
             continue;
           }
         }
-        await writeFileAtomic(fromRel(root, e.path), await fsp.readFile(backup), { mode: e.mode });
+        await writeFileAtomic(fromRel(root, e.path), await fsp.readFile(backup), { mode: e.mode, [beforePlace]: still });
       } else if (e.kind === "trashed") {
         const to = fromRel(root, e.to);
         if (await exists(to)) {
@@ -672,27 +687,34 @@ export async function undoEntries(root: string, entries: MarkerEntry[]): Promise
           try {
             occupied = (await look(root, e.from)).at !== "nothing";
             if (occupied && (await ownBytesAt(root, e.from, entries.slice(i + 1)))) {
+              await still();
               await fsp.rm(fromRel(root, e.from), { force: true });
               occupied = false;
             }
-          } catch {
+          } catch (err) {
+            if (err instanceof Stopped) throw err;
             block("could-not-look", e.from);
             continue;
           }
           if (occupied) block("path-occupied", e.from);
-          else await renameWithRetry(to, fromRel(root, e.from));
+          else {
+            await still();
+            await renameWithRetry(to, fromRel(root, e.from));
+          }
         }
       } else {
         // Nothing to undo when the file is gone or is not a regular file (the append never happened).
         const path = fromRel(root, e.path);
         const st = await fsp.lstat(path).catch(() => null);
-        if (st?.isFile() && (e.created || st.size > e.prevSize)) await undoAppend({ path, prevSize: e.prevSize, created: e.created });
+        if (st?.isFile() && (e.created || st.size > e.prevSize)) await still().then(() => undoAppend({ path, prevSize: e.prevSize, created: e.created }));
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof Stopped) return { ok: false, causes, stopped: true };
       ok = false;
       stepFailed = true;
     }
   }
+  if (!(await goOn())) return { ok: false, causes, stopped: true };
   if (cut()) return { ok: false, causes };
   // FR-784: the temporary files a write killed before its rename left beside the destinations the change named (each is
   // named on a line before its write). Best effort (R743): one that cannot be removed stays, says nothing and does not
@@ -1076,8 +1098,8 @@ export async function recordResolve(root: string, m: TxnMarker, rec: ResolveReco
  * Undoes every step of an uncommitted transaction in reverse (partially appended change-log and
  * audit lines included), then removes the marker. Not ok, keeping the marker, when a step failed or was left (R519).
  */
-export async function rollBackMarker(root: string, m: TxnMarker): Promise<UndoResult> {
-  const r = await undoEntries(root, m.entries);
+export async function rollBackMarker(root: string, m: TxnMarker, goOn?: () => Promise<boolean>): Promise<UndoResult> {
+  const r = await undoEntries(root, m.entries, goOn);
   if (r.ok) await removeMarker(root, m);
   return r;
 }
@@ -1181,11 +1203,13 @@ export async function recoverTransactions(
   /** FR-803 (R796): a marker left as it is, not acted on and not reported (a project whose record is damaged). */
   leave?: (i: MarkerInspection) => boolean,
   /** FR-1131: asked before each marker; false stops here, and the markers not reached are left as they are. */
-  goOn: () => boolean = () => true,
+  goOn: () => Promise<boolean> = async () => true,
+  /** FR-1151: asked before each step of a roll-back; false (the lock is another computer's) leaves the rest of it too. */
+  goOnStep = goOn,
 ): Promise<RecoveryResult[]> {
   const out: RecoveryResult[] = [];
   for (const name of await listMarkers(root)) {
-    if (!goOn()) break;
+    if (!(await goOn())) break;
     const i = await inspectMarker(root, MARKER.exec(name)![1]!, anchorOf);
     const where = { projectId: i.projectId, ...(i.projectFolder !== undefined ? { projectFolder: i.projectFolder } : {}), txn: i.txn };
     if (i.status === "invalid") {
@@ -1211,7 +1235,8 @@ export async function recoverTransactions(
     }
     // R519: a file found changed outside the app is never put back over (it is left, with its cause), so nothing of an
     // outside change is lost silently: there is no "changed outside, not kept" to report any more.
-    const r = await rollBackMarker(root, m);
+    const r = await rollBackMarker(root, m, goOnStep);
+    if (r.stopped) break;
     if (r.ok) out.push({ projectId: m.projectId, txn: m.txn, outcome: "rolled-back" });
     else {
       const copyKept = await copyKeptOf(root, m, r);
