@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { parseGovernance, parseGovernanceWithWarnings } from "@ao/core/governance/schema";
-import { DEFAULTS, PASTED_PAGE_NEED, addException, captureNeeds, editPictureComments, hasException, isLooser, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
+import { DEFAULTS, PASTED_PAGE_NEED, addException, captureNeeds, editPictureComments, hasException, isLooser, listText, listTyped, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
 
 describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () => {
   it("sets several controls in one edit, keeping comments", () => {
@@ -227,7 +227,6 @@ localNote: { a: 1 }
     ["a text under the old name", "    manual_upload: &b Shared # ours\n    web-page: *b # as above\n    social-media: *b\n", "    web-page: Shared # as above\n    social-media: Shared\n"],
     ["the old name's text, used by the new one too", "    manual_upload: &b Shared\n    manual-upload: *b # ours\n    web-page: *b\n", "    web-page: Shared\n"],
     ["an anchor of the same name set again further down", "    manual-upload: &b Shared # ours\n    web-page: *b\n    social-media: &b Other\n    reference-lookup: *b\n", "    web-page: Shared\n    social-media: &b Other\n    reference-lookup: *b\n"],
-    ["a value that is not a text", "    manual-upload: &b [&c One, *c] # ours\n    web-page: *c\n    social-media: *b\n", "    web-page: One\n    social-media: [ One, One ]\n"],
   ])("a value other lines point to stays in them when it is changed or taken out here: %s", (_, lines, others) => {
     const file = (l: string) => `consent:\n  defaultLegalBasis:\n${l}`;
     expect(writeFilesBasis(file(lines), null)).toBe(file(others));
@@ -243,6 +242,12 @@ localNote: { a: 1 }
     const file = (l: string) => `consent:\n  defaultLegalBasis:\n${l}`;
     expect.soft(writeFilesBasis(file(lines), "Public task")).toBe(file(changed));
     expect(writeFilesBasis(file(lines), null)).toBe(file(`    web-page: ${name} # as above\n`));
+  });
+
+  it("a value that is not a text stays in the lines that point to it when it is taken out, and is not written over (FR-1187)", () => {
+    const before = "consent:\n  defaultLegalBasis:\n    manual-upload: &b [&c One, *c] # ours\n    web-page: *c\n    social-media: *b\n";
+    expect(writeFilesBasis(before, null)).toBe("consent:\n  defaultLegalBasis:\n    web-page: One\n    social-media: [ One, One ]\n");
+    expect(() => writeFilesBasis(before, "Public task")).toThrow(/something else/);
   });
 
   it("defaults not filled in that another line points to are filled in here alone", () => {
@@ -430,6 +435,27 @@ describe("a rules file with an empty or unusual line (FR-1170)", () => {
     ],
   ])("a section written out keeps its values where an anchor is used twice: %s", (_, before, after) => {
     expect(setIn(before, "consent.requireStatus", false)).toBe(after);
+  });
+
+  it.each<[string, unknown[], string, unknown[] | null]>([
+    ["the same words, spaced otherwise", ["a", null, "a, b", { x: 1 }], " a ,a,b,, ", null],
+    ["a name of two words before its parts", ["a", "a, b"], "a, b", ["a, b"]],
+    ["the same name twice", ["a", "a"], "a", ["a"]],
+    ["numbers and yes/no stay what they are", [5, true, "5"], "5, true, 5, c", [5, true, "5", "c"]],
+    ["a line break, which the field does not hold", ["a\nb", "c"], "ab", ["a\nb"]],
+    ["what is not shown, each behind what it stood behind", [{ x: 1 }, "a", [2], null, "b", ""], "c, b, a", [{ x: 1 }, "c", "b", "", "a", [2], null]],
+    ["what is not shown, where the entry before it went", ["a", { x: 1 }, "b", { x: 2 }], "a, c", ["a", { x: 1 }, { x: 2 }, "c"]],
+    ["nothing shown at all", [{ x: 1 }, { x: 2 }], "a", [{ x: 1 }, { x: 2 }, "a"]],
+  ])("a list as the text typed in its field makes it (FR-1187): %s", (_, list, typed, next) => {
+    expect(listTyped(list, typed)).toEqual(next);
+    expect(listTyped(list, listText(list))).toBeNull();
+  });
+
+  it("a mapping that stays in a list does not count as added (FR-1187)", () => {
+    for (const control of ["processing.ocr", "protocol.platforms"]) {
+      expect(isLooser(control, [{ a: 1 }, "x"], [{ a: 1 }]), control).toBe(false);
+      expect(isLooser(control, [{ a: 1 }, "x"], [{ a: 2 }]), control).toBe(true);
+    }
   });
 
   it("the picture-comments edit leaves a comment below an empty line where it is", () => {
