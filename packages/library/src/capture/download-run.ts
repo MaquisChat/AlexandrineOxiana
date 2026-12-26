@@ -431,7 +431,8 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       // Every video is done or failed, and every one this Resume was to look for was told (a failure the
       // listing did not reach is kept, but the run is not finished: R678).
       const allTold = onlyIds === undefined || onlyIds.every((id) => told.has(id));
-      if (allTold && items.every((i) => i.status === "done" || i.status === "failed")) state = "finished";
+      // FR-1035: an Instagram list that an error cut is not plainly finished: what lay past the cut was never seen.
+      if (allTold && report.errorCode !== "LIST_INCOMPLETE" && items.every((i) => i.status === "done" || i.status === "failed")) state = "finished";
       else if (diskPause) {
         state = "paused-disk";
         extra = { reason: plainReason("DISK_NEARLY_FULL") };

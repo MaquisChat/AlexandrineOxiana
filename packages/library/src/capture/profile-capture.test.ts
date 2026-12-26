@@ -995,6 +995,18 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
       expect(await gone(p.id)).toEqual([]);
     });
 
+    it("a list that ends at a reel Instagram does not give out is not plainly finished: the report says that the list was not whole, and nothing is marked", async () => {
+      const prof = synthetic("instagram");
+      await setProfile({ ...prof, items: reels(), cutAfter: 4 });
+      process.env.FAKE_TOOL_MODE = "enumbroken";
+      const p = await project();
+      expect(await capture.captureProfile(p.id, IG_PROFILE, REELS)).toMatchObject({ status: "completed", created: 4, listComplete: false, errorCode: "LIST_INCOMPLETE" });
+      const text = await lastReport(p.folder);
+      expect(text).toContain("- Result: The platform's list came back incomplete, so some videos could not be looked for.");
+      expect(text).toContain(NOT_WHOLE);
+      expect(text).not.toContain("- Result: Finished.");
+    });
+
     it("a Resume tells a reel as gone only when one listed after it is still there; those beyond the end stay to do", async () => {
       const prof = synthetic("instagram");
       const items = reels();

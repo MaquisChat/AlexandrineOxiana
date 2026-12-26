@@ -129,7 +129,8 @@ function profileRun(prof) {
   items = [...items.filter((it) => it.pinned), ...items.filter((it) => !it.pinned)];
   // enumpartial: the list breaks off with an error after `cutAfter` posts; enumshort: it ends there without a word, as
   // the real one does when the platform gives no further page.
-  if (mode === "enumpartial" || mode === "enumshort") items = items.slice(0, prof.cutAfter ?? 7);
+  // enumbroken: after `cutAfter` posts comes one the platform refuses to give out, which ends the list there.
+  if (["enumpartial", "enumshort", "enumbroken"].includes(mode)) items = items.slice(0, prof.cutAfter ?? 7);
   let files = items.flatMap((it) => Array.from({ length: it.count ?? 1 }, (_, i) => [it, i + 1]));
   const range = args.indexOf("--range");
   if (range >= 0) files = files.slice(0, Number(args[range + 1].split("-")[1]));
@@ -141,6 +142,10 @@ function profileRun(prof) {
   }
   if (!files.length) console.error(`[instagram][info] No results for ${url}`);
   for (const [it, n] of files) put(`${it.id}_${n}.jpg`, { ...meta(it, user), num: n });
+  if (mode === "enumbroken") {
+    console.error("[instagram][error] HttpError: '400 Bad Request' for 'https://www.instagram.com/api/v1/media/3000000000000000009/info/'");
+    process.exit(4);
+  }
   if (mode === "enumpartial" || mode === "enumratelimit") {
     console.error("[instagram][error] HttpError: '429 Too Many Requests'");
     process.exit(4);

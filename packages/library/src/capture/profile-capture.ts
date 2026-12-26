@@ -919,6 +919,8 @@ export function createProfileCapture(core: CaptureCore) {
     check();
     // Only a completed run checked the posts missing from the list (R674 C2).
     report.listComplete = wholeList && !beyondEnd && report.status === "completed";
+    // FR-1035: an error ended an Instagram list part-way (one reel the platform refuses ends it there, at every run): not plainly finished.
+    if (tool === "gallery-dl" && report.status === "completed" && results.some((r) => r.partialCode)) Object.assign(report, { errorCode: "LIST_INCOMPLETE", reason: plainReason("LIST_INCOMPLETE") });
     const finishedAt = new Date().toISOString();
     rec.lastCapturedAt = finishedAt;
     const reportName = datedFileName("capture", new Date(finishedAt), "md", repoTz(repo));
@@ -1289,7 +1291,7 @@ function reportText(platform: Platform, label: string, r: ProfileCaptureReport, 
   const lostGaveUp = plainReason("NETWORK_LOST_GAVE_UP");
   const status =
     r.status === "completed"
-      ? "Finished."
+      ? (r.reason ?? "Finished.")
       : r.status === "paused-rate-limited"
         ? r.reason === gaveUp
           ? gaveUp
