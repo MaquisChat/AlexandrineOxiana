@@ -1338,7 +1338,8 @@ interface DestroyedData {
   keyId?: string | undefined;
   /**
    * FR-1132: a look for a copy the destruction may have missed. A file in the trash is told by its name only; in a library
-   * in use it can be another project's, which is no proof against a certificate already made.
+   * in use it can be another project's, which is no proof against a certificate already made. Nor is a backup told by its
+   * name only, wherever it is.
    */
   missed?: boolean;
 }
@@ -1454,7 +1455,7 @@ async function lookAtPlace(root: string, what: DestroyedData): Promise<OldPlaceL
   // never "not this project's" (R429 d).
   const backups = await oldBackupsLook(root, async (o) => {
     if (o.projectId !== undefined) return o.projectId === what.projectId && (!Array.isArray(o.assets) || o.assets.some((id) => what.assetIds.has(id as string)));
-    if (o.file.startsWith(`${stem} - modified `)) return true;
+    if (!what.missed && o.file.startsWith(`${stem} - modified `)) return true;
     if (o.file.endsWith(".enc") && (await sealedWithKey(o.abs, what.keyId))) return true;
     return "cannot-tell";
   });

@@ -1969,4 +1969,76 @@ describe("FR-1132: a destruction made after a split, before the app looked by pr
     expect(await amendmentsOf(x, x.r)).toBe(1);
     expect(await warned(x.repo, x.stays.id)).toBe(true);
   });
+
+  it("also in one whose library.json and mark are gone: no library is in use there", async () => {
+    const x = await missedOne();
+    await rm(join(x.X, "Projects"), { recursive: true });
+    await rm(join(x.X, "library.json"));
+    await rm(join(x.X, "MOVED.json"), { force: true });
+    await trashed(x.X, x.s.path);
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await amendmentsOf(x, x.r)).toBe(1);
+  });
+
+  it("a backup told by its name only, in the library in use a split left in place, says nothing against a right certificate", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const too = await makeProject(kit, GOV, false, "Goes too");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    const g = (await rawSource(goes)).assets[0]!;
+    for (const p of [too, stays]) await rawSource(p);
+    const [A, N] = [kit.lib.root, join(kit.tmp, "N")];
+    await moveTo(kit.lib, kit.repo, N, [stays]);
+    const first = await openAt(N);
+    await moveTo(opened.at(-1)!, first, join(kit.tmp, "M"), [goes]);
+    const repo = await openAt(N);
+    await rm(inPlace(A, goes.folder), { recursive: true });
+    kit.clock.now = DUE;
+    const r = await destroyRaw(repo, goes.id, [g.id], "tester");
+    expect(saidOf(r).status).toBe("none");
+    // A is in use: a new project of the same name there is backed up, and the backup's entries are lost.
+    const inUse = await openAt(A);
+    const other = await makeProject({ ...kit, repo: inUse, lib: opened.at(-1)! }, GOV, false, "Goes");
+    const backup = await backupProject(inUse, other.id);
+    for (const f of ["backups-manifest.json", "backups-state.json"]) await rm(join(A, "Backups", f), { force: true });
+    expect(existsSync(backup.path)).toBe(true);
+    await resumeDestruction(repo, goes.id);
+    expect(await amendmentsOf({ repo, stays: goes }, r)).toBe(0);
+    expect(await warned(repo, goes.id)).toBe(false);
+  });
+
+  it("nor does one in a library that is in use where a whole move left its old copy", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    await rawSource(goes);
+    const s = (await rawSource(stays)).assets[0]!;
+    const [A, B] = [kit.lib.root, join(kit.tmp, "B")];
+    await moveTo(kit.lib, kit.repo, B);
+    await rm(A, { recursive: true });
+    const whole = await openAt(B);
+    await moveTo(opened.at(-1)!, whole, A, [stays]);
+    const repo = await openAt(B);
+    kit.clock.now = DUE;
+    const r = await destroyRaw(repo, stays.id, [s.id], "tester");
+    expect(saidOf(r).status).toBe("none");
+    await mkdir(join(A, "Backups"), { recursive: true });
+    await writeFile(join(A, "Backups", "Stays - backup - modified 2026-11-10 0930.zip"), "a backup of that name");
+    await resumeDestruction(repo, stays.id);
+    expect(await amendmentsOf({ repo, stays }, r)).toBe(0);
+    expect(await warned(repo, stays.id)).toBe(false);
+  });
+
+  it("a backup in an old copy left by a whole move: told by its name only it is no proof, told by its entry it is found", async () => {
+    const x = await missedOne();
+    await rm(join(x.X, "Projects"), { recursive: true });
+    const file = "Stays - backup - modified 2026-11-10 0930.zip";
+    await mkdir(join(x.X, "Backups"), { recursive: true });
+    await writeFile(join(x.X, "Backups", file), "a backup of that name");
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await amendmentsOf(x, x.r)).toBe(0);
+    expect(await warned(x.repo, x.stays.id)).toBe(false);
+    await writeFile(join(x.X, "Backups", "backups-manifest.json"), JSON.stringify({ backups: [{ file, projectId: x.stays.id, assets: [x.s.id] }] }));
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await amendmentsOf(x, x.r)).toBe(1);
+    expect(await warned(x.repo, x.stays.id)).toBe(true);
+  });
 });
