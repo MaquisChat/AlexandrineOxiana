@@ -14,7 +14,7 @@ import { sealEvent, verifyChain, type AuditEvent, type Project, type SourceFile 
 import type { LocationEnv } from "../location.js";
 import { shredSeams } from "../fs/shred.js";
 import { newAttentionId, writeAttention, type UnrecordedAudit } from "../repo/attention.js";
-import { appendLibraryEvent, projectWarnings } from "../repo/repo.js";
+import { appendLibraryEvent, projectWarnings, setProjectTimeZone } from "../repo/repo.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
 import { backupsAwaitingRemoval, destroyRaw, listDestructions, readDestruction, resumeDestruction } from "../retention.js";
 import { backupProject, backupSeams, holdingNotRemoved, type BackupResult } from "./backup.js";
@@ -690,6 +690,24 @@ describe("FR-1167: the list is in the order of time", () => {
     await writeFile(join(dir, "destruction-2026-12-02 1001 (9).json"), JSON.stringify({ at: "2026-12-02T10:01:30.000Z" }));
     await writeFile(join(dir, "destruction-2026-12-02 0900.json"), "not to be read");
     expect(await listed()).toEqual(["destruction-2026-12-02 0900.json", ...made.slice(0, 3), "destruction-2026-12-02 1001 (9).json", ...made.slice(3)]);
+    // The log's time counts, not one written into a certificate it records.
+    await writeFile(join(dir, made[3]!), JSON.stringify({ at: "2026-12-02T08:00:00.000Z" }));
+    expect((await listed()).filter((n) => made.includes(n))).toEqual(made);
+  });
+
+  it.each([
+    ["Asia/Tokyo", "1900", "2000", "2100"],
+    ["America/New_York", "0500", "0600", "0700"],
+  ])("in %s, one that is not recorded and cannot be read stands at the minute in its name as the project's clock shows it", async (zone, first, between, last) => {
+    const p = await makeProject(kit, RETAIN, false, "Elsewhere");
+    await setProjectTimeZone(kit.repo, p.id, zone);
+    for (const at of ["10:00", "12:00"]) {
+      const sf = await rawSource(p, `Interview at ${at}`);
+      kit.clock.now = new Date(`2026-12-02T${at}:00.000Z`);
+      await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester");
+    }
+    await writeFile(join(kit.lib.root, kit.repo.getProject(p.id).folder, "retention", `destruction-2026-12-02 ${between}.json`), "not to be read");
+    expect((await listDestructions(kit.repo, p.id)).map((d) => basename(d.certificateFile))).toEqual([first, between, last].map((m) => `destruction-2026-12-02 ${m}.json`));
   });
 });
 

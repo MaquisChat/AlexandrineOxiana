@@ -165,6 +165,7 @@ import {
   destroyProjectAssets,
   inTurnWithAuditEventsMentioning,
   lookupPolicyInfo,
+  projectDateZone,
   repoClock,
   repoLibrary,
   verifiedAuditEvents,
@@ -762,16 +763,23 @@ export async function listDestructions(repo: Repo, projectId: string): Promise<D
     });
   }
   // FR-1167: by the time, not by the name, which tells only the minute; those of one instant stay as the log has them.
-  const times = new Map(out.map((d) => [d, destroyedAt(d, view.list.find((a) => `${dirRel}/${a.certificate}` === d.certificateFile)?.at)]));
+  const tz = projectDateZone(repo, projectId, "protocol");
+  const times = new Map(out.map((d) => [d, destroyedAt(d, tz, view.list.find((a) => `${dirRel}/${a.certificate}` === d.certificateFile)?.at)]));
   return out.sort((x, y) => times.get(x)! - times.get(y)!);
 }
 
-/** When a destruction was made: as the audit log says, else as its certificate says, else by the minute in the certificate's name. */
-function destroyedAt(d: DestructionRecord, audited: string | undefined): number {
+/** When a destruction was made: as the audit log says, else as its certificate says, else by the minute in the certificate's name, written in the project's zone `tz` (certificateStem). */
+function destroyedAt(d: DestructionRecord, tz: string, audited: string | undefined): number {
   const said = Date.parse(audited ?? (typeof d.original?.at === "string" ? d.original.at : ""));
   if (!Number.isNaN(said)) return said;
   const m = /^destruction-(\d{4}-\d{2}-\d{2}) (\d{2})(\d{2})/u.exec(basename(d.certificateFile));
-  return (m && Date.parse(`${m[1]}T${m[2]}:${m[3]}:00Z`)) || 0;
+  const named = m ? Date.parse(`${m[1]}T${m[2]}:${m[3]}:00Z`) : NaN;
+  if (Number.isNaN(named)) return 0;
+  // The instant whose clock in `tz` shows that minute; the second step is for a change of the clock in between.
+  const shows = (t: number) => Date.parse(formatModified(new Date(t), tz).replace(/ (\d{2})(\d{2})$/u, "T$1:$2:00Z"));
+  let t = named;
+  for (let i = 0; i < 2; i++) t += named - shows(t);
+  return t;
 }
 
 /** One destruction, by its certificate (a file name, a library-relative path or an absolute path). */
