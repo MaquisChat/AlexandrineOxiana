@@ -898,7 +898,7 @@ def run(job: Job, ctx: JobContext) -> dict:
     params = job.params
     tool = params.get("tool", "yt-dlp")
     out = Path(job.output)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(exist_ok=True)
     log.info("capture job %s tool=%s url=%s", job.id, tool, strip_url(job.input))
     from . import tools
     from .tools import deno_path, not_installed

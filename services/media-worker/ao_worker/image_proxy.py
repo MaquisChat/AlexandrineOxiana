@@ -263,7 +263,7 @@ def _make_copy(job: Job, ctx: JobContext, held: ExitStack) -> dict:
         ctx.check_cancelled()
         ctx.progress(0.7)
         new_exif = build_exif(exif, p["location"])
-        out.parent.mkdir(parents=True, exist_ok=True)
+        out.parent.mkdir(exist_ok=True)
         tmp = out.with_name(f".{out.name}.{os.getpid()}.part")
         try:
             extra = {"icc_profile": icc} if icc else {}

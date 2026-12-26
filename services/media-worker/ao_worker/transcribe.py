@@ -458,7 +458,7 @@ def run(job: Job, ctx: JobContext) -> dict:
         vtt.encode("utf-8")
         log.info("transcription job %s: %d segments, %d flagged", job.id, len(ordered), flagged_count)
         return {"output": str(out), "meta": meta, "texts": {"segments.json": seg, "transcript.vtt": vtt}}
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(exist_ok=True)
     (out / "segments.json").write_text(seg, encoding="utf-8")
     (out / "transcript.vtt").write_text(vtt, encoding="utf-8")
     log.info("transcription job %s: %d segments, %d flagged", job.id, len(ordered), flagged_count)
