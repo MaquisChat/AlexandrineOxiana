@@ -622,20 +622,26 @@ const readJsonMaybe = (p: string): Promise<unknown> =>
 
 /**
  * The backup-named files in the library's Backups folder at `root` (read only), each with the project it belongs to: its
- * manifest entry's, or, where the manifest does not list it, the state's `owners` (undefined where neither tells). A
- * manifest or state that cannot be read or parsed is as one that is absent (`manifest`/`state` undefined).
+ * manifest entry's, or, where the manifest does not list it, the state's `owners`, or the record of a backup not settled
+ * yet whose own file it is, unless it is certainly unfinished (FR-1142) (undefined where none tells). A manifest or state
+ * that cannot be read or parsed is as one that is absent (`manifest`/`state` undefined).
  */
 async function backupOwnersAt(root: string): Promise<{ dir: string; names: string[]; ownerOf: (n: string) => string | undefined; manifest: unknown; listed?: Record<string, unknown>[]; state: unknown }> {
-  const { isBackupFileName, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
+  const { isBackupFileName, finishedByLog, isOurs, pendingOf, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
   const dir = join(root, "Backups");
   const names = (await fsp.readdir(dir).catch(() => [] as string[])).filter(isBackupFileName).sort();
   const manifest = await readJsonMaybe(join(dir, BACKUPS_MANIFEST));
   const listed = isRecord(manifest) && manifest.formatVersion === 1 && Array.isArray(manifest.backups) ? (manifest.backups as unknown[]).filter(isRecord) : undefined;
   const state = await readJsonMaybe(join(dir, BACKUPS_STATE));
   const owners = isRecord(state) && isRecord(state.owners) ? state.owners : {};
+  const unsettled = new Map<string, string>();
+  for (const [id, op] of Object.entries(isRecord(state) ? pendingOf(state.pending) : {})) {
+    if (op.kind !== "create" || !op.file || !(await isOurs(join(dir, op.file), op.tmp ? join(dir, op.tmp) : undefined, op.entry?.sha256).catch(() => false))) continue;
+    if ((await finishedByLog(root, op.projectId, id).catch(() => undefined)) !== false) unsettled.set(op.file, op.projectId);
+  }
   const ownerOf = (n: string) => {
     const entry = listed?.find((e) => e.file === n);
-    return typeof entry?.projectId === "string" ? entry.projectId : Object.hasOwn(owners, n) && typeof owners[n] === "string" ? owners[n] : undefined;
+    return typeof entry?.projectId === "string" ? entry.projectId : Object.hasOwn(owners, n) && typeof owners[n] === "string" ? owners[n] : unsettled.get(n);
   };
   return { dir, names, ownerOf, manifest, ...(listed ? { listed } : {}), state };
 }
@@ -643,16 +649,19 @@ async function backupOwnersAt(root: string): Promise<{ dir: string; names: strin
 /**
  * FR-682 (R409 c): the moved projects' backups. A backup is one project's (one file per project and time, spec 9): it
  * goes with its project when the Backups manifest names that project as its owner, or, where the manifest does not list
- * it, the backups' state file does (as the look into an old copy tells a backup's project, retention.ts). A backup that
- * names neither, or anything else in Backups/ (another file, a link), cannot be told and stays. At the new place the
+ * it, the backups' state file does (as the look into an old copy tells a backup's project, retention.ts; FR-1142: or its
+ * record there of a backup finished and not listed yet). A backup that names neither, or anything else in Backups/
+ * (another file, a link), cannot be told and stays. At the new place the
  * manifest lists those backups alone (none written where the old one cannot be read: the new library then makes its own
  * from the backups themselves, as it does for a manifest that is missing), and the state file keeps what it holds of the
- * moved projects (owners of their backups, failures, the notes of their destructions); a backup or prune still in
- * progress stays with the old place's state. Nothing at the old place is changed by the move: "Delete the old copy"
+ * moved projects (owners of their backups, failures, the notes of their destructions). FR-1142: the record of a
+ * backup or prune not settled yet goes with its project too, whose audit log decides it or takes its entry: the new
+ * place's first ordinary opening settles it, and the old library, which no longer has the project, writes none.
+ * Nothing at the old place is changed by the move: "Delete the old copy"
  * removes the moved backups there, each only while it is what was verified.
  */
 async function backupsSplit(root: string, movedProjectIds: readonly string[], extras: SplitExtras): Promise<void> {
-  const { BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
+  const { pendingOf, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
   const { dir, names, ownerOf, manifest, listed, state } = await backupOwnersAt(root);
   const moved = new Set(movedProjectIds);
   const moving = new Set<string>();
@@ -675,11 +684,15 @@ async function backupsSplit(root: string, movedProjectIds: readonly string[], ex
   if (isRecord(state)) {
     const pick = (v: unknown, keep: (k: string) => boolean) => (isRecord(v) ? Object.fromEntries(Object.entries(v).filter(([k]) => keep(k))) : {});
     const ofMoved = (k: string) => moved.has(k);
+    // A removal's record without the files still here that do not go along: they were not removed.
+    const pending = Object.entries(pendingOf(state.pending)).flatMap(([id, op]) =>
+      moved.has(op.projectId) ? [[id, op.kind === "prune" ? { ...op, files: op.files.filter((f) => moving.has(f) || !names.includes(f)) } : op] as const] : [],
+    );
     const out = {
       formatVersion: 1,
       owners: pick(state.owners, (f) => moving.has(f)),
       failures: pick(state.failures, ofMoved),
-      pending: {},
+      pending: Object.fromEntries(pending),
       undestroyed: pick(state.undestroyed, ofMoved),
       destructionProblems: pick(state.destructionProblems, ofMoved),
       retries: pick(state.retries, (k) => [...moved].some((id) => k.startsWith(`${id}:`))),

@@ -97,7 +97,7 @@ import { defaultLocationEnv, type LocationEnv } from "../location.js";
 import { candidates, locate } from "../move.js";
 import { AuditStore } from "../repo/audit-store.js";
 import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
-import { isClosed, onClose, type Library } from "../library.js";
+import { isClosed, onClose, projectIdIn as folderProjectId, type Library } from "../library.js";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, backupClosedSentence } from "@ao/shared";
 import { SimulatedCrash } from "../repo/seams.js";
 import { foldName, namesIn, readMaybe } from "../repo/io.js";
@@ -498,7 +498,8 @@ export const BACKUPS_STATE = "backups-state.json";
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-function pendingOf(v: unknown): Record<string, PendingOp> {
+/** Package-internal (also move, FR-1142): the well-formed records of backups and prunes in progress; any other is left out. */
+export function pendingOf(v: unknown): Record<string, PendingOp> {
   const out: Record<string, PendingOp> = {};
   if (!isObject(v)) return out;
   for (const [id, op] of Object.entries(v)) {
@@ -1042,6 +1043,34 @@ async function hasEvent(repo: Repo, projectId: string, action: string, key: stri
   return events.some((e) => e?.action === action && (e.details as Record<string, unknown> | undefined)?.[key] === id);
 }
 
+/**
+ * Package-internal (also move, FR-1142): whether the backup `id` was finished, by its project's audit log in the library at
+ * `root` (its `backup.create` event). `folder` is the project's; without it (the project is not listed here) every folder in
+ * Projects/ that holds the project is looked at: a split leaves the moved one, with its log as it was then, until the old
+ * copy is deleted. Undefined: it cannot be told (no such folder, one that cannot be identified, a log that is empty or has
+ * a line that cannot be read), and then nothing of the backup may be removed. A log that cannot be opened throws.
+ */
+export async function finishedByLog(root: string, projectId: string, id: string, folder?: string): Promise<boolean | undefined> {
+  const dirs: string[] = [];
+  let sure = true;
+  if (folder !== undefined) dirs.push(join(root, ...folder.split("/")));
+  else {
+    for (const e of await fsp.readdir(join(root, "Projects"), { withFileTypes: true })) {
+      if (!e.isDirectory()) continue;
+      const dir = join(root, "Projects", e.name);
+      const here = await folderProjectId(dir);
+      if (here === projectId) dirs.push(dir);
+      else if (here === undefined && (await isThere(join(dir, "audit")))) sure = false; // it may be this project's
+    }
+  }
+  for (const dir of dirs) {
+    const events = await AuditStore.read(join(dir, "audit"));
+    if (events.some((e) => e?.action === "backup.create" && (e.details as Record<string, unknown> | undefined)?.backupId === id)) return true;
+    if (!events.length || events.includes(null)) sure = false;
+  }
+  return sure && dirs.length ? false : undefined;
+}
+
 const projectExists = (repo: Repo, projectId: string) => repo.listProjects().some((p) => p.id === projectId);
 
 /** Runs `fn` in the manifest's queue (the manifest and the state are written there). */
@@ -1098,8 +1127,8 @@ async function placeExclusive(repo: Repo, tmp: string, final: string): Promise<b
   });
 }
 
-/** Whether `final` is the backup's own file: the temp file's other name, or (temp gone) the recorded bytes. */
-async function isOurs(final: string, tmp: string | undefined, sha256: string | undefined): Promise<boolean> {
+/** Package-internal (also move, FR-1142): whether `final` is the backup's own file: the temp file's other name, or (temp gone) the recorded bytes. */
+export async function isOurs(final: string, tmp: string | undefined, sha256: string | undefined): Promise<boolean> {
   const f = await fsp.stat(final).catch(() => null);
   if (!f) return false;
   const t = tmp ? await fsp.stat(tmp).catch(() => null) : null;
@@ -1153,11 +1182,15 @@ async function settlePendingNow(repo: Repo): Promise<void> {
  * A backup whose `backup.create` event is in the audit log is finished: given its name (if the
  * crash came first), checked against the recorded sha256 (M2) and listed. One without it is not a
  * backup: its files are removed, and the project shows `backup-failed`.
+ * FR-1142: only when that is certain. Where it cannot be told, or the backup is finished and its project is not here (a
+ * split took it), its archive and its record stay (this throws, so that it is looked at again); the record of a project
+ * that is not here goes once nothing of the archive is left.
  */
 async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kind: "create" }>): Promise<"committed" | "dropped"> {
   const dir = backupsDir(repo);
   const known = projectExists(repo, op.projectId);
-  const committed = known && (await hasEvent(repo, op.projectId, "backup.create", "backupId", id));
+  const finished = await finishedByLog(repoLibrary(repo).root, op.projectId, id, known ? repo.getProject(op.projectId).folder : undefined);
+  const committed = known && finished === true;
   const at = repoClock(repo)().toISOString();
   const fail = (reason: string) =>
     withState(repo, (s) => {
@@ -1191,6 +1224,15 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
       delete s.pending[id];
     });
     return "committed";
+  }
+  if (finished !== false) {
+    const tmp = op.tmp ? join(dir, op.tmp) : undefined;
+    const final = op.file ? join(dir, op.file) : undefined;
+    const placed = final !== undefined && (await isThere(final));
+    const written = tmp !== undefined && (await isThere(tmp));
+    // The second name of a finished archive goes, as when the project is here.
+    if (finished && placed && written && (await isOurs(final, tmp, undefined))) await fsp.rm(tmp, { force: true });
+    if (known || placed || written) throw new Error("the backup may be finished: it stays");
   }
   await discardArchive(dir, op);
   await fail(BACKUP_INTERRUPTED);

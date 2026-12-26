@@ -2,7 +2,7 @@
  * R125: a backup is evaluated by the policy engine and audited; its commit point; refusals and the
  * `backup-failed` warning; pruning audited by file name.
  */
-import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AuditEvent, Project } from "@ao/core";
@@ -249,6 +249,50 @@ describe("R125: the commit point is the `backup.create` audit event", () => {
     seams.failAuditAppendFor = undefined;
     expect(await backupFiles()).toEqual([]);
     expect(await projectWarnings(kit.repo, p.id)).toContain("backup-failed");
+  });
+});
+
+describe("FR-1142: a backup is removed as unfinished only when that is certain", () => {
+  /** A finished backup whose listing was cut short, and its project's folder and audit log. */
+  async function finished() {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    backupSeams.crashAt = "before-manifest";
+    await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(SimulatedCrash);
+    const files = await backupFiles();
+    expect(files).toHaveLength(1);
+    const folder = join(kit.lib.root, ...p.folder.split("/"));
+    const audit = join(folder, "audit");
+    return { p, files, folder, log: join(audit, (await readdir(audit)).sort().at(-1)!) };
+  }
+
+  it("a line of its project's audit log cannot be read: it stays, and is listed once the log can be read", async () => {
+    const f = await finished();
+    const whole = await readFile(f.log, "utf8");
+    await writeFile(f.log, whole.replace(/^.*"action":"backup\.create".*$/mu, "{ damaged"));
+    await kit.reopen();
+    expect(await backupFiles()).toEqual(f.files);
+    await writeFile(f.log, whole);
+    expect((await listBackups(kit.repo, f.p.id)).map((b) => b.file)).toEqual(f.files);
+  });
+
+  it("its project's record cannot be read, so the project is not shown: it stays, and is listed once it can be", async () => {
+    const f = await finished();
+    const whole = await readFile(join(f.folder, "project.json"), "utf8");
+    await writeFile(join(f.folder, "project.json"), "{ torn");
+    await makeProject(kit, OPEN_GOV, false, "Other");
+    const again = await kit.reopen();
+    expect(again.listProjects().map((p) => p.name)).toEqual(["Other"]);
+    expect(await backupFiles()).toEqual(f.files);
+    await writeFile(join(f.folder, "project.json"), whole);
+    expect((await listBackups(await kit.reopen(), f.p.id)).map((b) => b.file)).toEqual(f.files);
+  });
+
+  it("its project's folder is not in the library: it stays", async () => {
+    const f = await finished();
+    await makeProject(kit, OPEN_GOV, false, "Other");
+    await rm(f.folder, { recursive: true });
+    await kit.reopen();
+    expect(await backupFiles()).toEqual(f.files);
   });
 });
 
