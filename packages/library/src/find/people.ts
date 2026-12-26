@@ -282,7 +282,7 @@ async function askListed(ctx: LookupContext, url: string, cacheKey: string): Pro
     return { items: items ?? [], count: items ? count : 0 };
   } catch (e) {
     if (e instanceof LookupHttpError && e.status === 429 && e.rateLimit?.final) {
-      pauseOpenAlexSearches(ctx, e.rateLimit.reset);
+      pauseOpenAlexSearches(ctx, e);
       ctx.debug?.("people search via openalex paused: its free daily allowance is used up");
       throw new FindPeopleError("budget");
     }
@@ -401,7 +401,7 @@ export async function fetchWork(workId: string, ctx: LookupContext): Promise<Wor
   } catch (e) {
     // A 429 that shows the daily allowance spent: the wait, as for every OpenAlex request (R271 M3).
     if (e instanceof LookupHttpError && e.status === 429 && e.rateLimit?.final) {
-      pauseOpenAlexSearches(ctx, e.rateLimit.reset);
+      pauseOpenAlexSearches(ctx, e);
       ctx.debug?.("a single work via openalex: its free daily allowance is used up");
       throw new FindPeopleError("budget");
     }

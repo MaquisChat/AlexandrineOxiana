@@ -611,7 +611,7 @@ describe("OpenAlex's daily allowance", () => {
     agent.assertNoPendingInterceptors();
   });
 
-  it("a budget 429 that names no reset pauses until 00:00 UTC; another client is not paused", async () => {
+  it("a budget 429 that names no time pauses until 00:00 UTC; another client is not paused", async () => {
     crossref("Bourdieu, Distinction", "crossref-distinction.json");
     spent429();
     const http = client();
@@ -621,25 +621,33 @@ describe("OpenAlex's daily allowance", () => {
     expect(openAlexSearchPausedUntil(client())).toBeUndefined();
   });
 
-  it("the pause never runs past the next 00:00 UTC: the earlier of the reset and midnight (R231 b)", async () => {
-    // The clock is 10:00 UTC; midnight is 14 hours on.
+  it("the pause lasts as long as OpenAlex says, past 00:00 UTC too, and never less than it told (FR-1039; before: R231 b)", async () => {
+    // The clock is 10:00 UTC; midnight is 14 hours on. Since December 2026 each budget comes back at its own minute.
     expect(new Date(now).toISOString()).toBe("2026-11-13T10:00:00.000Z");
     const midnight = Date.parse("2026-11-14T00:00:00Z");
-    const until = async (reset: string) => {
+    const until = async (headers: Record<string, string>) => {
       crossref("Bourdieu, Distinction", "crossref-distinction.json");
-      spent429({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset });
+      spent429({ "x-ratelimit-remaining": "0", ...headers });
       const http = client();
       await search("Bourdieu, Distinction", ctx(http));
       await rm(join(tmp, "Lib"), { recursive: true, force: true });
       return openAlexSearchPausedUntil(http);
     };
-    // A reset after midnight (90,000 s = 25 h, 20 h, an epoch next year): midnight.
-    for (const reset of ["90000", String(20 * 3600), "1830000000", String(Date.parse("2026-11-14T06:00:00Z"))]) expect(await until(reset)).toBe(midnight);
-    // In the past, not a number, or missing: midnight.
-    for (const reset of ["1000000000", "not a time", "-5", "0", "1e3", "", "2026-11-14T06:00:00Z"]) expect(await until(reset)).toBe(midnight);
-    // A reset before midnight is kept.
-    expect(await until("3600")).toBe(now + 3_600_000);
-    expect(await until(String(Math.floor(Date.parse("2026-11-13T20:00:00Z") / 1000)))).toBe(Date.parse("2026-11-13T20:00:00Z"));
+    const reset = (v: string) => until({ "x-ratelimit-reset": v });
+    // Before midnight or after it: the time told, by X-RateLimit-Reset or by Retry-After.
+    expect(await reset("3600")).toBe(now + 3_600_000);
+    expect(await reset("52020")).toBe(Date.parse("2026-11-14T00:27:00Z"));
+    expect(await until({ "retry-after": "52020" })).toBe(Date.parse("2026-11-14T00:27:00Z"));
+    expect(await reset("86399")).toBe(now + 86_399_000);
+    expect(await reset("129600")).toBe(now + 36 * 3_600_000);
+    expect(await reset(String(Date.parse("2026-11-13T20:00:00Z") / 1000))).toBe(Date.parse("2026-11-13T20:00:00Z"));
+    expect(await until({ "retry-after": "Sat, 14 Nov 2026 06:00:00 GMT" })).toBe(Date.parse("2026-11-14T06:00:00Z"));
+    // Both told: never less than either.
+    expect(await until({ "x-ratelimit-reset": "3600", "retry-after": "7200" })).toBe(now + 7_200_000);
+    expect(await until({ "x-ratelimit-reset": "7200", "retry-after": "3600" })).toBe(now + 7_200_000);
+    // No time told, a time in the past, not a number, or one no day of OpenAlex's reaches (more than two days on): midnight.
+    for (const v of ["1000000000", "not a time", "-5", "0", "1e3", "", "2026-11-14T06:00:00Z", "172801", "1830000000"]) expect([v, await reset(v)]).toEqual([v, midnight]);
+    expect(await until({ "x-ratelimit-reset": "1830000000", "retry-after": "3600" })).toBe(now + 3_600_000);
   });
 
   it("only a 429 that positively shows the daily allowance spent pauses (M1; FR-1039: the reason OpenAlex gives decides)", async () => {

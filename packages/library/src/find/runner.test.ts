@@ -256,7 +256,7 @@ function mockServices(): void {
         if (a === "fail") return { statusCode: 503, data: "unavailable" };
         // FR-765: a same-site redirect (followed by the client) to the search for "<text> onward".
         if (a === "moved") return { statusCode: 302, data: "", responseOptions: { headers: { location: `/works?search=${encodeURIComponent(`${text} onward`)}` } } };
-        // OpenAlex's free daily allowance is spent (F2 pauses OpenAlex until 00:00 UTC by the client's clock).
+        // OpenAlex's free daily allowance is spent (F2 pauses OpenAlex for as long as the answer says: until 00:27 UTC).
         if (a === "budget") return BUDGET;
         // FR-1039: a new OpenAlex account's pace: refused once with a short wait, then the service has nothing.
         if (a === "pace") {
@@ -2005,14 +2005,14 @@ describe("last round", () => {
     const e = (await entryOf(p, id))!;
     expect(e.state).toBe("looking-up");
     expect(e.attempts).toBe(0);
-    // The pause ends at the next 00:00 UTC (the fake clock is at 10:00).
-    expect(e.nextTryAt).toBe("2026-11-14T00:00:00.000Z");
-    // OpenAlex has its allowance back after midnight: it is asked again, and only now, with every source answered,
+    // The pause ends when OpenAlex said, past midnight UTC too (the fake clock is at 10:00).
+    expect(e.nextTryAt).toBe("2026-11-14T00:27:00.000Z");
+    // OpenAlex has its allowance back then: it is asked again, and only now, with every source answered,
     // may the entry say Not found (both find nothing).
     know(LINE, cr(), OA_EMPTY);
     const openAlexAsked = () => gated.sent.filter((x) => x.service === "openalex").length;
     const before = openAlexAsked();
-    timers.advance(Date.parse("2026-11-14T00:00:00.000Z") - timers.now - 1);
+    timers.advance(Date.parse("2026-11-14T00:27:00.000Z") - timers.now - 1);
     await new Promise((res) => setTimeout(res, 30));
     expect(openAlexAsked()).toBe(before);
     timers.advance(1);
@@ -2667,17 +2667,17 @@ describe("F8: an author alone — the person, then their works", () => {
     const id = added[0]!.id;
     await until(async () => (await entryOf(p, id))?.reason?.code === "budget", "the entry to wait for the allowance");
     const e = (await entryOf(p, id))!;
-    expect(e).toMatchObject({ state: "looking-up", chosen: "A5001", nextTryAt: "2026-11-14T00:00:00.000Z", attempts: 0 });
+    expect(e).toMatchObject({ state: "looking-up", chosen: "A5001", nextTryAt: "2026-11-14T00:27:00.000Z", attempts: 0 });
     expect(e.works).toBeUndefined();
     expect(e.people!.map((x) => x.id)).toEqual(["A5001"]);
     // Paused: nothing more is asked of OpenAlex's searches meanwhile.
     timers.advance(60 * 60_000);
     await new Promise((res) => setTimeout(res, 50));
     expect(askedWorks).toHaveLength(2);
-    // After midnight UTC the allowance is back: the works are asked again (not the people; page 1 is in the lookup
+    // At the time told the allowance is back: the works are asked again (not the people; page 1 is in the lookup
     // cache), and the entry is choose-works.
     worksTrouble.clear();
-    timers.advance(Date.parse("2026-11-14T00:00:00.000Z") - timers.now + 1);
+    timers.advance(Date.parse("2026-11-14T00:27:00.000Z") - timers.now + 1);
     await stateIs(p, id, "choose-works");
     expect(askedPeople).toHaveLength(1);
     expect(askedWorks.map((w) => w.page)).toEqual([1, 2, 2]);
@@ -2691,7 +2691,7 @@ describe("F8: an author alone — the person, then their works", () => {
     const r = runner();
     const { added } = await r.add(p.id, [NAME]);
     await until(async () => (await entryOf(p, added[0]!.id))?.reason?.code === "budget", "the entry to wait");
-    expect((await entryOf(p, added[0]!.id))!).toMatchObject({ state: "looking-up", nextTryAt: "2026-11-14T00:00:00.000Z" });
+    expect((await entryOf(p, added[0]!.id))!).toMatchObject({ state: "looking-up", nextTryAt: "2026-11-14T00:27:00.000Z" });
     expect((await entryOf(p, added[0]!.id))!.candidates).toBeUndefined();
   });
 
@@ -2961,7 +2961,7 @@ describe("F8: an author alone — the person, then their works", () => {
     singleWorks.set("W1002", "budget");
     const { added: k2 } = await r.chooseWorks(p.id, added[0]!.id, ["W1002"]);
     await until(async () => (await entryOf(p, k2[0]!.id))?.reason?.code === "budget", "the child to wait for the allowance");
-    expect((await entryOf(p, k2[0]!.id))!).toMatchObject({ state: "looking-up", attempts: 0, nextTryAt: "2026-11-14T00:00:00.000Z" });
+    expect((await entryOf(p, k2[0]!.id))!).toMatchObject({ state: "looking-up", attempts: 0, nextTryAt: "2026-11-14T00:27:00.000Z" });
   });
 
   for (const [what, change] of [
@@ -5309,7 +5309,7 @@ describe("R297 c: a key added wakes the entries waiting for OpenAlex's daily all
     const p = await project();
     const r = runner({ http: keyedHttp() });
     const id = await waitingForAllowance(r, p, LINE);
-    expect((await entryOf(p, id))!).toMatchObject({ state: "looking-up", nextTryAt: "2026-11-14T00:00:00.000Z" });
+    expect((await entryOf(p, id))!).toMatchObject({ state: "looking-up", nextTryAt: "2026-11-14T00:27:00.000Z" });
     expect(oaAuth).toEqual([""]);
     // The key is saved; OpenAlex, asked with it, has an allowance.
     key = KEY;

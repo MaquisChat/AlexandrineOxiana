@@ -15,8 +15,8 @@
  * reading open, the stricter one is taken (see `isSure`): never sure when it should ask.
  *
  * OpenAlex's daily allowance: a 429 that positively shows the budget spent (isOpenAlexBudgetSpent)
- * is not retried; OpenAlex searches through that same HttpClient pause until X-RateLimit-Reset
- * (never past the next 00:00 UTC), with the note "openalex-budget". The pause is kept
+ * is not retried; OpenAlex searches through that same HttpClient pause for as long as the answer
+ * says (X-RateLimit-Reset, Retry-After), with the note "openalex-budget". The pause is kept
  * in `budgetPause`, a WeakMap keyed by the HttpClient, so it lasts as long as the client does and
  * no longer — and, within a client, per OpenAlex key in use (F12, A2, R290 h): told apart by the client's
  * `keyTag` (a digest held in memory only, never the key), so that a key added or changed lifts a pause that belonged
@@ -131,16 +131,24 @@ export function isOpenAlexBudgetSpent(a: RateLimitAnswer, now: number = Date.now
 }
 
 /**
- * When the allowance comes back (R231 b): the EARLIER of X-RateLimit-Reset (whole seconds from
- * now; epoch seconds from 1e9; epoch ms from 1e12) and the next 00:00 UTC. A reset in the past,
- * not a number, or missing gives the next 00:00 UTC. The pause never runs past that midnight.
+ * No day of OpenAlex's is longer than this: 24 hours, and once up to 36 (in December 2026, when it spread its budgets'
+ * resets over the day). A time further ahead is a broken answer, not a wait.
  */
-function budgetResetAt(reset: number | undefined, now: number): number {
+const LONGEST_WAIT_MS = 48 * 3_600_000;
+
+/**
+ * When the allowance comes back (FR-1039; before, R231 b ended every pause at 00:00 UTC): the time the refusal itself
+ * names, by X-RateLimit-Reset or by Retry-After, and the LATER of the two, so that OpenAlex is never asked sooner than
+ * it told. Each of its budgets comes back at a minute of the day of its own, so this may well be past 00:00 UTC. A time
+ * in the past, unreadable, missing or beyond LONGEST_WAIT_MS is not one; with none left it is the next 00:00 UTC.
+ */
+function budgetResetAt(e: Pick<LookupHttpError, "rateLimit" | "retryAfter">, now: number): number {
+  const wait = retryAfterMs(e.retryAfter, now);
+  const reset = e.rateLimit?.reset;
+  const told = [reset === undefined ? 0 : resetTime(reset, now), wait === undefined ? 0 : now + wait].filter((t) => t > now && t <= now + LONGEST_WAIT_MS);
+  if (told.length) return Math.max(...told);
   const d = new Date(now);
-  const midnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
-  if (reset === undefined) return midnight;
-  const t = resetTime(reset, now);
-  return t <= now ? midnight : Math.min(t, midnight);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
 }
 
 const nowOf = (ctx: LookupContext) => (ctx.clock?.() ?? new Date()).getTime();
@@ -149,8 +157,8 @@ const nowOf = (ctx: LookupContext) => (ctx.clock?.() ?? new Date()).getTime();
  * Task F8: the people search and a person's works count against the same daily allowance (a search, a filtered list):
  * a 429 that showed it spent there pauses every OpenAlex search through this client, exactly as a works search's does.
  */
-export function pauseOpenAlexSearches(ctx: LookupContext, reset: number | undefined): void {
-  setPause(ctx.http, budgetResetAt(reset, nowOf(ctx)));
+export function pauseOpenAlexSearches(ctx: LookupContext, e: LookupHttpError): void {
+  setPause(ctx.http, budgetResetAt(e, nowOf(ctx)));
 }
 
 /** Task F8: whether OpenAlex searches through this context's client are paused now (a pause that has ended is lifted). */
@@ -382,7 +390,7 @@ async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
     if (e instanceof BadAnswer) return badShape(ctx, "openalex");
     // Only a 429 that our own isOpenAlexBudgetSpent judged final pauses OpenAlex.
     if (e instanceof LookupHttpError && e.status === 429 && e.rateLimit?.final) {
-      setPause(ctx.http, budgetResetAt(e.rateLimit.reset, nowOf(ctx)));
+      pauseOpenAlexSearches(ctx, e);
       ctx.debug?.("work search via openalex paused: its free daily allowance is used up");
       return { found: [], note: "openalex-budget" };
     }

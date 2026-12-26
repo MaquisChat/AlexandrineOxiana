@@ -204,7 +204,8 @@ describe("searchPeople", () => {
     const http = client();
     answer(pathOf(peopleSearchUrl("Arlie Hochschild")), OA_429.daily.body, 429, OA_429.daily.headers);
     await expect(searchPeople(ref("Arlie Hochschild"), ctx(http))).rejects.toMatchObject({ name: "FindPeopleError", code: "budget" });
-    expect(openAlexSearchPausedUntil(http)).toBe(Date.parse("2026-11-14T00:00:00Z"));
+    // For as long as the answer says (its budget comes back at 00:27 UTC).
+    expect(openAlexSearchPausedUntil(http)).toBe(Date.parse("2026-11-14T00:27:00Z"));
     // Paused: neither the people search nor a person's works are asked.
     await expect(searchPeople(ref("Arlie Hochschild"), ctx(http))).rejects.toMatchObject({ code: "budget" });
     await expect(worksOf("A5001", ctx(http))).rejects.toMatchObject({ code: "budget" });
@@ -531,7 +532,9 @@ describe("round 2: a full page with no count means more (R271 M2)", () => {
 describe("round 2: a single work (R271 M3, M4)", () => {
   it("a 429 that shows the allowance spent is the budget, not a failure", async () => {
     answer("/works/W101", OA_429.daily.body, 429, OA_429.daily.headers);
-    await expect(fetchWork("W101", ctx())).rejects.toMatchObject({ name: "FindPeopleError", code: "budget" });
+    const http = client();
+    await expect(fetchWork("W101", ctx(http))).rejects.toMatchObject({ name: "FindPeopleError", code: "budget" });
+    expect(openAlexSearchPausedUntil(http)).toBe(Date.parse("2026-11-14T00:27:00Z"));
   });
   it("a new account's pace (429, a short wait) is not the spent allowance: the people, the works and the single work are asked again (FR-1039)", async () => {
     const http = new HttpClient({ libraryRoot: join(tmp, "Lib"), dispatcher: agent, clock: () => now, sleep: async (ms) => void (now += ms), env: {} });
