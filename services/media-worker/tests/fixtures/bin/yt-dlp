@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Fake yt-dlp for tests. Mode from FAKE_YTDLP_MODE: ok (default), login, ratelimit-video (the post's last video is
 refused with 429), ratelimit-flat (a list: its info JSON, then 429), ratelimit-comments (a page of comments is refused),
-hang, hang-caption (the run by an info JSON hangs);
+hang, hang-caption (the run by an info JSON hangs), live (a stream that is live now: it ends only when the stream does),
+broken-ffmpeg (an ffmpeg that is there and cannot start: picture and sound stay two files, and the run ends well);
 FAKE_YTDLP_STDERR (fail with that stderr); FAKE_ENV_FILE dumps the env; FAKE_ARGV_FILE receives the arguments (those of a
 run by an info JSON go to `<that file>.caption`). With --write-comments the info JSON carries `comments` (as yt-dlp's does).
 
@@ -102,6 +103,9 @@ def write_captions(info):
 
 def write_post(info, refused=False):
     global failed
+    if mode == "live" and "!is_live" in args:  # looked at before anything is written
+        print("[download] Test video does not pass filter (!is_live), skipping ..")
+        return
     pid = info["id"]
     if "--write-comments" in args:  # they are read before anything is written
         info = {**info, "comment_count": 1, "comments": [{"id": "c1", "author": "someone", "text": "Nice video"}]}
@@ -122,6 +126,16 @@ def write_post(info, refused=False):
     if "--write-info-json" in args:
         (out / f"{pid}.info.json").write_text(json.dumps(info))
     if "--skip-download" in args:
+        return
+    if mode == "live":
+        time.sleep(300)
+    if mode == "broken-ffmpeg":
+        why = "You have requested merging of multiple formats but ffmpeg is not installed. "
+        if "--abort-on-error" in args:
+            fail(f"ERROR: {why}Aborting due to --abort-on-error")
+        print(f"WARNING: {why}The formats won't be merged", file=sys.stderr)
+        (out / f"{pid}.f136.mp4").write_bytes(b"picture")
+        (out / f"{pid}.f140.m4a").write_bytes(b"sound")
         return
     if refused:
         fail("ERROR: unable to download video data: HTTP Error 429: Too Many Requests")

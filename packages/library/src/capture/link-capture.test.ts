@@ -91,8 +91,9 @@ async function project(gov = GOV, encrypted = false) {
 
 const fileOf = (sf: SourceFile, kind: string) => sf.assets.filter((a) => a.kind === kind);
 const base = (p: string) => p.slice(p.lastIndexOf("/") + 1);
-/** The languages of a source's captions, as their file names say them. */
-const captionLangs = (sf: SourceFile) => fileOf(sf, "platform-captions").map((a) => / - platform-captions - (\S+) - platform - modified .*\.vtt$/.exec(base(a.path))?.[1]).sort();
+/** A source's captions: the language in the file's name, and the platform's name of the track; "by a machine" when one made it. */
+const captionLangs = (sf: SourceFile) =>
+  fileOf(sf, "platform-captions").map((a) => [/ - platform-captions - (\S+) - platform - modified .*\.vtt$/.exec(base(a.path))?.[1], a.derivation?.params.track, ...(a.derivation?.params.automatic ? ["by a machine"] : [])].join(" ")).sort();
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-capture-"));
@@ -179,7 +180,7 @@ describe("captureUrl", () => {
     expect(originals.map((a) => a.kind).sort()).toEqual(["platform-metadata", "thumbnail", "video"]);
     expect(base(fileOf(sf, "video")[0]!.path)).toMatch(/\.mp4$/);
     // The author's captions, and the automatic one in the language that is spoken; no machine translation (FR-1025).
-    expect(captionLangs(sf)).toEqual(["en", "en-orig"]);
+    expect(captionLangs(sf)).toEqual(["en en", "en en-orig by a machine"]);
     for (const c of fileOf(sf, "platform-captions")) expect(c.derivation).toMatchObject({ provider: "platform", parents: [fileOf(sf, "video")[0]!.id] });
     const transcripts = fileOf(sf, "transcript");
     const vtt = transcripts.find((a) => a.path.endsWith(".vtt"))!;
@@ -358,7 +359,7 @@ describe("captureUrl", () => {
     }
   });
 
-  it("FR-1025: a live stream's chat is not asked for", async () => {
+  it("FR-1025: a live stream's chat is not asked for; the author's second track of a language keeps the language and its name", async () => {
     const p = await project();
     const listed: string[][] = [];
     const submit = client.submit.bind(client);
@@ -368,15 +369,24 @@ describe("captureUrl", () => {
       return r;
     });
     const out = await capture.captureUrl(p.id, YT_CONFLICT, { transcribe: false });
-    expect(listed).toEqual([["aoTest00002.en.vtt", "aoTest00002.mp4"]]);
-    expect(captionLangs(await repo.getSource(p.id, out.sourceId!))).toEqual(["en"]);
+    expect(listed).toEqual([["aoTest00002.en-nP7-2PuUl7o.vtt", "aoTest00002.en.vtt", "aoTest00002.mp4"]]);
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(captionLangs(sf)).toEqual(["en en", "en en-nP7-2PuUl7o"]);
+    expect(fileOf(sf, "platform-captions").map((a) => a.derivation!.params.name).sort()).toEqual(["English", "English - Commentary"]);
+  });
+
+  it("FR-1025: a stream that is live now is not waited for: nothing is stored, with the general sentence", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "live";
+    expect(await capture.captureUrl(p.id, YT, { transcribe: false })).toEqual({ url: YT, status: "failed", errorCode: "NOTHING_SAVED", reason: "The downloader finished but saved no media or platform data for this link." });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
   describe("FR-1025: a refused caption never costs the video", () => {
     it.each([
-      ["the machine translations", "translated", ["en", "en-orig"]],
-      ["the author's caption", "en", ["en-orig"]],
-      ["the automatic caption", "en-orig", ["en"]],
+      ["the machine translations", "translated", ["en en", "en en-orig by a machine"]],
+      ["the author's caption", "en", ["en en-orig by a machine"]],
+      ["the automatic caption", "en-orig", ["en en"]],
       ["every caption", "translated,en,en-orig", []],
     ])("YouTube refuses %s: the video is saved, and nothing is said", async (_what, refused, langs) => {
       process.env.FAKE_REFUSED_CAPTIONS = refused;
@@ -396,7 +406,7 @@ describe("captureUrl", () => {
       expect(await capture.captureUrl(p.id, YT, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: first.sourceId });
       const sf = await repo.getSource(p.id, first.sourceId!);
       expect(fileOf(sf, "platform-metadata")).toHaveLength(2);
-      expect(captionLangs(sf)).toEqual(["en", "en-orig"]);
+      expect(captionLangs(sf)).toEqual(["en en", "en en-orig by a machine"]);
     });
   });
 
@@ -817,7 +827,7 @@ describe("with the real Python media worker", () => {
     expect(out.status).toBe("created");
     const sf = await repo.getSource(p.id, out.sourceId!);
     expect(sf.source.provenance.tool).toEqual({ name: "yt-dlp", version: "2026.10.22" });
-    expect(captionLangs(sf)).toEqual(["en", "en-orig"]);
+    expect(captionLangs(sf)).toEqual(["en en", "en en-orig by a machine"]);
     await wrap("login");
     expect(await real.captureUrl(p.id, YT_CONFLICT, { transcribe: false })).toMatchObject({ status: "failed", errorCode: "LOGIN_REQUIRED", reason: LOGIN_SENTENCE });
   }, 60_000);
@@ -1097,7 +1107,7 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     expect(out).toMatchObject({ status: "incomplete", errorCode: "NO_MEDIA" });
     const sf = await repo.getSource(p.id, out.sourceId!);
     expect(sf.source.availability.status).toBe("incomplete");
-    expect(sf.assets.map((a) => a.kind)).toEqual(["thumbnail", "platform-metadata", "platform-captions", "platform-captions"]);
+    expect(sf.assets.map((a) => a.kind)).toEqual(["thumbnail", "platform-metadata"]);
   });
 
   it("R42b: governance changed during the download → POLICY_CHANGED, nothing stored, one deny audited after the one allow", async () => {

@@ -87,7 +87,7 @@ ERROR_CODES = ("LOGIN_REQUIRED", "RATE_LIMITED", "NOT_FOUND_OR_REMOVED", "GEO_BL
 
 # First match wins; the order matters ("Private video. Sign in if ..." is PRIVATE, not LOGIN_REQUIRED).
 _ERROR_PATTERNS = [
-    ("TOOL_NOT_INSTALLED", re.compile(r"ffmpeg not found", re.I)),
+    ("TOOL_NOT_INSTALLED", re.compile(r"ffmpeg not found|ffmpeg is not installed", re.I)),
     ("PRIVATE", re.compile(r"private video|this (account|profile|user) is private|is private\b|private (account|profile|post)", re.I)),
     ("GEO_BLOCKED", re.compile(r"not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)", re.I)),
     # 5xx: the server asks to be tried later. Placed before NOT_FOUND_OR_REMOVED ("Service Unavailable").
@@ -449,13 +449,13 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
             # a file the app cannot play; mp4 always.
             args += ["--merge-output-format", "mp4"]
     if not enumeration:
-        # The captions the author gave, never a live chat (it lasts as long as the stream) nor YouTube's machine translations
-        # (about 157 for one video; it refuses them after a few). yt-dlp fetches captions before the video: without
-        # --ignore-errors one refused caption ends the run with nothing saved (FR-1025).
-        args += ["--write-subs", "--sub-langs", "all,-live_chat"]
-        if not _on_tiktok(url):  # its captions lie on its file servers, often dozens: no pause between them
-            args += ["--sleep-subtitles", "2"]
-        args.append("--ignore-errors")
+        # No caption yet: yt-dlp fetches them before the video, and one refused would end the run with nothing saved. They
+        # are only listed in the info JSON (without --write-subs TikTok's are not); _fetch_captions gets them (FR-1025).
+        args += ["--write-subs", "--sub-langs", "-all"]
+        # An ffmpeg that cannot start ends the run before the download; without this, picture and sound stay two files.
+        args.append("--abort-on-error")
+        # A stream that is live now would keep the job until it ends: nothing is saved of it.
+        args += ["--match-filters", "!is_live"]
         # A video whose pieces could not all be fetched fails; it is never stored cut short.
         args.append("--abort-on-unavailable-fragments")
     if ffmpeg:
@@ -466,10 +466,10 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
     return [*args, "--", url]
 
 
-# The longest the second run of a download, for the automatic caption, may take.
-ORIGINAL_CAPTION_SEC = 60.0
+# The longest the second run of a download, for the captions, may take: at the start, for each caption, and at most.
+CAPTIONS_SEC = (60.0, 5.0, 300.0)
 # A caption's name that --sub-langs takes as it stands (it reads patterns, lists and "all").
-_CAPTION_NAME_RE = re.compile(r"(?!all$)[A-Za-z0-9]+(-[A-Za-z0-9]+)*")
+_CAPTION_NAME_RE = re.compile(r"(?!all$)[A-Za-z0-9][A-Za-z0-9_-]*")
 
 
 def original_caption(info: object) -> str | None:
@@ -485,30 +485,43 @@ def original_caption(info: object) -> str | None:
     return min(spoken, key=lambda n: (n.split("-")[0] != own, not n.endswith("-orig")), default=None)
 
 
-def _fetch_original_caption(ctx: JobContext, cmd: list[str], out: Path) -> None:
-    """After a finished download, by a run of its own: the automatic caption in the language that is spoken. It reads the
-    first run's info JSON, so it asks YouTube for that one file and for no page again. Refused, late or missing, it leaves
-    the download as it is (FR-1025); a cancel ends the job, as at any other moment."""
+def captions_to_fetch(info: object) -> list[str]:
+    """The names of the captions the author gave, in every language, then of the automatic one in the language that is
+    spoken; never a live chat (it lasts as long as the stream), nor YouTube's machine translations (about 157 for one
+    video; it refuses them after a few)."""
+    given = info.get("subtitles") if isinstance(info, dict) else None
+    names = [n for n in (given if isinstance(given, dict) else ()) if n != "live_chat" and _CAPTION_NAME_RE.fullmatch(n)]
+    spoken = original_caption(info)
+    return names if spoken is None or spoken in names else [*names, spoken]
+
+
+def _fetch_captions(ctx: JobContext, cmd: list[str], out: Path, url: str) -> None:
+    """After a finished download, by a run of its own: the captions. It reads the first run's info JSON, so it asks for no
+    page again. A caption that is refused, late or missing leaves the download as it is (FR-1025); a cancel ends the job,
+    as at any other moment."""
+    start, each, most = CAPTIONS_SEC
     for info in sorted(out.glob("*.info.json")):
         try:
-            name = original_caption(json.loads(info.read_text(encoding="utf-8")))
-            if name is None:
+            names = captions_to_fetch(json.loads(info.read_text(encoding="utf-8")))
+            if not names:
                 continue
             proc = ctx.popen([
                 *cmd, "--ignore-config", "--newline", "--no-color", "-o", os.path.join(out, "%(id)s.%(ext)s"),
-                "--ignore-errors", "--no-overwrites", "--skip-download", "--write-auto-subs", "--sub-langs", name,
-                "--retries", "3", "--load-info-json", str(info),
+                "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", ",".join(names),
+                # TikTok's lie on its file servers, often dozens: no pause between them.
+                *([] if _on_tiktok(url) else ["--sleep-subtitles", "2"]), "--retries", "3", "--load-info-json", str(info),
             ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-            late = threading.Timer(ORIGINAL_CAPTION_SEC, kill_tree, [proc])
+            late = threading.Timer(min(start + each * len(names), most), kill_tree, [proc])
             late.start()
             try:
                 rc = ctx.wait(proc)
             finally:
                 late.cancel()
-            came = any(p.name.startswith(info.name.removesuffix("info.json") + name + ".") for p in out.iterdir())
-            log.info("capture job %s automatic caption rc=%s kept=%s", ctx.job.id, rc, came)
+            stem = info.name.removesuffix("info.json")
+            came = sum(any(p.name.startswith(f"{stem}{n}.") for p in out.iterdir()) for n in names)
+            log.info("capture job %s captions rc=%s kept=%d of %d", ctx.job.id, rc, came, len(names))
         except (OSError, ValueError) as e:
-            log.warning("capture job %s automatic caption: %s", ctx.job.id, type(e).__name__)
+            log.warning("capture job %s captions: %s", ctx.job.id, type(e).__name__)
 
 
 def _gdl_date(d: str, plus_days: int = 0) -> str:
@@ -635,18 +648,6 @@ def _is_finished_media(path: str) -> bool:
     return Path(name).suffix.lower() in _MEDIA_SUFFIXES and not _UNJOINED_RE.search(name)
 
 
-def _comments_cut_short(out: Path) -> bool:
-    """Whether yt-dlp went on after YouTube refused a page of comments (--ignore-errors lets it): comments, but no count of them."""
-    for p in out.glob("*.info.json"):
-        try:
-            info = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(info, dict) and info.get("extractor_key") == "Youtube" and isinstance(info.get("comments"), list) and info.get("comment_count") is None:
-            return True
-    return False
-
-
 def _split_comments(out: Path) -> None:
     """Moves yt-dlp's `comments` out of each info JSON into `<id>.comments.json` next to it."""
     for p in sorted(out.rglob("*.info.json")):
@@ -708,12 +709,10 @@ def run(job: Job, ctx: JobContext) -> dict:
         errf.seek(0)
         stderr = errf.read()
 
-    if tool == "yt-dlp" and downloads and rc == 0:
-        _fetch_original_caption(ctx, cmd, out)
+    if tool == "yt-dlp" and downloads and rc == 0 and any(_is_finished_media(str(f)) for f in out.iterdir()):
+        _fetch_captions(ctx, cmd, out, job.input)
     comments_wanted = bool(params.get("includeComments"))
-    comments_cut = False
     if comments_wanted and tool == "yt-dlp":
-        comments_cut = rc != 0 and _comments_cut_short(out)
         _split_comments(out)
     if tool == "yt-dlp":
         _name_thumbnails(out)
@@ -726,11 +725,10 @@ def run(job: Job, ctx: JobContext) -> dict:
         code = map_error(stderr)
         detail = redact("\n".join(stderr.strip().splitlines()[-20:]))
         if tool == "yt-dlp" and not enumeration:
-            # Info JSON, captions and the thumbnail are written before the picture and sound, so they
+            # Info JSON and the thumbnail are written before the picture and sound, so they
             # prove nothing. A lost connection, a full disk or a vanished ffmpeg always fails; any other
-            # failure is partial only when a finished video or audio file was written. Comments that were
-            # refused fail it too: a whole-channel run then waits and asks again.
-            keep = not comments_cut and code not in DOWNLOAD_FAILS_ALWAYS and any(_is_finished_media(f) for f in files)
+            # failure is partial only when a finished video or audio file was written.
+            keep = code not in DOWNLOAD_FAILS_ALWAYS and any(_is_finished_media(f) for f in files)
         else:
             # Asked for a list or for details, only a details file is an answer (FR-1028).
             keep = bool(infos if enumeration else files)

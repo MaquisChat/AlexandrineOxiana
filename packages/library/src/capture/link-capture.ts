@@ -233,11 +233,18 @@ function detailsOfPost(details: Array<Record<string, unknown> | undefined>, c: C
   return details.find((d) => d && d.id === c.postId) ?? details.find((d) => d?._type === "playlist") ?? details[0];
 }
 
-/** A BCP-47-looking language segment of a caption file name (`<id>.<lang>.vtt`). */
-function captionLang(file: string): string {
+/** The name the platform gives a caption track (`<id>.<track>.vtt`). */
+function captionTrack(file: string): string {
   const parts = basename(file).split(".");
-  const lang = parts.length >= 3 ? parts[parts.length - 2]! : "";
-  return /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$/.test(lang) ? lang : "und";
+  return parts.length >= 3 ? parts[parts.length - 2]! : "";
+}
+
+/**
+ * The language in a caption track's name: with its script and region, else its first part alone. `en-orig` is YouTube's
+ * automatic caption in the language that is spoken, `en-eEY6OEpapPo` an author's second English track (FR-1025).
+ */
+function captionLang(track: string): string {
+  return /^[A-Za-z]{2,3}(-[A-Za-z]{4})?(-([A-Za-z]{2}|\d{3}))?$/.test(track.replace(/-orig$/, "")) ? track.replace(/-orig$/, "") : (/^[A-Za-z]{2,3}(?=-)/.exec(track)?.[0] ?? "und");
 }
 
 /** The `consent.defaultLegalBasis` category link capture uses. */
@@ -712,11 +719,16 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       let captionsFailed = false;
       for (const f of captions) {
         checkOpen();
+        const track = captionTrack(f);
+        const about = details.find((d) => d && basename(f).startsWith(`${String(d.id)}.`));
+        const forms = (key: string) => (isRecord(about?.[key]) ? about[key][track] : undefined);
+        const [given, spoken] = [forms("subtitles"), forms("automatic_captions")];
+        const named = Array.isArray(given) && isRecord(given[0]) && typeof given[0].name === "string" ? given[0].name : undefined;
         try {
           await repo.addDerivedAsset(projectId, sf.source.id, {
             fromPath: f,
             kind: "platform-captions",
-            lang: captionLang(f),
+            lang: captionLang(track),
             tool: "platform",
             ext: extOf(f),
             ...(result.encrypted ? { fromEncrypted: true } : {}),
@@ -725,7 +737,8 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
               operation: "platform-captions",
               provider: "platform",
               ranAt: platform,
-              params: { tool: toolName },
+              // The stored details list no captions: what the author called this one, or that a machine made it.
+              params: { tool: toolName, track, ...(named ? { name: named } : {}), ...(!given && spoken ? { automatic: true } : {}) },
               at,
               triggeredBy: "capture",
             },

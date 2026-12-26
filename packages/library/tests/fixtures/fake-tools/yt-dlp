@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Fake yt-dlp for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, notfound, partial (the post's
-// last video is refused with 429: a post with several videos keeps those before it), infoonly (no video comes).
+// last video is refused with 429: a post with several videos keeps those before it), infoonly (no video comes),
+// live (the post is a stream that is live now: with the filter "!is_live" the run ends well and writes nothing).
 // FAKE_REFUSED_CAPTIONS: names of captions, comma-separated, or "translated" (the machine translations): refused with 429.
 // FAKE_FIXTURE names the fixture for links without one of their own (short links; `tiktok-pictures.info.json`: a picture post; a film
 // that must be paid, for which the real tool goes to the trailer). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
@@ -58,6 +59,7 @@ function soundOf(info) {
 
 /** `info`: what the platform says of the post; `noMedia`: no video comes; `refused`: the video is refused with 429; `noDetails`: the disk is full before the details file. */
 function savePost(info, { noMedia = false, refused = false, noDetails = false, bytes = "fake video bytes " } = {}) {
+  if (mode === "live" && args.includes("!is_live")) return console.log(`[download] ${info.title} does not pass filter (!is_live), skipping ..`);
   const captions = args.includes("--write-subs") ? { ...info.subtitles } : {};
   // The author's caption goes before the automatic one of the same name.
   if (args.includes("--write-auto-subs")) for (const [name, forms] of Object.entries(info.automatic_captions ?? {})) captions[name] ??= forms;
