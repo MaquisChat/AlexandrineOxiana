@@ -1974,6 +1974,8 @@ Found 25 December 2026 UTC, measured up to one hour. An interview of two or thre
 
 Found 25 December 2026 UTC with real camera files: 21 of 23 failed. The helper reads the picture's details after it has closed the file (`ao_worker/image_proxy.py:59-63`). The one raw photo in the tests is of a kind for which this cannot show. The app says "the media helper could not finish it (3 attempts)", and an export can leave the photo out. Being repaired on `wip/fr1055-real-pictures`, with FR-1056 to FR-1058. The import from a camera folder does not take Panasonic and Pentax raw files; that stays as it is.
 
+**Ruling of the coordinator, 26 December 2026, 09:01 UTC.** (for `wip/fr1055-real-pictures`) (1) An uncompressed TIFF marked as held upright comes out scrambled when Pillow opens it by name: repaired in this change (the picture is read from an open file, not through a memory map), with a test over the kinds of point (grey 8 and 16 bit, RGB) and all eight orientations. A garbled copy that is called done is not acceptable. (2) The same for a TIFF marked as held upright with a place that cannot be written: the copy is made without the place. (3) Two very large pictures at once, and a cut-off HEIC that ends as done, get entries of their own; the second needs a sentence. (4) When joining, `packages/library/src/extract/exif.ts` keeps the library's half of FR-1106.
+
 ### FR-1056 — A photo with an empty place block gets no viewing copy
 
 Found 25 December 2026 UTC with real files. Some phones and cameras write a place that holds nothing. Under the default rule for places the helper fails on it. Being repaired.
