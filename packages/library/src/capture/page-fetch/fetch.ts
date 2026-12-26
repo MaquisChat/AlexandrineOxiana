@@ -262,6 +262,8 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
       redirects += item.redirects;
       item.address = url + (frame.urlFragment ?? "");
       if (socialAddress(url)) return end("platform");
+      // The browser shows a picture, a film or a sound in a page of its own making. It is a file all the same.
+      if (/^(?:image|video|audio)\//i.test(item.response?.headers()["content-type"] ?? "")) return end("download");
     }
     wake();
   });

@@ -169,4 +169,15 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
     const { run } = await visit({ "/long": html("Long", '<div style="height:4000px"></div>' + script('onscroll=()=>{location="about:blank"}')) });
     await expect(run()).rejects.toMatchObject({ end: "no-answer" });
   });
+  it.each(["image/png", "image/svg+xml", "video/mp4", "Audio/MPEG"])("ends as for a file when the answer is %s", async type => {
+    const file = type === "image/svg+xml" ? '<svg xmlns="http://www.w3.org/2000/svg"><rect width="9" height="9"/></svg>'
+      : Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+    const { run } = await visit({ "/file": res => res.writeHead(200, { "Content-Type": type }).end(file) });
+    await expect(run()).rejects.toMatchObject({ end: "download" });
+  });
+
+  it("saves a page that only shows a picture", async () => {
+    const { run } = await visit({ "/page": html("Page", '<img src="/dot">'), "/dot": res => res.writeHead(200, { "Content-Type": "image/svg+xml" }).end("<svg/>") });
+    expect(await run()).toMatchObject({ title: "Page" });
+  });
 });
