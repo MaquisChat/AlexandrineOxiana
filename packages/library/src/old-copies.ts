@@ -48,8 +48,10 @@ export interface PendingOldCopy {
    * of the moved projects outside what it deletes), or a destruction under the retention rule still
    * names the copy. Later retry passes go on looking at the place; the record is dropped once the
    * place holds nothing of the library and no destruction names it. Never offered for deletion again.
+   * `emptied` (FR-1132): the place was seen to hold nothing, and the record is kept only for a destruction that names the
+   * copy already, perhaps in the other part of a split; no new destruction names it.
    */
-  deleted?: { at: string; remains: boolean };
+  deleted?: { at: string; remains: boolean; emptied?: true };
 }
 
 export interface VerifiedHashes {
@@ -366,6 +368,14 @@ export async function getPendingOldCopy(deps: CfgDeps, id: string): Promise<Pend
   return (await load(deps)).find((r) => r.id === id);
 }
 
+/** FR-1132: what else than a library's id ties a listed old copy to a destruction (oldCopiesOfLibrary). */
+export interface OldCopiesAlso {
+  /** The project the destruction was made in: a copy whose move took it, whatever id the library had then. */
+  projectId?: string;
+  /** The copies a destruction names already (this computer's record ids). */
+  ids?: ReadonlySet<string>;
+}
+
 /**
  * Every old copy this computer lists for the library `libraryId`, finished or not, its offer expired
  * or not, deleted with remains or not (a destruction under the retention rule must know them all,
@@ -373,10 +383,15 @@ export async function getPendingOldCopy(deps: CfgDeps, id: string): Promise<Pend
  * library it was cannot be told, so the list is not the whole truth, R409 a, b). `all`: the whole
  * list, other libraries' records too, in the order the moves were recorded. Throws
  * OldCopiesUnreadableError when the list cannot be read.
+ *
+ * FR-1132: a split gives the library that stays a new id, while the old copies made before it stay listed under the old
+ * one. `also` finds those by what does not change: a project's id (a move and a split keep it, a restored copy gets a
+ * new one), or the record's own.
  */
-export async function oldCopiesOfLibrary(deps: CfgDeps, libraryId: string): Promise<{ records: PendingOldCopy[]; all: PendingOldCopy[]; damaged: boolean }> {
+export async function oldCopiesOfLibrary(deps: CfgDeps, libraryId: string, also: OldCopiesAlso = {}): Promise<{ records: PendingOldCopy[]; all: PendingOldCopy[]; damaged: boolean }> {
   const { records: all, damaged } = await readList(deps);
-  return { records: all.filter((r) => r.libraryId === libraryId), all, damaged };
+  const took = (r: PendingOldCopy) => also.projectId !== undefined && Array.isArray(r.movedProjectIds) && r.movedProjectIds.includes(also.projectId);
+  return { records: all.filter((r) => r.libraryId === libraryId || took(r) || also.ids?.has(r.id) === true), all, damaged };
 }
 
 /**
@@ -388,6 +403,16 @@ export async function markPendingDeleted(deps: CfgDeps, id: string, remains: boo
     const r = all.find((x) => x.id === id);
     if (!r) return { records: null, result: undefined };
     r.deleted = { at: deps.clock().toISOString(), remains: remains || r.deleted?.remains === true };
+    return { records: all, result: undefined };
+  });
+}
+
+/** FR-1132: the place of the deleted old copy `id` was seen to hold nothing, and its record is kept: see PendingOldCopy.deleted. */
+export async function markPendingEmptied(deps: CfgDeps, id: string): Promise<void> {
+  return changeList(deps, async (all) => {
+    const r = all.find((x) => x.id === id);
+    if (!r?.deleted || r.deleted.emptied) return { records: null, result: undefined };
+    r.deleted.emptied = true;
     return { records: all, result: undefined };
   });
 }
