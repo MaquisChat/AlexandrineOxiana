@@ -606,9 +606,9 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
 
       // The post's own id is known only now: a short link names none, and a private reel's long link or a paid film's (its
       // trailer comes) names another than the one that is stored; a highlight comes back under its number in
-      // letters. The duplicate check again, for both (FR-1030).
+      // letters, and an earlier version stored a story under its letters. The duplicate check again, for all of them (FR-1030).
       const returned = typeof snap.id === "string" || typeof snap.id === "number" ? String(snap.id) : undefined;
-      for (const id of new Set([c.postId, returned])) if (!existing && id) existing = await findExisting(projectId, platform, id);
+      for (const id of new Set([c.postId, returned, typeof raw?.id === "string" ? raw.id : undefined])) if (!existing && id) existing = await findExisting(projectId, platform, id);
       if (existing) {
         if (!opts.refreshIfExists) return { url, status: "duplicate", sourceId: existing };
         if (!raw) return failed(url, partialCode ?? "NOTHING_SAVED");

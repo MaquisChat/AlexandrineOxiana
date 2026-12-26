@@ -109,8 +109,8 @@ function gdlTimestamp(v: unknown): number | undefined {
 
 /**
  * The number of the one story that an Instagram address names (`/stories/<name>/<number>/`, or one shared out of a
- * highlight), or undefined. The picture tool gives every story the id of the person or the highlight it is taken from;
- * its own number is `media_id`.
+ * highlight), or undefined. The picture tool gives every story the id and the day of the person or the highlight it is
+ * taken from (`post_shortcode`, `post_date`); its own are `media_id` and `date`. The video tool gives the number in letters.
  */
 export function storyNumber(c: ClassifiedUrl): string | undefined {
   if (c.platform !== "instagram" || c.postId) return undefined;
@@ -118,10 +118,18 @@ export function storyNumber(c: ClassifiedUrl): string | undefined {
   return /^\/stories\/[^/]+\/(\d+)/.exec(u.pathname)?.[1] ?? (u.pathname.startsWith("/s/") ? /^\?story_media_id=(\d+)/.exec(u.search)?.[1] : undefined);
 }
 
+/** An Instagram number as Instagram writes it in letters. */
+function inLetters(number: string): string {
+  let s = "";
+  for (let n = BigInt(number); n > 0n; n /= 64n) s = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[Number(n % 64n)]! + s;
+  return s;
+}
+
 /**
  * The snapshot used for verification and kept in provenance: the stripped platform JSON plus the
  * identity keys the checks read (`id`, `owner_username`, `timestamp`) when the tool names them
- * differently. Added keys are derived only from the tool's own fields, and never overwrite. One exception: the day a
+ * differently. Added keys are derived only from the tool's own fields, and never overwrite. Two exceptions: the id of the
+ * Instagram story that was asked for is its number, as in its address, also when the tool gives it in letters; and the day a
  * YouTube premiere or past stream was shown (`release_timestamp`) takes the place of the day it was put in, which may
  * differ by days or years; that one stays in the stored details.
  */
@@ -130,13 +138,15 @@ export function verificationSnapshot(stripped: Record<string, unknown>, c: Class
   const add = (k: string, v: unknown) => {
     if (s[k] === undefined && v !== undefined) s[k] = v;
   };
+  const story = storyNumber(c);
   if (tool === "gallery-dl") {
     const author = isRecord(s.author) ? s.author : {};
-    add("id", (storyNumber(c) ? str(s.media_id) : undefined) ?? str(s.post_shortcode) ?? (c.kind === "story-highlight" ? c.postId : undefined) ?? str(s.shortcode) ?? str(s.id));
+    add("id", (story ? str(s.media_id) : undefined) ?? str(s.post_shortcode) ?? (c.kind === "story-highlight" ? c.postId : undefined) ?? str(s.shortcode) ?? str(s.id));
     add("owner_username", str(s.username) ?? str(author.uniqueId));
-    add("timestamp", gdlTimestamp(s.post_date) ?? gdlTimestamp(s.date) ?? (typeof s.createTime === "number" ? s.createTime : undefined));
+    add("timestamp", (story ? gdlTimestamp(s.date) : undefined) ?? gdlTimestamp(s.post_date) ?? gdlTimestamp(s.date) ?? (typeof s.createTime === "number" ? s.createTime : undefined));
     add("description", str(s.desc));
   }
+  if (story && s.id === inLetters(story)) s.id = story;
   if (c.platform === "youtube" && typeof s.release_timestamp === "number") {
     s.timestamp = s.release_timestamp;
     delete s.upload_date;
@@ -235,7 +245,7 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
 
   // Date: the timestamp (UTC), else upload_date; every date the platform gives is evidence.
   let issued: string | undefined;
-  const tsKey = p === "youtube" && typeof raw.release_timestamp === "number" ? "release_timestamp" : typeof raw.timestamp === "number" ? "timestamp" : raw.post_date ? "post_date" : raw.date ? "date" : typeof raw.createTime === "number" ? "createTime" : undefined;
+  const tsKey = p === "youtube" && typeof raw.release_timestamp === "number" ? "release_timestamp" : typeof raw.timestamp === "number" ? "timestamp" : raw.post_date && !(tool === "gallery-dl" && storyNumber(c) && gdlTimestamp(raw.date) !== undefined) ? "post_date" : raw.date ? "date" : typeof raw.createTime === "number" ? "createTime" : undefined;
   const ts = typeof snap.timestamp === "number" ? snap.timestamp : undefined;
   if (ts !== undefined && tsKey) {
     issued = utcDate(ts);

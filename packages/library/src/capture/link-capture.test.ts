@@ -590,18 +590,39 @@ describe("FR-1026: one link, one post", () => {
     expect(fileOf(sf, "image")).toHaveLength(1);
     worker.submitted.length = 0;
     process.env.FAKE_FIXTURE = "instagram-reel.info.json";
-    expect(await capture.captureUrl(p.id, story, { transcribe: false })).toMatchObject({ status: "created" });
-    expect(asked()).toEqual([["yt-dlp", story]]);
+    const video = "https://www.instagram.com/stories/fake.photographer/3100000000000000002/";
+    expect(await capture.captureUrl(p.id, video, { transcribe: false })).toMatchObject({ status: "created" });
+    expect(asked()).toEqual([["yt-dlp", video]]);
+  });
+
+  it("a video story that an earlier version stored under its number in letters is a duplicate", async () => {
+    process.env.FAKE_FIXTURE = "instagram-reel.info.json";
+    const p = await project();
+    const url = "https://www.instagram.com/stories/fake.photographer/3100000000000000001/";
+    const { sourceId } = await capture.captureUrl(p.id, url, { transcribe: false });
+    await repo.updateSource(p.id, sourceId!, { identifiers: { platform: "instagram", platformPostId: "CsFaZNTtgAB", url } });
+    expect(await capture.captureUrl(p.id, url, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId });
+  });
+
+  it.each([["its own address first", 0], ["the shared link first", 1]])("a video story by its own address and shared out of a highlight is one source (%s)", async (_, first) => {
+    process.env.FAKE_FIXTURE = "instagram-reel.info.json";
+    const links = ["https://www.instagram.com/stories/fake.photographer/3100000000000000001/", "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTAwMDAwMDAwMDAwMDAy?story_media_id=3100000000000000001"];
+    const p = await project();
+    const out = await capture.captureUrl(p.id, links[first]!, { transcribe: false });
+    expect(out).toMatchObject({ sourceId: expect.any(String) });
+    expect(await capture.captureUrl(p.id, links[1 - first]!, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(worker.submitted.map((j) => j.params.tool)).toEqual(first ? ["gallery-dl", "yt-dlp"] : ["yt-dlp", "gallery-dl"]);
   });
 
   it.each([
     ["by the person", (n: string) => `https://www.instagram.com/stories/fake.photographer/${n}/`],
     ["shared out of one highlight", (n: string) => `https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTAwMDAwMDAwMDAwMDAy?story_media_id=${n}`],
-  ])("two picture stories of one person are two sources, each with its own number (%s); the same link again is a duplicate, or refreshes it", async (_, linkOf) => {
+  ])("two picture stories of one person are two sources, each with its own number and day (%s); the same link again is a duplicate, or refreshes it", async (_, linkOf) => {
     const p = await project();
     const numbers = ["3100000000000000001", "3100000000000000002"];
+    const days = ["2020-11-01", "2020-11-02"];
     const ids: string[] = [];
-    for (const n of numbers) {
+    for (const [i, n] of numbers.entries()) {
       const out = await capture.captureUrl(p.id, linkOf(n), { transcribe: false });
       expect(out).toMatchObject({ sourceId: expect.any(String) });
       expect(out.status).not.toBe("duplicate");
@@ -609,6 +630,9 @@ describe("FR-1026: one link, one post", () => {
       expect(sf.source.identifiers).toEqual({ platform: "instagram", platformPostId: n, url: linkOf(n) });
       expect([sf.verification["/identifiers/platformPostId"]?.status, sf.verification["/identifiers/url"]?.status]).toEqual(["verified", "verified"]);
       expect(sf.fieldEvidence.find((e) => e.field === "/identifiers/platformPostId")).toMatchObject({ value: n, source: { ref: "/media_id" } });
+      // Not the day of the whole that the story is taken from.
+      expect([sf.source.issued, sf.verification["/issued"]?.status]).toEqual([days[i], "verified"]);
+      expect(sf.fieldEvidence.filter((e) => e.field === "/issued")).toMatchObject([{ value: days[i], source: { ref: "/date" } }]);
       ids.push(out.sourceId!);
     }
     expect(new Set(ids).size).toBe(2);

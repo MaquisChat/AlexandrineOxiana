@@ -39,3 +39,18 @@ describe("a YouTube video's creators", () => {
     expect(read({ creators }).draft.creators).toEqual([{ literal: "Fake Channel", role: "channel", handle: "@fake_channel" }]);
   });
 });
+
+describe("one Instagram story from the video tool", () => {
+  const url = "https://www.instagram.com/stories/fake.photographer/3100000000000000001/";
+  const idOf = (id: string) => {
+    const c = classifyUrl(url);
+    const raw = { id, webpage_url: url, timestamp: 1604916000 };
+    const snap = verificationSnapshot(raw, c, "yt-dlp");
+    const { draft, evidence } = buildDraft(snap, raw, c, "yt-dlp", "2026-12-25T06:00:00.000Z");
+    return [draft.identifiers.platformPostId, verifyDraft(draft, evidence, { platformSnapshot: snap }).fields["/identifiers/platformPostId"]!.status];
+  };
+  it("has the number of its address, which the tool gives in letters; another story than asked for is marked for review", () => {
+    expect(idOf("CsFaZNTtgAB")).toEqual(["3100000000000000001", "verified"]);
+    expect(idOf("CsFaZNTtgAC")).toEqual(["CsFaZNTtgAC", "conflict"]);
+  });
+});

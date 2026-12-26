@@ -266,6 +266,13 @@ if (!info && process.env.FAKE_FIXTURE) {
   info = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8"));
   if (info.vcodec === "none") fail(`ERROR: Unsupported URL: ${info.webpage_url.replace("/video/", "/photo/")}?_r=1&_t=ZM-fake`);
 }
+// One story, by its number: the real tool gives it that number in letters (extractor/instagram.py, _pk_to_id).
+const story = /^\/stories\/(?!highlights\/)[^/]+\/(\d+)/.exec(pathname)?.[1];
+if (info && story) {
+  let id = "";
+  for (let x = BigInt(story); x > 0n; x /= 64n) id = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[Number(x % 64n)] + id;
+  info = { ...info, id, webpage_url: url };
+}
 if (!info) {
   console.error("ERROR: Unsupported URL: no fake fixture for this link");
   process.exit(1);
