@@ -321,3 +321,11 @@ test("the kept HTML holds the text of components and of frames of the same site,
   expect(html).not.toMatch(/<script|<style|onclick|onload|Handler|foreign words|closed words/);
   await page.close();
 });
+
+test("a page whose address is longer than the app accepts is saved under its canonical address (FR-1087)", async () => {
+  serve("/search", `<!doctype html><title>Search</title><link rel="canonical" href="${SITE}/search">${words(3)}`);
+  const long = `${SITE}/search?q=${"tide+".repeat(500)}`;
+  const page = await open(long);
+  expect((await capture(long)).url).toBe(`${SITE}/search`);
+  await page.close();
+});
