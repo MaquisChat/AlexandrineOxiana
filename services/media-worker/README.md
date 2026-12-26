@@ -163,11 +163,16 @@ Capture errors map to `LOGIN_REQUIRED`, `RATE_LIMITED`, `NOT_FOUND_OR_REMOVED`, 
 fails after downloading some media is `done` with `partial: true` and the code in `errorCode`.
 
 Image proxies keep the source's ICC profile. Capture metadata (time, device) of RAW files comes
-from Pillow reading them as TIFF, which works for DNG, CR2, NEF and ARW; **CR3, RAF and ORF
-proxies carry no capture metadata** (rawpy exposes none).
+from Pillow reading them as TIFF, which works for CR2, NEF and most DNG; **ARW, CR3, RAF, ORF, RW2,
+PEF and some DNG proxies carry no capture metadata** (Pillow cannot open them, and rawpy exposes
+none). Pictures of up to 300 million points (a WebP: 180 million) are opened, those above 50 million one at a time (both rules
+do not look at camera RAW files); larger ones, and files
+that were cut off, are `UNSUPPORTED_INPUT`. So are most damaged ones; a few damaged HEIC and AVIF files, whose reader
+fails in another way, end as `INTERNAL`. Grey pictures of 16 bits are scaled to 8; those with floating-point,
+signed or 32-bit values go from their smallest to their largest value.
 
 Location: `coarsen` rounds GPS to one decimal (≈ city level) and drops altitude and the other GPS
-fields; `strip` removes them. Video `strip`/`coarsen` drop all container metadata and rewrite
+fields (a place with any part missing or unreadable is dropped whole); `strip` removes them. Video `strip`/`coarsen` drop all container metadata and rewrite
 only creation time and device make/model (and, for `coarsen`, the rounded ISO 6709 location; the
 MP4 muxer writes it with four decimals, e.g. `+40.7000-074.0000/`).
 

@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ExifTool } from "exiftool-vendored";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FIXTURE_DOI, FIXTURE_ISBN, buildMobi, buildPdf, buildZip, generateFixtures, type GeneratedFixtures } from "../../../../tests/fixtures/generate.mjs";
 import { docxText } from "./docx.js";
@@ -309,6 +310,103 @@ describe("capturedAtSource", () => {
     expect(mediaFromTags({ ModifyDate: "2019:01:02 03:04:05" })).toEqual({ capturedAt: "2019-01-02T03:04:05", capturedAtSource: "modified" });
     expect(mediaFromTags({ DateTimeOriginal: "2019:01:02 03:04:05" }).capturedAtSource).toBe("original");
     expect(mediaFromTags({ CreateDate: "2019:01:02 03:04:05" }).capturedAtSource).toBe("created");
+  });
+});
+
+describe("FR-1058: the time of filming, impossible times and guessed zones", () => {
+  // Every film of an iPhone holds both: CreateDate is when this file was written, CreationDate when it was filmed.
+  const COPIED = "2019:11:03 18:07:30";
+  const FILMED = "2018:04:06 17:26:41+01:00";
+
+  it("a film's time and zone are those of the filming, not of the copy", () => {
+    const want = { capturedAt: "2018-04-06T17:26:41+01:00", capturedAtSource: "created", tzOffset: "+01:00" };
+    expect(mediaFromTags({ CreateDate: COPIED, MediaCreateDate: COPIED, ModifyDate: COPIED, CreationDate: FILMED })).toEqual(want);
+    expect(mediaFromTags({ SubSecCreateDate: `${COPIED}.25`, CreateDate: COPIED, CreationDate: FILMED })).toEqual(want);
+  });
+
+  it("the time and its zone come from one and the same entry", () => {
+    // The original time comes first as before: the zone of another entry is not put beside it.
+    expect(mediaFromTags({ DateTimeOriginal: "2018:04:06 09:26:41", CreationDate: FILMED })).toEqual({ capturedAt: "2018-04-06T09:26:41", capturedAtSource: "original" });
+    expect(mediaFromTags({ CreationDate: FILMED, OffsetTimeOriginal: "+09:00" })).toMatchObject({ capturedAt: "2018-04-06T17:26:41+01:00", tzOffset: "+01:00" });
+  });
+
+  it("a time of filming without a zone does not come before the others; photos keep their order", () => {
+    expect(mediaFromTags({ CreateDate: COPIED, CreationDate: "2018:04:06 17:26:41" }).capturedAt).toBe("2019-11-03T18:07:30");
+    expect(mediaFromTags({ SubSecDateTimeOriginal: "2024:07:14 18:30:05.12", DateTimeOriginal: "2024:07:14 18:30:05", CreateDate: COPIED, OffsetTimeOriginal: "-04:00" })).toEqual({
+      capturedAt: "2024-07-14T18:30:05.12",
+      capturedAtSource: "original",
+      tzOffset: "-04:00",
+    });
+  });
+
+  it("a time whose year is not between 1900 and next year is passed over for the next good one, or left out", () => {
+    const next = new Date().getUTCFullYear() + 1;
+    // As the reader hands on a year of five digits (a real public film says 40096).
+    const far = { toISOString: () => "+040096-09-19T03:52:44.000Z", hasZone: true, inferredZone: true, tzoffsetMinutes: 0 };
+    expect(mediaFromTags({ CreateDate: far as never, MediaCreateDate: "2016:11:27 10:00:00" })).toEqual({ capturedAt: "2016-11-27T10:00:00", capturedAtSource: "created" });
+    expect(mediaFromTags({ CreateDate: far as never, Duration: 3 })).toEqual({ durationSec: 3 });
+    for (const year of ["1899", String(next + 1), "9999"]) expect(mediaFromTags({ DateTimeOriginal: `${year}:01:02 03:04:05`, CreationDate: `${year}:01:02 03:04:05+01:00` }), year).toEqual({});
+    for (const year of ["1900", String(next)]) expect(mediaFromTags({ DateTimeOriginal: `${year}:01:02 03:04:05` }).capturedAt, year).toBe(`${year}-01-02T03:04:05`);
+  });
+
+  it("a photo's entry named CreationDate does not come before its CreateDate, nor does one with a guessed zone in a film", () => {
+    for (const MIMEType of ["image/jpeg", "image/heic", "image/png"]) expect(mediaFromTags({ MIMEType, CreateDate: COPIED, CreationDate: FILMED }), MIMEType).toEqual({ capturedAt: "2019-11-03T18:07:30", capturedAtSource: "created" });
+    const guessed = { toISOString: () => "2018-04-06T17:26:41+01:00", hasZone: true, inferredZone: true, tzoffsetMinutes: 60 };
+    expect(mediaFromTags({ MIMEType: "video/quicktime", CreateDate: COPIED, CreationDate: guessed as never })).toEqual({ capturedAt: "2019-11-03T18:07:30", capturedAtSource: "created" });
+  });
+
+  it("the zone of the camera's own clock is one that the file states", () => {
+    const taken = { toISOString: () => "2024-07-14T18:30:05+02:00", hasZone: true, inferredZone: true, tzoffsetMinutes: 120 };
+    for (const tzSource of ["TimeZone", "TimeZoneOffset"]) {
+      expect(mediaFromTags({ MIMEType: "image/jpeg", DateTimeOriginal: taken as never, tzSource }).capturedAt, tzSource).toBe("2024-07-14T18:30:05+02:00");
+      expect(mediaFromTags({ MIMEType: "image/jpeg", ModifyDate: taken as never, tzSource }).capturedAt, tzSource).toBe("2024-07-14T18:30:05+02:00");
+    }
+    expect(mediaFromTags({ MIMEType: "image/jpeg", DateTimeOriginal: taken as never, tzSource: "GPSLatitude/GPSLongitude" }).capturedAt).toBe("2024-07-14T18:30:05");
+    // The zone of one time's own entry is stated for that time; for the time of the last change only the camera's clock is.
+    for (const tzSource of ["OffsetTimeOriginal", "OffsetTimeDigitized"]) {
+      expect(mediaFromTags({ MIMEType: "image/jpeg", DateTimeOriginal: taken as never, tzSource }).capturedAt, tzSource).toBe("2024-07-14T18:30:05+02:00");
+      expect(mediaFromTags({ MIMEType: "image/jpeg", ModifyDate: taken as never, tzSource }).capturedAt, tzSource).toBe("2024-07-14T18:30:05");
+    }
+    // A photo whose only time is a CreationDate that states its zone keeps that zone.
+    expect(mediaFromTags({ MIMEType: "image/heic", CreationDate: FILMED })).toMatchObject({ capturedAt: "2018-04-06T17:26:41+01:00", tzOffset: "+01:00" });
+  });
+
+  describe("read from files", () => {
+    let et: ExifTool;
+    beforeAll(() => {
+      et = new ExifTool({ maxProcs: 1 });
+    });
+    afterAll(() => et.end());
+
+    /** The made camera photo with other tags. */
+    const photo = async (name: string, tags: Record<string, unknown>) => {
+      const p = join(tmp, name);
+      await copyFile(fx.cameraTiff, p);
+      await et.write(p, { OffsetTimeOriginal: null, ...tags } as never, { writeArgs: ["-overwrite_original"] });
+      return (await extractMetadata(p, "image/tiff")).media!;
+    };
+
+    it("a zone guessed from the place is left out; the local time and the place stay", async () => {
+      const m = await photo("no-zone.tif", {});
+      expect(m).toMatchObject({ capturedAt: "2024-07-14T18:30:05", capturedAtSource: "original", gps: { lat: 40.6892, lon: -74.0445 } });
+      expect(m.tzOffset).toBeUndefined();
+    });
+
+    it("a zone guessed from a second time is left out", async () => {
+      const m = await photo("second-time.tif", { "GPS:all": null, GPSDateStamp: "2024:07:14", GPSTimeStamp: "22:30:05" });
+      expect(m).toMatchObject({ capturedAt: "2024-07-14T18:30:05", capturedAtSource: "original" });
+      expect(m.tzOffset).toBeUndefined();
+    });
+
+    it("the zone of an original time that is passed over is not put beside the time of the last change", async () => {
+      const m = await photo("changed.tif", { "GPS:all": null, DateTimeOriginal: "0001:01:01 00:00:00", CreateDate: null, ModifyDate: "2024:05:05 09:00:00", "ExifIFD:OffsetTimeOriginal": "+09:00" });
+      expect(m).toMatchObject({ capturedAt: "2024-05-05T09:00:00", capturedAtSource: "modified" });
+      expect(m.tzOffset).toBeUndefined();
+    });
+
+    it("a zone that the file states in an entry of its own stays", async () => {
+      expect((await photo("own-zone.tif", { OffsetTimeDigitized: "+02:00" })).capturedAt).toBe("2024-07-14T18:30:05+02:00");
+    });
   });
 });
 

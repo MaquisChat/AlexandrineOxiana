@@ -18,8 +18,8 @@ let instance: ExifTool | undefined;
 export const EXIFTOOL_TASK_TIMEOUT_MS = 120_000;
 
 function exiftool(): ExifTool {
-  // geolocation off: no reverse lookups; no time zone is inferred from GPS (tzOffset comes only
-  // from what the file states).
+  // geolocation off: no reverse lookups. The reader still guesses a time zone, from the place or from a second time;
+  // `mediaFromTags` leaves such a guess out.
   instance ??= new ExifTool({ maxProcs: 2, geolocation: false, taskTimeoutMillis: EXIFTOOL_TASK_TIMEOUT_MS });
   return instance;
 }
@@ -45,6 +45,12 @@ function offsetOf(minutes: number): string {
   const sign = minutes < 0 ? "-" : "+";
   const a = Math.abs(minutes);
   return `${sign}${String(Math.floor(a / 60)).padStart(2, "0")}:${String(a % 60).padStart(2, "0")}`;
+}
+
+/** Whether an ISO time's year can be a capture time's: 1900 to next year. Anything else is a damaged or empty entry (a real film says 40096, FR-1058). */
+function likelyYear(iso: string): boolean {
+  const year = /^(\d{4})-/u.exec(iso)?.[1];
+  return year !== undefined && Number(year) >= 1900 && Number(year) <= new Date().getUTCFullYear() + 1;
 }
 
 /** ISO text of an ExifTool date, plus its zone when the file states one (not inferred). */
@@ -75,14 +81,24 @@ const PLACE_TAG = /^(?:City|Sub-?location|Province-?State|State|Country|Country-
 /** The tags that name the file's own place in numbers: latitude, longitude, or both in one position (FR-1106). */
 const COORDINATE_TAGS = ["GPSLatitude", "GPSLongitude", "GPSPosition", "GPSCoordinates"] as const;
 
+/** `tzSource` when the zone is one that the file states in an entry of its own; every other source is a guess of the reader's. */
+const STATED_ZONE = /^(?:TimeZone|TimeZoneOffset|OffsetTimeOriginal|OffsetTimeDigitized)(?: |$)/u;
+/** The same for the time of the last change: the zone of another time says nothing about it, the camera's own clock does. */
+const STATED_ZONE_OF_CHANGE = /^(?:TimeZone|TimeZoneOffset)(?: |$)/u;
+
 /** Maps ExifTool tags to MediaMetadata (pure; exported for tests). */
 export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): MediaMetadata {
   const m: MediaMetadata = {};
-  // Capture time: EXIF original, then creation, then QuickTime creation, then the IFD0 date
-  // (on files straight from a camera, such as many DNGs, that is the capture time).
+  // Capture time: EXIF original, then a film's time of filming (QuickTime CreationDate, when it states its zone:
+  // CreateDate and MediaCreateDate are when that file was written, on a copied or converted film a later day, FR-1058),
+  // then creation (a photo's CreationDate is another program's entry and keeps its later place), then the IFD0 date (on files straight from a camera, such as many DNGs, that is the capture time).
+  const creation: unknown = t.CreationDate;
+  const isPhoto = String(t.MIMEType ?? "").startsWith("image/");
+  const filmedInZone = !isPhoto && /(?:Z|[+-]\d{2}:\d{2})$/u.test(dateOf(creation)?.iso ?? "") && !(creation as DateLike).inferredZone ? creation : undefined;
   const candidates: Array<[unknown, NonNullable<MediaMetadata["capturedAtSource"]>]> = [
     [t.SubSecDateTimeOriginal, "original"],
     [t.DateTimeOriginal, "original"],
+    [filmedInZone, "created"],
     [t.SubSecCreateDate, "created"],
     [t.CreateDate, "created"],
     [t.CreationDate, "created"],
@@ -90,20 +106,26 @@ export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): Media
     [t.ModifyDate, "modified"],
   ];
   let captured: { iso: string; zone?: string } | undefined;
+  let from: unknown;
   for (const [v, source] of candidates) {
     captured = dateOf(v);
+    if (captured && !likelyYear(captured.iso)) captured = undefined; // the next time may be a good one
     if (captured) {
+      from = v;
       m.capturedAtSource = source;
       break;
     }
   }
-  if (captured) m.capturedAt = captured.iso;
+  // A guessed zone is left out, the local time stays (FR-1058). Not for films: their times are world time by the
+  // standard, and the reader has moved them into the guessed zone, so without it the moment would be lost.
+  const changed = m.capturedAtSource === "modified";
+  const guessed = (from as DateLike | undefined)?.inferredZone === true && !(changed ? STATED_ZONE_OF_CHANGE : STATED_ZONE).test(String(t.tzSource ?? "")) && !String(t.MIMEType ?? "").startsWith("video/");
+  if (captured) m.capturedAt = guessed ? captured.iso.replace(/(?:Z|[+-]\d{2}:\d{2})$/u, "") : captured.iso;
+  // The zone that a CreationDate states goes only beside it; the original time's zone beside every time but the last change.
   const offset = text(t.OffsetTimeOriginal);
-  if (offset && OFFSET_RE.test(offset)) m.tzOffset = offset;
-  else if (!t.OffsetTimeOriginal) {
-    const qt = dateOf(t.CreationDate);
-    if (qt?.zone) m.tzOffset = qt.zone;
-  }
+  if (from !== undefined && from === creation && captured?.zone) {
+    m.tzOffset = captured.zone;
+  } else if (!changed && offset && OFFSET_RE.test(offset)) m.tzOffset = offset;
 
   const make = text(t.Make);
   const model = text(t.Model);

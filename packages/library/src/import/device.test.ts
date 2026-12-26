@@ -469,6 +469,65 @@ describe.skipIf(!HAVE_MEDIA_TOOLS && !process.env.CI)("device import (R83)", () 
     expect(report.counts.duplicates).toBe(1);
   });
 
+  /** One film with this time, as ffmpeg writes it (its header and its picture track carry that time). */
+  async function film(name: string, creationTime: string): Promise<string> {
+    const dir = join(tmp, "Films");
+    await mkdir(dir, { recursive: true });
+    const p = join(dir, name);
+    ffmpeg(["-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=1", "-c:v", "mpeg4", "-metadata", `creation_time=${creationTime}`, p]);
+    return p;
+  }
+
+  it("FR-1058: a phone's film that was copied later carries the day of filming, in its title, its date and its details", async () => {
+    const p = await film("IMG_0007.MOV", "2026-06-20T18:07:30Z");
+    await et.write(p, { "Keys:Make": "Apple", "Keys:Model": "iPhone 15 Pro", "Keys:CreationDate": "2026:03:14 23:26:41-04:00" } as never, { writeArgs: ["-overwrite_original"] });
+    const { bulk } = await setup();
+    const pr = await project(gov(), true);
+    const r = await (await bulk.importDeviceFolder(pr.id, dirname(p), { researcherName: "R" })).done;
+    expect(r.counts.failed).toBe(0);
+    const [s] = await sourcesOf(pr);
+    expect(s!.source.title.variants[0]!.value).toBe("2026-03-14 iPhone 15 Pro - IMG_0007");
+    expect(s!.source.issued).toBe("2026-03-14");
+    expect(s!.assets.find((a) => a.role === "original")!.metadata).toMatchObject({ capturedAt: "2026-03-15T03:26:41.000Z", tzOffset: "-04:00" });
+  });
+
+  it("FR-1058: a film whose header names the year 40096 is imported, with the next good time or with none", async () => {
+    // ffmpeg writes its times with 32 bits, which end in 2040; the header is made anew with 64 bits, as in the real film.
+    const since1904 = (at: number) => BigInt(at / 1000 + 2_082_844_800);
+    const far = since1904(Date.UTC(40096, 8, 19, 3, 52, 44));
+    const put = async (p: string, tracks: bigint) => {
+      let data = await readFile(p);
+      const at = data.indexOf("mvhd");
+      expect(data[at + 4], "a header with 32 bits").toBe(0);
+      const times = Buffer.alloc(32); // version 1, then both times, the scale and the length
+      times[0] = 1;
+      times.writeBigUInt64BE(far, 4);
+      times.writeBigUInt64BE(far, 12);
+      data.copy(times, 20, at + 16, at + 20);
+      times.writeBigUInt64BE(BigInt(data.readUInt32BE(at + 20)), 24);
+      data.writeUInt32BE(data.readUInt32BE(at - 4) + 12, at - 4);
+      const moov = data.indexOf("moov");
+      data.writeUInt32BE(data.readUInt32BE(moov - 4) + 12, moov - 4);
+      data = Buffer.concat([data.subarray(0, at + 4), times, data.subarray(at + 24)]);
+      const track = data.indexOf("mdhd");
+      data.writeUInt32BE(Number(tracks), track + 8);
+      await writeFile(p, data);
+    };
+    await put(await film("next.mp4", "2016-11-27T10:00:00Z"), since1904(Date.UTC(2016, 10, 27, 10)));
+    await put(await film("none.mp4", "2016-11-28T10:00:00Z"), 0n);
+    const { bulk } = await setup();
+    const pr = await project(gov(), true);
+    const r = await (await bulk.importDeviceFolder(pr.id, join(tmp, "Films"), { researcherName: "R" })).done;
+    expect(r.counts.failed).toBe(0);
+    const all = await sourcesOf(pr);
+    const [next, none] = ["next", "none"].map((stem) => all.find((s) => s.source.title.variants[0]!.value.endsWith(stem))!);
+    expect(next!.source.issued).toBe("2016-11-27");
+    expect(next!.assets.find((a) => a.role === "original")!.metadata?.capturedAt).toBe("2016-11-27T10:00:00.000Z");
+    expect(none!.source.issued).toBeUndefined();
+    expect(none!.source.title.variants[0]!.value).toBe("none");
+    expect(none!.assets.find((a) => a.role === "original")!.metadata?.capturedAt).toBeUndefined();
+  });
+
   it("no researcher name: the creator is left out and the batch says so", async () => {
     const { bulk } = await setup();
     const p = await project(gov({ mode: "keep" }), true);
