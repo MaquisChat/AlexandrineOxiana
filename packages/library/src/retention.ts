@@ -1338,8 +1338,8 @@ interface DestroyedData {
   keyId?: string | undefined;
   /**
    * FR-1132: a look for a copy the destruction may have missed. A file in the trash is told by its name only; in a library
-   * in use it can be another project's, which is no proof against a certificate already made. Nor is a backup told by its
-   * name only, wherever it is.
+   * in use it can be another project's, which is no proof against a certificate already made. Nor is a backup, wherever it
+   * is, whose entry does not list the assets it holds: one told by its owner, its key or its name only.
    */
   missed?: boolean;
 }
@@ -1454,8 +1454,12 @@ async function lookAtPlace(root: string, what: DestroyedData): Promise<OldPlaceL
   // by the key it is sealed with; else by its name. One that still cannot be told is "cannot tell",
   // never "not this project's" (R429 d).
   const backups = await oldBackupsLook(root, async (o) => {
-    if (o.projectId !== undefined) return o.projectId === what.projectId && (!Array.isArray(o.assets) || o.assets.some((id) => what.assetIds.has(id as string)));
-    if (!what.missed && o.file.startsWith(`${stem} - modified `)) return true;
+    if (o.projectId !== undefined && o.projectId !== what.projectId) return false;
+    if (o.projectId !== undefined && Array.isArray(o.assets)) return o.assets.some((id) => what.assetIds.has(id as string));
+    // Without the list of its assets, what the backup holds is not known: no proof against a certificate already made (FR-1132).
+    if (what.missed) return "cannot-tell";
+    if (o.projectId !== undefined) return true;
+    if (o.file.startsWith(`${stem} - modified `)) return true;
     if (o.file.endsWith(".enc") && (await sealedWithKey(o.abs, what.keyId))) return true;
     return "cannot-tell";
   });

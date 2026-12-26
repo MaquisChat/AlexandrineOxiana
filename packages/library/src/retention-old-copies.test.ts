@@ -2041,4 +2041,68 @@ describe("FR-1132: a destruction made after a split, before the app looked by pr
     expect(await amendmentsOf(x, x.r)).toBe(1);
     expect(await warned(x.repo, x.stays.id)).toBe(true);
   });
+
+  /**
+   * "Stays" backed up in the first library `X`, which is then moved whole and split; raw data added after that (`X` never
+   * held it), or with `held` the first recording (the backup holds it), is due. Of `X` only the backup is left, told by
+   * its manifest entry, by its owner in the state file only, or by the key it is sealed with only.
+   */
+  async function backupLeft(told: "entry" | "owner" | "key", o: { held?: boolean } = {}) {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, told === "key", "Stays");
+    await rawSource(goes);
+    const first = (await rawSource(stays)).assets[0]!;
+    const file = basename((await backupProject(kit.repo, stays.id)).path);
+    const [X, B] = [kit.lib.root, join(kit.tmp, "B")];
+    const unlocked = async (r: Repo) => (r.isUnlocked(stays.id) ? undefined : await r.unlockProject(stays.id, PASS), r);
+    await moveTo(kit.lib, kit.repo, B);
+    const whole = await unlocked(await openAt(B));
+    await moveTo(opened.at(-1)!, whole, join(kit.tmp, "N"), [stays]);
+    const repo = await unlocked(await openAt(B));
+    const s = o.held ? first : await later({ repo, lib: opened.at(-1)!, stays });
+    const [manifest, state] = ["backups-manifest.json", "backups-state.json"].map((f) => join(X, "Backups", f)) as [string, string];
+    await rm(join(X, "Projects"), { recursive: true });
+    expect(existsSync(join(X, "Backups", file))).toBe(true);
+    expect(file.endsWith(".enc")).toBe(told === "key");
+    if (told === "entry") {
+      const entry = (JSON.parse(await readFile(manifest, "utf8")) as { backups: Array<{ file: string; projectId: string; assets: string[] }> }).backups.find((b) => b.file === file)!;
+      expect(entry.projectId).toBe(stays.id);
+      expect(entry.assets).toContain(first.id);
+      expect(entry.assets).not.toContain(s.id);
+    } else {
+      await rm(manifest);
+      await rm(state, { force: true });
+      if (told === "owner") await writeFile(state, JSON.stringify({ owners: { [file]: stays.id } }));
+    }
+    kit.clock.now = DUE;
+    return { stays, repo, s };
+  }
+
+  for (const [name, told, held] of [
+    ["whose entry lists its assets, none of them destroyed,", "entry", false],
+    ["known only by its owner in the state file", "owner", false],
+    ["known only by the key it is sealed with", "key", false],
+    ["known only by the key it is sealed with, also when it does hold the data (what it holds cannot be told)", "key", true],
+  ] as const)
+    it(`a backup in the old copy ${name} says nothing against a certificate already made`, async () => {
+      const x = await backupLeft(told, { held });
+      const good = await readFile(copiesList(), "utf8");
+      await rm(copiesList());
+      const r = await destroyRaw(x.repo, x.stays.id, [x.s.id], "tester");
+      expect(saidOf(r).status).toBe("none");
+      const before = await amendmentsOf(x, r); // the backups of the library in use may have amended it
+      await writeFile(copiesList(), good);
+      await resumeDestruction(x.repo, x.stays.id);
+      expect(await amendmentsOf(x, r)).toBe(before);
+      expect(await warned(x.repo, x.stays.id)).toBe(false);
+    });
+
+  for (const told of ["owner", "key"] as const)
+    it(`the destruction itself still names an old copy with a backup known only by its ${told}`, async () => {
+      const x = await backupLeft(told);
+      const r = await destroyRaw(x.repo, x.stays.id, [x.s.id], "tester");
+      expect(saidOf(r)).toMatchObject({ status: "pending", notDestroyed: [{ movedAt: MOVED_AT }] });
+      expect(saidOf(r).note).toContain("still holds the destroyed data and was not destroyed");
+      expect(await warned(x.repo, x.stays.id)).toBe(true);
+    });
 });
