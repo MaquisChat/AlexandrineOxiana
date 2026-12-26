@@ -11,7 +11,7 @@ export declare function buildTwoColumnPdf(): Promise<Buffer>;
 export declare function buildScanPdf(pages: number): Promise<Buffer>;
 export declare function buildRotatedCropPdf(): Promise<Buffer>;
 export declare function buildMultiPagePdf(pages: number): Promise<Buffer>;
-export type MixedPage = "typed" | "heading" | "scan" | "stamped scan" | "scan with a long line" | "scan in strips" | "read scan" | "read scan, words beneath" | "logo" | "figure page" | "fax stencil" | "scan in a form" | "empty" | "spaces" | "frame" | "letters as shapes";
+export type MixedPage = "typed" | "heading" | "scan" | "stamped scan" | "scan with a long line" | "scan in strips" | "read scan" | "read scan, words beneath" | "logo" | "figure page" | "fax stencil" | "scan in a form" | "heading above a scan" | "receipt" | "small mark" | "gradient" | "read scan, words as a clip" | "scan in a scaled form" | "heading with a picture note" | "empty" | "spaces" | "frame" | "letters as shapes";
 /** Pages of several kinds in one document (FR-1059): see generate.mjs for what each kind is. */
 export declare function buildMixedPdf(kinds: MixedPage[], title?: string): Promise<Buffer>;
 export declare function buildDamagedPdf(): Buffer;

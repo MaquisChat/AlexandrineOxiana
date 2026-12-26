@@ -1,11 +1,11 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { FIXTURE_DOI, FIXTURE_ISBN, OLDER_CJK, buildCjkPdf, buildMixedPdf, buildMobi, buildMultiPagePdf, buildOlderCjkPdf, buildPdf, buildZip, generateFixtures, type GeneratedFixtures, type MixedPage } from "../../../../tests/fixtures/generate.mjs";
 import { docxText } from "./docx.js";
 import { extractHtml } from "./html.js";
@@ -119,6 +119,9 @@ describe("FR-1059: whether a PDF needs text recognition is decided from all its 
     ["scans with a library's stamp on every page", ["stamped scan", "stamped scan"]],
     ["scans with a longer typed line on every page", ["scan with a long line", "scan with a long line"]],
     ["a scan stored in strips, with a court's typed line", ["scan in strips"]],
+    ["a typed line above each scan, written before it", ["typed", "heading above a scan", "heading above a scan"]],
+    ["a receipt scanned onto a white page", ["typed", "receipt"]],
+    ["a scan that a form's own matrix stretches over the page", ["typed", "scan in a scaled form"]],
   ])("needed: %s", async (_what, kinds) => {
     expect(await needs("needed.pdf", kinds)).toBe(true);
   });
@@ -129,9 +132,50 @@ describe("FR-1059: whether a PDF needs text recognition is decided from all its 
     ["empty pages, a page of spaces and a page with only a frame between typed ones", ["typed", "empty", "spaces", "frame", "typed", "empty"]],
     ["slides with a few words each (the recognition passes over every page that has text)", times(5, "heading")],
     ["a title page with a logo, and a page with a figure", ["logo", "typed", "figure page"]],
-    ["scans a recognition has read already, its few words invisible over the picture or hidden beneath it", ["read scan", "read scan, words beneath"]],
+    ["scans a recognition has read already, its few words invisible over the picture or hidden beneath it", ["read scan", "read scan, words beneath", "read scan, words as a clip"]],
+    ["a page with only a small mark on it", ["typed", "small mark"]],
+    ["slides with a colour gradient over the page", times(3, "gradient")],
+    ["a page with a few words and a reader's note that shows a picture", ["heading with a picture note"]],
   ])("not needed: %s", async (_what, kinds) => {
     expect(await needs("not-needed.pdf", kinds)).toBe(false);
+  });
+
+  /** `kinds` with a number where the pages of `broken` (from 1) should be: pdf.js cannot read those. */
+  async function damaged(kinds: MixedPage[], broken: number[]): Promise<string> {
+    const { PDFDocument, PDFNumber } = await import("pdf-lib");
+    const doc = await PDFDocument.load(await buildMixedPdf(kinds));
+    const refs = doc.getPages().map((page) => page.ref);
+    for (const n of broken) doc.context.assign(refs[n - 1]!, PDFNumber.of(7));
+    const p = join(tmp, "damaged-pages.pdf");
+    await writeFile(p, await doc.save({ useObjectStreams: false }));
+    return p;
+  }
+
+  it("needed: not one page can be read here (the recognition may read them)", async () => {
+    expect((await extractPdf(await damaged(["scan", "scan"], [1, 2]))).needsOcr).toBe(true);
+  });
+
+  it("not needed: one page of a typed document cannot be read", async () => {
+    expect((await extractPdf(await damaged(["typed", "typed", "typed", "typed"], [2]))).needsOcr).toBe(false);
+  });
+
+  it("no picture is decoded for it: pdf.js gives none back", async () => {
+    const { OPS, getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const p = await pdfOf("no-pictures.pdf", ["stamped scan"]);
+    const other = getDocument({ data: new Uint8Array(await readFile(p)), verbosity: 0 });
+    const lists: { fnArray: number[] }[] = [];
+    const proto = Object.getPrototypeOf(await (await other.promise).getPage(1)) as { getOperatorList(o?: unknown): Promise<{ fnArray: number[] }> };
+    const spy = vi.spyOn(proto, "getOperatorList");
+    try {
+      expect((await extractPdf(p)).needsOcr).toBe(true);
+      for (const r of spy.mock.results) lists.push(await (r.value as Promise<{ fnArray: number[] }>));
+    } finally {
+      spy.mockRestore();
+      await other.destroy();
+    }
+    expect(lists).toHaveLength(1);
+    expect(lists[0]!.fnArray).toContain(OPS.transform);
+    expect(lists[0]!.fnArray).not.toContain(OPS.paintImageXObject);
   });
 
   it("stops at the first page that needs it", async () => {

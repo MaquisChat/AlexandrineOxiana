@@ -348,14 +348,19 @@ export async function buildMultiPagePdf(pages) {
 
 /**
  * One page of each kind given, in this order, as archives, offices and older programs put them together (FR-1059):
- * `typed` (two lines of text), `heading` (two words), `scan` (a picture over the page), `stamped scan` and `scan with a
- * long line` (the same with a short or a long typed line on it, as libraries and courts add), `scan in strips` (twenty
- * strips and a typed line), `read scan` (a scan with a few words a recognition put over it invisibly), `read scan, words
- * beneath` (the same words visible, under the picture), `logo` (a few words and a small picture), `figure page` (two
- * words and a picture over a third of the page), `fax stencil` (a black and white
- * scan stored as a stencil in fax coding), `scan in a form` (a scanned page of another document, put in whole), `empty`
- * (nothing drawn), `spaces` (only spaces are written), `frame` (only a frame is drawn), `letters as shapes` (forty
- * letters drawn as their outlines, no text).
+ * `typed` (two lines of text), `heading` (two words), `scan` (a picture over the page), `stamped scan` and `scan
+ * with a long line` (the same with a short or a long typed line on it, as libraries and courts add), `scan in
+ * strips` (twenty strips and a typed line), `read scan` (a scan with a few words a recognition put over it
+ * invisibly), `read scan, words beneath` (the same words visible, under the picture), `logo` (a few words and a
+ * small picture), `figure page` (two words and a picture over a third of the page), `fax stencil` (a black and white
+ * scan stored as a stencil in fax coding), `scan in a form` (a scanned page of another document, put in whole),
+ * `empty` (nothing drawn), `heading above a scan` (a typed line and a lone space, then a picture over most of the
+ * page: it covers the space, not the line), `receipt` (a small picture on a white page), `small mark` (a very small
+ * one), `gradient` (two words on a page filled with a colour gradient), `read scan, words as a clip` (as `read
+ * scan`, with the other way to write unseen words), `scan in a scaled form` (a small form with a picture, which its
+ * own matrix stretches over the page), `heading with a picture note` (two words, and a reader's note that shows a
+ * picture over most of the page below them), `spaces` (only spaces are written), `frame` (only a frame is drawn),
+ * `letters as shapes` (forty letters drawn as their outlines, no text).
  * @param {string[]} kinds
  * @param {string} [title]
  */
@@ -396,6 +401,34 @@ export async function buildMixedPdf(kinds, title = "Pages of several kinds") {
     } else if (kind === "read scan, words beneath") {
       page.drawText("Letters from the upland villages", { x: 50, y: 700, size: 20, font });
       page.drawImage(picture, { x: 0, y: 0, width: 595, height: 842 });
+    } else if (kind === "read scan, words as a clip") {
+      page.drawImage(picture, { x: 0, y: 0, width: 595, height: 842 });
+      page.pushOperators(pushGraphicsState(), setTextRenderingMode(TextRenderingMode.Clip));
+      page.drawText("Letters from the upland villages", { x: 50, y: 700, size: 20, font });
+      page.pushOperators(popGraphicsState());
+    } else if (kind === "heading above a scan") {
+      page.drawText("Annex 2: letter of 3 May 1921", { x: 50, y: 800, size: 14, font });
+      page.drawText(" ", { x: 50, y: 500, size: 14, font });
+      page.drawImage(picture, { x: 37, y: 60, width: 520, height: 700 });
+    } else if (kind === "receipt") page.drawImage(picture, { x: 200, y: 400, width: 150, height: 300 });
+    else if (kind === "small mark") page.drawImage(picture, { x: 200, y: 400, width: 60, height: 30 });
+    else if (kind === "gradient") {
+      const shading = { ShadingType: 2, ColorSpace: "DeviceRGB", Coords: [0, 0, 1, 0], Extend: [true, true], Function: { FunctionType: 2, Domain: [0, 1], C0: [1, 1, 1], C1: [0.6, 0.7, 0.9], N: 1 } };
+      page.node.normalizedEntries().Resources.set(PDFName.of("Shading"), doc.context.obj({ Sh1: shading }));
+      page.node.addContentStream(doc.context.register(doc.context.stream("q 595 0 0 842 0 0 cm /Sh1 sh Q\n")));
+      page.drawText("Market days", { x: 50, y: 600, size: 30, font });
+    } else if (kind === "scan in a scaled form" || kind === "heading with a picture note") {
+      const scaled = kind === "scan in a scaled form";
+      const small = doc.context.register(
+        doc.context.stream(scaled ? "q 100 0 0 100 0 0 cm /Im Do Q" : "q 595 0 0 700 0 0 cm /Im Do Q", {
+          Type: "XObject", Subtype: "Form", BBox: scaled ? [0, 0, 100, 100] : [0, 0, 595, 700], Resources: { XObject: { Im: picture.ref } }, ...(scaled ? { Matrix: [5.95, 0, 0, 8.42, 0, 0] } : {}),
+        }),
+      );
+      if (scaled) page.pushOperators(drawObject(page.node.newXObject("Fm", small)));
+      else {
+        page.drawText("Market days", { x: 50, y: 780, size: 28, font });
+        page.node.addAnnot(doc.context.register(doc.context.obj({ Type: "Annot", Subtype: "Stamp", Rect: [0, 0, 595, 700], F: 4, AP: { N: small } })));
+      }
     } else if (kind === "logo") {
       page.drawImage(picture, { x: 400, y: 740, width: 120, height: 60 });
       page.drawText("Office of the town clerk", { x: 50, y: 780, size: 14, font });
