@@ -197,4 +197,9 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
     expect(page.pngSize!.height).toBeGreaterThan(3000);
     expect(performance.now() - start).toBeLessThan(25_000);
   }, 60_000);
+  it("opens a plain http page whose answer has 17 KB of cookies", async () => {
+    const cookies = Array.from({ length: 24 }, (_, i) => `c${i}=${"x".repeat(720)}`);
+    const { run } = await visit({ "/article": html("Article", "", { "Set-Cookie": cookies }) });
+    expect(await run()).toMatchObject({ title: "Article", status: 200 });
+  });
 });

@@ -69,6 +69,9 @@ interface Target {
   port: number;
 }
 
+/** The header lines of a site's plain http answer, together: as much as the browser itself takes (Node's own limit is 16 KB). */
+const ANSWER_HEADER_BYTES = 256 * 1024;
+
 const REASON_403 = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const REASON_407 = 'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="page"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n';
 const REASON_502 = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -536,6 +539,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
               path: `${url.pathname}${url.search}`,
               headers: headerPairs(req.rawHeaders, url).flat(),
               setHost: false,
+              maxHeaderSize: ANSWER_HEADER_BYTES,
               createConnection: () => up,
             });
             out.on("error", shield(x.fail, () => x.fail()));
@@ -611,6 +615,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
               path: `${url.pathname}${url.search}`,
               headers: headerPairs(req.rawHeaders, url).flat(),
               setHost: false,
+              maxHeaderSize: ANSWER_HEADER_BYTES,
               createConnection: () => up,
             });
             out.on("error", shield(x.fail, () => x.fail()));
