@@ -17,6 +17,9 @@ export declare function buildMixedPdf(kinds: MixedPage[], title?: string): Promi
 export declare function buildDamagedPdf(): Buffer;
 export declare function buildRangeReadPdf(pages: number): Promise<Buffer>;
 export declare function buildCjkPdf(): Promise<Buffer>;
+/** Lines as older Chinese, Japanese and Korean programs write them (FR-1059): what each says, by the kind's name. */
+export declare const OLDER_CJK: Record<string, { map: string; ordering: string; font: string; text: string; hex: string }>;
+export declare function buildOlderCjkPdf(kind: string): Promise<Buffer>;
 export declare function buildCameraTiff(path: string): Promise<void>;
 export interface GeneratedFixtures {
   doiPdf: string;

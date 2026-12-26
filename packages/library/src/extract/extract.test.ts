@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { FIXTURE_DOI, FIXTURE_ISBN, buildMixedPdf, buildMobi, buildMultiPagePdf, buildPdf, buildZip, generateFixtures, type GeneratedFixtures, type MixedPage } from "../../../../tests/fixtures/generate.mjs";
+import { FIXTURE_DOI, FIXTURE_ISBN, OLDER_CJK, buildCjkPdf, buildMixedPdf, buildMobi, buildMultiPagePdf, buildOlderCjkPdf, buildPdf, buildZip, generateFixtures, type GeneratedFixtures, type MixedPage } from "../../../../tests/fixtures/generate.mjs";
 import { docxText } from "./docx.js";
 import { extractHtml } from "./html.js";
 import { extractMobi } from "./mobi.js";
@@ -159,6 +159,22 @@ describe("FR-1059: whether a PDF needs text recognition is decided from all its 
     expect(x!.text).toContain("The archive of the town council");
     expect(x).not.toHaveProperty("needsOcr");
     expect(await extractMetadata(p, "application/pdf", { needsOcr: false })).not.toHaveProperty("needsOcr");
+  });
+});
+
+describe("FR-1059: older Chinese, Japanese and Korean PDFs, whose fonts are only named", () => {
+  it.each(Object.keys(OLDER_CJK))("their text is read: %s", async (kind) => {
+    const p = join(tmp, "older-cjk.pdf");
+    await writeFile(p, await buildOlderCjkPdf(kind));
+    const x = await extractMetadata(p, "application/pdf");
+    expect(x.text).toBe(OLDER_CJK[kind]!.text);
+    expect(x.needsOcr).toBe(false);
+  });
+
+  it("their text is read: Japanese in Unicode, beside a line in a common font", async () => {
+    const p = join(tmp, "cjk.pdf");
+    await writeFile(p, await buildCjkPdf());
+    expect((await extractMetadata(p, "application/pdf")).text).toContain("日本語のテキスト");
   });
 });
 

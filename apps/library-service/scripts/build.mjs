@@ -67,7 +67,8 @@ const LAYOUT = {
 const NATIVE = ["better-sqlite3", "@napi-rs/keyring"];
 /**
  * Pure-JS packages also kept outside the bundle, copied unmodified:
- *   pdfjs-dist         loads its own worker module (pdf.worker.mjs) by a path next to pdf.mjs, and its
+ *   pdfjs-dist         reads its character maps (cmaps/, with Adobe's licence beside them) by path, loads its own
+ *                      worker module (pdf.worker.mjs) by a path next to pdf.mjs, and its
  *                      optional @napi-rs/canvas
  *   exiftool-vendored  finds the bundled ExifTool (exiftool-vendored.pl here; .exe on Windows) by
  *                      package resolution and runs it with Perl
@@ -89,7 +90,7 @@ const INSTALL_ONLY = { "better-sqlite3": ["prebuild-install"] };
 /** What of a package to copy (default: everything but source maps and tests). */
 const KEEP_ONLY = {
   "better-sqlite3": ["package.json", "LICENSE", "lib", "build/Release/better_sqlite3.node"],
-  "pdfjs-dist": ["package.json", "LICENSE", "legacy/build"],
+  "pdfjs-dist": ["package.json", "LICENSE", "legacy/build", "cmaps"],
   // Not its linting set-up (eslint.config.mjs names packages that are never installed).
   "@mozilla/readability": ["package.json", "LICENSE.md", "index.js", "Readability.js", "Readability-readerable.js", "JSDOMParser.js"],
 };
@@ -566,6 +567,8 @@ function writeLicences(out) {
         if (file.endsWith(".LICENSE")) files.push("lib/" + file);
       }
     }
+    // The character maps copied with pdf.js are Adobe's, under a licence of their own (BSD-3-Clause).
+    if (pkg.name === "pdfjs-dist") files.push("cmaps/LICENSE");
     if (see && existsSync(join(pdir, see)) && !files.includes(see)) files.push(see);
     const components = sbomIn(pdir);
     const repo = typeof pkg.repository === "string" ? pkg.repository : pkg.repository?.url;

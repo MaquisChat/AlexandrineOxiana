@@ -2,11 +2,13 @@
  * PDF: Info dictionary + XMP via pdfjs-dist, text of the first 3 pages. Nothing embedded is ever
  * run or fetched: no scripting (pdfjs only runs PDF JavaScript through its separate sandbox
  * bundle, which is never loaded), `isEvalSupported: false` (pdfjs 6 no longer has an eval path;
- * kept as defence in depth), `useWorkerFetch: false` and no cMap / standard-font / wasm URLs (so
- * nothing is fetched), no font-face loading, no XFA.
+ * kept as defence in depth), `useWorkerFetch: false` and no standard-font / wasm URLs, no font-face loading, no XFA.
+ * pdf.js's character maps are read from its own package's folder on this computer (`cMaps`): older Chinese, Japanese and
+ * Korean PDFs only name their fonts, and their letters are read with those maps (FR-1059). Nothing is fetched from a network.
  */
 import * as fsp from "node:fs/promises";
-import { basename } from "node:path";
+import { createRequire } from "node:module";
+import { basename, dirname, join } from "node:path";
 import type { Creator } from "@ao/core";
 import { clean, cleanText, normalizeDate, parseName, parseNameList } from "./names.js";
 import { embeddedTitle, keepCreators } from "./title-like.js";
@@ -16,6 +18,9 @@ import type { RawExtract } from "./types.js";
 type PdfJs = typeof import("pdfjs-dist/legacy/build/pdf.mjs");
 let pdfjs: Promise<PdfJs> | undefined;
 const loadPdfJs = () => (pdfjs ??= import("pdfjs-dist/legacy/build/pdf.mjs"));
+
+/** The folder of pdf.js's packed character maps (under Node, pdf.js reads `cMapUrl` as a path); the built service holds it too. */
+const cMaps = () => `${join(dirname(createRequire(import.meta.url).resolve("pdfjs-dist/package.json")), "cmaps")}/`;
 
 const TEXT_PAGES = 3;
 /**
@@ -109,6 +114,8 @@ export async function extractPdf(path: string, opts: PdfOptions = {}): Promise<R
     enableXfa: false,
     disableFontFace: true,
     useSystemFonts: false,
+    cMapUrl: cMaps(),
+    cMapPacked: true,
     isOffscreenCanvasSupported: false,
     isImageDecoderSupported: false,
     useWasm: false,

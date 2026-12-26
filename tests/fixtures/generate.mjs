@@ -499,6 +499,35 @@ export async function buildCjkPdf() {
   return Buffer.from(await doc.save({ useObjectStreams: false }));
 }
 
+/**
+ * One line each as older Chinese, Japanese and Korean programs write it (FR-1059): the font is only named, and the
+ * letters stand in the country's own coding (`hex`), which a reader understands only with the predefined character map
+ * `map`. `text` is what the line says.
+ */
+export const OLDER_CJK = {
+  "Chinese in GBK": { map: "GBK-EUC-H", ordering: "GB1", font: "STSong-Light", text: "社会科学研究方法论的若干问题与反思", hex: "C9E7BBE1BFC6D1A7D1D0BEBFB7BDB7A8C2DBB5C4C8F4B8C9CECACCE2D3EBB7B4CBBC" },
+  "Chinese in Big5": { map: "ETen-B5-H", ordering: "CNS1", font: "MSung-Light", text: "社會科學研究方法論的若干問題與反思", hex: "AAC0B77CACECBEC7ACE3A873A4E8AA6BBDD7AABAAD59A47AB0DDC344BB50A4CFABE4" },
+  "Japanese in Shift-JIS": { map: "90ms-RKSJ-H", ordering: "Japan1", font: "HeiseiMin-W3", text: "社会調査における聞き取り資料の整理と分析", hex: "8ED089EF92B28DB882C982A882AF82E995B782AB8EE682E88E9197BF82CC90AE979D82C695AA90CD" },
+  "Korean in its own coding (UHC)": { map: "KSCms-UHC-H", ordering: "Korea1", font: "HYSMyeongJo-Medium", text: "사회조사에서 면접 자료의 정리와 분석에 관한 연구", hex: "BBE7C8B8C1B6BBE7BFA1BCAD20B8E9C1A220C0DAB7E1C0C720C1A4B8AEBFCD20BAD0BCAEBFA120B0FCC7D120BFACB1B8" },
+};
+
+/** @param {string} kind a name in OLDER_CJK */
+export async function buildOlderCjkPdf(kind) {
+  const { PDFName, PDFString } = requireLib("pdf-lib");
+  const { map, ordering, font, hex } = OLDER_CJK[kind];
+  const doc = await readerDoc();
+  const ctx = doc.context;
+  const descriptor = ctx.register(ctx.obj({ Type: "FontDescriptor", FontName: font, Flags: 6, FontBBox: [-25, -254, 1000, 880], ItalicAngle: 0, Ascent: 880, Descent: -120, CapHeight: 880, StemV: 93 }));
+  const cidFont = ctx.register(
+    ctx.obj({ Type: "Font", Subtype: "CIDFontType0", BaseFont: font, CIDSystemInfo: { Registry: PDFString.of("Adobe"), Ordering: PDFString.of(ordering), Supplement: 0 }, FontDescriptor: descriptor, DW: 1000 }),
+  );
+  const type0 = ctx.register(ctx.obj({ Type: "Font", Subtype: "Type0", BaseFont: `${font}-${map}`, Encoding: map, DescendantFonts: [cidFont] }));
+  const page = doc.addPage([595, 842]);
+  page.node.setFontDictionary(PDFName.of("F1"), type0);
+  page.node.addContentStream(ctx.register(ctx.flateStream(`BT /F1 14 Tf 60 780 Td <${hex}> Tj ET`)));
+  return Buffer.from(await doc.save({ useObjectStreams: false }));
+}
+
 // ---------------------------------------------------------------------------------------------
 // EPUB / DOCX
 
