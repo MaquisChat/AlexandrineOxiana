@@ -1,6 +1,6 @@
 /** Open Library: `https://openlibrary.org/isbn/{isbn}.json` (redirects to the edition) + author records. */
 import { biblioOf, toIsbn13, type Creator } from "@ao/core";
-import { normalizeDate, parseName } from "../extract/names.js";
+import { normalizeDate, organisationName, parseName } from "../extract/names.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 import { cleanBiblio, withSubtitle } from "./crossref.js";
 import { plainText } from "./plain-text.js";
@@ -41,11 +41,16 @@ export async function openLibraryIsbn(isbn13: string, ctx: LookupContext): Promi
   }
   const creators: Creator[] = [];
   for (const key of authors.slice(0, MAX_AUTHORS)) {
-    const rec = await ctx.http.getJson<{ name?: string; personal_name?: string }>(`https://openlibrary.org${key}.json`, {
+    const rec = await ctx.http.getJson<{ name?: string; personal_name?: string; entity_type?: string }>(`https://openlibrary.org${key}.json`, {
       ...opts,
       cacheKey: `openlibrary:author:${key}`,
     });
-    const c = parseName(plainText(rec?.name ?? rec?.personal_name ?? ""));
+    const name = plainText(rec?.name ?? rec?.personal_name ?? "");
+    if (name && rec?.entity_type === "org") {
+      creators.push({ literal: organisationName(name), role: "author" });
+      continue;
+    }
+    const c = parseName(name);
     if (c) creators.push(c);
   }
 

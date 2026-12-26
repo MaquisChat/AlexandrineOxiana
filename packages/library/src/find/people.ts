@@ -16,7 +16,6 @@
  */
 import { SourceType, normalizeTitle } from "@ao/core";
 import { InvalidInputError } from "../repo/errors.js";
-import { parseName } from "../extract/names.js";
 import { isSensitive, providerAllowed, stopOf, type LookupContext } from "../lookup/context.js";
 import { LookupHttpError } from "../lookup/http.js";
 import { plainText } from "../lookup/plain-text.js";
@@ -156,15 +155,14 @@ function personWorkOf(v: unknown): WorkCandidate | null {
   if (!id || !title) return null;
   const date = typeof v.publication_date === "string" && DATE.test(v.publication_date) ? v.publication_date : undefined;
   const year = typeof v.publication_year === "number" && Number.isInteger(v.publication_year) && v.publication_year >= 1000 && v.publication_year <= 9999 ? String(v.publication_year) : undefined;
-  // Its date, its kind and where it was published are read as a search's are.
-  const read = openAlexCandidate({ title: "x", type: v.type, publication_date: date, publication_date_precision: v.publication_date_precision, publication_year: year && Number(year), primary_location: v.primary_location, parent_works: v.parent_works })!;
+  const a = firstRecord(v.authorships);
+  // Its date, its kind, its first author and where it was published are read as a search's are.
+  const read = openAlexCandidate({ title: "x", type: v.type, publication_date: date, publication_date_precision: v.publication_date_precision, publication_year: year && Number(year), primary_location: v.primary_location, parent_works: v.parent_works, authorships: a ? [a] : [] })!;
   const container = text(read.container, FIND_PERSON_VENUE_MAX);
   const doi = typeof v.doi === "string" ? canonDoi(v.doi.slice(0, FIND_DOI_MAX + 32).replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "")) : undefined;
-  const a = firstRecord(v.authorships);
-  const raw = a ? (text(isRecord(a.author) ? a.author.display_name : undefined, RAW_MAX) ?? text(a.raw_author_name, RAW_MAX)) : undefined;
-  const parsed = raw ? parseName(raw) : undefined;
-  const family = parsed?.family ? cut(parsed.family, FIRST_AUTHOR_MAX) : undefined;
-  const literal = !family && parsed?.literal ? cut(parsed.literal, FIRST_AUTHOR_MAX) : undefined;
+  const first = read.creators[0];
+  const family = first?.family ? cut(first.family, FIRST_AUTHOR_MAX) : undefined;
+  const literal = !family && first?.literal ? cut(first.literal, FIRST_AUTHOR_MAX) : undefined;
   return {
     id,
     title,

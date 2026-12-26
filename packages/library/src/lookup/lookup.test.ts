@@ -465,6 +465,20 @@ describe("lookupIsbn", () => {
     expect(await lookupIsbn(ISBN, ctx(client()))).toMatchObject({ title: "Upland Roads", creators: [] });
   });
 
+  it("an author that Open Library marks as an organisation is one name (FR-1038)", async () => {
+    openlibrary().intercept({ path: `/isbn/${ISBN}.json`, method: "GET" }).reply(200, JSON.stringify({ title: "Upland Counts", authors: [{ key: "/authors/OL2000003A" }, { key: "/authors/OL2000004A" }, { key: "/authors/OL2000005A" }] }), JSON_HEADERS);
+    const author = (n: number, body: object) => openlibrary().intercept({ path: `/authors/OL200000${n}A.json`, method: "GET" }).reply(200, JSON.stringify(body), JSON_HEADERS);
+    author(3, { name: "Invented States. Bureau of Upland Affairs.", entity_type: "org" });
+    author(4, { name: "Rivers &amp; Roads Inc.", entity_type: "org" });
+    // No mark: nothing is guessed.
+    author(5, { name: "Upland Research Center" });
+    expect((await lookupIsbn(ISBN, ctx(client())))!.creators).toEqual([
+      { literal: "Invented States. Bureau of Upland Affairs", role: "author" },
+      { literal: "Rivers & Roads Inc.", role: "author" },
+      { given: "Upland Research", family: "Center", role: "author" },
+    ]);
+  });
+
   it("a redirect to another host is not followed", async () => {
     openlibrary().intercept({ path: `/isbn/${ISBN}.json`, method: "GET" }).reply(302, "", { headers: { location: "https://evil.example/x.json" } });
     agent.get("https://evil.example").intercept({ path: "/x.json", method: "GET" }).reply(200, fixture("openlibrary-edition.json"), JSON_HEADERS);
@@ -720,6 +734,14 @@ describe("dates (FR-1038)", () => {
     expect(issued({ type: "dissertation", issued: parts(null), approved: parts(2009, 5) })).toBe("2009-05");
     expect(issued({ type: "dissertation", issued: parts(2010), approved: parts(2009, 5) })).toBe("2010");
     expect(issued({ issued: parts(null), approved: parts(2009, 5) })).toBeUndefined();
+  });
+});
+
+describe("an organisation as author (FR-1038)", () => {
+  it("OpenAlex: one name where it is marked so; no mark, or another: as before", () => {
+    const by = (type?: string | null) => mapOpenAlex({ title: "Upland Counts", type: "report", authorships: [{ author: { display_name: "Upland Research Center", type } }] } as Parameters<typeof mapOpenAlex>[0])!.creators;
+    expect(by("organization")).toEqual([{ literal: "Upland Research Center", role: "author" }]);
+    for (const t of [undefined, null, "human"]) expect(by(t)).toEqual([{ given: "Upland Research", family: "Center", role: "author" }]);
   });
 });
 

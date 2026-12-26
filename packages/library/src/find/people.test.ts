@@ -321,6 +321,14 @@ describe("worksOf and fetchWork", () => {
     expect((await worksOf("A1", ctx())).works.map((w) => w.issued)).toEqual(["2003-01-01", "2002-03", "2001"]);
   });
 
+  it("a first author that is an organisation is one name, in the list and in the full record (FR-1038)", async () => {
+    const w = { ...oaWork({ n: 1, title: "Upland Counts", date: "2003-02-01" }), authorships: [{ author: { display_name: "Upland Research Center", type: "organization" } }] };
+    answer(pathOf(personWorksUrl("A1", 1)), page([w], 1));
+    expect((await worksOf("A1", ctx())).works[0]!.creators).toEqual([{ literal: "Upland Research Center", role: "author" }]);
+    answer("/works/W101", w);
+    expect((await fetchWork("W101", ctx()))!.creators).toEqual([{ literal: "Upland Research Center", role: "author" }]);
+  });
+
   it("one page that is not full: one request only", async () => {
     answer(pathOf(personWorksUrl("A1", 1)), page([oaWork({ n: 1, title: "Only Work", date: "2001-02-03", type: "book" })], 1));
     const r = await worksOf("A1", ctx());

@@ -246,7 +246,7 @@ function openAlexItem(v: unknown): OpenAlexWorkIn | null {
   if (!isRecord(v)) return null;
   const authorships = Array.isArray(v.authorships)
     ? v.authorships.slice(0, FIND_CREATORS_MAX).flatMap((a) =>
-        isRecord(a) ? [{ author: isRecord(a.author) ? { display_name: str(a.author.display_name, 1000) ?? null } : null, raw_author_name: str(a.raw_author_name, 1000) ?? null }] : [],
+        isRecord(a) ? [{ author: isRecord(a.author) ? { display_name: str(a.author.display_name, 1000) ?? null, type: short(a.author.type, 60) ?? null } : null, raw_author_name: str(a.raw_author_name, 1000) ?? null }] : [],
       )
     : undefined;
   const source = isRecord(v.primary_location) && isRecord(v.primary_location.source) ? v.primary_location.source : undefined;

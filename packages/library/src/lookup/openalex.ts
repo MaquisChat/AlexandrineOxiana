@@ -1,5 +1,5 @@
 /** OpenAlex: `https://api.openalex.org/works/doi:{doi}` and title search. */
-import { biblioOf, type SourceType } from "@ao/core";
+import { biblioOf, type Creator, type SourceType } from "@ao/core";
 import { clean, normalizeDate, parseName } from "../extract/names.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 import { cleanBiblio, encodeDoi } from "./crossref.js";
@@ -14,7 +14,7 @@ interface OpenAlexWork {
   publication_date_precision?: string | null;
   publication_year?: number | null;
   type?: string | null;
-  authorships?: Array<{ author?: { display_name?: string | null } | null; raw_author_name?: string | null }> | null;
+  authorships?: Array<{ author?: { display_name?: string | null; type?: string | null } | null; raw_author_name?: string | null }> | null;
   biblio?: { volume?: string | null; issue?: string | null; first_page?: string | null; last_page?: string | null } | null;
   /** The works this one is part of: a chapter's book ("subwork"), a figure's article ("component"). */
   parent_works?: Array<{ display_name?: string | null; link_type?: string | null }> | null;
@@ -63,8 +63,10 @@ export function mapOpenAlex(w: OpenAlexWork): LookupResult | null {
   const doi = w.doi ? w.doi.replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "").toLowerCase() : undefined;
   const issued = issuedOf(w);
   const source = w.primary_location?.source;
-  const creators = (w.authorships ?? []).flatMap((a) => {
-    const c = parseName(plainText(a.author?.display_name ?? a.raw_author_name ?? ""));
+  const creators = (w.authorships ?? []).flatMap((a): Creator[] => {
+    const name = plainText(a.author?.display_name ?? a.raw_author_name ?? "");
+    if (name && a.author?.type === "organization") return [{ literal: name, role: "author" as const }];
+    const c = parseName(name);
     return c ? [c] : [];
   });
   const b = w.biblio;
