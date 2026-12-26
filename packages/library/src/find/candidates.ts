@@ -4,7 +4,7 @@ import type { Creator, SourceType } from "@ao/core";
  * FR-1038: the bibliographic details a candidate keeps beside its container and publisher, named as in the record, each
  * with the longest text kept. A longer one is left out, never cut: a shortened number is another number.
  */
-export const WORK_DETAIL_MAX = { volume: 200, issue: 200, page: 200, collectionTitle: 1000 } as const;
+export const WORK_DETAIL_MAX = { volume: 200, issue: 200, page: 200, collectionTitle: 1000, publisherPlace: 200 } as const;
 export type WorkDetail = keyof typeof WORK_DETAIL_MAX;
 export const WORK_DETAILS = Object.keys(WORK_DETAIL_MAX) as WorkDetail[];
 /** Longest ISSN kept. */
@@ -42,6 +42,7 @@ export type WorkCandidate = {
   page?: string;
   /** The series of a book, or of a chapter's book. */
   collectionTitle?: string;
+  publisherPlace?: string;
   identifiers: { doi?: string; isbn?: string[]; issn?: string };
   providers: string[];
 };

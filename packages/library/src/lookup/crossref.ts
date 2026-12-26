@@ -114,6 +114,21 @@ function appearedIn(w: CrossrefWork, type: SourceType): { container?: string; co
   return { container: names[0]! };
 }
 
+/** Publishers whose place is known to come glued to their name ("Oxford University PressNew York"). */
+const PRESS = /^((?:Oxford|Cambridge|Harvard|Princeton|Yale|Stanford|Columbia|Cornell|Duke|Edinburgh|Manchester|Amsterdam) University Press)(\p{Lu}.*)$/u;
+
+/** FR-1038: the publisher and its place, parted where they are certainly glued together. */
+function publisherOf(w: CrossrefWork): { publisher?: string; publisherPlace?: string } {
+  const name = plainText(w.publisher ?? "");
+  const place = plainText(w["publisher-location"] ?? "");
+  const glued = PRESS.exec(name);
+  // With the place given apart: glued when no blank stands before it at the name's end.
+  const ends = place !== "" && /^\p{Lu}/u.test(place) && name.endsWith(place) && /\p{Ll}$/u.test(name.slice(0, -place.length));
+  const publisher = glued ? glued[1]! : ends ? name.slice(0, -place.length) : name;
+  const publisherPlace = place || glued?.[2];
+  return { ...(publisher ? { publisher } : {}), ...(publisherPlace ? { publisherPlace } : {}) };
+}
+
 export function mapCrossref(w: CrossrefWork, doi: string): LookupResult | null {
   const title = plainText(w.title?.[0] ?? "");
   if (!title) return null;
@@ -128,15 +143,16 @@ export function mapCrossref(w: CrossrefWork, doi: string): LookupResult | null {
     (w.type === "dissertation" ? datePartsToEdtf(w.approved?.["date-parts"]) : undefined);
   // A part of a book may come as "other": with an ISBN and a container it is a chapter (FR-1038).
   const type = w.type === "other" && isbns.length && w["container-title"]?.length ? "chapter" : (TYPES[w.type ?? ""] ?? "other");
+  const { publisher, publisherPlace } = publisherOf(w);
   const { container, collectionTitle } = appearedIn(w, type);
   return {
     title: withSubtitle(title, sub),
     creators: [...people(w.author, "author"), ...people(w.editor, "editor"), ...people(w.translator, "translator")],
     ...(issued ? { issued } : {}),
     ...(container ? { container } : {}),
-    ...(w.publisher ? { publisher: plainText(w.publisher) } : {}),
+    ...(publisher ? { publisher } : {}),
     ...cleanBiblio(
-      biblioOf({ volume: w.volume, issue: w.issue, page: w.page || w["article-number"], edition: w["edition-number"] ?? w.edition, publisherPlace: w["publisher-location"], collectionTitle }),
+      biblioOf({ volume: w.volume, issue: w.issue, page: w.page || w["article-number"], edition: w["edition-number"] ?? w.edition, publisherPlace, collectionTitle }),
     ),
     type,
     identifiers: { doi: (w.DOI ?? doi).toLowerCase(), ...(isbns.length ? { isbn: isbns } : {}), ...(issn ? { issn } : {}) },

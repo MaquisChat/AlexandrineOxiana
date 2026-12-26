@@ -232,6 +232,7 @@ function crossrefItem(v: unknown): CrossrefWorkIn | null {
     approved: date(v.approved),
     "container-title": containers.length ? containers : undefined,
     publisher: str(v.publisher),
+    "publisher-location": str(v["publisher-location"]),
     volume: short(v.volume, WORK_DETAIL_MAX.volume),
     issue: short(v.issue, WORK_DETAIL_MAX.issue),
     page: short(v.page, WORK_DETAIL_MAX.page),

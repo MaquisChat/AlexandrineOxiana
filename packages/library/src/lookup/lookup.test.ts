@@ -764,6 +764,26 @@ describe("OpenAlex's kinds of work (FR-1038)", () => {
   });
 });
 
+describe("a publisher and its place (FR-1038)", () => {
+  const of = (publisher: string, place?: string) => {
+    const r = mapCrossref({ title: ["Upland Roads"], publisher, "publisher-location": place }, "10.1/x")!;
+    return [r.publisher, r.publisherPlace];
+  };
+  it("a recorded real answer: the place that is glued to the publisher is its place", () => {
+    const item = (JSON.parse(fixture("crossref-find-vaisey-motivation.json")) as { message: { items: Array<Parameters<typeof mapCrossref>[0]> } }).message.items.find((w) => w.publisher?.includes("PressNew"))!;
+    expect(mapCrossref(item, "10.1/x")).toMatchObject({ publisher: "Oxford University Press", publisherPlace: "New York" });
+  });
+  it("is parted only where it is certain", () => {
+    expect(of("Oxford University PressOxford")).toEqual(["Oxford University Press", "Oxford"]);
+    expect(of("Oxford University PressNew York", "New York")).toEqual(["Oxford University Press", "New York"]);
+    expect(of("Harbour BooksLagos", "Lagos")).toEqual(["Harbour Books", "Lagos"]);
+    expect(of("Harbour Books", "Lagos")).toEqual(["Harbour Books", "Lagos"]);
+    for (const p of ["Oxford University Press", "Oxford University Press (OUP)", "Oxford University Press New York", "Harbour BooksLagos", "ScienceOpen", "PeerJ"]) expect(of(p)).toEqual([p, undefined]);
+    // The publisher's name may end with its town's.
+    expect(of("University of Lagos", "Lagos")).toEqual(["University of Lagos", "Lagos"]);
+  });
+});
+
 describe("lookupContextFor", () => {
   it("takes the project's policy, and marks encrypted projects sensitive", async () => {
     const deps: Deps = {

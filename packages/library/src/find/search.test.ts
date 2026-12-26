@@ -760,6 +760,15 @@ describe("a book review stays known as one (FR-1038)", () => {
   });
 });
 
+describe("the publisher's place (FR-1038)", () => {
+  it("is kept in the candidate", async () => {
+    const line = "Okafor, Upland Roads 2019";
+    crossrefSays(line, { message: { items: [{ type: "monograph", title: ["Upland Roads"], issued: { "date-parts": [[2019]] }, publisher: "Oxford University PressNew York" }, { type: "monograph", title: ["Other Roads"], issued: { "date-parts": [[2019]] }, publisher: "Harbour Books", "publisher-location": "Lagos" }] } });
+    const { candidates } = await search(line, ctx(client()), ["crossref"]);
+    expect(candidates.map((c) => [c.publisher, c.publisherPlace])).toEqual([["Oxford University Press", "New York"], ["Harbour Books", "Lagos"]]);
+  });
+});
+
 describe("titles with tags and coded signs (FR-1038)", () => {
   const work = (title: string, more: Record<string, unknown> = {}) => ({
     DOI: "10.5555/ao.find.hamra.2019",
