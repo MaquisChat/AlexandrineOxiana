@@ -5256,6 +5256,117 @@ describe("FR-845: a watched folder asks the rules again about the files they ref
     expect([reads("IMG_0845.tif"), told(events, "IMG_0845.tif")]).toEqual([n[3], ["failed"]]);
   }, 40_000);
 
+  it("a save while it is asking is not lost: it asks once more, at once", async () => {
+    const p = await ruled(USUAL);
+    const { w, events } = start(p, NO_LOOK);
+    await w.ready;
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1);
+    // The first read of the rules after the first save answers with what they said then, but only once it is let go.
+    const rules = join(lib.root, p.folder, "governance.yaml");
+    const real = fsp.readFile;
+    let letGo = () => {};
+    const held = new Promise<void>((r) => (letGo = r));
+    letGoAtEnd(letGo);
+    let asking = false;
+    vi.spyOn(fsp, "readFile").mockImplementation((async (...a: Parameters<typeof real>) => {
+      const read = await real(...a);
+      if (a[0] === rules && !asking) {
+        asking = true;
+        await held;
+      }
+      return read;
+    }) as typeof real);
+    syncBuiltinESMExports();
+    w.rulesSaved();
+    await until(() => asking);
+    await setRules(p, withDefault(USUAL));
+    w.rulesSaved();
+    letGo();
+    await until(() => told(events, "notes.pdf").includes("imported"), 5000, () => JSON.stringify([w.status().counts, listed(w)]));
+    expect(w.status().counts).toMatchObject({ cameIn: 1, didNotComeIn: 0 });
+  }, 30_000);
+
+  it("a save while files let in are waiting to be brought in does not make it look at them once more", async () => {
+    const p = await ruled(USUAL);
+    const looks = new Map<string, number>();
+    const lstat = (q: string) => {
+      const name = q.slice(q.lastIndexOf("/") + 1);
+      looks.set(name, (looks.get(name) ?? 0) + 1);
+      return fsp.lstat(q, { bigint: true });
+    };
+    // The first file that comes in after the default was set is held back; the others wait behind it.
+    const real = createAttach({ repo, http });
+    let hold = false;
+    let holding = false;
+    let letGo = () => {};
+    const held = new Promise<void>((r) => (letGo = r));
+    letGoAtEnd(letGo);
+    const attach: Attach = {
+      attachFiles: async (...a) => {
+        if (hold && !holding) {
+          holding = true;
+          await held;
+        }
+        return real.attachFiles(...a);
+      },
+    };
+    const { w } = start(p, { ...NO_LOOK, attach, fs: { lstat } });
+    await w.ready;
+    const names = ["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf"];
+    for (const name of names) await putPdf(name);
+    await until(() => refusals(w) === names.length);
+    const before = names.map((name) => looks.get(name)!);
+    await setRules(p, withDefault(USUAL));
+    hold = true;
+    w.rulesSaved();
+    await until(() => holding);
+    w.rulesSaved();
+    letGo();
+    await until(() => w.status().counts.cameIn === names.length, 15_000, () => JSON.stringify([w.status().counts, listed(w)]));
+    await sleep(800); // a further look would be over by now
+    // Each is looked at as often as the first, which was in hand and so could not be put in the queue again.
+    const more = names.map((name, i) => looks.get(name)! - before[i]!);
+    expect(more[0]).toBeGreaterThan(0);
+    expect(new Set(more).size, JSON.stringify(more)).toBe(1);
+    expect(repo.listSourceIds(p.id)).toHaveLength(names.length);
+  }, 40_000);
+
+  it("a project without identifiable information: a file refused for the protocol number comes in once the number is there, with no legal basis asked for", async () => {
+    const rules = `profiles: [irb]\n${USUAL}identifiability:\n  containsIdentifiable: false\n`;
+    const p = await ruled(rules);
+    const { w, events } = start(p, NO_LOOK);
+    await w.ready;
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1);
+    expect(listed(w)).toEqual([["notes.pdf", "could-not-import", NO_NUMBER]]);
+    await setRules(p, `${rules}protocol:\n  number: "2026-17"\n`);
+    w.rulesSaved();
+    await until(() => told(events, "notes.pdf").includes("imported"), 10_000, () => JSON.stringify([w.status().counts, listed(w)]));
+    expect(w.status().counts).toMatchObject({ cameIn: 1, didNotComeIn: 0 });
+  }, 30_000);
+
+  it("a reason that changes in the list is told to the screen, though no count changes", async () => {
+    const irb = `profiles: [irb]\n${USUAL}`;
+    const p = await ruled(irb);
+    const clock = new PushClock();
+    let pushes = 0;
+    const { w } = start(p, { ...NO_LOOK, statusClock: clock, onStatusAt: () => void pushes++ });
+    await w.ready;
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1 && !w.status().scanning && w.status().counts.waiting === 0);
+    await sleep(300);
+    clock.advance(WATCH_STATUS_INTERVAL_MS);
+    await sleep(300); // at rest: nothing more to tell
+    expect(clock.pending.size).toBe(0);
+    const before = pushes;
+    await setRules(p, `${irb}protocol:\n  number: "2026-17"\n`);
+    w.rulesSaved();
+    await until(() => listed(w)[0]![2] === NO_BASIS, 5000, () => JSON.stringify(listed(w)));
+    clock.advance(WATCH_STATUS_INTERVAL_MS);
+    expect(pushes).toBe(before + 1);
+  }, 30_000);
+
   it("a photo with a location in an unencrypted project stays in the list after another rule is saved: not read, nothing written; it comes in once the rules keep locations", async () => {
     const p = await ruled(PLAIN, false);
     const reads = await readsOf();
@@ -5352,6 +5463,23 @@ describe("FR-845: a watched folder asks the rules again about the files they ref
     expect([reads("notes.pdf"), told(events, "notes.pdf"), refusals(w)]).toEqual([n, ["failed"], 1]);
     await repo.unlockProject(p.id, "pw");
     await until(() => told(events, "notes.pdf").includes("imported"), 10_000, () => JSON.stringify([w.status(), listed(w)]));
+  }, 30_000);
+
+  it("a save that finds the project locked: the folder pauses at once, and the rules are not read", async () => {
+    const p = await ruled(USUAL);
+    const rulesRead = readSpies();
+    const { w, events } = start(p, { ...NO_LOOK, pollMs: 60_000 }); // only the save can wake it
+    await w.ready;
+    await until(() => !w.status().scanning);
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1);
+    const asked = () => rulesRead(join(lib.root, p.folder, "governance.yaml")).length;
+    repo.lockProject(p.id);
+    const before = asked();
+    w.rulesSaved();
+    await until(() => w.status().state === "locked", 5000, () => w.status().state);
+    expect(events.at(-1)).toMatchObject({ kind: "paused", reason: WATCH_REASONS.locked });
+    expect(asked()).toBe(before);
   }, 30_000);
 
   it("a stopped folder does nothing after a save; one whose library has been closed stops, and reads nothing", async () => {
