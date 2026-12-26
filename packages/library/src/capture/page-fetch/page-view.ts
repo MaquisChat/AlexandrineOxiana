@@ -187,9 +187,20 @@ export const PLACE_FIXED_ONCE = String.raw`(() => {
       return { text, homes, stack };
     });
   };
+  // A first window without words tells nothing: then the place of the first words below it is asked. What is fixed to the
+  // window stands there too.
+  const askBelow = () => {
+    const el = everything.find(each => ownText(each) && !inFixed(each) && ao.isVisible(each, { visibilityProperty: true }) && rectOf(each).top >= innerHeight);
+    if (!el) return [];
+    const { scrollX: left, scrollY: top } = window;
+    window.scrollTo({ left, top: top + rectOf(el).top - innerHeight / 2, behavior: "instant" });
+    const found = findPoints();
+    window.scrollTo({ left, top, behavior: "instant" });
+    return found;
+  };
   // Whether the page's text stands over a layer, or over what an element draws, at most of the places where both meet.
   const isBehind = (el, zIndex) => {
-    points ??= findPoints();
+    if (!points && !(points = findPoints()).length) points = askBelow();
     let over = 0;
     let under = 0;
     for (const { text, homes, stack } of points) {
@@ -291,7 +302,8 @@ export const FIND_FIXED_ON_SHEET = String.raw`(() => {
   return parts.length > 0;
 })()`;
 export const UNFIX_ON_SHEET = String.raw`(() => {
-  const { method, put, draw, fixedToWindow, holdsFixed, isVisible } = ao;
+  const { method, put, draw, fixedToWindow, holdsFixed, isVisible, rectOf } = ao;
+  const SHEET_WIDTH = 794;
   const stylesOf = method(Element, "computedStyleMap");
   const PLACE = ["top", "right", "bottom", "left"];
   const SIZE = ["width", "min-width", "max-width", "height", "min-height", "max-height"];
@@ -308,9 +320,15 @@ export const UNFIX_ON_SHEET = String.raw`(() => {
     // A narrow screen gives it another size as well, often the height of the window.
     if (shown && !part) {
       const given = stylesOf(el);
+      if (style.position !== "static") for (const name of PLACE) values[name] = String(given.get(name));
       for (const name of SIZE) values[name] = String(given.get(name));
       if (values["max-width"] === "none") values["max-width"] = "100%";
       for (const name of ["transform", "translate", "rotate", "scale"]) values[name] = style[name];
+      // On the narrower sheet a distance from the left would push it over the edge: it keeps the one from the right.
+      const { left, right } = rectOf(el);
+      if (style.position === "absolute" && right > SHEET_WIDTH && left + right > innerWidth && !/auto|%/.test(values.left)) {
+        Object.assign(values, { left: "auto", right: style.right }, values.width === "auto" ? { width: style.width } : {});
+      }
     }
     if (part) drawn.push([el, part, Object.entries(values).map(([name, value]) => name + ":" + value + "!important").join(";")]);
     else put(el, values);
@@ -378,8 +396,9 @@ export const FIND_BOX = String.raw`(() => {
 
 /** Lets that box, and all around it, grow to the height of the text. Everything else keeps its size. */
 export const LIFT_BOX = String.raw`(() => {
-  const { box, root, body, up, flat, put, rectOf, fullHeight, innerHeightOf } = ao;
+  const { method, box, root, body, up, flat, put, rectOf, fullHeight, innerHeightOf } = ao;
   if (!box) return;
+  const stylesOf = method(Element, "computedStyleMap");
   const around = [];
   for (let at = box; at; at = up(at)) around.push(at);
   const small = flat(root).filter(el => !around.includes(el) && innerHeightOf(el) && fullHeight(el) > innerHeightOf(el) + 1 &&
@@ -395,6 +414,17 @@ export const LIFT_BOX = String.raw`(() => {
       if (style.position === "fixed") Object.assign(values, { position: "static" });
     } else if (style.position === "fixed" || style.position === "absolute") {
       Object.assign(values, { position: "absolute", top: style.top, bottom: "auto" });
+      // From now on its place counts from the nearest element around it that has one, not from the window.
+      const base = style.position === "fixed" && around.slice(around.indexOf(el) + 1).find(each => each !== root && each !== body && getComputedStyle(each).position !== "static");
+      if (base) {
+        const [own, from, edge] = [rectOf(el), rectOf(base), getComputedStyle(base)];
+        const px = value => parseFloat(value) || 0;
+        values.top = own.top - px(style.marginTop) - from.top - px(edge.borderTopWidth) + "px";
+        values.left = own.left - px(style.marginLeft) - from.left - px(edge.borderLeftWidth) + "px";
+        values.right = from.right - px(edge.borderRightWidth) - own.right - px(style.marginRight) + "px";
+        const width = String(stylesOf(el).get("width"));
+        if (width === "auto" || width.includes("%")) values.width = "auto";
+      }
     }
     // Wide things stay cut at the box's sides, as they were.
     if (el !== root && style.overflowY !== "visible") Object.assign(values, { "overflow-x": "clip", "overflow-y": "visible" });
@@ -503,7 +533,7 @@ export const WATCH_PARTS = String.raw`(() => {
   }
   ao.spent = 0;
   ao.look = leaving => {
-    if (ao.spent >= LOOKS_MS) return false;
+    if (ao.spent >= LOOKS_MS || !ao.root) return false; // a page can be without any element
     const start = performance.now();
     collect();
     if (leaving) turn++;

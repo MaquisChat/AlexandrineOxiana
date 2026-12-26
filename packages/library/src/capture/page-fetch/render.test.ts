@@ -55,6 +55,12 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN)("offline page rendering", () =
     expect(pdf.getPage(0).getHeight()).toBeCloseTo(842, -1);
   });
 
+  it("still pictures and prints a page that has taken its document element away", async () => {
+    await page.setContent("<!doctype html><title>N</title><p>x");
+    await page.evaluate("document.documentElement.remove()");
+    expect(await render()).toMatchObject({ pngSize: { width: 1280, height: 800 }, pdfPages: 1 });
+  });
+
   it("does not trust page overrides, hidden text or title length", async () => {
     await page.setContent(`<title>${"t".repeat(25_000)}</title><body>${"a".repeat(199)}<span hidden>hidden</span>
       <script>

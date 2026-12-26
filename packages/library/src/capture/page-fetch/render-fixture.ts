@@ -50,7 +50,8 @@ export function realBrowser() {
       await page.goto(`http://127.0.0.1:${(site.address() as AddressInfo).port}/`, { waitUntil: "load" });
       await o.then?.(page);
       // With thousands of parts in motion this browser cannot always take the picture of the untouched page.
-      const before = o.noBefore ? Buffer.alloc(0) : await page.screenshot({ fullPage: true });
+      const before = o.noBefore ? Buffer.alloc(0) : await page.screenshot({ fullPage: true })
+        .catch(() => page.screenshot({ fullPage: true })); // on a busy machine this browser sometimes fails once
       const start = performance.now();
       const result = await renderPage(page, new AbortController().signal);
       return { ...result, before, ms: performance.now() - start };

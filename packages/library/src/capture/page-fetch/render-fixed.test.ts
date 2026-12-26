@@ -76,6 +76,10 @@ describe.skipIf(noBrowser)("what a page fixes to the window", () => {
       ${Array.from({ length: 150 }, (_, i) => `bare-${i + 1} some words<br>`).join("")}</main>`],
     ["an element over a single hidden word", `<p style="position:absolute;top:0;left:0;right:0;height:800px;margin:0;z-index:-2">ghost</p>
       <div style="position:fixed;inset:0;background:#112233;z-index:-1"></div>${lines(60)}`],
+    ["an element, where the first window holds no words", `<div style="position:fixed;inset:0;background:#112233"></div>
+      <main style="position:relative"><div style="height:100vh"></div>${lines(60)}</main>`],
+    ["an element, where only a fixed head has words in the first window", `<div style="position:fixed;inset:0;background:#112233"></div>
+      <header style="position:fixed;top:0;left:0">head</header><main style="position:relative"><div style="height:120vh"></div>${lines(60)}</main>`],
   ])("keeps a layer behind the text on every page: %s", async (_, markup) => {
     const pages = await pdfPages((await see(`<style>body{color:#fff}</style>${markup}`)).pdf);
     expect(pages.length).toBeGreaterThan(2);
@@ -94,6 +98,8 @@ describe.skipIf(noBrowser)("what a page fixes to the window", () => {
     ["behind a dialog", `<div style="position:fixed;inset:0;z-index:9"><div style="position:fixed;inset:0;z-index:-1;background:#112233"></div>quokka</div>`],
     ["behind a dialog, where the text begins below the first window",
       `<style>main{margin-top:850px}</style><div style="position:fixed;inset:0;z-index:9"><div style="position:fixed;inset:0;z-index:-1;background:#112233"></div>quokka</div>`],
+    ["over all but one line", `<h1 style="position:absolute;top:0;z-index:9;margin:0">wombat</h1><div style="position:fixed;inset:0;background:#112233"></div>`],
+    ["over the text, which begins below the first window", `<style>main{margin-top:850px}</style><div style="position:fixed;inset:0;background:#112233"></div>`],
   ])("prints a layer over the text on the first page only: %s", async (_, markup) => {
     const pages = await pdfPages((await see(`<main>${lines(60)}</main>${markup}`)).pdf);
     expect(pages.map((page) => page.fills.includes("#112233"))).toEqual(pages.map((_, i) => i === 0));
@@ -133,6 +139,27 @@ describe.skipIf(noBrowser)("what a page fixes to the window", () => {
     expect(pages.map((page) => page.text)).toEqual(plain.map((page) => page.text));
     expect(pages[0]!.items.map((item) => Math.round(item.top))).toEqual(plain[0]!.items.map((item) => Math.round(item.top)));
     for (const page of pages) expect(page.fills).not.toContain("#99ccff");
+  });
+
+  // Placed absolutely at the right of a wide page, and a bar at the foot of a narrow screen.
+  it.each([
+    ["by its distance from the right", "right:20px;width:200px"],
+    ["by its distance from both sides", "left:1050px;right:20px"],
+  ])("does not let a box that narrow screens fix as a bar run over the edge of the sheet: %s", async (_, place) => {
+    const page = (box: string) => `<style>body{margin:0;font:16px/20px sans-serif}main{position:relative}.box{position:absolute;top:100px;${place};background:#fc0}
+      @media(max-width:900px){.box{position:fixed;top:auto;bottom:0;left:0;right:0;width:auto}}</style><main>${lines(60)}${box}</main>`;
+    const plain = await pdfPages((await see(page(""))).pdf);
+    const pages = await pdfPages((await see(page(`<div class="box">${links}</div>`))).pdf);
+    expect(pages.length).toBe(plain.length);
+    expect(pages[0]!.items[0]!.size).toBeCloseTo(plain[0]!.items[0]!.size, 3);
+    for (let i = 1; i <= 8; i++) expect(pagesWith(pages, `entry-${i}.`)).toEqual([1]);
+  });
+
+  it("gives a list that a wide page moves, and a narrow screen fixes elsewhere, the place it has in the picture", async () => {
+    const pages = await pdfPages((await see(`<style>body{margin:0}aside{transform:translateY(300px)}@media(max-width:900px){aside{position:fixed;top:0;left:0;transform:none}}</style>
+      <aside>quokka</aside><main style="padding-top:400px">${lines(60)}</main>`)).pdf);
+    expect(pagesWith(pages, "quokka")).toEqual([1]);
+    expect(Math.abs(pages[0]!.items.find((item) => item.text.includes("quokka"))!.top - 310)).toBeLessThan(20);
   });
 
   it("gives a list that narrow screens fix as high as the window no page of its own", async () => {

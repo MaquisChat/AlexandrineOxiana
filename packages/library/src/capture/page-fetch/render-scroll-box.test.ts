@@ -70,6 +70,27 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     expect(place("wombat")).toBeGreaterThan(place("last-line"));
   });
 
+  it.each([
+    ["beside a fixed list", 250, 0, `<nav style="position:fixed;top:0;left:0;width:250px;height:100%;background:rgb(250,200,10)">quokka</nav>`, "margin-left:250px", "left:250px;right:0;top:0;bottom:0"],
+    ["under a head in the page", 0, 60, `<header style="height:60px;background:rgb(1,2,250)">quokka</header>`, "border-top:0 solid", "left:0;width:100%;top:60px;bottom:0"],
+  ])("keeps a box fixed to the window at its place in a frame that begins elsewhere: %s", async (_, left, top, before, frame, box) => {
+    const result = await see(`<style>html,body{margin:0;height:100%}#w{position:relative;${frame}}main{position:fixed;${box};overflow:auto;background:rgb(200,220,240)}</style>
+      ${before}<div id="w"><main>${text}</main></div>`);
+    const { height } = result.pngSize!;
+    expect(height).toBeGreaterThan(3000);
+    const [ground, x, y] = ["200,220,240", left + 3, top + 3];
+    expect(await colours(result.png!, [[x, y], [1277, y], [x, 1500], [1277, 1500]])).toEqual([ground, ground, ground, ground]);
+    if (left) expect(await colours(result.png!, [[left - 3, 700]])).toEqual(["250,200,10"]);
+    if (top) expect(await colours(result.png!, [[600, top - 3]])).toEqual(["1,2,250"]);
+    const pages = await pdfPages(result.pdf);
+    for (const word of ["quokka", "line-1 ", "last-line"]) expect(pagesWith(pages, word), word).toHaveLength(1);
+  });
+
+  it("does not open a fixed list that hides an article which scrolls by itself", async () => {
+    const result = await see(`${lines(40)}<div style="position:fixed;inset:0;background:#fff;overflow:auto">${"<p>vendor with some words about it</p>".repeat(700)}</div>`);
+    expect(result.png!.equals(result.before)).toBe(true);
+  });
+
   const vendors = `<div role="dialog" style="position:fixed;top:100px;left:240px;width:800px;height:600px;background:rgb(250,200,10)">
     <div style="height:500px;overflow:auto">${"<p>vendor with some words about it</p>".repeat(700)}</div></div>`;
   it("does not open the long list of a dialog over an article that scrolls with the window", async () => {
