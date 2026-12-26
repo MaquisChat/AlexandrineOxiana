@@ -155,6 +155,10 @@ interface PageDocument {
   /** The answered address, with the page's present fragment. */
   address: string;
   failed?: PageFetchEnded;
+  /** How many requests the proxy had refused when this document was answered: those of the pages before it. */
+  refusedBefore?: number;
+  /** It opened a mail address, a file or the like, and stayed. */
+  stayed?: boolean;
 }
 
 async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: FetchProxy,
@@ -187,10 +191,15 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
     if (picture || !candidate.isNavigationRequest()) return;
     try {
       if (candidate.frame() !== page.mainFrame()) return;
-      // A mail address or another program's scheme leaves the page as it is.
-      if (started.length && !/^https?:/i.test(candidate.url())) return;
-      address(candidate.url());
       const before = candidate.redirectedFrom();
+      // A mail address or another program's scheme leaves the page as it is, also when a further document leads there.
+      if (started.length && !/^https?:/i.test(candidate.url())) {
+        if (!before) return stays();
+        const same = started.find(item => item.request === before);
+        if (same) same.request = candidate;
+        return;
+      }
+      address(candidate.url());
       if (before) {
         const same = started.find(item => item.request === before);
         if (!same) return;
@@ -224,12 +233,18 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
   });
   function dropPending() {
     pending = undefined;
+    stays();
+  }
+  function stays() {
+    // The page's own news can come before that of its arrival.
+    for (const item of [shown, pending]) if (item) item.stayed = true;
     wake();
   }
   page.on("response", candidate => {
     const item = started.find(one => one.request === candidate.request());
     if (!item) return;
     item.response = candidate;
+    item.refusedBefore = proxy.stats().refused.length;
     // R855: only query a failed navigation or the proxy's plain HTTP
     // status. Check now, before later requests can change the record.
     if (candidate.url().startsWith("http:")) {
@@ -257,7 +272,11 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
     shown = item;
     if (!item || item === pending) pending = undefined;
     if (committed++ > PAGE_FURTHER_DOCUMENTS) return end("no-answer");
-    if (committed > 1) redirects++;
+    if (committed > 1) {
+      redirects++;
+      // It spoke of the parts of the page before.
+      notes.delete("parts-refused");
+    }
     if (item) {
       redirects += item.redirects;
       item.address = url + (frame.urlFragment ?? "");
@@ -313,8 +332,20 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
   }
 
   const loadUntil = performance.now() + PAGE_NAV_TIMEOUT_MS;
+  /** Waits for the load event. A page that opened a mail address, a file or the like before it had loaded never gets
+   * one from this browser. If its text was all there, it has loaded when nothing of it is on its way any more. If
+   * not, the browser has stopped reading it, perhaps in the middle: it waits out the time and is told as unfinished. */
+  async function loaded(event: Promise<unknown>) {
+    const end = event.then(() => true);
+    end.catch(() => {});
+    while (!shown?.stayed || pending) {
+      if (await Promise.race([end, change(loadUntil - performance.now()).then(() => false)])) return;
+    }
+    const left = () => ({ timeout: Math.max(1, loadUntil - performance.now()) });
+    await Promise.race([end, page.waitForLoadState("domcontentloaded", left()).then(() => page.waitForLoadState("networkidle", left()))]);
+  }
   try {
-    await page.goto(requestedUrl, { waitUntil: "load", timeout: PAGE_NAV_TIMEOUT_MS });
+    await loaded(page.goto(requestedUrl, { waitUntil: "load", timeout: PAGE_NAV_TIMEOUT_MS }));
   } catch (error) {
     // Chromium can reject goto before Playwright delivers its download event.
     if (error instanceof Error && /^(?:page\.goto: )?Download is starting\b/.test(error.message)) {
@@ -336,7 +367,7 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
       // Playwright hears of a new document through a session of its own. This answer comes after both have.
       await session.send("Page.getFrameTree");
       try {
-        await page.waitForLoadState("load", { timeout: Math.max(1, loadUntil - performance.now()) });
+        await loaded(page.waitForLoadState("load", { timeout: Math.max(1, loadUntil - performance.now()) }));
       } catch (error) {
         if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
         notes.add("still-loading");
@@ -377,9 +408,9 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
   const rendered = await renderPage(page, stop);
   if (page.isClosed()) throw new PageFetchEnded("crashed");
   const finalUrl = final.address;
-  for (const { reason } of proxy.stats().refused) {
+  for (const [i, { reason }] of proxy.stats().refused.entries()) {
     if (reason === "too-many-requests" || reason === "too-much-data") notes.add("data-limit");
-    if (reason === "private-address" || reason === "port") notes.add("parts-refused");
+    if (i >= (final.refusedBefore ?? 0) && (reason === "private-address" || reason === "port")) notes.add("parts-refused");
   }
   for (const note of rendered.notes) notes.add(note);
   return { ...rendered, requestedUrl, finalUrl, redirects, status, browserVersion: browser.version, notes: [...notes] };

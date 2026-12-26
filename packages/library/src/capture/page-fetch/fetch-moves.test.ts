@@ -46,6 +46,22 @@ async function visit(pages: Record<string, Answer>, first = Object.keys(pages)[0
   return { base, port: at.port, seen, run };
 }
 
+/** Lets the first document take 28 of the 30 seconds that all documents have to load. */
+function slowFirstDocument() {
+  const start = owner.startOwnedBrowser;
+  vi.spyOn(owner, "startOwnedBrowser").mockImplementation(async options => {
+    const browser = await start(options);
+    const goto = browser.page.goto.bind(browser.page);
+    vi.spyOn(browser.page, "goto").mockImplementation(async (url, opts) => {
+      const response = await goto(url, opts);
+      const now = performance.now.bind(performance);
+      vi.spyOn(performance, "now").mockImplementation(() => now() + 28_000);
+      return response;
+    });
+    return browser;
+  });
+}
+
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOOPBACK !== "1")("a page that moves while it opens", () => {
@@ -98,6 +114,17 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
     expect(await board.run()).toMatchObject({ title: "Board", finalUrl: board.base + "/board", redirects: 1, notes: [] });
   });
 
+  it("waits for a refresh of exactly ten seconds", async () => {
+    const { run } = await visit({ "/moving": html("Moving", '<meta http-equiv="refresh" content="10;url=/next">'), "/next": html("Next") });
+    expect(await run()).toMatchObject({ title: "Next", redirects: 1, notes: [] });
+  });
+
+  it("waits for no refresh after the fifth further document", async () => {
+    const { run } = await visit(Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map(n =>
+      ["/" + n, html("Step " + n, `<meta http-equiv="refresh" content="1;url=/${n + 1}">`)])));
+    expect(await run()).toMatchObject({ title: "Step 6", redirects: 5, notes: [] });
+  });
+
   it("follows five further documents and ends at the sixth", async () => {
     const steps = Object.fromEntries([1, 2, 3, 4, 5, 6].map(n => ["/" + n, html("Step " + n, script(`location.replace("/${n + 1}")`))]));
     const last = { "/7": html("End") };
@@ -128,31 +155,90 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
 
   it("shares the 30 seconds to load among all documents", async () => {
     const { run } = await visit({ "/moving": html("Moving", loaded('location="/never"', 50)), "/never": () => {} });
-    const start = owner.startOwnedBrowser;
-    vi.spyOn(owner, "startOwnedBrowser").mockImplementation(async options => {
-      const browser = await start(options);
-      const goto = browser.page.goto.bind(browser.page);
-      vi.spyOn(browser.page, "goto").mockImplementation(async (url, opts) => {
-        const response = await goto(url, opts);
-        const now = performance.now.bind(performance);
-        vi.spyOn(performance, "now").mockImplementation(() => now() + 28_000); // the first took 28 seconds
-        return response;
-      });
-      return browser;
-    });
+    slowFirstDocument();
     await expect(run()).rejects.toMatchObject({ end: "no-answer" });
+  });
+
+  it("gives a further document that never finishes loading only the rest of the 30 seconds", async () => {
+    const { run } = await visit({ "/moving": html("Moving", loaded('location="/next"', 50)), "/next": html("Next", '<img src="/never">'), "/never": () => {} });
+    slowFirstDocument();
+    const start = Date.now();
+    expect(await run()).toMatchObject({ title: "Next", notes: ["still-loading"] });
+    expect(Date.now() - start).toBeLessThan(18_000);
+  });
+
+  it("says that the page was still loading when the 30 seconds end before its refresh", async () => {
+    const { run } = await visit({ "/moving": html("Moving", '<meta http-equiv="refresh" content="8;url=/next">'), "/next": html("Next") });
+    slowFirstDocument();
+    expect(await run()).toMatchObject({ title: "Moving", redirects: 0, notes: ["still-loading"] });
+  });
+
+  it("waits for the parts of a further document", async () => {
+    // Slower than the quiet that is waited for after loading, up to five seconds for each of the two.
+    const { run } = await visit({
+      "/moving": html("Moving", loaded('location="/next"', 50)), "/next": html("Half", `<img src="/slow" onload="document.title='Whole'">`),
+      "/slow": res => setTimeout(() => res.writeHead(200, { "Content-Type": "image/svg+xml" }).end('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>'), 12_000),
+    });
+    expect(await run()).toMatchObject({ title: "Whole", notes: [] });
+  });
+
+  it("gives the saved page no note about the parts of the page before it", async () => {
+    const refused = (then: string) => `<img src="http://127.0.0.1:25/" onerror="this.onerror=()=>{${then}};this.src='http://192.168.1.1/a.png'">`;
+    const { run } = await visit({ "/moving": html("Moving", refused("location='/next'")), "/next": html("Next") });
+    expect(await run()).toMatchObject({ title: "Next", notes: [] });
+    const own = await visit({ "/moving": html("Moving", loaded('location="/next"', 50)), "/next": html("Next", '<img src="http://192.168.1.1/a.png">') });
+    expect(await own.run()).toMatchObject({ title: "Next", notes: ["parts-refused"] });
   });
 
   it.each([
     ["a download", 'location="/file"'], ["a link to write a mail", 'location="mailto:someone@example.org"'],
     ["another scheme", 'location="exampleapp://open"'], ["an answer without a page", 'location="/nothing"'],
+    ["an address that leads to another scheme", 'location="/app"'], ["an address that leads to a mail", 'location="/mail"'],
   ])("keeps the page when it opens %s after loading", async (_, code) => {
     const { base, run } = await visit({
       "/article": html("Article", loaded(code, 100)),
       "/file": res => res.writeHead(200, { "Content-Disposition": "attachment" }).end("payload"),
       "/nothing": res => res.writeHead(204).end(),
+      "/app": res => res.writeHead(302, { Location: "exampleapp://open" }).end(),
+      "/mail": res => res.writeHead(302, { Location: "mailto:someone@example.org" }).end(),
     });
+    const start = performance.now();
     expect(await run()).toMatchObject({ finalUrl: base + "/article", title: "Article", status: 200, redirects: 0, notes: [] });
+    expect(performance.now() - start).toBeLessThan(15_000);
+  });
+
+  // The browser then never says that the page has loaded.
+  const early = (code: string) => script(`addEventListener("DOMContentLoaded",()=>{${code}})`);
+  it.each([
+    ["a download", 'location="/file"'], ["a link to write a mail", 'location="mailto:someone@example.org"'],
+    ["an answer without a page", 'location="/nothing"'], ["an address that leads to another scheme", 'location="/app"'],
+    ["another scheme", 'location="exampleapp://open"'],
+  ])("keeps the page, with its parts, when it opens %s before they have loaded", async (_, code) => {
+    const { base, run } = await visit({
+      "/article": html("Half", `${early(code)}<img src="/slow" onload="document.title='Whole'">`),
+      "/slow": res => setTimeout(() => res.writeHead(200, { "Content-Type": "image/svg+xml" }).end('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>'), 2_000),
+      "/file": res => res.writeHead(200, { "Content-Disposition": "attachment" }).end("payload"),
+      "/nothing": res => res.writeHead(204).end(),
+      "/app": res => res.writeHead(302, { Location: "exampleapp://open" }).end(),
+    });
+    const start = performance.now();
+    expect(await run()).toMatchObject({ finalUrl: base + "/article", title: "Whole", status: 200, redirects: 0, notes: [] });
+    expect(performance.now() - start).toBeLessThan(15_000);
+  });
+
+  it("does not pass a page off as whole when the browser stopped reading it", async () => {
+    // This browser reads no further than the script, whether or not anything can open the address.
+    const { run } = await visit({ "/article": html("Article", script('location="mailto:someone@example.org"') + "<p>The end</p>") });
+    const start = owner.startOwnedBrowser;
+    vi.spyOn(owner, "startOwnedBrowser").mockImplementation(async options => {
+      const browser = await start(options);
+      const goto = browser.page.goto.bind(browser.page);
+      vi.spyOn(browser.page, "goto").mockImplementation((url, opts) => goto(url, { ...opts, timeout: 4_000 }));
+      return browser;
+    });
+    const page = await run();
+    expect(page).toMatchObject({ title: "Article", notes: ["still-loading"] });
+    expect(page.html).not.toContain("The end");
   });
 
   it("holds back a document that begins once the picture has begun", async () => {
