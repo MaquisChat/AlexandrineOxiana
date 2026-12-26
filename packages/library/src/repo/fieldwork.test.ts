@@ -713,17 +713,24 @@ describe("FR-1067: a source that arrives after the withdrawal (a folder that a s
     await mkdir(path(`${folder()}/imports/batch-0001`), { recursive: true });
     await writeFile(path(`${folder()}/imports/batch-0001/journal.jsonl`), `${JSON.stringify({ key: "post-1", outcome: "needs-review", sourceId: post.source.id })}\n`);
     const whole = await readFile(listPath(), "utf8");
-    // An entry that a withdrawal made for the post says nothing of the capture's.
-    const ofWithdrawal = `${JSON.stringify({ id: "w", projectId: pid, sourceId: post.source.id, kind: "verification", status: "pending", createdAt: NOW, fields: {}, reasons: [], cause: { kind: "consent-withdrawal", consentIds: ["another"] } })}\n`;
+    const entry = (over: object) => `${JSON.stringify({ id: "w", projectId: pid, sourceId: post.source.id, kind: "verification", status: "pending", createdAt: NOW, fields: {}, reasons: [], ...over })}\n`;
+    // An entry that a withdrawal made for the post says nothing of the capture's; one of before R176 has no cause, and no fields.
+    const ofWithdrawal = [entry({ cause: { kind: "consent-withdrawal", consentIds: ["another"] } }), entry({})];
     await rename(join(tmp, "away"), path(late[0]!.folder));
-    for (const text of [older, older + ofWithdrawal]) {
+    for (const text of [older, ...ofWithdrawal.map((e) => older + e)]) {
       await writeFile(listPath(), text);
       await reopen();
       expect(await readFile(listPath(), "utf8")).toBe(text);
     }
-    await writeFile(listPath(), whole);
-    await reopen();
-    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+    // The capture's own entry, as it is now and as it was before R176: fields, and no cause.
+    const log = path(`${folder()}/audit/0001.jsonl`);
+    const logBefore = await readFile(log, "utf8");
+    for (const text of [older + entry({ fields: { "/title": "unverified" } }), whole]) {
+      await writeFile(listPath(), text);
+      await writeFile(log, logBefore); // it names no entry yet that this list lacks
+      await reopen();
+      expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+    }
   });
 
   it("a library that is not open for writing is left alone, without an error", async () => {

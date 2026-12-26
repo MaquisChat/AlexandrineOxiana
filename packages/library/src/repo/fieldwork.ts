@@ -556,10 +556,11 @@ function saysListed(e: AuditEvent): boolean {
  * import's by its source; its batch is not compared, since a profile's capture journals here too and its entries are a
  * capture's, without a batch. The entries of a withdrawal and of a file held for a check say nothing of the import's.
  * No entry ever leaves the list: one that was decided, merged into another source or undone with its import is still on
- * it. A restored copy gives a source the same new id in both files (one that was removed keeps its old id in both).
+ * it; but one whose line is damaged for good counts as missing, so that nothing late is put up in that project (the safe
+ * side, as for the entries that the log names). A restored copy gives a source the same new id in both files (one that was removed keeps its old id in both).
  */
 async function importNamesUnlisted(core: RepoCore, st: ProjectState, entries: readonly ReviewEntry[]): Promise<boolean> {
-  const listed = new Set(entries.filter((e) => e.kind === "import" || !e.cause || e.cause.kind === "capture-conflict").map((e) => e.sourceId));
+  const listed = new Set(entries.filter((e) => e.kind === "import" || reviewCauseOf(e)?.kind === "capture-conflict").map((e) => e.sourceId));
   const dir = core.abs(`${st.rel}/imports`);
   const key = core.encrypted(st) ? core.key(st).key : null;
   for (const n of await fsp.readdir(dir).catch(() => [] as string[])) {
