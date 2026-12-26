@@ -587,6 +587,8 @@ def _rewrite_json(path: Path, value: object) -> None:
 # A list that ended early although the tool reports success (both are only warnings to it, in the same words from 2024.12.23
 # to 2026.11.23): a page that stayed empty, or posts in a form the tool cannot read.
 _SHORT_LIST_RE = re.compile(r"Incomplete data received(?!\. Retrying)|Unsupported lockup view model content type")
+# YouTube's 429 for a post, told only in a warning (the captions and the preview picture are not the post).
+_LIMITED_WARNING_RE = re.compile(r"^WARNING:(?!.*(?:subtitles|thumbnail)).*HTTP Error 429", re.M)
 
 
 def _clean_lists(out: Path) -> int | None:
@@ -689,6 +691,9 @@ def run(job: Job, ctx: JobContext) -> dict:
     unread = is_list and rc == 0 and (posts is None or _SHORT_LIST_RE.search(stderr) is not None)
     if rc != 0 or unread:
         code = "EXTRACTOR_ERROR" if unread else map_error(stderr)
+        # yt-dlp tells YouTube's refusal of one video only as a warning; its ERROR line names no reason.
+        if tool == "yt-dlp" and code == "EXTRACTOR_ERROR" and _LIMITED_WARNING_RE.search(stderr):
+            code = "RATE_LIMITED"
         detail = redact("\n".join(stderr.strip().splitlines()[-20:]))
         if tool == "yt-dlp" and not enumeration:
             # Info JSON, captions and the thumbnail are written before the picture and sound, so they

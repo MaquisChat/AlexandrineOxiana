@@ -453,6 +453,25 @@ def test_a_finished_media_file_keeps_a_failed_download_partial(worker, tmp_path,
     assert job["status"] == "failed" and job["error"]["code"] == "RATE_LIMITED"
 
 
+LIMITED = "WARNING: [youtube] abc123: Unable to download API page: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)\n"
+
+
+@pytest.mark.parametrize("params", [{"metadataOnly": True}, {}])
+@pytest.mark.parametrize("stderr,code", [
+    # yt-dlp tells YouTube's refusal of one video in a warning; its ERROR line has other words (seen offline, 2026.11.23)
+    (LIMITED + "ERROR: [youtube] abc123: Failed to extract any player response", "RATE_LIMITED"),
+    # an ERROR line that names a reason of its own keeps it
+    (LIMITED + "ERROR: [youtube] abc123: Video unavailable", "NOT_FOUND_OR_REMOVED"),
+    # captions and the preview picture are not the post
+    ("WARNING: Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests\nERROR: Postprocessing: Conversion failed!", "EXTRACTOR_ERROR"),
+    ("WARNING: Unable to download video thumbnail 0: HTTP Error 429: Too Many Requests\nERROR: Postprocessing: Conversion failed!", "EXTRACTOR_ERROR"),
+])
+def test_a_429_in_a_warning_is_a_slow_down_of_that_post(worker, tmp_path, monkeypatch, params, stderr, code):
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", stderr)
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", **params})
+    assert (job["status"], job["error"]["code"]) == ("failed", code)
+
+
 def test_only_format_stream_names_are_unjoined():
     from ao_worker.download import _is_finished_media
     assert _is_finished_media("/o/my-video.mp4") and _is_finished_media("/o/abc.m4a")

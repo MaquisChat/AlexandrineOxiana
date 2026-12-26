@@ -231,6 +231,9 @@ const cleaned = (v: unknown): unknown =>
 /** A list that ended early although the tool reports success (the worker's `_SHORT_LIST_RE`). */
 const SHORT_LIST_RE = /Incomplete data received(?!\. Retrying)|Unsupported lockup view model content type/;
 
+/** YouTube's 429 for a post, told only in a warning (the worker's `_LIMITED_WARNING_RE`). */
+const LIMITED_WARNING_RE = /^WARNING:(?!.*(?:subtitles|thumbnail)).*HTTP Error 429/m;
+
 /** The worker's `_clean_lists`: cleans each list, keeps its posts and counts them; undefined when no file holds a list. */
 async function cleanLists(out: string): Promise<number | undefined> {
   let posts: number | undefined;
@@ -288,7 +291,8 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   if (p.includeComments && tool !== "yt-dlp") meta.commentsUnsupported = true;
   const unread = isList && r.code === 0 && (posts === undefined || SHORT_LIST_RE.test(r.stderr));
   if (r.code !== 0 || unread) {
-    const code = unread ? "EXTRACTOR_ERROR" : mapError(r.stderr);
+    const mapped = unread ? "EXTRACTOR_ERROR" : mapError(r.stderr);
+    const code = tool === "yt-dlp" && mapped === "EXTRACTOR_ERROR" && LIMITED_WARNING_RE.test(r.stderr) ? "RATE_LIMITED" : mapped;
     if (!downloadKept(tool, p, code, files, infos, posts)) {
       // ffmpeg went away while the job ran: named as the missing tool.
       if (code === "TOOL_NOT_INSTALLED") return { status: "failed", error: { code, message: "ffmpeg is not installed", tool: "ffmpeg" } };
