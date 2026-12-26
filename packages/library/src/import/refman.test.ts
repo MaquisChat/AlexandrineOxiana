@@ -1374,12 +1374,13 @@ processing:
   describe("FR-1024 (5): a book that came in already converted is known by its original later on", () => {
     const [A, B, C] = ["files/13/okafor2024feeding.pdf", "files/15/adebayo2019markets.pdf", "files/okafor2024feeding.pdf"] as const;
     /** A library with one book, converted (B, its original A), and its first import. `again` imports it once more, after a preview. */
-    const cameIn = async () => {
+    const cameIn = async (isbn?: string) => {
       const calibre = buildCalibreLibrary(join(tmp, "Calibre Library"), { pdf: pdfs[C]! });
       const db = new Database(calibre.db);
       db.exec(`DELETE FROM books WHERE id <> 6; UPDATE books SET title = 'Harbour Songs', path = 'x/Harbour Songs (6)', pubdate = '2019-06-01 00:00:00+00:00';
         UPDATE books_authors_link SET author = 1 WHERE book = 6;
         DELETE FROM data; INSERT INTO data (book, format, uncompressed_size, name) VALUES (6, 'ORIGINAL_EPUB', 1, 'Harbour Songs'), (6, 'EPUB', 1, 'Harbour Songs');`);
+      if (isbn) db.prepare("INSERT INTO identifiers (book, type, val) VALUES (6, 'isbn', ?)").run(isbn);
       const epub = join(calibre.dir, "x", "Harbour Songs (6)", "Harbour Songs.epub");
       const original = epub.replace(/epub$/u, "original_epub");
       await mkdir(dirname(epub), { recursive: true });
@@ -1440,6 +1441,33 @@ processing:
       const [id] = repo.listSourceIds(gone.p.id);
       await destroyRaw(repo, gone.p.id, (await repo.getSource(gone.p.id, id!)).assets.map((a) => a.id), "tester");
       expect(await gone.again()).toMatchObject({ known: 0, duplicates: 0, failed: 0, sources: 2 });
+    });
+
+    it("not when the source was deleted here", async () => {
+      const { again, restore, db, p } = await cameIn();
+      await restore();
+      db.close();
+      await repo.deleteSource(p.id, repo.listSourceIds(p.id)[0]!);
+      expect(await again()).toMatchObject({ known: 0, duplicates: 0, failed: 0, sources: 1 });
+    });
+
+    it("after the import itself merged it into a source that was there, as long as that import is not undone", async () => {
+      const { again, epub, db, p, bulk } = await cameIn("9780306406157");
+      // Another file and another original of the same book.
+      const original = epub.replace(/epub$/u, "original_epub");
+      await writeFile(original, pdfs["files/adebayo-notes.pdf"]!);
+      await writeFile(epub, pdfs[C]!);
+      const merging = await bulk.startBatch(p.id, calibreAdapter(join(tmp, "Calibre Library")), { duplicates: "merge" });
+      expect((await merging.done).counts.merged).toBe(1);
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      await writeFile(epub, pdfs["files/adebayo-notes.pdf"]!);
+      await rm(original);
+      db.exec("DELETE FROM data WHERE format = 'ORIGINAL_EPUB'");
+      db.close();
+      expect(await again()).toMatchObject({ known: 1, duplicates: 1, failed: 0, sources: 1 });
+      await bulk.undoBatch(p.id, merging.batchId);
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      expect(await again()).toMatchObject({ known: 0, failed: 0 }); // by its number still a duplicate, but not by the file
     });
 
     it("after the source was merged into another one in the review", async () => {
