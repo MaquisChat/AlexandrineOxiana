@@ -487,6 +487,19 @@ describe("lookupIsbn", () => {
     });
   });
 
+  it("Library of Congress: a person the book is about, or named with its series or a work in it, is no author; an organisation is one; the publisher has no comma (FR-1038)", () => {
+    // In the form of the Library's own converter (MARC21slim2MODS3-7.xsl); the people and the book are made up.
+    expect(mapLocMods(fixture("loc-sru-mods-subjects-handbuilt.xml"), ISBN)).toMatchObject({
+      title: "Amara Okafor: key concepts",
+      creators: [
+        { family: "Lindqvist", given: "Joan", role: "editor" },
+        { literal: "Invented States. Bureau of Upland Affairs", role: "author" },
+      ],
+      publisher: "Harbour Books",
+      issued: "2008",
+    });
+  });
+
   it("an invalid ISBN is not looked up", async () => {
     expect(await lookupIsbn("978-0-00-000000-1", ctx(client()))).toBeNull();
   });
