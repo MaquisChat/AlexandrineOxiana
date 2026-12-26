@@ -493,13 +493,18 @@ export function ownLine(doc: Document, path: string[], to: "set" | "add" | "look
 
 /**
  * An error when `was` is something the field for `value` does not show as it is (a text or a mapping where a list belongs,
- * a list or a mapping where a single value belongs): it is not written over unseen. A default legal basis that is no text
- * is another matter: its field shows none, and the text typed there takes its place, with a reason (FR-845).
+ * a list or a mapping where a single value belongs): it is not written over unseen. A number at a default legal basis is a
+ * single value: the text typed there takes its place, with a reason (FR-845).
  */
 function refuseUnseen(was: unknown, value: unknown, path: string[]): void {
   if (was === undefined || (isScalar(was) && was.value === null)) return;
-  if (path[1] === "defaultLegalBasis") return;
   if (Array.isArray(value) ? !isSeq(was) : !isScalar(was)) throw new Error(`${path.join(".")} holds something else`);
+}
+
+/** Whether `node`, an entry of a list, reads as `entry`. */
+function readsAs(doc: Document, node: unknown, entry: unknown): boolean {
+  const value = isAlias(node) ? node.resolve(doc) : node;
+  return isCollection(value) ? JSON.stringify(value.toJS(doc)) === JSON.stringify(entry) : isScalar(value) && value.value === entry;
 }
 
 /** Sets `path` to `value`, with the comments of its line; in a list, the entries that stay keep theirs. */
@@ -508,15 +513,14 @@ export function setLine(doc: Document, path: string[], value: unknown): void {
   refuseUnseen(was, value, path);
   if (!Array.isArray(value) || !isSeq(was)) return doc.setIn(path, instead(was, doc.createNode(value) as Node));
   const rest = [...was.items];
-  was.items = value.map((entry) => {
-    const i = rest.findIndex((n) => {
-      const node = isAlias(n) ? n.resolve(doc) : n;
-      return isScalar(node) && node.value === entry;
-    });
+  const items = value.map((entry) => {
+    const i = rest.findIndex((n) => readsAs(doc, n, entry));
     if (i < 0) return doc.createNode(entry);
     const [kept] = rest.splice(i, 1);
     return isAlias(kept) ? instead(kept, doc.createNode(entry) as Node) : kept;
   });
+  releaseAliases(doc, rest); // an entry that stays may point to one that goes
+  was.items = items;
 }
 
 /**

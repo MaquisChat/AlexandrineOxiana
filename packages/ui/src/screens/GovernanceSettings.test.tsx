@@ -2463,6 +2463,11 @@ describe("a rules file with an empty or unusual line: the screen stays (FR-1170)
     ["the capture methods", "captureMethods: text\n", () => fireEvent.click(box(CAPTURE_LABEL.manual_upload))],
     ["the ways to get works", "acquireMethods: { a: 1 }\n", () => fireEvent.click(box(/^Free legal copies/))],
     ["a choice that is a list", "encryption:\n  atRest: [ required ]\n", () => fireEvent.change(screen.getByRole("combobox", { name: "Encryption at rest" }), { target: { value: "off" } })],
+    ["a legal basis that is a list", "consent:\n  defaultLegalBasis:\n    web-page:\n      - Public interest # ethics 12\n", () => leave(field(WEB_PAGE_BASIS_LABEL), "Consent")],
+    ["a legal basis that is a mapping", "consent:\n  defaultLegalBasis:\n    web-page: { a: 1 }\n", () => leave(field(WEB_PAGE_BASIS_LABEL), "Consent")],
+    ["the legal basis for typed references, a list", "consent:\n  defaultLegalBasis:\n    reference-lookup: [ a ]\n", () => leave(field(/typed references/), "Consent")],
+    ["the legal basis for web pages, emptied where the file names it twice", "a: &k web-page\nconsent:\n  defaultLegalBasis:\n    web-page: Public\n    *k : Public\n", () => leave(field(WEB_PAGE_BASIS_LABEL), "")],
+    ["the legal basis for typed references, emptied where the file names it twice", "a: &k reference-lookup\nconsent:\n  defaultLegalBasis:\n    reference-lookup: Public\n    *k : Public\n", () => leave(field(/typed references/), "")],
   ])("what the screen cannot show is not written over, and the screen says so: %s, %j", async (_, yaml, edit) => {
     await open(yaml);
     edit();
@@ -2510,6 +2515,29 @@ describe("a rules file with an empty or unusual line: the screen stays (FR-1170)
     await waitFor(() => expect(box(/^Elicit/).checked).toBe(true));
     fireEvent.click(box(/^Elicit/));
     expect(raw().value).toBe("processing:\n  metadata_lookup: []\nvendors:\n  - &v { id: elicit }\n");
+  });
+
+  it.each([
+    ["with others", "vendors: &v\n  - id: elicit\n  - id: acme # agreed\nother: *v\n", "vendors: &v\n  - id: acme # agreed\nother:\n  - id: elicit\n  - id: acme # agreed\n"],
+    ["alone", "vendors: &v\n  - id: elicit\nother: *v\n", "other:\n  - id: elicit\n"],
+    ["alone, under a name that another line repeats", "&k vendors:\n  - id: elicit\nother: *k\n", "other: vendors\n"],
+    ["by nobody, so that nothing there changes", "vendors: &v\n  - id: acme # agreed\nother: *v\n", "vendors: &v\n  - id: acme # agreed\nother: *v\n"],
+  ])("Elicit is unticked where another line repeats the vendors, which name it %s: that line stays", async (_, before, after) => {
+    const lookups = (list: string) => `processing:\n  metadata_lookup: ${list}\n`;
+    await open("# Ours\n");
+    fireEvent.change(raw(), { target: { value: `${lookups("[ crossref, elicit ]")}${before}` } });
+    await waitFor(() => expect(box(/^Elicit/).checked).toBe(true));
+    fireEvent.click(box(/^Elicit/));
+    expect(raw().value).toBe(`${lookups("[ crossref ]")}${after}`);
+    expect(screen.queryByText("The rules could not be saved.")).toBeNull();
+  });
+
+  it("Elicit ticked is not declared again where the name of its vendor is an alias", async () => {
+    const yaml = (list: string) => `a: &e elicit\nprocessing:\n  metadata_lookup: ${list}\nvendors: [ { id: *e } ]\n`;
+    await open(yaml("[ crossref ]"));
+    fireEvent.click(box(/^Elicit/));
+    record();
+    expect(raw().value).toBe(yaml("[ crossref, elicit ]"));
   });
 
   it("a profile is not turned off where the file names the list twice", async () => {

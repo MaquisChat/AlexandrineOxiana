@@ -367,8 +367,27 @@ describe("a rules file with an empty or unusual line (FR-1170)", () => {
     ["dmp:\n  repository: [ a ]\n", "dmp.repository", "Zenodo"],
     ["dmp:\n  repository: { a: 1 }\n", "dmp.repository", null],
     ["base: &b { a: 1 }\nprofiles: *b\n", "profiles", ["irb"]],
+    ["consent:\n  defaultLegalBasis:\n    web-page:\n      - Public interest # ethics 12\n", "consent.defaultLegalBasis.web-page", "Consent"],
+    ["consent:\n  defaultLegalBasis:\n    social-media: { a: 1 }\n", "consent.defaultLegalBasis.social-media", "Consent"],
+    ["b: &b [ a ]\nconsent:\n  defaultLegalBasis:\n    reference-lookup: *b\n", "consent.defaultLegalBasis.reference-lookup", "Consent"],
   ])("a line that holds something else is not written over: %j", (yaml, path, value) => {
     expect(() => setIn(yaml, path, value)).toThrow();
+  });
+
+  it("a number at a default legal basis, shown as none, gives way to a text", () => {
+    expect(setIn("consent:\n  defaultLegalBasis:\n    web-page: 6 # ours\n", "consent.defaultLegalBasis.web-page", "Consent")).toBe("consent:\n  defaultLegalBasis:\n    web-page: Consent # ours\n");
+  });
+
+  it.each<[string, string, string, (list: unknown[]) => unknown[], string]>([
+    ["a mapping", "profiles:\n  - gdpr: true # agreed\n", "profiles", (l) => [...l, "hipaa"], "profiles:\n  - gdpr: true # agreed\n  - hipaa\n"],
+    ["a mapping of more lines", "captureMethods:\n  # first\n  - a: 1 # mine\n    # more\n    b: 2\n  - manual_upload\n", "captureMethods", (l) => l.slice(0, 1), "captureMethods:\n  # first\n  - a: 1 # mine\n    # more\n    b: 2\n"],
+    ["a list", "captureMethods:\n  - manual_upload\n  - - a # mine\n    - b\n", "captureMethods", (l) => l.slice(1), "captureMethods:\n  - - a # mine\n    - b\n"],
+    ["two mappings, the first taken out", "profiles:\n  - a: 1 # one\n  - a: 2 # two\n", "profiles", (l) => l.slice(1), "profiles:\n  - a: 2 # two\n"],
+    ["a mapping that points to an entry taken out", "profiles:\n  - &g gdpr\n  - a: *g # mine\n", "profiles", (l) => l.slice(1), "profiles:\n  - a: gdpr # mine\n"],
+    ["a mapping that points to an entry that stays", "profiles:\n  - &g gdpr\n  - a: *g # mine\n  - irb\n", "profiles", (l) => l.slice(0, 2), "profiles:\n  - &g gdpr\n  - a: *g # mine\n"],
+  ])("an entry of a list that is itself a mapping or a list stays letter for letter: %s", (_, before, path, change, after) => {
+    const list = (readConfig(before) as unknown as Record<string, unknown[]>)[path]!;
+    expect(setIn(before, path, change(list))).toBe(after);
   });
 
   it.each([
@@ -399,6 +418,14 @@ describe("a rules file with an empty or unusual line (FR-1170)", () => {
     // The YAML writer gives a name that is an alias its long form ("? *x").
     ["in a name", "n1: &x one\nbase: &c\n  *x : 1\nn2: &x two\nconsent: *c\n", "n1: &x one\nbase: &c\n  ? *x\n  : 1\nn2: &x two\nconsent:\n  one: 1\n  requireStatus: false\n"],
     ["further in, in a list", "n1: &x one\nm: &y [ *x ]\nbase: &c { k: *y }\nn2: &x two\nn3: &y 3\nconsent: *c\n", "n1: &x one\nm: &y [ *x ]\nbase: &c { k: *y }\nn2: &x two\nn3: &y 3\nconsent: { k: [ one ], requireStatus: false }\n"],
+    // Used once, an anchor within the section still means the same line, so its alias stays as it was written.
+    ["but one used once stays an alias", "n: &x [ one ]\nbase: &c { k: *x }\nconsent: *c\n", "n: &x [ one ]\nbase: &c { k: *x }\nconsent: { k: *x, requireStatus: false }\n"],
+    ["but not without end, in one that holds itself", "c: &c { self: *c, k: 1 }\nconsent: *c\nn: &c 3\n", "c: &c { self: *c, k: 1 }\nconsent: { self: *c, k: 1, requireStatus: false }\nn: &c 3\n"],
+    [
+      "nor in two that hold each other",
+      "a: &a\n  b: &b\n    up: *a\n    two: *b\nconsent: *a\nw: &a 3\nv: &b 4\n",
+      "a: &a\n  b: &b\n    up: *a\n    two: *b\nconsent:\n  b:\n    up: *a\n    two:\n      up: *a\n      two: *b\n  requireStatus: false\nw: &a 3\nv: &b 4\n",
+    ],
   ])("a section written out keeps its values where an anchor is used twice: %s", (_, before, after) => {
     expect(setIn(before, "consent.requireStatus", false)).toBe(after);
   });

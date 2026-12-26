@@ -1364,15 +1364,19 @@ function writeElicit(text: string, on: boolean, current: string[], savedVendors:
       const rest = current.filter((x) => x !== ELICIT);
       setLine(doc, path, on ? [...rest, ELICIT] : rest);
     }
-    const vendors = on ? ownLine(doc, ["vendors"], "add") : doc.getIn(["vendors"], true);
     if (!on) {
+      const vendors = doc.getIn(["vendors"], true);
       // R314 e: a vendor entry for Elicit that this draft added (the saved file had none) goes with the tick.
       if (vendorDeclared(savedVendors) || !isSeq(vendors)) return;
       // R316 c: only an entry that is exactly what the box writes (the id alone, no comment) goes; anything typed stays.
-      vendors.items = vendors.items.filter((v) => !isBoxEntry(v));
-      if (vendors.items.length === 0 && savedVendors === undefined) doc.deleteIn(["vendors"]);
+      const all = savedVendors === undefined && vendors.items.every(isBoxEntry);
+      if (!all && !vendors.items.some(isBoxEntry)) return;
+      ownLine(doc, ["vendors"], all ? "remove" : "add"); // FR-1170: a line that repeats the vendors keeps them
+      if (all) doc.deleteIn(["vendors"]);
+      else vendors.items = vendors.items.filter((v) => !isBoxEntry(v));
       return;
     }
+    const vendors = ownLine(doc, ["vendors"], "add");
     if (isSeq(vendors)) {
       if (!vendorDeclared(vendors.toJS(doc))) vendors.add(doc.createNode({ id: ELICIT }));
     } else if (vendors === undefined || vendors === null || (isScalar(vendors) && vendors.value === null)) {
