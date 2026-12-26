@@ -1272,6 +1272,72 @@ describe("unattended scans against the stand-in (Z2)", () => {
     });
   });
 
+  describe("FR-1021: entries that are too large to be read together", () => {
+    /** Two of the long texts are more than one answer may hold here (10 MB in life); a hundred plain entries are far less. */
+    const CAP = { maxPageBytes: 500_000 };
+    const LONG = "long words ".repeat(27_000);
+    const books = (n: number) => Array.from({ length: n }, (_, i) => z.addItem(U, art(`Book ${i}`)));
+    /** 297 books and, in the middle of the listing (the newest come first), three long notes next to each other. */
+    const library = () => {
+      const old = books(147);
+      const noted = old.slice(0, 3);
+      for (const b of noted) z.addItem(U, { itemType: "note", note: `<p>${LONG}</p>` }, { parent: b });
+      return { all: [...old, ...books(150)], noted };
+    };
+    /** How many entries each request asked for: a page its limit, one by key as many as it names. */
+    const sizes = () =>
+      z.requests
+        .map((r) => ({ path: r.path, q: page(r.path) }))
+        .filter(({ path, q }) => path.startsWith("/users/42/items?") && q.get("format") === "json")
+        .map(({ q }) => q.get("itemKey")?.split(",").length ?? Number(q.get("limit")));
+    const wholeIn = (got: { items: ScanItem[]; result: ZoteroWebScanResult }, { all, noted }: ReturnType<typeof library>) => {
+      expect(got.items.filter((i) => i.unreadable)).toEqual([]);
+      expect(contentOf(got.items).sort()).toEqual(all.map((k) => `zotero:${k}`).sort());
+      expect(noted.map((k) => got.items.find((i) => i.key === `zotero:${k}`)!.annotations!.map((a) => a.body!.length > 290_000))).toEqual([[true], [true], [true]]);
+      expect(got.result).toMatchObject({ completed: true, libraryVersion: z.libraryVersion(U) });
+    };
+
+    it("a page too large to read is asked for again with half as many entries, down to one, and after that with twice as many each time", async () => {
+      const lib = library();
+      wholeIn(await scanFake(CAP), lib);
+      expect(sizes()).toEqual([100, 100, 50, 100, 50, 25, 13, 7, 4, 2, 1, 2, 1, 2, 4, 8, 16, 32, 64, 100]);
+    });
+
+    it("the same where the entries are asked for by their keys", async () => {
+      const lib = library();
+      z.maxStart = 60;
+      wholeIn(await scanFake({ ...CAP, maxStart: 60 }), lib);
+      expect(sizes().slice(0, 7)).toEqual([100, 50, 50, 25, 13, 7, 4]);
+      expect(sizes().at(-2)).toBe(50); // and at last 50 at a time again
+    });
+
+    it("the same for the unchanged items whose notes are new since the last sync", async () => {
+      const items3 = [1, 2, 3].map((i) => z.addItem(U, art(`Long abstract ${i}`, { abstractNote: LONG })));
+      const since = z.libraryVersion(U);
+      for (const k of items3) z.addItem(U, { itemType: "note", note: "<p>new</p>" }, { parent: k });
+      const { items, result } = await scanFake({ ...CAP, since });
+      expect(items.map((i) => [i.key, i.annotations?.map((a) => a.body)]).sort()).toEqual(items3.map((k) => [`zotero:${k}`, ["new"]]).sort());
+      expect(result.completed).toBe(true);
+      expect(sizes()).toEqual([100, 3, 2, 1, 2, 1, 1]);
+    });
+
+    it("a listing that does not say how many entries it holds is still read on to a page that is not full", async () => {
+      const { all } = library();
+      const serve = z.serve.bind(z);
+      z.serve = (req, host) => (req.path.startsWith("/users/42/items?") ? withoutHeader(serve(req, host), "total-results") : serve(req, host));
+      const { items, result } = await scanFake(CAP);
+      expect(contentOf(items)).toHaveLength(all.length);
+      expect(result.completed).toBe(false);
+    });
+
+    it("one entry that is too large by itself ends the run, as before", async () => {
+      books(3);
+      z.addItem(U, { itemType: "note", note: LONG + LONG });
+      expect((await scanFake(CAP)).items).toEqual([{ key: "zotero-web:", files: [], unreadable: ZOTERO_WEB_REASONS.tooLarge }]);
+      expect(sizes()).toEqual([100, 50, 25, 13, 7, 4, 2, 1]);
+    });
+  });
+
   it("FR-1021: a date is taken as Zotero's server read it, so that it is the date the local folder gives; without one, the typed text is read as before", async () => {
     const rows: Array<{ typed: string; parsed?: unknown; date: string | undefined }> = [
       // What the server's own program makes of these texts (it was run on them for FR-1021).

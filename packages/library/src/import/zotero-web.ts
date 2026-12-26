@@ -7,7 +7,8 @@
  *     origin of AO_ZOTERO_API_ORIGIN, which is then also the only file origin: Task Z11), with the user's key in the
  *     `Zotero-API-Key` header. The key is read from the OS keyring (secrets.ts) when the scan starts
  *     and is never written anywhere, put in a URL, an error, a report or a log;
- *   - API responses are never redirected; a JSON page is at most 10 MB; pages of `limit=100`;
+ *   - API responses are never redirected; a JSON page is at most 10 MB; pages of `limit=100`, with fewer entries where so
+ *     many are more than that (very long notes, FR-1021: Steps);
  *   - a listing of more than 50,000 entries is read by its keys, because the server refuses a `start` beyond that
  *     (FR-1020): the first page, the list of its keys (`format=versions`), then the other entries by `itemKey`, 50 at a time;
  *   - `Backoff: <s>` makes the next request wait (capped, default 2 min); 429 and 5xx are retried
@@ -754,11 +755,39 @@ const ANNOTATED_TYPES: ReadonlySet<string> = new Set(["application/pdf", "applic
 const mayHaveChildren = (i: WebItem): boolean =>
   i.data.itemType !== "attachment" || (str(i.data.linkMode) !== "linked_url" && ANNOTATED_TYPES.has(str(i.data.contentType)));
 
+/**
+ * FR-1021: how many entries to ask for at once. An answer too large to be read (very long notes next to each other) is
+ * asked for again with half as many entries, down to a single one, before the run gives up; after each answer that could
+ * be read it is twice as many again, up to `most`.
+ */
+class Steps {
+  private next: number;
+  constructor(private readonly most: number) {
+    this.next = most;
+  }
+
+  /** What `ask` gives for as many entries as can be read at once (never more than `left`, those still to come). */
+  async read<T>(ask: (count: number) => Promise<T>, left = this.most): Promise<T> {
+    for (;;) {
+      const count = Math.min(this.next, left);
+      try {
+        const got = await ask(count);
+        this.next = Math.min(count * 2, this.most);
+        return got;
+      } catch (err) {
+        if (count === 1 || !(err instanceof ZoteroWebError) || err.reason !== ZOTERO_WEB_REASONS.tooLarge) throw err;
+        this.next = Math.ceil(count / 2);
+      }
+    }
+  }
+}
+
 async function* pages(api: ZoteroApi, path: string, query: Record<string, string | number>): AsyncGenerator<{ items: WebItem[]; headers: Headers }> {
   let start = 0;
   const read = new Set<string>();
+  const steps = new Steps(PAGE);
   for (;;) {
-    const { body, headers } = await api.json(path, { format: "json", include: "data", limit: PAGE, start, ...query }, true);
+    const { body, headers, limit } = await steps.read(async (limit) => ({ limit, ...(await api.json(path, { format: "json", include: "data", limit, start, ...query }, true)) }));
     if (!Array.isArray(body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
     const items = body.filter(isItem).map(asItem);
     if (items.length !== body.length) api.lossy = true; // something on the page was not an item: not a whole picture
@@ -779,7 +808,7 @@ async function* pages(api: ZoteroApi, path: string, query: Record<string, string
     } else {
       // No Total-Results: nothing says the listing is whole (A5, I3). Read on to a short page, but not complete.
       api.lossy = true;
-      if (body.length < PAGE) return;
+      if (body.length < limit) return;
     }
     if (start >= MAX_ITEMS || total > MAX_ITEMS) throw new ZoteroWebError(ZOTERO_WEB_REASONS.tooLarge);
     if (start > api.maxStart || total > api.maxStart) {
@@ -802,15 +831,31 @@ async function* restByKey(api: ZoteroApi, path: string, query: Record<string, st
   if (wholeKeys(list.body, list.headers, read)?.size !== total) api.lossy = true;
   const keys = Object.keys(list.body).filter((k) => KEY.test(k) && !read.has(k));
   if (read.size + keys.length > MAX_ITEMS) throw new ZoteroWebError(ZOTERO_WEB_REASONS.tooLarge);
-  const by = path.endsWith("/collections") ? "collectionKey" : "itemKey";
-  for (let i = 0; i < keys.length; i += KEYS_AT_ONCE) {
-    const asked = keys.slice(i, i + KEYS_AT_ONCE);
-    const { body, headers } = await api.json(path, { format: "json", include: "data", [by]: asked.join(","), limit: KEYS_AT_ONCE, ...query }, true);
-    if (!Array.isArray(body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
+  for await (const { asked, body, headers } of byKey(api, path, path.endsWith("/collections") ? "collectionKey" : "itemKey", keys, query)) {
     const items = body.filter(isItem).map(asItem);
     const came = new Set(items.map((x) => x.key));
     if (items.length !== body.length || asked.some((k) => !came.has(k))) api.lossy = true;
     yield { items, headers };
+  }
+}
+
+/** The answers for the entries of these keys, KEYS_AT_ONCE at a time (fewer where they are too large together), each with the keys it was asked for. */
+async function* byKey(
+  api: ZoteroApi,
+  path: string,
+  name: "itemKey" | "collectionKey",
+  keys: readonly string[],
+  query: Record<string, string | number>,
+): AsyncGenerator<{ asked: string[]; body: unknown[]; headers: Headers }> {
+  const steps = new Steps(KEYS_AT_ONCE);
+  for (let i = 0; i < keys.length; ) {
+    const { asked, body, headers } = await steps.read(async (count) => {
+      const asked = keys.slice(i, i + count);
+      return { asked, ...(await api.json(path, { format: "json", include: "data", [name]: asked.join(","), limit: KEYS_AT_ONCE, ...query }, true)) };
+    }, keys.length - i);
+    if (!Array.isArray(body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
+    i += asked.length;
+    yield { asked, body, headers };
   }
 }
 
@@ -892,11 +937,7 @@ async function changedTree(api: ZoteroApi, prefix: string, since: number, result
       (k): k is string => !!k && !tree.has(k),
     );
     if (!missing.length) break;
-    for (let i = 0; i < missing.length; i += 50) {
-      const { body } = await api.json(`${prefix}/items`, { format: "json", include: "data", itemKey: missing.slice(i, i + 50).join(","), limit: 50, ...WITH_BIN }, true);
-      if (!Array.isArray(body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
-      for (const x of body.filter(isItem).map(asItem)) tree.add(x);
-    }
+    for await (const { body } of byKey(api, `${prefix}/items`, "itemKey", missing, WITH_BIN)) for (const x of body.filter(isItem).map(asItem)) tree.add(x);
   }
   const topOf = (k: string): string | undefined => {
     let cur = tree.byKey.get(k);
