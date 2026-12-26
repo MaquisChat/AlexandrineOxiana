@@ -456,7 +456,11 @@ def _gdl_date(d: str, plus_days: int = 0) -> str:
 
 
 def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
-    args = ["--config-ignore", "--write-metadata", "--sleep", "3-8", "-D", out]
+    args = ["--config-ignore", "--write-metadata", "-D", out]
+    if not params.get("flatList"):
+        # Before every file, also one that is not downloaded: a list downloads none (FR-1035). The tool's own pause
+        # between its requests to the platform (6 to 12 seconds for Instagram) stays as it is, for a list too.
+        args += ["--sleep", "3-8"]
     # The tool keeps what it learned about a person without an end, and answers every later list from there, in a file of
     # its own outside the job's folder: nothing is kept for a later run, and there is no file at all (FR-1033).
     args += ["-o", "user-cache=memory", "-o", "cache.file=:memory:"]

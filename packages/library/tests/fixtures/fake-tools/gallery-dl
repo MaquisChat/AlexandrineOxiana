@@ -71,7 +71,7 @@ if (mode === "notfound") {
   process.exit(4);
 }
 // A synthetic Instagram profile (FAKE_PROFILE_FILE with platform "instagram"): the profile link
-// writes one metadata JSON per post (with --no-download no images), a /p/<code>/ link one post.
+// writes one metadata JSON per picture (with --no-download no images), a /p/<code>/ link those of one post.
 if (process.env.FAKE_PROFILE_FILE) {
   const prof = JSON.parse(readFileSync(process.env.FAKE_PROFILE_FILE, "utf8"));
   if (prof.platform === "instagram") profileRun(prof);
@@ -118,7 +118,7 @@ function profileRun(prof) {
       process.exit(4);
     }
     const it = prof.items[pos];
-    put(`${it.id}_1.jpg`, { ...meta(it), num: 1 }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${it.id}`);
+    for (let n = 1; n <= (it.count ?? 1); n++) put(`${it.id}_${n}.jpg`, { ...meta(it), num: n }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${it.id} ${n}`);
     process.exit(0);
   }
   if (!url.includes(`instagram.com/${prof.handle}/`)) return;

@@ -739,12 +739,24 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     const p = await project();
     const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
     expect(r).toMatchObject({ status: "completed", created: 12, listComplete: true });
-    expect(worker.submitted[0]!.params).toMatchObject({ tool: "gallery-dl", metadataOnly: true });
+    expect(worker.submitted[0]!.params).toMatchObject({ tool: "gallery-dl", flatList: true, metadataOnly: true });
     const prof = await repo.getSource(p.id, r.profileSourceId!);
     expect(prof.source.title.variants[0]!.value).toBe("Fake Photographer");
     const record = JSON.parse(await readFile(join(lib.root, p.folder, "profiles", "fake_photographer".replace(/^/, "instagram-"), "profile.json"), "utf8")) as { knownPostIds: string[] };
     expect(record.knownPostIds).toHaveLength(12);
     expect((await posts(p.id)).every((sf) => sf.source.identifiers.platform === "instagram")).toBe(true);
+  });
+
+  it("FR-1035: listing an Instagram profile does not wait before each picture, none of which is downloaded; saving the posts does", async () => {
+    const waitsFile = join(tmp, "waits.jsonl");
+    process.env.FAKE_WAITS_FILE = waitsFile;
+    onTestFinished(() => void delete process.env.FAKE_WAITS_FILE);
+    const prof = synthetic("instagram");
+    await setProfile({ ...prof, items: prof.items.slice(0, 2).map((it) => ({ ...it, count: 3 })) });
+    const p = await project();
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 2, listComplete: true });
+    const runs = (await readFile(waitsFile, "utf8")).trim().split("\n").map((l) => JSON.parse(l) as { url: string; waits: number });
+    expect(runs.map((r) => [new URL(r.url).pathname, r.waits])).toEqual([["/fake_photographer/", 0], [`/p/${igId(12)}/`, 3], [`/p/${igId(11)}/`, 3]]);
   });
 
   it("FR-1033: a later capture of an Instagram profile holds what the profile says then and notices a removed post; the tool keeps no file about the person", async () => {

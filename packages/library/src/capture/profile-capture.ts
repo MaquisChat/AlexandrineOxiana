@@ -1007,7 +1007,8 @@ export function createProfileCapture(core: CaptureCore) {
             ...(signal ? { signal } : {}),
             params: {
               tool,
-              ...(tool === "yt-dlp" ? { flatList: true } : {}),
+              // Only the list: yt-dlp gives one flat list, gallery-dl does not wait before each file (FR-1035).
+              flatList: true,
               metadataOnly: true,
               // A Resume's `onlyIds` are looked for in the whole listing, so the platform is not
               // asked to cut it by date or number (R677); the run's own limits still apply below.

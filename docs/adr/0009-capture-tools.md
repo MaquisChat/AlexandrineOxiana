@@ -45,8 +45,9 @@ each capture. Using these tools may conflict with platform terms of service.
 - **Provenance:** every capture result reports `tool` and `toolVersion`; the Node side records them
   (with the capture method) in provenance.
 - **Polite defaults:** yt-dlp runs with `--sleep-requests 2 --sleep-interval 3
-  --max-sleep-interval 8 --retries 3`, gallery-dl with `--sleep 3-8`, and both honour an archive
-  file so repeated captures do not re-download.
+  --max-sleep-interval 8 --retries 3`, gallery-dl with `--sleep 3-8` (a wait before every file; not
+  for a list, which downloads none) and its own pause of 6 to 12 seconds between requests to
+  Instagram, and both honour an archive file so repeated captures do not re-download.
 - **Cookies:** only `--cookies-from-browser <browser>` for one of chrome, firefox, safari, edge,
   brave, chosen per capture by the researcher. The worker never copies, stores or exports
   cookies, never accepts a cookies file, never logs the browser choice, and redacts paths under the

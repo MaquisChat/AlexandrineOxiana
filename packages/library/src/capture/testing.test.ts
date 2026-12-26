@@ -40,7 +40,12 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     const g = gallerydlArgs("https://www.instagram.com/x/", "/out", { dateAfter: "20260101", dateBefore: "20261231", maxItems: 3 });
     expect(after(g, "--filter")).toBe("date >= datetime(2026, 1, 1) and date < datetime(2027, 1, 1)");
     expect(after(g, "--range")).toBe("1-3");
+    // a wait before every file that is downloaded, none for a list (FR-1035); the tool's own pause between requests is not touched
     expect(after(g, "--sleep")).toBe("3-8");
+    const list = gallerydlArgs("https://www.instagram.com/x/", "/out", { flatList: true, metadataOnly: true });
+    expect(list).toContain("--no-download");
+    expect(list).not.toContain("--sleep");
+    expect(list.filter((a) => a.includes("sleep-request"))).toEqual([]);
     // the tool keeps nothing it learned about a person, and no file of its own (FR-1033)
     expect(g.flatMap((a, i) => (g[i - 1] === "-o" ? [a] : []))).toEqual(expect.arrayContaining(["user-cache=memory", "cache.file=:memory:"]));
   });

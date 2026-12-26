@@ -72,9 +72,28 @@ def test_gallery_dl_via_env_binary(worker, tmp_path, monkeypatch):
     assert args[args.index("--download-archive") + 1] == str(archive)
 
 
+def test_gallery_dl_waits_before_files_it_downloads_and_not_for_a_list(worker, tmp_path, monkeypatch):
+    """FR-1035: the real tool waits --sleep before every file, also with --no-download: a list of 100 pictures took ten
+    minutes longer. Its own pause between requests (6 to 12 seconds for Instagram) is not touched."""
+    from conftest import FAKE_BIN
+
+    monkeypatch.setenv("AO_GALLERYDL_BIN", str(FAKE_BIN / "gallery-dl"))
+    argv_file, waits_file = tmp_path / "argv.json", tmp_path / "waits.jsonl"
+    monkeypatch.setenv("FAKE_ARGV_FILE", str(argv_file))
+    monkeypatch.setenv("FAKE_WAITS_FILE", str(waits_file))
+    seen = []
+    for url, params in [("https://www.instagram.com/someone/", {"flatList": True, "metadataOnly": True}), ("https://www.instagram.com/p/XYZ/", {})]:
+        job = worker.run("capture.download", url, str(tmp_path / f"g{len(seen)}"), {"tool": "gallery-dl", **params})
+        assert job["status"] == "done", job
+        args = json.loads(argv_file.read_text())
+        assert not any("sleep-request" in a for a in args)
+        seen.append((url, json.loads(waits_file.read_text().splitlines()[-1])["waits"], "--sleep" in args))
+    assert seen == [("https://www.instagram.com/someone/", 0, False), ("https://www.instagram.com/p/XYZ/", 1, True)]
+
+
 @pytest.mark.parametrize("url,params", [
-    ("https://www.instagram.com/someone/", {"metadataOnly": True}),
-    ("https://www.instagram.com/someone/highlights/", {"metadataOnly": True}),
+    ("https://www.instagram.com/someone/", {"flatList": True, "metadataOnly": True}),
+    ("https://www.instagram.com/someone/highlights/", {"flatList": True, "metadataOnly": True}),
     ("https://www.instagram.com/stories/highlights/17900000000000001/", {}),
     ("https://www.instagram.com/p/XYZ/", {}),
     ("https://www.tiktok.com/@someone/photo/7000000000000000002", {}),
