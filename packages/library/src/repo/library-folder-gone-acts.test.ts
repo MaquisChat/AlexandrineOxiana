@@ -105,7 +105,7 @@ describe("FR-795 (7): where the sources make a folder with all its parents", () 
     // A client made for a folder that did not exist yet: never the service's (see there).
     "lookup/http.ts": 1,
     // Test helpers.
-    "capture/testing.ts": 2, "export/test-kit.ts": 1, "import/proxy-testing.ts": 1,
+    "capture/testing.ts": 2, "export/test-kit.ts": 1, "import/proxy-testing.ts": 1, "working-copies-testing.ts": 1,
   };
   // The inbox of the browser's files, in the settings folder.
   const SERVICE: Record<string, number> = { "routes/find-browser.ts": 1 };

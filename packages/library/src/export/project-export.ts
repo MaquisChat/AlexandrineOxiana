@@ -664,7 +664,7 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
           continue;
         }
         // No proxy: the original only if, read again, it carries no location.
-        await fsp.mkdir(workDir, { recursive: true, mode: 0o700 });
+        await makeInside(lib.root, workDir, 0o700);
         if (process.platform !== "win32") await fsp.chmod(workDir, 0o700);
         const ext = a.path.replace(/\.enc$/u, "").split(".").pop() ?? "bin";
         const check = join(workDir, `check-${randomUUID()}.${ext}`);
