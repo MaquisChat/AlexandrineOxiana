@@ -2072,7 +2072,11 @@ describe("FR-1132: a destruction made after a split, before the app looked by pr
     } else {
       await rm(manifest);
       await rm(state, { force: true });
-      if (told === "owner") await writeFile(state, JSON.stringify({ owners: { [file]: stays.id } }));
+      // Under an earlier name of the project, so that its name does not tell of it as well.
+      const renamed = file.replace(/^Stays/u, "Earlier");
+      expect(renamed).not.toBe(file);
+      await rename(join(X, "Backups", file), join(X, "Backups", renamed));
+      if (told === "owner") await writeFile(state, JSON.stringify({ owners: { [renamed]: stays.id } }));
     }
     kit.clock.now = DUE;
     return { stays, repo, s };
