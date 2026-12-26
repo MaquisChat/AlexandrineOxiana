@@ -222,3 +222,17 @@ test("a capture that stops in the middle leaves the page as it was", async () =>
   expect(stub.captures.length).toBe(count);
   await page.close();
 });
+
+test("a tab that shows a PDF or a picture by itself is not saved as a web page (FR-1087)", async () => {
+  const pdf = `%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n`;
+  serve("/article.pdf", { type: "application/pdf", body: Buffer.from(pdf) });
+  serve("/photo.svg", { type: "image/svg+xml", body: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50"/></svg>`) });
+  const count = stub.captures.length;
+  for (const path of ["/article.pdf", "/photo.svg"]) {
+    const page = await open(SITE + path);
+    const reply = await press(SITE + path);
+    await expect.poll(reply, { timeout: 30_000 }).toBe("This page cannot be captured from here. Open the extension on the page itself and try again.");
+    await page.close();
+  }
+  expect(stub.captures.length).toBe(count);
+});

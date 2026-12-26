@@ -230,6 +230,8 @@ Size limits:
 The scroll position and everything changed for the picture are put back afterwards, also on error, and after 30
 seconds without a next step. If another tab comes to the front during the capture, the capture stops.
 
+A tab that shows a PDF, or a picture, a film or a sound by itself, is not captured as a web page.
+
 ## Profile as I scroll
 
 Profile capture is available only in projects whose rules allow both browser capture and the downloader,

@@ -16,6 +16,9 @@ import { validateSelectors } from "./selectors-schema.js";
 /** The service refuses HTML snapshots over 5 MB characters. */
 export const MAX_HTML_CHARS = 5 * 1024 * 1024;
 
+/** What a tab holds that shows a PDF, or a picture, a film or a sound by itself (FR-1087). */
+const NO_WEB_PAGE = /^(?:application\/pdf$|(?:image|video|audio)\/)/i;
+
 const URL_ATTRS = ["href", "src", "action", "formaction", "xlink:href", "poster", "data", "background"];
 
 /**
@@ -98,6 +101,8 @@ export function createContentApi(win: Window, messenger: PageMessenger): Content
 
   return {
     collect(selectors) {
+      // The background says of an error that begins so what it says of a page it may not read (errorText).
+      if (NO_WEB_PAGE.test(win.document.contentType)) throw new Error("Cannot access a web page: this tab shows a file by itself.");
       const s = validateSelectors(selectors);
       const doc = win.document;
       const url = win.location.href;

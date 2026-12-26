@@ -180,3 +180,13 @@ it("a change that the page makes to its own style during the screenshot stays", 
   expect([style.color, style.position, style.getPropertyPriority("position"), style.top]).toEqual(["blue", "sticky", "", "1px"]);
   vi.restoreAllMocks();
 });
+
+it("a tab that shows a PDF, a picture, a film or a sound by itself is not read as a web page (FR-1087)", () => {
+  const collect = (contentType: string) => {
+    const doc = new DOMParser().parseFromString("<title>x</title><p>x</p>", "text/html");
+    Object.defineProperty(doc, "contentType", { value: contentType });
+    return () => createContentApi({ document: doc, location: { href: "https://example.org/x" } } as unknown as Window, { finish: async () => undefined, cancel: () => {} }).collect(rawSelectors);
+  };
+  for (const type of ["application/pdf", "image/png", "image/svg+xml", "video/mp4", "audio/mpeg"]) expect(collect(type), type).toThrow(/^Cannot access/);
+  for (const type of ["text/html", "application/xhtml+xml", "text/plain", "application/json", "application/xml"]) expect(collect(type), type).not.toThrow();
+});
