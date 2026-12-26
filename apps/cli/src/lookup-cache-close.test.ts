@@ -355,7 +355,7 @@ class Quiet extends Dispatcher {
 }
 
 const ZOTERO_API = "https://api.zotero.org";
-const STORAGE = "https://zoterofilestorage.s3.amazonaws.com";
+const STORAGE = "https://zoterofilestorage.s3."; // whichever name of the bucket the stand-in sends to
 /** A page of the library's listing, the file host, and the question what the key may read. */
 const isListing = (origin: string, path: string) => origin.startsWith(ZOTERO_API) && /^\/users\/42\/items(\/top)?\?/u.test(path) && path.includes("format=json");
 const isStorage = (origin: string) => origin.startsWith(STORAGE);
