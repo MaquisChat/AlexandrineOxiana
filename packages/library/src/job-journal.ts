@@ -144,6 +144,8 @@ export interface CaptureItemData {
   sourceId?: string;
   errorCode?: string;
   platformReason?: string;
+  /** Under date limits the video's own date could not be read (FR-1006): a Resume asks for it before it downloads. */
+  undated?: true;
 }
 
 /** The project's transcription list (its record's status is always queued). */

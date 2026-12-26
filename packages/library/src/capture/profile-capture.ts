@@ -120,6 +120,11 @@ export interface ProfileCaptureOptions extends CaptureOptions {
    */
   onlyIds?: string[];
   /**
+   * Those of `onlyIds` whose own date the earlier run could not read (FR-1006): under the date limits they are asked for it
+   * now. One that is outside is left out (`onListed` is told); one that still gives no date is told as failed again.
+   */
+  undatedIds?: string[];
+  /**
    * The run continues an earlier one: only the audited decision changes — `capture.profile.resume`
    * (the researcher's press of Resume downloads) or `capture.profile.continue` (it continued by itself).
    */
@@ -145,9 +150,10 @@ export type RunWaitWhy = "rate-limited" | "connection";
 export interface RunHooks {
   /**
    * The posts the run will take, with their lengths, before any download: those not yet in the
-   * project, or with `onlyIds` those of its ids that are listed (known ones too).
+   * project, or with `onlyIds` those of its ids that are listed (known ones too). `unread`: the post's own date could not be
+   * read. `outside`: those of `undatedIds` that lie outside the date limits.
    */
-  onListed?(fresh: Array<ProfileEntry & { listing: string }>, meta: { title: string }): Promise<void>;
+  onListed?(fresh: ListedEntry[], meta: { title: string; outside?: string[] }): Promise<void>;
   /** Asked before each fresh post (a duplicate too); may throw CaptureCancelledError. */
   beforeItem?(e: ProfileEntry): Promise<"go" | "pause" | "stop" | "pause-disk">;
   /** Told each final outcome, never a post put back. */
@@ -424,10 +430,10 @@ async function placeOf(list: ListedEntry[], limit: number, now: number, dates: P
  * stored one, else the asked one. A list of yt-dlp gives YouTube's dates only roughly ("3 weeks ago") and for Shorts not
  * at all (FR-1006): so that not every post of a channel is asked, the place of each limit is searched for first
  * (`placeOf`, when the listings are `ordered`: newest first), and only the posts between the two places are judged
- * (an estimate only counts them: `each` is false). Where nothing can be asked (the picture tool, a Resume) a post without
- * a date counts as inside, as before. A post that was asked and gave no date is left out when its neighbours lie outside,
- * else marked `unread`: the run tells it as failed with the question's reason and downloads nothing on a guess. Such posts
- * stand beside the maximum, they do not use it up.
+ * (an estimate only counts them: `each` is false). Where nothing can be asked (the picture tool, a Resume's posts) a post without
+ * a date counts as inside, as before. A post that was asked and gave no date is marked `unread`, unless the search showed
+ * that its place lies outside: the run tells it as failed with the question's reason and downloads nothing on a guess. What
+ * its neighbours are says nothing in a list without an order. Such posts stand beside the maximum, they do not use it up.
  */
 export async function limitEntries(listed: ListedEntry[], opts: ProfileCaptureOptions, dates: PostDates, ordered: boolean, each: boolean, now = Date.now() / 1000) {
   const sinceTs = opts.since ? Date.parse(`${opts.since}T00:00:00Z`) / 1000 : undefined;
@@ -466,20 +472,16 @@ export async function limitEntries(listed: ListedEntry[], opts: ProfileCaptureOp
       }
     }
     // A capture judges each post it takes by its own date (`each`); an estimate counts the posts between the two places.
-    const judged: Array<{ e: ListedEntry; v: Verdict }> = [];
     for (const e of among) {
       if (enough()) break;
       const v = searched && !each ? "in" : await judge(e);
-      judged.push({ e, v });
-      if (v === "in") taken++;
-      if (v === "unread") unread++;
-    }
-    for (const [i, { e, v }] of judged.entries()) {
-      if (v === "in") entries.push(e);
-      if (v !== "unread") continue;
-      const beside = [judged.slice(0, i).reverse().find((j) => j.v !== "unread")?.v, judged.slice(i + 1).find((j) => j.v !== "unread")?.v].filter((x) => x !== undefined);
-      if (beside.length && beside[0] !== "in" && beside.every((x) => x === beside[0])) unread--; // its neighbours lie outside, on the same side
-      else entries.push({ ...e, unread: dates.why(e) ?? "EXTRACTOR_ERROR" });
+      if (v === "in") {
+        taken++;
+        entries.push(e);
+      } else if (v === "unread") {
+        unread++;
+        entries.push({ ...e, unread: dates.why(e) ?? "EXTRACTOR_ERROR" });
+      }
     }
   }
   return { entries, filtered };
@@ -596,15 +598,18 @@ export function createProfileCapture(core: CaptureCore) {
 
   /**
    * The dates of listed posts, for the date limits. A list of the picture tool carries its dates, and is cut as before:
-   * nothing is looked up. A Resume takes its posts from the whole list: nothing is asked. An answer is kept in memory as
-   * long as the library is open (a post's date does not change): a wait, a pause and the estimate cost no second question.
+   * nothing is looked up. An answer is kept in memory as long as the library is open (a post's date does not change): a
+   * wait, a pause and the estimate cost no second question. `allowed` is called before each question and throws when no
+   * more may be asked (the run was ended, the project's rules changed).
    */
-  const postDates = (projectId: string, platform: Platform, tool: CaptureTool, opts: ProfileCaptureOptions, signal?: AbortSignal, most = Infinity): PostDates => {
+  const postDates = (projectId: string, platform: Platform, tool: CaptureTool, opts: ProfileCaptureOptions, allowed: () => Promise<unknown>, signal?: AbortSignal, most = Infinity): PostDates => {
     const refusals = new Map<string, string>();
     let questions = 0;
     let answers = 0;
     let inARow = 0;
     let didAnswer: ListedEntry | undefined;
+    /** A post that answered before these questions (in memory, or stored): it can tell too whether everything is refused. */
+    let answeredBefore: ListedEntry | undefined;
     const rest = { why: (e: ListedEntry) => refusals.get(e.id), answers: () => answers, spent: () => questions >= most };
     if (tool !== "yt-dlp") return { stored: async () => undefined, ...rest };
     const kept = answeredDates.get(repo) ?? answeredDates.set(repo, new Map()).get(repo)!;
@@ -612,11 +617,12 @@ export function createProfileCapture(core: CaptureCore) {
     const question = async (e: ListedEntry): Promise<{ date?: OwnDate; code?: string }> => {
       questions++;
       let code: string | undefined;
-      const info = await core.inLane(platform, () =>
-        core.fetchMetadata(projectId, classifyUrl(e.url), { transcribe: false, ...(opts.cookiesFromBrowser ? { cookiesFromBrowser: opts.cookiesFromBrowser } : {}) }, signal, (why) => {
+      const info = await core.inLane(platform, async () => {
+        await allowed();
+        return core.fetchMetadata(projectId, classifyUrl(e.url), { transcribe: false, ...(opts.cookiesFromBrowser ? { cookiesFromBrowser: opts.cookiesFromBrowser } : {}) }, signal, (why) => {
           code = why;
-        }),
-      );
+        });
+      });
       if (code !== undefined && NOT_THE_POSTS_OWN.has(code)) throw new DateQuestionRefused(code);
       const date = info && ownDate(info);
       return { ...(date ? { date } : {}), ...(code !== undefined ? { code } : {}) };
@@ -628,34 +634,39 @@ export function createProfileCapture(core: CaptureCore) {
           const sid = await core.findExisting(projectId, platform, e.id);
           own.set(e.id, sid ? madeAt(await repo.getSource(projectId, sid)) : undefined);
         }
-        return own.get(e.id);
+        const date = own.get(e.id);
+        if (date) answeredBefore ??= e;
+        return date;
       },
-      ...(opts.onlyIds
-        ? {}
-        : {
-            asked: async (e: ListedEntry) => {
-              const key = `${projectId} ${platform} ${e.id}`;
-              const before = kept.get(key);
-              if (before) return before;
-              if (refusals.has(e.id) || questions >= most) return undefined;
-              const { date, code } = await question(e);
-              if (date) {
-                kept.set(key, date);
-                answers++;
-                inARow = 0;
-                didAnswer = e;
-                return date;
-              }
-              refusals.set(e.id, code ?? "EXTRACTOR_ERROR");
-              inARow = code !== undefined && PERHAPS_EVERY_POST.has(code) ? inARow + 1 : 0;
-              if (inARow >= (didAnswer ? REFUSED_IN_A_ROW : REFUSED_FROM_THE_START)) {
-                // One post's own trouble, or everything refused? A post that answered before tells.
-                if (!didAnswer || !(await question(didAnswer)).date) throw new DateQuestionRefused(code!);
-                inARow = 0;
-              }
-              return undefined;
-            },
-          }),
+      asked: async (e) => {
+        const key = `${projectId} ${platform} ${e.id}`;
+        const before = kept.get(key);
+        if (before) {
+          answeredBefore ??= e;
+          return before;
+        }
+        if (refusals.has(e.id) || questions >= most) return undefined;
+        const { date, code } = await question(e);
+        if (date) {
+          kept.set(key, date);
+          answers++;
+          inARow = 0;
+          didAnswer = e;
+          return date;
+        }
+        refusals.set(e.id, code ?? "EXTRACTOR_ERROR");
+        inARow = code !== undefined && PERHAPS_EVERY_POST.has(code) ? inARow + 1 : 0;
+        if (inARow >= (didAnswer ? REFUSED_IN_A_ROW : REFUSED_FROM_THE_START)) {
+          // One post's own trouble, or everything refused? A post that answered before tells (also by an answer of another kind,
+          // such as that it is gone by now).
+          const known = didAnswer ?? answeredBefore;
+          const again = known && (await question(known));
+          if (!again || (!again.date && PERHAPS_EVERY_POST.has(again.code ?? ""))) throw new DateQuestionRefused(code!);
+          didAnswer = known;
+          inARow = 0;
+        }
+        return undefined;
+      },
     };
   };
   /** A YouTube channel's tabs stand newest first; a playlist stands as its maker put it, and TikTok puts pinned posts first. */
@@ -678,14 +689,18 @@ export function createProfileCapture(core: CaptureCore) {
     if (r.error === "RATE_LIMITED" || r.results.some((x) => x.partialCode === "RATE_LIMITED")) return { status: "rate-limited", ...none, title: linkKey(c), errorCode: "RATE_LIMITED" };
     if (r.error) return { status: "failed", ...none, title: linkKey(c), errorCode: r.error, ...(r.error === "TOOL_NOT_INSTALLED" && r.tool ? { tool: r.tool } : {}) };
     const { profile, listed, incompleteListings } = readListings(r.results, c, tool);
+    const allowed = () => authorizeProcessing(repo, projectId, { action: "capture", capture: { method: "downloader", platform } }, { op: "capture.profile.list" });
     let limited: Awaited<ReturnType<typeof limitEntries>>;
     try {
-      limited = await limitEntries(listed, opts, postDates(projectId, platform, tool, opts, signal, ESTIMATE_QUESTIONS), orderedListing(c), false);
+      limited = await limitEntries(listed, opts, postDates(projectId, platform, tool, opts, allowed, signal, ESTIMATE_QUESTIONS), orderedListing(c), false);
     } catch (err) {
       if (!(err instanceof DateQuestionRefused)) throw err;
       return { status: err.code === "RATE_LIMITED" ? "rate-limited" : "failed", ...none, title: linkKey(c), errorCode: err.code };
     }
-    const { entries, filtered } = limited;
+    const { filtered } = limited;
+    // Never more than the person's maximum: posts without a readable date stand beside it, and are counted only while there is room.
+    let room = (opts.maxItems ?? Infinity) - limited.entries.filter((e) => !e.unread).length;
+    const entries = limited.entries.filter((e) => !e.unread || room-- > 0);
     // Cut short by the platform, not by the person's own limits. yt-dlp is asked to stop at the maximum when no date is set; a
     // playlist's number is then larger without any fault. (The picture tool: any limit counts, as before.)
     const askedToStop = opts.maxItems !== undefined && !opts.since && !opts.until;
@@ -820,7 +835,21 @@ export function createProfileCapture(core: CaptureCore) {
     let limited: Awaited<ReturnType<typeof limitEntries>> | undefined;
     let toolVersion = "unknown";
     const listSignal = listStop ? (signal ? AbortSignal.any([signal, listStop]) : listStop) : signal;
-    const dates = postDates(projectId, platform, tool, opts, listSignal);
+    const dates = postDates(
+      projectId,
+      platform,
+      tool,
+      opts,
+      async () => {
+        check();
+        if (!(await core.stillAllowed(projectId, platform))) throw new DateQuestionRefused("POLICY_CHANGED");
+      },
+      listSignal,
+    );
+    /** A Resume's posts whose date no run could read (`undatedIds`), as judged now; one that is missing here lies outside. */
+    const { asked: _asked, ...unasked } = dates;
+    let undated = new Map<string, ListedEntry>();
+    let outside: string[] = [];
     /** The list in hand while the questions about dates wait: it is not asked for again, and no answer is lost. */
     let inHand: Awaited<ReturnType<typeof enumerate>> | undefined;
     let answersBefore = 0;
@@ -831,7 +860,17 @@ export function createProfileCapture(core: CaptureCore) {
       if (!r.error && !r.results.some((x) => x.partialCode === "RATE_LIMITED")) {
         try {
           read = readListings(r.results, c, tool);
-          limited = await limitEntries(read.listed, opts, dates, orderedListing(c), true);
+          // A Resume takes its posts from the whole list (R677): nothing is asked, but for those whose date was never read.
+          limited = await limitEntries(read.listed, opts, opts.onlyIds ? unasked : dates, orderedListing(c), true);
+          if (opts.onlyIds && opts.undatedIds?.length) {
+            const { listed: all, profile: p } = read;
+            const { maxItems: _most, ...limits } = opts;
+            const again = opts.undatedIds
+              .map((id): ListedEntry => all.find((e) => e.id === id) ?? { id, url: postUrl(platform, id, c.handle ?? p.handle) ?? "", raw: {}, listing: NOT_LISTED })
+              .filter((e) => e.url);
+            undated = new Map((await limitEntries(again, limits, dates, false, true)).entries.map((e) => [e.id, e]));
+            outside = again.map((e) => e.id).filter((id) => !undated.has(id));
+          }
         } catch (err) {
           if (!(err instanceof DateQuestionRefused)) throw err;
           inHand = r;
@@ -863,6 +902,8 @@ export function createProfileCapture(core: CaptureCore) {
         else endAs(a);
         return audited(projectId, platform, report);
       }
+      // The rules changed while dates were asked: nothing more is asked, nothing stored.
+      if (r.error === "POLICY_CHANGED") return audited(projectId, platform, policyChanged());
       // With hooks, a full disk or a missing tool at the listing ends the run as it would at a video.
       if (r.error && hooked && putBack({ url: c.canonicalUrl, status: "failed", errorCode: r.error, ...(r.tool ? { tool: r.tool } : {}) })) {
         return audited(projectId, platform, report);
@@ -1087,7 +1128,8 @@ export function createProfileCapture(core: CaptureCore) {
       // takes the duplicate path below and is reported as a duplicate, so a Resume reports every id
       // it was given (R674 A).
       const pool = new Map(listed.map((e) => [e.id, e] as const));
-      const ids = [...new Set(opts.onlyIds)];
+      const left = new Set(outside);
+      const ids = [...new Set(opts.onlyIds)].filter((id) => !left.has(id));
       fresh = ids.flatMap((id) => (pool.has(id) ? [pool.get(id)!] : []));
       // Only a whole and plausible listing proves an id gone (R678): the same test as the whole list
       // below, without the run's dates and maximum, which no longer cut a Resume's listing (R677).
@@ -1100,10 +1142,11 @@ export function createProfileCapture(core: CaptureCore) {
         if (results.length > 0 && results.every((r) => counted.has(r.listing.listing))) unlisted = missing;
         else fresh.push(...missing.filter((e) => e.url));
       }
+      fresh = fresh.map((e) => undated.get(e.id) ?? e);
     }
     const freshIds = new Set(fresh.map((e) => e.id));
     check();
-    await hooks?.onListed?.(fresh, { title: profile.displayName ?? handle ?? label });
+    await hooks?.onListed?.(fresh, { title: profile.displayName ?? handle ?? label, ...(outside.length ? { outside } : {}) });
     let done = 0;
     let stopped = false;
     /** The last post ended with a lost connection (a second one in a row waits instead, with hooks). */

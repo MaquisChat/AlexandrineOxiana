@@ -63,7 +63,7 @@ import type { ProfileCaptureOptions, ProfileCaptureReport, ProfileEntry, RunHook
 /** The wait between two downloads (plan's decision), on top of the downloader's own sleeps. */
 export const DOWNLOAD_GAP_MS = 10_000;
 
-export interface RunOptions extends Omit<ProfileCaptureOptions, "transcribe" | "transcribeModel" | "quality" | "onlyIds" | "resume"> {
+export interface RunOptions extends Omit<ProfileCaptureOptions, "transcribe" | "transcribeModel" | "quality" | "onlyIds" | "undatedIds" | "resume"> {
   quality?: DownloadQuality;
   /** Each new video goes on the project's transcription list (the capture itself never transcribes). */
   transcribe: boolean;
@@ -260,11 +260,15 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
     // A failed video goes back to work only when it is taken (beforeItem → running clears its error):
     // a Resume that the rules refuse, or whose listing ends early, leaves every failure as it was (I1).
     let onlyIds: string[] | undefined;
+    /** Those of them whose date no run could read yet: asked for it again before anything is downloaded (FR-1006). */
+    let undatedIds: string[] = [];
     /** The video in hand when the last segment was cut: stored by this run if it now comes as a duplicate (I2). */
     const wasRunning = new Set<string>();
     if (!readList) {
       const items = await readRunItems(repo, projectId, runId);
-      onlyIds = items.filter((i) => i.status !== "done").map((i) => i.item.postId);
+      const toDo = items.filter((i) => i.status !== "done");
+      onlyIds = toDo.map((i) => i.item.postId);
+      undatedIds = toDo.filter((i) => i.item.undated).map((i) => i.item.postId);
       for (const i of items) if (i.status === "running") wasRunning.add(i.item.postId);
     }
 
@@ -296,8 +300,13 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       onListed: async (fresh, meta) => {
         if (readList) {
           await write(() =>
-            setRunItems(repo, projectId, runId, fresh.map((e) => ({ postId: e.id, url: e.url, ...(itemTitle(e) ? { title: itemTitle(e)! } : {}), ...(e.durationSec !== undefined ? { durationSec: e.durationSec } : {}) }))),
+            setRunItems(repo, projectId, runId, fresh.map((e) => ({ postId: e.id, url: e.url, ...(itemTitle(e) ? { title: itemTitle(e)! } : {}), ...(e.durationSec !== undefined ? { durationSec: e.durationSec } : {}), ...(e.unread ? { undated: true as const } : {}) }))),
           );
+        }
+        // Their own dates, read now, lie outside the run's: they were never this run's to take.
+        for (const id of meta.outside ?? []) {
+          await write(() => recordRunItem(repo, projectId, runId, id, { status: "cancelled" }));
+          told.add(id);
         }
         const named = meta.title.trim().slice(0, TITLE_MAX);
         if (named && named !== title) {
@@ -402,7 +411,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       report = await capture.captureProfile(
         projectId,
         run.url,
-        { ...profileOptions(opts), ...(onlyIds ? { onlyIds } : {}), ...(resume ? { resume } : {}) },
+        { ...profileOptions(opts), ...(onlyIds ? { onlyIds, undatedIds } : {}), ...(resume ? { resume } : {}) },
         (done, total, out) => ctl.onItem?.(done, total, out),
         { cancelled: () => ctl.cancelled(), signal: ctl.signal, hooks, listStop: listStop.signal },
       );

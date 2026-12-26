@@ -11,10 +11,11 @@ import { KeyRing } from "../crypto/keys.js";
 import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
 import { createLibrary, type Library } from "../library.js";
-import type { Repo } from "../repo/index.js";
+import { PolicyDeniedError, type Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
-import { WorkerClient } from "../worker-client.js";
-import { plainReason } from "./errors.js";
+import { WorkerClient, WorkerJobError, WorkerUnavailableError } from "../worker-client.js";
+import { createDownloadRuns, type RunControl } from "./download-run.js";
+import { CaptureCancelledError, plainReason } from "./errors.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
 import type { ProfileCaptureOptions, RunHooks } from "./profile-capture.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "./testing.js";
@@ -144,6 +145,43 @@ describe("which posts are asked for their own date", { timeout: 60_000 }, () => 
     expect(questions()).toEqual([]);
   });
 
+  it("a playlist has no order: each Short of it is asked, and none is lost behind an old one", async () => {
+    await site(playlist([400, 500, 3, 600, 700, 5].map((age, i) => aged(i, age, { listing: "shorts", duration: undefined }))));
+    expect(await run(PLAYLIST, { since: dayAgo(20) })).toMatchObject({ status: "completed", created: 2, failed: 0 });
+    expect(await saved()).toEqual([id(2), id(5)]);
+  });
+
+  it("an estimate asks at most 60 questions, asks none of the posts between the limits, and never counts more than the maximum", async () => {
+    await site(playlist(shorts(100)));
+    expect(await estimate(PLAYLIST, { since: dayAgo(200) })).toMatchObject({ status: "listed", count: 100 });
+    expect(questions().length).toBe(60);
+    let before = questions().length;
+    await site(channel(shorts(60)));
+    project = (await repo.createProject({ name: "Q", governanceYaml: GOV, encryption: { enabled: false } })).project.id;
+    expect(await estimate(CHANNEL, { ...SHORTS, since: dayAgo(30) })).toMatchObject({ status: "listed", count: 31 });
+    expect(questions().length - before).toBeLessThanOrEqual(15);
+    before = questions().length;
+    await site(playlist(shorts(14, (n) => (n < 3 ? { error: "removed" } : {}))));
+    project = (await repo.createProject({ name: "R", governanceYaml: GOV, encryption: { enabled: false } })).project.id;
+    expect(await estimate(PLAYLIST, { since: dayAgo(100), maxItems: 5 })).toMatchObject({ status: "listed", count: 5 });
+    expect(questions().length - before).toBe(8);
+  });
+
+  it("a question uses the person's browser session, and two runs on one platform never ask at the same time", async () => {
+    await repo.acknowledge(project, "cookies");
+    await site(playlist(shorts(6)));
+    atQuestion = () => new Promise((r) => setTimeout(r, 20));
+    const other = (await repo.createProject({ name: "Q", governanceYaml: GOV, encryption: { enabled: false } })).project.id;
+    const both = [
+      run(PLAYLIST, { since: dayAgo(100), cookiesFromBrowser: "firefox" }),
+      capture.captureProfile(other, PLAYLIST, { transcribe: false, since: dayAgo(100) }),
+    ];
+    for (const r of await Promise.all(both)) expect(r).toMatchObject({ status: "completed", created: 6 });
+    expect(worker.maxConcurrent).toBe(1);
+    const asked = worker.submitted.filter(isQuestion).map((j) => j.params.cookiesFromBrowser);
+    expect([asked.filter((x) => x === "firefox").length, asked.filter((x) => x === undefined).length]).toEqual([6, 6]);
+  });
+
   it("a Resume asks nothing", async () => {
     await site(channel(shorts(6)));
     expect(await run(CHANNEL, { ...SHORTS, since: dayAgo(2), onlyIds: [id(1), id(5)], resume: "researcher" })).toMatchObject({ status: "completed", created: 2 });
@@ -175,6 +213,83 @@ describe("a question without an answer", { timeout: 60_000 }, () => {
     await site(channel(shorts(30)));
     expect(await run(CHANNEL, opts)).toMatchObject({ status: "completed", created: 1, failed: 0 });
     expect(await saved()).toEqual(ids(0, 4));
+  });
+
+  it("a playlist's post without a readable date is told as failed, also between old ones", async () => {
+    await site(playlist([aged(1, 400), aged(2, 3, { listing: "shorts", error: "removed" }), aged(3, 500)]));
+    const r = await run(PLAYLIST, { since: dayAgo(20) });
+    expect(r).toMatchObject({ status: "completed", created: 0, failed: 1 });
+    expect(r.items.map((i) => [idOf(i.url), i.errorCode])).toEqual([[id(2), "NOT_FOUND_OR_REMOVED"]]);
+  });
+
+  it("many posts refused for reasons of their own do not end a run when others answered before: at the estimate, or when they were saved", async () => {
+    const list = (more: Partial<Item> = {}) => playlist(shorts(24, (n) => (n % 2 ? { error: "Sign in to confirm your age" } : n === 0 ? more : {})));
+    const opts = { since: dayAgo(100) };
+    await site(list());
+    expect(await estimate(PLAYLIST, opts)).toMatchObject({ status: "listed", count: 24 });
+    expect(await run(PLAYLIST, opts)).toMatchObject({ status: "completed", created: 12, failed: 12 });
+    expect(await run(PLAYLIST, opts)).toMatchObject({ status: "completed", created: 0, failed: 12 });
+    await open(); // no answer in memory: the saved posts tell
+    expect(await run(PLAYLIST, opts)).toMatchObject({ status: "completed", created: 0, failed: 12 });
+    await open();
+    await site(list({ error: "removed" })); // the one that is asked again is gone: an answer too
+    expect(await run(PLAYLIST, opts)).toMatchObject({ status: "completed", created: 0, failed: 12 });
+  });
+
+  it.each(["WORKER_UNAVAILABLE", "DISK_FULL", "TOOL_NOT_INSTALLED"])("%s at a question ends the run with that reason: nothing stored, nothing more asked", async (code) => {
+    await site(playlist(shorts(14)));
+    const client = new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 });
+    const submit = client.submit.bind(client);
+    let asked = 0;
+    client.submit = async (p, job) => {
+      if (job.params?.metadataOnly === true && !job.params.flatList && ++asked === 3) throw code === "WORKER_UNAVAILABLE" ? new WorkerUnavailableError("gone") : new WorkerJobError(code, "refused");
+      return submit(p, job);
+    };
+    const c = createLinkCapture({ repo, worker: client, index: handle, sleep: async () => {} });
+    expect(await c.captureProfile(project, PLAYLIST, { transcribe: false, since: dayAgo(100) })).toMatchObject({ status: "failed", created: 0, errorCode: code, reason: plainReason(code) });
+    expect(asked).toBe(3);
+    expect(repo.listSourceIds(project)).toEqual([]);
+  });
+
+  it("a run that is ended, or whose project's rules change, while dates are asked: no further question, nothing stored", async () => {
+    await site(playlist(shorts(14)));
+    let ended = false;
+    atQuestion = (n) => void (n === 3 && (ended = true));
+    await expect(capture.captureProfile(project, PLAYLIST, { transcribe: false, since: dayAgo(100) }, undefined, { cancelled: () => ended })).rejects.toBeInstanceOf(CaptureCancelledError);
+    expect(questions().length).toBe(3);
+    const rules = join(lib.root, repo.getProject(project).folder, "governance.yaml");
+    atQuestion = (n) => (n === 5 ? writeFile(rules, GOV.replace("[downloader]", "[manual_upload]")) : undefined);
+    expect(await run(PLAYLIST, { since: dayAgo(100) })).toMatchObject({ status: "failed", created: 0, errorCode: "POLICY_CHANGED", reason: plainReason("POLICY_CHANGED_RUN") });
+    expect(questions().length).toBe(5);
+    await writeFile(rules, GOV);
+    atQuestion = (n) => (n === 7 ? writeFile(rules, GOV.replace("[downloader]", "[manual_upload]")) : undefined);
+    await expect(estimate(PLAYLIST, { since: dayAgo(100) })).rejects.toBeInstanceOf(PolicyDeniedError);
+    expect(questions().length).toBe(7);
+    expect(repo.listSourceIds(project)).toEqual([]);
+  });
+
+  it.each(["after it was told as failed", "after a Pause before it was told"])("Resume downloads, %s: a post without a readable date is asked again; outside the dates it is not saved and leaves the run, inside it is saved", async (when) => {
+    const never = new AbortController().signal;
+    let asked: "pause" | undefined = when.includes("Pause") ? "pause" : undefined;
+    const ctl: RunControl = { requested: () => asked, requestedSignal: never, cancelled: () => false, signal: never, halt: () => false, haltSignal: never, onChange: () => {} };
+    const client = new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 });
+    const runs = createDownloadRuns({ repo, worker: client, index: handle, sleep: async () => {}, freeBytes: async () => 1e13 });
+    const silent = (some: number[]) => site(channel(shorts(30, (n) => (some.includes(n) ? { error: "Unable to extract something" } : {}))));
+    await silent([3, 6]);
+    const first = await runs.start(project, "run-1", CHANNEL, { ...SHORTS, since: dayAgo(5), transcribe: false }, ctl);
+    expect(first).toMatchObject(asked ? { state: "paused", total: 7, done: 0 } : { state: "finished", total: 7, done: 5, failed: 2 });
+    asked = undefined;
+    // Still no date: told as failed again, not saved on a guess.
+    expect(await runs.resume(project, "run-1", "researcher", ctl)).toMatchObject({ state: "finished", total: 7, done: 5, failed: 2 });
+    expect(await saved()).toEqual(ids(0, 6).filter((x) => x !== id(3)));
+    await silent([]);
+    await open(); // nothing in memory: the run itself knows whose date is missing
+    const before = questions().length;
+    const again = createDownloadRuns({ repo, worker: client, index: handle, sleep: async () => {}, freeBytes: async () => 1e13 });
+    expect(await again.resume(project, "run-1", "researcher", ctl)).toMatchObject({ state: "finished", total: 6, done: 6, failed: 0, notCompleted: 0 });
+    expect(questions().slice(before).sort()).toEqual([id(3), id(6)]);
+    expect(await saved()).toEqual(ids(0, 6));
+    expect((await again.problems(project, "run-1")).problems).toEqual([]);
   });
 
   it("429 or a lost connection at a question: nothing stored, the run pauses or fails with that reason, the estimate says it", async () => {

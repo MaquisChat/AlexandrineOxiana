@@ -144,6 +144,14 @@ describe("the place of a limit in a list without dates", () => {
     expect(quiet.asked.length).toBeLessThan(30);
   });
 
+  it("in a list without an order a silent post is told, whatever stands beside it", async () => {
+    const old = (id: number, age: number) => post(id, NOW - age * DAY, { timestamp: NOW - age * DAY, roughDate: true });
+    for (const list of [[old(1, 400), post(2, NOW - 3 * DAY), old(3, 500)], [post(2, NOW - 3 * DAY), old(1, 400), old(3, 500)], [old(1, 400), old(3, 500), post(2, NOW - 3 * DAY)]]) {
+      const r = await limitEntries(list, since, ask([2]).dates, false, true, NOW);
+      expect([taken(r), unread(r)]).toEqual([[], [2]]);
+    }
+  });
+
   it("a day without a time: judged by its day, at the limit too", async () => {
     for (const opts of [{ since: ago(20) }, { until: ago(280) }, { since: ago(25), until: ago(20) }, { since: ago(20), until: ago(20) }]) {
       const list = shorts(300);
@@ -161,6 +169,8 @@ describe("the place of a limit in a list without dates", () => {
     const none = ask(range(0, 300));
     const s = await limitEntries(shorts(300), { ...since, maxItems: 5 }, none.dates, false, true, NOW);
     expect([taken(s), unread(s), none.asked.length]).toEqual([[], range(0, 20), 20]);
+    const more = await limitEntries(shorts(300), { ...since, maxItems: 30 }, ask(range(0, 300)).dates, false, true, NOW);
+    expect(unread(more)).toEqual(range(0, 30)); // or as many as the maximum, if that is more
   });
 
   it("an estimate stops at 60 questions and counts the rest", async () => {

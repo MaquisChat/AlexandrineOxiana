@@ -7,6 +7,8 @@
  *   (as the worker's own records are not): what they lead to, each stored video, is governed and audited.
  * - The run's counters (`total`, `done`, `failed`) are worked out from its items whenever an item changes, so a
  *   record written twice is counted once.
+ * - An item without a readable date (`undated`, FR-1006) that a Resume finds outside the run's dates is taken out of the
+ *   run: its record becomes `cancelled`, and no list or counter holds it any more.
  * - The run's record status follows its state: `running` while downloading or waiting, `done` when finished
  *   with no failure, `cancelled` with error DISCARDED once discarded, `queued` otherwise. Compaction keeps a
  *   run's items while the run is neither done nor discarded, and a run that is neither discarded nor finished with
@@ -93,7 +95,8 @@ function liveRun(records: ReadonlyMap<string, JobRecord>, runId: string): JobRec
 }
 
 /** The run's record again with its counters worked out from `items` (the newest record of each). */
-function recount(run: JobRecord & { run: CaptureRunData }, items: Array<JobRecord & { item: CaptureItemData }>, at: string): JobRecord & { run: CaptureRunData } {
+function recount(run: JobRecord & { run: CaptureRunData }, all: Array<JobRecord & { item: CaptureItemData }>, at: string): JobRecord & { run: CaptureRunData } {
+  const items = all.filter((i) => i.status !== "cancelled");
   const done = items.filter((i) => i.status === "done").length;
   const failed = items.filter((i) => i.status === "failed").length;
   const data: CaptureRunData = { ...run.run, total: items.length, done, failed };
@@ -138,7 +141,7 @@ export async function setRunItems(
   repo: Repo,
   projectId: string,
   runId: string,
-  items: Array<Pick<CaptureItemData, "postId" | "url" | "title" | "durationSec">>,
+  items: Array<Pick<CaptureItemData, "postId" | "url" | "title" | "durationSec" | "undated">>,
 ): Promise<RunView> {
   const p = writable(repo, projectId);
   const records = await updateJobRecords(p.root, p.folder, projectId, p.key, (raw) => {
@@ -157,6 +160,7 @@ export async function setRunItems(
         runId, index, postId: it.postId, url: it.url,
         ...(it.title !== undefined ? { title: it.title } : {}),
         ...(typeof it.durationSec === "number" && Number.isFinite(it.durationSec) && it.durationSec > 0 ? { durationSec: it.durationSec } : {}),
+        ...(it.undated ? { undated: true as const } : {}),
       };
       added.push({ v: 1, id: `${runId}/${index}`, projectId, kind: ITEM_KIND, status: "queued", createdAt: at, updatedAt: at, item });
     }
@@ -171,7 +175,7 @@ export async function recordRunItem(
   projectId: string,
   runId: string,
   postId: string,
-  next: { status: "running" } | { status: "queued" } | { status: "done"; sourceId?: string } | { status: "failed"; errorCode: string; platformReason?: string },
+  next: { status: "running" } | { status: "queued" } | { status: "cancelled" } | { status: "done"; sourceId?: string } | { status: "failed"; errorCode: string; platformReason?: string },
 ): Promise<RunView> {
   const p = writable(repo, projectId);
   const records = await updateJobRecords(p.root, p.folder, projectId, p.key, (raw) => {
@@ -275,11 +279,11 @@ export async function readRun(repo: Repo, projectId: string, runId: string): Pro
   return isRun(r) && !isDiscarded(r) ? { runId, record: r } : undefined;
 }
 
-/** The run's items, by index. */
+/** The run's items, by index (not those taken out of it). */
 export async function readRunItems(repo: Repo, projectId: string, runId: string): Promise<RunItemView[]> {
   const p = place(repo, projectId);
   const records = repaired((await readJobJournal(p.root, p.folder, projectId, p.key)).records);
-  return itemsOf(records, runId).map((r) => ({ id: r.id, status: r.status, item: r.item }));
+  return itemsOf(records, runId).filter((r) => r.status !== "cancelled").map((r) => ({ id: r.id, status: r.status, item: r.item }));
 }
 
 /**
