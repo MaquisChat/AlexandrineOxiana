@@ -1,8 +1,8 @@
 /** Crossref REST API: `https://api.crossref.org/works/{doi}`. */
-import { biblioOf, toIsbn13, type Biblio, type Creator, type SourceType } from "@ao/core";
+import { biblioOf, normalizeTitle, toIsbn13, type Biblio, type Creator, type SourceType } from "@ao/core";
 import { clean } from "../extract/names.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
-import { plainText } from "./plain-text.js";
+import { NO_SPACE, plainText } from "./plain-text.js";
 
 interface CrossrefPerson {
   given?: string;
@@ -87,6 +87,21 @@ export function cleanBiblio(b: Biblio): Biblio {
   return out;
 }
 
+/** FR-1038: the title holds the subtitle already: at its end, or, for more than one word, anywhere (case and punctuation aside). */
+function holdsSubtitle(title: string, sub: string): boolean {
+  const t = normalizeTitle(title);
+  const s = normalizeTitle(sub);
+  if (!s) return false;
+  if (NO_SPACE.test(s)) return t.endsWith(s);
+  return ` ${t}`.endsWith(` ${s}`) || (s.includes(" ") && ` ${t} `.includes(` ${s} `));
+}
+
+/** The title with its subtitle, once. */
+export function withSubtitle(title: string, sub: string): string {
+  if (!sub || holdsSubtitle(title, sub)) return title;
+  return /[:?!]$/.test(title.trimEnd()) ? `${title.trimEnd()} ${sub}` : `${title}: ${sub}`;
+}
+
 /**
  * FR-1038: what the work appeared in, and the series. Crossref names the outermost first: a whole book's container title
  * is its series; of the two of a chapter or a conference paper the last is the book and the first the series.
@@ -115,7 +130,7 @@ export function mapCrossref(w: CrossrefWork, doi: string): LookupResult | null {
   const type = w.type === "other" && isbns.length && w["container-title"]?.length ? "chapter" : (TYPES[w.type ?? ""] ?? "other");
   const { container, collectionTitle } = appearedIn(w, type);
   return {
-    title: sub ? (/[:?!]$/.test(title.trimEnd()) ? `${title.trimEnd()} ${sub}` : `${title}: ${sub}`) : title,
+    title: withSubtitle(title, sub),
     creators: [...people(w.author, "author"), ...people(w.editor, "editor"), ...people(w.translator, "translator")],
     ...(issued ? { issued } : {}),
     ...(container ? { container } : {}),

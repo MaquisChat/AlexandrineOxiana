@@ -88,6 +88,15 @@ const article = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("an article's own DOI (FR-1038)", () => {
+  it("whose title in the answer already holds the subtitle is kept", async () => {
+    const own = "Class and Taste: A Study of Reading Groups in Upland Towns";
+    crossref.set(DOI, article({ title: [own], subtitle: ["A Study of Reading Groups in Upland Towns"] }));
+    const r = await resolve(await pdf({ title: own, lines: [own, "Amara Okafor", `https://doi.org/${DOI}`] }));
+    expect(r.confidence).toBe(0.97);
+    expect(primary(r.draft.title)).toBe(own);
+    expect(r.draft.identifiers.doi).toBe(DOI);
+  });
+
   it.each([
     ["The Upland Hamra Trade at 50", "The Upland<i>Hamra</i>Trade at 50", "The Upland Hamra Trade at 50"],
     ["Race, Class & Gender in Upland Towns", "Race, Class &amp; Gender in Upland Towns", "Race, Class & Gender in Upland Towns"],

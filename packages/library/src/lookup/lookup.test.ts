@@ -386,6 +386,24 @@ describe("cache and transport hardening", () => {
   });
 });
 
+describe("a subtitle that the title already holds (FR-1038)", () => {
+  const titleOf = (title: string, subtitle: string) => mapCrossref({ title: [title], subtitle: [subtitle] }, "10.1/x")?.title;
+  it("is not added again, whatever its case and punctuation", () => {
+    const whole = "Class and Taste: A Study of Reading Groups in Madrid";
+    expect(titleOf(whole, "A Study of Reading Groups in Madrid")).toBe(whole);
+    expect(titleOf(whole, "a study of reading groups in Madrid.")).toBe(whole);
+    expect(titleOf(`${whole} (Second Edition)`, "A Study of Reading Groups in Madrid")).toBe(`${whole} (Second Edition)`);
+    expect(titleOf(whole, whole)).toBe(whole);
+    expect(titleOf("Class and Taste: A Study of<i>Reading</i>Groups", "A Study of <i>Reading</i> Groups")).toBe("Class and Taste: A Study of Reading Groups");
+    expect(titleOf("山村制度：户口研究", "户口研究")).toBe("山村制度：户口研究");
+  });
+  it("any other subtitle is", () => {
+    expect(titleOf("Race, Class and Gender", "Race")).toBe("Race, Class and Gender: Race");
+    expect(titleOf("Homelands", "Lands")).toBe("Homelands: Lands");
+    expect(titleOf("Class and Taste", "…")).toBe("Class and Taste: …");
+  });
+});
+
 describe("rate limits", () => {
   it("spaces requests to one host (Open Library: 1 req/s)", async () => {
     const http = client();

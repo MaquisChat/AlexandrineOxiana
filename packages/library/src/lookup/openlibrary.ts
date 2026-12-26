@@ -2,7 +2,7 @@
 import { biblioOf, toIsbn13, type Creator } from "@ao/core";
 import { normalizeDate, parseName } from "../extract/names.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
-import { cleanBiblio } from "./crossref.js";
+import { cleanBiblio, withSubtitle } from "./crossref.js";
 import { plainText } from "./plain-text.js";
 
 interface Edition {
@@ -44,7 +44,7 @@ export async function openLibraryIsbn(isbn13: string, ctx: LookupContext): Promi
   const issued = normalizeDate(ed.publish_date);
   const sub = plainText(ed.subtitle ?? "");
   return {
-    title: sub ? `${title}: ${sub}` : title,
+    title: withSubtitle(title, sub),
     creators,
     ...(issued ? { issued } : {}),
     ...(ed.publishers?.[0] ? { publisher: plainText(ed.publishers[0]) } : {}),

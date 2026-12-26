@@ -11,7 +11,7 @@ const TAG =
 const WORD_END = /[\p{L}\p{M}\p{N}&]$/u;
 const WORD_START = /^[\p{L}\p{N}&]/u;
 /** Scripts written without blanks. */
-const NO_SPACE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+export const NO_SPACE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
 /**
  * The text without the tags. Crossref drops the blanks around a tag ("The Chinese<i>Hukou</i>System"): between two words
