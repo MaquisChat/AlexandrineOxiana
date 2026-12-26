@@ -22,7 +22,7 @@ import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
 import { AuditStore, checkAnchor, unlessAsMoved, type AuditInput, type Head } from "./audit-store.js";
-import type { IncompleteLine } from "./incomplete-lines.js";
+import { scanIncompleteLines, type IncompleteLine } from "./incomplete-lines.js";
 import type { RepoCore } from "./state.js";
 import { LIBRARY_AUDIT_REASONS_FILE, libraryReasonLine, reasonMac } from "./audit-reasons.js";
 import { appendDurable, assertContained, readMaybe, truncateDurable, undoAppend } from "./io.js";
@@ -151,9 +151,12 @@ export async function readLibraryAudit(root: string): Promise<{ events: AuditEve
 
 /**
  * At open: compares the log with its anchor, reports what is wrong library-wide and, when
- * writable, records it (and trims of the log's last line) in the log, then anchors it again.
+ * writable, records it in the log, then anchors it again. In between, the cut-off last lines at the library root (this
+ * log's, the workspace change log's) are trimmed when `tidy`, and given to `report`; the trim of this log's line is
+ * recorded directly after it (FR-1137), only after what the comparison found. `writable` and `tidy` are asked before each
+ * step (FR-1131), never between a cut and its entry: once false, what is left stays for the next opening.
  */
-export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined, writable: boolean, trimmed: IncompleteLine[], compareAnchors = true, tidy = writable): Promise<void> {
+export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined, writable: () => boolean, report: (lines: IncompleteLine[]) => void, compareAnchors = true, tidy = writable): Promise<void> {
   const { store: s, events, verify } = await AuditStore.load(dirOf(core.root), core.auditSegmentSize);
   core.libraryAudit = s;
   core.libraryAuditLast = [...events].reverse().find((e): e is AuditEvent => e !== null) ?? null;
@@ -161,33 +164,50 @@ export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined
   // A library that never had a log, and that this computer never anchored, has nothing to compare.
   // `compareAnchors` false (FR-068, R607 c): not compared with this computer's record (no anchor, no "this computer wrote here").
   const problem = await unlessAsMoved(core.library, LIBRARY_AUDIT_DIR, events.length === 0 && !anchor ? null : checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined));
-  if (problem) core.integrityWarnings.push({ projectId: "*", kind: problem.kind, detail: `the library's audit log: ${problem.detail}` });
-  if (!writable) return;
-  // Only against a log whose chain verifies: otherwise its entries cannot say which reason is whose.
-  // `tidy` false (FR-1113, the opening a move makes of its own new place): they stay for the next ordinary opening.
-  if (tidy && verify.ok) await trimOrphanReasons(core, events).catch(() => {});
   const at = core.clock().toISOString();
   const base = { at, actor: core.actor, device: core.device };
-  try {
-    let appended = false;
-    if (problem) {
-      await appendLibraryAudit(core, {
-        ...base,
-        action: problem.kind === "anchor-missing" ? "audit.anchor-missing" : "audit.anchor-mismatch",
-        details: { kind: problem.kind, detail: problem.detail, ...(anchor ? { recorded: { seq: anchor.seq, hash: anchor.hash } } : {}) },
-      });
-      appended = true;
-    }
-    if (verify.ok) {
-      for (const l of trimmed) {
+  let appended = false;
+  let problemToRecord = problem;
+  const recordProblem = async () => {
+    if (!problemToRecord) return;
+    await appendLibraryAudit(core, {
+      ...base,
+      action: problemToRecord.kind === "anchor-missing" ? "audit.anchor-missing" : "audit.anchor-mismatch",
+      details: { kind: problemToRecord.kind, detail: problemToRecord.detail, ...(anchor ? { recorded: { seq: anchor.seq, hash: anchor.hash } } : {}) },
+    });
+    problemToRecord = null;
+    appended = true;
+  };
+  let failed: { err: unknown } | undefined;
+  report(
+    await scanIncompleteLines(core.root, "", tidy, async (l) => {
+      if (!l.trimmed || !verify.ok || !l.file.startsWith(`${LIBRARY_AUDIT_DIR}/`)) return undefined;
+      try {
+        await recordProblem();
         await appendLibraryAudit(core, { ...base, action: "audit.trimmed-incomplete-line", details: { file: l.file, bytes: l.bytes, sha256: l.sha256 } });
         appended = true;
+      } catch (err) {
+        if (err instanceof SimulatedCrash) throw err; // test seam: the process died here
+        failed = { err };
       }
-    }
+      return undefined; // the workspace change log has no audit log: its line goes in any case
+    }),
+  );
+  if (problem) core.integrityWarnings.push({ projectId: "*", kind: problem.kind, detail: `the library's audit log: ${problem.detail}` });
+  // An entry that failed as the library was lost is still said.
+  if (!writable() && !failed) return;
+  // Only against a log whose chain verifies: otherwise its entries cannot say which reason is whose.
+  // `tidy` false (FR-1113, the opening a move makes of its own new place): they stay for the next ordinary opening.
+  if (tidy() && verify.ok) await trimOrphanReasons(core, events).catch(() => {});
+  try {
+    if (failed) throw (failed as { err: unknown }).err;
+    if (!writable()) return;
+    await recordProblem();
     if (!problem && !appended && s.head && (anchor?.seq !== s.head.seq || anchor.hash !== s.head.hash)) {
       await core.anchors.set(libraryAnchorKey(core), s.head, at).catch(() => {});
     }
   } catch (err) {
+    if (err instanceof SimulatedCrash) throw err; // test seam: the process died here
     core.integrityWarnings.push({
       projectId: "*",
       kind: "audit-append-failed-at-open",

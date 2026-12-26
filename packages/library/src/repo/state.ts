@@ -252,8 +252,14 @@ export function assertOpeningOutsideChange(library: Library): void {
  */
 export function takeOverWriting(core: RepoCore): { earlier: Promise<void> | undefined; opened: () => void } {
   const before = writers.get(core.library);
-  let opened!: () => void;
-  writers.set(core.library, { core, opened: new Promise<void>((resolve) => (opened = resolve)) });
+  let end!: () => void;
+  const opening = new Promise<void>((resolve) => (end = resolve));
+  writers.set(core.library, { core, opened: opening });
+  core.opening = opening;
+  const opened = () => {
+    core.opening = undefined;
+    end();
+  };
   return { earlier: before?.core.giveWay(before.opened), opened };
 }
 
@@ -353,6 +359,12 @@ export interface SourceWait {
  * turn's context with it, even after the turn has ended.
  */
 const inTurn = new AsyncLocalStorage<Turn>();
+/** FR-1131: the repository whose opening the current code runs in, if any (it may have ended: see `RepoCore.opening`). */
+const inOpening = new AsyncLocalStorage<RepoCore>();
+/** FR-1131: runs `fn` as the opening of `core`. */
+export function runOpening<T>(core: RepoCore, fn: () => Promise<T>): Promise<T> {
+  return inOpening.run(core, fn);
+}
 
 /**
  * Run when a project is locked, in the lock's own turn (and when the lock is asked): each module that keeps a
@@ -424,6 +436,10 @@ export class RepoCore {
   private readonly waitListeners = new Set<(wait: SourceWait | undefined, ended?: "given-up") => void>();
   /** FR-967: a later repository was opened on this handle and took this one's place; this one begins no further change. */
   private replaced = false;
+  /** FR-1131: settles when this repository's own opening has ended; set only while it runs (never for `noHeal`). */
+  opening: Promise<void> | undefined;
+  /** FR-1131: the lock was lost while this repository opened: it was not made whole, and it takes no change whatever the handle becomes. */
+  openedInPart = false;
 
   constructor(
     readonly library: Library,
@@ -446,9 +462,10 @@ export class RepoCore {
     onClose(library, {
       drain: () => {
         this.askRunningTurnToEnd(new LibraryClosedError());
-        return this.whenIdle();
+        // FR-1131: an opening writes outside the queue. It is waited for as the change in its turn is (R247 d).
+        return this.opening ? this.opening.then(() => this.whenIdle()) : this.whenIdle();
       },
-      holdsTurn: () => this.inRunningTurn(),
+      holdsTurn: () => this.inRunningTurn() || (this.opening !== undefined && inOpening.getStore() === this),
     });
   }
 
@@ -588,10 +605,15 @@ export class RepoCore {
   /** Opened for checking only (RepoOptions.noHeal): nothing is written. */
   readonly noHeal: boolean;
 
+  /** The handle is read-write, and this repository was not opened in part (FR-1131). */
+  get writable(): boolean {
+    return this.library.mode === "read-write" && !this.openedInPart;
+  }
+
   assertWritable(): void {
     // A closed library refuses every write (R546 1); the change in its store turn when it was closed finishes (R247 d).
     if (this.refusesNewChanges() && !this.holdsTurn()) throw new LibraryClosedError();
-    if (this.library.mode !== "read-write" || this.noHeal) throw new ReadOnlyLibraryError(this.noHeal ? "not-writable" : this.library.readOnlyReason);
+    if (!this.writable || this.noHeal) throw new ReadOnlyLibraryError(this.noHeal ? "not-writable" : this.library.readOnlyReason);
   }
 
   /** Runs write operations one at a time, so audit sequence numbers and files never interleave. */
@@ -737,11 +759,7 @@ export class RepoCore {
 }
 
 /** Reads every project folder under `Projects/` (skipping staging folders that start with "."). */
-export async function loadProjects(
-  core: RepoCore,
-  /** Runs for each project before its audit log is read (openRepo trims incomplete lines here). */
-  beforeAudit?: (project: { id: string; rel: string }) => Promise<void>,
-): Promise<Array<{ st: ProjectState; events: Array<AuditEvent | null>; verify: Awaited<ReturnType<typeof AuditStore.load>>["verify"] }>> {
+export async function loadProjects(core: RepoCore): Promise<Array<{ st: ProjectState; events: Array<AuditEvent | null>; verify: Awaited<ReturnType<typeof AuditStore.load>>["verify"] }>> {
   const projectsDir = join(core.root, "Projects");
   let names: string[] = [];
   try {
@@ -754,7 +772,7 @@ export async function loadProjects(
     if (name.startsWith(".")) continue;
     // A project moved to another library (split move): its old folder is not part of this one.
     if (await projectMovedAway(core.root, name)) continue;
-    const loaded = await loadProjectFolder(core, name, beforeAudit, (rel, rec) => {
+    const loaded = await loadProjectFolder(core, name, (rel, rec) => {
       // FR-803 (R796): the library opens without it; it is said, by its folder (the researcher's own name, never in the
       // detail), and nothing in its folder is read further or ever written, moved or removed. R798 3: so is a record
       // that cannot be opened, by a warning of its own kind.
@@ -787,7 +805,6 @@ export async function loadProjects(
 export async function loadProjectFolder(
   core: RepoCore,
   name: string,
-  beforeAudit?: (project: { id: string; rel: string }) => Promise<void>,
   onDamaged?: (rel: string, rec: LeftOutRecord) => void,
 ): Promise<{ st: ProjectState; events: Array<AuditEvent | null>; verify: Awaited<ReturnType<typeof AuditStore.load>>["verify"] } | null> {
   const projectsDir = join(core.root, "Projects");
@@ -800,7 +817,6 @@ export async function loadProjectFolder(
     return null;
   }
   const data = rec.data;
-  await beforeAudit?.({ id: data.project.id, rel });
   const { store, events, verify } = await AuditStore.load(join(projectsDir, name, "audit"), core.auditSegmentSize);
   const st: ProjectState = {
     project: { ...data.project, folder: rel },

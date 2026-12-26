@@ -1180,9 +1180,12 @@ export async function recoverTransactions(
   anchorOf: (projectId: string) => Head | undefined,
   /** FR-803 (R796): a marker left as it is, not acted on and not reported (a project whose record is damaged). */
   leave?: (i: MarkerInspection) => boolean,
+  /** FR-1131: asked before each marker; false stops here, and the markers not reached are left as they are. */
+  goOn: () => boolean = () => true,
 ): Promise<RecoveryResult[]> {
   const out: RecoveryResult[] = [];
   for (const name of await listMarkers(root)) {
+    if (!goOn()) break;
     const i = await inspectMarker(root, MARKER.exec(name)![1]!, anchorOf);
     const where = { projectId: i.projectId, ...(i.projectFolder !== undefined ? { projectFolder: i.projectFolder } : {}), txn: i.txn };
     if (i.status === "invalid") {
