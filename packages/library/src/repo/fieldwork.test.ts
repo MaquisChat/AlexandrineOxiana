@@ -20,9 +20,13 @@ import { openRepo } from "./repo.js";
 import { addProtocolDocuments, listProtocolDocuments, protocolSeams } from "../protocol-docs.js";
 import { seams } from "./seams.js";
 import { FieldworkInUseError, InvalidInputError, NotFoundError, type Repo } from "./index.js";
-import { decryptBytes } from "./io.js";
-import { flagLateLinkedSources } from "./fieldwork.js";
+import { decryptBytes, sealLine } from "./io.js";
+import type { ReviewEntry } from "./review.js";
+import { backupProject, restoreBackup } from "../export/backup.js";
+import { decideReview } from "../import/bulk/review.js";
+import { flagLateLinkedSources, reviewListIsOlder } from "./fieldwork.js";
 import type { RepoCore } from "./state.js";
+import { runMutation } from "./mutate.js";
 import { projectDataKey, projectReviewEntries, setProjectTimeZone } from "./repo.js";
 import { openTestRepo } from "./testing.js";
 
@@ -636,6 +640,133 @@ describe("FR-1067: a source that arrives after the withdrawal (a folder that a s
     await reopen();
     await absent();
     expect(await logText()).toBe(log);
+  });
+
+  it.each(["of the withdrawal", "of an import item", "of a file held for a check"])("the review list is older by a decision (%s) that the log names: an opening adds nothing to it; once the whole list is here, the late source is put up", async (what) => {
+    const { c, here, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const item = await repo.createSource(pid, draft(), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance(), reviewItem: { kind: "import", fields: {}, reasons: ["Check the title."] } });
+    const older = await readFile(listPath(), "utf8");
+    if (what === "of the withdrawal") await repo.reviewedAfterWithdrawal(pid, (await allFor(pid, here))[0]!.id, "kept with their consent");
+    else if (what === "of an import item") await decideReview(repo, pid, (await allFor(pid, item.source.id))[0]!.id, { action: "accept" });
+    else {
+      // As "Not this file" logs it.
+      const e = (await allFor(pid, item.source.id))[0]!;
+      await runMutation((repo as unknown as { core: RepoCore }).core, pid, { action: "store", store: { identifiable: false, hasLocation: false } }, (tx) => tx.appendLine(`${folder()}/review/pending.jsonl`, JSON.stringify({ ...e, status: "resolved", decision: "file-discarded" })), {
+        op: "project.find.held-discard",
+        entity: { type: "source", id: item.source.id },
+        auditDetails: () => ({ reviewEntry: e.id }),
+      });
+    }
+    const whole = await readFile(listPath(), "utf8");
+    const log = await logText();
+    await writeFile(listPath(), older);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    await reopen();
+    expect(await readFile(listPath(), "utf8")).toBe(older);
+    expect(await logText()).toBe(log);
+    await writeFile(listPath(), whole);
+    await reopen();
+    expect((await readFile(listPath(), "utf8")).startsWith(whole)).toBe(true);
+    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+  });
+
+  it("a restored copy, whose log names the entries by the ids they had in the original: a source that is late there is put up", async () => {
+    const { c, here, late } = await withdrawnWhileAway(pid);
+    await repo.withdrawConsent(pid, c.id);
+    await repo.reviewedAfterWithdrawal(pid, (await allFor(pid, here))[0]!.id, "kept with their consent");
+    await repo.createConsent(pid, { participantId: c.participantId, scope: "photos", date: "2026-03-14" });
+    const copy = (await restoreBackup(repo, (await backupProject(repo, pid)).path)).projectId;
+    const second = (await repo.getFieldwork(copy)).consents.find((x) => x.scope === "photos")!;
+    const ids = repo.listSourceIds(copy);
+    const s = (await Promise.all(ids.map((id) => repo.getSource(copy, id)))).find((x) => x.source.participantIds.length)!.source;
+    expect(late).toHaveLength(2);
+    await rename(path(s.folder), join(tmp, "away"));
+    await reopen();
+    expect((await repo.withdrawConsent(copy, second.id)).flaggedSourceIds).toHaveLength(2);
+    await rename(join(tmp, "away"), path(s.folder));
+    await reopen();
+    expect((await allFor(copy, s.id)).filter((e) => (e.cause as { consentIds: string[] }).consentIds.includes(second.id))).toHaveLength(1);
+  });
+
+  it("what of the log says that the list is older: each form an entry or a decision is named in, not a refused one, nothing from before a restore", () => {
+    const ev = (details: Record<string, unknown>, more: object = {}) => ({ action: "store", decision: { result: "allow" }, entity: { type: "source", id: "s" }, details, ...more }) as unknown as AuditEvent;
+    const entry = (status: string, kind = "verification") => ({ id: "e", sourceId: "s", kind, status }) as ReviewEntry;
+    const named = [{ op: "review.lookup-again", reviewEntry: "e" }, { op: "source.update", reviewQueued: [{ entry: "e", fields: ["/title"] }] }, { op: "project.find.hold", reviewQueued: ["e"] }];
+    const decided = [
+      { op: "review.withdrawal-reviewed", reviewEntry: "e" },
+      { op: "project.find.held-attach", reviewEntry: "e" },
+      { op: "project.find.held-discard", reviewEntry: "e" },
+      { op: "source.update", reviewResolved: { entries: ["e"], by: "edit" } },
+      { op: "project.find.remove", reviewResolved: ["e"] },
+    ];
+    for (const d of [...named, ...decided]) {
+      expect(reviewListIsOlder([], [ev(d)]), JSON.stringify(d)).toBe(true);
+      expect(reviewListIsOlder([entry("pending")], [ev(d)]), JSON.stringify(d)).toBe(decided.includes(d as never));
+      expect(reviewListIsOlder([entry("resolved")], [ev(d)]), JSON.stringify(d)).toBe(false);
+      expect(reviewListIsOlder([], [ev(d, { decision: { result: "deny", reason: "no" } })]), JSON.stringify(d)).toBe(false);
+      expect(reviewListIsOlder([], [ev(d), ev({ op: "project.restore" }, { action: "project.restored" })]), JSON.stringify(d)).toBe(false);
+    }
+    const item = ev({ op: "review.decide" });
+    expect(reviewListIsOlder([entry("pending", "import"), { ...entry("resolved"), id: "f" }], [item])).toBe(true);
+    expect(reviewListIsOlder([entry("resolved", "import")], [item])).toBe(false);
+  });
+
+  it.each([false, true])("a missing review list is not begun when an import's journal says that it put an item up for review (encrypted: %s)", async (encrypted) => {
+    const id = encrypted ? await pseudonymizingProject() : pid;
+    const p = await repo.createParticipant(id, {});
+    const c = await repo.createConsent(id, { participantId: p.id, scope: "audio", date: "2026-03-14" });
+    const s = (await repo.createSource(id, draft({ participantIds: [p.id] }), [{ path: pdf, role: "original", handling: "copy" }], { provenance: { ...provenance(), legal: { status: "consented", basis: "consent" } } })).source;
+    const of = (rel: string) => path(`${repo.getProject(id).folder}/${rel}`);
+    // Not here yet: its folder, or in an encrypted project the list of sources that names it.
+    const manifest = encrypted ? await readFile(of("manifest.json"), "utf8") : "";
+    if (encrypted) await writeFile(of("manifest.json"), JSON.stringify({ ...(JSON.parse(manifest) as object), sources: [] }));
+    else await rename(path(s.folder), join(tmp, "away"));
+    await reopen();
+    expect((await repo.withdrawConsent(id, c.id)).flaggedSourceIds).toEqual([]);
+    const k = projectDataKey(repo, id);
+    const line = (outcome: string) => [`${outcome}-1`, `${outcome}-2`].map((key) => JSON.stringify({ key, outcome })).map((j) => `${k ? sealLine(k.key, k.keyId, id, j, "ao-import-journal") : j}\n`).join("");
+    await mkdir(of("imports/batch-0001"), { recursive: true });
+    await writeFile(of("imports/batch-0001/journal.jsonl"), line("created") + line("needs-review"));
+    if (encrypted) await writeFile(of("manifest.json"), manifest);
+    else await rename(join(tmp, "away"), path(s.folder));
+    await reopen();
+    await expect(readFile(of("review/pending.jsonl"))).rejects.toMatchObject({ code: "ENOENT" });
+    // An import that put nothing up says nothing of a list.
+    await writeFile(of("imports/batch-0001/journal.jsonl"), line("created"));
+    await reopen();
+    expect(await allFor(id, s.id)).toHaveLength(1);
+  });
+
+  it("a person added to a session after the withdrawal, one of its two sources not here: put up when it comes", async () => {
+    const { p, c } = await consentOf();
+    const session = await repo.createSession(pid, { date: "2026-03-14" });
+    const [here, away] = [(await linkedTo({ sessionId: session.id })).source, (await linkedTo({ sessionId: session.id })).source];
+    await repo.withdrawConsent(pid, c.id);
+    await rename(path(away.folder), join(tmp, "away"));
+    await reopen();
+    await repo.updateSession(pid, session.id, { participantIds: [p.id] });
+    expect(await allFor(pid, here.id)).toHaveLength(1);
+    await rename(join(tmp, "away"), path(away.folder));
+    await reopen();
+    expect(await allFor(pid, away.id)).toHaveLength(1);
+    expect(await allFor(pid, here.id)).toHaveLength(1);
+  });
+
+  it("a session linked before the withdrawal and changed after it, its sources not here: the change is no new link, and they are put up when they come", async () => {
+    const { p, c } = await consentOf();
+    const [stays, other] = [await repo.createParticipant(pid, {}), await repo.createParticipant(pid, {})];
+    const session = await repo.createSession(pid, { date: "2026-03-14", participantIds: [p.id, stays.id] });
+    const away = [(await linkedTo({ sessionId: session.id })).source, (await linkedTo({ sessionId: session.id })).source];
+    for (const [i, s] of away.entries()) await rename(path(s.folder), join(tmp, `away-${i}`));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await repo.updateSession(pid, session.id, { date: "2026-03-15", participantIds: [p.id, stays.id, other.id] });
+    for (const [i, s] of away.entries()) await rename(join(tmp, `away-${i}`), path(s.folder));
+    await reopen();
+    for (const s of away) expect(await allFor(pid, s.id)).toHaveLength(1);
   });
 
   it("a missing review list is not begun when a record holds a conflict, which is always listed there", async () => {

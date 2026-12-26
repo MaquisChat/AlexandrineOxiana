@@ -2,7 +2,7 @@
 import { ConsentRecord, Participant, Session, newId, type Change, type SourceFile } from "@ao/core";
 import { FieldworkInUseError, InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError } from "./errors.js";
 import { runMutation, type MutateRequest } from "./mutate.js";
-import { FIND_HELD_OPS, appendReviewEntry, readReviewEntries, reviewCauseOf, type ReviewEntry } from "./review.js";
+import { FIND_HELD_OPS, WITHDRAWAL_REVIEWED_OP, appendReviewEntry, readReviewEntries, reviewCauseOf, type ReviewEntry } from "./review.js";
 import { isUnlocked, readFullData, writeProjectData } from "./projects.js";
 import { decryptBytes, openLine, readMaybe } from "./io.js";
 import { loadPseudonyms, nextParticipantCode } from "./pseudonyms.js";
@@ -17,6 +17,7 @@ import type { ProjectJson } from "./state.js";
 import { editSource, readSourceFile, storeRequest } from "./sources.js";
 import type { ProjectState, RepoCore } from "./state.js";
 import { auditedReasonIn } from "./audit-reasons.js";
+import { PURPOSE_IMPORT_JOURNAL } from "./sealed-purposes.js";
 
 export interface ParticipantInput {
   /** Defaults to the next `P-NNN` code. */
@@ -549,6 +550,53 @@ function saysListed(e: AuditEvent): boolean {
   return (typeof d.op === "string" && (d.op.startsWith("review.") || d.op === FIND_HELD_OPS.hold)) || Number(d.flaggedSources ?? 0) > 0 || d.reviewQueued !== undefined || d.reviewResolved !== undefined;
 }
 
+/** Whether the journal of an import says that it put an item up for review as it made its source (the audit log does not say so). */
+async function importSaysListed(core: RepoCore, st: ProjectState): Promise<boolean> {
+  const dir = core.abs(`${st.rel}/imports`);
+  const key = core.encrypted(st) ? core.key(st).key : null;
+  for (const n of await fsp.readdir(dir).catch(() => [] as string[])) {
+    if (!/^batch-\d+$/.test(n)) continue;
+    for (const line of ((await readMaybe(join(dir, n, "journal.jsonl")))?.toString("utf8") ?? "").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        if ((JSON.parse(key ? openLine(key, st.project.id, line, PURPOSE_IMPORT_JOURNAL) : line) as { outcome?: unknown }).outcome === "needs-review") return true;
+      } catch (err) {
+        if (err instanceof KeyNotAvailableError) throw err; // locked meanwhile: nothing is known
+        // a line cut off or damaged: left out
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether the review list is older than the project's log: the log names an entry that is not on it, or a decision that it
+ * does not show. An import item's decision is logged with its source only. What was logged before a restore counts for
+ * nothing: the copy's entries have new ids, and its log keeps the old ones.
+ */
+export function reviewListIsOlder(entries: readonly ReviewEntry[], events: readonly AuditEvent[]): boolean {
+  const named = new Set<unknown>();
+  const decided = new Set<unknown>();
+  const decidedItems = new Set<string>();
+  for (const e of events) {
+    if (e.action === "project.restored") for (const s of [named, decided, decidedItems]) s.clear();
+    const d = e.details;
+    if (!d || e.decision?.result === "deny") continue;
+    if (d.reviewEntry !== undefined) (d.op === WITHDRAWAL_REVIEWED_OP || d.op === FIND_HELD_OPS.attach || d.op === FIND_HELD_OPS.discard ? decided : named).add(d.reviewEntry);
+    for (const q of [d.reviewQueued ?? []].flat() as Array<string | { entry: string }>) named.add(typeof q === "string" ? q : q.entry);
+    const r = (d.reviewResolved ?? []) as string[] | { entries?: string[] };
+    for (const id of Array.isArray(r) ? r : (r.entries ?? [])) decided.add(id);
+    if (d.op === "review.decide" && e.entity) decidedItems.add(e.entity.id);
+  }
+  const resolved = entries.filter((e) => e.status === "resolved");
+  for (const e of entries) named.delete(e.id);
+  for (const e of resolved) {
+    decided.delete(e.id);
+    if (e.kind === "import" && e.sourceId) decidedItems.delete(e.sourceId);
+  }
+  return named.size + decided.size + decidedItems.size > 0;
+}
+
 /** Thrown inside a change that finds nothing left to do: nothing of it is kept or recorded. */
 class NothingLate extends Error {}
 
@@ -560,8 +608,9 @@ class NothingLate extends Error {}
  *
  * Left for a later opening while the project's own files are not all here: both logs must name the withdrawal, and the
  * review list must hold as many entries for it as the audit log says were made, and an entry for each link that the change
- * log says was made after a withdrawal. A list that is missing is begun only when neither the audit log nor a source with
- * a field in conflict (always listed, R193 b) says that there was one. Otherwise this would begin a new list over one that
+ * log says was made after a withdrawal, and every other entry and decision that the audit log names. A list that is
+ * missing is begun only when neither the audit log, nor the journal of an import, nor a source with a field in conflict
+ * (always listed, R193 b) says that there was one. Otherwise this would begin a new list over one that
  * is still on its way, and ask again what was decided there. A source that cannot be read is left out. Rules that refuse
  * the change leave it for a later opening too, without an entry in the log: nobody asked for it.
  */
@@ -598,8 +647,9 @@ export async function flagLateLinkedSources(core: RepoCore, projectId: string): 
   }
   if (!late.size) return;
   const made = new Map<string, number>();
-  const { events } = await AuditStore.readMatching(st.audit.dir, ["consent.withdraw", '"review.', '"reviewQueued"', '"reviewResolved"', FIND_HELD_OPS.hold]);
-  if (!entries.length && (inConflict || events.some(saysListed))) return;
+  const { events } = await AuditStore.readMatching(st.audit.dir, ["consent.withdraw", '"review.', '"reviewQueued"', '"reviewResolved"', '"reviewEntry"', '"project.restored"', FIND_HELD_OPS.hold]);
+  if (!entries.length && (inConflict || events.some(saysListed) || (await importSaysListed(core, st)))) return;
+  if (reviewListIsOlder(entries, events)) return;
   const { named, put } = await linkedAfterWithdrawal(core, st, withdrawn);
   if (put.some((x) => !x.anyOf.some((id) => seen.get(x.consentId)!.has(id)))) return;
   for (const e of events) {
