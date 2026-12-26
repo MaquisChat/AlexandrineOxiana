@@ -180,4 +180,21 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
     const { run } = await visit({ "/page": html("Page", '<img src="/dot">'), "/dot": res => res.writeHead(200, { "Content-Type": "image/svg+xml" }).end("<svg/>") });
     expect(await run()).toMatchObject({ title: "Page" });
   });
+  it("takes the picture without a letter file that never arrives, in letters that are there", async () => {
+    // Each source is waited for in turn. The font is first needed below the first screen, so the page has loaded by then.
+    const { seen, run } = await visit({
+      "/article": html("Article", `<style>@font-face{font-family:A;src:url(/a.woff2) format("woff2"),url(/a.woff) format("woff")}</style>
+        <div style="height:3000px"></div><p id="low">${words}</p>` +
+        script('new IntersectionObserver(e=>{if(e[0].isIntersecting)low.style.fontFamily="A"}).observe(low)')),
+      "/a.woff2": () => {},
+      "/a.woff": () => {},
+    });
+    const start = performance.now();
+    const page = await run();
+    expect(seen).toContain("/a.woff2");
+    expect(page).toMatchObject({ title: "Article", status: 200, notes: [] });
+    expect(page.png && page.pdf && page.html).toBeTruthy();
+    expect(page.pngSize!.height).toBeGreaterThan(3000);
+    expect(performance.now() - start).toBeLessThan(25_000);
+  }, 60_000);
 });
