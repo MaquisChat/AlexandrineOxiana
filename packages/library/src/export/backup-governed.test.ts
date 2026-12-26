@@ -26,6 +26,7 @@ import {
   listBackups,
   pruneBackups,
   restoreBackup,
+  unresolvedBackupsOf,
   type BackupCrashPoint,
 } from "./backup.js";
 import { OPEN_GOV, PSEUDO_GOV, addSource, auditEvents, makeKit, makeProject, type Kit } from "./test-kit.js";
@@ -462,6 +463,100 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
       expect(await backupFiles()).toEqual(f.files);
       expect(await pending()).toEqual(["create"]);
     }
+  });
+
+  it.each(["", "also where the opening cannot record it"] as const)("the last line of the log, the entry of the backup, is cut off, and this computer has no record of the log's end: it stays%s", async (unrecorded) => {
+    const f = await finished();
+    await writeFile(f.log, (await readFile(f.log, "utf8")).slice(0, -20));
+    await rm(join(kit.tmp, "config"), { recursive: true });
+    if (unrecorded) seams.failAuditAppendFor = f.p.id;
+    const first = await kit.reopen();
+    seams.failAuditAppendFor = undefined;
+    expect(first.integrityWarnings.map((w) => w.kind)).toContain("trimmed-incomplete-audit-line");
+    expect(first.integrityWarnings.map((w) => w.kind)).not.toContain("truncated");
+    await listBackups(first, f.p.id); // settles what is pending
+    expect(await backupFiles()).toEqual(f.files);
+    if (!unrecorded) await kit.reopen();
+    expect(await backupFiles()).toEqual(f.files);
+    expect(await pending()).toEqual(["create"]);
+  });
+
+  it("the cut-off line of another file of the project says nothing of its audit log: an unfinished backup is cleared", async () => {
+    const c = await cut("before-commit");
+    const changes = join(c.folder, "changes");
+    await fsp.appendFile(join(changes, (await readdir(changes)).sort().at(-1)!), '{"cut change');
+    expect((await kit.reopen()).integrityWarnings.map((w) => w.kind)).toContain("trimmed-incomplete-audit-line");
+    expect(await backupFiles()).toEqual([]);
+    expect(await pending()).toEqual([]);
+  });
+
+  it("a log cut short and then continued past its recorded end by another computer: it stays", async () => {
+    const f = await finished();
+    const whole = await readFile(f.log, "utf8");
+    await writeFile(f.log, whole.replace(/[^\n]*\n$/u, "")); // the backup's own entry is gone
+    // The other computer, with no record of its own of this log, writes past the end recorded here.
+    const config = join(kit.tmp, "config");
+    await fsp.rename(config, `${config}-here`);
+    const state = join(backupsDir(), BACKUPS_STATE);
+    const kept = await readFile(state, "utf8");
+    const files = Object.fromEntries(await Promise.all(f.files.map(async (n) => [n, await readFile(join(backupsDir(), n))] as const)));
+    await kit.reopen();
+    for (const t of ["One", "Two"]) await addSource(kit, f.p, { title: t });
+    // What that computer could not know of is put back: its opening settled the backup by the log it saw.
+    await rm(config, { recursive: true, force: true });
+    await fsp.rename(`${config}-here`, config);
+    for (const [n, b] of Object.entries(files)) await writeFile(join(backupsDir(), n), b);
+    await writeFile(state, kept);
+    expect((await kit.reopen()).integrityWarnings.map((w) => w.kind)).toContain("head-mismatch");
+    expect(await backupFiles()).toEqual(f.files);
+    expect(await pending()).toEqual(["create"]);
+  });
+
+  it("the log of another project was cut short: an unfinished backup of this one is cleared at that same opening", async () => {
+    const c = await cut("before-commit");
+    const o = await makeProject(kit, OPEN_GOV, false, "Other");
+    await addSource(kit, o, { title: "One" });
+    const log = join(kit.lib.root, ...o.folder.split("/"), "audit", "0001.jsonl");
+    await writeFile(log, (await readFile(log, "utf8")).replace(/[^\n]*\n$/u, ""));
+    const again = await kit.reopen();
+    expect(again.integrityWarnings.map((w) => [w.projectId, w.kind])).toContainEqual([o.id, "truncated"]);
+    expect(await backupFiles()).toEqual([]);
+    expect(await backupFailure(again, c.p.id)).toBeDefined();
+  });
+
+  it.each(["finished", "cannot be told"] as const)("another file took the name of a backup with only its temporary name left (%s): that file stays, and the backup gets the next free name", async (what) => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    await backupProject(kit.repo, p.id, { prune: false });
+    backupSeams.crashAt = what === "finished" ? "after-commit" : "before-commit";
+    await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(SimulatedCrash); // the same minute: "(2)"
+    const second = "Sure - backup - modified 2026-11-10 0930 (2).zip";
+    const third = "Sure - backup - modified 2026-11-10 0930 (3).zip";
+    const archive = await readFile(join(backupsDir(), second));
+    await rm(join(backupsDir(), second));
+    await writeFile(join(backupsDir(), second), "another file");
+    if (what !== "finished") await damage(join(kit.lib.root, ...p.folder.split("/"), "audit", "0001.jsonl"), "last");
+    const again = await kit.reopen();
+    expect(await readFile(join(backupsDir(), second), "utf8")).toBe("another file");
+    expect((await readFile(join(backupsDir(), third))).equals(archive)).toBe(true);
+    expect(await backupFiles()).toHaveLength(3);
+    expect(await pending()).toEqual(what === "finished" ? [] : ["create"]);
+    if (what === "finished") {
+      expect((await listBackups(again, p.id)).map((b) => b.file)).toContain(third);
+      expect(await projectWarnings(again, p.id)).not.toContain("backup-failed");
+    }
+  });
+
+  it("one that was listed, but whose record a crash left behind, is not named to a destruction a second time", async () => {
+    const f = await finished();
+    const state = join(backupsDir(), BACKUPS_STATE);
+    const kept = await readFile(state, "utf8");
+    const whole = await readFile(f.log, "utf8");
+    const again = await kit.reopen();
+    expect((await listBackups(again, f.p.id)).map((b) => b.file)).toEqual(f.files);
+    await writeFile(state, kept);
+    await writeFile(f.log, whole.replace(/^.*"action":"backup\.create".*$/mu, "{ damaged"));
+    expect(await unresolvedBackupsOf(again, f.p.id)).toEqual([]);
+    expect(await pending()).toEqual(["create"]);
   });
 
   it("a log that had lost its end before the backup began: an unfinished one is still cleared", async () => {

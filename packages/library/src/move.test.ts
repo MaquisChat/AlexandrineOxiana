@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import fsp, { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import fsp, { appendFile, chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -4956,6 +4956,24 @@ describe("FR-1142: a split loses no finished backup that was not listed yet, and
     const gone = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: moved.repo });
     expect(gone.warnings).toEqual(["1 backup in the old library's Backups folder could not be matched to a project and was left where it is."]);
     expect(await readFile(join(dirOf(f.lib.root), name!), "utf8")).toBe("another file");
+  });
+
+  it("(a) one that cannot be told, whose archive was changed and has no temporary name left, goes along by its record, and 'Delete the old copy' removes it", async () => {
+    const f = await fixture();
+    await cutBackup(f, "before-manifest");
+    const m = JSON.parse(await readFile(join(dirOf(f.lib.root), "backups-manifest.json"), "utf8")) as { backups: { file: string }[] };
+    const [name] = (await filesOf(f.lib.root)).filter((n) => !m.backups.some((b) => b.file === n));
+    await appendFile(join(dirOf(f.lib.root), name!), "x");
+    const digest = await sha(join(dirOf(f.lib.root), name!));
+    await damageLog(f, '"action":"backup.create"');
+    const dest = join(tmp, "Dest");
+    const res = await split(f, dest);
+    const moved = await openAgain(dest);
+    expect(await sha(join(dirOf(dest), name!))).toBe(digest);
+    expect(await pendingOf(dest)).toEqual([["create", f.a.id]]);
+    const gone = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: moved.repo });
+    expect([gone.kept, gone.leftovers]).toEqual([[], []]);
+    expect(await filesOf(f.lib.root)).toEqual([]);
   });
 
   it.each(["another file has its name", "nothing has its name"] as const)("(a) one that cannot be told, with its temporary name alone (%s), goes along too, and 'Delete the old copy' removes it", async (what) => {

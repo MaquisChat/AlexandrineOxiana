@@ -624,7 +624,9 @@ const readJsonMaybe = (p: string): Promise<unknown> =>
  * The backup-named files in the library's Backups folder at `root` (read only), each with the project it belongs to: its
  * manifest entry's, or, where the manifest does not list it, the state's `owners`, or the record of a backup not settled
  * yet whose own file it is, unless it is certainly unfinished (FR-1142) (undefined where none tells). Where such a backup
- * has no file of its own under its name (another file has it, or it was never given), `names` has its temporary file. A
+ * has no file of its own under its name (another file has it, or it was never given), `names` has its temporary file; where
+ * that is gone too and it cannot be told whether the backup was finished, the file under its name counts as its own: it may
+ * be that archive, changed since. A
  * manifest or state that cannot be read or parsed is as one that is absent (`manifest`/`state` undefined).
  */
 async function backupOwnersAt(root: string): Promise<{ dir: string; names: string[]; ownerOf: (n: string) => string | undefined; manifest: unknown; listed?: Record<string, unknown>[]; state: unknown }> {
@@ -639,10 +641,12 @@ async function backupOwnersAt(root: string): Promise<{ dir: string; names: strin
   for (const [id, op] of Object.entries(isRecord(state) ? pendingOf(state.pending) : {})) {
     if (op.kind !== "create" || !op.file) continue;
     const own = await isOurs(join(dir, op.file), op.tmp ? join(dir, op.tmp) : undefined, op.entry?.sha256).catch(() => false);
-    const at = own ? op.file : op.tmp && (await isFile(join(dir, op.tmp))) ? op.tmp : undefined;
-    if (!at || (await finishedByLog(root, id, op).catch(() => undefined)) === false) continue;
+    const finished = await finishedByLog(root, id, op).catch(() => undefined);
+    const temp = !own && op.tmp !== undefined && (await isFile(join(dir, op.tmp))) ? op.tmp : undefined;
+    const at = temp ?? (own || finished === undefined ? op.file : undefined);
+    if (!at || finished === false) continue;
     unsettled.set(at, op.projectId);
-    if (!own) names.push(at);
+    if (temp) names.push(temp);
   }
   const ownerOf = (n: string) => {
     const entry = listed?.find((e) => e.file === n);

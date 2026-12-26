@@ -1056,8 +1056,9 @@ async function hasEvent(repo: Repo, projectId: string, action: string, key: stri
  * copy is deleted. A record (`op`) without its manifest entry is of a backup whose archive was never complete: not
  * finished, whatever the log. The event comes after the entry the log ended at when the archive was made (`auditHead`), so
  * only a line after that one that cannot be read, or is missing, may be it: missing where an opening recorded after it
- * that the log no longer held the entry this computer had recorded as its end (`audit.anchor-mismatch`). Undefined: it
- * cannot be told (such a line, that entry not found, no folder of the project, or one that cannot be identified), and then
+ * that the log no longer held the entry this computer had recorded as its end (`audit.anchor-mismatch`), or removed a
+ * cut-off last line of it (`audit.trimmed-incomplete-line`): that line may have been whole once, and only the computer that
+ * wrote it could know. Undefined: it cannot be told (such a line, that entry not found, no folder of the project, or one that cannot be identified), and then
  * nothing of the backup may be removed. A log that cannot be opened throws.
  */
 export async function finishedByLog(root: string, id: string, op: { projectId: string; entry?: BackupEntry }, folder?: string): Promise<boolean | undefined> {
@@ -1081,13 +1082,18 @@ export async function finishedByLog(root: string, id: string, op: { projectId: s
     const from = events.findIndex((e) => !!e && !!head && e.seq === head.seq && e.hash === head.hash);
     if (from < 0 || events.includes(null, from)) sure = false;
     for (const [i, e] of events.entries()) {
-      if (i <= from || e?.action !== "audit.anchor-mismatch") continue;
+      if (i <= from || !e) continue;
+      if (e.action === "audit.trimmed-incomplete-line" && ofAuditLog((e.details as { file?: unknown } | undefined)?.file)) sure = false;
+      if (e.action !== "audit.anchor-mismatch") continue;
       const end = (e.details as { recorded?: { seq: number; hash: string } } | undefined)?.recorded;
       if (end && end.seq > head!.seq && !events.slice(from, i).some((x) => x?.seq === end.seq && x.hash === end.hash)) sure = false;
     }
   }
   return sure && dirs.length ? false : undefined;
 }
+
+/** Whether a cut-off line's file, as an opening names it, is an audit log (not a change log, a review list or a job journal). */
+const ofAuditLog = (file: unknown): boolean => typeof file === "string" && file.split("/").at(-2) === "audit";
 
 const projectExists = (repo: Repo, projectId: string) => repo.listProjects().some((p) => p.id === projectId);
 
@@ -1144,6 +1150,22 @@ async function placeExclusive(repo: Repo, tmp: string, final: string): Promise<b
     await fsp.rename(tmp, final);
     return true;
   });
+}
+
+/**
+ * Gives an interrupted backup's archive, still there as its temp file, its backup name, and returns that name: the one
+ * reserved for it, or, where another file has that (which stays as it is), the next free one, recorded first (FR-1142).
+ */
+async function giveName(repo: Repo, id: string, file: string, tmp: string): Promise<string> {
+  const dir = backupsDir(repo);
+  let name = file;
+  if (!(await isOurs(join(dir, name), tmp, undefined))) {
+    // Its name without a counter: the next free counter is given to that one.
+    const wanted = file.replace(/ \(\d+\)(?=\.zip(?:\.enc)?$)/u, "");
+    while (!(await placeExclusive(repo, tmp, join(dir, name)))) name = await reserveName(repo, id, wanted);
+  }
+  if (await isOurs(join(dir, name), tmp, undefined)) await fsp.rm(tmp, { force: true });
+  return name;
 }
 
 /** Package-internal (also move, FR-1142): whether `final` is the backup's own file: the temp file's other name, or (temp gone) the recorded bytes. */
@@ -1211,8 +1233,9 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
   const dir = backupsDir(repo);
   const known = projectExists(repo, op.projectId);
   let finished = await finishedByLog(repoLibrary(repo).root, id, op, known ? repo.getProject(op.projectId).folder : undefined);
-  // This opening found the log cut short, and could not record that in it (FR-1142).
-  if (finished === false && op.entry && repo.integrityWarnings.some((w) => w.projectId === op.projectId && w.kind === "truncated")) finished = undefined;
+  // This opening found the log cut short, or its last line cut off, and could not record that in it (FR-1142).
+  const cutShort = repo.integrityWarnings.some((w) => w.projectId === op.projectId && (w.kind === "truncated" || (w.kind === "trimmed-incomplete-audit-line" && ofAuditLog(w.file))));
+  if (finished === false && op.entry && cutShort) finished = undefined;
   const committed = known && finished === true;
   const at = repoClock(repo)().toISOString();
   const fail = (reason: string) =>
@@ -1221,15 +1244,10 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
       delete s.pending[id];
     });
   if (committed && op.file && op.entry) {
-    const entry = op.entry;
     const tmp = op.tmp ? join(dir, op.tmp) : undefined;
-    const final = join(dir, op.file);
-    if (tmp && (await exists(tmp))) {
-      if (await exists(final)) {
-        if (await isOurs(final, tmp, entry.sha256)) await fsp.rm(tmp, { force: true });
-      } else if (!(await placeExclusive(repo, tmp, final))) throw new Error("the backup's name is taken");
-      else if (await exists(tmp)) await fsp.rm(tmp, { force: true });
-    }
+    const file = tmp && (await exists(tmp)) ? await giveName(repo, id, op.file, tmp) : op.file;
+    const entry = { ...op.entry, file };
+    const final = join(dir, file);
     if (!(await exists(final))) {
       await fail("The finished backup is missing from the Backups folder; it was not listed.");
       return "dropped";
@@ -1252,14 +1270,8 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
     const tmp = op.tmp ? join(dir, op.tmp) : undefined;
     const final = op.file ? join(dir, op.file) : undefined;
     if (tmp && final && (await isThere(tmp))) {
-      if (await isOurs(final, tmp, undefined)) await fsp.rm(tmp, { force: true });
-      else if (known) {
-        // Its name without a counter: the next free counter is given to that one.
-        const wanted = op.file!.replace(/ \(\d+\)(?=\.zip(?:\.enc)?$)/u, "");
-        let name = op.file!;
-        while (!(await placeExclusive(repo, tmp, join(dir, name)))) name = await reserveName(repo, id, wanted);
-        if (await isOurs(join(dir, name), tmp, undefined)) await fsp.rm(tmp, { force: true });
-      }
+      if (known) await giveName(repo, id, op.file!, tmp);
+      else if (await isOurs(final, tmp, undefined)) await fsp.rm(tmp, { force: true });
     }
     const left = (final !== undefined && (await isThere(final))) || (tmp !== undefined && (await isThere(tmp)));
     if (known || left) throw new Error("the backup may be finished: it stays");
