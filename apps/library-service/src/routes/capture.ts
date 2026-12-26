@@ -442,6 +442,7 @@ export function registerCapture(app: FastifyInstance, ctx: Ctx): void {
     if (!s.repo.listProjects().some((p) => p.id === projectId)) throw notFound("That project");
     const url = str(b, "url", 2048);
     const alsoDownload = optBool(b, "alsoDownload") ?? false;
+    const movedInside = optBool(b, "movedInside") ?? false;
     const lock = s.repo.lockStopOf(projectId);
     const { signal } = s.browserSaves.stop;
     // Count the optional downloader's permission check too. A lost connection
@@ -475,6 +476,7 @@ export function registerCapture(app: FastifyInstance, ctx: Ctx): void {
             ...(extracted ? { extracted } : {}),
             ...(typeof b.screenshotPng === "string" ? { screenshotPng: b.screenshotPng } : {}),
             ...(typeof b.html === "string" ? { html: b.html } : {}),
+            ...(movedInside ? { movedInside } : {}),
             ...(typeof b.legalBasis === "string" ? { legalBasis: b.legalBasis } : {}),
           },
           linkCapture ? { linkCapture } : {},

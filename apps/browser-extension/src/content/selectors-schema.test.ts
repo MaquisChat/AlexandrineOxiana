@@ -142,7 +142,7 @@ describe("selectors.json schema", () => {
       else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) (k === "pattern" && typeof x === "string" ? shipped.push(x) : walk(x));
     };
     walk(clone());
-    expect(shipped).toHaveLength(3);
+    expect(shipped).toHaveLength(9);
     for (const pattern of shipped) expect(unsafePatternReason(pattern), pattern).toBeUndefined();
     expect(() => validateSelectors(clone())).not.toThrow();
   });
@@ -163,4 +163,25 @@ describe("selectors.json schema", () => {
     expect(() => validateSelectors(null)).toThrow(SelectorsError);
     expect(() => validateSelectors("{}")).toThrow(SelectorsError);
   });
+});
+
+it("takes \"loaded\" only as true or false (FR-1082)", () => {
+  const s = clone();
+  s.platforms.youtube.pages.video.fields.postedAt[0].loaded = true;
+  expect(validateSelectors(s).platforms.youtube.pages.video!.fields.postedAt![0]!.loaded).toBe(true);
+  s.platforms.youtube.pages.video.fields.postedAt[0].loaded = "yes";
+  expect(() => validateSelectors(s)).toThrow(/loaded/);
+});
+
+it("knows two ways to choose among several elements, and no other (FR-1082, FR-1084)", () => {
+  const s = clone();
+  expect(validateSelectors(s).platforms.generic.pages.page!.fields.caption![0]!.pick).toBe("last");
+  s.platforms.generic.pages.page.fields.caption[0].pick = "first";
+  expect(() => validateSelectors(s)).toThrow(/pick/);
+});
+
+it("checks the card of post links as it checks a selector (FR-1083)", () => {
+  const s = clone();
+  s.platforms.youtube.pages.channel.postLinks[0].card = "a >>> b[";
+  expect(() => validateSelectors(s)).toThrow(/card/);
 });

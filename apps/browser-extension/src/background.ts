@@ -205,6 +205,7 @@ async function readPage(tabId: number, projectId: string, alsoDownload: boolean)
     extracted: collected.extracted,
     screenshotPng: bytesToBase64(shot.png),
     ...(collected.html ? { html: collected.html } : {}),
+    ...(collected.movedInside ? { movedInside: true as const } : {}),
     alsoDownload,
   });
   notes.push(...fitted.notes);

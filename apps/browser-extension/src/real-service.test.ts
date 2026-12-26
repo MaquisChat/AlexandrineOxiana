@@ -266,3 +266,20 @@ describe("a paired browser across a relaunch of the real service (R171, defect D
     expect(after.extensions[0].port).toBe(port);
   });
 });
+
+it("a page that moved inside itself (FR-1082): the app takes the mark as true or false alone, and a request without it as before", async () => {
+  await ui("POST", "/libraries", { path: join(tmp, "Lib"), name: "Lib" });
+  const pid = (await ui("POST", "/projects", { name: "Pages", governanceYaml: GOV("manual_upload, browser_capture"), encryption: { enabled: false } })).project.id as string;
+  const api = createApi({ fetch: chromeLikeFetch([]), storage: memoryStorage() });
+  await api.pair(port, (await ui("POST", "/extension/pair")).code);
+  const url = "https://news.example/story/2";
+  const html = `<html><head><title>The second story</title><meta property="og:title" content="The first story"><meta name="author" content="Ana Lima"><meta property="article:published_time" content="2026-01-05"></head><body><p>x</p></body></html>`;
+  const save = async (mark: Record<string, unknown>) => {
+    const r = await api.captureBrowser({ projectId: pid, url, extracted: { platform: "web", kind: "page", canonicalUrl: url, mediaUrls: [] }, html, alsoDownload: false, ...mark });
+    const { source } = await ui("GET", `/projects/${pid}/sources/${r.sourceId}`);
+    return [source.title.variants[0].value, source.creators.length, source.issued];
+  };
+  expect(await save({ movedInside: true })).toEqual(["The second story", 0, undefined]);
+  expect(await save({})).toEqual(["The first story", 1, "2026-01-05"]);
+  expect(await save({ movedInside: "yes" }).catch((e: unknown) => e)).toMatchObject({ code: "VALIDATION", status: 400 });
+});

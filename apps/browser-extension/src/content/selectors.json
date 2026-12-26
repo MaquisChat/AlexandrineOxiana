@@ -1,5 +1,5 @@
 {
-  "$comment": "The only place the extension's CSS selectors live (R110). Checked against src/content/selectors-schema.ts on every load. When a platform changes its markup, edit this file; a field none of whose alternatives matches exactly one element is left out, never guessed.",
+  "$comment": "The only place the extension's CSS selectors live (R110). Checked against src/content/selectors-schema.ts on every load. When a platform changes its markup, edit this file; a field none of whose alternatives matches exactly one element is left out, never guessed. {postId} and {handle} stand for the id and the account in the page's address; \"loaded\": true reads markup that names no post only on a page loaded for the post it shows.",
   "version": 1,
   "platforms": {
     "instagram": {
@@ -7,12 +7,12 @@
         "post": {
           "fields": {
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }],
-            "handle": [{ "css": "article header a[role='link'][href]", "read": "attr:href", "pattern": "^/([A-Za-z0-9._]{1,30})/?$" }],
-            "displayName": [{ "css": "article header span.x1lliihq" }],
-            "caption": [{ "css": "article ul._a9z6 h1._ap3a" }],
-            "postedAt": [{ "css": "article a[href*='/p/'] time[datetime]", "read": "attr:datetime" }],
-            "likes": [{ "css": "article section a[href$='/liked_by/'] span.html-span" }],
-            "mediaUrls": [{ "css": "article div._aagv img[src]", "read": "attr:src" }]
+            "handle": [{ "css": "article:has(a[href*='/{postId}/']) header a[role='link'][href]", "read": "attr:href", "pattern": "^/([A-Za-z0-9._]{1,30})/?$", "pick": "same" }, { "css": "article a[href*='/{postId}/']", "read": "attr:href", "pattern": "^/([A-Za-z0-9._]{1,30})/[a-z]{1,4}/", "pick": "same" }, { "css": "body:not(:has(article)) main:has(a[href*='/{postId}/']) a[href*='/{postId}/']", "read": "attr:href", "pattern": "^/([A-Za-z0-9._]{1,30})/[a-z]{1,4}/", "pick": "same" }, { "css": "body:not(:has(article)) main:has(a[href*='/{postId}/']) div:has(+ hr):not(:has(a[href*='/c/']), main :is(a[href], :has(a[href])) ~ *, main :is(a[href], :has(a[href])) ~ * *) a[href]", "read": "attr:href", "pattern": "^/([A-Za-z0-9._]{1,30})/?$", "pick": "same" }],
+            "displayName": [{ "css": "article:has(a[href*='/{postId}/']) header span.x1lliihq" }],
+            "caption": [{ "css": "article:has(a[href*='/{postId}/']) ul._a9z6 h1._ap3a" }, { "css": "body:not(:has(article)) main:has(a[href*='/{postId}/']) h1._ap3a" }],
+            "postedAt": [{ "css": "article a:is([href$='/{postId}/'], [href$='/{postId}']) time[datetime]", "read": "attr:datetime", "pick": "same" }, { "css": "body:not(:has(article)) main a:is([href$='/{postId}/'], [href$='/{postId}']) time[datetime]", "read": "attr:datetime", "pick": "same" }],
+            "likes": [{ "css": "article section a[href$='/{postId}/liked_by/'] span.html-span" }, { "css": "body:not(:has(article)) main a[href$='/{postId}/liked_by/'] span.html-span" }],
+            "mediaUrls": [{ "css": "article:has(a[href*='/{postId}/']) div._aagv img[src]", "read": "attr:src" }]
           }
         },
         "profile": {
@@ -30,13 +30,13 @@
         "video": {
           "fields": {
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }],
-            "handle": [{ "css": "[data-e2e='browse-username']" }],
-            "displayName": [{ "css": "[data-e2e='browser-nickname'] > span:first-child" }],
-            "caption": [{ "css": "h1[data-e2e='browse-video-desc']" }],
-            "likes": [{ "css": "[data-e2e='like-count']" }],
-            "comments": [{ "css": "[data-e2e='comment-count']" }],
-            "shares": [{ "css": "[data-e2e='share-count']" }],
-            "mediaUrls": [{ "css": "video[poster]", "read": "attr:poster" }]
+            "handle": [{ "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))):is(:has([id^='xgwrapper-'][id$='-{postId}']:not(article[data-e2e='recommend-list-item-container'] *)), :has([role='dialog'] [data-e2e^='brows'])) [data-e2e='browse-username']" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))) [data-e2e='browse-username']", "loaded": true }],
+            "displayName": [{ "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))):is(:has([id^='xgwrapper-'][id$='-{postId}']:not(article[data-e2e='recommend-list-item-container'] *)), :has([role='dialog'] [data-e2e^='brows'])) [data-e2e='browser-nickname'] > span:first-child" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))) [data-e2e='browser-nickname'] > span:first-child", "loaded": true }, { "css": "article[data-e2e='recommend-list-item-container']:has([id^='xgwrapper-'][id$='-{postId}']) a:is([href='/@{handle}' i], [href^='/@{handle}?' i]) p", "pick": "same" }, { "css": "body:not(:has(article[data-e2e='recommend-list-item-container'] [id^='xgwrapper-']:not([id$='-{postId}']))) article[data-e2e='recommend-list-item-container'] a:is([href='/@{handle}' i], [href^='/@{handle}?' i]) p", "pick": "same", "loaded": true }],
+            "caption": [{ "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))):is(:has([id^='xgwrapper-'][id$='-{postId}']:not(article[data-e2e='recommend-list-item-container'] *)), :has([role='dialog'] [data-e2e^='brows'])) [data-e2e='browse-video-desc']" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))) [data-e2e='browse-video-desc']", "loaded": true }, { "css": "article[data-e2e='recommend-list-item-container']:has([id^='xgwrapper-'][id$='-{postId}']) [data-e2e='video-desc']" }, { "css": "body:not(:has(article[data-e2e='recommend-list-item-container'] [id^='xgwrapper-']:not([id$='-{postId}']))) article[data-e2e='recommend-list-item-container'] [data-e2e='video-desc']", "loaded": true }],
+            "likes": [{ "css": "article[data-e2e='recommend-list-item-container']:has([id^='xgwrapper-'][id$='-{postId}']) [data-e2e='like-count']" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))):is(:has([id^='xgwrapper-'][id$='-{postId}']:not(article[data-e2e='recommend-list-item-container'] *)), :has([role='dialog'] [data-e2e^='brows'])) [data-e2e='like-count']:not(article[data-e2e='recommend-list-item-container'] *)" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))) [data-e2e='like-count']:not(article[data-e2e='recommend-list-item-container'] *)", "loaded": true }, { "css": "body:not(:has(article[data-e2e='recommend-list-item-container'] [id^='xgwrapper-']:not([id$='-{postId}']))) article[data-e2e='recommend-list-item-container'] [data-e2e='like-count']", "loaded": true }],
+            "comments": [{ "css": "article[data-e2e='recommend-list-item-container']:has([id^='xgwrapper-'][id$='-{postId}']) [data-e2e='comment-count']" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))):is(:has([id^='xgwrapper-'][id$='-{postId}']:not(article[data-e2e='recommend-list-item-container'] *)), :has([role='dialog'] [data-e2e^='brows'])) [data-e2e='comment-count']:not(article[data-e2e='recommend-list-item-container'] *)" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))) [data-e2e='comment-count']:not(article[data-e2e='recommend-list-item-container'] *)", "loaded": true }, { "css": "body:not(:has(article[data-e2e='recommend-list-item-container'] [id^='xgwrapper-']:not([id$='-{postId}']))) article[data-e2e='recommend-list-item-container'] [data-e2e='comment-count']", "loaded": true }],
+            "shares": [{ "css": "article[data-e2e='recommend-list-item-container']:has([id^='xgwrapper-'][id$='-{postId}']) [data-e2e='share-count']" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))):is(:has([id^='xgwrapper-'][id$='-{postId}']:not(article[data-e2e='recommend-list-item-container'] *)), :has([role='dialog'] [data-e2e^='brows'])) [data-e2e='share-count']:not(article[data-e2e='recommend-list-item-container'] *)" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))) [data-e2e='share-count']:not(article[data-e2e='recommend-list-item-container'] *)", "loaded": true }, { "css": "body:not(:has(article[data-e2e='recommend-list-item-container'] [id^='xgwrapper-']:not([id$='-{postId}']))) article[data-e2e='recommend-list-item-container'] [data-e2e='share-count']", "loaded": true }],
+            "mediaUrls": [{ "css": "article[data-e2e='recommend-list-item-container']:has([id^='xgwrapper-'][id$='-{postId}']) video[poster]", "read": "attr:poster" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))):is(:has([id^='xgwrapper-'][id$='-{postId}']:not(article[data-e2e='recommend-list-item-container'] *)), :has([role='dialog'] [data-e2e^='brows'])) video[poster]:not(article[data-e2e='recommend-list-item-container'] *)", "read": "attr:poster" }, { "css": "body:not(:has([id^='xgwrapper-']:not([id$='-{postId}'], article[data-e2e='recommend-list-item-container'] *))) video[poster]:not(article[data-e2e='recommend-list-item-container'] *)", "read": "attr:poster", "loaded": true }]
           }
         },
         "profile": {
@@ -54,22 +54,22 @@
         "video": {
           "fields": {
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }],
-            "handle": [{ "css": "ytd-watch-metadata ytd-channel-name a[href]", "read": "attr:href", "pattern": "^/@([A-Za-z0-9._-]{3,30})$" }],
-            "displayName": [{ "css": "ytd-watch-metadata ytd-channel-name a" }],
-            "caption": [{ "css": "ytd-watch-metadata h1 yt-formatted-string" }],
-            "postedAt": [{ "css": "[itemtype$='VideoObject'] meta[itemprop='datePublished']", "read": "attr:content" }],
-            "views": [{ "css": "[itemtype$='VideoObject'] meta[itemprop='interactionCount']", "read": "attr:content" }],
-            "likes": [{ "css": "ytd-watch-metadata like-button-view-model button[aria-label]", "read": "attr:aria-label", "pattern": "^like this video along with ([0-9][0-9,.]*) other people$" }],
+            "handle": [{ "css": "ytd-watch-metadata ytd-channel-name a[href]", "read": "attr:href", "pattern": "^/@([^/?#]+)/?$" }, { "css": "ytd-shorts yt-reel-channel-bar-view-model a[href]", "read": "attr:href", "pattern": "^/@([^/?#]+)(?:/shorts)?/?$", "pick": "same" }],
+            "displayName": [{ "css": "ytd-watch-metadata ytd-channel-name a" }, { "css": "ytd-shorts yt-reel-channel-bar-view-model a[href]", "pattern": "^([^@].*)$", "pick": "same" }],
+            "caption": [{ "css": "ytd-watch-metadata h1 yt-formatted-string" }, { "css": "ytd-shorts yt-shorts-video-title-view-model" }],
+            "postedAt": [{ "css": "[itemtype$='VideoObject'][itemid*='{postId}'] meta[itemprop='datePublished']", "read": "attr:content" }, { "css": "[itemtype$='VideoObject']:not([itemid]) meta[itemprop='datePublished']", "read": "attr:content", "loaded": true }],
+            "views": [{ "css": "[itemtype$='VideoObject'][itemid*='{postId}'] meta[itemprop='interactionCount']", "read": "attr:content" }, { "css": "[itemtype$='VideoObject']:not([itemid]) meta[itemprop='interactionCount']", "read": "attr:content", "loaded": true }],
+            "likes": [{ "css": "ytd-watch-metadata like-button-view-model button[aria-label]:not([aria-label*='juta' i], [aria-label*='ribu' i], [aria-label*='triệu'], [aria-label*='nghìn'], [aria-label*='tausend' i], [aria-label*='พัน'], [aria-label*='ล้าน'], [aria-label*='هزار'], [aria-label*='אלף'])", "read": "attr:aria-label", "pattern": "^[^0-9]*([0-9]{1,3}(?:[,.\\s][0-9][0-9][0-9]){1,2})(?![0-9A-Za-z])(?!\\s?[十百千万萬億亿천만억])(?!\\s[BKMNTk](?![a-zÀ-ỹ]))(?!\\s[jr][bt])(?!\\s[Mm]i(?![a-hkmnp-zÀ-ỹ]))(?!\\s[Mm][lnr])(?!\\s[Tt][hiuū][hkos])(?!\\s[Tt][sy][ds])(?!\\s[Bb]i[ln])(?!\\s[cl][ar][ko][rh])(?!\\s[हलकχтмхآأم][जारιыилل])(?![^0-9]{0,19}[0-9])" }, { "css": "ytd-watch-metadata like-button-view-model button[aria-label]", "pattern": "^([0-9]{1,6})$" }],
             "comments": [{ "css": "ytd-comments #count .count-text span:first-child" }],
-            "mediaUrls": [{ "css": "[itemtype$='VideoObject'] link[itemprop='thumbnailUrl']", "read": "attr:href" }]
+            "mediaUrls": [{ "css": "[itemtype$='VideoObject'][itemid*='{postId}'] link[itemprop='thumbnailUrl']", "read": "attr:href" }, { "css": "[itemtype$='VideoObject']:not([itemid]) link[itemprop='thumbnailUrl']", "read": "attr:href", "loaded": true }]
           }
         },
         "channel": {
           "fields": {
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }],
-            "displayName": [{ "css": "#page-header h1 .yt-core-attributed-string" }]
+            "displayName": [{ "css": "#page-header h1 .yt-core-attributed-string" }, { "css": "yt-page-header-view-model h1 > span.ytAttributedStringHost" }]
           },
-          "postLinks": [{ "css": "ytd-rich-grid-media a#video-title-link[href], ytd-rich-grid-media a#thumbnail[href]", "read": "attr:href" }]
+          "postLinks": [{ "css": "ytd-rich-grid-renderer ytd-rich-item-renderer:not(ytd-rich-section-renderer *, :has(a:is([href*='?list='], [href*='&list=']))) a[href]", "read": "attr:href", "card": "ytd-rich-item-renderer" }, { "css": "ytd-rich-grid-media:not(ytd-rich-section-renderer *, :has(a:is([href*='?list='], [href*='&list=']))) a[href]", "read": "attr:href", "card": "ytd-rich-grid-media" }]
         }
       }
     },
@@ -78,7 +78,7 @@
         "page": {
           "fields": {
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }, { "css": "meta[property='og:url']", "read": "attr:content" }],
-            "caption": [{ "css": "meta[property='og:title']", "read": "attr:content" }, { "css": "head > title" }],
+            "caption": [{ "css": "meta[property='og:title']", "read": "attr:content", "pick": "last" }, { "css": "head > title" }],
             "postedAt": [{ "css": "meta[property='article:published_time']", "read": "attr:content" }],
             "mediaUrls": [{ "css": "meta[property='og:image']", "read": "attr:content" }]
           }

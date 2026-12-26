@@ -1,9 +1,11 @@
 /**
  * Reads fields through selectors.json. The rules that keep extraction honest (R110):
- *  - a selector must match exactly one element; none or several → that alternative yields nothing;
+ *  - a selector must match exactly one element; none or several → that alternative yields nothing
+ *    (unless selectors.json says which of several counts: `Alternative.pick`);
  *  - values are checked for their kind (counts are plain whole numbers, dates are ISO 8601, links
  *    are http(s)); anything else is left out, never reinterpreted ("12.4K" is not 12,400).
  */
+import { decoded } from "./platform.js";
 import type { Alternative, FieldName, PageSelectors } from "../selectors-schema.js";
 
 const MAX_TEXT = 20_000;
@@ -48,15 +50,39 @@ function applyPattern(v: string, pattern: string | undefined): string | undefine
   return m?.[1] || undefined;
 }
 
+/** The post a page shows: its id and account from the address, and whether the page was loaded for it (`Alternative.loaded`). */
+export interface ShownPost {
+  postId?: string;
+  handle?: string;
+  loaded?: boolean;
+}
+
+/** An element inside a part of the page that is switched off (YouTube keeps the pages before in such parts): not shown. */
+const switchedOff = (el: Element): boolean => el.tagName !== "META" && el.tagName !== "LINK" && el.closest("[hidden]") !== null;
+
+/** The shown elements of one alternative; none when it needs a post id or a page loaded for the post and there is none. */
+function elementsOf(doc: ParentNode, alt: Alternative, shown: ShownPost): Element[] {
+  if (alt.loaded && !shown.loaded) return [];
+  let css = alt.css;
+  for (const k of ["postId", "handle"] as const) {
+    if (!css.includes(`{${k}}`)) continue;
+    // Letters, digits, ".", "-" and "_" alone (every id is made of them): nothing in it can end the selector's quotes.
+    if (!/^[\w.-]+$/.test(shown[k] ?? "")) return [];
+    css = css.replaceAll(`{${k}}`, shown[k]!);
+  }
+  return Array.from(doc.querySelectorAll(css)).filter((el) => !switchedOff(el));
+}
+
 /**
  * Values of one alternative (several elements allowed: lists such as media or post links). With
  * `limit`, reading stops once that many values were accepted by `accept`.
  */
-export function readAll(doc: ParentNode, alt: Alternative, opts: { limit?: number; accept?: (v: string) => string | undefined } = {}): string[] {
+export function readAll(doc: ParentNode, alt: Alternative, opts: { limit?: number; accept?: (v: string) => string | undefined; shown?: ShownPost; skip?: (el: Element) => boolean } = {}): string[] {
   const out: string[] = [];
   const limit = opts.limit ?? Number.POSITIVE_INFINITY;
-  for (const el of doc.querySelectorAll(alt.css)) {
+  for (const el of elementsOf(doc, alt, opts.shown ?? {})) {
     if (out.length >= limit) break;
+    if (opts.skip?.(el)) continue;
     const raw = rawValue(el, alt.read);
     const v = raw === undefined ? undefined : applyPattern(raw, alt.pattern);
     const accepted = v && (opts.accept ? opts.accept(v) : v);
@@ -66,11 +92,16 @@ export function readAll(doc: ParentNode, alt: Alternative, opts: { limit?: numbe
 }
 
 /** The value of a single-valued field: the first alternative whose selector matches exactly one element and yields a value. */
-export function readOne(doc: ParentNode, alts: Alternative[] | undefined): string | undefined {
+export function readOne(doc: ParentNode, alts: Alternative[] | undefined, shown: ShownPost = {}): string | undefined {
   for (const alt of alts ?? []) {
-    const els = doc.querySelectorAll(alt.css);
-    if (els.length !== 1) continue;
-    const raw = rawValue(els[0]!, alt.read);
+    if (alt.pick === "same") {
+      const values = new Set(readAll(doc, alt, { shown }));
+      if (values.size === 1) return [...values][0]!.slice(0, MAX_TEXT);
+      continue;
+    }
+    const els = elementsOf(doc, alt, shown);
+    if (els.length !== 1 && !(alt.pick === "last" && els.length)) continue;
+    const raw = rawValue(els[els.length - 1]!, alt.read);
     const v = raw === undefined ? undefined : applyPattern(raw, alt.pattern);
     if (v) return v.slice(0, MAX_TEXT);
   }
@@ -117,11 +148,12 @@ export interface CommonFields {
 }
 
 /** The fields every page kind shares, read through its selectors. */
-export function readCommon(doc: Document, url: string, page: PageSelectors | undefined): CommonFields {
+export function readCommon(doc: Document, url: string, page: PageSelectors | undefined, shown: ShownPost = {}): CommonFields {
   const f = page?.fields ?? {};
-  const one = (name: FieldName) => readOne(doc, f[name]);
+  const one = (name: FieldName) => readOne(doc, f[name], shown);
   const out: CommonFields = { mediaUrls: [] };
-  const handle = one("handle")?.replace(/^@/, "");
+  // A name read from a link may stand there with percent escapes.
+  const handle = decoded(one("handle")?.replace(/^@/, "") ?? "");
   if (handle) out.handle = handle;
   const displayName = one("displayName");
   if (displayName) out.displayName = displayName;
@@ -140,6 +172,7 @@ export function readCommon(doc: Document, url: string, page: PageSelectors | und
     // At most 50 links of at most 2,048 characters; reading stops at 50 (R112).
     readAll(doc, alt, {
       limit: MAX_MEDIA,
+      shown,
       accept: (v) => {
         if (v.length > MAX_URL_CHARS) return undefined;
         const href = absoluteUrl(v, url)?.href;
@@ -157,7 +190,7 @@ export function readCommon(doc: Document, url: string, page: PageSelectors | und
 }
 
 /** The page's canonical link when it stays on one of `hosts`; else undefined. */
-export function canonicalOn(doc: Document, url: string, page: PageSelectors | undefined, hosts: readonly string[] | undefined): string | undefined {
+export function canonicalOn(doc: ParentNode, url: string, page: PageSelectors | undefined, hosts: readonly string[] | undefined): string | undefined {
   const u = absoluteUrl(readOne(doc, page?.fields.canonicalUrl), url);
   if (!u) return undefined;
   if (hosts && !hosts.includes(u.hostname)) return undefined;

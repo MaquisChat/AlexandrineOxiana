@@ -3,8 +3,11 @@
 Captures the page you are viewing into your library on this computer (spec §5.1). It sends a full-page
 screenshot, the page's HTML with scripts removed, and the fields it can read (handle, caption, date,
 counts, media links). "Capture profile as I scroll" (spec §5.5) notes the post links a profile shows
-while you scroll it yourself. What the extension reads is stored as `page-dom` evidence. When you also
-use the downloader, the recheck compares that evidence with the platform's own data (spec §5.8).
+while you scroll it yourself. The handle, caption and date are stored as `page-dom` evidence. When you also
+use the downloader, the recheck compares that evidence with the platform's own data (spec §5.8), and the
+downloader's record of the post brings its own numbers. Otherwise the counts are kept in the source's record,
+each with the day it was read, and only where the page shows the whole number. The media links are not
+kept: they stop working after some hours.
 
 It also sends the app a PDF you opened through your library in this browser, for a work the app is waiting
 for (see "Send this tab's PDF" below). The file then waits in the app's review queue for your check.

@@ -919,3 +919,18 @@ describe("Find's sending in the same worker (FR-986: one function makes the call
     }
   });
 });
+
+it("tells the app that the page moved inside itself, and is silent where it did not (FR-1082)", async () => {
+  h.state.html = { ...h.HTML, movedInside: true } as typeof h.HTML;
+  const moved = press(7);
+  await settle();
+  expect(sent(0)).toMatchObject({ movedInside: true });
+  posts[0]!.answer(200, CREATED);
+  expect(await moved).toEqual(SAVED);
+  h.state.html = h.HTML;
+  const plain = press(7);
+  await settle();
+  expect(sent(1)).not.toHaveProperty("movedInside");
+  posts[1]!.answer(200, CREATED);
+  expect(await plain).toEqual(SAVED);
+});

@@ -8,7 +8,7 @@
  *  - profile as I scroll: start / status / stop.
  */
 import type { ExtractedPage } from "../types.js";
-import { extractPage } from "./extractors/index.js";
+import { extractPage, movedInside } from "./extractors/index.js";
 import { ProfileCollector, ProfileOverlay } from "./profile-scroll.js";
 import { PageScroller, type PageMetrics } from "./screenshot.js";
 import { validateSelectors } from "./selectors-schema.js";
@@ -37,9 +37,17 @@ export function snapshotHtml(doc: Document): string {
   return `<!DOCTYPE html>\n${root.outerHTML}`;
 }
 
+/** The address this document was loaded with: the browser keeps it when the page moves inside its site. */
+function loadedAddress(win: Window): string | undefined {
+  const name = win.performance?.getEntriesByType?.("navigation")[0]?.name;
+  return name && URL.canParse(name) ? name : undefined;
+}
+
 export interface Collected {
   url: string;
   extracted: ExtractedPage;
+  /** Only when it did: the page moved inside itself since it was loaded, so the head of `html` may be the page before's. */
+  movedInside?: true;
   html?: string;
   htmlNote?: string;
 }
@@ -84,9 +92,10 @@ export function createContentApi(win: Window, messenger: PageMessenger): Content
       const s = validateSelectors(selectors);
       const doc = win.document;
       const url = win.location.href;
-      const extracted = extractPage(doc, url, s);
+      const loaded = loadedAddress(win);
+      const read = { url, extracted: extractPage(doc, url, s, loaded), ...(movedInside(url, loaded) ? { movedInside: true as const } : {}) };
       const html = snapshotHtml(doc);
-      return html.length <= MAX_HTML_CHARS ? { url, extracted, html } : { url, extracted, htmlNote: "The page's HTML is larger than 5 MB, so only the screenshot was kept." };
+      return html.length <= MAX_HTML_CHARS ? { ...read, html } : { ...read, htmlNote: "The page's HTML is larger than 5 MB, so only the screenshot was kept." };
     },
     screenshotStart() {
       scroller?.restore();

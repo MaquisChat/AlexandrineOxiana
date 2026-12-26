@@ -375,6 +375,14 @@ describe("Ruling R879: an impossible day read by the extension (postedAt) never 
     expect(issuedEvidence(sf)).toEqual([]);
   });
 
+  it("a moment whose UTC day lies outside the calendar's four-digit years keeps the day as written", async () => {
+    for (const [postedAt, day] of [["9999-12-31T23:59:59-05:00", "9999-12-31"], ["0000-01-01T00:00:00+01:00", "0000-01-01"]] as const) {
+      const { sf } = await capture(page(meta("citation_title", "A page")), { extracted: { postedAt } });
+      expect(sf.source.issued).toBe(day);
+      expect(issuedEvidence(sf).map((e) => e.value)).toEqual([day]);
+    }
+  });
+
   it("the same web page with a valid declared date takes that date, with page-declared evidence only", async () => {
     const { sf } = await capture(page(meta("citation_title", "A page") + meta("citation_publication_date", "2018-07-09")), { extracted: { postedAt: BAD } });
     expect(sf.source.issued).toBe("2018-07-09");
@@ -453,5 +461,108 @@ describe("Ruling R862 (5): an encrypted project's declared values are sealed wit
     kit.repo.lockProject(p.id);
     expect(search(handle.db, { text: RARE_T }).total).toBe(0);
     expect(logged.filter((l) => l.includes(RARE_T) || l.includes(RARE_S))).toEqual([]);
+  });
+});
+
+describe("a page that moved inside itself since it was loaded (FR-1082)", () => {
+  const extracted = { platform: "web", kind: "page", caption: "Markets and Morals | Field Notes" };
+
+  it("title from its window, no author and no date from its head; the site stays, and the source keeps the mark", async () => {
+    const { sf } = await capture(FULL, { movedInside: true, extracted });
+    expect(titleOf(sf)).toBe("Markets and Morals | Field Notes");
+    expect(sf.source.creators).toEqual([]);
+    expect(sf.source.issued).toBeUndefined();
+    expect(sf.source.container?.variants[0]!.value).toBe("Field Notes Review");
+    expect(declaredOf(sf).map((e) => e.field)).toEqual(["/title", "/container"]);
+    expect(sf.source.provenance.platformSnapshot).toEqual({ movedInside: true });
+  });
+
+  it("a social post keeps no mark: nothing of it is read from the head", async () => {
+    const p = await makeProject(kit, GOV);
+    const r = await captureBrowserPage(kit.repo, p.id, { url: "https://www.youtube.com/watch?v=FAKEvid0002", screenshotPng: PNG, html: FULL, movedInside: true, extracted: { caption: "The second film" } });
+    expect((await kit.repo.getSource(p.id, r.sourceId)).source.provenance.platformSnapshot).toBeUndefined();
+  });
+
+  it("without the mark, as an older extension sends it, the head counts as before and nothing is noted", async () => {
+    const { sf } = await capture(FULL, { extracted });
+    expect(titleOf(sf)).toBe("Markets & Morals in the Field");
+    expect(sf.source.creators).toHaveLength(2);
+    expect(sf.source.provenance.platformSnapshot).toBeUndefined();
+  });
+});
+
+it("a post without a handle has the shown channel name as its author, in the source and as evidence (FR-1083)", async () => {
+  const p = await makeProject(kit, GOV);
+  const save = async (extracted: Record<string, unknown>) => {
+    const r = await captureBrowserPage(kit.repo, p.id, { url: "https://www.youtube.com/watch?v=FAKEvid0001", screenshotPng: PNG, extracted });
+    const sf = await kit.repo.getSource(p.id, r.sourceId);
+    return [sf.source.creators, sf.fieldEvidence.filter((e) => e.field === "/creators").map((e) => e.value)];
+  };
+  const named = [{ literal: "Coast Lab Example", role: "author" }];
+  expect(await save({ displayName: "Coast Lab Example" })).toEqual([named, [named]]);
+  const both = [{ handle: "coastlab.example", literal: "Coast Lab Example", role: "author" }];
+  expect(await save({ handle: "coastlab.example", displayName: "Coast Lab Example" })).toEqual([both, [both]]);
+  expect(await save({})).toEqual([[], []]);
+});
+
+describe("the numbers a page showed (FR-1085)", () => {
+  const save = async (extracted: Record<string, unknown>, url = "https://www.tiktok.com/@riverwatch.example/video/7300000000000000001") => {
+    const p = await makeProject(kit, GOV);
+    const r = await captureBrowserPage(kit.repo, p.id, { url, screenshotPng: PNG, extracted });
+    return kit.repo.getSource(p.id, r.sourceId);
+  };
+
+  it("are kept with the capture, each with its day; the addresses of the media are not", async () => {
+    const sf = await save({ caption: "Herons", counts: { likes: 1204, comments: 0, views: 48213, shares: 1050 }, mediaUrls: ["https://media.example/ends-in-hours.jpg"] });
+    const on = "2026-11-10"; // the kit's clock
+    expect(sf.source.provenance.platformSnapshot).toEqual({ pageCounts: { likes: { value: 1204, on }, comments: { value: 0, on }, views: { value: 48213, on }, shares: { value: 1050, on } } });
+    expect(JSON.stringify(sf)).not.toContain("ends-in-hours");
+    // They decide nothing: the same details are checked as without them.
+    expect(sf.verification).toEqual((await save({ caption: "Herons" })).verification);
+  });
+
+  it("anything that is no whole number is left out, and nothing is noted when no number is left", async () => {
+    const sf = await save({ caption: "Herons", counts: { likes: "12.4K", comments: -1, views: 1.5, shares: 7, saves: 3 } });
+    expect(sf.source.provenance.platformSnapshot).toEqual({ pageCounts: { shares: { value: 7, on: "2026-11-10" } } });
+    for (const counts of [{ likes: null }, "many", null, undefined]) expect((await save({ caption: "Herons", counts })).source.provenance.platformSnapshot).toBeUndefined();
+  });
+
+  it("stand beside the refusal an Instagram address may carry", async () => {
+    const sf = await save({ caption: "Herons", counts: { likes: 3 } }, "https://www.instagram.com/p/C0FAKEPOST1/liked_by/");
+    expect(sf.source.provenance.platformSnapshot).toEqual({ instagramPermalink: false, pageCounts: { likes: { value: 3, on: "2026-11-10" } } });
+  });
+});
+
+describe("a page's date with a time and a zone is kept as its UTC day (FR-1085)", () => {
+  const cases = [
+    ["2026-02-01T20:00:00-08:00", "2026-02-02"],
+    ["2026-02-01T09:00:00-08:00", "2026-02-01"],
+    ["2026-02-01T03:00:00.000+0900", "2026-01-31"],
+    ["2026-01-31T23:59:59Z", "2026-01-31"],
+    // Without a time, or with a time of no stated zone: as written.
+    ["2026-02-01", "2026-02-01"],
+    ["2026-02-01T23:30:00", "2026-02-01"],
+  ] as const;
+
+  it("as the extension read it from a post", async () => {
+    const p = await makeProject(kit, GOV);
+    for (const [postedAt, day] of cases) {
+      const r = await captureBrowserPage(kit.repo, p.id, { url: "https://www.youtube.com/watch?v=FAKEvid0001", screenshotPng: PNG, extracted: { caption: "A film", postedAt } });
+      const sf = await kit.repo.getSource(p.id, r.sourceId);
+      expect([sf.source.issued, ...sf.fieldEvidence.filter((e) => e.field === "/issued").map((e) => e.value)], postedAt).toEqual([day, day]);
+    }
+  });
+
+  it("as the page declares it: both readings agree, and the quote stays what the page wrote", async () => {
+    for (const [postedAt, day] of cases) {
+      const { sf } = await capture(page(meta("citation_title", "A page") + meta("article:published_time", postedAt, "property")), { extracted: { postedAt } });
+      expect(sf.source.issued, postedAt).toBe(day);
+      expect(sf.fieldEvidence.filter((e) => e.field === "/issued").map((e) => [e.value, e.quote]), postedAt).toEqual([[day, undefined], [day, postedAt]]);
+      expect(sf.verification["/issued"]?.status).not.toBe("conflict");
+    }
+  });
+
+  it("an impossible day with a zone stays no date", async () => {
+    expect((await capture(page(meta("article:published_time", "2019-02-30T23:00:00-05:00", "property")))).sf.source.issued).toBeUndefined();
   });
 });

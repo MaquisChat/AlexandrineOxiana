@@ -72,6 +72,8 @@ export interface BrowserCaptureInput {
   screenshotPng?: string;
   /** The page's HTML snapshot. */
   html?: string;
+  /** The page moved inside itself since it was loaded: its head may speak of the page before (FR-1082). */
+  movedInside?: boolean;
   legalBasis?: string;
 }
 
@@ -87,12 +89,15 @@ export interface BrowserCaptureResult {
   download?: CaptureOutcome;
 }
 
+/** The numbers of a post the extension may read, each only where the page gives the whole number (never "12.4K"). */
+const COUNTS = ["likes", "comments", "views", "shares"] as const;
+
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const text = (v: unknown, max: number = BROWSER_CAPTURE_LIMITS.fieldChars): string | undefined =>
   typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined;
 
 /** Validates the request; TypeError with a plain message when something is wrong. */
-function validate(input: BrowserCaptureInput): { url: URL; permalink: string | undefined; png?: Buffer; html?: string; ex: ExtractedPage } {
+function validate(input: BrowserCaptureInput): { url: URL; permalink: string | undefined; png?: Buffer; html?: string; moved: boolean; ex: ExtractedPage } {
   let url: URL;
   let permalink: string | undefined;
   try {
@@ -119,10 +124,28 @@ function validate(input: BrowserCaptureInput): { url: URL; permalink: string | u
     const v = text(e[k]);
     if (v) ex[k] = v;
   }
-  return { url, permalink, ...(png ? { png } : {}), ...(input.html ? { html: input.html } : {}), ex };
+  const counts = e.counts && typeof e.counts === "object" ? (e.counts as Record<string, unknown>) : {};
+  for (const k of COUNTS) {
+    const n = counts[k];
+    if (typeof n === "number" && Number.isSafeInteger(n) && n >= 0) (ex.counts ??= {})[k] = n;
+  }
+  return { url, permalink, ...(png ? { png } : {}), ...(input.html ? { html: input.html } : {}), moved: input.movedInside === true, ex };
 }
 
 const DAY = /^(\d{4}-\d{2}-\d{2})/;
+const MOMENT = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?) ?(?:Z|([+-]\d{2}):?(\d{2}))$/;
+
+/**
+ * The UTC day of a page's date that has a time and a zone (FR-1085), as the video tool gives the same post's; undefined
+ * for a date without them, which stays as the page wrote it, for one that is no moment (2019-02-30), and for one whose UTC
+ * day lies outside the four-digit years (9999-12-31T23:59:59-05:00), which the source model would refuse.
+ */
+function utcDay(v: string): string | undefined {
+  const m = MOMENT.exec(v.trim());
+  if (!m || !EdtfLite.safeParse(m[1]).success) return undefined;
+  const at = Date.parse(`${m[1]}T${m[2]}${m[3] ? `${m[3]}:${m[4]}` : "Z"}`);
+  return Number.isNaN(at) ? undefined : DAY.exec(new Date(at).toISOString())?.[1];
+}
 
 /**
  * The day of the extension's `postedAt`, read from the page, so a stranger's value too (Ruling R879): kept only if the
@@ -131,7 +154,23 @@ const DAY = /^(\d{4}-\d{2}-\d{2})/;
  */
 function extensionDay(ex: ExtractedPage): string | undefined {
   const day = ex.postedAt ? DAY.exec(ex.postedAt)?.[1] : undefined;
-  return day && EdtfLite.safeParse(day).success ? day : undefined;
+  return day && EdtfLite.safeParse(day).success ? (utcDay(ex.postedAt!) ?? day) : undefined;
+}
+
+/** The account the extension read: its handle and shown name, or the shown name alone where the page gives no handle (FR-1083). */
+function extensionAuthor(ex: ExtractedPage): Creator[] | undefined {
+  if (ex.handle) return [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }];
+  return ex.displayName ? [{ literal: ex.displayName, role: "author" }] : undefined;
+}
+
+/**
+ * The numbers as the page showed them, each with the (UTC) day it was read (FR-1085): kept in the page's own record beside
+ * its provenance, since a like or a view belongs to a day. The addresses of the page's media are not kept: they end after
+ * some hours.
+ */
+function pageCounts(ex: ExtractedPage, at: string): Record<string, { value: number; on: string }> | undefined {
+  const all = Object.entries(ex.counts ?? {});
+  return all.length ? Object.fromEntries(all.map(([k, value]) => [k, { value, on: at.slice(0, 10) }])) : undefined;
 }
 
 /** The page's data as `page-dom` field evidence (only what the extension read; nothing guessed). */
@@ -139,11 +178,16 @@ function pageEvidence(ex: ExtractedPage, at: string): FieldEvidence[] {
   const src = { kind: "page-dom" as const, provider: "browser-extension" };
   const out: FieldEvidence[] = [];
   if (ex.caption) out.push({ field: "/title", value: ex.caption.split("\n")[0]!.slice(0, 500), source: src, quote: ex.caption.slice(0, 2000), at });
-  if (ex.handle) out.push({ field: "/creators", value: [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }], source: src, at });
+  const author = extensionAuthor(ex);
+  if (author) out.push({ field: "/creators", value: author, source: src, at });
   const day = extensionDay(ex);
   if (day) out.push({ field: "/issued", value: day, source: src, at });
   return out;
 }
+
+/** The mark a source keeps when its page had moved inside itself: a later reading of its HTML leaves the same details out. */
+export const movedInsideOf = (p: Provenance): boolean =>
+  !!p.platformSnapshot && typeof p.platformSnapshot === "object" && "movedInside" in p.platformSnapshot && p.platformSnapshot.movedInside === true;
 
 /** The source of the details a saved page declares itself (stage 2, Task 3): `page-dom` evidence, told apart from the extension's. */
 export const PAGE_DECLARED = { kind: "page-dom", provider: "page-declared" } as const;
@@ -169,12 +213,13 @@ interface PageDeclared {
  * Stage 2, Task 3 (Ruling R862): the title, authors, date and site the page declares, read from its STRIPPED HTML by the
  * one HTML reader (`extractHtmlString`: the same cleaning and limits as an imported HTML file's; no text is made here,
  * R847), each also as `PAGE_DECLARED` evidence whose quote is the value as found, cut at DECLARED_QUOTE_CHARS. A page's
- * values are a stranger's text: kept as text, never logged.
+ * values are a stranger's text: kept as text, never logged. `moved`: the page moved inside itself since it was loaded
+ * (FR-1082), so of the title, the authors and the date only the title of its window is taken.
  */
-export function pageDeclared(strippedHtml: string | BoundedHtml, at: string, method?: Provenance["captureMethod"]): PageDeclared {
+export function pageDeclared(strippedHtml: string | BoundedHtml, at: string, method?: Provenance["captureMethod"], moved = false): PageDeclared {
   // Without its body text the reader looks no further than this prefix.
   const html = typeof strippedHtml === "string" ? strippedHtml : strippedHtml.slice(0, Math.min(strippedHtml.length, MAX_METADATA_SCAN));
-  const x = extractHtmlString(html, "page.html", { text: false, cleanMetadata: method === "page_fetch" ? cleanPageMetadata : undefined });
+  const x = extractHtmlString(html, "page.html", { text: false, movedInside: moved, cleanMetadata: method === "page_fetch" ? cleanPageMetadata : undefined });
   const q = x.declared ?? {};
   // Ruling R877 (C1): a declared value never makes the capture fail. Each value is kept only if the source model's own
   // check of its field accepts it, as the import does (`import/resolve.ts`, EdtfLite); one it refuses is dropped with its
@@ -187,7 +232,9 @@ export function pageDeclared(strippedHtml: string | BoundedHtml, at: string, met
   const keptTitle = text(title);
   const keptSite = text(site);
   const creators = x.creators?.length && Creator.array().safeParse(x.creators).success ? x.creators : undefined;
-  const issued = x.issued && EdtfLite.safeParse(x.issued).success ? x.issued : undefined;
+  // The same rule as for the extension's own reading of that date (`extensionDay`), or the two would contradict each other.
+  const day = (q.issued && utcDay(q.issued)) || x.issued;
+  const issued = day && EdtfLite.safeParse(day).success ? day : undefined;
   const evidence: FieldEvidence[] = [];
   const add = (field: string, value: unknown, quote: string) => evidence.push({ field, value, source: { ...PAGE_DECLARED }, quote: cutUnits(quote, DECLARED_QUOTE_CHARS), at });
   if (keptTitle && q.title) add("/title", keptTitle, q.title);
@@ -311,7 +358,7 @@ async function storeBrowserPage(
     const social = c.platform !== "other";
     // Stage 2, Task 3 (R862): a web page's own declared details, used only where its source is created (a merge below
     // changes none of the existing source's fields). A social post keeps what the extension read.
-    const declared = html && !social ? pageDeclared(html, at) : undefined;
+    const declared = html && !social ? pageDeclared(html, at, undefined, v.moved) : undefined;
     // FR-928: the staged HTML is now needed only for its text. Where it can have none (Guard A, or not a page or post
     // that gets text, `pageTextApplies`), let it and its charge go: the download below can last minutes.
     if (html && (html.length > PAGE_TEXT_MAX_HTML_CHARS || conflict || (social && c.platform !== "instagram"))) {
@@ -356,7 +403,7 @@ async function storeBrowserPage(
       projectIds: [projectId],
       type: social ? "social-post" : "webpage",
       title: { variants: [{ lang: "und", kind: "original", value: title }] },
-      creators: ex.handle ? [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }] : (declared?.creators ?? []),
+      creators: extensionAuthor(ex) ?? declared?.creators ?? [],
       ...(day ? { issued: day } : {}),
       ...(declared?.site ? { container: { variants: [{ lang: "und", kind: "original" as const, value: declared.site }] } } : {}),
       // The platform from the URL ("other" for a web page), so a protocol's platform list applies (R99 I8).
@@ -367,15 +414,20 @@ async function storeBrowserPage(
       tagIds: [],
       participantIds: [],
     };
+    const counts = pageCounts(ex, at);
+    const snapshot = {
+      ...(conflict ? { genericPageText: false } : {}),
+      // Classification can erase a suffix such as /liked_by/. Retain the refusal, never the raw address.
+      ...(c.platform === "instagram" && c.kind === "post" && v.permalink !== c.postId ? { instagramPermalink: false } : {}),
+      ...(v.moved && !social ? { movedInside: true } : {}),
+      ...(counts ? { pageCounts: counts } : {}),
+    };
     const provenance: Provenance = {
       captureMethod: "browser_capture",
       capturedAt: at,
       // Never the address as given (R391 f).
       originalUrl: c.canonicalUrl || cleanAddress(url.href),
-      ...(conflict ? { platformSnapshot: { genericPageText: false } } : {}),
-      // Classification can erase a suffix such as /liked_by/. Retain the refusal, never the raw address.
-      ...(c.platform === "instagram" && c.kind === "post" && v.permalink !== c.postId
-        ? { platformSnapshot: { instagramPermalink: false } } : {}),
+      ...(Object.keys(snapshot).length ? { platformSnapshot: snapshot } : {}),
       tool: { name: "ao-browser-extension", version: "1" },
       fileHashes: {},
       legal: { status: "unknown", ...(legalBasis ? { basis: legalBasis } : {}) },

@@ -313,3 +313,9 @@ it("backfilling text after a crash keeps only the original cleaned title evidenc
   expect(after.fieldEvidence).toEqual(before.fieldEvidence);
   expect(after.source.title).toEqual(before.source.title);
 });
+
+it("of a pasted page's several og:title the last one is its title (FR-1082)", async () => {
+  const p = await makeProject(kit, gov);
+  const { sourceId } = await save(p.id, { html: `<html><head><meta property="og:title" content="The first story"><meta property="og:title" content="The second story"></head><body><p>x</p></body></html>` });
+  expect((await kit.repo.getSource(p.id, sourceId)).source.title.variants[0]!.value).toBe("The second story");
+});
