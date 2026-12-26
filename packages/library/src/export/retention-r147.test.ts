@@ -673,6 +673,26 @@ describe("the certificate and backups-state.json are conveniences; the audit log
   });
 });
 
+describe("FR-1167: the list is in the order of time", () => {
+  it.each([["open", false], ["encrypted", true]] as const)("three destructions in one minute, in an %s project, one before and one after them: oldest first", async (_what, encrypted) => {
+    const p = await makeProject(kit, RETAIN, encrypted, "Same minute");
+    const made: string[] = [];
+    for (const at of ["10:00:59.000", "10:01:05.000", "10:01:20.000", "10:01:40.000", "10:02:00.000"]) {
+      const sf = await rawSource(p, `Interview at ${at}`);
+      kit.clock.now = new Date(`2026-12-02T${at}Z`);
+      made.push(basename((await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester")).certificatePath));
+    }
+    expect(made[2]).toContain(" (2).json");
+    const listed = async () => (await listDestructions(kit.repo, p.id)).map((d) => basename(d.certificateFile));
+    expect(await listed()).toEqual(made);
+    // One that the audit log does not record stands at the time it gives itself; one that cannot be read, at the minute in its name.
+    const dir = join(kit.lib.root, kit.repo.getProject(p.id).folder, "retention");
+    await writeFile(join(dir, "destruction-2026-12-02 1001 (9).json"), JSON.stringify({ at: "2026-12-02T10:01:30.000Z" }));
+    await writeFile(join(dir, "destruction-2026-12-02 0900.json"), "not to be read");
+    expect(await listed()).toEqual(["destruction-2026-12-02 0900.json", ...made.slice(0, 3), "destruction-2026-12-02 1001 (9).json", ...made.slice(3)]);
+  });
+});
+
 describe("M2: the audit log is read outside the write queue", () => {
   it("entries written while a pass reads the log are never taken for a change made outside the app", async () => {
     const { p, x, certificatePath } = await stuck();

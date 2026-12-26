@@ -761,7 +761,17 @@ export async function listDestructions(repo: Repo, projectId: string): Promise<D
       ...(outstanding.length ? { problem: UNRECORDED } : {}),
     });
   }
-  return out.sort((x, y) => (x.certificateFile < y.certificateFile ? -1 : x.certificateFile > y.certificateFile ? 1 : 0));
+  // FR-1167: by the time, not by the name, which tells only the minute; those of one instant stay as the log has them.
+  const times = new Map(out.map((d) => [d, destroyedAt(d, view.list.find((a) => `${dirRel}/${a.certificate}` === d.certificateFile)?.at)]));
+  return out.sort((x, y) => times.get(x)! - times.get(y)!);
+}
+
+/** When a destruction was made: as the audit log says, else as its certificate says, else by the minute in the certificate's name. */
+function destroyedAt(d: DestructionRecord, audited: string | undefined): number {
+  const said = Date.parse(audited ?? (typeof d.original?.at === "string" ? d.original.at : ""));
+  if (!Number.isNaN(said)) return said;
+  const m = /^destruction-(\d{4}-\d{2}-\d{2}) (\d{2})(\d{2})/u.exec(basename(d.certificateFile));
+  return (m && Date.parse(`${m[1]}T${m[2]}:${m[3]}:00Z`)) || 0;
 }
 
 /** One destruction, by its certificate (a file name, a library-relative path or an absolute path). */
