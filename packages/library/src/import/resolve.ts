@@ -479,6 +479,8 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
   };
   for (const y of [ref.issued, extracted.issued, parsedName?.year]) nameYear(y);
   const searched = new Set<string>();
+  /** The works the title searches took. */
+  const taken: LookupResult[] = [];
   /**
    * R379 (i): an audio, video or image file is never searched for by title (steps 5 and 6): its
    * name and embedded title may name a participant, and a bibliographic search means nothing for
@@ -497,7 +499,9 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     for (const { r } of ranked) addCandidate(r);
     // The others stay suggestions (FR-1047, FR-1048).
     const best = ranked.find(({ r }) => titlesAgree(title, r.title) && !mayBeAReview(r, ownCreators) && !isAnother(r, { creators: ownCreators, years: ownYears }));
-    return best ? { best: best.r, sim: best.sim } : { sim: 0 };
+    if (!best) return { sim: 0 };
+    taken.push(best.r);
+    return { best: best.r, sim: best.sim };
   };
 
   // 1. Reference metadata.
@@ -552,7 +556,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     let nearMatch: Hit | undefined;
     if (lookup) {
       for (const id of ids.slice(0, MAX_IDENTIFIER_LOOKUPS)) {
-        const r = await ask(() => (id.kind === "doi" ? lookupDoi(id.id, lookup) : lookupIsbn(id.id, lookup)), null, { identifier: id.arxiv ? `arxiv:${id.arxiv}` : `${id.kind}:${id.id}` });
+        const r = await ask(() => (id.kind === "doi" ? lookupDoi(id.id, { ...lookup, ownTitle: localTitles.join(" ") }) : lookupIsbn(id.id, lookup)), null, { identifier: id.arxiv ? `arxiv:${id.arxiv}` : `${id.kind}:${id.id}` });
         if (!r) continue;
         lookups.push({ provider: r.provider, matchedIdentifier: id.id, title: r.title, ...(r.creators.length ? { creators: r.creators } : {}), ...(r.issued ? { issued: r.issued } : {}) });
         addCandidate(r);
@@ -719,6 +723,11 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     },
   });
 
+  // The work that was taken is always among those kept: its identifiers stand nowhere else (R57).
+  let kept = candidates.slice(0, MAX_CANDIDATES);
+  const own = taken.at(-1);
+  if (own && !kept.some((c) => candidateKeyOf(c) === candidateKeyOf(own))) kept = [own, ...kept.slice(0, MAX_CANDIDATES - 1)];
+
   const fieldEvidence = [...evidence.values()].flat();
   const report = verifyDraft(draft, fieldEvidence, { ...(extracted.text ? { documentText: extracted.text } : {}), lookups });
   if (titleConflict && report.fields["/title"]?.status !== "conflict") {
@@ -742,7 +751,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     draft,
     confidence: Math.min(applyVerification(confidence, report), cap),
     evidence: method,
-    candidates: candidates.slice(0, MAX_CANDIDATES),
+    candidates: kept,
     needsOcr: extracted.needsOcr === true,
     fieldEvidence,
     verification: report,

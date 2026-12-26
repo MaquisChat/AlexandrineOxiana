@@ -304,7 +304,7 @@ function toCandidate(r: LookupResult, provider: SearchSource): WorkCandidate | n
   const container = r.container ? cut(cleanText(r.container), CONTAINER_MAX) : "";
   const publisher = r.publisher ? cut(cleanText(r.publisher), FIND_NAME_MAX) : "";
   const issn = r.identifiers.issn;
-  return {
+  return withoutArticlePlace({
     id: "",
     title,
     creators: r.creators.slice(0, FIND_CREATORS_MAX).map(boundCreator).filter((c): c is Creator => c !== null),
@@ -316,7 +316,14 @@ function toCandidate(r: LookupResult, provider: SearchSource): WorkCandidate | n
     ...detailsOf(r),
     identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}), ...(issn && issn.length <= ISSN_MAX ? { issn } : {}) },
     providers: [provider],
-  };
+  });
+}
+
+/** FR-1038: an article is kept without its publisher's place: a style prints that behind the journal's name. */
+function withoutArticlePlace(c: WorkCandidate): WorkCandidate {
+  if (c.type !== "article-journal") return c;
+  const { publisherPlace: _p, ...rest } = c;
+  return rest;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -379,7 +386,7 @@ async function askCrossref(ref: Reference, ctx: LookupContext): Promise<Asked> {
   const found: WorkCandidate[] = [];
   for (const item of items.slice(0, PER_SERVICE)) {
     const w = crossrefItem(item);
-    const r = w ? mapCrossref(w, "") : null;
+    const r = w ? mapCrossref(w, "", ref.text) : null;
     const c = r ? toCandidate(r, "crossref") : null;
     if (c) found.push(c);
   }
@@ -418,7 +425,7 @@ async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
   const found: WorkCandidate[] = [];
   for (const item of results.slice(0, PER_SERVICE)) {
     const w = openAlexItem(item);
-    const r = w ? mapOpenAlex(w) : null;
+    const r = w ? mapOpenAlex(w, ref.text) : null;
     const c = r ? toCandidate(r, "openalex") : null;
     if (c) found.push(c);
   }
@@ -479,16 +486,21 @@ function sameWork(a: WorkCandidate, b: WorkCandidate): boolean {
 }
 
 /**
- * FR-1038: a chapter's book and series, where Crossref gives as the book what OpenAlex calls the book series (one real
- * answer names the two the other way round): then OpenAlex's word counts. Empty when it has nothing to correct.
+ * FR-1038: the merged candidate `m` of `a` and `b` with its book and series put right. Where Crossref gives as the book
+ * what OpenAlex calls the book series (one real answer names the two the other way round), OpenAlex's word counts; the
+ * series is never kept as the book too, and what Crossref says a whole book stands in is its series.
  */
-function bookAndSeries(a: WorkCandidate, b: WorkCandidate): Pick<WorkCandidate, "container" | "collectionTitle"> {
+function bookAndSeries(m: WorkCandidate, a: WorkCandidate, b: WorkCandidate): WorkCandidate {
   const only = (c: WorkCandidate, p: SearchSource) => c.providers.length === 1 && c.providers[0] === p;
   const [cr, oa] = only(a, "crossref") ? [a, b] : [b, a];
-  if (!only(cr, "crossref") || !only(oa, "openalex")) return {};
-  const book = cr.collectionTitle ?? oa.container;
-  if (!cr.container || !oa.collectionTitle || !book || !sameLetters(cr.container, oa.collectionTitle)) return {};
-  return { container: book, collectionTitle: cr.container };
+  if (!only(cr, "crossref") || !only(oa, "openalex") || !cr.container) return m;
+  const isSeries = !!oa.collectionTitle && sameLetters(cr.container, oa.collectionTitle);
+  if (!isSeries && m.type !== "book") return m;
+  const { container: _c, collectionTitle: known, ...rest } = m;
+  const book = m.type === "book" ? undefined : (cr.collectionTitle ?? oa.container);
+  // An article's journal stays what it appeared in, whatever OpenAlex calls it.
+  if (!book && m.type === "article-journal") return { ...rest, container: cr.container };
+  return { ...rest, ...(book ? { container: book } : {}), collectionTitle: isSeries ? cr.container : (known ?? cr.container) };
 }
 
 /** `a` with what only `b` knows: the first service's values win. */
@@ -499,7 +511,7 @@ function merge(a: WorkCandidate, b: WorkCandidate): WorkCandidate {
   const container = a.container ?? b.container;
   const publisher = a.publisher ?? b.publisher;
   const issn = a.identifiers.issn ?? b.identifiers.issn;
-  return {
+  const merged: WorkCandidate = {
     ...a,
     creators: a.creators.length ? a.creators : b.creators,
     ...(issued ? { issued } : {}),
@@ -509,10 +521,10 @@ function merge(a: WorkCandidate, b: WorkCandidate): WorkCandidate {
     ...(publisher ? { publisher } : {}),
     ...detailsOf(b),
     ...detailsOf(a),
-    ...bookAndSeries(a, b),
     identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}), ...(issn ? { issn } : {}) },
     providers: [...new Set([...a.providers, ...b.providers])],
   };
+  return withoutArticlePlace(bookAndSeries(merged, a, b));
 }
 
 /**
@@ -681,8 +693,8 @@ interface TitleInfo {
 
 /**
  * FR-1038: the typed words that neighbouring words of the title make when written together, each with those words
- * ("postmodernism" for "Post modern ism"). Where a service's title held a tag the app put a blank; that the word was one
- * counts as the same title.
+ * ("postmodernism" for "Post modern ism"). A title kept from before the typed line was read with it (plainText) may hold
+ * a blank where a service's tag stood in a word: it counts as the same title.
  */
 function joinedWords(segs: Segment[], typed: ReadonlySet<string>): string[] {
   const longest = Math.max(0, ...[...typed].map((w) => w.length));

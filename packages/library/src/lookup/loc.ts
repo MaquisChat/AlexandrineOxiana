@@ -49,6 +49,13 @@ function direct(xml: string, tag: string): Array<{ attrs: string; inner: string 
   return out;
 }
 
+/** Without the commas and blanks at its end. Linear time, also on a long run of them. */
+function withoutEndComma(s: string): string {
+  let end = s.length;
+  while (end > 0 && /[\s,]/u.test(s[end - 1]!)) end--;
+  return s.slice(0, end);
+}
+
 /** Only the first 512 KB of a response is scanned (R52); a MODS record is a few KB. */
 export const MAX_LOC_XML = 512 * 1024;
 
@@ -66,9 +73,14 @@ export function mapLocMods(xml: string, isbn13: string): LookupResult | null {
 
   const creators: Creator[] = [];
   // Only the names of the record itself: those in <subject> and <relatedItem> are not the book's authors (FR-1038).
-  for (const n of direct(mods, "name")) {
+  const names = direct(mods, "name");
+  const isMain = (n: { attrs: string }) => /\busage="primary"/u.test(n.attrs);
+  const hasAuthor = names.some((n) => isMain(n) || /type="personal"/u.test(n.attrs));
+  for (const n of names) {
     const organisation = /type="corporate"/u.test(n.attrs);
     if (!organisation && !/type="personal"/u.test(n.attrs)) continue;
+    // An added entry of the catalogue (the collection a copy stands in, a sponsor) has often no role and is no author.
+    if (organisation && hasAuthor && !isMain(n) && !text(n.inner, "roleTerm")) continue;
     const parts = all(n.inner, "namePart").filter((p) => !/type=/u.test(p.attrs));
     const part = parts[0];
     const roleText = (text(n.inner, "roleTerm") ?? "author").toLowerCase().replace(/[^a-z]/gu, "");
@@ -87,7 +99,7 @@ export function mapLocMods(xml: string, isbn13: string): LookupResult | null {
     .map((i) => toIsbn13(clean(textOf(i.inner)).split(/\s/u)[0] ?? ""))
     .filter((i): i is string => !!i);
   const issued = normalizeDate(text(mods, "dateIssued"));
-  const publisher = text(mods, "publisher")?.replace(/[\s,]+$/u, "");
+  const publisher = withoutEndComma(text(mods, "publisher") ?? "");
   return {
     title,
     creators,

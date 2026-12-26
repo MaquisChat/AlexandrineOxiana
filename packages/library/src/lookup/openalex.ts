@@ -3,7 +3,7 @@ import { biblioOf, type Creator, type SourceType } from "@ao/core";
 import { clean, normalizeDate, parseName } from "../extract/names.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 import { cleanBiblio, encodeDoi } from "./crossref.js";
-import { plainText } from "./plain-text.js";
+import { plainName, plainText } from "./plain-text.js";
 
 interface OpenAlexWork {
   doi?: string | null;
@@ -41,12 +41,12 @@ const TYPES: Record<string, SourceType> = {
 /**
  * FR-1038: what the work appeared in, and the series. OpenAlex's source is what hosts the work: only a journal or a
  * conference is what it appeared in; a book series is its series; an ebook platform or a repository is neither. A
- * chapter's book is its parent work.
+ * chapter's book, and a conference paper's proceedings, are its parent work.
  */
 function appearedIn(w: OpenAlexWork, type: SourceType): { container?: string; collectionTitle?: string } {
   const source = w.primary_location?.source;
   const name = plainText(source?.display_name ?? "");
-  const book = type === "chapter" ? plainText((w.parent_works ?? []).find((p) => p.link_type !== "component" && p.link_type !== "data-series" && p.display_name)?.display_name ?? "") : "";
+  const book = type === "chapter" || w.type === "conference-paper" ? plainText((w.parent_works ?? []).find((p) => p.link_type !== "component" && p.link_type !== "data-series" && p.display_name)?.display_name ?? "") : "";
   const container = book || (source?.type === "journal" || source?.type === "conference" ? name : "");
   return { ...(container ? { container } : {}), ...(source?.type === "book series" && name ? { collectionTitle: name } : {}) };
 }
@@ -61,16 +61,18 @@ function issuedOf(w: OpenAlexWork): string | undefined {
   return p !== "day" && date.endsWith("-01-01") ? date.slice(0, 4) : date;
 }
 
-export function mapOpenAlex(w: OpenAlexWork): LookupResult | null {
-  const title = plainText(w.title ?? w.display_name ?? "");
+/** `words`: the item's own title or the typed line (see plainText). */
+export function mapOpenAlex(w: OpenAlexWork, words?: string): LookupResult | null {
+  const title = plainText(w.title ?? w.display_name ?? "", words);
   if (!title) return null;
   const doi = w.doi ? w.doi.replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "").toLowerCase() : undefined;
   const issued = issuedOf(w);
   const source = w.primary_location?.source;
   const creators = (w.authorships ?? []).flatMap((a): Creator[] => {
-    const name = plainText(a.author?.display_name ?? a.raw_author_name ?? "");
-    if (name && a.author?.type === "organization") return [{ literal: name, role: "author" as const }];
-    const c = parseName(name);
+    const name = a.author?.display_name ?? a.raw_author_name ?? "";
+    const literal = a.author?.type === "organization" ? plainText(name) : "";
+    if (literal) return [{ literal, role: "author" as const }];
+    const c = parseName(plainName(name));
     return c ? [c] : [];
   });
   const b = w.biblio;
@@ -80,7 +82,8 @@ export function mapOpenAlex(w: OpenAlexWork): LookupResult | null {
   // An own property only: a kind such as "constructor" or "__proto__" is "other" (R271 M1).
   const type = typeof w.type === "string" && Object.hasOwn(TYPES, w.type) ? TYPES[w.type]! : "other";
   const { container, collectionTitle } = appearedIn(w, type);
-  const issn = source?.issn_l ?? source?.issn?.[0];
+  // Not that of a repository or a platform, which only hosts the work.
+  const issn = ["journal", "conference", "book series"].includes(source?.type ?? "") ? (source?.issn_l ?? source?.issn?.[0]) : undefined;
   return {
     title,
     creators,
@@ -101,7 +104,7 @@ export async function openAlexWork(doi: string, ctx: LookupContext): Promise<Loo
     ttlDays: 30,
     ...requestRules(ctx),
   });
-  return w ? mapOpenAlex(w) : null;
+  return w ? mapOpenAlex(w, ctx.ownTitle) : null;
 }
 
 export async function openAlexSearch(title: string, creator: string | undefined, ctx: LookupContext): Promise<LookupResult[]> {
@@ -113,5 +116,5 @@ export async function openAlexSearch(title: string, creator: string | undefined,
     ttlDays: 30,
     ...requestRules(ctx),
   });
-  return (res?.results ?? []).map(mapOpenAlex).filter((r): r is LookupResult => r !== null);
+  return (res?.results ?? []).map((w) => mapOpenAlex(w, title)).filter((r): r is LookupResult => r !== null);
 }

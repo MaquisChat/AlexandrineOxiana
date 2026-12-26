@@ -1,8 +1,8 @@
 /** Crossref REST API: `https://api.crossref.org/works/{doi}`. */
-import { biblioOf, normalizeTitle, toIsbn13, type Biblio, type Creator, type SourceType } from "@ao/core";
+import { EdtfLite, biblioOf, normalizeTitle, toIsbn13, type Biblio, type Creator, type SourceType } from "@ao/core";
 import { clean } from "../extract/names.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
-import { NO_SPACE, plainText } from "./plain-text.js";
+import { NO_SPACE, plainName, plainText } from "./plain-text.js";
 
 interface CrossrefPerson {
   given?: string;
@@ -56,21 +56,22 @@ const TYPES: Record<string, SourceType> = {
 /** Path-encodes a DOI but keeps its slashes readable (Crossref and OpenAlex accept both). */
 export const encodeDoi = (doi: string) => encodeURIComponent(doi).replace(/%2F/giu, "/");
 
-/** Crossref date-parts to EDTF-lite; parts stop at the first missing one ([[2020, null, 5]] → "2020"). */
+/** Crossref date-parts to EDTF-lite; parts stop at the first that is missing or no month or day ([[2020, null, 5]], [[2020, 0]] → "2020"). */
 export function datePartsToEdtf(dp: Array<Array<number | null>> | undefined): string | undefined {
-  const parts: number[] = [];
+  let date: string | undefined;
   for (const n of (dp?.[0] ?? []).slice(0, 3)) {
-    if (typeof n !== "number" || !Number.isInteger(n)) break;
-    parts.push(n);
+    if (typeof n !== "number" || !Number.isInteger(n) || (date === undefined && n < 1000)) break;
+    const next: string = date === undefined ? String(n) : `${date}-${String(n).padStart(2, "0")}`;
+    if (!EdtfLite.safeParse(next).success) break;
+    date = next;
   }
-  if (!parts.length || parts[0]! < 1000) return undefined;
-  return parts.map((n, i) => (i === 0 ? String(n) : String(n).padStart(2, "0"))).join("-");
+  return date;
 }
 
 function people(list: CrossrefPerson[] | undefined, role: Creator["role"]): Creator[] {
   return (list ?? []).flatMap((p): Creator[] => {
-    const family = p.family ? plainText(p.family) : undefined;
-    const given = p.given ? plainText(p.given) : undefined;
+    const family = p.family ? plainName(p.family) : undefined;
+    const given = p.given ? plainName(p.given) : undefined;
     if (family) return [{ ...(given ? { given } : {}), family, role }];
     if (p.name) return [{ literal: plainText(p.name), role }];
     return [];
@@ -104,13 +105,13 @@ export function withSubtitle(title: string, sub: string): string {
 
 /**
  * FR-1038: what the work appeared in, and the series. Crossref names the outermost first: a whole book's container title
- * is its series; of the two of a chapter or a conference paper the last is the book and the first the series.
+ * is its series; of the two of a chapter, a conference paper or an "other" the last is the book and the first the series.
  */
 function appearedIn(w: CrossrefWork, type: SourceType): { container?: string; collectionTitle?: string } {
-  const names = [...new Set((w["container-title"] ?? []).map(plainText).filter(Boolean))];
+  const names = [...new Set((w["container-title"] ?? []).map((n) => plainText(n)).filter(Boolean))];
   if (!names.length) return {};
   if (type === "book") return { collectionTitle: names[0]! };
-  if (names.length > 1 && (type === "chapter" || w.type === "proceedings-article")) return { container: names.at(-1)!, collectionTitle: names[0]! };
+  if (names.length > 1 && (type === "chapter" || w.type === "proceedings-article" || w.type === "other")) return { container: names.at(-1)!, collectionTitle: names[0]! };
   return { container: names[0]! };
 }
 
@@ -129,10 +130,11 @@ function publisherOf(w: CrossrefWork): { publisher?: string; publisherPlace?: st
   return { ...(publisher ? { publisher } : {}), ...(publisherPlace ? { publisherPlace } : {}) };
 }
 
-export function mapCrossref(w: CrossrefWork, doi: string): LookupResult | null {
-  const title = plainText(w.title?.[0] ?? "");
+/** `words`: the item's own title or the typed line (see plainText). */
+export function mapCrossref(w: CrossrefWork, doi: string, words?: string): LookupResult | null {
+  const title = plainText(w.title?.[0] ?? "", words);
   if (!title) return null;
-  const sub = plainText(w.subtitle?.[0] ?? "");
+  const sub = plainText(w.subtitle?.[0] ?? "", words);
   const issn = w.ISSN?.[0];
   const isbns = [...new Set((w.ISBN ?? []).map((i) => toIsbn13(i)).filter((i): i is string => !!i))];
   // `issued` is the earliest of all dates, often the day an article went online: the printed date first (FR-1038).
@@ -167,5 +169,5 @@ export async function crossrefWork(doi: string, ctx: LookupContext): Promise<Loo
     ttlDays: 30,
     ...requestRules(ctx),
   });
-  return res?.message ? mapCrossref(res.message, doi) : null;
+  return res?.message ? mapCrossref(res.message, doi, ctx.ownTitle) : null;
 }

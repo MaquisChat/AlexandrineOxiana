@@ -377,6 +377,14 @@ describe("cache and transport hardening", () => {
     expect(datePartsToEdtf([[null]])).toBeUndefined();
   });
 
+  it("Crossref date-parts stop at the first that is no month or day (FR-1038)", () => {
+    expect(datePartsToEdtf([[2020, 0, 0]])).toBe("2020");
+    expect(datePartsToEdtf([[2020, 13]])).toBe("2020");
+    expect(datePartsToEdtf([[2020, 7, 0]])).toBe("2020-07");
+    expect(datePartsToEdtf([[2020, 7, 32]])).toBe("2020-07");
+    expect(datePartsToEdtf([[0, 7]])).toBeUndefined();
+  });
+
   it("Crossref title and subtitle: a title ending in a colon, a question mark or an exclamation mark is joined with a space (R272)", () => {
     const titleOf = (title: string, subtitle: string) => mapCrossref({ title: [title], subtitle: [subtitle] }, "10.1/x")?.title;
     expect(titleOf("Deep Play:", "Notes on the Balinese Cockfight")).toBe("Deep Play: Notes on the Balinese Cockfight");
@@ -458,6 +466,46 @@ describe("lookupIsbn", () => {
     const r = await lookupIsbn(ISBN, ctx(client()));
     expect(r).toMatchObject({ title: "Upland Roads", creators: [{ given: "Ngozi", family: "Adebayo", role: "author" }], provider: "openlibrary" });
     agent.assertNoPendingInterceptors();
+  });
+
+  const byWork = { title: "Upland Roads", works: [{ key: "/works/OL3000001W" }], publishers: ["Harbour Books"], publish_date: "2009" };
+  const edition = (body: object) => openlibrary().intercept({ path: `/isbn/${ISBN}.json`, method: "GET" }).reply(200, JSON.stringify(body), JSON_HEADERS);
+  const workBy = (...keys: string[]) => openlibrary().intercept({ path: "/works/OL3000001W.json", method: "GET" }).reply(200, JSON.stringify({ authors: keys.map((key) => ({ author: { key } })) }), JSON_HEADERS);
+
+  it("an edition whose work, or its work's author, cannot be read keeps what was read, without an author (FR-1038)", async () => {
+    const kept = { title: "Upland Roads", creators: [], publisher: "Harbour Books", issued: "2009", provider: "openlibrary" };
+    const http = () => client({ maxRetries: 0 });
+    edition(byWork);
+    openlibrary().intercept({ path: "/works/OL3000001W.json", method: "GET" }).reply(503, "");
+    expect(await lookupIsbn(ISBN, ctx(http(), undefined, { sensitive: true }))).toMatchObject(kept);
+    edition(byWork);
+    workBy("/authors/OL2000001A");
+    openlibrary().intercept({ path: "/authors/OL2000001A.json", method: "GET" }).reply(500, "");
+    expect(await lookupIsbn(ISBN, ctx(http(), undefined, { sensitive: true }))).toMatchObject(kept);
+    // The service asks to wait, where nobody waits for it.
+    edition(byWork);
+    openlibrary().intercept({ path: "/works/OL3000001W.json", method: "GET" }).reply(429, "", { headers: { "retry-after": "600" } });
+    expect(await lookupIsbn(ISBN, ctx(http(), undefined, { sensitive: true, askedToWait: "leave-out" }))).toMatchObject(kept);
+    agent.assertNoPendingInterceptors();
+  });
+
+  it("the work is asked for under the same rules as its edition (FR-1038)", async () => {
+    edition(byWork);
+    workBy();
+    expect(await lookupIsbn(ISBN, ctx(client(), undefined, { sensitive: true }))).toMatchObject({ title: "Upland Roads", creators: [] });
+    expect(existsSync(join(tmp, "Lib", ".cache"))).toBe(false);
+    // Every request of the lookup is counted, the work's too.
+    let sent = 0;
+    edition(byWork);
+    workBy();
+    await lookupIsbn(ISBN, ctx(client(), undefined, { onSend: () => sent++ }));
+    expect(sent).toBe(2);
+    agent.assertNoPendingInterceptors();
+  });
+
+  it("an edition whose title already holds its subtitle has it once (FR-1038)", async () => {
+    edition({ title: "Upland Roads: A Study of Markets", subtitle: "a study of markets" });
+    expect((await lookupIsbn(ISBN, ctx(client())))!.title).toBe("Upland Roads: A Study of Markets");
   });
 
   it("an edition with neither author nor a work of Open Library's is taken as it is, and nothing more is asked", async () => {
@@ -547,6 +595,24 @@ describe("lookupIsbn", () => {
     });
   });
 
+  it("Library of Congress: an organisation without a role is the author only where it is the main entry, or where nobody else is named (FR-1038)", () => {
+    const mods = (...names: string[]) => mapLocMods(`<mods><titleInfo><title>Upland Roads</title></titleInfo>${names.join("")}</mods>`, ISBN)!.creators.map((c) => [c.family ?? c.literal, c.role]);
+    const role = (r: string) => `<role><roleTerm type="text">${r}</roleTerm></role>`;
+    const person = `<name type="personal"><namePart>Okafor, Amara</namePart>${role("creator")}</name>`;
+    const body = (name: string, more = "", attrs = "") => `<name type="corporate"${attrs}><namePart>${name}</namePart>${more}</name>`;
+    // An added entry of the catalogue: the collection the copy stands in.
+    expect(mods(person, body("Invented Paperback Collection"))).toEqual([["Okafor", "author"]]);
+    expect(mods(person, body("Bureau of Upland Affairs", role("author")))).toEqual([["Okafor", "author"], ["Bureau of Upland Affairs", "author"]]);
+    expect(mods(body("Bureau of Upland Affairs", "", ' usage="primary"'), body("Invented Paperback Collection"))).toEqual([["Bureau of Upland Affairs", "author"]]);
+    expect(mods(body("Bureau of Upland Affairs"))).toEqual([["Bureau of Upland Affairs", "author"]]);
+  });
+
+  it("Library of Congress: a publisher's name of many commas is read in linear time (FR-1038)", () => {
+    const t0 = performance.now();
+    expect(mapLocMods(`<mods><titleInfo><title>Upland Roads</title></titleInfo><publisher>${",".repeat(200_000)}x , ,</publisher></mods>`, ISBN)!.publisher).toHaveLength(200_001);
+    expect(performance.now() - t0).toBeLessThan(1000);
+  });
+
   it("an invalid ISBN is not looked up", async () => {
     expect(await lookupIsbn("978-0-00-000000-1", ctx(client()))).toBeNull();
   });
@@ -592,6 +658,23 @@ describe("titles and names are stored as plain text (FR-1038)", () => {
     expect(titleOf("Rivers,<b>Roads</b>: a “<i>Map</i>”")).toBe("Rivers, Roads: a “Map”");
     // A script written without blanks gets none.
     expect(titleOf("山村<i>户口</i>制度")).toBe("山村户口制度");
+  });
+
+  it("a tag inside a word that the item's own title or the typed line writes as one word adds no blank", () => {
+    const read = (title: string, words: string) => mapCrossref({ title: [title] }, "10.1/x", words)?.title;
+    expect(read("Neo<i>liberal</i>ism and Latin<i>x</i> Workers in<i>Upland</i>Towns", "Neoliberalism and Latinx Workers")).toBe("Neoliberalism and Latinx Workers in Upland Towns");
+    expect(read("T<scp>he</scp> D<scp>istinction</scp> of Towns", "okafor the distinction of towns")).toBe("The Distinction of Towns");
+    expect(read("“Latin<i>x</i>,” Again", "Latinx again")).toBe("“Latinx,” Again");
+    // Words that stand apart in the own title stay apart, and a blank of the service's own stays.
+    expect(read("Rivers,<b>Roads</b> of the<i>Hamra</i>", "Rivers, Roads of the Hamra")).toBe("Rivers, Roads of the Hamra");
+    expect(read("Race &amp;<i>Class</i>&amp;<b>Gender</b>", "Race & Class & Gender")).toBe("Race & Class & Gender");
+    expect(read("Now Here", "Nowhere")).toBe("Now Here");
+    expect(mapOpenAlex({ title: "Latin<i>x</i> Workers" }, "Latinx")?.title).toBe("Latinx Workers");
+  });
+
+  it("a tag inside a person's name adds no blank", () => {
+    expect(mapCrossref({ title: ["Upland Roads"], author: [{ given: "Joan", family: "M<scp>c</scp>Rivers" }] }, "10.1/x")!.creators).toEqual([{ given: "Joan", family: "McRivers", role: "author" }]);
+    expect(mapOpenAlex({ title: "Upland Roads", authorships: [{ author: { display_name: "Joan M<scp>c</scp>Rivers" } }] })!.creators).toEqual([{ given: "Joan", family: "McRivers", role: "author" }]);
   });
 
   it("MathML goes, its signs stay", () => {
@@ -678,6 +761,15 @@ describe("what a work appeared in (FR-1038)", () => {
     // Another kind of link (a figure, a data file) names no book, and a whole book stands in none.
     expect(oa("book-chapter", null, { parent_works: [{ ...BOOK[0], link_type: "component" }] }).container).toBeUndefined();
     expect(oa("book", null, { parent_works: BOOK }).container).toBeUndefined();
+    // A conference paper stands in its proceedings, as a chapter in its book.
+    expect(oa("conference-paper", { display_name: "Studies in Upland Life", type: "book series" }, { parent_works: BOOK })).toMatchObject({ type: "article-journal", container: "The Handbook of Upland Studies", collectionTitle: "Studies in Upland Life" });
+    expect(oa("article", { display_name: "Upland Studies", type: "journal" }, { parent_works: BOOK }).container).toBe("Upland Studies");
+  });
+
+  it("OpenAlex: the ISSN is that of a journal, a conference or a book series, not of a site that hosts the work", () => {
+    const issn = (type: string | null) => oa("article", { display_name: "Upland Studies", type, issn_l: "2378-0231" }).identifiers.issn;
+    for (const t of ["journal", "conference", "book series"]) expect(issn(t)).toBe("2378-0231");
+    for (const t of ["repository", "ebook platform", "metadata", "other", null]) expect(issn(t)).toBeUndefined();
   });
 
   it("Crossref: a whole book's container title is its series", () => {
@@ -692,6 +784,8 @@ describe("what a work appeared in (FR-1038)", () => {
     for (const type of ["book-chapter", "proceedings-article"]) {
       expect(mapCrossref({ type, title: ["Upland Roads"], "container-title": ["Studies in Upland Life", "The Handbook of Upland Studies"] }, "10.1/x")).toMatchObject({ container: "The Handbook of Upland Studies", collectionTitle: "Studies in Upland Life" });
     }
+    // Of three the first is the series, the last the book.
+    expect(chapter({ "container-title": ["Studies in Upland Life", "Second Row", "The Handbook of Upland Studies"] })).toMatchObject({ container: "The Handbook of Upland Studies", collectionTitle: "Studies in Upland Life" });
     const one = chapter({ "container-title": ["The Handbook of Upland Studies"] })!;
     expect(one.container).toBe("The Handbook of Upland Studies");
     expect(one.collectionTitle).toBeUndefined();
@@ -705,7 +799,8 @@ describe("what a work appeared in (FR-1038)", () => {
   it("Crossref: a work of the kind \"other\" with an ISBN and a container is a chapter", () => {
     const other = { type: "other", title: ["Upland Roads"], ISBN: ["9780262033848"], "container-title": ["Studies in Upland Life", "The Handbook of Upland Studies"] };
     expect(mapCrossref(other, "10.1/x")).toMatchObject({ type: "chapter", container: "The Handbook of Upland Studies", collectionTitle: "Studies in Upland Life" });
-    expect(mapCrossref({ ...other, ISBN: [] }, "10.1/x")!.type).toBe("other");
+    // Without an ISBN the kind stays, and both names are kept.
+    expect(mapCrossref({ ...other, ISBN: [] }, "10.1/x")).toMatchObject({ type: "other", container: "The Handbook of Upland Studies", collectionTitle: "Studies in Upland Life" });
     expect(mapCrossref({ ...other, "container-title": [] }, "10.1/x")!.type).toBe("other");
   });
 });
@@ -731,6 +826,7 @@ describe("dates (FR-1038)", () => {
     expect(issued({ issued: parts(2020, 11, 28), "published-online": parts(2020, 11, 28), "published-print": parts(2021, 2) })).toBe("2021-02");
     expect(issued({ issued: parts(2020, 11, 28), "published-online": parts(2020, 11, 28) })).toBe("2020-11-28");
     expect(issued({ issued: parts(2020, 11, 28), "published-print": parts(null) })).toBe("2020-11-28");
+    expect(issued({ issued: parts(2019, 11, 2), "published-print": parts(2020, 0) })).toBe("2020");
     expect(issued({ type: "dissertation", issued: parts(null), approved: parts(2009, 5) })).toBe("2009-05");
     expect(issued({ type: "dissertation", issued: parts(2010), approved: parts(2009, 5) })).toBe("2010");
     expect(issued({ issued: parts(null), approved: parts(2009, 5) })).toBeUndefined();

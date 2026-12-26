@@ -69,7 +69,7 @@ async function pdf(o: { title?: string; author?: string; lines?: string[]; name?
   await writeFile(p, await buildPdf({ ...(o.title ? { title: o.title } : {}), ...(o.author ? { author: o.author } : {}), lines: o.lines ?? ["Some text on the first page."] }));
   return p;
 }
-const resolve = async (path: string) => resolveItem({ path, mime: "application/pdf" }, ctx());
+const resolve = async (path: string, more: Partial<Parameters<typeof resolveItem>[0]> = {}) => resolveItem({ path, mime: "application/pdf", ...more }, ctx());
 
 const DOI = "10.5555/ao.import.hamra";
 const article = (over: Record<string, unknown> = {}) => ({
@@ -100,8 +100,9 @@ describe("an article's own DOI (FR-1038)", () => {
   it.each([
     ["The Upland Hamra Trade at 50", "The Upland<i>Hamra</i>Trade at 50", "The Upland Hamra Trade at 50"],
     ["Race, Class & Gender in Upland Towns", "Race, Class &amp; Gender in Upland Towns", "Race, Class & Gender in Upland Towns"],
-    // The tag stood inside a word: read either way it is the same title.
-    ["Postmodernism in Upland Towns", "Post<i>modern</i>ism in Upland Towns", "Post modern ism in Upland Towns"],
+    // The tag stood inside a word: read either way it is the same title, and the file's own shows that it is one word.
+    ["Postmodernism in Upland Towns", "Post<i>modern</i>ism in Upland Towns", "Postmodernism in Upland Towns"],
+    ["Neoliberalism and Latinx Workers", "Neo<i>liberal</i>ism<i>and</i>Latin<i>x</i> Workers", "Neoliberalism and Latinx Workers"],
   ])("a file titled %j is known by its DOI although the service's title holds tags or codes", async (own, given, stored) => {
     crossref.set(DOI, article({ title: [given] }));
     const r = await resolve(await pdf({ title: own, lines: [own, "Amara Okafor", `https://doi.org/${DOI}`] }));
@@ -180,6 +181,55 @@ describe("a work of the same title that is another author's or another year's (F
     expect(taken(byYear)).toBe(false);
     expect(byYear.draft.issued).toBe("2019");
     expect(byYear.candidates).toHaveLength(1);
+  });
+
+  it("a title found by the search is read by the file's own words too", async () => {
+    openalexFinds = [found({ title: "Latin<i>x</i> Workers in<i>Upland</i>Towns", by: ["Ana Lopez"], year: 2019 })];
+    const r = await resolve(await pdf({ title: "Latinx Workers in Upland Towns", author: "Ana Lopez" }));
+    expect(taken(r)).toBe(true);
+    expect(primary(r.draft.title)).toBe("Latinx Workers in Upland Towns");
+  });
+
+  it("another author or another year than its sidecar says: the same", async () => {
+    const ris = async (...lines: string[]) => {
+      const p = join(tmp, `${Math.random().toString(36).slice(2)}.ris`);
+      await writeFile(p, ["TY  - JOUR", `TI  - ${T}`, ...lines, "ER  - ", ""].join("\n"));
+      return [p];
+    };
+    openalexFinds = [found(other)];
+    const byName = await resolve(await pdf({}), { sidecarPaths: await ris("AU  - Lopez, Ana") });
+    expect(taken(byName)).toBe(false);
+    expect(byName.draft.container).toBeUndefined();
+    expect(byName.candidates).toHaveLength(1);
+    const byYear = await resolve(await pdf({}), { sidecarPaths: await ris("PY  - 2019") });
+    expect(taken(byYear)).toBe(false);
+    expect(byYear.candidates).toHaveLength(1);
+  });
+
+  it("another author or another year than its reference data say: the same", async () => {
+    openalexFinds = [found(other)];
+    for (const referenceMetadata of [{ creators: [{ given: "Ana", family: "Lopez", role: "author" as const }] }, { issued: "2019" }]) {
+      const r = await resolve(await pdf({ title: T }), { referenceMetadata });
+      expect(taken(r)).toBe(false);
+      expect(r.candidates).toHaveLength(1);
+    }
+  });
+
+  it("two years apart is another work", async () => {
+    for (const year of [2017, 2021]) {
+      openalexFinds = [found({ title: T, by: ["Ana Lopez"], year })];
+      const r = await resolve(await pdf({ name: `Lopez - 2019 - ${T}.pdf` }));
+      expect(taken(r)).toBe(false);
+      expect(r.candidates).toHaveLength(1);
+    }
+  });
+
+  it("the work that is taken is among the suggestions, however far down it stood in the answer", async () => {
+    openalexFinds = [["John Smith", 1987], ["Eva Jones", 1990], ["Tom Brown", 1991], ["Ana Lopez", 2019]].map(([by, year], i) => found({ title: T, by: [by as string], year: year as number, doi: `10.5555/ao.fixture.n${i + 1}` }));
+    const r = await resolve(await pdf({ name: `Lopez - 2019 - ${T}.pdf` }));
+    expect(r.draft).toMatchObject({ creators: [{ family: "Lopez" }], issued: "2019-03-04" });
+    expect(r.candidates.map((c) => c.creators[0]!.family)).toEqual(["Lopez", "Smith", "Jones"]);
+    expect(r.candidates[0]!.identifiers.doi).toBe("10.5555/ao.fixture.n4");
   });
 
   it("the right work further down in the answer is taken", async () => {

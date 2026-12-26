@@ -24,7 +24,7 @@
 import type { Creator } from "@ao/core";
 import { providerAllowed, type LookupContext, type LookupResult } from "../lookup/context.js";
 import { LookupHttpError } from "../lookup/http.js";
-import { plainText } from "../lookup/plain-text.js";
+import { plainName, plainText } from "../lookup/plain-text.js";
 import type { WorkCandidate } from "./candidates.js";
 import { parseReference, type Reference } from "./reference.js";
 import { boundCandidate, boundedText } from "./search.js";
@@ -84,7 +84,7 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 
 /** A name as Elicit gives it ("Given Family", "Family, Given", or `{ name }`), as a creator; null when there is none. */
 function creatorOf(v: unknown): Creator | null {
-  const raw = plainText(boundedText(isRecord(v) ? v.name : v, NAME_RAW_MAX) ?? "");
+  const raw = plainName(boundedText(isRecord(v) ? v.name : v, NAME_RAW_MAX) ?? "");
   if (!raw) return null;
   const comma = raw.indexOf(",");
   if (comma > 0) {

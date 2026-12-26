@@ -732,6 +732,26 @@ describe("what a book and a chapter appeared in (FR-1038)", () => {
       await rm(join(tmp, "Lib"), { recursive: true, force: true });
     }
   });
+
+  it("a series that no service gives a book for is kept once, as the series; a whole book stands in nothing", async () => {
+    const series = { display_name: SERIES, type: "book series" };
+    for (const [c, o, type, container] of [
+      [cr("book-chapter", [SERIES]), oa("book-chapter", series), "chapter", undefined],
+      // Crossref's kind has none here; OpenAlex says what it is.
+      [cr("proceedings", [SERIES]), oa("book", series), "book", undefined],
+      [cr("proceedings", [SERIES]), oa("book", null), "book", undefined],
+      [{ ...cr("other", [SERIES, BOOK]), ISBN: [] }, oa("book-chapter", series), "chapter", BOOK],
+    ] as const) {
+      for (const sources of [["crossref", "openalex"], ["openalex", "crossref"]] as const) {
+        const m = await both(c, o, [...sources]);
+        expect([m.type, m.container, m.collectionTitle]).toEqual([type, container, SERIES]);
+        await rm(join(tmp, "Lib"), { recursive: true, force: true });
+      }
+    }
+    // A journal's article keeps its journal, whatever OpenAlex calls it, and the name stands once.
+    const article = await both(cr("journal-article", [SERIES]), oa("article", series));
+    expect([article.container, article.collectionTitle]).toEqual([SERIES, undefined]);
+  });
 });
 
 describe("dates (FR-1038)", () => {
@@ -766,6 +786,23 @@ describe("the publisher's place (FR-1038)", () => {
     crossrefSays(line, { message: { items: [{ type: "monograph", title: ["Upland Roads"], issued: { "date-parts": [[2019]] }, publisher: "Oxford University PressNew York" }, { type: "monograph", title: ["Other Roads"], issued: { "date-parts": [[2019]] }, publisher: "Harbour Books", "publisher-location": "Lagos" }] } });
     const { candidates } = await search(line, ctx(client()), ["crossref"]);
     expect(candidates.map((c) => [c.publisher, c.publisherPlace])).toEqual([["Oxford University Press", "New York"], ["Harbour Books", "Lagos"]]);
+  });
+
+  it("is not kept for an article: a style would print it behind the journal's name", async () => {
+    const line = "Okafor, Upland Roads 2019";
+    const DOI = "10.5555/ao.find.place";
+    const item = { DOI, title: ["Upland Roads"], issued: { "date-parts": [[2019]] }, "container-title": ["Upland Studies"], publisher: "Harbour Books", "publisher-location": "Lagos" };
+    crossrefSays(line, { message: { items: [{ ...item, type: "journal-article" }] } });
+    const [one] = (await search(line, ctx(client()), ["crossref"])).candidates;
+    expect(one).toMatchObject({ publisher: "Harbour Books" });
+    expect(one!.publisherPlace).toBeUndefined();
+    // Also where only the other service knows that it is one.
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    crossrefSays(line, { message: { items: [{ ...item, type: "component" }] } });
+    answer("https://api.openalex.org", oaPath(line), JSON.stringify({ results: [{ doi: `https://doi.org/${DOI}`, title: "Upland Roads", type: "article", publication_year: 2019, authorships: [] }] }));
+    const [both] = (await search(line, ctx(client()))).candidates;
+    expect(both).toMatchObject({ type: "article-journal", publisher: "Harbour Books" });
+    expect(both!.publisherPlace).toBeUndefined();
   });
 });
 
@@ -840,13 +877,21 @@ describe("titles with tags and coded signs (FR-1038)", () => {
     ["Okafor, The Upland Hamra Trade at 50", "The Upland<i>Hamra</i>Trade at 50", "The Upland Hamra Trade at 50"],
     ["Okafor, Reading Standing Stones in Madrid", "Reading <i>Standing Stones</i> in Madrid", "Reading Standing Stones in Madrid"],
     ["Okafor, Race, Class & Gender in Upland Towns", "Race, Class &amp; Gender in Upland Towns", "Race, Class & Gender in Upland Towns"],
-    // The service's tag stood inside a word: the other reading counts as the same title.
-    ["Okafor, Postmodernism in Upland Towns", "Post<i>modern</i>ism in Upland Towns", "Post modern ism in Upland Towns"],
+    // The service's tag stood inside a word: the typed line shows that it is one.
+    ["Okafor, Postmodernism in Upland Towns", "Post<i>modern</i>ism in Upland Towns", "Postmodernism in Upland Towns"],
+    ["Okafor, Latinx Workers in Upland Towns", "Latin<i>x</i> Workers in Upland Towns", "Latinx Workers in Upland Towns"],
+    ["Okafor, The Distinction of Towns", "T<scp>he</scp> D<scp>istinction</scp> of Towns", "The Distinction of Towns"],
   ])("%s: found and sure, and the record's title is plain text", async (line, given, plain) => {
     crossrefSays(line, { message: { items: [work(given)] } });
     const { candidates } = await search(line, ctx(client()), ["crossref"]);
     expect(candidates[0]).toMatchObject({ title: plain, container: "Journal of Race & Class", publisher: "Harbour & Sons" });
     expect(decideMatch(ref(line), candidates)).toEqual({ kind: "sure", id: candidates[0]!.id });
+  });
+
+  it("OpenAlex's title is read by the typed line too", async () => {
+    const line = "Okafor, Latinx Workers in Upland Towns";
+    openalexSays(line, oaWork("Latin<i>x</i> Workers in<i>Upland</i>Towns"));
+    expect((await search(line, ctx(client()), ["openalex"])).candidates[0]!.title).toBe("Latinx Workers in Upland Towns");
   });
 
   it("the same work from both services is one candidate, whichever of them kept the blanks", async () => {
