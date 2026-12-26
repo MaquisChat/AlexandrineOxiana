@@ -1468,6 +1468,12 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
       const ids = sf.assets.map((a) => a.id);
       expect(Object.keys(sf.source.provenance.fileHashes).sort()).toEqual([...ids].sort());
       expect(sf.assets.every((a) => a.encrypted === encrypted)).toBe(true);
+      // Sealed once: opened with the project's key, each holds its words.
+      const words = async (a: (typeof sf.assets)[number]) => {
+        const raw = await readFile(join(lib.root, a.path));
+        return (encrypted ? await decryptBytes((id) => ring.get(id), raw) : raw).toString("utf8");
+      };
+      expect(await Promise.all(sf.assets.map(words))).toEqual(["de", "en"].map((t) => `WEBVTT\n\n00:00.000 --> 00:01.000\ncaption words ${t}\n`));
       expect(await retentionDue(repo, p.id, new Date("2099-01-01T00:00:00Z"))).toEqual([{ sourceId: sf.source.id, assetIds: ids }]);
       await destroyRaw(repo, p.id, ids, "tester");
       expect(sf.assets.some((a) => existsSync(join(lib.root, a.path)))).toBe(false);
