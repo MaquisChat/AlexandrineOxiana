@@ -329,3 +329,30 @@ test("a page whose address is longer than the app accepts is saved under its can
   expect((await capture(long)).url).toBe(`${SITE}/search`);
   await page.close();
 });
+
+for (const [name, path, style] of [
+  ["the browser's own", "/bar", ""],
+  ["one the page has drawn", "/bar-styled", "::-webkit-scrollbar{width:14px;background:rgb(1,1,1)}::-webkit-scrollbar-thumb{background:rgb(2,2,2)}"],
+] as const) {
+  test(`no piece of the scroll bar is in the picture: ${name} (FR-1086)`, async () => {
+    serve(path, `<!doctype html><title>Bar</title><style>html{background:rgb(250,240,230)}body{width:900px}${style}</style>${words(400)}`);
+    const page = await open(SITE + path);
+    expect(await page.evaluate(() => document.documentElement.clientWidth)).toBeLessThan(1280); // the bar is there
+    const { width, height, columns } = await read(await capture(SITE + path), 1270, 1279);
+    expect(width).toBe(1280);
+    expect(height).toBeGreaterThan(H);
+    for (const column of columns) expect(column).toEqual([{ colour: "250,240,230", from: 0, to: height }]);
+    expect(await page.evaluate(() => [document.documentElement.clientWidth < 1280, document.documentElement.hasAttribute("style")])).toEqual([true, false]);
+    await page.close();
+  });
+}
+
+test("a page that snaps from section to section has no gap in its picture (FR-1086)", async () => {
+  serve("/snap", `<!doctype html><title>Snap</title><style>html{scroll-snap-type:y mandatory} body{margin:0} section{height:780px;scroll-snap-align:start}</style>${[1, 2, 3, 4].map((i) => `<section style="background:rgb(${i},150,150)"></section>`).join("")}`);
+  const page = await open(`${SITE}/snap`);
+  await page.evaluate(() => window.scrollTo({ top: 780, behavior: "instant" }));
+  const { columns } = await read(await capture(`${SITE}/snap`), 600);
+  expect(columns[0]).toEqual([1, 2, 3, 4].map((i) => ({ colour: `${i},150,150`, from: 780 * (i - 1), to: 780 * i })));
+  expect(await page.evaluate(() => window.scrollY)).toBe(780);
+  await page.close();
+});

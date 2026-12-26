@@ -217,10 +217,11 @@ publication time.
    appears once, where it belongs.
 2. When most of the text scrolls in a box of its own, or a dialog holds the page still, that box grows to the height
    of its text for the time of the picture. Small scrolling boxes stay as they are.
-3. Scroll one viewport at a time and take `tabs.captureVisibleTab` at most twice a second (the browser's
+3. The scroll bar is hidden, and a page that snaps from section to section stops doing so.
+4. Scroll one viewport at a time and take `tabs.captureVisibleTab` at most twice a second (the browser's
    limit, through one limiter shared by every capture the extension runs).
-4. Hide what is fixed to the window after the first frame, so it appears once.
-5. Stitch the frames on an `OffscreenCanvas`.
+5. Hide what is fixed to the window after the first frame, so it appears once.
+6. Stitch the frames on an `OffscreenCanvas`.
 
 Size limits:
 

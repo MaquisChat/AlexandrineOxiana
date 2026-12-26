@@ -137,7 +137,9 @@ export class PageScroller {
     this.root = win.document.documentElement;
     this.body = win.document.body;
     try {
-      this.put(this.root, { "scroll-behavior": "auto" });
+      // Nothing of a scroll bar in the picture, and no stops but those the capture asks for (FR-1086).
+      this.put(this.root, { "scroll-behavior": "auto", "scroll-snap-type": "none", "scrollbar-width": "none" });
+      if (this.body && !/^(?:none)?$/.test(this.css(this.body).scrollSnapType)) this.put(this.body, { "scroll-snap-type": "none" });
       this.liftBox();
       this.unstick();
     } catch (e) {
