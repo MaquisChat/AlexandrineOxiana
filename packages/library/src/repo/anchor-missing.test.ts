@@ -10,9 +10,20 @@ import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, openLibrary, type Library } from "../library.js";
 import { backupIfDue, listBackups } from "../export/backup.js";
+import { newAttentionId, readOutbox, writeOutbox } from "./attention.js";
+import { appendLibraryAudit } from "./library-audit.js";
+import { PolicyDeniedError } from "./errors.js";
+import { runMutation } from "./mutate.js";
+import { onProjectOpened } from "./repo.js";
+import type { RepoCore } from "./state.js";
 import { openTestRepo } from "./testing.js";
 
 const FAST = 2 ** 10;
+const PASS = "correct horse battery staple";
+/** The projects whose opening hooks ran. */
+const hooked: string[] = [];
+onProjectOpened(async (_repo, id) => void hooked.push(id));
+
 let tmp: string;
 let ring: KeyRing;
 
@@ -37,10 +48,10 @@ afterEach(async () => {
   await rm(tmp, { recursive: true, force: true });
 });
 
-async function setup(): Promise<{ root: string; projectId: string; folder: string }> {
+async function setup(encrypted = false): Promise<{ root: string; projectId: string; folder: string }> {
   const lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   const repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "t" });
-  const { project } = await repo.createProject({ name: "P", governanceYaml: "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\n", encryption: { enabled: false } });
+  const { project } = await repo.createProject({ name: "P", governanceYaml: "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\n", encryption: encrypted ? { enabled: true, passphrase: PASS } : { enabled: false } });
   await repo.createCollection(project.id, "A");
   await repo.createCollection(project.id, "B");
   await lib.close();
@@ -105,8 +116,8 @@ describe("missing anchor (R82)", () => {
 
 describe("a project's log that is not here, in a library several computers use (R1176, changes R82)", () => {
   /** Computer A's library: the project of `setup`, and one more whose log shows computer B that another one is there. */
-  async function late(): Promise<{ root: string; projectId: string; folder: string; away: string }> {
-    const s = await setup();
+  async function late(encrypted = false): Promise<{ root: string; projectId: string; folder: string; away: string }> {
+    const s = await setup(encrypted);
     const o = await open(s.root);
     await o.repo.createProject({ name: "Other", governanceYaml: "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\n", encryption: { enabled: false } });
     await o.lib.close();
@@ -148,6 +159,69 @@ describe("a project's log that is not here, in a library several computers use (
     expect(await segments(root, folder)).toHaveLength(1);
     expect(await backupIfDue(o.repo, projectId, new Date())).not.toBeNull();
     await o.lib.close();
+  });
+
+  it.each([
+    ["a change", false],
+    ["an unlock", true],
+    ["a refused change", false],
+  ])("%s that begins the log: what the opening found stands before it, once, and the check of the log goes on saying so", async (what, encrypted) => {
+    const { root, projectId, folder } = await late(encrypted);
+    ring.clear();
+    let o = await open(root, "dev-B");
+    if (what === "an unlock") await o.repo.unlockProject(projectId, PASS);
+    else if (what === "a refused change") {
+      const { core } = o.repo as unknown as { core: RepoCore };
+      await expect(runMutation(core, projectId, { action: "store", store: { identifiable: true, hasLocation: false } }, async () => {})).rejects.toBeInstanceOf(PolicyDeniedError);
+    } else await o.repo.createTag(projectId, "harbour");
+    if (!encrypted) await o.repo.createTag(projectId, "boat");
+    await o.lib.close();
+    const log = (await readFile((await segments(root, folder))[0]!, "utf8")).trim().split("\n").map((l) => JSON.parse(l) as { action: string; details?: object; decision?: { result: string } });
+    expect(log[0]).toMatchObject({ action: "audit.anchor-mismatch", details: { kind: "empty" } });
+    expect(log.filter((e) => e.action.startsWith("audit."))).toHaveLength(1);
+    expect(log[1]).toMatchObject(what === "an unlock" ? { action: "key.unlock" } : { decision: { result: what === "a change" ? "allow" : "deny" } });
+    ring.clear();
+    o = await open(root, "dev-B");
+    expect(await o.repo.verifyAudit(projectId)).toMatchObject({ ok: false, events: log.length, alteredAt: [expect.any(String)] });
+    await o.lib.close();
+  });
+
+  it("no opening hook runs for it, and none is left out for another project", async () => {
+    const { root, projectId } = await late();
+    hooked.length = 0;
+    const o = await open(root, "dev-B");
+    expect(hooked).toEqual(o.repo.listProjects().map((p) => p.id).filter((id) => id !== projectId));
+    expect(hooked).toHaveLength(1);
+    await o.lib.close();
+  });
+
+  it("a note of this computer that waits for it is delivered only once the log is here", async () => {
+    const { root, projectId, folder, away } = await late();
+    const id = newAttentionId();
+    const config = join(tmp, "config-dev-B");
+    const peek = await openLibrary(root, deps("dev-B"));
+    const libraryId = peek.id;
+    await peek.close();
+    await writeOutbox(config, libraryId, projectId, { formatVersion: 1, kind: "audit-unrecorded", id, action: "library.reconnect", details: { hint: "host-B:Lib" }, occurredAt: new Date().toISOString(), actor: "t", device: "dev-B", state: "ready", reason: "EIO" });
+    await (await open(root, "dev-B")).lib.close();
+    expect(await readdir(join(root, folder, "audit")).catch(() => [])).toEqual([]);
+    expect((await readOutbox(config, libraryId)).map((e) => e.record.id)).toEqual([id]);
+    await rename(away, join(root, folder, "audit"));
+    await (await open(root, "dev-B")).lib.close();
+    expect(await readOutbox(config, libraryId)).toEqual([]);
+  });
+
+  it("the other computer stands in the library's own log only: no entry either", async () => {
+    const { root, folder } = await setup();
+    const a = await open(root);
+    const { core } = a.repo as unknown as { core: RepoCore };
+    await appendLibraryAudit(core, { at: new Date().toISOString(), actor: "t", device: "dev-A", action: "store", details: {} });
+    await a.lib.close();
+    await rm(join(root, folder, "audit"), { recursive: true });
+    const b = await open(root, "dev-B");
+    expect(b.repo.integrityWarnings.map((w) => w.kind)).toEqual(["empty"]);
+    await b.lib.close();
+    expect(await readdir(join(root, folder, "audit")).catch(() => [])).toEqual([]);
   });
 
   it("this computer has a record of the log: recorded as before", async () => {

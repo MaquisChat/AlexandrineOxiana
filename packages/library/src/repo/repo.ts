@@ -884,7 +884,10 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
     const pending = isPending({ id: st.project.id, rel: st.rel });
     const anchor = anchors[core.anchorKey(st.project.id)];
     const problem = await unlessAsMoved(library, `${st.rel}/audit`, checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined));
-    if (events.length === 0 && !anchor && severalComputers(core)) st.logAwaited = true;
+    if (events.length === 0 && !anchor && severalComputers(core)) {
+      st.logAwaited = true;
+      if (problem) st.logFinding = { action: "audit.anchor-mismatch", entity: { type: "project", id: st.project.id }, details: { kind: problem.kind, detail: problem.detail } };
+    }
     const at = core.clock().toISOString();
     let appended = false;
     let problemToRecord = problem;
@@ -947,7 +950,8 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
       });
     }
     if ((!mayWrite() || blocked) && !failed) continue;
-    // The log that arrives would no longer fit: neither the finding nor a waiting note goes into it (the warning stands).
+    // The log that arrives would no longer fit: neither the finding (until an entry goes into it, `recordLogFinding`) nor a
+    // waiting note goes into it. The warning stands.
     if (logNotHere(st)) continue;
     // Such a log takes no entry about its head either: that too is recorded at the first ordinary opening (FR-1113).
     const auditCutOff = lines.some((l) => !l.trimmed && l.file.startsWith(`${st.rel}/audit/`));

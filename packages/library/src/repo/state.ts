@@ -344,6 +344,8 @@ export interface ProjectState {
    * computers use the library: it has not arrived yet, and the app writes nothing into it by itself (`logNotHere`).
    */
   logAwaited?: boolean;
+  /** What that opening found, for `RepoCore.recordLogFinding`. */
+  logFinding?: Pick<AuditInput, "action" | "entity" | "details">;
   /** The project's audit log did not verify when opened: marks cannot be recorded in it (Task 50). */
   auditUnverified?: boolean;
 }
@@ -769,8 +771,19 @@ export class RepoCore {
 
   /** Appends one audit event and records the new head as the external anchor. */
   async auditNow(st: ProjectState, input: AuditInput): Promise<void> {
+    await this.recordLogFinding(st, input.at);
     await st.audit.append(input);
     await this.updateAnchor(st, input.at);
+  }
+
+  /**
+   * What the opening found in a log it left empty (`logNotHere`) goes into it directly before its first entry, such as one
+   * of the person's change or of an unlock: after that entry nothing else would say that a log had been there.
+   */
+  async recordLogFinding(st: ProjectState, at: string): Promise<void> {
+    if (!st.logFinding || !logNotHere(st)) return;
+    await st.audit.append({ ...this.auditBase(st, at), ...st.logFinding });
+    await this.updateAnchor(st, at);
   }
 
   /** Best effort: a failed anchor write must not undo a committed mutation; the next open re-checks. */
