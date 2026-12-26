@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Asset, SourceFile, derivedFileName, encName, newId, originalFileName, sanitizeSegment, withCollisionSuffix } from "@ao/core";
 import { refuseUnknownTags } from "./collections.js";
 import { NotFoundError } from "./errors.js";
-import { decryptBytes, foldName, mimeFor, namesIn, readMaybe } from "./io.js";
+import { decryptBytes, foldName, mimeFor, readMaybe, takenNames } from "./io.js";
 import { runMutation, type MutateRequest, type RefuseHook, type Tx } from "./mutate.js";
 import { readFullData, writeProjectData } from "./projects.js";
 import { appendReviewEntry, appendReviewUpdate, queueUnlistedConflicts, readReviewEntries, resolveSettledCaptureEntries, type ReviewEntry, type ReviewInput } from "./review.js";
@@ -121,7 +121,7 @@ export function runImportChange<T>(
           if (tx.encrypted) name = encName(name);
           const dir = `${folder}/original`;
           await tx.mkdir(dir);
-          const taken = await namesIn(core.abs(dir));
+          const taken = await takenNames(core.root, dir, sf.assets);
           name = withCollisionSuffix(name, (n) => taken.has(foldName(n)));
           const rel = `${dir}/${name}`;
           if (input.fromEncrypted && !tx.encrypted) throw new TypeError("an encrypted input file needs an encrypted project");
@@ -163,7 +163,7 @@ export function runImportChange<T>(
           if (tx.encrypted) name = encName(name);
           const dir = `${folder}/derived`;
           await tx.mkdir(dir);
-          const taken = await namesIn(core.abs(dir));
+          const taken = await takenNames(core.root, dir, sf.assets);
           name = withCollisionSuffix(name, (n) => taken.has(foldName(n)));
           const rel = `${dir}/${name}`;
           const { sha256, bytes } = await tx.copyFile(core.abs(from.path), rel, {
