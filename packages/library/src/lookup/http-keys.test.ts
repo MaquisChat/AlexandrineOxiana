@@ -183,6 +183,25 @@ describe("a key by the request's host (R290 a)", () => {
     expect(await cacheText()).not.toContain(OA_KEY);
   });
 
+  it("FR-1050: a key that is refused (401) — the question is asked once more without it; Test's request is not; without a key a 401 is final", async () => {
+    // As OpenAlex does: an unknown key is refused on every address, also for what is free without one.
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: (p) => p.startsWith("/works/"), method: "GET" })
+      .reply((o) => (headersOf(o.headers).authorization ? { statusCode: 401, data: JSON.stringify({ error: "Invalid API key" }) } : { statusCode: 200, data: JSON.stringify({ id: "W1" }) }))
+      .persist();
+    const http = client({ keyFor: keys });
+    expect(await http.getJson("https://api.openalex.org/works/W1", { cacheKey: "r1", sensitive: true })).toEqual({ id: "W1" });
+    expect(requests.map((r) => r.headers.authorization)).toEqual([`Bearer ${OA_KEY}`, undefined]);
+    requests = [];
+    await expect(http.getJson("https://api.openalex.org/works/W2", { cacheKey: "r2", sensitive: true, refusedKeyFinal: true })).rejects.toMatchObject({ status: 401 });
+    expect(requests).toHaveLength(1);
+    requests = [];
+    agent.get("https://api.openalex.org").intercept({ path: "/authors/A1", method: "GET" }).reply(401, "no").persist();
+    await expect(http.getJson("https://api.openalex.org/authors/A1", { cacheKey: "r3", sensitive: true })).rejects.toMatchObject({ status: 401 });
+    expect(requests).toHaveLength(2); // once with the key, once without, and no more
+  });
+
   it("a key with a space, a control character or a line break is never sent (it could change the header)", async () => {
     for (const bad of ["two words", "line\r\nX-Evil: 1", "tab\there", ""]) {
       agent.get("https://api.openalex.org").intercept({ path: "/works/W7", method: "GET" }).reply(200, "{}", JSON_H);

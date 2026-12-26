@@ -32,6 +32,8 @@
  *    the key or the e-mail sent is not cached; no error's message or property carries the key (the library's own
  *    words are not passed on for a keyed request). `keyTag(host)` gives a digest of the key in use (never the key) for
  *    the pause of OpenAlex's daily allowance, which is kept per key (A2, R290 h).
+ *    FR-1050: a key that OpenAlex refuses (401) is left out and the same question asked once more, so that a wrong key
+ *    is never worse than none; `GetOptions.refusedKeyFinal` ("Test") keeps the refusal.
  *  - `postJson` (Elicit's search): one POST, never cached, never retried, never redirected, under its own time limit.
  *  - Under NODE_ENV=test only, AO_LOOKUP_FIXTURES replays recorded answers and fetches nothing
  *    (recorded.ts, R47/R130).
@@ -257,6 +259,8 @@ export interface GetOptions {
   final429?: (answer: RateLimitAnswer) => boolean;
   /** True: a 5xx answer is final for this request (not retried). Free-copy lookups set it (R257 i). */
   final5xx?: boolean;
+  /** True: a 401 to a request with a key is final, not asked again without the key ("Test" says it; FR-1050). */
+  refusedKeyFinal?: boolean;
   /** True: a time-out is final for this request (LookupSilentError; not retried). The Library of Congress sets it (FR-1039). */
   silentOnce?: boolean;
   /** FR-1039: called when no kept answer serves and the service would be asked; what it throws ends the lookup, nothing asked. */
@@ -859,7 +863,7 @@ export class HttpClient {
     leaveOut = false,
     onSend?: () => void,
     caller?: AbortSignal,
-    rules: Pick<GetOptions, "silentOnce"> = {},
+    rules: Pick<GetOptions, "silentOnce" | "refusedKeyFinal"> = {},
   ): Promise<{ status: 200 | 404; body: string | null; sent?: Record<string, string> }> {
     if (this.recorded) return this.recorded.answer(url);
     this.assertOpen(caller);
@@ -881,13 +885,14 @@ export class HttpClient {
     const params = query ? Object.entries(query) : [];
     const target = params.length ? `${url}${url.includes("?") ? "&" : "?"}${params.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&")}` : url;
     let lastError: LookupHttpError | undefined;
+    const send: { ua: string; key?: string; email?: string } = { ua, ...(key ? { key } : {}), ...(email ? { email } : {}) };
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       // R563 I1: before every retry too (a hold another call set meanwhile); and again just before the send, below. A
       // caller without the choice neither looks at nor waits for a hold (R563 I2).
       if (leaveOut && attempt > 0) this.leftOutIfHeld(host);
       let res: Awaited<ReturnType<HttpClient["fetchFollowingRedirects"]>> | undefined;
       try {
-        res = await this.fetchFollowingRedirects(target, { ua, ...(key ? { key } : {}), ...(email ? { email } : {}) }, leaveOut, onSend, caller);
+        res = await this.fetchFollowingRedirects(target, send, leaveOut, onSend, caller);
       } catch (e) {
         if (e instanceof LookupHttpError || e instanceof LookupLeftOutError) throw e; // refused redirect, oversized body, held: not retried
         // The library is being closed, or the caller stopped: a request in the air is abandoned and never sent again
@@ -905,6 +910,11 @@ export class HttpClient {
         // answer says nothing of the wait the service asked for since.
         if (res.status >= 200 && res.status < 300 && res.holdsAtSend === (this.holdsSet.get(host) ?? 0)) this.notBefore.delete(host);
         if (res.status === 200) return { status: 200, body: res.body, sent };
+        if (res.status === 401 && send.key && !rules.refusedKeyFinal) {
+          delete send.key; // FR-1050: once more without it (a second 401 ends the lookup below)
+          attempt--;
+          continue;
+        }
         if (res.status === 404 || res.status === 410) return { status: 404, body: null, sent };
         // R556 (2) i, R563 I1: a 429 (a minute when it names no time), or a 503 that asks for a wait, sets the host's
         // hold, whoever received it; a call with the choice is then left out at once, any other goes on as before.

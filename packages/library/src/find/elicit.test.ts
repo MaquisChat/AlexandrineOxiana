@@ -339,6 +339,21 @@ describe("Elicit in the search", () => {
   });
 });
 
+describe("an OpenAlex key that is refused (FR-1050)", () => {
+  it("makes Find no worse than no key: the search is sure of the work as without one", async () => {
+    agent.get("https://api.crossref.org").intercept({ path: () => true, method: "GET" }).reply(200, JSON.stringify({ message: { items: [] } }), JSON_H).persist();
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: `/works?search=${enc(LINE)}&per-page=5`, method: "GET" })
+      .reply((o) => (headersOf(o.headers).authorization ? { statusCode: 401, data: JSON.stringify({ error: "Invalid API key" }) } : { statusCode: 200, data: fixture("openalex-distinction.json"), responseOptions: JSON_H }))
+      .persist();
+    const r = await searchWorks(ref(LINE), ctx(client({ keyFor: (h) => (h === "api.openalex.org" ? OA_KEY : undefined) })), { sources: ["crossref", "openalex"] });
+    expect(r.notes).toEqual([]);
+    expect(decideMatch(ref(LINE), r.candidates).kind).toBe("sure");
+    expect(requests.filter((x) => x.origin === "https://api.openalex.org").map((x) => x.headers.authorization)).toEqual([`Bearer ${OA_KEY}`, undefined]);
+  });
+});
+
 describe("the keys' reach (R290 a): over every request a search, a people lookup, a works lookup, a free-copy lookup and a Test make", () => {
   it("OpenAlex's key only on requests to api.openalex.org, only in the Authorization header; Elicit's only to elicit.com; never in an address", async () => {
     const json = (origin: string, body: unknown) => agent.get(origin).intercept({ path: () => true, method: () => true }).reply(200, JSON.stringify(body), JSON_H).persist();

@@ -441,6 +441,7 @@ export async function testSearchSource(
         sensitive: true,
         final429: () => true,
         final5xx: true,
+        refusedKeyFinal: true,
         ...(target.query ? { query: target.query } : {}),
       });
       if (body === null) return "answered"; // 404: the service answered that it has no such work
