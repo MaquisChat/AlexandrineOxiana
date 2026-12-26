@@ -100,6 +100,18 @@ async function writeExport(name: string, text: string): Promise<string> {
   return p;
 }
 
+/** Runs `fn` as on a computer in this time zone; the zone the tests run in comes back after it. */
+async function inZone<T>(zone: string, fn: () => Promise<T>): Promise<T> {
+  const before = process.env.TZ;
+  process.env.TZ = zone;
+  try {
+    return await fn();
+  } finally {
+    if (before === undefined) delete process.env.TZ;
+    else process.env.TZ = before;
+  }
+}
+
 /** The review's 50-entry file: entry 10 lost its closing brace, entry 40 ends with an extra one. */
 const brokenFifty = () => {
   const parts: string[] = ["% Exported by a reference manager", ""];
@@ -374,7 +386,7 @@ describe("calibreAdapter", () => {
 
   it("joins books, authors, identifiers, tags and format files; refuses paths outside the library", async () => {
     const before = await sha(calibre.db);
-    const items = await collect(calibreAdapter(calibre.dir));
+    const items = await inZone("Africa/Lagos", () => collect(calibreAdapter(calibre.dir)));
     expect(items).toHaveLength(6);
     expect(items.map(title)).toEqual(["Feeding the City", "Markets and Memory", "Outside the Library", "Absolute Path", "Sneaky Name", "Lost Format"]);
 
@@ -382,7 +394,7 @@ describe("calibreAdapter", () => {
     expect(ok.unreadable).toBeUndefined();
     expect(ok.referenceMetadata?.type).toBe("book");
     expect(ok.referenceMetadata?.creators).toEqual(OKAFOR_CREATORS);
-    expect(ok.referenceMetadata?.issued).toBe("2024-03-01");
+    expect(ok.referenceMetadata?.issued).toBe("2024-03"); // 1 March 2024 in Lagos; Calibre's day is not kept
     expect(ok.referenceMetadata?.identifiers).toMatchObject({ isbn: ["9780262033848"], doi: "10.5555/ao.urban.2024.017" });
     expect(ok.tags).toEqual(["food systems", "Lagos"]);
     expect(ok.externalKeys).toEqual({ "calibre-book": "1", "calibre-uuid": "11111111-1111-4111-8111-111111111111" });
@@ -391,7 +403,7 @@ describe("calibreAdapter", () => {
 
     expect(items[1]!.files).toEqual([]);
     expect(items[1]!.unreadable).toBeUndefined();
-    expect(items[1]!.referenceMetadata?.issued).toBe("2019-01-01");
+    expect(items[1]!.referenceMetadata?.issued).toBe("2019-01");
     expect(items[2]!.referenceMetadata?.issued).toBeUndefined(); // Calibre's "undefined" date
     for (const i of items.slice(2, 5)) {
       // Traversal: the format file is skipped with a note; the book's metadata still imports.
@@ -408,6 +420,52 @@ describe("calibreAdapter", () => {
     expect(await readdir(work)).toEqual([]);
     // Stable keys.
     expect((await collect(calibreAdapter(calibre.dir))).map((i) => i.key)).toEqual(items.map((i) => i.key));
+  });
+
+  describe("FR-1024 (1): the publication date is read in this computer's time zone, as Calibre reads it", () => {
+    /** The date of "Markets and Memory" on a computer in this time zone, when its library holds `stored`. */
+    const issuedIn = (zone: string, stored: string | null) => {
+      const db = new Database(calibre.db);
+      db.prepare("UPDATE books SET pubdate = ? WHERE id = 2").run(stored);
+      db.close();
+      return inZone(zone, async () => byTitle(await collect(calibreAdapter(calibre.dir)), "Markets and Memory")!.referenceMetadata?.issued);
+    };
+
+    // What Calibre 9.21.0 writes for the day: its midnight in that time zone, in UTC.
+    it.each([
+      // East of Greenwich midnight is the evening before in UTC: a month, or a year, too early in the text itself.
+      ["Africa/Lagos", "1 January 2019", "2018-12-31 23:00:00+00:00", "2019-01"],
+      ["Africa/Lagos", "1 March 2019", "2019-02-28 23:00:00+00:00", "2019-03"],
+      ["Africa/Lagos", "15 March 2019, for a file that says only March", "2019-03-14 23:00:00+00:00", "2019-03"],
+      ["Pacific/Auckland", "1 January 2019, thirteen hours ahead", "2018-12-31 11:00:00+00:00", "2019-01"],
+      // From an EPUB 3 file, and from its command line, Calibre writes a day too late.
+      ["Africa/Lagos", "1 January 2019 from an EPUB 3 file", "2019-01-02 00:00:00+00:00", "2019-01"],
+      ["America/New_York", "1 January 2019 from an EPUB 3 file", "2019-01-02 00:00:00+00:00", "2019-01"],
+      // The offset is that of the day itself: an hour in winter, two in summer time.
+      ["Europe/Berlin", "1 January 2019", "2018-12-31 23:00:00+00:00", "2019-01"],
+      ["Europe/Berlin", "1 April 2020, three days into summer time", "2020-03-31 22:00:00+00:00", "2020-04"],
+      ["Europe/Berlin", "1 November 2020, a week after it", "2020-10-31 23:00:00+00:00", "2020-11"],
+      ["America/Asuncion", "1 October 2017, when summer time began at that very midnight", "2017-10-01 04:00:00+00:00", "2017-10"],
+      // West of Greenwich midnight is later on the same day in UTC.
+      ["America/New_York", "1 January 2019", "2019-01-01 05:00:00+00:00", "2019-01"],
+      ["America/New_York", "1 April 2019, in summer time", "2019-04-01 04:00:00+00:00", "2019-04"],
+      // A file that gives its date in UTC: Calibre itself shows December 2018 there.
+      ["America/New_York", "midnight UTC, still 31 December 2018 there", "2019-01-01 00:00:00+00:00", "2018-12"],
+      // Calibre reads these too: another offset, and none (UTC).
+      ["America/New_York", "1 January 2019, with its offset", "2019-01-01 00:00:00-05:00", "2019-01"],
+      ["Africa/Lagos", "1 January 2019, without an offset", "2018-12-31 23:00:00", "2019-01"],
+    ])("in %s: %s", async (zone, _day, stored, month) => {
+      expect(await issuedIn(zone, stored)).toBe(month);
+    });
+
+    it.each(["Africa/Lagos", "America/New_York"])("in %s: Calibre's date for \"none\" gives no date", async (zone) => {
+      expect(await issuedIn(zone, "0101-01-01 00:00:00+00:00")).toBeUndefined();
+      expect(await issuedIn(zone, null)).toBeUndefined();
+    });
+
+    it("a bare year stays the year", async () => {
+      expect(await issuedIn("America/New_York", "2001")).toBe("2001");
+    });
   });
 
   it("R75 I1: a torn metadata.db is never read: the hot -journal is copied and rolled back", async () => {
@@ -1107,6 +1165,57 @@ processing:
     expect(report.fileNotes.filter((n) => n.note === "attached file not found")).toHaveLength(1);
     expect(sfs.every((sf) => sf.source.provenance.captureMethod === "calibre_import")).toBe(true);
     expect(await readdir(join(lib.root, ".tmp")).then((ns) => ns.filter((n) => n.startsWith("batch-")))).toEqual([]);
+  });
+
+  it("FR-1024 (1): books that came in with the evening before as their date are met by a second import as before, and keep that date", async () => {
+    const calibre = buildCalibreLibrary(join(tmp, "Calibre Library"), { pdf: pdfs["files/okafor2024feeding.pdf"]! });
+    // Beside a book with a file (1) and one with neither a file nor a DOI or ISBN (2), one that only its ISBN names.
+    const db = new Database(calibre.db);
+    db.exec(`INSERT INTO books (id, title, pubdate, path) VALUES (7, 'Harbour Songs', '2018-12-31 23:00:00+00:00', 'Tunde Adebayo/Harbour Songs (7)');
+      INSERT INTO books_authors_link (book, author) VALUES (7, 3); INSERT INTO identifiers (book, type, val) VALUES (7, 'isbn', '9780306406157');`);
+    db.close();
+    /** The same library, its dates as the import read them before: the first ten characters of what Calibre holds. */
+    const early: Record<string, string> = { "Feeding the City": "2024-02-29", "Markets and Memory": "2018-12-31", "Harbour Songs": "2018-12-31" };
+    const readBefore = (): ImportSourceAdapter => {
+      const now = calibreAdapter(calibre.dir);
+      return {
+        ...now,
+        async *scan(signal, c) {
+          for await (const i of now.scan(signal, c)) {
+            const issued = early[title(i) ?? ""];
+            yield issued ? { ...i, referenceMetadata: { ...i.referenceMetadata, issued } } : i;
+          }
+        },
+      };
+    };
+    const bulk = bulkImport();
+    const dated = async (p: Project) => {
+      const sfs = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+      return new Map(sfs.filter((sf) => sf.source.issued).map((sf) => [sf.source.id, `${primary(sf.source.title)} ${sf.source.issued}`]));
+    };
+    /** Imports the library twice, first with `first`; what the second import did, and the dates of the first one's sources after it. */
+    const twice = async (first: ImportSourceAdapter) => {
+      const p = await project();
+      await (await bulk.startBatch(p.id, first)).done;
+      const before = await dated(p);
+      const h = await bulk.startBatch(p.id, calibreAdapter(calibre.dir));
+      const { counts } = await h.done;
+      const after = await dated(p);
+      const likely = (await bulk.listReview(p.id, h.batchId)).flatMap((e) => (e.duplicateOf ? [`${before.get(e.duplicateOf.sourceId)}: ${e.duplicateOf.reason}`] : []));
+      return { counts, likely, kept: [...before.keys()].map((id) => after.get(id)).sort(), added: [...after].filter(([id]) => !before.has(id)).map(([, d]) => d) };
+    };
+    await inZone("Africa/Lagos", async () => {
+      const old = await twice(readBefore());
+      expect(old.counts).toMatchObject({ items: 7, duplicates: 1, merged: 1, updated: 0, conflicts: 0, failed: 0 }); // the file, the ISBN
+      expect(old.kept).toEqual(["Feeding the City 2024-02-29", "Harbour Songs 2018-12-31", "Markets and Memory 2018-12-31"]);
+      expect(old.likely).toEqual(["Markets and Memory 2018-12-31: fuzzy"]);
+      expect(old.added).toEqual(["Markets and Memory 2019-01"]);
+      // The same as for a library that came in with today's dates.
+      const today = await twice(calibreAdapter(calibre.dir));
+      expect(today.kept).toEqual(["Feeding the City 2024-03", "Harbour Songs 2019-01", "Markets and Memory 2019-01"]);
+      expect(today.counts).toEqual(old.counts);
+      expect(today.likely).toEqual(["Markets and Memory 2019-01: fuzzy"]);
+    });
   });
 
   it("R69: a Latin-1 .bib imports with the right names, and the Windows-1252 note is in the dry run and the report", async () => {

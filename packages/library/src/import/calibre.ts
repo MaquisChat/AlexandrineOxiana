@@ -56,6 +56,23 @@ export const CALIBRE_FILE_NOTE = "attached file is outside the Calibre library";
 /** Calibre's "no date" (UNDEFINED_DATE) and anything before year 1000 are not dates. */
 const isRealDate = (d: string) => /^\d{4}/u.test(d) && Number(d.slice(0, 4)) >= 1000;
 
+/** A moment as Calibre writes it ("2018-12-31 23:00:00+00:00"); one without an offset is in UTC. */
+const MOMENT = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$/u;
+
+/**
+ * The year and month of a stored publication date (FR-1024), undefined for "no date". Calibre writes the computer's
+ * midnight of the day in UTC: in Lagos, 1 January 2019 is "2018-12-31 23:00:00+00:00". So the date is read in this
+ * computer's own time zone, as Calibre reads it. The day is not kept: Calibre itself says that it can be wrong by one, and
+ * where a file gives no day it writes the 15th.
+ */
+function issuedOf(stored: string): string | undefined {
+  const m = MOMENT.exec(stored);
+  const at = m ? new Date(`${m[1]}T${m[2]}${m[3] ?? "Z"}`) : undefined;
+  // Anything else (a bare year) is no moment to read in a time zone: its own year and month.
+  const read = at && !Number.isNaN(at.getTime()) ? `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}` : stored.slice(0, 7);
+  return isRealDate(read) ? read : undefined;
+}
+
 export interface CalibreCopy {
   path: string;
   remove(): Promise<void>;
@@ -128,8 +145,8 @@ function readBooks(dbPath: string): CalibreBook[] {
       if (title) f.title = title;
       const creators = (authors.get(b.id) ?? []).map((a) => parseName(text(a.name))).filter((c): c is Creator => !!c);
       if (creators.length) f.creators = creators;
-      const pub = text(b.pubdate);
-      if (pub && isRealDate(pub)) f.issued = pub.slice(0, 10);
+      const issued = issuedOf(text(b.pubdate));
+      if (issued) f.issued = issued;
       const publisher = text(publishers.get(b.id)?.[0]?.name);
       if (publisher) f.publisher = publisher;
       for (const i of ids.get(b.id) ?? []) {

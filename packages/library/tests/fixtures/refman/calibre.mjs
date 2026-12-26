@@ -4,9 +4,13 @@
 // Nothing binary is committed: tests call `buildCalibreLibrary(dir)` into a temp folder, and
 // `node packages/library/tests/fixtures/refman/calibre.mjs <dir>` writes one for inspection.
 //
+// Dates have the form in which Calibre 9.21.0 itself writes them (FR-1024): the publication date is the computer's own
+// midnight of that day, written in UTC. This library was written in Lagos (UTC+1), so a test that looks at a book's date
+// sets the time zone Africa/Lagos.
+//
 // Books:
-//   1  "Feeding the City"   Ngozi Okafor, Jan Müller   PDF + EPUB present, ISBN + DOI, two tags
-//   2  "Markets and Memory" Tunde Adebayo              no formats (metadata only)
+//   1  "Feeding the City"   Ngozi Okafor, Jan Müller   1 March 2024; PDF + EPUB present, ISBN + DOI, two tags
+//   2  "Markets and Memory" Tunde Adebayo              1 January 2019; no formats (metadata only)
 //   3  "Outside the Library"                           path "../outside" (traversal)
 //   4  "Absolute Path"                                 path is absolute
 //   5  "Sneaky Name"                                   data.name "../../escape"
@@ -32,7 +36,8 @@ CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, tag
 CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER NOT NULL, format TEXT NOT NULL COLLATE NOCASE, uncompressed_size INTEGER NOT NULL, name TEXT NOT NULL, UNIQUE(book, format));
 `;
 
-const UNDEFINED_DATE = "0101-01-01T00:00:00+00:00";
+/** What Calibre writes for a book without a date, in every time zone. */
+const UNDEFINED_DATE = "0101-01-01 00:00:00+00:00";
 
 /**
  * Writes `<dir>/metadata.db` and the book files. `pdf` is the bytes written for each PDF format file
@@ -54,7 +59,7 @@ export function buildCalibreLibrary(dir, files) {
     const tag = db.prepare("INSERT INTO tags (id, name) VALUES (?, ?)");
     const btl = db.prepare("INSERT INTO books_tags_link (book, tag) VALUES (?, ?)");
     const data = db.prepare("INSERT INTO data (book, format, uncompressed_size, name) VALUES (?, ?, ?, ?)");
-    const ts = "2024-05-01T10:00:00+00:00";
+    const ts = "2024-05-01 10:00:00.131361+00:00";
     db.transaction(() => {
       author.run(1, "Ngozi Okafor", "Okafor, Ngozi");
       author.run(2, "Jan Müller", "Müller, Jan");
@@ -62,7 +67,7 @@ export function buildCalibreLibrary(dir, files) {
       tag.run(1, "food systems");
       tag.run(2, "Lagos");
 
-      book.run(1, "Feeding the City", "Feeding the City", ts, "2024-03-01T00:00:00+00:00", "Okafor, Ngozi", "Ngozi Okafor/Feeding the City (1)", "11111111-1111-4111-8111-111111111111");
+      book.run(1, "Feeding the City", "Feeding the City", ts, "2024-02-29 23:00:00+00:00", "Okafor, Ngozi", "Ngozi Okafor/Feeding the City (1)", "11111111-1111-4111-8111-111111111111");
       bal.run(1, 1);
       bal.run(1, 2);
       ident.run(1, "isbn", "9780262033848");
@@ -72,7 +77,7 @@ export function buildCalibreLibrary(dir, files) {
       data.run(1, "PDF", files.pdf.length, "Feeding the City - Ngozi Okafor");
       data.run(1, "EPUB", (files.epub ?? files.pdf).length, "Feeding the City - Ngozi Okafor");
 
-      book.run(2, "Markets and Memory", "Markets and Memory", ts, "2019-01-01T00:00:00+00:00", "Adebayo, Tunde", "Tunde Adebayo/Markets and Memory (2)", "22222222-2222-4222-8222-222222222222");
+      book.run(2, "Markets and Memory", "Markets and Memory", ts, "2018-12-31 23:00:00+00:00", "Adebayo, Tunde", "Tunde Adebayo/Markets and Memory (2)", "22222222-2222-4222-8222-222222222222");
       bal.run(2, 3);
 
       book.run(3, "Outside the Library", "Outside the Library", ts, UNDEFINED_DATE, "", "../outside", "33333333-3333-4333-8333-333333333333");
