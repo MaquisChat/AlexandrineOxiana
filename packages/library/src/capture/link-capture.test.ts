@@ -152,6 +152,23 @@ describe("stripSnapshot", () => {
     expect(s).toEqual({ id: "x", title: "t", nested: { ok: 1, list: [{ keep: 2 }] } });
   });
 
+  it("FR-1034: what a platform says about the signed-in person is dropped; the post's counts, the person's own counts and the channel owner's heart stay", () => {
+    const s = stripSnapshot({
+      liked: true, has_liked: false, hasLiked: true, digged: true, collected: false, saved: true, viewer_has_saved: true,
+      likes: 3, like_count: 4, following: 12, comment: { text: "t", is_favorited: true },
+      stats: { diggCount: 10, collectCount: 5 }, author: { uniqueId: "a", relation: 2 },
+      user: {
+        username: "b", follower_count: 7, following_count: 8, count_followed: 9, count_saved: 0, count_mutual: 2, mutual_followers_count: 2, following: true, followed_by_viewer: true,
+        profile_context_links_with_user_ids: [{ username: "c" }], friendship_status: { following: true, is_bestie: false },
+      },
+    });
+    expect(s).toEqual({
+      likes: 3, like_count: 4, following: 12, comment: { text: "t", is_favorited: true },
+      stats: { diggCount: 10, collectCount: 5 }, author: { uniqueId: "a" },
+      user: { username: "b", follower_count: 7, following_count: 8, count_followed: 9 },
+    });
+  });
+
   it("an address in the metadata that cannot be decoded is kept without its query; the rest is stripped as usual (R379, WB1 I4)", () => {
     const s = stripSnapshot({ uploader_url: "https://www.tiktok.com/@%ZZ?x=1", channel_url: "https://www.youtube.com/@%E0%A4%A", webpage_url: "https://www.tiktok.com/@%ZZ/video/123", title: "t" });
     expect(s).toEqual({ uploader_url: "https://www.tiktok.com/@%ZZ", channel_url: "https://www.youtube.com/@%E0%A4%A", webpage_url: "https://www.tiktok.com/@%ZZ/video/123", title: "t" });
@@ -1057,5 +1074,115 @@ describe("FR-825 point 4: a link capture's transcription in an encrypted project
     }
     // The work folders are gone with what was sealed into them (dropStoredCopies, then the capture's own end).
     expect((await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("capture-") || n.startsWith("worker-"))).toEqual([]);
+  });
+});
+
+describe("FR-1034: the signed-in person and the place of a post", () => {
+  const TT_PHOTO = "https://www.tiktok.com/@fake.dancer/photo/7000000000000000002";
+  /** What the made-up posts say of their place: its name, its number, its short name, its address. */
+  const PLACE: Record<string, string[]> = {
+    [IG]: ["Riverside Market Hall", "900000000000077", "riverside-market-hall", "location_"],
+    [TT_PHOTO]: ["Riverside Dance Hall", "900000000000088", "Example Quay", "locationCreated"],
+    [YT]: ["KUMASI TEST MARKET"],
+  };
+  const hiding = (mode: string) => `${GOV}sharing:\n  locationMetadata: ${mode}\n`;
+  const details = async (sf: SourceFile): Promise<Array<Record<string, unknown>>> => {
+    const out = [];
+    for (const a of fileOf(sf, "platform-metadata")) {
+      const raw = await readFile(join(lib.root, a.path));
+      out.push(JSON.parse((a.encrypted ? await decryptBytes((id) => ring.get(id), raw) : raw).toString("utf8")) as Record<string, unknown>);
+    }
+    return out;
+  };
+  /** Every file of the library (as it lies on the disk) that holds one of the words. */
+  const holding = async (words: string[]): Promise<string[]> => {
+    const out: string[] = [];
+    for (const e of await readdir(lib.root, { recursive: true, withFileTypes: true })) {
+      if (!e.isFile()) continue;
+      const text = await readFile(join(e.parentPath, e.name), "utf8");
+      for (const w of words) if (text.includes(w)) out.push(`${e.name}: ${w}`);
+    }
+    return out;
+  };
+  const placedStores = async (folder: string) =>
+    (await auditEvents(folder)).filter((e) => e.action === "store" && e.decision?.conditions?.some((c) => (c as { type?: string }).type === "location"));
+
+  it("whether the signed-in person liked or saved a post, or knows its author, is stored nowhere; the post's counts are", async () => {
+    const p = await project();
+    const words = ['"liked"', '"digged"', '"collected"', '"relation"'];
+    const stored: Array<Record<string, unknown>> = [];
+    for (const url of [IG, TT_PHOTO]) {
+      const out = await capture.captureUrl(p.id, url, { transcribe: false });
+      expect([url, out.status]).toEqual([url, "created"]);
+      const sf = await repo.getSource(p.id, out.sourceId!);
+      stored.push((await details(sf))[0]!, sf.source.provenance.platformSnapshot as Record<string, unknown>);
+    }
+    expect(await holding(words)).toEqual([]);
+    for (const ig of stored.slice(0, 2)) expect(ig).toMatchObject({ likes: 42, tags: ["rivers", "markets"] });
+    for (const tt of stored.slice(2)) expect(tt).toMatchObject({ stats: { diggCount: 10, collectCount: 5 }, author: { uniqueId: "fake.dancer" } });
+  });
+
+  it.each(["coarsen", "strip"])("a project that hides places (%s) and is not encrypted stores the post without its place: no file of the library holds it, and nothing else is missing", async (mode) => {
+    const p = await project(hiding(mode));
+    for (const url of [IG, TT_PHOTO, YT]) {
+      const out = await capture.captureUrl(p.id, url, { transcribe: false });
+      // Saved as before: not refused, and no word about it.
+      expect([url, out.status, out.reason]).toEqual([url, "created", undefined]);
+      const again = await capture.captureUrl(p.id, url, { transcribe: false, refreshIfExists: true });
+      expect([url, again.status, again.reason]).toEqual([url, "refreshed", undefined]);
+      expect(await details(await repo.getSource(p.id, out.sourceId!))).toHaveLength(2);
+    }
+    expect(await holding(Object.values(PLACE).flat())).toEqual([]);
+    expect(await placedStores(p.folder)).toEqual([]);
+    const of = async (platform: string) => {
+      for (const id of repo.listSourceIds(p.id)) {
+        const sf = await repo.getSource(p.id, id);
+        if (sf.source.identifiers.platform === platform) return details(sf);
+      }
+      return [];
+    };
+    for (const d of await of("instagram")) {
+      expect(d).toMatchObject({ post_shortcode: "CfAkEcArO01", likes: 42, coauthors: [{ username: "fake_second_author" }], tagged_users: [{ username: "fake_tagged_person" }] });
+    }
+    for (const d of await of("tiktok")) expect(d).toMatchObject({ id: "7000000000000000002", desc: expect.stringContaining("Market colours"), author: { nickname: "Fake Dancer" } });
+    for (const d of await of("youtube")) expect(d).toMatchObject({ id: "aoTest00001", duration: 61, tags: expect.any(Array) });
+  });
+
+  it("an encrypted project stores the place sealed, by the decision a photo with a place gets", async () => {
+    const p = await project(ENC_GOV, true);
+    for (const url of [IG, TT_PHOTO, YT]) {
+      const before = (await placedStores(p.folder)).length;
+      const out = await capture.captureUrl(p.id, url, { transcribe: false });
+      expect([url, out.status, out.reason]).toEqual([url, "created", undefined]);
+      expect([url, (await placedStores(p.folder)).slice(before).map((e) => [e.decision?.result, e.decision?.conditions])]).toEqual([
+        url, [["allow_with_conditions", [{ type: "encrypt" }, { type: "location", mode: "coarsen" }]]],
+      ]);
+      const again = await capture.captureUrl(p.id, url, { transcribe: false, refreshIfExists: true });
+      expect([url, again.status]).toEqual([url, "refreshed"]);
+      expect([url, (await placedStores(p.folder)).length - before]).toEqual([url, 2]);
+      const sf = await repo.getSource(p.id, out.sourceId!);
+      for (const d of [...(await details(sf)), sf.source.provenance.platformSnapshot]) for (const w of PLACE[url]!) expect([url, w, JSON.stringify(d).includes(w)]).toEqual([url, w, true]);
+    }
+    expect(await holding(Object.values(PLACE).flat())).toEqual([]); // sealed
+  });
+
+  it('with the rule "keep" the place is stored as before, in a project that is not encrypted too', async () => {
+    const p = await project(hiding("keep"));
+    for (const url of [IG, TT_PHOTO, YT]) {
+      const out = await capture.captureUrl(p.id, url, { transcribe: false });
+      expect([url, out.status]).toEqual([url, "created"]);
+      const sf = await repo.getSource(p.id, out.sourceId!);
+      for (const d of [...(await details(sf)), sf.source.provenance.platformSnapshot]) for (const w of PLACE[url]!) expect([url, w, JSON.stringify(d).includes(w)]).toEqual([url, w, true]);
+    }
+    expect(await placedStores(p.folder)).toEqual([]);
+  });
+
+  it("a place that is there but empty is no place: the details are stored as they are", async () => {
+    const { hasPlace, withoutPlace } = await import("./snapshot.js");
+    const none = { location: null, location_name: "", poi: {}, user: { city_name: "", zip: "" }, images: [{ width: 1 }] };
+    expect(hasPlace(none)).toBe(false);
+    expect(hasPlace({ user: { posts: [{ contentLocation: { address: "x" } }] } })).toBe(true);
+    expect(withoutPlace({ id: 1, location_id: 5, user: { username: "a", latitude: 0, longitude: 1.5 }, list: [{ locationCreated: "GB", ok: true }], description: "At the location of the market" }))
+      .toEqual({ id: 1, user: { username: "a" }, list: [{ ok: true }], description: "At the location of the market" });
   });
 });

@@ -1241,6 +1241,14 @@ export function addCapturedOriginal(
   });
 }
 
+/**
+ * Package-internal (link and profile capture, FR-1034): `addOriginalAsset` for new, dated details of a post that hold its
+ * place: the store is asked for as for a photo with a place.
+ */
+export function addLocatedDetails(repo: Repo, projectId: string, sourceId: string, input: OriginalAssetInput): Promise<Asset> {
+  return addOriginalAsset(cores.get(repo)!, projectId, sourceId, input, { hasLocation: true });
+}
+
 /** Package-internal (R83): records a viewing proxy as a derived asset and removes its pending entry, in one governed change. */
 export function addProxyAsset(
   repo: Repo,

@@ -10,10 +10,14 @@
  * - signed, expiring or tracking media links: `url`, `formats`, `requested_*`, `subtitles`,
  *   `automatic_captions`, `thumbnail(s)`, `manifest_url`, `fragment_base_url`, `fragments`,
  *   gallery-dl's `display_url`/`video_url`;
+ * - what a platform says about the person who is signed in (FR-1034, `aboutSignedIn`): whether they liked or
+ *   saved the post, whether they follow the account;
  * - the tool's local file paths (`filepath`, `*_filename`, `__*`, and any string value that starts
  *   with the home folder, a temp folder or the library);
  * and every remaining string that is an http(s) URL loses its query and fragment (a platform page
  * link becomes its canonical form, which keeps only YouTube's `v`/`list`).
+ *
+ * The place of a post is kept or taken out by the project's rule for places (FR-1034): `hasPlace`, `withoutPlace`.
  */
 import { homedir, tmpdir } from "node:os";
 import type { FieldEvidence, SourceDraft } from "@ao/core";
@@ -34,6 +38,21 @@ const SECRET_WORDS = new Set([
 ]);
 /** Words that name a secret when directly followed by `key` (`api_key`, `AccessKeyId`); a bare `key` is kept (`extractor_key`). */
 const KEY_PREFIXES = new Set(["api", "access", "private", "secret"]);
+/**
+ * What a platform says about the signed-in person, by the words of the key (`hasLiked` is `has_liked`): gallery-dl's own
+ * names (`liked`, `count_saved`, `count_mutual`, `friendship_status`, `followed_by_viewer`) and the platforms' names in
+ * what it passes on as it came (a person's record from Instagram, a whole post from TikTok). yt-dlp gives none: its
+ * `is_favorited` is the channel owner's heart on a comment, and is kept, as every count of the post is.
+ */
+const SIGNED_IN_KEYS = new Set([
+  "liked", "has_liked", "digged", "user_digged", "collected", "saved", "has_saved", "count_saved", "edge_saved_media", "relation", "friendship_status",
+]);
+const SIGNED_IN_WORDS = new Set(["viewer", "mutual"]);
+/** The names a place has in the details: gallery-dl's four (Instagram), yt-dlp's one (YouTube), TikTok's, and the address in a person's record from Instagram. */
+const PLACE_KEYS = new Set([
+  "location", "location_id", "location_name", "location_slug", "location_url", "location_created", "content_location", "poi",
+  "latitude", "longitude", "address_street", "city_name", "zip", "business_address_json",
+]);
 /** Absolute paths that point into a user's home, a temp folder or a library (never stored). */
 const LOCAL_PATH = /^(\/home\/|\/Users\/|\/root\/|\/tmp\/|\/var\/folders\/|\/private\/(var|tmp)\/|[A-Za-z]:\\(Users|Windows\\Temp)\\|~\/)/;
 
@@ -54,6 +73,13 @@ function dropKey(k: string): boolean {
   if (DROP_KEYS.has(lower) || lower.startsWith("requested_") || k.startsWith("__") || lower.endsWith("_filename") || lower.endsWith("_filepath")) return true;
   const words = keyWords(k);
   return words.some((w, i) => SECRET_WORDS.has(w) || (w === "key" && i > 0 && KEY_PREFIXES.has(words[i - 1]!)));
+}
+
+/** FR-1034: `following` is a count in a profile's record, and yes or no about the signed-in person elsewhere. */
+function aboutSignedIn(k: string, value: unknown): boolean {
+  const words = keyWords(k);
+  const name = words.join("_");
+  return SIGNED_IN_KEYS.has(name) || words.some((w) => SIGNED_IN_WORDS.has(w)) || name.startsWith("profile_context") || (name === "following" && typeof value === "boolean");
 }
 
 /** A URL without credentials, query or fragment; a platform page link in its canonical form. */
@@ -86,7 +112,7 @@ export function stripSnapshot<T>(value: T, opts: StripOptions = {}): T {
     if (isRecord(v)) {
       const out: Record<string, unknown> = {};
       for (const [k, x] of Object.entries(v)) {
-        if (dropKey(k)) continue;
+        if (dropKey(k) || aboutSignedIn(k, x)) continue;
         const w = walk(x);
         if (w !== DROP) out[k] = w;
       }
@@ -95,6 +121,24 @@ export function stripSnapshot<T>(value: T, opts: StripOptions = {}): T {
     return v;
   };
   return walk(value) as T;
+}
+
+const isPlaceKey = (k: string): boolean => PLACE_KEYS.has(keyWords(k).join("_"));
+const isNothing = (v: unknown): boolean => v === undefined || v === null || v === "" || (typeof v === "object" && Object.keys(v).length === 0);
+
+/** FR-1034: the details of a post (or a list of them) say where it was made. */
+export function hasPlace(details: unknown): boolean {
+  if (Array.isArray(details)) return details.some(hasPlace);
+  return isRecord(details) && Object.entries(details).some(([k, v]) => (isPlaceKey(k) ? !isNothing(v) : hasPlace(v)));
+}
+
+/** FR-1034: a copy of the details without the place; everything else stays as it is. */
+export function withoutPlace<T>(details: T): T {
+  const walk = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(walk);
+    return isRecord(v) ? Object.fromEntries(Object.entries(v).flatMap(([k, x]) => (isPlaceKey(k) ? [] : [[k, walk(x)]]))) : v;
+  };
+  return walk(details) as T;
 }
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : typeof v === "number" ? String(v) : undefined);

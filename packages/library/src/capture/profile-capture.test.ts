@@ -73,6 +73,8 @@ interface Item {
   id: string;
   caption: string;
   timestamp: number;
+  /** Instagram: the name of the post's place. */
+  place?: string;
   /** Seconds, carried on the listing's entry (whole channels, Task 3). */
   duration?: number;
   /** The fake downloader fails this item with the matching error line (any other text: `ERROR: [x] id: <text>`). */
@@ -762,6 +764,33 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     expect(one).toMatchObject({ displayName: "Fake Photographer", followers: 1200, following: 34, posts: 12 });
     expect(two).toMatchObject({ displayName: "New Name", bio: "Moved to another town.", links: ["https://example.org/new"], followers: 5000, following: 700, posts: 11 });
     expect(await walk(join(tmp, "cache"))).toEqual([]);
+  });
+
+  it.each([
+    { what: "that hides places and is not encrypted", gov: GOV, encrypted: false, placeKept: false },
+    { what: "that hides places and is encrypted", gov: GOV.replace("optional", "required"), encrypted: true, placeKept: true },
+    { what: "that keeps places", gov: `${GOV}sharing:\n  locationMetadata: keep\n`, encrypted: false, placeKept: true },
+  ])("FR-1034: the new details of an edited Instagram post hold its place only in a project where it was stored before ($what); what is said of the signed-in person is stored nowhere", async ({ gov, encrypted, placeKept }) => {
+    const prof = synthetic("instagram");
+    const items = prof.items.map((it, i) => (i === 3 ? { ...it, place: "Harbour Test Hall" } : it));
+    await setProfile({ ...prof, items });
+    const p = await project(gov, encrypted);
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 12 });
+    await setProfile({ ...prof, items: items.map((it, i) => (i === 3 ? { ...it, caption: "Another text for the same picture" } : it)) });
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 0, edited: 1 });
+    const sf = await byPost(p.id, items[3]!.id);
+    const metas = sf.assets.filter((a) => a.kind === "platform-metadata");
+    expect(metas).toHaveLength(2);
+    const texts = await Promise.all(metas.map((a) => readMaybeEncrypted(join(lib.root, a.path))));
+    expect(texts[1]).toContain("Another text for the same picture");
+    for (const t of [...texts, JSON.stringify(sf.source.provenance.platformSnapshot)]) {
+      expect(t.includes("Harbour Test Hall") && t.includes("harbour-test-hall") && t.includes("900000000000099")).toBe(placeKept);
+      expect(t).not.toMatch(/"liked"|friendship_status|count_saved|count_mutual/);
+    }
+    if (placeKept) return;
+    const holding: string[] = [];
+    for (const f of await walk(lib.root)) if (/Harbour Test Hall|harbour-test-hall|900000000000099/.test(await readFile(join(lib.root, f), "utf8"))) holding.push(f);
+    expect(holding).toEqual([]);
   });
 
   it("a YouTube channel: chosen content types list each tab once, posts are not repeated", async () => {

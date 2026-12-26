@@ -10,6 +10,7 @@
     "nickname": "Fake Dancer",
     "secUid": "MS4wLjABAAAAfakefakefake",
     "verified": false,
+    "relation": 1,
     "avatarThumb": "https://p16-sign-va.tiktokcdn.example/tos-maliva-avt-0068/fake~c5_100x100.jpeg?x-expires=1767225600&x-signature=FAKE%3D"
   },
   "authorStats": {
@@ -19,7 +20,16 @@
     "diggCount": 10,
     "shareCount": 1,
     "commentCount": 2,
+    "collectCount": 5,
     "playCount": 100
+  },
+  "digged": true,
+  "collected": true,
+  "locationCreated": "GB",
+  "poi": {
+    "id": "900000000000088",
+    "name": "Riverside Dance Hall, Exampletown",
+    "address": "1 Example Quay"
   },
   "imagePost": {
     "images": [

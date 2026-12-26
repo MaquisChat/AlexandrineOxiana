@@ -87,17 +87,27 @@ function person(prof) {
     username: prof.handle, full_name: prof.displayName, biography: prof.bio, external_url: (prof.links ?? [])[0],
     follower_count: prof.followers, following_count: prof.following, media_count: prof.items.filter((it) => (it.listing ?? "posts") === "posts").length,
     profile_pic_url: prof.avatar, is_verified: prof.verified ?? false,
+    // What it says of the signed-in person.
+    friendship_status: { following: true, blocking: false, is_restricted: false, outgoing_request: false, is_bestie: false }, count_saved: 0, count_mutual: 3,
   };
   if (!ofThisRun) memory.set(`instagram user ${prof.handle}`, user);
   return user;
 }
 
+/** The four details the tool gives for a post's place (`name`: as the platform shows it). */
+function placeOf(name) {
+  const slug = name.replaceAll(" ", "-").toLowerCase();
+  return { location_id: "900000000000099", location_name: name, location_slug: slug, location_url: `https://www.instagram.com/explore/locations/900000000000099/${slug}/` };
+}
+
 function profileRun(prof) {
   const date = (ts) => new Date(ts * 1000).toISOString().slice(0, 19).replace("T", " ");
+  // `place`: the name of the post's place, when it has one.
   const meta = (it, user) => ({
-    category: "instagram", subcategory: "post", post_shortcode: it.id, shortcode: it.id, post_id: `3${it.id.length}000`, description: it.caption,
-    username: prof.handle, fullname: prof.displayName, owner_id: "9990001", post_date: date(it.timestamp), date: date(it.timestamp),
-    post_url: `https://www.instagram.com/p/${it.id}/`, display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", ...(user ? { user } : {}),
+    category: "instagram", subcategory: "post", post_shortcode: it.id, shortcode: it.id, post_id: `3${it.id.length}000`, likes: 7, liked: true, pinned: [], description: it.caption,
+    ...(it.place ? placeOf(it.place) : {}),
+    username: prof.handle, fullname: prof.displayName, owner_id: "9990001", post_date: date(it.timestamp), date: date(it.timestamp), type: "post",
+    post_url: `https://www.instagram.com/p/${it.id}/`, display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", tagged_users: [], ...(user ? { user } : {}),
   });
   const code = /\/p\/([\w-]+)/.exec(url)?.[1];
   if (code) {

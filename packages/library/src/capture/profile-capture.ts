@@ -73,6 +73,7 @@ import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/
 import { decryptBytes, foldName, namesIn, readMaybe, sealLine } from "../repo/io.js";
 import type { MutateRequest } from "../repo/mutate.js";
 import {
+  addLocatedDetails,
   appendLibraryEvent,
   authorizeProcessing,
   createSourcePreAuthorized,
@@ -1182,16 +1183,20 @@ export function createProfileCapture(core: CaptureCore) {
     const { work, done } = await core.makeWork();
     try {
       const key = projectDataKey(repo, projectId);
-      const path = await core.writeJson(work, "edit.platform-metadata.json", now, projectId, !!key);
+      // The place of the post by the project's rule, as when it was first captured (FR-1034).
+      const { identifiable, legal } = sf.source.provenance;
+      const { details, hasLocation } = await core.placeAllowed(projectId, now, { identifiable, legalBasis: legal.basis });
+      const path = await core.writeJson(work, "edit.platform-metadata.json", details, projectId, !!key);
       const stamp = eventStamp(at); // in UTC, saying so (FR-807, decision 37 c)
-      await repo.addOriginalAsset(projectId, sourceId, {
+      const file = {
         fromPath: path,
         kind: "platform-metadata",
         ext: "json",
         label: `platform-metadata ${stamp}`,
         ...(key ? { fromEncrypted: true } : {}),
         metadata: { capturedAt: at },
-      });
+      };
+      await (hasLocation ? addLocatedDetails(repo, projectId, sourceId, file) : repo.addOriginalAsset(projectId, sourceId, file));
     } finally {
       await done();
     }

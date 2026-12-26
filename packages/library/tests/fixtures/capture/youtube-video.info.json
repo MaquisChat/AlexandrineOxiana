@@ -66,6 +66,7 @@
     "client": "web"
   },
   "availability": "public",
+  "location": "KUMASI TEST MARKET",
   "channel_url": "https://www.youtube.com/channel/UCfakeChannel000000000001",
   "url": "https://rr3---sn-fake.googlevideo.example/videoplayback?expire=1767225600&ei=x&ip=203.0.113.7&id=o-FAKE&itag=18&sig=AOq0QJ8wRgIhAFAKE&lsig=FAKE",
   "manifest_url": "https://manifest.googlevideo.example/api/manifest/dash/expire/1767225600/ip/203.0.113.7/sig/FAKE?expire=1767225600&ip=203.0.113.7",
