@@ -4,9 +4,10 @@
  * back. Each act here loses the library in the very step in which it makes its folder.
  */
 import { existsSync, renameSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Project } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addCustomStyle } from "../citation/custom-styles.js";
@@ -86,6 +87,41 @@ describe("FR-795 (7): the library's folder goes just before an act makes its fol
       expect((await readdir(join(root, "Projects"))).filter((n) => !n.startsWith("."))).toHaveLength(1);
     });
   }
+});
+
+/**
+ * The acts above are a few of the many places that make a folder inside a library. For the others: a folder made with all
+ * its parents stands only in the files named here, as often as counted, and none of these can make a library's folder again.
+ */
+describe("FR-795 (7): where the sources make a folder with all its parents", () => {
+  const LIBRARY: Record<string, number> = {
+    // The app's own settings folder.
+    "app-settings.ts": 1, "old-copies.ts": 2, "registry.ts": 2, "repo/audit-store.ts": 1, "repo/attention.ts": 1,
+    "import/watch.ts": 1, "import/watch-choices.ts": 1, "import/approved-folders.ts": 1,
+    // A new library, and a library's move into its new place.
+    "library.ts": 2, "move.ts": 3,
+    // makeInside itself: a folder outside the library, chosen by the researcher.
+    "repo/io.ts": 1,
+    // A client made for a folder that did not exist yet: never the service's (see there).
+    "lookup/http.ts": 1,
+    // Test helpers.
+    "capture/testing.ts": 2, "export/test-kit.ts": 1, "import/proxy-testing.ts": 1,
+  };
+  // The inbox of the browser's files, in the settings folder.
+  const SERVICE: Record<string, number> = { "routes/find-browser.ts": 1 };
+  it.each([
+    ["packages/library/src", "../", LIBRARY],
+    ["apps/library-service/src", "../../../../apps/library-service/src/", SERVICE],
+  ])("%s: only the files named", async (_name, rel, allowed) => {
+    const dir = join(dirname(fileURLToPath(import.meta.url)), rel);
+    const found: Record<string, number> = {};
+    for (const name of await readdir(dir, { recursive: true })) {
+      if (!/\.(?:ts|mts|js|mjs)$/u.test(name) || /\.test\.ts$/u.test(name)) continue;
+      const n = (await readFile(join(dir, name), "utf8")).match(/mkdir(?:Sync)?\([^;]*?recursive:\s*true/gu)?.length ?? 0;
+      if (n > 0) found[name.split(sep).join("/")] = n;
+    }
+    expect(found, "inside a library: makeInside (repo/io.ts)").toEqual(allowed);
+  });
 });
 
 describe("makeInside", () => {
