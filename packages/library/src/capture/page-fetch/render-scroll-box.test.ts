@@ -99,6 +99,9 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     ["in a frame at the right", 250, 1280, `<div style="position:relative;margin-left:60%;height:300px"><main style="position:fixed;top:0;bottom:0;left:250px;right:0;overflow:auto">${text}</main></div>`],
     ["in a part of the page that contains its layout", 250, 1280, `<div style="position:relative;height:100%"><nav style="position:absolute;width:250px">list</nav><div style="margin-left:250px;height:100%;contain:layout"><main style="position:fixed;inset:0;overflow:auto">${text}</main></div></div>`],
     ["in a frame within a part that is moved", 350, 1280, `<div style="position:relative;margin-left:100px"><div style="margin-left:150px;transform:translateZ(0)"><div style="position:relative;margin:0 0 0 100px;height:300px"><main style="position:fixed;top:0;height:700px;left:100px;right:0;overflow:auto">${text}</main></div></div></div>`],
+    ["in a page whose body stands beside a list", 250, 1280, `<style>body{position:relative;margin:60px 0 0 250px!important}</style><main style="position:fixed;top:0;bottom:0;left:250px;right:0;overflow:auto">${text}</main>`],
+    ["in a centred body, all over the window", 0, 1280, `<style>body{position:relative;max-width:1000px;margin:0 auto!important}</style><main style="position:fixed;inset:0;overflow:auto">${text}</main>`],
+    ["in the middle by its margins, in a frame that begins elsewhere", 240, 1040, `<div style="position:relative;margin-left:100px;height:300px"><main style="position:fixed;top:0;bottom:0;left:0;right:0;width:800px;margin:0 auto;overflow:auto">${text}</main></div>`],
   ])("keeps a fixed box at its place: %s", async (_, left, right, markup) => {
     const result = await see(`<style>html,body{margin:0;height:100%}main{background:rgb(200,220,240);padding:0 8px;box-sizing:border-box}</style>${markup}`);
     expect(result.pngSize!.height).toBeGreaterThan(2500);
@@ -110,6 +113,39 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     expect(await colours(result.png!, [[left + 2, 2]])).toEqual(["200,220,240"]);
     // On the sheet the text is no narrow column.
     expect(pages.length).toBeLessThan(9);
+  });
+
+  // On the sheet no line may be cut, and the text be no narrow column: [the pane, the frame, the page].
+  it.each([
+    ["at the right, with a width", "right:0;width:600px", "max-width:1000px;margin:0 auto", ""],
+    ["at the right with a gap, with a width", "right:20px;width:600px", "max-width:1000px;margin:0 auto", ""],
+    ["at the right beside a map", "right:0;width:400px", "min-width:1000px", ""],
+    ["wide, at the right", "right:0;width:700px", "max-width:1140px;margin:0 auto", ""],
+    ["wider than the sheet leaves room for", "left:250px;width:1000px", "max-width:1000px;margin:0 auto", ""],
+    ["at the left in a page from right to left", "left:0;width:600px", "min-width:1000px", "direction:rtl"],
+    ["at the left in a centred page from right to left", "left:0;width:600px", "max-width:1000px;margin:0 auto", "direction:rtl"],
+    ["one half of the window", "right:0;width:50%", "min-width:1000px", ""],
+    ["as wide as it may be", "left:0;width:100%;max-width:800px", "min-width:1000px", ""],
+    ["with a width that is worked out", "left:0;width:min(900px,100%)", "max-width:1000px;margin:0 auto", ""],
+    ["beside a list, in the middle", "left:250px;right:0", "max-width:1000px;margin:0 auto", ""],
+    ["in another pane", "", "", ""],
+  ])("shows every word of a fixed box on the sheet: %s", async (_, pane, frame, page) => {
+    const words = Array.from({ length: 60 }, (_, i) => `<p>line-${i} ${"water ".repeat(14)}</p>`).join("");
+    const result = await see(`<style>html,body{margin:0;height:100%;${page}}#w{position:relative;height:300px;${frame}}main{position:fixed;top:0;bottom:0;${pane};overflow:auto}</style>` + (pane
+      ? `<div id="w"><main>${words}</main></div>`
+      : `<div style="position:relative;max-width:1000px;margin:0 auto"><div style="position:fixed;inset:0"><main style="top:60px;left:250px;right:0">${words}</main></div></div>`));
+    const pages = await pdfPages(result.pdf);
+    expect(pages.map((p) => p.items.map((item) => item.text).join(" ")).join(" ").match(/water/g)).toHaveLength(840);
+    expect(pages.length).toBeLessThan(6);
+    // What stands beside a list stays beside it.
+    if (!pane || pane.startsWith("left:250px;right")) expect(Math.round(Math.min(...pages.flatMap((p) => p.items.map((item) => item.left))))).toBe(250);
+  });
+
+  it("keeps a dialog in the middle of the window at its height", async () => {
+    const { png } = await see(`<dialog style="width:600px;height:600px;padding:0;border:0;overflow:auto;background:rgb(200,220,240)">${text}</dialog><script>document.querySelector("dialog").showModal()</script>`);
+    const [above, begins] = await colours(png!, [[400, 90], [400, 110]]);
+    expect(above).not.toBe("200,220,240");
+    expect(begins).toBe("200,220,240");
   });
 
   it("does not open a fixed list that hides an article which scrolls by itself", async () => {
