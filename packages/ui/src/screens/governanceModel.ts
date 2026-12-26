@@ -356,8 +356,8 @@ export function setIn(text: string, path: string, value: unknown): string {
  * FR-845: writes the default legal basis for files a person adds themselves, or takes it out (null), in one edit with the
  * line under the old name: left there, it would keep its note on the screen, or come back into use. Alone, that line is
  * renamed where it stands. A changed text keeps the comments at its line; a line taken out takes its own along. Every
- * other line stays, and with nothing to take out the file stays letter for letter. A line that points to a value replaced
- * or taken out here (a YAML alias) gets that value written out: without its anchor the file could not be written.
+ * other line stays, and with nothing to take out the file stays letter for letter. A line that points to a name or
+ * value replaced or taken out here (a YAML alias) gets it written out: without its anchor the file could not be written.
  */
 export function writeFilesBasis(text: string, basis: string | null): string {
   if (new TextEncoder().encode(text).length > GOVERNANCE_MAX_BYTES) throw new Error("governance.yaml is larger than 64 KB");
@@ -374,7 +374,7 @@ export function writeFilesBasis(text: string, basis: string | null): string {
   /** `node`, with the comments of what it takes the place of. */
   const instead = (was: unknown, node: Node) => (isNode(was) ? Object.assign(node, { commentBefore: was.commentBefore, comment: was.comment }) : node);
   const going = new Set<unknown>();
-  for (const node of [now?.value, old?.key, old?.value, isScalar(bases) ? bases : null]) {
+  for (const node of [basis === null ? now?.key : null, now?.value, old?.key, old?.value, isScalar(bases) ? bases : null]) {
     if (!isNode(node)) continue;
     visit(node, {
       Node(_, part, path) {

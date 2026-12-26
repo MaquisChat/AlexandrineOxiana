@@ -234,6 +234,17 @@ localNote: { a: 1 }
     expect(writeFilesBasis(file(lines), "Public task")).toBe(file(`    manual-upload: Public task # ours\n${others}`));
   });
 
+  it.each([
+    ["the new name", "    &k manual-upload: Shared # ours\n    web-page: *k # as above\n", "manual-upload", "    &k manual-upload: Public task # ours\n    web-page: *k # as above\n"],
+    ["the old name", "    &k manual_upload: Shared # ours\n    web-page: *k # as above\n", "manual_upload", "    &k manual-upload: Public task # ours\n    web-page: manual_upload # as above\n"],
+    ["the new name of both", "    manual_upload: Old\n    &k manual-upload: Shared # ours\n    web-page: *k # as above\n", "manual-upload", "    &k manual-upload: Public task # ours\n    web-page: *k # as above\n"],
+    ["the old name of both", "    &k manual_upload: Old\n    manual-upload: Shared # ours\n    web-page: *k # as above\n", "manual_upload", "    manual-upload: Public task # ours\n    web-page: manual_upload # as above\n"],
+  ])("a name another line points to stays in it when the text is changed or taken out here: %s", (_, lines, name, changed) => {
+    const file = (l: string) => `consent:\n  defaultLegalBasis:\n${l}`;
+    expect.soft(writeFilesBasis(file(lines), "Public task")).toBe(file(changed));
+    expect(writeFilesBasis(file(lines), null)).toBe(file(`    web-page: ${name} # as above\n`));
+  });
+
   it("defaults not filled in that another line points to are filled in here alone", () => {
     expect(writeFilesBasis("consent:\n  defaultLegalBasis: &d\nretention: *d\n", "Public task")).toBe("consent:\n  defaultLegalBasis:\n    manual-upload: Public task\nretention:\n");
   });
