@@ -1160,4 +1160,37 @@ describe("second look (R608)", () => {
     await svc!.state.idle();
     expect(sent).toHaveLength(3);
   });
+
+  it("FR-1039: while the allowance is spent, a DOI left out for OpenAlex is offered and taken by the pass; an entry with several lookups is offered at the EARLIEST of their times", { timeout: 60_000 }, async () => {
+    const { daily } = JSON.parse(readFileSync(join(import.meta.dirname, "../../../packages/library/tests/fixtures/find/openalex-429s-handbuilt.json"), "utf8")) as { daily: { headers: Record<string, string>; body: unknown } };
+    await start();
+    const lib = await libraryWithWaiting(3);
+    answer = () => ({ statusCode: 429, data: JSON.stringify(daily.body), headers: daily.headers });
+    await reopen(lib, 16 * MIN);
+    await svc!.state.idle();
+    expect(sent).toHaveLength(1);
+    const end = new Date(clock + 52_020_000).toISOString();
+    // The first entry keeps its title; the second has a DOI at OpenAlex; the third its title and a DOI at Crossref.
+    const doi = (service: string) => ({ identifier: "doi:10.5555/free.1", services: [service], why: "asked-to-wait" as const });
+    await patchEntry(lib.pid, lib.sources[1]!, () => ({ leftOut: [doi("openalex")] }));
+    await patchEntry(lib.pid, lib.sources[2]!, (e) => ({ leftOut: [e.leftOut![0]!, doi("crossref")] }));
+    // The client's own hold of OpenAlex has ended (ended here by hand); the pause for titles has not.
+    const { http } = svc!.state.session!;
+    (http as unknown as { notBefore: Map<string, number> }).notBefore.clear();
+    const offered = async () => {
+      const items = await queue(lib.pid);
+      return lib.sources.map((sid) => bySource(items, sid).lookUp).map((l) => [l.canLookUpNow, l.notBefore]);
+    };
+    expect(await offered()).toEqual([[false, end], [true, undefined], [true, undefined]]);
+    // Crossref held for ten minutes: the third waits for Crossref's time, not for OpenAlex's.
+    const ten = clock + 10 * MIN;
+    http.holdUntil("api.crossref.org", ten);
+    expect(await offered()).toEqual([[false, end], [true, undefined], [false, new Date(ten).toISOString()]]);
+    answer = () => ({ statusCode: 404 });
+    svc!.state.startLookUpAgain();
+    await svc!.state.idle();
+    expect(sent).toHaveLength(2);
+    expect(decodeURIComponent(sent[1]!)).toMatch(/^api\.openalex\.org .*10\.5555\/free\.1/);
+    expect(bySource(await queue(lib.pid), lib.sources[1]!).lookUp.state).toBe("nothing");
+  });
 });

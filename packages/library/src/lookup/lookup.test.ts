@@ -15,7 +15,7 @@ import { createLibrary } from "../library.js";
 import { openTestRepo } from "../repo/testing.js";
 import { datePartsToEdtf, mapCrossref } from "./crossref.js";
 import { mapLocMods } from "./loc.js";
-import { DEFAULT_ATTEMPT_TIMEOUT_MS, HttpClient, LookupHttpError, USER_AGENT } from "./http.js";
+import { DEFAULT_ATTEMPT_TIMEOUT_MS, HttpClient, LookupHttpError, LookupSilentError, USER_AGENT } from "./http.js";
 import { lookupContextFor, lookupDoi, lookupIsbn, searchTitle, type LookupContext } from "./index.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/lookup");
@@ -352,6 +352,29 @@ describe("cache and transport hardening", () => {
       const t0 = performance.now();
       await expect(http.getJson(`http://127.0.0.1:${port}/slow`, { cacheKey: "t:slow" })).rejects.toBeInstanceOf(LookupHttpError);
       expect(performance.now() - t0).toBeLessThan(3000);
+    } finally {
+      await real.close();
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("FR-1039: an attempt cut off at that deadline counts as silence — with `silentOnce` it is not tried again", async () => {
+    let asked = 0;
+    const server = createServer((_req, res) => {
+      asked++;
+      res.writeHead(200, { "content-type": "text/xml" });
+      const t = setInterval(() => res.write(" "), 20);
+      res.on("close", () => clearInterval(t));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    const real = new Agent();
+    try {
+      const http = new HttpClient({ libraryRoot: join(tmp, "Lib"), dispatcher: real, sleep, attemptTimeoutMs: 200 });
+      const err = await http.getText(`http://127.0.0.1:${port}/slow`, { cacheKey: "t:trickle", silentOnce: true }).catch((e: unknown) => e);
+      expect(asked).toBe(1);
+      expect(err).toBeInstanceOf(LookupSilentError);
     } finally {
       await real.close();
       server.closeAllConnections();

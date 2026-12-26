@@ -472,6 +472,24 @@ describe("lookUpAgain refuses early and writes nothing", () => {
     expect(sent.filter((x) => x.startsWith("api.openalex.org"))).toHaveLength(2);
   });
 
+  it("FR-1039: the spent allowance holds only titles — a DOI left out for OpenAlex (free to ask) is asked once the client's hold has ended", async () => {
+    const { daily } = JSON.parse(readFileSync(join(FIX, "../find/openalex-429s-handbuilt.json"), "utf8")) as { daily: { headers: Record<string, string>; body: unknown } };
+    const p = await project();
+    const http = client();
+    answers["api.openalex.org"] = () => ({ statusCode: 429, data: JSON.stringify(daily.body), headers: daily.headers });
+    const [e] = await attached(p, http, [notesPdf()]);
+    expect(sent).toHaveLength(1);
+    const doi: LeftOutLookup = { identifier: "doi:10.5555/free.1", services: ["openalex"], why: "asked-to-wait" };
+    await patch(p, e!, { leftOut: [e!.leftOut![0]!, doi] });
+    answers["api.openalex.org"] = () => ({ statusCode: 404 });
+    now += 61 * MIN;
+    expect(await lookUpAgain(repo, http, p.id, e!.id, { by: "automatic", now: new Date(now) })).toMatchObject({ done: true, sent: 1, services: ["openalex"] });
+    expect(sent).toHaveLength(2);
+    expect(decodeURIComponent(sent[1]!)).toContain("10.5555/free.1");
+    // The title still waits.
+    expect((await entry(p, e!.id)).leftOut!.map((l) => l.outcome)).toEqual([undefined, "nothing"]);
+  });
+
   it("FR-1039: a silent Library of Congress is tried once for all the books of one look-up", async () => {
     const p = await project();
     const http = client();
