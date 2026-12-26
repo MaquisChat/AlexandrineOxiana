@@ -468,6 +468,16 @@ def test_after_a_slow_down_a_post_that_is_not_there_is_not_believed():
     assert map_error("[tiktok][info] Waiting for 1 minutes until 05:29:26 (429 Too Many Requests)\n" + gone) == "RATE_LIMITED"
 
 
+def test_a_picture_without_an_address_makes_the_post_incomplete(worker, tmp_path, monkeypatch):
+    warned = "[instagram][warning] Missing media in post DNZCmWE8gGQ"
+    job = picture_job(worker, monkeypatch, tmp_path / "c", warned, exit_code=0, written="1.jpg,1.jpg.json,3.jpg,3.jpg.json")
+    meta = job["result"]["meta"]
+    assert meta["partial"] is True and meta["errorCode"] == "MEDIA_MISSING" and len(meta["files"]) == 2
+    # details alone (a list, a refresh) are whole without the pictures
+    listed = picture_job(worker, monkeypatch, tmp_path / "d", warned, exit_code=0, written="1.jpg.json", metadataOnly=True)
+    assert listed["result"]["meta"]["partial"] is False
+
+
 def test_a_list_of_the_picture_tool_says_more_and_only_its_error_lines_are_kept(worker, tmp_path, monkeypatch, caplog):
     from ao_worker.download import build_gallerydl_args
 

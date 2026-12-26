@@ -173,6 +173,10 @@ _IG_400_RE = re.compile(r"\[instagram\]\[error\] HttpError: '400 Bad Request' fo
 _NOT_THE_TOOLS_RE = re.compile(r"https?://[^\s'\"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )'/.*")
 
 
+# A picture (or video) of the post that Instagram gave no address for: gallery-dl warns, saves the others and ends with 0.
+_MISSING_MEDIA_RE = re.compile(r"^\[instagram\]\[warning\] Missing media in post ", re.M)
+
+
 def map_error(stderr: str, signed_in: bool = False) -> str:
     # yt-dlp writes `ERROR: ...`, gallery-dl `[instagram][error] ...`; warnings are not the failure.
     every = _SPLIT_ERROR_RE.sub(r"\1 ", stderr).splitlines()
@@ -713,5 +717,7 @@ def run(job: Job, ctx: JobContext) -> dict:
             if code == "TOOL_NOT_INSTALLED":  # ffmpeg went away while the job ran
                 raise not_installed("ffmpeg")
             raise JobError(code, f"{tool} failed ({code})", detail, platform_reason=platform_reason(stderr) if code in PLATFORM_REASON_CODES else None)
+    elif tool == "gallery-dl" and not enumeration and files and _MISSING_MEDIA_RE.search(stderr):
+        meta.update(partial=True, errorCode="MEDIA_MISSING")
     log.info("capture job %s finished files=%d", job.id, len(files))
     return {"output": str(out), "meta": meta}

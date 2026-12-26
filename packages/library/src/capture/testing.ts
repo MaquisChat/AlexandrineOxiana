@@ -78,6 +78,8 @@ const IG_401_RE = /^(?:\[instagram\]\[error\] |gallery_dl\.exception\.)HttpError
 const IG_400_RE = /^\[instagram\]\[error\] HttpError: '400 Bad Request' for 'https:\/\/www\.instagram\.com\/api\/v1\/media\/\d+\/info\/'/;
 const NOT_THE_TOOLS_RE = /https?:\/\/[^\s'"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )'\/.*/g;
 
+const MISSING_MEDIA_RE = /^\[instagram\]\[warning\] Missing media in post /m;
+
 /** The worker's `map_error`: the error lines (yt-dlp `ERROR:`, gallery-dl `[x][error]`), else the whole text; for lines that name no cause, what stands before them. */
 export function mapError(stderr: string, signedIn = false): string {
   const every = downloaderLines(stderr.replace(SPLIT_ERROR_RE, "$1 "));
@@ -301,7 +303,7 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
       return { status: "failed", error: { code, message: `${tool} failed (${code})`, ...(reason ? { platformReason: reason } : {}) } };
     }
     Object.assign(meta, { partial: true, errorCode: code, errorDetail: "redacted" });
-  }
+  } else if (tool === "gallery-dl" && !enumeration && files.length && MISSING_MEDIA_RE.test(r.stderr)) Object.assign(meta, { partial: true, errorCode: "MEDIA_MISSING" });
   return { status: "done", result: { output: out, meta } };
 }
 

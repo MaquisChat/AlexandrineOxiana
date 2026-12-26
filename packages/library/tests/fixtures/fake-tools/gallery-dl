@@ -116,6 +116,10 @@ const key = post.post_shortcode ?? post.id;
 const total = post.count ?? 1;
 for (let i = 1; i <= total; i++) {
   const name = `${key}_${i}.jpg`;
+  if (mode === "missingmedia" && i === 2) {
+    console.error(`[instagram][warning] Missing media in post ${key}`); // no address for it: the others are saved, exit status 0
+    continue;
+  }
   if (mode.startsWith("partial") && i === 2) {
     // it names the cause in a warning and goes on with the next picture
     const at = `for 'https://scontent.cdninstagram.invalid/pic${i}_n.jpg?stp=dst-jpg&oh=SIG${i}'`;

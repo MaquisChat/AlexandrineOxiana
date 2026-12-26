@@ -339,6 +339,16 @@ describe("captureUrl", () => {
     expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
+  it("a picture that Instagram gives no address for makes the post incomplete, with the plain sentence (FR-1029)", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "missingmedia";
+    const out = await capture.captureUrl(p.id, IG, { transcribe: false });
+    expect(out).toMatchObject({ status: "incomplete", reason: "Only part of this post was saved." });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(sf.source.availability).toMatchObject({ status: "incomplete", reason: "Only part of this post was saved." });
+    expect(fileOf(sf, "image")).toHaveLength(2);
+  });
+
   it("FR-665: a link whose address held a secret the app does not keep: its fetch's failure says so; the secret is kept nowhere", async () => {
     const p = await project();
     const SECRET = "SeCrEtVaLuE0123456789abcdefXYZ";
