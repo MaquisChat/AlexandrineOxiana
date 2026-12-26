@@ -257,3 +257,9 @@ With answer (b) T6 falls away. Text 7 is then said only for files and signed con
 - How the refusals I only read in the code look on a screen (section 3, and "Add session" above).
 - The table of open items says that "six questions" of the lost paper waited for the owner. I cannot know them. I found two, and only the first changes what is built.
 - How the longer hint looks in a narrow window. The rehearsal for T7 should show it.
+
+## Rulings of the coordinator after the first review of T3 and T4 (26 December 2026, 02:31 UTC; they count most)
+
+1. A legal basis that carries a YAML anchor another line uses: emptying or changing the field never throws. The other line keeps its present text (the first alias takes over the text and the anchor), and the field's own line is written as asked. Repaired in the one place that both basis fields (files and web page) use, or in both writers; the shared way of writing the other rules stays as it is.
+2. A test for each rule named as missed.
+3. When the whole section is an alias, emptying changes nothing today: older, listed, not built here.
