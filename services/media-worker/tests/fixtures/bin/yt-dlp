@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
-"""Fake yt-dlp for tests. Mode from FAKE_YTDLP_MODE: ok (default), login, ratelimit-partial, ratelimit-flat (the info JSON
-only, then 429), hang; FAKE_YTDLP_STDERR (fail with that stderr); FAKE_ENV_FILE dumps the env. With --write-comments the info JSON carries `comments` (as yt-dlp's does)."""
-import json, os, subprocess, sys, time
+"""Fake yt-dlp for tests. Mode from FAKE_YTDLP_MODE: ok (default), login, ratelimit-video (the post's last video is
+refused with 429), ratelimit-flat (a list: its info JSON, then 429), ratelimit-comments (a page of comments is refused),
+hang, hang-caption (the run by an info JSON hangs);
+FAKE_YTDLP_STDERR (fail with that stderr); FAKE_ENV_FILE dumps the env; FAKE_ARGV_FILE receives the arguments (those of a
+run by an info JSON go to `<that file>.caption`). With --write-comments the info JSON carries `comments` (as yt-dlp's does).
+
+A post is written in the real tool's order (yt-dlp 2026.11.23, YoutubeDL.process_info): the captions asked for, the
+thumbnail, the info JSON; with --skip-download the run ends there; then the video. The video abc123 has captions of its
+author in German and English, a live chat, and an automatic English caption with its machine translations (three here,
+about 157 on YouTube). FAKE_YTDLP_REFUSED_CAPTIONS: caption names, comma-separated, or "translated" for the machine
+translations: they are refused with 429, and the first refusal ends the run with exit 1 before anything else is written,
+unless --ignore-errors makes it a warning. A `/reel/` link is a post with two videos (as the real tool writes one: an
+info JSON of the post, then thumbnail, info JSON and video of each part)."""
+import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 me = Path(__file__)
@@ -14,8 +25,9 @@ if "--update-to" in args:
     version_file.write_text("2026.11.01\n")
     print("Updated yt-dlp to stable@2026.11.01")
     sys.exit(0)
+by_info = args[args.index("--load-info-json") + 1] if "--load-info-json" in args else None
 if os.environ.get("FAKE_ARGV_FILE"):
-    Path(os.environ["FAKE_ARGV_FILE"]).write_text(json.dumps(args))
+    Path(os.environ["FAKE_ARGV_FILE"] + (".caption" if by_info else "")).write_text(json.dumps(args))
 template = args[args.index("-o") + 1]
 out = Path(template).parent
 out.mkdir(parents=True, exist_ok=True)
@@ -32,25 +44,99 @@ if mode == "login":
     print("[youtube] Extracting URL: " + url)
     print("ERROR: [youtube] abc123: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.", file=sys.stderr)
     sys.exit(1)
-if mode == "hang":
+if mode == "hang" or (mode == "hang-caption" and by_info):
     child = subprocess.Popen(["sleep", "300"])
     Path(os.environ["FAKE_CHILD_PID_FILE"]).write_text(str(child.pid))
     print("[download]   1.0% of 10.00MiB", flush=True)
     time.sleep(300)
     sys.exit(0)
-info = {"id": "abc123", "title": "Test video", "webpage_url": url}
-if "--write-comments" in args:
-    info.update(comment_count=1, comments=[{"id": "c1", "author": "someone", "text": "Nice video"}])
-(out / "abc123.info.json").write_text(json.dumps(info))
-if mode == "ratelimit-flat":
-    print("ERROR: [youtube:tab] someone: HTTP Error 429: Too Many Requests", file=sys.stderr)
+
+
+failed = False
+
+
+def fail(line):
+    print(line, file=sys.stderr)
     sys.exit(1)
-(out / "abc123.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
-for pct in (25.0, 50.0, 100.0):
-    print(f"[download] {pct:5.1f}% of 1.00MiB at 1.00MiB/s ETA 00:00", flush=True)
-if mode == "ratelimit-partial":
-    print("ERROR: [instagram] def456: HTTP Error 429: Too Many Requests", file=sys.stderr)
-    sys.exit(1)
-(out / "abc123.en.vtt").write_text("WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n")
-(out / "abc123.webp").write_bytes(b"RIFFfakeWEBP")
-sys.exit(0)
+
+
+def caption(address):
+    return [{"ext": "vtt", "url": "https://www.youtube.com/api/timedtext?v=abc123&fmt=vtt&" + address}]
+
+
+CAPTIONS = {
+    "language": "en",
+    "subtitles": {"de": caption("lang=de"), "en": caption("lang=en"), "live_chat": [{"ext": "json", "url": url, "protocol": "youtube_live_chat_replay"}]},
+    "automatic_captions": {"ab": caption("kind=asr&lang=en&tlang=ab"), "de": caption("kind=asr&lang=en&tlang=de"), "en-orig": caption("kind=asr&lang=en"),
+                           "en": caption("kind=asr&lang=en"), "fr": caption("kind=asr&lang=en&tlang=fr")},
+}
+
+
+def captions_asked(names):
+    """--sub-langs as the real tool reads it: "all" or a pattern matched whole, in any case; "-" before it takes away."""
+    asked = []
+    for part in args[args.index("--sub-langs") + 1].split(",") if "--sub-langs" in args else []:
+        want = part.removeprefix("-")
+        hit = [n for n in names if want == "all" or re.fullmatch(want, n, re.I)]
+        asked = [n for n in asked if n not in hit] if part.startswith("-") else asked + [n for n in hit if n not in asked]
+    return asked
+
+
+def write_captions(info):
+    found = dict(info.get("subtitles", {})) if "--write-subs" in args else {}
+    for name, forms in info.get("automatic_captions", {}).items() if "--write-auto-subs" in args else ():
+        found.setdefault(name, forms)  # the author's caption goes before the automatic one of the same name
+    refused = os.environ.get("FAKE_YTDLP_REFUSED_CAPTIONS", "").split(",")
+    for name in captions_asked(found):
+        if name in refused or ("translated" in refused and "tlang=" in found[name][0]["url"]):
+            why = f"Unable to download video subtitles for {name!r}: HTTP Error 429: Too Many Requests"
+            if "--ignore-errors" not in args:
+                fail("ERROR: " + why)
+            print("WARNING: " + why, file=sys.stderr)
+        elif name == "live_chat":
+            (out / f"{info['id']}.live_chat.json").write_text('{"replayChatItemAction": {}}\n')
+        else:
+            (out / f"{info['id']}.{name}.vtt").write_text("WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n")
+
+
+def write_post(info, refused=False):
+    global failed
+    pid = info["id"]
+    if "--write-comments" in args:  # they are read before anything is written
+        info = {**info, "comment_count": 1, "comments": [{"id": "c1", "author": "someone", "text": "Nice video"}]}
+        if mode == "ratelimit-comments":
+            why = "ERROR: Unable to download API page: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)"
+            if "--ignore-errors" not in args:
+                fail(why)
+            # The run goes on with the comments read so far and without their count, and ends with exit 1.
+            print(why, file=sys.stderr)
+            failed = True
+            del info["comment_count"]
+    write_captions(info)
+    if "--write-thumbnail" in args:
+        (out / f"{pid}.webp").write_bytes(b"RIFFfakeWEBP")
+    if "--write-info-json" in args:
+        (out / f"{pid}.info.json").write_text(json.dumps(info))
+    if "--skip-download" in args:
+        return
+    if refused:
+        fail("ERROR: unable to download video data: HTTP Error 429: Too Many Requests")
+    for pct in (25.0, 50.0, 100.0):
+        print(f"[download] {pct:5.1f}% of 1.00MiB at 1.00MiB/s ETA 00:00", flush=True)
+    (out / f"{pid}.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+
+
+if by_info:  # what an earlier run wrote down, without asking the platform for the post again
+    write_post(json.loads(Path(by_info).read_text()))
+elif "--flat-playlist" in args:  # a list: its info JSON, no entry of its own
+    (out / "abc123.info.json").write_text(json.dumps({"_type": "playlist", "id": "abc123", "webpage_url": url}))
+    if mode == "ratelimit-flat":
+        fail("ERROR: [youtube:tab] someone: HTTP Error 429: Too Many Requests")
+elif "/reel/" in url:
+    if "--write-info-json" in args:
+        (out / "post9.info.json").write_text(json.dumps({"_type": "playlist", "id": "post9", "webpage_url": url}))
+    write_post({"id": "part1", "title": "Test video", "webpage_url": url})
+    write_post({"id": "part2", "title": "Test video", "webpage_url": url}, refused=mode == "ratelimit-video")
+else:
+    write_post({"id": "abc123", "title": "Test video", "webpage_url": url, "extractor_key": "Youtube", **CAPTIONS}, refused=mode == "ratelimit-video")
+sys.exit(1 if failed else 0)

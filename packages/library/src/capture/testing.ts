@@ -86,13 +86,15 @@ const QUALITY_WITHOUT_FFMPEG = new Set(["ready"]);
 /** Asked for nothing and ffmpeg is there: the app's default quality. */
 const DEFAULT_QUALITY = "720p";
 
+/** The worker's `_on_tiktok`. */
+const onTikTok = (url: string) => /^(.+\.)?tiktok\.com$/.test(new URL(url).hostname);
+
 /** The worker's `build_ytdlp_args` (`ffmpeg`: whether ffmpeg was found; the stand-in names no path). */
 export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, ffmpeg: boolean): string[] {
   const args = [
     "--ignore-config", "--newline", "--no-color",
     "-o", join(out, "%(id)s.%(ext)s"),
-    "--write-info-json", "--write-subs", "--write-auto-subs", "--sub-langs", "all",
-    "--write-thumbnail", "--no-overwrites",
+    "--write-info-json", "--write-thumbnail", "--no-overwrites",
     "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
     "--retries", "3",
   ];
@@ -113,10 +115,24 @@ export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, 
     // Joined picture and sound are always mp4.
     if (QUALITY_SORT[quality]) args.push("--merge-output-format", "mp4");
   }
-  // A video whose pieces could not all be fetched fails; it is never stored cut short.
-  if (!enumeration) args.push("--abort-on-unavailable-fragments");
+  if (!enumeration) {
+    // The author's captions, never a live chat nor the machine translations; one refused does not cost the video (FR-1025).
+    args.push("--write-subs", "--sub-langs", "all,-live_chat", ...(onTikTok(url) ? [] : ["--sleep-subtitles", "2"]), "--ignore-errors");
+    // A video whose pieces could not all be fetched fails; it is never stored cut short.
+    args.push("--abort-on-unavailable-fragments");
+  }
   if (ffmpeg) args.push("--ffmpeg-location", "ffmpeg");
   return [...args, "--", url];
+}
+
+/** The worker's `original_caption`: the automatic caption in the language that is spoken, or undefined. */
+function originalCaption(info: Record<string, unknown>): string | undefined {
+  const own = String(info.language ?? "").split("-")[0];
+  const rank = (n: string) => (n.split("-")[0] === own ? 0 : 2) + (n.endsWith("-orig") ? 0 : 1);
+  return Object.entries((info.automatic_captions ?? {}) as Record<string, Array<{ url?: string }>>)
+    .filter(([n, forms]) => /^(?!all$)[A-Za-z0-9]+(-[A-Za-z0-9]+)*$/.test(n) && !String(forms[0]?.url).includes("tlang="))
+    .map(([n]) => n)
+    .sort((a, b) => rank(a) - rank(b))[0];
 }
 
 /** gallery-dl's `datetime(Y, M, D)`, `plusDays` later. */
@@ -226,12 +242,27 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   const args = tool === "yt-dlp" ? ytdlpArgs(body.input, out, p, ffmpeg) : gallerydlArgs(body.input, out, p);
   const version = (await run(tool, ["--version"])).stdout.trim().split("\n")[0] ?? null;
   const r = await run(tool, args);
-  // yt-dlp's comments move out of the info JSON into <id>.comments.json (as the worker does).
+  if (tool === "yt-dlp" && !enumeration && r.code === 0) {
+    // As the worker's `_fetch_original_caption` (its time limit and its log line are not copied).
+    for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
+      const name = originalCaption(JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>);
+      if (name === undefined) continue;
+      await run(tool, [
+        "--ignore-config", "--newline", "--no-color", "-o", join(out, "%(id)s.%(ext)s"),
+        "--ignore-errors", "--no-overwrites", "--skip-download", "--write-auto-subs", "--sub-langs", name,
+        "--retries", "3", "--load-info-json", join(out, n),
+      ]);
+    }
+  }
+  // yt-dlp's comments move out of the info JSON into <id>.comments.json (as the worker does). Refused ones fail the
+  // download (the worker's `_comments_cut_short`).
+  let commentsCut = false;
   if (p.includeComments && tool === "yt-dlp") {
     for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
       const info = JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>;
       if (!("comments" in info)) continue;
       const { comments, ...rest } = info;
+      commentsCut ||= r.code !== 0 && rest.extractor_key === "Youtube" && Array.isArray(comments) && rest.comment_count == null;
       await writeFile(join(out, n.replace(/\.info\.json$/, ".comments.json")), JSON.stringify(Array.isArray(comments) ? comments : []));
       await writeFile(join(out, n), JSON.stringify(rest));
     }
@@ -252,7 +283,7 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   if (p.includeComments && tool !== "yt-dlp") meta.commentsUnsupported = true;
   if (r.code !== 0) {
     const code = mapError(r.stderr);
-    if (!downloadKept(tool, p, code, files, infos)) {
+    if (commentsCut || !downloadKept(tool, p, code, files, infos)) {
       // ffmpeg went away while the job ran: named as the missing tool.
       if (code === "TOOL_NOT_INSTALLED") return { status: "failed", error: { code, message: "ffmpeg is not installed", tool: "ffmpeg" } };
       const reason = platformReason(r.stderr, code);

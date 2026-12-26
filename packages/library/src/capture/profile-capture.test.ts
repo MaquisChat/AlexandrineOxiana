@@ -75,6 +75,8 @@ interface Item {
   timestamp: number;
   /** Seconds, carried on the listing's entry (whole channels, Task 3). */
   duration?: number;
+  /** YouTube made an automatic caption of it, with its machine translations. */
+  spoken?: boolean;
   /** The fake downloader fails this item with the matching error line (any other text: `ERROR: [x] id: <text>`). */
   error?: "private" | "removed" | "network" | "disk" | (string & {});
 }
@@ -122,7 +124,7 @@ let client: WorkerClient;
 let capture: LinkCapture;
 let waits: number[];
 let profileFile: string;
-const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_PROFILE_FILE: process.env.FAKE_PROFILE_FILE };
+const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_PROFILE_FILE: process.env.FAKE_PROFILE_FILE, FAKE_REFUSED_CAPTIONS: process.env.FAKE_REFUSED_CAPTIONS };
 const closers: Array<() => Promise<void> | void> = [];
 
 function deps(): Deps {
@@ -189,6 +191,7 @@ beforeEach(async () => {
   repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", tz: "UTC", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
   process.env.PATH = `${FAKE_TOOLS_DIR}${delimiter}${savedEnv.PATH ?? ""}`;
   delete process.env.FAKE_TOOL_MODE;
+  delete process.env.FAKE_REFUSED_CAPTIONS;
   profileFile = join(tmp, "profile.json");
   process.env.FAKE_PROFILE_FILE = profileFile;
   await setProfile(synthetic());
@@ -548,6 +551,19 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     const items = worker.submitted.filter((j) => j.type === "capture.download" && !j.params.flatList);
     const first3 = synthetic().items.slice(0, 3).map((it) => it.id);
     for (const id of first3) expect(items.filter((j) => j.input.includes(id))).toHaveLength(1);
+  });
+
+  it("FR-1025: refused comments are waited for as before, never stored in part", async () => {
+    const p = await project(COMMENTS_GOV);
+    const url = "https://www.youtube.com/@amatest_fake";
+    await setProfile({ ...synthetic("youtube"), handle: "amatest_fake", rateLimitAfter: 1 });
+    process.env.FAKE_TOOL_MODE = "ratelimit-comments";
+    const opts = { transcribe: false, includeComments: true, maxItems: 2 };
+    expect(await capture.captureProfile(p.id, url, opts)).toMatchObject({ status: "paused-rate-limited", created: 1, failed: 0 });
+    expect(waits).toEqual([60_000, 120_000, 240_000]);
+    delete process.env.FAKE_TOOL_MODE;
+    expect(await capture.captureProfile(p.id, url, opts)).toMatchObject({ status: "completed", created: 1 });
+    for (const sf of await posts(p.id)) expect(sf.source.availability.status).toBe("available");
   });
 
   it("a rate-limited enumeration waits, then pauses without capturing anything", async () => {
@@ -938,6 +954,29 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
     const added = JSON.parse(await readFile(join(lib.root, metas[1]!.path), "utf8")) as Record<string, unknown>;
     expect(added).toMatchObject({ title: "A new title for the market walk", description: "A new title for the market walk\n#dance #market", channel: "Ama Test Channel" });
     expect(sf.source.title.variants.map((v) => v.value)).toContain("A new title for the market walk");
+  });
+
+  it("FR-1028: a run that keeps only the details stores each post's picture as its thumbnail", async () => {
+    const p = await project();
+    expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false, metadataOnly: true, maxItems: 2 })).toMatchObject({ status: "completed", created: 2 });
+    for (const sf of await posts(p.id)) expect(sf.assets.map((a) => a.kind).sort()).toEqual(["platform-metadata", "thumbnail"]);
+  });
+
+  it("FR-1025: YouTube refuses the machine translations of a channel's captions: each video is saved without a wait, and an edit is still checked", async () => {
+    process.env.FAKE_REFUSED_CAPTIONS = "translated";
+    const url = "https://www.youtube.com/@amatest_fake";
+    const items = synthetic("youtube").items.slice(0, 3).map((it, i) => ({ ...it, id: `aoProf${it.id.slice(-6)}`, spoken: i > 0 }));
+    const yt = { ...synthetic("youtube"), handle: "amatest_fake", displayName: "Ama Test Channel", items };
+    await setProfile(yt);
+    const p = await project();
+    expect(await capture.captureProfile(p.id, url, { transcribe: false })).toMatchObject({ status: "completed", created: 3, failed: 0 });
+    expect(waits).toEqual([]);
+    const captions = await Promise.all(items.map(async (it) => (await byPost(p.id, it.id)).assets.filter((a) => a.kind === "platform-captions").length));
+    expect(captions).toEqual([0, 1, 1]);
+    // the check of a known post asks for no captions
+    const target = items[1]!;
+    await setProfile({ ...yt, items: items.map((it) => (it === target ? { ...it, caption: "A new title for the market walk\n#dance #market" } : it)) });
+    expect(await capture.captureProfile(p.id, url, { transcribe: false })).toMatchObject({ edited: 1, editsNotChecked: 0 });
   });
 
   it("I3: a post that comes back gets its earlier availability (incomplete) back; batch counts it as created-incomplete", async () => {

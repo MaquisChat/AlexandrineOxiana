@@ -46,6 +46,8 @@ const YT = "https://www.youtube.com/watch?v=aoTest00001&si=trackme&utm_source=sh
 const YT_CONFLICT = "https://youtu.be/aoTest00002";
 const IG = "https://www.instagram.com/p/CfAkEcArO01/?igsh=abcdef";
 const TT = "https://www.tiktok.com/@fake.dancer/video/7000000000000000001?is_from_webapp=1";
+/** A post with two videos. */
+const IG_TWO = "https://www.instagram.com/reel/CrEeLmany0z/";
 const LOGIN_SENTENCE = "This post needs a signed-in session. Try again with 'Use my browser session'.";
 
 let tmp: string;
@@ -56,7 +58,7 @@ let handle: IndexHandle;
 let worker: ToolWorker;
 let client: WorkerClient;
 let capture: LinkCapture;
-const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_ARGV_FILE: process.env.FAKE_ARGV_FILE, FAKE_FIXTURE: process.env.FAKE_FIXTURE };
+const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_ARGV_FILE: process.env.FAKE_ARGV_FILE, FAKE_FIXTURE: process.env.FAKE_FIXTURE, FAKE_REFUSED_CAPTIONS: process.env.FAKE_REFUSED_CAPTIONS };
 const closers: Array<() => Promise<void> | void> = [];
 
 function deps(): Deps {
@@ -89,6 +91,8 @@ async function project(gov = GOV, encrypted = false) {
 
 const fileOf = (sf: SourceFile, kind: string) => sf.assets.filter((a) => a.kind === kind);
 const base = (p: string) => p.slice(p.lastIndexOf("/") + 1);
+/** The languages of a source's captions, as their file names say them. */
+const captionLangs = (sf: SourceFile) => fileOf(sf, "platform-captions").map((a) => / - platform-captions - (\S+) - platform - modified .*\.vtt$/.exec(base(a.path))?.[1]).sort();
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-capture-"));
@@ -100,6 +104,7 @@ beforeEach(async () => {
   delete process.env.FAKE_TOOL_MODE;
   delete process.env.FAKE_ARGV_FILE;
   delete process.env.FAKE_FIXTURE;
+  delete process.env.FAKE_REFUSED_CAPTIONS;
   worker = await startToolWorker();
   client = new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 });
   capture = createLinkCapture({ repo, worker: client, index: handle });
@@ -173,10 +178,9 @@ describe("captureUrl", () => {
     const originals = sf.assets.filter((a) => a.role === "original");
     expect(originals.map((a) => a.kind).sort()).toEqual(["platform-metadata", "thumbnail", "video"]);
     expect(base(fileOf(sf, "video")[0]!.path)).toMatch(/\.mp4$/);
-    const captions = fileOf(sf, "platform-captions");
-    expect(captions).toHaveLength(1);
-    expect(base(captions[0]!.path)).toMatch(/ - platform-captions - en - platform - modified .*\.vtt$/);
-    expect(captions[0]!.derivation).toMatchObject({ provider: "platform", parents: [fileOf(sf, "video")[0]!.id] });
+    // The author's captions, and the automatic one in the language that is spoken; no machine translation (FR-1025).
+    expect(captionLangs(sf)).toEqual(["en", "en-orig"]);
+    for (const c of fileOf(sf, "platform-captions")) expect(c.derivation).toMatchObject({ provider: "platform", parents: [fileOf(sf, "video")[0]!.id] });
     const transcripts = fileOf(sf, "transcript");
     const vtt = transcripts.find((a) => a.path.endsWith(".vtt"))!;
     const json = transcripts.find((a) => a.path.endsWith(".json"))!;
@@ -354,10 +358,52 @@ describe("captureUrl", () => {
     }
   });
 
+  it("FR-1025: a live stream's chat is not asked for", async () => {
+    const p = await project();
+    const listed: string[][] = [];
+    const submit = client.submit.bind(client);
+    vi.spyOn(client, "submit").mockImplementation(async (...args) => {
+      const r = await submit(...args);
+      listed.push((r.meta.files as string[]).map(base).sort());
+      return r;
+    });
+    const out = await capture.captureUrl(p.id, YT_CONFLICT, { transcribe: false });
+    expect(listed).toEqual([["aoTest00002.en.vtt", "aoTest00002.mp4"]]);
+    expect(captionLangs(await repo.getSource(p.id, out.sourceId!))).toEqual(["en"]);
+  });
+
+  describe("FR-1025: a refused caption never costs the video", () => {
+    it.each([
+      ["the machine translations", "translated", ["en", "en-orig"]],
+      ["the author's caption", "en", ["en-orig"]],
+      ["the automatic caption", "en-orig", ["en"]],
+      ["every caption", "translated,en,en-orig", []],
+    ])("YouTube refuses %s: the video is saved, and nothing is said", async (_what, refused, langs) => {
+      process.env.FAKE_REFUSED_CAPTIONS = refused;
+      const p = await project();
+      const out = await capture.captureUrl(p.id, YT, { transcribe: false });
+      expect(out).toEqual({ url: YT, status: "created", sourceId: expect.any(String) });
+      const sf = await repo.getSource(p.id, out.sourceId!);
+      expect(fileOf(sf, "video")).toHaveLength(1);
+      expect(captionLangs(sf)).toEqual(langs);
+      expect(sf.source.availability.status).toBe("available");
+    });
+
+    it("a refresh asks for no captions, so refused ones do not stop it", async () => {
+      const p = await project();
+      const first = await capture.captureUrl(p.id, YT, { transcribe: false });
+      process.env.FAKE_REFUSED_CAPTIONS = "translated,en,en-orig";
+      expect(await capture.captureUrl(p.id, YT, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: first.sourceId });
+      const sf = await repo.getSource(p.id, first.sourceId!);
+      expect(fileOf(sf, "platform-metadata")).toHaveLength(2);
+      expect(captionLangs(sf)).toEqual(["en", "en-orig"]);
+    });
+  });
+
   it("a partial download (media saved, then an error) creates an incomplete source", async () => {
     const p = await project();
-    process.env.FAKE_TOOL_MODE = "partial";
-    const out = await capture.captureUrl(p.id, YT, { transcribe: false });
+    process.env.FAKE_TOOL_MODE = "partial"; // the second of the post's two videos is refused
+    const out = await capture.captureUrl(p.id, IG_TWO, { transcribe: false });
     expect(out).toMatchObject({ status: "incomplete", errorCode: "RATE_LIMITED" });
     expect(out.reason).toMatch(/^Only part of this post was saved\./);
     const sf = await repo.getSource(p.id, out.sourceId!);
@@ -563,7 +609,7 @@ describe("with the real Python media worker", () => {
     expect(out.status).toBe("created");
     const sf = await repo.getSource(p.id, out.sourceId!);
     expect(sf.source.provenance.tool).toEqual({ name: "yt-dlp", version: "2026.10.22" });
-    expect(fileOf(sf, "platform-captions")).toHaveLength(1);
+    expect(captionLangs(sf)).toEqual(["en", "en-orig"]);
     await wrap("login");
     expect(await real.captureUrl(p.id, YT_CONFLICT, { transcribe: false })).toMatchObject({ status: "failed", errorCode: "LOGIN_REQUIRED", reason: LOGIN_SENTENCE });
   }, 60_000);
@@ -714,7 +760,7 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
       before = evs.length;
       const last = evs.at(-1)!;
       expect(last.decision?.result).toBe("allow");
-      expect(last.details).toMatchObject({ op: "capture.link", platform: "youtube", cookies: false });
+      expect(last.details).toMatchObject({ op: "capture.link", platform: url === IG_TWO ? "instagram" : "youtube", cookies: false });
       return out;
     };
     // Needs review: the source is stored with its review entry; still one capture decision.
@@ -722,10 +768,9 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     expect((await repo.getSource(p.id, review.sourceId!)).verification["/issued"]!.status).toBe("conflict");
     // Incomplete: media saved, then an error.
     process.env.FAKE_TOOL_MODE = "partial";
-    const partial = await once(p.id, p.folder, YT, "incomplete", "RATE_LIMITED");
+    const partial = await once(p.id, p.folder, IG_TWO, "incomplete", "RATE_LIMITED");
     expect((await repo.getSource(p.id, partial.sourceId!)).source.availability.status).toBe("incomplete");
     // Incomplete: the post's data without any media file.
-    await repo.deleteSource(p.id, partial.sourceId!);
     process.env.FAKE_TOOL_MODE = "infoonly";
     const noMedia = await once(p.id, p.folder, YT, "incomplete", "NO_MEDIA");
     expect((await repo.getSource(p.id, noMedia.sourceId!)).source.availability.status).toBe("incomplete");
@@ -844,7 +889,7 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     expect(out).toMatchObject({ status: "incomplete", errorCode: "NO_MEDIA" });
     const sf = await repo.getSource(p.id, out.sourceId!);
     expect(sf.source.availability.status).toBe("incomplete");
-    expect(sf.assets.map((a) => a.kind)).toEqual(["platform-metadata"]);
+    expect(sf.assets.map((a) => a.kind)).toEqual(["thumbnail", "platform-metadata", "platform-captions", "platform-captions"]);
   });
 
   it("R42b: governance changed during the download → POLICY_CHANGED, nothing stored, one deny audited after the one allow", async () => {

@@ -87,10 +87,39 @@
     ]
   },
   "automatic_captions": {
+    "ab": [
+      {
+        "ext": "vtt",
+        "url": "https://www.youtube.com/api/timedtext?v=aoTest00001&caps=asr&expire=1767225600&sparams=ip&signature=FAKE.ASR&kind=asr&lang=en&fmt=vtt&tlang=ab",
+        "name": "Abkhazian"
+      }
+    ],
+    "de": [
+      {
+        "ext": "vtt",
+        "url": "https://www.youtube.com/api/timedtext?v=aoTest00001&caps=asr&expire=1767225600&sparams=ip&signature=FAKE.ASR&kind=asr&lang=en&fmt=vtt&tlang=de",
+        "name": "German"
+      }
+    ],
+    "en-orig": [
+      {
+        "ext": "vtt",
+        "url": "https://www.youtube.com/api/timedtext?v=aoTest00001&caps=asr&expire=1767225600&sparams=ip&signature=FAKE.ASR&kind=asr&lang=en&fmt=vtt",
+        "name": "English (Original)"
+      }
+    ],
     "en": [
       {
         "ext": "vtt",
-        "url": "https://www.youtube.com/api/timedtext?v=aoTest00001&caps=asr&expire=1767225600&sparams=ip&signature=FAKE.ASR&lang=en&fmt=vtt"
+        "url": "https://www.youtube.com/api/timedtext?v=aoTest00001&caps=asr&expire=1767225600&sparams=ip&signature=FAKE.ASR&kind=asr&lang=en&fmt=vtt",
+        "name": "English"
+      }
+    ],
+    "fr": [
+      {
+        "ext": "vtt",
+        "url": "https://www.youtube.com/api/timedtext?v=aoTest00001&caps=asr&expire=1767225600&sparams=ip&signature=FAKE.ASR&kind=asr&lang=en&fmt=vtt&tlang=fr",
+        "name": "French"
       }
     ]
   },

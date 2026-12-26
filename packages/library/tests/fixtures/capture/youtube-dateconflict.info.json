@@ -10,5 +10,23 @@
   "language": "en",
   "webpage_url": "https://www.youtube.com/watch?v=aoTest00002",
   "extractor": "youtube",
+  "subtitles": {
+    "en": [
+      {
+        "ext": "vtt",
+        "url": "https://www.youtube.com/api/timedtext?v=aoTest00002&expire=1767225600&signature=FAKE.SIG&key=yt8&lang=en&fmt=vtt",
+        "name": "English"
+      }
+    ],
+    "live_chat": [
+      {
+        "url": "https://www.youtube.com/watch?v=aoTest00002&bpctr=9999999999&has_verified=1",
+        "video_id": "aoTest00002",
+        "ext": "json",
+        "protocol": "youtube_live_chat_replay"
+      }
+    ]
+  },
+  "automatic_captions": {},
   "availability": "unlisted"
 }

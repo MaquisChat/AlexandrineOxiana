@@ -43,6 +43,23 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(after(g, "--sleep")).toBe("3-8");
   });
 
+  it("the author's captions are asked for with a download, never the machine translations nor a chat; none in a listing or for the details alone (FR-1025)", () => {
+    // Without ffmpeg and a quality: the worker's list byte for byte (test_download.py, `before`).
+    expect(ytdlpArgs("https://x.test/p", "/out", {}, false)).toEqual([
+      "--ignore-config", "--newline", "--no-color", "-o", join("/out", "%(id)s.%(ext)s"),
+      "--write-info-json", "--write-thumbnail", "--no-overwrites",
+      "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
+      "--retries", "3", "--write-subs", "--sub-langs", "all,-live_chat", "--sleep-subtitles", "2", "--ignore-errors",
+      "--abort-on-unavailable-fragments", "--", "https://x.test/p",
+    ]);
+    // TikTok's lie on its file servers, often dozens: no pause between them.
+    expect(ytdlpArgs("https://vm.tiktok.com/ZMabc/", "/out", {}, false)).not.toContain("--sleep-subtitles");
+    for (const p of [{ flatList: true }, { metadataOnly: true }]) {
+      const args = ytdlpArgs("https://x.test/p", "/out", p, true);
+      expect(args.filter((a) => a.includes("sub") || a === "--ignore-errors")).toEqual([]);
+    }
+  });
+
   it("a failure in the middle of a download is a failure unless a finished media file was written", () => {
     const media = ["/o/a.info.json", "/o/a.mp4"];
     const unjoined = ["/o/a.info.json", "/o/a.f137.mp4", "/o/a.webp"];

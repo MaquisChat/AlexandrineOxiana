@@ -583,12 +583,11 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const captions: string[] = [];
       /** FR-848: the downloads the capture stores as nothing (removed before the store, call B below). */
       const others: string[] = [];
-      const hasAV = files.some((f) => VIDEO_EXT.has(extOf(f)) || AUDIO_EXT.has(extOf(f)));
       for (const f of files) {
         const ext = extOf(f);
         if (CAPTION_EXT.has(ext)) captions.push(f);
         else if (VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext)) media.push(f);
-        else if (IMAGE_EXT.has(ext)) (tool === "yt-dlp" && hasAV ? thumbs : media).push(f);
+        else if (IMAGE_EXT.has(ext)) (tool === "yt-dlp" ? thumbs : media).push(f);
         else others.push(f);
       }
       const enc = result.encrypted ? { encrypted: true } : {};
