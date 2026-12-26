@@ -137,6 +137,8 @@ At most 2 jobs run at once; more are queued. A transcription counts as one job a
 The sound is read by the worker's own loop (`sound.py`, FR-1051), packet by packet to the end of the file: damaged packets
 are passed over, and where the time stamps show that time is missing, silence stands in its place, so the times are those
 of the recording. Channels that cancel each other when mixed are read apart, and the louder one is taken. `durationSec` is the length read; when it is much less than the file states, both go to the log.
+A recording longer than 25 minutes goes to the speech library in pieces of 20 to 25 minutes, cut at silences, because the
+library needs about 3.3 GB of memory for each hour that it is given at once.
 
 `segments.json` is `Array<{ start, end, text, lang, avgLogprob, noSpeechProb, compressionRatio, flags, words? }>`.
 Language is detected per 30 s window of VAD speech (faster-whisper's `multilingual` mode decodes

@@ -245,3 +245,72 @@ def test_a_line_with_short_pauses_stays_one_line(write):
     slow = words((1.0, 2.0, " Well,"), (4.9, 6.0, " yes"), (8.9, 9.5, " indeed."))
     got = write(np.zeros(20 * RATE, dtype=np.int16), Says(line(0.8, 9.7, " Well, yes indeed.", slow)), regions=[(0.8, 9.7)])
     assert [(s["start"], s["end"], s["text"]) for s in got.lines] == [(0.8, 9.7, "Well, yes indeed.")]
+
+
+# ---------- a long recording is worked on in pieces ----------
+
+
+@pytest.fixture
+def short_pieces(monkeypatch):
+    """Pieces of 40 to 60 seconds in place of 20 to 25 minutes."""
+    monkeypatch.setattr(transcribe, "PIECE_MIN_SEC", 40, raising=False)
+    monkeypatch.setattr(transcribe, "PIECE_MAX_SEC", 60, raising=False)
+
+
+# Turns of 7 to 13 s with a pause of half a second between them, the languages in no order: 300 s.
+LONG_TALK = [(round(k * 10 + (k * 3 % 7) * 0.5, 1), round((k + 1) * 10 + ((k + 1) * 3 % 7) * 0.5 - 0.5, 1), "de" if k * k % 5 in (1, 2) else "en")
+             for k in range(29)]
+
+
+def test_a_recording_in_pieces_has_every_turn_at_its_time_and_in_its_language(write, short_pieces):
+    model = Interpreter()
+    got = write(talk(300, LONG_TALK), model)
+    assert spans(got.lines) == LONG_TALK
+    assert max(c["seconds"] for c in model.calls) <= 60
+    assert abs(sum(c["seconds"] for c in model.calls if c["multilingual"]) - 300) < 0.01
+    assert got.meta["durationSec"] == 300 and got.meta["detectedLanguages"] == ["en", "de"]
+    assert got.steps == sorted(got.steps) and 0.9 < got.steps[-1] <= 0.95
+
+
+def test_the_words_and_the_heard_speech_of_a_later_piece_have_the_times_of_the_recording(write, short_pieces):
+    class WithWords(Interpreter):
+        def transcribe(self, audio, **how):
+            lines, info = super().transcribe(audio, **how)
+            return (line(s.start, s.end, s.text, words((s.start, s.end, f" {s.text}")), no_speech_prob=0.9) for s in lines), info
+
+    turns = [(float(a), a + 9.0, "en") for a in range(0, 200, 10)]
+    got = write(talk(200, turns), WithWords())
+    assert [(w["start"], w["end"]) for s in got.lines for w in s["words"]] == [(a, b) for a, b, _ in turns]
+    assert {f for s in got.lines for f in s["flags"]} == {"repetition"}  # heard as speech, in every piece
+
+
+def test_a_line_repeated_across_a_cut_is_marked(write, short_pieces):
+    class Names(Interpreter):
+        def transcribe(self, audio, **how):
+            first = not self.calls
+            lines, info = super().transcribe(audio, **how)
+            names = ["one", "two", "three", "four", "again"] if first else ["again", "again", "six", "seven"]
+            return (line(s.start, s.end, name) for s, name in zip(lines, names)), info
+
+    turns = [(float(a), a + 9.0, "en") for a in range(0, 90, 10)]
+    got = write(talk(90, turns), Names())
+    assert [s["text"] for s in got.lines] == ["one", "two", "three", "four", "again", "again", "again", "six", "seven"]
+    assert [s["flags"] for s in got.lines] == [[]] * 4 + [["repetition"]] * 3 + [[]] * 2
+
+
+def test_a_cancel_is_noticed_between_the_pieces(write, short_pieces):
+    model = Interpreter()
+    with pytest.raises(JobCancelled):
+        write(talk(200, [(float(a), a + 9.0, "en") for a in range(0, 200, 10)]), model,
+              on_progress=lambda job, value: value > 0.2 and job.cancel_event.set())
+    assert len(model.calls) == 1
+
+
+def test_an_hour_reaches_the_speech_library_in_pieces_of_20_to_25_minutes(write):
+    model = Says()
+    lengths = []
+    real = model.transcribe
+    model.transcribe = lambda audio, **how: lengths.append(len(audio) / RATE / 60) or real(audio, **how)
+    got = write(np.zeros(3600 * RATE, dtype=np.int16), model, regions=[])
+    assert got.meta["durationSec"] == 3600
+    assert len(lengths) == 3 and all(20 <= n <= 25 for n in lengths[:-1]) and abs(sum(lengths) - 60) < 1e-6

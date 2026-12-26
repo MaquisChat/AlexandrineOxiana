@@ -34,6 +34,10 @@ DEFAULTS = {
 SAMPLE_RATE = sound.SAMPLE_RATE
 WINDOW_SEC = 30
 MIN_WINDOW_SPEECH_SEC = 1.0
+# FR-1051: the speech library needs about 3.3 GB for each hour it is given at once, so a longer recording is given to it in
+# pieces: each is cut in a silence between these two lengths. A recording no longer than the second one is one piece.
+PIECE_MIN_SEC = 20 * 60
+PIECE_MAX_SEC = 25 * 60
 # FR-1051: speech of at least this length without a line of text is read once more, in pieces of WINDOW_SEC at most. The
 # second reading may take this many times as long as the first one took (and MIN_AGAIN_SEC in any case).
 MIN_UNREAD_SEC = 2.0
@@ -161,6 +165,32 @@ def speech_regions(audio) -> list[tuple[float, float]]:
     return [(c["start"] / SAMPLE_RATE, c["end"] / SAMPLE_RATE) for c in get_speech_timestamps(audio, VadOptions())]
 
 
+def cut_piece(audio, regions) -> tuple[int, list[tuple[float, float]]]:
+    """(samples, speech regions) of a piece out of the PIECE_MAX_SEC of `audio`: cut in the middle of the longest silence
+    after PIECE_MIN_SEC or, when the voice filter found none, at the quietest place there."""
+    begins = [0.0, *(b for _, b in regions)]
+    ends = [*(a for a, _ in regions), len(audio) / SAMPLE_RATE]
+    silences = [(max(a, PIECE_MIN_SEC), b) for a, b in zip(begins, ends) if b > max(a, PIECE_MIN_SEC)]
+    if silences:
+        a, b = max(silences, key=lambda x: x[1] - x[0])
+        cut = int((a + b) / 2 * SAMPLE_RATE)
+    else:
+        cut = quietest(audio, PIECE_MIN_SEC, len(audio) / SAMPLE_RATE)
+    end = cut / SAMPLE_RATE
+    return cut, [(a, min(b, end)) for a, b in regions if a < end]
+
+
+def quietest(audio, begin: float, end: float) -> int:
+    """The sample in the middle of the quietest tenth of a second between these seconds."""
+    import numpy as np
+
+    step = SAMPLE_RATE // 10
+    first = int(begin * SAMPLE_RATE)
+    part = audio[first:int(end * SAMPLE_RATE)]
+    loud = np.abs(part[: len(part) // step * step]).reshape(-1, step).mean(axis=1)
+    return first + (int(np.argmin(loud)) if len(loud) else 0) * step + step // 2
+
+
 def window_languages(model, audio, regions, fallback: str, check_cancelled=None) -> list[str]:
     """Language per 30 s window, detected on that window's speech (fallback when it has too little).
 
@@ -194,6 +224,14 @@ def _line(s, with_words: bool) -> dict:
     return item
 
 
+def _moved(line: dict, offset: float) -> dict:
+    """The line of a piece that begins `offset` seconds into the recording, at its times in the recording."""
+    if not offset:
+        return line
+    at = lambda x: {**x, "start": round(x["start"] + offset, 3), "end": round(x["end"] + offset, 3)}  # noqa: E731
+    return at(line) | ({"words": [at(w) for w in line["words"]]} if "words" in line else {})
+
+
 def split_at_pauses(line: dict) -> list[dict]:
     """The line cut where two neighbouring words lie more than MAX_WORD_GAP_SEC apart, by the times of its own words; each
     part keeps the numbers of the line. A line without words, or whose words are not its text, stays as it is."""
@@ -212,8 +250,6 @@ def split_at_pauses(line: dict) -> list[dict]:
 def unread_stretches(audio, regions, lines: list[dict]) -> list[tuple[float, float]]:
     """The stretches of MIN_UNREAD_SEC or more in which the voice filter heard speech and no line lies, in seconds. One
     longer than WINDOW_SEC, the most the model takes at once, is cut at its quietest places."""
-    import numpy as np
-
     free = []
     taken = sorted((s["start"], s["end"]) for s in lines)
     for begin, end in regions:
@@ -229,11 +265,7 @@ def unread_stretches(audio, regions, lines: list[dict]) -> list[tuple[float, flo
         if b - a < MIN_UNREAD_SEC:
             continue
         while b - a > WINDOW_SEC:
-            step = SAMPLE_RATE // 10
-            first = int((a + WINDOW_SEC * 2 / 3) * SAMPLE_RATE)
-            part = audio[first:int((a + WINDOW_SEC) * SAMPLE_RATE)]
-            loud = np.abs(part[: len(part) // step * step]).reshape(-1, step).mean(axis=1)
-            cut = (first + (int(np.argmin(loud)) + 0.5) * step) / SAMPLE_RATE if len(loud) else a + WINDOW_SEC
+            cut = quietest(audio, a + WINDOW_SEC * 2 / 3, a + WINDOW_SEC) / SAMPLE_RATE
             out.append((a, cut))
             a = cut
         out.append((a, b))
@@ -300,51 +332,69 @@ def run(job: Job, ctx: JobContext) -> dict:
     # windows of the language detection and the segments of the flagging, and before anything is written.
     ctx.check_cancelled()
     try:
-        audio = sound.read_sound(str(src), ctx.check_cancelled).astype(np.float32) / 32768.0
+        samples = sound.read_sound(str(src), ctx.check_cancelled)
     except JobCancelled:
         raise
     except Exception as e:  # PyAV raises its own error types for undecodable input
         raise JobError("UNSUPPORTED_INPUT", "the input has no decodable audio") from e
-    duration = len(audio) / SAMPLE_RATE
+    duration = len(samples) / SAMPLE_RATE
     ctx.check_cancelled()
-    regions = speech_regions(audio)
-    ctx.progress(0.02)
-    ctx.check_cancelled()
-    model = _load_model(p["model"], p["computeType"])
-    ctx.check_cancelled()
-    ctx.progress(0.05)
-
     language = None if p["language"] == "auto" else p["language"]
+    named = language
     multilingual = bool(p["multilingual"]) and language is None
     with_words = bool(p["wordTimestamps"])
-    begun = _now()
-    seg_iter, info = model.transcribe(
-        audio,
-        language=language,
-        multilingual=multilingual,
-        vad_filter=bool(p["vad"]),
-        word_timestamps=with_words,
-    )
-    raw = []
-    for s in seg_iter:
+    model = None
+    raw: list[dict] = []
+    regions: list[tuple[float, float]] = []
+    at = 0
+    while at < len(samples):
+        # One piece: its times are its own until its lines are done; `at` is where it begins in the recording.
         ctx.check_cancelled()
-        raw.extend(split_at_pauses(_line(s, with_words)))
-        if duration > 0:
-            ctx.progress(0.05 + 0.9 * min(1.0, s.end / duration))
+        audio = samples[at:at + PIECE_MAX_SEC * SAMPLE_RATE].astype(np.float32) / 32768.0
+        heard = speech_regions(audio)
+        if at + len(audio) < len(samples):
+            size, heard = cut_piece(audio, heard)
+            audio = audio[:size]
+        offset = at / SAMPLE_RATE
+        if model is None:
+            ctx.progress(0.02)
+            ctx.check_cancelled()
+            model = _load_model(p["model"], p["computeType"])
+            ctx.progress(0.05)
+        ctx.check_cancelled()
 
-    # Without a named language each stretch gets its own; with `multilingual` off the recording has one, the one found first.
-    again = read_again(model, audio, regions, raw, None if multilingual else language or info.language, with_words,
-                       max(MIN_AGAIN_SEC, AGAIN_SHARE * (_now() - begun)), ctx.check_cancelled)
+        begun = _now()
+        seg_iter, info = model.transcribe(
+            audio,
+            language=language,
+            multilingual=multilingual,
+            vad_filter=bool(p["vad"]),
+            word_timestamps=with_words,
+        )
+        lines = []
+        for s in seg_iter:
+            ctx.check_cancelled()
+            lines.extend(split_at_pauses(_line(s, with_words)))
+            if duration > 0:
+                ctx.progress(0.05 + 0.9 * min(1.0, (offset + min(s.end, len(audio) / SAMPLE_RATE)) / duration))
 
-    if language is not None:
-        langs = [language] * max(1, len(raw))
-        seg_lang = lambda s: language  # noqa: E731
-    else:
-        langs = window_languages(model, audio, regions, info.language, ctx.check_cancelled) if raw else []
-        seg_lang = lambda s: langs[min(len(langs) - 1, int(((s["start"] + s["end"]) / 2) // WINDOW_SEC))]  # noqa: E731
-    for s in raw:
-        s["lang"] = seg_lang(s)
-    raw = sorted(raw + again, key=lambda s: s["start"]) if again else raw
+        # Without a named language each stretch gets its own; with `multilingual` off the recording has one, the one found first.
+        again = read_again(model, audio, heard, lines, None if multilingual else language or info.language, with_words,
+                           max(MIN_AGAIN_SEC, AGAIN_SHARE * (_now() - begun)), ctx.check_cancelled)
+
+        if named is not None:
+            seg_lang = lambda s: named  # noqa: E731
+        else:
+            langs = window_languages(model, audio, heard, info.language, ctx.check_cancelled) if lines else []
+            seg_lang = lambda s: langs[min(len(langs) - 1, int(((s["start"] + s["end"]) / 2) // WINDOW_SEC))]  # noqa: E731, B023
+        for s in lines:
+            s["lang"] = seg_lang(s)
+        lines = sorted(lines + again, key=lambda s: s["start"]) if again else lines
+        if not multilingual and language is None and lines:
+            language = info.language
+        raw += [_moved(s, offset) for s in lines]
+        regions += [(a + offset, b + offset) for a, b in heard]
+        at += len(audio)
 
     ctx.check_cancelled()
     flagged = flag_segments(raw, regions, ctx.check_cancelled)
