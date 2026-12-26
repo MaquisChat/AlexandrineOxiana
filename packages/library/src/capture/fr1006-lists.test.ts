@@ -496,17 +496,6 @@ describe("a person's own limits (FR-1006)", { timeout: 60_000 }, () => {
     expect((await run(DANCER, { until: "2026-01-04", maxItems: 2 })).said).toEqual({ ...done, created: 2, listComplete: false }); // the two oldest of five
     expect(worker.submitted.filter((j) => j.params.flatList).map((j) => j.params.maxItems)).toEqual([undefined]);
   });
-
-  it("a YouTube link with dates is refused before anything is asked, a TikTok profile is not", async () => {
-    await site(channel(videos(5, 4, 3, 2, 1)), playlist("PLfakeCooking01", "Cooking", videos(1, 2)), dancer);
-    const reason = "Some profile capture options are not valid. Check the dates (YYYY-MM-DD) and the maximum number of items.";
-    for (const [url, dates] of [[CHANNEL, { since: "2026-01-05" }], [CHANNEL, { until: "2026-01-05" }], [list("PLfakeCooking01"), { since: "2026-01-05" }]] as const) {
-      expect(await run(url, dates)).toMatchObject({ said: { status: "failed", created: 0 }, errorCode: "INVALID_OPTIONS", reason });
-      expect(await capture.listProfile(project, url, { transcribe: false, ...dates })).toMatchObject({ status: "failed", entries: [], errorCode: "INVALID_OPTIONS" });
-    }
-    expect(worker.submitted).toEqual([]);
-    expect((await run(DANCER, { since: "2026-01-06" })).said).toEqual({ ...done, created: 2, listComplete: false });
-  });
 });
 
 describe("a channel without the type of video that is asked for", { timeout: 60_000 }, () => {

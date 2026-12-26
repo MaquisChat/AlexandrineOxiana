@@ -90,6 +90,11 @@ each capture. Using these tools may conflict with platform terms of service.
   found in, and the availability to restore if it disappears and returns). YouTube channels are
   listed through their tabs (`/videos`, `/shorts`), never the bare channel (which lists tabs); a channel
   without one of the tabs asked for is captured through the others.
+  "Posts from" and "Posts until" go by each post's own date. YouTube's lists say only "3 weeks ago", and of
+  Shorts nothing, and yt-dlp cannot cut a list by date: so the library searches for the place of each limit
+  in a channel's list and asks a few posts for their date (one details request each, metadata only; at most
+  60 for an estimate). A post whose date cannot be read is told as failed, never saved on a guess; a question
+  that meets a rate limit or a lost connection waits and ends as a refused list does (FR-1006).
   Posts missing from a list are marked `unavailable-on-platform` only for listings that came back
   whole in this run: not cut short, not nested, not shorter than the platform's own count, no
   date or number limit (gallery-dl's range counts files, not posts), the run not paused, and the

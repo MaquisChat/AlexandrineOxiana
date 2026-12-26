@@ -21,6 +21,7 @@ import { openTestRepo } from "../repo/testing.js";
 import { WorkerClient, startWorker, type WorkerHandle } from "../worker-client.js";
 import { estimateCapture } from "./estimate.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
+import { span } from "./profile-capture.js";
 
 const ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
 const WHEEL = join(ROOT, "tests/fixtures/downloaded/yt_dlp-2026.11.23-py3-none-any.whl");
@@ -42,6 +43,8 @@ let handle: IndexHandle;
 let repo: Repo;
 let worker: WorkerHandle;
 let capture: LinkCapture;
+/** The posts asked for their own date (one details request each), in this order. */
+let asked: string[];
 
 it.runIf(process.env.CI === "true")("on GitHub the real downloader and the worker are there", () => {
   expect([existsSync(WHEEL), existsSync(devWorkerPython())]).toEqual([true, true]);
@@ -60,7 +63,14 @@ describe.runIf(HERE)("the real downloader", { timeout: 240_000 }, () => {
     await writeFile(tool, `#!/bin/sh\nexec '${devWorkerPython()}' -I '${OFFLINE}' '${WHEEL}' '${join(tmp, "world.json")}' "$@"\n`);
     await chmod(tool, 0o755);
     worker = await startWorker({ env: { AO_YTDLP_BIN: tool, AO_MODELS_DIR: join(tmp, "models"), AO_TOOLS_DIR: join(tmp, "tools") } });
-    capture = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 20 }), index: handle, sleep: async () => {} });
+    const client = new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 20 });
+    const submit = client.submit.bind(client);
+    asked = [];
+    client.submit = (projectId, job) => {
+      if (job.params?.metadataOnly && !job.params.flatList) asked.push(String(job.input).slice(-11));
+      return submit(projectId, job);
+    };
+    capture = createLinkCapture({ repo, worker: client, index: handle, sleep: async () => {} });
   });
 
   afterEach(async () => {
@@ -126,6 +136,37 @@ describe.runIf(HERE)("the real downloader", { timeout: 240_000 }, () => {
     expect(await run(p, PLAYLIST)).toEqual({ status: "completed", created: 2, newlyUnavailable: 0, listComplete: true });
     await world({ ...channel(videos(2, 1)), ...list({ [video(2).id]: "[Private video]" }) });
     expect(await run(p, PLAYLIST)).toEqual({ status: "completed", created: 0, newlyUnavailable: 1, listComplete: true });
+  });
+
+  const DAY = 86_400_000;
+  const aged = (from: number, more: object = {}) => (days: number, i: number) => ({ id: `inventeda0${i}`, title: `Invented video ${i}`, date: new Date(from - days * DAY).toISOString().slice(0, 10), ...more });
+
+  it.each([
+    ["a channel of nine", {}],
+    ["a page with a day only", { dayOnly: true }],
+  ])("Posts from on %s: four saved, one question, and none by the next run", async (_name, more) => {
+    const p = await project();
+    await world(channel([0, 2, 6, 13, 27, 70, 170, 700, 1400].map(aged(Date.now(), more))));
+    const since = new Date(Date.now() - 20 * DAY).toISOString().slice(0, 10);
+    expect(await run(p, CHANNEL, { since })).toEqual({ status: "completed", created: 4, newlyUnavailable: 0, listComplete: false });
+    expect((await saved(p)).map((s) => s.slice(0, 11))).toEqual(["inventeda00", "inventeda01", "inventeda02", "inventeda03"]);
+    expect(asked).toEqual(["inventeda04"]);
+    expect(await run(p, CHANNEL, { since })).toEqual({ status: "completed", created: 0, newlyUnavailable: 0, listComplete: false });
+    expect(asked).toEqual(["inventeda04"]);
+  });
+
+  it.each(["2026-12-25T11:59+00:00", "2026-12-25T12:01+00:00", "2026-03-20T17:00+00:00"])("nine ages of a list come as times whose span holds the true date, the tool's clock at %s", async (now) => {
+    const p = await project();
+    const list = [0, 2, 6, 13, 27, 58, 170, 700, 1400].map(aged(Date.parse(now)));
+    await world({ ...channel(list), now });
+    const { entries } = await capture.listProfile(p, CHANNEL, { transcribe: false });
+    expect(entries.map((e) => [e.id, e.roughDate])).toEqual(list.map((v) => [v.id, true]));
+    const outside = entries.filter((e, i) => {
+      const s = span(e, Date.parse(now) / 1000)!;
+      const made = Date.parse(`${list[i]!.date}T12:00:00Z`) / 1000;
+      return made < s.from || made > s.to;
+    });
+    expect(outside.map((e) => e.id)).toEqual([]);
   });
 
   it("a TikTok profile: its posts are saved under the person's name", async () => {

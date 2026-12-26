@@ -1,0 +1,250 @@
+/**
+ * "Posts from", "Posts until" and the maximum for YouTube, whose lists carry no exact dates (FR-1006), with the stand-in tools:
+ * which posts are asked for their own date, how often, and what a refused question does. A question is one details request
+ * (metadata only) of one post. The search itself: date-limits.test.ts; the real tool: real-downloader.test.ts.
+ */
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { KeyRing } from "../crypto/keys.js";
+import { IndexHandle } from "../index/db.js";
+import { createIndexSink } from "../index/sink.js";
+import { createLibrary, type Library } from "../library.js";
+import type { Repo } from "../repo/index.js";
+import { openTestRepo } from "../repo/testing.js";
+import { WorkerClient } from "../worker-client.js";
+import { plainReason } from "./errors.js";
+import { createLinkCapture, type LinkCapture } from "./link-capture.js";
+import type { ProfileCaptureOptions, RunHooks } from "./profile-capture.js";
+import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "./testing.js";
+
+const GOV = "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\ncaptureMethods: [downloader]\n";
+const CHANNEL = "https://www.youtube.com/@fakechannel";
+const PLAYLIST = "https://www.youtube.com/playlist?list=PLfakeCooking01";
+const DAY = 86_400;
+
+interface Item { id: string; caption: string; timestamp: number; listing?: "videos" | "shorts"; error?: string; dayOnly?: boolean; duration?: number }
+let now: number;
+const dayAgo = (n: number) => new Date((now - n * DAY) * 1000).toISOString().slice(0, 10);
+const id = (n: number) => `fakevid${String(n).padStart(4, "0")}`;
+const aged = (n: number, age: number, more: Partial<Item> = {}): Item => ({ id: id(n), caption: `Invented video ${n}`, timestamp: Math.floor(now - age * DAY), duration: 42, ...more });
+/** Nine videos from today to almost four years ago; the first four are less than 20 days old. */
+const nine = (more: Partial<Item> = {}) => [0, 2.5, 6.9, 13, 27, 70, 170, 700, 1400].map((age, i) => aged(i, age, more));
+/** Short n was made n days ago, in the first second of that day (UTC): at any time of today a limit of n days takes it in. YouTube says no date of a Short. */
+const shorts = (n: number, more: (n: number) => Partial<Item> = () => ({})) =>
+  Array.from({ length: n }, (_, i) => aged(i, i, { timestamp: Date.parse(dayAgo(i)) / 1000, listing: "shorts", duration: undefined, ...more(i) }));
+const channel = (items: Item[], more: object = {}) => ({ platform: "youtube", handle: "fakechannel", displayName: "Fake Channel", bio: "Synthetic.", links: [], avatar: "https://yt.example/a.jpg", followers: 10, following: 0, items, ...more });
+const playlist = (items: Item[]) => channel(items, { playlist: "PLfakeCooking01", title: "Cooking" });
+
+let tmp: string;
+let lib: Library;
+let handle: IndexHandle;
+let repo: Repo;
+let ring: KeyRing;
+let worker: ToolWorker;
+let capture: LinkCapture;
+let project: string;
+let waits: number[];
+/** Told each question before the tool runs, with its number (from 1). */
+let atQuestion: ((n: number, id: string) => unknown) | undefined;
+const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_PROFILE_FILE: process.env.FAKE_PROFILE_FILE };
+
+const isQuestion = (j: SubmittedJob) => j.params.metadataOnly === true && !j.params.flatList && j.params.tool === "yt-dlp";
+const idOf = (url: string) => /(?:[?&]v=|\/shorts\/|\/video\/)([\w-]+)/.exec(url)?.[1] ?? "";
+const lists = () => worker.submitted.filter((j) => j.params.flatList);
+const questions = () => worker.submitted.filter(isQuestion).map((j) => idOf(j.input));
+const downloads = () => worker.submitted.filter((j) => !j.params.metadataOnly).map((j) => idOf(j.input));
+
+beforeEach(async () => {
+  now = Date.now() / 1000;
+  waits = [];
+  atQuestion = undefined;
+  tmp = await mkdtemp(join(tmpdir(), "ao-fr1006d-"));
+  ring = new KeyRing();
+  const deps = { clock: () => new Date(), deviceId: "dev-A", hostname: "host-A", pid: process.pid, isPidAlive: () => true, appConfigDir: join(tmp, "config"), settleMs: 0, setInterval: () => ({}), clearInterval: () => {} };
+  lib = await createLibrary(join(tmp, "Lib"), "Lib", deps);
+  handle = new IndexHandle(lib.root);
+  process.env.PATH = `${FAKE_TOOLS_DIR}${delimiter}${savedEnv.PATH ?? ""}`;
+  delete process.env.FAKE_TOOL_MODE;
+  process.env.FAKE_PROFILE_FILE = join(tmp, "profile.json");
+  worker = await startToolWorker({ beforeCapture: async (j) => void (isQuestion(j) && (await atQuestion?.(questions().length, idOf(j.input)))) });
+  await open();
+  project = (await repo.createProject({ name: "P", governanceYaml: GOV, encryption: { enabled: false } })).project.id;
+});
+afterEach(async () => {
+  await worker.close();
+  for (const [k, v] of Object.entries(savedEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  handle.close();
+  await lib.close();
+  await rm(tmp, { recursive: true, force: true });
+});
+
+async function open() {
+  repo = await openTestRepo(lib, ring, { scryptN: 2 ** 10, actor: "tester", tz: "UTC", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+  capture = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 }), index: handle, sleep: async (ms) => void waits.push(ms) });
+}
+const site = (profile: object) => writeFile(process.env.FAKE_PROFILE_FILE!, JSON.stringify(profile));
+const run = (url: string, opts: Partial<ProfileCaptureOptions>, control?: { listStop?: AbortSignal; hooks?: RunHooks }) => capture.captureProfile(project, url, { transcribe: false, ...opts }, undefined, control);
+const estimate = async (url: string, opts: Partial<ProfileCaptureOptions>) => {
+  const l = await capture.listProfile(project, url, { transcribe: false, ...opts });
+  return { status: l.status, count: l.entries.length, errorCode: l.errorCode };
+};
+const saved = async () => (await Promise.all(repo.listSourceIds(project).map((s) => repo.getSource(project, s)))).map((sf) => sf.source.identifiers.platformPostId).filter((x) => x !== undefined).sort();
+const ids = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => id(from + i));
+const SHORTS = { contentTypes: ["shorts" as const] };
+
+describe("which posts are asked for their own date", { timeout: 60_000 }, () => {
+  it("yt-dlp is not asked to cut a list by date; the picture tool is, as before", async () => {
+    await site(channel(nine()));
+    await run(CHANNEL, { since: dayAgo(20), until: dayAgo(1), maxItems: 2 });
+    expect(lists().map((j) => [j.params.dateAfter, j.params.dateBefore, j.params.maxItems])).toEqual([[undefined, undefined, undefined]]);
+    expect(await saved()).toEqual([id(1), id(2)]);
+    await site({ platform: "instagram", handle: "fake_photographer", displayName: "Fake Photographer", bio: "", links: [], avatar: "https://p16.example/a.jpg", followers: 1, following: 1, items: [{ id: "CfAkEpRoF01", caption: "Photo", timestamp: Math.floor(now - 3 * DAY) }] });
+    const before = worker.submitted.length;
+    await run("https://www.instagram.com/fake_photographer/", { since: dayAgo(20), until: dayAgo(1), maxItems: 2 });
+    const { dateAfter, dateBefore, maxItems } = worker.submitted[before]!.params;
+    expect([dateAfter, dateBefore, maxItems]).toEqual([dayAgo(20).replaceAll("-", ""), dayAgo(1).replaceAll("-", ""), 2]);
+  });
+
+  it("Posts from, videos: those surely inside are saved without a question, the place of the limit costs at most three, nothing older is asked or saved", async () => {
+    await site(channel(nine()));
+    expect(await run(CHANNEL, { since: dayAgo(20) })).toMatchObject({ status: "completed", created: 4, failed: 0, listComplete: false });
+    expect(await saved()).toEqual(ids(0, 4));
+    expect(questions().length).toBeLessThanOrEqual(3);
+    expect(questions().filter((q) => ids(0, 4).includes(q) || ids(7, 9).includes(q))).toEqual([]);
+    expect(downloads()).toEqual(ids(0, 4));
+  });
+
+  it("Posts from, Shorts: the run asks no post again that the estimate asked; the next run asks none", async () => {
+    await site(channel(shorts(60)));
+    const opts = { ...SHORTS, since: dayAgo(8) };
+    expect(await estimate(CHANNEL, opts)).toEqual({ status: "listed", count: 9, errorCode: undefined });
+    const first = questions();
+    expect(first.length).toBeLessThanOrEqual(12);
+    expect(await run(CHANNEL, opts)).toMatchObject({ status: "completed", created: 9, failed: 0 });
+    expect(await saved()).toEqual(ids(0, 9));
+    expect(new Set(questions()).size).toBe(questions().length);
+    const before = questions().length;
+    expect(await run(CHANNEL, opts)).toMatchObject({ status: "completed", created: 0, failed: 0 });
+    expect(questions().length).toBe(before);
+  });
+
+  it("a playlist and a TikTok profile are read to their end, and TikTok's dates need no question", async () => {
+    // As its maker put them: old ones first, and one inside at the very end.
+    await site(playlist([aged(1, 400), aged(2, 3), aged(3, 500), aged(4, 600), aged(5, 700), aged(6, 5)]));
+    expect(await run(PLAYLIST, { since: dayAgo(20) })).toMatchObject({ status: "completed", created: 2 });
+    expect(await saved()).toEqual([id(2), id(6)]);
+    expect(questions()).toEqual([]);
+    await site({ platform: "tiktok", handle: "fake.dancer", displayName: "Fake Dancer", items: [300, 2, 200, 4].map((age, i) => ({ id: `710000000000000000${i}`, caption: `Clip ${i}`, timestamp: Math.floor(now - age * DAY) })) });
+    expect(await run("https://www.tiktok.com/@fake.dancer", { since: dayAgo(20) })).toMatchObject({ status: "completed", created: 2 });
+    expect(questions()).toEqual([]);
+  });
+
+  it("a Resume asks nothing", async () => {
+    await site(channel(shorts(6)));
+    expect(await run(CHANNEL, { ...SHORTS, since: dayAgo(2), onlyIds: [id(1), id(5)], resume: "researcher" })).toMatchObject({ status: "completed", created: 2 });
+    expect(questions()).toEqual([]);
+  });
+
+  it("a post with a day but no time is saved, and the next run does not ask it again", async () => {
+    await site(channel(shorts(30, () => ({ dayOnly: true }))));
+    const opts = { ...SHORTS, since: dayAgo(5) };
+    expect(await run(CHANNEL, opts)).toMatchObject({ status: "completed", created: 6, failed: 0 });
+    expect(await saved()).toEqual(ids(0, 6));
+    // Another opening of the library: no answer is in memory, the stored posts say their day themselves.
+    await open();
+    const before = questions().length;
+    expect(await run(CHANNEL, opts)).toMatchObject({ status: "completed", created: 0, failed: 0 });
+    expect(questions().slice(before).filter((q) => ids(0, 6).includes(q))).toEqual([]);
+  });
+});
+
+describe("a question without an answer", { timeout: 60_000 }, () => {
+  it("a post whose own date cannot be read is told as failed with that reason, nothing of it is downloaded, and the next run judges it again", async () => {
+    await site(channel(shorts(30, (n) => (n === 2 ? { error: "removed" } : {}))));
+    const opts = { ...SHORTS, since: dayAgo(5), maxItems: 3 };
+    const r = await run(CHANNEL, opts);
+    expect(r).toMatchObject({ status: "completed", created: 3, failed: 1 });
+    expect(r.items.filter((i) => i.status === "failed")).toEqual([{ url: `https://www.youtube.com/shorts/${id(2)}`, status: "failed", errorCode: "NOT_FOUND_OR_REMOVED", reason: plainReason("NOT_FOUND_OR_REMOVED") }]);
+    expect(await saved()).toEqual([id(0), id(1), id(3)]); // it does not use up the maximum
+    expect(downloads()).not.toContain(id(2));
+    await site(channel(shorts(30)));
+    expect(await run(CHANNEL, opts)).toMatchObject({ status: "completed", created: 1, failed: 0 });
+    expect(await saved()).toEqual(ids(0, 4));
+  });
+
+  it("429 or a lost connection at a question: nothing stored, the run pauses or fails with that reason, the estimate says it", async () => {
+    const opts = { ...SHORTS, since: dayAgo(5) };
+    await site(channel(shorts(30, () => ({ error: "limited" }))));
+    expect(await estimate(CHANNEL, opts)).toEqual({ status: "rate-limited", count: 0, errorCode: "RATE_LIMITED" });
+    expect(await run(CHANNEL, opts)).toMatchObject({ status: "paused-rate-limited", created: 0, reason: plainReason("RATE_LIMITED_PAUSED") });
+    expect(waits).toEqual([60_000, 120_000, 240_000]);
+    await site(channel(shorts(30, () => ({ error: "network" }))));
+    expect(await estimate(CHANNEL, opts)).toEqual({ status: "failed", count: 0, errorCode: "NETWORK_LOST" });
+    expect(await run(CHANNEL, opts)).toMatchObject({ status: "failed", created: 0, errorCode: "NETWORK_LOST", reason: plainReason("NETWORK_LOST") });
+    expect(repo.listSourceIds(project)).toEqual([]);
+  });
+
+  it("the limit falls in the middle of the questions: one list request, no question twice but the refused one, and the run still finishes", async () => {
+    // Questions 8, 9 and 12 are refused: a wait, a longer one, and after an answer the shortest again.
+    atQuestion = (n) => site(channel(shorts(60, () => ([8, 9, 12].includes(n) ? { error: "limited" } : {}))));
+    await site(channel(shorts(60)));
+    expect(await run(CHANNEL, { ...SHORTS, since: dayAgo(12) })).toMatchObject({ status: "completed", created: 13, failed: 0 });
+    expect(await saved()).toEqual(ids(0, 13));
+    expect(waits).toEqual([60_000, 120_000, 60_000]);
+    expect(lists().length).toBe(1);
+    const q = questions();
+    expect([q[8], q[9], q[12]]).toEqual([q[7], q[7], q[11]]); // the refused ones, asked again
+    expect(new Set(q).size).toBe(q.length - 3);
+  });
+
+  it("a run that paused goes on where it stopped", async () => {
+    const opts = { ...SHORTS, since: dayAgo(12) };
+    atQuestion = (n) => site(channel(shorts(60, () => (n >= 8 ? { error: "limited" } : {}))));
+    await site(channel(shorts(60)));
+    expect(await run(CHANNEL, opts)).toMatchObject({ status: "paused-rate-limited", created: 0 });
+    const answered = questions().slice(0, 7);
+    expect(new Set(questions()).size).toBe(8);
+    atQuestion = undefined;
+    await site(channel(shorts(60)));
+    const before = questions().length;
+    expect(await run(CHANNEL, opts)).toMatchObject({ status: "completed", created: 13, failed: 0 });
+    expect(questions().slice(before).filter((q) => answered.includes(q))).toEqual([]);
+  });
+
+  it("three refusals in a row: a post that answered is asked again; it answers, the questions go on; it does not, they end; ten from the start end them", async () => {
+    const opts = { since: dayAgo(100) };
+    const other = { error: "Sign in to confirm you're not a bot" };
+    // A playlist of Shorts: no date in the list and no order, so each is asked in turn.
+    await site(playlist(shorts(14, (n) => (n >= 1 && n <= 4 ? other : {}))));
+    expect(await run(PLAYLIST, opts)).toMatchObject({ status: "completed", created: 10, failed: 4 });
+    expect(questions().slice(0, 7)).toEqual([id(0), id(1), id(2), id(3), id(0), id(4), id(5)]);
+
+    let before = questions().length;
+    project = (await repo.createProject({ name: "Q", governanceYaml: GOV, encryption: { enabled: false } })).project.id;
+    atQuestion = (n) => site(playlist(shorts(14, () => (n > before + 1 ? other : {}))));
+    expect(await run(PLAYLIST, opts)).toMatchObject({ status: "failed", created: 0, errorCode: "LOGIN_REQUIRED" });
+    expect(questions().slice(before)).toEqual([id(0), id(1), id(2), id(3), id(0)]);
+
+    before = questions().length;
+    project = (await repo.createProject({ name: "R", governanceYaml: GOV, encryption: { enabled: false } })).project.id;
+    atQuestion = undefined;
+    await site(playlist(shorts(14, () => ({ error: "Unable to extract something" }))));
+    expect(await run(PLAYLIST, opts)).toMatchObject({ status: "failed", created: 0, errorCode: "EXTRACTOR_ERROR" });
+    expect(questions().slice(before)).toEqual(ids(0, 10));
+    expect(repo.listSourceIds(project)).toEqual([]);
+  });
+
+  it("a Stop while dates are asked ends the run as stopped, nothing stored", async () => {
+    const stop = new AbortController();
+    atQuestion = (n) => void (n === 3 && stop.abort());
+    await site(channel(shorts(60)));
+    expect(await run(CHANNEL, { ...SHORTS, since: dayAgo(12) }, { listStop: stop.signal })).toMatchObject({ status: "stopped", created: 0, reason: plainReason("RUN_STOPPED") });
+    expect(questions().length).toBe(3);
+    expect(repo.listSourceIds(project)).toEqual([]);
+  });
+});
