@@ -27,8 +27,8 @@ export interface LookupContext {
   tz?: string;
   clock?: () => Date;
   /**
-   * Lookup made for an encrypted project: responses are cached in memory only and the plain-HTTP
-   * Library of Congress endpoint is never used (R52). Fail-closed: anything but an explicit
+   * Lookup made for an encrypted project: responses are cached in memory only and the
+   * Library of Congress is never asked (R52). Fail-closed: anything but an explicit
    * `false` counts as sensitive. `lookupContextFor` sets it from the project.
    */
   sensitive?: boolean;

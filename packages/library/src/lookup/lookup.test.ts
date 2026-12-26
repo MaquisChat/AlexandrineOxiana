@@ -63,7 +63,7 @@ function ctx(http: HttpClient, providers: string[] | null = ["crossref", "openal
 const crossref = () => agent.get("https://api.crossref.org");
 const openalex = () => agent.get("https://api.openalex.org");
 const openlibrary = () => agent.get("https://openlibrary.org");
-const loc = () => agent.get("http://lx2.loc.gov:210");
+const loc = () => agent.get("https://lx2.loc.gov");
 const CR_PATH = `/works/${DOI}`;
 const OA_PATH = `/works/doi:${DOI}`;
 
@@ -291,7 +291,7 @@ describe("cache and transport hardening", () => {
   });
 
   it("a LoC 200 that is not an SRU response is never cached", async () => {
-    loc().intercept({ path: (p: string) => p.startsWith("/LCDB?"), method: "GET" }).reply(200, "<html><title>No Connections Available</title></html>").times(2);
+    loc().intercept({ path: (p: string) => p.startsWith("/sru/lcdb?"), method: "GET" }).reply(200, "<html><title>No Connections Available</title></html>").times(2);
     // An outage page is "LoC unavailable" (the only permitted provider failed), and is asked again next time.
     await expect(lookupIsbn(ISBN, ctx(client(), ["loc"]))).rejects.toBeInstanceOf(LookupHttpError);
     await expect(lookupIsbn(ISBN, ctx(client(), ["loc"]))).rejects.toBeInstanceOf(LookupHttpError);
@@ -434,24 +434,24 @@ describe("lookupIsbn", () => {
   it("a redirect to another host is not followed", async () => {
     openlibrary().intercept({ path: `/isbn/${ISBN}.json`, method: "GET" }).reply(302, "", { headers: { location: "https://evil.example/x.json" } });
     agent.get("https://evil.example").intercept({ path: "/x.json", method: "GET" }).reply(200, fixture("openlibrary-edition.json"), JSON_HEADERS);
-    loc().intercept({ path: (p: string) => p.startsWith("/LCDB?"), method: "GET" }).reply(200, fixture("loc-sru-empty.xml"));
+    loc().intercept({ path: (p: string) => p.startsWith("/sru/lcdb?"), method: "GET" }).reply(200, fixture("loc-sru-empty.xml"));
     await expect(lookupIsbn(ISBN, ctx(client()))).resolves.toBeNull();
     const pending = agent.pendingInterceptors();
     expect(pending).toHaveLength(1);
     expect(pending[0]!.origin).toBe("https://evil.example");
   });
 
-  it("sensitive lookups never use the Library of Congress (plain HTTP)", async () => {
+  it("sensitive lookups never use the Library of Congress (docs/adr/0011: the rule stays at the secure address)", async () => {
     openlibrary().intercept({ path: `/isbn/${ISBN}.json`, method: "GET" }).reply(404, "");
-    loc().intercept({ path: (p: string) => p.startsWith("/LCDB?"), method: "GET" }).reply(200, fixture("loc-sru-mods.xml"));
+    loc().intercept({ path: (p: string) => p.startsWith("/sru/lcdb?"), method: "GET" }).reply(200, fixture("loc-sru-mods.xml"));
     expect(await lookupIsbn(ISBN, ctx(client(), undefined, { sensitive: true }))).toBeNull();
-    expect(agent.pendingInterceptors().map((i) => i.origin)).toEqual(["http://lx2.loc.gov:210"]);
+    expect(agent.pendingInterceptors().map((i) => i.origin)).toEqual(["https://lx2.loc.gov"]);
     expect(notes.some((n) => n.includes("loc") && /encrypted|sensitive/u.test(n))).toBe(true);
   });
 
   it("a context built by hand without `sensitive` is treated as sensitive (fail closed)", async () => {
     openlibrary().intercept({ path: `/isbn/${ISBN}.json`, method: "GET" }).reply(404, "");
-    loc().intercept({ path: (p: string) => p.startsWith("/LCDB?"), method: "GET" }).reply(200, fixture("loc-sru-mods.xml"));
+    loc().intercept({ path: (p: string) => p.startsWith("/sru/lcdb?"), method: "GET" }).reply(200, fixture("loc-sru-mods.xml"));
     const c = ctx(client());
     delete (c as { sensitive?: boolean }).sensitive;
     expect(await lookupIsbn(ISBN, c)).toBeNull();
@@ -465,13 +465,13 @@ describe("lookupIsbn", () => {
       .intercept({
         path: (p: string) => {
           seen = p;
-          return p.startsWith("/LCDB?");
+          return p.startsWith("/sru/lcdb?");
         },
         method: "GET",
       })
       .reply(200, fixture("loc-sru-mods.xml"), { headers: { "content-type": "text/xml" } });
     const r = await lookupIsbn(ISBN, ctx(client(), ["loc"]));
-    expect(seen).toBe(`/LCDB?version=1.1&operation=searchRetrieve&query=bath.isbn%3D${ISBN}&maximumRecords=1&recordSchema=mods`);
+    expect(seen).toBe(`/sru/lcdb?version=1.1&operation=searchRetrieve&query=bath.isbn%3D${ISBN}&maximumRecords=1&recordSchema=mods`);
     expect(r).toEqual({
       title: "The weaver's almanac: a year at the loom",
       creators: [
@@ -484,6 +484,36 @@ describe("lookupIsbn", () => {
       identifiers: { isbn: [ISBN] },
       provider: "loc",
     });
+  });
+
+  it("FR-1039: a silent Library of Congress is tried once, and not for the later books of the same run; another run asks again", async () => {
+    openlibrary().intercept({ path: () => true, method: "GET" }).reply(404, "").persist();
+    let tried = 0;
+    const silent = Object.assign(new Error("Connect Timeout Error"), { name: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT" });
+    const http = client();
+    const run = ctx(http);
+    // An answer kept from another day still serves in a run that met the silence.
+    const known = ctx(http, ["loc"]);
+    loc().intercept({ path: (p: string) => p.includes("9780140449136"), method: "GET" }).reply(200, fixture("loc-sru-mods.xml"));
+    expect((await lookupIsbn("9780140449136", known))?.provider).toBe("loc");
+    loc().intercept({ path: (p: string) => (p.startsWith("/sru/lcdb?") ? (tried++, true) : false), method: "GET" }).replyWithError(silent).persist();
+    const books = [ISBN, "9780306406157", "9781861972712"];
+    // Open Library answered that it does not know them, so each is simply not found.
+    for (const b of books) expect(await lookupIsbn(b, run)).toBeNull();
+    expect(tried).toBe(1);
+    expect((await lookupIsbn("9780140449136", run))?.provider).toBe("loc");
+    expect(sleeps.filter((ms) => ms === 500 || ms === 2000)).toEqual([]); // no back-off: nothing is tried again
+    expect(await lookupIsbn(ISBN, ctx(http))).toBeNull();
+    expect(tried).toBe(2);
+  });
+
+  it("FR-1039: a Library of Congress that breaks off (no time-out) is still tried again, and later books are asked", async () => {
+    loc().intercept({ path: (p: string) => p.startsWith("/sru/lcdb?"), method: "GET" }).replyWithError(new Error("other side closed"));
+    loc().intercept({ path: (p: string) => p.startsWith("/sru/lcdb?"), method: "GET" }).reply(200, fixture("loc-sru-mods.xml")).times(2);
+    const run = ctx(client(), ["loc"]);
+    expect((await lookupIsbn(ISBN, run))?.provider).toBe("loc");
+    expect((await lookupIsbn("9780306406157", run))?.provider).toBe("loc");
+    agent.assertNoPendingInterceptors();
   });
 
   it("an invalid ISBN is not looked up", async () => {

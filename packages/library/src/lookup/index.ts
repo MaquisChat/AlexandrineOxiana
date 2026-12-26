@@ -4,8 +4,8 @@
  * project; a denied provider is skipped silently (a debug note) and the next one is tried.
  *
  *  - lookupDoi: Crossref, then OpenAlex.
- *  - lookupIsbn: Open Library, then the Library of Congress (SRU; plain HTTP, so never for a
- *    sensitive / encrypted-project lookup).
+ *  - lookupIsbn: Open Library, then the Library of Congress (SRU; by the rule of
+ *    docs/adr/0011 never for a sensitive / encrypted-project lookup).
  *  - searchTitle: OpenAlex search.
  *
  * Returns null (or []) when no permitted provider knows the item or every provider is denied.
@@ -58,7 +58,7 @@ async function firstAnswer(
   for (const [provider, ask] of chain) {
     if (opts.only && !opts.only.includes(provider)) continue;
     if (provider === "loc" && isSensitive(ctx)) {
-      ctx.debug?.("metadata lookup via loc skipped: its endpoint is plain HTTP, never used for encrypted (sensitive) projects");
+      ctx.debug?.("metadata lookup via loc skipped: it is never used for encrypted (sensitive) projects");
       continue;
     }
     if (!providerAllowed(ctx, provider)) continue;

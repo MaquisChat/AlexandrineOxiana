@@ -48,7 +48,7 @@ Both run on untrusted input and both can leak. A file can carry scripts, links t
 
 - **Order:**
   - `lookupDoi`: Crossref, then OpenAlex.
-  - `lookupIsbn`: Open Library (the edition, then author records), then the Library of Congress. The LoC endpoint is plain HTTP, so it is **never used for sensitive (encrypted-project) lookups** (R52): it is skipped with a debug note, and an encrypted project loses that ISBN fallback.
+  - `lookupIsbn`: Open Library (the edition, then author records), then the Library of Congress. The LoC endpoint was plain HTTP when this was decided (it is asked at its secure address since December 2026), and it is **never used for sensitive (encrypted-project) lookups** (R52): it is skipped with a debug note, and an encrypted project loses that ISBN fallback.
   - `searchTitle`: OpenAlex search.
 - **Governance (R14, R50):**
   - Every call takes a `LookupContext`: the project id, its effective policy, the actor, the time zone and clock, and `sensitive`.
@@ -80,13 +80,13 @@ Both run on untrusted input and both can leak. A file can carry scripts, links t
 | Crossref | `https://api.crossref.org/works/{doi}` | Reached from the build sandbox on 2026-11-10 (HTTP 200). |
 | OpenAlex | `https://api.openalex.org/works/doi:{doi}`, `https://api.openalex.org/works?search=…&per-page=5` | Reached on 2026-11-10 (HTTP 200). |
 | Open Library | `https://openlibrary.org/isbn/{isbn13}.json` (302 to `/books/OL…M.json`), `https://openlibrary.org/authors/OL…A.json` | Reached on 2026-11-10; redirect behaviour confirmed. |
-| Library of Congress | SRU `http://lx2.loc.gov:210/LCDB?version=1.1&operation=searchRetrieve&query=bath.isbn%3D{isbn13}&maximumRecords=1&recordSchema=mods` | **Unverified.** |
+| Library of Congress | SRU `https://lx2.loc.gov/sru/lcdb?version=1.1&operation=searchRetrieve&query=bath.isbn%3D{isbn13}&maximumRecords=1&recordSchema=mods` | **Unverified.** |
 
-**LoC details.** The SRU URL is the base documented on LoC's "LC SRU Servers" page (`https://www.loc.gov/standards/sru/resources/lcServers.html`, read on 2026-11-10). The build sandbox could not connect to port 210. `https://lx2.loc.gov/lcdb` and `https://lccn.loc.gov/{lccn}/mods` answered with LoC's "No Connections Available" page.
+**LoC details.** The SRU URL is the secure one that LoC's page on its servers names (`https://www.loc.gov/standards/z3950/lcserver.html`, of 2026-04-30) beside the older `http://lx2.loc.gov:210/lcdb`, which the app used until December 2026. `https://lx2.loc.gov/lcdb` and `https://lccn.loc.gov/{lccn}/mods` answered with LoC's "No Connections Available" page.
 
 - **Limits of this endpoint:**
-  - It is plain HTTP on a non-standard port, so only the ISBN is sent.
-  - Some networks block the port. A lookup that cannot reach it is reported as unavailable, and the result falls back to whatever Open Library said.
+  - Only the ISBN is sent.
+  - A network may block it. When it gives no answer in time it is tried once, and not again in the same run. A lookup that cannot reach it is reported as unavailable, and the result falls back to whatever Open Library said.
 - **Fallback if it is retired:** the loc.gov JSON API (`https://www.loc.gov/books/?q={isbn}&fo=json`). It answered over HTTPS from the sandbox, but its keyword search did not match ISBNs reliably in a spot check, so it is not used yet.
 - **Revisit:** verify the SRU endpoint from a normal network before release.
 

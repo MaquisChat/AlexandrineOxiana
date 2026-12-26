@@ -355,7 +355,7 @@ async function run(repo: Repo, http: HttpClient, projectId: string, entryId: str
   const allowed = (l: LeftOutLookup, s: string): boolean => {
     if (!l.identifier) return s === "openalex" && ctx.titleSearchAllowed === true && providerAllowed(ctx, "openalex");
     if (!(s in PROVIDER_HOSTS)) return false;
-    if (s === "loc" && isSensitive(ctx)) return false; // plain HTTP: never for an encrypted project (R52)
+    if (s === "loc" && isSensitive(ctx)) return false; // never for an encrypted project (R52)
     return providerAllowed(ctx, s as Provider);
   };
   // FR-1039: a title is not asked either while OpenAlex's free allowance of the day is spent (never further ahead than a

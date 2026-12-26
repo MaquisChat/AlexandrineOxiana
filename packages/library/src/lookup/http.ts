@@ -150,6 +150,13 @@ export class LookupHttpError extends Error {
 /** An answer larger than the client reads (MAX_BODY_BYTES): the same question for less may still be answered (FR-1039). */
 export class LookupTooLargeError extends LookupHttpError {}
 
+/** The service gave no answer at all in the time given (`GetOptions.silentOnce`). */
+export class LookupSilentError extends LookupHttpError {}
+
+/** A time-out: of the connection, of the answer's start or of its body, or of the whole attempt. */
+const SILENT_CODES: ReadonlySet<unknown> = new Set(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"]);
+const isSilence = (e: unknown): boolean => e instanceof Error && (e.name === "TimeoutError" || SILENT_CODES.has((e as { code?: unknown }).code));
+
 /**
  * FR-749 (R546 2, 3): the library session this lookup runs for has begun to close — the client was stopped (`stop`) or
  * the work runs for a closing session (`whileOpen`) — so the lookup was let go:
@@ -250,6 +257,8 @@ export interface GetOptions {
   final429?: (answer: RateLimitAnswer) => boolean;
   /** True: a 5xx answer is final for this request (not retried). Free-copy lookups set it (R257 i). */
   final5xx?: boolean;
+  /** True: a time-out is final for this request (LookupSilentError; not retried). The Library of Congress sets it (FR-1039). */
+  silentOnce?: boolean;
   /** FR-1039: called when no kept answer serves and the service would be asked; what it throws ends the lookup, nothing asked. */
   beforeAsking?: () => void;
   /**
@@ -416,7 +425,7 @@ export class HttpClient {
     }
 
     opts.beforeAsking?.();
-    const res = await this.fetchWithRetries(url, opts.final429, opts.query, opts.final5xx === true, opts.askedToWait === "leave-out", opts.onSend, opts.signal);
+    const res = await this.fetchWithRetries(url, opts.final429, opts.query, opts.final5xx === true, opts.askedToWait === "leave-out", opts.onSend, opts.signal, opts);
     if (res.body !== null) validate?.(res.body); // throws: nothing is cached
     const entry: CacheEntry = { v: 1, storedAt: this.clock(), status: res.status, body: res.body };
     // Never cached (R257 h; R290 a, e): an answer that holds the private query, or the key or the e-mail sent with it.
@@ -850,6 +859,7 @@ export class HttpClient {
     leaveOut = false,
     onSend?: () => void,
     caller?: AbortSignal,
+    rules: Pick<GetOptions, "silentOnce"> = {},
   ): Promise<{ status: 200 | 404; body: string | null; sent?: Record<string, string> }> {
     if (this.recorded) return this.recorded.answer(url);
     this.assertOpen(caller);
@@ -887,6 +897,7 @@ export class HttpClient {
         // e-mail they are not passed on.
         const why = params.length || key || email ? "" : `: ${e instanceof Error ? e.message : String(e)}`;
         lastError = new LookupHttpError(`The metadata service could not be reached${why}`);
+        if (rules.silentOnce && isSilence(e)) throw new LookupSilentError(lastError.message);
       }
       if (res) {
         // R563 I2: a good answer clears the host's hold, whoever received it: the service is answering again. FR-753 (1):
