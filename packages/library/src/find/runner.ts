@@ -89,6 +89,7 @@ import { checkFileAgainstRecord, type FileCheckResult } from "./file-check.js";
 import { FREE_COPY_ELSEWHERE_MAX, FREE_COPY_MAX_BYTES, FREE_COPY_SOURCES, findFreeCopies, type CopyOffer, type FreeCopySource } from "./free-copy.js";
 import { FIND_CHOOSE_WORKS_MAX, FindPeopleError, authorOfferProbe, childTyped, fetchWork, fitAuthorEntry, fitPeople, hasInitial, isPersonId, isWorkId, peopleSearchWanted, sameWork, searchPeople, titleCovered, worksOf, type PersonDecision } from "./people.js";
 import { FindQueueUnreadableError, sanitizeEntry, type FindStartMethod } from "./queue-store.js";
+import { makeInside } from "../repo/io.js";
 import { parseReference, type Reference } from "./reference.js";
 import { decideMatch, openAlexSearchPausedUntil, scoreCandidate, searchWorks, type SearchSource } from "./search.js";
 import {
@@ -3499,7 +3500,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
           if (err instanceof NotFoundError) return; // the record was deleted: nothing is held
           throw err;
         }
-        await fsp.mkdir(folder, { recursive: true, mode: 0o700 });
+        await makeInside(repoLibrary(repo).root, folder, 0o700);
         const st = await fsp.lstat(folder);
         if (!st.isDirectory() || st.isSymbolicLink()) throw new Error("not a folder");
         const into = join(folder, "handed-over");

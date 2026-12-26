@@ -29,7 +29,7 @@ import { extractHtmlString, MAX_METADATA_SCAN } from "../extract/html.js";
 import type { BoundedHtml, BoundedStripFrame } from "../helper-frames.mjs";
 import { closingSignal, isClosed } from "../library.js";
 import { InvalidInputError, LibraryClosedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
-import { encryptBytes } from "../repo/io.js";
+import { encryptBytes, makeInside } from "../repo/io.js";
 import { addCapturedOriginal, projectDataKey, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
 import { browserCaptureDefaults } from "../repo/sources.js";
 import { activeTemp } from "../tmp-registry.js";
@@ -291,7 +291,7 @@ async function storeBrowserPage(
   const work = join(root, ".tmp", name);
   activeTemp.add(name);
   try {
-    await fsp.mkdir(work, { recursive: true, mode: 0o700 });
+    await makeInside(root, work, 0o700);
     check();
     const files: Array<{ path: string; kind: string; ext: string; mime: string; label: string }> = [];
     if (png) {

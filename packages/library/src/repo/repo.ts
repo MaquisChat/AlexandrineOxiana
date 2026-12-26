@@ -2028,8 +2028,8 @@ export function recordScheduleAttempt(repo: Repo, projectId: string, id: string,
   return schedules.recordScheduleAttempt(cores.get(repo)!, projectId, id, a);
 }
 /** Records how a check ended; with `attempt`, the attempt too (a refusal at the door is both, in one change). */
-export function recordScheduleOutcome(repo: Repo, projectId: string, id: string, o: ScheduledCheckOutcome, attempt?: { trigger: "scheduled" | "now" }): Promise<ProfileSchedule> {
-  return schedules.recordScheduleOutcome(cores.get(repo)!, projectId, id, o, attempt);
+export function recordScheduleOutcome(repo: Repo, projectId: string, id: string, o: ScheduledCheckOutcome, attempt?: { trigger: "scheduled" | "now" }, onlyForRun?: string): Promise<ProfileSchedule> {
+  return schedules.recordScheduleOutcome(cores.get(repo)!, projectId, id, o, attempt, onlyForRun);
 }
 
 /**

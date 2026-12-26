@@ -54,7 +54,7 @@ import { holdRemoveAndOwn } from "./lock-overwrites.js";
 import { closingSignal, isClosed, onClose, type Library } from "./library.js";
 import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
 import { shredPath } from "./fs/shred.js";
-import { encryptBytes } from "./repo/io.js";
+import { encryptBytes, makeInside } from "./repo/io.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
 import { acquireSlot, devWorkerPython, jobProcessSeams, withTelemetryOff, workerArgv, type JobProcess, type JobProcessLauncher, type JobProcessRequest } from "./job-process.js";
 
@@ -836,7 +836,7 @@ export class WorkerClient {
     this.active.add(id);
     activeTemp.add(`worker-${id}`);
     try {
-      await fsp.mkdir(join(root, ".tmp"), { recursive: true });
+      await makeInside(root, join(root, ".tmp"));
       await fsp.rm(tmp, { recursive: true, force: true });
       await privateDir(tmp);
       // FR-825: from here on the lock removes the folder itself, at once (a lock before this is seen just below).
@@ -967,8 +967,8 @@ export class WorkerClient {
           // FR-825 point 4: texts handed over in memory are sealed from it; files (an older worker's) are published.
           checkCapture?.();
           files = texts
-            ? await sealTexts(texts, finalBase, dataKey!, written, checkCapture)
-            : await publish(outDir, finalBase, dataKey, written, checkCapture);
+            ? await sealTexts(root, texts, finalBase, dataKey!, written, checkCapture)
+            : await publish(root, outDir, finalBase, dataKey, written, checkCapture);
           checkCapture?.();
           texts = undefined;
         } catch (err) {
@@ -1702,11 +1702,11 @@ async function outputInWork(root: string, job: Pick<WorkerJob, "type" | "output"
 }
 
 /** Moves (or encrypts) every file under `from` to the same relative path under `to`. */
-async function publish(from: string, to: string, dataKey: { key: Uint8Array; keyId: string } | null, written: string[], check?: () => void): Promise<string[]> {
+async function publish(root: string, from: string, to: string, dataKey: { key: Uint8Array; keyId: string } | null, written: string[], check?: () => void): Promise<string[]> {
   for (const src of await walkFiles(from)) {
     const dest = join(to, relative(from, src));
     check?.();
-    await fsp.mkdir(dirname(dest), { recursive: true });
+    await makeInside(root, dirname(dest));
     if (dataKey) {
       await copyFileAtomic(src, dest, { [checkWrite]: check, transform: (r) => r.pipe(encryptStream(dataKey.key, dataKey.keyId)), mode: 0o600 });
     } else {
@@ -1746,11 +1746,11 @@ function takeTexts(state: WorkerJobState, names: readonly string[] | undefined):
  * FR-825 point 4: writes each text sealed with the project key to `<to>/<name>` (0600, atomically), pushing each to
  * `written` as soon as it is in place; the plain bytes are zeroed once sealed. Nothing plain is written.
  */
-async function sealTexts(items: ReadonlyArray<readonly [string, string]>, to: string, dataKey: { key: Uint8Array; keyId: string }, written: string[], check?: () => void): Promise<string[]> {
+async function sealTexts(root: string, items: ReadonlyArray<readonly [string, string]>, to: string, dataKey: { key: Uint8Array; keyId: string }, written: string[], check?: () => void): Promise<string[]> {
   for (const [name, text] of items) {
     const dest = join(to, name);
     check?.();
-    await fsp.mkdir(to, { recursive: true });
+    await makeInside(root, to);
     check?.();
     const plain = Buffer.from(text, "utf8");
     try {

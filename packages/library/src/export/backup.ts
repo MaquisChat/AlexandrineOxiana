@@ -2420,6 +2420,7 @@ async function restoreOpened(
     try {
       entries = await extractArchive(source, staging, BACKUP_LIMITS, undefined, {
         sparse: true,
+        within: lib.root,
         beforeWrite: async (declared) => {
           // Nothing is written yet. The policy engine decides, on the backup's own rules, the rules
           // its project has now if it is in this library, and where the library is; and what was

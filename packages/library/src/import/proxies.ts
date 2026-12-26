@@ -31,6 +31,7 @@ import { addProxyAsset, currentProjectLocationMode, editPendingProxies, projectD
 import { isClosed, outsideClosingScope, type Library } from "../library.js";
 import { activeTemp } from "../tmp-registry.js";
 import { enterJob, storeSeam } from "../destroy-jobs.js";
+import { makeInside } from "../repo/io.js";
 import { WorkerJobError, WorkerUnavailableError, type WorkerClient } from "../worker-client.js";
 import type { LocationMode } from "./common.js";
 import { LOCATED_MEDIA, locationUnread, mayHaveLocation } from "./resolve.js";
@@ -322,7 +323,7 @@ export class ProxyQueue {
     if (!held) return { ...base, ok: false, code: "PENDING" };
     activeTemp.add(name);
     try {
-      await fsp.mkdir(work, { recursive: true, mode: 0o700 });
+      await makeInside(root, work, 0o700);
       if (process.platform !== "win32") await fsp.chmod(work, 0o700);
       const r = await worker.submit(projectId, {
         type: job.type,

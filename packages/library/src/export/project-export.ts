@@ -64,7 +64,7 @@ import { stricterLocation, type LocationMode } from "../repo/assets.js";
 import { LibraryClosedError, PolicyDeniedError, isLockedRefusal } from "../repo/errors.js";
 import { isClosed } from "../library.js";
 import { exportClosedSentence } from "@ao/shared";
-import { foldName, namesIn } from "../repo/io.js";
+import { foldName, makeInside, namesIn } from "../repo/io.js";
 import {
   appendLibraryEvent,
   authorizeProcessing,
@@ -544,7 +544,7 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
 
   // 2. The export folder (new; never an existing one), written as "<folder>.partial" and renamed
   // at the end: a crash leaves decrypted files only in a .partial folder, removed next time (R92 I1).
-  await fsp.mkdir(dest, { recursive: true });
+  await makeInside(lib.root, dest);
   await refuseInside(); // again, now that it exists (a link could have appeared meanwhile)
   // Leftovers of this project's crashed exports (R94): only an hour old or more, and never one
   // another export in this process is still writing.

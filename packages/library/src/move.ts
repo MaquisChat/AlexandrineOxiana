@@ -167,9 +167,14 @@ export interface PlanOptions {
   /** IANA zone for calendar-date rules (default: the system zone). */
   tz?: string;
   actor?: string;
+  /**
+   * FR-947 (planMove only): runs `look` in a turn of the library's write queue, where no change is being written, and
+   * answers what it found; undefined when no turn came in time. Asked for when a write-ahead marker is met.
+   */
+  inWriteTurn?: (look: () => Promise<number>) => Promise<number | undefined>;
 }
 
-export interface MoveOptions extends Omit<PlanOptions, "now"> {
+export interface MoveOptions extends Omit<PlanOptions, "now" | "inWriteTurn"> {
   deps: Deps;
   env: LocationEnv;
   excludeProjectIds?: string[];
@@ -423,13 +428,21 @@ class PlanAfterStop extends Error {}
  * (acceptMovePlan, while work may still be writing): a project left refusing changes by an interrupted change (the
  * open repo's own state, which running work does not change) still refuses at once, as "pending writes"; a write-ahead
  * marker ends the early plan with nothing judged (PlanAfterStop), so that no later check is answered before it.
+ * `inWriteTurn` (FR-947, the dialog's plan, taken while the library is in use): a marker may be that of a change being
+ * written at this instant; it is looked for once more in a turn of the write queue before it refuses. Not for a change
+ * the open repo knows as interrupted: that refuses at once.
  */
-async function preflight(lib: Library, destRoot: string, repo?: Repo, checkPending = true): Promise<Journal | null> {
+async function preflight(lib: Library, destRoot: string, repo?: Repo, checkPending = true, inWriteTurn?: PlanOptions["inWriteTurn"]): Promise<Journal | null> {
   if (lib.mode !== "read-write") {
     throw new MoveNotAllowedError("read-only", `The library is open read-only${lib.readOnlyReason ? ` (${lib.readOnlyReason})` : ""}; it cannot be moved`);
   }
-  const markers = (await markerFiles(lib.root)) > 0;
-  const recovering = repo !== undefined && recoveryPendingProjects(repo).length > 0;
+  let markers = (await markerFiles(lib.root)) > 0;
+  const interrupted = () => repo !== undefined && recoveryPendingProjects(repo).length > 0;
+  let recovering = interrupted();
+  if (markers && !recovering && checkPending && inWriteTurn) {
+    markers = ((await inWriteTurn(() => markerFiles(lib.root))) ?? (await markerFiles(lib.root))) > 0;
+    recovering = interrupted(); // the change waited for may have failed and not been undone
+  }
   if (markers && !recovering && !checkPending) throw new PlanAfterStop();
   if (markers || recovering) {
     throw new MoveNotAllowedError("pending-writes", "Some changes were interrupted and are not resolved yet; finish or resolve pending writes first (reopen the library)");
@@ -812,7 +825,7 @@ export async function planMove(lib: Library, destRoot: string, env: LocationEnv,
 
 /** planMove, with or without its check for interrupted changes (see preflight), its walk failing or not on an entry gone meanwhile. */
 async function planWith(lib: Library, destRoot: string, env: LocationEnv, opts: PlanOptions, checkPending: boolean, vanished: Vanished): Promise<MovePlan> {
-  await preflight(lib, destRoot, opts.sourceRepo, checkPending);
+  await preflight(lib, destRoot, opts.sourceRepo, checkPending, opts.inWriteTurn);
   const { destination, destinations } = await locate(destRoot, env);
   const now = (opts.now ?? new Date()).toISOString();
   const { projects, movedAway } = await readProjects(lib.root);

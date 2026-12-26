@@ -764,6 +764,78 @@ describe("FR-068 (R607 a): a folder holding the copy of a move that stopped befo
   });
 });
 
+/**
+ * FR-947: "Check destination" met the write-ahead marker of a change being written at that instant (an import runs) and was
+ * refused, although nothing was wrong. It now waits for one turn of the library's write queue, for at most two seconds, and
+ * looks again before it refuses.
+ */
+describe("FR-947: the dialog's plan asked for while a change is being written", () => {
+  const PENDING = { code: "CONFLICT", message: "Some changes are still being written. Try the move again in a moment." };
+  /** A change of the project held once its write-ahead marker is written, until `end`. */
+  async function changeBeingWritten(pid: string): Promise<{ end: () => void; done: Promise<unknown> }> {
+    const { repo, lib } = svc!.state.session!;
+    let end!: () => void;
+    const gate = new Promise<void>((r) => (end = r));
+    let wrote!: () => void;
+    const written = new Promise<void>((r) => (wrote = r));
+    const done = repo.mutate(pid, { action: "store", store: { identifiable: false, hasLocation: false } }, async (tx) => {
+      await tx.writeFile(`${repo.getProject(pid).folder}/note.txt`, "synthetic");
+      wrote();
+      await gate;
+    });
+    await written;
+    expect((await readdir(join(lib.root, ".tmp"))).filter((n) => /^txn-.*\.json$/u.test(n))).toHaveLength(1);
+    return { end, done };
+  }
+
+  it("the change ends a moment later: the plan is given, not refused", async () => {
+    await start();
+    const { pid, dest } = await libraryWithSources();
+    await svc!.state.idle();
+    const change = await changeBeingWritten(pid);
+    try {
+      const asked = call({ method: "POST", url: "/libraries/move/plan", body: { dest } });
+      setTimeout(change.end, 300);
+      const plan = await asked;
+      expect(plan.status, plan.body).toBe(200);
+      expect(plan.json.perProject).toEqual([expect.objectContaining({ projectId: pid, decision: expect.objectContaining({ result: "allow" }) })]);
+    } finally {
+      change.end();
+      await change.done;
+    }
+  });
+
+  it("the change does not end: refused after about two seconds with the sentence it always had, while the change is still being written; then a marker nothing is writing is refused at once, before the destination is looked at", async () => {
+    await start();
+    const { path, pid, dest } = await libraryWithSources();
+    await svc!.state.idle();
+    const change = await changeBeingWritten(pid);
+    try {
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      const from = performance.now();
+      const plan = await call({ method: "POST", url: "/libraries/move/plan", body: { dest } });
+      const limits = timers.mock.calls.map((c) => Number(c[1] ?? 0));
+      timers.mockRestore();
+      const took = performance.now() - from;
+      expect([plan.status, plan.json.error]).toEqual([409, PENDING]);
+      expect(took).toBeGreaterThan(1_900);
+      // Two seconds at most: by the timers set, not by the time a busy machine took.
+      expect(limits).toContain(2_000);
+    } finally {
+      change.end();
+      await change.done;
+    }
+    // Interrupted earlier (nothing writes now): its turn comes at once.
+    await writeFile(join(path, ".tmp", "txn-01JX0000000000000000000000.json"), "{}");
+    await mkdir(dest, { recursive: true });
+    await writeFile(join(dest, "notes.txt"), "someone else's file");
+    const from = performance.now();
+    const again = await call({ method: "POST", url: "/libraries/move/plan", body: { dest } });
+    expect([again.status, again.json.error]).toEqual([409, PENDING]);
+    expect(performance.now() - from).toBeLessThan(1_900);
+  });
+});
+
 describe("FR-068 (R607 c): the stale folder, opened, says what it is and accuses nothing", () => {
   it("the folder of a move that stopped before its old copy was marked, the library changed since at its old place: read-only, the old place named, no warning, nothing written", async () => {
     await start();

@@ -31,6 +31,7 @@ import { isId, newId } from "@ao/core";
 import { renameWithRetry, writeSmallFileAtomic } from "../fs/atomic.js";
 import type { IntegrityWarning } from "./audit-store.js";
 import { NotFoundError } from "./errors.js";
+import { makeInside } from "./io.js";
 import type { RepoCore } from "./state.js";
 
 export const KEPT_WARNINGS_FILE = "recovery-warnings.json";
@@ -129,7 +130,7 @@ export async function keepRecoveryWarnings(core: RepoCore, writable: boolean, ra
     if (writable) {
       const stamp = core.clock().toISOString().replace(/[:.]/g, "-");
       try {
-        await fsp.mkdir(join(core.root, ".tmp"), { recursive: true });
+        await makeInside(core.root, join(core.root, ".tmp"));
         await renameWithRetry(pathOf(core.root), join(core.root, ".tmp", `recovery-warnings.damaged-${stamp}-${randomBytes(4).toString("hex")}.json`));
         detail += "; it was set aside in the library's work folder and a new record was started";
       } catch {

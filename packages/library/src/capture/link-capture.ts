@@ -41,7 +41,7 @@ import { findSourceBy, getMeta } from "../index/db.js";
 import { closingSignal, isClosed } from "../library.js";
 import { activeTemp } from "../tmp-registry.js";
 import { dropStoredCopies } from "../stored-copies.js";
-import { decryptBytes, encryptBytes } from "../repo/io.js";
+import { decryptBytes, encryptBytes, makeInside } from "../repo/io.js";
 import { authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
 import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { freshComments, type SourceInputFile } from "../repo/sources.js";
@@ -359,7 +359,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     checkOpen();
     activeTemp.add(name);
     try {
-      await fsp.mkdir(join(root, ".tmp"), { recursive: true });
+      await makeInside(root, join(root, ".tmp"));
       checkOpen();
       await fsp.mkdir(work, { mode: 0o700 });
       if (process.platform !== "win32") await fsp.chmod(work, 0o700);

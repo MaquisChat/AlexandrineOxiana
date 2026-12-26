@@ -155,6 +155,7 @@ import { isClosed } from "../../library.js";
 import { reportLabel, writeBatchReport } from "./report.js";
 import { PATTERN_BUDGET_MS, PatternWatchdog } from "./patterns.js";
 import { adapterFor, unpackingInFlight, type ImportSourceAdapter, type ScanItem } from "./scan.js";
+import { makeInside } from "../../repo/io.js";
 import { ZOTERO_NOTES } from "../zotero-local.js";
 import { DISK_FULL_NOTE, DISK_FULL_UNDONE_NOTE, NoRoomError, RECOVERY_NOTE, fileMargin, fitSentence, freeRoom, isDiskFull, rememberScan, rememberedScan, spaceMargin, zoteroCopyBytes, zoteroDataDir, type ScanApprovals } from "./space.js";
 import { capAnnotations, conflictVerification, planAnnotations, planBackfill, planUpdate, toAnnotation, uniqueKey, type AnnotationPlan } from "./update.js";
@@ -1055,7 +1056,7 @@ class Run {
     const dir = join(repoLibrary(this.repo).root, ".tmp", this.workName);
     activeTemp.add(this.workName);
     await fsp.rm(dir, { recursive: true, force: true });
-    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+    await makeInside(repoLibrary(this.repo).root, dir, 0o700);
     if (process.platform !== "win32") await fsp.chmod(dir, 0o700);
     this.workReal = await fsp.realpath(dir).catch(() => dir);
     // R928 Part 4 (design FR831-856 H point 3): a lock while the folder was being made may have removed the place before
@@ -3038,7 +3039,7 @@ let numbering: Promise<unknown> = Promise.resolve();
 function allocateBatchNumber(repo: Repo, projectId: string): Promise<number> {
   const next = numbering.then(async () => {
     const imports = join(repoLibrary(repo).root, ...repo.getProject(projectId).folder.split("/"), "imports");
-    await fsp.mkdir(imports, { recursive: true });
+    await makeInside(dirname(imports), imports);
     let n = Math.max(0, ...(await batchDirs(repo, projectId)).map((d) => d.number)) + 1;
     for (;;) {
       try {
@@ -3429,7 +3430,7 @@ export async function dryRun(
         if (!made) {
           activeTemp.add(name);
           try {
-            await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+            await makeInside(repoLibrary(repo).root, dir, 0o700);
           } catch (err) {
             throw cutAtLock ? lockStop.reason : err;
           }

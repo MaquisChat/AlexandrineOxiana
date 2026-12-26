@@ -30,7 +30,7 @@ import { appendLibraryRefusal } from "./library-audit.js";
 import { appendChanges } from "./changelog-store.js";
 import { GovernanceViolationError, InvalidInputError, KeyFileChangedError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { GOVERNANCE_LOOSENING_REASON } from "./governance-edit.js";
-import { decryptBytes, foldName, namesIn, openLine, readMaybe, sealLine } from "./io.js";
+import { decryptBytes, foldName, makeInside, namesIn, openLine, readMaybe, sealLine } from "./io.js";
 import { CHANGE_LOG_MODE, runMutation, type Tx } from "./mutate.js";
 import { SimulatedCrash, failLookIn, maybeCrash, seams } from "./seams.js";
 import { lockPurges, pendingReason, type Manifest, type ProjectJson, type ProjectState, type RepoCore } from "./state.js";
@@ -132,7 +132,7 @@ export async function createProject(
     if (decision.result === "deny") await refuse(new PolicyDeniedError(decision.reason, "store"));
 
     const projectsDir = join(core.root, "Projects");
-    await fsp.mkdir(projectsDir, { recursive: true });
+    await makeInside(core.root, projectsDir); // never the library's own folder (FR-795)
     const taken = await namesIn(projectsDir);
     // A leading dot would hide the folder (and mark it as staging), so prefix it.
     const base = sanitizeSegment(input.name).replace(/^\./, "_.");
@@ -143,8 +143,8 @@ export async function createProject(
     let keyMaterial: { key: Uint8Array; keyId: string } | undefined;
     let recoveryCode: string | undefined;
     try {
-      await fsp.mkdir(join(staging, "Sources"), { recursive: true });
-      await fsp.mkdir(join(staging, "keys"), { recursive: true });
+      await makeInside(projectsDir, join(staging, "Sources"));
+      await makeInside(projectsDir, join(staging, "keys"));
       const project: Project = {
         id,
         name: input.name,

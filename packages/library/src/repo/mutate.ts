@@ -49,7 +49,7 @@ import type { AuditInput, Head, PictureCommentUpdate } from "./audit-store.js";
 import { appendChanges } from "./changelog-store.js";
 import { AuditStore } from "./audit-store.js";
 import { GovernanceViolationError, PolicyDeniedError, RecoveryPendingError } from "./errors.js";
-import { appendDurable, assertContained, encryptBytes, exists, readMaybe, sealLine, type AppendUndo, type ContainmentCache } from "./io.js";
+import { appendDurable, assertContained, encryptBytes, exists, makeInside, readMaybe, sealLine, type AppendUndo, type ContainmentCache } from "./io.js";
 import { SimulatedCrash, maybeCrash, seams } from "./seams.js";
 import { AUDIT_REASONS_FILE, reasonMac, sealedReasonLine } from "./audit-reasons.js";
 import { TxnLog, copyKeptOf, identityOf, markerPaths } from "./txn.js";
@@ -287,7 +287,7 @@ class TxImpl implements Tx {
       }
       // Made: its completion line records its identity, so that an undo removes only this folder (R526 M2).
       await this.log.dirMade(first);
-      if (first !== abs) await fsp.mkdir(abs, { recursive: true });
+      if (first !== abs) await makeInside(this.core.root, abs);
       return;
     }
   }
@@ -367,7 +367,7 @@ class TxImpl implements Tx {
     await this.guard(from, shred);
     this.containment.dirs.clear(); // folders move away: check again from here on
     const dir = join(this.core.root, ".tmp");
-    await fsp.mkdir(dir, { recursive: true });
+    await makeInside(this.core.root, dir);
     const to = join(dir, `trash-${this.log.id}-${randomBytes(8).toString("hex")}`);
     await assertContained(dir, to);
     // The original's identity (file number, time of birth) before it moves, on the line written before the rename

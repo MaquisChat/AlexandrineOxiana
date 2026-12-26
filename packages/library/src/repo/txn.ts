@@ -43,7 +43,7 @@ import { copyFileAtomic, isTempNameOf, removeTempFilesIn, renameWithRetry, write
 import { AuditStore, auditSegments, type Head } from "./audit-store.js";
 import { PathEscapeError } from "./errors.js";
 import { shredPath } from "../fs/shred.js";
-import { assertContained, exists, readMaybe, undoAppend, type AppendUndo } from "./io.js";
+import { assertContained, exists, makeInside, readMaybe, undoAppend, type AppendUndo } from "./io.js";
 import { seams, type IdentityLookAt } from "./seams.js";
 
 /**
@@ -174,7 +174,7 @@ export class TxnLog {
   async add(entry: MarkerEntry): Promise<void> {
     this.marker.entries.push(entry);
     if (!this.dirReady) {
-      await fsp.mkdir(this.dir, { recursive: true });
+      await makeInside(this.root, this.dir);
       this.dirReady = true;
     }
     await writeSmallFileAtomic(this.path, JSON.stringify(this.marker));
@@ -206,7 +206,7 @@ export class TxnLog {
   /** Copies the current file aside (same mode, so 0600 stays 0600), then records it. */
   async replaced(abs: string, mode: number, sha256?: string, expected?: { baseSha256: string; conflict: () => Error }) {
     this.refuseMixed(toRel(this.root, abs), "rewrite");
-    await fsp.mkdir(this.dir, { recursive: true });
+    await makeInside(this.root, this.dir);
     const backup = join(this.dir, `txn-${this.id}.orig-${this.backups++}`);
     const original = await copyFileAtomic(abs, backup, { mode, noFollow: !!expected });
     if (expected && original.sha256 !== expected.baseSha256) {

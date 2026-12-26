@@ -6,12 +6,12 @@
  * clock left still lets only real seconds pass, far from the 2 minutes. A test waits for passes of the core (its read
  * of the schedules) and for a run's end, never for a time.
  */
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Writable } from "node:stream";
-import { WorkerClient, WorkerJobError, WorkerUnavailableError, deviceDeps, listSchedules, plainReason, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
+import { WorkerClient, WorkerJobError, WorkerUnavailableError, deviceDeps, listSchedules, plainReason, readRun, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
 import type { RunEnd } from "./downloads.js";
@@ -1599,5 +1599,222 @@ describe("FR-942: a library move and a scheduled check's last writes", () => {
     expect(went).toEqual([{ moved: true, afterCopyBegan: false }]);
     const [sch] = await listSchedules(repo(), pid);
     expect(sch!.lastOutcome).toMatchObject({ kind: "completed" });
+  });
+
+  it("FR-946: a check whose run a first move halted does not go on (a stop asked meanwhile), and the stop is being written: a second move waits for it and for the check's outcome; both are written before the copy", async () => {
+    await startMovable();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    const runId = (await runs(pid))[0]!.runId;
+    expect((await call({ method: "POST", url: `/projects/${pid}/downloads/${runId}/stop` })).status).toBe(200);
+    expect(svc.state.downloads.held(runId)).toBe(true);
+    // The journal write of the stop, for the run that does not go on, waits (a slow disk) until let go.
+    const runner = svc.state.downloads as unknown as { writeAsked(...a: unknown[]): Promise<unknown> };
+    const write = runner.writeAsked.bind(runner);
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    releases.push(open);
+    const wrote: Array<{ afterCopyBegan: boolean }> = [];
+    vi.spyOn(runner, "writeAsked").mockImplementation(async (...a: unknown[]) => {
+      reach();
+      await gate;
+      wrote.push({ afterCopyBegan: copyBegan });
+      return write(...a);
+    });
+    // Each move's first drain runs `atDrain` once (the first lets the held download go, so the run stops between videos).
+    const drain = svc.state.drainWork.bind(svc.state);
+    let atDrain: (() => void) | undefined = held.release;
+    vi.spyOn(svc.state, "drainWork").mockImplementation((ms, which) => {
+      const drained = drain(ms, which);
+      const f = atDrain;
+      atDrain = undefined;
+      f?.();
+      return drained;
+    });
+    const first = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    expect(first.body).toContain('"done":true');
+    await reached;
+    // The run has not been told as ended yet: the check is still going, in the moved library.
+    expect(ends).toEqual([]);
+    expect(svc.state.profileChecks.memory().going).toBe(1);
+    const went = watchWrites();
+    copyBegan = false;
+    atCopy = open;
+    atDrain = () => void setTimeout(open, 1_500).unref();
+    const second = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved2") } });
+    await svc.state.idle();
+    expect(wrote).toEqual([{ afterCopyBegan: false }]);
+    // The outcome was written into the library being moved (the one open as `watchWrites` was set), before its copy began.
+    expect(went).toEqual([{ kind: "recordScheduleOutcome", old: true, afterCopyBegan: false }]);
+    expect(second.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved2"));
+    expect(ends).toEqual([{ runId, state: "stopped", cut: false }]);
+    expect((await runs(pid))[0]).toMatchObject({ runId, state: "stopped" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: "stopped", runId });
+    expect(svc.state.profileChecks.memory().going).toBe(0);
+    // Asked while the check's run was held: its own end, which an opening may take from the journal (FR-939).
+    expect((await readRun(repo(), pid, runId))!.record.run.byItself).toBe(true);
+  });
+});
+
+/**
+ * FR-939: the service quits, switches the library or locks the project between the end of a check's download run and the
+ * writing of its outcome. The outcome was lost and the check shown as unfinished until the next one; the next opening (or
+ * the unlock) now takes it from the run's own journal.
+ */
+describe("FR-939: a check whose run ended as the service quit, switched the library or locked the project", () => {
+  const video = (h: number, n: number) => (j: SubmittedJob) => j.input.includes(`/video/${idOf(h)(n)}`);
+  const COMPLETED = { kind: "completed", created: 3, removed: 0, back: 0, edited: 0, notSaved: 0 };
+  const folder = (pid: string) => join(svc.state.session!.lib.root, repo().getProject(pid).folder);
+  async function textOf(dir: string): Promise<string> {
+    let out = "";
+    for (const f of await readdir(dir)) out += await readFile(join(dir, f), "utf8");
+    return out;
+  }
+  const outcomesAudited = async (pid: string) => (await textOf(join(folder(pid), "audit"))).split('"op":"schedule.outcome"').length - 1;
+  /** A due check whose run has ended, held before its outcome is written. */
+  async function endedCheck(encrypted: boolean): Promise<{ pid: string; runId: string }> {
+    await start();
+    await openLibrary();
+    const pid = await project({ encrypted });
+    await schedule(pid, HANDLES[0]);
+    const compared = holdComparison();
+    shift += 2 * DAY;
+    await compared.reached;
+    expect(ends).toEqual([expect.objectContaining({ state: "finished", cut: false })]);
+    return { pid, runId: ends[0]!.runId };
+  }
+  async function expectOutcome(pid: string, runId: string): Promise<void> {
+    await svc.state.idle();
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ runId });
+    expect(sch!.lastOutcome).toEqual({ ...COMPLETED, runId, at: expect.any(String) });
+    expect(await outcomesAudited(pid)).toBe(1);
+  }
+  const lock = async (pid: string) => expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+  const unlock = async (pid: string) => expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+
+  it("a quit: the next opening records the outcome from the run's journal, once; the journal's line has counts and no more of the profile than before", async () => {
+    const { pid, runId } = await endedCheck(false);
+    await restart();
+    await expectOutcome(pid, runId);
+    await restart();
+    await expectOutcome(pid, runId);
+    const lines = (await textOf(join(folder(pid), "jobs"))).split("\n").filter((l) => l.includes('"counts"'));
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!).run.counts).toEqual({ created: 3, removed: 0, back: 0, edited: 0, notSaved: 0 });
+  });
+
+  it("a switch to another library and back", async () => {
+    const { pid, runId } = await endedCheck(false);
+    expect((await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "LibB"), name: "LibB" } })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+    await expectOutcome(pid, runId);
+  });
+
+  it("a lock: the unlock records it; the encrypted project's journal stays sealed", async () => {
+    const { pid, runId } = await endedCheck(true);
+    await lock(pid);
+    await unlock(pid);
+    await expectOutcome(pid, runId);
+    const journal = await textOf(join(folder(pid), "jobs"));
+    expect(journal).not.toBe("");
+    for (const plain of ["counts", "created", "fake.dancer", "finished"]) expect(journal).not.toContain(plain);
+  });
+
+  it("a lock that cuts the run in the moment its journal reads finished", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project({ encrypted: true });
+    await schedule(pid, HANDLES[0]);
+    const publish = svc.state.publishBackground.bind(svc.state);
+    vi.spyOn(svc.state, "publishBackground").mockImplementation((p, payload) => {
+      publish(p, payload);
+      if ((payload as { downloads?: { state?: string } }).downloads?.state === "finished") svc.state.downloads.stopProject(p, "lock");
+    });
+    shift += 2 * DAY;
+    await afterEnds(1);
+    expect(ends).toEqual([expect.objectContaining({ cut: true })]);
+    await lock(pid);
+    expect((await call({ url: `/projects/${pid}/downloads` })).status).toBe(423);
+    await unlock(pid);
+    await expectOutcome(pid, ends[0]!.runId);
+  });
+
+  it.each(["a Resume downloads that fails", "a Stop"] as const)("a check a quit left interrupted, then %s by the researcher: that end is not the check's, before the next opening or after it", async (act) => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    await restart(held.release);
+    const [run] = await runs(pid);
+    expect(run!.state).toBe("interrupted");
+    const mode = process.env.FAKE_TOOL_MODE;
+    try {
+      if (act === "a Stop") expect((await call({ method: "POST", url: `/projects/${pid}/downloads/${run!.runId}/stop` })).status).toBe(200);
+      else {
+        process.env.FAKE_TOOL_MODE = "login";
+        expect((await call({ method: "POST", url: `/projects/${pid}/downloads/${run!.runId}/resume` })).status).toBeLessThan(300);
+      }
+      await svc.state.idle();
+    } finally {
+      if (mode === undefined) delete process.env.FAKE_TOOL_MODE;
+      else process.env.FAKE_TOOL_MODE = mode;
+    }
+    const seen = async () => {
+      const [sch] = await listSchedules(repo(), pid);
+      return [(await runs(pid))[0]!.state, sch!.lastAttempt?.runId, sch!.lastOutcome];
+    };
+    const expected = [act === "a Stop" ? "stopped" : "failed", run!.runId, undefined];
+    expect(await seen()).toEqual(expected);
+    await restart();
+    await svc.state.idle();
+    expect(await seen()).toEqual(expected);
+  });
+
+  it("200 scheduled checks: the opening does not wait for the journal to be read or for an outcome to be written", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const at = now().toISOString();
+    const dir = folder(pid);
+    const schedules = Array.from({ length: 200 }, (_, i) => ({
+      id: `check-${i}`,
+      url: `https://www.tiktok.com/@synthetic.${i}`,
+      platform: "tiktok",
+      every: "daily",
+      options: {},
+      setAt: at,
+      paused: false,
+      lastAttempt: { at, trigger: "scheduled", runId: `run-${i}` },
+    }));
+    const runLines = schedules.map((_, i) =>
+      JSON.stringify({
+        v: 1, id: `run-${i}`, projectId: pid, kind: "capture.run", status: "done", createdAt: at, updatedAt: at,
+        run: { url: `https://www.tiktok.com/@synthetic.${i}`, title: "t", platform: "tiktok", options: {}, state: "finished", total: 1, done: 1, failed: 0, startedBy: "desktop", byItself: true, counts: { created: 1, removed: 0, back: 0, edited: 0, notSaved: 0 } },
+      }),
+    );
+    await svc.close();
+    writeFileSync(join(dir, "schedules.json"), JSON.stringify({ formatVersion: 1, schedules }), { mode: 0o600 });
+    mkdirSync(join(dir, "jobs"), { recursive: true });
+    writeFileSync(join(dir, "jobs", "journal.jsonl"), `${runLines.join("\n")}\n`, { mode: 0o600 });
+    await createWithTick();
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+    // Answered while the outcomes are still to be written.
+    const atAnswer = (await listSchedules(repo(), pid)).filter((x) => x.lastOutcome).length;
+    await svc.state.idle();
+    expect((await listSchedules(repo(), pid)).filter((x) => x.lastOutcome?.kind === "completed")).toHaveLength(200);
+    expect(atAnswer).toBeLessThan(200);
   });
 });

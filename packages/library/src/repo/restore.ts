@@ -56,7 +56,7 @@ import { renameWithRetry, writeFileAtomic } from "../fs/atomic.js";
 import { shredPath } from "../fs/shred.js";
 import { AuditStore } from "./audit-store.js";
 import { PolicyDeniedError } from "./errors.js";
-import { decryptBytes, encryptBytes, foldName, namesIn, openLine, readMaybe, sealLine } from "./io.js";
+import { decryptBytes, encryptBytes, foldName, makeInside, namesIn, openLine, readMaybe, sealLine } from "./io.js";
 import { appendLibraryRefusal } from "./library-audit.js";
 import { pausedSchedulesText } from "./schedules.js";
 import { SEALED_LINE_PURPOSES } from "./sealed-purposes.js";
@@ -821,7 +821,7 @@ export async function adoptRestoredProject(
         await writeFileAtomic(join(staging, "manifest.json"), JSON.stringify(manifest, null, 2));
       }
       await fsp.rm(join(staging, "backup.json"), { force: true });
-      await fsp.mkdir(join(staging, "Sources"), { recursive: true });
+      await makeInside(staging, join(staging, "Sources"));
 
       // 3. The restore is recorded in the copy's own log, before it goes live.
       const at = core.clock().toISOString();

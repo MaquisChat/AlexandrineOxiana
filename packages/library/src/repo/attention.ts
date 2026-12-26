@@ -41,7 +41,7 @@ import * as fsp from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { AuditEvent } from "@ao/core";
 import { writeFileAtomic } from "../fs/atomic.js";
-import { absPath, assertContained, readMaybe } from "./io.js";
+import { absPath, assertContained, makeInside, readMaybe } from "./io.js";
 import { isClosed, projectMovedAway, type Library } from "../library.js";
 import { readLock } from "../lock.js";
 import { appendLibraryAudit, readLibraryAudit } from "./library-audit.js";
@@ -117,7 +117,7 @@ export async function writeAttention(root: string, projectRel: string, rec: Atte
   const file = join(dir, `${rec.id}.json`);
   const projectDir = absPath(root, projectRel);
   await assertContained(projectDir, file);
-  await fsp.mkdir(dir, { recursive: true });
+  await makeInside(projectDir, dir);
   await assertContained(projectDir, file);
   await writeFileAtomic(file, JSON.stringify(rec, null, 2), { mode: MODE });
 }
@@ -579,7 +579,7 @@ export async function markForSetAside(
       // Containment of the folders only: the item itself may be a link, which is moved (renamed), not followed.
       await assertContained(projectDir, join(dirname(src), ".probe"));
       await assertContained(projectDir, dest);
-      await fsp.mkdir(asideDir, { recursive: true, mode: 0o700 });
+      await makeInside(projectDir, asideDir, 0o700);
       await assertContained(projectDir, dest);
       await fsp.rename(src, dest);
     },

@@ -11,7 +11,7 @@ import { sealEvent, verifyChain, type AuditEvent, type AuditVerifyResult } from 
 import { readMaybeWithRetry, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { SimulatedCrash, seams } from "./seams.js";
 import { TornFileError } from "./errors.js";
-import { appendDurable, assertContained, incompleteTail, stripUndefined, undoAppend, type AppendUndo } from "./io.js";
+import { appendDurable, assertContained, incompleteTail, makeInside, stripUndefined, undoAppend, type AppendUndo } from "./io.js";
 import type { IncompleteRollback } from "@ao/shared";
 import type { UndoCause } from "./txn.js";
 
@@ -227,7 +227,7 @@ export class AuditStore {
       const full = join(this.dir, this.segmentName(event.seq - 1));
       if (await incompleteTail(full)) throw new TornFileError(full);
     }
-    await fsp.mkdir(this.dir, { recursive: true });
+    await makeInside(dirname(this.dir), this.dir);
     const prevHead = this.head;
     if (seams.crashAt === "torn-audit") {
       // Test seam: the process dies halfway through writing this event's line.

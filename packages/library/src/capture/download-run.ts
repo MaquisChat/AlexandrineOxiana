@@ -112,7 +112,8 @@ export interface DownloadRuns {
   list(projectId: string, held: (runId: string) => boolean): Promise<DownloadRunSummary[]>;
   get(projectId: string, runId: string, held: (runId: string) => boolean): Promise<DownloadRunSummary | undefined>;
   problems(projectId: string, runId: string): Promise<DownloadProblemsResponse>;
-  stopNotRunning(projectId: string, runId: string): Promise<DownloadRunSummary | undefined>;
+  /** `askedWhileHeld`: the Stop of a run a move halted, asked while the run was held: it stays the run's own end (FR-939). */
+  stopNotRunning(projectId: string, runId: string, askedWhileHeld?: boolean): Promise<DownloadRunSummary | undefined>;
   discard(projectId: string, runId: string): Promise<boolean>;
 }
 
@@ -425,14 +426,23 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
     // The segment's end.
     await putBackInHand();
     let state: Exclude<DownloadRunState, "interrupted">;
-    let extra: { tool?: string; errorCode?: string; reason?: string } = {};
+    let extra: Parameters<typeof setRunState>[4] = {};
     if (report.status === "completed") {
       const items = await readRunItems(repo, projectId, runId);
       // Every video is done or failed, and every one this Resume was to look for was told (a failure the
       // listing did not reach is kept, but the run is not finished: R678).
       const allTold = onlyIds === undefined || onlyIds.every((id) => told.has(id));
-      if (allTold && items.every((i) => i.status === "done" || i.status === "failed")) state = "finished";
-      else if (diskPause) {
+      if (allTold && items.every((i) => i.status === "done" || i.status === "failed")) {
+        state = "finished";
+        // FR-939: numbers only, for a scheduled check whose outcome is lost with a quit or a lock right after this. Not
+        // for a run a researcher resumed, nor where an earlier part did some of the videos: this part's counts are not
+        // the whole run's.
+        if (run.byItself && run.done + run.failed === 0) {
+          extra = {
+            counts: { created: report.created, removed: report.newlyUnavailable, back: report.reappeared, edited: report.edited, notSaved: report.failed + report.incomplete },
+          };
+        }
+      } else if (diskPause) {
         state = "paused-disk";
         extra = { reason: plainReason("DISK_NEARLY_FULL") };
       } else {
@@ -473,7 +483,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       // parameter reaches the journal, the run's summary or the worker. FR-665: only THAT one was removed is kept
       // (a boolean with the run's options), so that a failed fetch, now or on Resume, can say why.
       const held = addressHeldSecret(url) ? { heldSecret: true } : {};
-      const created = await createRun(repo, projectId, runId, { url: c.canonicalUrl, title: linkKey(c, c.canonicalUrl), platform: c.platform, options: { ...storedOptions(opts), ...held }, startedBy: "desktop" });
+      const created = await createRun(repo, projectId, runId, { url: c.canonicalUrl, title: linkKey(c, c.canonicalUrl), platform: c.platform, options: { ...storedOptions(opts), ...held }, startedBy: "desktop", byItself: true });
       ctl.onChange(summarize(created, () => true));
       return segment(projectId, runId, ctl);
     },
@@ -483,7 +493,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       if (!v) throw new NotFoundError("Download run", runId);
       if (v.record.run.state === "finished" && v.record.run.failed === 0) throw new InvalidInputError(plainReason("RUN_FINISHED"));
       if (ctl.cancelled()) throw new CaptureCancelledError();
-      ctl.onChange(summarize(await setRunState(repo, projectId, runId, "queued"), () => true));
+      ctl.onChange(summarize(await setRunState(repo, projectId, runId, "queued", { byResearcher: how === "researcher" }), () => true));
       return segment(projectId, runId, ctl, how);
     },
 
@@ -514,13 +524,13 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       };
     },
 
-    async stopNotRunning(projectId, runId) {
+    async stopNotRunning(projectId, runId, askedWhileHeld = false) {
       const v = await readRun(repo, projectId, runId);
       if (!v) return undefined;
       const state = v.record.run.state;
       // A finished or stopped run stays as it is.
       if (state === "finished" || state === "stopped") return summarize(v, () => false);
-      return summarize(await setRunState(repo, projectId, runId, "stopped", { reason: plainReason("RUN_STOPPED") }), () => false);
+      return summarize(await setRunState(repo, projectId, runId, "stopped", { reason: plainReason("RUN_STOPPED"), byResearcher: !askedWhileHeld }), () => false);
     },
 
     discard(projectId, runId) {

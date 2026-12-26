@@ -244,7 +244,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
   app.post("/libraries/move/plan", async (req) => {
     const s = state.requireSession();
     const dest = absPath(bodyOf(req), "dest");
-    const plan = await planMove(s.lib, dest, await defaultLocationEnv(), { sourceRepo: s.repo, tz: state.tz });
+    const plan = await planMove(s.lib, dest, await defaultLocationEnv(), { sourceRepo: s.repo, tz: state.tz, inWriteTurn: (look) => state.lookInWriteTurn(s, look) });
     return {
       destination: plan.destination,
       perProject: plan.perProject.map((p) => ({ projectId: p.projectId, name: p.name, folder: p.folder, decision: p.decision })),

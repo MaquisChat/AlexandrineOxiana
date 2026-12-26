@@ -161,7 +161,7 @@ export { ResourceMissingError } from "./resources.js";
 
 // Whole-channel capture and transcription (R668, R669): the lists' records in the job journal.
 export { DISCARDED_CODE, LIST_KINDS, isListKind } from "./job-journal.js";
-export type { CaptureItemData, CaptureRunData, JobStatus, TranscriptionEntryData, TranscriptionListData } from "./job-journal.js";
+export type { CaptureItemData, CaptureRunCounts, CaptureRunData, JobStatus, TranscriptionEntryData, TranscriptionListData } from "./job-journal.js";
 export {
   createRun, discardRun, readRun, readRunItems, readRuns, recordRunItem, requeueFailedItems, setRunItems, setRunState, setRunTitle,
 } from "./lists/run-journal.js";

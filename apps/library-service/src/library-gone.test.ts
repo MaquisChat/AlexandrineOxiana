@@ -1316,3 +1316,18 @@ describe("a download run when the folder goes (FR-795, R759 5; R668)", () => {
     }, 90_000);
   });
 });
+
+/** FR-795 (7): before the probe has noticed, a new project must not make the library's folder again at its old place. */
+describe("FR-795 (7): the library's folder is renamed and the app has not noticed yet", () => {
+  it("a new project is refused as a folder that is not there; nothing is made at the old place, and the folder renamed back is the library again", async () => {
+    const root = await newLibrary();
+    await newProject();
+    const aside = join(tmp, "Renamed shelf");
+    await rename(root, aside);
+    const r = await call({ method: "POST", url: "/projects", body: { name: "Second", governanceYaml: GOV, encryption: { enabled: false } } });
+    expect([r.status, r.json.error]).toEqual([404, { code: "NOT_FOUND", message: "That file or folder could not be found." }]);
+    await expect(fsStat(root)).rejects.toMatchObject({ code: "ENOENT" });
+    await rename(aside, root);
+    await newProject("Third");
+  });
+});

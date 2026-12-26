@@ -37,7 +37,7 @@ import type { Asset } from "@ao/core";
 import type { Repo } from "./repo/repo.js";
 import { projectDataKey, repoLibrary } from "./repo/repo.js";
 import { InvalidInputError, NotFoundError, ProjectLockedError, isLockedRefusal } from "./repo/errors.js";
-import { encryptBytes } from "./repo/io.js";
+import { encryptBytes, makeInside } from "./repo/io.js";
 import { enterJob, storeSeam } from "./destroy-jobs.js";
 import { DestructionInProgressError } from "./worker-client.js";
 import { ASSET_TEXT_MAX_BYTES, readAssetText, transcriptVersions } from "./source-actions.js";
@@ -427,7 +427,7 @@ export async function addTranscriptVersion(
   if (!held) throw new DestructionInProgressError();
   activeTemp.add(name);
   try {
-    await fsp.mkdir(work, { recursive: true, mode: 0o700 });
+    await makeInside(root, work, 0o700);
     const file = join(work, `transcript.${input.format}`);
     let bytes: string | Buffer = text;
     if (key) {

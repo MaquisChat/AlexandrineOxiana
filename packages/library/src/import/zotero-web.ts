@@ -81,7 +81,7 @@ import { createReadStream, createWriteStream } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { libraryVersion } from "../resources.js";
 import * as nodePath from "node:path";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileTypeFromFile } from "file-type";
@@ -97,6 +97,7 @@ import type { ImportSourceAdapter, ScanAnnotation, ScanContext, ScanFile, ScanIt
 import { MAX_NOTE_CHARS, noteToMarkdown } from "./note-html.js";
 import { checkFiles, referenceMetadata, text } from "./refman.js";
 import { extraCitationKey, ownValue, recordFields, zoteroAnnotation, zoteroCreator, zoteroTimestamp } from "./zotero-common.js";
+import { makeInside } from "../repo/io.js";
 import { ZOTERO_NOTES, type NotImported } from "./zotero-local.js";
 import type { BatchHandle, BulkImportDeps } from "./bulk/run.js";
 import type { BatchRecord } from "./bulk/batch.js";
@@ -1067,7 +1068,7 @@ async function* scanWeb(
   let filesOff = 0;
   let groupLinked = 0;
   const work = join(await ctx.workDir(), "zotero-web");
-  await fsp.mkdir(work, { recursive: true, mode: 0o700 });
+  await makeInside(dirname(work), work, 0o700);
   // Gone from Zotero: only items known here (an item never imported is neither content nor gone), and
   // only after every page was read (a failure has returned above). Decided here, before the items, from what the
   // listing read (nothing the items below fetch changes it), so that the total below counts them (R392).
@@ -1167,7 +1168,7 @@ async function* scanWeb(
           } else if (ctx.dryRun) pendingDownloads++;
           else {
             const dir = join(work, a.key);
-            await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+            await makeInside(work, dir, 0o700);
             const got = await api.file(prefix, a.key, join(dir, safeName(ad.filename)), typeof ad.md5 === "string" ? ad.md5 : undefined);
             if ("note" in got) {
               fileNotes.push(got.note);

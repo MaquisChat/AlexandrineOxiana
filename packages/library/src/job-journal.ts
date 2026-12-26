@@ -27,7 +27,7 @@ import { isTempNameOf, writeFileAtomic } from "./fs/atomic.js";
 import type { KeyRing } from "./crypto/keys.js";
 import { getMeta, setMeta, type IndexDb } from "./index/db.js";
 import { listProjectEntries, projectKey } from "./index/changes.js";
-import { appendDurable, assertContained, decryptBytes, incompleteTail, openLine, readMaybe, sealLine, truncateDurable } from "./repo/io.js";
+import { appendDurable, assertContained, decryptBytes, incompleteTail, makeInside, openLine, readMaybe, sealLine, truncateDurable } from "./repo/io.js";
 import { KeyNotAvailableError } from "./crypto/format.js";
 
 export const JOBS_FILE = "jobs/journal.jsonl";
@@ -130,7 +130,27 @@ export interface CaptureRunData {
   tool?: string;
   errorCode?: string;
   reason?: string;
+  /**
+   * The run has gone its own course since its start: no researcher resumed it, or stopped it while nothing held it
+   * (FR-939: only then is its end the end of the scheduled check that started it). Absent in lines of older builds.
+   */
+  byItself?: true;
+  /**
+   * A finished run that went its own course and whose last part was the whole of it (else that part's counts are not the
+   * run's): what its capture counted, whole numbers only (FR-939: a scheduled check whose outcome was not written takes
+   * it from here).
+   */
+  counts?: CaptureRunCounts;
   startedBy: "desktop";
+}
+
+/** What a finished run's capture counted, named as a scheduled check's outcome names it. */
+export interface CaptureRunCounts {
+  created: number;
+  removed: number;
+  back: number;
+  edited: number;
+  notSaved: number;
 }
 
 /** One video (or post) of a run. Its record's status is queued (not reached, or to retry), running, done or failed. */
@@ -369,7 +389,7 @@ async function prepare(root: string, projectRel: string): Promise<string> {
   const projectDir = join(root, ...projectRel.split("/"));
   const path = journalPath(root, projectRel);
   await assertContained(projectDir, join(projectDir, "jobs"));
-  await fsp.mkdir(join(projectDir, "jobs"), { recursive: true, mode: 0o700 });
+  await makeInside(projectDir, join(projectDir, "jobs"), 0o700);
   await assertContained(projectDir, path);
   return path;
 }

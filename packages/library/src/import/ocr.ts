@@ -15,6 +15,7 @@ import { newId, type PendingOcr, type SourceFile } from "@ao/core";
 import { isClosed, type Library } from "../library.js";
 import { DestroyedParentError, MissingParentError, PolicyDeniedError, ProjectLockedError, ProxyRecordRefusedError } from "../repo/errors.js";
 import { addOcrAsset, editPendingOcr, editPendingOcrMany, repoLibrary, type Repo } from "../repo/repo.js";
+import { makeInside } from "../repo/io.js";
 import { activeTemp } from "../tmp-registry.js";
 import { enterJob, storeSeam } from "../destroy-jobs.js";
 import { WorkerJobError, WorkerUnavailableError, type WorkerClient } from "../worker-client.js";
@@ -246,7 +247,7 @@ export class OcrQueue {
     if (!held) return { ...base, ok: false, code: "PENDING" };
     activeTemp.add(name);
     try {
-      await fsp.mkdir(work, { recursive: true, mode: 0o700 });
+      await makeInside(root, work, 0o700);
       const r = await worker.submit(projectId, {
         type: "pdf.ocr",
         input,

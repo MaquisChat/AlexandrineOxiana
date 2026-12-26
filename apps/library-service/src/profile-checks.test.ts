@@ -11,7 +11,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CaptureCancelledError, NotFoundError, PolicyDeniedError, SchedulesNewerError, WorkerUnavailableError, plainReason, type ProfileSchedule, type Repo } from "@ao/library";
+import { CaptureCancelledError, NotFoundError, PolicyDeniedError, SchedulesNewerError, WorkerUnavailableError, awaitsOutcome, plainReason, type ProfileSchedule, type Repo } from "@ao/library";
 import { CAPTURE_RUNNING, CAPTURE_STOPPING, RUN_ALREADY_RUNNING, SCHEDULED_CHECK_TEXT, type DownloadRunState, type DownloadRunSummary, type ScheduledCheckOutcome } from "@ao/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunEnd } from "./downloads.js";
@@ -79,6 +79,9 @@ let state: ServiceState;
 let holder: ProfileChecks;
 let mode: string;
 let runCount: number;
+/** Each project's download runs as its journal reads, and how often it was read (FR-939). */
+let journal: Map<string, Array<{ runId: string; record: { updatedAt: string; run: Record<string, unknown> } }>>;
+let journalReads: number;
 /** What the holder handed to the service's background work (`state.track`), kept until it settles, as the real one does. */
 let tracked: Set<Promise<unknown>>;
 
@@ -106,7 +109,12 @@ const deps: ProfileCheckDeps = {
     s.lastAttempt = { at: iso(Date.now()), trigger: a.trigger, runId: a.runId };
     return structuredClone(s);
   },
-  recordScheduleOutcome: async (_r: Repo, pid: string, id: string, o: ScheduledCheckOutcome, attempt?: { trigger: "scheduled" | "now" }) => {
+  recordScheduleOutcome: async (_r: Repo, pid: string, id: string, o: ScheduledCheckOutcome, attempt?: { trigger: "scheduled" | "now" }, onlyForRun?: string) => {
+    // As the library's own (schedules.test.ts): nothing over an attempt that is another's or has its outcome.
+    if (onlyForRun !== undefined) {
+      const now = schedules.get(pid)?.find((x) => x.id === id);
+      if (!now || now.lastAttempt?.runId !== onlyForRun || !awaitsOutcome(now)) throw new NotFoundError("Scheduled check's attempt", id);
+    }
     writes.push({ op: "outcome", projectId: pid, id, outcome: o, ...(attempt ? { trigger: attempt.trigger } : {}) });
     if (denyWrites) throw new PolicyDeniedError("The project's rules could not be read", { action: "store" } as never);
     const s = schedules.get(pid)?.find((x) => x.id === id);
@@ -116,6 +124,7 @@ const deps: ProfileCheckDeps = {
     return structuredClone(s);
   },
   profileFieldsChanged: async () => ({}),
+  readRuns: async (_r: Repo, pid: string) => (journalReads++, structuredClone(journal.get(pid) ?? []) as never),
   projectPolicy: async (_r: Repo, pid: string) => (rulesUnreadable.has(pid) ? null : ({} as never)),
   startProfileRun: async (_st, _s, projectId, url, opts, how) => {
     const runId = `run-${++runCount}`;
@@ -174,6 +183,8 @@ beforeEach(() => {
   transcribeSwitch = false;
   mode = "read-write";
   runCount = 0;
+  journal = new Map();
+  journalReads = 0;
   tracked = new Set();
   session = {
     get lib() {
@@ -1376,5 +1387,174 @@ describe("FR-942: the writes a library move waits for (Ruling R1101)", () => {
     await advance(0);
     expect(waited()).toBe(true);
     expect({ attempts: attempts().length, notes: notes.filter((n) => n.includes("could not be recorded")) }).toEqual({ attempts: 1, notes: [] });
+  });
+});
+
+describe("FR-939: an attempt without an outcome takes it from its run's journal", () => {
+  const COUNTS = { created: 2, removed: 1, back: 0, edited: 3, notSaved: 1 };
+  const ATTEMPT = iso(T0 - 60 * MIN);
+  const ENDED = iso(T0 - 50 * MIN);
+  const waiting = (extra: Partial<ProfileSchedule> = {}) => sch("s1", { lastAttempt: { at: ATTEMPT, trigger: "scheduled", runId: "old-run" }, ...extra });
+  const ran = (run: Record<string, unknown>, updatedAt = ENDED) => void journal.set("p1", [{ runId: "old-run", record: { updatedAt, run } }]);
+  /** The scheduler started, and the background work of the opening over (no tick of the core has come yet). */
+  const opened = async () => {
+    begin();
+    await advance(0);
+    expect(tracked.size).toBe(0);
+    expect(doorCalls).toEqual([]);
+  };
+
+  it("each way a run ends, as its journal says it; once; a run whose end the journal does not say is left as it is", async () => {
+    const table: Array<[Record<string, unknown>, ScheduledCheckOutcome | undefined]> = [
+      [{ state: "finished", counts: COUNTS }, { kind: "completed", at: ENDED, runId: "old-run", ...COUNTS }],
+      [{ state: "stopped", reason: "x" }, { kind: "stopped", at: ENDED, runId: "old-run" }],
+      [{ state: "paused-disk", reason: "x" }, { kind: "paused", at: ENDED, runId: "old-run" }],
+      [{ state: "failed", errorCode: "LOGIN_REQUIRED", reason: "x" }, { kind: "failed", at: ENDED, code: "LOGIN_REQUIRED" }],
+      [{ state: "failed", errorCode: "POLICY_DENIED", reason: "Protocol expired" }, { kind: "refused", at: ENDED, reason: "Protocol expired" }],
+      // A run without its counts (the last part of it was not the whole).
+      [{ state: "finished" }, undefined],
+      // A run a researcher resumed, or stopped after it was interrupted, or an older build's line: not the check's own end.
+      ...[{ state: "finished", counts: COUNTS }, { state: "failed", errorCode: "LOGIN_REQUIRED" }, { state: "stopped" }, { state: "paused-disk" }].map(
+        (run): [Record<string, unknown>, undefined] => [{ ...run, byItself: undefined }, undefined],
+      ),
+      [{ state: "downloading" }, undefined],
+      [{ state: "waiting" }, undefined],
+      [{ state: "queued" }, undefined],
+    ];
+    for (const [run, outcome] of table) {
+      writes = [];
+      schedules.set("p1", [waiting()]);
+      ran({ byItself: true, ...run });
+      await opened();
+      expect(outcomes(), JSON.stringify(run)).toEqual(outcome ? [outcome] : []);
+      await opened();
+      expect(outcomes(), "again").toHaveLength(outcome ? 1 : 0);
+    }
+  });
+
+  it("only an older attempt's outcome there: replaced; the clock set back since: dated as its attempt, so that it is not read as unfinished again", async () => {
+    schedules.set("p1", [waiting({ lastOutcome: { kind: "failed", at: iso(T0 - 2 * DAY), code: "LOGIN_REQUIRED" } })]);
+    ran({ state: "finished", counts: COUNTS, byItself: true }, iso(T0 - 2 * HOUR));
+    await opened();
+    expect(outcomes()).toEqual([{ kind: "completed", at: ATTEMPT, runId: "old-run", ...COUNTS }]);
+    await opened();
+    expect(outcomes()).toHaveLength(1);
+    // A failure carries no run id: its date alone says that the attempt has its outcome.
+    writes = [];
+    schedules.set("p1", [waiting()]);
+    ran({ state: "failed", errorCode: "LOGIN_REQUIRED", byItself: true }, iso(T0 - 2 * HOUR));
+    await opened();
+    await opened();
+    expect(outcomes()).toEqual([{ kind: "failed", at: ATTEMPT, code: "LOGIN_REQUIRED" }]);
+  });
+
+  /** The journal's read, held until `go()`. */
+  function heldRead() {
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    holder = new ProfileChecks({
+      ...deps,
+      readRuns: async (...a) => {
+        await gate;
+        return deps.readRuns(...a);
+      },
+    });
+    return go;
+  }
+
+  it("a newer check that begins and ends while the journal is read keeps its outcome", async () => {
+    const go = heldRead();
+    schedules.set("p1", [waiting()]);
+    ran({ state: "finished", counts: COUNTS, byItself: true });
+    begin();
+    await advance(0);
+    const newer: ScheduledCheckOutcome = { kind: "stopped", at: iso(T0), runId: "new-run" };
+    schedules.set("p1", [sch("s1", { lastAttempt: { at: iso(T0 - MIN), trigger: "now", runId: "new-run" }, lastOutcome: newer })]);
+    go();
+    await advance(0);
+    expect(tracked.size).toBe(0);
+    expect(schedules.get("p1")![0]!.lastOutcome).toEqual(newer);
+  });
+
+  it("a library move waits for a recovered outcome being written; one that has closed the checks' writes meanwhile has the rest left for the next opening, without a note for each", async () => {
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    holder = new ProfileChecks({ ...deps, recordScheduleOutcome: async (...a) => (await gate, deps.recordScheduleOutcome(...a)) });
+    const moving = (on: boolean) => void ((state as unknown as { moving: boolean }).moving = on);
+    schedules.set("p1", [waiting()]);
+    ran({ state: "finished", counts: COUNTS, byItself: true });
+    begin();
+    await advance(0);
+    moving(true);
+    await holder.stopScheduler();
+    let waited: boolean | undefined;
+    void holder.settleWrites(10_000, session).then((v) => (waited = v));
+    await advance(5_000);
+    expect(waited).toBeUndefined();
+    go();
+    await advance(0);
+    expect([waited, outcomes().length]).toEqual([true, 1]);
+
+    moving(false);
+    writes = [];
+    notes = [];
+    const read = heldRead();
+    const ids = ["a", "b", "c"];
+    schedules.set("p1", ids.map((id) => sch(id, { lastAttempt: { at: ATTEMPT, trigger: "scheduled", runId: id } })));
+    journal.set("p1", ids.map((runId) => ({ runId, record: { updatedAt: ENDED, run: { state: "finished", counts: COUNTS, byItself: true } } })));
+    begin();
+    await advance(0);
+    moving(true);
+    await holder.stopScheduler();
+    expect(await holder.settleWrites(10_000, session)).toBe(true);
+    read();
+    await advance(0);
+    expect([writes, notes.filter((n) => n.includes("could not be recorded"))]).toEqual([[], []]);
+    moving(false);
+    await opened();
+    expect(outcomes()).toHaveLength(3);
+  });
+
+  it("nothing is read of a journal, and nothing written, where every attempt has its outcome", async () => {
+    schedules.set("p1", [waiting({ lastOutcome: { kind: "refused", at: ENDED, reason: "x" } }), sch("s2")]);
+    ran({ state: "finished", counts: COUNTS, byItself: true });
+    await opened();
+    expect([journalReads, writes]).toEqual([0, []]);
+  });
+
+  it("nothing is written into a library open for reading only, a locked project, or one whose rules cannot be read; the unlock recovers it", async () => {
+    schedules.set("p1", [waiting()]);
+    ran({ state: "finished", counts: COUNTS, byItself: true });
+    mode = "read-only";
+    begin();
+    holder.projectOpened("p1");
+    await advance(0);
+    expect([journalReads, writes]).toEqual([0, []]);
+    mode = "read-write";
+    rulesUnreadable.add("p1");
+    await opened();
+    expect(writes).toEqual([]);
+    rulesUnreadable.clear();
+    locked.add("p1");
+    reads = [];
+    await opened();
+    expect([reads, writes]).toEqual([[], []]);
+    locked.clear();
+    holder.projectOpened("p1");
+    await advance(0);
+    expect(outcomes()).toEqual([{ kind: "completed", at: ENDED, runId: "old-run", ...COUNTS }]);
+  });
+
+  it("a check still going when its library is opened again (a move) writes its own outcome: none is taken from the journal", async () => {
+    begin();
+    await minutes(2);
+    expect(attempts()).toHaveLength(1);
+    journal.set("p1", [{ runId: "run-1", record: { updatedAt: iso(Date.now()), run: { state: "finished", counts: COUNTS, byItself: true } } }]);
+    begin();
+    await advance(0);
+    expect(outcomes()).toEqual([]);
+    doorCalls[0]!.end();
+    await advance(0);
+    expect(outcomes()).toHaveLength(1);
   });
 });
