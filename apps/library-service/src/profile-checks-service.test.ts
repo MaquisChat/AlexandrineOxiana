@@ -11,7 +11,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Writable } from "node:stream";
-import { WorkerClient, WorkerJobError, WorkerUnavailableError, deviceDeps, listSchedules, plainReason, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
+import { WorkerClient, WorkerJobError, WorkerUnavailableError, deviceDeps, listSchedules, plainReason, readRun, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
 import type { RunEnd } from "./downloads.js";
@@ -1660,6 +1660,8 @@ describe("FR-942: a library move and a scheduled check's last writes", () => {
     expect(sch!.lastAttempt).toMatchObject({ runId });
     expect(sch!.lastOutcome).toMatchObject({ kind: "stopped", runId });
     expect(svc.state.profileChecks.memory().going).toBe(0);
+    // Asked while the check's run was held: its own end, which an opening may take from the journal (FR-939).
+    expect((await readRun(repo(), pid, runId))!.record.run.byItself).toBe(true);
   });
 });
 
@@ -1669,6 +1671,7 @@ describe("FR-942: a library move and a scheduled check's last writes", () => {
  * the unlock) now takes it from the run's own journal.
  */
 describe("FR-939: a check whose run ended as the service quit, switched the library or locked the project", () => {
+  const video = (h: number, n: number) => (j: SubmittedJob) => j.input.includes(`/video/${idOf(h)(n)}`);
   const COMPLETED = { kind: "completed", created: 3, removed: 0, back: 0, edited: 0, notSaved: 0 };
   const folder = (pid: string) => join(svc.state.session!.lib.root, repo().getProject(pid).folder);
   async function textOf(dir: string): Promise<string> {
@@ -1746,6 +1749,40 @@ describe("FR-939: a check whose run ended as the service quit, switched the libr
     await expectOutcome(pid, ends[0]!.runId);
   });
 
+  it.each(["a Resume downloads that fails", "a Stop"] as const)("a check a quit left interrupted, then %s by the researcher: that end is not the check's, before the next opening or after it", async (act) => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    await restart(held.release);
+    const [run] = await runs(pid);
+    expect(run!.state).toBe("interrupted");
+    const mode = process.env.FAKE_TOOL_MODE;
+    try {
+      if (act === "a Stop") expect((await call({ method: "POST", url: `/projects/${pid}/downloads/${run!.runId}/stop` })).status).toBe(200);
+      else {
+        process.env.FAKE_TOOL_MODE = "login";
+        expect((await call({ method: "POST", url: `/projects/${pid}/downloads/${run!.runId}/resume` })).status).toBeLessThan(300);
+      }
+      await svc.state.idle();
+    } finally {
+      if (mode === undefined) delete process.env.FAKE_TOOL_MODE;
+      else process.env.FAKE_TOOL_MODE = mode;
+    }
+    const seen = async () => {
+      const [sch] = await listSchedules(repo(), pid);
+      return [(await runs(pid))[0]!.state, sch!.lastAttempt?.runId, sch!.lastOutcome];
+    };
+    const expected = [act === "a Stop" ? "stopped" : "failed", run!.runId, undefined];
+    expect(await seen()).toEqual(expected);
+    await restart();
+    await svc.state.idle();
+    expect(await seen()).toEqual(expected);
+  });
+
   it("200 scheduled checks: the opening does not wait for the journal to be read or for an outcome to be written", async () => {
     await start();
     await openLibrary();
@@ -1765,7 +1802,7 @@ describe("FR-939: a check whose run ended as the service quit, switched the libr
     const runLines = schedules.map((_, i) =>
       JSON.stringify({
         v: 1, id: `run-${i}`, projectId: pid, kind: "capture.run", status: "done", createdAt: at, updatedAt: at,
-        run: { url: `https://www.tiktok.com/@synthetic.${i}`, title: "t", platform: "tiktok", options: {}, state: "finished", total: 1, done: 1, failed: 0, startedBy: "desktop", counts: { created: 1, removed: 0, back: 0, edited: 0, notSaved: 0 } },
+        run: { url: `https://www.tiktok.com/@synthetic.${i}`, title: "t", platform: "tiktok", options: {}, state: "finished", total: 1, done: 1, failed: 0, startedBy: "desktop", byItself: true, counts: { created: 1, removed: 0, back: 0, edited: 0, notSaved: 0 } },
       }),
     );
     await svc.close();

@@ -131,9 +131,14 @@ export interface CaptureRunData {
   errorCode?: string;
   reason?: string;
   /**
-   * A finished run that a researcher did not resume (its last part would not count for the whole): what its capture
-   * counted, whole numbers only (FR-939: a scheduled check whose outcome was not written takes it from here). Absent in
-   * lines of older builds.
+   * The run has gone its own course since its start: no researcher resumed it, or stopped it while nothing held it
+   * (FR-939: only then is its end the end of the scheduled check that started it). Absent in lines of older builds.
+   */
+  byItself?: true;
+  /**
+   * A finished run that went its own course and whose last part was the whole of it (else that part's counts are not the
+   * run's): what its capture counted, whole numbers only (FR-939: a scheduled check whose outcome was not written takes
+   * it from here).
    */
   counts?: CaptureRunCounts;
   startedBy: "desktop";

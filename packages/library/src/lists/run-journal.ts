@@ -217,24 +217,25 @@ export async function requeueFailedItems(repo: Repo, projectId: string, runId: s
 
 /**
  * Sets the run's state. `wait`, `tool`, `errorCode`, `reason` and `counts` are those given now: one not given is
- * cleared (a run downloading again has no wait).
+ * cleared (a run downloading again has no wait). With `byResearcher` the run no longer goes its own course (`byItself`).
  */
 export async function setRunState(
   repo: Repo,
   projectId: string,
   runId: string,
   state: CaptureRunData["state"],
-  extra: { wait?: CaptureRunData["wait"]; tool?: string; errorCode?: string; reason?: string; counts?: CaptureRunCounts } = {},
+  extra: { wait?: CaptureRunData["wait"]; tool?: string; errorCode?: string; reason?: string; counts?: CaptureRunCounts; byResearcher?: boolean } = {},
 ): Promise<RunView> {
   const p = writable(repo, projectId);
   const records = await updateJobRecords(p.root, p.folder, projectId, p.key, (raw) => {
     const records = repaired(raw);
     const run = liveRun(records, runId);
     const at = repoClock(repo)().toISOString();
-    const { wait: _w, tool: _t, errorCode: _c, reason: _r, counts: _n, ...rest } = run.run;
+    const { wait: _w, tool: _t, errorCode: _c, reason: _r, counts: _n, byItself, ...rest } = run.run;
     // The counters are worked out from the items here too (R672: a torn final append leaves them stale).
     const data: CaptureRunData = {
       ...rest,
+      ...(byItself && !extra.byResearcher ? { byItself } : {}),
       state,
       ...(extra.wait !== undefined ? { wait: { ms: extra.wait.ms, why: extra.wait.why } } : {}),
       ...(extra.tool !== undefined ? { tool: extra.tool } : {}),

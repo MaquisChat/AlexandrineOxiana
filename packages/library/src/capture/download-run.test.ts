@@ -45,6 +45,7 @@ interface Item {
   timestamp: number;
   duration?: number;
   error?: "private" | "removed" | "network" | "disk";
+  noMedia?: boolean;
 }
 interface Profile {
   platform: "tiktok";
@@ -250,6 +251,68 @@ describe("download runs", { timeout: 120_000 }, () => {
     expect(await runs.list(p.id, () => false)).toHaveLength(1);
     // FR-939: the finished line carries the counts a scheduled check's outcome needs, numbers only.
     expect((await readRun(repo, p.id, id))!.record.run.counts).toEqual({ created: 3, removed: 0, back: 0, edited: 0, notSaved: 0 });
+  });
+
+  it("FR-939: the finished line's five counts are each the run's own: new, removed, back, edited, and not saved (failed and incomplete together)", async () => {
+    const p = await project();
+    const all = synthetic(12);
+    await setProfile(all);
+    await runs.start(p.id, newRunId(), TT_PROFILE, OPTS, control().ctl);
+    const numbered = (...ns: number[]) => new Set(ns.map(ttId));
+    const back = numbered(1, 2, 3, 4);
+    await setProfile({ ...all, items: all.items.filter((it) => !back.has(it.id)) });
+    const second = newRunId();
+    await runs.start(p.id, second, TT_PROFILE, OPTS, control().ctl);
+    expect((await readRun(repo, p.id, second))!.record.run.counts).toEqual({ created: 0, removed: 4, back: 0, edited: 0, notSaved: 0 });
+    const removed = numbered(5, 6, 7);
+    const edited = numbered(8, 9, 10, 11, 12);
+    const more = synthetic(15).items.slice(0, 3);
+    more[1]!.noMedia = true;
+    more[2]!.error = "private";
+    await setProfile({ ...all, items: [...more, ...all.items.filter((it) => !removed.has(it.id)).map((it) => (edited.has(it.id) ? { ...it, caption: `${it.caption} (edited)` } : it))] });
+    const third = newRunId();
+    expect(await runs.start(p.id, third, TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "finished", total: 3, failed: 1 });
+    expect((await readRun(repo, p.id, third))!.record.run.counts).toEqual({ created: 1, removed: 3, back: 4, edited: 5, notSaved: 2 });
+  });
+
+  it("FR-939: a run that a researcher resumed is no longer the check's own, also once a move halted it and it goes on by itself: no counts, no mark", async () => {
+    await setProfile(synthetic(4));
+    const p = await project();
+    const id = newRunId();
+    const cut = control({ onItem: (done) => (done === 1 ? cut.cancel() : undefined) });
+    await expect(runs.start(p.id, id, TT_PROFILE, OPTS, cut.ctl)).rejects.toBeInstanceOf(CaptureCancelledError);
+    const halted = control({ onItem: (done) => (done === 1 ? halted.halt() : undefined) });
+    await expect(runs.resume(p.id, id, "researcher", halted.ctl)).rejects.toBeInstanceOf(CaptureCancelledError);
+    expect(await runs.resume(p.id, id, "continue", control().ctl)).toMatchObject({ state: "finished", total: 4, done: 4 });
+    const { run } = (await readRun(repo, p.id, id))!.record;
+    expect([run.counts, run.byItself]).toEqual([undefined, undefined]);
+  });
+
+  it("FR-939: a run a move halted goes on by itself: its counts are kept when nothing was saved before the move, and left out when the last part is not the whole run", async () => {
+    const ownAfter = async (haltAfterFirst: boolean) => {
+      const p = await project();
+      const id = newRunId();
+      const halted = control({ onItem: () => halted.halt() });
+      if (!haltAfterFirst) halted.halt();
+      await expect(runs.start(p.id, id, TT_PROFILE, OPTS, halted.ctl)).rejects.toBeInstanceOf(CaptureCancelledError);
+      expect(await runs.resume(p.id, id, "continue", control().ctl)).toMatchObject({ state: "finished", total: 3, done: 3 });
+      const { run } = (await readRun(repo, p.id, id))!.record;
+      return [run.byItself, run.counts];
+    };
+    expect(await ownAfter(false)).toEqual([true, { created: 3, removed: 0, back: 0, edited: 0, notSaved: 0 }]);
+    expect(await ownAfter(true)).toEqual([true, undefined]);
+  });
+
+  it("FR-939: a Stop of a run that nothing holds is the researcher's end, not the check's; the Stop of a halted run asked while it was held is the run's own", async () => {
+    const p = await project();
+    for (const [whileHeld, mark] of [[undefined, undefined], [true, true]] as const) {
+      const id = newRunId();
+      const cut = control({ onItem: () => cut.cancel() });
+      await expect(runs.start(p.id, id, TT_PROFILE, OPTS, cut.ctl)).rejects.toBeInstanceOf(CaptureCancelledError);
+      expect(await runs.stopNotRunning(p.id, id, whileHeld)).toMatchObject({ state: "stopped" });
+      expect((await readRun(repo, p.id, id))!.record.run.byItself).toBe(mark);
+      await setProfile(synthetic(5));
+    }
   });
 
   it("FR-665: a run whose address held a secret remembers only that: its failure says so, on Resume too; the secret is in no file", async () => {

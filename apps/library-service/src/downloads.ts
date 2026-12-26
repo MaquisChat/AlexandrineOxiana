@@ -521,7 +521,7 @@ export class DownloadRunner {
    */
   private async writeAsked(s: Session, h: Held): Promise<DownloadRunSummary | undefined> {
     const reader = this.reader(s);
-    if (h.asked === "stop") return reader.stopNotRunning(h.projectId, h.runId);
+    if (h.asked === "stop") return reader.stopNotRunning(h.projectId, h.runId, true);
     const now = await reader.get(h.projectId, h.runId, () => true);
     if (!now || !LIVE.has(now.state)) return now;
     await setRunState(s.repo, h.projectId, h.runId, "paused", { reason: plainReason("RUN_PAUSED") });

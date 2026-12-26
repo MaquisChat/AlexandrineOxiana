@@ -203,11 +203,12 @@ function outcomeOfEnd(end: RunEnd): { kind: "completed"; created: number; remove
 
 /**
  * FR-939: the outcome of the check whose run's journal reads `run` (written last at `endedAt`), for an attempt made at
- * `attemptAt`; undefined when the journal does not say how it ended: a run not ended (it waits for "Resume downloads"),
- * or a finished one without its counts (an older build's, or one a researcher resumed).
+ * `attemptAt`; undefined when the journal does not say how the check ended: a run not ended (it waits for "Resume
+ * downloads"), one that did not go its own course (a researcher resumed it, or stopped it once it was interrupted: that
+ * end is not the check's, Ruling R837 (3)) or of an older build, or a finished one without its counts.
  */
 function outcomeOfJournal(run: CaptureRunData, runId: string, endedAt: string, attemptAt: string): ScheduledCheckOutcome | undefined {
-  if (run.state === "queued" || run.state === "downloading" || run.state === "waiting") return undefined;
+  if (!run.byItself || run.state === "queued" || run.state === "downloading" || run.state === "waiting") return undefined;
   // Never before its attempt (the clock set back meanwhile): it would still read as unfinished.
   const at = Date.parse(endedAt) > Date.parse(attemptAt) ? endedAt : attemptAt;
   if (run.state === "finished") {
@@ -306,6 +307,8 @@ export class ProfileChecks {
       for (const { scheduleId, runId, outcome } of found) {
         // A check still going (continued after a move, or its end being recorded) writes its own outcome.
         if (this.running(projectId, scheduleId)) continue;
+        // A move waits for no more writes: the rest at the next opening (at its new place, or here if it is refused).
+        if (this.writesClosed && state.moving) return;
         // A library move waits for it, as for a check's other writes (FR-942).
         const saved = this.saveOutcome(state, s, projectId, scheduleId, outcome, undefined, runId);
         this.underWay(saved, s);

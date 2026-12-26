@@ -119,6 +119,16 @@ describe("download runs in the job journal", () => {
     ]);
   });
 
+  it("FR-939: the counts of an earlier end are gone once the run has another state, and at a later end that gives none", async () => {
+    const p = await makeProject(kit);
+    await createRun(kit.repo, p.id, "r", base);
+    const counts = { created: 1, removed: 2, back: 3, edited: 4, notSaved: 5 };
+    expect((await setRunState(kit.repo, p.id, "r", "finished", { counts })).record.run.counts).toEqual(counts);
+    expect((await setRunState(kit.repo, p.id, "r", "downloading")).record.run.counts).toBeUndefined();
+    await setRunState(kit.repo, p.id, "r", "finished", { counts });
+    expect((await setRunState(kit.repo, p.id, "r", "finished")).record.run.counts).toBeUndefined();
+  });
+
   it("setRunState maps the job status", async () => {
     const p = await makeProject(kit);
     await createRun(kit.repo, p.id, "r", base);
