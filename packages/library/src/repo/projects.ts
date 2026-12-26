@@ -835,7 +835,17 @@ export async function writeProjectData(core: RepoCore, tx: Tx, full: ProjectJson
       plain.sessions.some((s) => !!s.place?.trim() || !!s.notes?.trim()) ||
       plain.consents.some((c) => !!c.withdrawn?.reason));
   await tx.writeFile(`${st.rel}/project.json`, JSON.stringify(plain, null, 2), identifying ? { mode: 0o600 } : {});
+  pendingRecord.set(tx, structuredClone(full));
   tx.onCommit(() => {
     st.data = plain;
   });
+}
+
+/** The full record a running change wrote last (state is only updated on commit). */
+const pendingRecord = new WeakMap<Tx, ProjectJson>();
+
+/** FR-1181: `readFullData` within a change that may have written the record before: then from what it wrote last. */
+export async function fullDataInChange(core: RepoCore, tx: Tx): Promise<ProjectJson> {
+  const written = pendingRecord.get(tx);
+  return written ? structuredClone(written) : readFullData(core, tx.state);
 }

@@ -28,7 +28,8 @@ import { decideReview } from "../import/bulk/review.js";
 import { flagLateLinkedSources, reviewListIsOlder } from "./fieldwork.js";
 import type { RepoCore } from "./state.js";
 import { runMutation } from "./mutate.js";
-import { projectDataKey, projectReviewEntries, setProjectTimeZone, updateSourceRechecked } from "./repo.js";
+import type { NewSourceInput } from "./sources.js";
+import { createSourcesRefusing, projectDataKey, projectReviewEntries, setProjectTimeZone, updateSourceRechecked } from "./repo.js";
 import { openTestRepo } from "./testing.js";
 
 const FAST = 2 ** 10;
@@ -392,6 +393,57 @@ describe("participant codes are immutable and never reissued (R117 C1)", () => {
     const bob = await sourceBy(enc, "Bob Roe");
     const bobP = (await repo.getFieldwork(enc)).participants.find((p) => bob.source.participantIds.includes(p.id))!;
     expect(bobP.code).toBe("P-004");
+  });
+});
+
+describe("FR-1181: several new sources in one change bring new people (Bulk Import stores them in groups)", () => {
+  const by = (title: string, ...people: string[]): NewSourceInput => ({
+    draft: draft({ title: { variants: [{ lang: "en", kind: "original", value: title }] }, creators: people.map((literal) => ({ literal, role: "interviewee" as const })) }),
+    files: [{ path: pdf, role: "original", handling: "copy" }],
+    opts: { provenance: { ...provenance(), legal: { status: "consented", basis: "consent" } } },
+  });
+  const group = (enc: string, ...items: NewSourceInput[]) => createSourcesRefusing(repo, enc, items, () => undefined);
+  /** What the record on disk names, read again by a new opening, as [code, id]. */
+  async function recorded(enc: string): Promise<Array<[string, string]>> {
+    repo = await openTestRepo(lib, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: FAST });
+    return (await repo.getFieldwork(enc)).participants.map((p) => [p.code, p.id]);
+  }
+
+  it.each([[["Jane Doe", "Bob Roe"]], [["Jane Doe", "Bob Roe", "Rosa Quispe"]]])("each source brings another new person (%j): all of them are in the record", async (people) => {
+    const enc = await pseudonymizingProject();
+    const known = await repo.createParticipant(enc, { details: { name: "Juan Mamani" }, legalBasis: "consent" });
+    const made = await group(enc, ...people.map((p, i) => by(`Talk ${i}`, p)));
+    const ids = made.map((sf) => sf.source.participantIds);
+    expect(ids.map((x) => x.length)).toEqual(people.map(() => 1));
+    expect(await recorded(enc)).toEqual([["P-001", known.id], ...ids.map((x, i) => [`P-00${i + 2}`, x[0]])]);
+    // The details of a person the record held before are still there.
+    expect((await repo.getFieldwork(enc)).participants[0]!.details).toEqual({ name: "Juan Mamani" });
+  });
+
+  it("the same new person in both sources is one person, linked to both", async () => {
+    const enc = await pseudonymizingProject();
+    const [a, b] = await group(enc, by("First talk", "Jane Doe"), by("Second talk", "Jane Doe"));
+    expect(a!.source.participantIds).toHaveLength(1);
+    expect(b!.source.participantIds).toEqual(a!.source.participantIds);
+    expect(await recorded(enc)).toEqual([["P-001", a!.source.participantIds[0]]]);
+  });
+
+  it("one new person in two sources, the second with another new one", async () => {
+    const enc = await pseudonymizingProject();
+    const [a, b] = await group(enc, by("First talk", "Jane Doe"), by("Second talk", "Jane Doe", "Bob Roe"));
+    const jane = a!.source.participantIds[0]!;
+    expect(b!.source.participantIds).toEqual([jane, expect.any(String)]);
+    expect(await recorded(enc)).toEqual([["P-001", jane], ["P-002", b!.source.participantIds[1]]]);
+  });
+
+  it("a group that fails leaves none of them, and the next change begins without them", async () => {
+    const enc = await pseudonymizingProject();
+    const broken = by("Second talk", "Bob Roe");
+    broken.files = [{ path: join(tmp, "not-there.pdf"), role: "original", handling: "copy" }];
+    await expect(group(enc, by("First talk", "Jane Doe"), broken)).rejects.toThrow();
+    expect((await repo.getFieldwork(enc)).participants).toEqual([]);
+    const later = await sourceBy(enc, "Rosa Quispe");
+    expect(await recorded(enc)).toEqual([["P-001", later.source.participantIds[0]]]);
   });
 });
 
