@@ -71,17 +71,15 @@ function lookUpOut(e: ListedReviewEntry, now: number, held: HeldUntil): ReviewLo
   const v = lookUpStateOf(e);
   if (!v) return undefined;
   const at = new Date(now);
-  let { canLookUpNow, notBefore } = lookUpNow(e, at);
   const left = e.leftOut ?? [];
-  if (canLookUpNow) {
-    const askable = left.filter((l) => lookUpNow({ leftOut: [l] }, at).canLookUpNow);
-    const holds = askable.map((l) => lookupHeldUntil(l, held));
-    if (holds.every((h) => h !== undefined)) {
-      const rest = lookUpNow({ leftOut: left.filter((l) => !askable.includes(l)) }, at).notBefore;
-      canLookUpNow = false;
-      notBefore = new Date(Math.min(...(holds as number[]), ...(rest ? [Date.parse(rest)] : []))).toISOString();
-    }
-  }
+  // For each lookup not answered yet, when it may be asked: 0 for now, else the later of its kept time and its hold.
+  const from = left.flatMap((l) => {
+    const own = lookUpNow({ leftOut: [l] }, at);
+    return own.canLookUpNow || own.notBefore ? [Math.max(own.notBefore ? Date.parse(own.notBefore) : 0, lookupHeldUntil(l, held) ?? 0)] : [];
+  });
+  const first = from.length ? Math.min(...from) : undefined;
+  const canLookUpNow = first === 0;
+  const notBefore = first ? new Date(first).toISOString() : undefined;
   return {
     state: v.state,
     tries: v.tries,
@@ -177,7 +175,7 @@ export function registerReview(app: FastifyInstance, ctx: Ctx): void {
     if (!s.repo.isUnlocked(projectId)) throw new ApiError(423, "PROJECT_LOCKED", "This project is locked. Its passphrase is needed.");
     const r = await s.bulk.listProjectReview(projectId, { offset, limit, ...(source ? { sourceId: source } : {}) });
     const now = state.now().getTime();
-    return { items: r.items.map((e) => entryOut(e, now, heldBy(s.http))), total: r.total, offset, limit };
+    return { items: r.items.map((e) => entryOut(e, now, heldBy(s.http, now))), total: r.total, offset, limit };
   });
 
   app.post("/review/:itemId/decide", async (req): Promise<ReviewDecideResponse> => {
@@ -255,7 +253,7 @@ export function registerReview(app: FastifyInstance, ctx: Ctx): void {
     const find = async (q: { sourceId?: string }) => (await s.bulk.listProjectReview(projectId, q)).items.find((e) => e.id === itemId);
     const listed = r.done ? await find({ sourceId: r.sourceId }) : ((hinted && isId(hinted) ? await find({ sourceId: hinted }) : undefined) ?? (await find({})));
     if (!listed) throw new ApiError(409, "CONFLICT", ALREADY_REVIEWED);
-    const entry = entryOut(listed, state.now().getTime(), heldBy(s.http));
+    const entry = entryOut(listed, state.now().getTime(), heldBy(s.http, state.now().getTime()));
     // Asked to wait again: the time the act may send from is `lookUpNow`'s (R592), never the view's own.
     if (outcome.kind === "asked-to-wait" && entry.lookUp?.notBefore) outcome.notBefore = entry.lookUp.notBefore;
     // Not yet: the time is the one the act met (the service's, or the lookup client's own hold of it).

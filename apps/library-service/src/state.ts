@@ -3450,14 +3450,14 @@ export class ServiceState {
    * engine would answer "not due". Undefined when no service is held, or the entries cannot be read (nothing is skipped).
    */
   private async heldEntries(s: Session, projectId: string): Promise<((entryId: string) => boolean) | undefined> {
-    if (!s.bulk || !Object.values(PROVIDER_HOSTS).some((h) => s.http.heldUntil(h) !== undefined)) return undefined;
+    const held = heldBy(s.http, this.opts.now().getTime());
+    if (!s.bulk || !Object.keys(PROVIDER_HOSTS).some((service) => held(service, {}) !== undefined)) return undefined;
     let items: ListedReviewEntry[];
     try {
       items = (await s.bulk.listProjectReview(projectId)).items;
     } catch {
       return undefined;
     }
-    const held = heldBy(s.http);
     const skipped = new Set(
       items
         .filter((e) => {

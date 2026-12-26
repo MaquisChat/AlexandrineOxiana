@@ -31,7 +31,7 @@
  * One look-up of an entry at a time (R585 3): a second call for the same entry while one is under way answers
  * "under-way" at once, doing nothing.
  */
-import { openAlexSearchPaused, openAlexSearchPausedUntil } from "../find/search.js";
+import { openAlexSearchPausedUntil } from "../find/search.js";
 import { MAX_HOLD_MS } from "../lookup/http.js";
 import { LookupCancelledError, LookupHttpError, LookupLeftOutError, PROVIDER_HOSTS, failedServicesOf, isSensitive, lookupContextFor, lookupDoi, lookupIsbn, providerAllowed, searchTitle, type HttpClient, type LookupContext, type LookupResult, type Provider } from "../lookup/index.js";
 import { isClosed, whileOpen } from "../library.js";
@@ -107,6 +107,18 @@ export type LookUpAgainResult =
   | { done: false; why: LookUpAgainRefusal }
   /** By hand before the time the service named (R577 iii): nothing was sent; it can be asked from `notBefore` on. */
   | { done: false; why: "not-yet"; notBefore: string };
+
+/**
+ * Until when (ms) a service is not asked for a left-out lookup, or undefined: the client's hold (it asked to wait) and,
+ * for a title (a lookup without an identifier; FR-1039), the pause while OpenAlex's free allowance of the day is spent —
+ * the later of the two. The one rule of `lookUpAgain`, the review queue and the automatic pass.
+ */
+export function serviceHeldUntil(http: HttpClient, service: string, l: { identifier?: string }, now: number): number | undefined {
+  const host = (PROVIDER_HOSTS as Record<string, string>)[service];
+  const hold = host ? http.heldUntil(host) : undefined;
+  const pause = service === "openalex" && !l.identifier ? openAlexSearchPausedUntil(http) : undefined;
+  return pause !== undefined && pause > now ? Math.max(pause, hold ?? 0) : hold;
+}
 
 const no = (why: LookUpAgainRefusal): LookUpAgainResult => ({ done: false, why });
 const ms = (iso: string | undefined) => (iso ? Date.parse(iso) : Number.NaN);
@@ -209,10 +221,12 @@ const laterTry = (l: LeftOutLookup, b: string): string => {
 
 /** The lookup after this act (see the module comment, step 4), worked out against `l`: the lookup as re-read (R585 2). */
 function after(p: Plan, l: LeftOutLookup, a: Answered | undefined, at: string, by: LookUpBy): LeftOutLookup {
+  // What is KEPT is never further ahead than a hold (FR-1039): a later time would be read as a wrong clock's.
+  const heldUntil = Math.min(p.heldUntil ?? 0, ms(at) + MAX_HOLD_MS);
   if (p.notAllowed || (a?.kind === "denied" && !p.held.length)) return { ...l, outcome: "not-allowed" };
   if (!a || a.kind === "denied") {
     // Every allowed service held: not asked now; it waits for the hold (no try counted).
-    return { ...l, services: [...new Set([...p.held, ...(a?.denied ?? [])])], notBefore: new Date(Math.max(keptNotBefore(l, ms(at)) ?? 0, p.heldUntil ?? 0)).toISOString() };
+    return { ...l, services: [...new Set([...p.held, ...(a?.denied ?? [])])], notBefore: new Date(Math.max(keptNotBefore(l, ms(at)) ?? 0, heldUntil)).toISOString() };
   }
   // R585 M2: a try is counted only when a request of it left (not one the client's hold left out, nor an answer from
   // the cache). A time never moves backwards (R585 2): a later try written meanwhile keeps its time.
@@ -237,7 +251,7 @@ function after(p: Plan, l: LeftOutLookup, a: Answered | undefined, at: string, b
   }
   // Still to be asked: those that asked to wait again, those held, and those the rules denied at send time (R593 m2).
   const services = [...new Set([...(a.kind === "waiting" ? a.services : []), ...p.held, ...a.denied])];
-  const notBefore = Math.max(a.kind === "waiting" ? a.notBefore : 0, p.heldUntil ?? 0, keptNotBefore(l, ms(at)) ?? 0);
+  const notBefore = Math.max(a.kind === "waiting" ? a.notBefore : 0, heldUntil, keptNotBefore(l, ms(at)) ?? 0);
   const waiting: LeftOutLookup = { ...tried, services, notBefore: new Date(notBefore).toISOString(), ...(isAskedToWait(l) ? {} : { why: "asked-to-wait" as const }) };
   if (counted && tries >= LOOK_UP_AGAIN_BOUNDS.maxAutomaticTries) return { ...waiting, outcome: "gave-up" };
   // The app gave up before and the researcher's press was told to wait again: it stays given up (the pass does not take it).
@@ -272,7 +286,8 @@ async function askByService(p: Plan, ctx: LookupContext, sendAllowed: (s: string
   let notBefore = 0;
   let answered = false;
   let sent = 0;
-  const counting: LookupContext = { ...ctx, onSend: () => void sent++ };
+  // The act's own context, not a copy: what a run remembers by it (a silent Library of Congress) holds for every lookup.
+  const counting: LookupContext = Object.assign(ctx, { onSend: () => void sent++ });
   for (const s of p.ask) {
     if (!(await sendAllowed(s))) {
       denied.push(s);
@@ -358,12 +373,9 @@ async function run(repo: Repo, http: HttpClient, projectId: string, entryId: str
     if (s === "loc" && isSensitive(ctx)) return false; // never for an encrypted project (R52)
     return providerAllowed(ctx, s as Provider);
   };
-  // FR-1039: a title is not asked either while OpenAlex's free allowance of the day is spent (never further ahead than a
-  // hold: a later time kept on the entry would count as a wrong clock's).
-  const pausedTitles = (l: LeftOutLookup): number | undefined => (!l.identifier && openAlexSearchPaused(ctx) ? Math.min(openAlexSearchPausedUntil(http)!, t + MAX_HOLD_MS) : undefined);
   const plans: Plan[] = chosen.map(({ l, at }) => {
     const ok = l.services.filter((s) => allowed(l, s));
-    const holds = ok.map((s) => [s, http.heldUntil(PROVIDER_HOSTS[s as Provider]) ?? pausedTitles(l)] as const);
+    const holds = ok.map((s) => [s, serviceHeldUntil(http, s, l, t)] as const);
     const held = holds.filter(([, h]) => h !== undefined);
     return {
       at,

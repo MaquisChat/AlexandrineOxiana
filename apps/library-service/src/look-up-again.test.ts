@@ -1122,4 +1122,42 @@ describe("second look (R608)", () => {
     expect(sent.filter((x) => x.startsWith("api.openalex.org"))).toEqual([]);
     expect(sent.filter((x) => x.startsWith("api.crossref.org"))).toHaveLength(1);
   });
+
+  it("FR-1039: while OpenAlex's free allowance of the day is spent, a title is not offered and the pass does not take it, also after the client's hour; the time shown is OpenAlex's own", { timeout: 60_000 }, async () => {
+    const { daily } = JSON.parse(readFileSync(join(import.meta.dirname, "../../../packages/library/tests/fixtures/find/openalex-429s-handbuilt.json"), "utf8")) as { daily: { headers: Record<string, string>; body: unknown } };
+    await start();
+    const lib = await libraryWithWaiting(2);
+    answer = () => ({ statusCode: 429, data: JSON.stringify(daily.body), headers: daily.headers });
+    await reopen(lib, 16 * MIN);
+    await svc!.state.idle();
+    expect(sent).toHaveLength(1);
+    const end = new Date(clock + 52_020_000).toISOString();
+    const offered = async () => (await queue(lib.pid)).map((e) => [e.lookUp.canLookUpNow, e.lookUp.notBefore]);
+    expect(await offered()).toEqual([[false, end], [false, end]]);
+    // An hour later the client's own hold of the service has ended (the client keeps the real clock: ended here by hand).
+    clock += 76 * MIN;
+    const { http } = svc!.state.session!;
+    (http as unknown as { notBefore: Map<string, number> }).notBefore.clear();
+    expect(http.heldUntil("api.openalex.org")).toBeUndefined();
+    expect(await offered()).toEqual([[false, end], [false, end]]);
+    const state = svc!.state as unknown as { lookUpInTurn: (p: string, e: string, fn: () => Promise<unknown>) => Promise<unknown> };
+    const taken: string[] = [];
+    const orig = state.lookUpInTurn.bind(svc!.state);
+    state.lookUpInTurn = (p, e, fn) => (taken.push(e), orig(p, e, fn));
+    svc!.state.startLookUpAgain();
+    await svc!.state.idle();
+    state.lookUpInTurn = orig;
+    expect(taken).toEqual([]);
+    const id = bySource(await queue(lib.pid), lib.sources[0]!).id as string;
+    const r = await lookUpAgain(lib.pid, id);
+    expect([r.status, r.json.outcome, r.json.entry.lookUp.notBefore]).toEqual([200, { kind: "not-yet", notBefore: end }, end]);
+    expect(sent).toHaveLength(1);
+    // Once the allowance is back both are offered and asked.
+    clock = Date.parse(end);
+    answer = () => FOUND;
+    expect((await offered()).map(([now]) => now)).toEqual([true, true]);
+    svc!.state.startLookUpAgain();
+    await svc!.state.idle();
+    expect(sent).toHaveLength(3);
+  });
 });

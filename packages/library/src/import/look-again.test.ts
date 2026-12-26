@@ -448,14 +448,46 @@ describe("lookUpAgain refuses early and writes nothing", () => {
     expect(second).toMatchObject({ outcome: "needs-review", reason: LOOKUP_WAITING_TEXT });
     const e = (await entries(p)).find((x) => x.sourceId === first!.sourceId)!;
     expect(await lookUpAgain(repo, http, p.id, e.id, { by: "automatic", now: new Date(now) })).toEqual({ done: false, why: "not-due" });
-    expect(await lookUpAgain(repo, http, p.id, e.id, { by: "researcher", now: new Date(now) })).toMatchObject({ done: false, why: "not-yet" });
+    // The researcher is told when it can work: OpenAlex's own time.
+    expect(await lookUpAgain(repo, http, p.id, e.id, { by: "researcher", now: new Date(now) })).toEqual({ done: false, why: "not-yet", notBefore: new Date(start + 52_020_000).toISOString() });
+    // The time KEPT on an entry is never further ahead than an hour (a later one would be read as a wrong clock's).
+    const s2 = (await entries(p)).find((x) => x.sourceId === second!.sourceId)!;
+    const hour = new Date(now + 60 * MIN).toISOString();
+    expect(s2.leftOut!.map((l) => l.notBefore)).toEqual([hour]);
+    expect(lookUpNow(s2, new Date(now))).toEqual({ canLookUpNow: false, notBefore: hour });
     expect(sent).toHaveLength(1);
+    // The same for a title left waiting while the entry's other lookup is asked.
+    await patch(p, e, { leftOut: [e.leftOut![0]!, { ...e.leftOut![0]!, identifier: "doi:10.5555/free.1", services: ["crossref"] }] });
+    answers["api.crossref.org"] = () => ({ statusCode: 404 });
+    expect(await lookUpAgain(repo, http, p.id, e.id, { by: "researcher", now: new Date(now) })).toMatchObject({ done: true, sent: 1, services: ["crossref"] });
+    const kept = (await entry(p, e.id)).leftOut!;
+    expect(kept[0]!.notBefore).toBe(hour);
+    expect(kept[1]!.outcome).toBe("nothing");
+    expect(sent.filter((x) => x.startsWith("api.openalex.org"))).toHaveLength(1);
     // What was left out is not lost: once the allowance is back it is looked up.
     now = start + 52_020_000 + MIN;
     answers["api.openalex.org"] = () => SEARCH;
     expect((await dueLookUps(repo, p.id, new Date(now))).map((d) => d.entryId)).toContain(e.id);
     expect(await lookUpAgain(repo, http, p.id, e.id, { by: "automatic", now: new Date(now) })).toMatchObject({ done: true, sent: 1 });
-    expect(sent).toHaveLength(2);
+    expect(sent.filter((x) => x.startsWith("api.openalex.org"))).toHaveLength(2);
+  });
+
+  it("FR-1039: a silent Library of Congress is tried once for all the books of one look-up", async () => {
+    const p = await project();
+    const http = client();
+    answers["api.openalex.org"] = () => WAIT_60;
+    const [e] = await attached(p, http, [notesPdf()]);
+    const isbn = (n: string): LeftOutLookup => ({ identifier: `isbn:${n}`, services: ["loc"], why: "failed" });
+    await patch(p, e!, { leftOut: [isbn("9780306406157"), isbn("9781861972712")] });
+    let tried = 0;
+    agent
+      .get("https://lx2.loc.gov")
+      .intercept({ path: () => (tried++, true), method: "GET" })
+      .replyWithError(Object.assign(new Error("Connect Timeout Error"), { code: "UND_ERR_CONNECT_TIMEOUT" }))
+      .persist();
+    now += 2 * MIN;
+    expect(await lookUpAgain(repo, http, p.id, e!.id, { by: "researcher", now: new Date(now) })).toMatchObject({ done: true, sent: 1, state: { state: "failed" } });
+    expect(tried).toBe(1);
   });
 
   it("a closing session, or an entry that is not there: refused before anything is sent", async () => {

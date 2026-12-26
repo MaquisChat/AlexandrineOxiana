@@ -196,7 +196,7 @@ export type { Resolution, ResolveContext, ResolveInput } from "./import/resolve.
 export { ACCEPTED_EXTENSIONS, FOLDER_REASON, LOCATION_REASON, LOCATION_UNREAD_REASON, createAttach } from "./import/attach.js";
 export type { Attach, AttachDeps, AttachOutcome, AttachStatus } from "./import/attach.js";
 // Decision 31 (c), "Look up again" (R566, R577): the act and the automatic pass's list, for the service (T3).
-export { LOOK_SEND_OP, LOOK_UP_AGAIN_OP, dueLookUps, lookUpAgain } from "./import/look-again.js";
+export { LOOK_SEND_OP, LOOK_UP_AGAIN_OP, dueLookUps, lookUpAgain, serviceHeldUntil } from "./import/look-again.js";
 export type { DueLookUp, LookUpAgainOptions, LookUpAgainRefusal, LookUpAgainResult, LookUpBy } from "./import/look-again.js";
 export { LOOK_UP_AGAIN_BOUNDS, keptNotBefore, lookUpNow, lookUpStateOf } from "./import/look-up-state.js";
 export type { LookUpState, LookUpView } from "./import/look-up-state.js";
