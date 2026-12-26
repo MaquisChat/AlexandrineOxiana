@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { FIXTURE_DOI, FIXTURE_ISBN, buildMobi, buildPdf, buildZip, generateFixtures, type GeneratedFixtures } from "../../../../tests/fixtures/generate.mjs";
+import { FIXTURE_DOI, FIXTURE_ISBN, buildMixedPdf, buildMobi, buildMultiPagePdf, buildPdf, buildZip, generateFixtures, type GeneratedFixtures, type MixedPage } from "../../../../tests/fixtures/generate.mjs";
 import { docxText } from "./docx.js";
 import { extractHtml } from "./html.js";
 import { extractMobi } from "./mobi.js";
@@ -84,6 +84,84 @@ describe("PDF", () => {
   });
 });
 
+/** A PDF with one page of each kind given, in this order. */
+async function pdfOf(name: string, kinds: MixedPage[]): Promise<string> {
+  const p = join(tmp, name);
+  await writeFile(p, await buildMixedPdf(kinds));
+  return p;
+}
+
+const times = (n: number, kind: MixedPage): MixedPage[] => Array.from({ length: n }, () => kind);
+
+describe("FR-1059: whether a PDF needs text recognition is decided from all its pages", () => {
+  /** The pages looked at for `needsOcr`, in their order. */
+  async function looked(run: () => Promise<unknown>): Promise<number[]> {
+    const pages: number[] = [];
+    pdfSeams.onPage = (n) => pages.push(n);
+    try {
+      await run();
+    } finally {
+      delete pdfSeams.onPage;
+    }
+    return pages;
+  }
+
+  const needs = async (name: string, kinds: MixedPage[]) => (await extractMetadata(await pdfOf(name, kinds), "application/pdf")).needsOcr;
+
+  it.each<[string, MixedPage[]]>([
+    ["a typed cover sheet before scanned pages", ["typed", "scan", "scan", "scan"]],
+    ["a scan before typed pages", ["scan", "typed", "typed", "typed"]],
+    ["a scanned annex behind thirty typed pages", [...times(30, "typed"), "scan"]],
+    ["one scanned page between typed ones", [...times(12, "typed"), "scan", ...times(12, "typed")]],
+    ["black and white scans stored as fax stencils, which pdf.js cannot decode here", ["typed", "fax stencil"]],
+    ["scanned pages that a joining program put into forms", ["typed", "scan in a form"]],
+    ["a page whose letters are drawn as shapes", ["typed", "letters as shapes"]],
+    ["scans with a library's stamp on every page", ["stamped scan", "stamped scan"]],
+    ["scans with a longer typed line on every page", ["scan with a long line", "scan with a long line"]],
+    ["a scan stored in strips, with a court's typed line", ["scan in strips"]],
+  ])("needed: %s", async (_what, kinds) => {
+    expect(await needs("needed.pdf", kinds)).toBe(true);
+  });
+
+  it.each<[string, MixedPage[]]>([
+    ["typed pages", times(8, "typed")],
+    ["an empty page first", ["empty", "typed", "typed"]],
+    ["empty pages, a page of spaces and a page with only a frame between typed ones", ["typed", "empty", "spaces", "frame", "typed", "empty"]],
+    ["slides with a few words each (the recognition passes over every page that has text)", times(5, "heading")],
+    ["a title page with a logo, and a page with a figure", ["logo", "typed", "figure page"]],
+    ["scans a recognition has read already, its few words invisible over the picture or hidden beneath it", ["read scan", "read scan, words beneath"]],
+  ])("not needed: %s", async (_what, kinds) => {
+    expect(await needs("not-needed.pdf", kinds)).toBe(false);
+  });
+
+  it("stops at the first page that needs it", async () => {
+    const p = await pdfOf("cover-then-scans.pdf", ["typed", "scan", "scan", "scan", "scan"]);
+    expect((await looked(() => extractPdf(p))).length).toBeLessThan(5);
+  });
+
+  it("of a book of 1,500 pages it looks at 60: the first ten, the last ten, the others spread evenly", async () => {
+    const p = join(tmp, "book.pdf");
+    await writeFile(p, await buildMultiPagePdf(1500));
+    const pages = await looked(async () => expect((await extractPdf(p)).needsOcr).toBe(false));
+    expect(new Set(pages).size).toBe(pages.length);
+    expect(pages).toHaveLength(60);
+    const sorted = [...pages].sort((a, b) => a - b);
+    expect(sorted.slice(0, 10)).toEqual(Array.from({ length: 10 }, (_, i) => i + 1));
+    expect(sorted.slice(-10)).toEqual(Array.from({ length: 10 }, (_, i) => 1491 + i));
+    // No stretch of 38 pages or more is passed over.
+    expect(Math.max(...sorted.slice(1).map((n, i) => n - sorted[i]!))).toBeLessThanOrEqual(38);
+  }, 60_000);
+
+  it("a caller that does not ask for it reads the first three pages only", async () => {
+    const p = await pdfOf("not-asked.pdf", [...times(6, "typed"), "scan"]);
+    let x: Awaited<ReturnType<typeof extractPdf>> | undefined;
+    expect(await looked(async () => (x = await extractPdf(p, { needsOcr: false })))).toEqual([]);
+    expect(x!.text).toContain("The archive of the town council");
+    expect(x).not.toHaveProperty("needsOcr");
+    expect(await extractMetadata(p, "application/pdf", { needsOcr: false })).not.toHaveProperty("needsOcr");
+  });
+});
+
 describe("FR-577: a large PDF is not read whole", () => {
   /** Page 1 with the title, then pages carrying a large image each (the bulk of the file, beyond the first 3 pages). */
   async function bulkyPdf(): Promise<Buffer> {
@@ -108,7 +186,8 @@ describe("FR-577: a large PDF is not read whole", () => {
     let read = 0;
     pdfSeams.onRead = (n) => (read += n);
     try {
-      const x = await extractPdf(p);
+      // As Find's file check asks: the pages beyond the first three are not looked at for `needsOcr` (FR-1059).
+      const x = await extractPdf(p, { needsOcr: false });
       expect(x.title).toBe("Rivers and Memory in Upland Villages");
       expect(x.text).toContain("page 3");
     } finally {
@@ -118,6 +197,39 @@ describe("FR-577: a large PDF is not read whole", () => {
     expect(read).toBeGreaterThan(0);
     // Far less than the file: the images beyond the first pages are never read.
     expect(read).toBeLessThan(bytes.length / 8);
+  });
+
+  it("the look for pages without text ends once it has read 16 MiB (with the page it is at), whatever the pages hold", async () => {
+    const p = join(tmp, "bulky-looked-at.pdf");
+    const bytes = await bulkyPdf();
+    await writeFile(p, bytes);
+    let read = 0;
+    pdfSeams.onRead = (n) => (read += n);
+    try {
+      expect((await extractPdf(p)).needsOcr).toBe(false);
+    } finally {
+      delete pdfSeams.onRead;
+    }
+    expect(read).toBeGreaterThan(8 * 1024 * 1024);
+    expect(read).toBeLessThan((16 + 8 + 1) * 1024 * 1024);
+    expect(read).toBeLessThan(bytes.length * 0.76);
+  });
+
+  it("FR-1059: first pages with large pictures on them do not use up what the look may read", async () => {
+    const { PDFDocument, StandardFonts, concatTransformationMatrix, drawObject, popGraphicsState, pushGraphicsState } = await import("pdf-lib");
+    const doc = await PDFDocument.create({ updateMetadata: false });
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    for (let i = 0; i < 5; i++) {
+      const page = doc.addPage([595, 842]);
+      const picture = doc.context.register(doc.context.stream(Buffer.alloc(8 * 1024 * 1024, i + 1), { Type: "XObject", Subtype: "Image", Width: 2048, Height: 4096, ColorSpace: "DeviceGray", BitsPerComponent: 8 }));
+      const name = page.node.newXObject("Im", picture);
+      const typed = i < 3;
+      if (typed) for (let l = 0; l < 6; l++) page.drawText("Letters, maps and minutes were kept in wooden boxes", { x: 50, y: 780 - l * 16, size: 11, font });
+      page.pushOperators(pushGraphicsState(), concatTransformationMatrix(typed ? 200 : 595, 0, 0, typed ? 200 : 842, 0, 0), drawObject(name), popGraphicsState());
+    }
+    const p = join(tmp, "large-pictures-first.pdf");
+    await writeFile(p, await doc.save({ useObjectStreams: false }));
+    expect((await extractPdf(p)).needsOcr).toBe(true);
   });
 
   it("a file that cannot be read part-way ends as unreadable, without waiting for ever", async () => {

@@ -8,8 +8,9 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { buildPdf, buildScanPdf, buildZip } from "../../../../tests/fixtures/generate.mjs";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
+import { buildMixedPdf, buildPdf, buildScanPdf, buildZip } from "../../../../tests/fixtures/generate.mjs";
+import { pdfSeams } from "../extract/pdf.js";
 import { FILE_CHECK_EVIDENCE_CHARS, FILE_CHECK_TEXT_CHARS, checkFileAgainstRecord, type FileCheckRecord } from "./file-check.js";
 
 let tmp: string;
@@ -323,6 +324,18 @@ describe("files that cannot be read", () => {
     const p = join(tmp, "broken.epub");
     await writeFile(p, Buffer.concat([Buffer.from("PK\u0003\u0004"), Buffer.alloc(64)]));
     expect(await checkFileAgainstRecord(p, NO_DOI)).toMatchObject({ match: false, why: "no-text" });
+  });
+});
+
+describe("FR-1059: what the check does not need to know", () => {
+  it("looks at no page for whether text recognition is needed", async () => {
+    const looked: number[] = [];
+    pdfSeams.onPage = (i) => looked.push(i);
+    onTestFinished(() => void delete pdfSeams.onPage);
+    const p = join(tmp, "scans-behind-typed-pages.pdf");
+    await writeFile(p, await buildMixedPdf(["typed", "typed", "typed", "typed", "scan"]));
+    expect(await checkFileAgainstRecord(p, NO_DOI)).toMatchObject({ match: false });
+    expect(looked).toEqual([]);
   });
 });
 

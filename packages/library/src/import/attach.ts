@@ -368,7 +368,7 @@ export function createAttach(deps: AttachDeps): Attach {
       const sidecarPaths = await findSidecars(path, deps.readable);
       if (await notReadable(path)) return null; // before the metadata read (resolveItem's first step)
       return resolveItem(
-        { path: real, fileName: basename(path), mime, sidecarPaths, ...(deps.readable ? { sidecarReadable: deps.readable } : {}) },
+        { path: real, fileName: basename(path), mime, needsOcr: false, sidecarPaths, ...(deps.readable ? { sidecarReadable: deps.readable } : {}) },
         { projectId, patterns, lookup: await s.lookup() },
       );
     });

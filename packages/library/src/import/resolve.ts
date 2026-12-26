@@ -158,6 +158,8 @@ export interface ResolveInput {
   path?: string;
   /** The sniffed MIME type ("" for a metadata-only item). */
   mime?: string;
+  /** `false`: whether a PDF needs text recognition is of no use to the caller, and its pages are not looked at for it (FR-1059). */
+  needsOcr?: boolean;
   referenceMetadata?: Partial<SourceDraft>;
   /** The evidence kind of the reference metadata (default refman; Zotero items: zotero, R72). */
   referenceSource?: FieldEvidence["source"];
@@ -322,7 +324,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
   const at = (ctx.clock?.() ?? new Date()).toISOString();
   const lookup = ctx.lookup;
   const mime = input.mime ?? "";
-  const extracted: Extracted = input.path ? await extractMetadata(input.path, mime) : { identifiers: { dois: [], isbns: [], arxiv: [] } };
+  const extracted: Extracted = input.path ? await extractMetadata(input.path, mime, input.needsOcr === false ? { needsOcr: false } : {}) : { identifiers: { dois: [], isbns: [], arxiv: [] } };
   const fileName = input.fileName ?? (input.path ? basename(input.path) : "");
   const parsedName = !fileName ? null : (input.userParsedName ?? parseFileName(fileName, ctx.patterns));
   const ref = input.referenceMetadata ?? {};

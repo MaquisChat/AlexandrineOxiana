@@ -10,7 +10,8 @@ import { basename } from "node:path";
 import type { Creator } from "@ao/core";
 import { clean, cleanText, normalizeDate, parseName, parseNameList } from "./names.js";
 import { embeddedTitle, keepCreators } from "./title-like.js";
-import { OCR_THRESHOLD_CHARS, type RawExtract } from "./types.js";
+import { LITTLE_TEXT_CHARS, pagesToLookAt, partlyScanned, visiblyDrawn } from "./pdf-scan.js";
+import type { RawExtract } from "./types.js";
 
 type PdfJs = typeof import("pdfjs-dist/legacy/build/pdf.mjs");
 let pdfjs: Promise<PdfJs> | undefined;
@@ -29,12 +30,20 @@ const RANGE_CHUNK = 64 * 1024;
  */
 const MAX_PDF_BYTES = 512 * 1024 * 1024;
 
-/** Test seam (R47: honoured only under NODE_ENV=test): told the size of each read of the file. */
-export const pdfSeams: { onRead?: (bytes: number) => void } = {};
+/** FR-1059: once this much of the file has been read for it, no further page is looked at for `needsOcr`. */
+const LOOK_BYTES = 16 * 1024 * 1024;
+
+/** Test seams (R47: honoured only under NODE_ENV=test): told the size of each read of the file, and each page looked at for `needsOcr`. */
+export const pdfSeams: { onRead?: (bytes: number) => void; onPage?: (page: number) => void } = {};
+
+export interface PdfOptions {
+  /** `false`: the caller has no use for `needsOcr`; it is left out, and no page beyond the first three is read. */
+  needsOcr?: boolean;
+}
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && clean(v) ? clean(v) : undefined);
 
-export async function extractPdf(path: string): Promise<RawExtract> {
+export async function extractPdf(path: string, opts: PdfOptions = {}): Promise<RawExtract> {
   const stat = await fsp.stat(path);
   if (stat.size > MAX_PDF_BYTES) return {};
   const { getDocument, PDFDataRangeTransport } = await loadPdfJs();
@@ -47,6 +56,7 @@ export async function extractPdf(path: string): Promise<RawExtract> {
   const fh = await fsp.open(path, "r");
   const size = stat.size;
   let ended = false;
+  let bytesRead = 0;
   let task: ReturnType<typeof getDocument> | undefined;
   /** Rejects when a range could not be read: what waits on pdf.js then stops waiting. */
   let failRead!: (err: unknown) => void;
@@ -56,10 +66,11 @@ export async function extractPdf(path: string): Promise<RawExtract> {
     const buf = Buffer.alloc(Math.max(0, end - begin));
     let at = 0;
     while (at < buf.length) {
-      const { bytesRead } = await fh.read(buf, at, buf.length - at, begin + at);
-      if (bytesRead === 0) throw new Error("the file is shorter than it was");
-      at += bytesRead;
+      const got = (await fh.read(buf, at, buf.length - at, begin + at)).bytesRead;
+      if (got === 0) throw new Error("the file is shorter than it was");
+      at += got;
     }
+    bytesRead += buf.length;
     if (pdfSeams.onRead && process.env.NODE_ENV === "test") pdfSeams.onRead(buf.length);
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
   };
@@ -102,6 +113,8 @@ export async function extractPdf(path: string): Promise<RawExtract> {
     isImageDecoderSupported: false,
     useWasm: false,
     stopAtErrors: false,
+    // FR-1059: no picture is ever decoded: the look for scanned pages needs only the place each one takes on its page.
+    maxImageSize: 0,
     disableAutoFetch: true,
     disableStream: true,
     verbosity: 0,
@@ -109,7 +122,7 @@ export async function extractPdf(path: string): Promise<RawExtract> {
   task = getDocument(params as Parameters<typeof getDocument>[0]);
   const loading = task;
   try {
-    return await Promise.race([readFailed, read(loading, path)]);
+    return await Promise.race([readFailed, read(loading, path, opts.needsOcr === false ? undefined : () => bytesRead)]);
   } catch {
     // Not a readable PDF (damaged, truncated, or encrypted with a password), or a range of it could not be read.
     return { readFailed: true };
@@ -120,8 +133,11 @@ export async function extractPdf(path: string): Promise<RawExtract> {
   }
 }
 
-/** The metadata and the first pages' text of the document `task` opens (`path`: the file's, for its name). */
-async function read(task: ReturnType<PdfJs["getDocument"]>, path: string): Promise<RawExtract> {
+/**
+ * The metadata and the first pages' text of the document `task` opens (`path`: the file's, for its name). `bytesRead` says
+ * how much of the file has been read so far; without it `needsOcr` is left out.
+ */
+async function read(task: ReturnType<PdfJs["getDocument"]>, path: string, bytesRead?: () => number): Promise<RawExtract> {
   {
     const doc = await task.promise;
     const out: RawExtract = {};
@@ -183,7 +199,39 @@ async function read(task: ReturnType<PdfJs["getDocument"]>, path: string): Promi
     }
     const text = cleanText(pages.join("\n\n"));
     if (text) out.text = text;
-    out.needsOcr = (pages[0] ?? "").replace(/\s+/gu, "").length < OCR_THRESHOLD_CHARS;
+    if (bytesRead) out.needsOcr = await needsOcr(doc, bytesRead);
     return out;
   }
+}
+
+/**
+ * FR-1059: whether a page of the document is a scan whose words are not in it as text. Decided from its pages, not from
+ * the first alone; ends at the first such page.
+ */
+async function needsOcr(doc: Awaited<ReturnType<PdfJs["getDocument"]>["promise"]>, bytesRead: () => number): Promise<boolean> {
+  const { OPS } = await loadPdfJs();
+  const before = bytesRead();
+  let unread = 0;
+  let seen = 0;
+  for (const i of pagesToLookAt(doc.numPages)) {
+    if (bytesRead() - before >= LOOK_BYTES) break;
+    seen++;
+    if (pdfSeams.onPage && process.env.NODE_ENV === "test") pdfSeams.onPage(i);
+    try {
+      const page = await doc.getPage(i);
+      try {
+        const { items } = await page.getTextContent();
+        const chars = items.reduce((n, it) => n + ("str" in it ? it.str.replace(/\s+/gu, "").length : 0), 0);
+        if (chars >= LITTLE_TEXT_CHARS) continue;
+        // 0: the annotations (a form's fields, a reader's notes) are no part of the page's own picture.
+        if (partlyScanned(visiblyDrawn(await page.getOperatorList({ annotationMode: 0 }), page.view, OPS), chars)) return true;
+      } finally {
+        page.cleanup();
+      }
+    } catch {
+      unread++;
+    }
+  }
+  // Not one page could be read here: the recognition reads the pages in another way, and may.
+  return unread > 0 && unread === seen;
 }

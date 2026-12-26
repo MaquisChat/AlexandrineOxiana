@@ -9,12 +9,13 @@ import { fileURLToPath } from "node:url";
 import type { AuditEvent, SourceFile } from "@ao/core";
 import { MockAgent } from "undici";
 import { DEFAULT_GOVERNANCE, LOCATION_NEEDS_ENCRYPTION, LOCATION_NEEDS_ENCRYPTION_UNREAD, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, findDuplicate, parseGovernanceWithWarnings } from "@ao/core";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ExifTool } from "exiftool-vendored";
-import { FIXTURE_DOI, buildCameraTiff, buildDoiPdf, buildPdf, tinyPng } from "../../../../tests/fixtures/generate.mjs";
+import { FIXTURE_DOI, buildCameraTiff, buildDoiPdf, buildMixedPdf, buildPdf, tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "../crypto/keys.js";
 import { shutdownExtractors } from "../extract/index.js";
 import { extractExif, setExifReaderForTests } from "../extract/exif.js";
+import { pdfSeams } from "../extract/pdf.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, type Library } from "../library.js";
 import { HttpClient, lookupContextFor } from "../lookup/index.js";
@@ -232,6 +233,16 @@ describe("attachFiles: drop on the library", () => {
     await copyFile(path, renamed);
     expect((await attach.attachFiles(p.id, [renamed]))[0]).toMatchObject({ outcome: "duplicate", sourceId: first!.sourceId });
     expect(repo.listSourceIds(p.id)).toHaveLength(1);
+  });
+
+  it("FR-1059: a dropped PDF is stored without a look for scanned pages (a drop starts no text recognition)", async () => {
+    const p = await project();
+    const looked: number[] = [];
+    pdfSeams.onPage = (n) => looked.push(n);
+    onTestFinished(() => void delete pdfSeams.onPage);
+    const [r] = await attach.attachFiles(p.id, [await put("cover.pdf", await buildMixedPdf(["typed", "typed", "typed", "typed", "scan"]))]);
+    expect(r!.sourceId).toBeDefined();
+    expect(looked).toEqual([]);
   });
 
   it("the same DOI in a different file is a (certain) duplicate", async () => {

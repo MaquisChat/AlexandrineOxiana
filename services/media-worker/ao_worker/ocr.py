@@ -1,4 +1,9 @@
-"""pdf.ocr: `ocrmypdf --skip-text --output-type pdf --sidecar <output>.txt`.
+"""pdf.ocr: `ocrmypdf --redo-ocr --output-type pdf --sidecar <output>.txt`.
+
+`--redo-ocr` keeps the typed text of a page and reads its pictures, so a scan with a typed line on it (a library's stamp,
+a court's header) is read too; `--skip-text` passes over every page that has any text (FR-1059). The program refuses
+`--redo-ocr` for some files (a form to fill in): then it is asked again with `--skip-text`. Its remarks about pages it
+passed over ("[OCR skipped on page(s) 2-5]") are taken out of the text.
 
 Needs tesseract: the app's own copy in the tools folder (its folder put first on the child's PATH,
 TESSDATA_PREFIX set to the app's language data), else the system's; with neither the job fails with
@@ -38,6 +43,26 @@ def ocrmypdf_cmd() -> list[str]:
     return [env] if env else [sys.executable, "-m", "ocrmypdf"]
 
 
+_SKIPPED = re.compile(r"\[OCR skipped on page\(s\) (\d+)(?:-(\d+))?\]")
+
+
+def without_remarks(text: str) -> str:
+    """The text without ocrmypdf's own remarks. Pages are parted by form feeds. A remark is all there is between two of
+    them, and the first kind names the page it stands at: anything else is a page's own words, and stays. A page passed
+    over is left empty, so that every page keeps its number."""
+    out: list[str] = []
+    for part in text.split("\f"):
+        m = _SKIPPED.fullmatch(part)
+        first = int(m[1]) if m else 0
+        last = int(m[2] or m[1]) if m else 0
+        if first == len(out) + 1 and first <= last < first + 100_000:
+            out.extend([""] * (last - first + 1))
+        else:
+            # Tesseract ends a page it read with a new line; the remark has none.
+            out.append("" if part == "[skipped page]" else part)
+    return "\f".join(out)
+
+
 def valid_languages(langs) -> bool:
     return isinstance(langs, list) and 0 < len(langs) <= 8 and all(isinstance(x, str) and LANG_RE.match(x) for x in langs)
 
@@ -59,9 +84,9 @@ def run(job: Job, ctx: JobContext) -> dict:
         extra_env["TESSDATA_PREFIX"] = tessdata
     sidecar = Path(str(out) + ".txt")
     out.parent.mkdir(parents=True, exist_ok=True)
-    argv = [
+    argv = lambda mode: [  # noqa: E731
         *ocrmypdf_cmd(),
-        "--skip-text", "--output-type", "pdf", "--sidecar", str(sidecar),
+        mode, "--output-type", "pdf", "--sidecar", str(sidecar),
         "-l", "+".join(p["languages"]),
         "--jobs", str(max(1, (os.cpu_count() or 2) // 2)),
         "--quiet",
@@ -70,16 +95,26 @@ def run(job: Job, ctx: JobContext) -> dict:
     ctx.progress(0.05)
     # ocrmypdf's (and tesseract's/ghostscript's) temporary copies of the input go to the job's
     # private workdir (TMPDIR), which is removed when the job ends, cancelled or not.
-    with tempfile.TemporaryFile(mode="w+", dir=ctx.workdir) as errf:
-        proc = ctx.popen(argv, stdout=subprocess.DEVNULL, stderr=errf, text=True, extra_env=extra_env)
-        rc = ctx.wait(proc)
-        errf.seek(0)
-        stderr = errf.read()
+    # Whatever stops the first way is tried in the second, which read these files before FR-1059; a password or a
+    # missing program stops both.
+    for mode in ("--redo-ocr", "--skip-text"):
+        with tempfile.TemporaryFile(mode="w+", dir=ctx.workdir) as errf:
+            proc = ctx.popen(argv(mode), stdout=subprocess.DEVNULL, stderr=errf, text=True, extra_env=extra_env)
+            rc = ctx.wait(proc)
+            errf.seek(0)
+            stderr = errf.read()
+        if rc in (0, 3, 8):
+            break
     if rc != 0:
         code, message = EXIT_CODES.get(rc, ("OCR_FAILED", "OCR failed"))
         detail = redact("\n".join(stderr.strip().splitlines()[-10:]).replace(str(src), "<input>"))
         raise JobError(code, message, detail or None)
-    text = sidecar.read_text(encoding="utf-8", errors="replace") if sidecar.exists() else ""
+    text = ""
+    if sidecar.exists():
+        said = sidecar.read_bytes().decode("utf-8", errors="replace")
+        text = without_remarks(said)
+        if text != said:
+            sidecar.write_bytes(text.encode("utf-8"))
     import pikepdf
 
     with pikepdf.open(out) as pdf:

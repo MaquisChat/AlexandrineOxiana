@@ -347,6 +347,74 @@ export async function buildMultiPagePdf(pages) {
 }
 
 /**
+ * One page of each kind given, in this order, as archives, offices and older programs put them together (FR-1059):
+ * `typed` (two lines of text), `heading` (two words), `scan` (a picture over the page), `stamped scan` and `scan with a
+ * long line` (the same with a short or a long typed line on it, as libraries and courts add), `scan in strips` (twenty
+ * strips and a typed line), `read scan` (a scan with a few words a recognition put over it invisibly), `read scan, words
+ * beneath` (the same words visible, under the picture), `logo` (a few words and a small picture), `figure page` (two
+ * words and a picture over a third of the page), `fax stencil` (a black and white
+ * scan stored as a stencil in fax coding), `scan in a form` (a scanned page of another document, put in whole), `empty`
+ * (nothing drawn), `spaces` (only spaces are written), `frame` (only a frame is drawn), `letters as shapes` (forty
+ * letters drawn as their outlines, no text).
+ * @param {string[]} kinds
+ * @param {string} [title]
+ */
+export async function buildMixedPdf(kinds, title = "Pages of several kinds") {
+  const { PDFDocument, PDFName, StandardFonts, concatTransformationMatrix, drawObject, popGraphicsState, pushGraphicsState, setTextRenderingMode, TextRenderingMode } = requireLib("pdf-lib");
+  const doc = await readerDoc(title);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const picture = await doc.embedPng(tinyPng());
+  const other = await PDFDocument.create({ updateMetadata: false });
+  other.addPage([595, 842]).drawImage(await other.embedPng(tinyPng()), { x: 0, y: 0, width: 595, height: 842 });
+  const [form] = await doc.embedPdf(await other.save());
+  // A white page of 1,728 x 2,200 dots in fax coding (group 4): one bit for each row that is like the row above it, then the end mark.
+  const fax = doc.context.register(
+    doc.context.stream(Buffer.concat([Buffer.alloc(2200 / 8, 0xff), Buffer.from([0x00, 0x10, 0x01])]), {
+      Type: "XObject", Subtype: "Image", Width: 1728, Height: 2200, BitsPerComponent: 1, ImageMask: true,
+      Filter: "CCITTFaxDecode", DecodeParms: { K: -1, Columns: 1728, Rows: 2200 },
+    }),
+  );
+  const letter = "M 0 5 C 0 2 2 0 5 0 C 8 0 10 2 10 5 C 10 8 8 10 5 10 C 2 10 0 8 0 5 Z M 2 5 C 2 7 3 8 5 8 C 7 8 8 7 8 5 C 8 3 7 2 5 2 C 3 2 2 3 2 5 Z";
+  for (const kind of kinds) {
+    const page = doc.addPage([595, 842]);
+    if (kind === "typed") {
+      page.drawText("The archive of the town council was opened to readers", { x: 50, y: 780, size: 11, font });
+      page.drawText("in the spring of 1921. Letters, maps and minutes were kept.", { x: 50, y: 760, size: 11, font });
+    } else if (kind === "heading") page.drawText("Market days", { x: 50, y: 780, size: 28, font });
+    else if (kind === "scan") page.drawImage(picture, { x: 0, y: 0, width: 595, height: 842 });
+    else if (kind === "stamped scan" || kind === "scan with a long line") {
+      page.drawImage(picture, { x: 20, y: 30, width: 555, height: 790 });
+      page.drawText(kind === "stamped scan" ? "Digitised by the town library, 2019" : "Downloaded from the digital collection of the town library on 3 May 2021. For private study only.", { x: 50, y: 14, size: 9, font });
+    } else if (kind === "scan in strips") {
+      for (let i = 0; i < 20; i++) page.drawImage(picture, { x: 0, y: i * 42.1, width: 595, height: 42.1 });
+      page.drawText("Case 12/1921, page 4", { x: 50, y: 14, size: 9, font });
+    } else if (kind === "read scan") {
+      page.drawImage(picture, { x: 0, y: 0, width: 595, height: 842 });
+      page.pushOperators(pushGraphicsState(), setTextRenderingMode(TextRenderingMode.Invisible));
+      page.drawText("Letters from the upland villages", { x: 50, y: 700, size: 20, font });
+      page.pushOperators(popGraphicsState());
+    } else if (kind === "read scan, words beneath") {
+      page.drawText("Letters from the upland villages", { x: 50, y: 700, size: 20, font });
+      page.drawImage(picture, { x: 0, y: 0, width: 595, height: 842 });
+    } else if (kind === "logo") {
+      page.drawImage(picture, { x: 400, y: 740, width: 120, height: 60 });
+      page.drawText("Office of the town clerk", { x: 50, y: 780, size: 14, font });
+    } else if (kind === "figure page") {
+      page.drawImage(picture, { x: 60, y: 300, width: 475, height: 350 });
+      page.drawText("Figure 3", { x: 50, y: 280, size: 11, font });
+    } else if (kind === "fax stencil") {
+      page.node.setXObject(PDFName.of("Fax"), fax);
+      page.pushOperators(pushGraphicsState(), concatTransformationMatrix(595, 0, 0, 842, 0, 0), drawObject("Fax"), popGraphicsState());
+    } else if (kind === "scan in a form") page.drawPage(form);
+    else if (kind === "spaces") page.drawText("   ", { x: 50, y: 780, size: 11, font });
+    else if (kind === "frame") page.drawRectangle({ x: 20, y: 20, width: 555, height: 802, borderWidth: 1 });
+    else if (kind === "letters as shapes") for (let i = 0; i < 40; i++) page.drawSvgPath(letter, { x: 50 + i * 12, y: 780 });
+    else if (kind !== "empty") throw new Error(`unknown kind of page: ${kind}`);
+  }
+  return Buffer.from(await doc.save({ useObjectStreams: false }));
+}
+
+/**
  * A PDF read in many ranges (Task R6): `pages` pages (an even number, at least 4), each with ~560 KB
  * of filler and then the words "Quote on page N" in its content. The page tree has two halves (two
  * /Pages nodes with their /Count), and the page objects of pages 2 to pages/2 are written halfway
