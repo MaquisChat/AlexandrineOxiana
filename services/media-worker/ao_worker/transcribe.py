@@ -13,8 +13,9 @@ import os
 import threading
 from pathlib import Path
 
+from . import sound
 from .hallucination import flag_segments
-from .jobs import Job, JobContext, JobError
+from .jobs import Job, JobCancelled, JobContext, JobError
 
 log = logging.getLogger("ao_worker.transcribe")
 
@@ -29,7 +30,7 @@ DEFAULTS = {
     # FR-825 point 4: the two texts are returned in the result (`texts`), not written (an encrypted project's job).
     "returnText": False,
 }
-SAMPLE_RATE = 16000
+SAMPLE_RATE = sound.SAMPLE_RATE
 WINDOW_SEC = 30
 MIN_WINDOW_SPEECH_SEC = 1.0
 
@@ -192,7 +193,8 @@ def to_vtt(segments: list[dict]) -> str:
 
 
 def run(job: Job, ctx: JobContext) -> dict:
-    from faster_whisper import decode_audio
+    import faster_whisper  # noqa: F401 - without the speech library nothing is read
+    import numpy as np
 
     p = {**DEFAULTS, **job.params}
     src = Path(job.input)
@@ -204,7 +206,9 @@ def run(job: Job, ctx: JobContext) -> dict:
     # windows of the language detection and the segments of the flagging, and before anything is written.
     ctx.check_cancelled()
     try:
-        audio = decode_audio(str(src), sampling_rate=SAMPLE_RATE)
+        audio = sound.read_sound(str(src), ctx.check_cancelled).astype(np.float32) / 32768.0
+    except JobCancelled:
+        raise
     except Exception as e:  # PyAV raises its own error types for undecodable input
         raise JobError("UNSUPPORTED_INPUT", "the input has no decodable audio") from e
     duration = len(audio) / SAMPLE_RATE

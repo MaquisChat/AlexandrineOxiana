@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from ao_worker import hallucination, transcribe
+from ao_worker import hallucination, sound, transcribe
 from ao_worker.jobs import JobCancelled, JobManager
 
 WINDOWS = 8
@@ -46,13 +46,13 @@ DEFAULT_PARAMS = {"model": "tiny", "language": "auto"}
 
 def run_job(monkeypatch, tmp_path, model: StandInModel, *, on_decode=None, on_regions=None, loads: list | None = None, params: dict | None = None,
             cancel_after_return: bool = True):
-    audio = np.zeros(WINDOWS * transcribe.WINDOW_SEC * transcribe.SAMPLE_RATE, dtype=np.float32)
+    audio = np.zeros(WINDOWS * transcribe.WINDOW_SEC * transcribe.SAMPLE_RATE, dtype=np.int16)
     src = tmp_path / "in.wav"
     src.write_bytes(b"RIFF")
     out = tmp_path / "out"
     mgr = JobManager({"audio.transcribe": transcribe.run}, cancel_after_return=cancel_after_return)
 
-    def decode(_path, sampling_rate):
+    def decode(_path, _check_cancelled):
         if on_decode:
             on_decode(mgr)
         return audio
@@ -67,9 +67,7 @@ def run_job(monkeypatch, tmp_path, model: StandInModel, *, on_decode=None, on_re
             loads.append(name)
         return model
 
-    import faster_whisper
-
-    monkeypatch.setattr(faster_whisper, "decode_audio", decode)
+    monkeypatch.setattr(sound, "read_sound", decode)
     monkeypatch.setattr(transcribe, "speech_regions", regions)
     monkeypatch.setattr(transcribe, "_load_model", load)
     job = mgr.submit("audio.transcribe", str(src), str(out), dict(DEFAULT_PARAMS) if params is None else params)

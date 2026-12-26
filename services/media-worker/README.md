@@ -128,11 +128,15 @@ At most 2 jobs run at once; more are queued. A transcription counts as one job a
 
 | Type | Params (defaults) | Output | `meta` |
 | --- | --- | --- | --- |
-| `audio.transcribe` | `model: large-v3\|medium\|small\|tiny` (`large-v3`), `language: 'auto'\|one of faster-whisper's codes`, `multilingual` (true), `vad` (true), `computeType: int8\|float16` (`int8`), `wordTimestamps` (true), `returnText` (false) | dir with `transcript.vtt`, `segments.json`; with `returnText`, nothing is written and the result carries `texts: { "segments.json", "transcript.vtt" }` (the two files' texts; the app asks for it in an encrypted project and seals them from memory) | `{ model, detectedLanguages, durationSec, flaggedCount }` |
+| `audio.transcribe` | `model: large-v3\|medium\|small\|tiny` (`medium`), `language: 'auto'\|one of faster-whisper's codes`, `multilingual` (true), `vad` (true), `computeType: int8\|float16` (`int8`), `wordTimestamps` (true), `returnText` (false) | dir with `transcript.vtt`, `segments.json`; with `returnText`, nothing is written and the result carries `texts: { "segments.json", "transcript.vtt" }` (the two files' texts; the app asks for it in an encrypted project and seals them from memory) | `{ model, detectedLanguages, durationSec, flaggedCount }` |
 | `capture.download` | `tool: yt-dlp\|gallery-dl`, `cookiesFromBrowser?`, `archiveFile?`, `flatList?`, `maxItems?`, `dateAfter?`/`dateBefore?` (`YYYYMMDD`), `metadataOnly?`, `quality?: best\|1080p\|720p` (yt-dlp `-f`), `includeComments?` (yt-dlp `--write-comments`, moved to `<id>.comments.json`; gallery-dl: ignored, `commentsUnsupported: true`) | dir | `{ files, infoJson, comments, commentsUnsupported?, tool, toolVersion, partial, errorCode?, errorDetail? }` (an enumeration — `flatList`/`metadataOnly` — cut short after writing metadata is `partial`, not failed) |
 | `image.proxy` | `maxEdge` (2560), `quality` (85), `location: keep\|coarsen\|strip` (`keep`) | JPEG file | `{ width, height, sourceFormat, location }` |
 | `video.proxy` | `maxHeight` (1080), `crf` (23), `location` (`keep`) | MP4 file | `{ durationSec, width, height, location }` |
 | `pdf.ocr` | `languages` (`['eng']`) | PDF file, plus `<output>.txt` | `{ sidecarText, pages }` |
+
+The sound is read by the worker's own loop (`sound.py`, FR-1051), packet by packet to the end of the file: damaged packets
+are passed over, and where the time stamps show that time is missing, silence stands in its place, so the times are those
+of the recording. `durationSec` is the length read; when it is much less than the file states, both go to the log.
 
 `segments.json` is `Array<{ start, end, text, lang, avgLogprob, noSpeechProb, compressionRatio, flags, words? }>`.
 Language is detected per 30 s window of VAD speech (faster-whisper's `multilingual` mode decodes

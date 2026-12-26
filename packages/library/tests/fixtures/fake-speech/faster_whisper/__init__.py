@@ -4,7 +4,8 @@ The real media worker imports `faster_whisper` lazily; the harness (e2e/fixtures
 starts the worker with this folder first on PYTHONPATH (through ./ao-worker), so the worker's own
 code runs end to end while speech recognition answers from here:
 
-- `decode_audio` returns 20 s of silence for any file (the captured "videos" are a few fake bytes);
+- the worker's own reading of the sound (`ao_worker.sound.read_sound`) is replaced on import: it returns 20 s of
+  silence for any file (the captured "videos" are a few fake bytes);
 - `vad.get_speech_timestamps` says the whole 20 s is speech;
 - `WhisperModel.transcribe` gives three English segments, the second with a low average
   log-probability, so the worker's own checks flag it "low-confidence" (hallucination.py);
@@ -28,6 +29,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from ao_worker import sound
+
 __version__ = "0.0.0-fake"
 
 SAMPLE_RATE = 16000
@@ -50,11 +53,14 @@ def _speech_profile():
     return DURATION_SEC, SEGMENTS
 
 
-def decode_audio(path, sampling_rate: int = SAMPLE_RATE, **_kw):
+def read_sound(path, _check_cancelled=None):
     with open(path, "rb"):
         pass  # the file must exist and be readable, as for the real one
     duration, _ = _speech_profile()
-    return np.zeros(duration * sampling_rate, dtype=np.float32)
+    return np.zeros(duration * SAMPLE_RATE, dtype=np.int16)
+
+
+sound.read_sound = read_sound
 
 
 def _job_cancelled():
