@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { primary, type Project } from "@ao/core";
+import { primary, type Creator, type Project } from "@ao/core";
 import { buildPdf, buildZip } from "../../../../tests/fixtures/generate.mjs";
 import { buildCalibreLibrary } from "../../tests/fixtures/refman/calibre.mjs";
 import { writeCraftedJournal } from "../../tests/fixtures/sqlite/crafted-journal.mjs";
@@ -1274,23 +1274,28 @@ processing:
     expect(await readdir(join(lib.root, ".tmp")).then((ns) => ns.filter((n) => n.startsWith("batch-")))).toEqual([]);
   });
 
-  it("FR-1024 (1): books that came in with the evening before as their date are met by a second import as before, and keep that date", async () => {
+  it("FR-1024: books that came in with the date and the author as they were read before are met by a second import as before, and stay as they are", async () => {
     const calibre = buildCalibreLibrary(join(tmp, "Calibre Library"), { pdf: pdfs["files/okafor2024feeding.pdf"]! });
     // Beside a book with a file (1) and one with neither a file nor a DOI or ISBN (2), one that only its ISBN names.
     const db = new Database(calibre.db);
     db.exec(`INSERT INTO books (id, title, pubdate, path) VALUES (7, 'Harbour Songs', '2018-12-31 23:00:00+00:00', 'Tunde Adebayo/Harbour Songs (7)');
-      INSERT INTO books_authors_link (book, author) VALUES (7, 3); INSERT INTO identifiers (book, type, val) VALUES (7, 'isbn', '9780306406157');`);
+      INSERT INTO books_authors_link (book, author) VALUES (7, 3); INSERT INTO identifiers (book, type, val) VALUES (7, 'isbn', '9780306406157');
+      INSERT INTO books (id, title, pubdate, path) VALUES (8, 'Tide Tables of the Coast', '2015-06-09 23:00:00+00:00', 'Unknown/Tide Tables of the Coast (8)');
+      INSERT INTO books_authors_link (book, author) VALUES (8, 4);`);
     db.close();
-    /** The same library, its dates as the import read them before: the first ten characters of what Calibre holds. */
-    const early: Record<string, string> = { "Feeding the City": "2024-02-29", "Markets and Memory": "2018-12-31", "Harbour Songs": "2018-12-31" };
+    /** The same library as the import read it before: the first ten characters of the date; the names as Calibre keeps them. */
+    const early: Record<string, string> = { "Feeding the City": "2024-02-29", "Markets and Memory": "2018-12-31", "Harbour Songs": "2018-12-31", "Tide Tables of the Coast": "2015-06-09" };
+    const barred: Creator[] = [{ given: "Adebayo|", family: "Tunde", role: "author" }];
+    const names: Record<string, Creator[]> = { "Markets and Memory": barred, "Harbour Songs": barred, "Tide Tables of the Coast": [{ literal: "Unknown", role: "author" }] };
     const readBefore = (): ImportSourceAdapter => {
       const now = calibreAdapter(calibre.dir);
       return {
         ...now,
         async *scan(signal, c) {
-          for await (const i of now.scan(signal, c)) {
+          for await (const { knownFiles: _files, formerFamily: _family, ...i } of now.scan(signal, c)) {
             const issued = early[title(i) ?? ""];
-            yield issued ? { ...i, referenceMetadata: { ...i.referenceMetadata, issued } } : i;
+            const creators = names[title(i) ?? ""];
+            yield { ...i, referenceMetadata: { ...i.referenceMetadata, ...(issued ? { issued } : {}), ...(creators ? { creators } : {}) } };
           }
         },
       };
@@ -1313,13 +1318,14 @@ processing:
     };
     await inZone("Africa/Lagos", async () => {
       const old = await twice(readBefore());
-      expect(old.counts).toMatchObject({ items: 7, duplicates: 1, merged: 1, updated: 0, conflicts: 0, failed: 0 }); // the file, the ISBN
-      expect(old.kept).toEqual(["Feeding the City 2024-02-29", "Harbour Songs 2018-12-31", "Markets and Memory 2018-12-31"]);
-      expect(old.likely).toEqual(["Markets and Memory 2018-12-31: fuzzy"]);
-      expect(old.added).toEqual(["Markets and Memory 2019-01"]);
-      // The same as for a library that came in with today's dates.
+      expect(old.counts).toMatchObject({ items: 8, duplicates: 1, merged: 1, updated: 0, conflicts: 0, failed: 0 }); // the file, the ISBN
+      expect(old.kept).toEqual(["Feeding the City 2024-02-29", "Harbour Songs 2018-12-31", "Markets and Memory 2018-12-31", "Tide Tables of the Coast 2015-06-09"]);
+      // Both are still told as likely duplicates, though the first author's name is another one now, or none.
+      expect(old.likely).toEqual(["Markets and Memory 2018-12-31: fuzzy", "Tide Tables of the Coast 2015-06-09: fuzzy"]);
+      expect(old.added).toEqual(["Markets and Memory 2019-01", "Tide Tables of the Coast 2015-06"]);
+      // The same as for a library that came in as it is read today; only a book without an author is compared with none.
       const today = await twice(calibreAdapter(calibre.dir));
-      expect(today.kept).toEqual(["Feeding the City 2024-03", "Harbour Songs 2019-01", "Markets and Memory 2019-01"]);
+      expect(today.kept).toEqual(["Feeding the City 2024-03", "Harbour Songs 2019-01", "Markets and Memory 2019-01", "Tide Tables of the Coast 2015-06"]);
       expect(today.counts).toEqual(old.counts);
       expect(today.likely).toEqual(["Markets and Memory 2019-01: fuzzy"]);
     });

@@ -83,6 +83,9 @@ const addressOf = (kept: string) => withCommas(kept.slice(0, 8).replaceAll("|", 
 /** The author Calibre writes for a book that has none (when its window is in English). */
 const NO_AUTHOR = "Unknown";
 
+/** The name by which a source's first author is compared (common.ts `candidateKey`). */
+const familyOf = (c: Creator | undefined) => c?.family ?? c?.literal;
+
 export interface CalibreCopy {
   path: string;
   remove(): Promise<void>;
@@ -114,6 +117,8 @@ interface CalibreBook {
   id: number;
   fields: RecordFields;
   uuid?: string;
+  /** The first author's family name as the import read it before FR-1024, when it is another one now. */
+  formerFamily?: string;
   /** Relative format file locations (null: the row points outside the library). */
   files: Array<string | null>;
 }
@@ -162,6 +167,7 @@ function readBooks(dbPath: string): CalibreBook[] {
       const known = names.length === 1 && names[0] === NO_AUTHOR ? [] : names;
       const creators = known.map((n) => parseName(withCommas(n))).filter((c): c is Creator => !!c);
       if (creators.length) f.creators = creators;
+      const former = familyOf(parseName(names[0] ?? ""));
       const issued = issuedOf(text(b.pubdate));
       if (issued) f.issued = issued;
       const publisher = text(publishers.get(b.id)?.[0]?.name);
@@ -187,7 +193,7 @@ function readBooks(dbPath: string): CalibreBook[] {
       const t = tagList((tags.get(b.id) ?? []).map((x) => x.name));
       if (t.length) f.tags = t;
       const files = formatFiles(b.path, data.get(b.id) ?? []);
-      return { id: b.id, fields: f, files, ...(b.uuid ? { uuid: text(b.uuid) } : {}) };
+      return { id: b.id, fields: f, files, ...(former && former !== familyOf(creators[0]) ? { formerFamily: former } : {}), ...(b.uuid ? { uuid: text(b.uuid) } : {}) };
     });
   } finally {
     db.close();
@@ -291,7 +297,7 @@ async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanCo
     const externalKeys = { "calibre-book": String(b.id), ...(b.uuid ? { "calibre-uuid": b.uuid } : {}) };
     const { paths, originals, outside } = await locate(root, realRoot, b.files, signal);
     const item = await recordItem(key, b.fields, paths.map((p) => ({ paths: [p] })), { externalKeys, notes: Array<string>(outside).fill(CALIBRE_FILE_NOTE), signal });
-    if (item) yield { ...item, ...(originals.length ? { knownFiles: originals } : {}) };
+    if (item) yield { ...item, ...(originals.length ? { knownFiles: originals } : {}), ...(b.formerFamily ? { formerFamily: b.formerFamily } : {}) };
     else {
       skipped++;
       ctx.total?.(--told);

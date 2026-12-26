@@ -2039,8 +2039,12 @@ class Run {
     if (r.unreadable) return this.queue({ key: item.key, outcome: "failed", reason: REASONS.unreadable });
 
     prep.knownShas = await this.hashesOfKnown(item);
-    const key = candidateKey(r, [...shas, ...prep.knownShas]);
+    let key = candidateKey(r, [...shas, ...prep.knownShas]);
     let dup: DupMatch | null = findDuplicate(key, await dedupe.candidates(key));
+    if (!dup && item.formerFamily) {
+      key = { ...key, firstCreatorFamily: item.formerFamily };
+      dup = findDuplicate(key, await dedupe.candidates(key));
+    }
     if (dup && isPlaceholder(dup.sourceId)) {
       // A match with a source queued in this group: store the group, then look again.
       await this.flush();
