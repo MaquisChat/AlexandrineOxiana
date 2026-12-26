@@ -201,11 +201,24 @@ function profileRun(prof) {
   process.exit(0);
 }
 
-let info;
-for (const f of readdirSync(fixtures).filter((n) => n.endsWith(".info.json"))) {
-  const j = JSON.parse(readFileSync(join(fixtures, f), "utf8"));
-  if (url.includes(String(j.id))) info = j;
+const known = readdirSync(fixtures).filter((n) => n.endsWith(".info.json")).sort().map((f) => JSON.parse(readFileSync(join(fixtures, f), "utf8")));
+// A list of videos, all of which the real tool takes: a page of YouTube that is neither a video nor a clip (a search, a feed,
+// a hashtag, the home page, a channel's name), a sound or hashtag of TikTok, and a YouTube video's address that names a list
+// too unless --no-playlist is given. The list's own details file is written first, then each video as a post of its own.
+const { hostname, pathname, search } = new URL(url);
+const list =
+  (/youtube\.com$/.test(hostname) && !/^\/(watch|shorts|clip|live|embed|v|e)\b/.test(pathname)) || (/tiktok\.com$/.test(hostname) && /^\/(music|sticker|tag)\//.test(pathname))
+    ? { id: "a-page-of-videos", title: "A page of many people's videos" }
+    : /[?&]list=/.test(search) && !args.includes("--no-playlist")
+      ? { id: "PLfake123", title: "A made-up list" }
+      : undefined;
+if (list) {
+  writeFileSync(join(out, `${list.id}.info.json`), JSON.stringify({ _type: "playlist", ...list, webpage_url: url, extractor_key: "YoutubeTab" }));
+  for (const j of known.filter((x) => x.webpage_url?.includes(hostname))) savePost(j);
+  process.exit(0);
 }
+
+let info = known.find((j) => url.includes(String(j.id)));
 if (!info && process.env.FAKE_FIXTURE) info = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8")); // short links
 if (!info) {
   console.error("ERROR: Unsupported URL: no fake fixture for this link");

@@ -132,6 +132,10 @@ elif "--flat-playlist" in args:  # a list: its info JSON, no entry of its own
     (out / "abc123.info.json").write_text(json.dumps({"_type": "playlist", "id": "abc123", "webpage_url": url}))
     if mode == "ratelimit-flat":
         fail("ERROR: [youtube:tab] someone: HTTP Error 429: Too Many Requests")
+elif "list=" in url and "--no-playlist" not in args:  # the whole list: its own info JSON, then every video of it
+    (out / "PLlist.info.json").write_text(json.dumps({"_type": "playlist", "id": "PLlist", "webpage_url": url}))
+    write_post({"id": "abc123", "title": "Test video", "webpage_url": url})
+    write_post({"id": "def456", "title": "Another video of the list", "webpage_url": url})
 elif "/reel/" in url:
     if "--write-info-json" in args:
         (out / "post9.info.json").write_text(json.dumps({"_type": "playlist", "id": "post9", "webpage_url": url}))

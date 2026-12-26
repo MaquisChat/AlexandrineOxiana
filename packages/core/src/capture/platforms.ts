@@ -51,6 +51,29 @@ export function isPostLink(c: ClassifiedUrl): boolean {
   return c.platform !== "other" && POST_KINDS.has(c.kind);
 }
 
+/**
+ * The `unknown` addresses that still lead to one post, which only the download tool can find: a short link, a share
+ * link, a clip, an older or embedded form of a video's address, a story, a stream.
+ */
+const LEADS_TO_A_POST: Record<Exclude<Platform, "other">, RegExp> = {
+  youtube: /^\/(clip|e|v)\/(?!videoseries|live_stream)[\w-]|^\/(movie|watch_popup|watch\.php)?\/?\?(.*&)?v=[\w-]{6}/,
+  instagram: /^\/(s|share|stories)\/[^/]|^\/[^/]+\/tv\/[^/]/,
+  tiktok: /^\/(t\/\w|embed\/(v\d\/)?\d|share\/(live|photo|video)\/|v\/\d)|^\/@[^/]*\/(live|photo|video)(\/|$)/,
+};
+
+/**
+ * Whether the download tool may be asked for the address as ONE post (FR-1026). Every other `unknown` address of the
+ * three platforms (a search, a feed, a hashtag, a sound, a home page) it takes for a list, and would save the posts of
+ * many people as one source.
+ */
+export function leadsToOnePost(c: ClassifiedUrl): boolean {
+  if (c.platform === "other") return false;
+  if (c.kind !== "unknown") return !isCollectionLink(c);
+  const u = new URL(c.canonicalUrl);
+  if (u.hostname === "vm.tiktok.com" || u.hostname === "vt.tiktok.com") return u.pathname !== "/";
+  return LEADS_TO_A_POST[c.platform].test(u.pathname + u.search);
+}
+
 /** Query parameters that only track how a link was shared. */
 const TRACKING = /^(utm_.*|igsh|igshid|si|feature|fbclid|gclid|mc_cid|mc_eid|is_from_webapp|sender_device|sender_web_id|_r|_t)$/i;
 

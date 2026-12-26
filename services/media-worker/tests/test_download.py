@@ -157,6 +157,15 @@ def test_which_automatic_caption_is_the_original(info, name):
     assert download.original_caption(info) == name
 
 
+@pytest.mark.parametrize("params", [{}, {"metadataOnly": True}])
+def test_a_link_to_one_video_of_a_list_is_that_one_video(worker, tmp_path, params):
+    """FR-1026. A post that holds several videos keeps them all (test_partial_capture_is_kept_and_labeled)."""
+    job = worker.run("capture.download", URL + "&list=PLlist", str(tmp_path / "c"), {"tool": "yt-dlp", **params})
+    assert job["status"] == "done", job
+    assert [Path(f).name for f in job["result"]["meta"]["infoJson"]] == ["abc123.info.json"]
+    assert not [n for n in _names(job) if not n.startswith("abc123.")]
+
+
 def test_gallery_dl_via_env_binary(worker, tmp_path, monkeypatch):
     from conftest import FAKE_BIN
 
@@ -184,7 +193,7 @@ def test_build_ytdlp_args_params():
     })
     assert args[args.index("--cookies-from-browser") + 1] == "firefox"
     assert args[args.index("--download-archive") + 1] == "/a.txt"
-    assert "--flat-playlist" in args and "--skip-download" in args
+    assert "--flat-playlist" in args and "--skip-download" in args and "--no-playlist" not in args
     assert args[args.index("--datebefore") + 1] == "20261231"
     assert args[args.index("--retries") + 1] == "3"
     assert args[args.index("--sleep-interval") + 1] == "3" and args[args.index("--max-sleep-interval") + 1] == "8"
@@ -435,7 +444,7 @@ def test_no_quality_with_ffmpeg_asks_for_720p_and_without_ffmpeg_for_nothing():
         "--ignore-config", "--newline", "--no-color", "-o", os.path.join("/out", "%(id)s.%(ext)s"),
         "--write-info-json", "--write-thumbnail", "--no-overwrites",
         "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
-        "--retries", "3", "--write-subs", "--sub-langs", "all,-live_chat", "--sleep-subtitles", "2", "--ignore-errors",
+        "--retries", "3", "--no-playlist", "--write-subs", "--sub-langs", "all,-live_chat", "--sleep-subtitles", "2", "--ignore-errors",
         "--", "https://x.test/p",
     ]
     assert [a for a in bare if a != "--abort-on-unavailable-fragments"] == before

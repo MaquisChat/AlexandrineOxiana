@@ -535,6 +535,34 @@ describe("captureUrl", () => {
   });
 });
 
+describe("FR-1026: one link, one post", () => {
+  it("a link to one video of a list saves that one video, and a refresh asks for it alone", async () => {
+    const p = await project();
+    const url = "https://www.youtube.com/watch?v=aoTest00001&list=PLfake123&index=2";
+    const out = await capture.captureUrl(p.id, url, { transcribe: false });
+    expect(out).toMatchObject({ status: "created" });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(fileOf(sf, "video")).toHaveLength(1);
+    expect(sf.source.title.variants[0]!.value).toBe("Market day in Kumasi: a walk through the stalls");
+    expect(sf.source.identifiers.platformPostId).toBe("aoTest00001");
+    expect(await capture.captureUrl(p.id, url, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: out.sourceId });
+    const kept = fileOf(await repo.getSource(p.id, out.sourceId!), "platform-metadata");
+    expect(JSON.parse(await readFile(join(lib.root, kept[1]!.path), "utf8"))).toMatchObject({ id: "aoTest00001" });
+  });
+
+  it.each([
+    "https://www.youtube.com/results?search_query=market+dance", "https://www.youtube.com/feed/trending", "https://www.youtube.com/hashtag/market", "https://www.youtube.com/",
+    "https://www.tiktok.com/tag/market", "https://www.instagram.com/explore/tags/market/",
+  ])("%s holds many people's posts: refused, and the platform is asked nothing", async (url) => {
+    const p = await project();
+    expect(await capture.captureUrl(p.id, url, { transcribe: false })).toEqual({
+      url, status: "failed", errorCode: "UNSUPPORTED_URL", reason: "This link is not a YouTube, Instagram or TikTok post, so the downloader cannot capture it.",
+    });
+    expect(worker.submitted).toEqual([]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+});
+
 describe("plain-language reasons", () => {
   it("never contain URLs, paths, cookies or tokens", () => {
     for (const code of ["LOGIN_REQUIRED", "RATE_LIMITED", "NOT_FOUND_OR_REMOVED", "GEO_BLOCKED", "PRIVATE", "EXTRACTOR_ERROR", "WORKER_UNAVAILABLE", "SOMETHING_ELSE"]) {

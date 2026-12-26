@@ -419,8 +419,9 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
     ]
     if params.get("archiveFile"):
         args += ["--download-archive", params["archiveFile"]]
-    if params.get("flatList"):
-        args.append("--flat-playlist")
+    # One post is asked for: an address that names a list as well (`watch?v=…&list=…`) gives its one video, and one filmed
+    # with several cameras one view (FR-1026). A post that holds several videos keeps them all.
+    args.append("--flat-playlist" if params.get("flatList") else "--no-playlist")
     if params.get("maxItems"):
         args += ["--playlist-end", str(int(params["maxItems"]))]
     if params.get("dateAfter"):

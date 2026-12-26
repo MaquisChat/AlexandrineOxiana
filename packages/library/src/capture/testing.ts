@@ -99,7 +99,7 @@ export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, 
     "--retries", "3",
   ];
   if (p.archiveFile) args.push("--download-archive", String(p.archiveFile));
-  if (p.flatList) args.push("--flat-playlist");
+  args.push(p.flatList ? "--flat-playlist" : "--no-playlist");
   if (p.maxItems) args.push("--playlist-end", String(Math.trunc(Number(p.maxItems))));
   if (p.dateAfter) args.push("--dateafter", String(p.dateAfter));
   if (p.dateBefore) args.push("--datebefore", String(p.dateBefore));

@@ -49,7 +49,7 @@ import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { WorkerJobError, WorkerToolError, WorkerUnavailableError, type JobResult, type WorkerClient } from "../worker-client.js";
 import { AcknowledgementRequiredError, CaptureCancelledError, incompleteReason, noteHeldSecret, plainReason, toolMissingReason, transcriptToolMissingNote } from "./errors.js";
 import { storeTranscript } from "../transcript-store.js";
-import { addressHeldSecret, classifyUrl, isCollectionLink, type ClassifiedUrl, type Platform } from "./platforms.js";
+import { addressHeldSecret, classifyUrl, isCollectionLink, leadsToOnePost, type ClassifiedUrl, type Platform } from "./platforms.js";
 import { createProfileCapture, type ProfileCaptureOptions, type ProfileCaptureReport, type ProfileListing, type RunHooks } from "./profile-capture.js";
 import { buildDraft, stripSnapshot, verificationSnapshot, type CaptureTool } from "./snapshot.js";
 
@@ -762,7 +762,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
         throw err;
       }
     }
-    if (c.platform === "other") return failed(url, "UNSUPPORTED_URL");
+    if (!leadsToOnePost(c)) return failed(url, "UNSUPPORTED_URL");
     return inLane(c.platform, () => captureOne(projectId, url, c, opts, undefined, control));
   }
 

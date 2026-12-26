@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { COOKIES_ACKNOWLEDGEMENT } from "./acknowledgement.js";
-import { classifyUrl, isCollectionLink, isPostLink, isWebAddress, type LinkKind, type Platform } from "./platforms.js";
+import { classifyUrl, isCollectionLink, isPostLink, isWebAddress, leadsToOnePost, type LinkKind, type Platform } from "./platforms.js";
 
 const PLATFORM_FORMS: Array<[string, Platform, LinkKind]> = [
   // YouTube
@@ -117,6 +117,39 @@ const EDGE_CASES: Array<[string, Platform, LinkKind]> = [
   ["", "other", "unknown"],
 ];
 
+
+describe("leadsToOnePost: what the download tool may be asked for as one post (FR-1026)", () => {
+  it.each([
+    // a post by its own address, also beside a list
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567", "https://www.youtube.com/shorts/abcdefgh", "https://www.instagram.com/p/Cabc123/",
+    "https://www.instagram.com/stories/highlights/1789/", "https://www.tiktok.com/@someone/photo/7234567890",
+    // short links, share links, clips: only the tool can tell
+    "https://vm.tiktok.com/ZMabc/", "https://vt.tiktok.com/ZSabc", "https://www.tiktok.com/t/ZTabc/", "https://www.youtube.com/clip/UgkxFakeClip0001",
+    "https://www.instagram.com/share/BAFakeShare1", "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3ODk", "https://m.tiktok.com/share/video/7234567890",
+    // older and embedded forms, a story, a stream
+    "https://www.youtube.com/v/dQw4w9WgXcQ", "https://www.youtube.com/e/dQw4w9WgXcQ", "https://www.youtube.com/?v=dQw4w9WgXcQ", "https://www.youtube.com/watch_popup?a=1&v=dQw4w9WgXcQ",
+    "https://www.instagram.com/someone/tv/Ctv1/", "https://www.instagram.com/stories/someone/123/",
+    "https://www.tiktok.com/embed/v2/7234567890", "https://m.tiktok.com/v/7234567890.html", "https://www.tiktok.com/@/video/7234567890", "https://www.tiktok.com/@someone/live",
+  ])("%s", (url) => {
+    expect(leadsToOnePost(classifyUrl(url))).toBe(true);
+  });
+
+  it.each([
+    // searches, feeds, hashtags, sounds, home pages
+    "https://www.youtube.com/results?search_query=market", "https://www.youtube.com/feed/trending", "https://www.youtube.com/hashtag/market", "https://www.youtube.com/", "https://www.youtube.com/?hl=en",
+    "https://www.youtube.com/source/dQw4w9WgXcQ/shorts", "https://www.youtube.com/shorts/", "https://music.youtube.com/search?q=market",
+    "https://www.instagram.com/", "https://www.instagram.com/explore/tags/market/", "https://www.instagram.com/reels/", "https://www.instagram.com/accounts/login/",
+    "https://www.tiktok.com/", "https://vm.tiktok.com/", "https://www.tiktok.com/foryou", "https://www.tiktok.com/tag/market", "https://www.tiktok.com/music/a-song-7234567890", "https://www.tiktok.com/search?q=market",
+    // lists, and a channel by its old short name
+    "https://www.youtube.com/watch?list=PL1234567", "https://www.youtube.com/v/videoseries?list=PL1234567", "https://www.youtube.com/someone",
+    "https://www.tiktok.com/@someone/collection/market-7234567890", "https://www.instagram.com/someone/tagged/",
+    // whole profiles and playlists are runs of their own; other sites are not the downloader's
+    "https://www.youtube.com/@someone", "https://www.youtube.com/playlist?list=PL123", "https://www.instagram.com/someone/", "https://www.tiktok.com/@someone",
+    "https://example.org/watch?v=dQw4w9WgXcQ", "not a link", "",
+  ])("not %j", (url) => {
+    expect(leadsToOnePost(classifyUrl(url))).toBe(false);
+  });
+});
 
 describe("classifyUrl: platform and kind", () => {
   it("has enough cases", () => {

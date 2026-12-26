@@ -49,7 +49,7 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
       "--ignore-config", "--newline", "--no-color", "-o", join("/out", "%(id)s.%(ext)s"),
       "--write-info-json", "--write-thumbnail", "--no-overwrites",
       "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
-      "--retries", "3", "--write-subs", "--sub-langs", "all,-live_chat", "--sleep-subtitles", "2", "--ignore-errors",
+      "--retries", "3", "--no-playlist", "--write-subs", "--sub-langs", "all,-live_chat", "--sleep-subtitles", "2", "--ignore-errors",
       "--abort-on-unavailable-fragments", "--", "https://x.test/p",
     ]);
     // TikTok's lie on its file servers, often dozens: no pause between them.
@@ -57,6 +57,7 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     for (const p of [{ flatList: true }, { metadataOnly: true }]) {
       const args = ytdlpArgs("https://x.test/p", "/out", p, true);
       expect(args.filter((a) => a.includes("sub") || a === "--ignore-errors")).toEqual([]);
+      expect(args.filter((a) => a.endsWith("-playlist"))).toEqual([p.flatList ? "--flat-playlist" : "--no-playlist"]); // FR-1026
     }
   });
 
