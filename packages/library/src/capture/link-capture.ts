@@ -225,6 +225,11 @@ function picturePost(address: unknown): ClassifiedUrl | undefined {
   return c.platform === "tiktok" && c.kind === "carousel" ? c : undefined;
 }
 
+/** Of a post with several parts the video tool writes details of every part and of the post itself: the post's are the ones to read (FR-1030). */
+function detailsOfPost(details: Array<Record<string, unknown> | undefined>, c: ClassifiedUrl): Record<string, unknown> | undefined {
+  return details.find((d) => d && d.id === c.postId) ?? details.find((d) => d?._type === "playlist") ?? details[0];
+}
+
 /** A BCP-47-looking language segment of a caption file name (`<id>.<lang>.vtt`). */
 function captionLang(file: string): string {
   const parts = basename(file).split(".");
@@ -573,7 +578,8 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const toolName = typeof meta.tool === "string" ? meta.tool : toolFor(c);
       const toolVersion = typeof meta.toolVersion === "string" && meta.toolVersion ? meta.toolVersion : "unknown";
       const tool = (toolName === "gallery-dl" ? "gallery-dl" : "yt-dlp") as CaptureTool;
-      const raw = infoFiles.length ? await readJson(infoFiles[0]!, result.encrypted, projectId) : undefined;
+      const details = await Promise.all((tool === "yt-dlp" ? infoFiles : infoFiles.slice(0, 1)).map((f) => readJson(f, result.encrypted, projectId)));
+      const raw = detailsOfPost(details, c);
       // FR-848: the raw info has been read for the last time (into memory); every info file leaves the work folder now,
       // read or not, and whether it could be read or not.
       await dropStoredCopies({ root, projectId, work, paths: infoFiles });
@@ -624,7 +630,12 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const enc = result.encrypted ? { encrypted: true } : {};
       // The quality asked for is recorded with the recording itself (only when it was asked of the downloader).
       const asked = opts.quality && toolFor(c) === "yt-dlp" ? opts.quality : undefined;
-      const qualityOf = (path: string) => (asked && (VIDEO_EXT.has(extOf(path)) || AUDIO_EXT.has(extOf(path))) ? { metadata: { requestedQuality: asked } } : {});
+      /** That, and beside it the height the saved video really has: from the details of the same name. */
+      const qualityOf = (path: string) => {
+        const height = VIDEO_EXT.has(extOf(path)) ? details.find((d) => d && basename(path, extname(path)) === d.id)?.height : undefined;
+        const facts = { ...(asked ? { requestedQuality: asked } : {}), ...(Number.isInteger(height) && Number(height) > 0 ? { savedHeight: Number(height) } : {}) };
+        return (VIDEO_EXT.has(extOf(path)) || AUDIO_EXT.has(extOf(path))) && Object.keys(facts).length ? { metadata: facts } : {};
+      };
       const inputs: SourceInputFile[] = [
         ...media.map((path) => ({ path, role: "original" as const, handling: "copy" as const, ...qualityOf(path), ...enc })),
         ...thumbs.map((path) => ({ path, role: "original" as const, handling: "copy" as const, kind: "thumbnail", ...enc })),

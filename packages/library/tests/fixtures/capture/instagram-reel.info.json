@@ -1,0 +1,49 @@
+{
+  "id": "CrEeLsolo0z",
+  "title": "Video by fake.walker",
+  "description": "A synthetic walk by the lagoon\nsecond line of a synthetic caption",
+  "channel": "fake.walker",
+  "uploader_id": "100000003",
+  "uploader": "",
+  "timestamp": 1604916000,
+  "like_count": 5,
+  "comment_count": 2,
+  "http_headers": {
+    "Referer": "https://www.instagram.com/",
+    "Cookie": "sessionid=FAKECOOKIE"
+  },
+  "formats": [
+    {
+      "format_id": "0",
+      "url": "https://scontent.cdninstagram.example/o1/v/t16/f2/m86/fake3.mp4?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
+      "width": 720,
+      "height": 1280,
+      "ext": "mp4"
+    }
+  ],
+  "duration": 12.5,
+  "thumbnails": [
+    {
+      "url": "https://scontent.cdninstagram.example/v/t51.71878-15/fake3_n.jpg?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
+      "width": 640,
+      "height": 1136,
+      "id": "0"
+    }
+  ],
+  "comments": [],
+  "webpage_url": "https://www.instagram.com/reel/CrEeLsolo0z/",
+  "webpage_url_basename": "CrEeLsolo0z",
+  "extractor": "Instagram",
+  "extractor_key": "Instagram",
+  "thumbnail": "https://scontent.cdninstagram.example/v/t51.71878-15/fake3_n.jpg?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
+  "display_id": "CrEeLsolo0z",
+  "fulltitle": "Video by fake.walker",
+  "upload_date": "20201109",
+  "url": "https://scontent.cdninstagram.example/o1/v/t16/f2/m86/fake3.mp4?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
+  "width": 720,
+  "height": 1280,
+  "ext": "mp4",
+  "resolution": "720x1280",
+  "format_id": "0",
+  "_type": "video"
+}

@@ -303,7 +303,9 @@ export function checkPlatformIdentity(field: string, c: CheckCtx): FieldVerifica
   }
 
   if (field === "/creators") {
-    const handles = snapStrings(snap, ["uploader_id", "owner_username"]).map(handleKey);
+    // Where the platform names the account, the account's number is not its handle (Instagram, TikTok; FR-1030).
+    const named = snapStrings(snap, ["owner_username"]);
+    const handles = (named.length ? named : snapStrings(snap, ["uploader_id"])).map(handleKey);
     if (handles.length === 0) return undefined;
     const list = creatorList(c.draft.creators);
     const withHandle = list.filter((x) => typeof x.handle === "string" && x.handle);

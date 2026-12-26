@@ -125,6 +125,7 @@ export function verificationSnapshot(stripped: Record<string, unknown>, c: Class
     add("description", str(s.desc));
   }
   if (c.platform === "tiktok") add("owner_username", str(s.uploader)); // TikTok's uploader is the handle; uploader_id is numeric
+  if (c.platform === "instagram") add("owner_username", str(s.channel)); // yt-dlp's channel is the handle; uploader_id is numeric
   return s;
 }
 
@@ -204,7 +205,7 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
     [handle, handleRef] = pick(["username", "owner_username"]);
   } else {
     [name, nameRef] = pick(["uploader"]);
-    [handle, handleRef] = pick(["uploader_id", "owner_username", "channel"]);
+    [handle, handleRef] = pick(["channel", "owner_username"]);
   }
   const creators: SourceDraft["creators"] = [];
   if (name || handle) {
@@ -229,15 +230,19 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
 
   // Identity: the post id and the link.
   const idRef = tool === "gallery-dl" ? (str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
-  const postId = str(snap.id) ?? c.postId;
-  if (postId && str(snap.id)) ev("/identifiers/platformPostId", postId, idRef);
+  const given = str(snap.id);
+  // For a film that must be paid YouTube's answer is another video, its trailer. The source keeps the id that was asked
+  // for, and the platform's is the evidence beside it, so that the check finds the difference (FR-1030).
+  const postId = (p === "youtube" ? c.postId : undefined) ?? given ?? c.postId;
+  if (given) ev("/identifiers/platformPostId", given, idRef);
   let url = c.canonicalUrl;
   const pageKey = str(raw.webpage_url) ? "webpage_url" : str(raw.post_url) ? "post_url" : undefined;
   if (pageKey) {
     const page = classifyUrl(raw[pageKey] as string);
-    if (page.platform === c.platform && page.postId && page.postId === postId) url = page.canonicalUrl;
+    const found = page.platform === c.platform && page.postId && page.postId === (given ?? postId) ? page.canonicalUrl : url;
+    if (page.postId === postId) url = found;
+    ev("/identifiers/url", found, `/${pageKey}`);
   }
-  if (pageKey) ev("/identifiers/url", url, `/${pageKey}`);
 
   const type: SourceDraft["type"] = p === "instagram" || c.kind === "carousel" ? "social-post" : "video";
   const draft: SourceDraft = {

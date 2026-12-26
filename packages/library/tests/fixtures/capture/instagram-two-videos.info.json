@@ -117,9 +117,9 @@
       "upload_date": "20201109",
       "url": "https://scontent.cdninstagram.example/o1/v/t16/f2/m86/fake2.mp4?stp=dst-jpg_e15&_nc_ht=scontent.example&_nc_ohc=FAKE&oh=00_AfFAKE&oe=67000000",
       "width": 720,
-      "height": 1280,
+      "height": 900,
       "ext": "mp4",
-      "resolution": "720x1280",
+      "resolution": "720x900",
       "format_id": "0",
       "_type": "video"
     }

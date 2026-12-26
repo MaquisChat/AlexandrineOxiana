@@ -2,7 +2,8 @@
 // Fake yt-dlp for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, notfound, partial (the post's
 // last video is refused with 429: a post with several videos keeps those before it), infoonly (no video comes).
 // FAKE_REFUSED_CAPTIONS: names of captions, comma-separated, or "translated" (the machine translations): refused with 429.
-// FAKE_FIXTURE names the fixture for links without an id (short links; `tiktok-pictures.info.json`: a picture post). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
+// FAKE_FIXTURE names the fixture for links without one of their own (short links; `tiktok-pictures.info.json`: a picture post; a film
+// that must be paid, for which the real tool goes to the trailer). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON (FAKE_ARGV_LOG: appended, one line per run); those of a run by
 // a details file (--load-info-json) go to `<that file>.caption`.
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
