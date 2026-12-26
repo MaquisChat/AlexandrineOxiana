@@ -605,9 +605,11 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const stored = stripSnapshot(raw ?? {}, { localPrefixes: [root] });
       const snap = verificationSnapshot(stored, c, tool);
 
-      // Post id known only now (short links): the duplicate check again.
-      const postId = c.postId ?? (typeof snap.id === "string" || typeof snap.id === "number" ? String(snap.id) : undefined);
-      if (!existing && postId) existing = await findExisting(projectId, platform, postId);
+      // The post's own id is known only now: a short link names none, and a private reel's long link or a paid film's (its
+      // trailer comes) names another than the one that is stored. The duplicate check again, for both (FR-1030). (Of a
+      // highlight what comes back may be the id of one story in it.)
+      const returned = (typeof snap.id === "string" || typeof snap.id === "number") && !(c.kind === "story-highlight" && c.postId) ? String(snap.id) : undefined;
+      for (const id of new Set([c.postId, returned])) if (!existing && id) existing = await findExisting(projectId, platform, id);
       if (existing) {
         if (!opts.refreshIfExists) return { url, status: "duplicate", sourceId: existing };
         if (!raw) return failed(url, partialCode ?? "NOTHING_SAVED");

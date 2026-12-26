@@ -754,6 +754,25 @@ describe("FR-1030: what is stored of a post", () => {
     expect(saved).toEqual(["CrEeLmany0z", "CrEeLmany0z"]);
   });
 
+  it("a private reel's long link names more than the post's id: the same link is then a duplicate, or refreshes it; so is the short one", async () => {
+    const p = await project();
+    const long = "https://www.instagram.com/reel/CrEeLsolo0zAbCdEfGhIjKlMnOpQrStUvWxYz12/";
+    const out = await capture.captureUrl(p.id, long, { transcribe: false });
+    expect(out).toMatchObject({ status: "created" });
+    expect((await repo.getSource(p.id, out.sourceId!)).source.identifiers.platformPostId).toBe("CrEeLsolo0z");
+    for (const url of [long, "https://www.instagram.com/reel/CrEeLsolo0z/"]) expect(await capture.captureUrl(p.id, url, { transcribe: false })).toEqual({ url, status: "duplicate", sourceId: out.sourceId });
+    expect(await capture.captureUrl(p.id, long, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed", sourceId: out.sourceId });
+    expect(repo.listSourceIds(p.id)).toEqual([out.sourceId]);
+  });
+
+  it("a paid film whose trailer is in the project already is not stored as a second source of the trailer", async () => {
+    process.env.FAKE_FIXTURE = "youtube-video.info.json";
+    const p = await project();
+    const trailer = await capture.captureUrl(p.id, YT, { transcribe: false });
+    const film = "https://www.youtube.com/watch?v=aoPaidFilm1";
+    expect(await capture.captureUrl(p.id, film, { transcribe: false })).toEqual({ url: film, status: "duplicate", sourceId: trailer.sourceId });
+  });
+
   it("the height that each saved video really has is stored beside the quality that was asked for", async () => {
     const p = await project();
     const facts = async (url: string, quality?: "1080p" | "audio") => {
