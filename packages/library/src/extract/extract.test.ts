@@ -350,15 +350,17 @@ describe("FR-1058: the time of filming, impossible times and guessed zones", () 
   });
 
   it("a photo's entry named CreationDate does not come before its CreateDate, nor does one with a guessed zone in a film", () => {
-    expect(mediaFromTags({ MIMEType: "image/jpeg", CreateDate: COPIED, CreationDate: FILMED })).toEqual({ capturedAt: "2019-11-03T18:07:30", capturedAtSource: "created" });
+    for (const MIMEType of ["image/jpeg", "image/heic", "image/png"]) expect(mediaFromTags({ MIMEType, CreateDate: COPIED, CreationDate: FILMED }), MIMEType).toEqual({ capturedAt: "2019-11-03T18:07:30", capturedAtSource: "created" });
     const guessed = { toISOString: () => "2018-04-06T17:26:41+01:00", hasZone: true, inferredZone: true, tzoffsetMinutes: 60 };
     expect(mediaFromTags({ MIMEType: "video/quicktime", CreateDate: COPIED, CreationDate: guessed as never })).toEqual({ capturedAt: "2019-11-03T18:07:30", capturedAtSource: "created" });
   });
 
   it("the zone of the camera's own clock is one that the file states", () => {
     const taken = { toISOString: () => "2024-07-14T18:30:05+02:00", hasZone: true, inferredZone: true, tzoffsetMinutes: 120 };
-    expect(mediaFromTags({ MIMEType: "image/jpeg", DateTimeOriginal: taken as never, tzSource: "TimeZone" }).capturedAt).toBe("2024-07-14T18:30:05+02:00");
-    expect(mediaFromTags({ MIMEType: "image/jpeg", ModifyDate: taken as never, tzSource: "TimeZone" }).capturedAt).toBe("2024-07-14T18:30:05+02:00");
+    for (const tzSource of ["TimeZone", "TimeZoneOffset"]) {
+      expect(mediaFromTags({ MIMEType: "image/jpeg", DateTimeOriginal: taken as never, tzSource }).capturedAt, tzSource).toBe("2024-07-14T18:30:05+02:00");
+      expect(mediaFromTags({ MIMEType: "image/jpeg", ModifyDate: taken as never, tzSource }).capturedAt, tzSource).toBe("2024-07-14T18:30:05+02:00");
+    }
     expect(mediaFromTags({ MIMEType: "image/jpeg", DateTimeOriginal: taken as never, tzSource: "GPSLatitude/GPSLongitude" }).capturedAt).toBe("2024-07-14T18:30:05");
   });
 

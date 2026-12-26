@@ -3,7 +3,7 @@ import threading
 import time
 
 import pytest
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageFile, UnidentifiedImageError
 
 from conftest import DNG_FILE, need_download
 from picture_files import (
@@ -446,19 +446,29 @@ def test_picture_above_the_limit_is_not_a_supported_image(worker, tmp_path):
     assert not (tmp_path / "o.jpg").exists()
 
 
-def _held_open(monkeypatch):
-    """Every copy waits near its end until `go` is set; `inside` counts those that are there at the same time."""
+def _held_open(monkeypatch, at="its end"):
+    """Every copy waits near its end, or where its picture is read into memory, until `go` is set; `inside` counts those
+    that are there at the same time."""
     from ao_worker import image_proxy
 
     monkeypatch.setattr(image_proxy, "LARGE_POINTS", 64 * 48, raising=False)
-    go, inside, build = threading.Event(), [], image_proxy.build_exif
+    go, inside, build, load = threading.Event(), [], image_proxy.build_exif, ImageFile.ImageFile.load
 
     def waits(src, mode):
         inside.append(1)
         go.wait(30)
         return build(src, mode)
 
-    monkeypatch.setattr(image_proxy, "build_exif", waits)
+    def reads(picture):
+        if picture.tile:  # not read yet
+            inside.append(1)
+            go.wait(30)
+        return load(picture)
+
+    if at == "its end":
+        monkeypatch.setattr(image_proxy, "build_exif", waits)
+    else:
+        monkeypatch.setattr(ImageFile.ImageFile, "load", reads)
     return go, inside
 
 
@@ -469,12 +479,13 @@ def _until(true, seconds=10.0):
     return true()
 
 
+@pytest.mark.parametrize("at", ["the reading", "its end"])
 @pytest.mark.parametrize("size, together", [((64, 48), 2), ((64, 49), 1)], ids=["others", "large"])
-def test_large_pictures_are_opened_one_at_a_time(worker, tmp_path, monkeypatch, size, together):
+def test_large_pictures_are_opened_one_at_a_time(worker, tmp_path, monkeypatch, size, together, at):
     """Two jobs run at once, and the memory of two very large pictures is more than a computer of 8 GB has."""
-    go, inside = _held_open(monkeypatch)
     src = tmp_path / "a.png"
     Image.new("RGBA", size).save(src)
+    go, inside = _held_open(monkeypatch, at)
     ids = [worker.submit("image.proxy", str(src), str(tmp_path / f"{i}.jpg")) for i in range(2)]
     try:
         assert _until(lambda: len(inside) >= together)
@@ -499,6 +510,25 @@ def test_large_picture_that_waits_can_be_cancelled(worker, tmp_path, monkeypatch
         go.set()
     assert worker.wait(first if waiting == second else second)["status"] == "done"
     assert worker.run("image.proxy", str(src), str(tmp_path / "next.jpg"))["status"] == "done"  # the place is free again
+
+
+def test_two_pictures_that_are_not_large_are_smaller_than_one_of_the_largest():
+    """The other tests put a small number in the place of the real one; this holds the real one."""
+    from ao_worker import image_proxy
+
+    assert image_proxy.LARGE_POINTS <= 100_000_000 < image_proxy.MAX_POINTS / 2
+
+
+def test_large_picture_that_fails_lets_the_next_one_in(worker, tmp_path, monkeypatch):
+    from ao_worker import image_proxy
+
+    monkeypatch.setattr(image_proxy, "LARGE_POINTS", 64 * 48)
+    monkeypatch.setattr(image_proxy, "_large", threading.Lock())  # a failure here does not stop the tests after it
+    job = worker.run("image.proxy", str(_ends_too_early(tmp_path / "cut.jpg")), str(tmp_path / "cut-copy.jpg"), {})
+    assert job["status"] == "failed" and job["error"]["code"] == "UNSUPPORTED_INPUT"
+    good = tmp_path / "good.png"
+    Image.new("RGB", (64, 49)).save(good)
+    assert worker.run("image.proxy", str(good), str(tmp_path / "o.jpg"), {}, timeout=10)["status"] == "done"
 
 
 def _ends_too_early(path):
@@ -545,10 +575,12 @@ def _grey_picture(path, kind):
         return tiff(16, "H", [65535 - v for v in RAMP], white_is_zero=True)
     if kind == "16 bits with a sign":
         return tiff(16, "h", [v // 32 - 500 for v in RAMP], sample_format=2)
-    if kind == "32 bits":
-        return tiff(32, "i", [v // 64 for v in RAMP], sample_format=2)
+    if kind == "32 bits with a sign":  # half of the values are below zero
+        return tiff(32, "i", [v * 65536 - 2**31 for v in RAMP], sample_format=2)
     if kind == "32 bits without a sign":
         return tiff(32, "I", [v * 65537 for v in RAMP])
+    if kind == "32 bits, the sign is not mentioned":
+        return tiff(32, "I", [v * 65537 for v in RAMP], sample_format=None)
     if kind == "floating point, 0 to 1":
         return tiff(32, "f", [v / 65535 for v in RAMP], sample_format=3)
     if kind == "floating point, white is zero":
@@ -571,8 +603,9 @@ def _grey_picture(path, kind):
     ("12 bits", "scan.tif"),
     ("16 bits in a PNG", "scan.png"),
     ("16 bits with a sign", "heights.tif"),
-    ("32 bits", "counts.tif"),
+    ("32 bits with a sign", "heights.tif"),
     ("32 bits without a sign", "counts.tif"),
+    ("32 bits, the sign is not mentioned", "counts.tif"),
     ("floating point, 0 to 1", "microscope.tif"),
     ("floating point, white is zero", "microscope.tif"),
     ("floating point with holes", "microscope.tif"),
