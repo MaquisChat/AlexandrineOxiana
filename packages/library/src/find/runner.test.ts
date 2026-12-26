@@ -2448,6 +2448,26 @@ describe("F8: an author alone — the person, then their works", () => {
     expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
+  it("FR-1040: two given names after the family name: a work called like them does not hide the person; with nobody of that name it is a choice", async () => {
+    const p = await project();
+    const r = runner();
+    const typed = async (given: string, people: unknown[]) => {
+      const line = `Brackwater, ${given}`;
+      know(line, cr(), OA_EMPTY);
+      know(given, cr(), { ...OA_EMPTY, results: [{ ...oaWork(900, given, "1990-01-01"), authorships: [{ author: { display_name: "Anna Brackwater" } }] }] });
+      peopleAnswers.set(line, peopleOf(people));
+      return (await r.add(p.id, [line])).added[0]!.id;
+    };
+    personWorks.set("A5001", worksFor(3));
+    const known = await typed("Ottoline Maud", [oaPerson(5001, "Ottoline Maud Brackwater", AFFIL)]);
+    await stateIs(p, known, "choose-works");
+    expect((await entryOf(p, known))!.chosen).toBe("A5001");
+    const nobody = await typed("Frame Ledgers", []);
+    await stateIs(p, nobody, "choose");
+    expect((await entryOf(p, nobody))!.candidates!.map((c) => c.title)).toEqual(["Frame Ledgers"]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
   it("forty people: 20 listed, morePeople said, nothing added and no works asked", async () => {
     know("Smith", cr(), OA_EMPTY);
     peopleAnswers.set("Smith", peopleOf(Array.from({ length: 20 }, (_, i) => oaPerson(6000 + i, `${String.fromCharCode(65 + i)}. Smith`)), 40));

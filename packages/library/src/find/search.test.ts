@@ -656,6 +656,22 @@ describe("OpenAlex knows no authors' names and wants every word (FR-1040): the t
     ["Quillfeather, Mirabel. Learning the Loom: How Upland Children Get Upland Trades, 1977", "Learning the Loom: How Upland Children Get Upland Trades"],
     ["Quillfeather, Mirabel. Loom Trouble: A Study, 1990", "Loom Trouble: A Study"],
     ["Quillfeather, J. Paul. My Loom Life. Tidewater, 1980.", "My Loom Life"],
+    // Spaced initials all belong to the name.
+    ["Quillfeather, E. P. The Making of the Loom. Fenwick: Tidewater, 1963.", "The Making of the Loom"],
+    ["Du Quill, W. E. B. The Shuttles of Fenwick. Fenwick: A. C. Tidewater, 1903.", "The Shuttles of Fenwick"],
+    ["Quillfeather, Mary A. B. Loom Trouble. Tidewater, 1963.", "Loom Trouble"],
+    // A year that ends the title is not the reference's date.
+    ["Mirabel Quillfeather. Looms: A History of Fenwick since 1945. New Fenwick: Tidewater Press, 2005.", "Looms: A History of Fenwick since"],
+    ["Looms: A History of Fenwick since 1945. Tidewater Press, 2005.", "Looms: A History of Fenwick since"],
+    ["Mirabel Quillfeather. The Age of Looms, 1875-1914. New Fenwick: Tidewater Books, 1987.", "The Age of Looms"],
+    ["Mirabel Quillfeather 1977. Learning the Loom. Tidewater House, 1981.", "Learning the Loom"],
+    ["Quillfeather et al 1977. Learning the Loom. Tidewater, 1981.", "Learning the Loom"],
+    ["Quillfeather, Mirabel. Loom Trouble, 1977. Tidewater House.", "Loom Trouble"],
+    // A title can end in a single capital letter.
+    ["Quillfeather, J. (2001). Plan B. Tidewater House.", "Plan B"],
+    ["Quillfeather, J. (2001). Plan B. University of Fenwick Press.", "Plan B"],
+    ["Quillfeather, Mirabel. Plan B. Tidewater House, 1990.", "Plan B"],
+    ["Quillfeather, J. (2001). Mirabel W. Heron and the loom war", "Heron and the loom war"],
     // A full stop after an abbreviation or an initial does not end the title; a title can be a number.
     ["Quillfeather, J. (2001). U.S. loom policy after the war. Tidewater.", "U.S. loom policy after the war"],
     ["Quillfeather, J., & Brackwater, A. (2001). U.S. loom policy after the war. Tidewater.", "U.S. loom policy after the war"],
@@ -684,6 +700,39 @@ describe("OpenAlex knows no authors' names and wants every word (FR-1040): the t
     expect(decideMatch(ref(line), candidates).kind).not.toBe("sure");
     expect(peopleSearchWanted(ref(line), candidates)).toBe(true);
     expect(titleCovered(ref(line), candidates)).toBe(false);
+  });
+
+  it.each(["Quillfeather, Max Anton", "quillfeather, max anton", "van Quillfeather, Max Anton, Jr."])(
+    "%s: words that can be two given names: a work that only they found is a choice, never sure, and does not stop the people search",
+    async (line) => {
+      noCrossref(line);
+      const asked = openalexKnows([work("Max Anton", 1990, "Anna Quillfeather")]);
+      const { candidates, byTitle } = await search(line, ctx(client()));
+      expect(asked).toHaveLength(2);
+      expect(candidates.map((c) => c.title)).toEqual(["Max Anton"]);
+      expect(byTitle).toEqual([candidates[0]!.id]);
+      expect(decideMatch(ref(line), candidates, byTitle)).toEqual({ kind: "choose", ids: [candidates[0]!.id] });
+      expect(peopleSearchWanted(ref(line), candidates, byTitle)).toBe(true);
+      expect(titleCovered(ref(line), candidates, byTitle)).toBe(false);
+    },
+  );
+
+  it.each(["Quillfeather, Learning the Loom", "quillfeather, learning the loom", "Quillfeather, Max Anton 1990", "Mirabel Quillfeather, Loom Trouble"])("%s: not a person's name alone, judged as ever", async (line) => {
+    noCrossref(line);
+    openalexKnows([LOOM, work("Max Anton", 1990, "Anna Quillfeather"), work("Loom Trouble", 1990, "Mirabel Quillfeather")]);
+    const r = await search(line, ctx(client()));
+    expect(r.byTitle).toBeUndefined();
+    expect(decideMatch(ref(line), r.candidates, r.byTitle).kind).toBe("sure");
+  });
+
+  it("the works of both questions are offered, those that only the second found marked where the line can be a name", async () => {
+    const line = "Quillfeather, Loom Trouble";
+    noCrossref(line);
+    answer("https://api.openalex.org", oaPath(line), JSON.stringify({ results: [work("Quillfeather and Her Loom Trouble", 2001, "Ada Brackwater")] }));
+    answer("https://api.openalex.org", oaPath("Loom Trouble"), JSON.stringify({ results: [work("Loom Trouble", 1990, "Mirabel Quillfeather")] }));
+    const { candidates, byTitle } = await search(line, ctx(client()));
+    expect(candidates.map((c) => c.title).sort()).toEqual(["Loom Trouble", "Quillfeather and Her Loom Trouble"]);
+    expect(byTitle).toEqual([candidates.find((c) => c.title === "Loom Trouble")!.id]);
   });
 
   it("the typed title by somebody else does not fit: the title is asked all the same", async () => {
