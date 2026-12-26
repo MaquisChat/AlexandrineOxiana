@@ -353,6 +353,8 @@ for (const [name, path, content, script] of [
   ["into a part of their own", "/endless-part", `${MARK}<div id="h"></div>${MESSAGES.join("")}`, FIND + ADD(10, 500, `document.querySelector("#h").insertAdjacentHTML("afterbegin",lines())`)],
   ["into a part that comes with them", "/endless-new", MARK + MESSAGES.join(""), FIND + ADD(10, 500, `document.querySelector("#h")||s.insertAdjacentHTML("afterend",'<div id="h"></div>');document.querySelector("#h").insertAdjacentHTML("afterbegin",lines())`)],
   ["in a component", "/endless-component", `<x-list></x-list>`, `const c=document.querySelector("#c"),r=document.querySelector("x-list").attachShadow({mode:"open"});r.innerHTML=\`<style>p{margin:0;height:50px}</style>${MARK}${MESSAGES.join("")}\`;const s=r.querySelector("#s");` + ADD(10, 500, AFTER)],
+  ["and scrolls to it", "/endless-scrolls", MARK + MESSAGES.join(""), FIND + ADD(10, 500, `const f=s.nextElementSibling;${AFTER};setTimeout(()=>f.scrollIntoView(),30)`)],
+  ["under labels that stay where they are", "/endless-labels", `<style>#c{position:relative}b{position:absolute;right:0;font-size:60px}</style>${Array.from({ length: 150 }, (_, i) => `<b style="top:${i * 20}px">New</b>`).join("")}${MARK}${MESSAGES.join("")}`, FIND + ADD(10, 500, AFTER)],
   ["in a box that keeps its own place", "/endless-anchor", `<style>#c{overflow-anchor:none}</style>${MARK}${MESSAGES.join("")}`, FIND + ADD(10, 500, AFTER)],
 ] as const)
   test(`a chat that never stops loading earlier messages while its top is in view, ${name}: every message that stood there is in the picture (FR-1079)`, async () => {
@@ -376,6 +378,64 @@ test("text at the top of a box that the page replaces again and again takes noth
   const { height, columns } = await read(await capture(`${SITE}/rotating`), 640);
   expect(height).toBe(5300);
   expect(Array.from({ length: 100 }, (_, i) => at(columns[0]!, `${i},66,66`))).toEqual(Array.from({ length: 100 }, (_, i) => [[300 + 50 * i, 350 + 50 * i]]));
+  await page.close();
+});
+
+/** A list of links at the left, first in the document, and 97 rows of text beside it. */
+const LINKS = Array.from({ length: 110 }, (_, i) => `<div style="height:40px">Link ${i}</div>`).join("");
+const TEXT_ROWS = (n: number) => Array.from({ length: n }, (_, i) => `<p style="background:rgb(${i},66,66)">Row ${i} of the text</p>`).join("");
+for (const [name, path, side, script] of [
+  ["gets an entry at its top again and again", "/side-feed", `<div id="f"></div>${LINKS}`, `let n=0;setInterval(()=>document.querySelector("#f").insertAdjacentHTML("afterbegin",'<div style="height:40px">Entry '+n+++'</div>'),300)`],
+  ["gets a part filled in late", "/side-late", `<div id="f"></div>${LINKS}`, `addEventListener("scroll",()=>setTimeout(()=>{document.querySelector("#f").innerHTML='<div style="height:300px">Weather today</div>'},900),{once:true})`],
+  ["opens the part that is in view", "/side-parts", Array.from({ length: 10 }, (_, i) => `<div style="height:40px">Part ${i}</div><div class="s" hidden><div style="height:240px">More</div></div>`).join("") + LINKS, `const P=[...document.querySelectorAll("p")],N=[...document.querySelectorAll(".s")];addEventListener("scroll",()=>{const i=Math.min(9,Math.floor(P.findIndex(p=>p.getBoundingClientRect().bottom>300)/10));N.forEach((n,j)=>n.hidden=i!==j)})`],
+] as const)
+  test(`a list beside the text that ${name}: the text is in the picture once, from the first row to the last (FR-1079)`, async () => {
+    serve(path, `<!doctype html><title>Side</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto;display:flex;align-items:flex-start}p{margin:0;height:50px}</style><div id="c"><aside style="width:260px">${side}</aside><main style="flex:1">${TEXT_ROWS(97)}</main></div><script>${script}</script>`);
+    const page = await open(`${SITE}${path}`);
+    const { columns } = await read(await capture(`${SITE}${path}`), 1000);
+    expect(Array.from({ length: 97 }, (_, i) => at(columns[0]!, `${i},66,66`))).toEqual(Array.from({ length: 97 }, (_, i) => [[50 * i, 50 * i + 50]]));
+    await page.close();
+  });
+
+test("pictures in the text that arrive when they have been passed already: no row is missing or stands twice (FR-1079)", async () => {
+  for (let i = 0; i < 9; i++) serve(`/late-text-${i}.svg`, { type: "image/svg+xml", body: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"/>`), after: 3000 });
+  serve(
+    "/late-in-text",
+    `<!doctype html><title>Late</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}img{display:block}</style><div id="c">${Array.from({ length: 9 }, (_, i) => `<div>${Array.from({ length: 10 }, (_, j) => `<p style="background:rgb(${10 * i + j},66,66)">Row</p>`).join("")}</div><img data-i="${i}">`).join("")}</div>
+    <script>const o=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){o.unobserve(e.target);e.target.src="/late-text-"+e.target.dataset.i+".svg"}}));document.querySelectorAll("img").forEach(t=>o.observe(t))</script>`,
+  );
+  const page = await open(`${SITE}/late-in-text`);
+  const { columns } = await read(await capture(`${SITE}/late-in-text`), 1000);
+  expect(Array.from({ length: 90 }, (_, i) => at(columns[0]!, `${i},66,66`).reduce((sum, [from, to]) => sum + to! - from!, 0)).filter((height) => height !== 50)).toEqual([]);
+  await page.close();
+});
+
+test("a message that comes during the picture, to which the chat scrolls: every message that stood there is in the picture once (FR-1079)", async () => {
+  serve(
+    "/live-end",
+    `<!doctype html><title>Chat</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}</style><div id="c">${TEXT_ROWS(60)}<div id="e"></div></div>
+    <script>const c=document.querySelector("#c"),e=document.querySelector("#e");c.scrollTop=9999;addEventListener("scroll",()=>{e.insertAdjacentHTML("beforebegin","<p>New message</p>");setTimeout(()=>e.scrollIntoView(),40)},{once:true})</script>`,
+  );
+  const page = await open(`${SITE}/live-end`);
+  const { columns } = await read(await capture(`${SITE}/live-end`), 640);
+  expect(Array.from({ length: 60 }, (_, i) => at(columns[0]!, `${i},66,66`))).toEqual(Array.from({ length: 60 }, (_, i) => [[50 * i, 50 * i + 50]]));
+  await page.close();
+});
+
+test("a list that uses the same elements for other rows as the reader goes on: no row is missing, and the reader stands at the same place again (FR-1079)", async () => {
+  serve(
+    "/rows-reused",
+    `<!doctype html><title>Rows</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto;overflow-anchor:none}p{margin:0;height:50px}</style><div id="c"><div id="a"></div><div id="w"></div><div id="b"></div></div>
+    <script>const c=document.querySelector("#c"),A=document.querySelector("#a"),B=document.querySelector("#b"),W=document.querySelector("#w"),N=100;
+    function draw(){const top=c.scrollTop+scrollY,x=Math.max(0,Math.floor(top/50)-4),y=Math.min(N,Math.ceil((top+innerHeight)/50)+4);A.style.height=50*x+"px";B.style.height=50*(N-y)+"px";
+    while(W.children.length<y-x)W.append(document.createElement("p"));while(W.children.length>y-x)W.lastChild.remove();[...W.children].forEach((p,i)=>{p.style.background="rgb("+(x+i)+",66,66)";p.textContent="Row "+(x+i)})}
+    document.addEventListener("scroll",()=>requestAnimationFrame(draw),true);draw();new ResizeObserver(draw).observe(c);c.scrollTop=1500</script>`,
+  );
+  const page = await open(`${SITE}/rows-reused`);
+  await page.waitForTimeout(200);
+  const { columns } = await read(await capture(`${SITE}/rows-reused`), 640);
+  expect(Array.from({ length: 100 }, (_, i) => at(columns[0]!, `${i},66,66`))).toEqual(Array.from({ length: 100 }, (_, i) => [[50 * i, 50 * i + 50]]));
+  expect(await page.evaluate(() => document.querySelector("#c")!.scrollTop)).toBe(1500);
   await page.close();
 });
 
