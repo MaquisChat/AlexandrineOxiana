@@ -320,7 +320,10 @@ function stillThere(m: MergeRecord, sf: SourceFile): MergeRecord {
     addedTagIds: (m.addedTagIds ?? []).filter(has.tagIds),
     ...(addedSessionId !== undefined && has.sessionIds(addedSessionId) ? { addedSessionId } : {}),
     addedMergedKeys: (m.addedMergedKeys ?? []).filter((k) => sf.mergedExternalKeys?.zotero?.includes(k)),
-    filled: m.filled.filter((f) => getAt(source, f.path) !== undefined),
+    filled: m.filled.filter((f) => {
+      const now = getAt(source, f.path);
+      return now !== undefined && !(Array.isArray(now) && !now.length); // authors taken off leave an empty list
+    }),
     ...(found ? { found } : {}),
   };
 }

@@ -1178,7 +1178,7 @@ describe("undoing a merge into a source that was itself merged into another (FR-
     expect((await undoBatch(kit.repo, p.id, BATCH)).kept.map((k) => k.id).sort()).toEqual(["", "/publisher"]);
   });
 
-  it.each(["tag", "person", "session", "field", "highlight", "film"] as const)("nothing is said of a %s that the last source no longer has", async (what) => {
+  it.each(["tag", "person", "session", "field", "author", "highlight", "film"] as const)("nothing is said of a %s that the last source no longer has", async (what) => {
     const p = await makeProject(kit, OPEN_GOV);
     const own = await plain(p, PAGE);
     const extra: Partial<SourceDraft> =
@@ -1186,6 +1186,7 @@ describe("undoing a merge into a source that was itself merged into another (FR-
       : what === "person" ? { participantIds: [(await kit.repo.createParticipant(p.id, {})).id] }
       : what === "session" ? { sessionId: (await kit.repo.createSession(p.id, { date: "2026-03-14", participantIds: [], legalBasis: "consent" })).id }
       : what === "field" ? { publisher: "Market Press" }
+      : what === "author" ? { creators: [{ role: "author", family: "Ito" }] }
       : {};
     const first = await waiting(p, what === "film" ? [["talk.mp4", "film"]] : PAGE, extra, what === "highlight" ? { annotations: (id: string, assets: Asset[]) => [imported("zotero:ONLY0001", id, assets[0]!.id, "marked")] } : {});
     const middle = await waiting(p, PAGE, {}, { batch: BATCH2 });
@@ -1198,10 +1199,25 @@ describe("undoing a merge into a source that was itself merged into another (FR-
       await importChange(kit.repo, p.id, { action: "store", store: { identifiable: false, hasLocation: false } }, async (ops) => {
         const now = await ops.readSource(own.source.id);
         const { publisher: _p, sessionId: _s, ...source } = now.source;
-        await ops.writeSource(now, { ...now, source: { ...source, tagIds: [], participantIds: [] }, assets: now.assets.filter((x) => own.assets.some((o) => o.id === x.id)) });
+        await ops.writeSource(now, { ...now, source: { ...source, tagIds: [], participantIds: [], creators: [] }, assets: now.assets.filter((x) => own.assets.some((o) => o.id === x.id)) });
       }, { op: "source.update", entity: { type: "source", id: own.source.id } });
     }
     expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual([]);
+  });
+
+  it.each(["a field changed since", "a highlight whose list cannot be read"] as const)("what may still be of the import is named: %s", async (what) => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, PAGE);
+    const field = what === "a field changed since";
+    const first = await waiting(p, PAGE, field ? { publisher: "Market Press" } : {}, field ? {} : { annotations: (id: string, assets: Asset[]) => [imported("zotero:ONLY0001", id, assets[0]!.id, "marked")] });
+    const middle = await waiting(p, PAGE, {}, { batch: BATCH2 });
+    await batchOf(p, first.source.id);
+    await batchOf(p, middle.source.id, BATCH2);
+    await mergeInto(p, first.source.id, middle.source.id);
+    await mergeInto(p, middle.source.id, own.source.id);
+    if (field) await kit.repo.updateSource(p.id, own.source.id, { publisher: "Mine" });
+    else await writeFile(join(kit.lib.root, own.source.folder, "annotations.json"), "{ torn");
+    expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual(keptIn(own));
   });
 
   it("two items of one import that ended in the same source are said once", async () => {
