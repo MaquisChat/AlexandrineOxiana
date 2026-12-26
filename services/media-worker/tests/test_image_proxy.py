@@ -296,3 +296,71 @@ def test_raw_photo_without_a_readable_place_part_gets_a_copy_too(worker, tmp_pat
             exif = im.getexif()
             assert exif[0x0110] == "iPhone 15 Pro" and exif.get_ifd(EXIF_IFD)[0x9003] == TAKEN
             assert not exif.get_ifd(GPS)
+
+
+# ---------- FR-1056: a place block that holds nothing, or something else than the standard says ----------
+
+NOTHING, ENDLESS = (0, 0), (1, 0)  # 0/0 is what cameras without a place write; Pillow reads both as "not a number"
+BROKEN_PLACES = {
+    "empty, as real phones and cameras write it": {1: (ASCII, ""), 2: (RATIONAL, (NOTHING,) * 3), 3: (ASCII, ""), 4: (RATIONAL, (NOTHING,) * 3)},
+    "seconds of 0/0, as in a real photo": {**GOOD_PLACE, 2: (RATIONAL, (40, 42.768, NOTHING)), 4: (RATIONAL, (74, 0.36, NOTHING))},
+    "seconds of 1/0": {**GOOD_PLACE, 2: (RATIONAL, (40, 42.768, ENDLESS)), 4: (RATIONAL, (74, 0.36, ENDLESS))},
+    "floating point, not a number": {**GOOD_PLACE, 2: (DOUBLE, (float("nan"),) * 3), 4: (DOUBLE, (float("nan"),) * 3)},
+    "floating point, infinite": {**GOOD_PLACE, 2: (DOUBLE, (40.0, 42.768, float("inf"))), 4: (DOUBLE, (float("inf"), 0.0, 0.0))},
+    "only the longitude is 0/0": {**GOOD_PLACE, 4: (RATIONAL, (NOTHING,) * 3)},
+    "only the latitude is 0/0": {**GOOD_PLACE, 2: (RATIONAL, (NOTHING,) * 3)},
+    "no longitude": {1: GOOD_PLACE[1], 2: GOOD_PLACE[2]},
+    "no letters": {2: GOOD_PLACE[2], 4: GOOD_PLACE[4]},
+    "empty letters": {**GOOD_PLACE, 1: (ASCII, ""), 3: (ASCII, "")},
+    "letters of the other axis": {**GOOD_PLACE, 1: (ASCII, "W"), 3: (ASCII, "N")},
+    "letters that are numbers": {**GOOD_PLACE, 1: (SHORT, (78,)), 3: (SHORT, (87,))},
+    "minutes over 60": {**GOOD_PLACE, 4: (RATIONAL, (74, 3601, 0))},
+    "seconds over 60": {**GOOD_PLACE, 2: (RATIONAL, (40, 42, 4608))},
+    "degrees and minutes in one number": {**GOOD_PLACE, 2: (RATIONAL, (4042.768, 0, 0)), 4: (RATIONAL, (7400.36, 0, 0))},
+    "a latitude over 90": {**GOOD_PLACE, 2: (RATIONAL, (90, 0, 1))},
+    "a longitude over 180": {**GOOD_PLACE, 4: (RATIONAL, (180, 0, 1))},
+    "numbers below zero": {**GOOD_PLACE, 4: (SRATIONAL, (-74, 0, 21.6))},
+    "texts": {**GOOD_PLACE, 2: (ASCII, "40 42 46.08"), 4: (ASCII, "74 0 21.6")},
+    "texts of three digits": {**GOOD_PLACE, 2: (ASCII, "407"), 4: (ASCII, "740")},
+    "single bytes": {**GOOD_PLACE, 2: (BYTE, (40, 42, 46)), 4: (BYTE, (74, 0, 21))},
+    "one number": {**GOOD_PLACE, 2: (RATIONAL, (40.7128,)), 4: (RATIONAL, (74.006,))},
+    "two numbers": {**GOOD_PLACE, 2: (RATIONAL, (40, 42.768)), 4: (RATIONAL, (74, 0.36))},
+    "four numbers": {**GOOD_PLACE, 2: (RATIONAL, (40, 42, 46.08, 0)), 4: (RATIONAL, (74, 0, 21.6, 0))},
+    "only a destination and the name of an area": {19: GOOD_PLACE[1], 20: GOOD_PLACE[2], 21: GOOD_PLACE[3], 22: GOOD_PLACE[4], 28: (ASCII, "12 Elm Street")},
+}
+
+
+@pytest.mark.parametrize("form", BROKEN_PLACES)
+def test_broken_place_never_stops_the_copy_and_never_reaches_it(worker, tmp_path, form):
+    """Rounded or removed (`coarsen`, `strip`), such a block leaves nothing of itself; the copy is made in every setting."""
+    gps = BROKEN_PLACES[form]
+    photos = [write_photo(tmp_path / "level.jpg", gps), write_photo(tmp_path / "upright.jpg", gps, orientation=6), write_small_raw(tmp_path / "raw.dng", gps)]
+    for src in photos:
+        for mode in MODES:
+            out = tmp_path / f"{src.stem}-{mode}.jpg"
+            job = worker.run("image.proxy", str(src), str(out), {"location": mode})
+            assert job["status"] == "done", (src.name, mode, job)
+            with Image.open(out) as im:
+                assert im.size == ((48, 64) if src.stem == "upright" else (64, 48)), (src.name, mode)
+                exif = im.getexif()
+                assert exif[0x0110].startswith("iPhone 15") and exif[0x0132] == TAKEN, (src.name, mode)
+                if mode != "keep":
+                    assert GPS not in exif and not exif.get_ifd(GPS), (src.name, mode)
+
+
+@pytest.mark.parametrize("place, rounded", [
+    ((("N", 40, 42, 46.08), ("W", 74, 0, 21.6)), (("N", 40, 42, 0), ("W", 74, 0, 0))),
+    ((("n", 40, 59, 59.99), ("w", 74, 59, 60)), (("N", 41, 0, 0), ("W", 75, 0, 0))),
+    ((("S", 89, 59, 59.9), ("E", 179, 59, 59.9)), (("S", 90, 0, 0), ("E", 180, 0, 0))),
+    ((("S", 33, 52, 7.7), ("W", 0, 3, 1)), (("S", 33, 54, 0), ("W", 0, 6, 0))),
+])
+def test_rounded_place_holds_nothing_finer_than_a_tenth_of_a_degree(worker, tmp_path, place, rounded):
+    """A tenth of a degree is six minutes: whole steps of six minutes and no seconds, and no other place detail."""
+    (ns, *lat), (ew, *lon) = place
+    gps = {1: (ASCII, ns), 2: (RATIONAL, tuple(lat)), 3: (ASCII, ew), 4: (RATIONAL, tuple(lon)), 6: (RATIONAL, (10.5,)), 29: (ASCII, "2026:03:14")}
+    out = tmp_path / "o.jpg"
+    assert worker.run("image.proxy", str(write_photo(tmp_path / "a.jpg", gps)), str(out), {"location": "coarsen"})["status"] == "done"
+    with Image.open(out) as im:
+        got = im.getexif().get_ifd(GPS)
+    assert set(got) == {0, 1, 2, 3, 4}
+    assert ((got[1], *map(float, got[2])), (got[3], *map(float, got[4]))) == rounded

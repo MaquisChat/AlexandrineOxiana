@@ -5,10 +5,11 @@ capture time and device EXIF. GPS follows `location` (see location.py).
 """
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 
 from .jobs import Job, JobContext, JobError
 from .location import coarsen, decimal_to_dms, dms_to_decimal
@@ -19,6 +20,8 @@ HEIF_EXTS = {".heic", ".heif", ".hif"}
 IFD_EXIF = 0x8769
 IFD_GPS = 0x8825
 ORIENTATION = 0x0112
+T = Image.Transpose
+UPRIGHT = {2: T.FLIP_LEFT_RIGHT, 3: T.ROTATE_180, 4: T.FLIP_TOP_BOTTOM, 5: T.TRANSPOSE, 6: T.ROTATE_270, 7: T.TRANSVERSE, 8: T.ROTATE_90}
 
 # Tags carried over: device and capture time only (no serial numbers, owner names or maker notes).
 KEEP_IFD0 = (0x010F, 0x0110, 0x0131, 0x0132)  # Make, Model, Software, DateTime
@@ -85,15 +88,31 @@ def _open(path: Path) -> tuple[Image.Image, Image.Exif, str]:
     return img, img.getexif(), img.format or "UNKNOWN"
 
 
+def _place_axis(dms, ref, letters: str, limit: int) -> float:
+    """Latitude or longitude in degrees. ValueError unless it is what the standard says, in every part: three numbers
+    and the letter of its side. Cameras without a place write 0/0 (Pillow: not a number), all of it or only the seconds."""
+    if not isinstance(dms, tuple) or len(dms) != 3 or any(isinstance(x, (str, bytes)) for x in dms):
+        raise ValueError("not three numbers")
+    d, m, s = (float(x) for x in dms)
+    if not all(map(math.isfinite, (d, m, s))) or d < 0 or not 0 <= m <= 60 or not 0 <= s <= 60:
+        raise ValueError("not degrees, minutes and seconds")
+    if not isinstance(ref, str) or ref.strip("\0 ").upper() not in tuple(letters):
+        raise ValueError("no side")
+    v = dms_to_decimal((d, m, s), ref.strip("\0 "))
+    if abs(v) > limit:
+        raise ValueError("outside the globe")
+    return v
+
+
 def _gps_out(src: dict, mode: str) -> dict | None:
     if mode == "strip" or not src:
         return None
     if mode == "keep":
         return dict(src)
     try:
-        lat = dms_to_decimal(src[2], src.get(1))
-        lon = dms_to_decimal(src[4], src.get(3))
-    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        lat = _place_axis(src[2], src.get(1), "NS", 90)
+        lon = _place_axis(src[4], src.get(3), "EW", 180)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, OverflowError):
         return None  # cannot coarsen what cannot be read: drop it
     lat, lon = coarsen(lat), coarsen(lon)
     return {
@@ -118,6 +137,10 @@ def build_exif(src: Image.Exif, mode: str) -> Image.Exif:
     gps = _gps_out(_inner_part(src, IFD_GPS), mode)
     if gps:
         out.get_ifd(IFD_GPS).update(gps)
+        try:
+            out.tobytes()
+        except Exception:  # `keep`, and values that cannot be written (texts, numbers below zero): the copy goes without
+            return build_exif(src, "strip")
     return out
 
 
@@ -134,7 +157,12 @@ def run(job: Job, ctx: JobContext) -> dict:
     icc = img.info.get("icc_profile")
     try:
         if fmt != "RAW":
-            img = ImageOps.exif_transpose(img)
+            # Not ImageOps.exif_transpose: it writes all details anew, and stops at a place block it cannot write.
+            turn = UPRIGHT.get(exif.get(ORIENTATION))
+            if turn is not None:
+                img = img.transpose(turn)
+                orig.close()  # a very large picture is not held twice
+                orig = img
         if img.mode in ("RGBA", "LA", "P"):
             img = img.convert("RGBA")
             bg = Image.new("RGB", img.size, (255, 255, 255))
