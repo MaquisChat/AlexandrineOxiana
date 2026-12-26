@@ -257,6 +257,11 @@ describe("TikTok: markup that stands in no layer (FR-1082)", () => {
     expect(extractPage(block(""), VIDEO, selectors)).toEqual(nothing);
   });
 
+  it("a player that stands in the list of videos says nothing about a block outside it", () => {
+    const list = `<article data-e2e="recommend-list-item-container"><div id="xgwrapper-1-7300000000000000002"></div><a href="/@second.example"><p>Second</p></a><div data-e2e="video-desc">Second words</div><strong data-e2e="like-count">20</strong></article>`;
+    expect(extractPage(page(block("").body.innerHTML + list), VIDEO, selectors, "https://www.tiktok.com/@first.example/video/7300000000000000001")).toEqual({ ...nothing, displayName: "Second", caption: "Second words", counts: { likes: 20 } });
+  });
+
   it("the player of this video, or a page loaded for it, or a layer that names no player, is read", () => {
     expect(extractPage(block(`<div id="xgwrapper-0-7300000000000000002"></div>`), VIDEO, selectors)).toMatchObject(all);
     expect(extractPage(block(""), VIDEO, selectors, VIDEO)).toMatchObject(all);
@@ -282,7 +287,7 @@ describe("any other site: a page that moved inside itself, and a repeated og:tit
   it("an address that the page only tidied is no move; another query or another page behind \"#/\" is one", () => {
     const at = (loaded: string, now: string) => extractPage(page("<p>x</p>", HEAD), now, selectors, loaded).postedAt !== undefined;
     const S = "https://news.example/story/1";
-    for (const [loaded, now] of [[`${S}?utm_source=nl&utm_medium=mail`, S], [`${S}?a=1&fbclid=x`, `${S}?a=1`], [S, `${S}/`], [S, `${S}#/`], [`${S}#top`, `${S}#two`], [`${S}#/story/1`, `${S}#/story/1`]] as const) {
+    for (const [loaded, now] of [[`${S}?utm_source=nl&utm_medium=mail`, S], [`${S}?a=1&fbclid=x`, `${S}?a=1`], [`${S}?gclid=x`, S], [`${S}?igsh=x`, S], [`${S}?igshid=x`, S], [`${S}?mc_cid=x`, S], [`${S}?mc_eid=y`, S], [S, `${S}/`], [S, `${S}#/`], [`${S}#top`, `${S}#two`], [`${S}#/story/1`, `${S}#/story/1`]] as const) {
       expect(at(loaded, now), `${loaded} -> ${now}`).toBe(true);
     }
     for (const [loaded, now] of [["https://news.example/a?id=1", "https://news.example/a?id=2"], [`${S}#/story/1`, `${S}#/story/2`], [`${S}#!one`, `${S}#!two`], [S, `${S}#/story/2`]] as const) {
@@ -526,7 +531,9 @@ it("the number of YouTube likes does not depend on the language of the page, and
     ["\u092a\u0938\u0902\u0926 1,234 \u0939\u091c\u093c\u093e\u0930", "12 \u0932\u093e\u0916", undefined],
     ["1 234 \u0442\u044b\u0441.", "1,2 \u043c\u043b\u043d", undefined],
     ["1.234 Tsd. andere", "1,2 Mio.", undefined],
+    ...["1.234 Tausend", "1.234 juta lainnya", "1.234 rb", "1.234 ribu orang", "1.234 tri\u1ec7u", "1.234 ngh\u00ecn", "1.234 mi de pessoas", "1.234 mi", "1,234 \u0e1e\u0e31\u0e19", "1,234 \u0e25\u0e49\u0e32\u0e19", "1,234 \u0647\u0632\u0627\u0631", "1,234 \u0622\u0644\u0627\u0641", "1,234 \u05d0\u05dc\u05e3", "1 234 \u0445\u0438\u043b."].map((l) => [l, "1,2", undefined] as const),
     // Words that begin alike are not such words.
+    ...["1 234 k\u00e4ytt\u00e4j\u00e4n kanssa", "1 234 tykk\u00e4yst\u00e4", "1.234 orang lainnya", "1.234 jin\u00fdch", "1.234 mi\u0142ych"].map((l) => [l, "1,2", 1234] as const),
     ["1 234 muuta", "1,2 t.", 1234],
     ["1.234 ki\u015fi", "1,2 B", 1234],
     ["1,234 \u0932\u094b\u0917\u094b\u0902", "1.2 \u0939\u091c\u093c\u093e\u0930", 1234],
