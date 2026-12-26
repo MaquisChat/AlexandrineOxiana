@@ -364,3 +364,55 @@ def test_rounded_place_holds_nothing_finer_than_a_tenth_of_a_degree(worker, tmp_
         got = im.getexif().get_ifd(GPS)
     assert set(got) == {0, 1, 2, 3, 4}
     assert ((got[1], *map(float, got[2])), (got[3], *map(float, got[4]))) == rounded
+
+
+# ---------- FR-1057: very large pictures, and files that were cut off ----------
+
+# A white page in the code of fax machines and scanners (CCITT group 4) needs one bit for each row: the file stays tiny.
+FAX = {"bits": 1, "compression": 4, "white_is_zero": True}
+
+
+@pytest.mark.parametrize("size", [(16320, 12240), (14043, 19866)], ids=["a phone's 200 megapixels", "an A1 page at 600 dpi"])
+def test_very_large_picture_gets_a_copy(worker, tmp_path, size):
+    """200 and 279 million points; Pillow by itself stops at 179 million."""
+    src = write_grey_tiff(tmp_path / "page.tif", *size, data=b"\xff" * (size[1] // 8 + 1) + b"\x00\x10\x01", **FAX)
+    out = tmp_path / "o.jpg"
+    job = worker.run("image.proxy", str(src), str(out), {})
+    assert job["status"] == "done", job
+    with Image.open(out) as im:
+        assert max(im.size) == 2560 and abs(im.size[0] / im.size[1] - size[0] / size[1]) < 0.001
+        assert im.convert("L").getextrema()[0] >= 254
+
+
+def test_picture_above_the_limit_is_not_a_supported_image(worker, tmp_path):
+    """Refused by its size alone, before any memory is asked for."""
+    src = write_grey_tiff(tmp_path / "map.tif", 20000, 15001, data=b"\xff" * 1876, **FAX)
+    job = worker.run("image.proxy", str(src), str(tmp_path / "o.jpg"), {})
+    assert job["status"] == "failed"
+    assert (job["error"]["code"], job["error"]["message"]) == ("UNSUPPORTED_INPUT", "the input is not a supported image")
+    assert not (tmp_path / "o.jpg").exists()
+
+
+def _ends_too_early(path):
+    """A picture whose points end before the file says they do."""
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+    Image.effect_noise((320, 256), 80).convert("RGB").save(path)
+    data = bytearray(path.read_bytes())
+    if path.suffix == ".heic":
+        data[data.index(b"mdat") + 4] = 0x7F  # the length written before the picture's own data
+    else:
+        del data[-len(data) // 20 :]
+    path.write_bytes(data)
+    return path
+
+
+@pytest.mark.parametrize("name, error", [("a.heic", EOFError), ("a.avif", SyntaxError), ("a.jpg", OSError), ("a.png", OSError), ("a.webp", OSError)])
+def test_picture_that_was_cut_off_is_not_a_supported_image(worker, tmp_path, name, error):
+    src = _ends_too_early(tmp_path / name)
+    with pytest.raises(error), Image.open(src) as im:  # how each reader says it
+        im.load()
+    job = worker.run("image.proxy", str(src), str(tmp_path / "o.jpg"), {})
+    assert job["status"] == "failed"
+    assert (job["error"]["code"], job["error"]["message"]) == ("UNSUPPORTED_INPUT", "the input is not a supported image")

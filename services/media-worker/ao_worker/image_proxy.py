@@ -32,6 +32,14 @@ KEEP_EXIF = (
     0xA433, 0xA434,  # LensMake, LensModel
 )
 
+# The largest picture that is opened, in points (Pillow's own limit is 179 million): a phone's 200 megapixels and an A1
+# page at 600 dpi (279 million) fit. Measured at this limit: 1.7 to 2.9 GB of memory, by the kind of picture.
+MAX_POINTS = 300_000_000
+Image.MAX_IMAGE_PIXELS = MAX_POINTS // 2  # Pillow refuses above twice this number, before it asks for any memory
+
+# What Pillow and its readers raise for a file that is no picture, is too large, is damaged or was cut off.
+NOT_A_PICTURE = (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, EOFError, SyntaxError)
+
 DEFAULTS = {"maxEdge": 2560, "quality": 85, "location": "keep"}
 
 _heif_registered = False
@@ -83,7 +91,7 @@ def _open(path: Path) -> tuple[Image.Image, Image.Exif, str]:
     try:
         img = Image.open(path)
         img.load()
-    except (UnidentifiedImageError, OSError, ValueError) as e:
+    except NOT_A_PICTURE as e:
         raise JobError("UNSUPPORTED_INPUT", "the input is not a supported image") from e
     return img, img.getexif(), img.format or "UNKNOWN"
 
@@ -164,7 +172,10 @@ def run(job: Job, ctx: JobContext) -> dict:
                 orig.close()  # a very large picture is not held twice
                 orig = img
         if img.mode in ("RGBA", "LA", "P"):
-            img = img.convert("RGBA")
+            if img.mode != "RGBA":
+                img = img.convert("RGBA")
+                orig.close()
+                orig = img
             bg = Image.new("RGB", img.size, (255, 255, 255))
             bg.paste(img, mask=img.getchannel("A"))
             img = bg
