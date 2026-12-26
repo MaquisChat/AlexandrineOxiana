@@ -284,7 +284,10 @@ describe.each(callers)("the charge for the cleaned HTML, %s", (caller) => {
 
     const tag = `${caller}${how}`; // A page that timed out is refused for a while, so each case has its own.
     const { timeoutMs } = htmlStripTuning;
+    // The warm page's text place outlives its job until its process has ended; "busy" needs the whole allowance.
+    await vi.waitFor(() => expect(helperUsage()).toBe(0), { timeout: 10_000 });
     const other = new HelperBudget();
+    onTestFinished(() => other.release()); // also when the case fails: the cases after it start from nothing held
     if (how === "timeout") htmlStripTuning.timeoutMs = 1;
     if (how === "busy") for (let i = 0; i < 24; i++) other.grow(16 * 1024 * 1024);
     const { started } = htmlStripStats();
