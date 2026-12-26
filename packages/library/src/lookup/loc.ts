@@ -87,7 +87,7 @@ export async function locIsbn(isbn13: string, ctx: LookupContext): Promise<Looku
     ...requestRules(ctx),
     silentOnce: true,
     beforeAsking: () => {
-      if (silentIn.has(ctx)) throw new LookupSilentError("The Library of Congress did not answer earlier in this run");
+      if (silentIn.has(ctx)) throw new LookupSilentError("The metadata service could not be reached");
     },
     // An error page (e.g. "No Connections Available") with status 200 is an outage, never cached.
     validate: (body) => {
