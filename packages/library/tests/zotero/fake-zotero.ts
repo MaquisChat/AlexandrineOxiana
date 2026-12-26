@@ -36,9 +36,9 @@
  * Known disagreements between the documents (kept as the documents leave them):
  *   - single-object `If-Modified-Since-Version`: [basics] says it is not supported, [syncing] says the object's
  *     own 304 applies. The stand-in ignores it (follows [basics]).
- *   - `If-Unmodified-Since-Version` is documented for WRITES only ([syncing]); applying it to reads is
- *     INFERRED from the client. `honourIfUnmodifiedSince = false` ignores it on reads (the client must stay
- *     correct through Last-Modified-Version either way).
+ *   - `If-Unmodified-Since-Version` is documented for WRITES only ([syncing]), and [server] looks at it for writes only
+ *     (ItemsController::items). So a read ignores it here; `honourIfUnmodifiedSince = true` answers 412 all the same (the
+ *     client must stay correct through Last-Modified-Version either way).
  * NOT MODELLED (unconfirmed or out of scope): collections in the bin, `links.enclosure` on attachments,
  * `meta.numItems` on collections, the 60-second expiry of the file URL, `rel="alternate"` links, sort/q/tag
  * and other documented query parameters, `/collections/<k>`, `/searches`, `/tags`, `/keys/<key>`.
@@ -261,11 +261,10 @@ export class FakeZotero {
   readonly userId: number;
   readonly agent: MockAgent;
   /**
-   * Whether a GET honours If-Unmodified-Since-Version (412 when the library moved on). Default true. The
-   * documents give the header for writes only, so a test can switch it off to prove the client still
-   * notices a change through Last-Modified-Version.
+   * Whether a GET honours If-Unmodified-Since-Version (412 when the library moved on). Default false, as [server] does:
+   * the client notices a change through Last-Modified-Version. A test can switch it on to prove that a 412 is understood too.
    */
-  honourIfUnmodifiedSince = true;
+  honourIfUnmodifiedSince = false;
   /**
    * [server] The largest `start` a list request may ask for (ApiController::MAX_START, since November 2026): beyond it the
    * server answers 400 and points to version-based syncing (FR-1020). A test makes it small instead of adding 50,000 entries.
@@ -300,7 +299,7 @@ export class FakeZotero {
   constructor(o: { userId?: number; key?: string; honourIfUnmodifiedSince?: boolean } = {}) {
     this.userId = o.userId ?? 42;
     this.key = o.key ?? DEFAULT_KEY;
-    this.honourIfUnmodifiedSince = o.honourIfUnmodifiedSince ?? true;
+    this.honourIfUnmodifiedSince = o.honourIfUnmodifiedSince ?? false;
     const agent = new StandInAgent((s) => this.scrub(s));
     this.agent = agent;
     this.agent.disableNetConnect();
@@ -772,7 +771,7 @@ export class FakeZotero {
     const itemQ = [...multi, "includeTrashed", "itemKey"];
 
     // [syncing] If-Unmodified-Since-Version: 412 when the library has been modified since the passed version.
-    // INFERRED from the client (which pins every read with it); the page documents it for writes.
+    // The client pins every read with it, but [server] looks at it for writes only: off unless a test switches it on.
     const unmod = this.intHeader(h, "if-unmodified-since-version");
     if (unmod instanceof Object) return unmod;
     if (this.honourIfUnmodifiedSince && unmod !== undefined && lib.version > unmod) return stamped(text(412, "Precondition Failed"));

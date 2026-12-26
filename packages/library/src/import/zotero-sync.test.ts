@@ -1573,6 +1573,66 @@ describe("FR-1021: a group library's file that is not in Zotero's storage", () =
   });
 });
 
+describe("FR-1021: an item deleted for good just before the app asks for its children", () => {
+  /** Right before the first question for the children of an item matching `of`, `then` happens in Zotero. */
+  const beforeChildren = (of: string, then: () => void) => {
+    const serve = z.serve.bind(z);
+    let done = false;
+    z.serve = (req, host) => {
+      if (!done && req.path.startsWith(`/users/42/items/${of}/children`)) {
+        done = true;
+        then();
+      }
+      return serve(req, host);
+    };
+    return () => done;
+  };
+
+  it("the reading starts again: the sync is finished without that item, and nothing is paused", async () => {
+    const p = await project();
+    const [a, b] = await articles(2);
+    await sync(await linked(linkOf(p)));
+    z.editItem(U, a!, { title: "Article 0, revised" });
+    z.editItem(U, b!, { title: "Article 1, revised" });
+    const done = beforeChildren(b!, () => z.remove(U, b!));
+    const r = await sync(await stored());
+    expect(done()).toBe(true);
+    expect(r).toMatchObject({ outcome: "finished", counts: { changed: 1, goneMarked: 1, failed: 0 } });
+    expect((await stored()).paused).toBeUndefined();
+    expect(zoteroWebSince(repo, p.id, U)).toBe(z.libraryVersion(U));
+    expect((await sync(await stored())).outcome).toBe("up-to-date");
+  });
+
+  it("the same for an attachment of the item", async () => {
+    const p = await project();
+    const [a] = await articles(1, U, true);
+    await sync(await linked(linkOf(p)));
+    z.editItem(U, a!, { title: "Article 0, revised" });
+    const att = String((z.serve({ method: "GET", path: `/users/42/items/${a!}/children?format=keys`, headers: { "zotero-api-key": KEY } }, "api").body)).trim();
+    const done = beforeChildren(att, () => z.remove(U, att));
+    expect(await sync(await stored())).toMatchObject({ outcome: "finished", counts: { changed: 1, failed: 0 } });
+    expect(done()).toBe(true);
+    expect((await stored()).paused).toBeUndefined();
+  });
+
+  it("a library that is gone by then is still said to be gone, and one that answers 404 for the children again and again is a library that keeps changing", async () => {
+    const p = await project();
+    const [a] = await articles(1);
+    await sync(await linked(linkOf(p)));
+    z.editItem(U, a!, { title: "Article 0, revised" });
+    const serve = z.serve.bind(z);
+    z.serve = (req, host) => (req.path.includes("/children") ? { status: 404, headers: {}, body: "Item not found" } : serve(req, host));
+    expect(await sync(await stored())).toMatchObject({ outcome: "failed", reason: "library-changing" });
+    expect((await stored()).paused).toBeUndefined();
+    let asked = 0;
+    z.serve = (req, host) => {
+      if (req.path.includes("/children")) asked++;
+      return asked && req.path.startsWith("/users/42/") ? { status: 404, headers: {}, body: "Item not found" } : serve(req, host);
+    };
+    expect(await sync(await stored())).toMatchObject({ outcome: "failed", reason: "library-gone" });
+  });
+});
+
 describe("FR-1018: a sync against what Zotero's own server answers", () => {
   const WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
   const word = buildZip([

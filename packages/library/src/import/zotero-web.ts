@@ -870,6 +870,19 @@ async function* byKey(
   }
 }
 
+/**
+ * The children of one item. FR-1021: a 404 here is an item deleted for good since the listing named it (Zotero's server does
+ * not look at the version a reading request is pinned to), so the read starts again, as for any change; the listing of the
+ * library itself says whether the library is gone.
+ */
+async function* childrenOf(api: ZoteroApi, prefix: string, key: string): ReturnType<typeof pages> {
+  try {
+    yield* pages(api, `${prefix}/items/${key}/children`, WITH_BIN);
+  } catch (err) {
+    throw err instanceof ZoteroWebError && err.reason === ZOTERO_WEB_REASONS.notFound ? new LibraryChanged() : err;
+  }
+}
+
 const libraryVersionOf = (h: Headers): number | undefined => {
   const v = Number(header(h, "last-modified-version"));
   return Number.isInteger(v) && v >= 0 ? v : undefined;
@@ -968,11 +981,11 @@ async function changedTree(api: ZoteroApi, prefix: string, since: number, result
   for (const t of tops) {
     const top = tree.byKey.get(t);
     if (top && !mayHaveChildren(top)) continue;
-    for await (const p of pages(api, `${prefix}/items/${t}/children`, WITH_BIN)) {
+    for await (const p of childrenOf(api, prefix, t)) {
       for (const c of p.items) {
         tree.add(c);
         if (c.data.itemType === "attachment" && !c.data.deleted && mayHaveChildren(c)) {
-          for await (const q of pages(api, `${prefix}/items/${c.key}/children`, WITH_BIN)) for (const a of q.items) tree.add(a);
+          for await (const q of childrenOf(api, prefix, c.key)) for (const a of q.items) tree.add(a);
         }
       }
     }

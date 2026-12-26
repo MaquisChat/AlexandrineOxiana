@@ -172,7 +172,10 @@ describe("FakeZotero: conditional requests", () => {
     expect((await get(`/users/42/items/${only}`, { headers: { "if-modified-since-version": String(cur) } })).status).toBe(200);
   });
 
-  it("If-Unmodified-Since-Version answers 412 once the library has moved on", async () => {
+  it("If-Unmodified-Since-Version is not looked at on a read, as on the real server (FR-1021); switched on, it answers 412 once the library has moved on", async () => {
+    z.addItem(U, article("Before"));
+    expect((await get("/users/42/items", { headers: { "if-unmodified-since-version": "0" } })).status).toBe(200);
+    z.honourIfUnmodifiedSince = true;
     z.addItem(U, article("A"));
     const v = z.libraryVersion(U);
     expect((await get("/users/42/items", { headers: { "if-unmodified-since-version": String(v) } })).status).toBe(200);
