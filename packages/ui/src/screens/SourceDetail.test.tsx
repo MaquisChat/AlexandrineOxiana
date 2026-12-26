@@ -2026,6 +2026,36 @@ describe("SourceDetail: \"Edit details\" while the record under it changes (FR-9
     expect(within(region).getByText("2018")).toBeTruthy();
   });
 
+  it("a save that failed is sent again, the same, when Save is pressed again with nothing typed in between", async () => {
+    const { region, saved, type, save } = await openForm();
+    type("Publisher", "Harbour Press");
+    let refused: unknown;
+    server.use(
+      http.patch(
+        url("/projects/:id/sources/:sid"),
+        async ({ request }) => {
+          refused = await request.json();
+          return HttpResponse.json({ error: { code: "INTERNAL", message: "It could not be saved." } }, { status: 500 });
+        },
+        { once: true },
+      ),
+    );
+    fireEvent.click(within(region).getByRole("button", { name: "Save" }));
+    await within(region).findByRole("alert");
+    await save();
+    expect([refused, ...saved]).toEqual([{ publisher: "Harbour Press" }, { publisher: "Harbour Press" }]);
+  });
+
+  it("a record without a date: the untouched empty date is not sent; a date typed and taken away again is not either", async () => {
+    const { region, saved, type, save } = await openForm({ issued: undefined });
+    type("Date", "2020");
+    type("Date", "");
+    type("Publisher", "Harbour Press");
+    await save();
+    expect(saved).toEqual([{ publisher: "Harbour Press" }]);
+    expect(region).toBeTruthy();
+  });
+
   it("an emptied title is not sent", async () => {
     const { region, saved, type, save } = await openForm();
     type("Title", "");
