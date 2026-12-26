@@ -365,6 +365,20 @@ describe("captureUrl", () => {
     expect(fileOf(sf, "video")).toHaveLength(1);
   });
 
+  it("a picture post whose second picture was slowed down or cut off is not saved in part; one whose picture was refused is (FR-1029)", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "partial";
+    for (const code of ["RATE_LIMITED", "NETWORK_LOST"]) {
+      expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toEqual({ url: IG, status: "failed", errorCode: code, reason: plainReason(code) });
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+      process.env.FAKE_TOOL_MODE = "partialnetwork";
+    }
+    process.env.FAKE_TOOL_MODE = "partialrefused";
+    const out = await capture.captureUrl(p.id, IG, { transcribe: false });
+    expect(out).toMatchObject({ status: "incomplete", errorCode: "EXTRACTOR_ERROR", reason: `Only part of this post was saved. ${plainReason("EXTRACTOR_ERROR")}` });
+    expect(fileOf(await repo.getSource(p.id, out.sourceId!), "image")).toHaveLength(2);
+  });
+
   it("using the browser session needs the one-time acknowledgement, which is recorded and audited", async () => {
     const p = await project();
     const argv = join(tmp, "argv.json");

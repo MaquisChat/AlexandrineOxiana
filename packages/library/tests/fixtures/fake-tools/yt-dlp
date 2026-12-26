@@ -107,12 +107,15 @@ function profileRun(prof) {
     if (!args.includes("--skip-download")) writeFileSync(join(out, `${it.id}.${args.includes("-x") ? "m4a" : "mp4"}`), Buffer.from("\0\0\0\x18ftypmp42 fake profile video " + it.id));
     process.exit(0);
   }
-  if (mode === "enumratelimit") {
-    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: Unable to download API page: ${SLOW_DOWN}`);
-    process.exit(1);
-  }
-  if (mode === "enumnetwork") {
-    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: Unable to download API page: ${lost(host)}`);
+  if (mode === "enumratelimit" || mode === "enumnetwork") {
+    const slowed = mode === "enumratelimit";
+    if (yt) console.error(`ERROR: [youtube:tab] ${prof.handle}: Unable to download API page: ${slowed ? SLOW_DOWN : lost(host)}`);
+    else {
+      // TikTok: the page that did not come is only a warning, and the error names what was missing in it.
+      console.error(`WARNING: [tiktok:user] ${prof.handle}: Unable to download user webpage: ${(slowed ? SLOW_DOWN : lost(host)).split(" (caused by")[0]}`);
+      if (!slowed) console.error("WARNING: [tiktok:user] This user's account is either private or has embedding disabled");
+      console.error(`ERROR: [tiktok:user] ${prof.handle}: Unable to extract secondary user ID. If you are able to get the channel_id from a video posted by this user, try using "tiktokuser:channel_id" as the input URL (replacing \`channel_id\` with its actual value)`);
+    }
     process.exit(1);
   }
   const base = url.replace(/\/(videos|shorts)\/?$/, "");

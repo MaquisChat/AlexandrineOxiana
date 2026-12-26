@@ -41,6 +41,9 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(after(g, "--filter")).toBe("date >= datetime(2026, 1, 1) and date < datetime(2027, 1, 1)");
     expect(after(g, "--range")).toBe("1-3");
     expect(after(g, "--sleep")).toBe("3-8");
+    // only a list says more than its error lines (FR-1029)
+    expect(g).not.toContain("--verbose");
+    expect(gallerydlArgs("https://www.instagram.com/x/", "/out", { metadataOnly: true })).toEqual(expect.arrayContaining(["--no-download", "--verbose"]));
   });
 
   it("a failure in the middle of a download is a failure unless a finished media file was written", () => {
@@ -57,9 +60,11 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(downloadKept("yt-dlp", {}, "RATE_LIMITED", ["/o/abc123.info.json", "/o/abc.mp4"], [])).toBe(true);
     expect(downloadKept("yt-dlp", {}, "RATE_LIMITED", ["/o/my-video.mp4"], [])).toBe(true);
     expect(downloadKept("yt-dlp", {}, "RATE_LIMITED", ["/o/abc.m4a"], [])).toBe(true);
-    // an enumeration keeps what it listed; gallery-dl keeps any file
+    // an enumeration keeps what it listed; gallery-dl keeps any file, but after a slow-down or a lost connection the whole post is asked for again
     expect(downloadKept("yt-dlp", { flatList: true }, "RATE_LIMITED", [], ["/o/p.info.json"])).toBe(true);
-    expect(downloadKept("gallery-dl", {}, "NETWORK_LOST", ["/o/1.jpg"], [])).toBe(true);
+    expect(downloadKept("gallery-dl", {}, "EXTRACTOR_ERROR", ["/o/1.jpg"], [])).toBe(true);
+    for (const code of ["NETWORK_LOST", "RATE_LIMITED"]) expect([code, downloadKept("gallery-dl", {}, code, ["/o/1.jpg"], [])]).toEqual([code, false]);
+    expect(downloadKept("gallery-dl", { metadataOnly: true }, "RATE_LIMITED", [], ["/o/1.jpg.json"])).toBe(true);
   });
 
   it("the platform's reason is taken from the last error line, lines split at a lone \\r as the worker splits them (R705)", () => {

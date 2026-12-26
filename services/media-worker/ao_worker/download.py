@@ -147,12 +147,42 @@ _SPLIT_ERROR_RE = re.compile(r"(ERROR:)\s+(?=\[download\])")
 # "HttpError:" before the words of a lost connection too).
 _HTTP_ANSWER_RE = re.compile(r"HTTP ?Error:? '?\d{3}", re.I)
 _PIECE_RE = re.compile(r"fragment \d+ not found", re.I)
+_GDL_ERROR_RE = re.compile(r"\[[^\]\s]+\]\[error\] ", re.I)
+# Error lines that name no cause (the words after "Failed to download" are a file name, with words of the post; the
+# last is yt-dlp's, for a TikTok profile whose page did not come).
+_NAMELESS_RE = re.compile(
+    r"\[[^\]\s]+\]\[error\] (?:An unexpected error occurred: UnboundLocalError|"
+    r"NotFoundError: Requested user could not be found|Failed to download )|"
+    r"ERROR: \[tiktok:user\] [^:]+: Unable to extract secondary user ID")
+# There the cause stands before: in gallery-dl's waiting lines, in the warnings of its downloads, at the end of a
+# trace (--verbose), or in yt-dlp's warning.
+_SLOWED_RE = re.compile(r"\[[^\]\s]+\]\[(?:info|warning)\] .*429 Too Many Requests")
+_CAUSE_RE = re.compile(
+    r"(?:\[downloader\.\w+\]\[warning\]|gallery_dl\.exception\.HttpError:|"
+    r"WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$")
 
 
 def map_error(stderr: str) -> str:
     # yt-dlp writes `ERROR: ...`, gallery-dl `[instagram][error] ...`; warnings are not the failure.
-    lines = [l for l in _SPLIT_ERROR_RE.sub(r"\1 ", stderr).splitlines() if "ERROR" in l or re.search(r"\]\[error\]", l, re.I)]
-    text = "\n".join(lines) if lines else stderr
+    every = _SPLIT_ERROR_RE.sub(r"\1 ", stderr).splitlines()
+    lines = [l for l in every if _GDL_ERROR_RE.match(l)] or [l for l in every if "ERROR" in l]
+    named = [l for l in lines if not _NAMELESS_RE.match(l)]
+    code = _code_of("\n".join(named) if named else stderr) if named or not lines else "EXTRACTOR_ERROR"
+    if code != "EXTRACTOR_ERROR" or len(named) == len(lines):
+        return code
+    if any(_SLOWED_RE.match(l) for l in every):
+        return "RATE_LIMITED"
+    # Each of these lines has its own cause: the last one before it. One lost connection among several pictures counts.
+    causes, cause = set(), None
+    for l in every:
+        if m := _CAUSE_RE.match(l):
+            cause = _code_of(f"HttpError: {m.group(1)}")
+        elif cause and _NAMELESS_RE.match(l):
+            causes.add(cause)
+    return next((c for c in ("RATE_LIMITED", "NETWORK_LOST") if c in causes), code)
+
+
+def _code_of(text: str) -> str:
     # An HTTP answer means the connection worked: such a text is never a lost connection.
     http_answer = _HTTP_ANSWER_RE.search(text) is not None
     for code, pat in _ERROR_PATTERNS:
@@ -483,7 +513,8 @@ def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
     if filters:
         args += ["--filter", " and ".join(filters)]
     if params.get("metadataOnly"):
-        args.append("--no-download")
+        # A profile that cannot be opened names its cause (a lost connection) only with --verbose: see map_error.
+        args += ["--no-download", "--verbose"]
     if params.get("cookiesFromBrowser"):
         args += ["--cookies-from-browser", params["cookiesFromBrowser"]]
     return [*args, "--", url]
@@ -555,6 +586,9 @@ def _list_outputs(out: Path, tool: str, archive: str | None) -> tuple[list[str],
 
 # After these a download never counts as partial, whatever was written.
 DOWNLOAD_FAILS_ALWAYS = ("NETWORK_LOST", "DISK_FULL", "TOOL_NOT_INSTALLED")
+# The same for the picture tool's posts: a post saved in part is never completed later, so after a slow-down or a lost
+# connection the whole post is to be asked for again (FR-1029).
+PICTURES_FAIL_ALWAYS = ("RATE_LIMITED", "NETWORK_LOST")
 _MEDIA_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg",
                    ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".oga", ".wav", ".flac", ".weba"}
 _UNJOINED_RE = re.compile(r"\.f[^.]+\.[^.]+$")  # abc.f137.mp4, abc.fhls-720p.mp4: one stream, not yet joined
@@ -639,14 +673,19 @@ def run(job: Job, ctx: JobContext) -> dict:
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
     if rc != 0:
         code = map_error(stderr)
-        detail = redact("\n".join(stderr.strip().splitlines()[-20:]))
+        said = stderr.strip().splitlines()
+        if "--verbose" in argv:  # it also writes whole pages, tokens and the browser's folders: only its error lines are kept
+            said = [l for l in said if _GDL_ERROR_RE.match(l)]
+        detail = redact("\n".join(said[-20:]))
         if tool == "yt-dlp" and not enumeration:
             # Info JSON, captions and the thumbnail are written before the picture and sound, so they
             # prove nothing. A lost connection, a full disk or a vanished ffmpeg always fails; any other
             # failure is partial only when a finished video or audio file was written.
             keep = code not in DOWNLOAD_FAILS_ALWAYS and any(_is_finished_media(f) for f in files)
+        elif enumeration:
+            keep = bool(files or infos)
         else:
-            keep = bool(files or (enumeration and infos))
+            keep = code not in PICTURES_FAIL_ALWAYS and bool(files)
         if keep:
             log.warning("capture job %s partial code=%s", job.id, code)
             meta.update(partial=True, errorCode=code, errorDetail=detail)

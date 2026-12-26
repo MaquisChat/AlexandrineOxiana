@@ -64,15 +64,36 @@ function downloaderLines(stderr: string): string[] {
   return stderr.split(/\r\n|\r|\n/);
 }
 
-/** The worker's `_SPLIT_ERROR_RE`, `_HTTP_ANSWER_RE` and `_PIECE_RE` (why, is said there). */
+/** The worker's rules for reading the lines, by their names there (`_SPLIT_ERROR_RE` and so on; why, is said there). */
 const SPLIT_ERROR_RE = /(ERROR:)\s+(?=\[download\])/g;
 const HTTP_ANSWER_RE = /HTTP ?Error:? '?\d{3}/i;
 const PIECE_RE = /fragment \d+ not found/i;
+const GDL_ERROR_RE = /^\[[^\]\s]+\]\[error\] /i;
+const NAMELESS_RE = /^\[[^\]\s]+\]\[error\] (?:An unexpected error occurred: UnboundLocalError|NotFoundError: Requested user could not be found|Failed to download )|^ERROR: \[tiktok:user\] [^:]+: Unable to extract secondary user ID/;
+const SLOWED_RE = /^\[[^\]\s]+\]\[(?:info|warning)\] .*429 Too Many Requests/;
+const CAUSE_RE = /^(?:\[downloader\.\w+\]\[warning\]|gallery_dl\.exception\.HttpError:|WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$/;
 
-/** The worker's `map_error`: the error lines (yt-dlp `ERROR:`, gallery-dl `[x][error]`), else the whole text. */
+/** The worker's `map_error`: the error lines (yt-dlp `ERROR:`, gallery-dl `[x][error]`), else the whole text; for lines that name no cause, what stands before them. */
 export function mapError(stderr: string): string {
-  const lines = downloaderLines(stderr.replace(SPLIT_ERROR_RE, "$1 ")).filter((l) => l.includes("ERROR") || /\]\[error\]/i.test(l));
-  const text = lines.length ? lines.join("\n") : stderr;
+  const every = downloaderLines(stderr.replace(SPLIT_ERROR_RE, "$1 "));
+  const own = every.filter((l) => GDL_ERROR_RE.test(l));
+  const lines = own.length ? own : every.filter((l) => l.includes("ERROR"));
+  const named = lines.filter((l) => !NAMELESS_RE.test(l));
+  const code = named.length || !lines.length ? codeOf(named.length ? named.join("\n") : stderr) : "EXTRACTOR_ERROR";
+  if (code !== "EXTRACTOR_ERROR" || named.length === lines.length) return code;
+  if (every.some((l) => SLOWED_RE.test(l))) return "RATE_LIMITED";
+  const causes = new Set<string>();
+  let cause: string | undefined;
+  for (const l of every) {
+    const m = CAUSE_RE.exec(l);
+    if (m) cause = codeOf(`HttpError: ${m[1]}`);
+    else if (cause && NAMELESS_RE.test(l)) causes.add(cause);
+  }
+  return ["RATE_LIMITED", "NETWORK_LOST"].find((c) => causes.has(c)) ?? code;
+}
+
+/** The worker's `_code_of`. */
+function codeOf(text: string): string {
   // An HTTP answer means the connection worked: such a text is never a lost connection.
   const httpAnswer = HTTP_ANSWER_RE.test(text);
   for (const [code, re] of ERROR_PATTERNS) {
@@ -141,13 +162,15 @@ export function gallerydlArgs(url: string, out: string, p: Record<string, unknow
   if (p.dateAfter) filters.push(`date >= ${gdlDate(String(p.dateAfter))}`);
   if (p.dateBefore) filters.push(`date < ${gdlDate(String(p.dateBefore), 1)}`); // inclusive, like yt-dlp --datebefore
   if (filters.length) args.push("--filter", filters.join(" and "));
-  if (p.metadataOnly) args.push("--no-download");
+  if (p.metadataOnly) args.push("--no-download", "--verbose");
   if (p.cookiesFromBrowser) args.push("--cookies-from-browser", String(p.cookiesFromBrowser));
   return [...args, "--", url];
 }
 
 /** After these a download never counts as partial, whatever was written. */
 const DOWNLOAD_FAILS_ALWAYS = new Set(["NETWORK_LOST", "DISK_FULL", "TOOL_NOT_INSTALLED"]);
+/** The same for the picture tool's posts: the whole post is asked for again. */
+const PICTURES_FAIL_ALWAYS = new Set(["RATE_LIMITED", "NETWORK_LOST"]);
 const MEDIA_SUFFIXES = new Set([".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg", ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".oga", ".wav", ".flac", ".weba"]);
 /** abc.f137.mp4, abc.fhls-720p.mp4: one stream, not yet joined. */
 const UNJOINED_RE = /\.f[^.]+\.[^.]+$/;
@@ -164,12 +187,14 @@ function isFinishedMedia(path: string): boolean {
 /**
  * Whether a job that ended with an error keeps what it wrote (partial) or fails (the worker's rule):
  * a yt-dlp download is kept only when a finished video or audio file was written and the failure is
- * not a lost connection, a full disk or a missing ffmpeg; an enumeration keeps what it listed.
+ * not a lost connection, a full disk or a missing ffmpeg; a picture post is kept unless it was slowed down
+ * or lost its connection; an enumeration keeps what it listed.
  */
 export function downloadKept(tool: string, p: Record<string, unknown>, code: string, files: string[], infos: string[]): boolean {
   const enumeration = !!(p.flatList || p.metadataOnly);
   if (tool === "yt-dlp" && !enumeration) return !DOWNLOAD_FAILS_ALWAYS.has(code) && files.some(isFinishedMedia);
-  return files.length > 0 || (enumeration && infos.length > 0);
+  if (enumeration) return files.length > 0 || infos.length > 0;
+  return !PICTURES_FAIL_ALWAYS.has(code) && files.length > 0;
 }
 
 const PLATFORM_REASON_RE = /ERROR: \[[^\]]+\] [^:]+: (.+)/;

@@ -1480,6 +1480,26 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
       expect(r).toMatchObject({ status: "completed", created: 12 });
     });
 
+    it("an Instagram profile whose own page is slowed down or not reached waits too, then lists (FR-1029)", async () => {
+      // the picture tool ends there with a fault of its own; the cause stands before it
+      await setProfile(synthetic("instagram"));
+      for (const [mode, why] of [["pageratelimit", "rate-limited"], ["pagenetwork", "connection"]] as const) {
+        process.env.FAKE_TOOL_MODE = mode;
+        const p = await project();
+        const asked: Array<[number, string]> = [];
+        const hooks: RunHooks = {
+          wait: async (ms, w) => {
+            asked.push([ms, w]);
+            delete process.env.FAKE_TOOL_MODE;
+            return "go";
+          },
+        };
+        const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false }, undefined, { hooks });
+        expect([mode, asked]).toEqual([mode, [[60_000, why]]]);
+        expect(r).toMatchObject({ status: "completed", created: 12 });
+      }
+    });
+
     it("a wait at the listing answered pause or stop ends the run so, with no batch and no report file (C3)", async () => {
       process.env.FAKE_TOOL_MODE = "enumnetwork";
       for (const [answer, status] of [["pause", "paused"], ["stop", "stopped"]] as const) {

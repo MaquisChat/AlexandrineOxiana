@@ -396,6 +396,59 @@ def test_the_picture_tools_lost_connection_is_a_lost_connection(worker, tmp_path
     assert job["status"] == "failed" and job["error"]["code"] == "NETWORK_LOST"
 
 
+@pytest.mark.parametrize("cause,code", [
+    ("'429 Too Many Requests' for 'https://scontent.cdninstagram.invalid/pic2_n.jpg?stp=dst-jpg&oh=SIG2'", "RATE_LIMITED"),
+    ("('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (5/5)", "NETWORK_LOST"),
+    ("'403 Forbidden' for 'https://scontent.cdninstagram.invalid/pic2_n.jpg?stp=dst-jpg&oh=SIG2'", None),
+])
+def test_a_picture_that_was_slowed_down_or_cut_off_fails_the_whole_post(worker, tmp_path, monkeypatch, cause, code):
+    # gallery-dl names the cause in a warning, its last line only the file; the other pictures are there. Saved in part, the
+    # post would never be completed: it is asked for again as a whole. A picture that is refused for good stays missing.
+    job = picture_job(worker, monkeypatch, tmp_path / "c", f"[downloader.http][warning] {cause}\n[download][error] Failed to download 2.jpg",
+                      written="1.jpg,1.jpg.json,3.jpg,3.jpg.json")
+    if code:
+        assert (job["status"], job["error"]["code"] if job.get("error") else None) == ("failed", code)
+    else:
+        meta = job["result"]["meta"]
+        assert (meta["partial"], meta["errorCode"], [Path(f).name for f in meta["files"]]) == (True, "EXTRACTOR_ERROR", ["1.jpg", "3.jpg"])
+
+
+def test_each_picture_that_failed_has_its_own_cause():
+    lost = "[downloader.http][warning] ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (5/5)"
+    refused = "[downloader.http][warning] '403 Forbidden' for 'https://scontent.cdninstagram.invalid/pic3_n.jpg?oh=SIG3'"
+    assert map_error(f"{lost}\n[download][error] Failed to download 2.jpg\n{refused}\n[download][error] Failed to download 3.jpg") == "NETWORK_LOST"
+    # the words of a caption, in a file's name, are not the cause
+    assert map_error(f"{refused}\n[download][error] Failed to download 2 we got 429 Too Many Requests.jpg") == "EXTRACTOR_ERROR"
+
+
+def test_a_list_of_the_picture_tool_says_more_and_only_its_error_lines_are_kept(worker, tmp_path, monkeypatch, caplog):
+    from ao_worker.download import build_gallerydl_args
+
+    # a profile that cannot be opened names its cause only with --verbose, which also writes pages, tokens and folders
+    assert "--verbose" in build_gallerydl_args("https://x.test/p", "/out", {"metadataOnly": True})
+    assert "--verbose" not in build_gallerydl_args("https://x.test/p", "/out", {})
+    caplog.set_level("DEBUG", logger="ao_worker")
+    user = "[instagram][error] NotFoundError: Requested user could not be found"
+    said = "\n".join([
+        f"[cookies][debug] Extracting cookies from {Path.home()}/.mozilla/firefox/x.default/cookies.sqlite",
+        "[instagram][debug] Found 'lsd=TOKENONE' & 'fb_dtsg=TOKENTWO'",
+        "[instagram][debug] Server response:",
+        "<html><script>window.onerror = 'ERROR: log in to read PRIVATEWORDS'</script></html>",
+        user,
+        "[instagram][debug] ",
+        "Traceback (most recent call last):",
+        "gallery_dl.exception.NotFoundError: Requested user could not be found",
+    ])
+    job = picture_job(worker, monkeypatch, tmp_path / "c", said, metadataOnly=True)
+    assert job["status"] == "failed"
+    assert job["error"] == {"code": "EXTRACTOR_ERROR", "message": "gallery-dl failed (EXTRACTOR_ERROR)", "detail": user}
+    for private in ("TOKENONE", "TOKENTWO", "PRIVATEWORDS", "cookies.sqlite"):
+        assert private not in caplog.text
+    # the same for a list that was cut short
+    cut = picture_job(worker, monkeypatch, tmp_path / "d", said, written="1.jpg.json", metadataOnly=True)
+    assert cut["result"]["meta"]["partial"] is True and cut["result"]["meta"]["errorDetail"] == user
+
+
 @pytest.mark.parametrize("leftover", ["abc.temp.mp4", "abc.fhls-720p.mp4", "abc.f251-drc.webm", "abc.mp4.part", "abc.mp4.ytdl"])
 def test_a_failed_join_leaves_no_finished_recording(worker, tmp_path, monkeypatch, leftover):
     monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: Postprocessing: Conversion failed!")

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Fake gallery-dl for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, partial,
-// notfound. Writes one image plus one metadata JSON (gallery-dl --write-metadata) per item of the
-// matching fixture (see below).
+// Fake gallery-dl for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, partial
+// (the second picture is refused with 429; partialnetwork: its connection breaks; partialrefused: 403), notfound. Writes one image plus one metadata JSON (gallery-dl
+// --write-metadata) per item of the matching fixture (see below).
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON.
 // The error lines are the real program's own, word for word (gallery-dl 1.32.19, FR-1029).
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -29,14 +29,26 @@ if (mode === "notfound") {
   console.error("[instagram][error] HttpError: '404 Not Found' for 'https://www.instagram.com/api/v1/media/3275761100390882677/info/'");
   process.exit(4);
 }
-/** Instagram asks it to slow down at `address`: it waits a minute four times, then gives up. */
-function slowDown(address) {
+/** Instagram asks it to slow down: it waits a minute four times. */
+function waits() {
   for (const at of ["05:29:26", "05:30:27", "05:31:28", "05:32:29"]) console.error(`[instagram][info] Waiting for 1 minutes until ${at} (429 Too Many Requests)`);
+}
+/** Instagram asks it to slow down at `address`: it waits, then gives up. */
+function slowDown(address) {
+  waits();
   console.error(`[instagram][error] HttpError: '429 Too Many Requests' for '${address}'`);
   process.exit(4);
 }
+/** The profile's own page does not come: it ends with a fault of its own that names no cause; only --verbose names it, at the end of a trace. */
+function stumble(cause) {
+  if (args.includes("--verbose")) console.error(`[instagram][debug] \nTraceback (most recent call last):\n    raise exc\ngallery_dl.exception.HttpError: ${cause}`);
+  console.error("[instagram][error] An unexpected error occurred: UnboundLocalError - cannot access local variable 'page' where it is not associated with a value. Please run gallery-dl again with the --verbose flag, copy its output and report this issue on https://codeberg.org/mikf/gallery-dl/issues .");
+  process.exit(5);
+}
 // A synthetic Instagram profile (FAKE_PROFILE_FILE with platform "instagram"): the profile link
 // writes one metadata JSON per post (with --no-download no images), a /p/<code>/ link one post.
+// Modes: ratelimit, enumpartial, enumratelimit (as the stand-in yt-dlp), pageratelimit and pagenetwork (the
+// profile's own page, which it asks for first, is refused with 429 or not reached).
 if (process.env.FAKE_PROFILE_FILE) {
   const prof = JSON.parse(readFileSync(process.env.FAKE_PROFILE_FILE, "utf8"));
   if (prof.platform === "instagram") profileRun(prof);
@@ -65,6 +77,11 @@ function profileRun(prof) {
     process.exit(0);
   }
   if (!url.includes(`instagram.com/${prof.handle}/`)) return;
+  if (mode === "pageratelimit") {
+    waits();
+    stumble(`'429 Too Many Requests' for 'https://www.instagram.com/${prof.handle}/'`);
+  }
+  if (mode === "pagenetwork") stumble(" NameResolutionError: Failed to resolve 'www.instagram.com' ([Errno -3] Temporary failure in name resolution)");
   // `listing`: posts (default) or reels (`/<handle>/reels/`); `count`: images of a carousel. Like
   // gallery-dl, --range counts files, not posts.
   const listing = /\/reels\/?$/.test(url) ? "reels" : "posts";
@@ -92,16 +109,20 @@ if (!post) {
 }
 const key = post.post_shortcode ?? post.id;
 const total = post.count ?? 1;
-const n = mode === "partial" ? 1 : total;
-for (let i = 1; i <= n; i++) {
+for (let i = 1; i <= total; i++) {
   const name = `${key}_${i}.jpg`;
+  if (mode.startsWith("partial") && i === 2) {
+    // it names the cause in a warning and goes on with the next picture
+    const at = `for 'https://scontent.cdninstagram.invalid/pic${i}_n.jpg?stp=dst-jpg&oh=SIG${i}'`;
+    if (mode === "partial") console.error(`[downloader.http][warning] '429 Too Many Requests' ${at}`);
+    else if (mode === "partialrefused") console.error(`[downloader.http][warning] '403 Forbidden' ${at}`);
+    else for (let n = 1; n <= 5; n++) console.error(`[downloader.http][warning] ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (${n}/5)`);
+    console.error(`[download][error] Failed to download ${name}`);
+    continue;
+  }
   writeFileSync(join(out, name), Buffer.from(`\xff\xd8\xff\xe0 fake jpeg ${i}`, "latin1"));
   const extra = post.post_shortcode ? { shortcode: `${key}x${i}` } : {};
   writeFileSync(join(out, `${name}.json`), JSON.stringify({ ...post, ...extra, num: i, filename: `${key}_${i}` }));
   console.log(join(out, name));
 }
-if (mode === "partial") {
-  console.error("[instagram][error] HttpError: '429 Too Many Requests'");
-  process.exit(4);
-}
-process.exit(0);
+process.exit(mode.startsWith("partial") ? 4 : 0);
