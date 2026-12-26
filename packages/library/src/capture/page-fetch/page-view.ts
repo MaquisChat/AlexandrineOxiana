@@ -185,7 +185,7 @@ export const PLACE_FIXED_ONCE = String.raw`(() => {
       const stack = method(type, "elementsFromPoint")(home,
         (Math.max(left, 0) + Math.min(right, innerWidth)) / 2, (Math.max(top, 0) + Math.min(bottom, innerHeight)) / 2);
       return { text, homes, stack };
-    });
+    }).filter(({ text, stack }) => stack.includes(text)); // not words that nobody sees, such as those for screen readers
   };
   // A first window without words tells nothing: then the place of the first words below it is asked. What is fixed to the
   // window stands there too.
@@ -326,7 +326,8 @@ export const UNFIX_ON_SHEET = String.raw`(() => {
       for (const name of ["transform", "translate", "rotate", "scale"]) values[name] = style[name];
       // On the narrower sheet a distance from the left would push it over the edge: it keeps the one from the right.
       const { left, right } = rectOf(el);
-      if (style.position === "absolute" && right > SHEET_WIDTH && left + right > innerWidth && !/auto|%/.test(values.left)) {
+      const fits = values.width === "auto" && values.right !== "auto" && parseFloat(style.left) + parseFloat(style.right) < SHEET_WIDTH - 160;
+      if (style.position === "absolute" && right > SHEET_WIDTH && left + right > innerWidth && !/auto|%/.test(values.left) && !fits) {
         Object.assign(values, { left: "auto", right: style.right }, values.width === "auto" ? { width: style.width } : {});
       }
     }
@@ -396,7 +397,7 @@ export const FIND_BOX = String.raw`(() => {
 
 /** Lets that box, and all around it, grow to the height of the text. Everything else keeps its size. */
 export const LIFT_BOX = String.raw`(() => {
-  const { method, box, root, body, up, flat, put, rectOf, fullHeight, innerHeightOf } = ao;
+  const { method, box, root, body, up, flat, put, rectOf, fullHeight, innerHeightOf, fixedToWindow } = ao;
   if (!box) return;
   const stylesOf = method(Element, "computedStyleMap");
   const around = [];
@@ -415,15 +416,18 @@ export const LIFT_BOX = String.raw`(() => {
     } else if (style.position === "fixed" || style.position === "absolute") {
       Object.assign(values, { position: "absolute", top: style.top, bottom: "auto" });
       // From now on its place counts from the nearest element around it that has one, not from the window.
-      const base = style.position === "fixed" && around.slice(around.indexOf(el) + 1).find(each => each !== root && each !== body && getComputedStyle(each).position !== "static");
+      const base = fixedToWindow(el) && around.slice(around.indexOf(el) + 1).find(each => each !== root && each !== body && getComputedStyle(each).position !== "static");
       if (base) {
-        const [own, from, edge] = [rectOf(el), rectOf(base), getComputedStyle(base)];
+        const [from, edge] = [rectOf(base), getComputedStyle(base)];
         const px = value => parseFloat(value) || 0;
-        values.top = own.top - px(style.marginTop) - from.top - px(edge.borderTopWidth) + "px";
-        values.left = own.left - px(style.marginLeft) - from.left - px(edge.borderLeftWidth) + "px";
-        values.right = from.right - px(edge.borderRightWidth) - own.right - px(style.marginRight) + "px";
-        const width = String(stylesOf(el).get("width"));
-        if (width === "auto" || width.includes("%")) values.width = "auto";
+        const [left, right] = [from.left + px(edge.borderLeftWidth), from.right - px(edge.borderRightWidth)];
+        values.top = px(style.top) - from.top - px(edge.borderTopWidth) + "px";
+        // In a frame as wide as the window its own places at the sides stay true, also on the sheet.
+        if (left > 1 || right < innerWidth - 1) {
+          Object.assign(values, { left: px(style.left) - left + "px", right: px(style.right) - (innerWidth - right) + "px" });
+          const width = String(stylesOf(el).get("width"));
+          if (width === "auto" || width.includes("%")) values.width = "auto";
+        }
       }
     }
     // Wide things stay cut at the box's sides, as they were.

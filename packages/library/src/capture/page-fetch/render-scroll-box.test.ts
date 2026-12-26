@@ -86,6 +86,22 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     for (const word of ["quokka", "line-1 ", "last-line"]) expect(pagesWith(pages, word), word).toHaveLength(1);
   });
 
+  // What the element itself, or one around it, is moved by must not count twice.
+  it.each([
+    ["centred by a shift of its own", 240, 1040, `<div style="position:relative"><main style="position:fixed;top:0;bottom:0;left:50%;width:100%;max-width:800px;transform:translateX(-50%);overflow:auto">${text}</main></div>`],
+    ["in a part of the page that holds it to itself", 250, 1280, `<div style="position:relative;height:100%"><nav style="position:absolute;width:250px">list</nav>
+      <div style="margin-left:250px;height:100%;transform:translateZ(0)"><main style="position:fixed;inset:0;overflow:auto">${text}</main></div></div>`],
+    ["in a frame with an edge", 270, 1260, `<div style="position:relative;margin-left:250px;border:20px solid #000;height:300px"><main style="position:fixed;top:0;bottom:0;left:270px;right:20px;overflow:auto">${text}</main></div>`],
+    ["as wide as the window without a list", 250, 1280, `<div style="position:relative;margin-left:250px;height:300px"><main style="position:fixed;top:0;bottom:0;left:250px;width:calc(100% - 250px);overflow:auto">${text}</main></div>`],
+  ])("keeps a fixed box at its place: %s", async (_, left, right, markup) => {
+    const result = await see(`<style>html,body{margin:0;height:100%}main{background:rgb(200,220,240);padding:0 8px;box-sizing:border-box}</style>${markup}`);
+    expect(result.pngSize!.height).toBeGreaterThan(2500);
+    expect(await colours(result.png!, [[left + 2, 1500], [right - 3, 1500], [left - 30, 1500]])).toEqual(["200,220,240", "200,220,240", "255,255,255"]);
+    expect(await colours(result.png!, [[left + 2, 2]])).toEqual(["200,220,240"]);
+    // On the sheet the text is no narrow column.
+    expect((await pdfPages(result.pdf)).length).toBeLessThan(9);
+  });
+
   it("does not open a fixed list that hides an article which scrolls by itself", async () => {
     const result = await see(`${lines(40)}<div style="position:fixed;inset:0;background:#fff;overflow:auto">${"<p>vendor with some words about it</p>".repeat(700)}</div>`);
     expect(result.png!.equals(result.before)).toBe(true);

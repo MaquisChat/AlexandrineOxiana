@@ -91,7 +91,7 @@ export async function pdfPages(pdf: Buffer | undefined) {
       const page = await document.getPage(n);
       const height = page.getViewport({ scale: 1 }).height;
       const items = (await page.getTextContent()).items.flatMap((item) => "str" in item && item.str.trim()
-        ? [{ text: item.str, top: (height - item.transform[5]) / 0.75, size: Math.abs(item.transform[3]) / 0.75 }] : []);
+        ? [{ text: item.str, top: (height - item.transform[5]) / 0.75, left: item.transform[4] / 0.75, size: Math.abs(item.transform[3]) / 0.75 }] : []);
       const { fnArray, argsArray } = await page.getOperatorList();
       const fills = fnArray.flatMap((fn, i) => fn === OPS.setFillRGBColor ? [String(argsArray[i])] : []);
       pages.push({ items, text: items.map((item) => item.text).join(" "), drawn: fnArray.length, fills });
