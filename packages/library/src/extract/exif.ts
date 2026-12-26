@@ -18,8 +18,8 @@ let instance: ExifTool | undefined;
 export const EXIFTOOL_TASK_TIMEOUT_MS = 120_000;
 
 function exiftool(): ExifTool {
-  // geolocation off: no reverse lookups; no time zone is inferred from GPS (tzOffset comes only
-  // from what the file states).
+  // geolocation off: no reverse lookups. The reader still guesses a time zone, from the place or from a second time;
+  // `mediaFromTags` leaves such a guess out.
   instance ??= new ExifTool({ maxProcs: 2, geolocation: false, taskTimeoutMillis: EXIFTOOL_TASK_TIMEOUT_MS });
   return instance;
 }
@@ -78,6 +78,9 @@ const text = (v: unknown): string | undefined => (typeof v === "string" && clean
 /** Tags (as exiftool-vendored names them, without group) that name a place without coordinates (R85). */
 const PLACE_TAG = /^(?:City|Sub-?location|Province-?State|State|Country|Country-PrimaryLocationName|CountryCode|Location|LocationName|LocationCreated\w*|LocationShown\w*)$/u;
 
+/** `tzSource` when the zone is one that the file states in an entry of its own; every other source is a guess of the reader's. */
+const STATED_ZONE = /^(?:TimeZone|TimeZoneOffset|OffsetTimeOriginal|OffsetTimeDigitized)(?: |$)/u;
+
 /** Maps ExifTool tags to MediaMetadata (pure; exported for tests). */
 export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): MediaMetadata {
   const m: MediaMetadata = {};
@@ -107,7 +110,10 @@ export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): Media
       break;
     }
   }
-  if (captured) m.capturedAt = captured.iso;
+  // A guessed zone is left out, the local time stays (FR-1058). Not for films: their times are world time by the
+  // standard, and the reader has moved them into the guessed zone, so without it the moment would be lost.
+  const guessed = (from as DateLike | undefined)?.inferredZone === true && !STATED_ZONE.test(String(t.tzSource ?? "")) && !String(t.MIMEType ?? "").startsWith("video/");
+  if (captured) m.capturedAt = guessed ? captured.iso.replace(/(?:Z|[+-]\d{2}:\d{2})$/u, "") : captured.iso;
   // The zone goes with the time it belongs to: a film's own zone only beside its time of filming.
   const offset = text(t.OffsetTimeOriginal);
   if (filmedInZone !== undefined && from === filmedInZone) {
