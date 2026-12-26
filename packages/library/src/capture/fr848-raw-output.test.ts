@@ -90,8 +90,9 @@ const YT = "https://www.youtube.com/watch?v=aoTest00001&si=trackme&utm_source=sh
 const POST = "aoTest00001";
 const TITLE = "Market day in Kumasi: a walk through the stalls";
 const INFO_MARKERS = ["fake-secret-cookie", "sig=SECRET"];
-const TT_PROFILE = "https://www.tiktok.com/@fake.dancer?lang=en&is_from_webapp=1";
-const TT_POST = "7100000000000000001";
+/** A channel, not a TikTok profile: TikTok gives no comments (FR-1129). */
+const YT_PROFILE = "https://www.youtube.com/@fake.dancer?si=trackme";
+const YT_POST = "fakeDance01";
 const COMMENT_MARKERS = ["Lovely!", "commenter_one", "FAKECOOKIE"];
 
 let tmp: string;
@@ -226,12 +227,12 @@ async function hasPostAfterPause(projectId: string, postId: string, ms = 1000): 
   return hasPost(projectId, postId);
 }
 
-/** A one-item TikTok profile for the fake downloader (its item's download, asked with comments, writes a raw comment list). */
+/** A one-item YouTube channel for the fake downloader (its item's download, asked with comments, writes a raw comment list). */
 async function oneItemProfile(): Promise<void> {
   await writeFile(
     join(tmp, "profile.json"),
     JSON.stringify({
-      platform: "tiktok",
+      platform: "youtube",
       handle: "fake.dancer",
       displayName: "Fake Dancer",
       bio: "Synthetic test profile. Nothing here is real.",
@@ -239,7 +240,7 @@ async function oneItemProfile(): Promise<void> {
       avatar: "https://p16.example/avatar.jpeg",
       followers: 1,
       following: 1,
-      items: [{ id: TT_POST, caption: "Dance number 1", timestamp: 1767312000 }],
+      items: [{ id: YT_POST, caption: "Dance number 1", timestamp: 1767312000 }],
     }),
   );
   process.env.FAKE_PROFILE_FILE = join(tmp, "profile.json");
@@ -250,7 +251,7 @@ const isComments = (p: string) => /[/\\]capture-[^/\\]+[/\\][^/\\]+\.comments\.j
 const listed = (meta: Record<string, unknown>, key: string): string[] => (Array.isArray(meta[key]) ? (meta[key] as string[]) : []);
 /** The stored platform-comments originals of the profile's post. */
 async function storedComments(projectId: string): Promise<string[]> {
-  const post = (await Promise.all(repo.listSourceIds(projectId).map((id) => repo.getSource(projectId, id)))).find((sf) => sf.source.identifiers.platformPostId === TT_POST);
+  const post = (await Promise.all(repo.listSourceIds(projectId).map((id) => repo.getSource(projectId, id)))).find((sf) => sf.source.identifiers.platformPostId === YT_POST);
   const out: string[] = [];
   for (const a of post?.assets.filter((x) => x.kind === "platform-comments") ?? []) out.push(await readFile(storedPath(a), "utf8"));
   return out;
@@ -523,7 +524,7 @@ describe("FR-848: the raw comment lists and the unclassified downloads leave bef
     await writeFile(
       join(tmp, "profile.json"),
       JSON.stringify({
-        platform: "tiktok",
+        platform: "youtube",
         handle: "fake.dancer",
         displayName: "Fake Dancer",
         bio: "Synthetic test profile. Nothing here is real.",
@@ -531,7 +532,7 @@ describe("FR-848: the raw comment lists and the unclassified downloads leave bef
         avatar: "https://p16.example/avatar.jpeg",
         followers: 1,
         following: 1,
-        items: [{ id: TT_POST, caption: "Dance number 1", timestamp: 1767312000 }],
+        items: [{ id: YT_POST, caption: "Dance number 1", timestamp: 1767312000 }],
       }),
     );
     process.env.FAKE_PROFILE_FILE = join(tmp, "profile.json");
@@ -546,14 +547,14 @@ describe("FR-848: the raw comment lists and the unclassified downloads leave bef
       );
       seen.push({ source: await hasPostAfterPause(p.id, m[2]!), stripped });
     };
-    const h = await heldCapture((w) => createLinkCapture({ repo, worker: w, index: handle }).captureProfile(p.id, TT_PROFILE, { transcribe: true, transcribeModel: "tiny", includeComments: true, maxItems: 1 }));
+    const h = await heldCapture((w) => createLinkCapture({ repo, worker: w, index: handle }).captureProfile(p.id, YT_PROFILE, { transcribe: true, transcribeModel: "tiny", includeComments: true, maxItems: 1 }));
     expect(seen).toEqual([{ source: false, stripped: true }]);
     for (const dir of await captureDirs()) {
       const names = await walk(join(tmpDir(), dir));
       expect(names.filter((n) => n.endsWith(".comments.json") || n.endsWith(".info.json"))).toEqual([]);
     }
     // the stored comments original, as in profile-capture.test.ts's comments test
-    const post = (await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)))).find((sf) => sf.source.identifiers.platformPostId === TT_POST)!;
+    const post = (await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)))).find((sf) => sf.source.identifiers.platformPostId === YT_POST)!;
     const c = post.assets.filter((a) => a.kind === "platform-comments");
     expect(c).toHaveLength(1);
     const text = await readFile(storedPath(c[0]!), "utf8");
@@ -641,7 +642,7 @@ describe("FR-848: the raw comment lists and the unclassified downloads leave bef
     const p = await project(COMMENTS_GOV);
     const d = await holdOtherDestruction(p.id);
     const links = linkAtPublish(isComments);
-    const h = await heldCapture((w) => createLinkCapture({ repo, worker: w, index: handle }).captureProfile(p.id, TT_PROFILE, profileOpts(true)));
+    const h = await heldCapture((w) => createLinkCapture({ repo, worker: w, index: handle }).captureProfile(p.id, YT_PROFILE, profileOpts(true)));
     for (const dir of await captureDirs()) expect((await walk(join(tmpDir(), dir))).filter((n) => n.endsWith(".comments.json"))).toEqual([]);
     expect(links).toHaveLength(1);
     expect(await zeros(links[0]!)).toBe(true);
@@ -678,7 +679,7 @@ describe("FR-848: the raw comment lists and the unclassified downloads leave bef
     const p = await project(COMMENTS_GOV);
     let collided = 0;
     const h = await heldCapture(
-      (w) => createLinkCapture({ repo, worker: w, index: handle }).captureProfile(p.id, TT_PROFILE, profileOpts(true)),
+      (w) => createLinkCapture({ repo, worker: w, index: handle }).captureProfile(p.id, YT_PROFILE, profileOpts(true)),
       async (r, work) => {
         if (listed(r.meta, "comments").length === 0) return;
         collided++;
@@ -705,21 +706,21 @@ describe("FR-848: the raw comment lists and the unclassified downloads leave bef
     let raws: string[] = [];
     const atStore: Array<Record<string, boolean>> = [];
     storeHooks.onStore = (draft) => {
-      if (draft.identifiers.platformPostId !== TT_POST) return;
+      if (draft.identifiers.platformPostId !== YT_POST) return;
       atStore.push(Object.fromEntries(raws.map((f) => [basename(f), ended.has(f)])));
     };
     const worker = wrapped({
       afterDownload: async (r, work) => {
         const comments = listed(r.meta, "comments");
         if (comments.length === 0) return;
-        const chat = join(work, `${TT_POST}.live_chat.json`);
+        const chat = join(work, `${YT_POST}.live_chat.json`);
         await writeFile(chat, JSON.stringify([{ author: "chat_author_x", message: "hello from the replay" }]));
         listOf(r.meta, "files").push(chat);
         raws = await Promise.all([...listed(r.meta, "infoJson"), ...comments, chat].map((f) => realpath(f)));
       },
     });
-    expect(await createLinkCapture({ repo, worker, index: handle }).captureProfile(p.id, TT_PROFILE, profileOpts(false))).toMatchObject({ created: 1 });
-    expect(raws.map((f) => basename(f))).toEqual([expect.stringMatching(/\.info\.json$/u), expect.stringMatching(/\.comments\.json$/u), `${TT_POST}.live_chat.json`]);
+    expect(await createLinkCapture({ repo, worker, index: handle }).captureProfile(p.id, YT_PROFILE, profileOpts(false))).toMatchObject({ created: 1 });
+    expect(raws.map((f) => basename(f))).toEqual([expect.stringMatching(/\.info\.json$/u), expect.stringMatching(/\.comments\.json$/u), `${YT_POST}.live_chat.json`]);
     expect(atStore).toEqual([Object.fromEntries(raws.map((f) => [basename(f), true]))]);
   });
 });
@@ -844,7 +845,7 @@ describe("FR-848 (ruling 1f): a removal that fails, a lock during the removal", 
       failed++;
       return Promise.reject(Object.assign(new Error("EACCES: permission denied, rm"), { code: "EACCES" }));
     };
-    const r = await createLinkCapture({ repo, worker: client, index: handle }).captureProfile(p.id, TT_PROFILE, profileOpts(false));
+    const r = await createLinkCapture({ repo, worker: client, index: handle }).captureProfile(p.id, YT_PROFILE, profileOpts(false));
     expect(failed).toBe(1);
     expect(r).toMatchObject({ created: 1 });
     const stored = await storedComments(p.id);

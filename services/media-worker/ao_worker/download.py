@@ -11,11 +11,16 @@ with `TOOL_NOT_INSTALLED` (tool `image-downloader`).
 
 Comments (`includeComments`): yt-dlp `--write-comments` puts them in the info JSON; the worker moves
 them to `<id>.comments.json` next to it (listed in `meta.comments`, never in `files` or `infoJson`).
+Comments that a site sends unasked are taken out and not kept (FR-1007).
 gallery-dl has no comment support for the platforms used here: the option is ignored and
 `meta.commentsUnsupported` is true.
 
+A list (`flatList`): yt-dlp takes the posts (`entries`) out of every info JSON it cleans, so a list is asked
+for uncleaned (`--no-clean-info-json`) and cleaned here, the posts kept (`_clean_lists`, FR-1006).
+
 An enumeration (`flatList` or `metadataOnly`) that stops with an error after writing metadata is
-returned as partial (`meta.partial`, `meta.errorCode`), not failed.
+returned as partial (`meta.partial`, `meta.errorCode`), not failed; a list only when at least one post came. A list the tool
+calls whole but warns about (`_SHORT_LIST_RE`) is partial too; one without `entries` fails.
 
 Privacy: URLs are logged without query string, fragment or credentials; cookie options are never
 logged; error details are redacted the same way.
@@ -79,10 +84,12 @@ YTDLP_MAX_BYTES = 200 * 1024 * 1024
 SUMS_MAX_BYTES = 1024 * 1024
 _TAG_RE = re.compile(r"^\d{4}\.\d{2}\.\d{2}(\.\d+)?$")
 
-ERROR_CODES = ("LOGIN_REQUIRED", "RATE_LIMITED", "NOT_FOUND_OR_REMOVED", "GEO_BLOCKED", "PRIVATE", "EXTRACTOR_ERROR", "DISK_FULL", "NETWORK_LOST", "TOOL_NOT_INSTALLED")
+ERROR_CODES = ("NO_SUCH_TAB", "LOGIN_REQUIRED", "RATE_LIMITED", "NOT_FOUND_OR_REMOVED", "GEO_BLOCKED", "PRIVATE", "EXTRACTOR_ERROR", "DISK_FULL", "NETWORK_LOST", "TOOL_NOT_INSTALLED")
 
 # First match wins; the order matters ("Private video. Sign in if ..." is PRIVATE, not LOGIN_REQUIRED).
 _ERROR_PATTERNS = [
+    # A YouTube channel without the type of video that was asked for (the library lists its other types).
+    ("NO_SUCH_TAB", re.compile(r"This channel does not have a \w+ tab")),
     ("TOOL_NOT_INSTALLED", re.compile(r"ffmpeg not found", re.I)),
     ("PRIVATE", re.compile(r"private video|this (account|profile|user) is private|is private\b|private (account|profile|post)", re.I)),
     ("GEO_BLOCKED", re.compile(r"not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)", re.I)),
@@ -415,7 +422,9 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
     if params.get("archiveFile"):
         args += ["--download-archive", params["archiveFile"]]
     if params.get("flatList"):
-        args.append("--flat-playlist")
+        args += ["--flat-playlist", "--no-clean-info-json"]  # cleaned by _clean_lists (FR-1006)
+        # YouTube's lists give no date but "3 weeks ago": asked for as a rough one (the library's date limits use it).
+        args += ["--extractor-args", "youtubetab:approximate_date"]
     if params.get("maxItems"):
         args += ["--playlist-end", str(int(params["maxItems"]))]
     if params.get("dateAfter"):
@@ -554,19 +563,70 @@ def _is_finished_media(path: str) -> bool:
     return Path(name).suffix.lower() in _MEDIA_SUFFIXES and not _UNJOINED_RE.search(name)
 
 
-def _split_comments(out: Path) -> None:
-    """Moves yt-dlp's `comments` out of each info JSON into `<id>.comments.json` next to it."""
+# What yt-dlp takes out of an info JSON it cleans (`YoutubeDL.sanitize_info`, the same from 2024.12.23 to 2026.11.23),
+# but for `entries`, the posts of a list; and what a post in a list can carry besides: request headers and cookies.
+_PRIVATE_KEYS = frozenset({
+    "requested_downloads", "requested_formats", "requested_subtitles", "requested_entries", "filepath", "_filename",
+    "filename", "infojson_filename", "original_url", "playlist_autonumber", "_format_sort_fields", "http_headers", "cookies",
+})
+
+
+def _cleaned(value: object) -> object:
+    if isinstance(value, dict):
+        return {k: _cleaned(v) for k, v in value.items() if v is not None and not k.startswith("__") and k not in _PRIVATE_KEYS}
+    return [_cleaned(v) for v in value] if isinstance(value, list) else value
+
+
+def _rewrite_json(path: Path, value: object) -> None:
+    """Replaces a JSON file in one step (`.tmp` files are never listed)."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# A list that ended early although the tool reports success (both are only warnings to it, in the same words from 2024.12.23
+# to 2026.11.23): a page that stayed empty, or posts in a form the tool cannot read.
+_SHORT_LIST_RE = re.compile(r"Incomplete data received(?!\. Retrying)|Unsupported lockup view model content type")
+
+
+def _clean_lists(out: Path) -> int | None:
+    """Cleans each info JSON of a list as yt-dlp cleans every other one and keeps its posts. Gives how many posts there are;
+    None when no file holds a list of posts at all."""
+    posts = None
     for p in sorted(out.rglob("*.info.json")):
         try:
             info = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except ValueError:  # cut off while it was written: nothing can be read from it
             continue
-        if not isinstance(info, dict) or "comments" not in info:
+        entries = info.get("entries") if isinstance(info, dict) else None
+        if isinstance(entries, list):
+            posts = (posts or 0) + sum(isinstance(e, dict) for e in entries)
+        _rewrite_json(p, _cleaned(info))
+    return posts
+
+
+def _without_comments(value: object) -> object:
+    """The same without any list named `comments`, at every level (a number of that name is a count and stays)."""
+    if isinstance(value, dict):
+        return {k: _without_comments(v) for k, v in value.items() if not (k == "comments" and isinstance(v, list))}
+    return [_without_comments(v) for v in value] if isinstance(value, list) else value
+
+
+def _take_out_comments(out: Path, wanted: bool) -> None:
+    """Takes people's comments out of every info JSON of yt-dlp (FR-1007): the tool sends them for some sites whether they
+    were asked for or not. Asked for (`wanted`), a post's comments go to `<id>.comments.json` next to it; otherwise nothing
+    of them is kept."""
+    for p in sorted(out.rglob("*.info.json")):
+        try:
+            info = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError:  # cut off while it was written: nothing can be read from it
             continue
-        comments = info.pop("comments")
-        target = p.with_name(p.name[: -len(".info.json")] + COMMENTS_SUFFIX)
-        target.write_text(json.dumps(comments if isinstance(comments, list) else [], ensure_ascii=False), encoding="utf-8")
-        p.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+        rest = _without_comments(info)
+        if rest == info:
+            continue
+        if wanted and isinstance(info, dict) and isinstance(info.get("comments"), list):
+            _rewrite_json(p.with_name(p.name[: -len(".info.json")] + COMMENTS_SUFFIX), info["comments"])
+        _rewrite_json(p, rest)
 
 
 def run(job: Job, ctx: JobContext) -> dict:
@@ -616,21 +676,27 @@ def run(job: Job, ctx: JobContext) -> dict:
         stderr = errf.read()
 
     comments_wanted = bool(params.get("includeComments"))
-    if comments_wanted and tool == "yt-dlp":
-        _split_comments(out)
+    is_list = tool == "yt-dlp" and bool(params.get("flatList"))
+    posts = _clean_lists(out) if is_list else None
+    if tool == "yt-dlp":
+        _take_out_comments(out, comments_wanted)
     files, infos, comments = _list_outputs(out, tool, params.get("archiveFile"))
     meta = {"files": files, "infoJson": infos, "comments": comments, "tool": tool, "toolVersion": version, "partial": False}
     if comments_wanted and tool != "yt-dlp":
         meta["commentsUnsupported"] = True
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
-    if rc != 0:
-        code = map_error(stderr)
+    # A list that came without its posts, or shorter than the tool should have made it, is told by no exit code.
+    unread = is_list and rc == 0 and (posts is None or _SHORT_LIST_RE.search(stderr) is not None)
+    if rc != 0 or unread:
+        code = "EXTRACTOR_ERROR" if unread else map_error(stderr)
         detail = redact("\n".join(stderr.strip().splitlines()[-20:]))
         if tool == "yt-dlp" and not enumeration:
             # Info JSON, captions and the thumbnail are written before the picture and sound, so they
             # prove nothing. A lost connection, a full disk or a vanished ffmpeg always fails; any other
             # failure is partial only when a finished video or audio file was written.
             keep = code not in DOWNLOAD_FAILS_ALWAYS and any(_is_finished_media(f) for f in files)
+        elif is_list:
+            keep = bool(posts)  # nothing listed: the list failed, with its own reason
         else:
             keep = bool(files or (enumeration and infos))
         if keep:

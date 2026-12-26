@@ -76,7 +76,9 @@ each capture. Using these tools may conflict with platform terms of service.
   `capture` decision is evaluated again without auditing an allow; a deny (governance edited, a
   protocol expired during the download) stops with `POLICY_CHANGED`, nothing stored, one deny audited.
 - **Profile capture** (`profile-capture.ts`, spec 5.5): one audited `capture` decision per run;
-  the profile is listed with `flatList`/metadata only, then each post not yet known goes through the
+  the profile is listed with `flatList`/metadata only (yt-dlp takes the posts out of every info file it
+  cleans, so a list is asked for uncleaned, `--no-clean-info-json`, and the worker cleans it by yt-dlp's
+  own rule with the posts kept, before anything is handed on; FR-1006), then each post not yet known goes through the
   link-capture per-item path with the run's ImportBatch (kind `profile-capture`,
   `imports/batch-<NNNN>/{batch.json, journal.jsonl}`) id in provenance. State lives in
   `profiles/<platform>-<handle or P-code>/` (`profile.json` with `knownPostIds`, `archive.txt` in
@@ -86,11 +88,15 @@ each capture. Using these tools may conflict with platform terms of service.
   archived posts out of the list, which would break removed-post detection); the library skips
   known posts itself. `profile.json` also keeps `knownPosts` (per post: the listing/tab it was
   found in, and the availability to restore if it disappears and returns). YouTube channels are
-  listed through their tabs (`/videos`, `/shorts`), never the bare channel (which lists tabs).
+  listed through their tabs (`/videos`, `/shorts`), never the bare channel (which lists tabs); a channel
+  without one of the tabs asked for is captured through the others.
   Posts missing from a list are marked `unavailable-on-platform` only for listings that came back
   whole in this run: not cut short, not nested, not shorter than the platform's own count, no
   date or number limit (gallery-dl's range counts files, not posts), the run not paused, and the
-  list sharing at least half of the known posts of those listings (sanity guard). Bookkeeping files
+  list sharing at least half of the known posts of those listings (sanity guard). A list proves a post
+  gone only where it still went on: one older than the last post listed may lie beyond the list's end
+  and is left as it is, and the list then counts as not whole (R1168, ruling 4), unless the platform
+  itself says how many posts there are (Instagram through gallery-dl; yt-dlp only counts what it got). Bookkeeping files
   (`profile.json`, `archive.txt`, the batch record, the report) are still written after a run stops
   (rate limit, `POLICY_CHANGED`): they record what happened, not new captured data. The batch
   record is written first (`state: running`), before the profile source; a run interrupted later
@@ -102,7 +108,7 @@ each capture. Using these tools may conflict with platform terms of service.
   Comments (`includeComments`, off by default) need a `store` decision with `identifiable: true`
   before any download; the worker's yt-dlp `--write-comments` output is moved to
   `<id>.comments.json` and stored, stripped, as a separate `platform-comments` original (gallery-dl:
-  unsupported, `commentsUnsupported`).
+  unsupported, `commentsUnsupported`). Comments a site sends unasked are kept nowhere (FR-1007).
 
 ### Optional tools on first use (Task 48a, R126, R133)
 

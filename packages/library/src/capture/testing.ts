@@ -41,6 +41,8 @@ export interface ToolWorker {
 // First match wins; the order matters ("Private video. Sign in if ..." is PRIVATE, not LOGIN_REQUIRED).
 // Its cases, shared with the worker's tests: services/media-worker/tests/fixtures/download-error-cases.json (FR-773).
 export const ERROR_PATTERNS: Array<[string, RegExp]> = [
+  // A YouTube channel without the type of video that was asked for (the library lists its other types).
+  ["NO_SUCH_TAB", /This channel does not have a \w+ tab/],
   ["TOOL_NOT_INSTALLED", /ffmpeg not found/i],
   ["PRIVATE", /private video|this (account|profile|user) is private|is private\b|private (account|profile|post)/i],
   ["GEO_BLOCKED", /not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)/i],
@@ -97,7 +99,7 @@ export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, 
     "--retries", "3",
   ];
   if (p.archiveFile) args.push("--download-archive", String(p.archiveFile));
-  if (p.flatList) args.push("--flat-playlist");
+  if (p.flatList) args.push("--flat-playlist", "--no-clean-info-json", "--extractor-args", "youtubetab:approximate_date");
   if (p.maxItems) args.push("--playlist-end", String(Math.trunc(Number(p.maxItems))));
   if (p.dateAfter) args.push("--dateafter", String(p.dateAfter));
   if (p.dateBefore) args.push("--datebefore", String(p.dateBefore));
@@ -157,11 +159,13 @@ function isFinishedMedia(path: string): boolean {
 /**
  * Whether a job that ended with an error keeps what it wrote (partial) or fails (the worker's rule):
  * a yt-dlp download is kept only when a finished video or audio file was written and the failure is
- * not a lost connection, a full disk or a missing ffmpeg; an enumeration keeps what it listed.
+ * not a lost connection, a full disk or a missing ffmpeg; an enumeration keeps what it listed, a
+ * yt-dlp list only when at least one post (`posts`) came.
  */
-export function downloadKept(tool: string, p: Record<string, unknown>, code: string, files: string[], infos: string[]): boolean {
+export function downloadKept(tool: string, p: Record<string, unknown>, code: string, files: string[], infos: string[], posts?: number): boolean {
   const enumeration = !!(p.flatList || p.metadataOnly);
   if (tool === "yt-dlp" && !enumeration) return !DOWNLOAD_FAILS_ALWAYS.has(code) && files.some(isFinishedMedia);
+  if (tool === "yt-dlp" && p.flatList) return !!posts;
   return files.length > 0 || (enumeration && infos.length > 0);
 }
 
@@ -213,6 +217,45 @@ function run(cmd: string, args: string[]): Promise<{ code: number; stdout: strin
   });
 }
 
+/** What the worker takes out of a list's info JSON (its `_PRIVATE_KEYS`, FR-1006): what yt-dlp cleans, but for the posts. */
+const PRIVATE_KEYS = new Set([
+  "requested_downloads", "requested_formats", "requested_subtitles", "requested_entries", "filepath", "_filename",
+  "filename", "infojson_filename", "original_url", "playlist_autonumber", "_format_sort_fields", "http_headers", "cookies",
+]);
+const cleaned = (v: unknown): unknown =>
+  Array.isArray(v)
+    ? v.map(cleaned)
+    : v !== null && typeof v === "object"
+      ? Object.fromEntries(Object.entries(v).filter(([k, x]) => x !== null && !k.startsWith("__") && !PRIVATE_KEYS.has(k)).map(([k, x]) => [k, cleaned(x)]))
+      : v;
+/** A list that ended early although the tool reports success (the worker's `_SHORT_LIST_RE`). */
+const SHORT_LIST_RE = /Incomplete data received(?!\. Retrying)|Unsupported lockup view model content type/;
+
+/** The worker's `_clean_lists`: cleans each list, keeps its posts and counts them; undefined when no file holds a list. */
+async function cleanLists(out: string): Promise<number | undefined> {
+  let posts: number | undefined;
+  for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
+    const info = JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>;
+    if (Array.isArray(info.entries)) posts = (posts ?? 0) + info.entries.filter((e) => e !== null && typeof e === "object").length;
+    await writeFile(join(out, n), JSON.stringify(cleaned(info)));
+  }
+  return posts;
+}
+
+/** The same without any list named `comments`, at every level (a number of that name is a count and stays). */
+const withoutComments = (v: unknown): unknown =>
+  Array.isArray(v) ? v.map(withoutComments)
+  : v !== null && typeof v === "object" ? Object.fromEntries(Object.entries(v).filter(([k, x]) => !(k === "comments" && Array.isArray(x))).map(([k, x]) => [k, withoutComments(x)]))
+  : v;
+/** As the worker does (FR-1007): people's comments leave every info JSON, and go to <id>.comments.json only when asked for. */
+async function takeOutComments(out: string, wanted: boolean): Promise<void> {
+  for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
+    const info = JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>;
+    if (wanted && Array.isArray(info.comments)) await writeFile(join(out, n.replace(/\.info\.json$/, ".comments.json")), JSON.stringify(info.comments));
+    await writeFile(join(out, n), JSON.stringify(withoutComments(info)));
+  }
+}
+
 async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<string, unknown>> {
   const p = body.params;
   const tool = (p.tool as string | undefined) ?? "yt-dlp";
@@ -226,16 +269,9 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   const args = tool === "yt-dlp" ? ytdlpArgs(body.input, out, p, ffmpeg) : gallerydlArgs(body.input, out, p);
   const version = (await run(tool, ["--version"])).stdout.trim().split("\n")[0] ?? null;
   const r = await run(tool, args);
-  // yt-dlp's comments move out of the info JSON into <id>.comments.json (as the worker does).
-  if (p.includeComments && tool === "yt-dlp") {
-    for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
-      const info = JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>;
-      if (!("comments" in info)) continue;
-      const { comments, ...rest } = info;
-      await writeFile(join(out, n.replace(/\.info\.json$/, ".comments.json")), JSON.stringify(Array.isArray(comments) ? comments : []));
-      await writeFile(join(out, n), JSON.stringify(rest));
-    }
-  }
+  const isList = tool === "yt-dlp" && !!p.flatList;
+  const posts = isList ? await cleanLists(out) : undefined;
+  if (tool === "yt-dlp") await takeOutComments(out, !!p.includeComments);
   const files: string[] = [];
   const infos: string[] = [];
   const comments: string[] = [];
@@ -250,9 +286,10 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   }
   const meta: Record<string, unknown> = { files, infoJson: infos, comments, tool, toolVersion: version, partial: false };
   if (p.includeComments && tool !== "yt-dlp") meta.commentsUnsupported = true;
-  if (r.code !== 0) {
-    const code = mapError(r.stderr);
-    if (!downloadKept(tool, p, code, files, infos)) {
+  const unread = isList && r.code === 0 && (posts === undefined || SHORT_LIST_RE.test(r.stderr));
+  if (r.code !== 0 || unread) {
+    const code = unread ? "EXTRACTOR_ERROR" : mapError(r.stderr);
+    if (!downloadKept(tool, p, code, files, infos, posts)) {
       // ffmpeg went away while the job ran: named as the missing tool.
       if (code === "TOOL_NOT_INSTALLED") return { status: "failed", error: { code, message: "ffmpeg is not installed", tool: "ffmpeg" } };
       const reason = platformReason(r.stderr, code);

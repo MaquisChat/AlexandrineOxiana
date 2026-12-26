@@ -86,7 +86,8 @@ export function stripSnapshot<T>(value: T, opts: StripOptions = {}): T {
     if (isRecord(v)) {
       const out: Record<string, unknown> = {};
       for (const [k, x] of Object.entries(v)) {
-        if (dropKey(k)) continue;
+        // People's comments are stored only in the comments file, and only when asked for (FR-1007).
+        if (dropKey(k) || (k === "comments" && Array.isArray(x))) continue;
         const w = walk(x);
         if (w !== DROP) out[k] = w;
       }

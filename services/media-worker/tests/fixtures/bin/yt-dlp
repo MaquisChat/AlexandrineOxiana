@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fake yt-dlp for tests. Mode from FAKE_YTDLP_MODE: ok (default), login, ratelimit-partial, ratelimit-flat (the info JSON
-only, then 429), hang; FAKE_YTDLP_STDERR (fail with that stderr); FAKE_ENV_FILE dumps the env. With --write-comments the info JSON carries `comments` (as yt-dlp's does)."""
+only, then 429), hang; FAKE_YTDLP_STDERR (fail with that stderr); FAKE_ENV_FILE dumps the env. With --write-comments the info JSON carries `comments` (as yt-dlp's does).
+With --flat-playlist it writes a list: two posts as `entries`, and what the real tool puts beside them (seen offline, 2026.11.23). FAKE_YTDLP_INFO (JSON) is laid
+over the info JSON; FAKE_YTDLP_WARNING is a warning told on the way. test_real_ytdlp.py holds this stand-in to the real tool."""
 import json, os, subprocess, sys, time
 from pathlib import Path
 
@@ -38,13 +40,37 @@ if mode == "hang":
     print("[download]   1.0% of 10.00MiB", flush=True)
     time.sleep(300)
     sys.exit(0)
+# As the real tool (YoutubeDL.sanitize_info, 2024.12.23 to 2026.11.23): these leave every info JSON, the posts of a list
+# (`entries`) among them, unless --no-clean-info-json is given.
+PRIVATE = {"requested_downloads", "requested_formats", "requested_subtitles", "requested_entries", "entries", "filepath", "_filename", "filename",
+           "infojson_filename", "original_url", "playlist_autonumber"}
+
+
+def cleaned(value):
+    if isinstance(value, dict):
+        return {k: cleaned(v) for k, v in value.items() if v is not None and not k.startswith("__") and k not in PRIVATE}
+    return [cleaned(v) for v in value] if isinstance(value, list) else value
+
+
 info = {"id": "abc123", "title": "Test video", "webpage_url": url}
+if "--flat-playlist" in args:
+    posts = [{"_type": "url", "id": f"post{n}", "url": f"https://www.youtube.com/watch?v=post{n}", "title": f"Post {n}", "duration": 42.0, "timestamp": None,
+              "__x_forwarded_for_ip": None, "http_headers": {"Referer": url, "Cookie": "SECRET"}} for n in (2, 1)]
+    if mode == "ratelimit-flat":
+        posts.append(None)  # the page that failed leaves an empty place
+    info.update(_type="playlist", title="Test list", original_url=url + "?si=SECRET", playlist_count=2, requested_entries=[1, 2], availability=None,
+                thumbnails=[{"url": "https://i.test/a.jpg", "filepath": str(out / "abc123.jpg")}], entries=posts)
+info.update(json.loads(os.environ.get("FAKE_YTDLP_INFO", "{}")))
 if "--write-comments" in args:
     info.update(comment_count=1, comments=[{"id": "c1", "author": "someone", "text": "Nice video"}])
-(out / "abc123.info.json").write_text(json.dumps(info))
+(out / "abc123.info.json").write_text(json.dumps(info if "--no-clean-info-json" in args else cleaned(info)))
+if os.environ.get("FAKE_YTDLP_WARNING"):
+    print("WARNING: " + os.environ["FAKE_YTDLP_WARNING"], file=sys.stderr)
 if mode == "ratelimit-flat":
     print("ERROR: [youtube:tab] someone: HTTP Error 429: Too Many Requests", file=sys.stderr)
     sys.exit(1)
+if "--flat-playlist" in args:
+    sys.exit(0)
 (out / "abc123.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
 for pct in (25.0, 50.0, 100.0):
     print(f"[download] {pct:5.1f}% of 1.00MiB at 1.00MiB/s ETA 00:00", flush=True)

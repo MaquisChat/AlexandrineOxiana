@@ -563,3 +563,38 @@ def test_a_single_item_with_only_its_info_json_still_fails(worker, tmp_path, mon
     job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
     assert job["status"] == "failed"
     assert job["error"]["code"] == "RATE_LIMITED"
+
+
+def test_comments_nobody_asked_for_leave_the_details_file(tmp_path):
+    """FR-1007: one post, a post of two parts, a list; at every level, and a number named `comments` is a count and stays."""
+    said = [{"id": "c1", "author": "invented_commenter", "text": "An invented remark"}]
+    (tmp_path / "one.info.json").write_text(json.dumps({"id": "one", "comment_count": 500, "comments": said}))
+    (tmp_path / "part 1.info.json").write_text(json.dumps({"id": "part 1", "comments": 7, "comment_count": 1}))
+    (tmp_path / "part 2.info.json").write_text(json.dumps({"id": "part 2", "comments": said}))
+    (tmp_path / "list.info.json").write_text(json.dumps({"id": "list", "comments": said, "entries": [{"id": "one", "comments": said}, None]}))
+    download._take_out_comments(tmp_path, False)
+    left = {p.name: json.loads(p.read_text()) for p in tmp_path.iterdir()}
+    assert left == {
+        "one.info.json": {"id": "one", "comment_count": 500},
+        "part 1.info.json": {"id": "part 1", "comments": 7, "comment_count": 1},
+        "part 2.info.json": {"id": "part 2"},
+        "list.info.json": {"id": "list", "entries": [{"id": "one"}, None]},
+    }
+
+
+def test_comments_asked_for_move_and_nothing_stays(tmp_path):
+    said = [{"id": "c1", "author": "invented_commenter", "text": "An invented remark"}]
+    (tmp_path / "one.info.json").write_text(json.dumps({"id": "one", "comment_count": 500, "comments": said, "parts": [{"comments": said}]}))
+    download._take_out_comments(tmp_path, True)
+    left = {p.name: json.loads(p.read_text()) for p in tmp_path.iterdir()}
+    assert left == {"one.info.json": {"id": "one", "comment_count": 500, "parts": [{}]}, "one.comments.json": said}
+
+
+def test_the_worker_keeps_no_comments_that_nobody_asked_for(worker, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_YTDLP_INFO", json.dumps({"comment_count": 1, "comments": [{"id": "c1", "author": "someone", "text": "Nice video"}]}))  # as for a reel: they come unasked
+    out = tmp_path / "unasked"
+    job = worker.run("capture.download", "https://x.test/p", str(out), {"tool": "yt-dlp"})
+    assert job["status"] == "done", job
+    assert job["result"]["meta"]["comments"] == []
+    assert all("someone" not in p.read_text(errors="replace") for p in out.rglob("*") if p.is_file())
+    assert json.loads((out / "abc123.info.json").read_text())["comment_count"] == 1

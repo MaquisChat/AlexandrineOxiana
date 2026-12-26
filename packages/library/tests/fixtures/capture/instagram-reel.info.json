@@ -1,0 +1,19 @@
+{
+  "id": "CfAkEReEl01",
+  "title": "Video by fake_photographer",
+  "description": "A made-up reel at the harbour",
+  "channel": "fake_photographer",
+  "uploader": "Fake Photographer",
+  "uploader_id": "9990001",
+  "timestamp": 1767312000,
+  "upload_date": "20260102",
+  "duration": 5,
+  "webpage_url": "https://www.instagram.com/reel/CfAkEReEl01/",
+  "extractor": "Instagram",
+  "extractor_key": "Instagram",
+  "comment_count": 500,
+  "comments": [
+    { "id": "101", "author": "invented_commenter_one", "author_id": "901", "text": "An invented first remark", "timestamp": 1767312060 },
+    { "id": "102", "author": "invented_commenter_two", "author_id": "902", "text": "An invented second remark", "timestamp": 1767312120 }
+  ]
+}

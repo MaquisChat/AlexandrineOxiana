@@ -27,6 +27,8 @@ export interface ProfileMeta {
   following?: number;
   posts?: number;
   verified?: boolean;
+  /** A playlist's maker: the list has a title of its own (`displayName`) and no handle. */
+  owner?: { name?: string; handle?: string };
 }
 
 export interface ProfileEntry {
@@ -40,8 +42,12 @@ export interface ProfileEntry {
   title?: string;
   /** Unix seconds, when listed. */
   timestamp?: number;
+  /** YouTube's lists say only "3 weeks ago": `timestamp` is then the latest day that can mean, not the post's date. */
+  roughDate?: true;
   /** The recording's length in seconds, when the listing gives one (a finite number above 0). */
   durationSec?: number;
+  /** Only the place of a video that a playlist lists as deleted or private: it is no longer available. */
+  gone?: true;
   /** The listing's own JSON for this post. */
   raw: Record<string, unknown>;
 }
@@ -77,6 +83,9 @@ function entryLink(platform: Platform, id: string, given: unknown, handle: strin
   return postUrl(platform, id, handle);
 }
 
+/** How YouTube names the place of such a video (in English: yt-dlp asks in English). */
+const GONE_TITLE = /^\[(Deleted|Private) video\]$/;
+
 const linksOf = (v: unknown): string[] =>
   (Array.isArray(v) ? v : [v]).flatMap((x) => (typeof x === "string" ? [x] : isRecord(x) && typeof x.url === "string" ? [x.url] : [])).filter((x) => /^https?:\/\//i.test(x));
 
@@ -91,11 +100,14 @@ export interface Enumeration {
   nested: boolean;
   /** The platform's own count of this listing's posts, when it gives one. */
   reportedCount?: number;
+  /** How many places the list gave, to compare with that count: a playlist may hold a video twice, and YouTube counts both. */
+  places: number;
 }
 
 export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: CaptureTool): Enumeration {
   let nested = false;
   let reportedCount: number | undefined;
+  let places = 0;
   const platform = c.platform;
   const entries: ProfileEntry[] = [];
   const seen = new Set<string>();
@@ -110,15 +122,24 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
     const lists = docs.filter(isRecord).filter((d) => Array.isArray(d.entries));
     const list = lists[0] ?? docs.find(isRecord);
     if (list) {
-      const handle =
+      // A playlist's channel fields are its maker's, not the list's own.
+      const isPlaylist = c.kind === "playlist";
+      const account =
         platform === "youtube" ? (str(list.uploader_id)?.startsWith("@") ? str(list.uploader_id) : c.handle) : platform === "tiktok" ? (str(list.uploader) ? `@${str(list.uploader)!.replace(/^@+/, "")}` : c.handle) : c.handle;
+      // TikTok's list names nobody; its posts do.
+      const firstPost = platform === "tiktok" && Array.isArray(list.entries) ? (list.entries as unknown[]).find(isRecord) : undefined;
+      const accountName = str(list.channel) ?? str(list.uploader) ?? str(firstPost?.channel);
+      const handle = isPlaylist ? undefined : account;
+      const displayName = isPlaylist ? str(list.title) : accountName;
+      const owner = isPlaylist && (accountName || account) ? { ...(accountName ? { name: accountName } : {}), ...(account ? { handle: account } : {}) } : undefined;
       const thumbs = Array.isArray(list.thumbnails) ? list.thumbnails.filter(isRecord) : [];
       const page = str(list.webpage_url) ? classifyUrl(str(list.webpage_url)!) : undefined;
       if (page && page.platform === platform && page.kind === c.kind && page.canonicalUrl === c.canonicalUrl) profile.url = page.canonicalUrl;
       reportedCount = num(list.playlist_count);
       Object.assign(profile, {
         ...(handle ? { handle } : {}),
-        ...(str(list.channel) ?? str(list.uploader) ? { displayName: str(list.channel) ?? str(list.uploader) } : {}),
+        ...(displayName ? { displayName } : {}),
+        ...(owner ? { owner } : {}),
         ...(typeof list.description === "string" ? { bio: list.description } : {}),
         links: linksOf(list.links),
         ...(str(thumbs.find((t) => /avatar/i.test(String(t.id ?? "")))?.url) ? { avatar: str(thumbs.find((t) => /avatar/i.test(String(t.id ?? "")))!.url) } : {}),
@@ -137,6 +158,7 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
         const id = str(e.id);
         const url = id ? entryLink(platform, id, e.url ?? e.webpage_url, handle) : undefined;
         if (!id || !url) continue;
+        places++;
         const ts = num(e.timestamp);
         const dur = num(e.duration);
         add({
@@ -144,8 +166,9 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
           url,
           ...(typeof captionOf(e) === "string" ? { caption: captionOf(e) } : {}),
           ...(str(e.title) ? { title: str(e.title) } : {}),
-          ...(ts !== undefined ? { timestamp: ts } : {}),
+          ...(ts !== undefined ? { timestamp: ts, ...(platform === "youtube" ? { roughDate: true as const } : {}) } : {}),
           ...(dur !== undefined && dur > 0 ? { durationSec: dur } : {}),
+          ...(isPlaylist && dur === undefined && GONE_TITLE.test(str(e.title) ?? "") ? { gone: true as const } : {}),
           raw: e,
         });
       }
@@ -176,8 +199,11 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
       add({ id, url, ...(typeof captionOf(d) === "string" ? { caption: captionOf(d) } : {}), ...(ts !== undefined ? { timestamp: ts } : {}), raw: d });
     }
   }
-  if (tool === "gallery-dl") reportedCount = profile.posts;
-  return { profile, entries, nested, ...(reportedCount !== undefined ? { reportedCount } : {}) };
+  if (tool === "gallery-dl") {
+    reportedCount = profile.posts;
+    places = entries.length; // one file per image: a repeat is no second place
+  }
+  return { profile, entries, nested, places, ...(reportedCount !== undefined ? { reportedCount } : {}) };
 }
 
 /** The stored, dated profile snapshot (stripped). */
@@ -188,6 +214,7 @@ export function profileSnapshot(platform: Platform, p: ProfileMeta, capturedAt: 
       capturedAt,
       ...(p.handle ? { handle: p.handle } : {}),
       ...(p.displayName ? { displayName: p.displayName } : {}),
+      ...(p.owner ? { owner: p.owner } : {}),
       ...(p.bio !== undefined ? { bio: p.bio } : {}),
       links: p.links,
       ...(p.avatar ? { avatar: p.avatar } : {}),

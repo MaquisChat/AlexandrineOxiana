@@ -35,7 +35,7 @@ Node.js 22.19.0 or later, pnpm 10 (pnpm 9 or later works), Python 3.12+.
 |---|---|
 | `pnpm install` | Install dependencies |
 | `pnpm setup:py` | Set up the Python environment for the media worker |
-| `pnpm fetch-fixtures` | Download the test fixtures (a short speech recording, and DNG and CR3 sample files) |
+| `pnpm fetch-fixtures` | Download the test files (a short speech recording, DNG and CR3 sample photos, and the real video downloader for the offline tests) |
 | `pnpm fetch-csl` | Build the citation style bundle (`packages/core/csl/`: pinned CSL styles and locales, CC BY-SA 3.0; not committed, needed by the citation tests and the app) |
 | `pnpm -r typecheck` | Type-check every package |
 | `pnpm test` | Run the TypeScript unit tests (writes `reports/vitest.json`) |

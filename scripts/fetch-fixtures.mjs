@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 // Downloads pinned third-party test fixtures into tests/fixtures/downloaded/ (gitignored).
 // Each file is pinned by URL and sha256; a file that is already present with the right hash is
-// kept. Offline (or any download failure) skips that file with a reason and exits 0, so tests
+// kept. A copy of each stays in ~/.cache/ao-test-fixtures (or AO_TEST_FIXTURES), so a fresh worktree
+// needs no network. Offline (or any download failure) skips that file with a reason and exits 0, so tests
 // that need it skip too (with CI=true it exits 1 instead). Licenses and sources: tests/fixtures/ATTRIBUTION.md.
 // Later tasks add entries to FIXTURES.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "tests", "fixtures", "downloaded");
+const cacheDir = process.env.AO_TEST_FIXTURES ?? join(homedir(), ".cache", "ao-test-fixtures");
 
 export const FIXTURES = [
   {
@@ -32,16 +35,49 @@ export const FIXTURES = [
     url: "https://raw.pixls.us/getfile.php/4659/nice/Canon%20-%20EOS%20R6%20-%203:2.CR3",
     sha256: "74abb0a113d075ad9887a058082f40dd2a938c4813a08474d82356f11a027778",
   },
+  {
+    // The real yt-dlp, run by tests only, as its own program and without a network (FR-1006); Unlicense. A newer version is a
+    // new entry here, in tests/fixtures/ATTRIBUTION.md and in the two tests that name the file.
+    name: "yt_dlp-2026.11.23-py3-none-any.whl",
+    url: "https://files.pythonhosted.org/packages/30/1e/f4bf64ca733135e609696c6df77a6c22c6d4909b6e293e4563ae51ea335c/yt_dlp-2026.11.23-py3-none-any.whl",
+    sha256: "e9188e0c559905f7ee05acc1ba0b6fb3f310e7565bf6dea5f62b5300e0775e35",
+  },
 ];
 
 const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
 
-async function fetchOne(f) {
-  const dest = join(outDir, f.name);
-  if (existsSync(dest) && sha256(readFileSync(dest)) === f.sha256) return `ok (cached) ${f.name}`;
+/** Written beside its place and moved there, so a file cut off is never taken for one. */
+function put(dir, name, buf) {
+  mkdirSync(dir, { recursive: true });
+  const tmp = join(dir, `${name}.${process.pid}.part`);
+  writeFileSync(tmp, buf);
+  renameSync(tmp, join(dir, name));
+}
+
+export async function fetchOne(f, { out = outDir, cache = cacheDir, get = fetch } = {}) {
+  const has = (dir) => {
+    const path = join(dir, f.name);
+    const buf = existsSync(path) ? readFileSync(path) : undefined;
+    return buf && sha256(buf) === f.sha256 ? buf : undefined;
+  };
+  /** The second copy is a help, no condition. */
+  const keep = (buf) => {
+    try {
+      if (!has(cache)) put(cache, f.name, buf);
+    } catch {
+      // no home, or no room there
+    }
+  };
+  const here = has(out);
+  const kept = here ?? has(cache);
+  if (kept) {
+    if (!here) put(out, f.name, kept);
+    keep(kept);
+    return `ok (cached) ${f.name}`;
+  }
   let res;
   try {
-    res = await fetch(f.url, { signal: AbortSignal.timeout(60_000) });
+    res = await get(f.url, { signal: AbortSignal.timeout(60_000) });
   } catch (err) {
     return `SKIP ${f.name}: download failed (offline?): ${err?.cause?.code ?? err?.message ?? err}`;
   }
@@ -49,18 +85,19 @@ async function fetchOne(f) {
   const buf = Buffer.from(await res.arrayBuffer());
   const got = sha256(buf);
   if (got !== f.sha256) return `SKIP ${f.name}: sha256 mismatch (got ${got}); file not saved`;
-  const tmp = `${dest}.part`;
-  writeFileSync(tmp, buf);
-  renameSync(tmp, dest);
+  put(out, f.name, buf);
+  keep(buf);
   return `ok ${f.name} (${buf.length} bytes)`;
 }
 
-mkdirSync(outDir, { recursive: true });
-let skipped = 0;
-for (const f of FIXTURES) {
-  const line = await fetchOne(f);
-  if (line.startsWith("SKIP")) skipped++;
-  console.log(line);
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+  mkdirSync(outDir, { recursive: true });
+  let skipped = 0;
+  for (const f of FIXTURES) {
+    const line = await fetchOne(f);
+    if (line.startsWith("SKIP")) skipped++;
+    console.log(line);
+  }
+  // Locally a missing fixture only skips the tests that need it; CI must have them all.
+  if (skipped && process.env.CI === "true") process.exit(1);
 }
-// Locally a missing fixture only skips the tests that need it; CI must have them all.
-if (skipped && process.env.CI === "true") process.exit(1);

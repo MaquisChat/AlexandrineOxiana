@@ -9,7 +9,7 @@
  *   2. the profile is enumerated (`flatList`, metadata only); a rate-limited enumeration waits
  *      60, 120 and 240 s (injectable `sleep`), then the run pauses (`paused-rate-limited`);
  *   3. the profile Source (type `social-post`, case attribute `genre: profile`, title = display
- *      name or handle), the collection `Profile: <handle or P-code>`, and the dated profile
+ *      name or handle, or a playlist's own title), the collection `Profile: <handle or P-code>`, and the dated profile
  *      snapshot (a derived asset of the profile source and `snapshots/…json`) are stored;
  *   4. every post not yet in the project is captured through the link-capture per-item path, with
  *      the run's import batch id (an ImportBatch of kind `profile-capture`,
@@ -22,13 +22,16 @@
  *      is listed again after being missing has its `unavailable-on-platform` flag cleared;
  *   6. removed detection — only when the enumeration was complete (not cut short, not filtered by
  *      date, type or maximum, and the run not paused): known posts missing from the list get
- *      `availability: unavailable-on-platform` with `firstNoticedAt` (set once);
+ *      `availability: unavailable-on-platform` with `firstNoticedAt` (set once); in a playlist only
+ *      the videos it lists itself as deleted or private (its maker may take others out);
  *   7. the report `reports/capture - modified <YYYY-MM-DD HHmm>.md` (plain language, no links, no
  *      paths) and the finished batch record are written, and the run is audited (`capture.profile`).
  *
  * Files under `profiles/<platform>-<handle>/` and `imports/` are encrypted (`.enc`) in encrypted
  * projects; when the project's rules pseudonymize names, the folder and collection use the
  * profile's participant code (`tiktok-P-001`) and the handle is only inside the encrypted files.
+ * A playlist is no account: its folder carries its own id (`youtube-pl…`), with codes its maker's code
+ * and the id of its own source, and never the maker's handle (FR-1006).
  * `archive.txt` uses the download-archive format (`<extractor> <id>`, one stored post per line);
  * the library writes it after each stored post, so it never lists a post that was not saved.
  *
@@ -67,6 +70,7 @@ import {
   type MultiText,
   type Provenance,
   type SourceDraft,
+  type SourceFile,
 } from "@ao/core";
 import { captureBasis } from "@ao/core/blank";
 import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
@@ -108,8 +112,9 @@ export interface ProfileCaptureOptions extends CaptureOptions {
   includeComments?: boolean;
   /**
    * Only these posts (by the platform's id), in this order, among those listed, whatever the dates
-   * and the maximum (a download run's Resume). Every id is reported: one already stored as a duplicate, one no longer listed as failed
-   * (`NOT_FOUND_OR_REMOVED`, after the listed ones). Not a filter for removed detection.
+   * and the maximum (a download run's Resume). Every id is reported: one already stored as a duplicate; one no longer listed is
+   * tried by its own address after the listed ones, or, where the list's number of posts is the platform's own, told as failed
+   * (`NOT_FOUND_OR_REMOVED`). Not a filter for removed detection.
    */
   onlyIds?: string[];
   /**
@@ -158,7 +163,7 @@ export interface ProfileListing {
   title: string;
   /** In the platform's order, after the date and number limits; `known`: already in the project. */
   entries: Array<ProfileEntry & { listing: string; known: boolean }>;
-  /** The whole profile was listed (not cut short, not limited by date or number). */
+  /** The platform gave the whole list (of the picture tool: also not limited by date or number). */
   listComplete: boolean;
   errorCode?: string;
   /** The optional tool that was missing, with TOOL_NOT_INSTALLED. */
@@ -261,11 +266,16 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
   const listedIds = new Set<string>();
   /** Listings that did not come back whole: cut short, nested, or shorter than the platform's own count. */
   const incompleteListings = new Set<string>();
+  /** Listings whose number of posts the platform itself says (yt-dlp gives the number it got). */
+  const counted = new Set<string>();
   for (const res of results) {
     const en = readEnumeration(res.docs, c, tool);
+    // yt-dlp counts the posts it got, one list at a time (only a playlist's number is YouTube's own): not the profile's number.
+    if (tool === "yt-dlp" && c.kind !== "playlist") delete en.profile.posts;
+    if (tool === "gallery-dl" && res.listing.main && en.reportedCount !== undefined) counted.add(res.listing.listing);
     if (!profile || (!profile.handle && en.profile.handle)) profile = en.profile;
     const unique = en.entries.filter((e) => !listedIds.has(e.id));
-    if (res.partialCode || en.nested || (res.listing.main && en.reportedCount !== undefined && en.reportedCount > en.entries.length)) {
+    if (res.partialCode || en.nested || (res.listing.main && en.reportedCount !== undefined && en.reportedCount > en.places)) {
       incompleteListings.add(res.listing.listing);
     }
     for (const e of unique) {
@@ -273,7 +283,46 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
       listed.push({ ...e, listing: res.listing.listing });
     }
   }
-  return { profile: profile ?? { links: [] }, listed, listedIds, incompleteListings };
+  return { profile: profile ?? { links: [] }, listed, listedIds, incompleteListings, counted };
+}
+
+const DAY = 86_400;
+/** When a post was made: the moment to judge it by, and the first and the last moment it can be of. */
+interface OwnDate {
+  at: number;
+  from: number;
+  to: number;
+}
+/** A day without a time (its first second, UTC). yt-dlp says that such a day is not always one of UTC: a day of room on both sides. */
+const wholeDay = (day: number): OwnDate => ({ at: day + DAY / 2, from: day - DAY, to: day + 2 * DAY });
+
+/** A post's own date in its details: the moment, else the day (YouTube's page often gives no time). */
+function ownDate(info: Record<string, unknown>): OwnDate | undefined {
+  const { timestamp: t, upload_date: d } = info;
+  if (typeof t === "number" && Number.isFinite(t)) return { at: t, from: t, to: t };
+  const m = typeof d === "string" ? /^(\d{4})(\d{2})(\d{2})$/.exec(d) : null;
+  return m ? wholeDay(Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!) / 1000) : undefined;
+}
+
+/** When a stored post was made, as its platform said at the capture. */
+function madeAt({ source }: SourceFile): OwnDate | undefined {
+  const { platformSnapshot } = source.provenance;
+  const own = isRecord(platformSnapshot) ? ownDate(platformSnapshot) : undefined;
+  return own ?? (/^\d{4}-\d{2}-\d{2}$/.test(source.issued ?? "") ? wholeDay(Date.parse(source.issued!) / 1000) : undefined);
+}
+
+/**
+ * The first and the last moment a listed post can be of. A rough date ("3 weeks ago") is about the last one: the post can
+ * be up to one more of the same unit older. The tool rounds weeks, months and years to the nearest midnight, so "1 week
+ * ago" is an age of 6.5 to 7.5 days and "1 month ago" one of 27.5 days or more: the steps between the units lie below that.
+ */
+export function span(e: Pick<ProfileEntry, "timestamp" | "roughDate">, now: number): { from: number; to: number } | undefined {
+  if (e.timestamp === undefined) return undefined;
+  if (!e.roughDate) return { from: e.timestamp, to: e.timestamp };
+  const age = (now - e.timestamp) / DAY;
+  const unit = age < 6 ? 1 : age < 26 ? 7 : age < 360 ? 31 : 366;
+  const room = unit < 31 ? 2 : 8;
+  return { from: e.timestamp - (unit + room) * DAY, to: e.timestamp + room * DAY };
 }
 
 /** The listed posts within the date limits (`dated`), and also within the maximum (`entries`). */
@@ -284,16 +333,23 @@ function limitEntries(listed: ListedEntry[], opts: ProfileCaptureOptions) {
   const entries = opts.maxItems !== undefined ? dated.slice(0, opts.maxItems) : dated;
   // Any date or number limit (gallery-dl's range counts files, not posts): never a whole list.
   const filtered = !!(opts.since || opts.until || opts.maxItems !== undefined);
-  return { dated, entries, filtered };
+  return { entries, filtered };
+}
+
+/** The account behind the link: the profile itself, or a playlist's maker. */
+function accountOf(c: ClassifiedUrl, profile: ProfileMeta): { name?: string; handle?: string } {
+  if (c.kind === "playlist") return profile.owner ?? {};
+  const handle = c.handle ?? profile.handle;
+  return { ...(profile.displayName ? { name: profile.displayName } : {}), ...(handle ? { handle } : {}) };
+}
+
+/** The one creator a profile's own source carries (`createProfileSource`): the account's name and handle. */
+function profileCreator(c: ClassifiedUrl, profile: ProfileMeta): SourceDraft["creators"][number] {
+  const { name, handle } = accountOf(c, profile);
+  return { ...(name ? { literal: name } : {}), role: c.platform === "youtube" ? "channel" : "uploader", ...(handle ? { handle } : {}) };
 }
 
 /** The part of a profile link that names it when no handle is in the link (channel id, playlist id). */
-/** The one creator a profile's own source carries (`createProfileSource`): the display name and the handle. */
-function profileCreator(c: ClassifiedUrl, profile: ProfileMeta): SourceDraft["creators"][number] {
-  const handle = c.handle ?? profile.handle;
-  return { ...(profile.displayName ? { literal: profile.displayName } : {}), role: c.platform === "youtube" ? "channel" : "uploader", ...(handle ? { handle } : {}) };
-}
-
 function linkKey(c: ClassifiedUrl): string {
   if (c.handle) return c.handle;
   const u = new URL(c.canonicalUrl);
@@ -321,10 +377,16 @@ function listingsFor(c: ClassifiedUrl, types: ProfileContentType[] | undefined):
   return [...out.values()];
 }
 
+/** YouTube's lists carry no dates, so date limits cannot be kept there yet: refused, never the whole channel (FR-1006). */
+const cannotKeepDates = (c: ClassifiedUrl, o: ProfileCaptureOptions) => c.platform === "youtube" && !!(o.since || o.until) && !o.onlyIds;
+
 const ymd = (s: string) => s.replaceAll("-", "");
 
 /** The extractor name of the download-archive format. */
 const archiveLine = (platform: Platform, id: string) => `${platform} ${id}`;
+
+/** The listing of a post that a Resume took by its own address, because no list showed it: absence from a list says nothing of it. */
+const NOT_LISTED = "not-listed";
 
 export function createProfileCapture(core: CaptureCore) {
   const { repo, worker } = core;
@@ -378,7 +440,7 @@ export function createProfileCapture(core: CaptureCore) {
     if (opts.cookiesFromBrowser && !core.acknowledged(projectId)) throw new AcknowledgementRequiredError(projectId);
     const c = classifyUrl(profileUrl);
     if ((c.kind !== "profile" && c.kind !== "playlist") || c.platform === "other") return failedReport("UNSUPPORTED_URL");
-    if (invalidOptions(opts)) return failedReport("INVALID_OPTIONS");
+    if (invalidOptions(opts) || cannotKeepDates(c, opts)) return failedReport("INVALID_OPTIONS");
     // R669 item 2: the platform's lane is taken per listing and per video inside the run, not for the run.
     return run(projectId, c, opts, onProgress, control?.cancelled, control?.signal, control?.hooks, control?.listStop);
   }
@@ -390,7 +452,7 @@ export function createProfileCapture(core: CaptureCore) {
     const kind: ProfileListing["kind"] = c.kind === "playlist" ? "playlist" : c.platform === "youtube" ? "channel" : "profile";
     const none = { platform: c.platform, kind, entries: [], listComplete: false };
     if ((c.kind !== "profile" && c.kind !== "playlist") || c.platform === "other") return { status: "failed", ...none, title: c.handle ?? "", errorCode: "UNSUPPORTED_URL" };
-    if (invalidOptions(opts)) return { status: "failed", ...none, title: linkKey(c), errorCode: "INVALID_OPTIONS" };
+    if (invalidOptions(opts) || cannotKeepDates(c, opts)) return { status: "failed", ...none, title: linkKey(c), errorCode: "INVALID_OPTIONS" };
     const platform = c.platform;
     // The project's rules are asked before the platform is (no allow audited: the capture audits its
     // own decision when it starts; a deny is audited and thrown as PolicyDeniedError).
@@ -401,6 +463,10 @@ export function createProfileCapture(core: CaptureCore) {
     if (r.error) return { status: "failed", ...none, title: linkKey(c), errorCode: r.error, ...(r.error === "TOOL_NOT_INSTALLED" && r.tool ? { tool: r.tool } : {}) };
     const { profile, listed, incompleteListings } = readListings(r.results, c, tool);
     const { entries, filtered } = limitEntries(listed, opts);
+    // Cut short by the platform, not by the person's own limits. yt-dlp is asked to stop at the maximum when no date is set; a
+    // playlist's number is then larger without any fault. (The picture tool: any limit counts, as before.)
+    const askedToStop = opts.maxItems !== undefined && !opts.since && !opts.until;
+    const cut = tool === "yt-dlp" ? r.results.some((x) => x.partialCode) || (!askedToStop && incompleteListings.size > 0) : filtered || incompleteListings.size > 0;
     const out: ProfileListing["entries"] = [];
     for (const e of entries) out.push({ ...e, known: (await core.findExisting(projectId, platform, e.id)) !== undefined });
     return {
@@ -409,7 +475,7 @@ export function createProfileCapture(core: CaptureCore) {
       kind,
       title: profile.displayName ?? c.handle ?? profile.handle ?? linkKey(c),
       entries: out,
-      listComplete: !filtered && incompleteListings.size === 0,
+      listComplete: !cut,
     };
   }
 
@@ -567,14 +633,15 @@ export function createProfileCapture(core: CaptureCore) {
       if (hooked) resetWaits();
       break;
     }
-    const { profile, listedIds, incompleteListings, listed } = readListings(results, c, tool);
-    const { dated, entries, filtered } = limitEntries(listed, opts);
+    const { profile, listedIds, incompleteListings, listed, counted } = readListings(results, c, tool);
+    const { entries, filtered } = limitEntries(listed, opts);
 
     // 3. Batch record first, then the profile: record, source, collection, snapshot.
     check();
     if (!(await core.stillAllowed(projectId, platform))) return audited(projectId, platform, policyChanged());
+    const isPlaylist = c.kind === "playlist";
     const handle = c.handle ?? profile.handle;
-    const label = handle ?? linkKey(c);
+    const label = handle ?? (isPlaylist ? profile.displayName : undefined) ?? linkKey(c);
     // R437 b: the participant is looked up by ONE key, the one `assignCodes` will look up for the
     // creator the profile's own source carries (`creatorKey`: its handle as written, else its display
     // name) — never the handle without its "@", which is another person (R403 b). So the profile's
@@ -587,13 +654,41 @@ export function createProfileCapture(core: CaptureCore) {
       const bare = name.replace(/^@+/, "");
       return `${platform}-${sanitizeSegment(fold && !isCode ? bare.toLowerCase() : bare, 100)}`;
     };
-    let code = pseudonymize ? await pseudonymCodeFor(repo, projectId, names) : undefined;
-    let folderName = pseudonymize ? (code ? folderOf(code, true) : undefined) : folderOf(label, false);
-    let record: ProfileRecord | undefined;
-    if (folderName) {
-      const text = await readProjectFile(projectId, `${projectRel}/profiles/${folderName}/profile.json`);
-      if (text) record = JSON.parse(text) as ProfileRecord;
+    // With codes, a playlist's folder stands beside its maker's, told apart by the id of its own source (the playlist's own id
+    // would lead to its maker).
+    const codedFolder = (code: string | undefined, sourceId: string | undefined) => {
+      if (!isPlaylist) return code ? folderOf(code, true) : undefined;
+      return sourceId ? `${code ? folderOf(code, true) : platform}-${sourceId}` : undefined;
+    };
+    let profileSourceId = pseudonymize && isPlaylist ? await findProfileSource(projectId, c) : undefined;
+    // A playlist that is here already keeps its folder and its maker's code, whatever YouTube says of the maker now (another
+    // handle, or nobody).
+    let ownFolder: string | undefined;
+    if (profileSourceId) {
+      const id = profileSourceId;
+      const key = (await repo.getSource(projectId, id)).source.creators.map(creatorKey).find(Boolean);
+      if (key) names.splice(0, 1, key);
+      const there = await fsp.readdir(join(root, ...projectRel.split("/"), "profiles")).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") return [];
+        throw err;
+      });
+      ownFolder = there.find((n) => n.startsWith(`${platform}-`) && n.endsWith(`-${id}`));
     }
+    let code = pseudonymize ? await pseudonymCodeFor(repo, projectId, names) : undefined;
+    let folderName = pseudonymize ? (ownFolder ?? codedFolder(code, profileSourceId)) : folderOf(handle ?? linkKey(c), false);
+    /**
+     * The folder's record, when it is this link's. A build before FR-1006 filed a playlist under its maker's name: such a
+     * record belongs to the playlist's source, not to the maker's channel. (Two addresses of one channel share a record.)
+     */
+    const readRecord = async (folder: string): Promise<ProfileRecord | undefined> => {
+      const text = await readProjectFile(projectId, `${projectRel}/profiles/${folder}/profile.json`);
+      if (!text) return undefined;
+      const r = JSON.parse(text) as ProfileRecord;
+      if (!repo.listSourceIds(projectId).includes(r.profileSourceId)) return r;
+      const was = classifyUrl((await repo.getSource(projectId, r.profileSourceId)).source.identifiers.url ?? "");
+      return (was.kind === "playlist") === isPlaylist && (!isPlaylist || was.canonicalUrl === c.canonicalUrl) ? r : undefined;
+    };
+    let record = folderName ? await readRecord(folderName) : undefined;
     const at = new Date().toISOString();
     const batchId = newId();
     report.batchId = batchId;
@@ -663,7 +758,7 @@ export function createProfileCapture(core: CaptureCore) {
     // Written before anything is created, so an interrupted run still has its batch record.
     await save([batchFile("running")]);
 
-    let profileSourceId = record && repo.listSourceIds(projectId).includes(record.profileSourceId) ? record.profileSourceId : undefined;
+    if (record && repo.listSourceIds(projectId).includes(record.profileSourceId)) profileSourceId = record.profileSourceId;
     // No record (first run, or interrupted before it was written): the profile source may exist already.
     profileSourceId ??= await findProfileSource(projectId, c);
     const snapshot = profileSnapshot(platform, profile, at, [root]);
@@ -675,16 +770,13 @@ export function createProfileCapture(core: CaptureCore) {
     report.profileSourceId = profileSourceId;
     if (pseudonymize) {
       code ??= await pseudonymCodeFor(repo, projectId, names);
+      folderName ??= codedFolder(code, profileSourceId);
       // Fail closed: never fall back to the handle in a name.
-      if (!code) throw new Error("the profile has no participant code, so its folder cannot be named");
-      folderName = folderOf(code, true);
-      if (!record) {
-        const text = await readProjectFile(projectId, `${projectRel}/profiles/${folderName}/profile.json`);
-        if (text) record = JSON.parse(text) as ProfileRecord;
-      }
+      if (!folderName) throw new Error("the profile has no participant code, so its folder cannot be named");
+      record ??= await readRecord(folderName);
     }
     const dirRel = `${projectRel}/profiles/${folderName!}`;
-    const collectionLabel = code ?? label;
+    const collectionLabel = code ?? (pseudonymize ? profileSourceId : label);
     let profileSf = await repo.getSource(projectId, profileSourceId);
     let collectionId = record?.collectionId && profileSf.source.collectionIds.includes(record.collectionId) ? record.collectionId : undefined;
     if (!collectionId) {
@@ -703,7 +795,7 @@ export function createProfileCapture(core: CaptureCore) {
     const archive = new Set((await readProjectFile(projectId, `${dirRel}/archive.txt`))?.split("\n").filter(Boolean) ?? []);
     const rec = {
       platform,
-      handle: handle ?? label,
+      handle: handle ?? linkKey(c),
       profileSourceId,
       collectionId,
       firstCapturedAt: record?.firstCapturedAt ?? at,
@@ -739,7 +831,8 @@ export function createProfileCapture(core: CaptureCore) {
     const overlap = checked.filter((id) => listedIds.has(id)).length;
     // Sanity guard: a list that shares less than half of the known posts is more likely the wrong
     // list (or a login wall) than half the profile deleted.
-    const plausible = checked.length === 0 || overlap * 2 >= checked.length;
+    // (A playlist's maker may exchange all of it.)
+    const plausible = isPlaylist || checked.length === 0 || overlap * 2 >= checked.length;
     let fresh = entries.filter((e) => !isKnown(e.id));
     /** `onlyIds` a whole listing no longer has: each is told as failed (removed), after the listed ones (R674 A, R678). */
     let unlisted: ListedEntry[] = [];
@@ -756,7 +849,13 @@ export function createProfileCapture(core: CaptureCore) {
       // below, without the run's dates and maximum, which no longer cut a Resume's listing (R677).
       // Otherwise an id not listed is told nothing: it stays to do, and the next Resume takes it.
       const provesGone = incompleteListings.size === 0 && plausible && !(listed.length === 0 && checked.length > 0);
-      if (provesGone) unlisted = ids.filter((id) => !listedIds.has(id)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: fallbackListing }));
+      // And only a list whose number of posts is the platform's own (R1168, ruling 4). For any other list, and a playlist, the
+      // post is tried by its own address: only the platform's answer about the post itself says that it is gone.
+      if (provesGone) {
+        const missing = ids.filter((id) => !listedIds.has(id)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: NOT_LISTED }));
+        if (results.length > 0 && results.every((r) => counted.has(r.listing.listing))) unlisted = missing;
+        else fresh.push(...missing.filter((e) => e.url));
+      }
     }
     const freshIds = new Set(fresh.map((e) => e.id));
     check();
@@ -843,13 +942,17 @@ export function createProfileCapture(core: CaptureCore) {
       await told(e, out);
     }
 
+    /** Known posts that are not listed and may lie beyond the end of the list. */
+    let beyond = 0;
     // 5–6. Known posts: edits, reappearance; removed detection only for whole lists.
     /** The whole profile was listed; the check for missing posts runs only when the run also completes. */
     const wholeList = !filtered && incompleteListings.size === 0 && plausible && !(entries.length === 0 && checked.length > 0);
     if (!stopped && (await core.stillAllowed(projectId, platform))) {
       for (const e of entries) {
         check();
-        if (!isKnown(e.id) || freshIds.has(e.id)) continue;
+        // A place whose video is gone is neither back nor edited.
+        if (!isKnown(e.id) || freshIds.has(e.id) || e.gone) continue;
+        if (knownPosts[e.id]!.listing === NOT_LISTED) knownPosts[e.id]!.listing = e.listing; // listed now
         const sid = await core.findExisting(projectId, platform, e.id);
         if (!sid) continue;
         const sf = await repo.getSource(projectId, sid);
@@ -870,13 +973,27 @@ export function createProfileCapture(core: CaptureCore) {
         if (edit === "not-checked") report.editsNotChecked++;
       }
       if (!filtered && plausible && report.status === "completed") {
+        // Where each list ends (newest first): the date of the last post it shows.
+        const ends = new Map<string, number | undefined>();
+        for (const [listing, last] of new Map(listed.map((e) => [e.listing, e] as const))) {
+          const sid = last.timestamp === undefined || last.roughDate ? await core.findExisting(projectId, platform, last.id) : undefined;
+          ends.set(listing, (sid ? madeAt(await repo.getSource(projectId, sid))?.to : undefined) ?? span(last, Date.now() / 1000)?.to);
+        }
+        // A video missing from a playlist may only have been taken out of it; one that is gone keeps its place there.
+        const gone = new Set(listed.filter((e) => e.gone).map((e) => e.id));
         for (const id of checked) {
           check();
-          if (listedIds.has(id)) continue;
+          if (isPlaylist ? !gone.has(id) : listedIds.has(id)) continue;
           const sid = await core.findExisting(projectId, platform, id);
           if (!sid) continue;
           const sf = await repo.getSource(projectId, sid);
           if (sf.source.availability.status === "unavailable-on-platform") continue; // noticed once
+          // A list proves a post gone only where the list still went on: an older one may lie beyond its end (R1168, ruling 4).
+          const { listing } = knownPosts[id]!;
+          if (!isPlaylist && !counted.has(listing) && !((madeAt(sf)?.from ?? -Infinity) > (ends.get(listing) ?? Infinity))) {
+            beyond++;
+            continue;
+          }
           // The earlier availability (e.g. incomplete) is kept, to be restored if the post returns.
           knownPosts[id] = { ...knownPosts[id]!, previousAvailability: sf.source.availability };
           await save(recordFiles());
@@ -891,7 +1008,8 @@ export function createProfileCapture(core: CaptureCore) {
     // 7. Report, batch record, audit (written after a stop too: they record what happened).
     check();
     // Only a completed run checked the posts missing from the list (R674 C2).
-    report.listComplete = wholeList && report.status === "completed";
+    const whole = wholeList && (beyond === 0 || report.newlyUnavailable > 0);
+    report.listComplete = whole && report.status === "completed";
     const finishedAt = new Date().toISOString();
     rec.lastCapturedAt = finishedAt;
     const reportName = datedFileName("capture", new Date(finishedAt), "md", repoTz(repo));
@@ -900,7 +1018,7 @@ export function createProfileCapture(core: CaptureCore) {
     await save([
       ...recordFiles(),
       batchFile(state, finishedAt),
-      { rel: `${dirRel}/reports/${reportName}`, data: reportText(platform, collectionLabel, report, at, finishedAt, wholeList), dated: true },
+      { rel: `${dirRel}/reports/${reportName}`, data: reportText(platform, collectionLabel, report, at, finishedAt, whole), dated: true },
     ]);
     return audited(projectId, platform, report);
   }
@@ -994,6 +1112,7 @@ export function createProfileCapture(core: CaptureCore) {
   ): Promise<{ results: ListingResult[]; error?: string; tool?: string; toolVersion: string }> {
     const results: ListingResult[] = [];
     let toolVersion = "unknown";
+    let noSuchTab = false;
     for (const listing of listingsFor(c, opts.contentTypes)) {
       const { work, done } = await core.makeWork();
       try {
@@ -1010,13 +1129,18 @@ export function createProfileCapture(core: CaptureCore) {
               metadataOnly: true,
               // A Resume's `onlyIds` are looked for in the whole listing, so the platform is not
               // asked to cut it by date or number (R677); the run's own limits still apply below.
-              ...(opts.maxItems && !opts.onlyIds ? { maxItems: opts.maxItems } : {}),
-              ...(opts.since && !opts.onlyIds ? { dateAfter: ymd(opts.since) } : {}),
-              ...(opts.until && !opts.onlyIds ? { dateBefore: ymd(opts.until) } : {}),
+              // yt-dlp cannot cut a list by date: `limitEntries` does, and only then the maximum counts.
+              ...(opts.maxItems && !opts.onlyIds && (tool === "gallery-dl" || !(opts.since || opts.until)) ? { maxItems: opts.maxItems } : {}),
+              ...(opts.since && !opts.onlyIds && tool === "gallery-dl" ? { dateAfter: ymd(opts.since) } : {}),
+              ...(opts.until && !opts.onlyIds && tool === "gallery-dl" ? { dateBefore: ymd(opts.until) } : {}),
               ...(opts.cookiesFromBrowser ? { cookiesFromBrowser: opts.cookiesFromBrowser } : {}),
             },
           });
         } catch (err) {
+          if (err instanceof WorkerJobError && err.code === "NO_SUCH_TAB") {
+            noSuchTab = true; // a YouTube channel without this type of video: its other lists stand
+            continue;
+          }
           if (err instanceof WorkerJobError) return { results, error: err.code, ...(err instanceof WorkerToolError ? { tool: err.tool } : {}), toolVersion };
           if (err instanceof WorkerUnavailableError) return { results, error: "WORKER_UNAVAILABLE", toolVersion };
           throw err;
@@ -1035,6 +1159,7 @@ export function createProfileCapture(core: CaptureCore) {
         await done();
       }
     }
+    if (noSuchTab && !results.length) return { results, error: "EXTRACTOR_ERROR", toolVersion };
     return { results, toolVersion };
   }
 
@@ -1046,18 +1171,22 @@ export function createProfileCapture(core: CaptureCore) {
     o: { tool: CaptureTool; toolVersion: string; batchId: string; identifiable: boolean; legalBasis?: string; cookies: boolean; at: string },
   ): Promise<string> {
     const platform = c.platform;
-    const handle = c.handle ?? profile.handle;
-    const name = profile.displayName ?? handle ?? linkKey(c);
+    const isPlaylist = c.kind === "playlist";
+    const account = accountOf(c, profile);
+    const handle = account.handle;
+    const title = profile.displayName ?? (isPlaylist ? undefined : handle);
+    const name = title ?? linkKey(c);
     const evidence: FieldEvidence[] = [];
     const ev = (field: string, value: unknown, ref: string) => evidence.push({ field, value, source: { kind: "platform-json", provider: o.tool, ref }, at: o.at });
-    if (profile.displayName || handle) ev("/title", name, profile.displayName ? "/displayName" : "/handle");
-    const creators: SourceDraft["creators"] = [profileCreator(c, profile)];
-    if (profile.displayName || handle) ev("/creators", creators, handle ? "/handle" : "/displayName");
+    if (title) ev("/title", name, profile.displayName ? "/displayName" : "/handle");
+    const creators: SourceDraft["creators"] = account.name || handle ? [profileCreator(c, profile)] : [];
+    if (creators.length) ev("/creators", creators, isPlaylist ? (handle ? "/owner/handle" : "/owner/name") : handle ? "/handle" : "/displayName");
     if (profile.url === c.canonicalUrl) ev("/identifiers/url", c.canonicalUrl, "/webpage_url");
     // The snapshot used for verification and kept in provenance, with the identity keys the checks read.
     const vsnap: Record<string, unknown> = {
       ...snapshot,
-      ...(profile.displayName ? { title: profile.displayName, channel: profile.displayName } : {}),
+      ...(profile.displayName ? { title: profile.displayName } : {}),
+      ...(account.name ? { channel: account.name } : {}),
       ...(handle ? { uploader_id: handle, owner_username: handle.replace(/^@+/, "") } : {}),
       ...(profile.url ? { webpage_url: profile.url } : {}),
     };
