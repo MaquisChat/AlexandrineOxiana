@@ -87,6 +87,9 @@ def run(job: Job, ctx: JobContext) -> dict:
     argv = lambda mode: [  # noqa: E731
         *ocrmypdf_cmd(),
         mode, "--output-type", "pdf", "--sidecar", str(sidecar),
+        # A signed scan is refused otherwise. The library keeps only the text and throws the changed PDF away: the stored
+        # original, and its signature, stay as they are.
+        "--invalidate-digital-signatures",
         "-l", "+".join(p["languages"]),
         "--jobs", str(max(1, (os.cpu_count() or 2) // 2)),
         "--quiet",

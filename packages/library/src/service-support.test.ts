@@ -129,6 +129,30 @@ describe("OcrQueue", () => {
     expect(await later.enqueue(p.id, sf.source.id)).toBe(0);
   });
 
+  it("keeps the text alone: the original stays byte for byte as it was, and the PDF the program changed is thrown away (FR-1059)", async () => {
+    const sf = await pdfSource();
+    const stored = join(kit.lib.root, sf.assets[0]!.path);
+    const before = await readFile(stored);
+    const { worker, calls } = fakeWorker({
+      fail: 0,
+      ok: async (job) => {
+        const r = await okOcr(job);
+        await writeFile(job.output, "%PDF-1.4 changed: its signature no longer holds");
+        return r;
+      },
+    });
+    const q = new OcrQueue({ repo: kit.repo, worker });
+    await q.enqueue(p.id, sf.source.id);
+    await q.idle();
+    expect(await readFile(stored)).toEqual(before);
+    await expect(stat(dirname(calls[0]!.output))).rejects.toMatchObject({ code: "ENOENT" });
+    const after = await kit.repo.getSource(p.id, sf.source.id);
+    expect(after.assets.map((a) => [a.role, a.kind ?? "", a.mime])).toEqual([
+      ["original", sf.assets[0]!.kind ?? "", "application/pdf"],
+      ["derived", "ocr-text", "text/plain"],
+    ]);
+  });
+
   it("records a job failed after 3 attempts and lists it", async () => {
     const sf = await pdfSource();
     const { worker, calls } = fakeWorker({ fail: 99 });

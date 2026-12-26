@@ -174,3 +174,21 @@ def test_the_programs_remarks_are_taken_out_and_a_pages_own_words_never(worker, 
     # `newline=""`: the bytes as stored.
     with open(tmp_path / "ocr.pdf.txt", encoding="utf-8", newline="") as f:
         assert f.read() == stored
+
+
+def test_a_digitally_signed_scan_is_read_and_stays_as_it_was(worker, tmp_path):
+    """The signature would not hold for the changed copy; only the text of that copy is kept, never the copy itself."""
+    require_binaries("tesseract")
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)], form="signature")
+    before = src.read_bytes()
+    job = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"), {}, timeout=300)
+    assert job["status"] == "done", job
+    assert "ARCHIVE" in job["result"]["meta"]["sidecarText"]
+    assert src.read_bytes() == before
+
+
+def test_the_program_is_told_that_a_signature_need_not_hold(worker, tmp_path, monkeypatch):
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    calls = stand_in(monkeypatch, tmp_path, REFUSES_FORM, {"exit": 0, "text": "read"})
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["status"] == "done"
+    assert ["--invalidate-digital-signatures" in c for c in calls()] == [True, True]
