@@ -1,7 +1,7 @@
 /** OpenAlex: `https://api.openalex.org/works/doi:{doi}` and title search. */
 import { biblioOf, type SourceType } from "@ao/core";
 import { clean, normalizeDate, parseName } from "../extract/names.js";
-import { isOpenAlexBudgetSpent, openAlexSearchPaused, openAlexSearchPausedUntil, pauseOpenAlexSearches } from "../find/search.js";
+import { isOpenAlexBudgetSpent, openAlexSearchPaused, openAlexSearchPausedUntil, pauseOpenAlexSearches, withoutCommands } from "../find/search.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 import { cleanBiblio, encodeDoi } from "./crossref.js";
 import { LookupHttpError, LookupLeftOutError, MAX_HOLD_MS, type GetOptions } from "./http.js";
@@ -97,12 +97,15 @@ export async function openAlexWork(doi: string, ctx: LookupContext): Promise<Loo
 }
 
 export async function openAlexSearch(title: string, creator: string | undefined, ctx: LookupContext): Promise<LookupResult[]> {
-  const q = clean([title, creator].filter(Boolean).join(" "));
+  const q = withoutCommands(clean([title, creator].filter(Boolean).join(" ")));
   if (!q) return [];
   const url = `https://api.openalex.org/works?${new URLSearchParams({ search: q, "per-page": "5" })}`;
+  // FR-1039: an answer kept before these words were asked in small letters may be a wrong "nothing", and the key ignores
+  // capitals: a question that holds one of them has a key of its own since.
+  const words = /(?<![\p{L}\p{N}])(?:and|or|not)(?![\p{L}\p{N}])/iu.test(q) ? "words:" : "";
   const res = await asked(ctx, (rule) =>
     ctx.http.getJson<{ results?: OpenAlexWork[] }>(url, {
-      cacheKey: `openalex:search:${q.toLowerCase()}`,
+      cacheKey: `openalex:search:${words}${q.toLowerCase()}`,
       ttlDays: 30,
       ...requestRules(ctx),
       ...rule,

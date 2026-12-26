@@ -576,6 +576,22 @@ describe("what is sent, and to whom", () => {
   });
 });
 
+describe("OpenAlex's command words (FR-1039)", () => {
+  it("AND, OR and NOT in capitals go to OpenAlex in small letters; every other word, and Crossref's question, stay as typed; the kept answer is the asked question's", async () => {
+    const LINE = "WHY THE POOR DO NOT VOTE AND WHO CARES OR NOTES ÉOR";
+    const asked = "WHY THE POOR DO not VOTE and WHO CARES or NOTES ÉOR";
+    crossref(LINE, "crossref-distinction.json");
+    openalex(asked, "openalex-distinction.json");
+    const http = client();
+    const keys: string[] = [];
+    const getText = http.getText.bind(http);
+    http.getText = ((url: string, o: Parameters<typeof getText>[1]) => (keys.push(o.cacheKey), getText(url, o))) as typeof http.getText;
+    expect((await search(LINE, ctx(http))).notes).toEqual([]);
+    agent.assertNoPendingInterceptors();
+    expect(keys).toContain(`find:openalex:works:${asked}`);
+  });
+});
+
 describe("OpenAlex's daily allowance", () => {
   /** The real refusal of that kind, with other header values where a test needs them. */
   const refused = (kind: Refusal, headers: Record<string, string> = {}) =>

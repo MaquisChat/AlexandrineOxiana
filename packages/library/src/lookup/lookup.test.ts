@@ -542,6 +542,22 @@ describe("searchTitle", () => {
     expect(rs[1]!.creators).toEqual([{ given: "Joan", family: "Rivers", role: "author" }]);
   });
 
+  it("FR-1039: AND, OR and NOT in capitals, which OpenAlex reads as commands, are asked in small letters; an empty answer kept from before does not hide the work", async () => {
+    // As OpenAlex does: NOT in capitals leaves out every work with the next word.
+    openalex()
+      .intercept({ path: (p: string) => p.startsWith("/works?"), method: "GET" })
+      .reply((o) => {
+        const q = new URL(String(o.path), "https://x").searchParams.get("search")!;
+        return { statusCode: 200, data: /\b(?:AND|OR|NOT)\b/u.test(q) ? JSON.stringify({ results: [] }) : fixture("openalex-search.json"), responseOptions: JSON_HEADERS };
+      })
+      .persist();
+    const dir = join(tmp, "Lib", ".cache", "lookups");
+    await mkdir(dir, { recursive: true });
+    const old = { v: 1, storedAt: now, status: 200, body: JSON.stringify({ results: [] }) };
+    await writeFile(join(dir, `${createHash("sha256").update("openalex:search:why the poor do not vote").digest("hex")}.json`), JSON.stringify(old));
+    for (const title of ["WHY THE POOR DO NOT VOTE", "Why the Poor Do Not Vote", "BREAD AND ROSES", "SINK OR SWIM"]) expect([title, (await searchTitle(title, undefined, ctx(client()))).length]).toEqual([title, 2]);
+  });
+
   it("OpenAlex denied → no candidates, no request", async () => {
     expect(await searchTitle("Anything", undefined, ctx(client(), ["crossref"]))).toEqual([]);
   });

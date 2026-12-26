@@ -72,8 +72,13 @@ const enc = (s: string) => encodeURIComponent(s).replace(/[!'()*]/gu, (c) => `%$
 
 /** The one address Crossref is asked, for the typed text. */
 export const crossrefSearchUrl = (text: string) => `https://api.crossref.org/works?query.bibliographic=${enc(text)}&rows=5&select=${CROSSREF_SELECT}`;
+/**
+ * FR-1039: OpenAlex reads AND, OR and NOT in capitals as commands ("NOT VOTE" leaves out every work with "vote"), so a
+ * title printed in capitals is asked with these three words in small letters.
+ */
+export const withoutCommands = (text: string): string => text.replace(/(?<![\p{L}\p{N}])(?:AND|OR|NOT)(?![\p{L}\p{N}])/gu, (w) => w.toLowerCase());
 /** The one address OpenAlex is asked, for the typed text. */
-export const openAlexSearchUrl = (text: string) => `https://api.openalex.org/works?search=${enc(text)}&per-page=5`;
+export const openAlexSearchUrl = (text: string) => `https://api.openalex.org/works?search=${enc(withoutCommands(text))}&per-page=5`;
 
 // ---------------------------------------------------------------------------------------------
 // OpenAlex's daily allowance
@@ -383,7 +388,7 @@ async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
     results = await fetchItems(
       ctx,
       openAlexSearchUrl(ref.text),
-      { cacheKey: `find:openalex:works:${ref.text}`, ttlDays: SEARCH_TTL_DAYS, sensitive: isSensitive(ctx), final429: (a) => isOpenAlexBudgetSpent(a, nowOf(ctx)) },
+      { cacheKey: `find:openalex:works:${withoutCommands(ref.text)}`, ttlDays: SEARCH_TTL_DAYS, sensitive: isSensitive(ctx), final429: (a) => isOpenAlexBudgetSpent(a, nowOf(ctx)) },
       openAlexResults,
     );
   } catch (e) {
