@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_GOVERNANCE, type GovernanceConfig } from "@ao/core";
 import { Agent, MockAgent } from "undici";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { createLibrary } from "../library.js";
@@ -528,6 +528,27 @@ describe("lookupIsbn", () => {
     expect(sleeps.filter((ms) => ms === 500 || ms === 2000)).toEqual([]); // no back-off: nothing is tried again
     expect(await lookupIsbn(ISBN, ctx(http))).toBeNull();
     expect(tried).toBe(2);
+  });
+
+  it("FR-1039: in a long run, each part with its own context, a silent Library of Congress is left alone for ten minutes and then asked again", async () => {
+    let tried = 0;
+    loc().intercept({ path: () => (tried++, true), method: "GET" }).replyWithError(Object.assign(new Error("no answer in time"), { code: "ETIMEDOUT" })).persist();
+    openlibrary().intercept({ path: () => true, method: "GET" }).reply(404, "").persist();
+    const start = Date.now();
+    const time = vi.spyOn(Date, "now").mockReturnValue(start);
+    const http = client();
+    const [folder, other] = [{}, {}];
+    const ask = (longRun: object) => lookupIsbn(ISBN, { ...ctx(http), longRun });
+    await ask(folder);
+    time.mockReturnValue(start + 10 * 60_000 - 1);
+    await ask(folder);
+    expect(tried).toBe(1);
+    await ask(other);
+    expect(tried).toBe(2);
+    time.mockReturnValue(start + 10 * 60_000);
+    await ask(folder);
+    expect(tried).toBe(3);
+    time.mockRestore();
   });
 
   it("FR-1039: a Library of Congress that breaks off (no time-out) is still tried again, and later books are asked", async () => {

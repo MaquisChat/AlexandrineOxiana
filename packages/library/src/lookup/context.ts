@@ -47,6 +47,11 @@ export interface LookupContext {
    * watched folder's bringing-in; absent, every lookup waits as before (Bulk Import, Zotero, Find and acquire).
    */
   askedToWait?: "leave-out";
+  /**
+   * FR-1039: the long work that this context serves a part of (a watched folder: each file has its own context). That a
+   * service gave no answer in time is remembered by it, for ten minutes; absent, by the context, as long as that lasts.
+   */
+  longRun?: object;
   /** Decision 31 (c), R585 M2: passed to every request of this context (`GetOptions.onSend`): told when a request leaves. */
   onSend?: () => void;
   /**

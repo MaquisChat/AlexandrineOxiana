@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import type { AuditEvent } from "@ao/core";
 import { LOOKUP_WAITING_TEXT, LOOK_UP_AGAIN_TEXT, lookUpGaveUpText } from "@ao/shared";
 import { MockAgent } from "undici";
-import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { FIXTURE_DOI, buildDoiPdf, buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -27,7 +27,7 @@ import { importChange, projectDataKey, type Repo } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
 import { createAttach } from "./attach.js";
 import { decideReview } from "./bulk/review.js";
-import { LOOK_SEND_OP, LOOK_UP_AGAIN_OP, dueLookUps, lookUpAgain } from "./look-again.js";
+import { LOOK_SEND_OP, LOOK_UP_AGAIN_OP, dueLookUps, lookUpAgain, serviceHeldUntil } from "./look-again.js";
 import { LOOK_UP_AGAIN_BOUNDS, lookUpNow } from "./look-up-state.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/lookup");
@@ -450,6 +450,11 @@ describe("lookUpAgain refuses early and writes nothing", () => {
     expect(await lookUpAgain(repo, http, p.id, e.id, { by: "automatic", now: new Date(now) })).toEqual({ done: false, why: "not-due" });
     // The researcher is told when it can work: OpenAlex's own time.
     expect(await lookUpAgain(repo, http, p.id, e.id, { by: "researcher", now: new Date(now) })).toEqual({ done: false, why: "not-yet", notBefore: new Date(start + 52_020_000).toISOString() });
+    // The client's own hold ends later than the allowance comes back: the later of the two counts.
+    const held = vi.spyOn(http, "heldUntil").mockReturnValue(start + 60_000_000);
+    expect(serviceHeldUntil(http, "openalex", {}, now)).toBe(start + 60_000_000);
+    held.mockRestore();
+    expect(serviceHeldUntil(http, "openalex", {}, now)).toBe(start + 52_020_000);
     // The time KEPT on an entry is never further ahead than an hour (a later one would be read as a wrong clock's).
     const s2 = (await entries(p)).find((x) => x.sourceId === second!.sourceId)!;
     const hour = new Date(now + 60 * MIN).toISOString();
@@ -506,6 +511,19 @@ describe("lookUpAgain refuses early and writes nothing", () => {
     now += 2 * MIN;
     expect(await lookUpAgain(repo, http, p.id, e!.id, { by: "researcher", now: new Date(now) })).toMatchObject({ done: true, sent: 1, state: { state: "failed" } });
     expect(tried).toBe(1);
+  });
+
+  it("FR-1039: an encrypted project's book is never asked of the Library of Congress, also when it was left out for it", async () => {
+    const p = await project(true);
+    const http = client();
+    answers["api.openalex.org"] = () => WAIT_60;
+    const [e] = await attached(p, http, [notesPdf()]);
+    await patch(p, e!, { leftOut: [{ identifier: "isbn:9780306406157", services: ["loc"], why: "failed" }] });
+    let tried = 0;
+    agent.get("https://lx2.loc.gov").intercept({ path: () => (tried++, true), method: "GET" }).reply(404, "").persist();
+    now += 2 * MIN;
+    await lookUpAgain(repo, http, p.id, e!.id, { by: "researcher", now: new Date(now) });
+    expect(tried).toBe(0);
   });
 
   it("a closing session, or an entry that is not there: refused before anything is sent", async () => {

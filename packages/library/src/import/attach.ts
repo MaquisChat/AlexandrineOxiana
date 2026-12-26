@@ -111,6 +111,8 @@ export interface AttachOpts {
    * SOURCE_STALL_MS, and the call's later files are not read: each such file is `cancelled` with no reason.
    */
   stop?: AbortSignal;
+  /** FR-1039: the watch that brings the files in one by one: a service that is silent is not asked again for each of them (`LookupContext.longRun`). */
+  longRun?: object;
 }
 
 /** The tool name a watched folder's sources carry in their provenance, and the external key that names the watch. */
@@ -218,7 +220,7 @@ export function createAttach(deps: AttachDeps): Attach {
   const patterns = deps.patterns ?? [];
 
   /** Per call: the target source, the policy decision, the lookup context and the duplicate keys, each made once. */
-  function session(projectId: string, toSourceId: string | undefined, stop: AbortSignal | undefined) {
+  function session(projectId: string, toSourceId: string | undefined, stop: AbortSignal | undefined, longRun?: object) {
     let target: Promise<SourceFile | null> | undefined;
     let allowed: Promise<string | null> | undefined;
     let lookup: Promise<LookupContext> | undefined;
@@ -266,7 +268,7 @@ export function createAttach(deps: AttachDeps): Attach {
       // FR-769 (R641 A1): the project's lock ends the attach's lookups at once; its file ends as locked.
       // FR-780: the caller's own stop ends them too (a file let go is not left looking things up meanwhile).
       lookup: () =>
-        (lookup ??= lookupContextFor(repo, projectId, http, deps.debug ? { debug: deps.debug } : {}).then((c): LookupContext => ({ ...c, askedToWait: "leave-out", signal: anyStop(repo.lockStopOf(projectId), stop)! }))),
+        (lookup ??= lookupContextFor(repo, projectId, http, deps.debug ? { debug: deps.debug } : {}).then((c): LookupContext => ({ ...c, askedToWait: "leave-out", signal: anyStop(repo.lockStopOf(projectId), stop)!, ...(longRun ? { longRun } : {}) }))),
       /** Inside a queue turn: forget the cached duplicate keys if anyone else stored since this call's last turn. */
       refreshKeys: () => {
         const t = storeTurn(repo, projectId);
@@ -512,7 +514,7 @@ export function createAttach(deps: AttachDeps): Attach {
 
   async function attachEach(projectId: string, paths: string[], opts: AttachOpts): Promise<AttachOutcome[]> {
     repo.getProject(projectId); // NotFoundError for an unknown project
-    const s = session(projectId, opts.toSourceId, opts.stop);
+    const s = session(projectId, opts.toSourceId, opts.stop, opts.longRun);
     const out: AttachOutcome[] = [];
     /**
      * One file in its project's store turn. A file still waiting for that turn (behind another file, a watched folder's
