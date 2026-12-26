@@ -429,6 +429,40 @@ describe("the private-address rule at the proxy", () => {
     expect(f.connections).toBe(1);
   });
 
+  it("tries the checked addresses of a name one after the other, plain and through a tunnel (R1170)", async () => {
+    const f = await fixture(); // on 127.0.0.1 only: nobody answers at 127.0.0.9
+    const r = table({ "two.example": ["127.0.0.9", "127.0.0.1"], "three.example": ["::1", "127.0.0.9", "127.0.0.1"], "none.example": ["127.0.0.9", "127.0.0.8"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [f.port] });
+    expect(statusOf(await get(p, `http://two.example:${f.port}/`))).toBe(200);
+    expect(statusOf(await get(p, `http://three.example:${f.port}/`))).toBe(200);
+    const t = await tunnel(p, `two.example:${f.port}`);
+    expect(t.status).toBe(200);
+    t.socket.destroy();
+    expect(statusOf(await get(p, `http://none.example:${f.port}/`))).toBe(502);
+    expect(r.calls).toEqual(["two.example", "three.example", "two.example", "none.example"]); // one lookup each
+    expect(p.stats().refused).toEqual([]);
+  });
+
+  it("gives each address but the last two seconds, or its share of the connect time-out if that is less (R1170)", async () => {
+    const f = await fixture();
+    const connect = vi.spyOn(net, "connect");
+    try {
+      const waits: unknown[] = [];
+      for (const connectMs of [undefined, 1_000]) {
+        const p = await proxyOf({
+          allowLoopback: false, ...LIMITS, resolve: async () => ["127.0.0.9", "127.0.0.1"], testOnlyPublicLoopbackPorts: [f.port],
+          ...(connectMs === undefined ? {} : { testOnlyTimeouts: { connectMs } }),
+        });
+        expect(statusOf(await get(p, `http://two.example:${f.port}/`))).toBe(200);
+        const options = connect.mock.calls.map((c) => c[0] as unknown as net.TcpNetConnectOpts).filter((o) => typeof o === "object").at(-1)!;
+        waits.push(options.autoSelectFamilyAttemptTimeout);
+      }
+      expect(waits).toEqual([2_000, 500]);
+    } finally {
+      connect.mockRestore();
+    }
+  });
+
   it("port 8080 and port 22 are refused; 80 and 443 pass", async () => {
     const tcp = await tcpFixture((s) => s.once("data", () => s.end("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")));
     const r = table({ "site.example": ["93.184.216.34"] });
