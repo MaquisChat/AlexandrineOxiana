@@ -7,7 +7,9 @@
  *      with `includeComments` also `store` with `identifiable: true`, since comments are
  *      third-party personal data);
  *   2. the profile is enumerated (`flatList`, metadata only); a rate-limited enumeration waits
- *      60, 120 and 240 s (injectable `sleep`), then the run pauses (`paused-rate-limited`);
+ *      60, 120 and 240 s (injectable `sleep`), then the run pauses (`paused-rate-limited`). Date limits
+ *      are kept by each post's own date; where a list has none (YouTube) a few posts are asked for it
+ *      (`limitEntries`), and a refused question ends the listing as a refused list does (FR-1006);
  *   3. the profile Source (type `social-post`, case attribute `genre: profile`, title = display
  *      name or handle, or a playlist's own title), the collection `Profile: <handle or P-code>`, and the dated profile
  *      snapshot (a derived asset of the profile source and `snapshots/…json`) are stored;
@@ -118,6 +120,13 @@ export interface ProfileCaptureOptions extends CaptureOptions {
    */
   onlyIds?: string[];
   /**
+   * Those of `onlyIds` whose own date the earlier run could not read (FR-1006): under the date limits they are asked for it
+   * now. One that is outside is left out (`onListed` is told); one that still gives no date is told as failed again.
+   */
+  undatedIds?: string[];
+  /** How many of `undatedIds` the person's maximum still has room for: they fill it in their order, those beyond are left out too. */
+  undatedRoom?: number;
+  /**
    * The run continues an earlier one: only the audited decision changes — `capture.profile.resume`
    * (the researcher's press of Resume downloads) or `capture.profile.continue` (it continued by itself).
    */
@@ -143,13 +152,17 @@ export type RunWaitWhy = "rate-limited" | "connection";
 export interface RunHooks {
   /**
    * The posts the run will take, with their lengths, before any download: those not yet in the
-   * project, or with `onlyIds` those of its ids that are listed (known ones too).
+   * project, or with `onlyIds` those of its ids that are listed (known ones too). `unread`: the post's own date could not be
+   * read. `outside`: those of `undatedIds` that lie outside the date limits or beyond the maximum. `free`: how many posts
+   * the maximum left free beside those taken (not with `onlyIds`).
    */
-  onListed?(fresh: Array<ProfileEntry & { listing: string }>, meta: { title: string }): Promise<void>;
+  onListed?(fresh: ListedEntry[], meta: { title: string; outside?: string[]; free?: number }): Promise<void>;
+  /** Looked at before each question about a post's date: true ends the run as paused, nothing more is asked. */
+  pauseAsked?(): boolean;
   /** Asked before each fresh post (a duplicate too); may throw CaptureCancelledError. */
   beforeItem?(e: ProfileEntry): Promise<"go" | "pause" | "stop" | "pause-disk">;
   /** Told each final outcome, never a post put back. */
-  afterItem?(e: ProfileEntry, out: CaptureOutcome): Promise<void>;
+  afterItem?(e: ListedEntry, out: CaptureOutcome): Promise<void>;
   /** Does one wait of the growing schedule; "pause" or "stop" ends the run, the post in hand not reported. */
   wait?(ms: number, why: RunWaitWhy): Promise<"go" | "pause" | "stop">;
 }
@@ -232,7 +245,8 @@ interface ListingResult {
   docs: unknown[];
   partialCode?: string;
 }
-type ListedEntry = ProfileEntry & { listing: string };
+/** `unread`: under a date limit this post's own date could not be read (the code says why): it is told as failed, never saved on a guess. */
+export type ListedEntry = ProfileEntry & { listing: string; unread?: string };
 
 const BACKOFF_MS = [60_000, 120_000, 240_000];
 const LEGAL_CATEGORY = "social-media";
@@ -325,14 +339,158 @@ export function span(e: Pick<ProfileEntry, "timestamp" | "roughDate">, now: numb
   return { from: e.timestamp - (unit + room) * DAY, to: e.timestamp + room * DAY };
 }
 
-/** The listed posts within the date limits (`dated`), and also within the maximum (`entries`). */
-function limitEntries(listed: ListedEntry[], opts: ProfileCaptureOptions) {
+/**
+ * A question about a post's date that was refused for a reason that is not the post's own: the listing ends with that
+ * reason, as a refused list does. Nothing is taken on a guess.
+ */
+class DateQuestionRefused extends Error {
+  constructor(readonly code: string) {
+    super(code);
+  }
+}
+/** `CANCELLED`: a Stop while a date is asked ends the listing as a Stop while the list is read does. */
+const NOT_THE_POSTS_OWN = new Set(["RATE_LIMITED", "NETWORK_LOST", "WORKER_UNAVAILABLE", "TOOL_NOT_INSTALLED", "DISK_FULL", "CANCELLED"]);
+/** Codes that can be one post's own or a refusal of everything: after a few in a row a post that did answer is asked again. */
+const PERHAPS_EVERY_POST = new Set(["EXTRACTOR_ERROR", "LOGIN_REQUIRED"]);
+const REFUSED_IN_A_ROW = 3;
+const REFUSED_FROM_THE_START = 10;
+/** The most questions of one estimate; what is then undecided is counted. */
+const ESTIMATE_QUESTIONS = 60;
+/** With a maximum: the most posts without a readable date that are told beside those taken. */
+const UNREAD_BESIDE = 20;
+
+/** A listed post's own date: of a post the project has (`stored`), and by one details request to the platform (`asked`). */
+export interface PostDates {
+  stored(e: ListedEntry): Promise<OwnDate | undefined>;
+  asked?(e: ListedEntry): Promise<OwnDate | undefined>;
+  /** Why the question about this post brought no date (the worker's code). */
+  why(e: ListedEntry): string | undefined;
+  /** How many questions brought a date. */
+  answers(): number;
+  /** No question is left (an estimate). */
+  spent(): boolean;
+}
+
+/**
+ * The place of `limit` in a listing that stands newest first: every post before `lo` is of the limit or newer, every post
+ * from `hi` on is older; between them are only posts whose date nothing tells. What the list says decides where it can
+ * (`span`), then the dates of the posts the project has, then questions: from the start (or the end) in steps that double,
+ * then by halves. A post without an answer decides nothing: its nearest neighbour is asked in its place. `undefined` when
+ * two dates that were really read prove that the list is not in order around the place.
+ */
+async function placeOf(list: ListedEntry[], limit: number, now: number, dates: PostDates, fromStart: boolean): Promise<{ lo: number; hi: number } | undefined> {
+  /** `certain`: also with the room of a rough date or a day without a time. */
+  const known = new Map<number, { older: boolean; certain: boolean }>();
+  const silent = new Set<number>();
+  const note = (i: number, d: OwnDate) => known.set(i, { older: d.at < limit, certain: d.to < limit || d.from >= limit });
+  for (const [i, e] of list.entries()) {
+    const s = span(e, now);
+    if (s && (s.to < limit || s.from >= limit)) known.set(i, { older: s.to < limit, certain: true });
+    else {
+      const d = await dates.stored(e);
+      if (d) note(i, d);
+    }
+  }
+  const place = () => {
+    let lo = 0;
+    let hi = list.length;
+    let firstOlder = list.length;
+    let lastNewer = -1;
+    for (const [i, k] of known) {
+      if (k.older) hi = Math.min(hi, i);
+      else lo = Math.max(lo, i + 1);
+      if (k.certain && k.older) firstOlder = Math.min(firstOlder, i);
+      if (k.certain && !k.older) lastNewer = Math.max(lastNewer, i);
+    }
+    return { lo: Math.min(lo, hi), hi: Math.max(lo, hi), ordered: lastNewer < firstOlder };
+  };
+  const ask = async (i: number) => {
+    const d = await dates.asked?.(list[i]!);
+    if (d) note(i, d);
+    else silent.add(i);
+    return d !== undefined;
+  };
+  let halving = false;
+  for (let step = 1; dates.asked && !dates.spent(); ) {
+    const { lo, hi, ordered } = place();
+    if (!ordered) return undefined;
+    const goal = halving ? (lo + hi) >> 1 : fromStart ? lo + step - 1 : hi - step;
+    let next: number | undefined;
+    for (let i = lo; i < hi; i++) if (!known.has(i) && !silent.has(i) && (next === undefined || Math.abs(i - goal) < Math.abs(next - goal))) next = i;
+    if (next === undefined) break;
+    if (!(await ask(next))) continue;
+    if (known.get(next)!.older === fromStart) halving = true;
+    else step *= 2;
+  }
+  // The order is looked at once more on both sides: the next post that can say its date (three tries).
+  for (const [begin, by] of [[place().lo - 2, -1], [place().hi + 1, 1]] as const) {
+    for (let i = begin, tries = 0; list[i] && !known.has(i) && tries < 3 && dates.asked && !dates.spent(); i += by, tries++) if (!silent.has(i) && (await ask(i))) break;
+  }
+  const { lo, hi, ordered } = place();
+  return ordered ? { lo, hi } : undefined;
+}
+
+/**
+ * The listed posts within the date limits and the maximum. Each post is judged by its own date: the listed one, else the
+ * stored one, else the asked one. A list of yt-dlp gives YouTube's dates only roughly ("3 weeks ago") and for Shorts not
+ * at all (FR-1006): so that not every post of a channel is asked, the place of each limit is searched for first
+ * (`placeOf`, when the listings are `ordered`: newest first), and only the posts between the two places are judged
+ * (an estimate only counts them: `each` is false). Where nothing can be asked (the picture tool, a Resume's posts) a post without
+ * a date counts as inside, as before. A post that was asked and gave no date is marked `unread`, unless the search showed
+ * that its place lies outside: the run tells it as failed with the question's reason and downloads nothing on a guess. What
+ * its neighbours are says nothing in a list without an order. Such posts stand beside the maximum, they do not use it up;
+ * their number is bounded, but not for a Resume's posts: those the bound would drop would leave the run without a word.
+ */
+export async function limitEntries(listed: ListedEntry[], opts: ProfileCaptureOptions, dates: PostDates, ordered: boolean, each: boolean, now = Date.now() / 1000) {
   const sinceTs = opts.since ? Date.parse(`${opts.since}T00:00:00Z`) / 1000 : undefined;
-  const untilTs = opts.until ? Date.parse(`${opts.until}T00:00:00Z`) / 1000 + 86400 : undefined;
-  const dated = listed.filter((e) => e.timestamp === undefined || ((sinceTs === undefined || e.timestamp >= sinceTs) && (untilTs === undefined || e.timestamp < untilTs)));
-  const entries = opts.maxItems !== undefined ? dated.slice(0, opts.maxItems) : dated;
+  const untilTs = opts.until ? Date.parse(`${opts.until}T00:00:00Z`) / 1000 + DAY : undefined;
   // Any date or number limit (gallery-dl's range counts files, not posts): never a whole list.
   const filtered = !!(opts.since || opts.until || opts.maxItems !== undefined);
+  const most = opts.maxItems ?? Infinity;
+  if (sinceTs === undefined && untilTs === undefined) return { entries: listed.slice(0, most), filtered };
+  type Verdict = "in" | "older" | "newer" | "unread";
+  const judge = async (e: ListedEntry): Promise<Verdict> => {
+    const s = span(e, now);
+    if (s && sinceTs !== undefined && s.to < sinceTs) return "older";
+    if (s && untilTs !== undefined && s.from >= untilTs) return "newer";
+    if (s && (sinceTs === undefined || s.from >= sinceTs) && (untilTs === undefined || s.to < untilTs)) return "in";
+    const d = (await dates.stored(e)) ?? (await dates.asked?.(e));
+    if (d) return sinceTs !== undefined && d.at < sinceTs ? "older" : untilTs !== undefined && d.at >= untilTs ? "newer" : "in";
+    // Nothing could be asked (any more): counted.
+    return dates.asked && (dates.why(e) !== undefined || !dates.spent()) ? "unread" : "in";
+  };
+  const entries: ListedEntry[] = [];
+  let taken = 0;
+  let unread = 0;
+  const enough = () => taken >= most || (opts.maxItems !== undefined && !opts.onlyIds && unread >= Math.max(UNREAD_BESIDE, most)); // no question beyond
+  // Without an order the posts are judged as they stand (a Resume's, too, that no list shows any more).
+  const lists = ordered ? [...new Set(listed.map((e) => e.listing))].map((l) => listed.filter((e) => e.listing === l)) : [listed];
+  for (const list of lists) {
+    if (enough()) break;
+    // Which posts can be inside at all: between the places of the two limits. Each of them is then judged by its own date.
+    let among = list;
+    let searched = false;
+    if (ordered && list.some((e) => e.timestamp === undefined || e.roughDate)) {
+      const from = untilTs === undefined ? { lo: 0 } : await placeOf(list, untilTs, now, dates, false);
+      const to = from && (sinceTs === undefined ? { hi: list.length } : await placeOf(list, sinceTs, now, dates, true));
+      if (from && to) {
+        among = list.slice(from.lo, Math.max(from.lo, to.hi));
+        searched = true;
+      }
+    }
+    // A capture judges each post it takes by its own date (`each`); an estimate counts the posts between the two places.
+    for (const e of among) {
+      if (enough()) break;
+      const v = searched && !each ? "in" : await judge(e);
+      if (v === "in") {
+        taken++;
+        entries.push(e);
+      } else if (v === "unread") {
+        unread++;
+        entries.push({ ...e, unread: dates.why(e) ?? "EXTRACTOR_ERROR" });
+      }
+    }
+  }
   return { entries, filtered };
 }
 
@@ -377,13 +535,13 @@ function listingsFor(c: ClassifiedUrl, types: ProfileContentType[] | undefined):
   return [...out.values()];
 }
 
-/** YouTube's lists carry no dates, so date limits cannot be kept there yet: refused, never the whole channel (FR-1006). */
-const cannotKeepDates = (c: ClassifiedUrl, o: ProfileCaptureOptions) => c.platform === "youtube" && !!(o.since || o.until) && !o.onlyIds;
-
 const ymd = (s: string) => s.replaceAll("-", "");
 
 /** The extractor name of the download-archive format. */
 const archiveLine = (platform: Platform, id: string) => `${platform} ${id}`;
+
+/** The dates that questions brought, of each open library: in memory only. */
+const answeredDates = new WeakMap<object, Map<string, OwnDate>>();
 
 /** The listing of a post that a Resume took by its own address, because no list showed it: absence from a list says nothing of it. */
 const NOT_LISTED = "not-listed";
@@ -440,10 +598,88 @@ export function createProfileCapture(core: CaptureCore) {
     if (opts.cookiesFromBrowser && !core.acknowledged(projectId)) throw new AcknowledgementRequiredError(projectId);
     const c = classifyUrl(profileUrl);
     if ((c.kind !== "profile" && c.kind !== "playlist") || c.platform === "other") return failedReport("UNSUPPORTED_URL");
-    if (invalidOptions(opts) || cannotKeepDates(c, opts)) return failedReport("INVALID_OPTIONS");
+    if (invalidOptions(opts)) return failedReport("INVALID_OPTIONS");
     // R669 item 2: the platform's lane is taken per listing and per video inside the run, not for the run.
     return run(projectId, c, opts, onProgress, control?.cancelled, control?.signal, control?.hooks, control?.listStop);
   }
+
+  /**
+   * The dates of listed posts, for the date limits. A list of the picture tool carries its dates, and is cut as before:
+   * nothing is looked up. An answer is kept in memory as long as the library is open (a post's date does not change): a
+   * wait, a pause and the estimate cost no second question. `allowed` is called before each question and throws when no
+   * more may be asked (the run was ended, the project's rules changed).
+   */
+  const postDates = (projectId: string, platform: Platform, tool: CaptureTool, opts: ProfileCaptureOptions, allowed: () => Promise<unknown>, signal?: AbortSignal, most = Infinity): PostDates => {
+    const refusals = new Map<string, string>();
+    let questions = 0;
+    let answers = 0;
+    let inARow = 0;
+    let didAnswer: ListedEntry | undefined;
+    /** A post that answered before these questions (in memory, or stored): it can tell too whether everything is refused. */
+    let answeredBefore: ListedEntry | undefined;
+    const rest = { why: (e: ListedEntry) => refusals.get(e.id), answers: () => answers, spent: () => questions >= most };
+    if (tool !== "yt-dlp") return { stored: async () => undefined, ...rest };
+    const kept = answeredDates.get(repo) ?? answeredDates.set(repo, new Map()).get(repo)!;
+    const own = new Map<string, OwnDate | undefined>();
+    const question = async (e: ListedEntry): Promise<{ date?: OwnDate; code?: string }> => {
+      questions++;
+      let code: string | undefined;
+      const info = await core.inLane(platform, async () => {
+        await allowed();
+        return core.fetchMetadata(projectId, classifyUrl(e.url), { transcribe: false, ...(opts.cookiesFromBrowser ? { cookiesFromBrowser: opts.cookiesFromBrowser } : {}) }, signal, (why) => {
+          code = why;
+        });
+      });
+      if (code !== undefined && NOT_THE_POSTS_OWN.has(code)) throw new DateQuestionRefused(code);
+      const date = info && ownDate(info);
+      return { ...(date ? { date } : {}), ...(code !== undefined ? { code } : {}) };
+    };
+    return {
+      ...rest,
+      stored: async (e) => {
+        if (!own.has(e.id)) {
+          const sid = await core.findExisting(projectId, platform, e.id);
+          own.set(e.id, sid ? madeAt(await repo.getSource(projectId, sid)) : undefined);
+        }
+        const date = own.get(e.id);
+        if (date) answeredBefore ??= e;
+        return date;
+      },
+      asked: async (e) => {
+        const key = `${projectId} ${platform} ${e.id}`;
+        const before = kept.get(key);
+        if (before) {
+          answeredBefore ??= e;
+          return before;
+        }
+        if (refusals.has(e.id) || questions >= most) return undefined;
+        const { date, code } = await question(e);
+        if (date) {
+          kept.set(key, date);
+          answers++;
+          inARow = 0;
+          didAnswer = e;
+          return date;
+        }
+        refusals.set(e.id, code ?? "EXTRACTOR_ERROR");
+        inARow = code !== undefined && PERHAPS_EVERY_POST.has(code) ? inARow + 1 : 0;
+        // A Resume asks only posts that gave no date before: their refusals say nothing of the others, whose downloads show it.
+        // And no known post is asked again beyond the last question.
+        if (!opts.onlyIds && questions < most && inARow >= (didAnswer ? REFUSED_IN_A_ROW : REFUSED_FROM_THE_START)) {
+          // One post's own trouble, or everything refused? A post that answered before tells (also by an answer of another kind,
+          // such as that it is gone by now).
+          const known = didAnswer ?? answeredBefore;
+          const again = known && (await question(known));
+          if (!again || (!again.date && PERHAPS_EVERY_POST.has(again.code ?? ""))) throw new DateQuestionRefused(code!);
+          didAnswer = known;
+          inARow = 0;
+        }
+        return undefined;
+      },
+    };
+  };
+  /** A YouTube channel's tabs stand newest first; a playlist stands as its maker put it, and TikTok puts pinned posts first. */
+  const orderedListing = (c: ClassifiedUrl) => c.platform === "youtube" && c.kind !== "playlist";
 
   /** One enumeration of a profile link (no waits, nothing stored): what a capture would take. */
   async function listProfile(projectId: string, url: string, opts: ProfileCaptureOptions, signal?: AbortSignal): Promise<ProfileListing> {
@@ -452,7 +688,7 @@ export function createProfileCapture(core: CaptureCore) {
     const kind: ProfileListing["kind"] = c.kind === "playlist" ? "playlist" : c.platform === "youtube" ? "channel" : "profile";
     const none = { platform: c.platform, kind, entries: [], listComplete: false };
     if ((c.kind !== "profile" && c.kind !== "playlist") || c.platform === "other") return { status: "failed", ...none, title: c.handle ?? "", errorCode: "UNSUPPORTED_URL" };
-    if (invalidOptions(opts) || cannotKeepDates(c, opts)) return { status: "failed", ...none, title: linkKey(c), errorCode: "INVALID_OPTIONS" };
+    if (invalidOptions(opts)) return { status: "failed", ...none, title: linkKey(c), errorCode: "INVALID_OPTIONS" };
     const platform = c.platform;
     // The project's rules are asked before the platform is (no allow audited: the capture audits its
     // own decision when it starts; a deny is audited and thrown as PolicyDeniedError).
@@ -462,7 +698,18 @@ export function createProfileCapture(core: CaptureCore) {
     if (r.error === "RATE_LIMITED" || r.results.some((x) => x.partialCode === "RATE_LIMITED")) return { status: "rate-limited", ...none, title: linkKey(c), errorCode: "RATE_LIMITED" };
     if (r.error) return { status: "failed", ...none, title: linkKey(c), errorCode: r.error, ...(r.error === "TOOL_NOT_INSTALLED" && r.tool ? { tool: r.tool } : {}) };
     const { profile, listed, incompleteListings } = readListings(r.results, c, tool);
-    const { entries, filtered } = limitEntries(listed, opts);
+    const allowed = () => authorizeProcessing(repo, projectId, { action: "capture", capture: { method: "downloader", platform } }, { op: "capture.profile.list" });
+    let limited: Awaited<ReturnType<typeof limitEntries>>;
+    try {
+      limited = await limitEntries(listed, opts, postDates(projectId, platform, tool, opts, allowed, signal, ESTIMATE_QUESTIONS), orderedListing(c), false);
+    } catch (err) {
+      if (!(err instanceof DateQuestionRefused)) throw err;
+      return { status: err.code === "RATE_LIMITED" ? "rate-limited" : "failed", ...none, title: linkKey(c), errorCode: err.code };
+    }
+    const { filtered } = limited;
+    // Never more than the person's maximum: posts without a readable date stand beside it, and are counted only while there is room.
+    let room = (opts.maxItems ?? Infinity) - limited.entries.filter((e) => !e.unread).length;
+    const entries = limited.entries.filter((e) => !e.unread || room-- > 0);
     // Cut short by the platform, not by the person's own limits. yt-dlp is asked to stop at the maximum when no date is set; a
     // playlist's number is then larger without any fault. (The picture tool: any limit counts, as before.)
     const askedToStop = opts.maxItems !== undefined && !opts.since && !opts.until;
@@ -593,10 +840,58 @@ export function createProfileCapture(core: CaptureCore) {
 
     // 2. Enumerate each listing (tab).
     let results: ListingResult[] = [];
+    let read: ReturnType<typeof readListings> | undefined;
+    let limited: Awaited<ReturnType<typeof limitEntries>> | undefined;
     let toolVersion = "unknown";
     const listSignal = listStop ? (signal ? AbortSignal.any([signal, listStop]) : listStop) : signal;
+    const dates = postDates(
+      projectId,
+      platform,
+      tool,
+      opts,
+      async () => {
+        check();
+        if (hooks?.pauseAsked?.()) throw new DateQuestionRefused("RUN_PAUSED");
+        if (!(await core.stillAllowed(projectId, platform))) throw new DateQuestionRefused("POLICY_CHANGED");
+      },
+      listSignal,
+    );
+    /** A Resume's posts whose date no run could read (`undatedIds`), as judged now; one that is missing here lies outside, or beyond the maximum. */
+    const { asked: _asked, ...unasked } = dates;
+    let undated = new Map<string, ListedEntry>();
+    let outside: string[] = [];
+    /** The list in hand while the questions about dates wait: it is not asked for again, and no answer is lost. */
+    let inHand: Awaited<ReturnType<typeof enumerate>> | undefined;
+    let answersBefore = 0;
     for (;;) {
-      const r = await core.inLane(platform, () => enumerate(projectId, c, opts, tool, listSignal));
+      let r = inHand ?? (await core.inLane(platform, () => enumerate(projectId, c, opts, tool, listSignal)));
+      inHand = undefined;
+      // The date limits belong to the listing: a refused question about a post's date ends it as a refused list ends.
+      if (!r.error && !r.results.some((x) => x.partialCode === "RATE_LIMITED")) {
+        try {
+          read = readListings(r.results, c, tool);
+          // A Resume takes its posts from the whole list (R677): nothing is asked, but for those whose date was never read.
+          limited = await limitEntries(read.listed, opts, opts.onlyIds ? unasked : dates, orderedListing(c), true);
+          if (opts.onlyIds && opts.undatedIds?.length) {
+            const { listed: all, profile: p } = read;
+            // The maximum cuts these alone, at what the posts with a known date left free.
+            const { maxItems: _most, undatedRoom: room, ...rest } = opts;
+            const limits = { ...rest, ...(room !== undefined ? { maxItems: room } : {}) };
+            const again = opts.undatedIds
+              .map((id): ListedEntry => all.find((e) => e.id === id) ?? { id, url: postUrl(platform, id, c.handle ?? p.handle) ?? "", raw: {}, listing: NOT_LISTED })
+              .filter((e) => e.url);
+            undated = new Map((await limitEntries(again, limits, dates, false, true)).entries.map((e) => [e.id, e]));
+            outside = again.map((e) => e.id).filter((id) => !undated.has(id));
+          }
+        } catch (err) {
+          if (!(err instanceof DateQuestionRefused)) throw err;
+          inHand = r;
+          // Dates came since the last wait: the waits start again, as after a saved video.
+          if (dates.answers() > answersBefore) resetWaits();
+          answersBefore = dates.answers();
+          r = { ...r, results: [], error: err.code };
+        }
+      }
       // The run's own Stop asked while the list was read (not a cut): the run ends stopped, nothing stored (R837 (4)).
       if (listStop?.aborted && !isCancelled()) {
         endAs("stop");
@@ -619,6 +914,13 @@ export function createProfileCapture(core: CaptureCore) {
         else endAs(a);
         return audited(projectId, platform, report);
       }
+      // The run's own Pause between two questions: the answers stay in memory, a Resume asks only the others.
+      if (r.error === "RUN_PAUSED") {
+        endAs("pause");
+        return audited(projectId, platform, report);
+      }
+      // The rules changed while dates were asked: nothing more is asked, nothing stored.
+      if (r.error === "POLICY_CHANGED") return audited(projectId, platform, policyChanged());
       // With hooks, a full disk or a missing tool at the listing ends the run as it would at a video.
       if (r.error && hooked && putBack({ url: c.canonicalUrl, status: "failed", errorCode: r.error, ...(r.tool ? { tool: r.tool } : {}) })) {
         return audited(projectId, platform, report);
@@ -633,8 +935,8 @@ export function createProfileCapture(core: CaptureCore) {
       if (hooked) resetWaits();
       break;
     }
-    const { profile, listedIds, incompleteListings, listed, counted } = readListings(results, c, tool);
-    const { entries, filtered } = limitEntries(listed, opts);
+    const { profile, listedIds, incompleteListings, listed, counted } = read!;
+    const { entries, filtered } = limited!;
 
     // 3. Batch record first, then the profile: record, source, collection, snapshot.
     check();
@@ -837,13 +1139,14 @@ export function createProfileCapture(core: CaptureCore) {
     /** `onlyIds` a whole listing no longer has: each is told as failed (removed), after the listed ones (R674 A, R678). */
     let unlisted: ListedEntry[] = [];
     if (opts.onlyIds) {
-      // Only these, in the order given, among everything the listing has: not cut by the run's dates
-      // or maximum (the ids were chosen by an earlier listing under the same options; a post whose
-      // date the platform changed is still taken, R677). A post already stored is not left out: it
+      // Only these, in the order given, among everything the listing has: but for those without a readable
+      // date (`outside`, above) not cut by the run's dates or maximum (the ids were chosen by an earlier
+      // listing under the same options; a post whose date the platform changed is still taken, R677). A post already stored is not left out: it
       // takes the duplicate path below and is reported as a duplicate, so a Resume reports every id
       // it was given (R674 A).
       const pool = new Map(listed.map((e) => [e.id, e] as const));
-      const ids = [...new Set(opts.onlyIds)];
+      const left = new Set(outside);
+      const ids = [...new Set(opts.onlyIds)].filter((id) => !left.has(id));
       fresh = ids.flatMap((id) => (pool.has(id) ? [pool.get(id)!] : []));
       // Only a whole and plausible listing proves an id gone (R678): the same test as the whole list
       // below, without the run's dates and maximum, which no longer cut a Resume's listing (R677).
@@ -856,10 +1159,12 @@ export function createProfileCapture(core: CaptureCore) {
         if (results.length > 0 && results.every((r) => counted.has(r.listing.listing))) unlisted = missing;
         else fresh.push(...missing.filter((e) => e.url));
       }
+      fresh = fresh.map((e) => undated.get(e.id) ?? e);
     }
     const freshIds = new Set(fresh.map((e) => e.id));
     check();
-    await hooks?.onListed?.(fresh, { title: profile.displayName ?? handle ?? label });
+    const free = opts.onlyIds || opts.maxItems === undefined ? undefined : Math.max(0, opts.maxItems - entries.filter((e) => !e.unread).length);
+    await hooks?.onListed?.(fresh, { title: profile.displayName ?? handle ?? label, ...(outside.length ? { outside } : {}), ...(free !== undefined ? { free } : {}) });
     let done = 0;
     let stopped = false;
     /** The last post ended with a lost connection (a second one in a row waits instead, with hooks). */
@@ -895,6 +1200,11 @@ export function createProfileCapture(core: CaptureCore) {
         out = { url: e.url, status: "duplicate", sourceId: existing };
         report.duplicates++;
         await save(recordFiles(), { key: e.id, outcome: "duplicate", sourceId: existing });
+      } else if (e.unread) {
+        // Under a date limit, and its own date could not be read: told as its capture would have told it, nothing downloaded.
+        out = { url: e.url, status: "failed", errorCode: e.unread, reason: plainReason(e.unread) };
+        report.failed++;
+        await save([], { key: e.id, outcome: out.status, errorCode: e.unread });
       } else {
         const got = await captureWithBackoff(projectId, platform, e, opts, item, backOff, () => hooked && lastLost);
         if ("ended" in got) {

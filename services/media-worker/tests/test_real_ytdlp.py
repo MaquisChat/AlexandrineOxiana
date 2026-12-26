@@ -114,6 +114,24 @@ def test_a_list_that_is_not_there_fails_with_its_reason(ask, url, code):
     assert (job["status"], job["error"]["code"]) == ("failed", code)
 
 
+# ---------- dates (the ages of a list are held against the library's span() in its real-downloader.test.ts) ----------
+
+
+def test_a_page_with_a_day_only_gives_the_day_and_no_time(ask):
+    for more, date in (({}, (1_775_822_400, "20260410")), ({"dayOnly": True}, (None, "20260410"))):
+        world = {"channels": {"invented": {"name": "Invented channel", "videos": [{**VIDEOS[-3], **more}]}}}
+        job = ask("https://www.youtube.com/watch?v=inventedv03", world, metadataOnly=True)
+        assert job["status"] == "done", job
+        info = json.loads(Path(job["result"]["meta"]["infoJson"][0]).read_text(encoding="utf-8"))
+        assert (info.get("timestamp"), info["upload_date"]) == date
+
+
+@pytest.mark.parametrize("params", [{"metadataOnly": True}, {}])
+def test_a_video_refused_with_429_is_a_slow_down(ask, params):
+    job = ask("https://www.youtube.com/watch?v=inventedv03", {**WORLD, "refuse": {"inventedv03": 429}}, **params)
+    assert (job["status"], job["error"]["code"]) == ("failed", "RATE_LIMITED"), job
+
+
 # ---------- the stand-ins against the real tool ----------
 
 FAKES = {

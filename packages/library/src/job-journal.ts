@@ -126,6 +126,8 @@ export interface CaptureRunData {
   total: number;
   done: number;
   failed: number;
+  /** How many posts the person's maximum left free beside those chosen with a known date (FR-1006): a Resume fills no more with `undated` ones. */
+  free?: number;
   wait?: { ms: number; why: "rate-limited" | "connection" };
   tool?: string;
   errorCode?: string;
@@ -164,6 +166,8 @@ export interface CaptureItemData {
   sourceId?: string;
   errorCode?: string;
   platformReason?: string;
+  /** Under date limits the video's own date could not be read (FR-1006): a Resume asks for it before it downloads. */
+  undated?: true;
 }
 
 /** The project's transcription list (its record's status is always queued). */

@@ -8,8 +8,9 @@ lists, info files, words and exit codes are the real ones. Everything in the ans
 world = {"channels": {"<handle>": {"name", "videos": [video], "shorts": [video], "breaks": 429 | "lost" | "empty"}},
          "playlists": {"<id>": {"title", "owner": "<handle>", "videos": ["<video id>"], "gone": {"<video id>": "[Deleted video]"}}},
          "tiktok": {"<handle>": {"name", "posts": [{"id", "text", "date"}]}},
-         "reels": {"<code>": {"number", "text", "date", "count", "comments": [{"name", "text"}]}}}
-video = {"id" (11 characters), "title", "date" ("YYYY-MM-DD")}. Lists stand newest first, as the sites give them.
+         "reels": {"<code>": {"number", "text", "date", "count", "comments": [{"name", "text"}]}},
+         "now": "YYYY-MM-DDTHH:MM+00:00" (the clock of this program; without it the machine's), "refuse": {"<video id>": 429}}
+video = {"id" (11 characters), "title", "date" ("YYYY-MM-DD"), "dayOnly": true (its page says the day and no time)}. Lists stand newest first, as the sites give them.
 "breaks": what the second page of the list answers. SECRET marks what must never reach a library (signed addresses)."""
 import datetime
 import io
@@ -25,7 +26,8 @@ del sys.argv[1:3]
 sys.dont_write_bytecode = True
 sys.path.insert(0, WHEEL)
 with open(WORLD_FILE, encoding="utf-8") as f:
-    WORLD = {"channels": {}, "playlists": {}, "tiktok": {}, "reels": {}, **json.load(f)}
+    WORLD = {"channels": {}, "playlists": {}, "tiktok": {}, "reels": {}, "refuse": {}, **json.load(f)}
+NOW = datetime.datetime.fromisoformat(WORLD["now"]) if "now" in WORLD else None
 PAGE = 30  # posts on one page of a YouTube channel
 
 
@@ -39,7 +41,7 @@ def seconds(day):
 
 def ago(day):
     """YouTube's lists give no date, only this."""
-    days = int(time.time() - seconds(day)) // 86400
+    days = int((NOW.timestamp() if NOW else time.time()) - seconds(day)) // 86400
     for unit, size in (("year", 365), ("month", 30), ("week", 7), ("day", 1)):
         if days >= size:
             return f"{days // size} {unit}{'s' if days // size > 1 else ''} ago"
@@ -136,7 +138,7 @@ def player(video_id):
     return {"playabilityStatus": {"status": "OK"},
             "videoDetails": {"videoId": video_id, "title": v["title"], "lengthSeconds": "42", "channelId": channel_id(handle), "shortDescription": f"{v['title']}, told in full.",
                              "viewCount": "1234", "thumbnail": {"thumbnails": pictures(v)}},
-            "microformat": {"playerMicroformatRenderer": {"uploadDate": f"{v['date']}T12:00:00+00:00", "ownerProfileUrl": f"http://www.youtube.com/@{handle}"}},
+            "microformat": {"playerMicroformatRenderer": {"uploadDate": v["date"] if v.get("dayOnly") else f"{v['date']}T12:00:00+00:00", "ownerProfileUrl": f"http://www.youtube.com/@{handle}"}},
             "streamingData": {"formats": [{"itag": 18, "url": f"https://rr1---sn-invented.googlevideo.com/videoplayback?id={video_id}&sig=SECRET", "mimeType": 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
                                            "bitrate": 100000, "width": 640, "height": 360, "contentLength": "2028", "quality": "medium", "qualityLabel": "360p", "audioSampleRate": "44100"}]}}
 
@@ -152,12 +154,15 @@ def youtube(path, query, body):
         return shown(channel(m[1], m[2])) if m[1] in WORLD["channels"] else 404
     if path == "/playlist":
         return shown(playlist(query["list"][0], False)) if query["list"][0] in WORLD["playlists"] else 404
+    video_id = query["v"][0] if path == "/watch" else json.loads(body).get("videoId") if path.startswith("/youtubei/v1/") else None
+    if video_id in WORLD["refuse"]:  # its page, its player and what stands beside it
+        return WORLD["refuse"][video_id]
     if path == "/watch":
         found = maker(query["v"][0])
         below = [{"videoSecondaryInfoRenderer": {"owner": {"videoOwnerRenderer": {"title": owner(found[0])}}}}] if found else []
         return shown({"contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": below}}}}}, f"<script>var ytInitialPlayerResponse = {json.dumps(player(query['v'][0]))};</script>")
     if path == "/youtubei/v1/player":
-        return player(json.loads(body)["videoId"])
+        return player(video_id)
     if path == "/youtubei/v1/browse":
         asked = json.loads(body)
         if "continuation" not in asked:
@@ -252,4 +257,15 @@ from yt_dlp.networking.common import RequestDirector  # noqa: E402
 
 assert yt_dlp.__file__.startswith(WHEEL), yt_dlp.__file__
 RequestDirector.send = send
+if NOW:  # "3 weeks ago" becomes a date in yt_dlp.utils._utils, by its own `now`
+    import types
+
+    from yt_dlp.utils import _utils
+
+    class Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    _utils.dt = types.SimpleNamespace(**{**vars(datetime), "datetime": Clock})
 yt_dlp.main()

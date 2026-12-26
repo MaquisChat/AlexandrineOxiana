@@ -103,6 +103,20 @@ describe("download runs in the job journal", () => {
     expect((await readRunItems(kit.repo, p.id, "r"))[2]!.item.errorCode).toBeUndefined();
   });
 
+  it("an item taken out of the run is in no list and no counter, and its place is not given away (FR-1006)", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    await createRun(kit.repo, p.id, "r", base);
+    await setRunItems(kit.repo, p.id, "r", items(2).map((i) => (i.postId === "v1" ? { ...i, undated: true as const } : i)));
+    expect((await recordRunItem(kit.repo, p.id, "r", "v1", { status: "failed", errorCode: "EXTRACTOR_ERROR" })).record.run).toMatchObject({ total: 2, failed: 1 });
+    await recordRunItem(kit.repo, p.id, "r", "v1", { status: "running" });
+    expect((await readRunItems(kit.repo, p.id, "r")).map((i) => i.item.undated)).toEqual([undefined, true]); // kept until its date is read
+    await recordRunItem(kit.repo, p.id, "r", "v0", { status: "done" });
+    expect((await recordRunItem(kit.repo, p.id, "r", "v1", { status: "cancelled" })).record.run).toMatchObject({ total: 1, done: 1, failed: 0 });
+    expect((await setRunState(kit.repo, p.id, "r", "finished")).record).toMatchObject({ status: "done", run: { total: 1, done: 1, failed: 0 } });
+    await setRunItems(kit.repo, p.id, "r", items(1, 2));
+    expect((await readRunItems(kit.repo, p.id, "r")).map((i) => [i.id, i.item.postId])).toEqual([["r/0", "v0"], ["r/2", "v2"]]);
+  });
+
   it("requeueFailedItems puts failed items back and sets failed to 0", async () => {
     const p = await makeProject(kit);
     await createRun(kit.repo, p.id, "r", base);
