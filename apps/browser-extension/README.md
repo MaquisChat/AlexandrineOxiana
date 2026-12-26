@@ -225,7 +225,7 @@ publication time.
    limit, through one limiter shared by every capture the extension runs). A page that grows while its own
    pictures arrive is followed to its end; entries that a feed adds because it is scrolled are not. A chat that
    loads earlier messages above its text gets a picture longer by those, so that its newest messages stay in it;
-   what it loads above them from the third time on is not shown until the picture is taken, or it might never end.
+   what is put above a part that is photographed already is passed over.
 5. Hide what is fixed to the window after the first frame, so it appears once.
 6. Stitch the frames on an `OffscreenCanvas`.
 
