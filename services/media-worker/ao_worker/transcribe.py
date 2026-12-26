@@ -42,6 +42,9 @@ PIECE_MAX_SEC = 25 * 60
 # second reading may take this many times as long as the first one took (and MIN_AGAIN_SEC in any case).
 MIN_UNREAD_SEC = 2.0
 AGAIN_SHARE = 2.0
+# The language of such a stretch is found without the bit of speech, up to MAX_EDGE_SEC and a pause, next to another line.
+MAX_EDGE_SEC = 1.5
+PAUSE_SEC = 0.3
 MIN_AGAIN_SEC = 60.0
 # A line is split where two of its words lie further apart than this (FR-1051).
 MAX_WORD_GAP_SEC = 3.0
@@ -165,6 +168,14 @@ def speech_regions(audio) -> list[tuple[float, float]]:
     return [(c["start"] / SAMPLE_RATE, c["end"] / SAMPLE_RATE) for c in get_speech_timestamps(audio, VadOptions())]
 
 
+def speech_with_pauses(audio) -> list[tuple[float, float]]:
+    """As `speech_regions`, with every pause of PAUSE_SEC left out (there: only those of 2 seconds)."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    options = VadOptions(min_silence_duration_ms=int(PAUSE_SEC * 1000), speech_pad_ms=0)
+    return [(c["start"] / SAMPLE_RATE, c["end"] / SAMPLE_RATE) for c in get_speech_timestamps(audio, options)]
+
+
 def cut_piece(audio, regions) -> tuple[int, list[tuple[float, float]]]:
     """(samples, speech regions) of a piece out of the PIECE_MAX_SEC of `audio`: cut in the middle of the longest silence
     after PIECE_MIN_SEC or, when the voice filter found none, at the quietest place there."""
@@ -247,9 +258,10 @@ def split_at_pauses(line: dict) -> list[dict]:
     return out
 
 
-def unread_stretches(audio, regions, lines: list[dict]) -> list[tuple[float, float]]:
-    """The stretches of MIN_UNREAD_SEC or more in which the voice filter heard speech and no line lies, in seconds. One
-    longer than WINDOW_SEC, the most the model takes at once, is cut at its quietest places."""
+def unread_stretches(audio, regions, lines: list[dict]) -> list[tuple[float, float, bool, bool]]:
+    """The stretches of MIN_UNREAD_SEC or more in which the voice filter heard speech and no line lies, in seconds, and
+    whether a line lies right before and right after. One longer than WINDOW_SEC, the most the model takes at once, is cut
+    at its quietest places."""
     free = []
     taken = sorted((s["start"], s["end"]) for s in lines)
     for begin, end in regions:
@@ -257,19 +269,32 @@ def unread_stretches(audio, regions, lines: list[dict]) -> list[tuple[float, flo
         for a, b in taken:
             if b <= at or a >= end:
                 continue
-            free.append((at, a))
+            free.append((at, a, at > begin, True))
             at = b
-        free.append((at, end))
+        free.append((at, end, at > begin, False))
     out = []
-    for a, b in free:
+    for a, b, after_line, before_line in free:
         if b - a < MIN_UNREAD_SEC:
             continue
         while b - a > WINDOW_SEC:
             cut = quietest(audio, a + WINDOW_SEC * 2 / 3, a + WINDOW_SEC) / SAMPLE_RATE
-            out.append((a, cut))
-            a = cut
-        out.append((a, b))
+            out.append((a, cut, after_line, False))
+            a, after_line = cut, False
+        out.append((a, b, after_line, before_line))
     return out
+
+
+def own_language(model, audio, after_line: bool, before_line: bool) -> str:
+    """The language of a stretch of speech, found without the bits at an end where a line lies next to it. The times of lines
+    are not exact to the word, and one word of the neighbour's language is enough for the model to take the whole stretch
+    for that language, and to translate it."""
+    parts = speech_with_pauses(audio)
+    if after_line and len(parts) > 1 and parts[0][1] < MAX_EDGE_SEC:
+        parts = parts[1:]
+    if before_line and len(parts) > 1 and len(audio) / SAMPLE_RATE - parts[-1][0] < MAX_EDGE_SEC:
+        parts = parts[:-1]
+    inner = audio[int(parts[0][0] * SAMPLE_RATE):int(parts[-1][1] * SAMPLE_RATE)] if parts else audio
+    return model.detect_language(inner if len(inner) >= MIN_WINDOW_SPEECH_SEC * SAMPLE_RATE else audio)[0]
 
 
 def read_again(model, audio, regions, lines: list[dict], language: str | None, with_words: bool, limit_sec: float, check_cancelled) -> list[dict]:
@@ -280,13 +305,14 @@ def read_again(model, audio, regions, lines: list[dict], language: str | None, w
     begun = _now()
     out: list[dict] = []
     stretches = sorted(unread_stretches(audio, regions, lines), key=lambda x: x[0] - x[1])
-    for i, (a, b) in enumerate(stretches):
+    for i, (a, b, after_line, before_line) in enumerate(stretches):
         check_cancelled()
         if _now() - begun > limit_sec:
             log.warning("the second reading used up its time: %d of %d stretches of speech left unread", len(stretches) - i, len(stretches))
             break
-        found, info = model.transcribe(audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)], language=language, multilingual=False,
-                                       vad_filter=False, word_timestamps=with_words)
+        part = audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)]
+        lang = language or own_language(model, part, after_line, before_line)
+        found, _info = model.transcribe(part, language=lang, multilingual=False, vad_filter=False, word_timestamps=with_words)
         inside = lambda t: round(min(max(a + t, a), b), 3)  # noqa: E731, B023 - used in this turn only
         for s in found:
             check_cancelled()
@@ -296,7 +322,7 @@ def read_again(model, audio, regions, lines: list[dict], language: str | None, w
                 continue
             for w in item.get("words", []):
                 w["start"], w["end"] = inside(w["start"]), inside(w["end"])
-            out.extend(split_at_pauses({**item, "lang": language or info.language}))
+            out.extend(split_at_pauses({**item, "lang": lang}))
     return out
 
 

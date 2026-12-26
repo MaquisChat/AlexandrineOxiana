@@ -67,10 +67,10 @@ class Interpreter:
 
         def lines():
             for w in range(0, int(len(audio) / RATE) + 1, 30):
-                here = [t for t in found if w <= t[0] < w + 30]
+                here = [(max(a, w), min(b, w + 30), lang) for a, b, lang in found if a < w + 30 and b > w]
                 chosen = loudest_language(here) if multilingual else first
-                for a, b, lang in here:
-                    if lang == chosen:
+                for a, b, lang in found:
+                    if w <= (a + b) / 2 < w + 30 and lang == chosen:  # a turn is written with the 30 s that hold its middle
                         yield line(a, b, f"{lang} words")
 
         return lines(), SimpleNamespace(language=first)
@@ -88,6 +88,7 @@ def write(monkeypatch, tmp_path):
     def run(samples, model, regions=None, on_progress=None, **params):
         monkeypatch.setattr(sound, "read_sound", lambda _p, _c: samples)
         monkeypatch.setattr(transcribe, "speech_regions", lambda a: regions if regions is not None else [(x, y) for x, y, _ in turns_in(a)])
+        monkeypatch.setattr(transcribe, "speech_with_pauses", lambda a: [(x, y) for x, y, _ in turns_in(a)], raising=False)
         monkeypatch.setattr(transcribe, "_load_model", lambda *_a: model)
         src = tmp_path / "in.wav"
         src.write_bytes(b"RIFF")
@@ -182,6 +183,24 @@ def test_the_lines_of_the_second_reading_stay_inside_their_stretch(write):
     got = write(talk(30, INTERVIEW[:3]), Overruns())
     assert spans(got.lines) == [(0.0, 11.0, "de"), (11.5, 15.5, "en"), (15.5, 20.0, "en"), (20.5, 29.5, "de")]
     assert [(w["start"], w["end"]) for s in got.lines[1:3] for w in s["words"]] == [(11.5, 12.5), (12.5, 15.5), (15.5, 20.0)]
+
+
+def test_a_word_of_the_next_line_does_not_decide_the_language_of_a_stretch(write):
+    """The default model with a real interview: the line after a missing English turn began 0.7 s too late, that bit of
+    German stood at the end of the stretch, and the whole stretch was taken for German: one invented line."""
+
+    class BeginsLate(Interpreter):
+        def transcribe(self, audio, **how):
+            if not self.calls:
+                super().transcribe(audio, **how)
+                return iter([line(0.0, 10.4, "de words"), line(21.3, 29.5, "de words")]), SimpleNamespace(language="de")
+            self.calls.append({"seconds": len(audio) / RATE, **how})
+            found = turns_in(audio)
+            chosen = how["language"] or ("de" if any(t[2] == "de" for t in found) else "en")
+            return (line(a, b, f"{lang} words") for a, b, lang in found if lang == chosen), SimpleNamespace(language=chosen)
+
+    got = write(talk(30, INTERVIEW[:3]), BeginsLate(), regions=[(0.0, 29.5)])
+    assert [(round(a, 1), round(b, 1), lang) for a, b, lang in spans(got.lines)] == [(0.0, 10.4, "de"), (11.5, 20.0, "en"), (21.3, 29.5, "de")]
 
 
 def test_the_second_reading_ends_when_its_time_is_used_up(write, monkeypatch, caplog):
