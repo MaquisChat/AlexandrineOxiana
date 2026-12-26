@@ -252,7 +252,9 @@ export function parseKeyAnswer(body: unknown): KeyAnswer {
   const id = body["userID"];
   const userId = typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? String(id) : typeof id === "string" && /^[1-9]\d{0,11}$/u.test(id) ? id : undefined;
   if (userId === undefined) throw new ZoteroAccountError("offline");
-  const access = body["access"];
+  // `access` is left out of (or empty for) a key without any right (FR-1021): it is accepted and may read nothing.
+  const given = body["access"];
+  const access = given === undefined || (Array.isArray(given) && given.length === 0) ? {} : given;
   if (!isObject(access)) throw new ZoteroAccountError("offline");
   // `user` is left out of a key that has no access to the personal library.
   const u = access["user"];

@@ -246,6 +246,12 @@ describe("ao zotero check-key", () => {
     expect(r.stderr).not.toContain("on purpose");
   });
 
+  it("FR-1021: a key without any right is said to read none of the libraries, not as a service that could not be reached", async () => {
+    z.setKeyAccess({ library: false, groups: {} });
+    const r = await ao(["zotero", "check-key"]);
+    expect([r.code, r.stdout.trim()]).toEqual([0, "This key cannot read any of your Zotero libraries."]);
+  });
+
   it("FR-507: a key check that works clears the pauses Zotero's refusals set, as the app's does; an undo's pause stays", async () => {
     z.addGroup(9, "Fieldwork group");
     const other = "group:10";

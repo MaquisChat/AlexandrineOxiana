@@ -308,6 +308,17 @@ describe("FakeZotero: keys and permissions", () => {
     expect((await get("/users/43/items")).status).toBe(403); // someone else's library
   });
 
+  it("FR-1021: /keys/current leaves out what the key may not do: the part of the personal library, of the groups, and of a key without any right the whole of `access`", async () => {
+    const access = async () => ((await get("/keys/current")).json() as { access?: Record<string, unknown> }).access;
+    expect(Object.keys((await access())!)).toEqual(["user", "groups"]);
+    z.setKeyAccess({ groups: {} });
+    expect(Object.keys((await access())!)).toEqual(["user"]);
+    z.setKeyAccess({ library: false, groups: "all" });
+    expect(Object.keys((await access())!)).toEqual(["groups"]);
+    z.setKeyAccess({ library: false, groups: {} });
+    expect(await access()).toBeUndefined();
+  });
+
   it("a key without notes does not see notes; a key without files cannot fetch them", async () => {
     const a = z.addItem(U, article("A"));
     z.addItem(U, { itemType: "note", note: "<p>n</p>" }, { parent: a });

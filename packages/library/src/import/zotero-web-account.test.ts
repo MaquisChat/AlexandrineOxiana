@@ -200,6 +200,14 @@ describe("checkZoteroKey", () => {
     expect(noUser.personal).toEqual({ library: false, files: false, notes: false, write: false });
   });
 
+  it("FR-1021: a key without any right (Zotero leaves `access` out, or sends it empty) is accepted and may read nothing", async () => {
+    z.addGroup(100, "Lab");
+    z.setKeyAccess({ library: false, groups: {} });
+    const nothing = { userId: "42", personal: { library: false, files: false, notes: false, write: false }, groups: [] };
+    expect(await check()).toEqual(nothing);
+    for (const access of [{}, []]) expect(await checkZoteroKey({ dispatcher: rawKeyServer({ userID: 42, access }), sleep })).toEqual(nothing);
+  });
+
   it("a group name of 300 characters is cut to 200 by characters", async () => {
     z.addGroup(100, "x".repeat(150) + "\u{1F600}".repeat(150));
     z.addGroup(101, "a".repeat(199) + "é" + "zzz");
@@ -244,7 +252,8 @@ describe("checkZoteroKey", () => {
       JSON.stringify("text"),
       JSON.stringify({}),
       { userID: "abc", access: {} },
-      { userID: 42 },
+      { userID: 42, access: null },
+      { userID: 42, access: [1] },
       { userID: 42, access: "yes" },
       { userID: 42, access: { user: "yes" } },
       { userID: 42, access: { user: { library: "yes" } } },

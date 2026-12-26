@@ -716,10 +716,15 @@ export class FakeZotero {
     if (bad) return bad;
     const a = this.access;
     // [syncing] documents /keys/current with an example (userID, username, access.user.{library,files,notes,write},
-    // access.groups.all.{library,write}). UNCONFIRMED: the per-group shape ({ "<id>": {library, write} }) and the
-    // shape of a key with no group access (here `groups: {}`).
+    // access.groups.all.{library,write}). [server] (Zotero_Key::toJSON) A group's own entry is { "<id>": {library, write} };
+    // `user` is left out of a key that may not read the personal library, `groups` of one with no group, and `access`
+    // altogether of a key with no right at all (FR-1021).
     const groups = a.groups === "all" ? { all: { library: true, write: a.write } } : a.groups;
-    return json(200, { key: this.key, userID: this.userId, username: "fake-user", access: { user: { library: a.library, files: a.files, notes: a.notes, write: a.write }, groups } });
+    const access = {
+      ...(a.library ? { user: { library: true, files: a.files, notes: a.notes, write: a.write } } : {}),
+      ...(Object.keys(groups).length ? { groups } : {}),
+    };
+    return json(200, { key: this.key, userID: this.userId, username: "fake-user", ...(Object.keys(access).length ? { access } : {}) });
   }
 
   private groups(url: URL, userId: string): FakeResponse {
