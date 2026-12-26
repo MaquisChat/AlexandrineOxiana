@@ -23,7 +23,7 @@ export type FieldName = (typeof FIELDS)[number];
 
 /** One way of reading a field: the first alternative that yields a valid value wins. */
 export interface Alternative {
-  /** `{postId}` stands for the id in the page's address; without one the alternative yields nothing. */
+  /** `{postId}` and `{handle}` stand for the id and the account in the page's address; without it the alternative yields nothing. */
   css: string;
   /** "text" (default) or "attr:<name>" for a safe attribute. */
   read?: string;

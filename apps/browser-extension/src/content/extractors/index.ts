@@ -57,7 +57,7 @@ export function extractPage(doc: Document, url: string, selectors: SelectorsConf
   const canonical = sameItem(platform, canonicalOn(doc, url, page, platform.hosts), id);
   const first = loadedUrl ? absoluteUrl(loadedUrl, loadedUrl) : undefined;
   const loaded = canonical !== undefined || (first !== undefined && platform.hosts.includes(first.hostname) && sameItem(platform, first.href, id) !== undefined);
-  const common = readCommon(doc, url, page, { ...(id.postId ? { postId: id.postId } : {}), loaded });
+  const common = readCommon(doc, url, page, { ...(id.postId ? { postId: id.postId } : {}), ...(id.handle ? { handle: id.handle } : {}), loaded });
   const handle = common.handle ?? id.handle;
   return {
     platform: platform.name,

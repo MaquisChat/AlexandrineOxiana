@@ -416,3 +416,32 @@ describe("an Instagram post opened over a profile (FR-1084)", () => {
     expect(at(author + partner, comment("2026-04-02"))).not.toHaveProperty("handle");
   });
 });
+
+describe("TikTok's present pages (FR-1088)", () => {
+  const VIDEO = "https://www.tiktok.com/@riverwatch.example/video/7300000000000000001";
+  const item = (id: string, handle: string, name: string, words: string) =>
+    `<article data-e2e="recommend-list-item-container"><div id="xgwrapper-0-${id}"></div><div class="DivCreatorInfoContainer"><a href="/@${handle}"><div><p>${name}</p></div></a></div><div data-e2e="video-desc"><span>${words} </span><a href="/@friend.example">@friend.example</a></div></article>`;
+  const own = item("7300000000000000001", "Riverwatch.example", "River Watch", "Counting the herons");
+  const other = item("7300000000000000002", "another.example", "Another", "Other words");
+
+  it("over a profile the words stand in no heading", () => {
+    const doc = page(`<div role="dialog"><div id="xgwrapper-2-7300000000000000001"></div><span data-e2e="browser-nickname"><span>River Watch</span></span><div data-e2e="browse-video-desc"><span>Counting the herons</span></div></div>`);
+    expect(extractPage(doc, VIDEO, selectors)).toMatchObject({ displayName: "River Watch", caption: "Counting the herons" });
+  });
+
+  it("opened by its own address: words and shown name of this video among several, and no date", () => {
+    const want = { platform: "tiktok", kind: "video", canonicalUrl: VIDEO, postId: "7300000000000000001", handle: "riverwatch.example", displayName: "River Watch", caption: "Counting the herons @friend.example", mediaUrls: [] };
+    expect(extractPage(page(own + other), VIDEO, selectors)).toEqual(want);
+    expect(extractPage(page(`${own}<time datetime="2026-03-14T08:00:00Z">3-14</time>`), VIDEO, selectors)).toEqual(want);
+    const r = extractPage(page(other), VIDEO, selectors, VIDEO);
+    expect([r.displayName, r.caption]).toEqual([undefined, undefined]);
+  });
+
+  it("a photo post is read on the page loaded for it, and a link to another account is not its name", () => {
+    const PHOTO = "https://www.tiktok.com/@riverwatch.example/photo/7300000000000000003";
+    const photo = (href: string) => page(`<article data-e2e="recommend-list-item-container"><a href="${href}"><p>River Watch</p></a><div data-e2e="video-desc">Three herons</div></article>`);
+    expect(extractPage(photo("/@riverwatch.example?lang=en"), PHOTO, selectors, PHOTO)).toMatchObject({ displayName: "River Watch", caption: "Three herons" });
+    expect(extractPage(photo("/@another.example"), PHOTO, selectors, PHOTO)).not.toHaveProperty("displayName");
+    expect(extractPage(photo("/@riverwatch.example"), PHOTO, selectors, VIDEO)).not.toHaveProperty("caption");
+  });
+});

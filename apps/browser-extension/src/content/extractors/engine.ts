@@ -50,9 +50,10 @@ function applyPattern(v: string, pattern: string | undefined): string | undefine
   return m?.[1] || undefined;
 }
 
-/** The post a page shows: its id from the address, and whether the page was loaded for it (`Alternative.loaded`). */
+/** The post a page shows: its id and account from the address, and whether the page was loaded for it (`Alternative.loaded`). */
 export interface ShownPost {
   postId?: string;
+  handle?: string;
   loaded?: boolean;
 }
 
@@ -62,9 +63,14 @@ const switchedOff = (el: Element): boolean => el.tagName !== "META" && el.tagNam
 /** The shown elements of one alternative; none when it needs a post id or a page loaded for the post and there is none. */
 function elementsOf(doc: ParentNode, alt: Alternative, shown: ShownPost): Element[] {
   if (alt.loaded && !shown.loaded) return [];
-  // Every platform's ids are letters, digits, "-" and "_" (its extractor): nothing in one can end the selector's quotes.
-  if (alt.css.includes("{postId}") && !shown.postId) return [];
-  return Array.from(doc.querySelectorAll(alt.css.replaceAll("{postId}", shown.postId ?? ""))).filter((el) => !switchedOff(el));
+  let css = alt.css;
+  for (const k of ["postId", "handle"] as const) {
+    if (!css.includes(`{${k}}`)) continue;
+    // Letters, digits, ".", "-" and "_" alone (every id is made of them): nothing in it can end the selector's quotes.
+    if (!/^[\w.-]+$/.test(shown[k] ?? "")) return [];
+    css = css.replaceAll(`{${k}}`, shown[k]!);
+  }
+  return Array.from(doc.querySelectorAll(css)).filter((el) => !switchedOff(el));
 }
 
 /**
