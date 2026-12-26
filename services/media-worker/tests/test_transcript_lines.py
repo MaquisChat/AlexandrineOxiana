@@ -209,3 +209,39 @@ def test_a_cancel_is_noticed_before_each_stretch_of_the_second_reading(write):
     with pytest.raises(JobCancelled):
         write(talk(60, INTERVIEW), model, on_progress=lambda job, _v: setattr(model, "job", job))
     assert len(model.calls) == 2
+
+
+# ---------- a line around a long pause ----------
+
+
+def words(*spans_and_words):
+    return [SimpleNamespace(start=a, end=b, word=w, probability=0.9) for a, b, w in spans_and_words]
+
+
+class Says:
+    """A speech model that writes the lines it was given, whatever it hears."""
+
+    def __init__(self, *lines):
+        self.lines = lines
+
+    def detect_language(self, _audio):
+        return "en", 0.99, []
+
+    def transcribe(self, _audio, **_how):
+        lines, self.lines = self.lines, ()
+        return iter(lines), SimpleNamespace(language="en")
+
+
+def test_a_line_around_a_long_pause_is_split_at_the_pause(write):
+    pendulum = words((6.5, 7.0, " I"), (7.0, 7.8, " have"), (7.8, 8.9, " here"), (47.0, 47.4, " a"), (47.4, 49.1, " pendulum."))
+    got = write(np.zeros(60 * RATE, dtype=np.int16), Says(line(6.5, 49.1, " I have here a pendulum.", pendulum, avg_logprob=-0.31)),
+                regions=[(6.2, 9.2), (46.7, 49.5)])
+    assert [(s["start"], s["end"], s["text"], s["flags"]) for s in got.lines] == [(6.5, 8.9, "I have here", []), (47.0, 49.1, "a pendulum.", [])]
+    assert [w["word"] for s in got.lines for w in s["words"]] == [w.word for w in pendulum]
+    assert [(s["avgLogprob"], s["noSpeechProb"], s["compressionRatio"], s["lang"]) for s in got.lines] == [(-0.31, 0.01, 1.2, "en")] * 2
+
+
+def test_a_line_with_short_pauses_stays_one_line(write):
+    slow = words((1.0, 2.0, " Well,"), (4.9, 6.0, " yes"), (8.9, 9.5, " indeed."))
+    got = write(np.zeros(20 * RATE, dtype=np.int16), Says(line(0.8, 9.7, " Well, yes indeed.", slow)), regions=[(0.8, 9.7)])
+    assert [(s["start"], s["end"], s["text"]) for s in got.lines] == [(0.8, 9.7, "Well, yes indeed.")]

@@ -141,7 +141,8 @@ of the recording. `durationSec` is the length read; when it is much less than th
 `segments.json` is `Array<{ start, end, text, lang, avgLogprob, noSpeechProb, compressionRatio, flags, words? }>`.
 Language is detected per 30 s window of VAD speech (faster-whisper's `multilingual` mode decodes
 each window in its own language). Speech of 2 seconds or more that got no line is read once more on
-its own, and its lines carry the language found in it (or the one named in `language`). `flags` (see `hallucination.py`): `low-confidence`
+its own, and its lines carry the language found in it (or the one named in `language`). A line
+is split where two of its words lie more than 3 seconds apart. `flags` (see `hallucination.py`): `low-confidence`
 (avgLogprob < -1.0), `no-speech` (noSpeechProb > 0.6 with text, and < 50 % overlap
 with Silero VAD speech), `repetition` (compression ratio
 > 2.4, or the same text in ≥ 3 consecutive segments), `outside-speech` (< 20 % overlap with

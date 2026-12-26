@@ -39,6 +39,8 @@ MIN_WINDOW_SPEECH_SEC = 1.0
 MIN_UNREAD_SEC = 2.0
 AGAIN_SHARE = 2.0
 MIN_AGAIN_SEC = 60.0
+# A line is split where two of its words lie further apart than this (FR-1051).
+MAX_WORD_GAP_SEC = 3.0
 _now = time.monotonic
 
 _model_lock = threading.Lock()
@@ -192,6 +194,21 @@ def _line(s, with_words: bool) -> dict:
     return item
 
 
+def split_at_pauses(line: dict) -> list[dict]:
+    """The line cut where two neighbouring words lie more than MAX_WORD_GAP_SEC apart, by the times of its own words; each
+    part keeps the numbers of the line. A line without words, or whose words are not its text, stays as it is."""
+    words = line.get("words") or []
+    cuts = [i for i in range(1, len(words)) if words[i]["start"] - words[i - 1]["end"] > MAX_WORD_GAP_SEC]
+    if not cuts or "".join(w["word"] for w in words).strip() != line["text"]:
+        return [line]
+    out = []
+    for a, b in zip([0, *cuts], [*cuts, len(words)]):
+        part = words[a:b]
+        out.append({**line, "text": "".join(w["word"] for w in part).strip(), "words": part,
+                    "start": part[0]["start"] if a else line["start"], "end": part[-1]["end"] if b < len(words) else line["end"]})
+    return out
+
+
 def unread_stretches(audio, regions, lines: list[dict]) -> list[tuple[float, float]]:
     """The stretches of MIN_UNREAD_SEC or more in which the voice filter heard speech and no line lies, in seconds. One
     longer than WINDOW_SEC, the most the model takes at once, is cut at its quietest places."""
@@ -247,7 +264,7 @@ def read_again(model, audio, regions, lines: list[dict], language: str | None, w
                 continue
             for w in item.get("words", []):
                 w["start"], w["end"] = inside(w["start"]), inside(w["end"])
-            out.append({**item, "lang": language or info.language})
+            out.extend(split_at_pauses({**item, "lang": language or info.language}))
     return out
 
 
@@ -311,7 +328,7 @@ def run(job: Job, ctx: JobContext) -> dict:
     raw = []
     for s in seg_iter:
         ctx.check_cancelled()
-        raw.append(_line(s, with_words))
+        raw.extend(split_at_pauses(_line(s, with_words)))
         if duration > 0:
             ctx.progress(0.05 + 0.9 * min(1.0, s.end / duration))
 
