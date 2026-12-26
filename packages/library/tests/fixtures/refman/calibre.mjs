@@ -7,10 +7,11 @@
 // Dates have the form in which Calibre 9.21.0 itself writes them (FR-1024): the publication date is the computer's own
 // midnight of that day, written in UTC. This library was written in Lagos (UTC+1), so a test that looks at a book's date
 // sets the time zone Africa/Lagos. A comma in an author's name or in an identifier is kept as a bar. A book without an
-// author has the author "Unknown". Every book has a number in a series, 1 for one that is in none.
+// author has the author "Unknown". Every book has a number in a series, 1 for one that is in none. When a book is converted
+// to the format it already has, its file from before is kept beside the new one as ORIGINAL_<format>.
 //
 // Books:
-//   1  "Feeding the City"   Ngozi Okafor, Jan Müller   1 March 2024; PDF + EPUB present, ISBN + DOI, two tags; in a series
+//   1  "Feeding the City"   Ngozi Okafor, Jan Müller   1 March 2024; PDF + EPUB (converted) present, ISBN + DOI, two tags; in a series
 //   2  "Markets and Memory" "Adebayo, Tunde"           1 January 2019; no formats (metadata only); a web address with a comma
 //   3  "Outside the Library" Unknown                   path "../outside" (traversal)
 //   4  "Absolute Path"      Unknown                    path is absolute
@@ -51,6 +52,7 @@ const UNDEFINED_DATE = "0101-01-01 00:00:00+00:00";
  */
 export function buildCalibreLibrary(dir, files) {
   const Database = requireLib("better-sqlite3");
+  const original = Buffer.concat([files.epub ?? files.pdf, Buffer.from("\n% before the conversion\n")]);
   mkdirSync(dir, { recursive: true });
   const db = new Database(join(dir, "metadata.db"));
   try {
@@ -85,6 +87,7 @@ export function buildCalibreLibrary(dir, files) {
       bsl.run(1, 1);
       numberInSeries.run(2.0, 1);
       data.run(1, "PDF", files.pdf.length, "Feeding the City - Ngozi Okafor");
+      data.run(1, "ORIGINAL_EPUB", original.length, "Feeding the City - Ngozi Okafor"); // before the EPUB: the conversion writes that row anew
       data.run(1, "EPUB", (files.epub ?? files.pdf).length, "Feeding the City - Ngozi Okafor");
 
       book.run(2, "Markets and Memory", "Markets and Memory", ts, "2018-12-31 23:00:00+00:00", "Adebayo, Tunde", "Adebayo, Tunde/Markets and Memory (2)", "22222222-2222-4222-8222-222222222222");
@@ -116,6 +119,7 @@ export function buildCalibreLibrary(dir, files) {
   const okaforEpub = join(bookDir, "Feeding the City - Ngozi Okafor.epub");
   writeFileSync(okaforPdf, files.pdf);
   writeFileSync(okaforEpub, files.epub ?? files.pdf);
+  writeFileSync(join(bookDir, "Feeding the City - Ngozi Okafor.original_epub"), original);
   // Targets of the traversal rows exist, so a refusal is the containment check, not a missing file.
   mkdirSync(resolve(dir, "..", "outside"), { recursive: true });
   writeFileSync(join(resolve(dir, "..", "outside"), "secret.pdf"), files.pdf);

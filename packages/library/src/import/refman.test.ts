@@ -548,6 +548,23 @@ describe("calibreAdapter", () => {
     expect(items[0]!.referenceMetadata).not.toHaveProperty("collectionNumber");
   });
 
+  it("FR-1024 (5): the original that Calibre keeps of a converted book is left out while the converted one is there", async () => {
+    const original = calibre.okaforEpub.replace(/epub$/u, "original_epub");
+    const book = async () => {
+      const [b] = await collect(calibreAdapter(calibre.dir));
+      return { files: b!.files.map((f) => f.path), notes: b!.fileNotes };
+    };
+    expect(await book()).toEqual({ files: [calibre.okaforPdf, calibre.okaforEpub], notes: undefined });
+    // The converted file is gone from the disk: the original is the EPUB the book still has.
+    await rm(calibre.okaforEpub);
+    expect(await book()).toEqual({ files: [calibre.okaforPdf, original], notes: [FILE_NOTES.missing] });
+    // Or removed in Calibre itself.
+    const db = new Database(calibre.db);
+    db.exec("DELETE FROM data WHERE format = 'EPUB'");
+    db.close();
+    expect(await book()).toEqual({ files: [calibre.okaforPdf, original], notes: undefined });
+  });
+
   it("R75 I1: a torn metadata.db is never read: the hot -journal is copied and rolled back", async () => {
     const seed = new Database(calibre.db);
     const ins = seed.prepare("INSERT INTO tags (name) VALUES (?)");

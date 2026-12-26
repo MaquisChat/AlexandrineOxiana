@@ -212,6 +212,12 @@ function formatFiles(path: string | null, rows: Array<{ format: string; name: st
   });
 }
 
+/** The format of a book's file: its ending (formatFiles). */
+const formatOf = (p: string) => p.slice(p.lastIndexOf(".") + 1);
+
+/** How the format begins under which Calibre keeps the file from before a conversion to the same format (original_epub). */
+const KEPT_ORIGINAL = "original_";
+
 const inside = (root: string, p: string) => {
   const rel = relative(root, p);
   return rel !== "" && !rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel);
@@ -219,10 +225,12 @@ const inside = (root: string, p: string) => {
 
 /**
  * Absolute paths of a book's files inside the library, and how many resolve (lexically or through links) outside it.
+ * The original that Calibre kept of a converted book is no second file of it: left out while the converted file is there.
  * FR-780 (R724 I1): each realpath is let go at once at the scan's stop.
  */
 async function locate(root: string, realRoot: string, rels: Array<string | null>, signal: AbortSignal): Promise<{ paths: string[]; outside: number }> {
   const paths: string[] = [];
+  const there = new Set<string>();
   let outside = 0;
   for (const rel of rels) {
     const p = rel === null ? null : resolve(root, ...rel.split(/[\\/]/u));
@@ -233,8 +241,10 @@ async function locate(root: string, realRoot: string, rels: Array<string | null>
       continue;
     }
     paths.push(p);
+    if (real !== undefined) there.add(formatOf(p));
   }
-  return { paths, outside };
+  const converted = (p: string) => formatOf(p).startsWith(KEPT_ORIGINAL) && there.has(formatOf(p).slice(KEPT_ORIGINAL.length));
+  return { paths: paths.filter((p) => !converted(p)), outside };
 }
 
 async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanContext | undefined): AsyncGenerator<ScanItem> {
