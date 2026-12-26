@@ -13,13 +13,15 @@ import type { AuditEvent, Project } from "@ao/core";
 import { REASON_SEALED_LOCKED, REASON_SEALED_MISMATCH, REASON_SEALED_MISSING, REASON_SEALED_UNREADABLE } from "@ao/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { attachConsentDocument } from "../consent-docs.js";
-import { OPEN_GOV, PASS, makeKit, makeProject, type Kit } from "../export/test-kit.js";
+import { KeyRing } from "../crypto/keys.js";
+import { FAST, OPEN_GOV, PASS, makeKit, makeProject, type Kit } from "../export/test-kit.js";
+import { openLibrary } from "../library.js";
 import { AUDIT_REASONS_FILE, LIBRARY_AUDIT_REASONS_FILE, libraryReasonLine, sealedReasonLine } from "./audit-reasons.js";
 import { newAttentionId } from "./attention.js";
 import { openLine } from "./io.js";
-import { projectDataKey, projectReviewEntries } from "./repo.js";
+import { projectDataKey, projectReviewEntries, type Repo } from "./repo.js";
 import { PURPOSE_AUDIT_REASONS } from "./sealed-purposes.js";
-import { SimulatedCrash, seams } from "./testing.js";
+import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
 
 /** The word every reason carries: it must appear in no plain file of an encrypted project. */
 const MARK = "Zebrafinch";
@@ -502,18 +504,100 @@ describe("a mark set aside while the project's own log cannot take it (the libra
     expect(await libraryStore()).toEqual([]);
   });
 
-  it("a crash between the sealed text and the library's entry: the text without its entry is removed at the next open", async () => {
+  it("a crash between the sealed text and the library's entry: the text without its entry stays, sealed, and is shown nowhere (FR-1066)", async () => {
     const { p, id } = await brokenLogProject();
     seams.crashAt = "library-reason-before-entry";
     await expect(kit.repo.setAsideMark(p.id, id, reasonText("library crash"))).rejects.toBeInstanceOf(SimulatedCrash);
-    expect(await libraryStore()).toHaveLength(1);
+    const orphan = await libraryStore();
+    expect(orphan).toHaveLength(1);
     await kit.reopen();
-    expect(await libraryStore()).toHaveLength(0);
-    expect((await kit.repo.readLibraryAuditPage()).events.some((e) => e.details?.op === "attention.set-aside")).toBe(false);
-    // The mark is still there, and can be set aside again.
     await kit.repo.unlockProject(p.id, PASS).catch(() => {});
+    // A whole line is kept: the log could name it later (it cannot be told from one whose entry has not arrived).
+    expect(await libraryStore()).toEqual(orphan);
+    expect((await kit.repo.readLibraryAuditPage()).events.some((e) => e.details?.op === "attention.set-aside")).toBe(false);
+    // The mark is still there, and can be set aside again. The entry takes the number the lost one would have had, and
+    // shows its own text alone.
     expect(await kit.repo.setAsideMark(p.id, id, reasonText("again"))).toEqual({ recordedIn: "library" });
-    expect(await libraryStore()).toHaveLength(1);
+    const lines = await libraryStore();
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe(orphan[0]);
+    const page = await kit.repo.readLibraryAuditPage();
+    const ev = page.events.filter((e) => e.details?.op === "attention.set-aside");
+    expect(ev.map((e) => e.reasonShown)).toEqual([{ state: "text", text: reasonText("again") }]);
+    expect((JSON.parse(orphan[0]!) as { seq: number }).seq).toBe(ev[0]!.seq);
+    expect(JSON.stringify(page)).not.toContain("library crash");
+  });
+
+  /** The library opened on another computer: its own name, its own folder of settings (no record of any log), its own keys. */
+  async function onAnotherComputer(work: (repo: Repo) => Promise<void>): Promise<void> {
+    await kit.lib.close();
+    const lib = await openLibrary(kit.lib.root, {
+      clock: () => kit.clock.now, deviceId: "dev-B", hostname: "host-B", pid: process.pid, isPidAlive: () => true,
+      appConfigDir: join(kit.tmp, "config-B"), settleMs: 0, setInterval: () => ({}), clearInterval: () => {},
+    });
+    const ring = new KeyRing();
+    try {
+      await work(await openTestRepo(lib, ring, { clock: () => kit.clock.now, tz: "UTC", actor: "second", scryptN: FAST }));
+    } finally {
+      ring.clear();
+      await lib.close();
+    }
+  }
+
+  /** Two reasons recorded in the library's log: the log as it was after the first (`older`) and as it is (`whole`). */
+  async function twoReasons(): Promise<{ p: Project; older: string; whole: string; store: string[]; segment: string; texts: string[] }> {
+    const { p, id } = await brokenLogProject();
+    const segment = join(kit.lib.root, "audit", "0001.jsonl");
+    const texts = [reasonText("first"), reasonText("second")];
+    await kit.repo.setAsideMark(p.id, id, texts[0]!);
+    const older = await readFile(segment, "utf8");
+    await kit.repo.setAsideMark(p.id, await unreadableMark(p), texts[1]!);
+    return { p, older, whole: await readFile(segment, "utf8"), store: await libraryStore(), segment, texts };
+  }
+  /** What the reasons of the library's entries show, oldest first. */
+  const shownIn = async (repo: Repo) => (await repo.readLibraryAuditPage()).events.filter((e) => e.details?.op === "attention.set-aside").map((e) => e.reasonShown).reverse();
+
+  it.each(["has not arrived", "is an older one"])("FR-1066: the library's log %s when another computer opens the library: no sealed reason is cut away, and all are read once the log is here", async (how) => {
+    const { p, older, whole, store, segment, texts } = await twoReasons();
+    expect(store).toHaveLength(2);
+    if (how === "has not arrived") await rm(join(kit.lib.root, "audit"), { recursive: true });
+    else await writeFile(segment, older);
+    await onAnotherComputer(async () => {
+      expect(await libraryStore()).toEqual(store);
+    });
+    // The rest arrives.
+    await mkdir(join(kit.lib.root, "audit"), { recursive: true });
+    await writeFile(segment, whole);
+    await onAnotherComputer(async (repo) => {
+      await repo.unlockProject(p.id, PASS).catch(() => {});
+      expect(await shownIn(repo)).toEqual(texts.map((text) => ({ state: "text", text })));
+    });
+    expect(await libraryStore()).toEqual(store);
+  });
+
+  it("FR-1066: this computer's own record says that the library's log is too short: said as before, and no sealed reason is cut away", async () => {
+    const { p, older, whole, store, segment, texts } = await twoReasons();
+    await writeFile(segment, older);
+    await kit.reopen();
+    expect(kit.repo.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: "*", kind: "truncated" }));
+    expect(await libraryStore()).toEqual(store);
+    await writeFile(segment, whole);
+    await kit.reopen();
+    await kit.repo.unlockProject(p.id, PASS).catch(() => {});
+    expect(await shownIn(kit.repo)).toEqual(texts.map((text) => ({ state: "text", text })));
+  });
+
+  it.each([false, true])("FR-1066: a last line cut off in the middle is removed at the next open, the whole lines are kept, and the next reason can be written (the library's own log broken: %s)", async (broken) => {
+    const { p, store, segment, whole } = await twoReasons();
+    const path = join(kit.lib.root, LIBRARY_AUDIT_REASONS_FILE);
+    const whole2 = await readFile(path, "utf8");
+    await writeFile(path, `${whole2}${store[1]!.slice(0, 60)}`);
+    if (broken) await writeFile(segment, whole.replace('"actor":"tester"', '"actor":"forged"'));
+    await kit.reopen();
+    await kit.repo.unlockProject(p.id, PASS).catch(() => {});
+    expect(await readFile(path, "utf8")).toBe(whole2);
+    expect(await kit.repo.setAsideMark(p.id, await unreadableMark(p), reasonText("third"))).toEqual({ recordedIn: "library" });
+    expect(await libraryStore()).toHaveLength(3);
   });
 
   it("not encrypted: as before, the reason as typed in the library's log", async () => {

@@ -201,25 +201,39 @@ export interface ProjectsAsOpened {
   leftOut(rel: string): boolean;
   /** The record of the project the repository holds at that folder, as loaded. */
   held(rel: string): ProjectJson | undefined;
+  /**
+   * FR-1067: the sources of projects that are not encrypted whose records the opening read, as far as the repository still
+   * holds them. One made since is not among them: its row in the index may still be on its way.
+   */
+  sourcesRead(): Array<{ id: string; folder: string }>;
 }
 
 /** Kinds of the opening's warning of a folder it left out (FR-803; R798 3). */
 export const LEFT_OUT_AT_OPENING: ReadonlySet<IntegrityWarning["kind"]> = new Set(["project-record-damaged", "project-record-unreadable"]);
 
-const openings = new WeakMap<object, RepoCore>();
+const openings = new WeakMap<object, { core: RepoCore; read: Array<{ projectId: string; ids: string[] }> }>();
 
 /** Records the repository opened on `library` (its latest opening): see `projectsAsOpened`. */
 export function noteOpening(core: RepoCore): void {
-  openings.set(core.library, core);
+  const plain = [...core.projects].filter(([, st]) => !core.encrypted(st));
+  openings.set(core.library, { core, read: plain.map(([projectId, st]) => ({ projectId, ids: [...st.sources.keys()] })) });
 }
 
 /** What the latest opening of a repository on `library` said of its project folders; undefined when none was opened. */
 export function projectsAsOpened(library: object | undefined): ProjectsAsOpened | undefined {
-  const core = library === undefined ? undefined : openings.get(library);
-  if (!core) return undefined;
+  const opening = library === undefined ? undefined : openings.get(library);
+  if (!opening) return undefined;
+  const { core, read } = opening;
   return {
     leftOut: (rel) => core.integrityWarnings.some((w) => LEFT_OUT_AT_OPENING.has(w.kind) && w.file === rel),
     held: (rel) => [...core.projects.values()].find((st) => st.rel === rel)?.data,
+    sourcesRead: () => read.flatMap(({ projectId, ids }) => {
+      const now = core.projects.get(projectId)?.sources;
+      return ids.flatMap((id) => {
+        const folder = now?.get(id);
+        return folder === undefined ? [] : [{ id, folder }];
+      });
+    }),
   };
 }
 

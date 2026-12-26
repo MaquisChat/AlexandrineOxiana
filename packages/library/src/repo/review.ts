@@ -391,6 +391,8 @@ async function recordRemovedLine(core: RepoCore, tx: Tx, entryId: string): Promi
 
 /** What a caller queues; the entry's id, project, status and time are filled in. */
 export interface ReviewInput {
+  /** Only for an entry that must have the same id wherever it is made (FR-1067, a late withdrawal's); else a new one. */
+  id?: string;
   sourceId?: string;
   kind?: ReviewEntry["kind"];
   fields: Record<string, string>;
@@ -445,7 +447,7 @@ export async function appendReviewEntry(
 ): Promise<ReviewEntry> {
   const st = tx.state;
   const entry: ReviewEntry = {
-    id: newId(),
+    id: input.id ?? newId(),
     projectId: st.project.id,
     ...(input.sourceId ? { sourceId: input.sourceId } : {}),
     kind: input.kind ?? "verification",

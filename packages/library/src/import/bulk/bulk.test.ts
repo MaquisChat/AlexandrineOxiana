@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,8 +25,9 @@ import { createLibrary, openLibrary, type Library } from "../../library.js";
 import { HttpClient } from "../../lookup/index.js";
 import { decryptBytes } from "../../repo/io.js";
 import type { Repo } from "../../repo/repo.js";
-import { importChange, projectCollectionsAndTags, projectDataKey, setProjectTimeZone } from "../../repo/repo.js";
+import { importChange, projectCollectionsAndTags, projectDataKey, projectReviewEntries, setProjectTimeZone } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
+import { backupProject, restoreBackup } from "../../export/backup.js";
 import { BatchRefusedError, DISK_FULL_NOTE, createBulkImport, folderAdapter, zipAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { useMemorySecrets } from "../../secrets-testing.js";
 import { ownTempPlace, type OwnTempPlace } from "../../working-copies-testing.js";
@@ -1128,6 +1129,11 @@ describe("review round 1: undo (R61)", () => {
     const cols = (await projectCollectionsAndTags(repo, p2.id)).collections;
     const fieldwork = cols.find((c) => c.name === "Fieldwork")!;
     const mine = await repo.createCollection(p2.id, "My subfolder", fieldwork.id);
+    // Neither is a source that may use them (FR-1067): the Finder's file, and the app's own folder left by a crash.
+    for (const x of [p, p2]) {
+      await writeFile(join(lib.root, ...repo.getProject(x.id).folder.split("/"), "Sources", ".DS_Store"), "x");
+      await mkdir(join(lib.root, ...repo.getProject(x.id).folder.split("/"), "Sources", ".creating-x"));
+    }
 
     const u = await bulk.undoBatch(p.id, h.batchId);
     expect(u.kept).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "tag", id: theory.id })]));
@@ -1139,6 +1145,38 @@ describe("review round 1: undo (R61)", () => {
     const left = (await projectCollectionsAndTags(repo, p2.id)).collections.map((c) => c.id).sort();
     expect(left).toEqual([fieldwork.id, mine.id].sort());
   }, 30_000); // two whole-folder imports (PDF text extraction, exiftool) and two undos: ~3-4 s alone, more under a loaded full run
+
+  it.each(["not here yet", "damaged"])("FR-1067: keeps what the import made while a source folder's record is %s: that source may use it", async (how) => {
+    const p = await project();
+    const { handle: h } = await run(p, folderAdapter(folder), { structure: "tags" });
+    const { tags } = await projectCollectionsAndTags(repo, p.id);
+    const theory = tags.find((t) => t.name === "Theory")!;
+    const own = await repo.createSource(p.id, plainDraft("Made on the other computer"), [], { provenance: plainProvenance() });
+    await repo.setMembership(p.id, own.source.id, { tagIds: [theory.id] });
+    const p2 = await project();
+    const { handle: h2 } = await run(p2, folderAdapter(folder));
+    const cols = (await projectCollectionsAndTags(repo, p2.id)).collections;
+    const own2 = await repo.createSource(p2.id, { ...plainDraft("Made there too"), collectionIds: [cols[0]!.id] }, [], { provenance: plainProvenance() });
+    const records = [own, own2].map((s) => join(lib.root, ...s.source.folder.split("/"), "source.json"));
+    const whole = await Promise.all(records.map((r) => readFile(r)));
+    for (const [i, r] of records.entries()) await (how === "damaged" ? writeFile(r, whole[i]!.subarray(0, 40)) : rm(r));
+    const open = async () => {
+      repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+      bulk = createBulkImport({ repo, http, index: handle });
+    };
+    await open();
+    const u = await bulk.undoBatch(p.id, h.batchId);
+    const u2 = await bulk.undoBatch(p2.id, h2.batchId);
+    expect(u.kept).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "tag", id: theory.id })]));
+    expect(u2.kept.filter((k) => k.kind === "collection").map((k) => k.id).sort()).toEqual(cols.map((c) => c.id).sort());
+    // The records arrive: both sources are where they were.
+    for (const [i, r] of records.entries()) await writeFile(r, whole[i]!);
+    await open();
+    expect((await projectCollectionsAndTags(repo, p.id)).tags.map((t) => t.id)).toContain(theory.id);
+    expect((await repo.getSource(p.id, own.source.id)).source.tagIds).toEqual([theory.id]);
+    expect((await projectCollectionsAndTags(repo, p2.id)).collections.map((c) => c.id)).toContain(cols[0]!.id);
+    expect((await repo.getSource(p2.id, own2.source.id)).source.collectionIds).toEqual([cols[0]!.id]);
+  }, 30_000);
 
   it("merge undo reverts only what the merge added: a user rename and a user edit of a filled field are kept", async () => {
     const p = await project(CROSSREF_GOV);
@@ -3033,5 +3071,124 @@ describe("FR-845: an import refused only for want of a default legal basis carri
     expect([link.denied, link.missingDefaultBasis]).toEqual([true, undefined]);
     repo.lockProject(p.id);
     for (const e of await both()) expect([e.kind, e.missingDefaultBasis]).toEqual(["locked", undefined]);
+  });
+});
+
+describe("FR-1067: a source that comes after the withdrawal of a consent, in a project with a real import", () => {
+  const PEOPLE_GOV = (encrypted: boolean) => `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: ${encrypted}
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+captureMethods: [manual_upload]
+processing:
+  metadata_lookup: []
+`;
+  const abs = (rel: string) => join(lib.root, ...rel.split("/"));
+  const reopen = async () => {
+    repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+    bulk = createBulkImport({ repo, http, index: handle });
+  };
+  const listOf = (id: string) => abs(`${repo.getProject(id).folder}/review/pending.jsonl`);
+  const entriesFor = async (id: string, sourceId: string) => (await projectReviewEntries(repo, id)).filter((e) => e.sourceId === sourceId);
+
+  /** A source's folder, and in an encrypted project its line in the list of sources, taken away; the answer puts them back. */
+  async function takeAway(id: string, sourceId: string): Promise<() => Promise<void>> {
+    const rel = (await repo.getSource(id, sourceId)).source.folder;
+    const manifest = abs(`${repo.getProject(id).folder}/manifest.json`);
+    const read = async () => JSON.parse(await readFile(manifest, "utf8")) as { sources: Array<{ id: string }> };
+    const encrypted = existsSync(manifest);
+    const row = encrypted ? (await read()).sources.find((s) => s.id === sourceId)! : undefined;
+    const write = async (change: (rows: Array<{ id: string }>) => Array<{ id: string }>) => {
+      if (!encrypted) return;
+      const j = await read();
+      await writeFile(manifest, JSON.stringify({ ...j, sources: change(j.sources) }));
+    };
+    await write((rows) => rows.filter((s) => s.id !== sourceId));
+    await rename(abs(rel), join(tmp, "away"));
+    await reopen();
+    return async () => {
+      await rename(join(tmp, "away"), abs(rel));
+      await write((rows) => [...rows, row!]);
+    };
+  }
+
+  /** A participant with a consent and two sources of theirs. */
+  async function withPerson(encrypted: boolean) {
+    const p = await project(PEOPLE_GOV(encrypted), encrypted);
+    const person = await repo.createParticipant(p.id, { legalBasis: "consent" });
+    const consent = async (scope: string) => (await repo.createConsent(p.id, { participantId: person.id, scope, date: "2026-03-14" })).id;
+    const theirs = async () =>
+      (
+        await repo.createSource(
+          p.id,
+          { projectIds: [p.id], type: "interview", title: { variants: [{ lang: "en", kind: "original", value: "Interview" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [person.id] },
+          [],
+          { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "ao", version: "0" }, fileHashes: {}, legal: { status: "consented", basis: "consent" }, identifiable: true } },
+        )
+      ).source.id;
+    return { p, consent, here: await theirs(), late: await theirs() };
+  }
+
+  it.each([false, true])("the review list is older than the import and not empty: an opening adds nothing to it; once the whole list is here, the late source is put up (encrypted: %s)", async (encrypted) => {
+    const { p, consent, here, late } = await withPerson(encrypted);
+    const c = await consent("audio");
+    const back = await takeAway(p.id, late);
+    expect((await repo.withdrawConsent(p.id, c)).flaggedSourceIds).toEqual([here]);
+    const older = await readFile(listOf(p.id), "utf8");
+    expect((await run(p, folderAdapter(folder))).result.counts.needsReview).toBeGreaterThan(1);
+    const whole = await readFile(listOf(p.id), "utf8");
+    // All but the last item's entry: one that is missing is enough.
+    const cut = `${whole.trimEnd().split("\n").slice(0, -1).join("\n")}\n`;
+    await back();
+    const events = (await auditEvents(p)).length;
+    for (const text of [older, cut]) {
+      await writeFile(listOf(p.id), text);
+      await reopen();
+      expect(await readFile(listOf(p.id), "utf8")).toBe(text);
+      expect(await auditEvents(p)).toHaveLength(events);
+    }
+    await writeFile(listOf(p.id), whole);
+    await reopen();
+    expect((await readFile(listOf(p.id), "utf8")).startsWith(whole)).toBe(true);
+    expect(await entriesFor(p.id, late)).toHaveLength(1);
+  });
+
+  it.each([false, true])("nothing is held back for ever: items decided in every way, one merged, the import undone, and a restored copy of each (encrypted: %s)", async (encrypted) => {
+    const { p, consent, late } = await withPerson(encrypted);
+    const consents = [await consent("audio"), await consent("photos"), await consent("video"), await consent("notes")];
+    /** The next consent is withdrawn while the source is away: it is put up at the opening after it came. */
+    const comesLate = async (id: string, sourceId: string, consentId: string) => {
+      const back = await takeAway(id, sourceId);
+      await repo.withdrawConsent(id, consentId);
+      const n = (await entriesFor(id, sourceId)).length;
+      await back();
+      await reopen();
+      expect(await entriesFor(id, sourceId)).toHaveLength(n + 1);
+    };
+    /** The same in a copy: every id there is new. */
+    const inCopy = async (scope: string) => {
+      const { projectId: copy } = await restoreBackup(repo, (await backupProject(repo, p.id)).path);
+      await reopen();
+      const c = (await repo.getFieldwork(copy)).consents.find((x) => x.scope === scope)!;
+      const of = (await Promise.all(repo.listSourceIds(copy).map((id) => repo.getSource(copy, id)))).filter((x) => x.source.participantIds.includes(c.participantId));
+      expect(of).toHaveLength(2);
+      expect(c.withdrawn).toBeUndefined();
+      await comesLate(copy, of[1]!.source.id, c.id);
+    };
+    const { handle: h } = await run(p, folderAdapter(folder));
+    const items = await bulk.listReview(p.id, h.batchId);
+    expect(items.length).toBeGreaterThan(4);
+    await bulk.decideReview(p.id, items[0]!.id, { action: "accept" });
+    await bulk.decideReview(p.id, items[1]!.id, { action: "skip" });
+    await bulk.decideReview(p.id, items[2]!.id, { action: "merge", sourceId: items[0]!.sourceId! });
+    await bulk.decideReview(p.id, items[3]!.id, { action: "keep-both" });
+    await comesLate(p.id, late, consents[0]!);
+    await inCopy("video");
+    await bulk.undoBatch(p.id, h.batchId);
+    await comesLate(p.id, late, consents[1]!);
+    await inCopy("notes");
   });
 });

@@ -778,12 +778,36 @@ export async function readFullData(core: RepoCore, st: ProjectState, allowLocked
  * Writes project.json. In encrypted projects, participant details and session
  * place/notes go to fieldwork.json.enc and never into project.json. Unencrypted
  * project.json holding participant details or session place/notes is written 0600 (R19).
+ *
+ * FR-1065: in a folder that a sync program fills, fieldwork.json.enc can be here before the project.json that names the
+ * people in it. An entry whose id `full` does not name is therefore kept as it is (nothing shows it until the record
+ * names it), and so is the reason of a withdrawal that `full` does not know of. A deletion says which entry goes: `deleted`;
+ * and an entry that `full` does not name because the project's log says it was deleted (the sealed file is then the late
+ * one) goes too: a deletion stays a deletion.
  */
-export async function writeProjectData(core: RepoCore, tx: Tx, full: ProjectJson): Promise<void> {
+export async function writeProjectData(core: RepoCore, tx: Tx, full: ProjectJson, deleted?: { participant?: string; session?: string }): Promise<void> {
   const st = tx.state;
   const plain = structuredClone(full);
   if (core.encrypted(st)) {
-    const secrets: FieldworkSecrets = { formatVersion: 1, participants: {}, sessions: {}, consents: {} };
+    const before = await readSecrets(core, st);
+    const gone = new Set([deleted?.participant, deleted?.session]);
+    const named = new Set([...plain.participants, ...plain.sessions].map((x) => x.id));
+    // The log is read only when the sealed file holds someone the record does not name.
+    if ([...Object.keys(before.participants), ...Object.keys(before.sessions)].some((id) => !named.has(id) && !gone.has(id))) {
+      for (const e of (await AuditStore.readMatching(st.audit.dir, ['"participant.delete"', '"session.delete"'])).events) {
+        if ((e.details?.op === "participant.delete" || e.details?.op === "session.delete") && e.decision?.result !== "deny") gone.add(e.entity?.id);
+      }
+    }
+    const unnamed = <T>(entries: Record<string, T>, known: Array<{ id: string }>): Record<string, T> => {
+      const ids = new Set([...known.map((x) => x.id), ...gone]);
+      return Object.fromEntries(Object.entries(entries).filter(([id]) => !ids.has(id)));
+    };
+    const secrets: FieldworkSecrets = {
+      formatVersion: 1,
+      participants: unnamed(before.participants, plain.participants),
+      sessions: unnamed(before.sessions, plain.sessions),
+      consents: unnamed(before.consents ?? {}, plain.consents.filter((c) => c.withdrawn)),
+    };
     for (const c of plain.consents) {
       if (c.withdrawn?.reason) secrets.consents![c.id] = { withdrawnReason: c.withdrawn.reason };
       if (c.withdrawn) delete c.withdrawn.reason;

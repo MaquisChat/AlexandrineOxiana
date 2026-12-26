@@ -15,8 +15,9 @@
  *    with it; after the entry, both stand (mutate.ts);
  *  - a mark set aside while the project's own log cannot take it is recorded in the LIBRARY's log (R154 d): its text
  *    is sealed under the project key in `<Library>/audit-reasons.jsonl` (sequence number and hash of the library's
- *    entry in the clear, the text sealed), written just before the entry; a line left without its entry by a crash
- *    can only be the last, and is removed at the next writable open (library-audit.ts).
+ *    entry in the clear, the text sealed), written just before the entry; a line without its entry (after a crash, or
+ *    because the log's newer part has not arrived in a synced folder) stays and is shown nowhere: only a last line cut
+ *    off in the middle is removed at the next writable open (FR-1066, library-audit.ts).
  * A project that is not encrypted is unchanged: the reason is audited as typed. Encryption is chosen when a project is
  * made and never changes afterwards; entries written before this rule stay as they were (the log is append-only).
  */
@@ -90,7 +91,7 @@ export function sealedReasonLine(key: Uint8Array, keyId: string, projectId: stri
   return sealLine(key, keyId, projectId, JSON.stringify({ seq: r.seq, hash: r.hash, ...digest, text: r.text }), PURPOSE_AUDIT_REASONS);
 }
 
-/** One line of the library's store: which entry, in the clear (so an orphan can be found without a key), and the record sealed. */
+/** One line of the library's store: which entry, in the clear, and the record sealed. */
 export function libraryReasonLine(key: Uint8Array, keyId: string, projectId: string, r: SealedReason): string {
   return JSON.stringify({ seq: r.seq, hash: r.hash, projectId, sealed: sealedReasonLine(key, keyId, projectId, r) });
 }

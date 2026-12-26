@@ -44,14 +44,25 @@ function Field({ label, value, onChange, type = "text", required, describedBy }:
   );
 }
 
-function SessionEditor({ s, onSave, onCancel, busy }: { s: Session; onSave: (patch: { date: string; place: string | null; notes: string | null }) => void; onCancel: () => void; busy: boolean }) {
+function SessionEditor({ s, onSave, onCancel, busy }: { s: Session; onSave: (patch: { date?: string; place?: string | null; notes?: string | null }) => void; onCancel: () => void; busy: boolean }) {
   const [v, setV] = useState({ date: s.date, place: s.place ?? "", notes: s.notes ?? "" });
+  /** FR-1070: what the form was filled with when it was opened. A place or notes that could not be shown are empty in it. */
+  const filled = useRef(v);
   return (
     <form
       className="ao-field"
       onSubmit={(e) => {
         e.preventDefault();
-        onSave({ date: v.date, place: v.place.trim() || null, notes: v.notes.trim() || null });
+        // Only what the person changed is sent (as FR-997), so that places and notes that were never shown stay. One that
+        // the form showed and the person emptied is sent as none, and deleted.
+        const changed = (field: keyof typeof v) => v[field] !== filled.current[field] && v[field].trim() !== filled.current[field];
+        const patch = {
+          ...(changed("date") ? { date: v.date } : {}),
+          ...(changed("place") ? { place: v.place.trim() || null } : {}),
+          ...(changed("notes") ? { notes: v.notes.trim() || null } : {}),
+        };
+        if (Object.keys(patch).length) onSave(patch);
+        else onCancel();
       }}
     >
       <Field type="date" label="Date of this session" required value={v.date} onChange={(date) => setV({ ...v, date })} />

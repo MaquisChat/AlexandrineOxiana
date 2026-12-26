@@ -3,7 +3,7 @@
  * consent withdrawal (audited; linked sources flagged for review, never deleted), and deletion of a
  * participant or session only when nothing links to it. Plus protocol approval documents (spec 6.3(9)).
  */
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LOCATION_NEEDS_ENCRYPTION, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
@@ -21,7 +21,14 @@ import { openRepo } from "./repo.js";
 import { addProtocolDocuments, listProtocolDocuments, protocolSeams } from "../protocol-docs.js";
 import { seams } from "./seams.js";
 import { FieldworkInUseError, InvalidInputError, NotFoundError, PolicyDeniedError, type Repo } from "./index.js";
-import { projectReviewEntries, setProjectTimeZone } from "./repo.js";
+import { decryptBytes, sealLine } from "./io.js";
+import type { ReviewEntry } from "./review.js";
+import { backupProject, restoreBackup } from "../export/backup.js";
+import { decideReview } from "../import/bulk/review.js";
+import { flagLateLinkedSources, reviewListIsOlder } from "./fieldwork.js";
+import type { RepoCore } from "./state.js";
+import { runMutation } from "./mutate.js";
+import { projectDataKey, projectReviewEntries, setProjectTimeZone, updateSourceRechecked } from "./repo.js";
 import { openTestRepo } from "./testing.js";
 
 const FAST = 2 ** 10;
@@ -420,6 +427,586 @@ describe("withdrawal reaches every link (R117 I1)", () => {
     expect(await pendingReviewFor(pid, later.source.id)).toHaveLength(1);
     // Nothing was refused or deleted.
     expect(repo.listSourceIds(pid)).toHaveLength(3);
+  });
+});
+
+describe("FR-1067: a source that arrives after the withdrawal (a folder that a sync program fills)", () => {
+  const reopen = async (keys = ring) => (repo = await openTestRepo(lib, keys, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: FAST }));
+  const allFor = async (projectId: string, sourceId: string) => (await projectReviewEntries(repo, projectId)).filter((e) => e.sourceId === sourceId);
+  const withdrawals = async (projectId: string) => (await auditEvents(repo.getProject(projectId).folder)).filter((e) => e.details?.op === "consent.withdraw").map((e) => ({ entity: e.entity?.id, action: e.action, result: e.decision?.result, flagged: e.details!.flaggedSources, late: e.details!.late }));
+  const path = (rel: string) => join(lib.root, ...rel.split("/"));
+
+  /** A participant with a consent, one source linked directly and one through a session; `late`: the folders that are not here when the consent is withdrawn. */
+  async function withdrawnWhileAway(projectId: string, reason?: string) {
+    const p = await repo.createParticipant(projectId, {});
+    const c = await repo.createConsent(projectId, { participantId: p.id, scope: "audio", date: "2026-03-14" });
+    const s = await repo.createSession(projectId, { date: "2026-03-14", participantIds: [p.id] });
+    const file = [{ path: pdf, role: "original" as const, handling: "copy" as const }];
+    const prov = { provenance: { ...provenance(), legal: { status: "consented" as const, basis: "consent" } } };
+    const here = await repo.createSource(projectId, draft({ participantIds: [p.id] }), file, prov);
+    const direct = await repo.createSource(projectId, draft({ participantIds: [p.id] }), file, prov);
+    const viaSession = await repo.createSource(projectId, draft({ sessionId: s.id }), file, prov);
+    const other = await repo.createSource(projectId, draft(), file, prov);
+    const late = [direct, viaSession].map((x) => x.source);
+    return { p, c, here: here.source.id, other: other.source.id, late, reason };
+  }
+
+  it("not encrypted: put up for review at the next opening with the words of the withdrawal, audited, and once only: not after it was decided, not at a later opening", async () => {
+    const { c, here, other, late } = await withdrawnWhileAway(pid);
+    for (const [i, s] of late.entries()) await rename(path(s.folder), join(tmp, `away-${i}`));
+    await reopen();
+    expect((await repo.withdrawConsent(pid, c.id, { reason: "asked by phone" })).flaggedSourceIds).toEqual([here]);
+    const words = (await allFor(pid, here))[0]!.reasons;
+    expect(await withdrawals(pid)).toHaveLength(1);
+    for (const [i, s] of late.entries()) await rename(join(tmp, `away-${i}`), path(s.folder));
+    await reopen();
+    for (const s of late) {
+      expect(await allFor(pid, s.id)).toEqual([expect.objectContaining({ status: "pending", kind: "verification", cause: { kind: "consent-withdrawal", consentIds: [c.id] }, fields: {}, reasons: words })]);
+    }
+    expect(await allFor(pid, other)).toEqual([]);
+    expect(await allFor(pid, here)).toHaveLength(1);
+    expect(await withdrawals(pid)).toEqual([
+      { entity: c.id, action: "store", result: "allow", flagged: 1, late: undefined },
+      { entity: c.id, action: "store", result: "allow", flagged: 2, late: true },
+    ]);
+    expect((await repo.verifyAudit(pid)).ok).toBe(true);
+    // Decided: never asked again.
+    await repo.reviewedAfterWithdrawal(pid, (await allFor(pid, late[0]!.id))[0]!.id, "kept with their consent");
+    const list = await readFile(path(`${folder()}/review/pending.jsonl`), "utf8");
+    await reopen();
+    expect(await readFile(path(`${folder()}/review/pending.jsonl`), "utf8")).toBe(list);
+    expect(await withdrawals(pid)).toHaveLength(2);
+  });
+
+  it("encrypted: at the unlock", async () => {
+    const enc = await pseudonymizingProject();
+    const { c, here, late } = await withdrawnWhileAway(enc);
+    const flagged = await repo.withdrawConsent(enc, c.id, { reason: "asked by phone" });
+    expect(flagged.flaggedSourceIds.sort()).toEqual([here, ...late.map((s) => s.id)].sort());
+    // Two more that this computer had not yet when it withdrew: the list of sources names them, their folders are not here.
+    const second = await repo.createConsent(enc, { participantId: c.participantId, scope: "photos", date: "2026-03-14" });
+    const manifest = path(`${repo.getProject(enc).folder}/manifest.json`);
+    const whole = await readFile(manifest, "utf8");
+    const j = JSON.parse(whole) as { sources: Array<{ id: string }> };
+    await writeFile(manifest, JSON.stringify({ ...j, sources: j.sources.filter((s) => !late.some((l) => l.id === s.id)) }));
+    await reopen();
+    expect((await repo.withdrawConsent(enc, second.id, { reason: "photos too" })).flaggedSourceIds).toEqual([here]);
+    await writeFile(manifest, whole);
+    ring.clear();
+    await reopen();
+    await repo.unlockProject(enc, PASS);
+    const words = (await allFor(enc, here)).map((e) => e.reasons);
+    expect(words[1]![0]).toContain("photos too");
+    for (const s of late) expect((await allFor(enc, s.id)).map((e) => e.reasons)).toEqual(words);
+    expect((await withdrawals(enc)).at(-1)).toMatchObject({ entity: second.id, flagged: 2, late: true });
+    expect(JSON.stringify(await auditEvents(repo.getProject(enc).folder))).not.toContain("photos too");
+  });
+
+  it("two computers that do it make the same entry; one whose review list or log has not arrived does nothing until it has", async () => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    const list = path(`${folder()}/review/pending.jsonl`);
+    const audit = path(`${folder()}/audit`);
+    const before = { list: await readFile(list, "utf8"), log: await readFile(join(audit, "0001.jsonl"), "utf8") };
+    // The review list is not here: it is not begun anew.
+    await rm(list);
+    await reopen();
+    await expect(readFile(list)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(audit, "0001.jsonl"), "utf8")).toBe(before.log);
+    await writeFile(list, before.list);
+    await reopen();
+    const one = await allFor(pid, late[0]!.id);
+    expect(one).toHaveLength(1);
+    // The other computer, from the same files.
+    await writeFile(list, before.list);
+    await writeFile(join(audit, "0001.jsonl"), before.log);
+    await rm(join(tmp, "config"), { recursive: true, force: true });
+    await reopen();
+    const two = await allFor(pid, late[0]!.id);
+    expect(two.map((e) => e.id)).toEqual(one.map((e) => e.id));
+    // The log older than the withdrawal.
+    await writeFile(list, before.list);
+    await writeFile(join(audit, "0001.jsonl"), before.log.split("\n").filter((l) => !l.includes('"consent.withdraw"')).map((l) => `${l}\n`).join("").replace(/\n+$/u, "\n"));
+    await rm(join(tmp, "config"), { recursive: true, force: true });
+    await reopen();
+    expect(await allFor(pid, late[0]!.id)).toEqual([]);
+  });
+
+  it("a project without a withdrawn consent, or with every source put up: no entry in the log at an opening", async () => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    const lines = async () => (await auditEvents(folder())).length;
+    const before = await lines();
+    await reopen();
+    expect(await lines()).toBe(before);
+    // One that arrives with a record that cannot be read is left alone.
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    await writeFile(path(`${late[0]!.folder}/source.json`), JSON.stringify({ source: { id: late[0]!.id } }));
+    await reopen();
+    await reopen();
+    expect(await lines()).toBe(before + 1);
+  });
+
+  it("a crash in the middle: nothing half done, and the next opening does it", async () => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    seams.crashAt = "before-audit";
+    await reopen();
+    expect(seams.crashAt).toBeUndefined();
+    await reopen();
+    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+    expect(await withdrawals(pid)).toHaveLength(2);
+    expect((await repo.verifyAudit(pid)).ok).toBe(true);
+  });
+
+  const listPath = () => path(`${folder()}/review/pending.jsonl`);
+  const logText = () => readFile(path(`${folder()}/audit/0001.jsonl`), "utf8");
+  const absent = () => expect(readFile(listPath())).rejects.toMatchObject({ code: "ENOENT" });
+  const linkedTo = (ids: Partial<SourceDraft>) => repo.createSource(pid, draft(ids), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+  const consentOf = async () => {
+    const p = await repo.createParticipant(pid, {});
+    return { p, c: await repo.createConsent(pid, { participantId: p.id, scope: "audio", date: "2026-03-14" }) };
+  };
+
+  it("a withdrawal that found no source: the late one begins the list, dated by the day of the withdrawal, not of the opening", async () => {
+    const { p, c } = await consentOf();
+    const s = (await linkedTo({ participantIds: [p.id] })).source;
+    await rename(path(s.folder), join(tmp, "away"));
+    await reopen();
+    expect((await repo.withdrawConsent(pid, c.id)).flaggedSourceIds).toEqual([]);
+    await absent();
+    await rename(join(tmp, "away"), path(s.folder));
+    repo = await openTestRepo(lib, ring, { clock: () => new Date("2026-11-20T14:30:00.000Z"), tz: "UTC", actor: "tester", scryptN: FAST });
+    const [e, ...more] = await allFor(pid, s.id);
+    expect(more).toEqual([]);
+    expect(e!.createdAt).toBe("2026-11-20T14:30:00.000Z");
+    expect(e!.reasons[0]).toContain("was withdrawn on 2026-11-09");
+  });
+
+  it.each(["directly", "through a session", "by adding the person to the session"])("a source linked after the withdrawal (%s) and decided: while the review list is missing or older, nothing is begun or asked again", async (how) => {
+    const { p, c } = await consentOf();
+    const session = await repo.createSession(pid, { date: "2026-03-14", participantIds: how === "through a session" ? [p.id] : [] });
+    const late = (await linkedTo({ participantIds: [p.id] })).source;
+    await rename(path(late.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const other = await linkedTo({});
+    await repo.updateSource(pid, other.source.id, { participantIds: [p.id] });
+    const older = await readFile(listPath(), "utf8");
+    const s = (await linkedTo(how === "directly" ? { participantIds: [p.id] } : { sessionId: session.id })).source;
+    if (how.startsWith("by")) await repo.updateSession(pid, session.id, { participantIds: [p.id] });
+    await repo.reviewedAfterWithdrawal(pid, (await allFor(pid, s.id))[0]!.id, "kept with their consent");
+    const whole = await readFile(listPath(), "utf8");
+    const log = await logText();
+    await rm(listPath());
+    await reopen();
+    await absent();
+    await writeFile(listPath(), older);
+    await reopen();
+    expect(await readFile(listPath(), "utf8")).toBe(older);
+    // Nor for another source that is late in truth: the list is not here in full.
+    await rename(join(tmp, "away"), path(late.folder));
+    await reopen();
+    expect(await readFile(listPath(), "utf8")).toBe(older);
+    expect(await logText()).toBe(log);
+    // The whole list is here: only the late one is put up.
+    await writeFile(listPath(), whole);
+    await reopen();
+    expect((await allFor(pid, s.id)).map((e) => e.status)).toEqual(["resolved"]);
+    expect((await allFor(pid, late.id)).map((e) => e.status)).toEqual(["pending"]);
+    expect((await readFile(listPath(), "utf8")).startsWith(whole)).toBe(true);
+  });
+
+  it("a missing review list is not begun when the log or a record shows that one was there, for whatever reason", async () => {
+    const { p, c } = await consentOf();
+    const s = (await linkedTo({ participantIds: [p.id] })).source;
+    await rename(path(s.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const second = await consentOf();
+    const theirs = (await linkedTo({ participantIds: [second.p.id] })).source;
+    await repo.withdrawConsent(pid, second.c.id);
+    await repo.deleteSource(pid, theirs.id);
+    await rm(listPath());
+    await rename(join(tmp, "away"), path(s.folder));
+    const log = await logText();
+    await reopen();
+    await absent();
+    expect(await logText()).toBe(log);
+  });
+
+  it.each(["of the withdrawal", "of an import item", "of a file held for a check"])("the review list is older by a decision (%s) that the log names: an opening adds nothing to it; once the whole list is here, the late source is put up", async (what) => {
+    const { c, here, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const item = await repo.createSource(pid, draft(), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance(), reviewItem: { kind: "import", fields: {}, reasons: ["Check the title."] } });
+    const older = await readFile(listPath(), "utf8");
+    if (what === "of the withdrawal") await repo.reviewedAfterWithdrawal(pid, (await allFor(pid, here))[0]!.id, "kept with their consent");
+    else if (what === "of an import item") await decideReview(repo, pid, (await allFor(pid, item.source.id))[0]!.id, { action: "accept" });
+    else {
+      // As "Not this file" logs it.
+      const e = (await allFor(pid, item.source.id))[0]!;
+      await runMutation((repo as unknown as { core: RepoCore }).core, pid, { action: "store", store: { identifiable: false, hasLocation: false } }, (tx) => tx.appendLine(`${folder()}/review/pending.jsonl`, JSON.stringify({ ...e, status: "resolved", decision: "file-discarded" })), {
+        op: "project.find.held-discard",
+        entity: { type: "source", id: item.source.id },
+        auditDetails: () => ({ reviewEntry: e.id }),
+      });
+    }
+    const whole = await readFile(listPath(), "utf8");
+    const log = await logText();
+    await writeFile(listPath(), older);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    await reopen();
+    expect(await readFile(listPath(), "utf8")).toBe(older);
+    expect(await logText()).toBe(log);
+    await writeFile(listPath(), whole);
+    await reopen();
+    expect((await readFile(listPath(), "utf8")).startsWith(whole)).toBe(true);
+    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+  });
+
+  it.each(["put on the list", "settled by an edit"])("the review list is older than a conflict that was %s, which only the log's entry of the source's change says: an opening adds nothing to it", async (what) => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const settled = what.startsWith("settled");
+    const fields = { "/publisher": "conflict" };
+    const s = await repo.createSource(pid, draft({ publisher: "Rivers Press" }), [], {
+      provenance: provenance(),
+      verification: { "/publisher": { status: "conflict", checks: ["sources-agree"], reason: "Two publishers." } },
+      ...(settled ? { reviewItem: { fields, reasons: ["Two publishers."], cause: { kind: "capture-conflict" as const } } } : {}),
+    });
+    const older = await readFile(listPath(), "utf8");
+    if (settled) await repo.updateSource(pid, s.source.id, { publisher: "" });
+    else await updateSourceRechecked(repo, pid, s.source.id, {}, { fieldEvidence: (cur) => cur.fieldEvidence, verification: (next) => next.verification });
+    expect((await auditEvents(folder())).at(-1)!.details).toMatchObject({ op: "source.update", [settled ? "reviewResolved" : "reviewQueued"]: expect.anything() });
+    const whole = await readFile(listPath(), "utf8");
+    expect(whole).not.toBe(older);
+    const log = await logText();
+    await writeFile(listPath(), older);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    await reopen();
+    expect(await readFile(listPath(), "utf8")).toBe(older);
+    expect(await logText()).toBe(log);
+    await writeFile(listPath(), whole);
+    await reopen();
+    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+  });
+
+  it("the journal of a profile's capture names a source whose entry is that of its capture: one not on the list holds the opening back, one that is does not", async () => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const older = await readFile(listPath(), "utf8");
+    // As a profile's capture leaves it: the entry has no batch and is no import's; the journal's line names the source.
+    const post = await repo.createSource(pid, draft(), [], { provenance: provenance(), reviewItem: { fields: { "/title": "unverified" }, reasons: ["Check the title."], cause: { kind: "capture-conflict" } } });
+    await mkdir(path(`${folder()}/imports/batch-0001`), { recursive: true });
+    await writeFile(path(`${folder()}/imports/batch-0001/journal.jsonl`), `${JSON.stringify({ key: "post-1", outcome: "needs-review", sourceId: post.source.id })}\n`);
+    const whole = await readFile(listPath(), "utf8");
+    const entry = (over: object) => `${JSON.stringify({ id: "w", projectId: pid, sourceId: post.source.id, kind: "verification", status: "pending", createdAt: NOW, fields: {}, reasons: [], ...over })}\n`;
+    // An entry that a withdrawal made for the post says nothing of the capture's; one of before R176 has no cause, and no fields.
+    const ofWithdrawal = [entry({ cause: { kind: "consent-withdrawal", consentIds: ["another"] } }), entry({})];
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    for (const text of [older, ...ofWithdrawal.map((e) => older + e)]) {
+      await writeFile(listPath(), text);
+      await reopen();
+      expect(await readFile(listPath(), "utf8")).toBe(text);
+    }
+    // The capture's own entry, as it is now and as it was before R176: fields, and no cause.
+    const log = path(`${folder()}/audit/0001.jsonl`);
+    const logBefore = await readFile(log, "utf8");
+    for (const text of [older + entry({ fields: { "/title": "unverified" } }), whole]) {
+      await writeFile(listPath(), text);
+      await writeFile(log, logBefore); // it names no entry yet that this list lacks
+      await reopen();
+      expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+    }
+  });
+
+  it("a library that is not open for writing is left alone, without an error", async () => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    const list = await readFile(listPath(), "utf8");
+    const log = await logText();
+    const readOnly = await openTestRepo({ ...lib, mode: "read-only", readOnlyReason: "locked-by-other-device" }, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: FAST });
+    const core = (readOnly as unknown as { core: RepoCore }).core;
+    expect(core.state(pid).sources.has(late[0]!.id)).toBe(true);
+    await expect(flagLateLinkedSources(core, pid)).resolves.toBeUndefined();
+    expect(await readFile(listPath(), "utf8")).toBe(list);
+    expect(await logText()).toBe(log);
+    // Open for writing, the same source is put up.
+    await reopen();
+    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+  });
+
+  it("a restored copy, whose log names the entries by the ids they had in the original: a source that is late there is put up", async () => {
+    const { c, here, late } = await withdrawnWhileAway(pid);
+    await repo.withdrawConsent(pid, c.id);
+    await repo.reviewedAfterWithdrawal(pid, (await allFor(pid, here))[0]!.id, "kept with their consent");
+    await repo.createConsent(pid, { participantId: c.participantId, scope: "photos", date: "2026-03-14" });
+    const copy = (await restoreBackup(repo, (await backupProject(repo, pid)).path)).projectId;
+    const second = (await repo.getFieldwork(copy)).consents.find((x) => x.scope === "photos")!;
+    const ids = repo.listSourceIds(copy);
+    const s = (await Promise.all(ids.map((id) => repo.getSource(copy, id)))).find((x) => x.source.participantIds.length)!.source;
+    expect(late).toHaveLength(2);
+    await rename(path(s.folder), join(tmp, "away"));
+    await reopen();
+    expect((await repo.withdrawConsent(copy, second.id)).flaggedSourceIds).toHaveLength(2);
+    await rename(join(tmp, "away"), path(s.folder));
+    await reopen();
+    expect((await allFor(copy, s.id)).filter((e) => (e.cause as { consentIds: string[] }).consentIds.includes(second.id))).toHaveLength(1);
+  });
+
+  it("what of the log says that the list is older: each form an entry or a decision is named in, not a refused one, nothing from before a restore", () => {
+    const ev = (details: Record<string, unknown>, more: object = {}) => ({ action: "store", decision: { result: "allow" }, entity: { type: "source", id: "s" }, details, ...more }) as unknown as AuditEvent;
+    const entry = (status: string, kind = "verification") => ({ id: "e", sourceId: "s", kind, status }) as ReviewEntry;
+    const named = [{ op: "review.lookup-again", reviewEntry: "e" }, { op: "source.update", reviewQueued: [{ entry: "e", fields: ["/title"] }] }, { op: "project.find.hold", reviewQueued: ["e"] }];
+    const decided = [
+      { op: "review.withdrawal-reviewed", reviewEntry: "e" },
+      { op: "project.find.held-attach", reviewEntry: "e" },
+      { op: "project.find.held-discard", reviewEntry: "e" },
+      { op: "source.update", reviewResolved: { entries: ["e"], by: "edit" } },
+      { op: "project.find.remove", reviewResolved: ["e"] },
+    ];
+    for (const d of [...named, ...decided]) {
+      expect(reviewListIsOlder([], [ev(d)]), JSON.stringify(d)).toBe(true);
+      expect(reviewListIsOlder([entry("pending")], [ev(d)]), JSON.stringify(d)).toBe(decided.includes(d as never));
+      expect(reviewListIsOlder([entry("resolved")], [ev(d)]), JSON.stringify(d)).toBe(false);
+      expect(reviewListIsOlder([], [ev(d, { decision: { result: "deny", reason: "no" } })]), JSON.stringify(d)).toBe(false);
+      expect(reviewListIsOlder([], [ev(d), ev({ op: "project.restore" }, { action: "project.restored" })]), JSON.stringify(d)).toBe(false);
+    }
+    const item = ev({ op: "review.decide" });
+    expect(reviewListIsOlder([entry("pending", "import"), { ...entry("resolved"), id: "f" }], [item])).toBe(true);
+    expect(reviewListIsOlder([entry("resolved", "import")], [item])).toBe(false);
+  });
+
+  it.each([false, true])("a missing review list is not begun when an import's journal says that it put an item up for review (encrypted: %s)", async (encrypted) => {
+    const id = encrypted ? await pseudonymizingProject() : pid;
+    const p = await repo.createParticipant(id, {});
+    const c = await repo.createConsent(id, { participantId: p.id, scope: "audio", date: "2026-03-14" });
+    const s = (await repo.createSource(id, draft({ participantIds: [p.id] }), [{ path: pdf, role: "original", handling: "copy" }], { provenance: { ...provenance(), legal: { status: "consented", basis: "consent" } } })).source;
+    const of = (rel: string) => path(`${repo.getProject(id).folder}/${rel}`);
+    // Not here yet: its folder, or in an encrypted project the list of sources that names it.
+    const manifest = encrypted ? await readFile(of("manifest.json"), "utf8") : "";
+    if (encrypted) await writeFile(of("manifest.json"), JSON.stringify({ ...(JSON.parse(manifest) as object), sources: [] }));
+    else await rename(path(s.folder), join(tmp, "away"));
+    await reopen();
+    expect((await repo.withdrawConsent(id, c.id)).flaggedSourceIds).toEqual([]);
+    const k = projectDataKey(repo, id);
+    const line = (outcome: string) => [`${outcome}-1`, `${outcome}-2`].map((key) => JSON.stringify({ key, outcome })).map((j) => `${k ? sealLine(k.key, k.keyId, id, j, "ao-import-journal") : j}\n`).join("");
+    await mkdir(of("imports/batch-0001"), { recursive: true });
+    await writeFile(of("imports/batch-0001/journal.jsonl"), line("created") + line("needs-review"));
+    if (encrypted) await writeFile(of("manifest.json"), manifest);
+    else await rename(join(tmp, "away"), path(s.folder));
+    await reopen();
+    await expect(readFile(of("review/pending.jsonl"))).rejects.toMatchObject({ code: "ENOENT" });
+    // An import that put nothing up says nothing of a list.
+    await writeFile(of("imports/batch-0001/journal.jsonl"), line("created"));
+    await reopen();
+    expect(await allFor(id, s.id)).toHaveLength(1);
+  });
+
+  it("a person added to a session after the withdrawal, one of its two sources not here: put up when it comes", async () => {
+    const { p, c } = await consentOf();
+    const session = await repo.createSession(pid, { date: "2026-03-14" });
+    const [here, away] = [(await linkedTo({ sessionId: session.id })).source, (await linkedTo({ sessionId: session.id })).source];
+    await repo.withdrawConsent(pid, c.id);
+    await rename(path(away.folder), join(tmp, "away"));
+    await reopen();
+    await repo.updateSession(pid, session.id, { participantIds: [p.id] });
+    expect(await allFor(pid, here.id)).toHaveLength(1);
+    await rename(join(tmp, "away"), path(away.folder));
+    await reopen();
+    expect(await allFor(pid, away.id)).toHaveLength(1);
+    expect(await allFor(pid, here.id)).toHaveLength(1);
+  });
+
+  it("a session linked before the withdrawal and changed after it, its sources not here: the change is no new link, and they are put up when they come", async () => {
+    const { p, c } = await consentOf();
+    const [stays, other] = [await repo.createParticipant(pid, {}), await repo.createParticipant(pid, {})];
+    const session = await repo.createSession(pid, { date: "2026-03-14", participantIds: [p.id, stays.id] });
+    const away = [(await linkedTo({ sessionId: session.id })).source, (await linkedTo({ sessionId: session.id })).source];
+    for (const [i, s] of away.entries()) await rename(path(s.folder), join(tmp, `away-${i}`));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await repo.updateSession(pid, session.id, { date: "2026-03-15", participantIds: [p.id, stays.id, other.id] });
+    for (const [i, s] of away.entries()) await rename(join(tmp, `away-${i}`), path(s.folder));
+    await reopen();
+    for (const s of away) expect(await allFor(pid, s.id)).toHaveLength(1);
+  });
+
+  it("a missing review list is not begun when a record holds a conflict, which is always listed there", async () => {
+    const { p, c } = await consentOf();
+    const s = (await linkedTo({ participantIds: [p.id] })).source;
+    const conflicting = (await linkedTo({})).source;
+    await rename(path(s.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const rec = path(`${conflicting.folder}/source.json`);
+    const j = JSON.parse(await readFile(rec, "utf8")) as { verification: Record<string, unknown> };
+    const before = JSON.stringify(j);
+    j.verification["/publisher"] = { status: "conflict", reason: "two publishers" };
+    await writeFile(rec, JSON.stringify(j));
+    await rename(join(tmp, "away"), path(s.folder));
+    await reopen();
+    await absent();
+    await writeFile(rec, before);
+    await reopen();
+    expect(await allFor(pid, s.id)).toHaveLength(1);
+  });
+
+  it.each([false, true])("a decided entry counts, and one from before causes were recorded (cause taken out: %s): only what came later is put up", async (old) => {
+    const { c, here, late } = await withdrawnWhileAway(pid);
+    for (const [i, s] of late.entries()) await rename(path(s.folder), join(tmp, `away-${i}`));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await repo.reviewedAfterWithdrawal(pid, (await allFor(pid, here))[0]!.id, "kept with their consent");
+    if (old) {
+      const lines = (await readFile(listPath(), "utf8")).trimEnd().split("\n").map((l) => ({ ...(JSON.parse(l) as object), cause: undefined }));
+      await writeFile(listPath(), lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+    }
+    await rename(join(tmp, "away-0"), path(late[0]!.folder));
+    await reopen();
+    expect((await allFor(pid, here)).map((e) => e.status)).toEqual(["resolved"]);
+    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+    expect((await withdrawals(pid)).map((w) => w.flagged)).toEqual([1, 1]);
+  });
+
+  it("rules that refuse the change: no entry in the log at any opening; two looks at once, once they allow it, put up one entry", async () => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    const rules = path(`${folder()}/governance.yaml`);
+    const readable = await readFile(rules, "utf8");
+    await writeFile(rules, "identifiability: [");
+    const log = await logText();
+    for (let i = 0; i < 3; i++) await reopen();
+    expect(await logText()).toBe(log);
+    expect(await allFor(pid, late[0]!.id)).toEqual([]);
+    await writeFile(rules, readable);
+    const lines = (await readFile(listPath(), "utf8")).split("\n").length;
+    const core = (repo as unknown as { core: RepoCore }).core;
+    await Promise.all([flagLateLinkedSources(core, pid), flagLateLinkedSources(core, pid)]);
+    expect((await readFile(listPath(), "utf8")).split("\n")).toHaveLength(lines + 1);
+    expect(await withdrawals(pid)).toHaveLength(2);
+  });
+});
+
+describe("FR-1065: the sealed details of people the project's record does not name yet (a folder that a sync program fills)", () => {
+  const reopen = async () => (repo = await openTestRepo(lib, ring, { clock: () => new Date(NOW), tz: "UTC", actor: "tester", scryptN: FAST }));
+  const at = (enc: string, name: string) => join(lib.root, repo.getProject(enc).folder, name);
+  /** The ids that have an entry in the sealed file, as it is on disk. */
+  async function sealedIds(enc: string): Promise<{ participants: string[]; sessions: string[]; consents: string[] }> {
+    const k = projectDataKey(repo, enc)!;
+    const j = JSON.parse((await decryptBytes((id) => (id === k.keyId ? k.key : undefined), await readFile(at(enc, "fieldwork.json.enc")))).toString("utf8")) as Record<string, Record<string, unknown>>;
+    const ids = (key: string) => Object.keys(j[key] ?? {}).sort();
+    return { participants: ids("participants"), sessions: ids("sessions"), consents: ids("consents") };
+  }
+
+  it("the older record is here, the newer sealed file too: a tag made then drops no one's details, place, notes or reason, and all are shown once the record is here", async () => {
+    const enc = await pseudonymizingProject();
+    const first = await repo.createParticipant(enc, { details: { name: "Rosa Quispe" }, legalBasis: "consent" });
+    const c = await repo.createConsent(enc, { participantId: first.id, scope: "audio", date: "2026-03-14" });
+    const older = await readFile(at(enc, "project.json"));
+    const second = await repo.createParticipant(enc, { details: { name: "Juan Mamani" }, legalBasis: "consent" });
+    const s = await repo.createSession(enc, { date: "2026-03-14", place: "Lima", notes: "By the harbour", legalBasis: "consent" });
+    await repo.withdrawConsent(enc, c.id, { reason: "asked by phone" });
+    const newer = await readFile(at(enc, "project.json"));
+    const shown = await repo.getFieldwork(enc);
+    await writeFile(at(enc, "project.json"), older);
+    await reopen();
+    expect((await repo.getFieldwork(enc)).participants.map((p) => p.details)).toEqual([{ name: "Rosa Quispe" }]);
+    await repo.createTag(enc, "harbour");
+    // What the record does name is written as it is: a change of the details, and their removal.
+    await repo.updateParticipant(enc, first.id, { details: { name: "Rosa Q." }, legalBasis: "consent" });
+    expect(await sealedIds(enc)).toEqual({ participants: [first.id, second.id].sort(), sessions: [s.id], consents: [c.id] });
+    await writeFile(at(enc, "project.json"), newer);
+    await reopen();
+    const now = await repo.getFieldwork(enc);
+    expect(now).toEqual({ ...shown, participants: shown.participants.map((p) => (p.id === first.id ? { ...p, details: { name: "Rosa Q." } } : p)) });
+    expect(now.consents[0]!.withdrawn!.reason).toBe("asked by phone");
+    await repo.updateParticipant(enc, second.id, { details: null });
+    expect((await sealedIds(enc)).participants).toEqual([first.id]);
+  });
+
+  it("a deletion takes the entry of the one it names, also when a crash cut the first try", async () => {
+    const enc = await pseudonymizingProject();
+    const mk = (name: string) => repo.createParticipant(enc, { details: { name }, legalBasis: "consent" });
+    const [stays, goes] = [await mk("Rosa Quispe"), await mk("Juan Mamani")];
+    const s = await repo.createSession(enc, { date: "2026-03-14", place: "Lima", legalBasis: "consent" });
+    const all = { participants: [stays.id, goes.id].sort(), sessions: [s.id], consents: [] };
+    for (const point of ["before-changes", "before-audit"] as const) {
+      seams.crashAt = point;
+      await expect(repo.deleteParticipant(enc, goes.id)).rejects.toThrow();
+      await reopen();
+      expect(await sealedIds(enc)).toEqual(all);
+      expect((await repo.getFieldwork(enc)).participants).toHaveLength(2);
+      seams.crashAt = point;
+      await expect(repo.deleteSession(enc, s.id)).rejects.toThrow();
+      await reopen();
+      expect(await sealedIds(enc)).toEqual(all);
+    }
+    // Committed, then the crash: deleted, and it stays so.
+    seams.crashAt = "before-marker-delete";
+    await expect(repo.deleteParticipant(enc, goes.id)).rejects.toThrow();
+    await reopen();
+    await repo.deleteSession(enc, s.id);
+    await repo.createTag(enc, "harbour");
+    await reopen();
+    expect(await sealedIds(enc)).toEqual({ participants: [stays.id], sessions: [], consents: [] });
+    expect((await repo.getFieldwork(enc)).participants.map((p) => p.id)).toEqual([stays.id]);
+  });
+
+  it("the newer record and log are here, the sealed file still the old one: the next change drops the deleted ones, and only them", async () => {
+    const enc = await pseudonymizingProject();
+    const mk = (name: string) => repo.createParticipant(enc, { details: { name }, legalBasis: "consent" });
+    const [stays, goes] = [await mk("Rosa Quispe"), await mk("Juan Mamani")];
+    const s = await repo.createSession(enc, { date: "2026-03-14", place: "Lima", legalBasis: "consent" });
+    const older = await readFile(at(enc, "project.json"));
+    const unnamed = await mk("Ana Flores");
+    const sealed = await readFile(at(enc, "fieldwork.json.enc"));
+    await repo.deleteParticipant(enc, goes.id);
+    await repo.deleteSession(enc, s.id);
+    // The record names neither the deleted ones nor the newest person; the log names the deletions only.
+    const rec = JSON.parse(await readFile(at(enc, "project.json"), "utf8")) as { participants: Array<{ id: string }> };
+    expect(older.toString("utf8")).not.toContain(unnamed.id);
+    await writeFile(at(enc, "project.json"), JSON.stringify({ ...rec, participants: rec.participants.filter((p) => p.id !== unnamed.id) }));
+    await writeFile(at(enc, "fieldwork.json.enc"), sealed);
+    await reopen();
+    await repo.createTag(enc, "harbour");
+    expect(await sealedIds(enc)).toEqual({ participants: [stays.id, unnamed.id].sort(), sessions: [], consents: [] });
+  });
+
+  it("a deletion that the rules refused is none: the details of a person the record does not name yet stay", async () => {
+    const enc = await pseudonymizingProject();
+    const older = await readFile(at(enc, "project.json"));
+    const p = await repo.createParticipant(enc, { details: { name: "Rosa Quispe" }, legalBasis: "consent" });
+    const rules = await readFile(at(enc, "governance.yaml"));
+    await writeFile(at(enc, "governance.yaml"), "identifiability: [");
+    await reopen();
+    await expect(repo.deleteParticipant(enc, p.id)).rejects.toBeInstanceOf(PolicyDeniedError);
+    expect((await auditEvents(repo.getProject(enc).folder)).filter((e) => e.details?.op === "participant.delete")).toEqual([expect.objectContaining({ entity: { type: "participant", id: p.id }, decision: expect.objectContaining({ result: "deny" }) })]);
+    await writeFile(at(enc, "governance.yaml"), rules);
+    await writeFile(at(enc, "project.json"), older);
+    await reopen();
+    await repo.createTag(enc, "harbour");
+    expect((await sealedIds(enc)).participants).toEqual([p.id]);
   });
 });
 

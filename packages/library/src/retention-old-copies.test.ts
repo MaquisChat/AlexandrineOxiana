@@ -13,7 +13,7 @@ import type { AuditEvent, Project, SourceFile } from "@ao/core";
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING } from "@ao/shared";
 import { buildHeader, CHUNK_SIZE } from "./crypto/format.js";
 import type { Deps } from "./deps.js";
-import { backupProject, restoreBackup } from "./export/backup.js";
+import { backupProject, listBackups, restoreBackup } from "./export/backup.js";
 import { addSource, makeKit, makeProject, PASS, scratchFile, type Kit } from "./export/test-kit.js";
 import { createLibrary, openLibrary, type Library } from "./library.js";
 import type { LocationEnv } from "./location.js";
@@ -466,6 +466,24 @@ describe("R409 (c): the old place's Backups and trash are looked at", () => {
     await rm(join(kit.lib.root, ...repo.getProject(p.id).folder.split("/")), { recursive: true, force: true });
     kit.clock.now = DUE;
     const r = await destroyRaw(repo, p.id, [sf.assets[0]!.id], "tester");
+    expect(r.original.oldCopies).toMatchObject({ status: "pending" });
+  });
+
+  it("FR-1069: the same when the original lay under another name as that backup was made", async () => {
+    const p = await makeProject(kit, GOV, false, "Interviews");
+    const asset = (await rawSource(p)).assets[0]!;
+    const file = join(kit.lib.root, ...asset.path.split("/"));
+    await rename(file, `${file}.other`);
+    await kit.reopen();
+    await backupProject(kit.repo, p.id);
+    expect((await listBackups(kit.repo, p.id))[0]).toMatchObject({ assets: [], absent: [asset.id] });
+    await rename(`${file}.other`, file);
+    const dest = join(kit.tmp, "Moved");
+    await executeMove(kit.lib, dest, { deps: deps(), env: env(), sourceRepo: kit.repo });
+    const repo = await openAt(dest);
+    await rm(join(kit.lib.root, ...repo.getProject(p.id).folder.split("/")), { recursive: true, force: true });
+    kit.clock.now = DUE;
+    const r = await destroyRaw(repo, p.id, [asset.id], "tester");
     expect(r.original.oldCopies).toMatchObject({ status: "pending" });
   });
 

@@ -1,16 +1,16 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { newId, verifyChain, type Project, type SourceFile } from "@ao/core";
-import { backupProject, listBackups, restoreBackup } from "./export/backup.js";
+import { BACKUPS_MANIFEST, BackupDiscardedError, backupProject, listBackups, restoreBackup } from "./export/backup.js";
 import { addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, walk, type Kit } from "./export/test-kit.js";
 import { SimulatedCrash, seams } from "./repo/testing.js";
 import { findSourceBy, indexSource, openIndex } from "./index/db.js";
 import { shredSeams } from "./fs/shred.js";
 import { backupSeams } from "./export/backup.js";
-import { DESTRUCTION_NOTICE, destroyRaw, readDestruction, resumeDestruction, retentionDue } from "./retention.js";
+import { DESTRUCTION_NOTICE, destroyRaw, destroyRawHeld, readDestruction, resumeDestruction, retentionDue } from "./retention.js";
 import { editPendingProxies, setProjectTimeZone } from "./repo/repo.js";
 
 let kit: Kit;
@@ -125,6 +125,68 @@ describe("retentionDue", () => {
 });
 
 describe("destroyRaw", () => {
+  it.each([false, true])("FR-1069: a backup made while the original lay under another name is on the certificate's list and goes (manifest lost: %s)", async (lost) => {
+    const p = await makeProject(kit, GOV(false));
+    const asset = (await rawSource(p)).assets[0]!;
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const other = asset.path.replace(/([^/]+)$/u, "my $1");
+    await rename(abs(asset.path), abs(other));
+    await kit.reopen();
+    const file = basename((await backupProject(kit.repo, p.id)).path);
+    expect((await listBackups(kit.repo, p.id))[0]).toMatchObject({ assets: [], absent: [asset.id] });
+    // Read back from the backup itself.
+    if (lost) await rm(abs(`Backups/${BACKUPS_MANIFEST}`));
+    await rename(abs(other), abs(asset.path));
+    const r = await destroyRaw(kit.repo, p.id, [asset.id], "tester");
+    expect(r.status).toBe("deleted");
+    expect(JSON.stringify(r.certificate.backups)).toContain(file);
+    expect(existsSync(abs(`Backups/${file}`))).toBe(false);
+  });
+
+  it("FR-1069: the original, under another name at the snapshot, is named back and destroyed before the backup is committed: that backup is not kept", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const asset = (await rawSource(p)).assets[0]!;
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const other = asset.path.replace(/([^/]+)$/u, "my $1");
+    await rename(abs(asset.path), abs(other));
+    await kit.reopen();
+    backupSeams.beforeCommit = async (hold) => {
+      backupSeams.beforeCommit = undefined;
+      await rename(abs(other), abs(asset.path));
+      await destroyRawHeld(kit.repo, hold, p.id, [asset.id], "tester");
+    };
+    try {
+      await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(BackupDiscardedError);
+    } finally {
+      backupSeams.beforeCommit = undefined;
+    }
+    expect(await listBackups(kit.repo, p.id)).toEqual([]);
+    expect((await readdir(abs("Backups"))).filter((n) => n.includes(" - backup - "))).toEqual([]);
+  });
+
+  it("FR-1069: a backup made while the original lay under another name, unreadable at the destruction: removed once it can be read", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const asset = (await rawSource(p)).assets[0]!;
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const other = asset.path.replace(/([^/]+)$/u, "my $1");
+    await rename(abs(asset.path), abs(other));
+    await kit.reopen();
+    const made = (await backupProject(kit.repo, p.id)).path;
+    const bytes = await readFile(made);
+    await writeFile(made, "not here in full");
+    await writeFile(abs(`Backups/${BACKUPS_MANIFEST}`), "garbage");
+    await rename(abs(other), abs(asset.path));
+    kit.clock.now = new Date("2026-12-02T10:20:00.000Z");
+    const r = await destroyRaw(kit.repo, p.id, [asset.id], "tester");
+    expect(r.certificate.backups).toMatchObject({ status: "unknown-pending", containing: [`Backups/${basename(made)}`] });
+    expect(existsSync(made)).toBe(true);
+    await writeFile(made, bytes);
+    kit.clock.now = new Date("2026-12-04T10:20:00.000Z");
+    const [path] = await resumeDestruction(kit.repo, p.id);
+    expect(existsSync(made)).toBe(false);
+    expect((await readDestruction(kit.repo, p.id, path!)).certificate?.backups).toMatchObject({ status: "deleted" });
+  });
+
   it("overwrites then removes the file, marks the asset destroyed, writes a certificate (library-relative path, sha256, time, actor, notice); audited; the chain verifies", async () => {
     const p = await makeProject(kit, GOV(false));
     const sf = await rawSource(p);

@@ -25,7 +25,7 @@ import { AuditStore, checkAnchor, unlessAsMoved, type AuditInput, type Head } fr
 import { scanIncompleteLines, type IncompleteLine } from "./incomplete-lines.js";
 import type { RepoCore } from "./state.js";
 import { LIBRARY_AUDIT_REASONS_FILE, libraryReasonLine, reasonMac } from "./audit-reasons.js";
-import { appendDurable, assertContained, readMaybe, truncateDurable, undoAppend } from "./io.js";
+import { appendDurable, assertContained, incompleteTail, truncateDurable, undoAppend } from "./io.js";
 import { SimulatedCrash, maybeCrash } from "./seams.js";
 
 export const LIBRARY_AUDIT_DIR = "audit";
@@ -68,8 +68,8 @@ type Shown = Pick<AuditEvent, "at" | "actor" | "device" | "action" | "decision" 
 /**
  * R362 b: appends an entry about an encrypted project whose details record a reason by its keyed digest only (R369 b), after
  * sealing the text under the project's key into `<Library>/audit-reasons.jsonl` (the entry's seq and hash in the
- * clear). The line is written first, durably: a crash before the entry leaves it as the store's last line, with a
- * seq past the log's head, and `trimOrphanReasons` removes it at the next writable open; after the entry, both stand.
+ * clear). The line is written first, durably: a crash before the entry leaves a line that no entry names. It stays, sealed,
+ * and is shown nowhere (FR-1066, `trimBrokenLastReason`); after the entry, both stand.
  */
 export async function appendLibraryAuditWithReason(core: RepoCore, input: AuditInput, k: { key: Uint8Array; keyId: string }, text: string): Promise<AuditEvent> {
   const s = await store(core);
@@ -84,40 +84,23 @@ export async function appendLibraryAuditWithReason(core: RepoCore, input: AuditI
     maybeCrash("library-reason-before-entry");
     return await appendLibraryAudit(core, input);
   } catch (err) {
-    // In-process failure: the line goes again (a crash leaves it for the next open).
+    // In-process failure: the line goes again (after a crash it stays, FR-1066).
     if (!(err instanceof SimulatedCrash)) await undoAppend(u).catch(() => {});
     throw err;
   }
 }
 
 /**
- * At a writable open (R362 b): a sealed reason left without its entry in the library's log by a crash (its seq past
- * the log's head, or its hash not the entry's at that seq), and a cut-off last line, are removed. Only the last lines
- * can be such: each line is written just before its entry, in the write queue.
+ * At a writable open, a detail of R362 (b) changed by FR-1066: only a last line that was cut off in the middle (it does not
+ * end with a newline) is removed, or no further reason could be written after it. A whole line is never removed because
+ * the library's log does not name it: in a folder that a sync program fills, this file can be here before the log's newer
+ * part, and the text a person typed stands nowhere else. A line without its entry is not shown anyway: a reason is found
+ * by its entry's number, hash and project (`withLibraryReasons`, repo.ts).
  */
-async function trimOrphanReasons(core: RepoCore, events: Array<AuditEvent | null>): Promise<void> {
+async function trimBrokenLastReason(core: RepoCore): Promise<void> {
   const path = join(core.root, LIBRARY_AUDIT_REASONS_FILE);
-  const raw = await readMaybe(path);
-  if (!raw) return;
-  const text = raw.toString("utf8");
-  let keep = text.length;
-  for (;;) {
-    const body = text.slice(0, keep);
-    const end = body.endsWith("\n") ? body.length - 1 : body.length;
-    if (end <= 0) break;
-    const start = body.lastIndexOf("\n", end - 1) + 1;
-    const line = body.slice(start, end);
-    let ok = false;
-    try {
-      const o = JSON.parse(line) as { seq?: unknown; hash?: unknown };
-      ok = body.endsWith("\n") && typeof o.seq === "number" && events[o.seq - 1]?.hash === o.hash;
-    } catch {
-      ok = false;
-    }
-    if (ok) break;
-    keep = start;
-  }
-  if (keep < text.length) await truncateDurable(path, Buffer.byteLength(text.slice(0, keep), "utf8"));
+  const broken = await incompleteTail(path);
+  if (broken) await truncateDurable(path, broken.keep);
 }
 
 /** The same refusal on the same UTC day: every field the entry shows is equal (N6). */
@@ -164,6 +147,7 @@ export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined
   // A library that never had a log, and that this computer never anchored, has nothing to compare.
   // `compareAnchors` false (FR-068, R607 c): not compared with this computer's record (no anchor, no "this computer wrote here").
   const problem = await unlessAsMoved(core.library, LIBRARY_AUDIT_DIR, events.length === 0 && !anchor ? null : checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined));
+  if (tidy()) await trimBrokenLastReason(core).catch(() => {});
   const at = core.clock().toISOString();
   const base = { at, actor: core.actor, device: core.device };
   let appended = false;
@@ -196,9 +180,6 @@ export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined
   if (problem) core.integrityWarnings.push({ projectId: "*", kind: problem.kind, detail: `the library's audit log: ${problem.detail}` });
   // An entry that failed as the library was lost is still said.
   if (!writable() && !failed) return;
-  // Only against a log whose chain verifies: otherwise its entries cannot say which reason is whose.
-  // `tidy` false (FR-1113, the opening a move makes of its own new place): they stay for the next ordinary opening.
-  if (tidy() && verify.ok) await trimOrphanReasons(core, events).catch(() => {});
   try {
     if (failed) throw (failed as { err: unknown }).err;
     if (!writable()) return;
