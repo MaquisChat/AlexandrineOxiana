@@ -761,6 +761,28 @@ describe("FR-1065: the sealed details of people the project's record does not na
     expect(await sealedIds(enc)).toEqual({ participants: [stays.id], sessions: [], consents: [] });
     expect((await repo.getFieldwork(enc)).participants.map((p) => p.id)).toEqual([stays.id]);
   });
+
+  it("the newer record and log are here, the sealed file still the old one: the next change drops the deleted ones, and only them", async () => {
+    const enc = await pseudonymizingProject();
+    const mk = (name: string) => repo.createParticipant(enc, { details: { name }, legalBasis: "consent" });
+    const [stays, goes] = [await mk("Rosa Quispe"), await mk("Juan Mamani")];
+    const s = await repo.createSession(enc, { date: "2026-03-14", place: "Lima", legalBasis: "consent" });
+    const older = await readFile(at(enc, "project.json"));
+    const unnamed = await mk("Ana Flores");
+    const sealed = await readFile(at(enc, "fieldwork.json.enc"));
+    await repo.deleteParticipant(enc, goes.id);
+    await repo.deleteSession(enc, s.id);
+    // The record names neither the deleted ones nor the newest person; the log names the deletions only.
+    const rec = JSON.parse(await readFile(at(enc, "project.json"), "utf8")) as { participants: Array<{ id: string }> };
+    expect(older.toString("utf8")).not.toContain(unnamed.id);
+    await writeFile(at(enc, "project.json"), JSON.stringify({ ...rec, participants: rec.participants.filter((p) => p.id !== unnamed.id) }));
+    await writeFile(at(enc, "fieldwork.json.enc"), sealed);
+    await reopen();
+    // A deletion that was refused is none.
+    await expect(repo.deleteParticipant(enc, goes.id)).rejects.toBeInstanceOf(NotFoundError);
+    await repo.createTag(enc, "harbour");
+    expect(await sealedIds(enc)).toEqual({ participants: [stays.id, unnamed.id].sort(), sessions: [], consents: [] });
+  });
 });
 
 /** Writes an import batch record the way Bulk Import does (unencrypted project). */
