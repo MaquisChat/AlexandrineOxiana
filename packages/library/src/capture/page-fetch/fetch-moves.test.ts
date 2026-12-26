@@ -210,13 +210,14 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
   // The browser then never says that the page has loaded.
   const early = (code: string) => script(`addEventListener("DOMContentLoaded",()=>{${code}})`);
   it.each([
-    ["a download", 'location="/file"'], ["a link to write a mail", 'location="mailto:someone@example.org"'],
-    ["an answer without a page", 'location="/nothing"'], ["an address that leads to another scheme", 'location="/app"'],
-    ["another scheme", 'location="exampleapp://open"'],
-  ])("keeps the page, with its parts, when it opens %s before they have loaded", async (_, code) => {
+    ["a download", 'location="/file"', 2_000], ["a link to write a mail", 'location="mailto:someone@example.org"', 2_000],
+    ["an answer without a page", 'location="/nothing"', 2_000], ["an address that leads to another scheme", 'location="/app"', 2_000],
+    // Slower than the quiet that is waited for after loading, up to five seconds.
+    ["another scheme", 'location="exampleapp://open"', 8_000],
+  ])("keeps the page, with its parts, when it opens %s before they have loaded", async (_, code, slow) => {
     const { base, run } = await visit({
       "/article": html("Half", `${early(code)}<img src="/slow" onload="document.title='Whole'">`),
-      "/slow": res => setTimeout(() => res.writeHead(200, { "Content-Type": "image/svg+xml" }).end('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>'), 2_000),
+      "/slow": res => setTimeout(() => res.writeHead(200, { "Content-Type": "image/svg+xml" }).end('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>'), slow),
       "/file": res => res.writeHead(200, { "Content-Disposition": "attachment" }).end("payload"),
       "/nothing": res => res.writeHead(204).end(),
       "/app": res => res.writeHead(302, { Location: "exampleapp://open" }).end(),
@@ -224,6 +225,27 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
     const start = performance.now();
     expect(await run()).toMatchObject({ finalUrl: base + "/article", title: "Whole", status: 200, redirects: 0, notes: [] });
     expect(performance.now() - start).toBeLessThan(15_000);
+  });
+
+  it("keeps the page when the news that it opens another scheme comes before that of its arrival", async () => {
+    const { base, run } = await visit({ "/article": html("Article", early('location="exampleapp://open"')) });
+    const start = owner.startOwnedBrowser;
+    vi.spyOn(owner, "startOwnedBrowser").mockImplementation(async options => {
+      const browser = await start(options);
+      const context = browser.page.context();
+      const connect = context.newCDPSession.bind(context);
+      vi.spyOn(context, "newCDPSession").mockImplementation(async page => {
+        const session = await connect(page);
+        const on = session.on.bind(session) as (event: string, listener: (news: unknown) => void) => typeof session;
+        vi.spyOn(session, "on").mockImplementation(((event: string, listener: (news: unknown) => void) =>
+          on(event, event === "Page.frameNavigated" ? news => { setTimeout(listener, 1_000, news); } : listener)) as never);
+        return session;
+      });
+      return browser;
+    });
+    const begin = performance.now();
+    expect(await run()).toMatchObject({ finalUrl: base + "/article", title: "Article", redirects: 0, notes: [] });
+    expect(performance.now() - begin).toBeLessThan(15_000);
   });
 
   it("does not pass a page off as whole when the browser stopped reading it", async () => {
