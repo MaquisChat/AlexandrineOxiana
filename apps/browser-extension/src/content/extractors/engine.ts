@@ -1,6 +1,7 @@
 /**
  * Reads fields through selectors.json. The rules that keep extraction honest (R110):
- *  - a selector must match exactly one element; none or several → that alternative yields nothing;
+ *  - a selector must match exactly one element; none or several → that alternative yields nothing
+ *    (unless selectors.json says which of several counts: `Alternative.pick`);
  *  - values are checked for their kind (counts are plain whole numbers, dates are ISO 8601, links
  *    are http(s)); anything else is left out, never reinterpreted ("12.4K" is not 12,400).
  */
@@ -83,8 +84,8 @@ export function readAll(doc: ParentNode, alt: Alternative, opts: { limit?: numbe
 export function readOne(doc: ParentNode, alts: Alternative[] | undefined, shown: ShownPost = {}): string | undefined {
   for (const alt of alts ?? []) {
     const els = elementsOf(doc, alt, shown);
-    if (els.length !== 1) continue;
-    const raw = rawValue(els[0]!, alt.read);
+    if (els.length !== 1 && !(alt.pick === "last" && els.length)) continue;
+    const raw = rawValue(els[els.length - 1]!, alt.read);
     const v = raw === undefined ? undefined : applyPattern(raw, alt.pattern);
     if (v) return v.slice(0, MAX_TEXT);
   }

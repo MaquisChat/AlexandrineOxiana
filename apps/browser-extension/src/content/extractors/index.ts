@@ -34,17 +34,27 @@ function sameItem(platform: PlatformExtractor, canonical: string | undefined, id
   return canonical;
 }
 
+/**
+ * Whether the page moved inside itself since it was loaded: its address, without the part after "#", is no longer the one
+ * it was loaded with. Its head may then still speak of the page before. Not known → not moved.
+ */
+export function movedInside(url: string, loadedUrl: string | undefined): boolean {
+  const now = absoluteUrl(url, url);
+  const first = loadedUrl ? absoluteUrl(loadedUrl, loadedUrl) : undefined;
+  return !!now && !!first && now.href !== first.href;
+}
+
 /** `loadedUrl`: the address the browser loaded this document with; a page that moves inside its site keeps it (FR-1082). */
 export function extractPage(doc: Document, url: string, selectors: SelectorsConfig = bundledSelectors(), loadedUrl?: string): ExtractedPage {
   const u = absoluteUrl(url, url);
   const platform = platformFor(url);
   const id = u && platform?.identify(u);
-  if (!u || !platform) return extractGeneric(doc, url, selectors);
+  if (!u || !platform) return extractGeneric(doc, url, selectors, movedInside(url, loadedUrl));
   if (!id) return { platform: platform.name, kind: "page", canonicalUrl: u.href, mediaUrls: [] };
 
   const page = selectors.platforms[platform.name].pages[id.kind];
   const canonical = sameItem(platform, canonicalOn(doc, url, page, platform.hosts), id);
-  const first = loadedUrl ? absoluteUrl(loadedUrl, url) : undefined;
+  const first = loadedUrl ? absoluteUrl(loadedUrl, loadedUrl) : undefined;
   const loaded = canonical !== undefined || (first !== undefined && platform.hosts.includes(first.hostname) && sameItem(platform, first.href, id) !== undefined);
   const common = readCommon(doc, url, page, { ...(id.postId ? { postId: id.postId } : {}), loaded });
   const handle = common.handle ?? id.handle;

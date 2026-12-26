@@ -243,3 +243,24 @@ describe("a page that moved inside its site keeps nothing of the post before (FR
     expect(extractPage(page(photo), PHOTO, selectors, URL2).counts).toBeUndefined();
   });
 });
+
+describe("any other site: a page that moved inside itself, and a repeated og:title (FR-1082)", () => {
+  const HEAD = `<title>The second story - Tide News</title><link rel="canonical" href="https://news.example/story/1"><meta property="og:title" content="The first story"><meta property="article:published_time" content="2026-01-05T10:00:00Z"><meta property="og:image" content="https://news.example/img/first.jpg">`;
+
+  it("its address and its window's title count, nothing else of its head", () => {
+    expect(extractPage(page("<p>x</p>", HEAD), "https://news.example/story/2?a=b#top", selectors, "https://news.example/story/1")).toEqual({
+      platform: "web", kind: "page", canonicalUrl: "https://news.example/story/2?a=b", caption: "The second story - Tide News", mediaUrls: [],
+    });
+  });
+
+  it("a jump inside the page, and a page of which nothing is known, are read as before", () => {
+    for (const loaded of ["https://news.example/story/1#comments", undefined, "not an address"]) {
+      expect(extractPage(page("<p>x</p>", HEAD), "https://news.example/story/1#top", selectors, loaded)).toMatchObject({ caption: "The first story", postedAt: "2026-01-05T10:00:00Z" });
+    }
+  });
+
+  it("of several og:title the last one counts", () => {
+    const doc = page("<p>x</p>", `${HEAD}<meta property="og:title" content="The second story">`);
+    expect(extractPage(doc, "https://news.example/story/1", selectors).caption).toBe("The second story");
+  });
+});

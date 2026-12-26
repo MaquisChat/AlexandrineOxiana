@@ -72,6 +72,8 @@ export interface BrowserCaptureInput {
   screenshotPng?: string;
   /** The page's HTML snapshot. */
   html?: string;
+  /** The page moved inside itself since it was loaded: its head may speak of the page before (FR-1082). */
+  movedInside?: boolean;
   legalBasis?: string;
 }
 
@@ -92,7 +94,7 @@ const text = (v: unknown, max: number = BROWSER_CAPTURE_LIMITS.fieldChars): stri
   typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined;
 
 /** Validates the request; TypeError with a plain message when something is wrong. */
-function validate(input: BrowserCaptureInput): { url: URL; permalink: string | undefined; png?: Buffer; html?: string; ex: ExtractedPage } {
+function validate(input: BrowserCaptureInput): { url: URL; permalink: string | undefined; png?: Buffer; html?: string; moved: boolean; ex: ExtractedPage } {
   let url: URL;
   let permalink: string | undefined;
   try {
@@ -119,7 +121,7 @@ function validate(input: BrowserCaptureInput): { url: URL; permalink: string | u
     const v = text(e[k]);
     if (v) ex[k] = v;
   }
-  return { url, permalink, ...(png ? { png } : {}), ...(input.html ? { html: input.html } : {}), ex };
+  return { url, permalink, ...(png ? { png } : {}), ...(input.html ? { html: input.html } : {}), moved: input.movedInside === true, ex };
 }
 
 const DAY = /^(\d{4}-\d{2}-\d{2})/;
@@ -145,6 +147,10 @@ function pageEvidence(ex: ExtractedPage, at: string): FieldEvidence[] {
   return out;
 }
 
+/** The mark a source keeps when its page had moved inside itself: a later reading of its HTML leaves the same details out. */
+export const movedInsideOf = (p: Provenance): boolean =>
+  !!p.platformSnapshot && typeof p.platformSnapshot === "object" && "movedInside" in p.platformSnapshot && p.platformSnapshot.movedInside === true;
+
 /** The source of the details a saved page declares itself (stage 2, Task 3): `page-dom` evidence, told apart from the extension's. */
 export const PAGE_DECLARED = { kind: "page-dom", provider: "page-declared" } as const;
 /** A declared value's quote (the meta value as found), and a declared title and site (R875): at most this many UTF-16 units. */
@@ -169,12 +175,13 @@ interface PageDeclared {
  * Stage 2, Task 3 (Ruling R862): the title, authors, date and site the page declares, read from its STRIPPED HTML by the
  * one HTML reader (`extractHtmlString`: the same cleaning and limits as an imported HTML file's; no text is made here,
  * R847), each also as `PAGE_DECLARED` evidence whose quote is the value as found, cut at DECLARED_QUOTE_CHARS. A page's
- * values are a stranger's text: kept as text, never logged.
+ * values are a stranger's text: kept as text, never logged. `moved`: the page moved inside itself since it was loaded
+ * (FR-1082), so of the title, the authors and the date only the title of its window is taken.
  */
-export function pageDeclared(strippedHtml: string | BoundedHtml, at: string, method?: Provenance["captureMethod"]): PageDeclared {
+export function pageDeclared(strippedHtml: string | BoundedHtml, at: string, method?: Provenance["captureMethod"], moved = false): PageDeclared {
   // Without its body text the reader looks no further than this prefix.
   const html = typeof strippedHtml === "string" ? strippedHtml : strippedHtml.slice(0, Math.min(strippedHtml.length, MAX_METADATA_SCAN));
-  const x = extractHtmlString(html, "page.html", { text: false, cleanMetadata: method === "page_fetch" ? cleanPageMetadata : undefined });
+  const x = extractHtmlString(html, "page.html", { text: false, movedInside: moved, cleanMetadata: method === "page_fetch" ? cleanPageMetadata : undefined });
   const q = x.declared ?? {};
   // Ruling R877 (C1): a declared value never makes the capture fail. Each value is kept only if the source model's own
   // check of its field accepts it, as the import does (`import/resolve.ts`, EdtfLite); one it refuses is dropped with its
@@ -311,7 +318,7 @@ async function storeBrowserPage(
     const social = c.platform !== "other";
     // Stage 2, Task 3 (R862): a web page's own declared details, used only where its source is created (a merge below
     // changes none of the existing source's fields). A social post keeps what the extension read.
-    const declared = html && !social ? pageDeclared(html, at) : undefined;
+    const declared = html && !social ? pageDeclared(html, at, undefined, v.moved) : undefined;
     // FR-928: the staged HTML is now needed only for its text. Where it can have none (Guard A, or not a page or post
     // that gets text, `pageTextApplies`), let it and its charge go: the download below can last minutes.
     if (html && (html.length > PAGE_TEXT_MAX_HTML_CHARS || conflict || (social && c.platform !== "instagram"))) {
@@ -367,15 +374,18 @@ async function storeBrowserPage(
       tagIds: [],
       participantIds: [],
     };
+    const snapshot = {
+      ...(conflict ? { genericPageText: false } : {}),
+      // Classification can erase a suffix such as /liked_by/. Retain the refusal, never the raw address.
+      ...(c.platform === "instagram" && c.kind === "post" && v.permalink !== c.postId ? { instagramPermalink: false } : {}),
+      ...(v.moved && !social ? { movedInside: true } : {}),
+    };
     const provenance: Provenance = {
       captureMethod: "browser_capture",
       capturedAt: at,
       // Never the address as given (R391 f).
       originalUrl: c.canonicalUrl || cleanAddress(url.href),
-      ...(conflict ? { platformSnapshot: { genericPageText: false } } : {}),
-      // Classification can erase a suffix such as /liked_by/. Retain the refusal, never the raw address.
-      ...(c.platform === "instagram" && c.kind === "post" && v.permalink !== c.postId
-        ? { platformSnapshot: { instagramPermalink: false } } : {}),
+      ...(Object.keys(snapshot).length ? { platformSnapshot: snapshot } : {}),
       tool: { name: "ao-browser-extension", version: "1" },
       fileHashes: {},
       legal: { status: "unknown", ...(legalBasis ? { basis: legalBasis } : {}) },

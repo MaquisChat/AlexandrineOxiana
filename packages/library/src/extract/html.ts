@@ -37,8 +37,11 @@ export async function extractHtml(path: string): Promise<RawExtract> {
  * stage 2 Task 3). `fileName`: the file's own name, for the R394 title filter. `text: false` skips the body text (a
  * saved page's text is made in a worker, never on the service's main thread, R847). Also `site` (og:site_name, then
  * citation_publisher, then dc.publisher) and `declared`, read by the browser capture alone (the dispatcher drops both).
+ * Of several og:title the last one counts: a page that moves inside itself adds its new one after the old (FR-1082).
+ * `movedInside`: a saved page of which that is known; its head's title, authors and date may all be the page before's, so
+ * only the window's `<title>` is taken.
  */
-export function extractHtmlString(html: string, fileName: string, opts: { text?: boolean; cleanMetadata?: (s: string) => string } = {}): RawExtract {
+export function extractHtmlString(html: string, fileName: string, opts: { text?: boolean; movedInside?: boolean; cleanMetadata?: (s: string) => string } = {}): RawExtract {
   const name = basename(fileName);
   // One linear pass over the first 512 KB: <meta>, <html lang>, the first complete <title>, <body>.
   const head = html.slice(0, MAX_METADATA_SCAN);
@@ -75,7 +78,7 @@ export function extractHtmlString(html: string, fileName: string, opts: { text?:
   // (in particular, parseName can split or truncate credentials before their "@").
   const metadata = (s?: string) => s && opts.cleanMetadata ? opts.cleanMetadata(s) : s;
   // R394 a: the meta title, else the <title>, whichever first looks like a title.
-  const metaTitle = metadata(first("citation_title", "dc.title", "dcterms.title", "og:title"));
+  const metaTitle = opts.movedInside ? undefined : metadata(first("citation_title", "dc.title", "dcterms.title") ?? meta.get("og:title")?.at(-1));
   docTitle = metadata(docTitle);
   const fromMeta = embeddedTitle(metaTitle, name);
   const title = fromMeta ?? embeddedTitle(docTitle || undefined, name);
@@ -85,9 +88,9 @@ export function extractHtmlString(html: string, fileName: string, opts: { text?:
   const rawTitles = [metaTitle, docTitle].filter((t): t is string => !!t);
   if (rawTitles.length) out.rawTitles = rawTitles;
 
-  let names = list("citation_author");
-  if (!names.length) names = list("dc.creator", "dcterms.creator");
-  if (!names.length) names = list("author", "article:author").filter((n) => !/^https?:/iu.test(n));
+  let names = opts.movedInside ? [] : list("citation_author");
+  if (!names.length && !opts.movedInside) names = list("dc.creator", "dcterms.creator");
+  if (!names.length && !opts.movedInside) names = list("author", "article:author").filter((n) => !/^https?:/iu.test(n));
   if (opts.cleanMetadata) names = names.map(opts.cleanMetadata);
   const creators = names.map((n) => parseName(n));
   const cs = keepCreators(creators.filter((c): c is Creator => !!c)).slice(0, MAX_CREATORS);
@@ -96,7 +99,7 @@ export function extractHtmlString(html: string, fileName: string, opts: { text?:
     declared.creators = names;
   }
 
-  const rawIssued = metadata(first("citation_publication_date", "citation_date", "citation_online_date", "dc.date", "dcterms.issued", "article:published_time"));
+  const rawIssued = opts.movedInside ? undefined : metadata(first("citation_publication_date", "citation_date", "citation_online_date", "dc.date", "dcterms.issued", "article:published_time"));
   const issued = normalizeDate(rawIssued);
   if (issued) {
     out.issued = issued;

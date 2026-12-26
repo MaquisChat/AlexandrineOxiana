@@ -78,7 +78,7 @@
         "page": {
           "fields": {
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }, { "css": "meta[property='og:url']", "read": "attr:content" }],
-            "caption": [{ "css": "meta[property='og:title']", "read": "attr:content" }, { "css": "head > title" }],
+            "caption": [{ "css": "meta[property='og:title']", "read": "attr:content", "pick": "last" }, { "css": "head > title" }],
             "postedAt": [{ "css": "meta[property='article:published_time']", "read": "attr:content" }],
             "mediaUrls": [{ "css": "meta[property='og:image']", "read": "attr:content" }]
           }

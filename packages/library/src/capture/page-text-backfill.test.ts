@@ -482,3 +482,18 @@ it.each(["retry", "retype", "lock"] as const)("page_fetch rechecks before storin
   expect(await derives(p)).toHaveLength(action === "retry" ? 1 : 0);
   if (action === "lock") expect(await pagesWithoutText(kit.repo, p.id)).toEqual([id]);
 });
+
+it("a page that had moved inside itself is read later without its head's title, author and date (FR-1082)", async () => {
+  const p = await makeProject(kit, GOV);
+  const head = `<html><head><title>The second story</title><meta property="og:title" content="The first story"><meta name="author" content="Ana Lima"><meta name="dc.date" content="2019-03-04"></head><body><p>Words of the second story.</p></body></html>`;
+  const path = await scratchFile(kit, "moved.html", head);
+  const sf = await kit.repo.createSource(p.id, {
+    projectIds: [p.id], type: "webpage", title: title("Moved"), creators: [], identifiers: { url: "https://example.org/page" },
+    caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+  }, [{ path, role: "original", handling: "copy", kind: "html-snapshot", ext: "html", mime: "text/html" }], {
+    provenance: { captureMethod: "browser_capture", capturedAt: kit.clock.now.toISOString(), tool: { name: "test", version: "1" },
+      platformSnapshot: { movedInside: true }, fileHashes: {}, legal: { status: "public" }, identifiable: true },
+  });
+  expect(await addPageText(kit.repo, p.id, sf.source.id)).toBe("added");
+  expect(declared(await kit.repo.getSource(p.id, sf.source.id)).map((e) => [e.field, e.value])).toEqual([["/title", "The second story"]]);
+});

@@ -9,7 +9,7 @@ import { abandonable } from "../fs/source-stop.js";
 import { isLockedRefusal, NotFoundError } from "../repo/errors.js";
 import { absPath, decryptBytes, deepEqual } from "../repo/io.js";
 import { pageFolders, projectDataKey, projectEncrypted, repoClock, repoLibrary, storePageText, type Repo } from "../repo/repo.js";
-import { BROWSER_CAPTURE_LIMITS, pageDeclared, pageTextInput } from "./browser-capture.js";
+import { BROWSER_CAPTURE_LIMITS, movedInsideOf, pageDeclared, pageTextInput } from "./browser-capture.js";
 import { olderPageParent, socialIdentity } from "./page-parent.js";
 import { pageTextOf, runPageTextJob, socialPostTextOf } from "./page-text.js";
 
@@ -46,7 +46,7 @@ async function candidate(repo: Repo, projectId: string, id: string, signal: Abor
     if (sf.source.id !== id || !sf.source.projectIds.includes(projectId) || sf.source.folder !== folder ||
         parent.sourceId !== id || parent.encrypted !== encrypted || posix.dirname(parent.path) !== folder + "/original" ||
         sf.source.provenance.fileHashes[parent.id] !== parent.sha256) return "unreadable";
-    return { folder, parent, social: socialIdentity(sf), method: sf.source.provenance.captureMethod };
+    return { folder, parent, social: socialIdentity(sf), method: sf.source.provenance.captureMethod, moved: movedInsideOf(sf.source.provenance) };
   }).catch((err: unknown) => {
     signal.throwIfAborted();
     if (isLockedRefusal(err)) throw err;
@@ -129,7 +129,7 @@ export async function deriveSavedPage(
   signal.throwIfAborted();
   if (!made) return "no-text";
   const at = repoClock(repo)().toISOString();
-  const evidence = found.social ? [] : pageDeclared(page.html, at, found.method).evidence;
+  const evidence = found.social ? [] : pageDeclared(page.html, at, found.method, found.moved).evidence;
   try {
     return await storePageText(repo, projectId, sourceId, { ...found, seen: page.seen, input: pageTextInput(found.parent, made, at, captured ? "capture" : "researcher"), evidence, signal });
   } catch (err) {

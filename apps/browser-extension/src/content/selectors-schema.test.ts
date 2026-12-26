@@ -172,3 +172,10 @@ it("takes \"loaded\" only as true or false (FR-1082)", () => {
   s.platforms.youtube.pages.video.fields.postedAt[0].loaded = "yes";
   expect(() => validateSelectors(s)).toThrow(/loaded/);
 });
+
+it("knows one way to choose among several elements: the last (FR-1082)", () => {
+  const s = clone();
+  expect(validateSelectors(s).platforms.generic.pages.page!.fields.caption![0]!.pick).toBe("last");
+  s.platforms.generic.pages.page.fields.caption[0].pick = "first";
+  expect(() => validateSelectors(s)).toThrow(/pick/);
+});

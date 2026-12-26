@@ -105,3 +105,9 @@ describe("extractHtmlString", () => {
     expect(m.title).toBe("Markets & Morals");
   });
 });
+
+it("of several og:title the last one counts; a citation title still comes first (FR-1082)", () => {
+  const og = `<meta property="og:title" content="The first story"><meta property="og:title" content="The second story">`;
+  expect(extractHtmlString(`<html><head><title>T</title>${og}</head></html>`, "page.html")).toMatchObject({ title: "The second story", declared: { title: "The second story" } });
+  expect(extractHtmlString(`<html><head>${og}<meta name="citation_title" content="A cited story"></head></html>`, "page.html").title).toBe("A cited story");
+});

@@ -30,6 +30,8 @@ export interface BrowserCaptureBody {
   /** PNG, standard base64. */
   screenshotPng?: string;
   html?: string;
+  /** The page moved inside itself since it was loaded: the app then takes no author and no date from its head (FR-1082). */
+  movedInside?: true;
   alsoDownload: boolean;
 }
 

@@ -455,3 +455,24 @@ describe("Ruling R862 (5): an encrypted project's declared values are sealed wit
     expect(logged.filter((l) => l.includes(RARE_T) || l.includes(RARE_S))).toEqual([]);
   });
 });
+
+describe("a page that moved inside itself since it was loaded (FR-1082)", () => {
+  const extracted = { platform: "web", kind: "page", caption: "Markets and Morals | Field Notes" };
+
+  it("title from its window, no author and no date from its head; the site stays, and the source keeps the mark", async () => {
+    const { sf } = await capture(FULL, { movedInside: true, extracted });
+    expect(titleOf(sf)).toBe("Markets and Morals | Field Notes");
+    expect(sf.source.creators).toEqual([]);
+    expect(sf.source.issued).toBeUndefined();
+    expect(sf.source.container?.variants[0]!.value).toBe("Field Notes Review");
+    expect(declaredOf(sf).map((e) => e.field)).toEqual(["/title", "/container"]);
+    expect(sf.source.provenance.platformSnapshot).toEqual({ movedInside: true });
+  });
+
+  it("without the mark, as an older extension sends it, the head counts as before and nothing is noted", async () => {
+    const { sf } = await capture(FULL, { extracted });
+    expect(titleOf(sf)).toBe("Markets & Morals in the Field");
+    expect(sf.source.creators).toHaveLength(2);
+    expect(sf.source.provenance.platformSnapshot).toBeUndefined();
+  });
+});
