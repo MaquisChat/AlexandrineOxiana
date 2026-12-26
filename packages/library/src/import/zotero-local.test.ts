@@ -1292,6 +1292,27 @@ processing:
     expect((await run()).counts).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
   });
 
+  it("FR-1044: of two missing PDFs, the second comes in when it arrives, though the first never does", async () => {
+    zoteroEdit((db) => {
+      const item = db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (?, (SELECT itemTypeID FROM itemTypes WHERE typeName = 'attachment'), 1, ?, 1, '2024-05-01 10:00:00', '2024-05-01 10:00:00', '2024-05-01 10:00:00')");
+      const att = db.prepare("INSERT INTO itemAttachments (itemID, parentItemID, linkMode, contentType, path) VALUES (?, 3, 0, 'application/pdf', ?)");
+      for (const [id, key, path] of [[40, "TWOPDF01", "storage:first.pdf"], [41, "TWOPDF02", "storage:second.pdf"]] as const) {
+        item.run(id, key);
+        att.run(id, path);
+      }
+    });
+    const p = await project();
+    const bulk = bulkImport();
+    const run = async () => (await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done).counts;
+    await run();
+    expect(byZoteroKey(await sources(p), "CCCC3333").assets).toEqual([]);
+    expect(await run()).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+    await mkdir(join(dataDir, "storage", "TWOPDF02"), { recursive: true });
+    await writeFile(join(dataDir, "storage", "TWOPDF02", "second.pdf"), await buildPdf({ extra: "second of two" }));
+    expect(await run()).toMatchObject({ created: 0, updated: 1, unchanged: 4, failed: 0 });
+    expect(byZoteroKey(await sources(p), "CCCC3333").assets).toHaveLength(1);
+  });
+
   it("FR-1044: a file that is no longer in Zotero's folder takes nothing away here, also when its item changed in Zotero", async () => {
     const p = await project();
     const bulk = bulkImport();

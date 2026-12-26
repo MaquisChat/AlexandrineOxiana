@@ -378,7 +378,8 @@ export class FakeZotero {
         /** A redirect base for this file alone, as for `redirectBase`. */
         redirect?: string;
       };
-      /** Who made it: named in a group library's answers (`meta.createdByUser`). Default: this account. */
+      /** Who made it: named in a group library's answers (`meta.createdByUser`). Default: this account.
+       *  Given for a person's own library, it is named there too, which the real server never does (a guard's test). */
       by?: { id: number; username: string; name?: string };
     } = {},
   ): string {
@@ -973,7 +974,7 @@ export class FakeZotero {
       version: it.version,
       library: { type: lib.type, id: lib.id, ...(lib.name ? { name: lib.name } : {}) },
       links: {},
-      meta: { ...(lib.type === "group" ? { createdByUser: maker } : {}), ...(it.data.parentItem === undefined && children ? { numChildren: children } : {}) },
+      meta: { ...(lib.type === "group" || it.by ? { createdByUser: maker } : {}), ...(it.data.parentItem === undefined && children ? { numChildren: children } : {}) },
       data: { ...it.data },
     };
   }

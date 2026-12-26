@@ -79,6 +79,9 @@ describe("FR-1022: what an online library holds and the app has a place for", ()
     // A person's own library: nobody is named.
     const mine = (await readingIn(U))({});
     expect((await annotationsIn(U))[mine]).not.toHaveProperty("author");
+    // Not even if the server named the maker there.
+    const named = (await readingIn(U))({}, ada);
+    expect((await annotationsIn(U))[named]).not.toHaveProperty("author");
   });
 
   it("a comment keeps its lines, and Zotero's marks are not text", async () => {
