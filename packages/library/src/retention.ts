@@ -72,7 +72,8 @@
  * Old copies of the library left by a move (R379, FR-A16). After "Move library" the old folder is
  * kept, read-only, and this computer lists it (old-copies.ts) until it is deleted through the app;
  * an offer that expired stays listed. Such a copy still holds the project's files, so a destruction
- * looks, once, at every listed old copy of this library (expired or not, finished or not) and notes
+ * looks, once, at every listed old copy of this library (expired or not, finished or not; also one
+ * listed under the id the library had before a split, found by the project, FR-1132) and notes
  * those that still hold any of the files being destroyed: in the certificate (`oldCopies`: each by
  * the time of the move that left it, never by its path; the notice's last sentence is true because
  * the copies not covered are named) and in the change's audit event (`oldCopiesNotDestroyed`, with
@@ -118,7 +119,7 @@ import {
   type OldCopyRef,
 } from "./destruction-record.js";
 import { defaultLocationEnv, type LocationEnv } from "./location.js";
-import { isExpired, oldCopiesOfLibrary, removePendingOldCopy, type PendingOldCopy } from "./old-copies.js";
+import { isExpired, markPendingEmptied, oldCopiesOfLibrary, removePendingOldCopy, type PendingOldCopy } from "./old-copies.js";
 import {
   backupCrashPoint,
   backupFailureReason,
@@ -1335,6 +1336,12 @@ interface DestroyedData {
   projectName: string;
   /** The project's key id, when it is encrypted (how a sealed backup without a manifest or owner entry is told, R429 d). */
   keyId?: string | undefined;
+  /**
+   * FR-1132: a look for a copy the destruction may have missed. A file in the trash is told by its name only; in a library
+   * in use it can be another project's, which is no proof against a certificate already made. Nor is a backup, wherever it
+   * is, whose entry does not list the assets it holds: one told by its owner, its key or its name only.
+   */
+  missed?: boolean;
 }
 
 const readJson = (p: string): Promise<Record<string, unknown> | undefined> =>
@@ -1447,16 +1454,23 @@ async function lookAtPlace(root: string, what: DestroyedData): Promise<OldPlaceL
   // by the key it is sealed with; else by its name. One that still cannot be told is "cannot tell",
   // never "not this project's" (R429 d).
   const backups = await oldBackupsLook(root, async (o) => {
-    if (o.projectId !== undefined) return o.projectId === what.projectId && (!Array.isArray(o.assets) || o.assets.some((id) => what.assetIds.has(id as string)));
+    if (o.projectId !== undefined && o.projectId !== what.projectId) return false;
+    if (o.projectId !== undefined && Array.isArray(o.assets)) return o.assets.some((id) => what.assetIds.has(id as string));
+    // Without the list of its assets, what the backup holds is not known: no proof against a certificate already made (FR-1132).
+    if (what.missed) return "cannot-tell";
+    if (o.projectId !== undefined) return true;
     if (o.file.startsWith(`${stem} - modified `)) return true;
     if (o.file.endsWith(".enc") && (await sealedWithKey(o.abs, what.keyId))) return true;
     return "cannot-tell";
   });
   if (backups === "holds") return "holds";
   const trash = await oldTrashLook(root, new Set(what.paths.map(baseName)));
-  if (trash === "holds") return "holds";
+  if (trash === "holds") return what.missed && (await libraryInUseAt(root)) ? "cannot-tell" : "holds";
   return unsure || backups === "cannot-tell" || trash === "cannot-tell" ? "cannot-tell" : "none";
 }
+
+/** Whether a library stands at `root` without the mark of a move: one in use, no old copy. */
+const libraryInUseAt = async (root: string): Promise<boolean> => (await exists(join(root, "library.json"))) === "yes" && (await exists(join(root, MOVED_MARKER))) !== "yes";
 
 /** How long one look at an old place may take in all (R409 e, M4). */
 export const OLD_PLACE_LOOK_MS = 2000;
@@ -1515,11 +1529,15 @@ function placesOf(currentRoot: string, rec: PendingOldCopy): Set<string> {
  * A look at the old copy a record names, for one destruction's data, each place bounded in time.
  * The library's own folder is never an old copy of itself (a move A→B→A). For a move that has not
  * finished whose old root is the current library, the destination it names (`newRoot`) holds a
- * copy too and is looked at (R409 e, M3).
+ * copy too and is looked at (R409 e, M3). FR-1132: for a project a split took out of this very library
+ * (a copy of it, restored here, has its destruction), the folder it left here is an old copy too.
  */
-async function oldCopyLook(currentRoot: string, rec: PendingOldCopy, what: DestroyedData): Promise<OldPlaceLook> {
+async function oldCopyLook(repo: Repo, rec: PendingOldCopy, what: DestroyedData): Promise<OldPlaceLook> {
+  const currentRoot = repoLibrary(repo).root;
+  const places = placesOf(currentRoot, rec);
+  if (rec.split && resolve(rec.oldRoot) === resolve(currentRoot) && !repo.listProjects().some((p) => p.id === what.projectId)) places.add(resolve(currentRoot));
   let unsure = false;
-  for (const root of placesOf(currentRoot, rec)) {
+  for (const root of places) {
     const look = await bounded(root, () => lookAtPlace(root, what));
     if (look === "holds") return "holds";
     if (look === "cannot-tell") unsure = true;
@@ -1576,18 +1594,33 @@ async function oldPlaceLookUnbounded(rec: PendingOldCopy, root: string): Promise
   return unsure || backups === "cannot-tell" || trash === "cannot-tell" ? "cannot-tell" : "none";
 }
 
+/** The ids of the projects in the library folder `root`, less the folders marked as moved away; what cannot be read is left out. */
+async function projectIdsAt(root: string): Promise<Set<string>> {
+  const ids = new Set<string>();
+  for (const n of await fsp.readdir(join(root, "Projects")).catch(() => [] as string[])) {
+    const id = ((await readJson(join(root, "Projects", n, "project.json")))?.project as { id?: unknown } | undefined)?.id;
+    if (typeof id === "string" && !(await projectMovedAway(root, n))) ids.add(id);
+  }
+  return ids;
+}
+
 /**
  * Package-internal (move.ts, and every retry pass): drops this computer's record `id` of an old copy
  * the app deleted, once its place holds nothing of the library (oldPlaceLook says `none`) and no
  * destruction of the library still names it (the notes in `backupsDir`, any project). Otherwise it
  * stays, and passes go on looking (R409 a). Nothing is dropped from a list that is damaged.
+ * FR-1132: a project the copy held that is not in this library may have gone another way in a split,
+ * and a destruction there may name the copy: that cannot be seen from here, so the record stays,
+ * marked as seen empty (without it, that warning could never end).
  */
 export async function pruneDeletedOldCopy(deps: { appConfigDir: string; clock: () => Date }, libraryId: string, id: string, backupsDir: string): Promise<void> {
   const { records, damaged } = await oldCopiesOfLibrary(deps, libraryId);
   const r = records.find((x) => x.id === id);
   if (damaged || !r?.deleted) return;
-  if ((await oldPlaceLook(r)) !== "none") return;
+  if (!r.deleted.emptied && (await oldPlaceLook(r)) !== "none") return;
   if (await oldCopyNotedIn(backupsDir, id)) return;
+  const here = await projectIdsAt(dirname(backupsDir));
+  if (!Array.isArray(r.movedProjectIds) || r.movedProjectIds.some((p) => !here.has(p))) return markPendingEmptied(deps, id);
   await removePendingOldCopy(deps, id);
 }
 
@@ -1600,17 +1633,17 @@ async function holdingOldCopies(repo: Repo, what: DestroyedData): Promise<{ notD
   const lib = repoLibrary(repo);
   let records: PendingOldCopy[];
   try {
-    const list = await oldCopiesOfLibrary({ appConfigDir: lib.appConfigDir, clock: repoClock(repo) }, lib.id);
+    const list = await oldCopiesOfLibrary({ appConfigDir: lib.appConfigDir, clock: repoClock(repo) }, lib.id, { projectId: what.projectId });
     // A damaged list (or a record without a usable place) is not "none" either (R409 b).
     if (list.damaged) return { notDestroyed: [], unchecked: true, known: false };
-    records = list.records;
+    records = list.records.filter((r) => !r.deleted?.emptied);
   } catch {
     return { notDestroyed: [], unchecked: true, known: false };
   }
   // A copy that could not be looked at is named apart from one that was and holds the data (R429 b).
   const out: Array<OldCopyRef & { id: string; notLookedAt?: true }> = [];
   for (const r of records) {
-    const look = await oldCopyLook(lib.root, r, what);
+    const look = await oldCopyLook(repo, r, what);
     if (look !== "none") out.push({ ...refOf(r), ...(look === "cannot-tell" ? { notLookedAt: true as const } : {}) });
   }
   return { notDestroyed: out, unchecked: false, known: records.some((r) => placesOf(lib.root, r).size > 0) };
@@ -1711,42 +1744,57 @@ function destroyedPaths(certificate: Record<string, unknown> | undefined): strin
  * checked; each listed copy whose place was looked at and holds none of the destroyed files is
  * recorded — as removed when the app deleted it (just now, `justDeleted`, or earlier with nothing
  * left behind), otherwise as no longer holding them. A copy this computer's list has no record of
- * (the library opened on another computer, a restored copy in another library, a list that lost it)
+ * (the library opened on another computer, a list that lost it)
  * is "cannot tell", and so is a place that could not be looked at: nothing is recorded for it, and
  * the warning stays (R409 a, as R147 has it for backups). What changed is an amendment beside the
  * certificate (governed, its audit event carrying the same facts) and a `retention.old-copies`
  * report. A list that is damaged or cannot be read, or a certificate that does not verify, records
- * nothing (the warning stays).
+ * nothing (the warning stays). `missed` (FR-1132): copies the destruction may not have known of
+ * (missedCopies); one seen to hold the data is recorded as a list checked later is, one that cannot be
+ * looked at is not: that says nothing against a destruction that had looked. `silent`: the copies whose
+ * place gave no answer in time in this pass; they are not asked again in it.
  */
 async function settleOldCopies(
   repo: Repo,
   projectId: string,
   a: Audited,
-  opts: { certificate?: Record<string, unknown>; justDeleted?: string; mayRecord: () => Promise<boolean> },
+  opts: { certificate?: Record<string, unknown>; justDeleted?: string; missed: readonly PendingOldCopy[]; silent: Set<string>; mayRecord: () => Promise<boolean> },
 ): Promise<void> {
   const left = oldCopiesOutstandingOf(a);
-  const needCheck = a.oldCopiesUnchecked && a.oldCopiesCheckedAt === undefined;
-  if (!left.length && !needCheck) return;
+  const unchecked = a.oldCopiesUnchecked && a.oldCopiesCheckedAt === undefined;
+  if (!left.length && !unchecked && !opts.missed.length) return;
   const paths = destroyedPaths(opts.certificate);
   if (!paths.length) return; // nothing to look for: cannot tell, so nothing is recorded
   const what: DestroyedData = { projectId: a.projectId, paths, assetIds: destroyedAssetIds(opts.certificate), projectName: repo.getProject(projectId).name, keyId: repo.getProject(projectId).encryption.keyId };
   const lib = repoLibrary(repo);
   let records: PendingOldCopy[];
   try {
-    const list = await oldCopiesOfLibrary({ appConfigDir: lib.appConfigDir, clock: repoClock(repo) }, lib.id);
+    // By the project the destruction was made in and by the copies it names: so a copy restored in another library finds them too (FR-1132).
+    const list = await oldCopiesOfLibrary({ appConfigDir: lib.appConfigDir, clock: repoClock(repo) }, lib.id, { projectId: a.projectId, ids: new Set(left) });
     if (list.damaged) return; // cannot tell (R409 a)
     records = list.records;
   } catch {
     return;
   }
+  const look = async (r: PendingOldCopy, missed = false): Promise<OldPlaceLook> => {
+    if (opts.silent.has(r.id)) return "cannot-tell";
+    const seen = await oldCopyLook(repo, r, missed ? { ...what, missed } : what);
+    if (seen === "cannot-tell" && [r.oldRoot, r.newRoot].some((p) => typeof p === "string" && looksGivenUp.has(resolve(p)))) opts.silent.add(r.id);
+    return seen;
+  };
   const found: Array<OldCopyRef & { id: string }> = [];
-  if (needCheck) for (const r of records) if ((await oldCopyLook(lib.root, r, what)) !== "none") found.push(refOf(r));
+  if (unchecked) {
+    for (const r of records) if (!r.deleted?.emptied && (await look(r)) !== "none") found.push(refOf(r));
+  } else {
+    for (const r of opts.missed) if ((await look(r, true)) === "holds") found.push(refOf(r));
+  }
+  const needCheck = unchecked || found.length > 0;
   const removed: string[] = [];
   const gone: string[] = [];
   for (const id of left) {
     const r = records.find((x) => x.id === id);
     if (!r) continue; // no record on this computer: cannot tell (R409 a)
-    if ((await oldCopyLook(lib.root, r, what)) !== "none") continue;
+    if ((await look(r)) !== "none") continue;
     // Removed by the app only when the app deleted it and left nothing (or this is that deletion's own look, R147).
     if (r.deleted && (opts.justDeleted === id || !r.deleted.remains)) removed.push(id);
     else gone.push(id);
@@ -1809,7 +1857,21 @@ async function settleOldCopies(
 }
 
 /**
- * Every destruction of the project with old copies outstanding (R379): each looked at once (see
+ * FR-1132: for each destruction, the listed old copies it does not name although their move took its project before it was
+ * made: those listed under another library id than the open library's. A destruction made in the part of a split that
+ * stayed, before the app looked by project, did not see them. The list is read once, for a whole pass; none when it is
+ * damaged or cannot be read.
+ */
+async function missedCopies(repo: Repo): Promise<(a: Audited) => PendingOldCopy[]> {
+  const lib = repoLibrary(repo);
+  const list = await oldCopiesOfLibrary({ appConfigDir: lib.appConfigDir, clock: repoClock(repo) }, lib.id).catch(() => undefined);
+  if (!list || list.damaged) return () => [];
+  const others = list.all.filter((r) => r.libraryId !== lib.id && !r.deleted?.emptied && Array.isArray(r.movedProjectIds));
+  return (a) => others.filter((r) => r.movedProjectIds.includes(a.projectId) && !a.oldCopies.has(r.id) && r.createdAt <= a.at);
+}
+
+/**
+ * Every destruction of the project with old copies outstanding (R379), or with one it may have missed (missedCopies): each looked at once (see
  * settleOldCopies), then the note behind `destruction-old-copies-pending` rewritten from what the
  * audit log says. A noted copy leaves the note only on the word of a log that holds together.
  */
@@ -1824,15 +1886,18 @@ async function syncOldCopies(
   const dirRel = `${repo.getProject(projectId).folder}/retention`;
   const notes: Record<string, OldCopiesNote> = {};
   let firstError: unknown;
+  const missedBy = list.length ? await missedCopies(repo) : () => [];
+  const silent = new Set<string>();
   for (const a of list) {
-    if (!oldCopiesPending(a)) continue;
+    const missed = missedBy(a);
+    if (!oldCopiesPending(a) && !missed.length) continue;
     const rel = `${dirRel}/${a.certificate}`;
     try {
       if (headMatches) {
         const buf = await readPlain(repo, projectId, rel);
         // Only a certificate that is the one the audit log recorded is believed for what was destroyed.
         if (Buffer.isBuffer(buf) && sha256(buf) === a.certificateSha256) {
-          await settleOldCopies(repo, projectId, a, { certificate: parseObject(buf), mayRecord: logHolds, ...(justDeleted ? { justDeleted } : {}) });
+          await settleOldCopies(repo, projectId, a, { certificate: parseObject(buf), mayRecord: logHolds, missed, silent, ...(justDeleted ? { justDeleted } : {}) });
         }
       }
     } catch (err) {
@@ -2020,7 +2085,7 @@ export async function oldCopiesBehindWarning(
   let records: PendingOldCopy[] = [];
   let all: PendingOldCopy[] = [];
   try {
-    const list = await oldCopiesOfLibrary(cfg, lib.id);
+    const list = await oldCopiesOfLibrary(cfg, lib.id, { ids: new Set(byId.keys()) });
     if (list.damaged) unchecked = true;
     else ({ records, all } = list);
   } catch {

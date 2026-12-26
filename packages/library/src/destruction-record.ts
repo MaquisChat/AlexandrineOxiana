@@ -163,9 +163,11 @@ export function auditedDestructions(events: Iterable<AuditEvent | null>): { list
       for (const f of strings(d.noLongerPresent)) if (listedIn(a, f) && !settledIn(a, f)) a.gone.set(f, at);
       for (const f of strings(d.notHolding)) if (a.unreadable.includes(f) && !settledIn(a, f)) a.notHolding.set(f, at);
       // The old copies of the library (R379): a list checked later, and copies seen gone.
-      if (a.oldCopiesUnchecked && a.oldCopiesCheckedAt === undefined && typeof d.oldCopiesCheckedAt === "string") {
+      // FR-1132: also a copy found later for a destruction that had not seen it, listed under the library's id before a split.
+      const foundLater = oldCopyRefs(d.oldCopiesFound);
+      if (typeof d.oldCopiesCheckedAt === "string" && ((a.oldCopiesUnchecked && a.oldCopiesCheckedAt === undefined) || foundLater.length)) {
         a.oldCopiesCheckedAt = d.oldCopiesCheckedAt;
-        for (const [id, ref] of oldCopyRefs(d.oldCopiesFound)) if (!a.oldCopies.has(id)) a.oldCopies.set(id, ref);
+        for (const [id, ref] of foundLater) if (!a.oldCopies.has(id)) a.oldCopies.set(id, ref);
       }
       const settledCopy = (id: string) => !a.oldCopies.has(id) || a.oldCopiesRemoved.has(id) || a.oldCopiesGone.has(id);
       for (const id of strings(d.oldCopiesRemoved)) if (!settledCopy(id)) a.oldCopiesRemoved.set(id, at);

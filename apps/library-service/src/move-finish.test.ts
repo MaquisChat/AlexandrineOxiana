@@ -1337,3 +1337,39 @@ describe("FR-1113: a library that still had something to tidy when its move fail
     }
   }
 });
+
+describe("FR-1132: a whole move, then a split, then a destruction in the part that stayed, through the routes", () => {
+  const RETAIN = OPEN_GOV.replace("containsIdentifiable: false", "containsIdentifiable: false\n  pseudonymizeFileNames: false").replace("processing:", "retention:\n  rawDataDestroyAfter: 2020-01-01\ncaptureMethods: [manual_upload]\nprocessing:");
+  it("the answer, the certificate and the state name the old copy of the whole move; its path is in no file of the library", async () => {
+    await start();
+    const { path, dest } = await libraryWithSources();
+    const k = await call({ method: "POST", url: "/projects", body: { name: "Kept", governanceYaml: RETAIN, encryption: { enabled: false } } });
+    expect(k.status, k.body).toBe(200);
+    const kept = k.json.project.id as string;
+    const file = join(tmp, "in", "interview.mp3");
+    await writeFile(file, "RAW interview audio bytes");
+    await svc!.state.session!.repo.createSource(
+      kept,
+      { projectIds: [kept], type: "interview", title: { variants: [{ lang: "en", kind: "original", value: "Interview" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] } as any,
+      [{ path: file, role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "consented", basis: "test" }, identifiable: true } } as any,
+    );
+    await svc!.state.idle();
+    expect(lastLine(await move(dest)).done).toBe(true);
+    await svc!.state.idle();
+    expect(lastLine(await move(join(tmp, "Moved", "Split"), [kept])).done).toBe(true);
+    await svc!.state.idle();
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: dest } })).json.mode).toBe("read-write");
+    await svc!.state.idle();
+    const due = (await call({ url: `/projects/${kept}/retention` })).json.due as Array<{ assetIds: string[] }>;
+    const d = await call({ method: "POST", url: `/projects/${kept}/retention/destroy`, body: { assetIds: due.flatMap((x) => x.assetIds), confirm: true } });
+    expect(d.status, d.body).toBe(200);
+    await svc!.state.idle();
+    expect(d.json.certificate.oldCopies).toMatchObject({ status: "pending", notDestroyed: [{}] });
+    expect((await call({ url: `/projects/${kept}/retention/certificates` })).json.certificates[0].certificate.oldCopies.status).toBe("pending");
+    const entry = (stateOf() as any).destructionOldCopiesPending[kept];
+    expect(entry.oldCopies).toMatchObject([{ place: path, canDelete: false }]);
+    expect(entry.message).toContain("by hand");
+    for (const e of await readdir(join(dest, "Projects", "Kept"), { recursive: true, withFileTypes: true })) if (e.isFile()) expect(await readFile(join(e.parentPath, e.name), "utf8"), e.name).not.toContain(tmp);
+  });
+});
