@@ -290,6 +290,12 @@ export interface BackupEntry {
   auditHead: { seq: number; hash: string } | null;
   /** Ids of the assets whose files the backup holds (retention, R90 d). Absent: unknown (treated as all). */
   assets?: string[];
+  /**
+   * FR-1069: ids of the assets that the records named and whose file was not found where they say. The backup is not
+   * counted as holding them, but a destruction removes it like one that does: the file may be in it under another name.
+   * Absent: a backup made before this was noted, whose `assets` may name files that were not found.
+   */
+  absent?: string[];
   /** Encrypted projects: the project's key file (wrapped keys only). */
   keyFile?: ProjectKeyFile;
 }
@@ -717,6 +723,7 @@ async function readEntry(repo: Repo, file: string): Promise<BackupEntry | undefi
         encrypted?: unknown;
         auditHead?: BackupEntry["auditHead"];
         assets?: unknown;
+        absent?: unknown;
         files?: unknown;
       };
       if (typeof h.projectId !== "string" || typeof h.createdAt !== "string") throw new Error("bad backup.json");
@@ -731,6 +738,7 @@ async function readEntry(repo: Repo, file: string): Promise<BackupEntry | undefi
         files: typeof h.files === "number" ? h.files : 0,
         auditHead: h.auditHead ?? null,
         ...(Array.isArray(h.assets) ? { assets: h.assets.filter((x): x is string => typeof x === "string") } : {}),
+        ...(Array.isArray(h.absent) ? { absent: h.absent.filter((x): x is string => typeof x === "string") } : {}),
         ...(keyFile ? { keyFile } : {}),
       };
     } catch {
@@ -841,7 +849,7 @@ interface Snapshot {
   at: string;
   head: { seq: number; hash: string } | null;
   assets: string[];
-  /** FR-1069: ids of the stored assets whose file is not here (never in `assets`: the backup does not hold it). */
+  /** FR-1069: ids of the stored assets whose file is not here (never in `assets`; see `BackupEntry.absent`). */
   absent: string[];
   /** A copy of the data key (zeroed after the zip is written), encrypted projects only. */
   key: { key: Buffer; keyId: string } | null;
@@ -851,7 +859,8 @@ interface Snapshot {
 /**
  * Ids of the stored assets (not destroyed, not linked in place) of every source of the project: those whose file is among
  * `files`, the project folder's, and (FR-1069) those whose file is `absent`. Names are compared whatever their case and
- * Unicode form, and a path outside the project's folder counts as held: a file is never called absent by mistake.
+ * Unicode form, and a path outside the project's folder counts as held. A file that was moved or renamed by hand is
+ * `absent` although its bytes are packed: a destruction therefore looks at both lists.
  */
 async function storedAssetIds(repo: Repo, projectId: string, rel: string, files: FileToZip[]): Promise<{ held: string[]; absent: string[] }> {
   const here = new Set(files.map((f) => foldName(f.rel)));
@@ -869,6 +878,11 @@ async function storedAssetIds(repo: Repo, projectId: string, rel: string, files:
 
 /** Whether the files of backup `b` may include one of `ids` (a backup that does not say what it holds may). */
 const mayHold = (b: BackupEntry, ids: readonly string[]): boolean => ids.some((id) => !Array.isArray(b.assets) || b.assets.includes(id));
+
+/** Package-internal (retention): whether a destruction of `ids` must count a backup with these lists among those that hold them. */
+export function mayHoldDestroyed(b: { assets?: unknown; absent?: unknown }, ids: ReadonlySet<string>): boolean {
+  return !Array.isArray(b.assets) || [...b.assets, ...(Array.isArray(b.absent) ? b.absent : [])].some((id) => ids.has(id as string));
+}
 
 async function snapshot(repo: Repo, projectId: string): Promise<Snapshot> {
   return withProjectQueue(repo, projectId, async (ctx: ProjectQueueContext) => {
@@ -1339,7 +1353,7 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
         temps.push(tmp);
         const name = await reserveName(repo, backupId, wanted, basename(tmp));
         try {
-          const header = { formatVersion: 1, projectId, projectName: snap.project.name, createdAt: snap.at, encrypted: !!snap.key, auditHead: snap.head, files: snap.files.length, assets: snap.assets };
+          const header = { formatVersion: 1, projectId, projectName: snap.project.name, createdAt: snap.at, encrypted: !!snap.key, auditHead: snap.head, files: snap.files.length, assets: snap.assets, absent: snap.absent };
           const r = await writeZip(tmp, snap, header, step);
           if (await changedSince(snap.files)) {
             if (attempt === 0) {
@@ -1377,6 +1391,7 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
       files: snap.files.length,
       auditHead: snap.head,
       assets: snap.assets,
+      absent: snap.absent,
       ...(snap.keyFile ? { keyFile: snap.keyFile } : {}),
     });
     await withState(repo, (s) => {
@@ -1418,7 +1433,7 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
         throw err;
       }
       const destroyed = await destroyedAssetIds(repo, projectId);
-      if (snap.assets.some((id) => destroyed.has(id))) {
+      if ([...snap.assets, ...snap.absent].some((id) => destroyed.has(id))) {
         await ctx.record("backup.discarded", { result: "deny", reason: DESTROYED_MEANWHILE }, attempt);
         throw new BackupDiscardedError(DESTROYED_MEANWHILE);
       }
@@ -1527,14 +1542,16 @@ export function pruneBackupsHeld(repo: Repo, hold: MaintenanceHold, projectId: s
 
 const newestFirst = (backups: BackupEntry[]): BackupEntry[] => backups.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
 
-/** The stored files of the project that are not here now; none when that cannot be told (the project is locked, a record cannot be read). */
-const absentNow = (repo: Repo, projectId: string): Promise<string[]> =>
-  withProjectQueue(repo, projectId, async (ctx) => (await storedAssetIds(repo, projectId, ctx.rel, await filesOf(join(ctx.root, ...ctx.rel.split("/"))))).absent).catch(() => []);
+/** The stored files of the project that are not here now; undefined when that cannot be told (the project is locked, a record cannot be read). */
+const absentNow = (repo: Repo, projectId: string): Promise<string[] | undefined> =>
+  withProjectQueue(repo, projectId, async (ctx) => (await storedAssetIds(repo, projectId, ctx.rel, await filesOf(join(ctx.root, ...ctx.rel.split("/"))))).absent).catch(() => undefined);
 
 /**
  * `missing` (FR-1069): the stored files that are not here (as the backup just made found them; else looked for now). For
  * each of them the newest backup that holds it is never removed, however old it is; the others go as always. So a
- * project that has lacked a file for a long time keeps `keep` backups and those few.
+ * project that has lacked a file for a long time keeps `keep` backups and those few. A backup from before absent files
+ * were noted may name one it does not hold: it stays, and so do the older ones up to the first that surely holds the file
+ * (there are never more of those than there were then). When it cannot be told which files are missing, nothing goes.
  */
 async function pruneLocked(repo: Repo, projectId: string, keep: number, missing?: readonly string[]): Promise<string[]> {
   const dir = backupsDir(repo);
@@ -1544,13 +1561,21 @@ async function pruneLocked(repo: Repo, projectId: string, keep: number, missing?
   if (isClosed(lib)) throw new LibraryClosedError(); // R551 I2: nothing removed from a closed library
   await settlePending(repo);
   const absent = missing ?? (await absentNow(repo, projectId));
+  if (!absent) return [];
   const pruneId = newId();
   activeOps.add(pruneId);
   try {
     const removed = await withManifest(repo, async (m) => {
       const mine = m.backups.filter((b) => b.projectId === projectId && BACKUP_NAME.test(b.file) && b.file === basename(b.file));
       newestFirst(mine);
-      const last = new Set(absent.map((id) => mine.find((b) => mayHold(b, [id]))));
+      const last = new Set<BackupEntry>();
+      for (const id of absent) {
+        for (const b of mine) {
+          if (!mayHold(b, [id])) continue;
+          last.add(b);
+          if (Array.isArray(b.assets) && Array.isArray(b.absent)) break;
+        }
+      }
       const doomed = mine.slice(keep).filter((b) => !last.has(b)).map((b) => b.file);
       const out: string[] = [];
       if (!doomed.length) return out;

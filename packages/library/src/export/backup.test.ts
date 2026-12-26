@@ -541,6 +541,7 @@ describe("FR-1069: a backup made while a file that the records name is not here"
     await addSource(kit, p, { title: "Linked", files: [{ path: linked, role: "original", handling: "link" }] });
     await rm(linked);
     const never = await make(1);
+    expect((await listBackups(kit.repo, p.id))[0]).toMatchObject({ assets: [], absent: [asset.id] });
     expect(await kept()).toEqual([never.name]);
     await rename(away, file);
     await make(1);
@@ -553,6 +554,70 @@ describe("FR-1069: a backup made while a file that the records name is not here"
     await rm(file);
     const after = await make(1);
     expect(await kept()).toEqual([after.name]);
+  });
+
+  /** The manifest's entries, changed as `edit` says (oldest first). */
+  async function editEntries(edit: (entries: Array<{ assets?: string[]; absent?: string[] }>) => void) {
+    const f = join(backupsDir(), BACKUPS_MANIFEST);
+    const m = JSON.parse(await readFile(f, "utf8")) as { backups: Array<{ createdAt: string; assets?: string[]; absent?: string[] }> };
+    m.backups.sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+    edit(m.backups);
+    await writeFile(f, JSON.stringify(m));
+  }
+
+  it("a backup made before absent files were noted may name one it does not hold: the older ones stay too, up to the first that surely holds it", async () => {
+    const { asset, file, away, make, kept } = await withOriginal();
+    const sure = [await make(9), await make(9)];
+    const whole = await make(9);
+    await rename(file, away);
+    const untrue = await make(9);
+    await editEntries((b) => {
+      delete b[2]!.absent;
+      delete b[3]!.absent;
+      b[3]!.assets = [asset.id];
+    });
+    const later = [await make(2), await make(2), await make(2)];
+    expect(await kept()).toEqual([sure[1]!, whole, untrue, ...later.slice(-2)].map((r) => r.name));
+  });
+
+  it("a backup that does not say what it holds may hold the missing file", async () => {
+    const { file, away, make, kept } = await withOriginal();
+    const whole = await make(1);
+    await editEntries((b) => {
+      delete b[0]!.assets;
+      delete b[0]!.absent;
+    });
+    await rename(file, away);
+    await make(1);
+    const last = await make(1);
+    expect(await kept()).toEqual([whole.name, last.name]);
+  });
+
+  it("when a record cannot be read, which files are missing cannot be told: pruning by itself removes nothing", async () => {
+    const { p, file, away, make, kept } = await withOriginal();
+    const other = (await addSource(kit, p, { title: "Other", files: [] })).source;
+    await make(9);
+    await rename(file, away);
+    await make(9);
+    await make(9);
+    const rec = join(kit.lib.root, ...other.folder.split("/"), "source.json");
+    const whole = await readFile(rec);
+    await writeFile(rec, "{");
+    expect(await pruneBackups(kit.repo, p.id, 1)).toEqual([]);
+    expect(await kept()).toHaveLength(3);
+    await writeFile(rec, whole);
+    expect(await pruneBackups(kit.repo, p.id, 1)).toHaveLength(1);
+  });
+
+  it("a name that differs in case or Unicode form only is the file", async () => {
+    const { p, asset, file, make } = await withOriginal();
+    const rec = join(kit.lib.root, ...(await kit.repo.getSource(p.id, asset.sourceId)).source.folder.split("/"), "source.json");
+    const named = (n: string) => asset.path.replace(/[^/]+$/u, n);
+    await rename(file, join(kit.lib.root, ...named("Se\u00f1al.PDF").split("/")));
+    await writeFile(rec, (await readFile(rec, "utf8")).replaceAll(JSON.stringify(asset.path), JSON.stringify(named("Sen\u0303al.pdf"))));
+    expect((await kit.repo.getSource(p.id, asset.sourceId)).assets[0]!.path).toBe(named("Sen\u0303al.pdf"));
+    await make(1);
+    expect((await listBackups(kit.repo, p.id))[0]).toMatchObject({ assets: [asset.id], absent: [] });
   });
 
   it("files that changed again during the second try: nothing older is removed", async () => {

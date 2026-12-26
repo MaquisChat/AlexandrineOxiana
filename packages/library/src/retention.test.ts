@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { newId, verifyChain, type Project, type SourceFile } from "@ao/core";
-import { backupProject, listBackups, restoreBackup } from "./export/backup.js";
+import { BACKUPS_MANIFEST, backupProject, listBackups, restoreBackup } from "./export/backup.js";
 import { addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, walk, type Kit } from "./export/test-kit.js";
 import { SimulatedCrash, seams } from "./repo/testing.js";
 import { findSourceBy, indexSource, openIndex } from "./index/db.js";
@@ -125,6 +125,24 @@ describe("retentionDue", () => {
 });
 
 describe("destroyRaw", () => {
+  it.each([false, true])("FR-1069: a backup made while the original lay under another name is on the certificate's list and goes (manifest lost: %s)", async (lost) => {
+    const p = await makeProject(kit, GOV(false));
+    const asset = (await rawSource(p)).assets[0]!;
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const other = asset.path.replace(/([^/]+)$/u, "my $1");
+    await rename(abs(asset.path), abs(other));
+    await kit.reopen();
+    const file = basename((await backupProject(kit.repo, p.id)).path);
+    expect((await listBackups(kit.repo, p.id))[0]).toMatchObject({ assets: [], absent: [asset.id] });
+    // Read back from the backup itself.
+    if (lost) await rm(abs(`Backups/${BACKUPS_MANIFEST}`));
+    await rename(abs(other), abs(asset.path));
+    const r = await destroyRaw(kit.repo, p.id, [asset.id], "tester");
+    expect(r.status).toBe("deleted");
+    expect(JSON.stringify(r.certificate.backups)).toContain(file);
+    expect(existsSync(abs(`Backups/${file}`))).toBe(false);
+  });
+
   it("overwrites then removes the file, marks the asset destroyed, writes a certificate (library-relative path, sha256, time, actor, notice); audited; the chain verifies", async () => {
     const p = await makeProject(kit, GOV(false));
     const sf = await rawSource(p);

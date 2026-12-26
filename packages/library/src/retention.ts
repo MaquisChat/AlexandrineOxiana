@@ -135,6 +135,7 @@ import {
   oldCopiesNotes,
   oldCopyNotedIn,
   plainErrorText,
+  mayHoldDestroyed,
   pruneBackupsHeld,
   removeHoldingBackups,
   retentionRetry,
@@ -559,7 +560,7 @@ async function destroyRawPlanned(
  * could not read whose name is the project's (R92 I2).
  */
 async function holdingBackups(repo: Repo, projectId: string, ids: ReadonlySet<string>): Promise<{ files: string[]; unresolved: string[] }> {
-  const files = (await listBackups(repo, projectId)).filter((b) => !Array.isArray(b.assets) || b.assets.some((id) => ids.has(id))).map((b) => b.file);
+  const files = (await listBackups(repo, projectId)).filter((b) => mayHoldDestroyed(b, ids)).map((b) => b.file);
   // Only files named as the app names its backups are ever listed (and so ever removed).
   return { files: files.filter(isBackupFileName), unresolved: (await unresolvedBackupsOf(repo, projectId)).filter(isBackupFileName) };
 }
@@ -899,7 +900,7 @@ async function settleRun(repo: Repo, hold: MaintenanceHold, projectId: string, a
       } else if (!act) continue;
       else if (a.toRemove.includes(f)) (inherited && !a.made.has(f) ? unidentified : toDelete).push(f);
       else if (!s.entry || !destroyed) continue; // still cannot be read: stays listed, never deleted blindly
-      else if (s.entry.projectId === a.projectId && (!Array.isArray(s.entry.assets) || s.entry.assets.some((id) => destroyed.has(id)))) toDelete.push(f);
+      else if (s.entry.projectId === a.projectId && mayHoldDestroyed(s.entry, destroyed)) toDelete.push(f);
       else notHolding.push(f);
     }
     // An observing pass has nothing to do unless a listed backup is gone; and it records that only on
@@ -1350,7 +1351,7 @@ const readJson = (p: string): Promise<Record<string, unknown> | undefined> =>
  * `mine`) by the key a sealed backup is sealed with or by the backup's name. Only files named as the
  * app names its backups. Read only: nothing is rebuilt or written there.
  */
-async function oldBackupsLook(root: string, mine: (owner: { projectId?: string; assets?: unknown; file: string; abs: string }) => boolean | "cannot-tell" | Promise<boolean | "cannot-tell">): Promise<OldPlaceLook> {
+async function oldBackupsLook(root: string, mine: (owner: { projectId?: string; assets?: unknown; absent?: unknown; file: string; abs: string }) => boolean | "cannot-tell" | Promise<boolean | "cannot-tell">): Promise<OldPlaceLook> {
   const dir = join(root, "Backups");
   let files: string[];
   try {
@@ -1360,14 +1361,14 @@ async function oldBackupsLook(root: string, mine: (owner: { projectId?: string; 
   }
   if (!files.length) return "none";
   const manifest = await readJson(join(dir, "backups-manifest.json"));
-  const entries = Array.isArray(manifest?.backups) ? (manifest.backups as Array<{ file?: unknown; projectId?: unknown; assets?: unknown }>) : [];
+  const entries = Array.isArray(manifest?.backups) ? (manifest.backups as Array<{ file?: unknown; projectId?: unknown; assets?: unknown; absent?: unknown }>) : [];
   const state = await readJson(join(dir, "backups-state.json"));
   const owners = state?.owners && typeof state.owners === "object" ? (state.owners as Record<string, unknown>) : {};
   let unsure = false;
   for (const f of files) {
     const e = entries.find((x) => x?.file === f);
     const abs = join(dir, f);
-    const owner = e && typeof e.projectId === "string" ? { projectId: e.projectId, assets: e.assets, file: f, abs } : typeof owners[f] === "string" && Object.hasOwn(owners, f) ? { projectId: owners[f] as string, file: f, abs } : { file: f, abs };
+    const owner = e && typeof e.projectId === "string" ? { projectId: e.projectId, assets: e.assets, absent: e.absent, file: f, abs } : typeof owners[f] === "string" && Object.hasOwn(owners, f) ? { projectId: owners[f] as string, file: f, abs } : { file: f, abs };
     const m = await mine(owner);
     if (m === true) return "holds";
     if (m === "cannot-tell") unsure = true;
@@ -1447,7 +1448,7 @@ async function lookAtPlace(root: string, what: DestroyedData): Promise<OldPlaceL
   // by the key it is sealed with; else by its name. One that still cannot be told is "cannot tell",
   // never "not this project's" (R429 d).
   const backups = await oldBackupsLook(root, async (o) => {
-    if (o.projectId !== undefined) return o.projectId === what.projectId && (!Array.isArray(o.assets) || o.assets.some((id) => what.assetIds.has(id as string)));
+    if (o.projectId !== undefined) return o.projectId === what.projectId && mayHoldDestroyed(o, what.assetIds);
     if (o.file.startsWith(`${stem} - modified `)) return true;
     if (o.file.endsWith(".enc") && (await sealedWithKey(o.abs, what.keyId))) return true;
     return "cannot-tell";
