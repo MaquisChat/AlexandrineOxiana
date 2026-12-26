@@ -808,9 +808,9 @@ const GROUP = 32;
 const PLACEHOLDER = "pending:";
 const isPlaceholder = (id: string | undefined) => !!id && id.startsWith(PLACEHOLDER);
 
-/** A file that is gone or may not be opened gives no hash; any other failure (a stop) is the caller's. */
+/** A file the system does not open or read (gone, not allowed, a bad disk) gives no hash; any other failure (a stop) is the caller's. */
 const unreadable = (err: unknown): undefined => {
-  if (["ENOENT", "EACCES", "EPERM"].includes(String((err as NodeJS.ErrnoException).code))) return undefined;
+  if (typeof (err as NodeJS.ErrnoException).syscall === "string") return undefined;
   throw err;
 };
 

@@ -1363,6 +1363,42 @@ processing:
     const came = await again();
     expect(came).toMatchObject({ dry: [0, pdfs["files/15/adebayo2019markets.pdf"]!.length], duplicates: 0, failed: 0, notes: [] });
     expect(came.files).toEqual([1, 1]);
+
+    // One whose file is gone, while Calibre still names it, says nothing either: no failure, no note.
+    await rm(original);
+    await writeFile(epub, pdfs["files/adebayo-notes.pdf"]!);
+    expect(await again()).toEqual({ dry: [0, pdfs["files/adebayo-notes.pdf"]!.length], duplicates: 0, failed: 0, files: [1, 1, 1], notes: [] });
+  });
+
+  it("FR-1024 (5): a file that only says which item this is is read under the rules of an item's own files, and passed by when it cannot be read", async () => {
+    const p = await project();
+    const held = join(tmp, "Elsewhere");
+    await mkdir(held);
+    await writeFile(join(held, "held.pdf"), pdfs["files/okafor2024feeding.pdf"]!);
+    await (await bulkImport().startBatch(p.id, folderAdapter(held))).done;
+    const [sf] = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    /** A new item beside `known`, in a source with these roots: how it came out. */
+    let n = 0;
+    const withKnown = async (known: string, roots?: string[]) => {
+      const file = join(exp, `item-${++n}.pdf`);
+      await writeFile(file, await buildPdf({ extra: `item ${n}` }));
+      const adapter: ImportSourceAdapter = {
+        kind: "calibre",
+        location: exp,
+        ...(roots ? { roots } : {}),
+        async *scan() {
+          yield { key: `item-${n}`, files: [{ path: file, mime: "application/pdf", bytes: 1 }], knownFiles: [known], referenceMetadata: { title: { variants: [{ lang: "und", kind: "original", value: `Item ${n}` }] } } };
+        },
+      };
+      const known1 = (await bulkImport().dryRun(p.id, adapter)).alreadyImported;
+      const { counts } = await (await bulkImport().startBatch(p.id, adapter)).done;
+      return [known1, counts.duplicates, counts.failed];
+    };
+    expect(await withKnown(join(held, "held.pdf"), [exp, held])).toEqual([1, 1, 0]);
+    expect(await withKnown(join(held, "held.pdf"), [exp])).toEqual([0, 0, 0]); // outside the approved folders
+    expect(await withKnown(join(lib.root, ...sf!.assets[0]!.path.split("/")))).toEqual([0, 0, 0]); // in the library's own folder
+    // On Linux a regular file whose first byte cannot be read (EIO); elsewhere it is missing.
+    expect(await withKnown("/proc/self/mem")).toEqual([0, 0, 0]);
   });
 
   it("R69: a Latin-1 .bib imports with the right names, and the Windows-1252 note is in the dry run and the report", async () => {
