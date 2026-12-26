@@ -36,9 +36,10 @@ KEEP_EXIF = (
 )
 
 # The largest picture that is opened, in points (Pillow's own limit is 179 million): a phone's 200 megapixels and an A1
-# page at 600 dpi (279 million) fit. Measured near this limit: 1.7 to 3.5 GB of memory by the kind of picture, and 4.5 GB
-# for a WebP with transparency (16383 x 16383, the largest there is).
+# page at 600 dpi (279 million) fit. Measured near this limit: 1.7 to 3.5 GB of memory by the kind of picture. A WebP
+# needs up to 17 bytes a point (4.5 GB for the largest there is, 16383 x 16383 with transparency), so its limit is lower.
 MAX_POINTS = 300_000_000
+MAX_WEBP_POINTS = 180_000_000
 Image.MAX_IMAGE_PIXELS = MAX_POINTS // 2  # Pillow refuses above twice this number, before it asks for any memory
 
 # A larger picture than this is opened alone: two jobs run at once, and two at the limit need more than 8 GB together.
@@ -142,6 +143,8 @@ def _open(path: Path, before_load: Callable[[tuple[int, int]], None]) -> tuple[I
     _register_heif()
     try:
         img = Image.open(path)
+        if img.format == "WEBP" and img.width * img.height > MAX_WEBP_POINTS:
+            raise Image.DecompressionBombError("a WebP of this size needs too much memory")
         before_load(img.size)
         img.load()
     except NOT_A_PICTURE as e:

@@ -149,7 +149,8 @@ fails after downloading some media is `done` with `partial: true` and the code i
 Image proxies keep the source's ICC profile. Capture metadata (time, device) of RAW files comes
 from Pillow reading them as TIFF, which works for CR2, NEF and most DNG; **ARW, CR3, RAF, ORF, RW2,
 PEF and some DNG proxies carry no capture metadata** (Pillow cannot open them, and rawpy exposes
-none). Pictures of up to 300 million points are opened, those above 50 million one at a time; larger ones, and files
+none). Pictures of up to 300 million points (a WebP: 180 million) are opened, those above 50 million one at a time (both rules
+do not look at camera RAW files); larger ones, and files
 that were cut off, are `UNSUPPORTED_INPUT`. So are most damaged ones; a few damaged HEIC and AVIF files, whose reader
 fails in another way, end as `INTERNAL`. Grey pictures of 16 bits are scaled to 8; those with floating-point,
 signed or 32-bit values go from their smallest to their largest value.

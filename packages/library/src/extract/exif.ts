@@ -118,10 +118,10 @@ export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): Media
   const changed = m.capturedAtSource === "modified";
   const guessed = (from as DateLike | undefined)?.inferredZone === true && !(changed ? STATED_ZONE_OF_CHANGE : STATED_ZONE).test(String(t.tzSource ?? "")) && !String(t.MIMEType ?? "").startsWith("video/");
   if (captured) m.capturedAt = guessed ? captured.iso.replace(/(?:Z|[+-]\d{2}:\d{2})$/u, "") : captured.iso;
-  // A film's own zone goes only beside its time of filming; the original time's zone beside every time but the last change.
+  // The zone that a CreationDate states goes only beside it; the original time's zone beside every time but the last change.
   const offset = text(t.OffsetTimeOriginal);
-  if (filmedInZone !== undefined && from === filmedInZone) {
-    if (captured?.zone) m.tzOffset = captured.zone;
+  if (from !== undefined && from === creation && captured?.zone) {
+    m.tzOffset = captured.zone;
   } else if (!changed && offset && OFFSET_RE.test(offset)) m.tzOffset = offset;
 
   const make = text(t.Make);

@@ -362,6 +362,13 @@ describe("FR-1058: the time of filming, impossible times and guessed zones", () 
       expect(mediaFromTags({ MIMEType: "image/jpeg", ModifyDate: taken as never, tzSource }).capturedAt, tzSource).toBe("2024-07-14T18:30:05+02:00");
     }
     expect(mediaFromTags({ MIMEType: "image/jpeg", DateTimeOriginal: taken as never, tzSource: "GPSLatitude/GPSLongitude" }).capturedAt).toBe("2024-07-14T18:30:05");
+    // The zone of one time's own entry is stated for that time; for the time of the last change only the camera's clock is.
+    for (const tzSource of ["OffsetTimeOriginal", "OffsetTimeDigitized"]) {
+      expect(mediaFromTags({ MIMEType: "image/jpeg", DateTimeOriginal: taken as never, tzSource }).capturedAt, tzSource).toBe("2024-07-14T18:30:05+02:00");
+      expect(mediaFromTags({ MIMEType: "image/jpeg", ModifyDate: taken as never, tzSource }).capturedAt, tzSource).toBe("2024-07-14T18:30:05");
+    }
+    // A photo whose only time is a CreationDate that states its zone keeps that zone.
+    expect(mediaFromTags({ MIMEType: "image/heic", CreationDate: FILMED })).toMatchObject({ capturedAt: "2018-04-06T17:26:41+01:00", tzOffset: "+01:00" });
   });
 
   describe("read from files", () => {

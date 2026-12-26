@@ -531,6 +531,36 @@ def test_large_picture_that_fails_lets_the_next_one_in(worker, tmp_path, monkeyp
     assert worker.run("image.proxy", str(good), str(tmp_path / "o.jpg"), {}, timeout=10)["status"] == "done"
 
 
+def test_large_picture_that_is_cancelled_while_it_is_worked_on_lets_the_next_one_in(worker, tmp_path, monkeypatch):
+    from ao_worker import image_proxy
+
+    monkeypatch.setattr(image_proxy, "_large", threading.Lock())
+    go, inside = _held_open(monkeypatch)
+    src = tmp_path / "a.png"
+    Image.new("RGB", (64, 49)).save(src)
+    job = worker.submit("image.proxy", str(src), str(tmp_path / "o.jpg"))
+    try:
+        assert _until(lambda: len(inside) == 1)
+        worker.request("POST", f"/jobs/{job}/cancel")
+    finally:
+        go.set()
+    assert worker.wait(job, timeout=10)["status"] == "cancelled"
+    assert _until(lambda: not image_proxy._large.locked())
+
+
+@pytest.mark.parametrize("name, opened", [("a.webp", False), ("a.png", True)])
+def test_webp_has_a_lower_limit_than_the_other_kinds(worker, tmp_path, monkeypatch, name, opened):
+    from ao_worker import image_proxy
+
+    assert 150_000_000 <= image_proxy.MAX_WEBP_POINTS <= 180_000_000
+    monkeypatch.setattr(image_proxy, "MAX_WEBP_POINTS", 64 * 48)
+    Image.new("RGBA", (64, 49)).save(tmp_path / name)
+    job = worker.run("image.proxy", str(tmp_path / name), str(tmp_path / "o.jpg"), {})
+    assert job["status"] == ("done" if opened else "failed"), job
+    Image.new("RGBA", (64, 48)).save(tmp_path / name)
+    assert worker.run("image.proxy", str(tmp_path / name), str(tmp_path / "o.jpg"), {})["status"] == "done"
+
+
 def _ends_too_early(path):
     """A picture whose points end before the file says they do."""
     from pillow_heif import register_heif_opener
@@ -618,6 +648,18 @@ def test_grey_picture_of_more_than_8_bits_keeps_its_greys(worker, tmp_path, kind
         assert im.mode == "RGB" and im.size == (256, 64)
         got = [im.getpixel((x, 32)) for x in range(256)]
     assert max(abs(v - x) for x, point in enumerate(got) for v in point) <= 3, got[::16]
+
+
+def test_grey_picture_with_its_darkest_and_brightest_rows_at_the_bottom(worker, tmp_path):
+    """It is worked on in parts of 256 rows: the whole picture decides what is black and white."""
+    values = [0.5] * 598 + [0.0, 1.0]
+    src = write_grey_tiff(tmp_path / "tall.tif", 32, 600, 32, b"".join(struct.pack("<32f", *[v] * 32) for v in values), sample_format=3)
+    out = tmp_path / "o.jpg"
+    job = worker.run("image.proxy", str(src), str(out), {"quality": 100})
+    assert job["status"] == "done", job
+    with Image.open(out) as im:
+        assert all(abs(im.getpixel((16, y))[0] - 128) <= 3 for y in (0, 255, 256, 511, 512, 580))
+        assert im.getpixel((16, 598))[0] < 60 and im.getpixel((16, 599))[0] > 195
 
 
 def test_dark_16_bit_pgm_stays_dark(worker, tmp_path):
