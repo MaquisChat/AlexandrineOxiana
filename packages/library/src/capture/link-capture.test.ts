@@ -345,6 +345,19 @@ describe("captureUrl", () => {
     expect((await repo.getSource(p.id, out.sourceId!)).source.title.variants[0]!.value).toBe("TikTok photo #7000000000000000002");
   });
 
+  it("a post without a caption has its platform and number as its title, and is not in the review queue for that", async () => {
+    process.env.FAKE_NO_CAPTION = "1";
+    onTestFinished(() => void delete process.env.FAKE_NO_CAPTION);
+    const p = await project();
+    const out = await capture.captureUrl(p.id, IG, { transcribe: false });
+    expect(out.status).toBe("created");
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(sf.source.title.variants).toEqual([{ lang: "und", kind: "original", value: "instagram post CfAkEcArO01" }]);
+    for (const f of REQUIRED_FIELDS["social-post"]) expect([f, sf.verification[f]?.status]).toEqual([f, "verified"]);
+    // The platform's own details are stored as they came: no title was in them.
+    expect(JSON.parse(await readFile(join(lib.root, fileOf(sf, "platform-metadata")[0]!.path), "utf8"))).not.toHaveProperty("title");
+  });
+
   it("titles a TikTok from the caption's first line; an invalid language tag becomes und", async () => {
     const p = await project();
     const out = await capture.captureUrl(p.id, TT, { transcribe: false });

@@ -178,9 +178,13 @@ export function verificationSnapshot(stripped: Record<string, unknown>, c: Class
     add("timestamp", gdlTimestamp(s.post_date) ?? gdlTimestamp(s.date) ?? (typeof s.createTime === "number" ? s.createTime : undefined));
     add("description", str(s.desc));
   }
+  // A post without a caption and without a title of its own is named by its platform and number, as in a browser capture.
+  if (c.platform !== "other" && str(s.id) && !(str(s.title) ?? str(s.fulltitle) ?? captionLine(s))) s.title = `${c.platform} post ${str(s.id)}`;
   if (c.platform === "tiktok") add("owner_username", str(s.uploader)); // TikTok's uploader is the handle; uploader_id is numeric
   return s;
 }
+
+const captionLine = (s: Record<string, unknown>) => str(s.description) ?? str(s.desc) ?? str(s.caption);
 
 export function firstLine(text: string | undefined, max = 120): string | undefined {
   const line = text?.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
@@ -219,7 +223,9 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
   const ev = (field: string, value: unknown, ref: string) => evidence.push({ field, value, source: { kind: "platform-json", provider: tool, ref }, at });
   const p = c.platform === "other" ? "other" : c.platform;
 
-  // Title: YouTube's title; elsewhere the caption's first line (max 120 characters), or a highlight's own title.
+  const idRef = tool === "gallery-dl" ? (c.kind === "story-highlight" && str(raw.post_id) ? "/post_id" : str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
+
+  // Title: YouTube's title; elsewhere the caption's first line (max 120 characters), or a highlight's own title, or the post's number.
   let title: string | undefined;
   if (p === "youtube") {
     title = str(snap.title) ?? str(snap.fulltitle);
@@ -228,7 +234,7 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
     const key = str(raw.description) ? "description" : str(raw.desc) ? "desc" : str(raw.caption) ? "caption" : undefined;
     title = key ? firstLine(raw[key] as string) : undefined;
     if (title) ev("/title", title, `/${key}`);
-    else if ((title = str(snap.title))) ev("/title", title, str(raw.title) ? "/title" : "/highlight_title");
+    else if ((title = str(snap.title))) ev("/title", title, str(raw.title) ? "/title" : str(raw.highlight_title) ? "/highlight_title" : idRef);
   }
   const lang = language(snap.language);
 
@@ -282,7 +288,6 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
   }
 
   // Identity: the post id and the link.
-  const idRef = tool === "gallery-dl" ? (c.kind === "story-highlight" && str(raw.post_id) ? "/post_id" : str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
   const postId = str(snap.id) ?? c.postId;
   if (postId && str(snap.id)) ev("/identifiers/platformPostId", postId, idRef);
   let url = c.canonicalUrl;
