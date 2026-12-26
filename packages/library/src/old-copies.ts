@@ -265,6 +265,9 @@ const movedToOf = (r: PendingOldCopy, state: MoveFinished): MovedTo => ({
   ...(state === "damaged" ? { journalDamaged: true as const } : {}),
 });
 
+/** FR-1188: the mark says it was made before `recordedAt`. One without a time that can be read does not say so. */
+export const markedBefore = (mark: { movedAt?: unknown }, recordedAt: string): boolean => typeof mark.movedAt === "string" && Date.parse(mark.movedAt) < Date.parse(recordedAt);
+
 /**
  * R590 N1: this device's record shows an unfinished SPLIT out of the folder `root` (real path) for the library
  * `libraryId`, and at least one moved project there is already marked by that split: the old library is then to open read-only as
@@ -279,9 +282,10 @@ export async function unfinishedSplitFrom(deps: CfgDeps, root: string, libraryId
   if (state === "finished") return undefined;
   for (const f of r.movedFolders) {
     try {
-      const m = JSON.parse(await fsp.readFile(join(root, ...f.split("/"), "MOVED.json"), "utf8")) as { libraryId?: unknown; moveId?: unknown; toHint?: unknown };
-      // FR-1188: an earlier move's mark is not this split's. One without an id (an older build's) is, unless it names another place.
-      const ofThis = m.moveId === undefined ? typeof m.toHint !== "string" || m.toHint.endsWith(`:${basename(r.newRoot)}`) : m.moveId === r.moveId;
+      const m = JSON.parse(await fsp.readFile(join(root, ...f.split("/"), "MOVED.json"), "utf8")) as { libraryId?: unknown; moveId?: unknown; toHint?: unknown; movedAt?: unknown };
+      // FR-1188: an earlier move's mark is not this split's. One without an id (an older build's) is, unless it names another
+      // place or is older than this split's record.
+      const ofThis = m.moveId === undefined ? (typeof m.toHint !== "string" || m.toHint.endsWith(`:${basename(r.newRoot)}`)) && !markedBefore(m, r.createdAt) : m.moveId === r.moveId;
       if (m.libraryId === libraryId && ofThis) return movedToOf(r, state);
     } catch {
       // not marked
