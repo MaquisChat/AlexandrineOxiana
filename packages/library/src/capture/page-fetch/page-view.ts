@@ -239,3 +239,117 @@ export const LIFT_BOX = String.raw`(() => {
   for (const [el, height] of small) put(el, { height, "min-height": height, "max-height": height });
   for (const [el, values] of changes) put(el, values);
 })()`;
+
+/**
+ * Parts that a page shows only while they stand in the window (FR-1080). While the app scrolls, `ao.look(leaving)`
+ * notes how each looked when it stood there; where it was still on its way, how it was going to look. `ao.finish()`
+ * gives those that were hidden before a reader came to them, and are hidden again, the look a reader saw.
+ */
+export const WATCH_PARTS = String.raw`(() => {
+  const { root, rectOf, up, flat, put, inWindow } = ao;
+  const REST = { opacity: "1", visibility: "visible", "clip-path": "none", filter: "none", transform: "none", translate: "none", scale: "none", rotate: "none" };
+  const NAMES = Object.entries({ ...REST, "clip-path": "clipPath" }).map(([name, value]) => [name, name === "clip-path" ? value : name]);
+  const state = el => {
+    const style = getComputedStyle(el);
+    return Object.fromEntries(Object.keys(REST).map(name => [name, style.getPropertyValue(name)]));
+  };
+  const veiled = ({ filter }) => /blur|opacity/.test(filter);
+  const lessShown = (a, b) => +a.opacity < b.opacity - 0.02 || a.visibility !== "visible" && b.visibility === "visible" ||
+    a["clip-path"] !== "none" && b["clip-path"] === "none" || veiled(a) && !veiled(b);
+  const isHidden = now => +now.opacity < 0.5 || lessShown({ ...now, opacity: 1 }, REST);
+  // Where the running animations and transitions of an element end. The endless ones have no end.
+  const ends = (el, now) => {
+    const goal = { ...now };
+    let falls = false;
+    for (const animation of el.getAnimations()) {
+      const { effect } = animation;
+      if (!effect || animation.playState !== "running" || !Number.isFinite(effect.getComputedTiming().endTime)) continue;
+      const frames = effect.getKeyframes();
+      const last = frames.at(animation.playbackRate < 0 || effect.getTiming().direction === "reverse" ? 0 : -1);
+      for (const [name, key] of NAMES) if (last?.[key] !== undefined) goal[name] = String(last[key]);
+      if (animation instanceof CSSTransition && lessShown(goal, now)) falls = true;
+    }
+    return { goal, falls };
+  };
+
+  const parts = new Map();
+  let count = -1;
+  let cost = 0;
+  let turn = 0;
+  function collect() {
+    // Look for more of them at every stop; on a very large page, where that takes long, only when it has grown.
+    const size = document.getElementsByTagName("*").length;
+    if (size === count && cost > 20) return;
+    const start = performance.now();
+    const first = count < 0;
+    count = size;
+    for (const el of flat(root)) {
+      if (parts.has(el)) continue;
+      const now = state(el);
+      const outer = up(el);
+      const own = +now.opacity < 1 || now["clip-path"] !== "none" || veiled(now) ||
+        now.visibility !== "visible" && !(outer && getComputedStyle(outer).visibility === now.visibility);
+      if (own || first && inWindow(rectOf(el))) parts.set(el, { now, wasHidden: isHidden(now), dark: new Set(), waits: 0 });
+    }
+    cost = performance.now() - start;
+  }
+  ao.look = leaving => {
+    collect();
+    if (leaving) turn++;
+    let waiting = false;
+    for (const [el, part] of parts) {
+      const was = part.now;
+      const now = part.now = state(el);
+      if (isHidden(now)) { part.wasHidden = true; part.dark.add(turn); }
+      if (!leaving || !part.wasHidden || !inWindow(rectOf(el))) continue;
+      const { goal } = ends(el, now);
+      // A script that moves the part frame by frame says nothing about its goal. What becomes clearer goes on until it is clear.
+      const rises = goal.opacity === now.opacity && +now.opacity > +was.opacity + 0.004;
+      const sinks = goal.opacity === now.opacity && +now.opacity < was.opacity - 0.004;
+      if (rises) goal.opacity = "1";
+      if (sinks) goal.opacity = "0";
+      if (rises || goal.opacity === "1") {
+        for (const name of Object.keys(REST)) if (goal[name] === now[name] && now[name] !== was[name]) goal[name] = REST[name];
+      }
+      // What was found while it moved gives way only to what is clearer, to another sign of moving, or to rest.
+      const names = Object.keys(REST);
+      const known = names.some(name => name !== "opacity" && now[name] !== was[name]) || names.every(name => goal[name] === now[name]);
+      if (!part.best || lessShown(part.best, goal) || known && !lessShown(goal, part.best)) Object.assign(part, { best: goal, turn });
+      // It becomes clear, but stands where it was before: one more look tells whether it moves there as well.
+      const maybeMoves = goal.opacity !== now.opacity && ["transform", "translate", "scale"].some(name => now[name] !== "none" && goal[name] === now[name]);
+      if ((isHidden(goal) || maybeMoves) && part.waits < 2 && (el.textContent.trim() || el.matches("img, svg, :has(img, svg)"))) {
+        part.waits++;
+        waiting = true;
+      }
+    }
+    return waiting;
+  };
+  const staysInWindow = el => {
+    for (let at = el; at; at = up(at)) if (/^(?:fixed|sticky)$/.test(getComputedStyle(at).position)) return true;
+    return false;
+  };
+  ao.finish = () => {
+    const changes = [];
+    const last = new Map([...parts].map(([el]) => [el, state(el)]));
+    // Two things that take turns in one place: the other one stands there now.
+    const replaced = (el, part) => {
+      const a = rectOf(el);
+      return [...parts].some(([other, { dark }]) => {
+        if (other === el || !dark.has(part.turn) || isHidden(last.get(other)) || other.contains(el) || el.contains(other)) return false;
+        const b = rectOf(other);
+        const width = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const height = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        return width > 0 && height > 0 && width * height > 0.8 * a.width * a.height;
+      });
+    };
+    for (const [el, part] of parts) {
+      const now = last.get(el);
+      const { goal, falls } = ends(el, now);
+      const paler = +now.opacity < goal.opacity;
+      if (part.best && (paler || lessShown(now, part.best)) && !lessShown(part.best, goal) && !staysInWindow(el) && !replaced(el, part)) changes.push([el, part.best]);
+      else if (paler || lessShown(now, goal) || falls) changes.push([el, goal]);
+    }
+    for (const [el, values] of changes) put(el, values);
+  };
+  ao.look(false);
+})()`;

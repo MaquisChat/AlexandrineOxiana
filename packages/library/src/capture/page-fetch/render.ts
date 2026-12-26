@@ -1,9 +1,14 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { CDPSession, Page } from "playwright-core";
 import { BROWSER_CAPTURE_LIMITS } from "../browser-capture.js";
-import { FIND_BOX, LIFT_BOX, PAGE_TOOLS, PLACE_FIXED_ONCE } from "./page-view.js";
+import { FIND_BOX, LIFT_BOX, PAGE_TOOLS, PLACE_FIXED_ONCE, WATCH_PARTS } from "./page-view.js";
 
 const PAGE_SCROLL_MS = 10_000;
+// More time than that, for all that a scrolled page is still waiting for together.
+const PAGE_LATE_MS = 3_000;
+// How much of it may go to parts that begin to appear a little late: on the way down, and back at the top.
+const PAGE_PARTS_MS = 1_500;
+const PAGE_TOP_MS = 200;
 const PAGE_PICTURE_MAX_HEIGHT_PX = 16_384;
 const PAGE_PDF_MAX_PAGES = 100;
 const PAGE_PDF_MAX_BYTES = 50 * 1024 * 1024;
@@ -39,6 +44,16 @@ async function isolatedWorld(session: CDPSession, stop: AbortSignal) {
 
 async function scroll(session: CDPSession, evaluate: (expression: string) => Promise<unknown>, stop: AbortSignal) {
   const until = performance.now() + PAGE_SCROLL_MS;
+  let late = 0;
+  // Parts that only stand in the window while they are shown (FR-1080) are looked at as soon as they come and before they go.
+  const visit = async (most = PAGE_PARTS_MS) => {
+    await evaluate("ao.look(false)");
+    await delay(Math.min(120, Math.max(0, until - performance.now())), undefined, { signal: stop });
+    while (await evaluate("ao.look(true)") && late < most && performance.now() < until) {
+      late += 100;
+      await delay(100, undefined, { signal: stop });
+    }
+  };
   const height = async () => (await session.send("Page.getLayoutMetrics", {}, { signal: stop })).cssContentSize.height;
   const move = (top: number) => evaluate(`window.scrollTo({left:0, top:${top}, behavior:"instant"})`);
   // The text may scroll in a box of its own (FR-1079): then that box is scrolled as well, after the window.
@@ -55,7 +70,7 @@ async function scroll(session: CDPSession, evaluate: (expression: string) => Pro
       if (top >= bottom || performance.now() >= until) break;
       top = Math.min(top + step, bottom, end);
       await move(top);
-      await delay(Math.min(120, Math.max(0, until - performance.now())), undefined, { signal: stop });
+      await visit();
     }
   };
   await through(height, move, 640);
@@ -64,6 +79,7 @@ async function scroll(session: CDPSession, evaluate: (expression: string) => Pro
     await moveBox(0);
   }
   await move(0);
+  await visit(late + PAGE_TOP_MS);
 }
 
 // page.pdf() buffers the entire result. Read Chromium's print stream in
@@ -132,6 +148,7 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
     await page.emulateMedia({ media: "screen" });
     const evaluate = await isolatedWorld(session, stop);
     await evaluate(PAGE_TOOLS);
+    await evaluate(WATCH_PARTS);
     await scroll(session, evaluate, stop);
     // Freeze site handlers after lazy loading. A beforeprint or afterprint
     // rewrite could otherwise change the page count or the archived DOM.
@@ -161,6 +178,7 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
     if (snapshot.html === null) result.notes.push("html-too-large");
     else result.html = snapshot.html;
 
+    await evaluate("ao.finish()");
     await evaluate(FIND_BOX);
     await evaluate(LIFT_BOX);
     const { cssContentSize: { height } } = await session.send("Page.getLayoutMetrics", {}, { signal: stop });
