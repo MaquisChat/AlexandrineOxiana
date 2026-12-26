@@ -5,6 +5,7 @@ export declare function prescanCounts(html: string): { elements: number; attribu
 export declare function cleanUrl(value: string): string | null;
 export declare function cleanCss(css: string): string;
 export declare const SNAPSHOT_CSP: string;
+export declare const SNAPSHOT_CHARSET: string;
 export declare const SNAPSHOT_CSP_POLICY: string;
 export declare const PRESCAN_LIMITS: { depth: number; attributes: number; elements: number; attributeBytes: number };
 export declare class SnapshotRefused extends Error {}
