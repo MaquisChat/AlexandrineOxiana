@@ -7,7 +7,9 @@
  *
  * The jobs here are made with `enterJob` and cut by `beginDestruction`, `coverPlan` and `endJobsOn`, called directly, in a
  * real library with an encrypted project, so that the lock is the real `lockProject` (its lock stop's abort runs the
- * listeners inside the call). "Held": a READ descriptor the test opens on a file before the lock. "Reads zeros": its
+ * listeners inside the call). The work folders lie in the app's private folder, where an encrypted project's lie since
+ * decision 38 (b), and in the library's `.tmp` where a test has no encrypted project.
+ * "Held": a READ descriptor the test opens on a file before the lock. "Reads zeros": its
  * size is above 0 and every byte over that size is 0. After each test the registry of held copies is empty (checked
  * loudly, as in fr828-lock-overwrite.test.ts).
  */
@@ -22,6 +24,8 @@ import { beginDestruction, coverPlan, endDestruction, endJobsOn, enterJob, retry
 import { NotTheCheckedFile, removeHeldFolder, shredPath, shredSeams, type FileId } from "./fs/shred.js";
 import { entryCount, heldCount, lockOverwriteSeams, overwritesSettled } from "./lock-overwrites.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
+import { privateFolder } from "./working-copies.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 // `renameSync` can be refused (a folder left in place), and some calls of `node:fs/promises` can be held or watched:
 // every wrapper passes through unless a test sets its hook.
@@ -104,6 +108,8 @@ const MARK = "FR828-S5-plain-words-Zr4Qe8;";
 const B = 300;
 
 let kit: Kit;
+let temp: OwnTempPlace;
+/** Where the work folders lie: the library's `.tmp`; the private folder once the test has made its encrypted project. */
 let tmpd: string;
 const opened: number[] = [];
 const releases: Array<() => void> = [];
@@ -117,6 +123,7 @@ const onUnhandled = (e: unknown) => void unhandled.push(e);
 
 beforeEach(async () => {
   kit = await makeKit("ao-fr828-aside-");
+  temp = ownTempPlace(kit.tmp);
   tmpd = join(kit.lib.root, ".tmp");
   await mkdir(tmpd, { recursive: true });
   unhandled.length = 0;
@@ -159,6 +166,7 @@ afterEach(async (ctx) => {
   }
   process.off("unhandledRejection", onUnhandled);
   process.off("uncaughtException", onUnhandled);
+  temp.restore();
   await kit.close();
   if (leak) throw new Error(leak);
 });
@@ -168,6 +176,7 @@ afterEach(async (ctx) => {
 async function encryptedProject() {
   const p = await makeProject(kit, OPEN_GOV, true, "E");
   toLock.push(p.id);
+  tmpd = await privateFolder(kit.lib.root);
   return p;
 }
 
@@ -208,7 +217,7 @@ const readFd = (p: string) => {
   return fd;
 };
 
-/** Every regular file under the library's `.tmp` (read synchronously, by name) whose content holds MARK. */
+/** Every regular file among the work folders (read synchronously, by name) whose content holds MARK. */
 function plainUnderTmpSync(dir = tmpd): string[] {
   const found: string[] = [];
   let names: string[];
@@ -437,7 +446,7 @@ function holdFolderCheck(id: string, nth: number, exact?: string) {
 const setAsideNames = (id: string) => readdirSync(tmpd).filter((n) => n.startsWith(`worker-${id}-`));
 
 describe("FR-828 Part 0 (C.5.2, judge F1 and F7): a lock while a destruction has a folder set aside", () => {
-  it("F1's probe: the destruction's first try held at its check of the set-aside folder; when lockProject has returned no name under .tmp reaches the plain words", async () => {
+  it("F1's probe: the destruction's first try held at its check of the set-aside folder; when lockProject has returned no name in the private folder reaches the plain words", async () => {
     const p = await encryptedProject();
     const lockStop = kit.repo.lockStopOf(p.id);
     const { id, place, input } = await workFolder(["a.txt", "b.txt"]);
@@ -1331,7 +1340,7 @@ describe("FR-868 (M-1): no removal reads or removes through a link put at the pa
 });
 
 describe("FR-828 Part 0 (M-2): the lock's listener is armed on the project's CURRENT stop", () => {
-  it("the destruction begins; the project is locked and unlocked (its stop is now a new one); a job enters, is cut and set aside; the project is locked again: when lockProject returns no name under .tmp reaches the plain words, and the held descriptor then reads zeros", async () => {
+  it("the destruction begins; the project is locked and unlocked (its stop is now a new one); a job enters, is cut and set aside; the project is locked again: when lockProject returns no name in the private folder reaches the plain words, and the held descriptor then reads zeros", async () => {
     const p = await encryptedProject();
     const first = kit.repo.lockStopOf(p.id);
     const { id, place, input } = await workFolder(["a.txt"]);

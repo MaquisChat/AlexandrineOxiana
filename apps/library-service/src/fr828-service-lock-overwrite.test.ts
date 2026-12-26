@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WorkerClient, deviceDeps, type Deps } from "@ao/library";
 import { entryCount, heldCount, lockOverwriteSeams } from "../../../packages/library/src/lock-overwrites.js";
 import { LOCK_CANCEL_BOUND_MS } from "../../../packages/library/src/worker-client.js";
+import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 import { workerClientFor } from "./state.js";
 
@@ -37,6 +38,8 @@ captureMethods: [manual_upload]
 const IN_MARK = "FR828P0-service-input-Zt4Wq9";
 
 let tmp: string;
+/** The test's own temporary place, with the app's private folder in it, where the job's working copy lies (decision 38 b). */
+let temp: OwnTempPlace;
 let deps: Deps;
 let svc: LibraryService | undefined;
 let server: Server | undefined;
@@ -176,6 +179,7 @@ async function heldTranscription() {
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr828-p0-service-"));
+  temp = ownTempPlace(tmp);
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
 });
 afterEach(async (ctx) => {
@@ -201,6 +205,7 @@ afterEach(async (ctx) => {
       throw new Error(leak);
     }
   } finally {
+    temp.restore();
     await rm(tmp, { recursive: true, force: true });
   }
 });

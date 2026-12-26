@@ -32,3 +32,4 @@ export * from "./interrupted-changes.js";
 export * from "./library-move.js";
 export * from "./background.js";
 export * from "./scheduled-checks.js";
+export * from "./working-copies.js";

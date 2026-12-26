@@ -102,6 +102,7 @@ import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
 import { withSourceWaitReport } from "../fs/source-stop.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
+import { clearWorkingCopies, copiesArePrivate } from "../working-copies.js";
 import { removeStaleEntry } from "../destroy-jobs.js";
 import { InvalidInputError, LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
@@ -604,6 +605,9 @@ export class Repo {
  * FR-1131: `mayWrite` is asked before each removal.
  */
 async function sweep(core: RepoCore, mayWrite: () => boolean): Promise<void> {
+  // Decision 38 (b): the working copies a crash left in the private folder of this computer, whichever library they came
+  // from. Waited for: nobody can destroy a file of this library while a readable copy of it still lies there (R896 2).
+  await clearWorkingCopies();
   const markersLeft = (await pendingMarkers(core.root)) > 0;
   const clear = async (dir: string, match: (n: string) => boolean | Promise<boolean>, remove = (p: string) => fsp.rm(p, { recursive: true, force: true }).catch(() => {})) => {
     let names: string[] = [];
@@ -1314,6 +1318,16 @@ export async function projectPolicy(repo: Repo, projectId: string): Promise<Gove
   } catch {
     return null;
   }
+}
+
+/**
+ * Decision 38 (b): whether the unencrypted working copies of this project's helper jobs lie in the private folder of this
+ * computer (working-copies.ts), which is also when the notice about them is true. False for a project that is not
+ * encrypted, whose jobs work in the library's folder as before, and for the one case `copiesArePrivate` leaves there.
+ */
+export async function copiesInPrivateFolder(repo: Repo, projectId: string): Promise<boolean> {
+  if (!projectEncrypted(repo, projectId)) return false;
+  return copiesArePrivate(cores.get(repo)!.root, (await projectPolicy(repo, projectId))?.residency.allowed);
 }
 
 /**

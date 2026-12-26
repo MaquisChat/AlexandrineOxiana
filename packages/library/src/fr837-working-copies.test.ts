@@ -9,7 +9,8 @@
  *
  * Ruling 3: both sweeps of stale work folders (the writable open's, and `WorkerClient.removeStaleTemp` at every
  * `resumePending`) overwrite a folder whose name `setAsideAndHold` made before they remove it (a failed overwrite still
- * removes it); every other stale folder is removed plainly, as before.
+ * removes it); every other stale folder is removed plainly, as before. Decision 38 (b): so for both places a work folder
+ * lies in, the library's `.tmp` and, for an encrypted project's helper jobs, the app's private folder.
  */
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -25,6 +26,8 @@ import { destroyRaw, retentionSeams } from "./retention.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 import { addTranscriptVersion } from "./transcript-segments.js";
 import { DestructionInProgressError, WorkerClient } from "./worker-client.js";
+import { privateFolder } from "./working-copies.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 const hooks = vi.hoisted(() => ({
   /** `renameSync` fails with EPERM for a source path this matches. */
@@ -58,11 +61,13 @@ const DAY = new Date("2026-12-02T10:15:00.000Z");
 const VTT = `WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nThe edited words ${MARK}\n`;
 
 let kit: Kit;
+let temp: OwnTempPlace;
 const releases: Array<() => void> = [];
 const closers: Array<() => Promise<void> | void> = [];
 
 beforeEach(async () => {
   kit = await makeKit("ao-fr837-");
+  temp = ownTempPlace(kit.tmp);
 });
 afterEach(async () => {
   for (const r of releases.splice(0)) r();
@@ -72,6 +77,7 @@ afterEach(async () => {
   hooks.renameFails = undefined;
   vi.restoreAllMocks();
   for (const c of closers.splice(0)) await c();
+  temp.restore();
   await kit.close();
 });
 
@@ -449,10 +455,10 @@ describe("FR-837 (R906 3): the shared helper removes regular files only, in both
 
 // ---------- Ruling 3: the sweeps ----------
 
-const KINDS = ["worker-", "worker-ocr-", "worker-proxy-", "worker-edit-"] as const;
+const KINDS = ["worker-", "worker-ocr-", "worker-proxy-", "worker-edit-", "worker-sealed-"] as const;
 
 describe("FR-837 (R896 3): the names setAsideAndHold makes", () => {
-  it("N1. a set-aside folder of a worker job, an OCR item, a viewing-copy item and a transcript edit matches; the plain work folder of each kind, and other work folders, do not", async () => {
+  it("N1. a set-aside folder of a worker job, an OCR item, a viewing-copy item, a transcript edit and a job's sealed result (decision 38 b) matches; the plain work folder of each kind, and other work folders, do not", async () => {
     const dir = join(kit.tmp, "names");
     await mkdir(dir, { recursive: true });
     for (const kind of KINDS) {
@@ -475,21 +481,27 @@ describe("FR-837 (R896 3): the names setAsideAndHold makes", () => {
   });
 });
 
-/** Leaves under `.tmp` (none in use) a set-aside folder of each kind and a plain stale `worker-<uuid>`, each holding a file. */
-async function leftovers() {
+/** The two places of the work folders, and how each is found: the library's `.tmp`, the app's private folder (decision 38 b). */
+const places: Array<[string, () => Promise<string>]> = [
+  ["", async () => tmpDir()],
+  [", in the private folder", () => privateFolder(kit.lib.root)],
+];
+
+/** Leaves in `place` (none in use) a set-aside folder of each kind and a plain stale `worker-<uuid>`, each holding a file. */
+async function leftovers(place: string) {
   const aside: Linked[] = [];
   const asideNames: string[] = [];
   for (const kind of KINDS) {
     const name = `${kind}${randomUUID()}-${randomUUID()}`;
-    await mkdir(join(tmpDir(), name, "in"), { recursive: true });
-    await writeFile(join(tmpDir(), name, "in", "input.mp3"), `decrypted input ${MARK} ${kind}`);
+    await mkdir(join(place, name, "in"), { recursive: true });
+    await writeFile(join(place, name, "in", "input.mp3"), `decrypted input ${MARK} ${kind}`);
     asideNames.push(name);
-    aside.push(...(await linksTo(join(tmpDir(), name))));
+    aside.push(...(await linksTo(join(place, name))));
   }
   const plainName = `worker-${randomUUID()}`;
-  await mkdir(join(tmpDir(), plainName, "out"), { recursive: true });
-  await writeFile(join(tmpDir(), plainName, "out", "transcript.vtt"), `WEBVTT interrupted ${MARK}`);
-  const plain = await linksTo(join(tmpDir(), plainName));
+  await mkdir(join(place, plainName, "out"), { recursive: true });
+  await writeFile(join(place, plainName, "out", "transcript.vtt"), `WEBVTT interrupted ${MARK}`);
+  const plain = await linksTo(join(place, plainName));
   return { aside, asideNames, plain, plainName };
 }
 
@@ -504,32 +516,37 @@ const sweeps: Array<[string, () => Promise<unknown>]> = [
     },
   ],
 ];
+/** Each sweep, for each of the two places. */
+const swept = () => sweeps.flatMap(([label, sweep]) => places.map(([where, find]) => [label, sweep, where, find] as const));
 
 describe("FR-837 (R896 3): the sweeps overwrite what a destruction had set aside", () => {
-  for (const [label, sweep] of sweeps) {
-    it(`S1 (${label}). each set-aside folder is overwritten before it is removed (hard links read zeros over their full length); a plain stale worker folder is removed plainly (its hard link still reads its bytes)`, async () => {
-      const left = await leftovers();
+  for (const [label, sweep, where, find] of swept()) {
+    it(`S1 (${label}${where}). each set-aside folder is overwritten before it is removed (hard links read zeros over their full length); a plain stale worker folder is removed plainly (its hard link still reads its bytes)`, async () => {
+      const place = await find();
+      const left = await leftovers(place);
       expect(left.aside).toHaveLength(KINDS.length);
       await sweep();
       expect(await overwritten(left.aside)).toEqual(left.aside.map(() => true));
       expect(await intact(left.plain)).toEqual([true]);
-      expect(await readdir(tmpDir())).toEqual([]);
+      expect(await readdir(place)).toEqual([]);
     });
 
-    it(`S2 (${label}). an overwrite that fails: the set-aside folder is still removed`, async () => {
-      const left = await leftovers();
+    it(`S2 (${label}${where}). an overwrite that fails: the set-aside folder is still removed`, async () => {
+      const place = await find();
+      const left = await leftovers(place);
       shredSeams.failFor = (p) => left.asideNames.some((n) => p.includes(n));
       await sweep();
-      expect(await readdir(tmpDir())).toEqual([]);
+      expect(await readdir(place)).toEqual([]);
     });
   }
 });
 
 describe("FR-837 (R906 7): a sweep's overwrite of a set-aside folder carries on past a failure and never follows a link", () => {
-  for (const [label, sweep] of sweeps) {
-    it(`S3 (${label}). a set-aside folder with partA and partB, the overwrite of the first one tried made to fail: the other still reads zeros over its full length (a hard link taken beforehand), and the folder is gone`, async () => {
+  for (const [label, sweep, where, find] of swept()) {
+    it(`S3 (${label}${where}). a set-aside folder with partA and partB, the overwrite of the first one tried made to fail: the other still reads zeros over its full length (a hard link taken beforehand), and the folder is gone`, async () => {
+      const place = await find();
       const name = `worker-${randomUUID()}-${randomUUID()}`;
-      const dir = join(tmpDir(), name);
+      const dir = join(place, name);
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "partA"), `decrypted part A ${MARK}`);
       await writeFile(join(dir, "partB"), `decrypted part B ${MARK} and some more bytes`);
@@ -546,21 +563,22 @@ describe("FR-837 (R906 7): a sweep's overwrite of a set-aside folder carries on 
       const other = links.filter((l) => !l.link.endsWith(basename(failed!)));
       expect(other).toHaveLength(1);
       expect(await overwritten(other)).toEqual([true]);
-      expect(await readdir(tmpDir())).toEqual([]);
+      expect(await readdir(place)).toEqual([]);
     });
 
-    it(`S4 (${label}). a set-aside folder holding a symbolic link to a person's file, and a symbolic link WITH a set-aside name to a person's folder: only the links go; the person's files are byte-identical`, async () => {
+    it(`S4 (${label}${where}). a set-aside folder holding a symbolic link to a person's file, and a symbolic link WITH a set-aside name to a person's folder: only the links go; the person's files are byte-identical`, async () => {
+      const place = await find();
       const persons = join(kit.tmp, "my-files", randomUUID());
       await mkdir(persons, { recursive: true });
       const theirFile = join(persons, "notes.txt");
       const theirs = `a person's own notes ${MARK}`;
       await writeFile(theirFile, theirs);
-      const dir = join(tmpDir(), `worker-ocr-${randomUUID()}-${randomUUID()}`);
+      const dir = join(place, `worker-ocr-${randomUUID()}-${randomUUID()}`);
       await mkdir(dir, { recursive: true });
       await symlink(theirFile, join(dir, "linked.txt"));
-      await symlink(persons, join(tmpDir(), `worker-edit-${randomUUID()}-${randomUUID()}`));
+      await symlink(persons, join(place, `worker-edit-${randomUUID()}-${randomUUID()}`));
       await sweep();
-      expect(await readdir(tmpDir())).toEqual([]);
+      expect(await readdir(place)).toEqual([]);
       expect(await readdir(persons)).toEqual(["notes.txt"]);
       expect(await readFile(theirFile, "utf8")).toBe(theirs);
     });
@@ -568,9 +586,10 @@ describe("FR-837 (R906 7): a sweep's overwrite of a set-aside folder carries on 
 });
 
 describe("FR-837 (R910 3): a sweep's overwrite of a set-aside folder is finished before the folder is removed", () => {
-  for (const [label, sweep] of sweeps) {
-    it(`S5 (${label}). a set-aside folder holding 48 files in two levels: when the sweep has returned, every file reads zeros over its full length (hard links taken beforehand), and the folder is gone`, async () => {
-      const dir = join(tmpDir(), `worker-proxy-${randomUUID()}-${randomUUID()}`);
+  for (const [label, sweep, where, find] of swept()) {
+    it(`S5 (${label}${where}). a set-aside folder holding 48 files in two levels: when the sweep has returned, every file reads zeros over its full length (hard links taken beforehand), and the folder is gone`, async () => {
+      const place = await find();
+      const dir = join(place, `worker-proxy-${randomUUID()}-${randomUUID()}`);
       for (const sub of ["in", join("in", "parts")]) {
         await mkdir(join(dir, sub), { recursive: true });
         for (let i = 0; i < 24; i++) await writeFile(join(dir, sub, `part-${i}.bin`), Buffer.alloc(16 * 1024 + i, `decrypted ${MARK} ${sub} ${i} `));
@@ -579,7 +598,7 @@ describe("FR-837 (R910 3): a sweep's overwrite of a set-aside folder is finished
       expect(links).toHaveLength(48);
       await sweep();
       expect(await overwritten(links)).toEqual(links.map(() => true));
-      expect(await readdir(tmpDir())).toEqual([]);
+      expect(await readdir(place)).toEqual([]);
     });
   }
 });

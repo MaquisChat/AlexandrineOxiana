@@ -760,8 +760,11 @@ export function setAsideAndHold(path: string): string | undefined {
 }
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-/** A work folder `setAsideAndHold` moved aside: a worker job's, an OCR or viewing-copy item's or a transcript edit's, then `-<uuid>`. */
-const SET_ASIDE = new RegExp(`^worker-(?:(?:ocr|proxy|edit)-)?${UUID}-${UUID}$`);
+/**
+ * A work folder `setAsideAndHold` moved aside: a worker job's (or that of its sealed result, decision 38 b), an OCR or
+ * viewing-copy item's or a transcript edit's, then `-<uuid>`.
+ */
+const SET_ASIDE = new RegExp(`^worker-(?:(?:ocr|proxy|edit|sealed)-)?${UUID}-${UUID}$`);
 
 /**
  * FR-837 (R896 3): whether a `.tmp` entry's name is one `setAsideAndHold` made (a folder a destruction set aside, to be

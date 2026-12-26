@@ -9,6 +9,8 @@ export interface Job {
   label: string;
   done: number;
   total: number;
+  /** Its unencrypted copy lies in the private folder of this computer (decision 38 b): the screen says so beside this list. */
+  privateCopy?: boolean;
 }
 
 export function JobsIndicator({ jobs }: { jobs: Job[] }) {

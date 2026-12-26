@@ -24,6 +24,7 @@ import { openTestRepo } from "./repo/testing.js";
 import { scanIncompleteLines } from "./repo/incomplete-lines.js";
 import { WorkerClient, WorkerUnavailableError, publishSeams, type JobResult } from "./worker-client.js";
 import { stubWorker as sharedStubWorker, type StubWorker } from "./worker-testing.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 const TOKEN = "stub-token-0123456789";
 const OPEN_GOV = `identifiability:
@@ -104,8 +105,12 @@ async function finishedAndPending(projectId: string): Promise<{ done: string; pe
   return { done: r.id, pending, input, output };
 }
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-job-journal-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   // Job inputs and outputs live in the library's work folder (R379: the journal stores no absolute
@@ -122,6 +127,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

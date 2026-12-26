@@ -27,6 +27,7 @@ import { HttpClient } from "../lookup/index.js";
 import type { Repo } from "../repo/repo.js";
 import { WatchRegisterUnwritableError } from "../repo/watch-register.js";
 import { openTestRepo } from "../repo/testing.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 import { ATTACH_REASONS, createAttach, type Attach } from "./attach.js";
 import { POINTER_REASON, contentState, ignoredName as ignoredNameLocal } from "./watch-local.js";
 import { WATCH_CHOICES_FILE, getWatchChoices, getWatchDownloadCount, reserveWatchDownload, setWatchChoices, type WatchChoices } from "./watch-choices.js";
@@ -193,8 +194,12 @@ async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   }
 }
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-watch-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester" });
@@ -225,6 +230,7 @@ afterEach(async () => {
   await agent.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

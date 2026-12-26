@@ -14,6 +14,7 @@ import { Writable } from "node:stream";
 import { WorkerClient, WorkerJobError, WorkerUnavailableError, deviceDeps, listSchedules, plainReason, readRun, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
+import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
 import type { RunEnd } from "./downloads.js";
 import { ApiError } from "./errors.js";
 import type { ProfileCheckDeps } from "./profile-checks.js";
@@ -305,8 +306,12 @@ async function auditLines(pid: string): Promise<number> {
   return n;
 }
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-profile-checks-"));
+  temp = ownTempPlace(tmp);
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
   profileFile = join(tmp, "profile.json");
   profiles = Object.fromEntries(HANDLES.map((h, i) => [h, profile(h, idOf(i + 1))]));
@@ -336,6 +341,7 @@ afterEach(async () => {
   process.env.PATH = savedEnv.PATH;
   if (savedEnv.FAKE_PROFILE_FILE === undefined) delete process.env.FAKE_PROFILE_FILE;
   else process.env.FAKE_PROFILE_FILE = savedEnv.FAKE_PROFILE_FILE;
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

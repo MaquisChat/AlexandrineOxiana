@@ -32,6 +32,7 @@ import { ApiClientError, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type A
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, readWithin } from "../api/firstRead";
 import { errorText } from "../api/library";
 import { UserText } from "./UserText";
+import { WorkingCopyNotice } from "./WorkingCopyNotice";
 import "./WorkLines.css";
 
 /** A screen's own event stream, handed to the lines (R679 A1): every event it receives and every (re)opening. */
@@ -49,6 +50,8 @@ export interface WorkLinesProps {
   streamQuietMs?: number;
   /** The screen's own event stream (R679 A1): with it, the lines open no stream of their own. */
   events?: WorkLinesEvents;
+  /** The project's jobs keep their unencrypted copies in the private folder of this computer: said while one runs (decision 38 b). */
+  privateCopies?: boolean;
 }
 
 /**
@@ -185,7 +188,7 @@ interface ProblemsView {
   copied?: string;
 }
 
-export function WorkLines({ client, projectId, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS, events }: WorkLinesProps) {
+export function WorkLines({ client, projectId, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS, events, privateCopies = false }: WorkLinesProps) {
   const api = useMemo(() => backgroundApi(client), [client]);
   const headingId = useId();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -488,6 +491,8 @@ export function WorkLines({ client, projectId, streamOpenMs = STREAM_OPEN_TIMEOU
   const listOfProject = list && list.projectId === projectId ? list : null;
   const listLines = listOfProject ? transcriptionLines(listOfProject) : {};
   const notice = lost || failed.runs || failed.list;
+  /** A run between two downloads, or one waiting its turn, has no copy. A paused list finishes the recording in hand. */
+  const copying = privateCopies && (mine.some((r) => r.state === "downloading") || listOfProject?.current !== undefined);
   /** R679 A5: nothing visible with no run, an idle empty list, no notice and no status sentence. */
   const visible = mine.length > 0 || listLines.title !== undefined || notice || stopped || holdFocus;
   if (!visible) return null;
@@ -543,6 +548,7 @@ export function WorkLines({ client, projectId, streamOpenMs = STREAM_OPEN_TIMEOU
       {listOfProject && listLines.title !== undefined && (
         <ListLine list={listOfProject} title={listLines.title} time={listLines.time} why={listLines.why} busy={busy.has("list")} error={errors.list} onAction={listAction} onRemove={removeList} />
       )}
+      {copying && <WorkingCopyNotice />}
     </section>
   );
 }

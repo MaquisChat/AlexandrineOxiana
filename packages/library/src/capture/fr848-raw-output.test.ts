@@ -33,6 +33,7 @@ import { ProjectLockedError } from "../repo/errors.js";
 import { openTestRepo } from "../repo/testing.js";
 import { destroyRaw, retentionSeams } from "../retention.js";
 import { WorkerClient, WorkerUnavailableError, publishSeams, type JobResult, type WorkerJob } from "../worker-client.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 import { createLinkCapture, type CaptureOutcome } from "./link-capture.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
 
@@ -96,6 +97,8 @@ const YT_POST = "fakeDance01";
 const COMMENT_MARKERS = ["Lovely!", "commenter_one", "FAKECOOKIE"];
 
 let tmp: string;
+/** The test's own temporary place: an encrypted project's download is there while it runs (decision 38 b). */
+let temp: OwnTempPlace;
 let lib: Library;
 let ring: KeyRing;
 let repo: Repo;
@@ -127,6 +130,7 @@ function deps(): Deps {
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr848-capture-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   handle = new IndexHandle(lib.root);
@@ -157,6 +161,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

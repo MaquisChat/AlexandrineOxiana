@@ -12,7 +12,7 @@ import { spawn, spawnSync, type StdioOptions } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { PassThrough } from "node:stream";
@@ -57,6 +57,7 @@ import {
   type JobResult,
   type WorkerJob,
 } from "./worker-client.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const STANDIN = resolve(HERE, "../tests/fixtures/job-process-standin.mjs");
@@ -590,7 +591,11 @@ let endpoint: { baseUrl: string; token: string };
 
 const release = () => writeFile(join(control, "release"), "");
 const heldBy = (p: JobProcess) => existsSync(join(control, `held-${p.pid}`));
-const workDirs = async () => (await import("node:fs/promises")).readdir(join(kit.lib.root, ".tmp")).then((n) => n.filter((x) => x.startsWith("worker-")).sort(), () => [] as string[]);
+/** The test's own temporary place, with the app's private folder in it, where an encrypted project's copies lie (decision 38 b). */
+let temp: OwnTempPlace;
+/** The helper jobs' work folders: a plain project's in `.tmp`, an encrypted project's in the private folder. */
+const workPaths = () => [join(kit.lib.root, ".tmp"), temp.copies()].flatMap((d) => (existsSync(d) ? readdirSync(d) : []).filter((n) => n.startsWith("worker-")).map((n) => join(d, n)));
+const workDirs = async () => workPaths().map((p) => basename(p)).sort();
 
 async function walk(dir: string, base = ""): Promise<string[]> {
   const { readdir } = await import("node:fs/promises");
@@ -609,12 +614,17 @@ async function walk(dir: string, base = ""): Promise<string[]> {
   return out;
 }
 
-/** Every file under the library's folder holding the recording's bytes or the transcript's words in the clear. */
+/**
+ * Every file under the library's folder, or in the private folder (as "private/…"), holding the recording's bytes or the
+ * transcript's words in the clear.
+ */
 async function plainFiles(marks: string[] = [IN_MARK, OUT_MARK]): Promise<string[]> {
   const found: string[] = [];
-  for (const rel of await walk(kit.lib.root)) {
-    const raw = await readFile(join(kit.lib.root, rel)).catch(() => Buffer.alloc(0));
-    if (marks.some((m) => raw.includes(m))) found.push(rel);
+  for (const [place, shown] of [[kit.lib.root, ""], [temp.copies(), "private/"]] as const) {
+    for (const rel of await walk(place)) {
+      const raw = await readFile(join(place, rel)).catch(() => Buffer.alloc(0));
+      if (marks.some((m) => raw.includes(m))) found.push(shown + rel);
+    }
   }
   return found.sort();
 }
@@ -756,6 +766,7 @@ function liveLauncher(mode: string) {
 describe("FR-828 point 4: the engine runs each transcription in its own process and ends it", () => {
   beforeEach(async () => {
     kit = await makeKit("ao-fr828-engine-");
+    temp = ownTempPlace(kit.tmp);
     files = join(kit.lib.root, ".tmp", "test-files");
     await mkdir(files, { recursive: true });
     httpRequests = [];
@@ -785,6 +796,7 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     await release().catch(() => {});
     for (const c of cleanups.splice(0)) await c();
     for (const p of started.splice(0)) if (alive(p.pid)) process.kill(p.pid!, "SIGKILL");
+    temp.restore();
     await kit.close();
   });
 
@@ -797,7 +809,7 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
     const proc = launcher.procs[0]!;
     expect(alive(proc.pid)).toBe(true);
-    expect(await plainFiles()).toEqual(expect.arrayContaining([expect.stringMatching(/^\.tmp\/worker-[^/]+\/in\//), expect.stringMatching(/^\.tmp\/worker-[^/]+\/out\/partial\.txt$/)]));
+    expect(await plainFiles()).toEqual(expect.arrayContaining([expect.stringMatching(/^private\/worker-[^/]+\/in\//), expect.stringMatching(/^private\/worker-[^/]+\/out\/partial\.txt$/)]));
 
     const t0 = Date.now();
     void kit.repo.lockProject(p.id);
@@ -985,7 +997,7 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
     const waiting = track(c.submit(e.p.id, tjob(e.input, true)));
     // Waiting for the slot: its input decrypted, its process's temporary folder made (the last step before the wait).
-    await until(async () => (await workDirs()).filter((d) => existsSync(join(kit.lib.root, ".tmp", d, "tmp"))).length === 2);
+    await until(() => workPaths().filter((d) => existsSync(join(d, "tmp"))).length === 2);
     void kit.repo.lockProject(e.p.id);
     // Its wait ends at the lock, while the first still holds the slot.
     await until(() => waiting.settled, 5_000).catch(() => {});
@@ -1073,7 +1085,7 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     const r = (await c.submit(p.id, tjob(input, true))) as JobResult;
     expect(r.encrypted).toBe(true);
     expect(seen.length).toBe(2);
-    expect(seen.flat().filter((f) => !/^\.tmp\/worker-[^/]+\/in\//.test(f))).toEqual([]);
+    expect(seen.flat().filter((f) => !/^private\/worker-[^/]+\/in\//.test(f))).toEqual([]);
     const { key } = projectDataKey(kit.repo, p.id)!;
     for (const f of r.files) expect(Buffer.from(await decryptBytes(() => key, await readFile(f))).toString("utf8")).toBe(TEXTS[f.slice(f.lastIndexOf("/") + 1) as keyof typeof TEXTS]);
     expect(report(launcher.procs[0]!.pid!).request.params).toEqual({ returnText: true });
@@ -1655,11 +1667,13 @@ process.stdin.on("end", () => process.exit(0));
 describe("FR-828 point 4: the command line's worker gives the launcher", () => {
   beforeEach(async () => {
     kit = await makeKit("ao-fr828-cli-");
+    temp = ownTempPlace(kit.tmp);
     files = join(kit.lib.root, ".tmp", "test-files");
     await mkdir(files, { recursive: true });
   });
   afterEach(async () => {
     for (const c of cleanups.splice(0)) await c();
+    temp.restore();
     await kit.close();
   });
 

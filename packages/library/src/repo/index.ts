@@ -2,6 +2,8 @@ export { Repo, openRepo, projectWarnings, setProjectTimeZone, setProjectAutomati
 export { RECOVERY_CODE_UNSHOWN_WARNING } from "./projects.js";
 // The project's rules as a capture reads them (null when they cannot be read): scheduled checks are held then (R829).
 export { projectPolicy } from "./repo.js";
+// Decision 38 (b): where the working copies of a project's helper jobs lie (for the notice about them).
+export { copiesInPrivateFolder } from "./repo.js";
 export { listSchedules, setSchedule, pauseSchedule, resumeSchedule, removeSchedule, recordScheduleAttempt, recordScheduleOutcome } from "./repo.js";
 export { awaitsOutcome, scheduledOptions, SchedulesNewerError, SchedulesUnreadableError, type ProfileSchedule, type ScheduleInput } from "./schedules.js";
 export { GOVERNANCE_MAX_BYTES, GovernanceConflictError, GovernanceLooseningError, GOVERNANCE_UNOPENABLE_SAVE, type GovernanceFileState, type GovernanceRepair } from "./governance-edit.js";

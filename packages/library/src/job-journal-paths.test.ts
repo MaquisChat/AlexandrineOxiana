@@ -25,6 +25,7 @@ import { openTestRepo } from "./repo/testing.js";
 import { transcriptionJob, transcriptionRerun } from "./transcription-jobs.js";
 import { WorkerClient, WorkerJobError, WorkerUnavailableError } from "./worker-client.js";
 import { stubWorker, type StubJob, type StubWorker } from "./worker-testing.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 let tmp: string;
 let lib: Library;
@@ -50,8 +51,12 @@ function deps(): Deps {
 const openRepo = (l: Library) => openTestRepo(l, ring, { scryptN: 2 ** 10, actor: "tester", tz: "UTC" });
 const kit = (): Kit => ({ repo, clock }) as unknown as Kit;
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-job-paths-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   repo = await openRepo(lib);
@@ -61,6 +66,7 @@ afterEach(async () => {
   for (const c of closers.splice(0)) await c();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

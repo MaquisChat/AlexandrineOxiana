@@ -21,6 +21,7 @@ import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } f
 import { appendJobRecords, readJobJournal, type JobRecord } from "../../../packages/library/src/job-journal.js";
 import { projectDataKey } from "../../../packages/library/src/repo/repo.js";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
+import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -238,8 +239,12 @@ function listEvent(pid: string, pred: (l: TranscriptionListSummary) => boolean):
   });
 }
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-transcription-list-"));
+  temp = ownTempPlace(tmp);
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
   logs = "";
   clock = new Date("2026-11-26T10:00:00.000Z");
@@ -251,6 +256,7 @@ afterEach(async () => {
   svc = undefined;
   await worker?.close();
   worker = undefined;
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

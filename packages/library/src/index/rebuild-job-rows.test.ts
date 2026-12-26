@@ -24,6 +24,7 @@ import { stubWorker, type StubWorker } from "../worker-testing.js";
 import { getMeta, IndexHandle } from "./db.js";
 import { isIndexStale, rebuildIndex, rebuildIndexIfNeeded } from "./rebuild.js";
 import { createIndexSink } from "./sink.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 
 /** A step run once a file has been read and before its reader goes on (unset: reads as they are). */
 const afterRead = vi.hoisted(() => ({ step: undefined as undefined | ((path: string) => Promise<void>) }));
@@ -44,8 +45,12 @@ let project: Project;
 let files: string;
 const closers: Array<() => Promise<void> | void> = [];
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   kit = await makeKit("ao-rebuild-jobs-");
+  temp = ownTempPlace(kit.tmp);
   handle = new IndexHandle(kit.lib.root);
   await kit.reopen({ index: createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring }) });
   project = await makeProject(kit);
@@ -60,6 +65,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const c of closers.splice(0)) await c();
   handle.close();
+  temp.restore();
   await kit.close();
 });
 

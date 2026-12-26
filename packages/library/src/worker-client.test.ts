@@ -18,6 +18,7 @@ import { randomUUID } from "node:crypto";
 import { journalPath, type JobRecord } from "./job-journal.js";
 import { JobInterruptedError, WorkerJobError, WorkerUnavailableError, WorkerClient, startWorker, type WorkerHandle, type WorkerJob } from "./worker-client.js";
 import { stubWorker as sharedStubWorker } from "./worker-testing.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 const FAST = 2 ** 10;
 const TOKEN = "stub-token-0123456789";
@@ -66,18 +67,19 @@ async function auditEvents(projectFolder: string): Promise<AuditEvent[]> {
   return out;
 }
 
+/** The jobs' work folders: in the library's `.tmp`, and (an encrypted project's, decision 38 b) in the private folder. */
 async function workerTempDirs(): Promise<string[]> {
-  try {
-    return (await readdir(join(lib.root, ".tmp"))).filter((n) => n.startsWith("worker-"));
-  } catch {
-    return [];
-  }
+  return (await Promise.all([join(lib.root, ".tmp"), temp.copies()].map((d) => readdir(d).catch(() => [] as string[])))).flat().filter((n) => n.startsWith("worker-"));
 }
 
 const jobRows = () => db.prepare("SELECT id, project_id, kind, status FROM jobs ORDER BY created_at, id").all() as Array<Record<string, string>>;
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-worker-client-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   // Job inputs and outputs live in the library's work folder (R379: the journal stores no absolute
@@ -93,11 +95,12 @@ afterEach(async () => {
   db.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 
 describe("WorkerClient.submit", () => {
-  it("decrypts an encrypted input into <Library>/.tmp, encrypts the outputs and removes the temp folder", async () => {
+  it("decrypts an encrypted input into the private folder, encrypts the outputs and removes the temp folder", async () => {
     const { project } = await repo.createProject({ name: "E", governanceYaml: "captureMethods: [manual_upload]\n", encryption: { enabled: true, passphrase: "pw" } });
     const { key, keyId } = projectDataKey(repo, project.id)!;
     const input = join(files, "audio.m4a.enc");
@@ -121,7 +124,7 @@ describe("WorkerClient.submit", () => {
       type: "audio.transcribe", input, inputEncrypted: true, output, params: { model: "tiny" }, onProgress: (p) => progress.push(p),
     });
 
-    expect(String(seen.input).startsWith(join(lib.root, ".tmp", "worker-"))).toBe(true);
+    expect(String(seen.input).startsWith(join(temp.copies(), "worker-"))).toBe(true);
     expect(seen.plaintext).toBe("secret audio bytes");
     if (process.platform !== "win32") {
       expect(seen.dirMode).toBe(0o700);
@@ -156,7 +159,7 @@ describe("WorkerClient.submit", () => {
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(WorkerJobError);
     expect((err as WorkerJobError).code).toBe("UNSUPPORTED_INPUT");
-    expect(workerInput.startsWith(join(lib.root, ".tmp", "worker-"))).toBe(true);
+    expect(workerInput.startsWith(join(temp.copies(), "worker-"))).toBe(true);
     expect(existsSync(workerInput)).toBe(false);
     expect(await workerTempDirs()).toEqual([]);
     expect(existsSync(join(files, "out", "proxy.mp4"))).toBe(false);

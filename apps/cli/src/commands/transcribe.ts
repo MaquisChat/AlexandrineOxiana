@@ -3,7 +3,7 @@ import type { Command } from "commander";
 import { NoMediaError, PolicyDeniedError, WorkerJobError, WorkerUnavailableError, createLinkCapture } from "@ao/library";
 import { EXIT, ExitError } from "../errors.js";
 import { folderLabel, visible } from "../output.js";
-import { parseLanguage, parseModel, withProject } from "./common.js";
+import { parseLanguage, parseModel, sayWorkingCopy, withProject } from "./common.js";
 import { resolveSource } from "./sources.js";
 
 export function registerTranscribe(program: Command): void {
@@ -22,6 +22,7 @@ export function registerTranscribe(program: Command): void {
         const worker = await s.needWorker();
         const capture = createLinkCapture({ repo: s.repo, worker: worker.client, ...(s.index ? { index: s.index } : {}) });
         out.progress("Transcribing (this can take a while)...");
+        await sayWorkingCopy(s, project.id, out);
         let r;
         try {
           r = await capture.transcribeSource(project.id, sf.source.id, { ...(model ? { model } : {}), ...(language ? { language } : {}) });

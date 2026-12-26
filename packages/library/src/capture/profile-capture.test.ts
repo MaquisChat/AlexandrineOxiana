@@ -24,6 +24,7 @@ import { createLinkCapture, type CaptureOutcome, type LinkCapture } from "./link
 import type { RunHooks } from "./profile-capture.js";
 import type { ProfileEntry } from "./profile-snapshot.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 
 const FAST = 2 ** 10;
 const GOV = `identifiability:
@@ -181,8 +182,12 @@ async function readMaybeEncrypted(path: string): Promise<string> {
 
 const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-profile-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   handle = new IndexHandle(lib.root);
@@ -208,6 +213,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

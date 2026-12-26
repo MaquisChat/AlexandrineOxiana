@@ -1065,6 +1065,7 @@ export function FindAcquire({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
             libApi={libApi}
             lib={lib}
             project={project}
+            copiesPrivate={(pid) => list.find((p) => p.id === pid)?.privateCopies === true}
             collectionId={collectionId}
             text={text}
             setText={setText}
@@ -1158,6 +1159,8 @@ function ProjectQueue(props: {
   libApi: FindLibraryApi;
   lib: LibraryApi;
   project: ProjectSummary;
+  /** Whether this project's helper jobs keep their unencrypted copies in the private folder (decision 38 b); a record of another project is shown here too. */
+  copiesPrivate: (projectId: string) => boolean;
   collectionId: string;
   text: string;
   setText: (t: string) => void;
@@ -2573,6 +2576,7 @@ function ProjectQueue(props: {
             projectId={openSource.projectId}
             sourceId={openSource.sourceId}
             readOnly={readOnly || openSource.projectId !== projectId}
+            privateCopies={props.copiesPrivate(openSource.projectId)}
             firstReadMs={firstReadMs}
             onLocked={() => (openSource.projectId === projectId ? markLocked() : setOpenSource(null))}
             onClose={() => {

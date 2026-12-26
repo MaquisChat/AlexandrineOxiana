@@ -2,7 +2,8 @@
  * FR-834: a destruction ends the media worker's jobs that run on its files, and destroys their work folders.
  *
  * While the worker runs a job on a file, the job's work folder `<library>/.tmp/worker-<id>/` holds the worker's results
- * (a transcript, OCR text, a viewing copy) and, in an encrypted project, a decrypted copy of the input. A destruction of
+ * (a transcript, OCR text, a viewing copy); an encrypted project's lies in the app's private folder of this computer
+ * (decision 38 b) and holds a decrypted copy of the input too. A destruction of
  * that file (and of what was made from it) ends every such job before its change, as a lock ends an encrypted project's
  * job (one cancel, a wait bounded by LOCK_CANCEL_BOUND_MS, the job's promise settled), in plain projects too; every file
  * of the work folder is overwritten and then unlinked with the destruction's own `shredPath`, and an empty file holds the
@@ -45,6 +46,7 @@ import {
   type JobResult,
   type WorkerJob,
 } from "./worker-client.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 // FR-837 (R892): `renameSync` is wrapped (pass-through unless a test sets the hook), as in fr834-review-fix.test.ts.
 const hooks = vi.hoisted(() => ({
@@ -68,6 +70,8 @@ const IN_MARK = "FR834-input-audio-Pq7Wd3";
 const OUT_MARK = "FR834-output-words-Kx2Hb9";
 
 let kit: Kit;
+/** The test's own temporary place, with the app's private folder in it, where an encrypted project's copies lie (decision 38 b). */
+let temp: OwnTempPlace;
 const closers: Array<() => Promise<void> | void> = [];
 /** Lets go of what a test held back (before the clients close: a close waits for a finish step in progress). */
 const releases: Array<() => void> = [];
@@ -76,6 +80,7 @@ const onUnhandled = (e: unknown) => void unhandled.push(e);
 
 beforeEach(async () => {
   kit = await makeKit("ao-fr834-");
+  temp = ownTempPlace(kit.tmp);
   unhandled.length = 0;
   process.on("unhandledRejection", onUnhandled);
   process.on("uncaughtException", onUnhandled);
@@ -91,6 +96,7 @@ afterEach(async () => {
   process.off("unhandledRejection", onUnhandled);
   process.off("uncaughtException", onUnhandled);
   for (const c of closers.splice(0)) await c();
+  temp.restore();
   await kit.close();
 });
 
@@ -243,25 +249,26 @@ async function walkFiles(dir: string, base = ""): Promise<string[]> {
 const tmpDir = () => join(kit.lib.root, ".tmp");
 const abs = (rel: string) => join(kit.lib.root, ...rel.split("/"));
 
-/** Every file under the library's `.tmp` holding the given marks in the clear. */
-async function plainInTmp(marks: string[] = [IN_MARK, OUT_MARK]): Promise<string[]> {
+/** Every file in `places` holding one of the marks in the clear. */
+async function plainIn(places: string[], marks: string[]): Promise<string[]> {
   const found: string[] = [];
-  for (const rel of await walkFiles(tmpDir())) {
-    const raw = await readFile(join(tmpDir(), rel)).catch(() => null);
-    if (raw && marks.some((m) => raw.includes(m))) found.push(rel);
+  for (const place of places) {
+    for (const rel of await walkFiles(place)) {
+      const raw = await readFile(join(place, rel)).catch(() => null);
+      if (raw && marks.some((m) => raw.includes(m))) found.push(rel);
+    }
   }
   return found.sort();
 }
 
-/** Every file of the whole library holding the mark in the clear. */
-async function plainAnywhere(mark: string): Promise<string[]> {
-  const found: string[] = [];
-  for (const rel of await walkFiles(kit.lib.root)) {
-    const raw = await readFile(join(kit.lib.root, rel)).catch(() => null);
-    if (raw && raw.includes(mark)) found.push(rel);
-  }
-  return found.sort();
-}
+/** Every file under the library's `.tmp`, or in the private folder, holding the given marks in the clear. */
+const plainInTmp = (marks: string[] = [IN_MARK, OUT_MARK]) => plainIn([tmpDir(), temp.copies()], marks);
+
+/** Every file of the whole library, or in the private folder, holding the mark in the clear. */
+const plainAnywhere = (mark: string) => plainIn([kit.lib.root, temp.copies()], [mark]);
+
+/** Every file under the library's `.tmp` and in the private folder. */
+const workFiles = async () => [...(await walkFiles(tmpDir())), ...(await walkFiles(temp.copies()))];
 
 /** Hard links (outside the library) to each file now in `dir`: an overwrite in place shows through them, an unlink does not. */
 async function linksTo(dir: string): Promise<Array<{ name: string; link: string; size: number }>> {
@@ -286,7 +293,8 @@ async function overwritten(links: Array<{ link: string; size: number }>): Promis
   return out;
 }
 
-const workEntries = async () => (await readdir(tmpDir()).catch(() => [] as string[])).filter((n) => n.startsWith("worker-")).sort();
+/** The work folders by name: in `.tmp`, and (an encrypted project's helper jobs) in the private folder. */
+const workEntries = async () => (await Promise.all([tmpDir(), temp.copies()].map((d) => readdir(d).catch(() => [] as string[])))).flat().filter((n) => n.startsWith("worker-")).sort();
 
 async function rawSource(p: Project, extra = 0, mark = IN_MARK): Promise<SourceFile> {
   const files = [{ path: await scratchFile(kit, "interview.mp3", `RAW interview audio bytes ${mark}`), role: "original" as const, handling: "copy" as const }];
@@ -427,7 +435,7 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     const t = await transcribe(c, p, sf);
     await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
     const dir = `worker-${t.id}`;
-    const links = await linksTo(join(tmpDir(), dir));
+    const links = await linksTo(join(temp.copies(), dir));
     expect(links.map((l) => l.name.replace(/^in\/.*$/, "in/<input>")).sort()).toEqual(["in/<input>", "out/segments.json", "out/transcript.vtt"]);
     expect((await plainInTmp([IN_MARK])).length).toBe(1);
 
@@ -438,7 +446,7 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     expect(await overwritten(links)).toEqual([true, true, true]);
     expect(await plainAnywhere(IN_MARK)).toEqual([]);
     expect(await plainAnywhere(OUT_MARK)).toEqual([]);
-    expect((await stat(join(tmpDir(), dir))).size).toBe(0);
+    expect((await stat(join(temp.copies(), dir))).size).toBe(0);
     await expect(writeTranscript(worker.jobs[0]!)).rejects.toThrow();
     expect(worker.jobs[0]!.cancelAsks).toBe(1);
     expect(c.heldKeys).toBe(0);
@@ -687,7 +695,7 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     const dir = `worker-${t.id}`;
     // FR-828 Part 0 (C.5.2): the lock takes the set-aside folder, and a file with a second name is never written there
     // (B1): read descriptors held on its files (not hard links) show the zeros.
-    const held = (await walkFiles(join(tmpDir(), dir))).map((rel) => openSync(join(tmpDir(), dir, rel), "r"));
+    const held = (await walkFiles(join(temp.copies(), dir))).map((rel) => openSync(join(temp.copies(), dir, rel), "r"));
     onTestFinished(() => held.forEach((fd) => closeSync(fd)));
     kit.clock.now = DAY;
     const err = await destroyRaw(kit.repo, p.id, [original.id], "tester").catch((e: unknown) => e);
@@ -725,25 +733,25 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     const worker = await heldWorker(writeTranscript, "slow", {
       onCancel: async () => {
         locked = true;
-        asideBefore = readdirSync(tmpDir()).filter((n) => n.startsWith(`${dir}-`));
+        asideBefore = readdirSync(temp.copies()).filter((n) => n.startsWith(`${dir}-`));
         await kit.repo.lockProject(p.id);
-        asideAtLock = readdirSync(tmpDir()).filter((n) => n.startsWith(`${dir}-`));
+        asideAtLock = readdirSync(temp.copies()).filter((n) => n.startsWith(`${dir}-`));
       },
     });
     const { c } = client(worker);
     const t = await transcribe(c, p, sf);
     await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
     const dir = `worker-${t.id}`;
-    const rels = await walkFiles(join(tmpDir(), dir));
+    const rels = await walkFiles(join(temp.copies(), dir));
     const input = rels.find((r) => r.startsWith("in/"))!;
     expect(input).toBeDefined();
     // Another program gives the decrypted copy of the input a second name (outside the library).
     const second = join(kit.tmp, `second-name-${randomUUID()}`);
-    await link(join(tmpDir(), dir, input), second);
+    await link(join(temp.copies(), dir, input), second);
     const content = await readFile(second);
     expect(content.includes(IN_MARK)).toBe(true);
     const others = rels.filter((r) => r !== input);
-    const held = others.map((rel) => openSync(join(tmpDir(), dir, rel), "r"));
+    const held = others.map((rel) => openSync(join(temp.copies(), dir, rel), "r"));
     onTestFinished(() => held.forEach((fd) => closeSync(fd)));
     kit.clock.now = DAY;
     const err = await destroyRaw(kit.repo, p.id, [original.id], "tester").catch((e: unknown) => e);
@@ -774,7 +782,7 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     const worker = await heldWorker(writeTranscript, "slow", {
       onCancel: async () => {
         await kit.repo.lockProject(p.id);
-        asideAtLock = readdirSync(tmpDir()).filter((n) => n.startsWith(`${dir}-`));
+        asideAtLock = readdirSync(temp.copies()).filter((n) => n.startsWith(`${dir}-`));
       },
     });
     const { c } = client(worker);
@@ -791,7 +799,7 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
         t = await transcribe(c, p, sf);
         await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
         dir = `worker-${t.id}`;
-        held = (await walkFiles(join(tmpDir(), dir))).map((rel) => openSync(join(tmpDir(), dir!, rel), "r"));
+        held = (await walkFiles(join(temp.copies(), dir))).map((rel) => openSync(join(temp.copies(), dir!, rel), "r"));
       }
       return getSource(projectId, id);
     });
@@ -829,7 +837,7 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     expect(await t.run).toBeInstanceOf(ProjectLockedError);
     expect(await plainAnywhere(IN_MARK)).toEqual([]);
     expect(await plainInTmp()).toEqual([]);
-    expect((await stat(join(tmpDir(), dir))).size).toBe(0);
+    expect((await stat(join(temp.copies(), dir))).size).toBe(0);
     worker.stop(worker.jobs[0]!);
     await c.tailsEnded();
     expect(heldTemp.has(dir)).toBe(false);
@@ -1005,9 +1013,9 @@ const pendingOf = async (kind: QueueKind, p: Project, sid: string) => {
   return (kind === "ocr" ? sf.pendingOcr : sf.pendingProxies) ?? [];
 };
 
-/** Every file under `.tmp` is empty (an empty file holding a worker folder's place until the worker says its job ended). */
+/** Every file under `.tmp` and in the private folder is empty (an empty file holding a worker folder's place until the worker says its job ended). */
 async function onlyEmptyInTmp(): Promise<boolean> {
-  for (const rel of await walkFiles(tmpDir())) if ((await stat(join(tmpDir(), rel))).size > 0) return false;
+  for (const place of [tmpDir(), temp.copies()]) for (const rel of await walkFiles(place)) if ((await stat(join(place, rel))).size > 0) return false;
   return true;
 }
 
@@ -1043,7 +1051,7 @@ describe("FR-834 (Ruling R882 A): a destruction covers the OCR and viewing-copy 
       expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
       expect(worker.jobs[0]!.cancelAsks).toBe(1);
       await c.tailsEnded();
-      expect(await walkFiles(tmpDir())).toEqual([]);
+      expect(await workFiles()).toEqual([]);
     });
 
     for (const encrypted of kind === "proxy" ? [false, true] : [false]) {
@@ -1073,7 +1081,7 @@ describe("FR-834 (Ruling R882 A): a destruction covers the OCR and viewing-copy 
         go.open();
         await destroying;
         expect(await overwritten(links)).toEqual(links.map(() => true));
-        expect(await walkFiles(tmpDir())).toEqual([]);
+        expect(await workFiles()).toEqual([]);
         expect(heldTemp.has(qdir!)).toBe(false);
         expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
         expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
@@ -1110,7 +1118,7 @@ describe("FR-834 (Ruling R882 A): a destruction covers the OCR and viewing-copy 
       await held;
       expect(seen).toEqual(links.map(() => false));
       expect(await overwritten(links)).toEqual(links.map(() => true));
-      expect(await walkFiles(tmpDir())).toEqual([]);
+      expect(await workFiles()).toEqual([]);
       expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
       expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
       expect((await kit.repo.getSource(p.id, sf.source.id)).assets.filter((a) => a.role === "derived")).toEqual([]);
@@ -1248,6 +1256,87 @@ describe("FR-825 point 4: a destruction while an encrypted project's transcript 
     expect(await plainAnywhere(IN_MARK)).toEqual([]);
     expect(await certAssets(p, r.certificatePath)).toEqual([original.id]);
   });
+
+  it("decision 38 b: a pending transcription is not run again while the place of its sealed result is held: refused, nothing sent, nothing written; once the place is free it runs, once, and its transcript is stored", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const worker = await heldWorker(transcriptInMemory, "ok");
+    const { c } = client(worker);
+    const ac = new AbortController();
+    const id = randomUUID();
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id });
+    const first = c.submit(p.id, { ...job, signal: ac.signal }).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    ac.abort(new JobInterruptedError());
+    expect(await first).toBeInstanceOf(JobInterruptedError);
+    const again = () => c.resumePending(p.id, { prepare: (rec) => transcriptionRerun(kit.repo, rec) });
+    // As a destruction leaves it that cut the job and is still busy with the folder: its empty file, and the name held.
+    const name = `worker-sealed-${id}`;
+    await writeFile(join(tmpDir(), name), "");
+    heldTemp.add(name);
+    try {
+      const before = await journalOf(p);
+      expect(await Promise.race([again(), settleWithin(5_000, () => worker.jobs.length > 1).then(() => "it ran")])).toEqual([]);
+      expect(worker.jobs).toHaveLength(1);
+      expect((await stat(join(tmpDir(), name))).isFile()).toBe(true);
+      expect(await workEntries()).toEqual([name]);
+      expect(await journalOf(p)).toEqual(before);
+    } finally {
+      heldTemp.delete(name);
+    }
+    const run = again();
+    await until(() => (worker.jobs[1]?.polls ?? 0) > 0);
+    worker.jobs[1]!.released = true;
+    expect(await run).toEqual([expect.objectContaining({ id, result: expect.anything() })]);
+    expect(worker.jobs).toHaveLength(2);
+    expect((await kit.repo.getSource(p.id, sf.source.id)).assets.some((a) => a.kind === "transcript")).toBe(true);
+    expect(await workEntries()).toEqual([]);
+  });
+
+  it("decision 38 b: a destruction that FAILS while the sealed texts are written: the job is offered again once the place of its sealed result is free, runs once, and its transcript is stored", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(transcriptInMemory, "ok");
+    const { c } = client(worker);
+    const t = await transcribe(c, p, sf);
+    const name = `worker-sealed-${t.id}`;
+    // An offer that comes while the place is held would be refused (the test above): it is only noted here.
+    const heldAtOffer: boolean[] = [];
+    const reruns: Array<Promise<unknown>> = [];
+    c.setReoffer((pid) => {
+      heldAtOffer.push(heldTemp.has(name));
+      if (!heldTemp.has(name)) reruns.push(c.resumePending(pid, { prepare: (rec) => transcriptionRerun(kit.repo, rec) }));
+    });
+    const go = gate();
+    releases.push(() => go.open());
+    let writing = false;
+    publishSeams.afterFile = async () => {
+      if (writing) return;
+      writing = true;
+      await go.opened;
+    };
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    worker.jobs[0]!.released = true;
+    await until(() => writing);
+    // The job still holds its folders when the destruction fails; it ends a moment later.
+    retentionSeams.betweenPlanAndChange = async () => {
+      expect(heldTemp.has(name)).toBe(true);
+      setTimeout(() => go.open(), 100);
+      throw new Error("the change fails");
+    };
+    kit.clock.now = DAY;
+    await expect(destroyRaw(kit.repo, p.id, [original.id], "tester")).rejects.toThrow("the change fails");
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    await settleWithin(5_000, () => (worker.jobs[1]?.polls ?? 0) > 0);
+    expect(heldAtOffer).toEqual([true, false]);
+    expect(worker.jobs).toHaveLength(2);
+    worker.jobs[1]!.released = true;
+    expect(await Promise.all(reruns)).toEqual([[expect.objectContaining({ id: t.id, result: expect.anything() })]]);
+    expect(worker.jobs).toHaveLength(2);
+    expect((await kit.repo.getSource(p.id, sf.source.id)).assets.some((a) => a.kind === "transcript")).toBe(true);
+    expect(await workEntries()).toEqual([]);
+  });
 });
 
 // ---------- FR-837 (Ruling R892): a set-aside folder whose overwrite fails is tried again ----------
@@ -1301,8 +1390,8 @@ async function intoFinish(worker: Awaited<ReturnType<typeof heldWorker>>, j: Ret
   await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
   worker.jobs[0]!.released = true;
   await until(j.entered);
-  const links = await linksTo(join(tmpDir(), j.dir));
-  // (In an encrypted project the folder also holds the decrypted input, under `in/`.)
+  // (An encrypted project's lies in the private folder and also holds the decrypted input, under `in/`.)
+  const links = await linksTo(join(existsSync(join(temp.copies(), j.dir)) ? temp.copies() : tmpDir(), j.dir));
   expect(links.map((l) => l.name).filter((n) => !n.startsWith("in/")).sort()).toEqual(["out/segments.json", "out/transcript.vtt"]);
   // The change goes through at once after the seam; the finish step is let go 300 ms later (the job ends then).
   retentionSeams.betweenPlanAndChange = async () => void setTimeout(() => j.leave.open(), 300);
@@ -1351,7 +1440,7 @@ describe("FR-837 (R892): a set-aside work folder whose overwrite fails after a d
     await j.t.run;
   });
 
-  it("R6. an ENCRYPTED project locked while the owner waits: the folder is gone when lockProject has returned (no await between), nothing plain is left, and nothing is tried after", async () => {
+  it("R6. an ENCRYPTED project locked while the owner waits: the job's two folders (the working copy's, and the sealed result's) are gone when lockProject has returned (no await between), nothing plain is left, and nothing is tried after", async () => {
     retrySeams.delaysMs = RETRY_DELAYS;
     const p = await makeProject(kit, GOV(true), true);
     const sf = await rawSource(p);
@@ -1365,10 +1454,10 @@ describe("FR-837 (R892): a set-aside work folder whose overwrite fails after a d
     await destroyRaw(kit.repo, p.id, [original.id], "tester");
     const held = retrySeams.held();
     const locking = kit.repo.lockProject(p.id);
-    const goneAtLock = held.length === 1 && !existsSync(held[0]!);
+    const goneAtLock = held.map((h) => !existsSync(h));
     await locking;
-    expect(held).toHaveLength(1);
-    expect(goneAtLock).toBe(true);
+    expect(held.map((h) => dirname(h)).sort()).toEqual([temp.copies(), tmpDir()].sort());
+    expect(goneAtLock).toEqual([true, true]);
     expect(await plainAnywhere(IN_MARK)).toEqual([]);
     expect(await plainAnywhere(OUT_MARK)).toEqual([]);
     const n = tries();

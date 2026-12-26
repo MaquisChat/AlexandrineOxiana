@@ -133,6 +133,7 @@ const NAMES = new Set([
   "attempt", // which try of the moved library's opening (a count)
   "code", // an ApiError's code, or a child process's exit code (logged as `errCode`)
   "kind", // the label the service gives its own registered work ("find's opening", "backup" …)
+  "leftovers", // how many working copies a clearing could not remove (a count, decision 38 b)
   "length", // a count
   "signal", // a process signal's name (SIGTERM …)
   "what", // the label the service gives its own background work (a literal at every call)

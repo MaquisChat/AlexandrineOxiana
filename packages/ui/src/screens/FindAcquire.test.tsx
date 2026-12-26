@@ -33,6 +33,7 @@ import { PATHS } from "../navigation";
 import type { LibraryWindowEvent } from "../desktopShell";
 import { fakeShell, type FakeShell } from "../test/desktopShell";
 import { hang, SOURCE_FILE, server, sseAttempts, testClient, url, useMockService } from "../test/service";
+import { PROXY_FAILED_SOURCE } from "../test/verification";
 import { ACT_SAID_MS, FindAcquire, LIBRARY_CLOSE_WAIT_MS, LIBRARY_SHELL_TIMEOUT_MS, QUEUE_READ_WAIT_MS, SWITCH_TIMEOUT_MS } from "./FindAcquire";
 
 useMockService();
@@ -733,6 +734,47 @@ describe("FindAcquire: acts and focus", () => {
     const region = await screen.findByRole("region", { name: "Record" });
     await waitFor(() => expect(calls.some((c) => c.path === `/projects/${PID}/sources/${SID}`)).toBe(true));
     expect(region).toBeTruthy();
+  });
+
+  it.each([
+    [true, 1],
+    [undefined, 0],
+  ])("decision 38 b: the record shown here says that its unfinished job keeps a copy in the private folder, where the project's answer says so (%s)", async (privateCopies, times) => {
+    const NOTICE = "While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.";
+    const e = entry({ typed: "done", state: "record-complete", sourceId: SID, candidates: [cand({ id: "c1" })], chosen: "c1" });
+    useService({ queues: { [PID]: queue([e]) } });
+    server.use(
+      http.get(url("/projects"), () => HttpResponse.json({ projects: PROJECTS.projects.map((p) => (p.id === PID ? { ...p, encrypted: true, ...(privateCopies ? { privateCopies } : {}) } : p)) })),
+      http.get(url("/projects/:id/sources/:sid"), () => HttpResponse.json(PROXY_FAILED_SOURCE)),
+      http.get(url("/projects/:id/sources/:sid/watch-origin"), () => HttpResponse.json({ origins: [] })),
+    );
+    const user = userEvent.setup();
+    show();
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    await user.click(within(row("done")).getByRole("button", { name: "Open: “done”" }));
+    const work = await screen.findByRole("region", { name: "Viewing copies and text recognition" });
+    expect(within(work).queryAllByText(NOTICE)).toHaveLength(times);
+  });
+
+  it.each([
+    [PID_OTHER, 1],
+    [PID, 0],
+  ])("decision 38 b: a record of another project shown here goes by that project's answer (private copies in %s)", async (where, times) => {
+    const NOTICE = "While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.";
+    const e = entry({ typed: "elsewhere known", state: "already", elsewhere: true, candidates: [cand({ id: "c1" })], chosen: "c1" });
+    useService({ queues: { [PID]: queue([e]) } });
+    server.use(
+      http.get(url("/projects"), () => HttpResponse.json({ projects: PROJECTS.projects.map((p) => (p.id === where ? { ...p, encrypted: true, privateCopies: true } : p)) })),
+      http.get(url(`/projects/${PID}/find/:eid/elsewhere`), () => HttpResponse.json({ projectId: PID_OTHER, projectName: "Archive", sourceId: SID })),
+      http.get(url(`/projects/${PID_OTHER}/sources/:sid`), () => HttpResponse.json(PROXY_FAILED_SOURCE)),
+      http.get(url("/projects/:id/sources/:sid/watch-origin"), () => HttpResponse.json({ origins: [] })),
+    );
+    const user = userEvent.setup();
+    show();
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    await user.click(await within(row("elsewhere known")).findByRole("button", { name: "Open it there: “elsewhere known”" }));
+    const work = await screen.findByRole("region", { name: "Viewing copies and text recognition" });
+    expect(within(work).queryAllByText(NOTICE)).toHaveLength(times);
   });
 
   it("elsewhere: Already in your project <name>, Open it there and Add it to this project as well; null says the project is locked now", async () => {

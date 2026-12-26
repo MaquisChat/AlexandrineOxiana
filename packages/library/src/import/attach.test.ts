@@ -33,6 +33,7 @@ import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import { ProxyQueue } from "./proxies.js";
 import { gpsOf, locationTags, proxyStub } from "./proxy-testing.js";
 import { AUTO_ACCEPT_THRESHOLD, LOOKED_UP_FROM_TEXT, mayHaveLocation, resolveItem } from "./resolve.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 
 const FAST = 2 ** 10;
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/lookup");
@@ -155,8 +156,12 @@ const slidesPdf = () =>
     lines: ["Field Notes on Market Days", "Slides for the panel on informal economies.", "Thank you for listening, questions welcome."],
   });
 
+/** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
+let temp: OwnTempPlace;
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-attach-"));
+  temp = ownTempPlace(tmp);
   files = join(tmp, "Desktop");
   await mkdir(files);
   ring = new KeyRing();
@@ -176,6 +181,7 @@ afterEach(async () => {
   await agent.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

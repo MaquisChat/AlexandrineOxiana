@@ -17,6 +17,9 @@
  * - batch-cluster's (exiftool-vendored's process pool, BatchCluster `#exitListener`): it SIGKILLs every exiftool child
  *   not yet exited. Nothing else ends them: the service never calls `shutdownExtractors`.
  * - pino's (through on-exit-leak-free, `autoEnd`): `flushSync` of the log's asynchronous destination (sonic-boom).
+ * - the engine's (working-copies.ts, decision 38 b), once a job of an encrypted project has had a working copy: it removes
+ *   what is left in the app's private folder for them, for at most three seconds (EXIT_BOUND_MS); the rest goes at the
+ *   next start.
  * The listeners run synchronously and the SIGKILL follows at once. After a clean close, BEFORE the listeners, it waits
  * until the log's last asynchronous write has landed (`logWritten`) and what was written on stdout and stderr is out
  * (once `process._exiting` is set, Node runs no stream callback any more); at the forced exit it waits for nothing.

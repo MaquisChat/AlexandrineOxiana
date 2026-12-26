@@ -1,7 +1,8 @@
 import { SPEECH_MODELS } from "@ao/library";
 import type { Command } from "commander";
-import { COOKIES_ACKNOWLEDGEMENT, type BrowserName, type CaptureOutcome } from "@ao/library";
+import { COOKIES_ACKNOWLEDGEMENT, copiesInPrivateFolder, type BrowserName, type CaptureOutcome } from "@ao/library";
 import type { Project, SourceFile } from "@ao/core";
+import { WORKING_COPY_NOTICE } from "@ao/shared";
 import { EXIT, ExitError, scrubPaths } from "../errors.js";
 import { createOut, itemView, visible, type ItemView, type Out } from "../output.js";
 import { confirm, isInteractive } from "../prompt.js";
@@ -72,6 +73,11 @@ export async function withProject<T>(
   body: (s: Session, project: Project, out: Out, opts: Record<string, unknown>) => Promise<T>,
 ): Promise<T> {
   return withSession(cmd, write, async (s, out, opts) => body(s, await openProject(s, opts.project as string | undefined), out, opts));
+}
+
+/** Decision 38 (b): said once, before a helper job of an encrypted project begins, where its unencrypted copy lies in the private folder. */
+export async function sayWorkingCopy(s: Session, projectId: string, out: Out): Promise<void> {
+  if (await copiesInPrivateFolder(s.repo, projectId)) out.progress(WORKING_COPY_NOTICE);
 }
 
 // The speech models the app accepts (R158, one definition in @ao/shared).

@@ -60,6 +60,23 @@ describe("governance routes (R113, R118)", () => {
     expect(m.count("GET /projects/p2/automation")).toBe(1);
   });
 
+  it.each([true, false])("the Governance screen of the app says where the helper's unencrypted copies lie as the project's answer does, also while it is locked: %s (decision 38 b)", async (privateCopies) => {
+    const m = mockBackground({ noEvents: true, locked: ["p1"] }, BASE);
+    server.use(
+      ...m.handlers,
+      http.get(url("/projects"), () => HttpResponse.json({ projects: [{ id: "p1", name: "Clinic", encrypted: true, ...(privateCopies ? { privateCopies } : {}), unlocked: false }] })),
+      http.get(url("/projects/p1/governance"), () => HttpResponse.json({ yaml: "", sha256: "a".repeat(64), violations: [] })),
+      http.get(url("/projects/p1/protocol/documents"), () => HttpResponse.json({ documents: [] })),
+      http.get(url("/projects/p1/retention"), () => HttpResponse.json({ destroyAfter: null, due: [] })),
+      http.get(url("/libraries"), () => HttpResponse.json({ libraries: [], current: { libraryId: "l1", name: "Lib", mode: "read-write" } })),
+    );
+    window.history.replaceState(null, "", "/governance?project=p1");
+    render(<Host />);
+    expect(await screen.findByText("This project is locked, so its rules cannot be changed until it is unlocked.")).toBeTruthy();
+    const card = await screen.findByRole("region", { name: "Processing location" });
+    expect(within(card).queryAllByText(/^While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer\./)).toHaveLength(privateCopies ? 1 : 0);
+  });
+
   it("on a locked project the Governance screen of the app does not show or read the automatic transcription switch (R686)", async () => {
     const m = mockBackground({ noEvents: true, locked: ["p1"] }, BASE);
     server.use(

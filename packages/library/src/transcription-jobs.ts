@@ -6,7 +6,8 @@
  *   what it is about (`about.sourceId`, `about.model`), and its `finish` step stores the transcript
  *   (the WebVTT and segments.json, derived assets of kind `transcript`, each a governed, audited
  *   change, R26) before the job is recorded done. The worker writes into the job's own private
- *   temp folder (`.tmp/worker-<id>/`, removed by the worker client when the job ends).
+ *   temp folder (removed by the worker client when the job ends: `.tmp/worker-<id>/`, or for an encrypted project one in
+ *   the private folder of this computer, and only the sealed transcript under `.tmp`; decision 38 b).
  * - `transcriptionRerun` gives a pending transcription that is run again (at launch, at an unlock)
  *   the same finish step, and its input and output worked out again from the library as it is
  *   now (the recording by its asset id; after a move the old absolute paths would be wrong).
@@ -38,7 +39,7 @@ function workerParams(params: TranscriptionParams): Record<string, unknown> {
   return { model: params.model ?? DEFAULT_SPEECH_MODEL, ...(params.language && params.language !== "auto" ? { language: params.language } : {}) };
 }
 
-/** Where a transcription job's worker output goes: inside the job's own temp folder. */
+/** Where a transcription job's output goes: inside the job's own temp folder (sealed, in one beside it: `sealedPlace`, worker-client.ts). */
 const outputFor = (repo: Repo, id: string) => join(repoLibrary(repo).root, ".tmp", `worker-${id}`, "transcript");
 
 /**

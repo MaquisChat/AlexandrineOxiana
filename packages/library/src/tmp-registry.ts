@@ -1,7 +1,8 @@
 /**
- * Names of `<Library>/.tmp` work folders in use by this process (`capture-<id>`, `worker-<id>`,
- * `batch-<id>`, `batch-dry-<id>`, `find-<id>`). Sweeps (repository open, worker client resume) remove other such folders
- * as leftovers.
+ * Names of work folders in use by this process (`capture-<id>`, `worker-<id>`, `batch-<id>`, `batch-dry-<id>`,
+ * `find-<id>`), in `<Library>/.tmp` and, for the working copies of encrypted projects, in the private folder of this
+ * computer (working-copies.ts, decision 38 b): no two folders in use have the same name. Sweeps (repository open, worker
+ * client resume) remove other such folders as leftovers.
  */
 import { lstatSync, rmSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";

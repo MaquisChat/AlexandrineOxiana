@@ -28,6 +28,7 @@ import {
   ProjectLockedError,
   WorkerJobError,
   WorkerUnavailableError,
+  copiesInPrivateFolder,
   transcriptionJob,
   transcriptionRecords,
   transcriptionRerun,
@@ -128,8 +129,8 @@ export class Transcriptions {
   }
 
   /** FR-852 (5): the transcriptions this run holds as queued or running in the library, of unlocked projects only. */
-  running(lib: object): Array<Pick<TranscriptionJob, "jobId" | "projectId" | "status" | "progress">> {
-    const out: Array<Pick<TranscriptionJob, "jobId" | "projectId" | "status" | "progress">> = [];
+  running(lib: object): Array<Pick<TranscriptionJob, "jobId" | "projectId" | "status" | "progress" | "privateCopy">> {
+    const out: Array<Pick<TranscriptionJob, "jobId" | "projectId" | "status" | "progress" | "privateCopy">> = [];
     for (const l of this.live.values()) {
       if (l.lib !== lib || !this.active(l)) continue;
       let unlocked = false;
@@ -139,8 +140,8 @@ export class Transcriptions {
         // the project is gone
       }
       if (!unlocked) continue;
-      const { jobId, projectId, status, progress } = l.job;
-      out.push({ jobId, projectId, status, ...(progress !== undefined ? { progress } : {}) });
+      const { jobId, projectId, status, progress, privateCopy } = l.job;
+      out.push({ jobId, projectId, status, ...(progress !== undefined ? { progress } : {}), ...(privateCopy ? { privateCopy } : {}) });
     }
     return out;
   }
@@ -173,6 +174,7 @@ export class Transcriptions {
   async start(s: Session, client: WorkerClient, projectId: string, sourceId: string, params: TranscriptionParams, token: symbol): Promise<TranscriptionJob> {
     const id = randomUUID();
     let entry: Live | undefined;
+    const privateCopy = await this.copyIsPrivate(s, projectId);
     const job = await transcriptionJob(s.repo, projectId, sourceId, params, { id, onStored: (st) => entry && this.stored(entry, st) });
     const key = this.key(projectId, sourceId);
     if (this.bySource.get(key) !== token) throw busyError(); // released meanwhile (a close, a lock)
@@ -184,7 +186,7 @@ export class Transcriptions {
       this.told(key, undefined);
       throw new ProjectLockedError(projectId);
     }
-    entry = this.track(s, id, projectId, sourceId, typeof job.about?.model === "string" ? job.about.model : undefined);
+    entry = this.track(s, id, projectId, sourceId, typeof job.about?.model === "string" ? job.about.model : undefined, privateCopy);
     const live = entry;
     void this.state.startWork("transcription", async (ctl) => {
       ctl.interrupt = () => live.ac.abort(new JobInterruptedError());
@@ -207,6 +209,7 @@ export class Transcriptions {
     if (rec.kind !== "audio.transcribe" || !rec.about?.sourceId) return undefined;
     const sourceId = rec.about.sourceId;
     let entry: Live | undefined;
+    const privateCopy = await this.copyIsPrivate(s, rec.projectId);
     // Undefined only when the source or its recording is gone; any other error is thrown and the
     // record stays pending for the next resubmission (M12).
     const extras = await transcriptionRerun(s.repo, rec, (st) => entry && this.stored(entry, st), s.index);
@@ -215,7 +218,7 @@ export class Transcriptions {
       ac.abort();
       return { signal: ac.signal };
     }
-    entry = this.track(s, rec.id, rec.projectId, sourceId, rec.about.model, rec.createdAt);
+    entry = this.track(s, rec.id, rec.projectId, sourceId, rec.about.model, privateCopy, rec.createdAt);
     const live = entry;
     return {
       ...extras,
@@ -376,9 +379,14 @@ export class Transcriptions {
 
   // ---- internals ----
 
-  private track(s: Session, id: string, projectId: string, sourceId: string, model: string | undefined, startedAt = new Date().toISOString()): Live {
+  /** Decision 38 (b): whether the job's unencrypted copy lies in the private folder of this computer (only for what the screens say). */
+  private copyIsPrivate(s: Session, projectId: string): Promise<boolean> {
+    return copiesInPrivateFolder(s.repo, projectId).catch(() => false);
+  }
+
+  private track(s: Session, id: string, projectId: string, sourceId: string, model: string | undefined, privateCopy: boolean, startedAt = new Date().toISOString()): Live {
     const entry: Live = {
-      job: { jobId: id, projectId, sourceId, ...(model ? { model } : {}), status: "queued", startedAt, updatedAt: new Date().toISOString() },
+      job: { jobId: id, projectId, sourceId, ...(model ? { model } : {}), ...(privateCopy ? { privateCopy } : {}), status: "queued", startedAt, updatedAt: new Date().toISOString() },
       lib: s.lib,
       unlocked: () => s.repo.isUnlocked(projectId),
       ac: new AbortController(),

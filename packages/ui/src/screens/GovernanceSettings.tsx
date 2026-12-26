@@ -62,6 +62,7 @@ import { usePageRead } from "../components/PageReads";
 import { TryAgain } from "../components/TryAgain";
 import { ConfirmDialog, ReasonDialog } from "../components/ReasonDialog";
 import { UserText } from "../components/UserText";
+import { WorkingCopyNotice } from "../components/WorkingCopyNotice";
 import { PictureCommentsReason, PictureCommentsSetting } from "./PictureCommentsSetting";
 import {
   ACQUIRE_LABEL,
@@ -78,6 +79,7 @@ import {
   removeIn,
   type CaptureMethod,
   ENCRYPTION_LEVELS,
+  HELPER_OPS,
   LOCATION_LEVELS,
   PROCESSING_LABEL,
   PROCESSING_OPS,
@@ -150,6 +152,8 @@ export interface GovernanceSettingsProps {
   readOnlyReason?: string | undefined;
   /** The project is encrypted (from the project list): its governance.yaml is still readable without the passphrase. */
   encrypted?: boolean | undefined;
+  /** The unencrypted copies of its helper jobs lie in the private folder of this computer (from the project list; decision 38 b). */
+  privateCopies?: boolean | undefined;
   /** FR-756 (R579): how long the rules are waited for before the read is given up (smaller in tests). */
   firstReadMs?: number;
   /** Whole channels (Task 9): the project's automatic transcription switch is read and saved through it; left out, the section is not shown. */
@@ -176,7 +180,7 @@ export function GovernanceSettings(props: GovernanceSettingsProps) {
   return <ProjectRules key={props.projectId} {...props} />;
 }
 
-function ProjectRules({ api, projectId, libraryIdentityPending = false, requireIdentifiedProjects, currentLibraryId, libraryRefused, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
+function ProjectRules({ api, projectId, libraryIdentityPending = false, requireIdentifiedProjects, currentLibraryId, libraryRefused, readOnlyReason, encrypted, privateCopies, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
   const [saved, setSaved] = useState<Revision | null>(null);
   // Kept in refs: a new function on each render must not read the rules again (`load` keeps its identity).
   const routeLibrary = useRef(currentLibraryId);
@@ -736,8 +740,9 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
 
         <ControlCard violations={violations} title="Processing location" controls={["processing", "vendors"]}>
           <p className="ao-hint">Per operation: "local" (on this computer) or named vendors, separated by commas.</p>
+          {privateCopies && <WorkingCopyNotice id={`${rawId}-copies`} className="ao-hint" />}
           {PROCESSING_OPS.map((op) => (
-            <ListInput key={op} reset={cancelled} label={PROCESSING_LABEL[op]} disabled={off} value={cfg?.processing[op] ?? []} onCommit={(v) => change(`processing.${op}`, v)} />
+            <ListInput key={op} reset={cancelled} label={PROCESSING_LABEL[op]} disabled={off} value={cfg?.processing[op] ?? []} onCommit={(v) => change(`processing.${op}`, v)} {...(privateCopies && HELPER_OPS.has(op) ? { describedBy: `${rawId}-copies` } : {})} />
           ))}
           <ProfileNotes cfg={cfg} rules={PROFILE_VENDOR_RULES} />
         </ControlCard>
@@ -1211,11 +1216,7 @@ function CaptureMethods({
           return (
             <Fragment key={m}>
               {box(m, descriptions.join(" ") || undefined)}
-              {copyNoticeId && (
-                <p id={copyNoticeId} className="ao-hint">
-                  While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.
-                </p>
-              )}
+              {copyNoticeId && <WorkingCopyNotice id={copyNoticeId} className="ao-hint" />}
             </Fragment>
           );
         })}
@@ -1556,7 +1557,7 @@ function TextField({ label, value, onChange, disabled, type = "text" }: { label:
  * remounted for this, so focus stays where it was (R468); the draft goes back in the commit that changed it (a layout
  * effect), as in `CommitInput`.
  */
-function ListInput({ label, value, onCommit, disabled, reset }: { label: string; value: string[]; onCommit: (v: string[]) => void; disabled?: boolean; reset: number }) {
+function ListInput({ label, value, onCommit, disabled, reset, describedBy }: { label: string; value: string[]; onCommit: (v: string[]) => void; disabled?: boolean; reset: number; describedBy?: string }) {
   const id = useId();
   const joined = value.join(", ");
   const [draft, setDraft] = useState(joined);
@@ -1575,6 +1576,7 @@ function ListInput({ label, value, onCommit, disabled, reset }: { label: string;
         id={id}
         type="text"
         disabled={disabled}
+        aria-describedby={describedBy}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}

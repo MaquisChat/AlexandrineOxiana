@@ -162,6 +162,8 @@ export interface RunningTranscription {
   projectId: string;
   status: "queued" | "running";
   progress?: number;
+  /** Its unencrypted copy lies in the private folder of this computer (`TranscriptionJob.privateCopy`). */
+  privateCopy?: boolean;
 }
 
 export interface ProjectSummary {
@@ -169,6 +171,8 @@ export interface ProjectSummary {
   name: string;
   folder: string;
   encrypted: boolean;
+  /** An encrypted project whose helper jobs keep their unencrypted copies in the private folder of this computer (decision 38 b). */
+  privateCopies?: boolean;
   unlocked: boolean;
   backups?: unknown;
   acknowledgements?: string[];

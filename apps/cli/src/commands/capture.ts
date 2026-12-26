@@ -3,7 +3,7 @@ import type { Command } from "commander";
 import { createLinkCapture, type ProfileContentType } from "@ao/library";
 import { EXIT, ExitError } from "../errors.js";
 import { itemLines, profileLines } from "../output.js";
-import { rateLimitWaitOverride, ensureCookieAcknowledgement, exitForItems, LEGAL_BASIS_HINT, parseBrowser, parseModel, viewOf, withProject } from "./common.js";
+import { rateLimitWaitOverride, ensureCookieAcknowledgement, exitForItems, LEGAL_BASIS_HINT, parseBrowser, parseModel, sayWorkingCopy, viewOf, withProject } from "./common.js";
 
 const TYPES: ProfileContentType[] = ["posts", "reels", "videos", "shorts", "highlights"];
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -34,6 +34,7 @@ export function registerCapture(program: Command): void {
         await ensureCookieAcknowledgement(s, project, browser, o.acknowledgeCookies === true);
         const worker = await s.needWorker();
         const capture = createLinkCapture({ repo: s.repo, worker: worker.client, ...(s.index ? { index: s.index } : {}), ...rateLimitWaitOverride() });
+        await sayWorkingCopy(s, project.id, out);
         const outcomes = await capture.captureUrls(
           project.id,
           urls,
@@ -96,6 +97,7 @@ export function registerCapture(program: Command): void {
         await ensureCookieAcknowledgement(s, project, browser, o.acknowledgeCookies === true);
         const worker = await s.needWorker();
         const capture = createLinkCapture({ repo: s.repo, worker: worker.client, ...(s.index ? { index: s.index } : {}), ...rateLimitWaitOverride() });
+        await sayWorkingCopy(s, project.id, out);
         const tty = Boolean(process.stderr.isTTY);
         const report = await capture.captureProfile(
           project.id,

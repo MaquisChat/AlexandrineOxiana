@@ -31,6 +31,7 @@ import { destroyRaw, retentionSeams } from "./retention.js";
 import { activeTemp, heldTemp, isStaleWorkDir, releasePlace } from "./tmp-registry.js";
 import { transcriptionJob, transcriptionRerun } from "./transcription-jobs.js";
 import { cutSeams, publishSeams, JobEndedByDestructionError, LOCK_CANCEL_BOUND_MS, WorkerClient, WorkerUnavailableError, type JobResult, type WorkerJob } from "./worker-client.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 const hooks = vi.hoisted(() => ({
   /** `renameSync` fails with EPERM for a source path this matches. */
@@ -83,12 +84,15 @@ const IN_MARK = "FR834F-input-audio-Zt4Qm8";
 const OUT_MARK = "FR834F-output-words-Lw6Rc2";
 
 let kit: Kit;
+/** The test's own temporary place, with the app's private folder in it, where an encrypted project's copies lie (decision 38 b). */
+let temp: OwnTempPlace;
 const closers: Array<() => Promise<void> | void> = [];
 /** Lets go of what a test held back (before the clients close: a close waits for a finish step in progress). */
 const releases: Array<() => void> = [];
 
 beforeEach(async () => {
   kit = await makeKit("ao-fr834f-");
+  temp = ownTempPlace(kit.tmp);
   hooks.stores.ocr = 0;
   hooks.stores.proxy = 0;
 });
@@ -103,6 +107,7 @@ afterEach(async () => {
   hooks.ocrStore = undefined;
   hooks.beforeClaim = undefined;
   for (const c of closers.splice(0)) await c();
+  temp.restore();
   await kit.close();
 });
 
@@ -224,13 +229,16 @@ async function walkFiles(dir: string, base = ""): Promise<string[]> {
 
 const tmpDir = () => join(kit.lib.root, ".tmp");
 const abs = (rel: string) => join(kit.lib.root, ...rel.split("/"));
-const entries = async (prefix: string) => (await readdir(tmpDir()).catch(() => [] as string[])).filter((n) => n.startsWith(prefix)).sort();
+/** Work folders by name: in `.tmp`, and (an encrypted project's helper jobs) in the private folder. */
+const entries = async (prefix: string) => (await Promise.all([tmpDir(), temp.copies()].map((d) => readdir(d).catch(() => [] as string[])))).flat().filter((n) => n.startsWith(prefix)).sort();
 
 async function plainInTmp(): Promise<string[]> {
   const found: string[] = [];
-  for (const rel of await walkFiles(tmpDir())) {
-    const raw = await readFile(join(tmpDir(), rel)).catch(() => null);
-    if (raw && (raw.includes(IN_MARK) || raw.includes(OUT_MARK))) found.push(rel);
+  for (const place of [tmpDir(), temp.copies()]) {
+    for (const rel of await walkFiles(place)) {
+      const raw = await readFile(join(place, rel)).catch(() => null);
+      if (raw && (raw.includes(IN_MARK) || raw.includes(OUT_MARK))) found.push(rel);
+    }
   }
   return found.sort();
 }
@@ -1089,7 +1097,7 @@ describe("FR-834 (R894 2): a pending transcription is never run on another recor
     expect(worker.jobs).toHaveLength(1);
     expect(await journalOf(p)).toEqual([{ id, status: "cancelled", error: "CANCELLED" }]);
     // The held place freed (as the tail does once the worker says the job ended): still nothing runs.
-    releasePlace(join(tmpDir(), `worker-${id}`));
+    releasePlace(join(temp.copies(), `worker-${id}`));
     expect(await c.resumePending(p.id, rerun)).toEqual([]);
     await new Promise((r) => setTimeout(r, 300));
     expect(worker.jobs).toHaveLength(1);

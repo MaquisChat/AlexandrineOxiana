@@ -1,15 +1,16 @@
 /**
  * FR-825: the lock of an ENCRYPTED project ends every worker job of that project, at the level of the ENGINE
  * (`WorkerClient.submit`; `repo.lockProject`). While the job runs on an unlocked project, the decrypted input and the
- * worker's outputs lie in `.tmp/worker-<id>/` (needed: the worker's tools cannot read sealed files). At the lock the
+ * worker's outputs lie in `worker-<id>/` in the app's private folder of this computer (decision 38 b; needed: the
+ * worker's tools cannot read sealed files). At the lock the
  * wait for the job ends, the worker is asked once to cancel, and the job's whole working folder is removed before
  * `lockProject` has returned; whatever the worker still writes does not land readable under the library's folder. A
  * job cut by a lock publishes nothing; its one write is R142's sealed cancelled-locked line. A project that is not
  * encrypted, and an encrypted project that stays unlocked, are untouched.
  *
  * The worker is an in-process stand-in that HOLDS its job (it answers "running" until released) and writes its outputs
- * as the real worker does, in the clear, into the `out` folder it is given. Every file under the library's folder is
- * read at each seam (as FR-821's sealed-capture test does).
+ * as the real worker does, in the clear, into the `out` folder it is given. Every file under the library's folder and in
+ * the private one is read at each seam (as FR-821's sealed-capture test does).
  */
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -34,6 +35,7 @@ import { heldTemp } from "./tmp-registry.js";
 import { addSource, type Kit } from "./export/test-kit.js";
 import { transcriptVersions } from "./source-actions.js";
 import { transcriptionJob, transcriptionRerun } from "./transcription-jobs.js";
+import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 import { JobInterruptedError, LOCK_CANCEL_BOUND_MS, LOCK_TAIL_POLL_MS, WorkerClient, WorkerJobError, WorkerUnavailableError, publishSeams, type JobResult } from "./worker-client.js";
 
 /** Test seam: awaited before and after each atomic copy (the input's decryption, each output's sealing). */
@@ -63,6 +65,8 @@ const OUT_MARK = "FR825-output-words-Vd6Tp2";
 
 let tmp: string;
 let files: string;
+/** This test's own temporary place, with the app's private folder in it (decision 38 b). */
+let temp: OwnTempPlace;
 let lib: Library;
 let ring: KeyRing;
 let repo: Repo;
@@ -261,19 +265,24 @@ async function walk(dir: string, base = ""): Promise<string[]> {
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 const pattern = (rel: string) => rel.replace(UUID, "<id>");
 
-/** Every file under the library's folder holding the input's bytes or the output's text in the clear, with its mode. */
+/**
+ * Every file holding the input's bytes or the output's text in the clear, with its mode: under the library's folder, and
+ * in the app's private folder of this computer (as "private/…", decision 38 b).
+ */
 async function plainFiles(root = lib.root, marks: string[] = [IN_MARK, OUT_MARK]): Promise<Array<{ path: string; mode: string }>> {
   const found: Array<{ path: string; mode: string }> = [];
-  for (const rel of await walk(root)) {
-    let raw: Buffer;
-    try {
-      raw = await readFile(join(root, rel));
-    } catch {
-      continue;
-    }
-    if (marks.some((m) => raw.includes(m))) {
-      const mode = ((await stat(join(root, rel))).mode & 0o777).toString(8);
-      found.push({ path: pattern(rel), mode });
+  for (const [place, shown] of [[root, ""], [temp.copies(), "private/"]] as const) {
+    for (const rel of await walk(place)) {
+      let raw: Buffer;
+      try {
+        raw = await readFile(join(place, rel));
+      } catch {
+        continue;
+      }
+      if (marks.some((m) => raw.includes(m))) {
+        const mode = ((await stat(join(place, rel))).mode & 0o777).toString(8);
+        found.push({ path: shown + pattern(rel), mode });
+      }
     }
   }
   return found.sort((a, b) => a.path.localeCompare(b.path));
@@ -304,7 +313,8 @@ async function until(fn: () => boolean | Promise<boolean>, ms = 20_000): Promise
 }
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const workDirs = async () => (await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("worker-")).sort();
+/** The helper jobs' work folders: a plain project's in `.tmp`, an encrypted project's in the private folder. */
+const workDirs = async () => (await Promise.all([join(lib.root, ".tmp"), temp.copies()].map((d) => readdir(d).catch(() => [] as string[])))).flat().filter((n) => n.startsWith("worker-")).sort();
 
 /** An encrypted, unlocked project with one sealed recording in the library's work folder. */
 async function encryptedInput(name = "E", inputMark = IN_MARK) {
@@ -323,6 +333,7 @@ async function journal(pid: string, folder: string) {
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr825-engine-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   files = join(lib.root, ".tmp", "test-files");
@@ -342,11 +353,12 @@ afterEach(async () => {
   }
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 
 describe("FR-825, engine: the lock of an encrypted project ends its worker jobs", () => {
-  it("1. during the job, unlocked (ruling 5): the decrypted input (0600) and the worker's outputs lie plain in .tmp/worker-<id>/; gone once it ends", async () => {
+  it("1. during the job, unlocked (ruling 5): the decrypted input (0600) and the worker's outputs lie plain in worker-<id>/ of the private folder; gone once it ends", async () => {
     const { pid, input } = await encryptedInput();
     const worker = await heldWorker(writeTranscript);
     const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
@@ -355,16 +367,16 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
 
     expect(await plainFiles()).toEqual([
-      { path: ".tmp/worker-<id>/in/E-interview.m4a", mode: "600" },
+      { path: "private/worker-<id>/in/E-interview.m4a", mode: "600" },
       // The outputs' modes are the stand-in's (Node's default under this umask); the real worker's tools write with theirs.
-      { path: ".tmp/worker-<id>/out/segments.json", mode: expect.any(String) },
-      { path: ".tmp/worker-<id>/out/transcript.vtt", mode: expect.any(String) },
+      { path: "private/worker-<id>/out/segments.json", mode: expect.any(String) },
+      { path: "private/worker-<id>/out/transcript.vtt", mode: expect.any(String) },
     ]);
     const [dir] = await workDirs();
     if (process.platform !== "win32") {
-      expect(((await stat(join(lib.root, ".tmp", dir!))).mode & 0o777).toString(8)).toBe("700");
-      expect(((await stat(join(lib.root, ".tmp", dir!, "in"))).mode & 0o777).toString(8)).toBe("700");
-      expect(((await stat(join(lib.root, ".tmp", dir!, "out"))).mode & 0o777).toString(8)).toBe("700");
+      expect(((await stat(join(temp.copies(), dir!))).mode & 0o777).toString(8)).toBe("700");
+      expect(((await stat(join(temp.copies(), dir!, "in"))).mode & 0o777).toString(8)).toBe("700");
+      expect(((await stat(join(temp.copies(), dir!, "out"))).mode & 0o777).toString(8)).toBe("700");
     }
     // Fifty poll intervals later the job still runs, untouched: no lock, no cancel.
     await pause(50 * POLL_MS);
@@ -393,11 +405,12 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
     const before = await snapshot();
 
-    const [dir] = await workDirs();
+    const work = join(temp.copies(), (await workDirs())[0]!);
+    expect(existsSync(join(work, "in"))).toBe(true);
     const locking = repo.lockProject(pid);
     // FR-825: the work folder is gone as soon as lockProject has returned (checked before anything else runs).
-    expect(existsSync(join(lib.root, ".tmp", dir!, "in"))).toBe(false);
-    expect(existsSync(join(lib.root, ".tmp", dir!, "out"))).toBe(false);
+    expect(existsSync(join(work, "in"))).toBe(false);
+    expect(existsSync(join(work, "out"))).toBe(false);
     expect(await plainFiles()).toEqual([]);
     await locking;
     expect(repo.isUnlocked(pid)).toBe(false);
@@ -467,7 +480,7 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     // The worker never said it stopped: an empty file keeps the folder's place, so nothing it writes can land there.
     const left = await workDirs();
     expect(left).toHaveLength(1);
-    const st = await stat(join(lib.root, ".tmp", left[0]!));
+    const st = await stat(join(temp.copies(), left[0]!));
     expect(st.isFile()).toBe(true);
     expect(st.size).toBe(0);
     expect(await plainFiles()).toEqual([]);
@@ -524,7 +537,7 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
 
     await repo.lockProject(a.pid);
     expect(await plainFiles(lib.root, [IN_MARK])).toEqual([]);
-    expect((await plainFiles(lib.root, ["FR825-other-project-Zx4Qw7"])).map((f) => f.path)).toEqual([".tmp/worker-<id>/in/B-interview.m4a"]);
+    expect((await plainFiles(lib.root, ["FR825-other-project-Zx4Qw7"])).map((f) => f.path)).toEqual(["private/worker-<id>/in/B-interview.m4a"]);
     expect(await a1).toBeInstanceOf(ProjectLockedError);
     expect(await a2).toBeInstanceOf(ProjectLockedError);
     expect(worker.jobs.filter((j) => j !== bJob).map((j) => j.cancelAsks)).toEqual([1, 1]);
@@ -645,7 +658,7 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     ]);
   });
 
-  it("9. a lock that lands BEFORE the input is decrypted: nothing is decrypted into the library's folder, nothing is sent to the worker", async () => {
+  it("9. a lock that lands BEFORE the input is decrypted: nothing is decrypted into any work folder, nothing is sent to the worker", async () => {
     const { pid, folder, input } = await encryptedInput();
     const worker = await heldWorker(writeTranscript);
     const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
@@ -741,21 +754,21 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: false }]);
   });
 
-  it("11. a crash leftover (ruling 8, not built here): plain until a WRITABLE open sweeps it, even while the project is locked; a read-only open leaves it", async () => {
+  it("11. a crash leftover in the library's own work folder (as a version before decision 38 b leaves it): plain until a WRITABLE open sweeps it, even while the project is locked; a read-only open leaves it", async () => {
     const { pid, input } = await encryptedInput();
     const worker = await heldWorker(writeTranscript);
     const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
     const run = client.submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "out", "transcript"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
     await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
     const [live] = await workDirs();
-    // The state a crash at this moment leaves: a worker-<id> folder that no running job holds.
+    // The state a crash at this moment left before decision 38 (b): a worker-<id> folder that no running job holds.
     const left = `worker-${randomUUID()}`;
-    await cp(join(lib.root, ".tmp", live!), join(lib.root, ".tmp", left), { recursive: true });
+    await cp(join(temp.copies(), live!), join(lib.root, ".tmp", left), { recursive: true });
     await repo.lockProject(pid);
     worker.release();
     await run;
     expect(await workDirs()).toEqual([left]);
-    // Not built here (ruling 8): a crash's leftover lies plain until the next writable open.
+    // Such a leftover lies plain until the next writable open.
     expect((await plainFiles()).map((f) => f.path)).toEqual([".tmp/worker-<id>/in/E-interview.m4a", ".tmp/worker-<id>/out/segments.json", ".tmp/worker-<id>/out/transcript.vtt"]);
 
     // A read-only open of the library (here: a second handle while this process holds it) sweeps nothing.
@@ -832,9 +845,9 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
   });
 });
 
-/** The place of `.tmp/<name>`: an empty regular file (held), a folder, or nothing. */
+/** The place of a job's work folder (in the private folder, or a plain project's in `.tmp`): an empty regular file (held), a folder, or nothing. */
 async function placeOf(name: string): Promise<"held" | "folder" | "none" | "other"> {
-  const st = await stat(join(lib.root, ".tmp", name)).catch(() => undefined);
+  const st = await stat(join(temp.copies(), name)).catch(() => stat(join(lib.root, ".tmp", name)).catch(() => undefined));
   if (!st) return "none";
   if (st.isDirectory()) return "folder";
   return st.isFile() && st.size === 0 ? "held" : "other";
@@ -1073,7 +1086,7 @@ describe("FR-825 review round (R852): the place of a removed work folder is held
       });
     const decrypted = async () => {
       let n = 0;
-      for (const d of await workDirs()) for (const f of await walk(join(lib.root, ".tmp", d, "in"))) n += (await stat(join(lib.root, ".tmp", d, "in", f)).catch(() => ({ size: 0 }))).size;
+      for (const d of await workDirs()) for (const f of await walk(join(temp.copies(), d, "in"))) n += (await stat(join(temp.copies(), d, "in", f)).catch(() => ({ size: 0 }))).size;
       return n;
     };
     await until(async () => (await decrypted()) > 2 * 1024 * 1024); // well into the decryption
@@ -1700,7 +1713,7 @@ describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
     return out;
   }
 
-  it("28. an encrypted transcription: nothing of the transcript is ever plain under the library", async () => {
+  it("28. an encrypted transcription: nothing of the transcript is ever plain under the library, nor in the private folder", async () => {
     const { pid, folder, sid } = await recording();
     const worker = await heldWorker(transcriptInMemory);
     const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
@@ -2052,7 +2065,7 @@ describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
     const atSeams: unknown[] = [];
     let atAnswer: Promise<unknown> | undefined;
     publishSeams.afterFile = async () => void atSeams.push(await plainFiles(lib.root, [OUT_MARK]));
-    const left = `worker-${randomUUID()}`;
+    const left = `worker-sealed-${randomUUID()}`;
     const err = await client
       .submit(pid, {
         ...job,
@@ -2061,8 +2074,10 @@ describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
         },
         finish: async () => {
           atSeams.push(await plainFiles(lib.root, [OUT_MARK]));
-          // The state a crash at this moment (before the store) leaves: the job's work folder, no job holding it.
-          await cp(join(lib.root, ".tmp", `worker-${id}`), join(lib.root, ".tmp", left), { recursive: true });
+          // The state a crash at this moment (before the store) leaves in the library: the job's folder for its sealed
+          // result, no job holding it (the decrypted input lies in the private folder, decision 38 b).
+          expect(await workDirs()).toEqual([`worker-${id}`, `worker-sealed-${id}`]);
+          await cp(join(lib.root, ".tmp", `worker-sealed-${id}`), join(lib.root, ".tmp", left), { recursive: true });
           throw new JobInterruptedError();
         },
       })
@@ -2071,8 +2086,8 @@ describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
     expect(await atAnswer).toEqual([]);
     expect(atSeams).toEqual([[], [], []]);
     await client.close();
-    // Of the transcript, only sealed files are left behind (the decrypted input in `in/` is decision 38's, not asserted).
-    expect((await walk(join(lib.root, ".tmp", left))).filter((f) => !f.startsWith("in/")).sort()).toEqual(["transcript/segments.json", "transcript/transcript.vtt"]);
+    // Only sealed files are left behind.
+    expect((await walk(join(lib.root, ".tmp", left))).sort()).toEqual(["transcript/segments.json", "transcript/transcript.vtt"]);
     expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
     expect((await recordOf(pid, folder, id))?.status).toBe("running");
 

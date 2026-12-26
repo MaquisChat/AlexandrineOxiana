@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// A stand-in for the media worker that answers only `audio.transcribe` (a canned two-segment
+// A stand-in for the media worker that answers `audio.transcribe` (a canned two-segment
 // transcript, one segment flagged). Used through AO_WORKER_BIN, so the CLI tests can cover a
 // finished transcription without a speech model or real audio. Started with `--one-job` it is the
 // worker's one-job process instead (FR-828 point 4): the request is the first line of standard
 // input (which then stays open as its life line), and it answers with `accepted` and `done` frames.
+// It also answers the listing of a channel (two videos); the download of a video fails.
 import { createServer } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -22,6 +23,18 @@ function transcribe(body) {
   return { output: body.output, meta: meta(body.params) };
 }
 
+/** The listing of a channel: two videos, in the one info file the real worker leaves. */
+function list(body) {
+  mkdirSync(body.output, { recursive: true });
+  const file = join(body.output, "channel.info.json");
+  const entries = ["aoTest00001", "aoTest00002"].map((id) => ({ _type: "url", id, url: `https://www.youtube.com/watch?v=${id}`, title: `Video ${id}` }));
+  writeFileSync(file, JSON.stringify({ _type: "playlist", id: "UCaoTest", title: "Test channel - Videos", channel: "Test channel", uploader_id: "@aotest", entries }));
+  return { output: body.output, meta: { files: [], infoJson: [file], comments: [], tool: "yt-dlp", toolVersion: "stub", partial: false } };
+}
+
+/** The result of a job this stand-in answers, or undefined. */
+const answer = (body) => (body.type === "audio.transcribe" ? transcribe(body) : body.type === "capture.download" && body.params?.flatList === true ? list(body) : undefined);
+
 const lines = createInterface({ input: process.stdin });
 
 if (process.argv.includes("--one-job")) {
@@ -29,8 +42,9 @@ if (process.argv.includes("--one-job")) {
   lines.once("close", () => process.exit(70));
   const frame = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
   frame({ event: "accepted", pid: process.pid });
-  if (request.type !== "audio.transcribe") frame({ event: "failed", error: { code: "UNSUPPORTED", message: "stub" } });
-  else frame({ event: "done", result: transcribe(request) });
+  const result = answer(request);
+  if (!result) frame({ event: "failed", error: { code: "UNSUPPORTED", message: "stub" } });
+  else frame({ event: "done", result });
   process.stdout.write("", () => process.exit(0));
 } else {
   // The token is the first line of standard input, as the real worker takes it (R155); the stand-in
@@ -55,8 +69,9 @@ if (process.argv.includes("--one-job")) {
       if (req.method === "POST" && req.url === "/jobs") {
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         const id = `j${++n}`;
-        if (body.type !== "audio.transcribe") jobs.set(id, { status: "failed", error: { code: "UNSUPPORTED", message: "stub" } });
-        else jobs.set(id, { status: "done", result: transcribe(body) });
+        const result = answer(body);
+        if (!result) jobs.set(id, { status: "failed", error: { code: "UNSUPPORTED", message: "stub" } });
+        else jobs.set(id, { status: "done", result });
         return send(202, { id });
       }
       const m = /^\/jobs\/([^/]+)$/.exec(req.url ?? "");

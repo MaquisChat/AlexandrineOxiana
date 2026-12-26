@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { watchedFoldersApi, watchedFoldersHref } from "../api/watchedFolders";
 import { fakeShell, type FakeShell } from "../test/desktopShell";
 import { CURRENT_RW, hang, libraryHandlers, PROJECTS, server, serviceError, SOURCE_FILE, sseAttempts, STYLES, testApi, testClient, url, useMockService } from "../test/service";
+import { PROXY_FAILED_SOURCE } from "../test/verification";
 import { routeFor } from "../App";
 import { Library } from "./Library";
 import { WatchedFoldersRoute } from "./WatchedFolders";
@@ -667,6 +668,30 @@ describe("WatchedFolders", () => {
     const source = await screen.findByRole("region", { name: "Source" });
     expect(document.activeElement).toBe(source);
     await within(source).findByText("Ethnography at Work");
+  });
+
+  it.each([
+    [true, 1],
+    [undefined, 0],
+  ])("decision 38 b: the source shown here says that its unfinished job keeps a copy in the private folder, where the project's answer says so (%s)", async (privateCopies, times) => {
+    const NOTICE = "While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.";
+    useService([folder({ counts: { gone: 1 } })]);
+    const user = userEvent.setup();
+    server.use(
+      http.get(url("/projects"), () => HttpResponse.json({ projects: [{ ...PROJECTS.projects[0]!, encrypted: true, ...(privateCopies ? { privateCopies } : {}) }] })),
+      http.get(url("/projects/p1/watched-folders/w1/files"), () =>
+        HttpResponse.json({ total: 1, items: [{ file: "gone.pdf", kind: "gone", reason: "The file is no longer in the watched folder. The library's copy is unchanged.", sourceId: "s1" }] }),
+      ),
+      http.get(url("/projects/p1/sources/s1"), () => HttpResponse.json(PROXY_FAILED_SOURCE)),
+      http.get(url("/styles"), () => HttpResponse.json(STYLES)),
+    );
+    show();
+    const c = await screen.findByRole("region", { name: "Fieldwork scans" });
+    await screen.findByText(PROJECTS.projects[0]!.name, { exact: false }); // the project's answer has come
+    await user.click(within(c).getByRole("button", { name: "Show files that did not come in for “Fieldwork scans”" }));
+    await user.click(await within(c).findByRole("button", { name: "Open the source of “gone.pdf”" }));
+    const work = await screen.findByRole("region", { name: "Viewing copies and text recognition" });
+    expect(within(work).queryAllByText(NOTICE)).toHaveLength(times);
   });
 
   it("M10: closing the source after its list was hidden puts focus on the folder's heading", async () => {
