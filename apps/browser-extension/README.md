@@ -216,10 +216,18 @@ publication time.
 
 `content/screenshot.ts` takes the screenshot in these steps:
 
-1. Scroll one viewport at a time and take `tabs.captureVisibleTab` at most twice a second (the browser's
-   limit, through one limiter shared by every capture the extension runs).
-2. Hide fixed and sticky bars after the first frame, so they appear once.
-3. Stitch the frames on an `OffscreenCanvas`.
+1. Sticky headings and table heads get their ordinary place in the page for the time of the picture, so that each
+   appears once, where it belongs.
+2. When most of the text scrolls in a box of its own, or a dialog holds the page still, that box grows to the height
+   of its text for the time of the picture. Small scrolling boxes stay as they are.
+3. The scroll bar is hidden, and a page that snaps from section to section stops doing so.
+4. Scroll one viewport at a time and take `tabs.captureVisibleTab` at most twice a second (the browser's
+   limit, through one limiter shared by every capture the extension runs). A page that grows while its own
+   pictures arrive is followed to its end; entries that a feed adds because it is scrolled are not. A chat that
+   loads earlier messages above its text gets a picture longer by those, so that its newest messages stay in it;
+   what it loads above them from the third time on is not shown until the picture is taken, or it might never end.
+5. Hide what is fixed to the window after the first frame, so it appears once.
+6. Stitch the frames on an `OffscreenCanvas`.
 
 Size limits:
 
@@ -228,8 +236,10 @@ Size limits:
   limit. If the page would exceed it, the image is scaled down.
 - The PNG is kept under 18 MB to fit the service's request limit.
 
-The scroll position and anything hidden are restored afterwards, also on error. If another tab comes to
-the front during the capture, the capture stops.
+The scroll position and everything changed for the picture are put back afterwards, also on error, and after 30
+seconds without a next step. If another tab comes to the front during the capture, the capture stops.
+
+A tab that shows a PDF, or a picture, a film or a sound by itself, is not captured as a web page.
 
 ## Profile as I scroll
 

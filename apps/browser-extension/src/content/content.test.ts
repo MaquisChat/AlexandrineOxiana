@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import rawSelectors from "./selectors.json";
 import { validateSelectors } from "./selectors-schema.js";
-import { createContentApi, snapshotHtml } from "./index.js";
+import { SCREENSHOT_STEP_LONGEST_MS, createContentApi, snapshotHtml } from "./index.js";
 import { ProfileCollector } from "./profile-scroll.js";
 
 const selectors = validateSelectors(rawSelectors);
@@ -162,4 +162,185 @@ it("says that the page moved inside itself only when its address without the par
   const loadedWith = (name: string) => ({ getEntriesByType: (type: string) => (type === "navigation" ? [{ name }] : []) });
   expect(collect(loadedWith("https://example.org/a")).movedInside).toBe(true);
   for (const p of [loadedWith("https://example.org/b"), loadedWith("https://example.org/b#one"), loadedWith("no address"), { getEntriesByType: () => [] }, undefined]) expect(collect(p)).not.toHaveProperty("movedInside");
+});
+
+it("a page whose screenshot was given up in the middle is put back by itself", () => {
+  vi.useFakeTimers();
+  try {
+    document.open();
+    document.write(`<style>*{overflow-x:visible;overflow-y:visible}</style><h2 id="day" style="top: 1px; color: red; position: sticky;">Day 1</h2><p>text</p>`);
+    document.close();
+    vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    const before = document.documentElement.outerHTML;
+    const api = createContentApi(window, { finish: async () => undefined, cancel: () => {} });
+    api.screenshotStart();
+    expect(document.getElementById("day")!.style.position).toBe("relative");
+    vi.advanceTimersByTime(SCREENSHOT_STEP_LONGEST_MS - 1);
+    expect(document.documentElement.outerHTML).not.toBe(before);
+    vi.advanceTimersByTime(1);
+    expect(document.documentElement.outerHTML).toBe(before);
+    expect(() => api.screenshotScroll(0)).toThrow("No screenshot in progress.");
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+it("a change that the page makes to its own style during the screenshot stays", () => {
+  document.open();
+  document.write(`<style>*{overflow-x:visible;overflow-y:visible}</style><h2 id="day" style="top: 1px; position: sticky;">Day 1</h2>`);
+  document.close();
+  vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+  const api = createContentApi(window, { finish: async () => undefined, cancel: () => {} });
+  api.screenshotStart();
+  const { style } = document.getElementById("day")!;
+  style.color = "blue";
+  api.screenshotRestore();
+  expect([style.color, style.position, style.getPropertyPriority("position"), style.top]).toEqual(["blue", "sticky", "", "1px"]);
+  vi.restoreAllMocks();
+});
+
+/** A page with one sticky heading of this style, during a screenshot. */
+const headingInScreenshot = (style: string) => {
+  document.open();
+  document.write(`<style>*{overflow-x:visible;overflow-y:visible}</style><h2 id="day" style="${style}">Day 1</h2>`);
+  document.close();
+  vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+  const before = document.documentElement.outerHTML;
+  const api = createContentApi(window, { finish: async () => undefined, cancel: () => {} });
+  api.screenshotStart();
+  return { api, before, heading: document.getElementById("day")! };
+};
+
+it("what the page itself replaces or removes during the screenshot does not come back; the rest does, with its priority", () => {
+  const { api, heading } = headingInScreenshot("position: sticky; top: 1px; left: 2px; bottom: 3px !important;");
+  heading.style.top = "";
+  heading.style.left = "7px";
+  api.screenshotRestore();
+  const { style } = heading;
+  expect([style.position, style.top, style.left, style.bottom, style.getPropertyPriority("bottom")]).toEqual(["sticky", "", "7px", "3px", "important"]);
+  vi.restoreAllMocks();
+});
+
+it("a value that the page writes over the screenshot's own stays, also when the screenshot changes it once more", () => {
+  const { api, heading } = headingInScreenshot("position: fixed; visibility: visible");
+  api.screenshotHideFixed();
+  heading.style.visibility = "collapse";
+  api.screenshotHideFixed();
+  expect(heading.style.visibility).toBe("hidden");
+  api.screenshotRestore();
+  expect(heading.style.visibility).toBe("collapse");
+  vi.restoreAllMocks();
+});
+
+it("a style attribute is put back letter by letter, as the page wrote it", () => {
+  const { api, before, heading } = headingInScreenshot("position:sticky;top:0;");
+  expect(heading.style.position).toBe("relative");
+  api.screenshotRestore();
+  expect(document.documentElement.outerHTML).toBe(before);
+  vi.restoreAllMocks();
+});
+
+it("a step that waits while the tab is hidden does not change the page once it was put back", async () => {
+  vi.useFakeTimers();
+  try {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => frames.push(f)); // a hidden tab paints nothing
+    const { api, before } = headingInScreenshot("top: 1px; position: sticky;");
+    const step = api.screenshotScroll(0).then(
+      () => "went on",
+      (e: Error) => e.message,
+    );
+    await vi.advanceTimersByTimeAsync(SCREENSHOT_STEP_LONGEST_MS + 1000);
+    expect(document.documentElement.outerHTML).toBe(before);
+    for (let i = 0; i < 4; i++) {
+      for (const f of frames.splice(0)) f(0);
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(await step).toBe("No screenshot in progress.");
+    expect(document.documentElement.outerHTML).toBe(before);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+it("waits ten seconds in all for pictures that never arrive, not at every place anew", async () => {
+  vi.useFakeTimers();
+  const { checkVisibility } = Element.prototype;
+  Element.prototype.checkVisibility = () => true;
+  try {
+    const { api, heading } = headingInScreenshot("top: 1px");
+    heading.insertAdjacentHTML("afterend", `<img src="/never.png">`);
+    Object.defineProperty(document.querySelector("img")!, "complete", { value: false });
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => setTimeout(f, 16, 0) as unknown as number);
+    let waited = 0;
+    for (let i = 0; i < 12; i++) {
+      let done = false;
+      void api.screenshotScroll(i).then(() => (done = true));
+      for (; !done; waited += 10) await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(waited).toBeGreaterThan(10_000);
+    expect(waited).toBeLessThan(13_000);
+    api.screenshotRestore();
+  } finally {
+    Element.prototype.checkVisibility = checkVisibility;
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+it("a tab that shows a PDF, a picture, a film or a sound by itself is not read as a web page (FR-1087)", () => {
+  const collect = (contentType: string) => {
+    const doc = new DOMParser().parseFromString("<title>x</title><p>x</p>", "text/html");
+    Object.defineProperty(doc, "contentType", { value: contentType });
+    return () => createContentApi({ document: doc, location: { href: "https://example.org/x" } } as unknown as Window, { finish: async () => undefined, cancel: () => {} }).collect(rawSelectors);
+  };
+  for (const type of ["application/pdf", "image/png", "image/svg+xml", "video/mp4", "audio/mpeg"]) expect(collect(type), type).toThrow(/^Cannot access/);
+  for (const type of ["text/html", "application/xhtml+xml", "text/plain", "application/json", "application/xml"]) expect(collect(type), type).not.toThrow();
+});
+
+describe("snapshotHtml: open components (FR-1079)", () => {
+  const page = (light: string, shadow: string, mode: ShadowRootMode = "open") => {
+    document.open();
+    document.write(`<p>before </p><x-card>${light}</x-card><p> after</p>`);
+    document.close();
+    document.querySelector("x-card")!.attachShadow({ mode }).innerHTML = shadow;
+    return document;
+  };
+  const words = (html: string) => new DOMParser().parseFromString(html, "text/html").body.textContent!.replace(/\s+/g, " ").trim();
+
+  it("writes a component's text in its place, with what is put into its slots where the slots stand", () => {
+    const html = snapshotHtml(page(`<b slot="name">quokka</b> numbat`, `<h2>head <slot name="name">nobody</slot> </h2><p>text <slot></slot> end </p><slot name="empty">fallback</slot>`));
+    expect(words(html)).toBe("before head quokka text numbat end fallback after");
+    expect(html).not.toMatch(/<slot/);
+  });
+
+  it("brings nothing back that is removed from a page, nor a component's style sheet", () => {
+    const html = snapshotHtml(
+      page("", `<style>p{color:red}</style><link rel="stylesheet" href="/c.css"><script>secretScript()</script><noscript><img src="/track"></noscript><p onclick="steal()">wombat</p><a href=" javascript:alert(1)">link</a><template><script>secretInTemplate()</script><img src="x" onerror="steal()"></template>`),
+    );
+    expect(html).toContain("wombat");
+    expect(html).not.toMatch(/<script|<noscript|<style|<link|<template|onclick|onerror|javascript:|steal|track|secret/i);
+  });
+
+  it("goes into a component within a component, and leaves the page as it is", () => {
+    const doc = page("", `<x-inner><i>slotted</i></x-inner>`);
+    doc.querySelector("x-card")!.shadowRoot!.querySelector("x-inner")!.attachShadow({ mode: "open" }).innerHTML = "deep <slot></slot>";
+    const before = doc.documentElement.outerHTML;
+    expect(words(snapshotHtml(doc))).toBe("before deep slotted after");
+    expect(doc.documentElement.outerHTML).toBe(before);
+  });
+
+  it("keeps, hidden, what a component has no slot for, and knows nothing of a closed component", () => {
+    expect(snapshotHtml(page("<i>loading</i>", "<p>ready</p>"))).toMatch(/ready.*<div hidden=""><i>loading<\/i><\/div>/s);
+    expect(snapshotHtml(page("", "<p>closed words</p>", "closed"))).not.toContain("closed words");
+  });
+
+  it("counts a component's text in the size that is measured", () => {
+    const doc = page("", `<p>${"x".repeat(5 * 1024 * 1024)}</p>`);
+    const collected = createContentApi({ document: doc, location: { href: "https://example.org/x" } } as unknown as Window, { finish: async () => undefined, cancel: () => {} }).collect(rawSelectors);
+    expect(collected.html).toBeUndefined();
+    expect(collected.htmlNote).toBe("The page's HTML is larger than 5 MB, so only the screenshot was kept.");
+  });
 });

@@ -6,9 +6,14 @@
  *  - The image is at most 30,000 pixels high (longer pages are cut, and the reply says so).
  *  - Its area stays inside a budget derived from the device's memory and the canvas area limit; a
  *    larger page is scaled down rather than failing.
- *  - The scroll position, smooth-scrolling setting and anything hidden while capturing (fixed and
- *    sticky bars, which would otherwise repeat on every frame) are restored afterwards, also on error.
+ *  - Bars fixed to the window are hidden after the first frame; they would repeat on every frame. Sticky headings and
+ *    table heads stand at their ordinary place in the page meanwhile.
+ *  - Text that scrolls in a box of its own, or that a dialog holds still, is laid out in full meanwhile (FR-1079).
+ *  - A page that grows while its own pictures arrive is photographed to its end; what a page adds because it is
+ *    scrolled (a feed) is not followed (FR-1086).
+ *  - Everything that is changed for the picture is put back afterwards, with the scroll position, also on error.
  */
+import { around, childrenOf, nameOf, shadowOf, shownElements, typeOf } from "./page-elements.js";
 
 export const MAX_SCREENSHOT_HEIGHT = 30_000;
 /** chrome.tabs.captureVisibleTab allows two calls per second. */
@@ -104,63 +109,456 @@ export function base64ToBytes(b64: string): Uint8Array {
 
 // ---- in the page (run by the content script) ----
 
-interface Hidden {
-  el: HTMLElement;
-  value: string;
-  priority: string;
+/** How long the capture waits for pictures on their way in the window: at one place, and in all. */
+const PICTURES_WAIT_STEP_MS = 2000;
+const PICTURES_WAIT_MS = 10_000;
+
+/** Where the page stands after a scroll step, and its height then (CSS px). */
+export interface ScrolledTo {
+  y: number;
+  height: number;
 }
+
+const heightOf = (el: Element): number => el.getBoundingClientRect().height;
+const PICTURE = /^(?:img|picture|video|iframe|embed|object)$/;
+const lettersIn = (node: Node): number => (Reflect.get(Node.prototype, "textContent", node) as string).replace(/\s+/g, "").length;
+/** The letters of the text directly in `el`. */
+const ownLetters = (el: Element): number => Array.from(childrenOf(el)).reduce((sum, node) => sum + (typeOf(node) === 3 ? (node.nodeValue ?? "").replace(/\s+/g, "").length : 0), 0);
+/** A picture (or frame) by itself, or in a wrapper that holds no words but a figure's caption. */
+const isPicture = (el: Element): boolean => PICTURE.test(nameOf(el)) || (!!el.querySelector("img, video, iframe, embed, object") && (nameOf(el) === "figure" || !lettersIn(el)));
+
+/** One element's own style before and after the capture's changes, to put it back exactly. */
+interface Changed {
+  el: Element;
+  style: CSSStyleDeclaration;
+  /** The attribute as it was written, letter by letter; null where there was none. */
+  attribute: string | null;
+  before: string;
+  after: string;
+  /** The page itself changed the style between two changes of the capture. */
+  touched?: true;
+  /** What each value was, and what the capture made of it. */
+  values: Array<{ name: string; value: string; priority: string; ours: string; oursPriority: string }>;
+}
+
+/** Whether a value is still the capture's own: the page has not replaced or removed it since. */
+const stillOurs = (style: CSSStyleDeclaration, v: Changed["values"][number]): boolean =>
+  style.getPropertyValue(v.name) === v.ours && style.getPropertyPriority(v.name) === v.oursPriority;
 
 /** Page-side steps of a screenshot; one instance per capture. */
 export class PageScroller {
   private readonly startX: number;
   private readonly startY: number;
-  private readonly behaviour: string;
-  private hidden: Hidden[] = [];
+  private readonly root: HTMLElement;
+  private readonly body: HTMLElement | null;
+  private readonly changed = new Map<Element, Changed>();
+  /** Where the boxes inside the page were scrolled to, and what stood at the top of each, how far down. */
+  private scrolled: Array<{ el: Element; left: number; top: number; seen?: { el: Element; top: number } }> = [];
+  private firstHeight = 0;
+  /** The place in the page (NaN: not shown), the height and the element around it, at the start, of all that stood in the page then. */
+  private readonly atStart = new Map<Element, { top: number; height: number; place: Element | null }>();
+  private waitLeft = PICTURES_WAIT_MS;
+  private boxLifted = false;
+  /** Sees what is put into the lifted box, and how often text came first in each of its parts. */
+  private loads: MutationObserver | undefined;
+  private readonly putFirst = new Map<Element, number>();
+  private over = false;
 
   constructor(private readonly win: Window) {
     this.startX = win.scrollX;
     this.startY = win.scrollY;
-    const root = win.document.documentElement;
-    this.behaviour = root.style.scrollBehavior;
-    root.style.scrollBehavior = "auto";
+    this.root = win.document.documentElement;
+    this.body = win.document.body;
+    try {
+      // Nothing of a scroll bar in the picture, and no stops but those the capture asks for (FR-1086).
+      this.put(this.root, { "scroll-behavior": "auto", "overflow-anchor": "none", "scroll-snap-type": "none", "scrollbar-width": "none" });
+      if (this.body && !/^(?:none)?$/.test(this.css(this.body).scrollSnapType)) this.put(this.body, { "scroll-snap-type": "none" });
+      this.liftBox();
+      this.unstick();
+      for (const el of shownElements(this.root)) this.atStart.set(el, { top: el.getClientRects().length ? this.topOf(el) : NaN, height: heightOf(el), place: this.boxAround(el) });
+      this.firstHeight = this.fullHeight();
+    } catch (e) {
+      this.restore();
+      throw e;
+    }
   }
 
   metrics(): PageMetrics {
-    const d = this.win.document;
     return {
-      scrollHeight: Math.max(d.documentElement.scrollHeight, d.body?.scrollHeight ?? 0),
+      scrollHeight: this.fullHeight(),
       viewportHeight: this.win.innerHeight,
       viewportWidth: this.win.innerWidth,
       dpr: this.win.devicePixelRatio || 1,
     };
   }
 
-  /** Scrolls to `y` and waits for the page to paint; returns where the page actually is. */
-  async scrollTo(y: number): Promise<number> {
-    this.win.scrollTo(0, y);
-    await new Promise<void>((r) => this.win.requestAnimationFrame(() => this.win.requestAnimationFrame(() => r())));
-    await new Promise((r) => setTimeout(r, 60));
-    return this.win.scrollY;
+  private topOf(el: Element): number {
+    return el.getBoundingClientRect().top + this.win.scrollY;
   }
 
-  /** Hides fixed and sticky elements (after the first frame, so they appear once, at the top). */
-  hideFixed(): void {
-    for (const el of Array.from(this.win.document.querySelectorAll<HTMLElement>("body *"))) {
-      const pos = this.win.getComputedStyle(el).position;
-      if (pos !== "fixed" && pos !== "sticky") continue;
-      this.hidden.push({ el, value: el.style.getPropertyValue("visibility"), priority: el.style.getPropertyPriority("visibility") });
-      el.style.setProperty("visibility", "hidden", "important");
+  /** The nearest element around `el` that has a box of its own (a wrapper with `display: contents`, or a slot, has none). */
+  private boxAround(el: Element): Element | null {
+    let at = around(el);
+    while (at && this.css(at).display === "contents") at = around(at);
+    return at;
+  }
+
+  private fullHeight(): number {
+    return Math.max(this.root.scrollHeight, this.body?.scrollHeight ?? 0);
+  }
+
+  /**
+   * Scrolls to `y` and waits for the page to paint, and for the pictures that are on their way in the window; returns
+   * where the page actually is, and the height of the page now (see ownHeight).
+   */
+  async scrollTo(y: number): Promise<ScrolledTo> {
+    this.win.scrollTo({ left: 0, top: y, behavior: "instant" });
+    await this.painted();
+    await new Promise((r) => setTimeout(r, 60));
+    if (this.picturesUnderWay()) {
+      const from = Date.now();
+      const longest = Math.min(PICTURES_WAIT_STEP_MS, this.waitLeft);
+      while (Date.now() - from < longest && this.picturesUnderWay()) await new Promise((r) => setTimeout(r, 50));
+      this.waitLeft -= Date.now() - from;
+      await this.painted();
     }
+    // The page was put back while this step waited (a hidden tab paints nothing): it is not changed again.
+    if (this.over) throw new Error("No screenshot in progress.");
+    this.unstick(); // what the page has added since
+    return { y: this.win.scrollY, height: this.ownHeight() };
+  }
+
+  private painted(): Promise<void> {
+    return new Promise((r) => this.win.requestAnimationFrame(() => this.win.requestAnimationFrame(() => r())));
+  }
+
+  private picturesUnderWay(): boolean {
+    return shownElements(this.root).some((el) => {
+      if (nameOf(el) !== "img" || (el as HTMLImageElement).complete) return false;
+      const r = el.getBoundingClientRect();
+      return r.bottom >= 0 && r.top <= this.win.innerHeight && el.checkVisibility();
+    });
+  }
+
+  /**
+   * Hides what is fixed to the window (after the first frame, so it appears once, where the reader saw it). What is
+   * fixed to a part of the page only (one that is moved or turned, for example) scrolls with the page and stays.
+   */
+  hideFixed(): void {
+    const fixed = shownElements(this.root).filter((el) => el !== this.body && this.css(el).position === "fixed" && !this.heldByPart(el));
+    for (const el of fixed) this.put(el, { visibility: "hidden" });
+    // The browser takes the focus from what is hidden. The field the person is in is made clear as glass instead.
+    let focused = this.win.document.activeElement;
+    for (let inner = focused; inner; inner = shadowOf(inner)?.activeElement ?? null) focused = inner;
+    for (let at = focused; at; at = around(at)) {
+      if (!fixed.includes(at)) continue;
+      // A dialog that has the focus itself is hidden with the shade behind it.
+      if (!focused!.matches(":modal, :popover-open")) this.put(focused!, { visibility: "visible", opacity: "0" });
+      return;
+    }
+  }
+
+  /**
+   * Sticky elements (day headings, table heads, bars) get their ordinary place in the page, so that each appears once,
+   * where it belongs. One in a small scrolling box is left alone: it sticks to that box, which stays as it is.
+   */
+  private unstick(): void {
+    const sticky = shownElements(this.root).filter((el) => this.css(el).position === "sticky" && this.scrollsWithWindow(el));
+    // `relative` without offsets: what is placed inside such a heading keeps its place.
+    for (const el of sticky) this.put(el, { position: "relative", top: "auto", right: "auto", bottom: "auto", left: "auto" });
+  }
+
+  /**
+   * The one box that scrolls most of the page's text while the window stands still (FR-1079). Small scrolling boxes
+   * (code, a chat, a list) are none. `overflow: hidden` counts for the body only: there a dialog holds the page still;
+   * elsewhere it hides what the reader does not see either.
+   */
+  private textBox(all: Element[]): Element | undefined {
+    const { root, body, win } = this;
+    const held = body && this.css(body);
+    // The body's own overflow is the window's, unless the document element has one too.
+    const bodyScrolls = held && this.css(root).overflowY !== "visible" && !/^(?:visible|clip)$/.test(held.overflowY);
+    const boxes = all.filter((el) => {
+      if (el === root || nameOf(el) === "textarea") return false;
+      if (el === body && held?.position === "fixed") return Math.max(heightOf(el), el.scrollHeight) > win.innerHeight + 1;
+      // A dialog can hold still what is around the text instead of the body.
+      if (heightOf(el) > win.innerHeight + 1 && this.css(el).position === "fixed") return true;
+      if (el.scrollHeight <= el.clientHeight + 1) return false;
+      if (el === body) return bodyScrolls;
+      return el.clientHeight >= win.innerHeight / 2 && el.clientWidth >= win.innerWidth / 4 && /^(?:auto|scroll)$/.test(this.css(el).overflowY);
+    });
+    if (!boxes.length) return undefined;
+    const amount = new Map<Element, number>();
+    // From the last element to the first: each has the sum of all within it before it is added to the one around it.
+    for (let i = all.length - 1; i >= 0; i--) {
+      const el = all[i]!;
+      let own = 0;
+      if (!/^(?:script|style|noscript|template|title|textarea)$/.test(nameOf(el))) {
+        own = ownLetters(el);
+      }
+      const sum = (amount.get(el) ?? 0) + (own && el.checkVisibility({ visibilityProperty: true }) ? own : 0);
+      amount.set(el, sum);
+      const outer = around(el);
+      if (outer) amount.set(outer, (amount.get(outer) ?? 0) + sum);
+    }
+    // At most one box, or several inside each other, can hold more than half. The innermost of them scrolls the text.
+    return boxes.filter((el) => amount.get(el)! > amount.get(root)! / 2).at(-1);
+  }
+
+  /** Lets that box, and all around it, grow to the height of the text. Everything else keeps its size. */
+  private liftBox(): void {
+    const all = shownElements(this.root);
+    const box = this.textBox(all);
+    if (!box) return;
+    this.scrolled = all.filter((el) => el !== this.root && (el.scrollTop || el.scrollLeft)).map((el) => ({ el, left: el.scrollLeft, top: el.scrollTop, seen: this.seenFirst(all, el) }));
+    const lifted = new Set<Element>();
+    for (let at: Element | null = box; at; at = around(at)) lifted.add(at);
+    // Measured first, changed afterwards.
+    const changes: Array<[Element, Record<string, string>]> = [];
+    for (const el of all) {
+      if (lifted.has(el) || !el.clientHeight || el.scrollHeight <= el.clientHeight + 1 || !/^(?:auto|scroll)$/.test(this.css(el).overflowY)) continue;
+      const { height } = this.css(el);
+      changes.push([el, { height, "min-height": height, "max-height": height }]);
+    }
+    for (const el of lifted) {
+      const s = this.css(el);
+      const outer = around(el);
+      const row = outer && this.css(outer);
+      const values: Record<string, string> = { height: "auto", "max-height": "none" };
+      if (s.contain !== "none") values.contain = "none";
+      if (s.containerType === "size") values["container-type"] = "inline-size";
+      if (el === this.root || el === this.body) {
+        if (s.position === "fixed") values.position = "static";
+      } else if (s.position === "fixed" || s.position === "absolute") {
+        const above = s.position === "fixed" && parseFloat(s.top) < 0; // held still where the reader was
+        Object.assign(values, { position: "absolute", top: above ? "0px" : s.top, bottom: "auto" });
+      } else if (s.position === "relative" && s.top) values.top = s.top;
+      // Moved by a part of its own height (centred by -50 %), it would move further up as it grows: moved as far as before.
+      if (s.transform && s.transform !== "none") Object.assign(values, { transform: s.transform, "transform-origin": s.transformOrigin });
+      const [x, y, z = ""] = s.translate?.match(/calc\([^)]*\)|\S+/g) ?? [];
+      if (y?.includes("%")) values.translate = `${x} ${y.replace(/(-?[\d.]+)%/g, (_, n: string) => `${(Number(n) * heightOf(el)) / 100}px`)} ${z}`;
+      // Wide things stay cut at the box's sides, as they were.
+      if (el !== this.root && s.overflowY !== "visible") Object.assign(values, { "overflow-x": "clip", "overflow-y": "visible" });
+      if (row && /flex$/.test(row.display) && row.flexDirection.startsWith("column")) Object.assign(values, { "flex-grow": "0", "flex-shrink": "0", "flex-basis": "auto" });
+      if (/grid$/.test(s.display)) values["grid-template-rows"] = s.gridTemplateRows.replace(/[\d.]+px/g, "minmax($&, auto)");
+      changes.push([el, values]);
+    }
+    for (const [el, values] of changes) this.put(el, values);
+    this.boxLifted = true;
+    this.loads = new MutationObserver((records) => this.stopLoading(records));
+    this.loads.observe(box, { childList: true, subtree: true });
+  }
+
+  /** What stands first in a scrolled box as the reader sees it, to find the place again if the page puts more above it. */
+  private seenFirst(all: Element[], box: Element): { el: Element; top: number } | undefined {
+    const edge = box.getBoundingClientRect().top;
+    for (let i = all.indexOf(box) + 1; i < all.length; i++) {
+      const el = all[i]!;
+      const r = el.getBoundingClientRect();
+      if (!r.height || r.top < edge) continue;
+      let at: Element | null = el;
+      while (at && at !== box && !/^(?:sticky|fixed)$/.test(this.css(at).position)) at = around(at);
+      if (at === box) return { el, top: r.top - edge };
+      if (!at) return undefined;
+    }
+    return undefined;
+  }
+
+  /**
+   * In a box laid out in full, the mark by which a chat knows that its top is in view stays in view: it would load
+   * message after message, and the picture would run after the text. So the third time that text is put above all else in
+   * the same part of the box, and from then on, it is not shown until the picture is taken. Anything else that the page
+   * adds is left alone. Called before the browser paints.
+   */
+  private stopLoading(records: MutationRecord[]): void {
+    for (const parent of new Set(records.map((r) => r.target as Element))) {
+      if (!this.atStart.has(parent)) continue;
+      // A list that draws only the rows near the reader takes others away for them.
+      if (records.some((r) => r.target === parent && Array.from(r.removedNodes).some((n) => this.atStart.has(n as Element)))) continue;
+      const now = new Set(records.filter((r) => r.target === parent).flatMap((r) => Array.from(r.addedNodes)));
+      const shown = (Array.from(childrenOf(parent)).filter((n) => typeOf(n) === 1) as Element[])
+        .filter((el) => el.getClientRects().length && !/^(?:absolute|fixed)$/.test(this.css(el).position) && lettersIn(el));
+      if (!shown.some((el) => this.atStart.has(el))) continue;
+      const highest = Math.min(...shown.filter((el) => !now.has(el)).map((el) => this.topOf(el)));
+      const first = shown.filter((el) => now.has(el) && !this.atStart.has(el) && this.topOf(el) < highest);
+      if (!first.length) continue;
+      const times = (this.putFirst.get(parent) ?? 0) + 1;
+      this.putFirst.set(parent, times);
+      if (times > 2) for (const el of first) this.put(el, { display: "none" });
+    }
+  }
+
+  /**
+   * How far down most of the text that stood in the lifted box at the start has moved since: a chat loads its earlier
+   * messages when the top of its box comes into view, as it does in the picture. The picture becomes longer by as much,
+   * so that the text that stood there is still in it to its end.
+   */
+  private pushedDown(): number {
+    if (!this.boxLifted) return 0;
+    const moved: Array<{ by: number; letters: number }> = [];
+    let all = 0;
+    for (const [el, { top }] of this.atStart) {
+      if (Number.isNaN(top) || !el.isConnected || !el.checkVisibility({ visibilityProperty: true })) continue;
+      const letters = ownLetters(el);
+      if (letters) moved.push({ by: this.topOf(el) - top, letters });
+      all += letters;
+    }
+    let sum = 0;
+    for (const { by, letters } of moved.sort((a, b) => a.by - b.by)) if ((sum += letters) > all / 2) return Math.max(0, by);
+    return 0;
+  }
+
+  /**
+   * The height of the page now, as far as it grew by pictures (and frames) of its own that have arrived since the start:
+   * by those that stood in it then, and by those that were put into it, one at a place or one for each element that they
+   * replace. What else makes a page longer while it is scrolled is new content that the scrolling asked for, such as a
+   * feed's next entries; it does not count, so the picture of a feed ends where its page ended. In a lifted box the
+   * text can also be pushed down (see pushedDown).
+   */
+  private ownHeight(): number {
+    const now = this.fullHeight();
+    if (now <= this.firstHeight) return now;
+    let grown = 0;
+    const within = new Map<Element, Element[]>();
+    const added = new Set<Element>();
+    const places = new Map<Element, Element[]>();
+    for (const el of shownElements(this.root)) {
+      const place = this.boxAround(el);
+      if (place && !within.get(place)?.push(el)) within.set(place, [el]);
+      const before = this.atStart.get(el);
+      if (before) {
+        if (PICTURE.test(nameOf(el)) && nameOf(el) !== "picture") grown += Math.max(0, heightOf(el) - before.height);
+      } else if (place && this.atStart.has(place)) {
+        const picture = nameOf(place) === "picture" ? place : el;
+        added.add(picture);
+        places.set(this.boxAround(picture)!, []);
+      }
+    }
+    if (places.size) for (const [el, { place }] of this.atStart) if (place) places.get(place)?.push(el);
+    for (const [place, stood] of places) grown += this.grownWithin(place, within.get(place)!, stood, added);
+    return Math.min(now, this.firstHeight + Math.ceil(grown + this.pushedDown()));
+  }
+
+  /**
+   * By how much the pictures among `added` have moved apart what stood around them in `place`: `now` is what stands in it,
+   * `stood` what stood in it at the start.
+   */
+  private grownWithin(place: Element, now: Element[], stood: Element[], added: Set<Element>): number {
+    const start = (el: Element) => this.atStart.get(el)!;
+    let grown = 0;
+    let above: Element | undefined;
+    let between: Element[] = [];
+    for (const el of [...now, undefined]) {
+      if (el && !el.getClientRects().length) continue;
+      if (el && added.has(el)) {
+        between.push(el);
+        continue;
+      }
+      if (el && Number.isNaN(start(el).top)) continue;
+      if (between.length && between.every(isPicture)) {
+        const gone = stood.slice(above ? stood.indexOf(above) + 1 : 0, el ? stood.indexOf(el) : undefined).filter((e) => !now.includes(e)).length;
+        if (between.length <= Math.max(1, gone)) {
+          const gap = (top: (of: Element) => number, height: (of: Element) => number) =>
+            (el ? top(el) : top(place) + height(place)) - (above ? top(above) + height(above) : top(place));
+          const more = gap((of) => this.topOf(of), heightOf) - gap((of) => start(of).top, (of) => start(of).height);
+          if (more > 0) grown += more;
+        }
+      }
+      between = [];
+      above = el;
+    }
+    return grown;
   }
 
   restore(): void {
-    for (const h of this.hidden) {
-      if (h.value) h.el.style.setProperty("visibility", h.value, h.priority);
-      else h.el.style.removeProperty("visibility");
+    this.over = true;
+    this.loads?.disconnect();
+    const all = [...this.changed.values()];
+    const untouched = all.filter((c) => !c.touched && c.style.cssText === c.after);
+    // Only the capture's own values are taken back: what the page has replaced or removed since stays so.
+    const takeBack = (transitions: boolean): void => {
+      for (const { style, values } of all) {
+        for (const v of values) {
+          if ((v.name === "transition-property") !== transitions || !stillOurs(style, v)) continue;
+          if (v.value) style.setProperty(v.name, v.value, v.priority);
+          else style.removeProperty(v.name);
+        }
+      }
+    };
+    takeBack(false);
+    void this.root.offsetHeight; // laid out once before the page's transitions are back, or they would run now
+    takeBack(true);
+    for (const c of untouched) {
+      c.style.cssText = c.before;
+      if (c.attribute === null || c.el.getAttribute("style") === c.attribute) continue;
+      // The browser writes the attribute in its own way; a page's rule can look for the page's.
+      c.el.setAttribute("style", c.attribute);
+      if (c.style.cssText !== c.before) c.style.cssText = c.before;
     }
-    this.hidden = [];
-    this.win.scrollTo(this.startX, this.startY);
-    this.win.document.documentElement.style.scrollBehavior = this.behaviour;
+    // Read first: Chromium does not remove an attribute that it has not written out yet.
+    for (const c of all) if (c.attribute === null && c.el.getAttribute("style") === "") c.el.removeAttribute("style");
+    this.changed.clear();
+    this.atStart.clear();
+    for (const { el, left, top, seen } of this.scrolled) {
+      el.scrollTo({ left, top, behavior: "instant" });
+      // Where the page has put more above it meanwhile, the reader still stands at the same text.
+      const moved = seen?.el.isConnected ? seen.el.getBoundingClientRect().top - el.getBoundingClientRect().top - seen.top : 0;
+      if (Math.abs(moved) >= 1) el.scrollTo({ left, top: el.scrollTop + moved, behavior: "instant" });
+    }
+    this.scrolled = [];
+    this.win.scrollTo({ left: this.startX, top: this.startY, behavior: "instant" });
+  }
+
+  private css(el: Element): CSSStyleDeclaration {
+    return this.win.getComputedStyle(el);
+  }
+
+  /** Style values that win over the page's own rules, its animations and its transitions; noted for restore(). */
+  private put(el: Element, values: Record<string, string>): void {
+    const type = [HTMLElement, SVGElement].find((t) => el instanceof t);
+    if (!type) return;
+    const style = Reflect.get(type.prototype, "style", el) as CSSStyleDeclaration;
+    let c = this.changed.get(el);
+    if (!c) this.changed.set(el, (c = { el, style, attribute: el.getAttribute("style"), before: style.cssText, after: "", values: [] }));
+    else if (style.cssText !== c.after) c.touched = true;
+    for (const [name, value] of Object.entries({ "transition-property": "none", ...values })) {
+      let v = c.values.find((known) => known.name === name);
+      const first = !v;
+      if (!v) c.values.push((v = { name, value: "", priority: "", ours: "", oursPriority: "" }));
+      // Noted once; and again where the page has written its own over the capture's.
+      if (first || !stillOurs(style, v)) Object.assign(v, { value: style.getPropertyValue(name), priority: style.getPropertyPriority(name) });
+      style.setProperty(name, value, "important");
+      v.ours = style.getPropertyValue(name);
+      v.oursPriority = style.getPropertyPriority(name);
+    }
+    c.after = style.cssText;
+  }
+
+  /** Whether a part of the page around `el` holds fixed elements to itself instead of to the window. */
+  private heldByPart(el: Element): boolean {
+    if (el.matches(":modal, :popover-open")) return false; // shown above the page, whatever stands around it
+    for (let at = around(el); at; at = around(at)) {
+      const s = this.css(at);
+      if (
+        [s.transform, s.translate, s.rotate, s.scale, s.perspective].some((v) => v && v !== "none") ||
+        (at !== this.root && [s.filter, s.backdropFilter].some((v) => v && v !== "none")) ||
+        /transform|translate|rotate|scale|perspective|filter/.test(s.willChange) ||
+        /layout|paint|strict|content/.test(s.contain)
+      )
+        return true;
+    }
+    return false;
+  }
+
+  /** Whether `el` scrolls with the window: no box around it scrolls, or cuts off, by itself. */
+  private scrollsWithWindow(el: Element): boolean {
+    const free = (at: Element) => [this.css(at).overflowX, this.css(at).overflowY].every((v) => v === "visible" || v === "clip");
+    for (let at = around(el); at && at !== this.root; at = around(at)) {
+      // The body's own overflow is the window's, unless the document element has one too.
+      if (at === this.body && free(this.root)) continue;
+      if (!free(at)) return false;
+    }
+    return true;
   }
 }
 
@@ -170,7 +568,7 @@ export interface ScreenshotDeps {
   /** Runs the page-side steps in the tab. */
   page: {
     metrics(): Promise<PageMetrics>;
-    scrollTo(y: number): Promise<number>;
+    scrollTo(y: number): Promise<ScrolledTo>;
     hideFixed(): Promise<void>;
     restore(): Promise<void>;
   };
@@ -193,25 +591,52 @@ async function encode(canvas: OffscreenCanvas): Promise<Uint8Array> {
   return new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
 }
 
+/** A canvas of another size with `from` drawn over its whole width, at the top. */
+function redrawn(from: OffscreenCanvas, outWidth: number, outHeight: number): OffscreenCanvas {
+  const to = new OffscreenCanvas(outWidth, outHeight);
+  to.getContext("2d")!.drawImage(from, 0, 0, outWidth, Math.round((from.height * outWidth) / from.width));
+  return to;
+}
+
 export async function captureFullPage(deps: ScreenshotDeps): Promise<Screenshot> {
   try {
     const m = await deps.page.metrics();
-    const plan = planCapture({ ...m, maxPixels: memoryBudgetPixels(deps.deviceMemoryGb) });
+    const maxPixels = memoryBudgetPixels(deps.deviceMemoryGb);
+    let plan = planCapture({ ...m, maxPixels });
     let canvas = new OffscreenCanvas(plan.outWidth, plan.outHeight);
-    const g = canvas.getContext("2d");
-    if (!g) throw new Error("This browser cannot draw the screenshot.");
-    const pxPerCss = plan.outWidth / m.viewportWidth;
-    for (const [i, y] of plan.positions.entries()) {
-      const at = await deps.page.scrollTo(y);
-      if (i === 1) await deps.page.hideFixed();
+    if (!canvas.getContext("2d")) throw new Error("This browser cannot draw the screenshot.");
+    // However the page grows: no more frames than the longest picture needs.
+    const mostFrames = planCapture({ ...m, scrollHeight: Number.MAX_SAFE_INTEGER, maxPixels }).positions.length;
+    let height = m.scrollHeight;
+    let drawnTo = 0;
+    let next: number | undefined = 0;
+    for (let i = 0; next !== undefined && i < mostFrames; i++) {
+      const at = await deps.page.scrollTo(next);
+      if (i > 0) await deps.page.hideFixed();
       await deps.slot();
       const dataUrl = await deps.captureVisible();
       const bmp = await createImageBitmap(new Blob([base64ToBytes(dataUrl.slice(dataUrl.indexOf(",") + 1)) as BlobPart], { type: "image/png" }));
       try {
-        g.drawImage(bmp, 0, Math.round(at * pxPerCss), plan.outWidth, Math.round((bmp.height * plan.outWidth) / bmp.width));
+        if (at.height > height) {
+          // The page grew while its pictures arrived: the picture grows with it.
+          height = at.height;
+          plan = planCapture({ ...m, scrollHeight: height, maxPixels });
+          if (plan.outHeight !== canvas.height || plan.outWidth !== canvas.width) canvas = redrawn(canvas, plan.outWidth, plan.outHeight);
+        }
+        const g = canvas.getContext("2d")!;
+        g.drawImage(bmp, 0, Math.round((at.y * plan.outWidth) / m.viewportWidth), plan.outWidth, Math.round((bmp.height * plan.outWidth) / bmp.width));
       } finally {
         bmp.close();
       }
+      drawnTo = Math.max(drawnTo, at.y + m.viewportHeight);
+      const last: number = next;
+      next = plan.positions.find((y) => y > last);
+    }
+    // The end that no frame reached (the page became shorter, or the frames ran out) is left off, not kept as a blank.
+    if (drawnTo < plan.cssHeight - 1) {
+      const cut = new OffscreenCanvas(canvas.width, Math.max(1, Math.round((drawnTo * plan.outWidth) / m.viewportWidth)));
+      cut.getContext("2d")!.drawImage(canvas, 0, 0);
+      canvas = cut;
     }
     let png = await encode(canvas);
     let scaled = plan.scale < 1;

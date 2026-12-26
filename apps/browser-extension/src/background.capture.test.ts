@@ -53,6 +53,8 @@ const h = vi.hoisted(() => {
     findScriptAfter: undefined as number | undefined,
     /** The address a tab shows where it is not PAGE. */
     shows: new Map<number, string>(),
+    /** The canonical address a tab's page names, where it is not the tab's own. */
+    canonical: new Map<number, string>(),
     /** Set: the browser answers a tab without its address. */
     withholdsAddress: false,
     /** Set: the browser refuses to say anything of a tab, with this message. */
@@ -112,7 +114,7 @@ const h = vi.hoisted(() => {
           await state.readGate;
           state.whenRead?.(tabId);
           const url = state.shows.get(tabId) ?? PAGE;
-          const value = { url, extracted: { platform: "web", kind: "page", canonicalUrl: url, mediaUrls: [] }, ...state.html };
+          const value = { url, extracted: { platform: "web", kind: "page", canonicalUrl: state.canonical.get(tabId) ?? url, mediaUrls: [] }, ...state.html };
           state.afterRead?.(tabId);
           return [{ result: { ok: true, value } }];
         }
@@ -214,7 +216,7 @@ const ADDED = { ok: true, sourceId: "s1", message: "Captured: added to the downl
 
 beforeEach(async () => {
   posts = [];
-  Object.assign(h.state, { onMessage: undefined, keepAlives: 0, platformInfo: h.answersPlatformInfo, badges: [], timersWhenPageRead: undefined, refusesScripts: undefined, findScriptAfter: undefined, shows: new Map(), withholdsAddress: false, lookupFails: undefined, scripts: [], readGate: undefined, whenRead: undefined, afterRead: undefined, whilePhotographed: undefined, html: h.HTML, shot: h.SHOT });
+  Object.assign(h.state, { onMessage: undefined, keepAlives: 0, platformInfo: h.answersPlatformInfo, badges: [], timersWhenPageRead: undefined, refusesScripts: undefined, findScriptAfter: undefined, shows: new Map(), canonical: new Map(), withholdsAddress: false, lookupFails: undefined, scripts: [], readGate: undefined, whenRead: undefined, afterRead: undefined, whilePhotographed: undefined, html: h.HTML, shot: h.SHOT });
   vi.stubGlobal("fetch", packageAndApp);
   // A worker of its own for each test: nothing is left of the one before.
   vi.resetModules();
@@ -933,4 +935,41 @@ it("tells the app that the page moved inside itself, and is silent where it did 
   expect(sent(1)).not.toHaveProperty("movedInside");
   posts[1]!.answer(200, CREATED);
   expect(await plain).toEqual(SAVED);
+});
+
+describe("an address longer than the app accepts (FR-1087)", () => {
+  const LONG = `https://catalogue.example/search?q=${"tide+".repeat(500)}`;
+
+  it("sends the page's canonical address in its place, and knows the page by its own address while it waits", async () => {
+    go(7, LONG);
+    h.state.canonical.set(7, "https://catalogue.example/search");
+    const reply = press(7);
+    await settle();
+    expect(sent(0).url).toBe("https://catalogue.example/search");
+    // The tab still shows that page: a second press is refused as for any other page.
+    expect(await replyNow(press(7))).toEqual(ALREADY);
+    expect(posts).toHaveLength(1);
+    posts[0]!.answer(200, CREATED);
+    expect(await reply).toEqual(SAVED);
+  });
+
+  it("sends the tab's own address where the canonical one is too long as well, and wherever its own is short enough", async () => {
+    go(7, LONG);
+    h.state.canonical.set(7, `${LONG}more`);
+    void press(7);
+    await settle();
+    expect(sent(0).url).toBe(LONG);
+    const longest = `https://catalogue.example/${"a".repeat(2048 - 26)}`;
+    go(8, longest);
+    h.state.canonical.set(8, "https://catalogue.example/short");
+    void press(8);
+    await settle();
+    await vi.advanceTimersByTimeAsync(SECOND);
+    expect(sent(1).url).toBe(longest);
+    go(9, `${longest}a`);
+    h.state.canonical.set(9, "https://catalogue.example/short");
+    void press(9);
+    await settle();
+    expect(sent(2).url).toBe("https://catalogue.example/short");
+  });
 });

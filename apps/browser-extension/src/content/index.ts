@@ -9,23 +9,27 @@
  */
 import type { ExtractedPage } from "../types.js";
 import { extractPage, movedInside } from "./extractors/index.js";
+import { copyWithParts } from "./page-copy.js";
 import { ProfileCollector, ProfileOverlay } from "./profile-scroll.js";
-import { PageScroller, type PageMetrics } from "./screenshot.js";
+import { PageScroller, type PageMetrics, type ScrolledTo } from "./screenshot.js";
 import { validateSelectors } from "./selectors-schema.js";
 
 /** The service refuses HTML snapshots over 5 MB characters. */
 export const MAX_HTML_CHARS = 5 * 1024 * 1024;
 
+/** What a tab holds that shows a PDF, or a picture, a film or a sound by itself (FR-1087). */
+const NO_WEB_PAGE = /^(?:application\/pdf$|(?:image|video|audio)\/)/i;
+
 const URL_ATTRS = ["href", "src", "action", "formaction", "xlink:href", "poster", "data", "background"];
 
 /**
- * document.documentElement.outerHTML of a copy without scripts, event handlers or javascript: URLs.
+ * document.documentElement.outerHTML of a copy without scripts, event handlers or javascript: URLs. The text of open
+ * components and of frames of the same origin stands in it as ordinary elements (page-copy.ts).
  * The copy lives in an inert document (no browsing context): a copy made inside the live page would
  * start fetching its images, video and audio again (R112).
  */
 export function snapshotHtml(doc: Document): string {
-  const inert = doc.implementation.createHTMLDocument("");
-  const root = inert.importNode(doc.documentElement, true) as HTMLElement;
+  const root = copyWithParts(doc);
   for (const el of Array.from(root.querySelectorAll("script, noscript"))) el.remove();
   for (const el of [root, ...Array.from(root.querySelectorAll("*"))]) {
     for (const a of Array.from(el.attributes)) {
@@ -42,6 +46,12 @@ function loadedAddress(win: Window): string | undefined {
   const name = win.performance?.getEntriesByType?.("navigation")[0]?.name;
   return name && URL.canParse(name) ? name : undefined;
 }
+
+/**
+ * When no next step of a screenshot comes for so long, the page is put back without being asked: the extension's worker
+ * was stopped or reloaded in the middle.
+ */
+export const SCREENSHOT_STEP_LONGEST_MS = 30_000;
 
 export interface Collected {
   url: string;
@@ -62,7 +72,7 @@ export interface ProfileState {
 export interface ContentApi {
   collect(selectors: unknown): Collected;
   screenshotStart(): PageMetrics;
-  screenshotScroll(y: number): Promise<number>;
+  screenshotScroll(y: number): Promise<ScrolledTo>;
   screenshotHideFixed(): void;
   screenshotRestore(): void;
   profileStart(selectors: unknown): ProfileState;
@@ -77,6 +87,7 @@ export interface PageMessenger {
 
 export function createContentApi(win: Window, messenger: PageMessenger): ContentApi {
   let scroller: PageScroller | undefined;
+  let giveUp: ReturnType<typeof setTimeout> | undefined;
   let profile: { collector: ProfileCollector; overlay: ProfileOverlay } | undefined;
 
   const endProfile = (): string[] => {
@@ -87,8 +98,20 @@ export function createContentApi(win: Window, messenger: PageMessenger): Content
     return urls;
   };
 
+  const endScreenshot = (): void => {
+    clearTimeout(giveUp);
+    scroller?.restore();
+    scroller = undefined;
+  };
+  const stepTaken = (): void => {
+    clearTimeout(giveUp);
+    giveUp = setTimeout(endScreenshot, SCREENSHOT_STEP_LONGEST_MS);
+  };
+
   return {
     collect(selectors) {
+      // The background says of an error that begins so what it says of a page it may not read (errorText).
+      if (NO_WEB_PAGE.test(win.document.contentType)) throw new Error("Cannot access a web page: this tab shows a file by itself.");
       const s = validateSelectors(selectors);
       const doc = win.document;
       const url = win.location.href;
@@ -98,21 +121,20 @@ export function createContentApi(win: Window, messenger: PageMessenger): Content
       return html.length <= MAX_HTML_CHARS ? { ...read, html } : { ...read, htmlNote: "The page's HTML is larger than 5 MB, so only the screenshot was kept." };
     },
     screenshotStart() {
-      scroller?.restore();
+      endScreenshot();
       scroller = new PageScroller(win);
+      stepTaken();
       return scroller.metrics();
     },
     screenshotScroll(y) {
       if (!scroller) throw new Error("No screenshot in progress.");
+      stepTaken();
       return scroller.scrollTo(y);
     },
     screenshotHideFixed() {
       scroller?.hideFixed();
     },
-    screenshotRestore() {
-      scroller?.restore();
-      scroller = undefined;
-    },
+    screenshotRestore: endScreenshot,
     profileStart(selectors) {
       const s = validateSelectors(selectors);
       if (!profile) {
