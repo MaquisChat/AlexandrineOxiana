@@ -430,6 +430,83 @@ captureMethods: [manual_upload]
     });
   });
 
+  describe("FR-1034: the place of a post", () => {
+    const PLACE = /Riverside Test Hall|900000000000077|riverside-test-hall|location_/u;
+    const rules = (mode: string) => gov(mode).replace("[manual_upload]", "[manual_upload, downloader]");
+    /** A post's details as the platform gives them, with its place. */
+    const details = (n: number) => ({
+      post_shortcode: `CfAkEcArO0${n}`, description: "Three views of the river market", tags: ["rivers"], likes: 42,
+      location_id: "900000000000077", location_name: "Riverside Test Hall", location_slug: "riverside-test-hall",
+      location_url: "https://www.instagram.com/explore/locations/900000000000077/riverside-test-hall/",
+      coauthors: [{ username: "fake_second_author" }], tagged_users: [{ username: "fake_tagged_person" }],
+    });
+    const unplaced = (n: number) => Object.fromEntries(Object.entries(details(n)).filter(([k]) => !k.startsWith("location_")));
+    /** A captured post: its details file (as `text`, else the details above) and a later one, and the copy in the record. */
+    async function post(p: Project, n: number, o: { text?: string; hasLocation?: boolean } = {}): Promise<SourceFile> {
+      const first = await scratchFile(kit, `first-${n}.json`, o.text ?? JSON.stringify(details(n), null, 2));
+      const draft: SourceDraft = {
+        projectIds: [p.id], type: "social-post", title: { variants: [{ lang: "en", kind: "original", value: `Post ${n}` }] }, creators: [],
+        identifiers: { platform: "instagram", platformPostId: `CfAkEcArO0${n}` }, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+      };
+      const sf = await kit.repo.createSource(p.id, draft, [{ path: first, role: "original", handling: "copy", kind: "platform-metadata", ext: "json", mime: "application/json" }], {
+        provenance: { captureMethod: "downloader", capturedAt: kit.clock.now.toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false, platformSnapshot: details(n) },
+        ...(o.hasLocation ? { hasLocation: true } : {}),
+      });
+      await kit.repo.addOriginalAsset(p.id, sf.source.id, { fromPath: await scratchFile(kit, `later-${n}.json`, JSON.stringify({ ...details(n), likes: 43 })), kind: "platform-metadata", ext: "json", label: "platform-metadata later" });
+      return kit.repo.getSource(p.id, sf.source.id);
+    }
+    const contents = async (root: string) => {
+      const out = new Map<string, string>();
+      for (const n of await walk(root)) if ((await stat(join(root, n))).isFile()) out.set(n, await readFile(join(root, n), "utf8"));
+      return out;
+    };
+
+    it.each([
+      { mode: "coarsen", encrypted: true },
+      { mode: "strip", encrypted: true },
+      // Stored by an older build, in a project without encryption.
+      { mode: "coarsen", encrypted: false },
+    ])("$mode, encrypted $encrypted: no file of the export holds it; everything else of the details is there, and nothing is said", async ({ mode, encrypted }) => {
+      const p = await makeProject(kit, encrypted ? rules(mode) : rules(mode).replace("required", "optional"), encrypted, "Places");
+      await post(p, 1, { hasLocation: encrypted });
+      const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      expect(r).toMatchObject({ exported: 1, omittedFiles: 0, notes: [] });
+      const all = await contents(r.path);
+      expect([...all].filter(([, text]) => PLACE.test(text)).map(([n]) => n)).toEqual([]);
+      const files = [...all].filter(([n]) => n.includes("/files/")).map(([, text]) => JSON.parse(text) as Record<string, unknown>);
+      expect(files.sort((a, b) => (a.likes as number) - (b.likes as number))).toEqual([unplaced(1), { ...unplaced(1), likes: 43 }]);
+      const record = JSON.parse([...all].find(([n]) => n.endsWith("/source.json"))![1]) as SourceFile;
+      expect(record.source.provenance.platformSnapshot).toEqual(unplaced(1));
+      // The library's own record is as it was.
+      expect((await kit.repo.getSource(p.id, kit.repo.listSourceIds(p.id)[0]!)).source.provenance.platformSnapshot).toEqual(details(1));
+    });
+
+    it("keep: the details go out as they are stored, byte for byte", async () => {
+      const p = await makeProject(kit, rules("keep"), true, "Places");
+      const sf = await post(p, 1);
+      const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      const names = (await walk(r.path)).filter((n) => n.includes("/files/"));
+      const hashes = await Promise.all(names.map(async (n) => sha(await readFile(join(r.path, n)))));
+      expect(hashes.sort()).toEqual(sf.assets.map((a) => a.sha256).sort());
+      const record = JSON.parse(await readFile(join(r.path, (await walk(r.path)).find((n) => n.endsWith("/source.json"))!), "utf8")) as SourceFile;
+      expect(record.source.provenance.platformSnapshot).toEqual(details(1));
+    });
+
+    it("details without a place go out byte for byte; a details file that cannot be read as such is left out, as a photo whose details cannot be read", async () => {
+      const p = await makeProject(kit, rules("coarsen"), true, "Places");
+      const plain = JSON.stringify(unplaced(1));
+      await post(p, 1, { text: plain });
+      await post(p, 2, { text: '{"location_name": "Riverside Test Hall", "cut' });
+      const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      const all = await contents(r.path);
+      expect([...all].filter(([, text]) => PLACE.test(text)).map(([n]) => n)).toEqual([]);
+      expect([...all.values()].filter((text) => text === plain)).toHaveLength(1);
+      expect([...all.keys()].filter((n) => n.includes("/files/"))).toHaveLength(3);
+      expect(r.omittedFiles).toBe(1);
+      expect(r.notes).toEqual(["1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations."]);
+    });
+  });
+
   it("keep: the original itself is exported (byte-identical)", async () => {
     const p = await makeProject(kit, gov("keep"), true, "Harbour3");
     const sf = await locatedSource(p);

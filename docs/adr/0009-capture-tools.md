@@ -45,8 +45,9 @@ each capture. Using these tools may conflict with platform terms of service.
 - **Provenance:** every capture result reports `tool` and `toolVersion`; the Node side records them
   (with the capture method) in provenance.
 - **Polite defaults:** yt-dlp runs with `--sleep-requests 2 --sleep-interval 3
-  --max-sleep-interval 8 --retries 3`, gallery-dl with `--sleep 3-8`, and both honour an archive
-  file so repeated captures do not re-download.
+  --max-sleep-interval 8 --retries 3`, gallery-dl with `--sleep 3-8` (a wait before every file; not
+  for a list, which downloads none) and its own pause of 6 to 12 seconds between requests to
+  Instagram, and both honour an archive file so repeated captures do not re-download.
 - **Cookies:** only `--cookies-from-browser <browser>` for one of chrome, firefox, safari, edge,
   brave, chosen per capture by the researcher. The worker never copies, stores or exports
   cookies, never accepts a cookies file, never logs the browser choice, and redacts paths under the
@@ -97,11 +98,21 @@ each capture. Using these tools may conflict with platform terms of service.
   that meets a rate limit or a lost connection waits and ends as a refused list does (FR-1006).
   Posts missing from a list are marked `unavailable-on-platform` only for listings that came back
   whole in this run: not cut short, not nested, not shorter than the platform's own count, no
-  date or number limit (gallery-dl's range counts files, not posts), the run not paused, and the
+  date or number limit, the run not paused, and the
   list sharing at least half of the known posts of those listings (sanity guard). A list proves a post
   gone only where it still went on: one older than the last post listed may lie beyond the list's end
   and is left as it is, and the list then counts as not whole (R1168, ruling 4), unless the platform
-  itself says how many posts there are (Instagram through gallery-dl; yt-dlp only counts what it got). Bookkeeping files
+  itself says how many posts there are (Instagram's posts through gallery-dl; yt-dlp only counts what it got). Instagram does not
+  say how many reels or highlights there are, and the tool gives no error for a list that ends early
+  or for a profile it may not see (FR-1035): an empty list counts as not whole, and a missing reel is
+  marked only when it is newer than the last one listed (pinned ones, which come first whatever their
+  age, apart); an older one is left as it is. A missing highlight is never marked: Instagram lists
+  them in an order of its own, which the tool's files do not tell. A Resume does not know which list
+  an id was found in (a reel can stand in the posts list and in the reels list), so it tells a missing
+  one as removed only when every list asked, that of the highlights apart, proves it: none cut, empty
+  or shorter than the platform's count, and the reels list still showing an older reel, not pinned,
+  whether or not that one is still to do. It never tells a missing highlight as removed. What is not told stays to do.
+  Bookkeeping files
   (`profile.json`, `archive.txt`, the batch record, the report) are still written after a run stops
   (rate limit, `POLICY_CHANGED`): they record what happened, not new captured data. The batch
   record is written first (`state: running`), before the profile source; a run interrupted later

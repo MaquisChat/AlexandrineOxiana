@@ -250,6 +250,60 @@ def test_gallery_dl_via_env_binary(worker, tmp_path, monkeypatch):
     assert args[args.index("--download-archive") + 1] == str(archive)
 
 
+def test_gallery_dl_waits_before_files_it_downloads_and_not_for_a_list(worker, tmp_path, monkeypatch):
+    """FR-1035: the real tool waits --sleep before every file, also with --no-download: a list of 100 pictures took ten
+    minutes longer. Its own pause between requests (6 to 12 seconds for Instagram) is not touched."""
+    from conftest import FAKE_BIN
+
+    monkeypatch.setenv("AO_GALLERYDL_BIN", str(FAKE_BIN / "gallery-dl"))
+    argv_file, waits_file = tmp_path / "argv.json", tmp_path / "waits.jsonl"
+    monkeypatch.setenv("FAKE_ARGV_FILE", str(argv_file))
+    monkeypatch.setenv("FAKE_WAITS_FILE", str(waits_file))
+    seen = []
+    for url, params in [("https://www.instagram.com/someone/", {"flatList": True, "metadataOnly": True}), ("https://www.instagram.com/p/XYZ/", {}),
+                        ("https://www.instagram.com/p/XYZ/", {"metadataOnly": True})]:
+        job = worker.run("capture.download", url, str(tmp_path / f"g{len(seen)}"), {"tool": "gallery-dl", **params})
+        assert job["status"] == "done", job
+        args = json.loads(argv_file.read_text())
+        assert not any("sleep-request" in a for a in args)
+        seen.append((url, json.loads(waits_file.read_text().splitlines()[-1])["waits"], "--sleep" in args))
+    # The details of a single post: this wait is the only one between one post and the next.
+    assert seen == [("https://www.instagram.com/someone/", 0, False), ("https://www.instagram.com/p/XYZ/", 1, True), ("https://www.instagram.com/p/XYZ/", 1, True)]
+
+
+@pytest.mark.parametrize("url,params", [
+    ("https://www.instagram.com/someone/", {"flatList": True, "metadataOnly": True}),
+    ("https://www.instagram.com/someone/highlights/", {"flatList": True, "metadataOnly": True}),
+    ("https://www.instagram.com/stories/highlights/17900000000000001/", {}),
+    ("https://www.instagram.com/p/XYZ/", {}),
+    ("https://www.tiktok.com/@someone/photo/7000000000000000002", {}),
+])
+def test_gallery_dl_keeps_nothing_it_learned_about_a_person(worker, tmp_path, monkeypatch, url, params):
+    """FR-1033: the real tool writes what Instagram says about a person into ~/.cache/gallery-dl/cache.sqlite3, in clear
+    and without an end, and answers every later list from there."""
+    from conftest import FAKE_BIN
+
+    monkeypatch.setenv("AO_GALLERYDL_BIN", str(FAKE_BIN / "gallery-dl"))
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    argv_file = tmp_path / "argv.json"
+    monkeypatch.setenv("FAKE_ARGV_FILE", str(argv_file))
+    names = []
+    for n, name in enumerate(("Old Name", "New Name")):
+        monkeypatch.setenv("FAKE_PERSON", json.dumps({"full_name": name}))
+        job = worker.run("capture.download", url, str(tmp_path / f"g{n}"), {"tool": "gallery-dl", **params})
+        assert job["status"] == "done", job
+        details = json.loads(Path(job["result"]["meta"]["infoJson"][0]).read_text())
+        names += [details["user"]["full_name"]] if "user" in details else []
+    assert names in ([], ["Old Name", "New Name"])
+    args = json.loads(argv_file.read_text())
+    settings = [b for a, b in zip(args, args[1:]) if a == "-o"]
+    assert "user-cache=memory" in settings and "cache.file=:memory:" in settings  # each by itself is enough
+    assert [str(p.relative_to(home)) for p in home.rglob("*")] == []
+
+
 def test_build_ytdlp_args_params():
     args = build_ytdlp_args("https://x.test/p", "/out", {
         "cookiesFromBrowser": "firefox", "archiveFile": "/a.txt", "flatList": True, "dateBefore": "20261231", "metadataOnly": True,
@@ -735,8 +789,21 @@ def test_prefers_env_then_path_and_never_downloads(worker_env, monkeypatch, tmp_
 def test_gallerydl_dates_are_inclusive_and_validated():
     from ao_worker.download import build_gallerydl_args, validate_params
 
-    args = build_gallerydl_args("https://x.test/p", "/out", {"dateAfter": "20260101", "dateBefore": "20261231"})
-    assert args[args.index("--filter") + 1] == "date >= datetime(2026, 1, 1) and date < datetime(2027, 1, 1)"
+    # Both, and the number, are asked of whole posts, not of their pictures (FR-1035); the number after the dates. The list
+    # is read no further than the first post that is too old and not pinned.
+    def limits(params, url="https://www.instagram.com/someone/"):
+        args = build_gallerydl_args(url, "/out", params)
+        return [(a, b) for a, b in zip(args, args[1:]) if a in ("--range", "--filter", "--post-range", "--post-filter")]
+
+    dates = {"dateAfter": "20260101", "dateBefore": "20261231"}
+    wanted = ("--post-filter", "(date >= datetime(2026, 1, 1) or (not pinned and abort())) and date < datetime(2027, 1, 1)")
+    assert limits(dates) == [wanted]
+    assert limits({**dates, "maxItems": 5}) == [wanted, ("--post-range", "1-5")]
+    assert limits({"maxItems": 5}) == [("--post-range", "1-5")]
+    assert limits({"dateBefore": "20261231"}) == [("--post-filter", "date < datetime(2027, 1, 1)")]
+    # The date the tool gives a highlight is the time it was last watched: the app looks at dates and number itself.
+    assert limits({**dates, "maxItems": 5}, "https://www.instagram.com/someone/highlights/") == []
+    assert limits({"maxItems": 5}, "https://www.instagram.com/someone/highlights/") == [("--post-range", "1-5")]
     assert validate_params("https://x.test/p", {"dateBefore": "20261340"}) is not None
 
 

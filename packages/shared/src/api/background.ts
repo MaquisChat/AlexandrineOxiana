@@ -178,6 +178,8 @@ function freePart(e: CaptureEstimate): string {
   return e.diskName !== null ? ` ${formatSize(e.freeBytes)} are free on "${e.diskName}".` : ` ${formatSize(e.freeBytes)} are free on this computer's disk.`;
 }
 
+const NOTHING_COMES = "Nothing new will be downloaded, so no disk space is needed.";
+
 export const estimateText = {
   heading(kind: CaptureEstimate["kind"], title: string): string {
     return `Capture ${kind}: "${title}"`;
@@ -186,7 +188,8 @@ export const estimateText = {
     return `Asking ${platformName(p)} for the list of ${noun(p, 2)}…`;
   },
   count(e: CaptureEstimate): string {
-    if (e.count === 0) return estimateText.nothingNew(e.platform);
+    // FR-1035: with nothing listed, nothing listed is in the project either; what is true then is that nothing comes.
+    if (e.count === 0) return e.alreadyInProject > 0 ? estimateText.nothingNew(e.platform) : NOTHING_COMES;
     const what = `${e.count} ${noun(e.platform, e.count)}`;
     if (e.unknownLengths >= e.count) return e.count === 1 ? `${what}; its length is not known.` : `${what}; their lengths are not known.`;
     const length = formatSoundLength(e.soundSeconds);
@@ -205,7 +208,7 @@ export const estimateText = {
     return e.listComplete ? undefined : `${platformName(e.platform)} stopped listing part-way, so this may not be the whole ${e.kind}.`;
   },
   disk(e: CaptureEstimate, q: DownloadQuality): string {
-    if (e.count === 0) return "Nothing new will be downloaded, so no disk space is needed.";
+    if (e.count === 0) return NOTHING_COMES;
     if (e.metadataOnly) return "Metadata only: almost no disk space is needed.";
     if (e.count > 0 && e.unknownLengths >= e.count) {
       return `Size unknown: ${platformName(e.platform)} did not give the ${noun(e.platform, 2)}' lengths.${freePart(e)}`;

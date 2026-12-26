@@ -42,7 +42,7 @@ import { closingSignal, isClosed } from "../library.js";
 import { activeTemp } from "../tmp-registry.js";
 import { dropStoredCopies } from "../stored-copies.js";
 import { decryptBytes, encryptBytes, makeInside } from "../repo/io.js";
-import { authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
+import { addLocatedDetails, authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoClock, repoLibrary, wouldRefuse, type Repo } from "../repo/repo.js";
 import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { freshComments, type SourceInputFile } from "../repo/sources.js";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
@@ -51,7 +51,7 @@ import { AcknowledgementRequiredError, CaptureCancelledError, incompleteReason, 
 import { storeTranscript } from "../transcript-store.js";
 import { addressHeldSecret, classifyUrl, isCollectionLink, leadsToOnePost, type ClassifiedUrl, type Platform } from "./platforms.js";
 import { createProfileCapture, type ProfileCaptureOptions, type ProfileCaptureReport, type ProfileListing, type RunHooks } from "./profile-capture.js";
-import { buildDraft, storyNumber, stripSnapshot, verificationSnapshot, type CaptureTool } from "./snapshot.js";
+import { buildDraft, hasPlace, placeInPost, storyNumber, stripSnapshot, verificationSnapshot, withoutPlace, type CaptureTool } from "./snapshot.js";
 
 export type BrowserName = "chrome" | "firefox" | "safari" | "edge" | "brave";
 
@@ -149,6 +149,8 @@ export interface CaptureCore {
   readJson(path: string, encrypted: boolean, projectId: string): Promise<unknown>;
   writeJson(work: string, name: string, data: unknown, projectId: string, encrypted: boolean): Promise<string>;
   makeWork(): Promise<{ work: string; done: () => Promise<void> }>;
+  /** A post's details as the project's rule for places lets them be stored (FR-1034). */
+  placeAllowed(projectId: string, details: Record<string, unknown>, store: { identifiable: boolean; legalBasis?: string | undefined }): Promise<{ details: Record<string, unknown>; hasLocation: boolean }>;
   /** One post's full platform metadata (metadata-only download), stripped; undefined when it cannot be read (`refused` is told why). */
   fetchMetadata(projectId: string, c: ClassifiedUrl, opts: CaptureOptions, signal?: AbortSignal, refused?: (code: string) => void): Promise<Record<string, unknown> | undefined>;
   captureItem(projectId: string, url: string, c: ClassifiedUrl, opts: CaptureOptions, item: ItemContext): Promise<CaptureOutcome>;
@@ -434,19 +436,33 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     });
   }
 
-  /** `info` is already stripped. */
-  async function refresh(projectId: string, sourceId: string, info: Record<string, unknown>, work: string, encrypted: boolean): Promise<void> {
+  /**
+   * FR-1034: a post's details as they may be stored now. The place of a post is treated as a photo's is, by the same
+   * decision: it is kept (and the store says so, `hasLocation`) where the project would take a photo with a place, sealed
+   * in an encrypted project or with the rule "keep". Elsewhere it is taken out, and the post is stored all the same.
+   */
+  async function placeAllowed(projectId: string, details: Record<string, unknown>, store: { identifiable: boolean; legalBasis?: string | undefined }): Promise<{ details: Record<string, unknown>; hasLocation: boolean }> {
+    if (!hasPlace(details)) return { details, hasLocation: false };
+    const refused = await wouldRefuse(repo, projectId, [
+      { action: "store", store: { identifiable: store.identifiable, hasLocation: true, ...(store.legalBasis ? { legalBasis: store.legalBasis } : {}) } },
+    ]);
+    return refused ? { details: withoutPlace(details), hasLocation: false } : { details, hasLocation: true };
+  }
+
+  /** `info` is already stripped, its place kept or taken out by the project's rule (`hasLocation`: it holds one). */
+  async function refresh(projectId: string, sourceId: string, info: Record<string, unknown>, hasLocation: boolean, work: string, encrypted: boolean): Promise<void> {
     const at = repoClock(repo)(); // the repository's clock, one reading for the stored instant and the label (FR-807)
     const stamp = eventStamp(at); // in UTC, saying so (FR-807, decision 37 c)
     const path = await writeSnapshot(work, "refresh.platform-metadata.json", info, projectId, encrypted);
-    await repo.addOriginalAsset(projectId, sourceId, {
+    const file = {
       fromPath: path,
       kind: "platform-metadata",
       ext: "json",
       label: `platform-metadata ${stamp}`,
       ...(encrypted ? { fromEncrypted: true } : {}),
       metadata: { capturedAt: at.toISOString() },
-    });
+    };
+    await (hasLocation ? addLocatedDetails(repo, projectId, sourceId, file) : repo.addOriginalAsset(projectId, sourceId, file));
   }
 
   /**
@@ -593,15 +609,22 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const toolName = typeof meta.tool === "string" ? meta.tool : toolFor(c);
       const toolVersion = typeof meta.toolVersion === "string" && meta.toolVersion ? meta.toolVersion : "unknown";
       const tool = (toolName === "gallery-dl" ? "gallery-dl" : "yt-dlp") as CaptureTool;
-      const details = await Promise.all((tool === "yt-dlp" ? infoFiles : infoFiles.slice(0, 1)).map((f) => readJson(f, result.encrypted, projectId)));
+      const details = await Promise.all(infoFiles.map((f) => readJson(f, result.encrypted, projectId)));
+      if (tool === "gallery-dl") {
+        // The pictures of a post as the post shows them, each with its details beside it; kept are those of the first (FR-1036).
+        const places = new Map(details.map((d, i) => [infoFiles[i]!, placeInPost(d)]));
+        const placeOf = (file: string) => places.get(`${file}.json`) ?? Number.MAX_SAFE_INTEGER;
+        files.sort((a, b) => placeOf(a) - placeOf(b));
+        details.sort((a, b) => placeInPost(a) - placeInPost(b));
+      }
       const raw = detailsOfPost(details, c);
       // A short link of TikTok's that leads to a whole profile, or to a sound: no post (FR-1026).
       if (tool === "yt-dlp" && platform === "tiktok" && raw?._type === "playlist") return failed(url, "UNSUPPORTED_URL");
       // FR-848: the raw info has been read for the last time (into memory); every info file leaves the work folder now,
       // read or not, and whether it could be read or not.
       await dropStoredCopies({ root, projectId, work, paths: infoFiles });
-      // Only the stripped form ever leaves the work folder.
-      const stored = stripSnapshot(raw ?? {}, { localPrefixes: [root] });
+      // Only the stripped form ever leaves the work folder, without the place where the project's rule asks for that.
+      const { details: stored, hasLocation } = await placeAllowed(projectId, stripSnapshot(raw ?? {}, { localPrefixes: [root] }), { identifiable, legalBasis });
       const snap = verificationSnapshot(stored, c, tool);
 
       // The post's own id is known only now: a short link names none, and a private reel's long link or a paid film's (its
@@ -614,7 +637,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
         if (!raw) return failed(url, partialCode ?? "NOTHING_SAVED");
         if (!(await stillAllowed(projectId, platform))) return failed(url, "POLICY_CHANGED");
         if (cancelled()) return failed(url, "CANCELLED");
-        await refresh(projectId, existing, stored, work, result.encrypted);
+        await refresh(projectId, existing, stored, hasLocation, work, result.encrypted);
         return { url, status: "refreshed", sourceId: existing };
       }
       // Behind a `/video/` address, of a picture post TikTok gives the video tool only the music. Nothing of it is kept, also
@@ -706,6 +729,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       if (cancelled()) return failed(url, "CANCELLED");
       const sf = await createSourcePreAuthorized(repo, projectId, draft, inputs, {
         provenance,
+        ...(hasLocation ? { hasLocation: true } : {}),
         fieldEvidence: evidence,
         verification: report.fields,
         ...(incomplete ? { availability: { status: "incomplete", reason: incompleteReason(incomplete), firstNoticedAt: at } } : {}),
@@ -797,7 +821,8 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
         throw err;
       }
       const infos = (Array.isArray(r.meta.infoJson) ? r.meta.infoJson : []).filter((f): f is string => typeof f === "string").sort();
-      const raw = infos.length ? await readJson(infos[0]!, r.encrypted, projectId) : undefined;
+      const details = await Promise.all((toolFor(c) === "gallery-dl" ? infos : infos.slice(0, 1)).map((f) => readJson(f, r.encrypted, projectId)));
+      const raw = details.sort((a, b) => placeInPost(a) - placeInPost(b))[0]; // the first picture's, as when it was captured
       return raw ? stripSnapshot(raw, { localPrefixes: [repoLibrary(repo).root] }) : undefined;
     } finally {
       await done();
@@ -815,6 +840,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     readJson: readAny,
     writeJson: writeSnapshot,
     makeWork,
+    placeAllowed,
     fetchMetadata,
     captureItem: captureOne,
   };

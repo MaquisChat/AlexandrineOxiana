@@ -79,6 +79,7 @@ import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/
 import { decryptBytes, foldName, namesIn, readMaybe, sealLine } from "../repo/io.js";
 import type { MutateRequest } from "../repo/mutate.js";
 import {
+  addLocatedDetails,
   appendLibraryEvent,
   authorizeProcessing,
   createSourcePreAuthorized,
@@ -278,10 +279,19 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
   let profile: ProfileMeta | undefined;
   const listed: ListedEntry[] = [];
   const listedIds = new Set<string>();
-  /** Listings that did not come back whole: cut short, nested, or shorter than the platform's own count. */
+  /** Listings that did not come back whole: cut short, nested, shorter than the platform's own count, or (Instagram) empty. */
   const incompleteListings = new Set<string>();
   /** Listings whose number of posts the platform itself says (yt-dlp gives the number it got). */
   const counted = new Set<string>();
+  /**
+   * FR-1035: Instagram does not say how many reels or highlights there are, and the tool says nothing when such a list
+   * ends early. By listing, the time of the last post it shows (a pinned one comes first whatever its age, so it is no
+   * end): what is older may lie beyond the end of the list, which proves nothing about it. Highlights stand in an order
+   * of Instagram's own, which the tool's files do not tell: nothing says that a missing one lies before the end.
+   */
+  const ends = new Map<string, number>();
+  /** Of the same lists, the posts each shows that are not pinned, also those that an earlier list showed already. */
+  const unpinned = new Map<string, Set<string>>();
   for (const res of results) {
     const en = readEnumeration(res.docs, c, tool);
     // yt-dlp counts the posts it got, one list at a time (only a playlist's number is YouTube's own): not the profile's number.
@@ -289,15 +299,29 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
     if (tool === "gallery-dl" && res.listing.main && en.reportedCount !== undefined) counted.add(res.listing.listing);
     if (!profile || (!profile.handle && en.profile.handle)) profile = en.profile;
     const unique = en.entries.filter((e) => !listedIds.has(e.id));
-    if (res.partialCode || en.nested || (res.listing.main && en.reportedCount !== undefined && en.reportedCount > en.places)) {
+    const reported = res.listing.main ? en.reportedCount : undefined;
+    // FR-1035: an empty Instagram list is what the tool also gives, without an error, for a profile it may not see.
+    const empty = tool === "gallery-dl" && en.entries.length === 0;
+    if (res.partialCode || en.nested || empty || (reported !== undefined && reported > en.places)) {
       incompleteListings.add(res.listing.listing);
+    }
+    if (tool === "gallery-dl" && reported === undefined) {
+      ends.set(res.listing.listing, res.listing.listing === "highlights" ? Infinity : Math.min(...en.entries.filter((e) => !e.pinned).map((e) => e.timestamp ?? Infinity)));
+      unpinned.set(res.listing.listing, new Set(en.entries.filter((e) => !e.pinned).map((e) => e.id)));
     }
     for (const e of unique) {
       listedIds.add(e.id);
       listed.push({ ...e, listing: res.listing.listing });
     }
   }
-  return { profile: profile ?? { links: [] }, listed, listedIds, incompleteListings, counted };
+  return { profile: profile ?? { links: [] }, listed, listedIds, incompleteListings, counted, ends, unpinned };
+}
+
+/** Instagram's letters for a post are a number that grows with time (a private account's have more behind them). */
+function madeBefore(a: string, b: string): boolean {
+  const all = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const number = (id: string) => [...id.slice(0, 11)].reduce((n, x) => n * 64n + BigInt(Math.max(0, all.indexOf(x))), 0n);
+  return number(a) < number(b);
 }
 
 const DAY = 86_400;
@@ -444,7 +468,7 @@ async function placeOf(list: ListedEntry[], limit: number, now: number, dates: P
 export async function limitEntries(listed: ListedEntry[], opts: ProfileCaptureOptions, dates: PostDates, ordered: boolean, each: boolean, now = Date.now() / 1000) {
   const sinceTs = opts.since ? Date.parse(`${opts.since}T00:00:00Z`) / 1000 : undefined;
   const untilTs = opts.until ? Date.parse(`${opts.until}T00:00:00Z`) / 1000 + DAY : undefined;
-  // Any date or number limit (gallery-dl's range counts files, not posts): never a whole list.
+  // Any date or number limit: never a whole list.
   const filtered = !!(opts.since || opts.until || opts.maxItems !== undefined);
   const most = opts.maxItems ?? Infinity;
   if (sinceTs === undefined && untilTs === undefined) return { entries: listed.slice(0, most), filtered };
@@ -936,7 +960,7 @@ export function createProfileCapture(core: CaptureCore) {
       if (hooked) resetWaits();
       break;
     }
-    const { profile, listedIds, incompleteListings, listed, counted } = read!;
+    const { profile, listedIds, incompleteListings, listed, counted, ends, unpinned } = read!;
     const { entries, filtered } = limited!;
 
     // 3. Batch record first, then the profile: record, source, collection, snapshot.
@@ -1152,14 +1176,22 @@ export function createProfileCapture(core: CaptureCore) {
       // Only a whole and plausible listing proves an id gone (R678): the same test as the whole list
       // below, without the run's dates and maximum, which no longer cut a Resume's listing (R677).
       // Otherwise an id not listed is told nothing: it stays to do, and the next Resume takes it.
-      const provesGone = incompleteListings.size === 0 && plausible && !(listed.length === 0 && checked.length > 0);
-      // And only a list whose number of posts is the platform's own (R1168, ruling 4). For any other list, and a playlist, the
+      const provesGone = plausible && !(listed.length === 0 && checked.length > 0);
+      const missing = ids.filter((id) => !listedIds.has(id)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: NOT_LISTED }));
+      const lists = results.map((r) => r.listing.listing).filter((l) => l !== "highlights");
+      /**
+       * FR-1035: a run does not keep which of Instagram's lists an id was found in, and one reel can stand in two (the
+       * posts list shows reels too), so its neighbours do not tell. Every list asked must prove the id gone, but that of
+       * the highlights (`readListings`): it proves nothing, and a highlight, known by its number, is never told. A list
+       * that did not come back whole proves nothing either. One without a number (`ends`) does so only when it still
+       * shows an older post, whether or not that one is still to do; a pinned one stands first whatever its age, so it does not count.
+       */
+      const goneFrom = (id: string): boolean =>
+        !/^\d{14,}$/.test(id) && lists.length > 0 && lists.every((l) => !incompleteListings.has(l) && (!ends.has(l) || [...(unpinned.get(l) ?? [])].some((x) => madeBefore(x, id))));
+      if (provesGone && tool === "gallery-dl") unlisted = missing.filter((e) => goneFrom(e.id));
+      // Of the other platforms no list says the platform's own number of posts (R1168, ruling 4). There, and in a playlist, the
       // post is tried by its own address: only the platform's answer about the post itself says that it is gone.
-      if (provesGone) {
-        const missing = ids.filter((id) => !listedIds.has(id)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: NOT_LISTED }));
-        if (results.length > 0 && results.every((r) => counted.has(r.listing.listing))) unlisted = missing;
-        else fresh.push(...missing.filter((e) => e.url));
-      }
+      else if (provesGone && incompleteListings.size === 0) fresh.push(...missing.filter((e) => e.url));
       fresh = fresh.map((e) => undated.get(e.id) ?? e);
     }
     const freshIds = new Set(fresh.map((e) => e.id));
@@ -1258,6 +1290,8 @@ export function createProfileCapture(core: CaptureCore) {
     // 5–6. Known posts: edits, reappearance; removed detection only for whole lists.
     /** The whole profile was listed; the check for missing posts runs only when the run also completes. */
     const wholeList = !filtered && incompleteListings.size === 0 && plausible && !(entries.length === 0 && checked.length > 0);
+    /** FR-1035: a known post may lie beyond the end of its list, so the list cannot be called whole (until each is looked at, any that is missing). */
+    let beyondEnd = checked.some((id) => ends.has(knownBefore[id]!.listing) && !listedIds.has(id));
     if (!stopped && (await core.stillAllowed(projectId, platform))) {
       for (const e of entries) {
         check();
@@ -1284,11 +1318,13 @@ export function createProfileCapture(core: CaptureCore) {
         if (edit === "not-checked") report.editsNotChecked++;
       }
       if (!filtered && plausible && report.status === "completed") {
-        // Where each list ends (newest first): the date of the last post it shows.
-        const ends = new Map<string, number | undefined>();
+        beyondEnd = false;
+        // Where each list ends (newest first): the date of the last post it shows (Instagram: `readListings`).
+        const lastOf = new Map<string, number | undefined>(ends);
         for (const [listing, last] of new Map(listed.map((e) => [e.listing, e] as const))) {
+          if (tool === "gallery-dl") break;
           const sid = last.timestamp === undefined || last.roughDate ? await core.findExisting(projectId, platform, last.id) : undefined;
-          ends.set(listing, (sid ? madeAt(await repo.getSource(projectId, sid))?.to : undefined) ?? span(last, Date.now() / 1000)?.to);
+          lastOf.set(listing, (sid ? madeAt(await repo.getSource(projectId, sid))?.to : undefined) ?? span(last, Date.now() / 1000)?.to);
         }
         // A video missing from a playlist may only have been taken out of it; one that is gone keeps its place there.
         const gone = new Set(listed.filter((e) => e.gone).map((e) => e.id));
@@ -1301,8 +1337,9 @@ export function createProfileCapture(core: CaptureCore) {
           if (sf.source.availability.status === "unavailable-on-platform") continue; // noticed once
           // A list proves a post gone only where the list still went on: an older one may lie beyond its end (R1168, ruling 4).
           const { listing } = knownPosts[id]!;
-          if (!isPlaylist && !counted.has(listing) && !((madeAt(sf)?.from ?? -Infinity) > (ends.get(listing) ?? Infinity))) {
-            beyond++;
+          if (!isPlaylist && !counted.has(listing) && !((madeAt(sf)?.from ?? -Infinity) > (lastOf.get(listing) ?? Infinity))) {
+            if (ends.has(listing)) beyondEnd = true;
+            else beyond++;
             continue;
           }
           // The earlier availability (e.g. incomplete) is kept, to be restored if the post returns.
@@ -1319,8 +1356,10 @@ export function createProfileCapture(core: CaptureCore) {
     // 7. Report, batch record, audit (written after a stop too: they record what happened).
     check();
     // Only a completed run checked the posts missing from the list (R674 C2).
-    const whole = wholeList && (beyond === 0 || report.newlyUnavailable > 0);
+    const whole = wholeList && !beyondEnd && (beyond === 0 || report.newlyUnavailable > 0);
     report.listComplete = whole && report.status === "completed";
+    // FR-1035: an error ended an Instagram list part-way (one reel the platform refuses ends it there, at every run): not plainly finished.
+    if (tool === "gallery-dl" && report.status === "completed" && results.some((r) => r.partialCode)) Object.assign(report, { errorCode: "LIST_INCOMPLETE", reason: plainReason("LIST_INCOMPLETE") });
     const finishedAt = new Date().toISOString();
     rec.lastCapturedAt = finishedAt;
     const reportName = datedFileName("capture", new Date(finishedAt), "md", repoTz(repo));
@@ -1436,7 +1475,8 @@ export function createProfileCapture(core: CaptureCore) {
             ...(signal ? { signal } : {}),
             params: {
               tool,
-              ...(tool === "yt-dlp" ? { flatList: true } : {}),
+              // Only the list: yt-dlp gives one flat list, gallery-dl does not wait before each file (FR-1035).
+              flatList: true,
               metadataOnly: true,
               // A Resume's `onlyIds` are looked for in the whole listing, so the platform is not
               // asked to cut it by date or number (R677); the run's own limits still apply below.
@@ -1622,16 +1662,20 @@ export function createProfileCapture(core: CaptureCore) {
     const { work, done } = await core.makeWork();
     try {
       const key = projectDataKey(repo, projectId);
-      const path = await core.writeJson(work, "edit.platform-metadata.json", now, projectId, !!key);
+      // The place of the post by the project's rule, as when it was first captured (FR-1034).
+      const { identifiable, legal } = sf.source.provenance;
+      const { details, hasLocation } = await core.placeAllowed(projectId, now, { identifiable, legalBasis: legal.basis });
+      const path = await core.writeJson(work, "edit.platform-metadata.json", details, projectId, !!key);
       const stamp = eventStamp(at); // in UTC, saying so (FR-807, decision 37 c)
-      await repo.addOriginalAsset(projectId, sourceId, {
+      const file = {
         fromPath: path,
         kind: "platform-metadata",
         ext: "json",
         label: `platform-metadata ${stamp}`,
         ...(key ? { fromEncrypted: true } : {}),
         metadata: { capturedAt: at },
-      });
+      };
+      await (hasLocation ? addLocatedDetails(repo, projectId, sourceId, file) : repo.addOriginalAsset(projectId, sourceId, file));
     } finally {
       await done();
     }
@@ -1697,7 +1741,7 @@ function reportText(platform: Platform, label: string, r: ProfileCaptureReport, 
   const lostGaveUp = plainReason("NETWORK_LOST_GAVE_UP");
   const status =
     r.status === "completed"
-      ? "Finished."
+      ? (r.reason ?? "Finished.")
       : r.status === "paused-rate-limited"
         ? r.reason === gaveUp
           ? gaveUp
@@ -1737,7 +1781,10 @@ function reportText(platform: Platform, label: string, r: ProfileCaptureReport, 
       ? "The whole profile was listed, so posts missing from it were checked."
       : wholeList
         ? "The whole profile was listed, but the capture did not finish, so posts missing from it were not checked."
-        : "The profile was not listed completely (cut short, or limited by date, type or number), so no post was marked as no longer available.",
+        : // FR-1035: a list that was not whole can still have shown that a post is gone.
+          r.newlyUnavailable
+          ? plainReason("LIST_INCOMPLETE")
+          : "The profile was not listed completely (cut short, or limited by date, type or number), so no post was marked as no longer available.",
   ];
   const problems = r.items.filter((o) => o.status === "failed" || o.status === "incomplete");
   if (problems.length) {

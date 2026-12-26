@@ -96,7 +96,9 @@ describe("the estimate's words", () => {
     expect(estimateText.count({ ...e, count: 1, soundSeconds: 0, unknownLengths: 1 })).toBe("1 video; its length is not known.");
     expect(estimateText.count({ ...e, count: 4, soundSeconds: 540 })).toBe("4 videos, about 9 minutes.");
     expect(estimateText.count({ ...e, platform: "instagram", count: 3, soundSeconds: 120 })).toBe("3 posts, about 2 minutes.");
-    expect(estimateText.count({ ...e, count: 0, soundSeconds: 0 })).toBe(estimateText.nothingNew("youtube"));
+    expect(estimateText.count({ ...e, count: 0, alreadyInProject: 3, soundSeconds: 0 })).toBe(estimateText.nothingNew("youtube"));
+    // Nothing was listed (a private profile, an empty list): not "every post listed is already in this project" (FR-1035).
+    expect(estimateText.count({ ...e, platform: "instagram", kind: "profile", count: 0, soundSeconds: 0, listComplete: false })).toBe("Nothing new will be downloaded, so no disk space is needed.");
   });
 
   it("nothing new, already in the project, and a list cut short", () => {

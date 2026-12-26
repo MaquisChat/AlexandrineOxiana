@@ -10,10 +10,15 @@
  * - signed, expiring or tracking media links: `url`, `formats`, `requested_*`, `subtitles`,
  *   `automatic_captions`, `thumbnail(s)`, `manifest_url`, `fragment_base_url`, `fragments`,
  *   gallery-dl's `display_url`/`video_url`;
+ * - what a platform says about the person who is signed in (FR-1034, `aboutSignedIn`): whether they liked or
+ *   saved the post, whether they follow the account, whether a picture is for close friends or subscribers only (they
+ *   are one, then), when they last watched a highlight (`post_date`);
  * - the tool's local file paths (`filepath`, `*_filename`, `__*`, and any string value that starts
  *   with the home folder, a temp folder, the app's private folder for working copies or the library);
  * and every remaining string that is an http(s) URL loses its query and fragment (a platform page
  * link becomes its canonical form, which keeps only YouTube's `v`/`list`).
+ *
+ * The place of a post is kept or taken out by the project's rule for places (FR-1034): `hasPlace`, `withoutPlace`.
  */
 import { homedir, tmpdir } from "node:os";
 import type { FieldEvidence, SourceDraft } from "@ao/core";
@@ -35,10 +40,34 @@ const SECRET_WORDS = new Set([
 ]);
 /** Words that name a secret when directly followed by `key` (`api_key`, `AccessKeyId`); a bare `key` is kept (`extractor_key`). */
 const KEY_PREFIXES = new Set(["api", "access", "private", "secret"]);
+/**
+ * What a platform says about the signed-in person, by the words of the key (`hasLiked` is `has_liked`): gallery-dl's own
+ * names (`liked`, `count_saved`, `count_mutual`, `friendship_status`, `followed_by_viewer`) and the platforms' names in
+ * what it passes on as it came (a person's record from Instagram, a whole post from TikTok). yt-dlp gives none: its
+ * `is_favorited` is the channel owner's heart on a comment, and is kept, as every count of the post is.
+ */
+const SIGNED_IN_KEYS = new Set([
+  "liked", "has_liked", "digged", "user_digged", "collected", "saved", "has_saved", "count_saved", "edge_saved_media", "relation", "friendship_status",
+  "audience", "subscription",
+]);
+const SIGNED_IN_WORDS = new Set(["viewer", "mutual"]);
+/** The names a place has in the details: gallery-dl's four (Instagram), yt-dlp's one (YouTube), TikTok's, and the address in a person's record from Instagram. */
+const PLACE_KEYS = new Set([
+  "location", "location_id", "location_name", "location_slug", "location_url", "location_created", "content_location", "poi",
+  "latitude", "longitude", "address_street", "city_name", "zip", "business_address_json",
+]);
 /** Absolute paths that point into a user's home, a temp folder or a library (never stored). */
 const LOCAL_PATH = /^(\/home\/|\/Users\/|\/root\/|\/tmp\/|\/var\/folders\/|\/private\/(var|tmp)\/|[A-Za-z]:\\(Users|Windows\\Temp)\\|~\/)/;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * FR-1036: where a file of the picture tool stands in its post, by the file's details: the pictures by their number, a
+ * song after them (a TikTok post's has the number 0). The files' names do not sort in the order of the post.
+ */
+export function placeInPost(details: unknown): number {
+  return isRecord(details) && details.type !== "audio" && typeof details.num === "number" ? details.num : Number.MAX_SAFE_INTEGER;
+}
 
 /** The words of a key: split on `_`, `-`, `.` and camelCase, lower-cased. */
 export function keyWords(k: string): string[] {
@@ -55,6 +84,13 @@ function dropKey(k: string): boolean {
   if (DROP_KEYS.has(lower) || lower.startsWith("requested_") || k.startsWith("__") || lower.endsWith("_filename") || lower.endsWith("_filepath")) return true;
   const words = keyWords(k);
   return words.some((w, i) => SECRET_WORDS.has(w) || (w === "key" && i > 0 && KEY_PREFIXES.has(words[i - 1]!)));
+}
+
+/** FR-1034: `following` is a count in a profile's record, and yes or no about the signed-in person elsewhere. */
+function aboutSignedIn(k: string, value: unknown): boolean {
+  const words = keyWords(k);
+  const name = words.join("_");
+  return SIGNED_IN_KEYS.has(name) || words.some((w) => SIGNED_IN_WORDS.has(w)) || name.startsWith("profile_context") || (name === "following" && typeof value === "boolean");
 }
 
 /** A URL without credentials, query or fragment; a platform page link in its canonical form. */
@@ -88,7 +124,7 @@ export function stripSnapshot<T>(value: T, opts: StripOptions = {}): T {
       const out: Record<string, unknown> = {};
       for (const [k, x] of Object.entries(v)) {
         // People's comments are stored only in the comments file, and only when asked for (FR-1007).
-        if (dropKey(k) || (k === "comments" && Array.isArray(x))) continue;
+        if (dropKey(k) || aboutSignedIn(k, x) || (k === "post_date" && v.type === "highlight") || (k === "comments" && Array.isArray(x))) continue;
         const w = walk(x);
         if (w !== DROP) out[k] = w;
       }
@@ -97,6 +133,24 @@ export function stripSnapshot<T>(value: T, opts: StripOptions = {}): T {
     return v;
   };
   return walk(value) as T;
+}
+
+const isPlaceKey = (k: string): boolean => PLACE_KEYS.has(keyWords(k).join("_"));
+const isNothing = (v: unknown): boolean => v === undefined || v === null || v === "" || (typeof v === "object" && Object.keys(v).length === 0);
+
+/** FR-1034: the details of a post (or a list of them) say where it was made. */
+export function hasPlace(details: unknown): boolean {
+  if (Array.isArray(details)) return details.some(hasPlace);
+  return isRecord(details) && Object.entries(details).some(([k, v]) => (isPlaceKey(k) ? !isNothing(v) : hasPlace(v)));
+}
+
+/** FR-1034: a copy of the details without the place; everything else stays as it is. */
+export function withoutPlace<T>(details: T): T {
+  const walk = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(walk);
+    return isRecord(v) ? Object.fromEntries(Object.entries(v).flatMap(([k, x]) => (isPlaceKey(k) ? [] : [[k, walk(x)]]))) : v;
+  };
+  return walk(details) as T;
 }
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : typeof v === "number" ? String(v) : undefined);
@@ -143,7 +197,9 @@ export function verificationSnapshot(stripped: Record<string, unknown>, c: Class
   const story = storyNumber(c);
   if (tool === "gallery-dl") {
     const author = isRecord(s.author) ? s.author : {};
-    add("id", (story ? str(s.media_id) : undefined) ?? str(s.post_shortcode) ?? (c.kind === "story-highlight" ? c.postId : undefined) ?? str(s.shortcode) ?? str(s.id));
+    // Of the three addresses of a highlight only its number is one that opens it (FR-1036). One story has a number of its own.
+    add("id", (story ? str(s.media_id) : c.kind === "story-highlight" ? (str(s.post_id) ?? c.postId) : undefined) ?? str(s.post_shortcode) ?? str(s.shortcode) ?? str(s.id));
+    add("title", str(s.highlight_title));
     add("owner_username", str(s.username) ?? str(author.uniqueId));
     add("timestamp", (story ? gdlTimestamp(s.date) : undefined) ?? gdlTimestamp(s.post_date) ?? gdlTimestamp(s.date) ?? (typeof s.createTime === "number" ? s.createTime : undefined));
     add("description", str(s.desc));
@@ -153,10 +209,14 @@ export function verificationSnapshot(stripped: Record<string, unknown>, c: Class
     s.timestamp = s.release_timestamp;
     delete s.upload_date;
   }
+  // A post without a caption and without a title of its own is named by its platform and number, as in a browser capture.
+  if (c.platform !== "other" && str(s.id) && !(str(s.title) ?? str(s.fulltitle) ?? captionLine(s))) s.title = `${c.platform} post ${str(s.id)}`;
   if (c.platform === "tiktok") add("owner_username", str(s.uploader)); // TikTok's uploader is the handle; uploader_id is numeric
   if (c.platform === "instagram") add("owner_username", str(s.channel)); // yt-dlp's channel is the handle; uploader_id is numeric
   return s;
 }
+
+const captionLine = (s: Record<string, unknown>) => str(s.description) ?? str(s.desc) ?? str(s.caption);
 
 export function firstLine(text: string | undefined, max = 120): string | undefined {
   const line = text?.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
@@ -195,7 +255,9 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
   const ev = (field: string, value: unknown, ref: string) => evidence.push({ field, value, source: { kind: "platform-json", provider: tool, ref }, at });
   const p = c.platform === "other" ? "other" : c.platform;
 
-  // Title: YouTube's title; elsewhere the caption's first line (max 120 characters).
+  const idRef = tool === "gallery-dl" ? (storyNumber(c) && str(raw.media_id) ? "/media_id" : c.kind === "story-highlight" && str(raw.post_id) ? "/post_id" : str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
+
+  // Title: YouTube's title; elsewhere the caption's first line (max 120 characters), or a highlight's own title, or the post's number.
   let title: string | undefined;
   if (p === "youtube") {
     title = str(snap.title) ?? str(snap.fulltitle);
@@ -204,7 +266,7 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
     const key = str(raw.description) ? "description" : str(raw.desc) ? "desc" : str(raw.caption) ? "caption" : undefined;
     title = key ? firstLine(raw[key] as string) : undefined;
     if (title) ev("/title", title, `/${key}`);
-    else if ((title = str(snap.title))) ev("/title", title, "/title");
+    else if ((title = str(snap.title))) ev("/title", title, str(raw.title) ? "/title" : str(raw.highlight_title) ? "/highlight_title" : idRef);
   }
   const lang = language(snap.language);
 
@@ -261,7 +323,6 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
   }
 
   // Identity: the post id and the link.
-  const idRef = tool === "gallery-dl" ? (storyNumber(c) && str(raw.media_id) ? "/media_id" : str(raw.post_shortcode) ? "/post_shortcode" : str(raw.shortcode) ? "/shortcode" : "/id") : "/id";
   const given = str(snap.id);
   // For a film that must be paid YouTube's answer is another video, its trailer. The source keeps the id that was asked
   // for, and the platform's is the evidence beside it, so that the check finds the difference (FR-1030).

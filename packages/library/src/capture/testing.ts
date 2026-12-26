@@ -157,13 +157,21 @@ function gdlDate(d: string, plusDays = 0): string {
 
 /** The worker's `build_gallerydl_args`. */
 export function gallerydlArgs(url: string, out: string, p: Record<string, unknown>): string[] {
-  const args = ["--config-ignore", "--write-metadata", "--sleep", "3-8", "-D", out];
+  const args = ["--config-ignore", "--write-metadata", "-D", out];
+  // Before every file, also one that is not downloaded: a list downloads none (FR-1035).
+  if (!p.flatList) args.push("--sleep", "3-8");
+  // Nothing the tool learned about a person is kept for a later run, and it has no file of its own (FR-1033).
+  args.push("-o", "user-cache=memory", "-o", "cache.file=:memory:");
   if (p.archiveFile) args.push("--download-archive", String(p.archiveFile));
-  if (p.maxItems) args.push("--range", `1-${Math.trunc(Number(p.maxItems))}`);
+  // Of whole posts, not of their pictures, the number after the dates; read no further than the first post that is too old
+  // and not pinned (FR-1035). A highlight's date is the time it was last watched: neither is asked of the tool then.
   const filters: string[] = [];
-  if (p.dateAfter) filters.push(`date >= ${gdlDate(String(p.dateAfter))}`);
+  if (p.dateAfter) filters.push(`(date >= ${gdlDate(String(p.dateAfter))} or (not pinned and abort()))`);
   if (p.dateBefore) filters.push(`date < ${gdlDate(String(p.dateBefore), 1)}`); // inclusive, like yt-dlp --datebefore
-  if (filters.length) args.push("--filter", filters.join(" and "));
+  if (!(filters.length && /instagram\.com\/[^/]+\/highlights\/?$/.test(url))) {
+    if (filters.length) args.push("--post-filter", filters.join(" and "));
+    if (p.maxItems) args.push("--post-range", `1-${Math.trunc(Number(p.maxItems))}`);
+  }
   if (p.metadataOnly) args.push("--no-download");
   if (p.cookiesFromBrowser) args.push("--cookies-from-browser", String(p.cookiesFromBrowser));
   return [...args, "--", url];

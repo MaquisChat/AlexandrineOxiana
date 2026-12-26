@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import type { CaptureOutcome, ProfileCaptureReport } from "@ao/library";
 import type { SourceFile } from "@ao/core";
-import { classifyUrl } from "@ao/library";
+import { classifyUrl, plainReason } from "@ao/library";
 import { editsNotCheckedText } from "@ao/shared";
 
 /** C0 and C1 control characters (ESC among them), DEL, and the characters that reorder or break a line (FR-651). */
@@ -118,7 +118,11 @@ export function profileLines(r: ProfileCaptureReport): string[] {
   );
   // FR-106: posts that look edited but whose own data could not be fetched to check.
   if (r.editsNotChecked) lines.push(`  ${editsNotCheckedText(r.editsNotChecked)}`);
-  if (r.status === "completed" && !r.listComplete) lines.push("  The list was filtered or cut short, so removed posts were not checked.");
+  if (r.status === "completed" && !r.listComplete) {
+    // FR-1035: a list that was not whole can still have shown that a post is gone.
+    if (!r.newlyUnavailable) lines.push("  The list was filtered or cut short, so removed posts were not checked.");
+    else if (r.errorCode !== "LIST_INCOMPLETE") lines.push(`  ${plainReason("LIST_INCOMPLETE")}`);
+  }
   if (r.status === "paused-rate-limited") lines.push("  Run the same command later: it continues where it stopped.");
   return lines;
 }

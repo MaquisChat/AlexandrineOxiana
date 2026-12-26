@@ -20,7 +20,10 @@
  * entirely. Files are decrypted only after that decision. Located media follow the decision's
  * location rule (`sharing.locationMetadata`): keep → the original; coarsen / strip → the source's
  * verified viewing proxy for it (its recorded rule at least as strict), else the original only if
- * its metadata, read again, shows no location; otherwise the file is left out with a note.
+ * its metadata, read again, shows no location; otherwise the file is left out with a note. A post's
+ * details (their files, and the copy in source.json) go out without the place of the post under
+ * coarsen and strip alike, however they were stored (FR-1034); a details file that cannot be read as
+ * such is left out, with the same note as a photo whose details cannot be read.
  * Destroyed files (retention) are not there to export; notes.txt states a destruction as fact only
  * while the project's log verifies and no restore named the file as left out on records the app
  * could not vouch for (FR-410). The folder is written as
@@ -55,6 +58,7 @@ import {
   type Creator,
   type SourceFile,
 } from "@ao/core";
+import { hasPlace, withoutPlace } from "../capture/snapshot.js";
 import { decryptStream } from "../crypto/format.js";
 import { extractMetadata } from "../extract/index.js";
 import { copyFileAtomic, renameWithRetry, writeFileAtomic } from "../fs/atomic.js";
@@ -64,7 +68,7 @@ import { stricterLocation, type LocationMode } from "../repo/assets.js";
 import { LibraryClosedError, PolicyDeniedError, isLockedRefusal } from "../repo/errors.js";
 import { isClosed } from "../library.js";
 import { exportClosedSentence } from "@ao/shared";
-import { foldName, makeInside, namesIn } from "../repo/io.js";
+import { decryptBytes, foldName, makeInside, namesIn } from "../repo/io.js";
 import {
   appendLibraryEvent,
   authorizeProcessing,
@@ -116,9 +120,15 @@ function isDerivedText(a: Asset): boolean {
 /**
  * The source record as exported (R379, FR-A14): a file linked in place loses its `linked` paths (its absolute path, and
  * a library-relative one that may climb out with ".."), is marked `linkedInPlace`, and its `path` becomes its place in
- * this export, or its (exported) name alone when it is not in it. The library's own record is not changed.
+ * this export, or its (exported) name alone when it is not in it. Where the project hides places, the post's details in
+ * it are without the place of the post (FR-1034). The library's own record is not changed.
  */
-function exportedRecord(sf: SourceFile, exportedAs: ReadonlyMap<string, string>, nameOf: (n: string) => string): unknown {
+function exportedRecord(stored: SourceFile, mode: LocationMode, exportedAs: ReadonlyMap<string, string>, nameOf: (n: string) => string): unknown {
+  const { provenance } = stored.source;
+  const sf =
+    mode !== "keep" && hasPlace(provenance.platformSnapshot)
+      ? { ...stored, source: { ...stored.source, provenance: { ...provenance, platformSnapshot: withoutPlace(provenance.platformSnapshot) } } }
+      : stored;
   if (!sf.assets.some((a) => a.linked)) return sf;
   return {
     ...sf,
@@ -626,16 +636,16 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
       await mkdir(join(dir, "files"));
       const written: string[] = [];
       const takenFiles = new Set<string>();
-      const copyOut = async (a: Asset, sub = "") => {
+      /** Writes the file into the export, or `content` in its place. */
+      const copyOut = async (a: Asset, sub = "", content?: string) => {
         const taken = sub ? takenDerived : takenFiles;
         const fileName = withCollisionSuffix(nameOf(a.path.slice(a.path.lastIndexOf("/") + 1)), (n) => taken.has(foldName(n)));
         taken.add(foldName(fileName));
         const src = a.linked ? a.linked.absolutePath : join(lib.root, ...a.path.split("/"));
         if (sub) await mkdir(join(dir, "files", sub));
-        await copyFileAtomic(src, join(dir, "files", sub, fileName), {
-          mode: 0o600,
-          ...(a.encrypted ? { decode: (r) => r.pipe(decryptStream(getKey)) } : {}),
-        });
+        const to = join(dir, "files", sub, fileName);
+        if (content === undefined) await copyFileAtomic(src, to, { mode: 0o600, ...(a.encrypted ? { decode: (r) => r.pipe(decryptStream(getKey)) } : {}) });
+        else await writeFileAtomic(to, content, { mode: 0o600 });
         if (!sub) written.push(fileName);
         exportedAs.set(a.id, sub ? `files/${sub}/${fileName}` : `files/${fileName}`);
         filesWritten++;
@@ -648,6 +658,22 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
         if (a.role !== "original") continue;
         if (a.status === "destroyed") {
           omitted[basisOf(a)]++;
+          continue;
+        }
+        // A post's details (first and later ones) by the project's own rule, as the JSON derivatives below: without the
+        // place of the post, and as they are where they hold none (FR-1034). Not readable as details: treated as if they
+        // held one, like a photo whose details cannot be read (R57).
+        if (projectLocation !== "keep" && a.kind === "platform-metadata") {
+          const raw = await fsp.readFile(a.linked ? a.linked.absolutePath : join(lib.root, ...a.path.split("/")));
+          const text = (a.encrypted ? await decryptBytes(getKey, raw) : raw).toString("utf8");
+          let details: unknown;
+          try {
+            details = JSON.parse(text);
+          } catch {
+            omittedUnread++;
+            continue;
+          }
+          await copyOut(a, "", hasPlace(details) ? JSON.stringify(withoutPlace(details), null, 2) : undefined);
           continue;
         }
         if (mode === "keep" || !LOCATED_MEDIA.test(a.mime)) {
@@ -693,7 +719,7 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
         const lang = typeof a.derivation?.params.lang === "string" ? a.derivation.params.lang : undefined;
         derivedOut.push({ file, kind: a.kind, ...(lang ? { lang } : {}) });
       }
-      await writeFileAtomic(join(dir, "source.json"), `${JSON.stringify(exportedRecord(sf, exportedAs, nameOf), null, 2)}\n`, { mode: 0o600 });
+      await writeFileAtomic(join(dir, "source.json"), `${JSON.stringify(exportedRecord(sf, projectLocation, exportedAs, nameOf), null, 2)}\n`, { mode: 0o600 });
       await writeFileAtomic(join(dir, `${name}.md`), markdownOf(sf, written, derivedOut), { mode: 0o600 });
     }
 

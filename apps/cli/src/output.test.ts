@@ -35,6 +35,20 @@ describe("a profile run's possible edits that could not be checked are counted (
   });
 });
 
+describe("FR-1035: a profile run whose list was not whole", () => {
+  it("says that removed posts were not checked only when none was noticed", () => {
+    const base = { status: "completed" as const, listComplete: false, created: 0, duplicates: 0, incomplete: 0, failed: 0, reappeared: 0, edited: 0, editsNotChecked: 0, items: [] };
+    const NOT_CHECKED = "  The list was filtered or cut short, so removed posts were not checked.";
+    const LIST = plainReason("LIST_INCOMPLETE");
+    expect(profileLines({ ...base, newlyUnavailable: 0 })).toContain(NOT_CHECKED);
+    const some = profileLines({ ...base, newlyUnavailable: 1 });
+    expect(some).not.toContain(NOT_CHECKED);
+    expect(some).toContain(`  ${LIST}`);
+    // Said once when it is the run's own reason already.
+    expect(profileLines({ ...base, newlyUnavailable: 1, errorCode: "LIST_INCOMPLETE", reason: LIST }).filter((l) => l.includes(LIST))).toHaveLength(1);
+  });
+});
+
 describe("FR-651: text from outside is shown, never sent raw to the terminal", () => {
   const NAME = "evil\x1b[2J\n\u202Ename\u009b\x7f\t.pdf";
   it("visible(): C0, DEL, C1, ESC, newline and direction controls become visible escapes; ordinary text stays", () => {

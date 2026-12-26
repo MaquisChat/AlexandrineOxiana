@@ -8,7 +8,7 @@
  */
 import type { ClassifiedUrl, Platform } from "./platforms.js";
 import { classifyUrl } from "./platforms.js";
-import { stripSnapshot, type CaptureTool } from "./snapshot.js";
+import { placeInPost, stripSnapshot, type CaptureTool } from "./snapshot.js";
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : typeof v === "number" ? String(v) : undefined);
@@ -32,18 +32,20 @@ export interface ProfileMeta {
 }
 
 export interface ProfileEntry {
-  /** The platform's post id (YouTube video id, TikTok id, Instagram shortcode). */
+  /** The platform's post id (YouTube video id, TikTok id, Instagram shortcode, the number of a highlight). */
   id: string;
   /** The post's canonical link (no query, except YouTube's `v`). */
   url: string;
   /** The caption as listed (undefined when the listing has none). */
   caption?: string;
-  /** The title as listed (YouTube). */
+  /** The title as listed (YouTube, a highlight on Instagram). */
   title?: string;
   /** Unix seconds, when listed. */
   timestamp?: number;
   /** YouTube's lists say only "3 weeks ago": `timestamp` is then the latest day that can mean, not the post's date. */
   roughDate?: true;
+  /** Instagram: the person pinned it, so it is listed first whatever its age. */
+  pinned?: true;
   /** The recording's length in seconds, when the listing gives one (a finite number above 0). */
   durationSec?: number;
   /** Only the place of a video that a playlist lists as deleted or private: it is no longer available. */
@@ -66,10 +68,19 @@ export function captionOf(raw: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+/**
+ * FR-1036: a reel with its own sound is listed by gallery-dl as a post, under /p/, because it counts the sound as a second
+ * file. One place (no `sidecar_media_id`) with a video is a reel, whatever its address says, and is asked for as one.
+ */
+function reelLink(d: Record<string, unknown>, url: string): string {
+  return d.type === "post" && str(d.video_url) && !str(d.sidecar_media_id) ? url.replace("instagram.com/p/", "instagram.com/reel/") : url;
+}
+
 /** A post's canonical link from its id when the listing's own link is not usable. */
 export function postUrl(platform: Platform, id: string, handle: string | undefined): string | undefined {
   if (platform === "youtube") return `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
-  if (platform === "instagram") return `https://www.instagram.com/p/${encodeURIComponent(id)}/`;
+  // A highlight is known by its number and opens at an address of its own; a post is known by its letters (FR-1036).
+  if (platform === "instagram") return /^\d{14,}$/.test(id) ? `https://www.instagram.com/stories/highlights/${id}/` : `https://www.instagram.com/p/${encodeURIComponent(id)}/`;
   if (platform === "tiktok" && handle) return `https://www.tiktok.com/@${handle.replace(/^@+/, "")}/video/${encodeURIComponent(id)}`;
   return undefined;
 }
@@ -91,7 +102,7 @@ const linksOf = (v: unknown): string[] =>
 
 /**
  * The profile and its posts from the enumeration's metadata files (already parsed). Posts keep the
- * listing's order; a post listed twice (gallery-dl writes one file per image of a carousel) once.
+ * listing's order (of Instagram's list: pinned first, then newest first); a post listed twice (gallery-dl writes one file per image of a carousel) once.
  */
 export interface Enumeration {
   profile: ProfileMeta;
@@ -174,7 +185,7 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
       }
     }
   } else {
-    for (const d of docs) {
+    for (const d of [...docs].sort((a, b) => placeInPost(a) - placeInPost(b))) {
       if (!isRecord(d)) continue;
       const user = isRecord(d.user) ? d.user : {};
       const count = (k: string, edge: string) => num(user[k]) ?? (isRecord(user[edge]) ? num((user[edge] as Record<string, unknown>).count) : undefined);
@@ -184,7 +195,8 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
           ...(handle ? { handle } : {}),
           ...(str(user.full_name) ?? str(d.fullname) ? { displayName: str(user.full_name) ?? str(d.fullname) } : {}),
           ...(typeof user.biography === "string" ? { bio: user.biography } : {}),
-          links: linksOf(user.external_url ?? user.bio_links),
+          // One link, and all of them, which may hold it as well; either may be empty.
+          links: linksOf([user.external_url, ...(Array.isArray(user.bio_links) ? (user.bio_links as unknown[]) : [])]),
           ...(str(user.profile_pic_url_hd) ?? str(user.profile_pic_url) ? { avatar: str(user.profile_pic_url_hd) ?? str(user.profile_pic_url) } : {}),
           ...(count("follower_count", "edge_followed_by") !== undefined ? { followers: count("follower_count", "edge_followed_by") } : {}),
           ...(count("following_count", "edge_follow") !== undefined ? { following: count("following_count", "edge_follow") } : {}),
@@ -192,23 +204,36 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
           ...(typeof user.is_verified === "boolean" ? { verified: user.is_verified } : {}),
         });
       }
-      const id = str(d.post_shortcode) ?? str(d.shortcode);
+      const highlight = d.type === "highlight";
+      const id = (highlight ? str(d.post_id) : undefined) ?? str(d.post_shortcode) ?? str(d.shortcode);
       const url = id ? entryLink(platform, id, d.post_url, profile.handle) : undefined;
-      if (!id || !url) continue;
-      const ts = gdlTime(d.post_date) ?? gdlTime(d.date);
-      add({ id, url, ...(typeof captionOf(d) === "string" ? { caption: captionOf(d) } : {}), ...(ts !== undefined ? { timestamp: ts } : {}), raw: d });
+      if (!id || !url || seen.has(id)) continue;
+      // A highlight's post_date is the time the signed-in person last watched it; its own is that of its newest picture.
+      const newest = highlight ? Math.max(...docs.flatMap((x) => (isRecord(x) && str(x.post_id) === id ? [gdlTime(x.date) ?? -Infinity] : []))) : undefined;
+      const ts = highlight ? (Number.isFinite(newest) ? newest : undefined) : (gdlTime(d.post_date) ?? gdlTime(d.date));
+      add({
+        id,
+        url: reelLink(d, url),
+        ...(typeof captionOf(d) === "string" ? { caption: captionOf(d) } : {}),
+        ...(highlight && str(d.highlight_title) ? { title: str(d.highlight_title) } : {}),
+        ...(ts !== undefined ? { timestamp: ts } : {}),
+        ...(Array.isArray(d.pinned) && d.pinned.length ? { pinned: true as const } : {}),
+        raw: d,
+      });
     }
   }
   if (tool === "gallery-dl") {
     reportedCount = profile.posts;
     places = entries.length; // one file per image: a repeat is no second place
+    // The tool writes one file for each picture, whose names say nothing of the list: pinned posts first, then the newest (FR-1036).
+    entries.sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true) || (b.timestamp ?? 0) - (a.timestamp ?? 0));
   }
   return { profile, entries, nested, places, ...(reportedCount !== undefined ? { reportedCount } : {}) };
 }
 
 /** The stored, dated profile snapshot (stripped). */
 export function profileSnapshot(platform: Platform, p: ProfileMeta, capturedAt: string, localPrefixes: string[]): Record<string, unknown> {
-  return stripSnapshot(
+  const stored = stripSnapshot<Record<string, unknown> & { links: string[] }>(
     {
       platform,
       capturedAt,
@@ -225,4 +250,5 @@ export function profileSnapshot(platform: Platform, p: ProfileMeta, capturedAt: 
     },
     { localPrefixes },
   );
+  return { ...stored, links: [...new Set(stored.links)] }; // each once, as they are stored
 }

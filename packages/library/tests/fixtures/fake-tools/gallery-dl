@@ -1,10 +1,18 @@
 #!/usr/bin/env node
 // Fake gallery-dl for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, partial,
 // notfound. Writes one image plus one metadata JSON (gallery-dl --write-metadata) per item of the
-// matching fixture (see below).
+// matching fixture (see below); FAKE_NO_CAPTION (optional): the post has no caption.
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON.
 // FAKE_FIXTURE names the post that an Instagram share link leads to (the code in the link is not the post's; the real tool asks Instagram).
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+// As the real tool does (1.32.19, run offline beside this one, FR-1033):
+// - it remembers what it learned about a person, without an end, and Instagram's query numbers in its own file
+//   (XDG_CACHE_HOME, else ~/.cache)/gallery-dl/cache.sqlite3, and takes the person from there at the next run, unless it
+//   is told not to: `-o user-cache=memory` (the person), `-o cache.file=<path>` (another file; ":memory:": none at all).
+//   (Here the file holds JSON; a file of the real tool is left alone.)
+// - with --sleep it waits before every file, also when nothing is downloaded: the waits are not slept but counted, one
+//   JSON line per run in FAKE_WAITS_FILE (optional), with how many posts of a list were looked at.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -19,6 +27,67 @@ mkdirSync(out, { recursive: true });
 const url = args[args.length - 1];
 const mode = process.env.FAKE_TOOL_MODE || "ok";
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "..", "capture");
+/** The settings given with `-o name=value`. */
+const settings = Object.fromEntries(args.flatMap((a, i) => (args[i - 1] === "-o" ? [[a.slice(0, a.indexOf("=")), a.slice(a.indexOf("=") + 1)]] : [])));
+
+/** The tool's own file (see above). */
+const memory = (() => {
+  const file = settings["cache.file"] ?? join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "gallery-dl", "cache.sqlite3");
+  let kept = {};
+  let usable = file !== ":memory:";
+  try {
+    if (usable && existsSync(file)) kept = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    usable = false; // the real tool's own file
+  }
+  return {
+    get: (key) => kept[key],
+    set(key, value) {
+      kept[key] = value;
+      if (!usable) return;
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify(kept), { mode: 0o600 });
+    },
+  };
+})();
+
+/** "1-5" (also "1-" and "-5"): the first and the last. */
+const rangeOf = (range) => [Number(range.split("-")[0] || 1), Number(range.split("-")[1] || Infinity)];
+const inRange = (range, n) => n >= rangeOf(range)[0] && n <= rangeOf(range)[1];
+/**
+ * A filter as the app writes one, asked of a details record: a day to begin with and one to end before; with
+ * `(not pinned and abort())` the list is read no further than the first record that is too old and not pinned.
+ */
+const asked = (filter, details) => {
+  const day = (op) => new RegExp(`date ${op} datetime\\((\\d+), (\\d+), (\\d+)\\)`).exec(filter);
+  const [from, before] = [day(">="), day("<")];
+  const at = Date.parse(`${details.date.replace(" ", "T")}Z`);
+  if (from && at < Date.UTC(from[1], from[2] - 1, from[3])) return filter.includes("(not pinned and abort())") && !details.pinned?.length ? "stop" : false;
+  return !(before && at >= Date.UTC(before[1], before[2] - 1, before[3]));
+};
+const optionOf = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+
+const date = (ts) => new Date(ts * 1000).toISOString().slice(0, 19).replace("T", " ");
+/** Instagram's letters for a number (its shortcode). */
+const lettersOf = (number) => {
+  const all = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  let letters = "";
+  for (let rest = BigInt(number); rest; rest /= 64n) letters = all[rest % 64n] + letters;
+  return letters;
+};
+
+let waits = 0;
+/** How many posts of a list the tool looked at. */
+let read = 0;
+/** One file of the listing or the post, with its details beside it (`bytes` undefined: nothing is downloaded). */
+function put(name, details, bytes) {
+  if (args.includes("--sleep")) waits++;
+  if (bytes !== undefined) writeFileSync(join(out, name), Buffer.from(bytes, "latin1"));
+  writeFileSync(join(out, `${name}.json`), JSON.stringify(details));
+}
+process.on("exit", () => {
+  if (process.env.FAKE_WAITS_FILE) appendFileSync(process.env.FAKE_WAITS_FILE, `${JSON.stringify({ url, waits, read })}\n`);
+});
 
 if (mode === "login") {
   console.error("[instagram][error] HttpError: 'Redirect to login page' - login required");
@@ -30,25 +99,86 @@ if (mode === "notfound") {
   process.exit(4);
 }
 // A synthetic Instagram profile (FAKE_PROFILE_FILE with platform "instagram"): the profile link
-// writes one metadata JSON per post (with --no-download no images), a /p/<code>/ link one post.
+// writes one metadata JSON per picture (with --no-download no images), a /p/<code>/ link those of one post and
+// a /stories/highlights/<number>/ link those of one highlight (`highlights`, see highlightFiles).
 if (process.env.FAKE_PROFILE_FILE) {
   const prof = JSON.parse(readFileSync(process.env.FAKE_PROFILE_FILE, "utf8"));
   if (prof.platform === "instagram") profileRun(prof);
 }
 
-function profileRun(prof) {
+/** The person of a list, as the platform shows it now or as the tool remembers it from an earlier run. */
+function person(prof) {
+  memory.set("instagram query numbers", { PolarisProfilePostsTabContentQuery_connection: "1000" });
+  const ofThisRun = settings["user-cache"] === "memory";
+  const known = ofThisRun ? undefined : memory.get(`instagram user ${prof.handle}`);
+  if (known) return known;
   const user = {
-    username: prof.handle, full_name: prof.displayName, biography: prof.bio, external_url: (prof.links ?? [])[0],
+    username: prof.handle, full_name: prof.displayName, biography: prof.bio,
+    // One link, and all of them (which hold it as well); the one may be empty.
+    external_url: prof.externalUrl ?? (prof.links ?? [])[0], bio_links: (prof.links ?? []).map((link) => ({ title: "", url: link, link_type: "external" })),
     follower_count: prof.followers, following_count: prof.following, media_count: prof.mediaCount ?? prof.items.filter((it) => (it.listing ?? "posts") === "posts").length,
     profile_pic_url: prof.avatar, is_verified: prof.verified ?? false,
+    // What it says of the signed-in person.
+    friendship_status: { following: true, blocking: false, is_restricted: false, outgoing_request: false, is_bestie: false }, count_saved: 0, count_mutual: 3,
   };
-  const date = (ts) => new Date(ts * 1000).toISOString().slice(0, 19).replace("T", " ");
-  const meta = (it) => ({
-    category: "instagram", subcategory: "post", post_shortcode: it.id, shortcode: it.id, post_id: `3${it.id.length}000`, description: it.caption,
-    username: prof.handle, fullname: prof.displayName, owner_id: "9990001", post_date: date(it.timestamp), date: date(it.timestamp),
-    post_url: `https://www.instagram.com/p/${it.id}/`, display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", user,
+  if (!ofThisRun) memory.set(`instagram user ${prof.handle}`, user);
+  return user;
+}
+
+/** The four details the tool gives for a post's place (`name`: as the platform shows it). */
+function placeOf(name) {
+  const slug = name.replaceAll(" ", "-").toLowerCase();
+  return { location_id: "900000000000099", location_name: name, location_slug: slug, location_url: `https://www.instagram.com/explore/locations/900000000000099/${slug}/` };
+}
+
+/**
+ * The files of a highlight (`id`: its number; `title`; `pictures`: number and time of each; `seen`: when the signed-in
+ * person last watched it). As the real tool writes them: three addresses of one thing, its number (post_id), the same in
+ * letters, which open nothing (post_shortcode), and its real one (post_url); no caption; and as its date (post_date)
+ * the time it was last watched, the newest picture's only when it never was.
+ */
+function highlightFiles(prof, h, user) {
+  return h.pictures.map((pic, i) => [
+    `${pic.id}.jpg`,
+    {
+      user: user ?? { pk: "9990001", id: "9990001", username: prof.handle, full_name: prof.displayName }, expires: date(pic.timestamp + 86400),
+      post_id: h.id, post_shortcode: lettersOf(h.id), post_url: `https://www.instagram.com/stories/highlights/${h.id}/`, type: "highlight", highlight_title: h.title,
+      owner_id: "9990001", username: prof.handle, fullname: prof.displayName, post_date: date(h.seen ?? Math.max(...h.pictures.map((x) => x.timestamp))), date: date(pic.timestamp),
+      count: h.pictures.length, category: "instagram", subcategory: "highlights", num: i + 1, media_id: pic.id, shortcode: lettersOf(pic.id),
+      // For whom the picture is: the signed-in person is one of the owner's close friends, or pays for it.
+      audience: "besties", subscription: "subscribers",
+      display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", video_url: null, width: 1080, width_original: 1080, height: 1920, height_original: 1920, tagged_users: [],
+      filename: `pic${pic.id}_n`, extension: "jpg",
+    },
+  ]);
+}
+
+function profileRun(prof) {
+  // `place`: the name of the post's place, when it has one. A reel (`listing`) is listed with a video and its /reel/
+  // address; one with its own sound (`ownSound`) as a post of two files under /p/, of which the sound is not written.
+  const video = (it) => it.listing === "reels" || it.ownSound;
+  // As with the real tool, the names of a post's files do not sort in its order.
+  const fileOf = (it, n) => `${it.id}_${(n * 7) % 10}${n}.jpg`;
+  const kind = (it) => (video(it) && !it.ownSound ? "reel" : "post");
+  const meta = (it, user) => ({
+    category: "instagram", subcategory: "post", post_shortcode: it.id, shortcode: it.id, post_id: `3${it.id.length}000`, likes: 7, liked: true, pinned: it.pinned ? [9990001] : [], description: it.caption,
+    ...(it.place ? placeOf(it.place) : {}),
+    username: prof.handle, fullname: prof.displayName, owner_id: "9990001", ...(it.timestamp === undefined ? {} : { post_date: date(it.timestamp), date: date(it.timestamp) }), type: kind(it), count: it.ownSound ? 2 : (it.count ?? 1),
+    ...((it.count ?? 1) > 1 ? { sidecar_media_id: `3${it.id.length}000`, sidecar_shortcode: it.id } : {}), video_url: video(it) ? "https://scontent.example/v.mp4?_nc_ht=SECRET&oh=1&oe=2" : null,
+    post_url: `https://www.instagram.com/${kind(it) === "reel" ? "reel" : "p"}/${it.id}/`, display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", tagged_users: [], ...(user ? { user } : {}),
   });
+  const highlights = prof.highlights ?? [];
+  const highlight = highlights.find((h) => url.includes(`/stories/highlights/${h.id}/`));
+  if (highlight) {
+    for (const [name, details] of highlightFiles(prof, highlight)) put(name, details, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${highlight.id} ${details.num}`);
+    process.exit(0);
+  }
   const code = /\/p\/([\w-]+)/.exec(url)?.[1];
+  const inLetters = highlights.find((h) => lettersOf(h.id) === code);
+  if (inLetters) {
+    console.error(`[instagram][error] HttpError: '404 Not Found' for 'https://www.instagram.com/api/v1/media/${inLetters.id}/info/'`);
+    process.exit(4);
+  }
   if (code) {
     const pos = prof.items.findIndex((it) => it.id === code);
     if (pos < 0) return;
@@ -57,21 +187,53 @@ function profileRun(prof) {
       process.exit(4);
     }
     const it = prof.items[pos];
-    if (!args.includes("--no-download")) writeFileSync(join(out, `${it.id}_1.jpg`), Buffer.from(`\xff\xd8\xff\xe0 fake jpeg ${it.id}`, "latin1"));
-    writeFileSync(join(out, `${it.id}_1.jpg.json`), JSON.stringify({ ...meta(it), num: 1 }));
+    for (let n = 1; n <= (it.count ?? 1); n++) put(fileOf(it, n), { ...meta(it), num: n }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${it.id} ${n}`);
     process.exit(0);
   }
   if (!url.includes(`instagram.com/${prof.handle}/`)) return;
   // `mediaCount`: Instagram's own number of posts, when the list ends before it without a word.
-  // `listing`: posts (default) or reels (`/<handle>/reels/`); `count`: images of a carousel. Like
-  // gallery-dl, --range counts files, not posts.
-  const listing = /\/reels\/?$/.test(url) ? "reels" : "posts";
-  let items = prof.items.filter((it) => (it.listing ?? "posts") === listing);
-  if (mode === "enumpartial") items = items.slice(0, prof.cutAfter ?? 7);
-  let files = items.flatMap((it) => Array.from({ length: it.count ?? 1 }, (_, i) => [it, i + 1]));
-  const range = args.indexOf("--range");
-  if (range >= 0) files = files.slice(0, Number(args[range + 1].split("-")[1]));
-  for (const [it, n] of files) writeFileSync(join(out, `${it.id}_${n}.jpg.json`), JSON.stringify({ ...meta(it), num: n }));
+  // `listing`: posts (default) or reels (`/<handle>/reels/`); `count`: images of a carousel; `pinned`: listed first,
+  // whatever its age. Highlights (`/<handle>/highlights/`) stand in the profile's own `highlights`. Each as its files.
+  const listing = /\/(reels|highlights)\/?$/.exec(url)?.[1] ?? "posts";
+  const user = person(prof);
+  const inList = prof.items.filter((it) => (it.listing ?? "posts") === listing);
+  let items =
+    listing === "highlights"
+      ? highlights.map((h) => highlightFiles(prof, h, user))
+      : [...inList.filter((it) => it.pinned), ...inList.filter((it) => !it.pinned)].map((it) => Array.from({ length: it.count ?? 1 }, (_, i) => [fileOf(it, i + 1), { ...meta(it, user), num: i + 1 }]));
+  // enumpartial: the list breaks off with an error after `cutAfter` posts; enumshort: it ends there without a word, as
+  // the real one does when the platform gives no further page.
+  // enumbroken: after `cutAfter` posts comes one the platform refuses to give out, which ends the list there.
+  if (["enumpartial", "enumshort", "enumbroken"].includes(mode)) items = items.slice(0, prof.cutAfter ?? 7);
+  // As the real tool counts: --post-filter and then --post-range ask whole posts, and a range ends the reading at the
+  // first post past it; --filter and then --range ask one file after the other.
+  const [postFilter, postRange] = [optionOf("--post-filter"), optionOf("--post-range")];
+  const taken = [];
+  let passed = 0;
+  for (const it of items) {
+    read++;
+    const answer = postFilter ? asked(postFilter, { ...it[0][1], date: it[0][1].post_date }) : true;
+    if (answer === "stop") break;
+    if (!answer) continue;
+    if (postRange && ++passed > rangeOf(postRange)[1]) break;
+    if (!postRange || inRange(postRange, passed)) taken.push(it);
+  }
+  items = taken;
+  let files = items.flat();
+  const [filter, range] = [optionOf("--filter"), optionOf("--range")];
+  if (filter) files = files.filter(([, details]) => asked(filter, details) === true);
+  if (range) files = files.filter((_, i) => inRange(range, i + 1));
+  // `private`: a profile the signed-in person does not follow (or an empty list): no file, no error, exit status 0.
+  if (prof.private) {
+    console.error(`[instagram][warning] ${prof.handle}'s posts are private`);
+    files = [];
+  }
+  if (!files.length) console.error(`[instagram][info] No results for ${url}`);
+  for (const [name, details] of files) put(name, details);
+  if (mode === "enumbroken") {
+    console.error("[instagram][error] HttpError: '400 Bad Request' for 'https://www.instagram.com/api/v1/media/3000000000000000009/info/'");
+    process.exit(4);
+  }
   if (mode === "enumpartial" || mode === "enumratelimit") {
     console.error("[instagram][error] HttpError: '429 Too Many Requests'");
     process.exit(4);
@@ -119,19 +281,27 @@ for (const f of readdirSync(fixtures).filter((n) => n.endsWith(".json") && !n.en
   if (key && url.includes(String(key))) post = j;
 }
 if (/instagram\.com\/share\/./.test(url) && process.env.FAKE_FIXTURE) post = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8"));
+if (post && process.env.FAKE_NO_CAPTION) post = { ...post, ...("desc" in post ? { desc: "" } : { description: "" }) };
 if (!post) {
   console.error("[gallery-dl][error] No suitable extractor found");
   process.exit(64);
 }
+// As the real tool names them, the files do not sort in the order of the post: each part has its place in `num`, and
+// Instagram's its own tagged people. A song under a TikTok post is one more file, with the number 0.
 const key = post.post_shortcode ?? post.id;
 const total = post.count ?? 1;
 const n = mode === "partial" ? 1 : total;
-for (let i = 1; i <= n; i++) {
-  const name = `${key}_${i}.jpg`;
-  writeFileSync(join(out, name), Buffer.from(`\xff\xd8\xff\xe0 fake jpeg ${i}`, "latin1"));
-  const extra = post.post_shortcode ? { shortcode: `${key}x${i}` } : {};
-  writeFileSync(join(out, `${name}.json`), JSON.stringify({ ...post, ...extra, num: i, filename: `${key}_${i}` }));
+const write = (name, details, bytes) => {
+  put(name, details, args.includes("--no-download") ? undefined : bytes);
   console.log(join(out, name));
+};
+for (let i = 1; i <= n; i++) {
+  const filename = `${key}_${(i * 7) % 10}${i}`;
+  const extra = post.post_shortcode ? { shortcode: `${key}x${i}`, ...(i > 1 ? { tagged_users: [] } : {}) } : { type: "image", title: post.desc || `TikTok photo #${post.id}` };
+  write(`${filename}.jpg`, { ...post, ...extra, num: i, filename }, `\xff\xd8\xff\xe0 fake jpeg ${i}`);
+}
+if (post.music && mode !== "partial") {
+  write(`${key}_0.mp3`, { ...post, type: "audio", title: post.desc || `TikTok audio #${post.id}`, num: 0, filename: `${key}_0`, extension: "mp3", file_id: "fakesong" }, "ID3 fake song");
 }
 if (mode === "partial") {
   console.error("[instagram][error] HttpError: '429 Too Many Requests'");
