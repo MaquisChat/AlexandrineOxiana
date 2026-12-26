@@ -10,7 +10,7 @@ import type { Project } from "@ao/core";
 import { destroyRaw, destroyRawHeld } from "../retention.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
 import { BACKUPS_MANIFEST, BACKUPS_STATE, BackupDiscardedError, backupFailure, backupProject, backupSeams, listBackups, unresolvedBackupsOf } from "./backup.js";
-import { OPEN_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "./test-kit.js";
+import { OPEN_GOV, PSEUDO_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "./test-kit.js";
 
 let kit: Kit;
 beforeEach(async () => {
@@ -50,8 +50,8 @@ function noAnswer(on: (path: string) => boolean, times = Infinity): () => void {
 }
 
 /** A project with a recording and two backups, and what the record, the list and the log were while the second was made. */
-async function twoBackups() {
-  const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+async function twoBackups(sealed = false) {
+  const p = await makeProject(kit, sealed ? PSEUDO_GOV : OPEN_GOV, sealed, "Sure");
   await backupProject(kit.repo, p.id);
   const raw = await recording(p);
   const list = await readFile(listFile(), "utf8");
@@ -245,6 +245,34 @@ describe("FR-1142: an older log, record and list beside an archive", () => {
     await kit.reopen();
     expect(await files()).not.toContain(x.tmp.slice(B().length + 1));
     expect((await destroyRaw(kit.repo, x.p.id, [x.raw], "tester")).status).toBe(how === "gone" ? "none" : "deleted"); // the older backup is from before the recording
+  });
+
+  it("the list names a sealed backup whose file is gone, and its temporary file has its full length and is damaged: it may be all that is left, and stays", async () => {
+    const x = await twoBackups(true);
+    await rm(x.path);
+    const damaged = Buffer.from(x.bytes);
+    damaged.fill(0, damaged.length - 120, damaged.length - 100);
+    await writeFile(x.tmp, damaged);
+    await writeFile(stateFile(), x.whole);
+    await kit.reopen();
+    await listBackups(kit.repo, x.p.id);
+    expect(await readFile(x.tmp)).toEqual(damaged);
+    expect(await pending()).toHaveLength(1);
+  });
+
+  it("a sealed file of the project that the disk does not give, and that nothing but its name tells: a destruction does not pass it over", async () => {
+    const x = await twoBackups(true);
+    const state = JSON.parse(await readFile(stateFile(), "utf8")) as { owners: Record<string, string> };
+    delete state.owners[x.name];
+    await writeFile(stateFile(), JSON.stringify(state));
+    await writeFile(listFile(), JSON.stringify({ formatVersion: 1, backups: [], unresolved: [x.name] }));
+    const real = fsp.open;
+    vi.spyOn(fsp, "open").mockImplementation((async (path: string, ...rest: []) => {
+      if (String(path) === x.path) throw Object.assign(new Error("EIO: injected"), { code: "EIO", syscall: "open" });
+      return real(path, ...rest);
+    }) as never);
+    syncBuiltinESMExports();
+    expect(await unresolvedBackupsOf(kit.repo, x.p.id)).toContain(x.name);
   });
 
   it("a destruction that cannot go on for an interrupted backup names its file", async () => {

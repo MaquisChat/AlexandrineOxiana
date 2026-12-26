@@ -803,8 +803,10 @@ export async function unresolvedBackupsOf(repo: Repo, projectId: string): Promis
     const owner = Object.hasOwn(state.owners, f) ? state.owners[f] : undefined;
     let mine: boolean;
     if (owner) mine = owner === projectId;
-    else if (f.endsWith(".enc")) mine = await sealedWithKey(abs, project.encryption.keyId);
-    else mine = f.startsWith(`${stem} - modified `);
+    else {
+      const sealedWith = f.endsWith(".enc") ? await readKeyId(abs).catch(() => undefined) : undefined; // one that the disk does not give goes by its name
+      mine = sealedWith !== undefined ? sealedWith === project.encryption.keyId : f.startsWith(`${stem} - modified `);
+    }
     // Asked of this project's only: one that the disk never answers for stops no other project (FR-1142).
     if (mine && (await statMaybe(abs))?.isFile()) out.push(f);
   }
@@ -1531,8 +1533,9 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
     left = false;
   }
   if (listed && left && (await sha256Of(tmp!)) !== listed.sha256) {
-    // Not the listed archive. One that was cut off is no backup, and would stop every destruction (unresolvedBackupsOf).
-    if (!known || (await strayIs(repo, op.tmp!)) !== "torn") throw new Error("the listed backup's archive is not there as listed: what is there stays");
+    // Not the listed archive. One that was cut off is no backup, and would stop every destruction (unresolvedBackupsOf); one of
+    // its full length is damaged, may be all that is left, and stays.
+    if (!known || (await fsp.stat(tmp!)).size >= listed.bytes || (await strayIs(repo, op.tmp!)) !== "torn") throw new Error("the listed backup's archive is not there as listed: what is there stays");
     await discardTemp(dir, op.tmp!);
     left = false;
   }
