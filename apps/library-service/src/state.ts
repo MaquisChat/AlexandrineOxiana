@@ -40,6 +40,7 @@ import {
   scrubPaths,
   startMediaWorker,
   startWatchedFolders,
+  usedBySeveralComputers,
   WatchedFoldersUnreadableError,
   type BackupFailure,
   type PendingRemoval,
@@ -65,6 +66,7 @@ import {
   createLinkCapture,
   forgetLastOpenLibrary,
   lastOpenLibrary,
+  listBackups,
   listLibraries,
   getMeta,
   indexIsPartial,
@@ -272,7 +274,17 @@ export interface Session {
    * `http` before anything of this session asks them. Never rejects.
    */
   holdsCarried?: Promise<void>;
+  /**
+   * R1176 (changes R99 I7): several computers use the library, and SETTLE_MS have not passed since it was opened: their
+   * newest changes may still be on their way, so no automatic backup is made (`runScheduledBackups`) and nothing is looked up again.
+   */
+  settling?: boolean;
 }
+
+/** R1176: how long the first automatic backup and "Look up again" wait after an opening (see `Session.settling`). */
+const SETTLE_MS = 10 * 60_000;
+/** R1176: a project whose last backup is older than this is backed up at once all the same. */
+const BACKUP_OVERDUE_MS = 3 * 86_400_000;
 
 /**
  * The state of the open library's index, as `index` in GET /libraries, the open's answer,
@@ -570,6 +582,8 @@ export class ServiceState {
   private workerStarting: Promise<ServiceWorker> | undefined;
   private readonly tasks = new Set<Promise<unknown>>();
   private backupTimer: ReturnType<typeof setInterval> | undefined;
+  /** R1176: runs what waited, SETTLE_MS after the opening (see `Session.settling`). */
+  private settleTimer: ReturnType<typeof setTimeout> | undefined;
   /** Decision 31 (c): the automatic "Look up again" pass's timer (started in `activate`, stopped at close and quiesce). */
   private lookUpTimer: ReturnType<typeof setInterval> | undefined;
   /** The pass running now (one at a time), and whether another was asked for while it ran (an unlock, the timer). */
@@ -1436,6 +1450,7 @@ export class ServiceState {
         }) : undefined;
     s.unsubscribe.push(proxies.onResult((r) => this.events.publish("job.progress", { kind: "proxy", ...r })));
     s.unsubscribe.push(ocr.onResult((r) => this.events.publish("job.progress", { kind: "ocr", ...r })));
+    s.settling ??= s.lib.mode === "read-write" && usedBySeveralComputers(s.repo);
     if (s.lib.mode === "read-write") {
       // Decision 31 (c), R600 I1: the holds the services named are carried over the reopening first (the opening's answer
       // waits for that, in `adopt`, so that an attach or a press after it respects them). R608 n2: set before the watches
@@ -1456,7 +1471,7 @@ export class ServiceState {
     this.startFind(s);
     if (this.worker) this.attachWorker(s, this.worker);
     else if (this.opts.autoStartWorker && this.opts.worker) this.track(this.ensureWorker(), "starting the media helper");
-    this.startBackupScheduler();
+    this.startBackupScheduler(s);
     this.startLookUpAgainTimer();
     // Automatic Zotero syncs (Task Z10): the first no sooner than 2 minutes from now; read-write only. Stopped (awaited)
     // before the sync's holder at close, switch, quiesce and shutdown, and started again here after a move or a reopen.
@@ -3345,6 +3360,10 @@ export class ServiceState {
       }
       if (p.backups?.automatic === false) continue;
       try {
+        if (s.settling) {
+          const [last] = await listBackups(s.repo, p.id);
+          if (this.opts.now().getTime() - Date.parse(last?.createdAt ?? p.createdAt) <= BACKUP_OVERDUE_MS) continue;
+        }
         // R551 I2: a close that begins meanwhile cancels it: nothing made, nothing recorded (it could not run now).
         const r = await backupIfDue(s.repo, p.id, this.opts.now(), { signal: s.closing.signal });
         out.push({ projectId: p.id, ok: true, backedUp: r !== null });
@@ -3359,7 +3378,7 @@ export class ServiceState {
     return out;
   }
 
-  private startBackupScheduler(): void {
+  private startBackupScheduler(s: Session): void {
     this.stopBackupScheduler();
     const t = setInterval(
       () =>
@@ -3370,11 +3389,22 @@ export class ServiceState {
     );
     t.unref?.();
     this.backupTimer = t;
+    if (!s.settling) return;
+    this.settleTimer = setTimeout(() => {
+      s.settling = false;
+      this.startWork("backup", async () => {
+        await this.runScheduledBackups();
+      });
+      this.startLookUpAgain();
+    }, SETTLE_MS);
+    this.settleTimer.unref?.();
   }
 
   stopBackupScheduler(): void {
     if (this.backupTimer) clearInterval(this.backupTimer);
     this.backupTimer = undefined;
+    if (this.settleTimer) clearTimeout(this.settleTimer);
+    this.settleTimer = undefined;
   }
 
   // ---- "Look up again" (decision 31 (c); R566 3, 4, 5; R577 i, iv) --------------------------
@@ -3386,7 +3416,7 @@ export class ServiceState {
    */
   startLookUpAgain(projectIds?: readonly string[]): void {
     const s = this.session;
-    if (!s || s.lib.mode !== "read-write" || this.startsHeld || this.shuttingDown || s.closing.signal.aborted) return;
+    if (!s || s.settling || s.lib.mode !== "read-write" || this.startsHeld || this.shuttingDown || s.closing.signal.aborted) return;
     if (this.lookUpPass) {
       // R600 m6: asked for while a pass runs — a timer tick is dropped (that pass is taking what is due); an unlock's
       // project is taken by a pass of its own entries only, once this pass has ended.

@@ -97,7 +97,7 @@ import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegi
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, noteDevices, noteOpening, pendingReason, runOpening, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
+import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, noteDevices, noteOpening, pendingReason, runOpening, severalComputers, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
@@ -1957,6 +1957,11 @@ export function destroyProjectAssets(repo: Repo, projectId: string, input: Destr
 /** Package-internal (retention, R147): the governed change that writes an amendment beside a destruction certificate. */
 export function amendProjectDestruction(repo: Repo, projectId: string, input: AmendInput): ReturnType<typeof amendDestruction> {
   return amendDestruction(cores.get(repo)!, projectId, input);
+}
+
+/** Whether several computers use the repository's library, by the entries of its logs (FR-1065). */
+export function usedBySeveralComputers(repo: Repo): boolean {
+  return severalComputers(cores.get(repo)!);
 }
 
 /** Package-internal (retention, FR-1065): the day that counts for a destruction, given the one the rules file names. */

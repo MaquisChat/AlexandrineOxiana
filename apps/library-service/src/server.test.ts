@@ -10,13 +10,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { newId } from "@ao/core";
 import {
   DEIDENTIFIED_NOTE,
   KeyRing,
   OcrQueue,
   WorkerJobError,
+  backupProject,
   createLibrary,
   deviceDeps,
   destroyRaw,
@@ -757,6 +758,99 @@ describe("background work (R96 carry-overs)", () => {
     expect(await listBackups(svc.state.session!.repo, off)).toHaveLength(0);
     // Not due again within a day.
     expect((await svc.state.runScheduledBackups()).filter((r) => r.backedUp)).toEqual([]);
+  });
+
+  describe("the first automatic work of an opening in a library several computers use (R1176, changes R99 I7)", () => {
+    const TEN = 10 * 60_000;
+    const HOUR = 60 * 60_000;
+    /** A library this computer made, with a backup `hours` old; `other`: another computer wrote to it since. */
+    async function library(hours: number | undefined, other: boolean, encrypted = false): Promise<{ path: string; pid: string }> {
+      const path = join(tmp, "Lib");
+      const at = (h: number) => () => new Date(Date.now() - h * HOUR);
+      const ring = new KeyRing();
+      let lib = await createLibrary(path, "Lib", deps);
+      let repo = await openRepo(lib, ring, { clock: at(hours ?? 100) });
+      const pid = (await repo.createProject({ name: "Study", governanceYaml: OPEN_GOV, encryption: encrypted ? { enabled: true, passphrase: PASS } : { enabled: false } })).project.id;
+      if (hours !== undefined) await backupProject(repo, pid);
+      await lib.close();
+      if (other) {
+        lib = await openLibrary(path, { ...deps, deviceId: "dev-B", appConfigDir: join(tmp, "config-B") });
+        repo = await openRepo(lib, ring, { clock: at(1) });
+        if (encrypted) await repo.unlockProject(pid, PASS);
+        await repo.createTag(pid, "harbour");
+        await lib.close();
+      }
+      ring.clear();
+      return { path, pid };
+    }
+    /** Opens it, with the ten-minute timer in the test's hand. */
+    async function opened(path: string) {
+      await start();
+      const looked = vi.spyOn(svc.state as unknown as { runLookUpAgain(): Promise<void> }, "runLookUpAgain");
+      const [set, clear] = [vi.spyOn(globalThis, "setTimeout"), vi.spyOn(globalThis, "clearTimeout")];
+      onTestFinished(() => void [set, clear].forEach((s) => s.mockRestore()));
+      expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+      await svc.state.idle();
+      const timers = set.mock.calls.flatMap((c, i) => (c[1] === TEN ? [{ fire: c[0] as () => void, timer: set.mock.results[i]!.value as unknown }] : []));
+      const backups = async (pid: string) => (await listBackups(svc.state.session!.repo, pid)).length;
+      return { looked, timers, backups, cleared: () => clear.mock.calls.map((c) => c[0] as unknown) };
+    }
+
+    it("a backup of yesterday: none at the opening nor at a pass within ten minutes, one after them, and the lookups wait too", async () => {
+      const { path, pid } = await library(26, true);
+      const o = await opened(path);
+      await svc.state.runScheduledBackups();
+      svc.state.startLookUpAgain();
+      await svc.state.idle();
+      expect(await o.backups(pid)).toBe(1);
+      expect(o.looked).not.toHaveBeenCalled();
+      expect(o.timers).toHaveLength(1);
+      o.timers[0]!.fire();
+      await svc.state.idle();
+      expect(await o.backups(pid)).toBe(2);
+      expect(o.looked).toHaveBeenCalledTimes(1);
+    });
+
+    it("an unlock within the ten minutes starts neither; after them it does", async () => {
+      const { path, pid } = await library(26, true, true);
+      const o = await opened(path);
+      const unlock = () => call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } });
+      expect((await unlock()).status).toBe(200);
+      await svc.state.idle();
+      expect(await o.backups(pid)).toBe(1);
+      expect(o.looked).not.toHaveBeenCalled();
+      expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+      o.timers[0]!.fire();
+      await svc.state.idle();
+      expect((await unlock()).status).toBe(200);
+      await svc.state.idle();
+      expect(await o.backups(pid)).toBe(2);
+      expect(o.looked).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([["the last backup is over three days old", 73, 2], ["there is none, and the project is older than that", undefined, 1]] as const)("%s: made at once", async (_what, hours, n) => {
+      const { path, pid } = await library(hours, true);
+      expect(await (await opened(path)).backups(pid)).toBe(n);
+    });
+
+    it("one computer: at once, and no timer", async () => {
+      const { path, pid } = await library(26, false);
+      const o = await opened(path);
+      expect(await o.backups(pid)).toBe(2);
+      expect(o.looked).toHaveBeenCalledTimes(1);
+      expect(o.timers).toEqual([]);
+    });
+
+    it("closed before the ten minutes have passed: none", async () => {
+      const { path, pid } = await library(26, true);
+      const o = await opened(path);
+      expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+      expect(o.cleared()).toContain(o.timers[0]!.timer);
+      expect(o.looked).not.toHaveBeenCalled();
+      const lib = await openLibrary(path, deps);
+      expect(await listBackups(await openRepo(lib, new KeyRing(), {}), pid)).toHaveLength(1);
+      await lib.close();
+    });
   });
 
   it("GET /libraries/integrity and SSE library.state carry integrityWarnings and projectWarnings", async () => {
