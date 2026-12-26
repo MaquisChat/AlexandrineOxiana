@@ -181,6 +181,85 @@ it("a change that the page makes to its own style during the screenshot stays", 
   vi.restoreAllMocks();
 });
 
+/** A page with one sticky heading of this style, during a screenshot. */
+const headingInScreenshot = (style: string) => {
+  document.open();
+  document.write(`<style>*{overflow-x:visible;overflow-y:visible}</style><h2 id="day" style="${style}">Day 1</h2>`);
+  document.close();
+  vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+  const before = document.documentElement.outerHTML;
+  const api = createContentApi(window, { finish: async () => undefined, cancel: () => {} });
+  api.screenshotStart();
+  return { api, before, heading: document.getElementById("day")! };
+};
+
+it("what the page itself replaces or removes during the screenshot does not come back; the rest does, with its priority", () => {
+  const { api, heading } = headingInScreenshot("position: sticky; top: 1px; left: 2px; bottom: 3px !important;");
+  heading.style.top = "";
+  heading.style.left = "7px";
+  api.screenshotRestore();
+  const { style } = heading;
+  expect([style.position, style.top, style.left, style.bottom, style.getPropertyPriority("bottom")]).toEqual(["sticky", "", "7px", "3px", "important"]);
+  vi.restoreAllMocks();
+});
+
+it("a style attribute is put back letter by letter, as the page wrote it", () => {
+  const { api, before, heading } = headingInScreenshot("position:sticky;top:0;");
+  expect(heading.style.position).toBe("relative");
+  api.screenshotRestore();
+  expect(document.documentElement.outerHTML).toBe(before);
+  vi.restoreAllMocks();
+});
+
+it("a step that waits while the tab is hidden does not change the page once it was put back", async () => {
+  vi.useFakeTimers();
+  try {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => frames.push(f)); // a hidden tab paints nothing
+    const { api, before } = headingInScreenshot("top: 1px; position: sticky;");
+    const step = api.screenshotScroll(0).then(
+      () => "went on",
+      (e: Error) => e.message,
+    );
+    await vi.advanceTimersByTimeAsync(SCREENSHOT_STEP_LONGEST_MS + 1000);
+    expect(document.documentElement.outerHTML).toBe(before);
+    for (let i = 0; i < 4; i++) {
+      for (const f of frames.splice(0)) f(0);
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(await step).toBe("No screenshot in progress.");
+    expect(document.documentElement.outerHTML).toBe(before);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
+it("waits ten seconds in all for pictures that never arrive, not at every place anew", async () => {
+  vi.useFakeTimers();
+  const { checkVisibility } = Element.prototype;
+  Element.prototype.checkVisibility = () => true;
+  try {
+    const { api, heading } = headingInScreenshot("top: 1px");
+    heading.insertAdjacentHTML("afterend", `<img src="/never.png">`);
+    Object.defineProperty(document.querySelector("img")!, "complete", { value: false });
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => setTimeout(f, 16, 0) as unknown as number);
+    let waited = 0;
+    for (let i = 0; i < 12; i++) {
+      let done = false;
+      void api.screenshotScroll(i).then(() => (done = true));
+      for (; !done; waited += 10) await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(waited).toBeGreaterThan(10_000);
+    expect(waited).toBeLessThan(13_000);
+    api.screenshotRestore();
+  } finally {
+    Element.prototype.checkVisibility = checkVisibility;
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
+});
+
 it("a tab that shows a PDF, a picture, a film or a sound by itself is not read as a web page (FR-1087)", () => {
   const collect = (contentType: string) => {
     const doc = new DOMParser().parseFromString("<title>x</title><p>x</p>", "text/html");
@@ -209,10 +288,10 @@ describe("snapshotHtml: open components (FR-1079)", () => {
 
   it("brings nothing back that is removed from a page, nor a component's style sheet", () => {
     const html = snapshotHtml(
-      page("", `<style>p{color:red}</style><link rel="stylesheet" href="/c.css"><script>secretScript()</script><noscript><img src="/track"></noscript><p onclick="steal()">wombat</p><a href=" javascript:alert(1)">link</a>`),
+      page("", `<style>p{color:red}</style><link rel="stylesheet" href="/c.css"><script>secretScript()</script><noscript><img src="/track"></noscript><p onclick="steal()">wombat</p><a href=" javascript:alert(1)">link</a><template><script>secretInTemplate()</script><img src="x" onerror="steal()"></template>`),
     );
     expect(html).toContain("wombat");
-    expect(html).not.toMatch(/<script|<noscript|<style|<link|onclick|javascript:|steal|track/i);
+    expect(html).not.toMatch(/<script|<noscript|<style|<link|<template|onclick|onerror|javascript:|steal|track|secret/i);
   });
 
   it("goes into a component within a component, and leaves the page as it is", () => {

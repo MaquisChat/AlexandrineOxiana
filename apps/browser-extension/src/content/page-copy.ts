@@ -2,7 +2,7 @@
  * A copy of the page in which the text of open components (shadow roots) and of frames of the same origin stands as
  * ordinary elements, where a reader sees it (FR-1079): `outerHTML` and `importNode` leave both out. The copy lives in an
  * inert document (no browsing context), where nothing runs and nothing is fetched. What comes from a component or a frame
- * brings no script, style sheet, title or meta tag of its own. The caller cleans the whole copy (snapshotHtml).
+ * brings no script, style sheet, template, title or meta tag of its own. The caller cleans the whole copy (snapshotHtml).
  */
 import { childrenOf, nameOf, shadowOf, slotOf, typeOf } from "./page-elements.js";
 
@@ -53,7 +53,7 @@ export function copyWithParts(doc: Document): HTMLElement {
     const el = node as Element;
     const name = nameOf(el);
     const html = el.namespaceURI === XHTML;
-    if (where.inner && (name === "script" || name === "style" || (html && /^(?:noscript|link|meta|base|title)$/.test(name)))) continue;
+    if (where.inner && (name === "script" || name === "style" || (html && /^(?:noscript|link|meta|base|title|template)$/.test(name)))) continue;
     if (html && name === "template") {
       put(inert.importNode(el, true));
       continue;
