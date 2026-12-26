@@ -614,7 +614,10 @@ export class FakeZotero {
     this.pendingBackoff = seconds;
   }
 
-  /** The next `n` API requests answer `status`, with `Retry-After` when given ([basics]: 429 and 503 may carry it; a 400 never does). */
+  /**
+   * The next `n` API requests answer `status`, with `Retry-After` when given ([basics]: 429 and 503 may carry it; a 400
+   * never does). [server] The number is the result of a division there, so it can have a fraction: 12.5 (FR-1021).
+   */
   failNext(n: number, status: 400 | 429 | 500 | 503, retryAfter?: number): void {
     this.failing = { left: n, status, ...(retryAfter !== undefined ? { retryAfter } : {}) };
   }

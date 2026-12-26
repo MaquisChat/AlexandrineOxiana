@@ -1638,6 +1638,22 @@ describe("unattended scans against the stand-in (Z2)", () => {
     expect(r4.backoffUntil).toBeGreaterThan(Date.now() + 23 * 3_600_000);
   });
 
+  it("FR-1021: a waiting time with a fraction, as Zotero's server can write it, is waited out, rounded up, and reported", async () => {
+    z.addItem(U, art("Slow"));
+    const waits: number[] = [];
+    const before = Date.now();
+    z.failNext(1, 429, 12.5);
+    const first = await scanFake({ sleep: async (ms) => void waits.push(ms) });
+    expect(contentOf(first.items)).toHaveLength(1);
+    expect(waits).toEqual([13_000]);
+    expect(first.result.backoffUntil).toBeGreaterThanOrEqual(before + 13_000);
+    expect(first.result.backoffUntil).toBeLessThan(Date.now() + 14_000);
+    z.backoffOnce(33.333333333333);
+    const second = await scanFake();
+    expect(second.result.backoffUntil).toBeGreaterThanOrEqual(before + 34_000);
+    expect(second.result.backoffUntil).toBeLessThan(Date.now() + 35_000);
+  });
+
   it("the scan result holds no key, path or title", async () => {
     const p = z.addItem(U, art("A title that must not leak"));
     await pdfAttachment(p, { redirect: `https://refused.example.org/zoterofilestorage/` });
