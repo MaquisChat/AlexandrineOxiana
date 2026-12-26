@@ -19,7 +19,7 @@ import { mkdir, truncate } from "node:fs/promises";
 import { openRepo } from "./repo.js";
 import { addProtocolDocuments, listProtocolDocuments, protocolSeams } from "../protocol-docs.js";
 import { seams } from "./seams.js";
-import { FieldworkInUseError, InvalidInputError, NotFoundError, type Repo } from "./index.js";
+import { FieldworkInUseError, InvalidInputError, NotFoundError, PolicyDeniedError, type Repo } from "./index.js";
 import { decryptBytes, sealLine } from "./io.js";
 import type { ReviewEntry } from "./review.js";
 import { backupProject, restoreBackup } from "../export/backup.js";
@@ -909,10 +909,24 @@ describe("FR-1065: the sealed details of people the project's record does not na
     await writeFile(at(enc, "project.json"), JSON.stringify({ ...rec, participants: rec.participants.filter((p) => p.id !== unnamed.id) }));
     await writeFile(at(enc, "fieldwork.json.enc"), sealed);
     await reopen();
-    // A deletion that was refused is none.
-    await expect(repo.deleteParticipant(enc, goes.id)).rejects.toBeInstanceOf(NotFoundError);
     await repo.createTag(enc, "harbour");
     expect(await sealedIds(enc)).toEqual({ participants: [stays.id, unnamed.id].sort(), sessions: [], consents: [] });
+  });
+
+  it("a deletion that the rules refused is none: the details of a person the record does not name yet stay", async () => {
+    const enc = await pseudonymizingProject();
+    const older = await readFile(at(enc, "project.json"));
+    const p = await repo.createParticipant(enc, { details: { name: "Rosa Quispe" }, legalBasis: "consent" });
+    const rules = await readFile(at(enc, "governance.yaml"));
+    await writeFile(at(enc, "governance.yaml"), "identifiability: [");
+    await reopen();
+    await expect(repo.deleteParticipant(enc, p.id)).rejects.toBeInstanceOf(PolicyDeniedError);
+    expect((await auditEvents(repo.getProject(enc).folder)).filter((e) => e.details?.op === "participant.delete")).toEqual([expect.objectContaining({ entity: { type: "participant", id: p.id }, decision: expect.objectContaining({ result: "deny" }) })]);
+    await writeFile(at(enc, "governance.yaml"), rules);
+    await writeFile(at(enc, "project.json"), older);
+    await reopen();
+    await repo.createTag(enc, "harbour");
+    expect((await sealedIds(enc)).participants).toEqual([p.id]);
   });
 });
 
