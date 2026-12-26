@@ -14,7 +14,8 @@
  *   [basics]  https://www.zotero.org/support/dev/web_api/v3/basics
  *   [syncing] https://www.zotero.org/support/dev/web_api/v3/syncing
  *   [upload]  https://www.zotero.org/support/dev/web_api/v3/file_upload  (the part on downloading)
- * Where the documents are silent the comment says "INFERRED" (what the existing client in
+ *   [server]  Zotero's own server program (github.com/zotero/dataserver), as read in December 2026
+ * Where these are silent the comment says "INFERRED" (what the existing client in
  * src/import/zotero-web.ts expects, or what the live service is known to do) or "UNCONFIRMED".
  *
  * Safety: every request is recorded in `requests` with the key's value replaced by KEY_MARKER; any
@@ -35,9 +36,9 @@
  * Known disagreements between the documents (kept as the documents leave them):
  *   - single-object `If-Modified-Since-Version`: [basics] says it is not supported, [syncing] says the object's
  *     own 304 applies. The stand-in ignores it (follows [basics]).
- *   - `If-Unmodified-Since-Version` is documented for WRITES only ([syncing]); applying it to reads is
- *     INFERRED from the client. `honourIfUnmodifiedSince = false` ignores it on reads (the client must stay
- *     correct through Last-Modified-Version either way).
+ *   - `If-Unmodified-Since-Version` is documented for WRITES only ([syncing]), and [server] looks at it for writes only
+ *     (ItemsController::items). So a read ignores it here; `honourIfUnmodifiedSince = true` answers 412 all the same (the
+ *     client must stay correct through Last-Modified-Version either way).
  * NOT MODELLED (unconfirmed or out of scope): collections in the bin, `links.enclosure` on attachments,
  * `meta.numItems` on collections, the 60-second expiry of the file URL, `rel="alternate"` links, sort/q/tag
  * and other documented query parameters, `/collections/<k>`, `/searches`, `/tags`, `/keys/<key>`.
@@ -60,13 +61,22 @@ export function guardNetwork(): () => void {
 
 export const KEY_MARKER = "[key]";
 const API_ORIGIN = "https://api.zotero.org";
-const DEFAULT_REDIRECT_HOST = "zoterofilestorage.s3.amazonaws.com";
+/**
+ * [server] the 302 points at a signed address of the bucket "zoterofilestorage"; its host is the bucket's regional name in
+ * the addresses people have posted (FR-1019). The old name without a region is the same bucket (set `redirectHost`).
+ */
+const DEFAULT_REDIRECT_HOST = "zoterofilestorage.s3.us-east-1.amazonaws.com";
 const STORAGE_PREFIX = "/zoterofilestorage/";
 const DEFAULT_KEY = "FakeZoteroKeyAbCd0123456";
 /** Zotero's item/collection key alphabet (no 0, 1, O, I-lookalikes: this is the set the real service uses). */
 const KEY_ALPHABET = "23456789ABCDEFGHIJKLMNPQRSTUVWXYZ";
 const DEFAULT_LIMIT = 25; // [basics] limit: default 25
 const MAX_LIMIT = 100; // [basics] limit: 1-100
+/** [server] The types of attachment that may have children (their annotations), compared exactly. */
+const CHILD_TYPES: readonly unknown[] = ["application/pdf", "application/epub+zip", "text/html"];
+
+/** [server] Zotero's fields for an item's date (the base field "date" and the item types' own names for it). */
+const DATE_FIELDS = ["date", "dateDecided", "dateEnacted", "issueDate"] as const;
 
 /** The fields of an item's `data` that tests commonly set; any other field passes through. */
 export interface ZoteroItemData {
@@ -116,6 +126,8 @@ interface Item {
   version: number;
   data: Record<string, unknown>;
   file?: StoredFile;
+  /** What the test says the server made of the typed date (addItem). */
+  parsedDate?: unknown;
 }
 interface Collection {
   key: string;
@@ -132,6 +144,8 @@ interface Library {
   groupType: "Private" | "PublicClosed" | "PublicOpen";
   /** Group only: anyone may read the library, key or no key. */
   publicRead?: boolean;
+  /** Group only: the account is no member of it. */
+  stranger?: boolean;
   version: number;
   items: Map<string, Item>;
   collections: Map<string, Collection>;
@@ -247,17 +261,23 @@ export class FakeZotero {
   readonly userId: number;
   readonly agent: MockAgent;
   /**
-   * Whether a GET honours If-Unmodified-Since-Version (412 when the library moved on). Default true. The
-   * documents give the header for writes only, so a test can switch it off to prove the client still
-   * notices a change through Last-Modified-Version.
+   * Whether a GET honours If-Unmodified-Since-Version (412 when the library moved on). Default false, as [server] does:
+   * the client notices a change through Last-Modified-Version. A test can switch it on to prove that a 412 is understood too.
    */
-  honourIfUnmodifiedSince = true;
+  honourIfUnmodifiedSince = false;
+  /**
+   * [server] The largest `start` a list request may ask for (ApiController::MAX_START, since November 2026): beyond it the
+   * server answers 400 and points to version-based syncing (FR-1020). A test makes it small instead of adding 50,000 entries.
+   */
+  maxStart = 50_000;
   /** Every request seen (API and storage), key values replaced by KEY_MARKER. */
   readonly requests: Array<{ method: string; path: string; headers: Record<string, string> }> = [];
 
   private readonly libs = new Map<string, Library>();
   private counter = 0;
   private revoked = false;
+  /** [server] The refused keys of the last while, all from one address (see `api`): how many, and when the first one was. */
+  private refusedKeys = { count: 0, since: 0 };
   private access: { library: boolean; files: boolean; notes: boolean; write: boolean; groups: Record<string, { library: boolean; write: boolean }> | "all" } = {
     library: true,
     files: true,
@@ -266,7 +286,7 @@ export class FakeZotero {
     groups: "all",
   };
   private pendingBackoff: number | undefined;
-  private failing: { left: number; status: 429 | 500 | 503; retryAfter?: number } | undefined;
+  private failing: { left: number; status: 400 | 429 | 500 | 503; retryAfter?: number } | undefined;
   private dropPage: { n: number; path?: string; mode: "before" | "midBody" } | undefined;
   private storageFailure: { mode: StorageFailure; left: number } | undefined;
   /** The redirect base of the account: scheme, host and path prefix, ending in "/". */
@@ -279,7 +299,7 @@ export class FakeZotero {
   constructor(o: { userId?: number; key?: string; honourIfUnmodifiedSince?: boolean } = {}) {
     this.userId = o.userId ?? 42;
     this.key = o.key ?? DEFAULT_KEY;
-    this.honourIfUnmodifiedSince = o.honourIfUnmodifiedSince ?? true;
+    this.honourIfUnmodifiedSince = o.honourIfUnmodifiedSince ?? false;
     const agent = new StandInAgent((s) => this.scrub(s));
     this.agent = agent;
     this.agent.disableNetConnect();
@@ -299,7 +319,7 @@ export class FakeZotero {
 
   /**
    * Where the 302 points: scheme, host, port and path prefix; the file's token and `?sig=x` follow it.
-   * Default `https://zoterofilestorage.s3.amazonaws.com/zoterofilestorage/`. Setting it mounts that origin on
+   * Default `https://zoterofilestorage.s3.us-east-1.amazonaws.com/zoterofilestorage/`. Setting it mounts that origin on
    * the agent and teaches the handler the path prefix (a prefix of "/" is served by the agent only, because a
    * single-origin server could not tell it from the API). A file can override it (addItem `file.redirect`).
    */
@@ -376,6 +396,8 @@ export class FakeZotero {
         /** A redirect base for this file alone, as for `redirectBase`. */
         redirect?: string;
       };
+      /** `meta.parsedDate`, for a date typed in another form than YYYY, YYYY-MM or YYYY-MM-DD (see parsedDate). */
+      parsedDate?: unknown;
     } = {},
   ): string {
     const lib = this.lib(ref);
@@ -396,7 +418,7 @@ export class FakeZotero {
     };
     data.dateAdded ??= stamp(v);
     data.dateModified = stamp(v);
-    const stored: Item = { key, version: v, data };
+    const stored: Item = { key, version: v, data, ...("parsedDate" in opts ? { parsedDate: opts.parsedDate } : {}) };
     if (opts.file) {
       const storage = opts.file.storage ?? "zotero";
       stored.file = {
@@ -426,6 +448,7 @@ export class FakeZotero {
       if (x === undefined) delete it.data[k];
       else it.data[k] = x;
     }
+    if (DATE_FIELDS.some((f) => f in patch)) delete it.parsedDate; // said of the date before
     this.touch(it, v);
   }
 
@@ -522,12 +545,13 @@ export class FakeZotero {
    * "Authentication is not required for read access to public libraries"). Which of the two the real service
    * does for a key WITHOUT permission is on the real-account list.
    */
-  addGroup(id: number, name: string, opts: { type?: "Private" | "PublicClosed" | "PublicOpen"; publicRead?: boolean } = {}): void {
+  addGroup(id: number, name: string, opts: { type?: "Private" | "PublicClosed" | "PublicOpen"; publicRead?: boolean; member?: boolean } = {}): void {
     const ref = `group:${id}`;
     if (this.libs.has(ref)) throw new Error(`FakeZotero: ${ref} exists`);
     const lib = this.newLib("group", id, name);
     lib.groupType = opts.type ?? "Private";
     if (opts.publicRead) lib.publicRead = true;
+    if (opts.member === false) lib.stranger = true;
     this.libs.set(ref, lib);
   }
 
@@ -582,7 +606,7 @@ export class FakeZotero {
     this.access = { ...this.access, ...Object.fromEntries(Object.entries(a).filter(([, x]) => x !== undefined)) };
   }
 
-  /** From now on the key is refused with 403 everywhere. */
+  /** From now on the key is refused with 403 everywhere (with 429 once the server has refused more than five: see `api`). */
   revokeKey(): void {
     this.revoked = true;
   }
@@ -592,8 +616,11 @@ export class FakeZotero {
     this.pendingBackoff = seconds;
   }
 
-  /** The next `n` API requests answer `status`, with `Retry-After` when given ([basics]: 429 and 503 may carry it). */
-  failNext(n: number, status: 429 | 500 | 503, retryAfter?: number): void {
+  /**
+   * The next `n` API requests answer `status`, with `Retry-After` when given ([basics]: 429 and 503 may carry it; a 400
+   * never does). [server] The number is the result of a division there, so it can have a fraction: 12.5 (FR-1021).
+   */
+  failNext(n: number, status: 400 | 429 | 500 | 503, retryAfter?: number): void {
     this.failing = { left: n, status, ...(retryAfter !== undefined ? { retryAfter } : {}) };
   }
 
@@ -654,7 +681,17 @@ export class FakeZotero {
     // `publicRead` answers a request that carries no key at all. (A key that is given but wrong or revoked is
     // still 403: UNCONFIRMED.)
     const anonymous = given === undefined && seg[0] === "groups" && this.libs.get(`group:${seg[1]}`)?.publicRead === true;
-    if (!anonymous && (this.revoked || given === undefined || given !== this.key)) return text(403, "Forbidden");
+    if (!anonymous && given === undefined) return text(403, "Forbidden");
+    if (!anonymous) {
+      // [server] (ApiController::init) More than five refused keys within five minutes of the first, from one address: until
+      // those are over every request that carries a key, the right one too, is a 429, with no waiting time named (FR-1021).
+      if (Date.now() - this.refusedKeys.since >= 300_000) this.refusedKeys = { count: 0, since: Date.now() };
+      if (this.refusedKeys.count > 5) return text(429, "Too many authentication failures");
+      if (this.revoked || given !== this.key) {
+        if (this.refusedKeys.count++ === 0) this.refusedKeys.since = Date.now();
+        return text(403, "Invalid key");
+      }
+    }
     if (seg[0] === "keys" && seg[1] === "current" && seg.length === 2) return this.keyInfo(url);
     if (seg[0] === "users" && seg[2] === "groups" && seg.length === 3) return this.groups(url, seg[1]!);
     if ((seg[0] === "users" || seg[0] === "groups") && /^\d+$/u.test(seg[1] ?? "")) {
@@ -670,6 +707,7 @@ export class FakeZotero {
   private mayRead(lib: Library): boolean {
     if (lib.publicRead) return true;
     if (lib.type === "user") return lib.id === this.userId && this.access.library;
+    if (lib.stranger) return false;
     return this.access.groups === "all" || this.access.groups[String(lib.id)]?.library === true;
   }
 
@@ -678,17 +716,22 @@ export class FakeZotero {
     if (bad) return bad;
     const a = this.access;
     // [syncing] documents /keys/current with an example (userID, username, access.user.{library,files,notes,write},
-    // access.groups.all.{library,write}). UNCONFIRMED: the per-group shape ({ "<id>": {library, write} }) and the
-    // shape of a key with no group access (here `groups: {}`).
+    // access.groups.all.{library,write}). [server] (Zotero_Key::toJSON) A group's own entry is { "<id>": {library, write} };
+    // `user` is left out of a key that may not read the personal library, `groups` of one with no group, and `access`
+    // altogether of a key with no right at all (FR-1021).
     const groups = a.groups === "all" ? { all: { library: true, write: a.write } } : a.groups;
-    return json(200, { key: this.key, userID: this.userId, username: "fake-user", access: { user: { library: a.library, files: a.files, notes: a.notes, write: a.write }, groups } });
+    const access = {
+      ...(a.library ? { user: { library: true, files: a.files, notes: a.notes, write: a.write } } : {}),
+      ...(Object.keys(groups).length ? { groups } : {}),
+    };
+    return json(200, { key: this.key, userID: this.userId, username: "fake-user", ...(Object.keys(access).length ? { access } : {}) });
   }
 
   private groups(url: URL, userId: string): FakeResponse {
     if (Number(userId) !== this.userId) return text(403, "Forbidden");
     const rows: Row[] = [];
     for (const lib of this.libs.values()) {
-      if (lib.type !== "group") continue;
+      if (lib.type !== "group" || lib.stranger) continue;
       // [basics] /users/<id>/groups: "the set of groups the current API key has access to, including public
       // groups the key owner belongs to even if the key doesn't have explicit permissions for them".
       const isPublic = lib.groupType !== "Private";
@@ -733,7 +776,7 @@ export class FakeZotero {
     const itemQ = [...multi, "includeTrashed", "itemKey"];
 
     // [syncing] If-Unmodified-Since-Version: 412 when the library has been modified since the passed version.
-    // INFERRED from the client (which pins every read with it); the page documents it for writes.
+    // The client pins every read with it, but [server] looks at it for writes only: off unless a test switches it on.
     const unmod = this.intHeader(h, "if-unmodified-since-version");
     if (unmod instanceof Object) return unmod;
     if (this.honourIfUnmodifiedSince && unmod !== undefined && lib.version > unmod) return stamped(text(412, "Precondition Failed"));
@@ -759,8 +802,17 @@ export class FakeZotero {
       return stamped(json(200, this.itemJson(lib, it)), it.version);
     }
     if (a === "items" && b && c === "children" && rest.length === 3) {
-      if (!lib.items.has(b)) return text(404, "Not Found");
-      return notModified() ?? this.itemsList(url, lib, itemQ, b);
+      const it = lib.items.get(b);
+      if (!it) return text(404, "Not Found");
+      const pre = notModified();
+      if (pre) return pre;
+      // [server] ItemsController: an attachment may be asked for its children only when it is a file (not a linked
+      // address) of one of three types; any other is a 400 with this sentence (and, as every error but 412, without
+      // Last-Modified-Version).
+      if (it.data.itemType === "attachment" && (it.data.linkMode === "linked_url" || !CHILD_TYPES.includes(it.data.contentType))) {
+        return text(400, "/children can only be called on PDF, EPUB, and snapshot attachments");
+      }
+      return this.itemsList(url, lib, itemQ, b);
     }
     if (a === "items" && b && c === "file" && rest.length === 3) {
       const bad = this.badParams(url, base);
@@ -770,10 +822,14 @@ export class FakeZotero {
     if (a === "collections" && (rest.length === 1 || (b === "top" && rest.length === 2))) {
       const pre = notModified();
       if (pre) return pre;
+      // [server] `collectionKey` picks collections by their keys, as `itemKey` does items (at most 50 here, as there).
+      const wanted = url.searchParams.get("collectionKey")?.split(",");
+      if (wanted && wanted.length > 50) return text(400, "FakeZotero: at most 50 collectionKey values.");
       const rows = [...lib.collections.values()]
-        .filter((x) => b !== "top" || x.data.parentCollection === false)
+        .filter((x) => (b !== "top" || x.data.parentCollection === false) && (!wanted || wanted.includes(x.key)))
         .map((x) => ({ key: x.key, version: x.version, obj: this.collJson(lib, x) }));
-      return stamped(this.list(url, rows, multi, { sinceFilter: true }));
+      const listed = this.list(url, rows, [...multi, "collectionKey"], { sinceFilter: true });
+      return listed.status === 200 ? stamped(listed) : listed;
     }
     if (a === "deleted" && rest.length === 1) {
       const pre = notModified();
@@ -844,7 +900,8 @@ export class FakeZotero {
       }
     }
     const res = this.list(url, rows, allowed, { sinceFilter: true });
-    res.headers["last-modified-version"] = String(lib.version);
+    // [server] An error (but 412) carries no Last-Modified-Version.
+    if (res.status === 200) res.headers["last-modified-version"] = String(lib.version);
     if (cut) res.cut = true;
     return res;
   }
@@ -855,7 +912,7 @@ export class FakeZotero {
    * is added when results exceed the limit. [syncing] `format=versions` is "not limited by a maximum number of
    * results and returns all matching objects by default"; [basics] `format=keys` has no limit. UNCONFIRMED:
    * a limit above 100 is clamped to 100 (the page says only 1-100), and an explicit limit on versions/keys
-   * is honoured.
+   * is honoured. [server] A `start` above `maxStart` is a 400 for every list and format.
    */
   private list(url: URL, all: Row[], allowed: string[], o: { sinceFilter?: boolean }): FakeResponse {
     const bad = this.badParams(url, allowed);
@@ -866,6 +923,9 @@ export class FakeZotero {
     if (since instanceof Object) return since;
     const startP = this.intParam(url, "start");
     if (startP instanceof Object) return startP;
+    if (startP !== undefined && startP > this.maxStart) {
+      return text(400, `'start' cannot be greater than ${this.maxStart}. To retrieve all data in a library, use version-based syncing: https://www.zotero.org/support/dev/web_api/v3/syncing`);
+    }
     const limitP = this.intParam(url, "limit");
     if (limitP instanceof Object) return limitP;
     if (limitP !== undefined && limitP < 1) return text(400, "FakeZotero: limit must be 1 to 100.");
@@ -900,12 +960,16 @@ export class FakeZotero {
   private file(lib: Library, key: string): FakeResponse {
     const it = lib.items.get(key);
     if (!it || !it.file) return text(404, "Not Found");
-    // UNCONFIRMED (a key's privileges for files): the key's `files` flag is enforced for the user library only.
+    // [server] (ItemsController::_handleFileRequest) The files of a public closed group are for its members: for anybody
+    // else each is a 404, though the items may be read (FR-1021).
+    if (lib.groupType === "PublicClosed" && lib.stranger) return text(404, "Not Found");
+    // INVENTED: Zotero's server has no key that may read a library but not its files (model/Key.inc.php); no real answer
+    // looks like this. Tests of the app's own words for it use it.
     if (lib.type === "user" && !this.access.files) return text(403, "Forbidden");
     const f = it.file;
     if (f.fail?.api !== undefined && this.spend(f.fail)) return text(f.fail.api, `FakeZotero: this file fails on purpose (${f.fail.api}).`);
-    // INFERRED (plan: what only a real account proves): a WebDAV-stored attachment answers 404, unless an
-    // older copy is set (`stale`), which is then served from Zotero storage.
+    // [server] A file that is not in Zotero's storage (on a WebDAV server, or never uploaded) is a 404, unless an older
+    // copy is set (`stale`), which is then served from Zotero storage. A group library cannot use a WebDAV server.
     if (f.storage === "webdav" && !f.stale) return text(404, "Not Found");
     const token = md5Hex(`${lib.ref}/${key}/${it.version}`);
     this.tokens.set(token, { ref: lib.ref, key });
@@ -960,14 +1024,28 @@ export class FakeZotero {
   private itemJson(lib: Library, it: Item, counts?: Map<string, number>): unknown {
     // UNCONFIRMED: notes this key cannot see are not counted.
     const children = counts ? (counts.get(it.key) ?? 0) : [...lib.items.values()].filter((x) => x.data.parentItem === it.key && !this.hidden(lib, x)).length;
+    const parsedDate = this.parsedDate(it);
     return {
       key: it.key,
       version: it.version,
       library: { type: lib.type, id: lib.id, ...(lib.name ? { name: lib.name } : {}) },
       links: {},
-      meta: it.data.parentItem === undefined && children ? { numChildren: children } : {},
+      meta: { ...(it.data.parentItem === undefined && children ? { numChildren: children } : {}), ...(parsedDate !== undefined ? { parsedDate } : {}) },
       data: { ...it.data },
     };
+  }
+
+  /**
+   * [server] `meta.parsedDate` (Item::toResponseJSON): the date as the server read the typed text, as YYYY, YYYY-MM or
+   * YYYY-MM-DD, for every item that is no attachment, note or annotation, when it found a year. The stand-in cannot read
+   * dates: one typed in such a form is sent as it is; for any other text the test says what the server makes of it
+   * (addItem `parsedDate`), and without that none is sent.
+   */
+  private parsedDate(it: Item): unknown {
+    if (["attachment", "note", "annotation"].includes(String(it.data.itemType))) return undefined;
+    if ("parsedDate" in it) return it.parsedDate;
+    const typed = DATE_FIELDS.map((f) => it.data[f]).find((v) => typeof v === "string" && v !== "");
+    return typeof typed === "string" && /^\d{4}(-\d{2}(-\d{2})?)?$/u.test(typed) ? typed : undefined;
   }
 
   private collJson(lib: Library, c: Collection): unknown {

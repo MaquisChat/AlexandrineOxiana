@@ -285,6 +285,16 @@ describe("the key check (R78)", () => {
   });
 });
 
+describe("FR-1018: Zotero answers the key check with an error nothing here covers", () => {
+  it("a 400: the answer says it answered with an error, not that it could not be reached, and holds none of its words", async () => {
+    z.failNext(1, 400);
+    const r = await call({ method: "POST", url: "/zotero/key-check" });
+    expect([r.status, r.json.error]).toEqual([503, { code: "UNAVAILABLE", message: "Zotero's online service answered with an error. Try again later.", reason: "zotero-error" }]);
+    expect(r.body).not.toMatch(/on purpose|400/u);
+    expect((await call({ method: "POST", url: "/zotero/key-check" })).status).toBe(200);
+  });
+});
+
 describe("settings (Accept 3)", () => {
   it("settings refuse a 15-minute interval, and each other refusal names its field", async () => {
     await openLibrary();

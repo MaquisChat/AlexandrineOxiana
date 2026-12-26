@@ -1019,11 +1019,14 @@ function echoesQuery(body: string, query: Readonly<Record<string, string>> | und
   });
 }
 
-/** A Retry-After (or Backoff) header — seconds or an HTTP date — in milliseconds from `now`; undefined when absent or unreadable. */
+/**
+ * A Retry-After (or Backoff) header — seconds or an HTTP date — in milliseconds from `now`; undefined when absent or
+ * unreadable. Seconds with a fraction, which Zotero's server can send ("12.5"), count as the next whole second (FR-1021).
+ */
 export function retryAfterMs(value: string | undefined, now: number): number | undefined {
   if (value === undefined) return undefined;
   const v = value.trim();
-  if (/^\d{1,10}$/.test(v)) return Number(v) * 1000;
+  if (/^\d{1,10}(?:\.\d+)?$/.test(v)) return Math.ceil(Number(v)) * 1000;
   const t = Date.parse(v);
   return Number.isNaN(t) ? undefined : Math.max(0, t - now);
 }

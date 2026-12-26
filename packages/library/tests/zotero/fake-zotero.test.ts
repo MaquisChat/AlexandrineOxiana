@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fetch, getGlobalDispatcher, request } from "undici";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { useMemorySecrets } from "../../src/secrets-testing.js";
 import { setSecret } from "../../src/secrets.js";
 import type { ScanContext, ScanItem } from "../../src/import/bulk/index.js";
@@ -96,6 +96,43 @@ describe("FakeZotero: versions and since", () => {
     expect((await get("/users/42/items?limit=0")).status).toBe(400);
   });
 
+  it("FR-1021: an item carries its date as the server read it (meta.parsedDate); an attachment, a note and an unread date carry none", async () => {
+    const parsed = async (key: string) => ((await get(`/users/42/items/${key}`)).json() as { meta: Record<string, unknown> }).meta.parsedDate;
+    const typed = (itemType: string, data: Record<string, unknown>, o?: { parsedDate: unknown }) => z.addItem(U, { itemType, title: "T", ...data }, o);
+    expect(await parsed(typed("book", { date: "2021-06" }))).toBe("2021-06");
+    expect(await parsed(typed("case", { dateDecided: "1954-05-17" }))).toBe("1954-05-17");
+    expect(await parsed(typed("book", { date: "" }))).toBeUndefined();
+    expect(await parsed(typed("note", { date: "2021" }))).toBeUndefined();
+    const other = typed("book", { date: "15/06/2021" }, { parsedDate: "2021-06-15" });
+    expect(await parsed(other)).toBe("2021-06-15");
+    z.editItem(U, other, { title: "Another title" });
+    expect(await parsed(other)).toBe("2021-06-15");
+    z.editItem(U, other, { date: "sometime" });
+    expect(await parsed(other)).toBeUndefined();
+  });
+
+  it("FR-1020: a list request with a start above the server's limit is a 400 with its sentence, on every list; the key list needs none", async () => {
+    expect(z.maxStart).toBe(50_000);
+    expect((await get("/users/42/items?start=50000")).status).toBe(200);
+    const deep = await get("/users/42/items?start=50001");
+    expect([deep.status, deep.text]).toEqual([
+      400,
+      "'start' cannot be greater than 50000. To retrieve all data in a library, use version-based syncing: https://www.zotero.org/support/dev/web_api/v3/syncing",
+    ]);
+    expect(deep.headers["last-modified-version"]).toBeUndefined(); // no error but a 412 carries it
+    z.maxStart = 3;
+    const books = Array.from({ length: 5 }, (_, i) => z.addItem(U, { itemType: "book", title: `B${i}` }));
+    const shelves = Array.from({ length: 5 }, (_, i) => z.addCollection(U, `C${i}`));
+    for (const list of ["items", "items/top", "items?since=0", `items/${books[0]}/children`, "collections"]) {
+      const at = (start: number) => get(`/users/42/${list}${list.includes("?") ? "&" : "?"}limit=1&start=${start}`);
+      expect([list, (await at(3)).status, (await at(4)).status]).toEqual([list, 200, 400]);
+    }
+    // One list of keys, whatever their number; and entries by their keys, collections included.
+    expect(Object.keys((await get("/users/42/items?format=versions")).json()).sort()).toEqual([...books].sort());
+    const some = (await get(`/users/42/collections?collectionKey=${shelves[1]},${shelves[4]}&limit=50`)).json() as Array<{ key: string }>;
+    expect(some.map((c) => c.key).sort()).toEqual([shelves[1], shelves[4]].sort());
+  });
+
   it("generates 8-character keys in Zotero's alphabet from a counter, the same on every run", async () => {
     const keys = Array.from({ length: 50 }, (_, i) => z.addItem(U, article(`t${i}`)));
     expect(new Set(keys).size).toBe(50);
@@ -135,7 +172,10 @@ describe("FakeZotero: conditional requests", () => {
     expect((await get(`/users/42/items/${only}`, { headers: { "if-modified-since-version": String(cur) } })).status).toBe(200);
   });
 
-  it("If-Unmodified-Since-Version answers 412 once the library has moved on", async () => {
+  it("If-Unmodified-Since-Version is not looked at on a read, as on the real server (FR-1021); switched on, it answers 412 once the library has moved on", async () => {
+    z.addItem(U, article("Before"));
+    expect((await get("/users/42/items", { headers: { "if-unmodified-since-version": "0" } })).status).toBe(200);
+    z.honourIfUnmodifiedSince = true;
     z.addItem(U, article("A"));
     const v = z.libraryVersion(U);
     expect((await get("/users/42/items", { headers: { "if-unmodified-since-version": String(v) } })).status).toBe(200);
@@ -206,8 +246,37 @@ describe("FakeZotero: keys and permissions", () => {
       expect((await get(p)).status, p).toBe(200);
     }
     z.revokeKey();
-    for (const p of ["/keys/current", "/users/42/groups", "/users/42/items", "/users/42/items/top", "/users/42/collections", "/users/42/deleted", "/users/42/settings/tagColors", "/groups/7/items"]) {
-      expect((await get(p)).status, p).toBe(403);
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      for (const p of ["/keys/current", "/users/42/groups", "/users/42/items", "/users/42/items/top", "/users/42/collections", "/users/42/deleted", "/users/42/settings/tagColors", "/groups/7/items"]) {
+        expect((await get(p)).status, p).toBe(403);
+        now += 300_000; // each on its own: from the seventh refusal in five minutes on it would be a 429 (the next test)
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("FR-1021: after six refused keys every request with a key is a 429, the right key's too, with no waiting time named, until five minutes have passed since the first", async () => {
+    const wrong = "WrongWrongWrongWrong0000";
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      for (let i = 0; i < 6; i++) {
+        expect((await get("/keys/current", { key: wrong })).status).toBe(403);
+        now += 10_000;
+      }
+      for (const a of [await get("/keys/current", { key: wrong }), await get("/keys/current"), await get("/users/42/items")]) {
+        expect([a.status, a.text, a.headers["retry-after"]]).toEqual([429, "Too many authentication failures", undefined]);
+      }
+      expect((await get("/keys/current", { key: null })).status).toBe(403); // no key: none refused
+      now += 239_999;
+      expect((await get("/keys/current")).status).toBe(429);
+      now += 1;
+      expect((await get("/keys/current")).status).toBe(200);
+    } finally {
+      clock.mockRestore();
     }
   });
 
@@ -237,6 +306,17 @@ describe("FakeZotero: keys and permissions", () => {
     expect((await get("/users/42/items")).status).toBe(403);
     expect((await get("/groups/7/items")).status).toBe(200); // group access is its own
     expect((await get("/users/43/items")).status).toBe(403); // someone else's library
+  });
+
+  it("FR-1021: /keys/current leaves out what the key may not do: the part of the personal library, of the groups, and of a key without any right the whole of `access`", async () => {
+    const access = async () => ((await get("/keys/current")).json() as { access?: Record<string, unknown> }).access;
+    expect(Object.keys((await access())!)).toEqual(["user", "groups"]);
+    z.setKeyAccess({ groups: {} });
+    expect(Object.keys((await access())!)).toEqual(["user"]);
+    z.setKeyAccess({ library: false, groups: "all" });
+    expect(Object.keys((await access())!)).toEqual(["groups"]);
+    z.setKeyAccess({ library: false, groups: {} });
+    expect(await access()).toBeUndefined();
   });
 
   it("a key without notes does not see notes; a key without files cannot fetch them", async () => {
@@ -282,6 +362,39 @@ describe("FakeZotero: back-off and failures", () => {
   });
 });
 
+describe("FakeZotero: children (FR-1018)", () => {
+  it("an attachment may be asked for its children only as a PDF, an EPUB or a kept web page; any other is a 400 with the server's sentence", async () => {
+    const book = z.addItem(U, { itemType: "book", title: "B" });
+    const bytes = Buffer.from("made-up bytes");
+    const stored = (contentType: string, data: Record<string, unknown> = {}) => z.addItem(U, { itemType: "attachment", contentType, ...data }, { parent: book, file: { bytes } });
+    const link = (contentType: string, linkMode = "linked_url") => z.addItem(U, { itemType: "attachment", linkMode, contentType, url: "https://example.org/" }, { parent: book });
+    const asked = async (key: string) => {
+      const r = await get(`/users/42/items/${key}/children?format=json`);
+      return { status: r.status, says: r.status === 200 ? r.json() : r.text, version: r.headers["last-modified-version"] };
+    };
+    const allowed = [stored("application/pdf"), stored("application/epub+zip"), stored("text/html", { linkMode: "imported_url" }), link("application/pdf", "linked_file")];
+    const refused = [
+      stored("application/msword"),
+      stored("image/png"),
+      stored("image/png", { linkMode: "embedded_image" }),
+      stored("audio/mpeg"),
+      stored("text/plain"),
+      stored("application/xhtml+xml"),
+      stored("text/html; charset=utf-8"), // compared exactly
+      stored(""),
+      link("text/html"),
+      link("application/pdf"),
+    ];
+    const v = String(z.libraryVersion(U));
+    for (const k of allowed) expect(await asked(k)).toEqual({ status: 200, says: [], version: v });
+    // An error carries no Last-Modified-Version.
+    for (const k of refused) expect(await asked(k)).toEqual({ status: 400, says: "/children can only be called on PDF, EPUB, and snapshot attachments", version: undefined });
+    // A regular item and a note are asked as ever.
+    expect((await asked(book)).says).toHaveLength(allowed.length + refused.length);
+    expect(await asked(z.addItem(U, { itemType: "note", note: "<p>n</p>" }))).toMatchObject({ status: 200, says: [] });
+  });
+});
+
 describe("FakeZotero: files", () => {
   const bytes = Buffer.from("%PDF-1.4 fake bytes");
   const md5 = createHash("md5").update(bytes).digest("hex");
@@ -294,7 +407,7 @@ describe("FakeZotero: files", () => {
     expect(r.status).toBe(302);
     const loc = new URL(r.headers["location"]!);
     expect(loc.protocol).toBe("https:");
-    expect(loc.hostname).toBe("zoterofilestorage.s3.amazonaws.com");
+    expect(loc.hostname).toBe("zoterofilestorage.s3.us-east-1.amazonaws.com");
     expect(loc.pathname).toMatch(/^\/zoterofilestorage\/[0-9a-f]{32}$/u);
     const file = await get(loc.pathname + loc.search, { key: null, origin: loc.origin });
     expect(file.status).toBe(200);
@@ -508,10 +621,10 @@ describe("fix round 1: where the redirect points (I2)", () => {
   const add = (redirect?: string) => z.addItem(U, { itemType: "attachment", linkMode: "imported_file", filename: "a.pdf" }, { file: { bytes, ...(redirect ? { redirect } : {}) } });
   const locationOf = async (att: string) => (await get(`/users/42/items/${att}/file`)).headers["location"]!;
 
-  it("defaults to the bucket host; the account's base can be path-style, another bucket, files.zotero.net or an unlisted host", async () => {
+  it("defaults to the bucket's regional host; the account's base can be the bucket's old name, path-style, another bucket, files.zotero.net or an unlisted host", async () => {
     const att = add();
-    expect(await locationOf(att)).toMatch(/^https:\/\/zoterofilestorage\.s3\.amazonaws\.com\/zoterofilestorage\/[0-9a-f]{32}\?sig=x$/u);
-    for (const base of ["https://s3.amazonaws.com/zoterofilestorage/", "https://s3.amazonaws.com/otherbucket/", "https://files.zotero.net/", "https://unlisted.example.net/files/"]) {
+    expect(await locationOf(att)).toMatch(/^https:\/\/zoterofilestorage\.s3\.us-east-1\.amazonaws\.com\/zoterofilestorage\/[0-9a-f]{32}\?sig=x$/u);
+    for (const base of ["https://zoterofilestorage.s3.amazonaws.com/", "https://s3.amazonaws.com/zoterofilestorage/", "https://s3.amazonaws.com/otherbucket/", "https://files.zotero.net/", "https://unlisted.example.net/files/"]) {
       z.redirectBase = base;
       const loc = new URL(await locationOf(att));
       expect(loc.href.startsWith(base)).toBe(true);
@@ -524,7 +637,7 @@ describe("fix round 1: where the redirect points (I2)", () => {
     const own = add("http://127.0.0.1:8123/blobs/");
     const other = add();
     expect((await locationOf(own)).startsWith("http://127.0.0.1:8123/blobs/")).toBe(true);
-    expect((await locationOf(other)).startsWith("https://zoterofilestorage.s3.amazonaws.com/")).toBe(true);
+    expect((await locationOf(other)).startsWith("https://zoterofilestorage.s3.us-east-1.amazonaws.com/")).toBe(true);
     const loc = new URL(await locationOf(own));
     expect((await get(loc.pathname + loc.search, { key: null, origin: loc.origin })).text).toBe(bytes.toString());
     // the pure handler, one origin for both, finds storage by the configured path
@@ -801,6 +914,17 @@ describe("fix round 2: errors are never mutated (I5), and the smaller findings",
     expect((await get("/groups/10/items", { key: null })).status).toBe(403);
     expect((await get("/groups/10/items")).status).toBe(403);
     expect((await get("/users/42/items", { key: null })).status).toBe(403); // the personal library never
+  });
+
+  it("FR-1021: a public closed group is read by anyone, but its files are a 404 for who is no member; the group list does not name it", async () => {
+    z.addGroup(9, "Closed public group", { type: "PublicClosed", publicRead: true, member: false });
+    z.addGroup(10, "The same, as a member", { type: "PublicClosed", publicRead: true });
+    const add = (ref: string) => z.addItem(ref, { itemType: "attachment", contentType: "application/pdf", filename: "a.pdf" }, { file: { bytes: Buffer.from("made-up bytes") } });
+    const [there, own] = [add("group:9"), add("group:10")];
+    expect((await get("/groups/9/items")).json()).toHaveLength(1);
+    expect((await get(`/groups/9/items/${there}/file`)).status).toBe(404);
+    expect((await get(`/groups/10/items/${own}/file`)).status).toBe(302);
+    expect(((await get("/users/42/groups")).json() as Array<{ id: number }>).map((g) => g.id)).toEqual([10]);
   });
 
   it("the handler's answer is a FakeResponse (cut included) and storage cannot share the API origin", async () => {

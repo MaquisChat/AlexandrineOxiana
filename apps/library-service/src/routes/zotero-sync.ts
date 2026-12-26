@@ -91,6 +91,7 @@ const ACCOUNT: Record<ZoteroAccountReason, { status: number; code: "CONFLICT" | 
   "key-refused": { status: 409, code: "CONFLICT", reason: "key-refused" },
   "library-gone": { status: 409, code: "CONFLICT", reason: "library-gone" },
   offline: { status: 503, code: "UNAVAILABLE", reason: "offline" },
+  "zotero-error": { status: 503, code: "UNAVAILABLE", reason: "zotero-error" },
   "backing-off": { status: 409, code: "CONFLICT", reason: "backing-off" },
 };
 

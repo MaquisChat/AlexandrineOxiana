@@ -19,6 +19,8 @@ import { SECRET_STORE_UNAVAILABLE, getSecret, setSecret } from "../secrets.js";
 import { useMemorySecrets, useNoSecretStore } from "../secrets-testing.js";
 import { BatchRefusedError, createBulkImport, isDiskFull, type ScanContext, type ScanItem } from "./bulk/index.js";
 import { LOCATION_REASON } from "./common.js";
+import { referenceMetadata } from "./refman.js";
+import { recordFields } from "./zotero-common.js";
 import {
   ZOTERO_STORAGE_HOSTS,
   ZOTERO_WEB_FILE_NOTES,
@@ -819,11 +821,10 @@ describe("unattended scans against the stand-in (Z2)", () => {
   /** Known here: ids of this library ("user:42/<key>") unless given in full. */
   const known = (...ids: string[]) => () => new Set(ids.map((k) => (k.includes("/") ? k : `${U}/${k}`)));
 
-  async function scanFake(opts: Partial<ZoteroWebOptions> = {}, ctx: Partial<ScanContext> = {}): Promise<{ items: ScanItem[]; notes: string[]; result: ZoteroWebScanResult }> {
+  async function scanFake(opts: Partial<ZoteroWebOptions> = {}, ctx: Partial<ScanContext> = {}, a = zoteroWebAdapter({ libraryType: "user", libraryId: "42", dispatcher: z.agent, sleep: async () => {}, ...opts })): Promise<{ items: ScanItem[]; notes: string[]; result: ZoteroWebScanResult }> {
     const work = join(tmp, `work-${++n}`);
     await mkdir(work, { recursive: true, mode: 0o700 });
     const notes: string[] = [];
-    const a = zoteroWebAdapter({ libraryType: "user", libraryId: "42", dispatcher: z.agent, sleep: async () => {}, ...opts });
     const items: ScanItem[] = [];
     for await (const i of a.scan(new AbortController().signal, { workDir: async () => work, note: (t) => notes.push(t), ...ctx })) items.push(i);
     return { items, notes, result: a.scanResult() };
@@ -1039,6 +1040,369 @@ describe("unattended scans against the stand-in (Z2)", () => {
     expect(goneOf(retried.items)).toEqual([["zotero:GONEGONE", "deleted"]]);
   });
 
+  describe("FR-1018: what Zotero's server lets one ask, and an error it answers", () => {
+    const childrenAsked = () => z.requests.flatMap((r) => /^\/users\/42\/items\/([A-Z0-9]+)\/children\?/u.exec(r.path)?.[1] ?? []);
+    const bytes = Buffer.from("made-up bytes");
+    const stored = (contentType: string, parent?: string, data: Record<string, unknown> = {}) =>
+      z.addItem(U, { itemType: "attachment", title: `A ${contentType}`, contentType, filename: "f.bin", ...data }, { ...(parent ? { parent } : {}), file: { bytes } });
+    const link = (contentType: string, parent?: string) => z.addItem(U, { itemType: "attachment", title: "A link", linkMode: "linked_url", url: "https://example.org/", contentType }, parent ? { parent } : {});
+
+    it("an incremental run asks an item, a PDF, an EPUB and a kept web page for their children, and no other attachment", async () => {
+      const since = z.libraryVersion(U);
+      const book = z.addItem(U, { itemType: "book", title: "Book" });
+      const readable = [stored("application/pdf", book), stored("application/epub+zip", book), stored("text/html", book, { linkMode: "imported_url" })];
+      readable.push(z.addItem(U, { itemType: "attachment", linkMode: "linked_file", path: "/nowhere/linked.pdf", contentType: "application/pdf" }, { parent: book }));
+      for (const [i, a] of readable.entries()) highlight(a, `marked in ${i}`);
+      for (const t of ["application/msword", "image/png", "audio/mpeg", "text/plain", "application/zip", "", "text/html; charset=utf-8"]) stored(t, book);
+      link("application/pdf", book);
+      link("text/html", book);
+      const { items, result } = await scanFake({ since });
+      expect(contentOf(items)).toEqual([`zotero:${book}`]);
+      // Nothing a reader can mark up is lost: the highlights of all four came in.
+      expect(items[0]!.annotations!.map((a) => a.quote).sort()).toEqual(["marked in 0", "marked in 1", "marked in 2", "marked in 3"]);
+      expect(childrenAsked().sort()).toEqual([book, ...readable].sort());
+      expect(result.completed).toBe(true);
+    });
+
+    it("a changed note that stands alone is asked for its children, the picture it holds is not", async () => {
+      const since = z.libraryVersion(U);
+      const note = z.addItem(U, { itemType: "note", note: "<p>with a picture</p>" });
+      stored("image/png", note, { linkMode: "embedded_image" });
+      const { items, result } = await scanFake({ since });
+      expect(items).toEqual([]);
+      expect(childrenAsked()).toEqual([note]);
+      expect(result.completed).toBe(true);
+    });
+
+    it("the same where an attachment is itself the top item", async () => {
+      const since = z.libraryVersion(U);
+      const readable = [stored("application/pdf"), stored("application/epub+zip")];
+      for (const a of readable) highlight(a, "marked alone");
+      const others = [stored("application/msword"), stored("image/png"), link("text/html")];
+      const { items, result } = await scanFake({ since });
+      expect(contentOf(items).sort()).toEqual([...readable, ...others].map((k) => `zotero:${k}`).sort());
+      expect(items.filter((i) => i.annotations?.length === 1).map((i) => i.key).sort()).toEqual(readable.map((k) => `zotero:${k}`).sort());
+      expect(childrenAsked().sort()).toEqual([...readable].sort());
+      expect(result.completed).toBe(true);
+    });
+
+    it("an error answer nothing here covers ends the scan with the one-time import's own sentence, and the result tells it from a service that could not be reached", async () => {
+      z.addItem(U, art("A"));
+      const ends = async (status: number | "drop", again?: ReturnType<typeof zoteroWebAdapter>) => {
+        const orig = z.serve.bind(z);
+        z.serve = (req, host) => (req.path.startsWith("/users/42/items?") ? { status: status === "drop" ? 0 : status, headers: {}, body: "made-up words", ...(status === "drop" ? { drop: true as const } : {}) } : orig(req, host));
+        const { items, result } = await scanFake({}, {}, again);
+        z.serve = orig;
+        expect(items).toEqual([{ key: "zotero-web:", files: [], unreadable: "Zotero's online service could not be reached or answered with an error, so nothing was imported. Try again later." }]);
+        return result.answeredWithError;
+      };
+      for (const s of [400, 405, 413, 422]) expect([s, await ends(s)]).toEqual([s, true]);
+      for (const s of [429, 500, 503, "drop"] as const) expect([s, await ends(s)]).toEqual([s, undefined]);
+      // A later scan of the same adapter starts anew: nothing is kept from the one before.
+      const same = zoteroWebAdapter({ libraryType: "user", libraryId: "42", dispatcher: z.agent, sleep: async () => {} });
+      expect(await ends(400, same)).toBe(true);
+      expect(await ends("drop", same)).toBeUndefined();
+      expect(await ends(400, same)).toBe(true);
+      const { result } = await scanFake({}, {}, same);
+      expect(result.completed).toBe(true);
+      expect(result).not.toHaveProperty("answeredWithError");
+    });
+  });
+
+  describe("FR-1020: a listing with more entries than Zotero's server lets one page through", () => {
+    /** The largest `start` the stand-in allows and the scan reckons with, made small together (50,000 in life). */
+    const upTo = (maxStart: number) => {
+      z.maxStart = maxStart;
+      return { maxStart };
+    };
+    const books = (n: number, from = 0) => Array.from({ length: n }, (_, i) => z.addItem(U, art(`Book ${from + i}`)));
+    /** The requests to a listing, in words: a page by its start, the list of keys, or how many entries were asked for by key. */
+    const asked = (list = "/users/42/items") =>
+      z.requests
+        .filter((r) => r.path.startsWith(`${list}?`))
+        .map((r) => {
+          const q = page(r.path);
+          const keys = q.get("itemKey") ?? q.get("collectionKey");
+          return q.get("format") === "versions" ? "keys" : keys !== null ? `${keys.split(",").length} by key` : `from ${q.get("start")}`;
+        });
+
+    it("a whole library is read: the first page as ever, the list of its keys, then every other entry by its key, 50 at a time", async () => {
+      const all = books(190);
+      const noted = all.filter((_, i) => i % 10 === 0);
+      for (const b of noted) z.addItem(U, { itemType: "note", note: `<p>about ${b}</p>` }, { parent: b });
+      const binned = z.addItem(U, art("In the bin"));
+      z.trash(U, binned);
+      const told: number[] = [];
+      const { items, result } = await scanFake(upTo(60), { knownIds: known(all[0]!, binned, "GONEGONE"), listing: (n) => told.push(n) });
+      expect(items.filter((i) => i.unreadable)).toEqual([]);
+      expect(contentOf(items).sort()).toEqual(all.map((k) => `zotero:${k}`).sort());
+      expect(items.filter((i) => i.annotations?.length).map((i) => [i.key, i.annotations![0]!.body]).sort()).toEqual(noted.map((k) => [`zotero:${k}`, `about ${k}`]).sort());
+      // The bin and "gone by absence" as on every whole read.
+      expect(goneOf(items).sort()).toEqual([[`zotero:${binned}`, "bin"], ["zotero:GONEGONE", "deleted"]].sort());
+      expect(result).toMatchObject({ completed: true, libraryVersion: z.libraryVersion(U) });
+      // 210 entries. The last list of keys is the one that says who is gone.
+      expect(asked()).toEqual(["from 0", "keys", "50 by key", "50 by key", "10 by key", "keys"]);
+      const sent = z.requests.filter((r) => r.path.startsWith("/users/42/items?"));
+      expect(sent.every((r) => page(r.path).get("includeTrashed") === "1")).toBe(true);
+      expect(sent.slice(1).every((r) => r.headers["if-unmodified-since-version"] === String(z.libraryVersion(U)))).toBe(true);
+      expect(told).toEqual([0, 100, 150, 200, 210]); // the progress goes on
+    });
+
+    it("a listing no longer than that is asked for as ever; one entry more, and it is read by its keys", async () => {
+      const limit = upTo(130);
+      books(130);
+      expect((await scanFake(limit)).items).toHaveLength(130);
+      expect(asked()).toEqual(["from 0", "from 100"]);
+      z.requests.length = 0;
+      books(1, 130);
+      expect((await scanFake(limit)).items).toHaveLength(131);
+      expect(asked()).toEqual(["from 0", "keys", "31 by key"]);
+    });
+
+    it("the number is 50,000; more than 500,000 entries are refused at once, as too many", async () => {
+      books(120);
+      const serve = z.serve.bind(z);
+      const says = async (total: number) => {
+        z.requests.length = 0;
+        z.serve = (req, host) => {
+          const r = serve(req, host);
+          return req.path.startsWith("/users/42/items?") && page(req.path).get("format") === "json" ? { ...r, headers: { ...r.headers, "total-results": String(total) } } : r;
+        };
+        const { items } = await scanFake();
+        return [asked().slice(0, 2), items.filter((i) => i.unreadable).map((i) => i.unreadable)];
+      };
+      expect(await says(50_000)).toEqual([["from 0", "from 100"], []]);
+      expect(await says(50_001)).toEqual([["from 0", "keys"], []]);
+      expect(await says(500_000)).toEqual([["from 0", "keys"], []]);
+      expect(await says(500_001)).toEqual([["from 0"], [ZOTERO_WEB_REASONS.tooLarge]]);
+    });
+
+    it("the same for what changed since the last sync, a changed note of an unchanged item and an item in the bin included", async () => {
+      const old = z.addItem(U, art("Not changed"));
+      const oldNote = z.addItem(U, { itemType: "note", note: "<p>first</p>" }, { parent: old });
+      const binned = z.addItem(U, art("Binned meanwhile"));
+      const since = z.libraryVersion(U);
+      z.trash(U, binned);
+      const changed = books(159);
+      z.editItem(U, oldNote, { note: "<p>second</p>" });
+      const { items, result } = await scanFake({ since, ...upTo(60) }, { knownIds: known(old, binned) });
+      expect(items.filter((i) => i.unreadable)).toEqual([]);
+      expect(contentOf(items).sort()).toEqual([old, ...changed].map((k) => `zotero:${k}`).sort());
+      expect(items.find((i) => i.key === `zotero:${old}`)!.annotations!.map((a) => a.body)).toEqual(["second"]);
+      expect(goneOf(items)).toEqual([[`zotero:${binned}`, "bin"]]);
+      expect(result).toMatchObject({ completed: true, libraryVersion: z.libraryVersion(U) });
+      expect(asked()).toEqual(["from 0", "keys", "50 by key", "11 by key", "1 by key"]); // the last: the unchanged item itself
+      const lists = z.requests.filter((r) => r.path.startsWith("/users/42/items?") && page(r.path).get("format") === "versions");
+      expect(lists.map((r) => [page(r.path).get("since"), page(r.path).get("includeTrashed")])).toEqual([[String(since), "1"]]);
+    });
+
+    it.each([true, false])("a library that changes while its entries are read by key is read again from the start, and whole (the pinned version honoured: %s)", async (honoured) => {
+      z.honourIfUnmodifiedSince = honoured;
+      const all = books(160);
+      const serve = z.serve.bind(z);
+      let late: string | undefined;
+      z.serve = (req, host) => {
+        if (late === undefined && page(req.path).get("itemKey")?.split(",").length === 10) {
+          z.remove(U, all[0]!);
+          late = z.addItem(U, art("Added meanwhile"));
+        }
+        return serve(req, host);
+      };
+      const { items, result } = await scanFake(upTo(60));
+      expect(contentOf(items).sort()).toEqual([...all.slice(1), late!].map((k) => `zotero:${k}`).sort());
+      expect(result).toMatchObject({ completed: true, libraryVersion: z.libraryVersion(U) });
+      expect(asked()).toEqual(["from 0", "keys", "50 by key", "10 by key", "from 0", "keys", "50 by key", "10 by key"]);
+    });
+
+    describe("a listing that is not whole: what came is brought in, nobody is gone by absence, and the version is not recorded", () => {
+      const onAnswers = (to: (q: URLSearchParams) => boolean, change: (r: FakeResponse) => FakeResponse) => {
+        const serve = z.serve.bind(z);
+        z.serve = (req, host) => (to(page(req.path)) ? change(serve(req, host)) : serve(req, host));
+      };
+      /** Changes the entries in every answer to a request by key. */
+      const onEntries = (change: (entry: { key: string }) => unknown[]) =>
+        onAnswers((q) => q.has("itemKey"), (r) => ({ ...r, body: JSON.stringify((JSON.parse(String(r.body)) as Array<{ key: string }>).flatMap(change)) }));
+      /** `one` was added first, so it is on no first page (the newest come first). */
+      it.each<[string, number, (one: string) => void]>([
+        ["the listing does not say how many entries it holds", 160, () => onAnswers((q) => q.has("start"), (r) => withoutHeader(r, "total-results"))],
+        ["the list of keys does not say how many it holds", 160, () => onKeyList((r) => withoutHeader(r, "total-results"))],
+        ["the list of keys holds fewer than it says", 159, (one) => onKeyList((r) => keysOnly(r, (k) => k !== one, 160))],
+        ["the list of keys holds fewer than the listing said", 159, (one) => onKeyList((r) => keysOnly(r, (k) => k !== one))],
+        ["an answer lacks an entry that was asked for", 159, (one) => onEntries((e) => (e.key === one ? [] : [e]))],
+        ["an answer holds something else instead of an entry", 159, (one) => onEntries((e) => [e.key === one ? "made-up words" : e])],
+      ])("%s", async (_why, come, spoil) => {
+        const [one] = books(160);
+        spoil(one!);
+        const { items, result } = await scanFake(upTo(60), { knownIds: known("GONEGONE") });
+        expect(items.filter((i) => i.unreadable)).toEqual([]);
+        expect(contentOf(items)).toHaveLength(come);
+        expect(goneOf(items)).toEqual([]);
+        expect(result.completed).toBe(false);
+      });
+    });
+
+    it("a list of keys may be longer than a page of entries (10 MB), as that of a large library is, and has its own limit", async () => {
+      books(160);
+      const serve = z.serve.bind(z);
+      const longer = (mb: number) => {
+        z.serve = (req, host) => {
+          const r = serve(req, host);
+          return page(req.path).get("format") === "versions" && !page(req.path).has("limit") ? { ...r, body: " ".repeat(mb * 1024 * 1024) + String(r.body) } : r;
+        };
+      };
+      longer(11);
+      // Both lists: the one the entries are read by, and the one that says who is gone.
+      const { items, result } = await scanFake(upTo(60), { knownIds: known("GONEGONE") });
+      expect(contentOf(items)).toHaveLength(160);
+      expect([goneOf(items), result.completed]).toEqual([[["zotero:GONEGONE", "deleted"]], true]);
+      longer(20);
+      expect((await scanFake(upTo(60))).items).toEqual([{ key: "zotero-web:", files: [], unreadable: ZOTERO_WEB_REASONS.tooLarge }]);
+    });
+
+    it("collections and the children of one item too", async () => {
+      const root = z.addCollection(U, "Root");
+      const shelves = Array.from({ length: 159 }, (_, i) => z.addCollection(U, `Shelf ${i}`, root));
+      const book = z.addItem(U, art("Filed twice, with many notes", { collections: [shelves[0], shelves[158]] }));
+      const since = z.libraryVersion(U);
+      z.editItem(U, book, { title: "Changed" });
+      for (let i = 0; i < 120; i++) z.addItem(U, { itemType: "note", note: `<p>note ${i}</p>` }, { parent: book });
+      const { items, result } = await scanFake({ since, ...upTo(60) });
+      expect(items).toHaveLength(1);
+      expect([items[0]!.folderPath, ...(items[0]!.moreFolderPaths ?? [])]).toEqual([["Root", "Shelf 0"], ["Root", "Shelf 158"]]);
+      expect(items[0]!.annotations!.map((a) => a.body).sort()).toEqual(Array.from({ length: 120 }, (_, i) => `note ${i}`).sort());
+      expect(result.completed).toBe(true);
+      expect(asked("/users/42/collections")).toEqual(["from 0", "keys", "50 by key", "10 by key"]);
+      expect(asked(`/users/42/items/${book}/children`)).toEqual(["from 0", "keys", "20 by key"]);
+    });
+  });
+
+  describe("FR-1021: entries that are too large to be read together", () => {
+    /** Two of the long texts are more than one answer may hold here (10 MB in life); a hundred plain entries are far less. */
+    const CAP = { maxPageBytes: 500_000 };
+    const LONG = "long words ".repeat(27_000);
+    const books = (n: number) => Array.from({ length: n }, (_, i) => z.addItem(U, art(`Book ${i}`)));
+    /** 297 books and, in the middle of the listing (the newest come first), three long notes next to each other. */
+    const library = () => {
+      const old = books(147);
+      const noted = old.slice(0, 3);
+      for (const b of noted) z.addItem(U, { itemType: "note", note: `<p>${LONG}</p>` }, { parent: b });
+      return { all: [...old, ...books(150)], noted };
+    };
+    /** How many entries each request asked for: a page its limit, one by key as many as it names. */
+    const sizes = () =>
+      z.requests
+        .map((r) => ({ path: r.path, q: page(r.path) }))
+        .filter(({ path, q }) => path.startsWith("/users/42/items?") && q.get("format") === "json")
+        .map(({ q }) => q.get("itemKey")?.split(",").length ?? Number(q.get("limit")));
+    const wholeIn = (got: { items: ScanItem[]; result: ZoteroWebScanResult }, { all, noted }: ReturnType<typeof library>) => {
+      expect(got.items.filter((i) => i.unreadable)).toEqual([]);
+      expect(contentOf(got.items).sort()).toEqual(all.map((k) => `zotero:${k}`).sort());
+      expect(noted.map((k) => got.items.find((i) => i.key === `zotero:${k}`)!.annotations!.map((a) => a.body!.length > 290_000))).toEqual([[true], [true], [true]]);
+      expect(got.result).toMatchObject({ completed: true, libraryVersion: z.libraryVersion(U) });
+    };
+
+    it("a page too large to read is asked for again with half as many entries, down to one, and after that with twice as many each time", async () => {
+      const lib = library();
+      wholeIn(await scanFake(CAP), lib);
+      expect(sizes()).toEqual([100, 100, 50, 100, 50, 25, 13, 7, 4, 2, 1, 2, 1, 2, 4, 8, 16, 32, 64, 100]);
+    });
+
+    it("the same where the entries are asked for by their keys", async () => {
+      const lib = library();
+      z.maxStart = 60;
+      wholeIn(await scanFake({ ...CAP, maxStart: 60 }), lib);
+      expect(sizes().slice(0, 7)).toEqual([100, 50, 50, 25, 13, 7, 4]);
+      expect(sizes().at(-2)).toBe(50); // and at last 50 at a time again
+    });
+
+    it("the same for the unchanged items whose notes are new since the last sync", async () => {
+      const items3 = [1, 2, 3].map((i) => z.addItem(U, art(`Long abstract ${i}`, { abstractNote: LONG })));
+      const since = z.libraryVersion(U);
+      for (const k of items3) z.addItem(U, { itemType: "note", note: "<p>new</p>" }, { parent: k });
+      const { items, result } = await scanFake({ ...CAP, since });
+      expect(items.map((i) => [i.key, i.annotations?.map((a) => a.body)]).sort()).toEqual(items3.map((k) => [`zotero:${k}`, ["new"]]).sort());
+      expect(result.completed).toBe(true);
+      expect(sizes()).toEqual([100, 3, 2, 1, 2, 1, 1]);
+    });
+
+    it("a listing that does not say how many entries it holds is still read on to a page that is not full", async () => {
+      const { all } = library();
+      const serve = z.serve.bind(z);
+      z.serve = (req, host) => (req.path.startsWith("/users/42/items?") ? withoutHeader(serve(req, host), "total-results") : serve(req, host));
+      const { items, result } = await scanFake(CAP);
+      expect(contentOf(items)).toHaveLength(all.length);
+      expect(result.completed).toBe(false);
+    });
+
+    it("one entry that is too large by itself ends the run, as before", async () => {
+      books(3);
+      z.addItem(U, { itemType: "note", note: LONG + LONG });
+      expect((await scanFake(CAP)).items).toEqual([{ key: "zotero-web:", files: [], unreadable: ZOTERO_WEB_REASONS.tooLarge }]);
+      expect(sizes()).toEqual([100, 50, 25, 13, 7, 4, 2, 1]);
+    });
+  });
+
+  it("FR-1021: a date is taken as Zotero's server read it, so that it is the date the local folder gives; without one, the typed text is read as before", async () => {
+    const rows: Array<{ typed: string; parsed?: unknown; date: string | undefined }> = [
+      // What the server's own program makes of these texts (it was run on them for FR-1021).
+      { typed: "15/06/2021", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "06/15/2021", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "15.06.2021", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "2021 June 15", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "2019 Mar 4", parsed: "2019-03-04", date: "2019-03-04" },
+      { typed: "5th May 2020", parsed: "2020-05-05", date: "2020-05-05" },
+      { typed: "c. 1350", parsed: "1350", date: "1350" },
+      { typed: "June 2021", parsed: "2021-06", date: "2021-06" },
+      // None sent, or something that is no such date.
+      { typed: "1 May 2009", date: "2009-05-01" },
+      ...[false, null, 20090502, "", "2 May 2009", "2009-13", "2009-00-02", "2009-05-32", "0000-05-02", "2009-05-02T00:00:00Z", " 2009-05-02"].map((parsed) => ({ typed: "1 May 2009", parsed, date: "2009-05-01" })),
+      { typed: "sometime", date: undefined },
+    ];
+    const keys = rows.map((r) => z.addItem(U, art(`Typed ${r.typed}`, { date: r.typed }), "parsed" in r ? { parsedDate: r.parsed } : {}));
+    const { items } = await scanFake();
+    const got = rows.map((r, i) => ({ ...r, date: items.find((x) => x.key === `zotero:${keys[i]}`)!.referenceMetadata!.issued }));
+    expect(got).toEqual(rows);
+    // The local folder keeps the date as Zotero's program read it before the typed text: the same dates.
+    const local = (typed: string, parsed: string) => recordFields("journalArticle", new Map([["date", `${`${parsed}-00-00`.slice(0, 10)} ${typed}`]]), [], []).fields;
+    for (const r of rows.slice(0, 8)) expect([r.typed, referenceMetadata(local(r.typed, r.parsed as string)).issued]).toEqual([r.typed, r.date]);
+  });
+
+  it("FR-1021: a date in numbers that could be read day first or month first keeps the typed text (its year), because Zotero's server always takes the month first", async () => {
+    const KIND: Record<string, { itemType: string; [name: string]: string }> = {
+      dateDecided: { itemType: "case", caseName: "A case" },
+      dateEnacted: { itemType: "statute", nameOfAct: "An act" },
+      issueDate: { itemType: "patent", title: "A patent" },
+    };
+    const rows: Array<{ typed: string; parsed: string; date: string | undefined; field?: string }> = [
+      // 3 April to most who type it; the server's own locale is en-US.
+      { typed: "03/04/2021", parsed: "2021-03-04", date: "2021" },
+      { typed: "3/12/2021", parsed: "2021-03-12", date: "2021" },
+      { typed: "12/3/2021", parsed: "2021-12-03", date: "2021" },
+      { typed: "3/4/21", parsed: "2021-03-04", date: undefined },
+      { typed: "3.4.2021", parsed: "2021-03-04", date: "2021" },
+      { typed: "12-11-2020", parsed: "2020-12-11", date: "2020" },
+      { typed: "Accessed 3/4/2021", parsed: "2021-03-04", date: "2021" },
+      { typed: "3/4/2021 (online)", parsed: "2021-03-04", date: "2021" },
+      { typed: "No. 12345, 3/4/2021", parsed: "2021-03-04", date: "2021" },
+      { typed: "03/04/2021", parsed: "2021-03-04", date: "2021", field: "dateDecided" },
+      { typed: "03/04/2021", parsed: "2021-03-04", date: "2021", field: "dateEnacted" },
+      { typed: "03/04/2021", parsed: "2021-03-04", date: "2021", field: "issueDate" },
+      // Only one reading.
+      { typed: "03/03/2021", parsed: "2021-03-03", date: "2021-03-03" },
+      { typed: "15/06/2021", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "6/15/2021", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "2021/03/04", parsed: "2021-03-04", date: "2021-03-04" },
+      { typed: "2021 March 4", parsed: "2021-03-04", date: "2021-03-04" },
+      { typed: "13/06/2021", parsed: "2021-06-13", date: "2021-06-13" },
+      { typed: "06/13/2021", parsed: "2021-06-13", date: "2021-06-13" },
+      { typed: "2012/3/4", parsed: "2012-03-04", date: "2012-03-04" },
+      { typed: "15/06/2021", parsed: "2021-06-15", date: "2021-06-15", field: "dateDecided" },
+    ];
+    const keys = rows.map((r) => z.addItem(U, r.field ? { ...KIND[r.field]!, [r.field]: r.typed } : art("Typed", { date: r.typed }), { parsedDate: r.parsed }));
+    const { items } = await scanFake();
+    expect(rows.map((r, i) => ({ ...r, date: items.find((x) => x.key === `zotero:${keys[i]}`)!.referenceMetadata!.issued }))).toEqual(rows);
+  });
+
   it("a page cut in the middle of its body is read again (M7)", async () => {
     for (let i = 0; i < 250; i++) z.addItem(U, art(`Item ${i}`));
     z.dropConnectionOnPage(2, { mode: "midBody" });
@@ -1214,6 +1578,32 @@ describe("unattended scans against the stand-in (Z2)", () => {
     expect(off.notes.filter((t) => /not fetched/u.test(t))).toEqual(["2 attached files were not fetched: the Zotero key may not read files."]);
   });
 
+  it("FR-1021: a group's file that Zotero does not give (a public closed group read by no member, or one never uploaded) could not be downloaded; a group has no WebDAV server", async () => {
+    const G = "group:9";
+    z.addGroup(9, "Closed public group", { type: "PublicClosed", publicRead: true, member: false });
+    const [p, q] = [z.addItem(G, art("One")), z.addItem(G, art("Two"))];
+    for (const parent of [p, q]) z.addItem(G, { itemType: "attachment", contentType: "application/pdf", filename: "a.pdf" }, { parent, file: { bytes: await buildPdf({ extra: parent }) } });
+    const { items, result } = await scanFake({ libraryType: "group", libraryId: "9" });
+    expect(items.map((i) => [i.key, i.files, i.fileNotes])).toEqual([q, p].map((k) => [`zotero:${k}`, [], ["attached file could not be downloaded"]]));
+    // Zotero's answer is final, as it is for a file on a WebDAV server: nothing waits for it.
+    expect(result).toMatchObject({ completed: true, downloadsFailed: 0 });
+    expect(z.requests.filter((r) => r.path.endsWith("/file"))).toHaveLength(2);
+  });
+
+  it("FR-1021: which of a group's files Zotero does not give is said anew by each scan of the same adapter", async () => {
+    const G = "group:9";
+    z.addGroup(9, "Fieldwork group");
+    const p = z.addItem(G, art("One"));
+    const att = z.addItem(G, { itemType: "attachment", contentType: "application/pdf", filename: "a.pdf" }, { parent: p, file: { bytes: await buildPdf({ extra: p }) } });
+    const same = zoteroWebAdapter({ libraryType: "group", libraryId: "9", dispatcher: z.agent, sleep: async () => {} });
+    z.failFile(G, att, { api: 404 });
+    expect((await scanFake({}, {}, same)).result.filesNotGiven).toEqual(new Set([`zotero:${p}`]));
+    z.failFile(G, att, null);
+    const { items, result } = await scanFake({}, {}, same);
+    expect(items.map((i) => i.files.length)).toEqual([1]);
+    expect(result).not.toHaveProperty("filesNotGiven");
+  });
+
   it("a WebDAV library's items come in with their highlights, unanchored, and say the file is not in Zotero's online storage", async () => {
     expect(ZOTERO_WEB_FILE_NOTES.checksum).toBe(
       "attached file did not match Zotero's checksum after 3 tries and was not brought in (the copy in Zotero's storage may be damaged or out of date, or the file may be kept elsewhere, for example on a WebDAV server)",
@@ -1274,6 +1664,81 @@ describe("unattended scans against the stand-in (Z2)", () => {
     expect(z.requests.filter((r) => !/^\/(users|groups|keys)\//u.test(r.path)).every((r) => r.headers["zotero-api-key"] === undefined)).toBe(true);
   });
 
+  it("FR-1019: the storage bucket is followed under its regional name too, and no look-alike of it is", async () => {
+    const no: Record<string, string[]> = {
+      "another bucket": ["https://otherbucket.s3.us-east-1.amazonaws.com/abc", "https://zoterofilestoragetest.s3.us-east-1.amazonaws.com/abc", "https://zoteroproxycheck.s3.us-east-1.amazonaws.com/abc"],
+      "the bucket's name as a part of another name": [
+        "https://xzoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+        "https://my-zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+        "https://zoterofilestorage-copy.s3.us-east-1.amazonaws.com/abc",
+        // A bucket called "zoterofilestorage.s3" (a bucket's name may hold a dot), under the forms without a region of its own.
+        "https://zoterofilestorage.s3.s3.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.s3-us-west-2.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.s3-accelerate.amazonaws.com/abc",
+      ],
+      "a further label before": ["https://a.zoterofilestorage.s3.us-east-1.amazonaws.com/abc", "https://.zoterofilestorage.s3.us-east-1.amazonaws.com/abc"],
+      "a further label inside": ["https://zoterofilestorage.a.s3.us-east-1.amazonaws.com/abc", "https://zoterofilestorage.s3.us-east-1.a.amazonaws.com/abc", "https://zoterofilestorage.s3.dualstack.us-east-1.amazonaws.com/abc"],
+      "a further label after": ["https://zoterofilestorage.s3.us-east-1.amazonaws.com.evil.example/abc", "https://zoterofilestorage.s3.cn-north-1.amazonaws.com.cn/abc", "https://zoterofilestorage.s3.us-east-1.amazonaws.com-evil.example/abc"],
+      "a trailing dot": ["https://zoterofilestorage.s3.us-east-1.amazonaws.com./abc"],
+      "the address in the path, the query or the fragment": [
+        "https://evil.example/zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+        "https://evil.example/?zoterofilestorage.s3.us-east-1.amazonaws.com",
+        "https://evil.example/#https://zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+        "https://evil.example\\@zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+      ],
+      "the address in the user part, or any user part": [
+        "https://zoterofilestorage.s3.us-east-1.amazonaws.com@evil.example/abc",
+        "https://zoterofilestorage.s3.us-east-1.amazonaws.com:443@evil.example/abc",
+        "https://user:pw@zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+        "https://user@zoterofilestorage.s3.us-east-1.amazonaws.com/abc",
+      ],
+      "not https": ["http://zoterofilestorage.s3.us-east-1.amazonaws.com/abc", "http://zoterofilestorage.s3.us-east-1.amazonaws.com:443/abc", "ftp://zoterofilestorage.s3.us-east-1.amazonaws.com/abc"],
+      "another port": ["https://zoterofilestorage.s3.us-east-1.amazonaws.com:8443/abc", "https://zoterofilestorage.s3.us-east-1.amazonaws.com:80/abc"],
+      "no region, or none of the form Amazon uses": [
+        "https://zoterofilestorage.s3..amazonaws.com/abc",
+        "https://zoterofilestorage.s3.us--east-1.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.-us-east-1.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.us-east-1-.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.us_east_1.amazonaws.com/abc",
+        "https://zoterofilestorage.s3-us-west-2.amazonaws.com/abc",
+        "https://zoterofilestorage.s3-accelerate.amazonaws.com/abc",
+        "https://zoterofilestorage.s3-website-us-east-1.amazonaws.com/abc",
+        "https://zoterofilestorage.us-east-1.amazonaws.com/abc",
+        "https://zoterofilestorage.s3.us-east-1.amazonaws.org/abc",
+      ],
+      "the bucket in the path of a regional host": ["https://s3.us-east-1.amazonaws.com/zoterofilestorage/abc", "https://s3-us-east-1.amazonaws.com/zoterofilestorage/abc"],
+    };
+    const wrong = Object.entries(no).flatMap(([why, urls]) => urls.filter((u) => zoteroFileHostAllowed(new URL(u))).map((u) => `${why}: ${u}`));
+    expect(wrong).toEqual([]);
+    const yes = [
+      "https://zoterofilestorage.s3.us-east-1.amazonaws.com/0123456789abcdef?X-Amz-Expires=60",
+      "https://zoterofilestorage.s3.us-east-1.amazonaws.com:443/abc",
+      "https://ZoteroFileStorage.S3.US-East-1.AmazonAWS.com/abc", // names do not know capitals
+      "https://zoterofilestorage.s3.eu-central-1.amazonaws.com/abc",
+      "https://zoterofilestorage.s3.ap-southeast-2.amazonaws.com/abc",
+      "https://zoterofilestorage.s3.us-gov-west-1.amazonaws.com/abc",
+      "https://zoterofilestorage.s3.amazonaws.com/abc", // the old name, as before
+    ];
+    expect(yes.filter((u) => !zoteroFileHostAllowed(new URL(u)))).toEqual([]);
+  });
+
+  it("FR-1019: files come in from the bucket's regional name (where Zotero's server sends them) and from its old one, and the key goes to neither", async () => {
+    expect(z.redirectHost).toBe("zoterofilestorage.s3.us-east-1.amazonaws.com");
+    const p = z.addItem(U, art("Regional"));
+    await pdfAttachment(p);
+    const q = z.addItem(U, art("Old name"));
+    await pdfAttachment(q, { redirect: "https://zoterofilestorage.s3.amazonaws.com/" });
+    const { items, result } = await scanFake();
+    for (const k of [p, q]) {
+      const got = items.find((i) => i.key === `zotero:${k}`)!;
+      expect([k, got.files.length, got.fileNotes]).toEqual([k, 1, undefined]);
+    }
+    expect(result.refusedHosts).toEqual([]);
+    const storage = z.requests.filter((r) => r.path.includes("?sig="));
+    expect(storage).toHaveLength(2);
+    expect(storage.map((r) => Object.keys(r.headers).filter((h) => /key|authorization|cookie/iu.test(h)))).toEqual([[], []]);
+  });
+
   it("refused hosts are names only, at most 5", async () => {
     for (let i = 0; i < 7; i++) {
       const p = z.addItem(U, art(`Elsewhere ${i}`));
@@ -1303,6 +1768,22 @@ describe("unattended scans against the stand-in (Z2)", () => {
     const { result: r4 } = await scanFake();
     expect(r4.backoffUntil).toBeLessThanOrEqual(Date.now() + 24 * 3_600_000);
     expect(r4.backoffUntil).toBeGreaterThan(Date.now() + 23 * 3_600_000);
+  });
+
+  it("FR-1021: a waiting time with a fraction, as Zotero's server can write it, is waited out, rounded up, and reported", async () => {
+    z.addItem(U, art("Slow"));
+    const waits: number[] = [];
+    const before = Date.now();
+    z.failNext(1, 429, 12.5);
+    const first = await scanFake({ sleep: async (ms) => void waits.push(ms) });
+    expect(contentOf(first.items)).toHaveLength(1);
+    expect(waits).toEqual([13_000]);
+    expect(first.result.backoffUntil).toBeGreaterThanOrEqual(before + 13_000);
+    expect(first.result.backoffUntil).toBeLessThan(Date.now() + 14_000);
+    z.backoffOnce(33.333333333333);
+    const second = await scanFake();
+    expect(second.result.backoffUntil).toBeGreaterThanOrEqual(before + 34_000);
+    expect(second.result.backoffUntil).toBeLessThan(Date.now() + 35_000);
   });
 
   it("the scan result holds no key, path or title", async () => {
@@ -1774,6 +2255,22 @@ processing:
       const r = await h.done;
       return { r, since: zoteroWebSince(repo, p.id, U), batchId: h.batchId };
     };
+
+    it("FR-1021: only HTML counts as a kept web page; another text file gets the note of a type that is not supported, as from the local folder, and holds nothing back", async () => {
+      const p = await project();
+      const book = z.addItem(U, { itemType: "book", title: "Kept pages and text files" });
+      const add = (contentType: string, filename: string, parent?: string) =>
+        z.addItem(U, { itemType: "attachment", contentType, filename, title: filename }, { ...(parent ? { parent } : {}), file: { bytes: Buffer.from(`made-up words of ${filename}`) } });
+      for (const [type, name] of [["text/html", "a.html"], ["application/xhtml+xml", "b.xhtml"], ["Text/HTML; charset=utf-8", "c.html"]] as const) add(type, name, book);
+      const texts = [add("text/plain", "interview7.txt", book), add("text/csv", "table.csv", book), add("text/plain", "alone.txt")];
+      const { r, since, batchId } = await runOnce(p);
+      expect([r.state, r.counts.failed, r.counts.created + r.counts.needsReview]).toEqual(["finished", 0, 2]);
+      const report = await createBulkImport(bulkDeps()).batchReport(p.id, batchId);
+      expect(report.fileNotes.map((n) => n.note)).toEqual(texts.map(() => "attached file type not supported"));
+      expect(report.notes.filter((n) => /snapshot/u.test(n))).toEqual(["Not imported from Zotero: 3 web page snapshots."]);
+      expect(z.requests.flatMap((q) => /\/items\/([A-Z0-9]+)\/file$/u.exec(q.path)?.[1] ?? []).sort()).toEqual([...texts].sort()); // a kept page is not asked for
+      expect(since).toBe(z.libraryVersion(U));
+    });
 
     it("a refused redirect names the host only and does not hold since back", async () => {
       const p = await project();

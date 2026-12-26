@@ -17,7 +17,9 @@
  * raw answer is kept: the result is assembled field by field from what the task names.
  *
  * Errors are reasons, never Zotero's words (`ZoteroAccountError`); an unexpected shape of answer is
- * `offline`, never a crash and never a half-filled result.
+ * `offline`, never a crash and never a half-filled result. An error Zotero answers that no other reason covers (a 400,
+ * say) is `zotero-error` (FR-1018): it was reached. So is a 429 that stays (FR-1021): after more
+ * than five refused keys within five minutes Zotero answers that to every key of the address, with no waiting time.
  *
  * HOW LONG A CALL MAY WAIT. A settings screen waits on `checkZoteroKey`, so neither function sleeps for
  * minutes. All the waiting one call may do (the pauses between retries and the pause a `Backoff` header
@@ -45,8 +47,9 @@
  * run is not.
  */
 import type { Dispatcher } from "undici";
+import { ZOTERO_SYNC_REASON_TEXT } from "@ao/shared";
 import { getSecret } from "../secrets.js";
-import { ZOTERO_WEB_REASONS, ZoteroApi, ZoteroWebError, zoteroApiOrigin, type ZoteroWebScanResult } from "./zotero-web.js";
+import { ZOTERO_WEB_REASONS, ZoteroApi, ZoteroWebError, answeredWithError, zoteroApiOrigin, type ZoteroWebScanResult } from "./zotero-web.js";
 
 /** The most one call may sleep in all (retries and a Backoff it waits out), so that a screen is never kept waiting for minutes. */
 export const ZOTERO_ACCOUNT_MAX_WAIT_MS = 10_000;
@@ -63,7 +66,7 @@ const GROUPS_PAGE = 100;
 const MAX_GROUP_PAGES = 50;
 const MAX_REPORTED_BACKOFF_MS = 24 * 3_600_000;
 
-export type ZoteroAccountReason = "no-key" | "no-store" | "key-refused" | "library-gone" | "offline" | "backing-off";
+export type ZoteroAccountReason = "no-key" | "no-store" | "key-refused" | "library-gone" | "offline" | "zotero-error" | "backing-off";
 
 /** Plain sentences, one per reason: never the server's words, the key, a host's path or a file path. */
 export const ZOTERO_ACCOUNT_MESSAGES: Readonly<Record<ZoteroAccountReason, string>> = {
@@ -72,6 +75,8 @@ export const ZOTERO_ACCOUNT_MESSAGES: Readonly<Record<ZoteroAccountReason, strin
   "key-refused": "Zotero refused the API key (it may be wrong, revoked, or not allowed to read this library).",
   "library-gone": "Zotero has no such library for this key (a group that was deleted, or one this account has left).",
   offline: "Zotero could not be reached, or gave an answer that could not be understood.",
+  /** The sync's own sentence, word for word (FR-1018). */
+  "zotero-error": ZOTERO_SYNC_REASON_TEXT["zotero-error"],
   "backing-off": "Zotero asked for a longer wait before the next request.",
 };
 
@@ -160,9 +165,15 @@ async function readKey(): Promise<string> {
 
 /**
  * Runs `fn` with a client that holds the key, and turns everything that can go wrong into a
- * ZoteroAccountError with a fixed reason. `notFound` is what `notFoundIs` says.
+ * ZoteroAccountError with a fixed reason. `notFound` is what `notFoundIs` says, a 429 that outlasted its retries
+ * `zotero-error`.
  */
-async function withApi<T>(o: CallOptions, notFoundIs: ZoteroAccountReason, timeoutMs: number, fn: (api: ZoteroApi, seen: ZoteroWebScanResult) => Promise<T>): Promise<T> {
+async function withApi<T>(
+  o: CallOptions,
+  notFoundIs: ZoteroAccountReason,
+  timeoutMs: number,
+  fn: (api: ZoteroApi, seen: ZoteroWebScanResult) => Promise<T>,
+): Promise<T> {
   let key: string | null = await readKey();
   const result: ZoteroWebScanResult = { deletedInZotero: 0, completed: false, downloadsFailed: 0, refusedHosts: [], goneKeys: { deleted: 0, bin: 0 } };
   // One limit on the whole call: the deadline aborts whatever is in flight (a request, a wait) and the call ends `offline`.
@@ -200,7 +211,9 @@ async function withApi<T>(o: CallOptions, notFoundIs: ZoteroAccountReason, timeo
     if (err instanceof WaitTooLong) throw new ZoteroAccountError("backing-off", until ?? Date.now() + Math.min(err.ms, MAX_REPORTED_BACKOFF_MS));
     if (err instanceof ZoteroWebError && err.reason === ZOTERO_WEB_REASONS.keyRefused) throw new ZoteroAccountError("key-refused", until);
     if (err instanceof ZoteroWebError && err.reason === ZOTERO_WEB_REASONS.notFound) throw new ZoteroAccountError(notFoundIs, until);
-    // Unreachable, 5xx or 429 that outlasted its retries, a cut or unreadable answer, too large, anything unexpected.
+    if (answeredWithError(err)) throw new ZoteroAccountError("zotero-error", until);
+    if (err instanceof ZoteroWebError && err.status === 429) throw new ZoteroAccountError("zotero-error", until);
+    // Unreachable, 5xx that outlasted its retries, a cut or unreadable answer, too large, anything unexpected.
     throw new ZoteroAccountError("offline", until);
   } finally {
     // Nothing is left running: the timer is cleared and anything still in flight is aborted.
@@ -238,7 +251,9 @@ export function parseKeyAnswer(body: unknown): KeyAnswer {
   const id = body["userID"];
   const userId = typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? String(id) : typeof id === "string" && /^[1-9]\d{0,11}$/u.test(id) ? id : undefined;
   if (userId === undefined) throw new ZoteroAccountError("offline");
-  const access = body["access"];
+  // `access` is left out of (or empty for) a key without any right (FR-1021): it is accepted and may read nothing.
+  const given = body["access"];
+  const access = given === undefined || (Array.isArray(given) && given.length === 0) ? {} : given;
   if (!isObject(access)) throw new ZoteroAccountError("offline");
   // `user` is left out of a key that has no access to the personal library.
   const u = access["user"];

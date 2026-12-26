@@ -33,7 +33,8 @@
  *        finished                 the batch finished, nothing failed, no refused host, no download to retry;
  *        finished-with-problems   the batch finished with failed items, refused hosts or downloads to retry;
  *        failed                   a refusal (1.), the cheap check or the key check failed, the scan failed (its
- *                                 failure item: offline, key-refused, library-gone, too-large, library-changing …),
+ *                                 failure item: offline, zotero-error (Zotero answered with an error no other reason
+ *                                 covers, FR-1018), key-refused, library-gone, too-large, library-changing …),
  *                                 or anything threw (`error`); since and fullDone as they were;
  *        stopped                  aborted (`o.signal`: its reason when it is "app-closed" or "project-locked", else
  *                                 `stopped-by-you`), the batch suspended by someone else (closing the library:
@@ -135,14 +136,15 @@ export function zoteroSyncCounts(c: BatchCounts | ReturnType<typeof countOutcome
 /** The scan's own failure item (zotero-web.ts `fail`): one journal line with this key and outcome `failed`. */
 const SCAN_FAILURE_KEY = "zotero-web:";
 
-function batchCountsOf(lines: Iterable<JournalEntry>): { counts: ZoteroSyncCounts; scanFailure?: string; retryDownloads: boolean } {
+/** `notGiven`: items whose note `failed` waits for nothing (the scan's filesNotGiven, FR-1021). */
+function batchCountsOf(lines: Iterable<JournalEntry>, notGiven?: ReadonlySet<string>): { counts: ZoteroSyncCounts; scanFailure?: string; retryDownloads: boolean } {
   const latest = [...latestByKey([...lines]).values()];
   const scan = latest.find((e) => e.key === SCAN_FAILURE_KEY && e.outcome === "failed");
   const counts = zoteroSyncCounts(countOutcomes(latest));
   // The scan's failure is the run's reason, not an item that could not be brought in.
   if (scan) counts.failed = Math.max(0, counts.failed - 1);
   const retry = new Set<string>([ZOTERO_WEB_FILE_NOTES.failed, ZOTERO_WEB_FILE_NOTES.noSpace]);
-  return { counts, ...(scan ? { scanFailure: scan.reason ?? "" } : {}), retryDownloads: latest.some((e) => e.notes?.some((n) => retry.has(n))) };
+  return { counts, ...(scan ? { scanFailure: scan.reason ?? "" } : {}), retryDownloads: latest.some((e) => !notGiven?.has(e.key) && e.notes?.some((n) => retry.has(n))) };
 }
 
 /**
@@ -214,11 +216,15 @@ const ACCOUNT_REASON: Record<ZoteroAccountReason, ZoteroSyncReason> = {
   "key-refused": "key-refused",
   "library-gone": "library-gone",
   offline: "offline",
+  "zotero-error": "zotero-error",
   "backing-off": "backing-off",
 };
 
-/** The scan's failure sentence (ZOTERO_WEB_REASONS) as a reason. */
-function scanReason(sentence: string): ZoteroSyncReason {
+/**
+ * The scan's failure sentence (ZOTERO_WEB_REASONS) as a reason. One sentence says both that Zotero could not be reached
+ * and that it answered with an error: `answered` (the scan's result, FR-1018) tells which.
+ */
+function scanReason(sentence: string, answered: boolean): ZoteroSyncReason {
   switch (sentence) {
     case ZOTERO_WEB_REASONS.noKey:
       return "key-missing";
@@ -229,7 +235,7 @@ function scanReason(sentence: string): ZoteroSyncReason {
     case ZOTERO_WEB_REASONS.notFound:
       return "library-gone";
     case ZOTERO_WEB_REASONS.unavailable:
-      return "offline";
+      return answered ? "zotero-error" : "offline";
     case ZOTERO_WEB_REASONS.tooLarge:
       return "too-large";
     case ZOTERO_WEB_REASONS.changing:
@@ -400,7 +406,8 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
     const callStop = AbortSignal.any([o.signal, lockStop]);
     /**
      * Zotero refused a request for a GROUP: the key is asked about once more; a key Zotero still accepts makes it this
-     * group gone (`library-gone`, this link paused), not the key (`key-refused`, every link paused).
+     * group gone (`library-gone`, this link paused), not the key (`key-refused`, every link paused). No answer to that
+     * question decides neither: the run says what came of it, and nothing is paused (FR-1021).
      */
     const refusedFor = async (): Promise<ZoteroSyncReason> => {
       if (type !== "group") return "key-refused";
@@ -411,7 +418,9 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
         // Cut by the lock: not a group the key lost (which would pause the link); the run ends as at the lock.
         if (lockStop.aborted) throw new Ending("stopped", "project-locked");
         if (isAbort(err, o.signal)) throw new Ending("stopped", stopReason(o.signal));
-        return err instanceof ZoteroAccountError && err.reason === "key-refused" ? "key-refused" : "library-gone";
+        if (!(err instanceof ZoteroAccountError)) throw err;
+        ask(err.backoffUntil);
+        return ACCOUNT_REASON[err.reason];
       }
     };
     const accountCall = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -544,7 +553,7 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
     if (result.state === "finished") await setHint(undefined);
     let detail: ReturnType<typeof batchCountsOf> = { counts: zoteroSyncCounts(result.counts), retryDownloads: false };
     try {
-      if (rec) detail = batchCountsOf(await readJournal(deps.repo, link.projectId, rec.dir));
+      if (rec) detail = batchCountsOf(await readJournal(deps.repo, link.projectId, rec.dir), sr.filesNotGiven);
     } catch {
       // the journal cannot be read (the project locked under it): the run's own counts stand
     }
@@ -568,7 +577,7 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
     }
     if (result.state !== "finished") throw new Ending("failed", "error");
     if (detail.scanFailure !== undefined) {
-      const reason = scanReason(detail.scanFailure);
+      const reason = scanReason(detail.scanFailure, sr.answeredWithError === true);
       throw new Ending("failed", reason === "key-refused" ? await refusedFor() : reason);
     }
     // R244 a (A7, R214, R215): the scan did not see the whole picture — the batch's own note (a full run whose key list

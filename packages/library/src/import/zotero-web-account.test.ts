@@ -200,6 +200,14 @@ describe("checkZoteroKey", () => {
     expect(noUser.personal).toEqual({ library: false, files: false, notes: false, write: false });
   });
 
+  it("FR-1021: a key without any right (Zotero leaves `access` out, or sends it empty) is accepted and may read nothing", async () => {
+    z.addGroup(100, "Lab");
+    z.setKeyAccess({ library: false, groups: {} });
+    const nothing = { userId: "42", personal: { library: false, files: false, notes: false, write: false }, groups: [] };
+    expect(await check()).toEqual(nothing);
+    for (const access of [{}, []]) expect(await checkZoteroKey({ dispatcher: rawKeyServer({ userID: 42, access }), sleep })).toEqual(nothing);
+  });
+
   it("a group name of 300 characters is cut to 200 by characters", async () => {
     z.addGroup(100, "x".repeat(150) + "\u{1F600}".repeat(150));
     z.addGroup(101, "a".repeat(199) + "é" + "zzz");
@@ -244,7 +252,8 @@ describe("checkZoteroKey", () => {
       JSON.stringify("text"),
       JSON.stringify({}),
       { userID: "abc", access: {} },
-      { userID: 42 },
+      { userID: 42, access: null },
+      { userID: 42, access: [1] },
       { userID: 42, access: "yes" },
       { userID: 42, access: { user: "yes" } },
       { userID: 42, access: { user: { library: "yes" } } },
@@ -299,6 +308,46 @@ describe("checkZoteroKey", () => {
     const e = await caught(checkZoteroKey({ dispatcher: cut, sleep }));
     expect(e.reason).toBe("offline");
     expect(JSON.stringify([e.message, e.stack])).not.toContain(KEY);
+  });
+
+  it.each([400, 405, 413, 302])("FR-1018: an answer nothing here covers (%d) is zotero-error, with the sync's own sentence and nothing Zotero said, for both questions", async (status) => {
+    const m = new MockAgent();
+    m.disableNetConnect();
+    toClose.push(m);
+    m.get(API).intercept({ path: () => true, method: "GET" }).reply(status, "made-up words of the server", { headers: { "content-type": "text/plain" } }).persist();
+    for (const ask of [() => checkZoteroKey({ dispatcher: m, sleep }), () => zoteroLibraryUnchanged({ ref: "user:42", since: 1, dispatcher: m, sleep })]) {
+      const e = await caught(ask());
+      expect(e.reason).toBe("zotero-error");
+      expect(e.message).toBe("Zotero's online service answered with an error. Try again later.");
+      expect(e.backoffUntil).toBeUndefined();
+    }
+    // Such an answer is final: nothing is asked twice.
+    expect(sleeps).toEqual([]);
+  });
+
+  it("FR-1021: after too many refused keys Zotero answers 429 to the right key too, with no waiting time: the check says it answered with an error, not that it could not be reached", async () => {
+    await setSecret("zotero-api-key", "WrongWrongWrongWrong0000");
+    for (let i = 0; i < 6; i++) expect((await caught(check())).reason).toBe("key-refused");
+    await setSecret("zotero-api-key", KEY);
+    expect(sleeps).toEqual([]);
+    const e = await caught(check());
+    expect(e.reason).toBe("zotero-error");
+    expect(e.message).toBe("Zotero's online service answered with an error. Try again later.");
+    expect(Object.keys(e)).toEqual(["reason"]);
+    expect(sleeps).toEqual([1000, 2000]); // asked again first, as before
+    // So does the question a sync asks (did the library change?).
+    expect((await caught(unchanged("user:42", 1))).reason).toBe("zotero-error");
+  });
+
+  it("FR-1021: a 429 that is over at the next try, and one on the group list that stays", async () => {
+    z.failNext(1, 429);
+    expect((await check()).userId).toBe("42");
+    const m = new MockAgent();
+    m.disableNetConnect();
+    toClose.push(m);
+    m.get(API).intercept({ path: "/keys/current", method: "GET" }).reply(200, JSON.stringify({ userID: 42, access: { user: { library: true }, groups: { all: { library: true, write: false } } } }), { headers: { "content-type": "application/json" } }).persist();
+    m.get(API).intercept({ path: /^\/users\/42\/groups/u, method: "GET" }).reply(429, "made-up words of the server").persist();
+    expect((await caught(checkZoteroKey({ dispatcher: m, sleep }))).reason).toBe("zotero-error");
   });
 
   it("a transient 503 is retried and the check succeeds", async () => {

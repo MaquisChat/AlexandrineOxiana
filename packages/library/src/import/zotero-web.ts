@@ -7,7 +7,10 @@
  *     origin of AO_ZOTERO_API_ORIGIN, which is then also the only file origin: Task Z11), with the user's key in the
  *     `Zotero-API-Key` header. The key is read from the OS keyring (secrets.ts) when the scan starts
  *     and is never written anywhere, put in a URL, an error, a report or a log;
- *   - API responses are never redirected; a JSON page is at most 10 MB; pages of `limit=100`;
+ *   - API responses are never redirected; a JSON page is at most 10 MB; pages of `limit=100`, with fewer entries where so
+ *     many are more than that (very long notes, FR-1021: Steps);
+ *   - a listing of more than 50,000 entries is read by its keys, because the server refuses a `start` beyond that
+ *     (FR-1020): the first page, the list of its keys (`format=versions`), then the other entries by `itemKey`, 50 at a time;
  *   - `Backoff: <s>` makes the next request wait (capped, default 2 min); 429 and 5xx are retried
  *     (5 times) after `Retry-After` (capped) or 1 s, 2 s, 4 s …; 403 and 404 stop with a plain reason;
  *   - only GET is ever sent, to any host (one way: nothing in Zotero is ever changed);
@@ -43,14 +46,16 @@
  * reports its stored files in `version.parts` (attachment version and file hash; a failed download has
  * no part); the engine journals only those the source holds.
  *
- * A complete scan: every paged listing carried Total-Results and added up to it, no page failed or
- * was cut for good (a page cut in mid-body is asked for again), the tag colours came in or are not
+ * A complete scan: every paged listing carried Total-Results and added up to it (one read by its keys, FR-1020: the
+ * list of keys was whole and every entry it names came), no page failed or was cut for good (a page cut in mid-body is
+ * asked for again), the tag colours came in or are not
  * set, and the read ended in one whole read at one library version (a restart after the library
  * changed, R80, that then read everything is complete; the restart limit is not). A Backoff or
  * Retry-After that was waited out changes nothing; the longest wait asked for (at most a day) is
  * reported in `backoffUntil` for the scheduler.
  *
- * Items: the same mapping as the local import (zotero-common.ts): item types, creators, collections
+ * Items: the same mapping as the local import (zotero-common.ts): item types, creators, the date as Zotero read what
+ * was typed (`meta.parsedDate`, FR-1021; else, and where day and month could be exchanged, the typed text), collections
  * (folderPath), tags (+ colours from /settings/tagColors), child notes (note-html.ts → Markdown),
  * stored attachments (downloaded), linked files (linked in place, R67/R24 as for the local import)
  * and reader annotations (`itemType: annotation`, anchored in their attachment). Standalone notes,
@@ -60,7 +65,8 @@
  * Incremental (R72, R73): items carry `version` (`<user|group>:<id>/<key>`, a token over the
  * versions of the item and everything under it). `since` asks Zotero only for what changed after
  * that library version (`/items?since=`), then fetches each changed item's parent and children so
- * the whole item is compared; `/deleted?since=` is counted and its known keys yielded as gone (above;
+ * the whole item is compared (an attachment is asked for its children only where Zotero's server allows it: a PDF,
+ * an EPUB or a kept web page, FR-1018); `/deleted?since=` is counted and its known keys yielded as gone (above;
  * nothing is deleted here). startZoteroWebImport reads `since` from the project's import settings
  * and, when the batch finished, records the library version Zotero reported (a governed, audited
  * write); resumeZoteroWebImport resumes a batch with the `since` and files mode it started with and
@@ -110,23 +116,33 @@ export const ZOTERO_API_ORIGIN = "https://api.zotero.org";
  * Hosts a file download may be redirected to (https only; see zoteroFileHostAllowed for the exact
  * rule). Zotero's file endpoint answers 302 with a pre-signed URL on its Amazon S3 storage
  * (zotero/dataserver `Zotero_Storage::getDownloadURL`; the client's zfs.js reads the `Location`).
- * UNVERIFIED (R79 open): the bucket host could not be observed without a key; these are the
- * documented S3 forms plus Zotero's file host (kept by R206/A1). If a run records a refused host,
- * add it to zoteroFileHostAllowed after the owner's report.
+ * What is known of the host (FR-1019; the service itself was never asked, which needs a key): the signed addresses
+ * and error messages people posted in Zotero's forum and its developers' group (October 2023 to August 2026) name the
+ * bucket "zoterofilestorage" under its regional name, zoterofilestorage.s3.us-east-1.amazonaws.com; Zotero's own
+ * program knows that name and the one without a region; and the storage library the server uses gives either, by its
+ * settings. files.zotero.net and the path form are kept by R206/A1.
  */
-export const ZOTERO_STORAGE_HOSTS: readonly string[] = ["files.zotero.net", "zoterofilestorage.s3.amazonaws.com", "s3.amazonaws.com"];
+export const ZOTERO_STORAGE_HOSTS: readonly string[] = ["files.zotero.net", "zoterofilestorage.s3.us-east-1.amazonaws.com", "zoterofilestorage.s3.amazonaws.com", "s3.amazonaws.com"];
 
 const STORAGE_PATH = "/zoterofilestorage/";
 
 /**
- * Whether a file redirect may be followed (R206 (3), Amendment A1): https on port 443, no
- * credentials, and host `zoterofilestorage.s3.amazonaws.com`, `files.zotero.net` (any path), or
- * `s3.amazonaws.com` with a path under `/zoterofilestorage/`. Everything else is refused.
+ * The same bucket under its regional name, `zoterofilestorage.s3.<region>.amazonaws.com` (FR-1019). A region is words and
+ * a number joined by single hyphens (`us-east-1`, `us-gov-west-1`), without a dot; so nothing but Amazon's own name
+ * matches, not even a bucket called "zoterofilestorage.s3" under its old name.
+ */
+const REGIONAL_STORAGE_HOST = /^zoterofilestorage\.s3\.[a-z]+(?:-[a-z]+)+-[0-9]+\.amazonaws\.com$/u;
+
+/**
+ * Whether a file redirect may be followed (R206 (3), Amendment A1; FR-1019): https on port 443, no
+ * credentials, and host `zoterofilestorage.s3.amazonaws.com`, the same bucket's regional name
+ * (REGIONAL_STORAGE_HOST), `files.zotero.net` (any path), or `s3.amazonaws.com` with a path under
+ * `/zoterofilestorage/`. Everything else is refused.
  */
 export function zoteroFileHostAllowed(u: URL): boolean {
   if (u.protocol !== "https:" || u.username || u.password || (u.port !== "" && u.port !== "443")) return false;
   const h = u.hostname.toLowerCase();
-  if (h === "zoterofilestorage.s3.amazonaws.com" || h === "files.zotero.net") return true;
+  if (h === "zoterofilestorage.s3.amazonaws.com" || h === "files.zotero.net" || REGIONAL_STORAGE_HOST.test(h)) return true;
   return h === "s3.amazonaws.com" && u.pathname.startsWith(STORAGE_PATH) && u.pathname.length > STORAGE_PATH.length;
 }
 
@@ -190,6 +206,12 @@ export const MAX_ZOTERO_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_ITEMS = 500_000;
 const MAX_COLLECTIONS = 100_000;
 const PAGE = 100;
+/** The largest `start` Zotero's server takes in a listing (since November 2026; a 400 beyond it): a longer one is read by its keys (FR-1020). */
+const MAX_START = 50_000;
+/** Entries asked for by their keys in one request (the most Zotero's documentation allows). */
+const KEYS_AT_ONCE = 50;
+/** The largest list of keys read: a key and its version take about 25 bytes of it, and it may name MAX_ITEMS entries. */
+const MAX_KEY_LIST_BYTES = 40 * MAX_ITEMS;
 const MAX_WAIT_MS = 120_000;
 const MAX_RETRIES = 5;
 const MAX_REDIRECTS = 2;
@@ -240,6 +262,8 @@ interface FileMiss {
   note: string;
   /** The version token is marked (`download-failed:<key>`), so a later run that stores the file sees the item as changed. */
   stamp: boolean;
+  /** Zotero's answer is final although the note is one of HOLDS_SINCE's: nothing waits for this file (FR-1021). */
+  final?: true;
 }
 const miss = (note: string, stamp: boolean): FileMiss => ({ note, stamp });
 
@@ -259,10 +283,23 @@ export const ZOTERO_WEB_NOTES = {
 
 /** Package-internal (zotero-web-account.ts). */
 export class ZoteroWebError extends Error {
-  constructor(readonly reason: string) {
+  /**
+   * @param status With the reason `unavailable`: the status of the answer the question ended on (FR-1018); absent when no
+   *   answer came (Zotero could not be reached, or its answer broke off).
+   */
+  constructor(
+    readonly reason: string,
+    readonly status?: number,
+  ) {
     super(reason);
   }
 }
+
+/**
+ * FR-1018: Zotero did answer, but with an error no other reason covers (a 400, say). Not so when it could not be reached,
+ * nor when it still answered 429 or 5xx after the last try. Package-internal (zotero-web-account.ts).
+ */
+export const answeredWithError = (err: unknown): boolean => err instanceof ZoteroWebError && err.status !== undefined && err.status !== 429 && err.status < 500;
 
 /** The library changed while the scan read it (412, or a different Last-Modified-Version). */
 class LibraryChanged extends Error {}
@@ -289,6 +326,8 @@ export interface ZoteroWebOptions {
   /** Cap on Backoff / Retry-After waits (default 2 min). */
   maxWaitMs?: number;
   maxPageBytes?: number;
+  /** The longest listing read page by page (default MAX_START). */
+  maxStart?: number;
   maxFileBytes?: number;
   /** Free bytes in a folder (default: statfs), checked before each download. */
   freeSpace?: (dir: string) => Promise<number>;
@@ -312,6 +351,13 @@ export interface ZoteroWebScanResult {
   refusedHosts: string[];
   /** Items yielded as gone: deleted in Zotero, or in Zotero's bin. */
   goneKeys: { deleted: number; bin: number };
+  /**
+   * Items (their scan keys) with the note `failed` for a file of a group library Zotero does not have, or gives to members
+   * only: a final answer, so that note holds nothing back (FR-1021). Absent when there is none.
+   */
+  filesNotGiven?: Set<string>;
+  /** The scan ended on an error Zotero answered that no other reason covers (FR-1018); absent for every other end. */
+  answeredWithError?: true;
 }
 
 export interface ZoteroWebAdapter extends ImportSourceAdapter {
@@ -324,6 +370,8 @@ interface WebItem {
   key: string;
   version: number;
   data: Record<string, unknown>;
+  /** The item's date as Zotero's server read the typed text (`meta.parsedDate`: a year, a month or a day), when it sent one (FR-1021). */
+  parsedDate?: string;
 }
 
 type Headers = Record<string, string | string[] | undefined>;
@@ -352,6 +400,8 @@ export class ZoteroApi {
   private readonly sleep: ((ms: number) => Promise<void>) | undefined;
   private readonly maxRetries: number;
   private readonly maxWait: number;
+  /** The longest listing read page by page (FR-1020). */
+  readonly maxStart: number;
 
   constructor(
     private readonly apiKey: string,
@@ -363,6 +413,7 @@ export class ZoteroApi {
     this.sleep = o.sleep;
     this.maxRetries = o.maxRetries ?? MAX_RETRIES;
     this.maxWait = o.maxWaitMs ?? MAX_WAIT_MS;
+    this.maxStart = o.maxStart ?? MAX_START;
   }
 
   /**
@@ -461,18 +512,18 @@ export class ZoteroApi {
       if (s === 412) throw new LibraryChanged();
       if (s === 403 || s === 401) throw new ZoteroWebError(ZOTERO_WEB_REASONS.keyRefused);
       if (s === 404) throw new ZoteroWebError(ZOTERO_WEB_REASONS.notFound);
-      throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
+      throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable, s);
     }
   }
 
-  /** A JSON document from the API, with its headers. */
-  async json(path: string, query: Record<string, string | number> = {}, versioned = false): Promise<{ body: unknown; headers: Headers }> {
+  /** A JSON document from the API, with its headers; `max` is the most bytes read of it. */
+  async json(path: string, query: Record<string, string | number> = {}, versioned = false, max = this.o.maxPageBytes ?? MAX_ZOTERO_PAGE_BYTES): Promise<{ body: unknown; headers: Headers }> {
     const url = new URL(path, zoteroApiOrigin());
     for (const [k, v] of Object.entries(query)) url.searchParams.set(k, String(v));
     // An answer cut in the middle of its body (or unreadable as JSON) is asked for again, like a dropped one (M7).
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.jsonOnce(url, versioned);
+        return await this.jsonOnce(url, versioned, max);
       } catch (err) {
         if (!(err instanceof CutAnswer)) throw err;
         if (this.signal.aborted) throw this.signal.reason ?? err;
@@ -482,7 +533,7 @@ export class ZoteroApi {
     }
   }
 
-  private async jsonOnce(url: URL, versioned: boolean): Promise<{ body: unknown; headers: Headers }> {
+  private async jsonOnce(url: URL, versioned: boolean, max: number): Promise<{ body: unknown; headers: Headers }> {
     const pinned: Record<string, string> = versioned && this.scanVersion !== undefined ? { "if-unmodified-since-version": String(this.scanVersion) } : {};
     const res = await this.get(url, true, (s) => s === 200, pinned);
     if (versioned) {
@@ -495,7 +546,6 @@ export class ZoteroApi {
         }
       }
     }
-    const max = this.o.maxPageBytes ?? MAX_ZOTERO_PAGE_BYTES;
     const len = Number(header(res.headers, "content-length"));
     if (Number.isFinite(len) && len > max) {
       res.body.destroy();
@@ -560,7 +610,11 @@ export class ZoteroApi {
       res = await this.get(new URL(`${prefix}/items/${attKey}/file`, zoteroApiOrigin()), true, (s) => s === 200 || (s >= 300 && s < 400));
     } catch (err) {
       if (err instanceof ZoteroWebError) {
-        if (err.reason === ZOTERO_WEB_REASONS.notFound) return note(ZOTERO_WEB_FILE_NOTES.notInStorage);
+        if (err.reason === ZOTERO_WEB_REASONS.notFound) {
+          // A group library cannot use a WebDAV server: the file was never uploaded, or is for the group's members only
+          // (a public closed group). As final as the answer for a personal library (FR-1021).
+          return prefix.startsWith("/groups/") ? { ...miss(ZOTERO_WEB_FILE_NOTES.failed, false), final: true } : note(ZOTERO_WEB_FILE_NOTES.notInStorage);
+        }
         if (err.reason === ZOTERO_WEB_REASONS.keyRefused) {
           // A key that may not read files, or a key revoked meanwhile: the library itself says which.
           try {
@@ -689,18 +743,76 @@ const isItem = (x: unknown): x is WebItem => {
   const o = x as Record<string, unknown>;
   return typeof o.key === "string" && KEY.test(o.key) && !!o.data && typeof o.data === "object" && !Array.isArray(o.data);
 };
-const asItem = (x: WebItem): WebItem => ({ key: x.key, version: Number.isInteger(x.version) ? x.version : Number(x.data.version) || 0, data: x.data });
+const PARSED_DATE = /^(?!0000)\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?$/u;
+/** Where an item type keeps its date (Zotero's `date` and the fields that stand for it). */
+const DATE_FIELDS = ["date", "dateDecided", "dateEnacted", "issueDate"] as const;
+/** The first number of a text (one of five or more digits passed over, as the server does) begins a date in numbers whose year is not first. Zotero's server reads it as month, day, year. */
+const NUMERIC_DATE = /^(?:\D|\B\d|\b\d{5,}(?!\d))*\b(\d{1,2})([-/.])(\d{1,2})\2\d{1,4}(?!\d)/u;
+/** Whether "03/04/2021" is 3 April or March 4 cannot be told: both could be the month, and they differ (FR-1021). */
+const dayOrMonthFirst = (typed: string): boolean => {
+  const m = NUMERIC_DATE.exec(typed);
+  return !!m && Number(m[1]) <= 12 && Number(m[3]) <= 12 && Number(m[1]) !== Number(m[3]);
+};
+const asItem = (x: WebItem & { meta?: unknown }): WebItem => {
+  const date = (x.meta as { parsedDate?: unknown } | null | undefined)?.parsedDate;
+  return {
+    key: x.key,
+    version: Number.isInteger(x.version) ? x.version : Number(x.data.version) || 0,
+    data: x.data,
+    ...(typeof date === "string" && PARSED_DATE.test(date) ? { parsedDate: date } : {}),
+  };
+};
 
 /** Item listings ask for the bin too (an item in Zotero's bin carries `data.deleted`). */
 const WITH_BIN = { includeTrashed: 1 } as const;
 
+/** The types of attachment Zotero's server lists children (annotations) for, compared exactly, as it does (FR-1018). */
+const ANNOTATED_TYPES: ReadonlySet<string> = new Set(["application/pdf", "application/epub+zip", "text/html"]);
+
+/**
+ * FR-1018: whether `/items/<key>/children` may be asked for this item. Zotero's server answers 400 for an attachment that
+ * is a linked address or a file of any other type; none of these can have an annotation.
+ */
+const mayHaveChildren = (i: WebItem): boolean =>
+  i.data.itemType !== "attachment" || (str(i.data.linkMode) !== "linked_url" && ANNOTATED_TYPES.has(str(i.data.contentType)));
+
+/**
+ * FR-1021: how many entries to ask for at once. An answer too large to be read (very long notes next to each other) is
+ * asked for again with half as many entries, down to a single one, before the run gives up; after each answer that could
+ * be read it is twice as many again, up to `most`.
+ */
+class Steps {
+  private next: number;
+  constructor(private readonly most: number) {
+    this.next = most;
+  }
+
+  /** What `ask` gives for as many entries as can be read at once (never more than `left`, those still to come). */
+  async read<T>(ask: (count: number) => Promise<T>, left = this.most): Promise<T> {
+    for (;;) {
+      const count = Math.min(this.next, left);
+      try {
+        const got = await ask(count);
+        this.next = Math.min(count * 2, this.most);
+        return got;
+      } catch (err) {
+        if (count === 1 || !(err instanceof ZoteroWebError) || err.reason !== ZOTERO_WEB_REASONS.tooLarge) throw err;
+        this.next = Math.ceil(count / 2);
+      }
+    }
+  }
+}
+
 async function* pages(api: ZoteroApi, path: string, query: Record<string, string | number>): AsyncGenerator<{ items: WebItem[]; headers: Headers }> {
   let start = 0;
+  const read = new Set<string>();
+  const steps = new Steps(PAGE);
   for (;;) {
-    const { body, headers } = await api.json(path, { format: "json", include: "data", limit: PAGE, start, ...query }, true);
+    const { body, headers, limit } = await steps.read(async (limit) => ({ limit, ...(await api.json(path, { format: "json", include: "data", limit, start, ...query }, true)) }));
     if (!Array.isArray(body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
     const items = body.filter(isItem).map(asItem);
     if (items.length !== body.length) api.lossy = true; // something on the page was not an item: not a whole picture
+    for (const i of items) read.add(i.key);
     yield { items, headers };
     start += body.length;
     const total = Number(header(headers, "total-results"));
@@ -717,9 +829,67 @@ async function* pages(api: ZoteroApi, path: string, query: Record<string, string
     } else {
       // No Total-Results: nothing says the listing is whole (A5, I3). Read on to a short page, but not complete.
       api.lossy = true;
-      if (body.length < PAGE) return;
+      if (body.length < limit) return;
     }
-    if (start >= MAX_ITEMS) throw new ZoteroWebError(ZOTERO_WEB_REASONS.tooLarge);
+    if (start >= MAX_ITEMS || total > MAX_ITEMS) throw new ZoteroWebError(ZOTERO_WEB_REASONS.tooLarge);
+    if (start > api.maxStart || total > api.maxStart) {
+      yield* restByKey(api, path, query, read, total);
+      return;
+    }
+  }
+}
+
+/**
+ * What `pages` has not read of a listing longer than the server's largest `start` (FR-1020): the list of all its keys, then
+ * the entries by their keys. Every request is pinned like a page, so a library that changes meanwhile restarts the read
+ * (R80). As with pages, a listing that is not whole is read as far as it goes and leaves the scan incomplete: the list of
+ * keys is not whole by its own evidence (wholeKeys) or not as long as the listing said (`total`), or an entry asked for
+ * did not come.
+ */
+async function* restByKey(api: ZoteroApi, path: string, query: Record<string, string | number>, read: ReadonlySet<string>, total: number): AsyncGenerator<{ items: WebItem[]; headers: Headers }> {
+  const list = await api.json(path, { format: "versions", ...query }, true, MAX_KEY_LIST_BYTES);
+  if (!list.body || typeof list.body !== "object" || Array.isArray(list.body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
+  if (wholeKeys(list.body, list.headers, read)?.size !== total) api.lossy = true;
+  const keys = Object.keys(list.body).filter((k) => KEY.test(k) && !read.has(k));
+  if (read.size + keys.length > MAX_ITEMS) throw new ZoteroWebError(ZOTERO_WEB_REASONS.tooLarge);
+  for await (const { asked, body, headers } of byKey(api, path, path.endsWith("/collections") ? "collectionKey" : "itemKey", keys, query)) {
+    const items = body.filter(isItem).map(asItem);
+    const came = new Set(items.map((x) => x.key));
+    if (items.length !== body.length || asked.some((k) => !came.has(k))) api.lossy = true;
+    yield { items, headers };
+  }
+}
+
+/** The answers for the entries of these keys, KEYS_AT_ONCE at a time (fewer where they are too large together), each with the keys it was asked for. */
+async function* byKey(
+  api: ZoteroApi,
+  path: string,
+  name: "itemKey" | "collectionKey",
+  keys: readonly string[],
+  query: Record<string, string | number>,
+): AsyncGenerator<{ asked: string[]; body: unknown[]; headers: Headers }> {
+  const steps = new Steps(KEYS_AT_ONCE);
+  for (let i = 0; i < keys.length; ) {
+    const { asked, body, headers } = await steps.read(async (count) => {
+      const asked = keys.slice(i, i + count);
+      return { asked, ...(await api.json(path, { format: "json", include: "data", [name]: asked.join(","), limit: KEYS_AT_ONCE, ...query }, true)) };
+    }, keys.length - i);
+    if (!Array.isArray(body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
+    i += asked.length;
+    yield { asked, body, headers };
+  }
+}
+
+/**
+ * The children of one item. FR-1021: a 404 here is an item deleted for good since the listing named it (Zotero's server does
+ * not look at the version a reading request is pinned to), so the read starts again, as for any change; the listing of the
+ * library itself says whether the library is gone.
+ */
+async function* childrenOf(api: ZoteroApi, prefix: string, key: string): ReturnType<typeof pages> {
+  try {
+    yield* pages(api, `${prefix}/items/${key}/children`, WITH_BIN);
+  } catch (err) {
+    throw err instanceof ZoteroWebError && err.reason === ZOTERO_WEB_REASONS.notFound ? new LibraryChanged() : err;
   }
 }
 
@@ -801,11 +971,7 @@ async function changedTree(api: ZoteroApi, prefix: string, since: number, result
       (k): k is string => !!k && !tree.has(k),
     );
     if (!missing.length) break;
-    for (let i = 0; i < missing.length; i += 50) {
-      const { body } = await api.json(`${prefix}/items`, { format: "json", include: "data", itemKey: missing.slice(i, i + 50).join(","), limit: 50, ...WITH_BIN }, true);
-      if (!Array.isArray(body)) throw new ZoteroWebError(ZOTERO_WEB_REASONS.unavailable);
-      for (const x of body.filter(isItem).map(asItem)) tree.add(x);
-    }
+    for await (const { body } of byKey(api, `${prefix}/items`, "itemKey", missing, WITH_BIN)) for (const x of body.filter(isItem).map(asItem)) tree.add(x);
   }
   const topOf = (k: string): string | undefined => {
     let cur = tree.byKey.get(k);
@@ -821,13 +987,15 @@ async function changedTree(api: ZoteroApi, prefix: string, since: number, result
     const t = topOf(i.key);
     if (t && !skip(t)) tops.add(t);
   }
-  // The whole of each changed item: its children, and the children of its attachments.
+  // The whole of each changed item: its children, and the children of its attachments (of those that may have any).
   for (const t of tops) {
-    for await (const p of pages(api, `${prefix}/items/${t}/children`, WITH_BIN)) {
+    const top = tree.byKey.get(t);
+    if (top && !mayHaveChildren(top)) continue;
+    for await (const p of childrenOf(api, prefix, t)) {
       for (const c of p.items) {
         tree.add(c);
-        if (c.data.itemType === "attachment" && !c.data.deleted) {
-          for await (const q of pages(api, `${prefix}/items/${c.key}/children`, WITH_BIN)) for (const a of q.items) tree.add(a);
+        if (c.data.itemType === "attachment" && !c.data.deleted && mayHaveChildren(c)) {
+          for await (const q of childrenOf(api, prefix, c.key)) for (const a of q.items) tree.add(a);
         }
       }
     }
@@ -959,6 +1127,11 @@ async function* scanWeb(
   readVersions: { zoteroReadVersions?: number[] },
 ): AsyncGenerator<ScanItem> {
   const fail = (reason: string): ScanItem => ({ key: "zotero-web:", files: [], unreadable: reason });
+  /** The scan ends on `err`: its reason, and in the result whether Zotero answered with an error no reason covers (FR-1018). */
+  const failOn = (err: unknown): ScanItem => {
+    if (answeredWithError(err)) result.answeredWithError = true;
+    return fail(err instanceof ZoteroWebError ? err.reason : ZOTERO_WEB_REASONS.unavailable);
+  };
   result.completed = false;
   result.deletedInZotero = 0;
   result.downloadsFailed = 0;
@@ -966,6 +1139,8 @@ async function* scanWeb(
   result.goneKeys = { deleted: 0, bin: 0 };
   delete result.libraryVersion;
   delete result.backoffUntil;
+  delete result.answeredWithError;
+  delete result.filesNotGiven;
   if (!ctx) {
     yield fail(ZOTERO_WEB_REASONS.unavailable);
     return;
@@ -1057,7 +1232,7 @@ async function* scanWeb(
     }
   } catch (err) {
     if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.reason ?? err;
-    yield fail(err instanceof ZoteroWebError ? err.reason : ZOTERO_WEB_REASONS.unavailable);
+    yield failOn(err);
     return;
   }
 
@@ -1153,7 +1328,8 @@ async function* scanWeb(
         /** Z4: the hash of the stored file this attachment's annotations are anchored in, when it was not downloaded again. */
         let storedSha: string | undefined;
         if (mode === "imported_file" || mode === "imported_url") {
-          const snapshot = /^text\//iu.test(str(ad.contentType));
+          // A kept web page is HTML; any other text file is a file of a type the engine does not take, and says so (FR-1021).
+          const snapshot = /^(?:text\/html|application\/xhtml\+xml)\s*(?:;|$)/iu.test(str(ad.contentType));
           // Stored by an earlier import at this very version (the engine's journal): nothing is asked for, not even
           // the redirect. Counts as brought in: the version token is the one a successful download gives.
           const known = snapshot ? undefined : await knownFile(ctx, `${ref}/${it.key}`, a.key, a.version);
@@ -1175,7 +1351,8 @@ async function* scanWeb(
               // Not recorded as done: the token differs from a later successful run's, so that run retries it.
               if (got.stamp) stamp.push(`download-failed:${a.key}`);
               // A failure a later run may fix holds since back (R80 I1).
-              if (HOLDS_SINCE.has(got.note)) result.downloadsFailed++;
+              if (got.final) (result.filesNotGiven ??= new Set()).add(`zotero:${it.key}`);
+              else if (HOLDS_SINCE.has(got.note)) result.downloadsFailed++;
             }
             else {
               const st = await fsp.stat(got.path);
@@ -1216,6 +1393,11 @@ async function* scanWeb(
       }
 
       const fieldMap = fieldsOf(d);
+      // FR-1021: "15/06/2021" is the day Zotero read in it, as in the local import, not only its year.
+      // The server always takes the month first, whatever the person's own Zotero does: where the day could be first,
+      // the typed text stays, and with it only the year.
+      const typedDate = DATE_FIELDS.map((f) => fieldMap.get(f)?.trim()).find(Boolean) ?? "";
+      if (it.parsedDate) fieldMap.set("date", dayOrMonthFirst(typedDate) ? typedDate : it.parsedDate);
       const creators = isAtt
         ? []
         : (Array.isArray(d.creators) ? d.creators.slice(0, 1000) : []).flatMap((c: unknown) => {
@@ -1284,7 +1466,7 @@ async function* scanWeb(
     // scan ends and the engine stops the batch, resumable; nothing of the item in hand was yielded.
     if (isDiskFull(err)) throw err;
     // A refused key mid-scan (revoked while importing): the rest cannot be read.
-    yield fail(err instanceof ZoteroWebError ? err.reason : ZOTERO_WEB_REASONS.unavailable);
+    yield failOn(err);
     return;
   }
 
@@ -1294,7 +1476,7 @@ async function* scanWeb(
       await api.checkLibrary(prefix);
     } catch (err) {
       if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.reason ?? err;
-      yield fail(err instanceof ZoteroWebError ? err.reason : ZOTERO_WEB_REASONS.unavailable);
+      yield failOn(err);
       return;
     }
     for (const [k, g] of gone) {
@@ -1333,27 +1515,27 @@ async function completeKeyList(api: ZoteroApi, prefix: string, seen: Tree): Prom
     if (attempt) await api.pause(attempt - 1);
     let got: { body: unknown; headers: Headers };
     try {
-      got = await api.json(`${prefix}/items`, { format: "versions", ...WITH_BIN }, true);
+      got = await api.json(`${prefix}/items`, { format: "versions", ...WITH_BIN }, true, MAX_KEY_LIST_BYTES);
     } catch (err) {
       if (err instanceof ZoteroWebError && (err.reason === ZOTERO_WEB_REASONS.keyRefused || err.reason === ZOTERO_WEB_REASONS.notFound)) throw err;
       if (!(err instanceof ZoteroWebError)) throw err;
       continue;
     }
-    const keys = wholeKeys(got.body, got.headers, seen);
+    const keys = wholeKeys(got.body, got.headers, [...seen.byKey.keys(), ...seen.trashed.keys()]);
     if (keys) return keys;
   }
   return undefined;
 }
 
-function wholeKeys(body: unknown, headers: Headers, seen: Tree): Set<string> | undefined {
+/** The keys of a list of keys, when it is whole by its own evidence (completeKeyList) and holds every key of `seen`. */
+function wholeKeys(body: unknown, headers: Headers, seen: Iterable<string>): Set<string> | undefined {
   if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
   const total = header(headers, "total-results");
   if (total === undefined || !/^\d{1,9}$/u.test(total.trim())) return undefined;
   const keys = Object.keys(body as Record<string, unknown>);
   if (Number(total) !== keys.length || keys.some((k) => !KEY.test(k))) return undefined;
   const set = new Set(keys);
-  for (const k of seen.byKey.keys()) if (!set.has(k)) return undefined;
-  for (const k of seen.trashed.keys()) if (!set.has(k)) return undefined;
+  for (const k of seen) if (!set.has(k)) return undefined;
   return set;
 }
 
@@ -1529,7 +1711,7 @@ export function finishZoteroWebRun(deps: BulkImportDeps, projectId: string, adap
       const v = Math.min(...read);
       if (v === since) return r;
       // A download that failed before a resume is in the journal, not in this run's scan result.
-      for (const e of latestByKey(await readJournal(deps.repo, projectId, rec.dir)).values()) if (e.notes?.some((n) => HOLDS_SINCE.has(n))) return r;
+      for (const e of latestByKey(await readJournal(deps.repo, projectId, rec.dir)).values()) if (!s.filesNotGiven?.has(e.key) && e.notes?.some((n) => HOLDS_SINCE.has(n))) return r;
       const projectRel = deps.repo.getProject(projectId).folder;
       await deps.repo.mutate(projectId, BOOKKEEPING, (tx) => writeBatchRecord(tx, projectRel, { ...rec, recordedLibraryVersion: v }), { op: "import.batch.save" });
       await recordZoteroWebLibraryVersion(deps.repo, projectId, adapter.ref, v);

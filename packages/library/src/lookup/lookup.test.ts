@@ -15,7 +15,7 @@ import { createLibrary } from "../library.js";
 import { openTestRepo } from "../repo/testing.js";
 import { datePartsToEdtf, mapCrossref } from "./crossref.js";
 import { mapLocMods } from "./loc.js";
-import { DEFAULT_ATTEMPT_TIMEOUT_MS, HttpClient, LookupHttpError, USER_AGENT } from "./http.js";
+import { DEFAULT_ATTEMPT_TIMEOUT_MS, HttpClient, LookupHttpError, USER_AGENT, retryAfterMs } from "./http.js";
 import { lookupContextFor, lookupDoi, lookupIsbn, searchTitle, type LookupContext } from "./index.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/lookup");
@@ -165,6 +165,29 @@ describe("lookupDoi", () => {
     expect(r?.provider).toBe("crossref");
     expect(sleeps).toContain(2000);
     agent.assertNoPendingInterceptors();
+  });
+
+  it("FR-1021: a Retry-After with a fraction (12.5) is kept, rounded up to whole seconds; whole seconds, dates and anything else are read as before", async () => {
+    const at = Date.parse("2026-11-25T10:00:00.000Z");
+    const rows: Array<[string | undefined, number | undefined]> = [
+      ["12.5", 13_000],
+      ["33.333333333333", 34_000],
+      ["0.25", 1_000],
+      ["7.0", 7_000],
+      [" 2.5 ", 3_000],
+      ["0", 0],
+      ["120", 120_000],
+      ["Wed, 25 Nov 2026 10:01:00 GMT", 60_000],
+      ["Wed, 25 Nov 2026 09:00:00 GMT", 0],
+      ["soon", undefined],
+      ["", undefined],
+      [undefined, undefined],
+    ];
+    expect(rows.map(([v]) => [v, retryAfterMs(v, at)])).toEqual(rows);
+    crossref().intercept({ path: CR_PATH, method: "GET" }).reply(429, "slow down", { headers: { "retry-after": "1.2" } });
+    crossref().intercept({ path: CR_PATH, method: "GET" }).reply(200, fixture("crossref-work.json"), JSON_HEADERS);
+    expect((await lookupDoi(DOI, ctx(client())))?.provider).toBe("crossref");
+    expect(sleeps).toEqual([2000]);
   });
 
   it("caps Retry-After and backs off exponentially on 5xx", async () => {
