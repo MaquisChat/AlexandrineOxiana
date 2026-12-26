@@ -533,13 +533,10 @@ class ActivationIncomplete extends Error {
 
 /** Makes a staged key file active: the active file replaced atomically (0600), then the staged one removed. Idempotent. */
 async function activateStaged(core: RepoCore, st: ProjectState, staged: StagedKeyFile): Promise<void> {
-  // FR-1151: lost here, the opening that took the library over has put this code in place itself (or the next one does).
-  const ask = async () => {
-    if (!(await core.keepsLock())) throw new ActivationIncomplete("the library is no longer this computer's");
-  };
-  await writeFileAtomic(core.abs(`${st.rel}/keys/project-key.json`), JSON.stringify(staged.keyFile, null, 2), { mode: KEY_FILE_MODE, [beforePlace]: ask });
+  // FR-1151: lost here, the code is not in place: the computer that took the library over leaves it waiting (FR-1181).
+  await writeFileAtomic(core.abs(`${st.rel}/keys/project-key.json`), JSON.stringify(staged.keyFile, null, 2), { mode: KEY_FILE_MODE, [beforePlace]: () => core.holdLock() });
   maybeCrash("recovery-mid-activate");
-  await ask();
+  if (!(await core.keepsLock())) throw new ActivationIncomplete("the library is no longer this computer's");
   try {
     if (seams.failRecoveryCleanup) throw new Error("simulated failure removing the staged key file");
     await fsp.rm(core.abs(`${st.rel}/${STAGED_KEY_FILE}`), { force: true });

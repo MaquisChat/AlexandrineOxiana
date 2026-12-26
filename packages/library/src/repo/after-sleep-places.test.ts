@@ -1,5 +1,5 @@
 /** FR-1151: the places beyond a plain change where a computer that slept could still write into another's library. */
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MockAgent } from "undici";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -169,8 +169,28 @@ describe("a project's own places", () => {
     const key = `${p.folder}/keys/project-key.json`;
     const was = text(key);
     h.go();
-    expect(await o).toMatch(/^A new recovery code was put in place, but the app could not finish/u);
+    expect(await o).toMatch(/^The new recovery code was recorded but could not be put in place/u);
     expect(text(key)).toBe(was);
+  });
+  it("what an opening found in a log that had not arrived: no entry once the log is there and the library is another's", async () => {
+    w.kit = await makeKit("ao-1151-");
+    const p = await makeProject(w.kit, OPEN_GOV, false, "P1");
+    await makeProject(w.kit, OPEN_GOV, false, "P2");
+    await w.kit.lib.close();
+    const [folder, away] = [at(p.folder, "audit"), join(w.kit.tmp, "audit-away")];
+    renameSync(folder, away);
+    const C = await computer("C");
+    const h = holdAt((e) => e.path.startsWith(folder));
+    const o = said(note(C.repo, p, "C's work"));
+    await reached(h, o);
+    await sleep10();
+    rmSync(folder, { recursive: true, force: true });
+    renameSync(away, folder);
+    await computer("B");
+    const was = await log(p);
+    h.go();
+    expect(await o).not.toBe("saved");
+    expect(await log(p)).toEqual(was);
   });
   it("an opening that puts a recovery code in place: the same", async () => {
     const p = await start(true);
