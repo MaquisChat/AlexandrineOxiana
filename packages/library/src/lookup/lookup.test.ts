@@ -450,6 +450,21 @@ describe("lookupIsbn", () => {
     agent.assertNoPendingInterceptors();
   });
 
+  it("an edition that names no author: the authors of its work are read (FR-1038)", async () => {
+    // As Open Library's page for adding a book writes it: the author stands on the work.
+    openlibrary().intercept({ path: `/isbn/${ISBN}.json`, method: "GET" }).reply(200, JSON.stringify({ key: "/books/OL1000009M", type: { key: "/type/edition" }, title: "Upland Roads", works: [{ key: "/works/OL3000001W" }], publishers: ["Harbour Books"], publish_date: "2009" }), JSON_HEADERS);
+    openlibrary().intercept({ path: "/works/OL3000001W.json", method: "GET" }).reply(200, JSON.stringify({ key: "/works/OL3000001W", title: "Upland Roads", authors: [{ type: { key: "/type/author_role" }, author: { key: "/authors/OL2000001A" } }, { author: { key: "https://evil.example/x" } }, null] }), JSON_HEADERS);
+    openlibrary().intercept({ path: "/authors/OL2000001A.json", method: "GET" }).reply(200, fixture("openlibrary-author-1.json"), JSON_HEADERS);
+    const r = await lookupIsbn(ISBN, ctx(client()));
+    expect(r).toMatchObject({ title: "Upland Roads", creators: [{ given: "Ngozi", family: "Adebayo", role: "author" }], provider: "openlibrary" });
+    agent.assertNoPendingInterceptors();
+  });
+
+  it("an edition with neither author nor a work of Open Library's is taken as it is, and nothing more is asked", async () => {
+    openlibrary().intercept({ path: `/isbn/${ISBN}.json`, method: "GET" }).reply(200, JSON.stringify({ title: "Upland Roads", works: [{ key: "/works/../x" }] }), JSON_HEADERS);
+    expect(await lookupIsbn(ISBN, ctx(client()))).toMatchObject({ title: "Upland Roads", creators: [] });
+  });
+
   it("a redirect to another host is not followed", async () => {
     openlibrary().intercept({ path: `/isbn/${ISBN}.json`, method: "GET" }).reply(302, "", { headers: { location: "https://evil.example/x.json" } });
     agent.get("https://evil.example").intercept({ path: "/x.json", method: "GET" }).reply(200, fixture("openlibrary-edition.json"), JSON_HEADERS);

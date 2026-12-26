@@ -9,6 +9,7 @@ interface Edition {
   title?: string;
   subtitle?: string;
   authors?: Array<{ key?: string }>;
+  works?: Array<{ key?: string }>;
   publishers?: string[];
   publish_date?: string;
   isbn_13?: string[];
@@ -21,6 +22,7 @@ interface Edition {
 }
 
 const MAX_AUTHORS = 10;
+const WORK_KEY = /^\/works\/OL\d+W$/u;
 const AUTHOR_KEY = /^\/authors\/OL\d+A$/u;
 
 export async function openLibraryIsbn(isbn13: string, ctx: LookupContext): Promise<LookupResult | null> {
@@ -29,12 +31,19 @@ export async function openLibraryIsbn(isbn13: string, ctx: LookupContext): Promi
   const title = plainText(ed?.title ?? "");
   if (!ed || !title) return null;
 
+  const named = (list: Array<{ key?: string } | null | undefined> | undefined) => (list ?? []).flatMap((a) => (a?.key && AUTHOR_KEY.test(a.key) ? [a.key] : []));
+  let authors = named(ed.authors);
+  const work = ed.works?.[0]?.key;
+  if (!authors.length && work && WORK_KEY.test(work)) {
+    // FR-1038: a book that a person added there by hand has its authors on the work, none on the edition.
+    const w = await ctx.http.getJson<{ authors?: Array<{ author?: { key?: string } } | null> }>(`https://openlibrary.org${work}.json`, { ...opts, cacheKey: `openlibrary:work:${work}` });
+    authors = named(w?.authors?.map((a) => a?.author));
+  }
   const creators: Creator[] = [];
-  for (const a of (ed.authors ?? []).slice(0, MAX_AUTHORS)) {
-    if (!a.key || !AUTHOR_KEY.test(a.key)) continue;
-    const rec = await ctx.http.getJson<{ name?: string; personal_name?: string }>(`https://openlibrary.org${a.key}.json`, {
+  for (const key of authors.slice(0, MAX_AUTHORS)) {
+    const rec = await ctx.http.getJson<{ name?: string; personal_name?: string }>(`https://openlibrary.org${key}.json`, {
       ...opts,
-      cacheKey: `openlibrary:author:${a.key}`,
+      cacheKey: `openlibrary:author:${key}`,
     });
     const c = parseName(plainText(rec?.name ?? rec?.personal_name ?? ""));
     if (c) creators.push(c);
