@@ -257,8 +257,8 @@ def short_pieces(monkeypatch):
     monkeypatch.setattr(transcribe, "PIECE_MAX_SEC", 60, raising=False)
 
 
-# Turns of 7 to 13 s with a pause of half a second between them, the languages in no order: 300 s.
-LONG_TALK = [(round(k * 10 + (k * 3 % 7) * 0.5, 1), round((k + 1) * 10 + ((k + 1) * 3 % 7) * 0.5 - 0.5, 1), "de" if k * k % 5 in (1, 2) else "en")
+# Turns of 7 to 11 s with a pause of 0.6 s between them, the languages in no order: 300 s.
+LONG_TALK = [(round(k * 10 + (k * 3 % 7) * 0.5, 1), round((k + 1) * 10 + ((k + 1) * 3 % 7) * 0.5 - 0.6, 1), "de" if k * k % 5 in (1, 2) else "en")
              for k in range(29)]
 
 
