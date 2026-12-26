@@ -110,7 +110,9 @@ function gdlTimestamp(v: unknown): number | undefined {
 /**
  * The snapshot used for verification and kept in provenance: the stripped platform JSON plus the
  * identity keys the checks read (`id`, `owner_username`, `timestamp`) when the tool names them
- * differently. Added keys are derived only from the tool's own fields, and never overwrite.
+ * differently. Added keys are derived only from the tool's own fields, and never overwrite. One exception: the day a
+ * YouTube premiere or past stream was shown (`release_timestamp`) takes the place of the day it was put in, which may
+ * differ by days or years; that one stays in the stored details.
  */
 export function verificationSnapshot(stripped: Record<string, unknown>, c: ClassifiedUrl, tool: CaptureTool): Record<string, unknown> {
   const s: Record<string, unknown> = { ...stripped };
@@ -123,6 +125,10 @@ export function verificationSnapshot(stripped: Record<string, unknown>, c: Class
     add("owner_username", str(s.username) ?? str(author.uniqueId));
     add("timestamp", gdlTimestamp(s.post_date) ?? gdlTimestamp(s.date) ?? (typeof s.createTime === "number" ? s.createTime : undefined));
     add("description", str(s.desc));
+  }
+  if (c.platform === "youtube" && typeof s.release_timestamp === "number") {
+    s.timestamp = s.release_timestamp;
+    delete s.upload_date;
   }
   if (c.platform === "tiktok") add("owner_username", str(s.uploader)); // TikTok's uploader is the handle; uploader_id is numeric
   if (c.platform === "instagram") add("owner_username", str(s.channel)); // yt-dlp's channel is the handle; uploader_id is numeric
@@ -210,12 +216,15 @@ export function buildDraft(snap: Record<string, unknown>, raw: Record<string, un
   const creators: SourceDraft["creators"] = [];
   if (name || handle) {
     creators.push({ ...(name ? { literal: name } : {}), role: p === "youtube" ? "channel" : "uploader", ...(handle ? { handle } : {}) });
+    // A video of several channels together names them all, its own first (`creators` also holds the artists of a song).
+    const together = p === "youtube" && Array.isArray(raw.creators) ? raw.creators.map(str) : [];
+    if (together.length > 1 && together[0] === name) for (const other of together.slice(1)) if (other) creators.push({ literal: other, role: "channel" });
     ev("/creators", creators, handleRef ?? nameRef!);
   }
 
   // Date: the timestamp (UTC), else upload_date; every date the platform gives is evidence.
   let issued: string | undefined;
-  const tsKey = typeof raw.timestamp === "number" ? "timestamp" : raw.post_date ? "post_date" : raw.date ? "date" : typeof raw.createTime === "number" ? "createTime" : undefined;
+  const tsKey = p === "youtube" && typeof raw.release_timestamp === "number" ? "release_timestamp" : typeof raw.timestamp === "number" ? "timestamp" : raw.post_date ? "post_date" : raw.date ? "date" : typeof raw.createTime === "number" ? "createTime" : undefined;
   const ts = typeof snap.timestamp === "number" ? snap.timestamp : undefined;
   if (ts !== undefined && tsKey) {
     issued = utcDate(ts);
