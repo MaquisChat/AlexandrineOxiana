@@ -1292,7 +1292,7 @@ processing:
     expect((await run()).counts).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
   });
 
-  it("FR-1044: of two missing PDFs, the second comes in when it arrives, though the first never does", async () => {
+  it("FR-1044: of two missing PDFs, the second comes in when it arrives, and the first when it arrives later", async () => {
     zoteroEdit((db) => {
       const item = db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (?, (SELECT itemTypeID FROM itemTypes WHERE typeName = 'attachment'), 1, ?, 1, '2024-05-01 10:00:00', '2024-05-01 10:00:00', '2024-05-01 10:00:00')");
       const att = db.prepare("INSERT INTO itemAttachments (itemID, parentItemID, linkMode, contentType, path) VALUES (?, 3, 0, 'application/pdf', ?)");
@@ -1311,6 +1311,12 @@ processing:
     await writeFile(join(dataDir, "storage", "TWOPDF02", "second.pdf"), await buildPdf({ extra: "second of two" }));
     expect(await run()).toMatchObject({ created: 0, updated: 1, unchanged: 4, failed: 0 });
     expect(byZoteroKey(await sources(p), "CCCC3333").assets).toHaveLength(1);
+    // One file is there and one still missing: nothing to do, until that one arrives too.
+    expect(await run()).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+    await mkdir(join(dataDir, "storage", "TWOPDF01"), { recursive: true });
+    await writeFile(join(dataDir, "storage", "TWOPDF01", "first.pdf"), await buildPdf({ extra: "first of two" }));
+    expect(await run()).toMatchObject({ created: 0, updated: 1, unchanged: 4, failed: 0 });
+    expect(byZoteroKey(await sources(p), "CCCC3333").assets).toHaveLength(2);
   });
 
   it("FR-1044: a file that is no longer in Zotero's folder takes nothing away here, also when its item changed in Zotero", async () => {
