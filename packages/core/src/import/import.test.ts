@@ -186,7 +186,7 @@ describe("findDuplicate", () => {
     for (const [a, b] of [["Volume 1", "Volume 2"], ["Vol. I", "Vol. II"], ["Report 2019", "Report 2020"], ["Volume ١", "Volume ٢"], ["Volume ۱", "Volume 2"], ["Part 1, 2019", "Part 2, 2019"]]) {
       expect(fuzzy(`${long}, ${a}`, `${long}, ${b}`), `${a} / ${b}`).toBeUndefined();
     }
-    for (const [a, b] of [["Volume 1", "Volume 1"], ["Vol. 2", "Volume II"], ["Volume 2", "Volume ٢"], ["Volume ۲", "Volume ٢"], ["2019, Volume 2", "Volume 2, 2019"], ["Volume 1", "Volume"], ["Volume 40", "Volume XL"], ["Volume 1, 2019", "Volume 1"]]) {
+    for (const [a, b] of [["Volume 1", "Volume 1"], ["Vol. 2", "Volume II"], ["Volume 2", "Volume ٢"], ["Volume ۲", "Volume ٢"], ["2019, Volume 2", "Volume 2, 2019"], ["Volume 1", "Volume"], ["Volume 40", "Volume XL"], ["Volume 1, 2019", "Volume 1"], ["1990-95", "1990-1995"], ["1914–18", "1914–1918"], ["Second Edition, 2001", "2nd Edition"], ["Volume XL, 1999", "Volume 40"], ["Volume 2", "(2019)"], ["2nd edition", "2019"], ["Report 1402", "Report 2023"]]) {
       expect(fuzzy(`${long}, ${a}`, `${long}, ${b}`), `${a} / ${b}`).toBe("fuzzy");
     }
     // A certain duplicate is one whatever its title says.

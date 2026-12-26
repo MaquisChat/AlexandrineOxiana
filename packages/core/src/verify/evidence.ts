@@ -110,16 +110,22 @@ function romanValue(w: string): number | undefined {
  * edition, band, teil, tome, tomo, parte). "Elizabeth II" has none.
  */
 export function titleNumbers(title: string): string[] {
-  const out: string[] = [];
+  return readTitleNumbers(title).map((n) => n.value);
+}
+
+/** The numbers of titleNumbers, each with whether it directly follows a volume word. */
+export function readTitleNumbers(title: string): Array<{ value: string; afterVolumeWord: boolean }> {
+  const out: Array<{ value: string; afterVolumeWord: boolean }> = [];
   // R766 (M1 a): a volume word written without a space before its numeral ("Vol.II", "No.3") is split off it first.
   const words = normalizeTitle(title.replace(GLUED_VOLUME_WORD, "$1 ")).split(" ");
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!;
+    const afterVolumeWord = i > 0 && VOLUME_WORDS.has(words[i - 1]!);
     // R766 (M1 b): digits of every script, by their value ("٢٠١٩" is 2019).
-    for (const m of w.matchAll(/\p{Nd}+/gu)) out.push(Array.from(m[0], digitValue).join("").replace(/^0+(?=\d)/u, ""));
-    if (i > 0 && VOLUME_WORDS.has(words[i - 1]!) && !/\p{Nd}/u.test(w)) {
+    for (const m of w.matchAll(/\p{Nd}+/gu)) out.push({ value: Array.from(m[0], digitValue).join("").replace(/^0+(?=\d)/u, ""), afterVolumeWord });
+    if (afterVolumeWord && !/\p{Nd}/u.test(w)) {
       const v = SPELLED.get(w) ?? romanValue(w);
-      if (v !== undefined) out.push(String(v));
+      if (v !== undefined) out.push({ value: String(v), afterVolumeWord });
     }
   }
   return out;
