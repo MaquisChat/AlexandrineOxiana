@@ -223,9 +223,9 @@ export function readConfig(text: string): Config {
  * a list belongs) is for the service to refuse and for the person to correct here, so it must not stop the screen: a
  * section that is none counts as not written, a list that is none as empty, a legal basis that is no text as not there,
  * a value that cannot be made into a text as empty. An empty yes/no rule counts as not written, as an empty section does
- * (FR-1187).
+ * (FR-1187); with `emptyStays` it stays empty.
  */
-function shaped(cfg: Config): Config {
+function shaped(cfg: Config, emptyStays = false): Config {
   const out: Record<string, unknown> = { ...cfg };
   for (const [name, preset] of Object.entries(DEFAULTS)) {
     if (Array.isArray(preset)) {
@@ -235,7 +235,7 @@ function shaped(cfg: Config): Config {
       for (const [key, value] of Object.entries(preset as Record<string, unknown>)) {
         if (Array.isArray(value)) {
           if (!Array.isArray(section[key])) section[key] = [];
-        } else if (typeof value === "boolean" && section[key] === null) section[key] = value;
+        } else if (typeof value === "boolean" && section[key] === null && !emptyStays) section[key] = value;
         else if (asText(section[key]) === null) section[key] = null;
       }
       out[name] = section;
@@ -278,12 +278,14 @@ export const listText = (list: unknown[]): string =>
 /**
  * FR-1187: `list` as the text `typed` in its field makes it; null when the words are those the field showed. An entry
  * whose words are still there stays the entry it is (a number, a name with a comma in it), and one that the field cannot
- * show stays behind the entry it stood behind.
+ * show stays behind the entry it stood behind. In a field emptied, only mappings and lists stay: an empty entry left alone
+ * would count as a value (every platform refused, a required list taken for filled in).
  */
 export function listTyped(list: unknown[], typed: string): unknown[] | null {
   const words = listWords(typed);
   const shown = list.map(entryWords);
   if (words.join() === shown.flat().join()) return null;
+  if (!words.length) return list.filter((entry) => typeof entry === "object" && entry !== null);
   /** The entries shown and not yet found in the text, those of more words first. */
   const left = shown.flatMap((w, i) => (w.length ? [i] : [])).sort((a, b) => shown[b]!.length - shown[a]!.length);
   /** The new list, each entry with its place in `list` (-1: typed). */
@@ -308,6 +310,9 @@ export const forProfile = <T>(table: Partial<Record<Profile, T>>, profile: unkno
 
 /** `readConfig`, as the screen can show it (`shaped`). */
 export const readRules = (text: string): Config => shaped(readConfig(text));
+
+/** `readRules` to turn a profile on from: an empty yes/no rule is not taken for its default, so the profile fills it in (FR-1187). */
+export const readForProfile = (text: string): Config => shaped(readConfig(text), true);
 
 /** Profiles (selected) that require something of `control`. */
 export function requiredBy(cfg: Config, control: string): Array<{ profile: Profile; req: Requirement }> {
@@ -561,24 +566,40 @@ function refuseUnseen(was: unknown, value: unknown, path: string[]): void {
 
 /** Whether `node`, an entry of a list, reads as `entry`. */
 function readsAs(doc: Document, node: unknown, entry: unknown): boolean {
-  const value = isAlias(node) ? node.resolve(doc) : node;
-  return isCollection(value) ? JSON.stringify(value.toJS(doc)) === JSON.stringify(entry) : isScalar(value) && value.value === entry;
+  const part = isAlias(node) ? node.resolve(doc) : node;
+  const value: unknown = isCollection(part) ? part.toJS(doc) : isScalar(part) ? part.value : undefined;
+  // Two readings of a mapping, a list or a value of a type of its own (`!!binary`) are never the same object.
+  return typeof value === "object" && value !== null ? JSON.stringify(value) === JSON.stringify(entry) : value === entry;
 }
 
-/** Sets `path` to `value`, with the comments of its line; in a list, the entries that stay keep theirs. */
+/**
+ * Sets `path` to `value`, with the comments of its line; in a list, the entries that stay keep theirs. An alias to a text
+ * is written out there; one to what a list field cannot show (a mapping) stays as it is (FR-1187).
+ */
 export function setLine(doc: Document, path: string[], value: unknown): void {
   const was = ownLine(doc, path, "set");
   refuseUnseen(was, value, path);
   if (!Array.isArray(value) || !isSeq(was)) return doc.setIn(path, instead(was, doc.createNode(value) as Node));
-  const rest = [...was.items];
-  const items = value.map((entry) => {
-    const i = rest.findIndex((n) => readsAs(doc, n, entry));
-    if (i < 0) return doc.createNode(entry);
-    const [kept] = rest.splice(i, 1);
-    return isAlias(kept) ? instead(kept, doc.createNode(entry) as Node) : kept;
+  const rest = was.items.map((_, i) => i);
+  /** The place each entry had in the list (-1: none). */
+  const places = value.map((entry) => {
+    const k = rest.findIndex((i) => readsAs(doc, was.items[i], entry));
+    return k < 0 ? -1 : rest.splice(k, 1)[0]!;
   });
-  releaseAliases(doc, rest); // an entry that stays may point to one that goes
-  was.items = items;
+  releaseAliases(doc, rest.map((i) => was.items[i])); // an entry that stays may point to one that goes
+  const targets = new Map<Alias, Node | undefined>();
+  visit(was, { Alias: (_, alias) => void targets.set(alias, alias.resolve(doc)) });
+  was.items = places.map((i, n) => {
+    const kept = i < 0 ? undefined : was.items[i];
+    return i < 0 || (isAlias(kept) && entryWords(value[n]).length) ? instead(kept, doc.createNode(value[n]) as Node) : kept;
+  });
+  // In the new order an alias can stand before what it points to, or mean another line: that one is written out.
+  visit(was, {
+    Alias(_, alias) {
+      const target = targets.get(alias);
+      return target && alias.resolve(doc) !== target ? writtenOut(doc, alias, target) : undefined;
+    },
+  });
 }
 
 /**

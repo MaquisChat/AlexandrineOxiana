@@ -445,10 +445,28 @@ describe("a rules file with an empty or unusual line (FR-1170)", () => {
     ["a line break, which the field does not hold", ["a\nb", "c"], "ab", ["a\nb"]],
     ["what is not shown, each behind what it stood behind", [{ x: 1 }, "a", [2], null, "b", ""], "c, b, a", [{ x: 1 }, "c", "b", "", "a", [2], null]],
     ["what is not shown, where the entry before it went", ["a", { x: 1 }, "b", { x: 2 }], "a, c", ["a", { x: 1 }, { x: 2 }, "c"]],
+    ["emptied: an empty entry goes too, a mapping and a list stay", ["a", "", { x: 1 }, null, " , ", [2]], "", [{ x: 1 }, [2]]],
     ["nothing shown at all", [{ x: 1 }, { x: 2 }], "a", [{ x: 1 }, { x: 2 }, "a"]],
   ])("a list as the text typed in its field makes it (FR-1187): %s", (_, list, typed, next) => {
     expect(listTyped(list, typed)).toEqual(next);
     expect(listTyped(list, listText(list))).toBeNull();
+  });
+
+  it.each([
+    ["a line above", "x: &v\n  5: a # inner\n", "    - *v # t\n    - local\n", "local, b", "    - *v # t\n    - local\n    - b\n"],
+    ["an entry before it", "", "    - &v { a: 1 }\n    - *v # t\n    - local\n", "local, b", "    - &v { a: 1 }\n    - *v # t\n    - local\n    - b\n"],
+    ["a part of an entry now behind it", "", "    - a\n    - { p: &v { 5: 1 } }\n    - b\n    - *v # t\n", "b, a", "    - b\n    - { 5: 1 } # t\n    - a\n    - { p: &v { 5: 1 } }\n"],
+    ["a part of an entry now behind it, which points to a name taken out", "", "    - &g a\n    - c\n    - { p: &v { k: *g } }\n    - b\n    - *v # t\n", "b, c", "    - b\n    - { k: a } # t\n    - c\n    - { p: &v { k: a } }\n"],
+    ["an entry that was before it and reads the same", "", "    - a\n    - &v { 5: 1 }\n    - b\n    - *v # t\n", "b, a", "    - b\n    - &v { 5: 1 }\n    - a\n    - *v # t\n"],
+    ["a line whose name is used again", "x: &v { a: 1 }\n", "    - a\n    - *v # t\n    - b\n    - &v { a: 2 }\n", "b, a", "    - b\n    - &v { a: 2 }\n    - a\n    - { a: 1 } # t\n"],
+    ["an entry now behind it, from inside", "", "    - a\n    - &v { 5: 1 }\n    - b\n    - { k: *v }\n", "b, a", "    - b\n    - { k: { 5: 1 } }\n    - a\n    - &v { 5: 1 }\n"],
+    ["a name taken out, from inside", "", "    - &g a\n    - &v { k: *g }\n    - *v # t\n    - b\n", "b", "    - &v { k: a }\n    - *v # t\n    - b\n"],
+    ["a value of a type of its own above", "x: &v !!binary aGVsbG8=\n", "    - *v # t\n    - local\n", "local, b", "    - *v # t\n    - local\n    - b\n"],
+    ["nothing, a value of a type of its own", "", "    - !!binary aGVsbG8= # t\n    - !!timestamp 2026-01-01 # u\n    - local\n", "local, b", "    - !!binary aGVsbG8= # t\n    - !!timestamp 2026-01-01 # u\n    - local\n    - b\n"],
+  ])("an entry the field cannot show stays as it is written, also where it points to %s (FR-1187)", (_, above, list, typed, after) => {
+    const yaml = (l: string) => `${above}processing:\n  ocr:\n${l}`;
+    const next = listTyped(readConfig(yaml(list)).processing["ocr"]!, typed)!;
+    expect(setIn(yaml(list), "processing.ocr", next)).toBe(yaml(after));
   });
 
   it("a mapping that stays in a list does not count as added (FR-1187)", () => {

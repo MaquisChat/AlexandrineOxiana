@@ -9,7 +9,7 @@ import { createClient } from "../api/client";
 import { mockBackground } from "../test/backgroundService";
 import { CAPTURE_METHODS, parseGovernanceWithWarnings } from "@ao/core/governance/schema";
 import { GovernanceSettings, type GovernanceSettingsProps } from "./GovernanceSettings";
-import { CAPTURE_LABEL, DEFAULTS } from "./governanceModel";
+import { CAPTURE_LABEL, DEFAULTS, getPath } from "./governanceModel";
 import { ACQUIRE_LABEL } from "./governanceModel";
 import { FILES_BASIS_LABEL, SOCIAL_MEDIA_BASIS_LABEL, WEB_PAGE_BASIS_LABEL, GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_NOTE_LINES, GOVERNANCE_NOTE_UNKNOWN_TEXT, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT, andMoreText } from "@ao/shared";
 
@@ -2608,6 +2608,20 @@ describe("a rules file with an empty or unusual line: the screen stays (FR-1170)
     await waitFor(() => expect(cap.puts.map((p) => p.body.yaml)).toEqual(["processing:\n  ocr: [ { a: 1 }, local, vendor-c ]\n"]));
   });
 
+  // An empty entry left alone in the list would count as a value there: no reason asked, or every platform refused.
+  it.each([
+    ["Formats", "profiles: [ dmp ]\ndmp:\n  formats: ", "[ csv, '' ]", "csv", 'Funder DMP requires "a value" for dmp.formats. Setting it to [] is recorded as an exception with your reason.'],
+    ["Platforms", "protocol:\n  platforms: ", "[ x, '', null ]", "x", "Setting protocol.platforms to [] loosens the project's rules, so it needs a reason."],
+  ])("a list field emptied leaves no empty entry behind, and asks for a reason: %s", async (name, start, list, shown, message) => {
+    await open(`${start}${list}\n`);
+    expect(field(name).value).toBe(shown);
+    leave(field(name), "");
+    expect(within(screen.getByRole("dialog")).getByText(message)).toBeTruthy();
+    record();
+    expect(raw().value.startsWith(`${start}[]\n`)).toBe(true);
+    expect(field(name).value).toBe("");
+  });
+
   it("a mapping that holds itself stops the edit: the file stays and the screen says so", async () => {
     const yaml = "processing:\n  ocr: [ &a { self: *a }, local ]\n";
     await open(yaml);
@@ -2646,6 +2660,21 @@ describe("a rules file with an empty or unusual line: the screen stays (FR-1170)
   it("an empty yes/no rule whose default is off shows as off, and a text in one is not taken for the default", async () => {
     await open("protocol: { requireBeforeCapture: }\naudit: { enabled: text }\n");
     expect([box("A protocol record is required before capture").checked, box(/append-only/).checked]).toEqual([false, false]);
+  });
+
+  it.each([
+    ["University IRB", "audit.enabled"],
+    ["University IRB", "identifiability.pseudonymizeFileNames"],
+    ["University IRB", "protocol.requireBeforeCapture"],
+    ["GDPR", "consent.requireLegalBasis"],
+    ["GDPR", "audit.enabled"],
+    ["HIPAA", "audit.enabled"],
+  ])("a profile turned on fills in an empty yes/no rule it requires: %s, %s", async (profile, path) => {
+    const [section, key] = path.split(".");
+    await open(`${section}:\n  ${key}: # soon\n`);
+    fireEvent.click(box(profile));
+    expect(raw().value.startsWith(`${section}:\n  ${key}: true # soon\n`)).toBe(true);
+    expect(getPath(parseGovernanceWithWarnings(raw().value).config, path)).toBe(true);
   });
 
   // FR-1187 4

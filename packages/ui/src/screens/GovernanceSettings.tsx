@@ -106,6 +106,7 @@ import {
   opened,
   ownLine,
   profileOnEntries,
+  readForProfile,
   readRules,
   requiredBy,
   setIn,
@@ -558,7 +559,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     // so that a profiles list or a control just typed in the editor is neither overwritten nor missed.
     let now: Config;
     try {
-      now = readRules(text);
+      now = readForProfile(text);
     } catch {
       return;
     }
@@ -1615,7 +1616,7 @@ function TextField({ label, value, onChange, disabled, type = "text" }: { label:
  * cancelled reason dialogs (and of resets when other rules are shown, FR-937): when it changes the draft goes back to the
  * rules as they are, so a list whose loosening was not recorded is not left showing it (FR-390). The field is not
  * remounted for this, so focus stays where it was (R468); the draft goes back in the commit that changed it (a layout
- * effect), as in `CommitInput`. What the field cannot show (a mapping, an empty entry) stays in the list (FR-1187).
+ * effect), as in `CommitInput`. What the field cannot show (a mapping, an empty entry) stays in the list (FR-1187, `listTyped`).
  */
 function ListInput({ label, value, onCommit, disabled, reset, describedBy }: { label: string; value: unknown[]; onCommit: (v: unknown[]) => void; disabled?: boolean; reset: number; describedBy?: string }) {
   const id = useId();
