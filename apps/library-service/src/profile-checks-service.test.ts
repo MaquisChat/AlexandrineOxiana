@@ -759,6 +759,29 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect(ends).toHaveLength(1);
   });
 
+  it("FR-1177: the outcome counts what was saved before the move too, once: whole, in part, and a failure that is tried again", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    // Six videos: the first part saves the newest only in part, fails at the next (tried again after the move) and saves two.
+    const six = profile(HANDLES[0]!, idOf(1), 6);
+    Object.assign(six.items[0]!, { noMedia: true });
+    Object.assign(six.items[1]!, { error: "private" });
+    profiles[HANDLES[0]!] = six;
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 3));
+    shift += 2 * DAY;
+    await held.reached;
+    expect((await runs(pid))[0]).toMatchObject({ total: 6, done: 2, failed: 1 });
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "finished", total: 6, done: 5, failed: 1 });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", created: 4, removed: 0, back: 0, edited: 0, notSaved: 2, runId: run!.runId });
+  });
+
   it("CI #545: an outcome written after the core's next pass is still read once the service is idle", async () => {
     await start();
     await openLibrary();
