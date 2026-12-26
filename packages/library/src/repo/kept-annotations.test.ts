@@ -5,7 +5,8 @@
  * the record forget them, and never deletes, empties or overwrites their file; once the file is there again they are
  * shown, and found, again. What removes highlights on purpose works as before.
  */
-import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import fsp, { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId, type Annotation, type Asset, type Change, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
@@ -732,6 +733,7 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       ["cut off", BAD],
       ["no list of highlights", '{"a":1}'],
       ["a list of something else", "[null]"],
+      ["a list of objects that are no highlights", '[{"id":"x","kind":"highlight"}]'],
     ])("a backup whose highlights file is damaged (%s) is restored: the file comes back as it is, set aside, and its highlights stay counted and are said to be unread (FR-1164)", async (_what, bad) => {
       const f = await fixture(encrypted, ["quokka", "wombat"]);
       const was = await counted(f);
@@ -755,6 +757,59 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       await mark(g, "numbat");
       expect(await shown(g)).toEqual(["numbat"]);
       expect(await counted(g)).toEqual(was);
+    });
+
+    it("a damaged file beside one set aside earlier, whose record has lost its count: the copy says that it could not be read, as the original does (FR-1164)", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      await store(f, f.file, BAD);
+      await retitle(f, "Renamed");
+      const { annotationCount: _c, annotationsSha256: _s, ...rec } = JSON.parse(await plain(f, recordFile(f))) as SourceFile;
+      await store(f, recordFile(f), JSON.stringify(rec));
+      await store(f, f.file, "[{ damaged again");
+      const bytes = await readFile(f.file);
+      const said = (pid: string) => repo.integrityWarnings.filter((w) => w.kind === "annotations-unreadable" && w.projectId === pid).length;
+      await restart(f, encrypted); // no warning from before
+      await repo.getSource(f.pid, f.sid);
+      expect(said(f.pid)).toBe(1);
+      const { projectId } = await restoreBackup(repo, (await backupProject(repo, f.pid, {})).path);
+      if (encrypted) await repo.unlockProject(projectId, PASS);
+      const sid = repo.listSourceIds(projectId)[0]!;
+      const sf = await repo.getSource(projectId, sid);
+      expect(said(projectId)).toBe(1);
+      const dir = join(lib.root, sf.source.folder);
+      const held = async () => (await Promise.all((await readdir(dir)).filter((n) => n.startsWith("annotations.")).map((n) => readFile(join(dir, n))))).filter((b) => b.equals(bytes)).length;
+      expect(await held()).toBe(1);
+      // The next change of the copy sets it aside, as it would in the original; nothing is lost.
+      now = "2026-11-14T10:00:00.000Z";
+      await repo.updateSource(projectId, sid, { title: text("Changed") });
+      expect((await readdir(dir)).filter((n) => /^annotations\.json/.test(n))).toEqual([]);
+      expect(await held()).toBe(1);
+    });
+
+    it("a disk that does not give the highlights file is no damage: the restore fails, and nothing of it stays (FR-1164)", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const saved = await backupProject(repo, f.pid, {});
+      const before = { projects: await readdir(join(lib.root, "Projects")), tmp: await readdir(join(lib.root, ".tmp")) };
+      const real = fsp.readFile;
+      let refused = 0;
+      fsp.readFile = (async (path: string, ...rest: unknown[]) => {
+        if (/annotations\.json(\.enc)?$/.test(String(path)) && !String(path).startsWith(f.dir)) {
+          refused++;
+          throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+        }
+        return (real as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+      }) as typeof fsp.readFile;
+      syncBuiltinESMExports();
+      try {
+        await expect(restoreBackup(repo, saved.path)).rejects.toThrow();
+      } finally {
+        fsp.readFile = real;
+        syncBuiltinESMExports();
+      }
+      expect(refused).toBe(1);
+      expect(repo.listProjects().map((p) => p.id)).toEqual([f.pid]);
+      expect({ projects: await readdir(join(lib.root, "Projects")), tmp: await readdir(join(lib.root, ".tmp")) }).toEqual(before);
+      expect(await shown(f)).toEqual(["quokka"]);
     });
 
     it("a damaged file beside one set aside earlier at the same moment: both come back (FR-1164)", async () => {

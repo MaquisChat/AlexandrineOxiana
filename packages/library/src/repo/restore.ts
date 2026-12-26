@@ -62,6 +62,7 @@ import { appendLibraryRefusal } from "./library-audit.js";
 import { pausedSchedulesText } from "./schedules.js";
 import { SEALED_LINE_PURPOSES } from "./sealed-purposes.js";
 import { loadProjectFolder, parseProjectJson, type Manifest, type ProjectState, type RepoCore } from "./state.js";
+import { SET_ASIDE } from "./joined-annotations.js";
 import { listSourceIds, readSourceFile } from "./sources.js";
 
 /**
@@ -743,13 +744,16 @@ export async function adoptRestoredProject(
         const annFile = f.replace(/source\.json(\.enc)?$/u, (_m, enc: string | undefined) => `annotations.json${enc ?? ""}`);
         if (damaged.has(annFile)) {
           // Set aside byte for byte, as the next change of the source would do (writeSourceFile, FR-1005): the record goes on
-          // counting its highlights, so the copy says that they could not be read, as the original does.
+          // counting its highlights, so the copy says that they could not be read, as the original does. Where the record has
+          // lost its count and one was set aside earlier, only the file under its own name says so (readSourcePair): it stays
+          // there, and the next change of the source sets it aside.
           const enc = annFile.endsWith(".enc") ? ".enc" : "";
           const folder = annFile.slice(0, annFile.lastIndexOf("/"));
           let at = core.clock().getTime();
           const aside = () => `${folder}/annotations.unreadable-${new Date(at).toISOString().replace(/[:.]/gu, "-")}.json${enc}`;
           while (files.includes(aside())) at++; // one set aside earlier keeps its name
-          await renameWithRetry(join(staging, annFile), join(staging, aside()));
+          const earlier = files.some((x) => x.startsWith(`${folder}/`) && SET_ASIDE.test(x.slice(folder.length + 1)));
+          if (sf.annotationCount || !earlier) await renameWithRetry(join(staging, annFile), join(staging, aside()));
         } else if (files.includes(annFile)) {
           const annJson = JSON.stringify(map(JSON.parse(await readText(join(staging, annFile)))));
           await writeText(join(staging, annFile), annJson);
