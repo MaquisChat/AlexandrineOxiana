@@ -1736,17 +1736,20 @@ function destroyedPaths(certificate: Record<string, unknown> | undefined): strin
  * the warning stays (R409 a, as R147 has it for backups). What changed is an amendment beside the
  * certificate (governed, its audit event carrying the same facts) and a `retention.old-copies`
  * report. A list that is damaged or cannot be read, or a certificate that does not verify, records
- * nothing (the warning stays).
+ * nothing (the warning stays). `missed` (FR-1132): copies the destruction may not have known of
+ * (missedCopies); one seen to hold the data is recorded as a list checked later is, one that cannot be
+ * looked at is not: that says nothing against a destruction that had looked. `silent`: the copies whose
+ * place gave no answer in time in this pass; they are not asked again in it.
  */
 async function settleOldCopies(
   repo: Repo,
   projectId: string,
   a: Audited,
-  opts: { certificate?: Record<string, unknown>; justDeleted?: string; mayRecord: () => Promise<boolean> },
+  opts: { certificate?: Record<string, unknown>; justDeleted?: string; missed: readonly PendingOldCopy[]; silent: Set<string>; mayRecord: () => Promise<boolean> },
 ): Promise<void> {
   const left = oldCopiesOutstandingOf(a);
-  const needCheck = a.oldCopiesUnchecked && a.oldCopiesCheckedAt === undefined;
-  if (!left.length && !needCheck) return;
+  const unchecked = a.oldCopiesUnchecked && a.oldCopiesCheckedAt === undefined;
+  if (!left.length && !unchecked && !opts.missed.length) return;
   const paths = destroyedPaths(opts.certificate);
   if (!paths.length) return; // nothing to look for: cannot tell, so nothing is recorded
   const what: DestroyedData = { projectId: a.projectId, paths, assetIds: destroyedAssetIds(opts.certificate), projectName: repo.getProject(projectId).name, keyId: repo.getProject(projectId).encryption.keyId };
@@ -1760,14 +1763,25 @@ async function settleOldCopies(
   } catch {
     return;
   }
+  const look = async (r: PendingOldCopy): Promise<OldPlaceLook> => {
+    if (opts.silent.has(r.id)) return "cannot-tell";
+    const seen = await oldCopyLook(repo, r, what);
+    if (seen === "cannot-tell" && [r.oldRoot, r.newRoot].some((p) => typeof p === "string" && looksGivenUp.has(resolve(p)))) opts.silent.add(r.id);
+    return seen;
+  };
   const found: Array<OldCopyRef & { id: string }> = [];
-  if (needCheck) for (const r of records) if (!r.deleted?.emptied && (await oldCopyLook(repo, r, what)) !== "none") found.push(refOf(r));
+  if (unchecked) {
+    for (const r of records) if (!r.deleted?.emptied && (await look(r)) !== "none") found.push(refOf(r));
+  } else {
+    for (const r of opts.missed) if ((await look(r)) === "holds") found.push(refOf(r));
+  }
+  const needCheck = unchecked || found.length > 0;
   const removed: string[] = [];
   const gone: string[] = [];
   for (const id of left) {
     const r = records.find((x) => x.id === id);
     if (!r) continue; // no record on this computer: cannot tell (R409 a)
-    if ((await oldCopyLook(repo, r, what)) !== "none") continue;
+    if ((await look(r)) !== "none") continue;
     // Removed by the app only when the app deleted it and left nothing (or this is that deletion's own look, R147).
     if (r.deleted && (opts.justDeleted === id || !r.deleted.remains)) removed.push(id);
     else gone.push(id);
@@ -1830,7 +1844,21 @@ async function settleOldCopies(
 }
 
 /**
- * Every destruction of the project with old copies outstanding (R379): each looked at once (see
+ * FR-1132: for each destruction, the listed old copies it does not name although their move took its project before it was
+ * made: those listed under another library id than the open library's. A destruction made in the part of a split that
+ * stayed, before the app looked by project, did not see them. The list is read once, for a whole pass; none when it is
+ * damaged or cannot be read.
+ */
+async function missedCopies(repo: Repo): Promise<(a: Audited) => PendingOldCopy[]> {
+  const lib = repoLibrary(repo);
+  const list = await oldCopiesOfLibrary({ appConfigDir: lib.appConfigDir, clock: repoClock(repo) }, lib.id).catch(() => undefined);
+  if (!list || list.damaged) return () => [];
+  const others = list.all.filter((r) => r.libraryId !== lib.id && !r.deleted?.emptied && Array.isArray(r.movedProjectIds));
+  return (a) => others.filter((r) => r.movedProjectIds.includes(a.projectId) && !a.oldCopies.has(r.id) && r.createdAt <= a.at);
+}
+
+/**
+ * Every destruction of the project with old copies outstanding (R379), or with one it may have missed (missedCopies): each looked at once (see
  * settleOldCopies), then the note behind `destruction-old-copies-pending` rewritten from what the
  * audit log says. A noted copy leaves the note only on the word of a log that holds together.
  */
@@ -1845,15 +1873,18 @@ async function syncOldCopies(
   const dirRel = `${repo.getProject(projectId).folder}/retention`;
   const notes: Record<string, OldCopiesNote> = {};
   let firstError: unknown;
+  const missedBy = list.length ? await missedCopies(repo) : () => [];
+  const silent = new Set<string>();
   for (const a of list) {
-    if (!oldCopiesPending(a)) continue;
+    const missed = missedBy(a);
+    if (!oldCopiesPending(a) && !missed.length) continue;
     const rel = `${dirRel}/${a.certificate}`;
     try {
       if (headMatches) {
         const buf = await readPlain(repo, projectId, rel);
         // Only a certificate that is the one the audit log recorded is believed for what was destroyed.
         if (Buffer.isBuffer(buf) && sha256(buf) === a.certificateSha256) {
-          await settleOldCopies(repo, projectId, a, { certificate: parseObject(buf), mayRecord: logHolds, ...(justDeleted ? { justDeleted } : {}) });
+          await settleOldCopies(repo, projectId, a, { certificate: parseObject(buf), mayRecord: logHolds, missed, silent, ...(justDeleted ? { justDeleted } : {}) });
         }
       }
     } catch (err) {

@@ -1616,3 +1616,147 @@ describe("FR-1132: after a split, the old copies made before it are found by the
     expect(left.filter((r) => [first, second].includes(r.id)).map((r) => r.deleted)).toMatchObject([{ emptied: true }, { emptied: true }]);
   });
 });
+
+describe("FR-1132: a destruction made after a split, before the app looked by project, is looked at once more", () => {
+  /** A destruction as the app made it then: the certificate says that no old copy is known. `clean`: of raw data added after the whole move, which the old copy never held. */
+  async function missedOne(o: { clean?: boolean } = {}) {
+    const x = await movedThenSplit();
+    const s = o.clean ? await later(x) : x.s;
+    const good = await readFile(copiesList(), "utf8");
+    await rm(copiesList());
+    const r = await destroyRaw(x.repo, x.stays.id, [s.id], "tester");
+    expect(saidOf(r).status).toBe("none");
+    await writeFile(copiesList(), good);
+    return { ...x, r, good };
+  }
+  const later = async (x: { repo: Repo; lib: Library; stays: Project }) => {
+    const path = await scratchFile(kit, "later.mp3", "made after the move");
+    return (await addSource({ ...kit, repo: x.repo, lib: x.lib }, x.stays, { type: "interview", title: "Later", identifiable: true, files: [{ path, role: "original", handling: "copy" }] })).assets[0]!;
+  };
+  const amendmentsOf = async (x: { repo: Repo; stays: Project }, r: { certificatePath: string }) => (await readDestruction(x.repo, x.stays.id, r.certificatePath)).amendments.length;
+
+  it("the copy is found once, with one amendment beside the certificate, which is not changed; the warning ends when the copy is gone", async () => {
+    const x = await missedOne();
+    const certificate = await readFile(x.r.certificatePath, "utf8");
+    await resumeDestruction(x.repo, x.stays.id);
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await warned(x.repo, x.stays.id)).toBe(true);
+    expect(await placesNow(x.repo, x.stays.id)).toEqual([x.X]);
+    const rec = await readDestruction(x.repo, x.stays.id, x.r.certificatePath);
+    expect(rec.amendments).toHaveLength(1);
+    expect(rec.problem).toBeUndefined();
+    expect(rec.certificate!.oldCopies).toMatchObject({ status: "pending", outstanding: [{ movedAt: MOVED_AT }] });
+    expect(await readFile(x.r.certificatePath, "utf8")).toBe(certificate);
+    await rm(x.X, { recursive: true });
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await warned(x.repo, x.stays.id)).toBe(false);
+    expect(await amendmentsOf(x, x.r)).toBe(2);
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await amendmentsOf(x, x.r)).toBe(2);
+  });
+
+  it("while its drive is not connected nothing is recorded; connected again, the copy is found", async () => {
+    const x = await missedOne();
+    await unplug(x.whole);
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await amendmentsOf(x, x.r)).toBe(0);
+    expect(await warned(x.repo, x.stays.id)).toBe(false);
+    await writeFile(copiesList(), x.good);
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await amendmentsOf(x, x.r)).toBe(1);
+    expect(await warned(x.repo, x.stays.id)).toBe(true);
+  });
+
+  it("a backup there that cannot be told does not hide what the copy holds of another destruction in the same pass", async () => {
+    const x = await movedThenSplit();
+    const b = await later(x);
+    await writeFile(join(x.X, "Backups", "Renamed - backup - modified 2026-11-10 0930.zip"), "not to be told");
+    const good = await readFile(copiesList(), "utf8");
+    await rm(copiesList());
+    const never = await destroyRaw(x.repo, x.stays.id, [b.id], "tester");
+    kit.clock.now = new Date(DUE.getTime() + 60_000);
+    const held = await destroyRaw(x.repo, x.stays.id, [x.s.id], "tester");
+    await writeFile(copiesList(), good);
+    await resumeDestruction(x.repo, x.stays.id);
+    expect([await amendmentsOf(x, never), await amendmentsOf(x, held)]).toEqual([0, 1]);
+  });
+
+  // Guards, but for the last lines of the second: nothing was looked at again before, so they were green then too.
+  it("a copy that never held the data: nothing recorded, no warning, also not once its drive is not connected", async () => {
+    const x = await missedOne({ clean: true });
+    await resumeDestruction(x.repo, x.stays.id);
+    await unplug(x.whole);
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await amendmentsOf(x, x.r)).toBe(0);
+    expect(await warned(x.repo, x.stays.id)).toBe(false);
+  });
+
+  it("two old copies whose drives give no answer in time, two destructions: each is asked once in a pass, and nothing is recorded", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    await rawSource(goes);
+    const [a, b] = [(await rawSource(stays)).assets[0]!, (await rawSource(stays, "a second recording")).assets[0]!];
+    const [B, C] = [join(kit.tmp, "B"), join(kit.tmp, "C")];
+    await moveTo(kit.lib, kit.repo, B);
+    const first = await openAt(B);
+    await moveTo(opened.at(-1)!, first, C);
+    const second = await openAt(C);
+    await moveTo(opened.at(-1)!, second, join(kit.tmp, "N"), [stays]);
+    const repo = await openAt(C);
+    const good = await readFile(copiesList(), "utf8");
+    await rm(copiesList());
+    kit.clock.now = DUE;
+    await destroyRaw(repo, stays.id, [a.id], "tester");
+    kit.clock.now = new Date(DUE.getTime() + 60_000);
+    await destroyRaw(repo, stays.id, [b.id], "tester");
+    await writeFile(copiesList(), good);
+    const asked: string[] = [];
+    // Each answers a little after the limit, so that it could be asked again for the second destruction.
+    oldCopyLookSeams.hang = (root) => {
+      asked.push(root);
+      return new Promise<OldPlaceLook>((done) => setTimeout(() => done("holds"), OLD_PLACE_LOOK_MS + 200));
+    };
+    try {
+      await resumeDestruction(repo, stays.id);
+    } finally {
+      delete oldCopyLookSeams.hang;
+    }
+    expect(asked).toEqual([kit.lib.root, B]);
+    expect(await warned(repo, stays.id)).toBe(false);
+    await new Promise((done) => setTimeout(done, 400));
+    await resumeDestruction(repo, stays.id);
+    expect((await oldCopiesAwaitingDeletion(repo, stays.id)).map((d) => d.oldCopies.length)).toEqual([2, 2]);
+  }, 30_000);
+
+  it("a copy left by a move made after the destruction is not looked at", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    await rawSource(goes);
+    const s = (await rawSource(stays)).assets[0]!;
+    kit.clock.now = DUE;
+    const r = await destroyRaw(kit.repo, stays.id, [s.id], "tester");
+    kit.clock.now = new Date(DUE.getTime() + 60_000);
+    const B = join(kit.tmp, "B");
+    await moveTo(kit.lib, kit.repo, B);
+    const first = await openAt(B);
+    await moveTo(opened.at(-1)!, first, join(kit.tmp, "N"), [stays]);
+    const repo = await openAt(B);
+    let looks = 0;
+    oldCopyLookSeams.hang = async () => (looks++, "holds");
+    try {
+      await resumeDestruction(repo, stays.id);
+    } finally {
+      delete oldCopyLookSeams.hang;
+    }
+    expect(looks).toBe(0);
+    expect(await amendmentsOf({ repo, stays }, { certificatePath: join(B, stays.folder, "retention", basename(r.certificatePath)) })).toBe(0);
+  });
+
+  it("the copy gone before the pass: nothing recorded", async () => {
+    const x = await missedOne();
+    await rm(x.X, { recursive: true });
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await amendmentsOf(x, x.r)).toBe(0);
+    expect(await warned(x.repo, x.stays.id)).toBe(false);
+  });
+});
