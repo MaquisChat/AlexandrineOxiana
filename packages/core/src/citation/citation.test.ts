@@ -677,6 +677,14 @@ describe.skipIf(!HAVE_BUNDLE)("rendering with the bundled styles", () => {
     expect(renderBibliography([law], "apa", "text")).toContain(printed);
   });
 
+  it.each([["de-DE", "und"], ["fr-FR", "et"], ["es-ES", "y"]])("FR-1022: so they do with the word for \"and\" of the citations' language (%s)", (locale, and) => {
+    const law = (number: string) => toCslItem(source("other", mt(["en", "original", "Street Trading Act"]), [], { issued: "2003-07-01", number }), OPTS);
+    // Each language has a dash of its own for a range.
+    const printed = (number: string) => renderBibliography([law(number)], "apa", "text", locale).replace(/[\u2010-\u2013]/gu, "-");
+    expect(printed(`7-1, 7-2 ${and} 7-3`)).toContain(`7-1, 7-2 ${and} 7-3`);
+    expect(printed("88-352")).toContain("88-352");
+  });
+
   it("FR-1022: pages typed with a plain hyphen are still a range", () => {
     const article = toCslItem(source("article-journal", mt(["en", "original", "Street Trading"]), [], { issued: "2003", page: "115-134" }), OPTS);
     expect(renderBibliography([article], "apa", "text")).toContain("115\u2013134");

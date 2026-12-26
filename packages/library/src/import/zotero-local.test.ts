@@ -1313,6 +1313,8 @@ processing:
     expect(byZoteroKey(await sources(p), "CCCC3333").assets).toHaveLength(1);
     // One file is there and one still missing: nothing to do, until that one arrives too.
     expect(await run()).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+    // The other one goes at the same time: one is missing before and after, but not the same.
+    await rm(join(dataDir, "storage", "TWOPDF02", "second.pdf"));
     await mkdir(join(dataDir, "storage", "TWOPDF01"), { recursive: true });
     await writeFile(join(dataDir, "storage", "TWOPDF01", "first.pdf"), await buildPdf({ extra: "first of two" }));
     expect(await run()).toMatchObject({ created: 0, updated: 1, unchanged: 4, failed: 0 });
