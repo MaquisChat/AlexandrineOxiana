@@ -1236,6 +1236,39 @@ describe("FR-1111: after a split, the library that stayed says nothing of altere
   });
 });
 
+describe("FR-1138: two splits one after the other, through the service", () => {
+  it("the project the first split took is not of the old library any more: not listed, not found, not checked, and not taken along by a whole move", async () => {
+    await start();
+    const { path, pid } = await libraryWithSources();
+    const make = async (name: string) => (await call({ method: "POST", url: "/projects", body: { name, governanceYaml: OPEN_GOV, encryption: { enabled: false } } })).json.project.id as string;
+    const second = await make("Second");
+    const stays = await make("Stays");
+    await svc!.state.idle();
+    const openAt = async (p: string) => {
+      const r = await call({ method: "POST", url: "/libraries/open", body: { path: p } });
+      expect([r.status, r.json.mode]).toEqual([200, "read-write"]);
+      await svc!.state.idle();
+    };
+    const names = async () => ((await call({ url: "/projects" })).json.projects as Array<{ name: string }>).map((p) => p.name).sort();
+    const place = (n: string) => join(tmp, "Moved", n);
+    expect(lastLine(await move(place("N1"), [second, stays])).done).toBe(true);
+    await openAt(path);
+    expect(await names()).toEqual(["Second", "Stays"]);
+    expect(lastLine(await move(place("N2"), [stays])).done).toBe(true);
+    await openAt(path);
+    expect(await names()).toEqual(["Stays"]);
+    expect(kindsNow()).toEqual([]);
+    expect((await call({ url: `/projects/${pid}/sources?text=harbour` })).status).toBe(404);
+    expect(Object.keys((await call({ url: "/libraries/integrity?sample=full" })).json.projectWarnings)).toEqual([stays]);
+    expect(lastLine(await move(place("N3"))).done).toBe(true);
+    await svc!.state.idle();
+    expect([svc!.state.session!.lib.root, await names()]).toEqual([place("N3"), ["Stays"]]);
+    await openAt(place("N1"));
+    expect(await names()).toEqual(["Study"]);
+    expect((await call({ url: `/projects/${pid}/sources` })).json.total).toBe(2);
+  });
+});
+
 describe("FR-1112: the old copy of a moved library, opened on the same computer", () => {
   it("no warning about its logs, and the check answers that they are intact", async () => {
     await start();

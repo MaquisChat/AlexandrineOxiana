@@ -26,7 +26,7 @@ import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
-import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, isClosed, openLibraryInternal, projectMovedAway, type Library, type LibraryJson } from "./library.js";
+import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, isClosed, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
 import { acquireLock, peekLock, readLock, releaseLock } from "./lock.js";
 import {
@@ -1489,15 +1489,17 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     }
     // FR-068 (R607 a): the mark carries the move's id, so that a mark is known to be this move's. Every reader keeps working
     // with marks that lack it (older builds wrote them), and older builds read this one (they need libraryId and movedAt).
-    const marker = JSON.stringify({ libraryId: j.libraryId, movedAt: deps.clock().toISOString(), toHint: sw.details.toHint, moveId: sw.moveId }, null, 2);
+    const mark = { libraryId: j.libraryId, movedAt: deps.clock().toISOString(), toHint: sw.details.toHint, moveId: sw.moveId };
     if (!rec.split) {
-      await oldWrite(MOVED_MARKER, marker);
+      await oldWrite(MOVED_MARKER, JSON.stringify(mark, null, 2));
       return;
     }
     // Moved project folders first (valid while library.json still names this library), then the
     // old folder becomes a separate library with its own id, remembering the one it was split from.
     for (const [i, f] of sw.movedFolders.entries()) {
-      await oldWrite(`${f}/${MOVED_MARKER}`, marker);
+      // FR-1138: with the project's id, so that a later split knows a copy of the mark laid into another project.
+      const projectId = await projectIdIn(join(oldRoot, ...f.split("/")));
+      await oldWrite(`${f}/${MOVED_MARKER}`, JSON.stringify({ ...mark, projectId }, null, 2));
       failSeam("split-mark", i + 1);
     }
     // FR-729: the moved projects' kept warnings went with them; the old library keeps the rest (nothing is in both). Run
@@ -1505,9 +1507,13 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     const warnings = await keptWarningsSplit(oldRoot, sw.movedProjectIds);
     if (warnings) await oldWrite(KEPT_WARNINGS_FILE, warnings.staying, 0o600);
     const meta = JSON.parse(await fsp.readFile(join(oldRoot, "library.json"), "utf8")) as LibraryJson;
+    // FR-1138: the old place went on since (this step was written but not recorded, and a later split gave the place another
+    // id): library.json and the place's entry in the registry are that split's now.
+    if (meta.libraryId !== j.libraryId && meta.libraryId !== sw.remainingLibraryId) return;
     const restName = meta.libraryId === sw.remainingLibraryId ? meta.name : `${sw.libraryName} (remaining projects)`;
     if (meta.libraryId !== sw.remainingLibraryId) {
-      await oldWrite("library.json", JSON.stringify({ ...meta, libraryId: sw.remainingLibraryId, name: restName, splitFrom: j.libraryId }, null, 2));
+      const movedAway = await movedAwayKeys(oldRoot, meta, sw, j.libraryId);
+      await oldWrite("library.json", JSON.stringify({ ...meta, libraryId: sw.remainingLibraryId, name: restName, splitFrom: j.libraryId, movedAway }, null, 2));
     }
     await registerLibrary({ libraryId: sw.remainingLibraryId!, name: restName, path: oldRoot }, deps);
   }
@@ -1551,6 +1557,45 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     projectsMovedAway: sw.projectsMovedAway ?? [],
     warnings,
   };
+}
+
+/**
+ * FR-1138: the projects that are not of the old library any more once this split is done (LibraryJson.movedAway): the ones
+ * this split moved, and the ones already moved away, by the folders as they are now (one may have been renamed by hand since
+ * the split was planned) and as they were then. Their marks are read, never written: each still belongs to its own move.
+ * Left out are a project worked in again since the split was planned, and a living one that holds a copy of another
+ * project's mark (the mark names the project it was written for; one by an older version of the app does not, and counts).
+ * For a mark that cannot be read now, the older list is kept as it is, and the folder is listed under the split before.
+ * Called while library.json still has the id of the library that is split.
+ */
+async function movedAwayKeys(oldRoot: string, meta: LibraryJson, sw: SwitchPlan, libraryId: string): Promise<string[]> {
+  const keys = new Set<string>();
+  const add = async (folder: string, from: string) => {
+    keys.add(movedAwayKey(from, { folder: folder.slice("Projects/".length) }));
+    const id = await projectIdIn(join(oldRoot, ...folder.split("/")));
+    if (id !== undefined) keys.add(movedAwayKey(from, { project: id }));
+  };
+  for (const f of sw.movedFolders) await add(f, libraryId);
+  const away = new Set(sw.projectsMovedAway ?? []);
+  for (const n of await fsp.readdir(join(oldRoot, "Projects"))) if (await projectMovedAway(oldRoot, n)) away.add(`Projects/${n}`);
+  for (const f of away) {
+    const mark = await fsp
+      .readFile(join(oldRoot, ...f.split("/"), MOVED_MARKER), "utf8")
+      .then((t) => JSON.parse(t) as { libraryId?: unknown; projectId?: unknown } | null)
+      .catch(() => undefined);
+    const id = mark?.libraryId;
+    if (typeof id === "string") {
+      if (!(await projectMovedAway(oldRoot, f.slice("Projects/".length)))) continue;
+      const here = await projectIdIn(join(oldRoot, ...f.split("/")));
+      if (typeof mark?.projectId === "string" && here !== undefined && here !== mark.projectId) continue;
+    }
+    if (typeof id !== "string" && Array.isArray(meta.movedAway)) for (const k of meta.movedAway) keys.add(k);
+    const from = typeof id === "string" ? id : meta.splitFrom;
+    if (from !== undefined) await add(f, from);
+    // Its project.json may not be readable now: the mark says which project it is.
+    if (from !== undefined && typeof mark?.projectId === "string") keys.add(movedAwayKey(from, { project: mark.projectId }));
+  }
+  return [...keys];
 }
 
 /**
