@@ -1549,7 +1549,7 @@ describe("review fixes round 2", () => {
 
     it("a copy that did not keep the times stays moved; another content is an ordinary project; no project.json: moved", async () => {
       const { rest, a, b } = await splitThenRest();
-      expect(await markOf(rest.root, a.folder)).toEqual({ libraryId: expect.any(String), movedAt: NOW, toHint: "host-A:Dest", moveId: expect.any(String), projectSha256: await shaOf(rest.root, a.folder) });
+      expect(await markOf(rest.root, a.folder)).toEqual({ libraryId: expect.any(String), movedAt: NOW, toHint: "host-A:Dest", moveId: expect.any(String), projectId: a.id, projectSha256: await shaOf(rest.root, a.folder) });
       const pj = join(rest.root, a.folder, "project.json");
       const name = basename(a.folder);
       await utimes(pj, later, later);
@@ -3700,6 +3700,9 @@ describe("FR-1113: the opening a move makes of its own new place tidies nothing"
     expect(await stat(record(dest)).catch(() => null)).toBeNull();
   });
 
+  /** A whole line of the sealed reasons that no entry of the log names. */
+  const LONE_REASON = `${JSON.stringify({ seq: 99, hash: "x" })}\n`;
+
   it("T3: everything else an opening tidies stays as it was copied: the finishing succeeds, also when it is itself cut once, and the first ordinary opening tidies all of it", async () => {
     const f = await fixture(CLOUD_OK_GOV, true);
     const root = f.lib.root;
@@ -3720,7 +3723,7 @@ describe("FR-1113: the opening a move makes of its own new place tidies nothing"
     }
     await mkdir(join(root, "changes"), { recursive: true });
     await writeFile(join(root, "changes", "2026-11.jsonl"), TORN);
-    await writeFile(join(root, "audit-reasons.jsonl"), `${JSON.stringify({ seq: 99, hash: "x" })}\n`);
+    await writeFile(join(root, "audit-reasons.jsonl"), `${LONE_REASON}${TORN}`);
     // Left-overs and a damaged record of earlier warnings.
     await mkdir(join(root, "Projects", ".creating-abc"));
     await writeFile(join(root, "Projects", ".creating-abc", "x.txt"), "left");
@@ -3742,7 +3745,7 @@ describe("FR-1113: the opening a move makes of its own new place tidies nothing"
     expect((await auditOf(dest, f.b.folder)).filter((e) => e.action === "key.recovery-activated")).toHaveLength(1);
     expect(await readdir(join(dest, "Projects"))).not.toContain(".creating-abc");
     expect(await readdir(dest)).not.toContain("tags.json.tmp-0123456789abcdef");
-    expect(await readFile(join(dest, "audit-reasons.jsonl"), "utf8")).toBe("");
+    expect(await readFile(join(dest, "audit-reasons.jsonl"), "utf8")).toBe(LONE_REASON); // only what was cut off goes (FR-1066)
     for (const file of [await lastLog(join(dest, "audit")), await lastLog(join(dest, f.a.folder, "changes")), join(dest, f.a.folder, "review", "pending.jsonl"), join(dest, f.a.folder, "jobs", "journal.jsonl"), join(dest, "changes", "2026-11.jsonl")]) {
       expect(await readFile(file, "utf8")).not.toContain("cut o");
     }
@@ -4429,7 +4432,7 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
     await later();
     const meta = join(src(), f.a.folder, "project.json");
     const before = await stat(meta);
-    await writeFile(meta, await readFile(meta)); // changed after the move: a living project again
+    await writeFile(meta, `${await readFile(meta, "utf8")}\n`); // changed after the move: a living project again
     const rest = await openAgain(src());
     const id2 = rest.lib.id;
     expect(names(rest.repo)).toBe("A,C,D");
@@ -4479,6 +4482,12 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
     expect(await listed()).toBe("D");
   });
 
+  /** A mark of an older version laid into another project: it does not say what its project.json was (FR-655). */
+  async function copyOldMark(from: string, to: string): Promise<void> {
+    const { projectSha256: _sha, ...mark } = JSON.parse(await readFile(markOf(from), "utf8")) as Record<string, string>;
+    await writeFile(markOf(to), JSON.stringify(mark, null, 2));
+  }
+
   /** Seven projects; the first split takes A and B to N1. */
   async function seven() {
     const f = await fixture();
@@ -4498,7 +4507,7 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
 
   it("a living project hidden by a copy of the last split's mark comes back at the next split, and stays", async () => {
     await seven();
-    await cp(markOf("Projects/A"), markOf("Projects/E"));
+    await copyOldMark("Projects/A", "Projects/E");
     const seen = [await listed()];
     await take(await openAgain(src()), "N2", ["C"]);
     seen.push(await listed());
@@ -4507,12 +4516,18 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
     expect(seen).toEqual(["C,C2,D,F", "C2,D,E,F", "C2,E,F"]);
   });
 
+  it("a copy of the last split's mark that says what its project.json was hides no other project (FR-655)", async () => {
+    await seven();
+    await cp(markOf("Projects/A"), markOf("Projects/E"));
+    expect(await listed()).toBe("C,C2,D,E,F");
+  });
+
   it("a project of the first split whose project.json cannot be read while the second is made stays away, also when its folder is renamed later; so does one listed after a living project with a copied mark", async () => {
     const f = await fixture();
     for (const n of ["AA", "C", "D"]) await addProject(f.repo, n);
     await take(f, "N1", ["A", "B"]);
     await later();
-    await cp(markOf("Projects/A"), markOf("Projects/AA"));
+    await copyOldMark("Projects/A", "Projects/AA");
     const meta = join(src(), "Projects", "A", "project.json");
     await rename(meta, join(tmp, "aside.json"));
     await take(await openAgain(src()), "N2", ["C"]);
@@ -4524,7 +4539,7 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
   it("a mark copied into a living project while the second split was stopped half marked does not hide it after the finishing", async () => {
     await seven();
     await secondHalfMarked();
-    await cp(markOf("Projects/A"), markOf("Projects/E"));
+    await copyOldMark("Projects/A", "Projects/E");
     expect((await finishMoveAt(join(tmp, "N2"), mkDeps()))?.verified).toBe(true);
     expect(await listed()).toBe("D,E,F");
     await take(await openAgain(src()), "N3", ["D"]);
@@ -4550,7 +4565,7 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
     await rest.lib.close();
     const meta = join(src(), f.a.folder, "project.json");
     const before = await stat(meta);
-    await writeFile(meta, await readFile(meta));
+    await writeFile(meta, `${await readFile(meta, "utf8")}\n`);
     expect((await completeMove(join(tmp, "N2"), mkDeps(), env)).verified).toBe(true);
     const c = JSON.parse(await readFile(join(src(), "Projects", "C", "project.json"), "utf8")) as { project: { id: string } };
     expect([...((await metaNow()).movedAway ?? [])].sort()).toEqual([...keysOf(f.id1, f.b), ...keysOf(id2, { id: c.project.id, folder: "Projects/C" })].sort());
@@ -4574,7 +4589,7 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
   it("a mark that names the library's own id, copied into a living project, hides it until the split after the next, as before FR-1138", async () => {
     await seven();
     await secondHalfMarked();
-    await cp(markOf("Projects/C"), markOf("Projects/E"));
+    await copyOldMark("Projects/C", "Projects/E");
     expect((await finishMoveAt(join(tmp, "N2"), mkDeps()))?.verified).toBe(true);
     expect(await listed()).toBe("D,F");
     await take(await openAgain(src()), "N3", ["D"]);
@@ -4601,12 +4616,14 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
     await later();
     const meta = join(src(), f.a.folder, "project.json");
     const t = await stat(meta);
-    await writeFile(meta, await readFile(meta));
+    const was = await readFile(meta, "utf8");
+    await writeFile(meta, `${was}\n`);
     expect(await listed()).toBe("A,C,D");
+    await writeFile(meta, was);
     await utimes(meta, t.atime, t.mtime);
     await take(await openAgain(src()), "N2", ["C"]);
     expect(await listed()).toBe("D");
-    await writeFile(meta, await readFile(meta));
+    await writeFile(meta, `${was}\n`);
     expect(await listed()).toBe("A,D");
   });
 

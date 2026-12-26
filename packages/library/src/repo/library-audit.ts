@@ -147,7 +147,6 @@ export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined
   // A library that never had a log, and that this computer never anchored, has nothing to compare.
   // `compareAnchors` false (FR-068, R607 c): not compared with this computer's record (no anchor, no "this computer wrote here").
   const problem = await unlessAsMoved(core.library, LIBRARY_AUDIT_DIR, events.length === 0 && !anchor ? null : checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined));
-  if (tidy()) await trimBrokenLastReason(core).catch(() => {});
   const at = core.clock().toISOString();
   const base = { at, actor: core.actor, device: core.device };
   let appended = false;
@@ -180,6 +179,8 @@ export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined
   if (problem) core.integrityWarnings.push({ projectId: "*", kind: problem.kind, detail: `the library's audit log: ${problem.detail}` });
   // An entry that failed as the library was lost is still said.
   if (!writable() && !failed) return;
+  // `tidy` false (FR-1113, the opening a move makes of its own new place): it stays for the next ordinary opening.
+  if (tidy()) await trimBrokenLastReason(core).catch(() => {});
   try {
     if (failed) throw (failed as { err: unknown }).err;
     if (!writable()) return;
