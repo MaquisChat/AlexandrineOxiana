@@ -400,7 +400,7 @@ async function within<T>(p: Promise<T>, ms: number, onLate: T): Promise<T> {
  * Asks one source its fixed question with `http` (the caller gives a fresh client, so that nothing cached answers in
  * the service's place; its `keyFor` adds OpenAlex's key by host): "answered" when the service answered (a 404 is an
  * answer), "key-refused" when it refused a key it was sent (401 or 403), "plan-cap" (Elicit's 400 for its plan),
- * "unreachable" otherwise — and, asking nothing, "paused" (Elicit during its five-minute pause), "needs-key" (Elicit without `key`) or "needs-email" (Unpaywall
+ * "unreachable" otherwise — and, asking nothing, "paused" (Elicit during its five-minute pause), "needs-key" (Elicit without `key`; also its 403, asked: the key's plan has no access) or "needs-email" (Unpaywall
  * without a well-formed `email`). Never throws.
  */
 export async function testSearchSource(
@@ -416,6 +416,7 @@ export async function testSearchSource(
     ac.abort();
     if (out.kind === "answered") return "answered";
     if (out.kind === "key-refused") return "key-refused";
+    if (out.kind === "no-plan") return "needs-key"; // the sentence that names the plan (FR-1039)
     if (out.kind === "plan-cap") return "plan-cap";
     if (out.kind === "paused") return "paused";
     return "unreachable";
@@ -440,6 +441,7 @@ export async function testSearchSource(
         sensitive: true,
         final429: () => true,
         final5xx: true,
+        refusedKeyFinal: true,
         ...(target.query ? { query: target.query } : {}),
       });
       if (body === null) return "answered"; // 404: the service answered that it has no such work

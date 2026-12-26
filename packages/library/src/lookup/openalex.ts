@@ -1,9 +1,11 @@
 /** OpenAlex: `https://api.openalex.org/works/doi:{doi}` and title search. */
 import { biblioOf, type Creator, type SourceType } from "@ao/core";
 import { clean, normalizeDate, parseName } from "../extract/names.js";
+import { isOpenAlexBudgetSpent, openAlexSearchPaused, openAlexSearchPausedUntil, pauseOpenAlexSearches, withoutCommands } from "../find/search.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 import { cleanBiblio, encodeDoi } from "./crossref.js";
 import { plainName, plainText } from "./plain-text.js";
+import { LookupHttpError, LookupLeftOutError, MAX_HOLD_MS, type GetOptions } from "./http.js";
 
 interface OpenAlexWork {
   doi?: string | null;
@@ -98,23 +100,60 @@ export function mapOpenAlex(w: OpenAlexWork, words?: string): LookupResult | nul
   };
 }
 
+const nowOf = (ctx: LookupContext) => (ctx.clock?.() ?? new Date()).getTime();
+
+/**
+ * FR-1039: what a lookup ends with while OpenAlex's free allowance of the day is spent. Nothing is waited for: a caller
+ * that leaves out services that ask to wait gets that (kept for "Look up again"; never further ahead than a hold, so
+ * that the kept time counts), any other the failed lookup it would have had after its retries.
+ */
+function allowanceSpent(ctx: LookupContext): Error {
+  ctx.debug?.("metadata lookup via openalex: its free daily allowance is used up");
+  if (ctx.askedToWait !== "leave-out") return new LookupHttpError("The metadata service answered HTTP 429", 429);
+  const now = nowOf(ctx);
+  return new LookupLeftOutError("api.openalex.org", Math.min(openAlexSearchPausedUntil(ctx.http) ?? now, now + MAX_HOLD_MS));
+}
+
+/** FR-1039: Find and acquire's rule and pause for the imports too: a 429 that shows the day's allowance spent is not retried and pauses every search. */
+async function asked<T>(ctx: LookupContext, ask: (rule: Pick<GetOptions, "final429">) => Promise<T>): Promise<T> {
+  try {
+    return await ask({ final429: (a) => isOpenAlexBudgetSpent(a, nowOf(ctx)) });
+  } catch (e) {
+    if (!(e instanceof LookupHttpError && e.status === 429 && e.rateLimit?.final)) throw e;
+    pauseOpenAlexSearches(ctx, e);
+    throw allowanceSpent(ctx);
+  }
+}
+
 export async function openAlexWork(doi: string, ctx: LookupContext): Promise<LookupResult | null> {
-  const w = await ctx.http.getJson<OpenAlexWork>(`https://api.openalex.org/works/doi:${encodeDoi(doi)}`, {
-    cacheKey: `openalex:doi:${doi}`,
-    ttlDays: 30,
-    ...requestRules(ctx),
-  });
+  const w = await asked(ctx, (rule) =>
+    ctx.http.getJson<OpenAlexWork>(`https://api.openalex.org/works/doi:${encodeDoi(doi)}`, {
+      cacheKey: `openalex:doi:${doi}`,
+      ttlDays: 30,
+      ...requestRules(ctx),
+      ...rule,
+    }),
+  );
   return w ? mapOpenAlex(w, ctx.ownTitle) : null;
 }
 
 export async function openAlexSearch(title: string, creator: string | undefined, ctx: LookupContext): Promise<LookupResult[]> {
-  const q = clean([title, creator].filter(Boolean).join(" "));
+  const q = withoutCommands(clean([title, creator].filter(Boolean).join(" ")));
   if (!q) return [];
   const url = `https://api.openalex.org/works?${new URLSearchParams({ search: q, "per-page": "5" })}`;
-  const res = await ctx.http.getJson<{ results?: OpenAlexWork[] }>(url, {
-    cacheKey: `openalex:search:${q.toLowerCase()}`,
-    ttlDays: 30,
-    ...requestRules(ctx),
-  });
+  // FR-1039: an answer kept before these words were asked in small letters may be a wrong "nothing", and the key ignores
+  // capitals: a question that holds one of them has a key of its own since.
+  const words = /(?<![\p{L}\p{N}])(?:and|or|not)(?![\p{L}\p{N}])/iu.test(q) ? "words:" : "";
+  const res = await asked(ctx, (rule) =>
+    ctx.http.getJson<{ results?: OpenAlexWork[] }>(url, {
+      cacheKey: `openalex:search:${words}${q.toLowerCase()}`,
+      ttlDays: 30,
+      ...requestRules(ctx),
+      ...rule,
+      beforeAsking: () => {
+        if (openAlexSearchPaused(ctx)) throw allowanceSpent(ctx);
+      },
+    }),
+  );
   return (res?.results ?? []).map((w) => mapOpenAlex(w, title)).filter((r): r is LookupResult => r !== null);
 }

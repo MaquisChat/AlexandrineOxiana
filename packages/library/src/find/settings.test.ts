@@ -285,6 +285,9 @@ describe("Test (R290 g)", () => {
     expect(await testSearchSource("record", "openalex", { http: client() })).toBe("unreachable");
     agent.get("https://elicit.com").intercept({ path: () => true, method: "POST" }).reply(401, "no");
     expect(await testSearchSource("record", "elicit", { http: client(), key: ELICIT_KEY })).toBe("key-refused");
+    // FR-1039: Elicit's 403 is the plan's (docs.elicit.com), not the key's.
+    agent.get("https://elicit.com").intercept({ path: () => true, method: "POST" }).reply(403, JSON.stringify({ error: { message: "API access is not available on your current plan. Upgrade to Pro or above to use the API." } }));
+    expect(await testSearchSource("record", "elicit", { http: client(), key: ELICIT_KEY })).toBe("needs-key");
     agent.get("https://elicit.com").intercept({ path: () => true, method: "POST" }).reply(400, JSON.stringify({ error: "maxResults exceeds your plan's limit" }));
     expect(await testSearchSource("record", "elicit", { http: client(), key: ELICIT_KEY })).toBe("plan-cap");
   });

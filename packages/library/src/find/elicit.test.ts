@@ -30,6 +30,8 @@ import { DEFAULT_SEARCH_SETTINGS } from "./types.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/find");
 const fixture = (n: string) => readFileSync(join(FIX, n), "utf8");
+/** OpenAlex's refusals (429) as its published request code builds them: headers and body (see the file). */
+const OA_429 = JSON.parse(fixture("openalex-429s-handbuilt.json")) as { daily: { headers: Record<string, string>; body: unknown } };
 const OA_KEY = "oakey-RECOGNISABLE-7f3a9c";
 const ELICIT_KEY = "elk-RECOGNISABLE-55e1b0";
 const EMAIL = "test-only@example.invalid";
@@ -157,6 +159,7 @@ describe("elicitSearch", () => {
   it("a 401, a 400 (the plan's cap), a 5xx, a timeout: no candidates, never an exception, and no note carries the key", async () => {
     for (const [status, body] of [
       [401, "unauthorised"],
+      [403, JSON.stringify({ error: { message: "API access is not available on your current plan. Upgrade to Pro or above to use the API." } })],
       [400, JSON.stringify({ error: "maxResults exceeds the limit of your plan" })],
       [500, "oops"],
     ] as const) {
@@ -330,7 +333,7 @@ describe("Elicit in the search", () => {
     expect(r.notes).toEqual(["elicit-failed"]);
     expect(r.candidates.length).toBeGreaterThan(0);
     expect(decideMatch(ref(LINE), r.candidates).kind).toBe("sure");
-    for (const status of [401, 400, 429, 503]) {
+    for (const status of [401, 403, 400, 429, 503]) {
       _resetElicitForTests();
       agent.get("https://api.crossref.org").intercept({ path: crPath(LINE), method: "GET" }).reply(200, fixture("crossref-distinction.json"), JSON_H);
       elicitReply(status, "no");
@@ -338,6 +341,21 @@ describe("Elicit in the search", () => {
       expect(again.candidates.map((c) => c.id), String(status)).toEqual(r.candidates.map((c) => c.id));
       expect(again.notes).toEqual(["elicit-failed"]);
     }
+  });
+});
+
+describe("an OpenAlex key that is refused (FR-1050)", () => {
+  it("makes Find no worse than no key: the search is sure of the work as without one", async () => {
+    agent.get("https://api.crossref.org").intercept({ path: () => true, method: "GET" }).reply(200, JSON.stringify({ message: { items: [] } }), JSON_H).persist();
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: `/works?search=${enc(LINE)}&per-page=5`, method: "GET" })
+      .reply((o) => (headersOf(o.headers).authorization ? { statusCode: 401, data: JSON.stringify({ error: "Invalid API key" }) } : { statusCode: 200, data: fixture("openalex-distinction.json"), responseOptions: JSON_H }))
+      .persist();
+    const r = await searchWorks(ref(LINE), ctx(client({ keyFor: (h) => (h === "api.openalex.org" ? OA_KEY : undefined) })), { sources: ["crossref", "openalex"] });
+    expect(r.notes).toEqual([]);
+    expect(decideMatch(ref(LINE), r.candidates).kind).toBe("sure");
+    expect(requests.filter((x) => x.origin === "https://api.openalex.org").map((x) => x.headers.authorization)).toEqual([`Bearer ${OA_KEY}`, undefined]);
   });
 });
 
@@ -391,7 +409,7 @@ describe("the keys' reach (R290 a): over every request a search, a people lookup
     let key: string | undefined;
     const http = client({ keyFor: (h) => (h === "api.openalex.org" ? key : undefined) });
     const oaPath = (t: string) => `/works?search=${enc(t)}&per-page=5`;
-    agent.get("https://api.openalex.org").intercept({ path: oaPath(LINE), method: "GET" }).reply(429, fixture("openalex-budget-429.json"), { headers: { "x-ratelimit-remaining": "0" } });
+    agent.get("https://api.openalex.org").intercept({ path: oaPath(LINE), method: "GET" }).reply(429, JSON.stringify(OA_429.daily.body), { headers: OA_429.daily.headers });
     const r1 = await searchWorks(ref(LINE), ctx(http), { sources: ["openalex"] });
     expect(r1.notes).toEqual(["openalex-budget"]);
     expect(openAlexSearchPaused(ctx(http))).toBe(true);
@@ -400,7 +418,7 @@ describe("the keys' reach (R290 a): over every request a search, a people lookup
     key = OA_KEY;
     expect(openAlexSearchPaused(ctx(http))).toBe(false);
     expect(openAlexSearchPausedUntil(http)).toBeUndefined();
-    agent.get("https://api.openalex.org").intercept({ path: oaPath(LINE), method: "GET" }).reply(429, fixture("openalex-budget-429.json"), { headers: { "x-ratelimit-remaining": "0" } });
+    agent.get("https://api.openalex.org").intercept({ path: oaPath(LINE), method: "GET" }).reply(429, JSON.stringify(OA_429.daily.body), { headers: OA_429.daily.headers });
     const r2 = await searchWorks(ref(LINE), ctx(http), { sources: ["openalex"] });
     expect(r2.notes).toEqual(["openalex-budget"]);
     // Changed again: lifted; back to the first key: still paused.

@@ -2167,7 +2167,7 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     current = { abs, b };
     let o: AttachOutcome | undefined;
     try {
-      [o] = await attach.attachFiles(projectId, [abs], { ...(persist ? { origin: { watchId: watchId! } } : {}), ...(collectionId ? { collectionId } : {}), stop: stopCtl.signal });
+      [o] = await attach.attachFiles(projectId, [abs], { ...(persist ? { origin: { watchId: watchId! } } : {}), ...(collectionId ? { collectionId } : {}), stop: stopCtl.signal, longRun: stopCtl });
     } catch (err) {
       deps.debug?.(`watched folder: import failed (${err instanceof Error ? err.name : "error"})`);
       o = { path: abs, outcome: "failed", reason: WATCH_REASONS.failed };
@@ -2757,7 +2757,7 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     attach: async (abs, b, toSourceId) => {
       current = { abs, b };
       try {
-        const o = (await attach.attachFiles(projectId, [abs], { toSourceId, stop: stopCtl.signal }))[0];
+        const o = (await attach.attachFiles(projectId, [abs], { toSourceId, stop: stopCtl.signal, longRun: stopCtl }))[0];
         // FR-780: let go by this watch's stop before anything was written (the act refuses as one asked of a stopped watch).
         if (o?.outcome === "cancelled" && !o.reason && stopped) throw new WatchStoppedError();
         return o;

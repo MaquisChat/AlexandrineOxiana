@@ -105,6 +105,72 @@ const client = (sleep: (ms: number) => Promise<void>) =>
 const get = (http: HttpClient, name: string, extra: { signal?: AbortSignal; askedToWait?: "leave-out" } = {}) =>
   http.getJson(`${ORIGIN}/w/${name}`, { cacheKey: name, sensitive: true, onSend: () => sent.push({ path: `/w/${name}`, at: now }), ...extra });
 
+describe("FR-1039: Crossref's own limits since December 2025", () => {
+  /** Asks Crossref the questions one behind the other; the gaps (ms) between the requests as they left. */
+  const gaps = async (questions: string[], email?: string) => {
+    agent.get("https://api.crossref.org").intercept({ path: () => true, method: "GET" }).reply(200, "{}", { headers: { "content-type": "application/json" } }).persist();
+    const http = new HttpClient({ libraryRoot: join(tmp, "Lib"), dispatcher: agent, clock: () => now, sleep: instantSleep([]), env: {}, ...(email ? { contactEmailFor: () => email } : {}) });
+    await Promise.all(questions.map((q, i) => http.getJson(`https://api.crossref.org/works${q}`, { cacheKey: `${i}`, sensitive: true, onSend: () => sent.push({ path: q, at: now }) })));
+    expect(sent.map((x) => x.path)).toEqual(questions);
+    return sent.slice(1).map((x, i) => Math.round(x.at - sent[i]!.at));
+  };
+  const SEARCHES = ["?query.bibliographic=a&rows=5", "?query.bibliographic=b&rows=5", "?query.bibliographic=c&rows=5"];
+
+  it("without an e-mail address: one search a second", async () => {
+    expect(await gaps(SEARCHES)).toEqual([1000, 1000]);
+  });
+  it("with an e-mail address: three searches a second", async () => {
+    expect(await gaps(SEARCHES, "test-only@example.invalid")).toEqual([333, 333]);
+  });
+  it("questions for a DOI keep their pace, five a second", async () => {
+    expect(await gaps(["/10.5555%2Fa", "/10.5555%2Fb", "/10.5555%2Fc"])).toEqual([200, 200]);
+  });
+  it("a question for a DOI does not wait behind a search that waits for its second (real time)", async () => {
+    agent.get("https://api.crossref.org").intercept({ path: () => true, method: "GET" }).reply(200, "{}", { headers: { "content-type": "application/json" } }).persist();
+    const http = new HttpClient({ libraryRoot: join(tmp, "Lib"), dispatcher: agent, env: {} });
+    const left: string[] = [];
+    const ask = (q: string) => http.getJson(`https://api.crossref.org/works${q}`, { cacheKey: q, sensitive: true, onSend: () => left.push(q) });
+    await Promise.all([ask(SEARCHES[0]!), ask(SEARCHES[1]!), ask("/10.5555%2Fa"), ask("/10.5555%2Fb")]);
+    expect(left).toHaveLength(4);
+    expect(left[3]).toBe(SEARCHES[1]); // both DOI questions left before it
+  });
+  it("a search that is not sent (stopped, or left out by a hold, while it waits for Crossref's one place) gives its turn back: the next search is sent", async () => {
+    agent.get("https://api.crossref.org").intercept({ path: () => true, method: "GET" }).reply(200, "{}", { headers: { "content-type": "application/json" } }).persist();
+    for (const how of ["stopped", "held"] as const) {
+      // Crossref's answer to the first question is held back, so that its one place stays taken.
+      let release!: () => void;
+      let asked!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const inTheAir = new Promise<void>((r) => (asked = r));
+      class Gated extends Counting {
+        override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler): boolean {
+          if (!String(opts.path).endsWith("first")) return super.dispatch(opts, handler);
+          asked();
+          void gate.then(() => super.dispatch(opts, handler));
+          return true;
+        }
+      }
+      const http = new HttpClient({ libraryRoot: join(tmp, "Lib"), dispatcher: new Gated(agent), clock: () => now, sleep: instantSleep([]), env: {} });
+      const ask = (q: string, extra: { signal?: AbortSignal; askedToWait?: "leave-out" } = {}) => http.getJson(`https://api.crossref.org/works${q}`, { cacheKey: q, sensitive: true, ...extra });
+      dispatched = [];
+      const first = ask("/10.5555%2Ffirst");
+      await inTheAir;
+      const stop = new AbortController();
+      const search = ask(SEARCHES[0]!, how === "stopped" ? { signal: stop.signal } : { askedToWait: "leave-out" });
+      search.catch(() => {});
+      await new Promise((r) => setTimeout(r, 20)); // it has its turn and waits for the place
+      if (how === "stopped") stop.abort(new Error("the run was stopped"));
+      else http.holdUntil("api.crossref.org", now + 60_000);
+      release();
+      await first;
+      if (how === "stopped") await expect(search).rejects.toThrow("the run was stopped");
+      else await expect(search).rejects.toBeInstanceOf(LookupLeftOutError);
+      await ask(SEARCHES[1]!);
+      expect([how, dispatched]).toEqual([how, ["/works/10.5555%2Ffirst", `/works${SEARCHES[1]}`]]);
+    }
+  });
+});
+
 describe("FR-768, FR-753 (2): a slot not used is given back; pacing is never skipped", () => {
   it("two live callers: the second is sent a full gap after the first (pacing holds)", async () => {
     const waits: number[] = [];

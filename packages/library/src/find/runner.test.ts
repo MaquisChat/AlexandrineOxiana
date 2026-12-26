@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createBulkImport } from "../import/bulk/index.js";
 import { bibtexAdapter } from "../import/refman.js";
@@ -72,6 +73,11 @@ vi.mock("./file-check.js", async (orig) => {
 // The world: a library with an index, made-up search services, a fake clock and fake timers.
 
 const NOW = Date.parse("2026-11-13T10:00:00.000Z");
+/** OpenAlex's refusals (429) as its published request code builds them: headers and body (see the file). */
+const OA_429 = JSON.parse(readFileSync(new URL("../../tests/fixtures/find/openalex-429s-handbuilt.json", import.meta.url), "utf8")) as Record<
+  "daily" | "firstDollar",
+  { headers: Record<string, string>; body: unknown }
+>;
 const GOV = (extra = "") => `identifiability:
   containsIdentifiable: false
 encryption:
@@ -221,7 +227,8 @@ function mockServices(): void {
   agent = new MockAgent();
   agent.disableNetConnect();
   const json = (body: unknown) => ({ statusCode: 200, data: JSON.stringify(body), responseOptions: { headers: { "content-type": "application/json" } } });
-  const BUDGET = { statusCode: 429, data: JSON.stringify({ error: "Rate limit exceeded", message: "You have exceeded your daily budget." }) };
+  const refused = (r: { headers: Record<string, string>; body: unknown }) => ({ statusCode: 429, data: JSON.stringify(r.body), responseOptions: { headers: r.headers } });
+  const BUDGET = refused(OA_429.daily);
   const oa = agent.get("https://api.openalex.org");
   oa.intercept({ path: (p: string) => p.startsWith("/authors?"), method: "GET" })
     .reply((o) => {
@@ -267,8 +274,13 @@ function mockServices(): void {
         if (a === "fail") return { statusCode: 503, data: "unavailable" };
         // FR-765: a same-site redirect (followed by the client) to the search for "<text> onward".
         if (a === "moved") return { statusCode: 302, data: "", responseOptions: { headers: { location: `/works?search=${encodeURIComponent(`${text} onward`)}` } } };
-        // OpenAlex's free daily allowance is spent (F2 pauses OpenAlex until 00:00 UTC by the client's clock).
-        if (a === "budget") return { statusCode: 429, data: JSON.stringify({ error: "Rate limit exceeded", message: "You have exceeded your daily budget." }) };
+        // OpenAlex's free daily allowance is spent (F2 pauses OpenAlex for as long as the answer says: until 00:27 UTC).
+        if (a === "budget") return BUDGET;
+        // FR-1039: a new OpenAlex account's pace: refused once with a short wait, then the service has nothing.
+        if (a === "pace") {
+          answers.set(text, { ...answers.get(text), [service]: undefined });
+          return refused(OA_429.firstDollar);
+        }
         const body = a ?? (service === "crossref" ? cr() : OA_EMPTY);
         // FR-1038: Crossref gives only the fields asked for, and refuses a name it does not know.
         const said = service === "crossref" ? crossrefSearchAnswer(String(o.path), body) : { statusCode: 200, data: JSON.stringify(body) };
@@ -2136,14 +2148,14 @@ describe("last round", () => {
     const e = (await entryOf(p, id))!;
     expect(e.state).toBe("looking-up");
     expect(e.attempts).toBe(0);
-    // The pause ends at the next 00:00 UTC (the fake clock is at 10:00).
-    expect(e.nextTryAt).toBe("2026-11-14T00:00:00.000Z");
-    // OpenAlex has its allowance back after midnight: it is asked again, and only now, with every source answered,
+    // The pause ends when OpenAlex said, past midnight UTC too (the fake clock is at 10:00).
+    expect(e.nextTryAt).toBe("2026-11-14T00:27:00.000Z");
+    // OpenAlex has its allowance back then: it is asked again, and only now, with every source answered,
     // may the entry say Not found (both find nothing).
     know(LINE, cr(), OA_EMPTY);
     const openAlexAsked = () => gated.sent.filter((x) => x.service === "openalex").length;
     const before = openAlexAsked();
-    timers.advance(Date.parse("2026-11-14T00:00:00.000Z") - timers.now - 1);
+    timers.advance(Date.parse("2026-11-14T00:27:00.000Z") - timers.now - 1);
     await new Promise((res) => setTimeout(res, 30));
     expect(openAlexAsked()).toBe(before);
     timers.advance(1);
@@ -2151,6 +2163,23 @@ describe("last round", () => {
     expect(openAlexAsked()).toBe(before + 1);
     expect((await entryOf(p, id))!.state).toBe("not-found");
     expect((await entryOf(p, id))!.reason).toBeUndefined();
+  });
+
+  it("FR-1039: a new OpenAlex account's pace (429, wait 3 seconds) is no spent allowance: the entry is not put off till the day's reset", async () => {
+    // The client gives up at once here (no retries of its own), so the entry goes the ordinary way: a minute, then again.
+    know(LINE, cr(), "pace");
+    const p = await project();
+    const r = runner();
+    const { added } = await r.add(p.id, [LINE]);
+    const id = added[0]!.id;
+    await until(async () => !!(await entryOf(p, id))?.nextTryAt && timers.pending.size === 1, "the wait");
+    const e = (await entryOf(p, id))!;
+    expect(e).toMatchObject({ state: "looking-up", attempts: 1, nextTryAt: new Date(NOW + FIND_RETRY_DELAYS_MS[0]!).toISOString() });
+    expect(e.reason?.code).not.toBe("budget");
+    timers.advance(FIND_RETRY_DELAYS_MS[0]!);
+    await settled(p, id);
+    expect(gated.sent.filter((x) => x.service === "openalex")).toHaveLength(2);
+    expect((await entryOf(p, id))!.state).toBe("not-found");
   });
 
   it("N3: a source that failed and the rest finding nothing follows the ordinary retries", async () => {
@@ -2781,17 +2810,17 @@ describe("F8: an author alone — the person, then their works", () => {
     const id = added[0]!.id;
     await until(async () => (await entryOf(p, id))?.reason?.code === "budget", "the entry to wait for the allowance");
     const e = (await entryOf(p, id))!;
-    expect(e).toMatchObject({ state: "looking-up", chosen: "A5001", nextTryAt: "2026-11-14T00:00:00.000Z", attempts: 0 });
+    expect(e).toMatchObject({ state: "looking-up", chosen: "A5001", nextTryAt: "2026-11-14T00:27:00.000Z", attempts: 0 });
     expect(e.works).toBeUndefined();
     expect(e.people!.map((x) => x.id)).toEqual(["A5001"]);
     // Paused: nothing more is asked of OpenAlex's searches meanwhile.
     timers.advance(60 * 60_000);
     await new Promise((res) => setTimeout(res, 50));
     expect(askedWorks).toHaveLength(2);
-    // After midnight UTC the allowance is back: the works are asked again (not the people; page 1 is in the lookup
+    // At the time told the allowance is back: the works are asked again (not the people; page 1 is in the lookup
     // cache), and the entry is choose-works.
     worksTrouble.clear();
-    timers.advance(Date.parse("2026-11-14T00:00:00.000Z") - timers.now + 1);
+    timers.advance(Date.parse("2026-11-14T00:27:00.000Z") - timers.now + 1);
     await stateIs(p, id, "choose-works");
     expect(askedPeople).toHaveLength(1);
     expect(askedWorks.map((w) => w.page)).toEqual([1, 2, 2]);
@@ -2805,7 +2834,7 @@ describe("F8: an author alone — the person, then their works", () => {
     const r = runner();
     const { added } = await r.add(p.id, [NAME]);
     await until(async () => (await entryOf(p, added[0]!.id))?.reason?.code === "budget", "the entry to wait");
-    expect((await entryOf(p, added[0]!.id))!).toMatchObject({ state: "looking-up", nextTryAt: "2026-11-14T00:00:00.000Z" });
+    expect((await entryOf(p, added[0]!.id))!).toMatchObject({ state: "looking-up", nextTryAt: "2026-11-14T00:27:00.000Z" });
     expect((await entryOf(p, added[0]!.id))!.candidates).toBeUndefined();
   });
 
@@ -3075,7 +3104,7 @@ describe("F8: an author alone — the person, then their works", () => {
     singleWorks.set("W1002", "budget");
     const { added: k2 } = await r.chooseWorks(p.id, added[0]!.id, ["W1002"]);
     await until(async () => (await entryOf(p, k2[0]!.id))?.reason?.code === "budget", "the child to wait for the allowance");
-    expect((await entryOf(p, k2[0]!.id))!).toMatchObject({ state: "looking-up", attempts: 0, nextTryAt: "2026-11-14T00:00:00.000Z" });
+    expect((await entryOf(p, k2[0]!.id))!).toMatchObject({ state: "looking-up", attempts: 0, nextTryAt: "2026-11-14T00:27:00.000Z" });
   });
 
   for (const [what, change] of [
@@ -4747,6 +4776,22 @@ describe("F11: the free copy of a record the queue completed", () => {
     expect(await r.retry(p.id, eid)).toMatchObject({ state: "looking-for-copy" });
   });
 
+  it("FR-1039: Europe PMC's PDF address answers 404, as it does for days at a time: tried again on the same waits, not for ever, then Try again; the file is there later", async () => {
+    const A = "https://europepmc.org/articles/PMC955550001?pdf=render";
+    oaCopies.set(ZORBLATT.doi!, [A]);
+    const { p, r, eid } = await recordMade();
+    await waitsToRetry(p, eid, 1);
+    await retriesRunOut(p, eid);
+    const e = (await entryOf(p, eid))!;
+    expect(e).toMatchObject({ state: "no-open-copy", attempts: FIND_RETRY_DELAYS_MS.length + 1, reason: { code: "copy-not-downloaded" }, offers: [{ host: "europepmc.org" }] });
+    expect(e.nextTryAt).toBeUndefined();
+    expect(timers.pending.size).toBe(0);
+    files.set(A, await good());
+    expect(await r.retry(p.id, eid)).toMatchObject({ state: "looking-for-copy", attempts: 0 });
+    await copyDone(p, eid);
+    expect((await entryOf(p, eid))!).toMatchObject({ state: "needs-check", reason: { code: "file-looks-right" } });
+  });
+
   it("R379 (FR-A17): a second attempt that gets the file holds it for the researcher's check exactly as a first would", async () => {
     const A = "https://arxiv.org/pdf/2101.00001";
     oaCopies.set(ZORBLATT.doi!, [A]);
@@ -5452,7 +5497,7 @@ describe("R297 c: a key added wakes the entries waiting for OpenAlex's daily all
     const p = await project();
     const r = runner({ http: keyedHttp() });
     const id = await waitingForAllowance(r, p, LINE);
-    expect((await entryOf(p, id))!).toMatchObject({ state: "looking-up", nextTryAt: "2026-11-14T00:00:00.000Z" });
+    expect((await entryOf(p, id))!).toMatchObject({ state: "looking-up", nextTryAt: "2026-11-14T00:27:00.000Z" });
     expect(oaAuth).toEqual([""]);
     // The key is saved; OpenAlex, asked with it, has an allowance.
     key = KEY;

@@ -29,8 +29,8 @@ export interface LookupContext {
   tz?: string;
   clock?: () => Date;
   /**
-   * Lookup made for an encrypted project: responses are cached in memory only and the plain-HTTP
-   * Library of Congress endpoint is never used (R52). Fail-closed: anything but an explicit
+   * Lookup made for an encrypted project: responses are cached in memory only and the
+   * Library of Congress is never asked (R52). Fail-closed: anything but an explicit
    * `false` counts as sensitive. `lookupContextFor` sets it from the project.
    */
   sensitive?: boolean;
@@ -51,6 +51,11 @@ export interface LookupContext {
    * watched folder's bringing-in; absent, every lookup waits as before (Bulk Import, Zotero, Find and acquire).
    */
   askedToWait?: "leave-out";
+  /**
+   * FR-1039: the long work that this context serves a part of (a watched folder: each file has its own context). That a
+   * service gave no answer in time is remembered by it, for ten minutes; absent, by the context, as long as that lasts.
+   */
+  longRun?: object;
   /** Decision 31 (c), R585 M2: passed to every request of this context (`GetOptions.onSend`): told when a request leaves. */
   onSend?: () => void;
   /**

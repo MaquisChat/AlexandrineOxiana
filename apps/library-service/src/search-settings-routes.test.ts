@@ -7,6 +7,7 @@
  * The keys and e-mail addresses are made up and recognisable; every log line, error answer, event and settings file of
  * this file is searched for them.
  */
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +28,10 @@ import type { ServiceEvent } from "./events.js";
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
 const EXT = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+/** OpenAlex's refusals (429) as its published request code builds them: headers and body (see the file). */
+const OA_429 = JSON.parse(readFileSync(new URL("../../../packages/library/tests/fixtures/find/openalex-429s-handbuilt.json", import.meta.url), "utf8")) as {
+  daily: { headers: Record<string, string>; body: unknown };
+};
 const OA_KEY = "oakey-RECOGNISABLE-7f3a9c";
 const ELICIT_KEY = "elk-RECOGNISABLE-55e1b0";
 const CROSSREF_EMAIL = "crossref-only@example.invalid";
@@ -95,7 +100,7 @@ function mockServices(): void {
     .intercept({ path: () => true, method: "GET" })
     .reply((o) =>
       // R297 c: OpenAlex's free daily allowance spent for requests without a key (a test sets it).
-      oaSpentWithoutKey && !headersOf(o.headers).authorization ? { statusCode: 429, data: JSON.stringify({ error: "Rate limit exceeded", message: "You have exceeded your daily budget." }) } : json({ meta: { count: 0 }, results: [] }),
+      oaSpentWithoutKey && !headersOf(o.headers).authorization ? { statusCode: 429, data: JSON.stringify(OA_429.daily.body), responseOptions: { headers: OA_429.daily.headers } } : json({ meta: { count: 0 }, results: [] }),
     )
     .persist();
   agent.get("https://elicit.com").intercept({ path: "/api/v2/search/papers", method: "POST" }).reply(() => (elicitStatus === 200 ? json({ papers: [] }) : { statusCode: elicitStatus, data: "no" })).persist();
@@ -730,6 +735,18 @@ describe("Test (R290 g)", () => {
     expect(requests).toHaveLength(1);
     expect(requests[0]!.headers.authorization).toBe(`Bearer ${ELICIT_KEY}`);
     expect(JSON.parse(requests[0]!.body!)).toEqual({ query: "Distinction Bourdieu", maxResults: 10 });
+  });
+
+  it("FR-1039: Elicit's 403 (the plan has no access) is said as that, by Test and on the row; a 401 is the key", async () => {
+    await start();
+    await call({ method: "PUT", url: "/secrets/elicit-api-key", body: { apiKey: ELICIT_KEY } });
+    const note = async () => (await call({ url: "/settings/search-sources" })).json.record.find((x: { id: string }) => x.id === "elicit").note;
+    elicitStatus = 403;
+    expect((await call({ method: "POST", url: "/settings/search-sources/record/elicit/test" })).json).toEqual({ ok: false, sentence: "Needs your Elicit API key (Pro plan or higher)" });
+    expect(await note()).toBe("Needs your Elicit API key (Pro plan or higher)");
+    elicitStatus = 401;
+    expect((await call({ method: "POST", url: "/settings/search-sources/record/elicit/test" })).json).toEqual({ ok: false, sentence: SEARCH_TEST_TEXT.keyRefused });
+    expect(await note()).toBe(SEARCH_SETTINGS_TEXT.elicitKeyRefused);
   });
 
   it("R298 c: a Test of Elicit during its five-minute pause asks nothing and answers the pause's own sentence (the row's note)", async () => {

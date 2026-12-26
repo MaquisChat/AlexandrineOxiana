@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { verifyChain, type AuditEvent } from "@ao/core";
 import { LOOKUP_WAITING_TEXT, LOOK_UP_AGAIN_TEXT, lookUpGaveUpText } from "@ao/shared";
 import { MockAgent } from "undici";
-import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { FIXTURE_DOI, buildDoiPdf, buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -27,7 +27,7 @@ import { importChange, projectDataKey, type Repo } from "../repo/repo.js";
 import { openTestRepo, sameRepository } from "../repo/testing.js";
 import { createAttach } from "./attach.js";
 import { decideReview } from "./bulk/review.js";
-import { LOOK_SEND_OP, LOOK_UP_AGAIN_OP, dueLookUps, lookUpAgain } from "./look-again.js";
+import { LOOK_SEND_OP, LOOK_UP_AGAIN_OP, dueLookUps, lookUpAgain, serviceHeldUntil } from "./look-again.js";
 import { LOOK_UP_AGAIN_BOUNDS, lookUpNow } from "./look-up-state.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/lookup");
@@ -446,6 +446,100 @@ describe("lookUpAgain refuses early and writes nothing", () => {
     expect(await lookUpAgain(repo, fresh, p.id, e!.id, { by: "automatic", now: new Date(now) })).toEqual({ done: false, why: "not-due" });
     expect(sent).toEqual([]);
     expect(await snapshot(lib.root)).toEqual(snap);
+  });
+
+  it("FR-1039: OpenAlex's free allowance of the day spent — an attached file's title waits, nothing is asked before OpenAlex's own time, by nobody; then it is found", async () => {
+    const { daily } = JSON.parse(readFileSync(join(FIX, "../find/openalex-429s-handbuilt.json"), "utf8")) as { daily: { headers: Record<string, string>; body: unknown } };
+    const p = await project();
+    const http = client();
+    const start = now;
+    answers["api.openalex.org"] = () => ({ statusCode: 429, data: JSON.stringify(daily.body), headers: daily.headers });
+    const attach = createAttach({ repo, http });
+    const [first] = await attach.attachFiles(p.id, [await put("a.pdf", await notesPdf())]);
+    expect(first).toMatchObject({ outcome: "needs-review", reason: LOOKUP_WAITING_TEXT });
+    expect(sent).toHaveLength(1);
+    // An hour later the client's hold on the service has ended; the day's allowance is still spent: nothing is asked.
+    now = start + 61 * MIN;
+    const [second] = await attach.attachFiles(p.id, [await put("b.pdf", await notesPdf("Market days in the northern valleys"))]);
+    expect(second).toMatchObject({ outcome: "needs-review", reason: LOOKUP_WAITING_TEXT });
+    const e = (await entries(p)).find((x) => x.sourceId === first!.sourceId)!;
+    expect(await lookUpAgain(repo, http, p.id, e.id, { by: "automatic", now: new Date(now) })).toEqual({ done: false, why: "not-due" });
+    // The researcher is told when it can work: OpenAlex's own time.
+    expect(await lookUpAgain(repo, http, p.id, e.id, { by: "researcher", now: new Date(now) })).toEqual({ done: false, why: "not-yet", notBefore: new Date(start + 52_020_000).toISOString() });
+    // The client's own hold ends later than the allowance comes back: the later of the two counts.
+    const held = vi.spyOn(http, "heldUntil").mockReturnValue(start + 60_000_000);
+    expect(serviceHeldUntil(http, "openalex", {}, now)).toBe(start + 60_000_000);
+    held.mockRestore();
+    expect(serviceHeldUntil(http, "openalex", {}, now)).toBe(start + 52_020_000);
+    // The time KEPT on an entry is never further ahead than an hour (a later one would be read as a wrong clock's).
+    const s2 = (await entries(p)).find((x) => x.sourceId === second!.sourceId)!;
+    const hour = new Date(now + 60 * MIN).toISOString();
+    expect(s2.leftOut!.map((l) => l.notBefore)).toEqual([hour]);
+    expect(lookUpNow(s2, new Date(now))).toEqual({ canLookUpNow: false, notBefore: hour });
+    expect(sent).toHaveLength(1);
+    // The same for a title left waiting while the entry's other lookup is asked.
+    await patch(p, e, { leftOut: [e.leftOut![0]!, { ...e.leftOut![0]!, identifier: "doi:10.5555/free.1", services: ["crossref"] }] });
+    answers["api.crossref.org"] = () => ({ statusCode: 404 });
+    expect(await lookUpAgain(repo, http, p.id, e.id, { by: "researcher", now: new Date(now) })).toMatchObject({ done: true, sent: 1, services: ["crossref"] });
+    const kept = (await entry(p, e.id)).leftOut!;
+    expect(kept[0]!.notBefore).toBe(hour);
+    expect(kept[1]!.outcome).toBe("nothing");
+    expect(sent.filter((x) => x.startsWith("api.openalex.org"))).toHaveLength(1);
+    // What was left out is not lost: once the allowance is back it is looked up.
+    now = start + 52_020_000 + MIN;
+    answers["api.openalex.org"] = () => SEARCH;
+    expect((await dueLookUps(repo, p.id, new Date(now))).map((d) => d.entryId)).toContain(e.id);
+    expect(await lookUpAgain(repo, http, p.id, e.id, { by: "automatic", now: new Date(now) })).toMatchObject({ done: true, sent: 1 });
+    expect(sent.filter((x) => x.startsWith("api.openalex.org"))).toHaveLength(2);
+  });
+
+  it("FR-1039: the spent allowance holds only titles — a DOI left out for OpenAlex (free to ask) is asked once the client's hold has ended", async () => {
+    const { daily } = JSON.parse(readFileSync(join(FIX, "../find/openalex-429s-handbuilt.json"), "utf8")) as { daily: { headers: Record<string, string>; body: unknown } };
+    const p = await project();
+    const http = client();
+    answers["api.openalex.org"] = () => ({ statusCode: 429, data: JSON.stringify(daily.body), headers: daily.headers });
+    const [e] = await attached(p, http, [notesPdf()]);
+    expect(sent).toHaveLength(1);
+    const doi: LeftOutLookup = { identifier: "doi:10.5555/free.1", services: ["openalex"], why: "asked-to-wait" };
+    await patch(p, e!, { leftOut: [e!.leftOut![0]!, doi] });
+    answers["api.openalex.org"] = () => ({ statusCode: 404 });
+    now += 61 * MIN;
+    expect(await lookUpAgain(repo, http, p.id, e!.id, { by: "automatic", now: new Date(now) })).toMatchObject({ done: true, sent: 1, services: ["openalex"] });
+    expect(sent).toHaveLength(2);
+    expect(decodeURIComponent(sent[1]!)).toContain("10.5555/free.1");
+    // The title still waits.
+    expect((await entry(p, e!.id)).leftOut!.map((l) => l.outcome)).toEqual([undefined, "nothing"]);
+  });
+
+  it("FR-1039: a silent Library of Congress is tried once for all the books of one look-up", async () => {
+    const p = await project();
+    const http = client();
+    answers["api.openalex.org"] = () => WAIT_60;
+    const [e] = await attached(p, http, [notesPdf()]);
+    const isbn = (n: string): LeftOutLookup => ({ identifier: `isbn:${n}`, services: ["loc"], why: "failed" });
+    await patch(p, e!, { leftOut: [isbn("9780306406157"), isbn("9781861972712")] });
+    let tried = 0;
+    agent
+      .get("https://lx2.loc.gov")
+      .intercept({ path: () => (tried++, true), method: "GET" })
+      .replyWithError(Object.assign(new Error("Connect Timeout Error"), { code: "UND_ERR_CONNECT_TIMEOUT" }))
+      .persist();
+    now += 2 * MIN;
+    expect(await lookUpAgain(repo, http, p.id, e!.id, { by: "researcher", now: new Date(now) })).toMatchObject({ done: true, sent: 1, state: { state: "failed" } });
+    expect(tried).toBe(1);
+  });
+
+  it("FR-1039: an encrypted project's book is never asked of the Library of Congress, also when it was left out for it", async () => {
+    const p = await project(true);
+    const http = client();
+    answers["api.openalex.org"] = () => WAIT_60;
+    const [e] = await attached(p, http, [notesPdf()]);
+    await patch(p, e!, { leftOut: [{ identifier: "isbn:9780306406157", services: ["loc"], why: "failed" }] });
+    let tried = 0;
+    agent.get("https://lx2.loc.gov").intercept({ path: () => (tried++, true), method: "GET" }).reply(404, "").persist();
+    now += 2 * MIN;
+    await lookUpAgain(repo, http, p.id, e!.id, { by: "researcher", now: new Date(now) });
+    expect(tried).toBe(0);
   });
 
   it("a closing session, or an entry that is not there: refused before anything is sent", async () => {

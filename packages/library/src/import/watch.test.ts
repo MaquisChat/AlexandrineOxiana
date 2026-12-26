@@ -5092,6 +5092,23 @@ describe("R251 (Task W11): whether a changed file's new version is on this compu
   });
 });
 
+describe("FR-1039: a service that gives no answer", () => {
+  it("is tried once for the files a watched folder brings in one after the other, not once for each", async () => {
+    const { project: p } = await repo.createProject({ name: "Books", governanceYaml: GOV.replace("processing:\n  metadata_lookup: []\n", ""), encryption: { enabled: false } });
+    let tried = 0;
+    agent.get("https://lx2.loc.gov").intercept({ path: () => (tried++, true), method: "GET" }).replyWithError(Object.assign(new Error("Connect Timeout Error"), { code: "UND_ERR_CONNECT_TIMEOUT" })).persist();
+    for (const host of ["https://openlibrary.org", "https://www.googleapis.com", "https://api.openalex.org"]) agent.get(host).intercept({ path: () => true, method: "GET" }).reply(404, "").persist();
+    const { w, events } = start(p, { stabilityMs: 200 });
+    await w.ready;
+    const books = ["9780306406157", "9781861972712"];
+    for (const [i, isbn] of books.entries()) {
+      await writeFile(join(inbox, `book-${i}.pdf`), await buildPdf({ title: `Book ${i}`, lines: [`Book ${i}`, `ISBN ${isbn}`] }));
+      await until(() => events.filter((e) => e.kind === "imported").length === i + 1);
+    }
+    expect(tried).toBe(1);
+  }, 60_000);
+});
+
 describe("R379 (FR-A12): a watched folder never sends a recording's name for a title search", () => {
   it("a recording arriving in a default project's watched folder: no search request; its record keeps the file name's title", async () => {
     // The default rules (identifiable data, encryption required), with a legal basis for the files brought in.

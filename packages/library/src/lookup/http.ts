@@ -9,7 +9,7 @@
  *    body: never the URL, request headers or the contact email. Sensitive lookups (encrypted
  *    projects; the default unless `sensitive: false`) are cached in memory only (R30, R52).
  *  - Each attempt (redirects and body included) has an overall deadline (default 60 s).
- *  - Per-host rate limits (Crossref 5/s, OpenAlex 5/s, Open Library 1/s, LoC 1/s; others 1/s).
+ *  - Per-host rate limits (Crossref 5/s, of which searches 1/s, or 3/s with a contact e-mail; OpenAlex 5/s, Open Library 1/s, LoC 1/s; others 1/s).
  *  - Per-host concurrency: Crossref one request at a time (its public pool, F2); others unlimited.
  *  - A 429's allowance headers (X-RateLimit-Remaining, X-RateLimit-Reset) are kept on the error as
  *    numbers; a caller may judge from them and the start of the body that the answer is final
@@ -32,6 +32,8 @@
  *    the key or the e-mail sent is not cached; no error's message or property carries the key (the library's own
  *    words are not passed on for a keyed request). `keyTag(host)` gives a digest of the key in use (never the key) for
  *    the pause of OpenAlex's daily allowance, which is kept per key (A2, R290 h).
+ *    FR-1050: a key that OpenAlex refuses (401) is left out and the same question asked once more, so that a wrong key
+ *    is never worse than none; `GetOptions.refusedKeyFinal` ("Test") keeps the refusal.
  *  - `postJson` (Elicit's search): one POST, never cached, never retried, never redirected, under its own time limit.
  *  - Under NODE_ENV=test only, AO_LOOKUP_FIXTURES replays recorded answers and fetches nothing
  *    (recorded.ts, R47/R130).
@@ -77,6 +79,12 @@ export const DEFAULT_RATE_LIMITS: Readonly<Record<string, number>> = {
   "elicit.com": 1 / 2,
 };
 const DEFAULT_RATE = 1;
+/**
+ * FR-1039: Crossref's searches (`/works?…`, not `/works/<doi>`) have a limit of their own since December 2025: one a
+ * second, three with a contact e-mail.
+ */
+const isCrossrefSearch = (u: URL) => u.hostname === "api.crossref.org" && u.pathname === "/works";
+const CROSSREF_SEARCH_RATE = { alone: 1, withEmail: 3 } as const;
 /** Requests open at once, per host; a host not listed is unlimited. */
 export const DEFAULT_CONCURRENCY: Readonly<Record<string, number>> = {
   "api.crossref.org": 1,
@@ -140,6 +148,16 @@ export class LookupHttpError extends Error {
     if (rateLimit) Object.defineProperty(this, "rateLimit", { value: Object.freeze({ ...rateLimit }), enumerable: false });
   }
 }
+
+/** An answer larger than the client reads (MAX_BODY_BYTES): the same question for less may still be answered (FR-1039). */
+export class LookupTooLargeError extends LookupHttpError {}
+
+/** The service gave no answer at all in the time given (`GetOptions.silentOnce`). */
+export class LookupSilentError extends LookupHttpError {}
+
+/** A time-out: of the connection, of the answer's start or of its body, or of the whole attempt. */
+const SILENT_CODES: ReadonlySet<unknown> = new Set(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"]);
+const isSilence = (e: unknown): boolean => e instanceof Error && (e.name === "TimeoutError" || SILENT_CODES.has((e as { code?: unknown }).code));
 
 /**
  * FR-749 (R546 2, 3): the library session this lookup runs for has begun to close — the client was stopped (`stop`) or
@@ -241,6 +259,12 @@ export interface GetOptions {
   final429?: (answer: RateLimitAnswer) => boolean;
   /** True: a 5xx answer is final for this request (not retried). Free-copy lookups set it (R257 i). */
   final5xx?: boolean;
+  /** True: a 401 to a request with a key is final, not asked again without the key ("Test" says it; FR-1050). */
+  refusedKeyFinal?: boolean;
+  /** True: a time-out is final for this request (LookupSilentError; not retried). The Library of Congress sets it (FR-1039). */
+  silentOnce?: boolean;
+  /** FR-1039: called when no kept answer serves and the service would be asked; what it throws ends the lookup, nothing asked. */
+  beforeAsking?: () => void;
   /**
    * Decision 31 (b), R556 (2): "leave-out" — a service that asks to wait (429, or 503 with a wait asked), or whose
    * "not before" has not passed, is not waited for: the call ends at once with LookupLeftOutError. Default "wait"
@@ -404,7 +428,8 @@ export class HttpClient {
       }
     }
 
-    const res = await this.fetchWithRetries(url, opts.final429, opts.query, opts.final5xx === true, opts.askedToWait === "leave-out", opts.onSend, opts.signal);
+    opts.beforeAsking?.();
+    const res = await this.fetchWithRetries(url, opts.final429, opts.query, opts.final5xx === true, opts.askedToWait === "leave-out", opts.onSend, opts.signal, opts);
     if (res.body !== null) validate?.(res.body); // throws: nothing is cached
     const entry: CacheEntry = { v: 1, storedAt: this.clock(), status: res.status, body: res.body };
     // Never cached (R257 h; R290 a, e): an answer that holds the private query, or the key or the e-mail sent with it.
@@ -739,7 +764,7 @@ export class HttpClient {
    * back — the next slot is not moved, and a turn whose caller has already stopped does not sleep either. Pacing itself
    * is never skipped: every request that leaves waits for the slot the last one that left set.
    */
-  private async throttle(host: string, caller?: AbortSignal): Promise<(sent: boolean) => void> {
+  private async throttle(host: string, caller?: AbortSignal, rate = this.rates[host] ?? DEFAULT_RATE): Promise<(sent: boolean) => void> {
     const prev = this.hostQueue.get(host) ?? Promise.resolve();
     let next!: () => void;
     this.hostQueue.set(host, new Promise<void>((r) => (next = r)));
@@ -747,7 +772,7 @@ export class HttpClient {
     const settle = (sent: boolean) => {
       if (settled) return;
       settled = true;
-      if (sent) this.nextSlot.set(host, this.clock() + 1000 / (this.rates[host] ?? DEFAULT_RATE));
+      if (sent) this.nextSlot.set(host, this.clock() + 1000 / rate);
       next();
     };
     const turn = prev.then(async () => {
@@ -838,6 +863,7 @@ export class HttpClient {
     leaveOut = false,
     onSend?: () => void,
     caller?: AbortSignal,
+    rules: Pick<GetOptions, "silentOnce" | "refusedKeyFinal"> = {},
   ): Promise<{ status: 200 | 404; body: string | null; sent?: Record<string, string> }> {
     if (this.recorded) return this.recorded.answer(url);
     this.assertOpen(caller);
@@ -859,13 +885,14 @@ export class HttpClient {
     const params = query ? Object.entries(query) : [];
     const target = params.length ? `${url}${url.includes("?") ? "&" : "?"}${params.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&")}` : url;
     let lastError: LookupHttpError | undefined;
+    const send: { ua: string; key?: string; email?: string } = { ua, ...(key ? { key } : {}), ...(email ? { email } : {}) };
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       // R563 I1: before every retry too (a hold another call set meanwhile); and again just before the send, below. A
       // caller without the choice neither looks at nor waits for a hold (R563 I2).
       if (leaveOut && attempt > 0) this.leftOutIfHeld(host);
       let res: Awaited<ReturnType<HttpClient["fetchFollowingRedirects"]>> | undefined;
       try {
-        res = await this.fetchFollowingRedirects(target, { ua, ...(key ? { key } : {}) }, leaveOut, onSend, caller);
+        res = await this.fetchFollowingRedirects(target, send, leaveOut, onSend, caller);
       } catch (e) {
         if (e instanceof LookupHttpError || e instanceof LookupLeftOutError) throw e; // refused redirect, oversized body, held: not retried
         // The library is being closed, or the caller stopped: a request in the air is abandoned and never sent again
@@ -875,6 +902,7 @@ export class HttpClient {
         // e-mail they are not passed on.
         const why = params.length || key || email ? "" : `: ${e instanceof Error ? e.message : String(e)}`;
         lastError = new LookupHttpError(`The metadata service could not be reached${why}`);
+        if (rules.silentOnce && isSilence(e)) throw new LookupSilentError(lastError.message);
       }
       if (res) {
         // R563 I2: a good answer clears the host's hold, whoever received it: the service is answering again. FR-753 (1):
@@ -882,19 +910,26 @@ export class HttpClient {
         // answer says nothing of the wait the service asked for since.
         if (res.status >= 200 && res.status < 300 && res.holdsAtSend === (this.holdsSet.get(host) ?? 0)) this.notBefore.delete(host);
         if (res.status === 200) return { status: 200, body: res.body, sent };
+        if (res.status === 401 && send.key && !rules.refusedKeyFinal) {
+          delete send.key; // FR-1050: once more without it (a second 401 ends the lookup below)
+          attempt--;
+          continue;
+        }
         if (res.status === 404 || res.status === 410) return { status: 404, body: null, sent };
         // R556 (2) i, R563 I1: a 429 (a minute when it names no time), or a 503 that asks for a wait, sets the host's
         // hold, whoever received it; a call with the choice is then left out at once, any other goes on as before.
         const holdMs = holdAskedMs(res.status, res.retryAfter, this.clock());
+        // FR-1039: a 429 the caller judges final (OpenAlex's day spent) is told to every caller as that, so that it can
+        // pause its searches.
+        const final = res.rateLimit !== undefined && final429?.(res.rateLimit) === true;
         if (holdMs !== undefined) {
           const t = this.holdHost(host, holdMs);
-          if (leaveOut) throw new LookupLeftOutError(host, t);
+          if (leaveOut && !final) throw new LookupLeftOutError(host, t);
         }
         if (res.status === 429 && res.rateLimit) {
           // The answer (body included) is shown to the caller's decision and then dropped: only
           // the parsed numbers and the decision stay on the error.
           const { remaining, reset } = res.rateLimit;
-          const final = final429?.(res.rateLimit) === true;
           lastError = new LookupHttpError(`The metadata service answered HTTP 429`, 429, {
             ...(remaining !== undefined ? { remaining } : {}),
             ...(reset !== undefined ? { reset } : {}),
@@ -921,7 +956,7 @@ export class HttpClient {
    */
   private async fetchFollowingRedirects(
     url: string,
-    send: { ua: string; key?: string },
+    send: { ua: string; key?: string; email?: string },
     leaveOut = false,
     onSend?: () => void,
     caller?: AbortSignal,
@@ -931,8 +966,11 @@ export class HttpClient {
     /** FR-753 (1): the host's count of holds set when the last hop's request left. */
     let holdsAtSend = 0;
     for (let hop = 0; ; hop++) {
-      const giveBack = await this.hold(current.hostname, caller);
+      // FR-1039: a search waits for its own turn first, before it takes a place or a slot of the host: no DOI waits for it.
+      const turn = isCrossrefSearch(current) ? await this.throttle("api.crossref.org/works", caller, CROSSREF_SEARCH_RATE[send.email ? "withEmail" : "alone"]) : undefined;
+      let giveBack: (() => void) | undefined;
       try {
+        giveBack = await this.hold(current.hostname, caller);
         const slot = await this.throttle(current.hostname, caller);
         try {
           // R563 I1: a call with the choice looks at the hold immediately before it sends (another call may have set it
@@ -946,6 +984,7 @@ export class HttpClient {
           throw e;
         }
         slot(true);
+        turn?.(true);
         holdsAtSend = this.holdsSet.get(current.hostname) ?? 0;
         if (!signal) {
           signal = AbortSignal.any([AbortSignal.timeout(this.attemptTimeoutMs), this.halt(caller)]);
@@ -997,7 +1036,8 @@ export class HttpClient {
         }
         return { status: 200, body: await readBounded(res.body), holdsAtSend };
       } finally {
-        giveBack();
+        turn?.(false); // not sent: given back (once sent, this does nothing)
+        giveBack?.();
       }
     }
   }
@@ -1076,7 +1116,7 @@ async function readBounded(body: AsyncIterable<Buffer | Uint8Array> & { destroy?
     size += c.length;
     if (size > MAX_BODY_BYTES) {
       body.destroy?.();
-      throw new LookupHttpError("The metadata service's response is too large");
+      throw new LookupTooLargeError("The metadata service's response is too large");
     }
     chunks.push(Buffer.from(c));
   }

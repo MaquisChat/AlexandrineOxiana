@@ -1,15 +1,15 @@
 /**
  * Library of Congress catalogue through its SRU gateway (MODS records), the ISBN fallback after
  * Open Library. Endpoint and its verification status: docs/adr/0011-metadata-sources.md
- * (documented base URL, not reachable from the build sandbox: unverified).
+ * (documented base URL, not asked from the build sandbox: unverified).
  */
 import { toIsbn13, type Creator } from "@ao/core";
 import { clean, decodeEntities, normalizeDate, organisationName, parseName } from "../extract/names.js";
 import { elements, firstElement, tagIs, textOf, tokens } from "../extract/scan.js";
-import { LookupHttpError } from "./http.js";
+import { LookupHttpError, LookupSilentError } from "./http.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 
-export const LOC_SRU_BASE = "http://lx2.loc.gov:210/LCDB";
+export const LOC_SRU_BASE = "https://lx2.loc.gov/sru/lcdb";
 
 const ROLES: Record<string, Creator["role"]> = {
   author: "author",
@@ -112,16 +112,34 @@ export function mapLocMods(xml: string, isbn13: string): LookupResult | null {
   };
 }
 
+/**
+ * FR-1039: the runs (a run's lookups share one context) in which the Library of Congress gave no answer in time: a
+ * network that drops the request costs one wait, not one for every book. A long run (`LookupContext.longRun`) asks again
+ * after ten minutes. Until when (ms), by the run.
+ */
+const silentIn = new WeakMap<object, number>();
+const SILENT_MS = 10 * 60_000;
+
 export async function locIsbn(isbn13: string, ctx: LookupContext): Promise<LookupResult | null> {
   const query = `version=1.1&operation=searchRetrieve&query=${encodeURIComponent(`bath.isbn=${isbn13}`)}&maximumRecords=1&recordSchema=mods`;
+  const run = ctx.longRun ?? ctx;
+  const leftAlone = () => Date.now() < (silentIn.get(run) ?? 0);
   const xml = await ctx.http.getText(`${LOC_SRU_BASE}?${query}`, {
     cacheKey: `loc:isbn:${isbn13}`,
     ttlDays: 30,
     ...requestRules(ctx),
+    silentOnce: true,
+    beforeAsking: () => {
+      if (leftAlone()) throw new LookupSilentError("The metadata service could not be reached");
+    },
     // An error page (e.g. "No Connections Available") with status 200 is an outage, never cached.
     validate: (body) => {
       if (!body.slice(0, MAX_LOC_XML).includes("searchRetrieveResponse")) throw new LookupHttpError("The Library of Congress did not return an SRU response");
     },
+  }).catch((e: unknown) => {
+    // (A question that was not sent does not make the wait longer.)
+    if (e instanceof LookupSilentError && !leftAlone()) silentIn.set(run, ctx.longRun ? Date.now() + SILENT_MS : Infinity);
+    throw e;
   });
   return xml ? mapLocMods(xml, isbn13) : null;
 }

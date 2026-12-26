@@ -27,6 +27,9 @@ const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/
 const fixture = (n: string) => readFileSync(join(FIX, n), "utf8");
 const JSON_HEADERS = { headers: { "content-type": "application/json" } };
 const SELECT = "DOI,title,subtitle,author,editor,issued,published-print,approved,type,container-title,volume,issue,page,article-number,ISSN,publisher,publisher-location,ISBN";
+/** OpenAlex's refusals (429) as its published request code builds them: headers and body (see the file). */
+type Refusal = "daily" | "dailyWithKey" | "perSecond" | "firstDollar";
+const OA_429 = JSON.parse(fixture("openalex-429s-handbuilt.json")) as Record<Refusal, { headers: Record<string, string>; body: Record<string, unknown> }>;
 
 const crPath = (text: string) => `/works?query.bibliographic=${encodeURIComponent(text)}&rows=5&select=${SELECT}`;
 const oaPath = (text: string) => `/works?search=${encodeURIComponent(text)}&per-page=5`;
@@ -924,13 +927,32 @@ describe("titles with tags and coded signs (FR-1038)", () => {
   });
 });
 
+describe("OpenAlex's command words (FR-1039)", () => {
+  it("AND, OR and NOT in capitals go to OpenAlex in small letters; every other word, and Crossref's question, stay as typed; the kept answer is the asked question's", async () => {
+    const LINE = "WHY THE POOR DO NOT VOTE AND WHO CARES OR NOTES ÉOR";
+    const asked = "WHY THE POOR DO not VOTE and WHO CARES or NOTES ÉOR";
+    crossref(LINE, "crossref-distinction.json");
+    openalex(asked, "openalex-distinction.json");
+    const http = client();
+    const keys: string[] = [];
+    const getText = http.getText.bind(http);
+    http.getText = ((url: string, o: Parameters<typeof getText>[1]) => (keys.push(o.cacheKey), getText(url, o))) as typeof http.getText;
+    expect((await search(LINE, ctx(http))).notes).toEqual([]);
+    agent.assertNoPendingInterceptors();
+    expect(keys).toContain(`find:openalex:works:${asked}`);
+  });
+});
+
 describe("OpenAlex's daily allowance", () => {
-  const budget429 = (headers: Record<string, string> = {}) =>
-    answer("https://api.openalex.org", oaPath("Bourdieu, Distinction"), fixture("openalex-budget-429.json"), 429, headers);
+  /** The real refusal of that kind, with other header values where a test needs them. */
+  const refused = (kind: Refusal, headers: Record<string, string> = {}) =>
+    answer("https://api.openalex.org", oaPath("Bourdieu, Distinction"), JSON.stringify(OA_429[kind].body), 429, { ...OA_429[kind].headers, ...headers });
+  /** The day's allowance is spent, said by the reason alone, with these headers. */
+  const spent429 = (headers: Record<string, string> = {}) => answer("https://api.openalex.org", oaPath("Bourdieu, Distinction"), `{"reason":"daily_budget"}`, 429, headers);
 
   it("OpenAlex's daily budget 429 leaves Crossref only and notes it", async () => {
     crossref("Bourdieu, Distinction", "crossref-distinction.json");
-    budget429({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": "3600" });
+    refused("daily", { "retry-after": "3600", "x-ratelimit-reset": "3600" });
     const http = client();
     const r = await search("Bourdieu, Distinction", ctx(http));
     expect(r.notes).toEqual(["openalex-budget"]);
@@ -956,9 +978,9 @@ describe("OpenAlex's daily allowance", () => {
     agent.assertNoPendingInterceptors();
   });
 
-  it("a budget 429 that names no reset pauses until 00:00 UTC; another client is not paused", async () => {
+  it("a budget 429 that names no time pauses until 00:00 UTC; another client is not paused", async () => {
     crossref("Bourdieu, Distinction", "crossref-distinction.json");
-    budget429();
+    spent429();
     const http = client();
     const r = await search("Bourdieu, Distinction", ctx(http));
     expect(r.notes).toEqual(["openalex-budget"]);
@@ -966,41 +988,66 @@ describe("OpenAlex's daily allowance", () => {
     expect(openAlexSearchPausedUntil(client())).toBeUndefined();
   });
 
-  it("the pause never runs past the next 00:00 UTC: the earlier of the reset and midnight (R231 b)", async () => {
-    // The clock is 10:00 UTC; midnight is 14 hours on.
+  it("the pause lasts as long as OpenAlex says, past 00:00 UTC too, and never less than it told (FR-1039; before: R231 b)", async () => {
+    // The clock is 10:00 UTC; midnight is 14 hours on. Since December 2026 each budget comes back at its own minute.
     expect(new Date(now).toISOString()).toBe("2026-11-13T10:00:00.000Z");
     const midnight = Date.parse("2026-11-14T00:00:00Z");
-    const until = async (reset: string) => {
+    const until = async (headers: Record<string, string>) => {
       crossref("Bourdieu, Distinction", "crossref-distinction.json");
-      answer("https://api.openalex.org", oaPath("Bourdieu, Distinction"), "{}", 429, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset });
+      spent429({ "x-ratelimit-remaining": "0", ...headers });
       const http = client();
       await search("Bourdieu, Distinction", ctx(http));
       await rm(join(tmp, "Lib"), { recursive: true, force: true });
       return openAlexSearchPausedUntil(http);
     };
-    // A reset after midnight (90,000 s = 25 h, 20 h, an epoch next year): midnight.
-    for (const reset of ["90000", String(20 * 3600), "1830000000", String(Date.parse("2026-11-14T06:00:00Z"))]) expect(await until(reset)).toBe(midnight);
-    // In the past, not a number, or missing: midnight.
-    for (const reset of ["1000000000", "not a time", "-5", "0", "1e3", "", "2026-11-14T06:00:00Z"]) expect(await until(reset)).toBe(midnight);
-    // A reset before midnight is kept.
-    expect(await until("3600")).toBe(now + 3_600_000);
-    expect(await until(String(Math.floor(Date.parse("2026-11-13T20:00:00Z") / 1000)))).toBe(Date.parse("2026-11-13T20:00:00Z"));
+    const reset = (v: string) => until({ "x-ratelimit-reset": v });
+    // Before midnight or after it: the time told, by X-RateLimit-Reset or by Retry-After.
+    expect(await reset("3600")).toBe(now + 3_600_000);
+    expect(await reset("52020")).toBe(Date.parse("2026-11-14T00:27:00Z"));
+    expect(await until({ "retry-after": "52020" })).toBe(Date.parse("2026-11-14T00:27:00Z"));
+    expect(await reset("86399")).toBe(now + 86_399_000);
+    expect(await reset("129600")).toBe(now + 36 * 3_600_000);
+    expect(await reset(String(Date.parse("2026-11-13T20:00:00Z") / 1000))).toBe(Date.parse("2026-11-13T20:00:00Z"));
+    expect(await until({ "retry-after": "Sat, 14 Nov 2026 06:00:00 GMT" })).toBe(Date.parse("2026-11-14T06:00:00Z"));
+    // Both told: never less than either.
+    expect(await until({ "x-ratelimit-reset": "3600", "retry-after": "7200" })).toBe(now + 7_200_000);
+    expect(await until({ "x-ratelimit-reset": "7200", "retry-after": "3600" })).toBe(now + 7_200_000);
+    // No time told, a time in the past, not a number, or one no day of OpenAlex's reaches (more than two days on): midnight.
+    for (const v of ["1000000000", "not a time", "-5", "0", "1e3", "", "2026-11-14T06:00:00Z", "172801", "1830000000"]) expect([v, await reset(v)]).toEqual([v, midnight]);
+    expect(await until({ "x-ratelimit-reset": "1830000000", "retry-after": "3600" })).toBe(now + 3_600_000);
   });
 
-  it("only a 429 that positively shows the daily allowance spent pauses (M1)", async () => {
+  it("only a 429 that positively shows the daily allowance spent pauses (M1; FR-1039: the reason OpenAlex gives decides)", async () => {
+    const real = (kind: Refusal) => [JSON.stringify(OA_429[kind].body), OA_429[kind].headers] as const;
     const cases: Array<[body: string, headers: Record<string, string>, pauses: boolean]> = [
-      // A per-second limit that merely mentions a daily limit: ordinary.
-      [`{"message":"Limits: 10 requests per second, 100000 per day"}`, { "retry-after": "1" }, false],
-      [`{"message":"Rate limit exceeded"}`, {}, false],
-      [`{"message":"daily"}`, {}, false],
-      // Remaining 0 with a short Retry-After is the per-second window: ordinary.
-      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "1" }, false],
-      [`{}`, { "x-ratelimit-remaining": "00x" }, false],
-      // Spent: the body names the daily budget and that it is used up; or Remaining is 0 with no short Retry-After.
-      [`{"message":"You have exceeded your daily budget."}`, {}, true],
-      [`{"message":"Daily allowance exhausted; resets at midnight UTC"}`, { "retry-after": "1" }, true],
-      [`{}`, { "x-ratelimit-remaining": "0" }, true],
+      // The reason is given: only "daily_budget" is the day's allowance, with credits left over or not.
+      [...real("daily"), true],
+      [...real("dailyWithKey"), true],
+      // Every other reason asks for a short wait, though its words name the budget and it carries the day's reset.
+      [...real("perSecond"), false],
+      [...real("firstDollar"), false],
+      [`{"reason":"broad_boolean_query"}`, { "retry-after": "1" }, false],
+      [`{"reason":"requests_per_second"}`, { "x-ratelimit-remaining": "0", "retry-after": "61", "x-ratelimit-reset": "52020" }, false],
+      // No reason: remaining 0 together with a wait of more than a minute (Retry-After, or without one the reset).
       [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "3600" }, true],
+      [`{}`, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "3600" }, true],
+      [`not JSON`, { "x-ratelimit-remaining": "0", "retry-after": "3600" }, true],
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "1", "x-ratelimit-reset": "3600" }, false],
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "60" }, false],
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "61" }, true],
+      [`{}`, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "61" }, true],
+      // A Retry-After that names no wait does not count: the reset says it.
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "0", "x-ratelimit-reset": "3600" }, true],
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "-5", "x-ratelimit-reset": "3600" }, true],
+      // A part of a second counts as the next whole one (FR-1021): a named wait.
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "1.5", "x-ratelimit-reset": "3600" }, false],
+      [`{}`, { "x-ratelimit-remaining": "0", "retry-after": "0" }, false],
+      [`{}`, { "x-ratelimit-remaining": "0" }, false],
+      [`{}`, { "x-ratelimit-remaining": "00x", "retry-after": "3600" }, false],
+      // Words alone show nothing.
+      [`{"message":"You have exceeded your daily budget."}`, {}, false],
+      [`{"message":"Daily allowance exhausted; resets at midnight UTC"}`, { "retry-after": "1" }, false],
+      [`{"message":"Limits: 10 requests per second, 100000 per day"}`, { "retry-after": "1" }, false],
     ];
     for (const [body, headers, pauses] of cases) {
       crossref("Bourdieu, Distinction", "crossref-distinction.json");
@@ -1030,6 +1077,21 @@ describe("OpenAlex's daily allowance", () => {
     for (const text of [e.message, String(e), JSON.stringify(e), JSON.stringify(e.rateLimit), JSON.stringify({ ...e }), e.stack ?? ""]) {
       expect(text).not.toContain("key-abc123");
       expect(text).not.toContain("account");
+    }
+  });
+
+  it("a new account's pace and the limit a second are short waits: waited as told, asked again, nothing paused (FR-1039)", async () => {
+    for (const [kind, wait] of [["firstDollar", 3000], ["perSecond", 1000]] as const) {
+      crossref("Bourdieu, Distinction", "crossref-distinction.json");
+      refused(kind);
+      openalex("Bourdieu, Distinction", "openalex-distinction.json");
+      const http = client();
+      const r = await search("Bourdieu, Distinction", ctx(http));
+      expect([kind, r.notes]).toEqual([kind, []]);
+      expect(r.candidates[0]!.providers).toEqual(["crossref", "openalex"]);
+      expect(sleeps).toContain(wait);
+      expect(openAlexSearchPausedUntil(http)).toBeUndefined();
+      await rm(join(tmp, "Lib"), { recursive: true, force: true }); // no cached answer between cases
     }
   });
 

@@ -3,6 +3,7 @@
  * MockAgent with `disableNetConnect`: nothing reaches the network. The people and works are invented (the shapes are
  * OpenAlex's as documented; see the report for which were taken from memory).
  */
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,6 +43,11 @@ import { FIND_LINE_MAX_BYTES, type FindEntry, type PersonCandidate } from "./typ
 
 const OA = "https://api.openalex.org";
 const JSON_HEADERS = { headers: { "content-type": "application/json" } };
+/** OpenAlex's refusals (429) as its published request code builds them: headers and body (see the file). */
+const OA_429 = JSON.parse(readFileSync(new URL("../../tests/fixtures/find/openalex-429s-handbuilt.json", import.meta.url), "utf8")) as Record<
+  "daily" | "firstDollar" | "perSecond",
+  { headers: Record<string, string>; body: Record<string, unknown> }
+>;
 
 let tmp: string;
 let agent: MockAgent;
@@ -196,9 +202,10 @@ describe("searchPeople", () => {
 
   it("the daily allowance spent: the search is paused for every OpenAlex search, and nothing is guessed", async () => {
     const http = client();
-    answer(pathOf(peopleSearchUrl("Arlie Hochschild")), { error: "Rate limit exceeded", message: "You have exceeded your daily budget." }, 429);
+    answer(pathOf(peopleSearchUrl("Arlie Hochschild")), OA_429.daily.body, 429, OA_429.daily.headers);
     await expect(searchPeople(ref("Arlie Hochschild"), ctx(http))).rejects.toMatchObject({ name: "FindPeopleError", code: "budget" });
-    expect(openAlexSearchPausedUntil(http)).toBe(Date.parse("2026-11-14T00:00:00Z"));
+    // For as long as the answer says (its budget comes back at 00:27 UTC).
+    expect(openAlexSearchPausedUntil(http)).toBe(Date.parse("2026-11-14T00:27:00Z"));
     // Paused: neither the people search nor a person's works are asked.
     await expect(searchPeople(ref("Arlie Hochschild"), ctx(http))).rejects.toMatchObject({ code: "budget" });
     await expect(worksOf("A5001", ctx(http))).rejects.toMatchObject({ code: "budget" });
@@ -228,7 +235,7 @@ describe("decidePerson (the Global Constraint's rule)", () => {
     // That person's works, newest first, whatever order they arrive in; two pages of 100 at most.
     const first = Array.from({ length: 100 }, (_, i) => oaWork({ n: i, title: `Invented Essay ${i}`, date: `${1980 + (i % 40)}-0${1 + (i % 9)}-15` }));
     const second = Array.from({ length: 30 }, (_, i) => oaWork({ n: 100 + i, title: `Invented Note ${i}`, date: `1979-01-${String(1 + (i % 28)).padStart(2, "0")}` }));
-    expect(personWorksUrl("A1", 1)).toBe(`${OA}/works?filter=authorships.author.id:A1&sort=publication_date:desc&per-page=100&page=1`);
+    expect(personWorksUrl("A1", 1)).toBe(`${OA}/works?filter=authorships.author.id:A1&sort=publication_date:desc&per-page=100&page=1&select=id,doi,title,display_name,publication_date,publication_year,type,primary_location,authorships`);
     answer(pathOf(personWorksUrl("A1", 1)), page(first, 130));
     answer(pathOf(personWorksUrl("A1", 2)), page(second, 130, 2));
     const r = await worksOf("A1", ctx());
@@ -334,6 +341,47 @@ describe("worksOf and fetchWork", () => {
     const r = await worksOf("A1", ctx());
     expect(seen).toHaveLength(1);
     expect(r).toMatchObject({ more: false, works: [{ id: "W101", title: "Only Work", type: "book", issued: "2001-02-03", creators: [{ family: "Hochschild", role: "author" }] }] });
+  });
+
+  /** OpenAlex's list of a person's works as it is: works of real size (a recorded one), the page asked for, only the fields asked for. */
+  function realWorks(total: number, authorsOf: (i: number) => number): void {
+    const real = JSON.parse(readFileSync(new URL("../../tests/fixtures/lookup/openalex-work-W3015927993.json", import.meta.url), "utf8")) as Record<string, unknown> & { authorships: unknown[] };
+    const work = (i: number) => ({
+      ...real,
+      id: `https://openalex.org/W${1000 + i}`,
+      title: `Invented Survey ${i}`,
+      display_name: `Invented Survey ${i}`,
+      authorships: Array.from({ length: authorsOf(i) }, (_, k) => real.authorships[k % real.authorships.length]),
+    });
+    agent
+      .get(OA)
+      .intercept({ path: (p: string) => p.startsWith("/works?filter="), method: "GET" })
+      .reply((o) => {
+        seen.push(String(o.path));
+        const q = new URL(`${OA}${String(o.path)}`).searchParams;
+        const [size, n, fields] = [Number(q.get("per-page")), Number(q.get("page")), q.get("select")?.split(",")];
+        const list = Array.from({ length: Math.max(0, Math.min(size, total - (n - 1) * size)) }, (_, i) => work((n - 1) * size + i));
+        const cutTo = (w: Record<string, unknown>) => (fields ? Object.fromEntries(Object.entries(w).filter(([k]) => fields.includes(k))) : w);
+        return { statusCode: 200, data: JSON.stringify({ meta: { count: total, page: n, per_page: size }, results: list.map(cutTo) }), responseOptions: JSON_HEADERS };
+      })
+      .persist();
+  }
+
+  it("FR-1039: 45 of a page's 100 works have a hundred authors each: the list comes, asked with the fields that are read", async () => {
+    realWorks(100, (i) => (i % 20 < 9 ? 100 : 2));
+    const r = await worksOf("A1", ctx());
+    expect(r.works).toHaveLength(100);
+    expect(r.more).toBe(false);
+    expect(r.works[0]).toMatchObject({ title: "Invented Survey 0", creators: [{ role: "author" }], container: expect.any(String), identifiers: { doi: expect.any(String) }, issued: expect.any(String) });
+    expect(seen).toHaveLength(1);
+  });
+
+  it("FR-1039: every work has a hundred authors: fewer works a page are asked, still at most 200 in all", async () => {
+    realWorks(450, () => 100);
+    const r = await worksOf("A1", ctx());
+    expect(r.works.map((w) => w.id)).toEqual(Array.from({ length: 200 }, (_, i) => `W${1000 + i}`));
+    expect(r.more).toBe(true);
+    expect(seen.map((p) => /per-page=(\d+)&page=(\d+)/u.exec(p)!.slice(1).join(":"))).toEqual(["100:1", "40:1", "40:2", "40:3", "40:4", "40:5"]);
   });
 
   it("a works page that fails: a FindPeopleError, and nothing half-kept", async () => {
@@ -552,8 +600,25 @@ describe("round 2: a full page with no count means more (R271 M2)", () => {
 
 describe("round 2: a single work (R271 M3, M4)", () => {
   it("a 429 that shows the allowance spent is the budget, not a failure", async () => {
-    answer("/works/W101", { error: "Rate limit exceeded", message: "You have exceeded your daily budget." }, 429);
-    await expect(fetchWork("W101", ctx())).rejects.toMatchObject({ name: "FindPeopleError", code: "budget" });
+    answer("/works/W101", OA_429.daily.body, 429, OA_429.daily.headers);
+    const http = client();
+    await expect(fetchWork("W101", ctx(http))).rejects.toMatchObject({ name: "FindPeopleError", code: "budget" });
+    expect(openAlexSearchPausedUntil(http)).toBe(Date.parse("2026-11-14T00:27:00Z"));
+  });
+  it("a new account's pace (429, a short wait) is not the spent allowance: the people, the works and the single work are asked again (FR-1039)", async () => {
+    const http = new HttpClient({ libraryRoot: join(tmp, "Lib"), dispatcher: agent, clock: () => now, sleep: async (ms) => void (now += ms), env: {} });
+    const twice = (path: string, body: unknown) => {
+      answer(path, OA_429.firstDollar.body, 429, OA_429.firstDollar.headers);
+      answer(path, body);
+    };
+    twice(pathOf(peopleSearchUrl("Arlie Hochschild")), people([person({ n: 1, name: "Arlie Hochschild" })]));
+    twice(pathOf(personWorksUrl("A5001", 1)), page([oaWork({ n: 1, title: "The Managed Heart", date: "1983-01-01" })], 1));
+    twice("/works/W101", oaWork({ n: 1, title: "The Managed Heart", date: "1983-01-01" }));
+    expect((await searchPeople(ref("Arlie Hochschild"), ctx(http))).people.map((x) => x.id)).toEqual(["A5001"]);
+    expect((await worksOf("A5001", ctx(http))).works).toHaveLength(1);
+    expect(await fetchWork("W101", ctx(http))).toMatchObject({ title: "The Managed Heart" });
+    expect(openAlexSearchPausedUntil(http)).toBeUndefined();
+    agent.assertNoPendingInterceptors();
   });
   it("sameWork: the DOI kept must be the fresh one's; the title kept must begin the fresh one's (compared on the kept length)", () => {
     const kept: WorkCandidate = { id: "W1", title: "The Managed Heart", creators: [], type: "book", identifiers: { doi: "10.5555/ao.f8.mh" }, providers: ["openalex"] };

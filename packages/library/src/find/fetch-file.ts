@@ -118,9 +118,19 @@ const DOWNLOAD_FAILURE: Record<FetchFileErrorCode, "passing" | "final"> = {
 /** Answers that say "later": request time-out, too early, too many requests, and every 5xx. */
 const PASSING_STATUS = (s: number) => s === 408 || s === 425 || s === 429 || (s >= 500 && s <= 599);
 
-/** R379 (FR-A17): true when `err` (from `fetchFile`, or anything else) may pass; an error not sorted above passes. */
-export function downloadFailurePasses(err: unknown): boolean {
+/**
+ * FR-1039: Europe PMC's PDF address, which the app builds itself (`free-copy.ts`), has answered 404 for days or weeks
+ * at a time for files that were there again later: its 404 is no word about the file.
+ */
+const EUROPE_PMC_PDF = /^https:\/\/europepmc\.org\/articles\/PMC\d+\?pdf=render$/u;
+
+/**
+ * R379 (FR-A17): true when `err` (from `fetchFile` of `address`, or anything else) may pass; an error not sorted above
+ * passes.
+ */
+export function downloadFailurePasses(err: unknown, address = ""): boolean {
   if (!(err instanceof FetchFileError)) return true;
+  if (err.code === "status" && err.status === 404 && EUROPE_PMC_PDF.test(address)) return true;
   if (err.code === "status") return err.status === undefined || PASSING_STATUS(err.status);
   return DOWNLOAD_FAILURE[err.code] !== "final";
 }
