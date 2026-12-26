@@ -152,7 +152,7 @@ _GDL_ERROR_RE = re.compile(r"\[[^\]\s]+\]\[error\] ", re.I)
 # last is yt-dlp's, for a TikTok profile whose page did not come).
 _NAMELESS_RE = re.compile(
     r"\[[^\]\s]+\]\[error\] (?:An unexpected error occurred: UnboundLocalError|"
-    r"NotFoundError: Requested user could not be found|Failed to download )|"
+    r"NotFoundError: Requested \w+ could not be found|Failed to download )|"
     r"ERROR: \[tiktok:user\] [^:]+: Unable to extract secondary user ID")
 # There the cause stands before: in gallery-dl's waiting lines, in the warnings of its downloads, at the end of a
 # trace (--verbose), or in yt-dlp's warning.

@@ -69,7 +69,7 @@ const SPLIT_ERROR_RE = /(ERROR:)\s+(?=\[download\])/g;
 const HTTP_ANSWER_RE = /HTTP ?Error:? '?\d{3}/i;
 const PIECE_RE = /fragment \d+ not found/i;
 const GDL_ERROR_RE = /^\[[^\]\s]+\]\[error\] /i;
-const NAMELESS_RE = /^\[[^\]\s]+\]\[error\] (?:An unexpected error occurred: UnboundLocalError|NotFoundError: Requested user could not be found|Failed to download )|^ERROR: \[tiktok:user\] [^:]+: Unable to extract secondary user ID/;
+const NAMELESS_RE = /^\[[^\]\s]+\]\[error\] (?:An unexpected error occurred: UnboundLocalError|NotFoundError: Requested \w+ could not be found|Failed to download )|^ERROR: \[tiktok:user\] [^:]+: Unable to extract secondary user ID/;
 const SLOWED_RE = /^\[[^\]\s]+\]\[(?:info|warning)\] .*429 Too Many Requests/;
 const CAUSE_RE = /^(?:\[downloader\.\w+\]\[warning\]|gallery_dl\.exception\.HttpError:|WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$/;
 
