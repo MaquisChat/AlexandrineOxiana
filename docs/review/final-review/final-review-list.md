@@ -1756,6 +1756,8 @@ Found 25 December 2026 UTC, by reading (`packages/library/src/import/bulk/review
 
 **26 December 2026 UTC (R1174).** What a merge still loses is FR-1160; that the search holds one text of each kind is FR-1159. Whether the merged source is marked as identifiable when only one of the two was: question G8.
 
+**26 December 2026, 04:35 UTC, for the second repair.** (a) A text counts as doubled only when it was also made from the same file: accepted. (b) The commit that lets the search find every text of a source with several files stays in this change; one text that cannot be read just then must not take the words of the others out of the index. (c) An undo that is cut short and run again must not count a merge twice or release a deletion record twice. (d) An edit a person made of a carried transcript stays also when the recording it was made from was destroyed, and so does what was made from a transcript that stays. (e) Two undos of one project at the same moment: one after the other if a queue for it exists, else nothing lost is enough. (f) A test for every fault the second look planted and nobody noticed, and one undo in an encrypted project.
+
 ### FR-1012 — A restore leaves out a file that equals any file destroyed earlier
 
 Found 25 December 2026 UTC, by reading (`packages/library/src/repo/restore.ts:669, 688`; R92). A restore must not bring destroyed files back. It compares contents, so it also leaves out another project's file that happens to be the same, and calls it "destroyed earlier under a retention rule". For texts that can be wrong: two recordings without speech have identical transcripts. Nobody can meet it while no screen starts a restore. Not repaired.
