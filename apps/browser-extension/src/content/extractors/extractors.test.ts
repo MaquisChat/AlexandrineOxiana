@@ -98,7 +98,7 @@ describe("extractPage", () => {
   });
 
   it("omits a field whose selector matches more than one element (ambiguous, not guessed)", () => {
-    const doc = page(`<main><article><ul class="_a9z6"><li><h1 class="_ap3a">first</h1></li><li><h1 class="_ap3a">second</h1></li></ul></article></main>`);
+    const doc = page(`<main><article><a href="/p/C0FAKEPOST1/">March 14</a><ul class="_a9z6"><li><h1 class="_ap3a">first</h1></li><li><h1 class="_ap3a">second</h1></li></ul></article></main>`);
     expect(extractPage(doc, "https://www.instagram.com/p/C0FAKEPOST1/", selectors).caption).toBeUndefined();
   });
 
@@ -113,7 +113,7 @@ describe("extractPage", () => {
   });
 
   it("keeps line breaks of a caption written with <br>", () => {
-    const doc = page(`<main><article><ul class="_a9z6"><li><h1 class="_ap3a">line one<br>line   two</h1></li></ul></article></main>`);
+    const doc = page(`<main><article><a href="/p/C0FAKEPOST1/">March 14</a><ul class="_a9z6"><li><h1 class="_ap3a">line one<br>line   two</h1></li></ul></article></main>`);
     expect(extractPage(doc, "https://www.instagram.com/p/C0FAKEPOST1/", selectors).caption).toBe("line one\nline two");
   });
 });
@@ -177,5 +177,69 @@ describe("limits (R112)", () => {
     expect(extractPage(short, "https://news.example/", custom).caption).toBe("x");
     const long = page(`<p id="v">${"a".repeat(30_000)}x</p>`);
     expect(extractPage(long, "https://news.example/", custom).caption).toBeUndefined();
+  });
+});
+
+describe("a page that moved inside its site keeps nothing of the post before (FR-1082)", () => {
+  const FIRST = "https://www.youtube.com/watch?v=FAKEvid0001";
+  const SECOND = "https://www.youtube.com/watch?v=FAKEvid0002";
+  const block = (itemid = "") =>
+    `<div id="watch7-content" itemscope ${itemid ? `itemid="${itemid}"` : ""} itemtype="http://schema.org/VideoObject"><meta itemprop="datePublished" content="2026-02-01T09:00:00-08:00"><meta itemprop="interactionCount" content="48213"><link itemprop="thumbnailUrl" href="https://i.ytimg.example/first.jpg"></div>`;
+  const watch = (id: string, title: string) =>
+    `<ytd-app><ytd-watch-flexy video-id="${id}"><ytd-watch-metadata><h1><yt-formatted-string>${title}</yt-formatted-string></h1></ytd-watch-metadata></ytd-watch-flexy></ytd-app>`;
+  const read = { postedAt: "2026-02-01T09:00:00-08:00", counts: { views: 48213 }, mediaUrls: ["https://i.ytimg.example/first.jpg"] };
+
+  it("YouTube: the data block of the first video gives a second one no date, no views and no thumbnail", () => {
+    for (const itemid of [FIRST, "https://www.youtube.com/shorts/FAKEvid0001"]) {
+      const r = extractPage(page(watch("FAKEvid0002", "The second film") + block(itemid)), SECOND, selectors, FIRST);
+      expect(r).toEqual({ platform: "youtube", kind: "video", canonicalUrl: SECOND, postId: "FAKEvid0002", caption: "The second film", mediaUrls: [] });
+    }
+    // The block names another video: neither the canonical link nor the first address speaks for it.
+    const canonical = `<link rel="canonical" href="${SECOND}">`;
+    expect(extractPage(page(watch("FAKEvid0002", "The second film") + block(FIRST), canonical), SECOND, selectors, SECOND)).toMatchObject({ mediaUrls: [] });
+    // A block that names no video, on a page loaded for the first one, or on a page of which nobody knows.
+    for (const loaded of [FIRST, undefined]) {
+      const r = extractPage(page(watch("FAKEvid0002", "The second film") + block()), SECOND, selectors, loaded);
+      expect([r.postedAt, r.counts, r.mediaUrls]).toEqual([undefined, undefined, []]);
+    }
+  });
+
+  it("YouTube: the block of the shown video is read, by its own address, the canonical link or the address of loading", () => {
+    const body = (itemid?: string) => watch("FAKEvid0001", "The first film") + block(itemid);
+    expect(extractPage(page(body(FIRST)), `${FIRST}&t=42s`, selectors)).toMatchObject(read);
+    expect(extractPage(page(body("https://www.youtube.com/shorts/FAKEvid0001")), "https://www.youtube.com/shorts/FAKEvid0001", selectors)).toMatchObject(read);
+    expect(extractPage(page(body(), `<link rel="canonical" href="${FIRST}">`), FIRST, selectors)).toMatchObject(read);
+    expect(extractPage(page(body()), FIRST, selectors, `${FIRST}&pp=abc`)).toMatchObject(read);
+  });
+
+  it("Instagram: an article that shows another post gives nothing", () => {
+    const article = (id: string) =>
+      `<main><article><header><a role="link" href="/fieldnotes.example/">fieldnotes.example</a><span class="x1lliihq">Fieldnotes Example</span></header><div class="_aagv"><img src="/media/a.jpg"></div><section><a href="/p/${id}/liked_by/"><span class="html-span">1,204</span> likes</a></section><ul class="_a9z6"><li><h1 class="_ap3a">Words of ${id}</h1></li></ul><a href="/p/${id}/"><time datetime="2026-03-14T08:21:05.000Z">March 14</time></a></article></main>`;
+    const url = "https://www.instagram.com/p/C0FAKEPOST2/";
+    expect(extractPage(page(article("C0FAKEPOST1")), url, selectors)).toEqual({ platform: "instagram", kind: "post", canonicalUrl: url, postId: "C0FAKEPOST2", mediaUrls: [] });
+    expect(extractPage(page(article("C0FAKEPOST2")), url, selectors)).toMatchObject({ handle: "fieldnotes.example", caption: "Words of C0FAKEPOST2", counts: { likes: 1204 } });
+  });
+
+  const URL2 = "https://www.tiktok.com/@riverwatch.example/video/7300000000000000002";
+  const counts = (n: number) => `<strong data-e2e="like-count">${n}</strong><strong data-e2e="comment-count">${n + 1}</strong><strong data-e2e="share-count">${n + 2}</strong>`;
+  const item = (id: string, n: number) =>
+    `<article data-e2e="recommend-list-item-container"><div id="xgwrapper-0-${id}"><video poster="/media/${id}.jpg"></video></div>${counts(n)}</article>`;
+
+  it("TikTok: in a list of videos only the shown one's numbers and picture count", () => {
+    const both = extractPage(page(item("7300000000000000001", 10) + item("7300000000000000002", 20)), URL2, selectors);
+    expect(both).toMatchObject({ counts: { likes: 20, comments: 21, shares: 22 }, mediaUrls: ["https://www.tiktok.com/media/7300000000000000002.jpg"] });
+    const stale = extractPage(page(item("7300000000000000001", 10)), URL2, selectors, URL2);
+    expect(stale).toEqual({ platform: "tiktok", kind: "video", canonicalUrl: URL2, postId: "7300000000000000002", handle: "riverwatch.example", mediaUrls: [] });
+  });
+
+  it("TikTok: a layer over a profile that still shows another video gives nothing; a photo post is read on the page loaded for it", () => {
+    const layer = (id: string) =>
+      `<div role="dialog"><div id="xgwrapper-2-${id}"><video poster="/media/${id}.jpg"></video></div><span data-e2e="browse-username">riverwatch.example</span><span data-e2e="browser-nickname"><span>River Watch</span></span><h1 data-e2e="browse-video-desc">Words of ${id}</h1></div>`;
+    expect(extractPage(page(layer("7300000000000000001")), URL2, selectors)).toEqual({ platform: "tiktok", kind: "video", canonicalUrl: URL2, postId: "7300000000000000002", handle: "riverwatch.example", mediaUrls: [] });
+    expect(extractPage(page(layer("7300000000000000002")), URL2, selectors)).toMatchObject({ displayName: "River Watch", caption: "Words of 7300000000000000002", mediaUrls: ["https://www.tiktok.com/media/7300000000000000002.jpg"] });
+    const PHOTO = "https://www.tiktok.com/@riverwatch.example/photo/7300000000000000003";
+    const photo = `<article data-e2e="recommend-list-item-container">${counts(30)}</article>`;
+    expect(extractPage(page(photo), PHOTO, selectors, PHOTO).counts).toEqual({ likes: 30, comments: 31, shares: 32 });
+    expect(extractPage(page(photo), PHOTO, selectors, URL2).counts).toBeUndefined();
   });
 });

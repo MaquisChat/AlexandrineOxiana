@@ -34,7 +34,8 @@ function sameItem(platform: PlatformExtractor, canonical: string | undefined, id
   return canonical;
 }
 
-export function extractPage(doc: Document, url: string, selectors: SelectorsConfig = bundledSelectors()): ExtractedPage {
+/** `loadedUrl`: the address the browser loaded this document with; a page that moves inside its site keeps it (FR-1082). */
+export function extractPage(doc: Document, url: string, selectors: SelectorsConfig = bundledSelectors(), loadedUrl?: string): ExtractedPage {
   const u = absoluteUrl(url, url);
   const platform = platformFor(url);
   const id = u && platform?.identify(u);
@@ -42,12 +43,15 @@ export function extractPage(doc: Document, url: string, selectors: SelectorsConf
   if (!id) return { platform: platform.name, kind: "page", canonicalUrl: u.href, mediaUrls: [] };
 
   const page = selectors.platforms[platform.name].pages[id.kind];
-  const common = readCommon(doc, url, page);
+  const canonical = sameItem(platform, canonicalOn(doc, url, page, platform.hosts), id);
+  const first = loadedUrl ? absoluteUrl(loadedUrl, url) : undefined;
+  const loaded = canonical !== undefined || (first !== undefined && platform.hosts.includes(first.hostname) && sameItem(platform, first.href, id) !== undefined);
+  const common = readCommon(doc, url, page, { ...(id.postId ? { postId: id.postId } : {}), loaded });
   const handle = common.handle ?? id.handle;
   return {
     platform: platform.name,
     kind: id.kind,
-    canonicalUrl: sameItem(platform, canonicalOn(doc, url, page, platform.hosts), id) ?? id.canonical,
+    canonicalUrl: canonical ?? id.canonical,
     ...(id.postId ? { postId: id.postId } : {}),
     ...(handle ? { handle } : {}),
     ...(common.displayName ? { displayName: common.displayName } : {}),

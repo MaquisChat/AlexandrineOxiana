@@ -144,3 +144,13 @@ describe("ProfileCollector (profile as I scroll)", () => {
     c.stop();
   });
 });
+
+it("the address a page was loaded with decides whether an unnamed data block is the shown video's (FR-1082)", () => {
+  const doc = new DOMParser().parseFromString(`<div itemscope itemtype="http://schema.org/VideoObject"><meta itemprop="datePublished" content="2026-02-01T09:00:00-08:00"></div>`, "text/html");
+  const collect = (loaded: string) => {
+    const page = { document: doc, location: { href: "https://www.youtube.com/watch?v=FAKEvid0002" }, performance: { getEntriesByType: () => [{ name: loaded }] } } as unknown as Window;
+    return createContentApi(page, { finish: async () => undefined, cancel: () => {} }).collect(rawSelectors).extracted.postedAt;
+  };
+  expect(collect("https://www.youtube.com/watch?v=FAKEvid0002&t=5s")).toBe("2026-02-01T09:00:00-08:00");
+  expect(collect("https://www.youtube.com/watch?v=FAKEvid0001")).toBeUndefined();
+});

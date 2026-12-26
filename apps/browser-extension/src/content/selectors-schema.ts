@@ -23,11 +23,17 @@ export type FieldName = (typeof FIELDS)[number];
 
 /** One way of reading a field: the first alternative that yields a valid value wins. */
 export interface Alternative {
+  /** `{postId}` stands for the id in the page's address; without one the alternative yields nothing. */
   css: string;
   /** "text" (default) or "attr:<name>" for a safe attribute. */
   read?: string;
   /** A regular expression with one capture group applied to what was read; no match → nothing. */
   pattern?: string;
+  /**
+   * For markup that names no post and that a move inside the site leaves behind: read only when the page's canonical
+   * link, or the address the page was loaded with, names the post that is shown (FR-1082).
+   */
+  loaded?: boolean;
 }
 
 export interface PageSelectors {
@@ -223,7 +229,7 @@ function alternatives(v: unknown, path: string): Alternative[] {
   return v.map((a, i) => {
     const p = `${path}[${i}]`;
     if (!isObject(a)) throw new SelectorsError(p, "must be an object");
-    onlyKeys(a, ["css", "read", "pattern"], p);
+    onlyKeys(a, ["css", "read", "pattern", "loaded"], p);
     if (typeof a.css !== "string") throw new SelectorsError(`${p}.css`, "must be text");
     checkCss(a.css, p);
     const out: Alternative = { css: a.css };
@@ -237,6 +243,10 @@ function alternatives(v: unknown, path: string): Alternative[] {
       if (typeof a.pattern !== "string" || a.pattern.length > 300) throw new SelectorsError(`${p}.pattern`, "must be text of at most 300 characters");
       checkPattern(a.pattern, p);
       out.pattern = a.pattern;
+    }
+    if (a.loaded !== undefined) {
+      if (typeof a.loaded !== "boolean") throw new SelectorsError(`${p}.loaded`, "must be true or false");
+      out.loaded = a.loaded;
     }
     return out;
   });

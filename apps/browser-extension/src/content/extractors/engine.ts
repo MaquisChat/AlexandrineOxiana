@@ -48,14 +48,28 @@ function applyPattern(v: string, pattern: string | undefined): string | undefine
   return m?.[1] || undefined;
 }
 
+/** The post a page shows: its id from the address, and whether the page was loaded for it (`Alternative.loaded`). */
+export interface ShownPost {
+  postId?: string;
+  loaded?: boolean;
+}
+
+/** The elements of one alternative; none when it needs a post id or a page loaded for the post and there is none. */
+function elementsOf(doc: ParentNode, alt: Alternative, shown: ShownPost): Element[] {
+  if (alt.loaded && !shown.loaded) return [];
+  if (!alt.css.includes("{postId}")) return Array.from(doc.querySelectorAll(alt.css));
+  // Every platform's ids are letters, digits, "-" and "_" (its extractor): nothing in one can end the selector's quotes.
+  return shown.postId ? Array.from(doc.querySelectorAll(alt.css.replaceAll("{postId}", shown.postId))) : [];
+}
+
 /**
  * Values of one alternative (several elements allowed: lists such as media or post links). With
  * `limit`, reading stops once that many values were accepted by `accept`.
  */
-export function readAll(doc: ParentNode, alt: Alternative, opts: { limit?: number; accept?: (v: string) => string | undefined } = {}): string[] {
+export function readAll(doc: ParentNode, alt: Alternative, opts: { limit?: number; accept?: (v: string) => string | undefined; shown?: ShownPost } = {}): string[] {
   const out: string[] = [];
   const limit = opts.limit ?? Number.POSITIVE_INFINITY;
-  for (const el of doc.querySelectorAll(alt.css)) {
+  for (const el of elementsOf(doc, alt, opts.shown ?? {})) {
     if (out.length >= limit) break;
     const raw = rawValue(el, alt.read);
     const v = raw === undefined ? undefined : applyPattern(raw, alt.pattern);
@@ -66,9 +80,9 @@ export function readAll(doc: ParentNode, alt: Alternative, opts: { limit?: numbe
 }
 
 /** The value of a single-valued field: the first alternative whose selector matches exactly one element and yields a value. */
-export function readOne(doc: ParentNode, alts: Alternative[] | undefined): string | undefined {
+export function readOne(doc: ParentNode, alts: Alternative[] | undefined, shown: ShownPost = {}): string | undefined {
   for (const alt of alts ?? []) {
-    const els = doc.querySelectorAll(alt.css);
+    const els = elementsOf(doc, alt, shown);
     if (els.length !== 1) continue;
     const raw = rawValue(els[0]!, alt.read);
     const v = raw === undefined ? undefined : applyPattern(raw, alt.pattern);
@@ -117,9 +131,9 @@ export interface CommonFields {
 }
 
 /** The fields every page kind shares, read through its selectors. */
-export function readCommon(doc: Document, url: string, page: PageSelectors | undefined): CommonFields {
+export function readCommon(doc: Document, url: string, page: PageSelectors | undefined, shown: ShownPost = {}): CommonFields {
   const f = page?.fields ?? {};
-  const one = (name: FieldName) => readOne(doc, f[name]);
+  const one = (name: FieldName) => readOne(doc, f[name], shown);
   const out: CommonFields = { mediaUrls: [] };
   const handle = one("handle")?.replace(/^@/, "");
   if (handle) out.handle = handle;
@@ -140,6 +154,7 @@ export function readCommon(doc: Document, url: string, page: PageSelectors | und
     // At most 50 links of at most 2,048 characters; reading stops at 50 (R112).
     readAll(doc, alt, {
       limit: MAX_MEDIA,
+      shown,
       accept: (v) => {
         if (v.length > MAX_URL_CHARS) return undefined;
         const href = absoluteUrl(v, url)?.href;

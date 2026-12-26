@@ -164,3 +164,11 @@ describe("selectors.json schema", () => {
     expect(() => validateSelectors("{}")).toThrow(SelectorsError);
   });
 });
+
+it("takes \"loaded\" only as true or false (FR-1082)", () => {
+  const s = clone();
+  s.platforms.youtube.pages.video.fields.postedAt[0].loaded = true;
+  expect(validateSelectors(s).platforms.youtube.pages.video!.fields.postedAt![0]!.loaded).toBe(true);
+  s.platforms.youtube.pages.video.fields.postedAt[0].loaded = "yes";
+  expect(() => validateSelectors(s)).toThrow(/loaded/);
+});
