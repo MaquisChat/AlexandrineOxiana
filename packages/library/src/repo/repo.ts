@@ -765,10 +765,10 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   const library = core.library;
   // FR-1131: false once one of its questions found the handle read-only (its lock is lost, and another computer may have
   // the library): from then on this opening only reads, as a read-only one does. Asked before each step that writes, never
-  // kept for a later one. One step is one interrupted change, one leftover, the library's own log, or in a project: one
-  // cut line with its entry (never between the two, FR-1137), what the comparison found, the new recovery code, the
-  // waiting notes. It sees the handle, not the lock file: a loss that no heartbeat has seen yet does not stop it. A close
-  // needs no asking: it waits for this opening (`RepoCore.opening`).
+  // kept for a later one. One step is one interrupted change, one leftover, or at the library's root and in a
+  // project: one cut line with its entry (never between the two, FR-1137), what the comparison found, the reasons left
+  // without their entry, the new recovery code, the waiting notes. It sees the handle, not the lock file: a loss that no
+  // heartbeat has seen yet does not stop it. A close needs no asking: it waits for this opening (`RepoCore.opening`).
   const began = library.mode === "read-write" && !opts.noHeal;
   let still = began;
   const mayWrite = () => (still &&= library.mode === "read-write");
@@ -865,8 +865,7 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   // truncated; what is left was cut off outside a transaction and is not a committed record.
   // The workspace change log has no transactions and no audit chain: it is trimmed and reported.
   // The library's own audit log (Task 50, R154 a): compared with its anchor like a project's log.
-  const tidyRoot = tidy();
-  await checkLibraryAudit(core, anchors[libraryAnchorKey(core)], mayWrite(), (lines) => reportIncompleteLines(core, "*", lines, tidyRoot), compareAnchors, tidyRoot);
+  await checkLibraryAudit(core, anchors[libraryAnchorKey(core)], mayWrite, (lines) => reportIncompleteLines(core, "*", lines, tidy()), compareAnchors, tidy);
   // Every log is read as if its cut-off line were not there (AuditStore.read); nothing is cut before all projects are read.
   const loaded = await loadProjects(core);
 

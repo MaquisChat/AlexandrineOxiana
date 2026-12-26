@@ -153,9 +153,10 @@ export async function readLibraryAudit(root: string): Promise<{ events: AuditEve
  * At open: compares the log with its anchor, reports what is wrong library-wide and, when
  * writable, records it in the log, then anchors it again. In between, the cut-off last lines at the library root (this
  * log's, the workspace change log's) are trimmed when `tidy`, and given to `report`; the trim of this log's line is
- * recorded directly after it (FR-1137), only after what the comparison found.
+ * recorded directly after it (FR-1137), only after what the comparison found. `writable` and `tidy` are asked before each
+ * step (FR-1131), never between a cut and its entry: once false, what is left stays for the next opening.
  */
-export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined, writable: boolean, report: (lines: IncompleteLine[]) => void, compareAnchors = true, tidy = writable): Promise<void> {
+export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined, writable: () => boolean, report: (lines: IncompleteLine[]) => void, compareAnchors = true, tidy = writable): Promise<void> {
   const { store: s, events, verify } = await AuditStore.load(dirOf(core.root), core.auditSegmentSize);
   core.libraryAudit = s;
   core.libraryAuditLast = [...events].reverse().find((e): e is AuditEvent => e !== null) ?? null;
@@ -193,12 +194,14 @@ export async function checkLibraryAudit(core: RepoCore, anchor: Head | undefined
     }),
   );
   if (problem) core.integrityWarnings.push({ projectId: "*", kind: problem.kind, detail: `the library's audit log: ${problem.detail}` });
-  if (!writable) return;
+  // An entry that failed as the library was lost is still said.
+  if (!writable() && !failed) return;
   // Only against a log whose chain verifies: otherwise its entries cannot say which reason is whose.
   // `tidy` false (FR-1113, the opening a move makes of its own new place): they stay for the next ordinary opening.
-  if (tidy && verify.ok) await trimOrphanReasons(core, events).catch(() => {});
+  if (tidy() && verify.ok) await trimOrphanReasons(core, events).catch(() => {});
   try {
     if (failed) throw (failed as { err: unknown }).err;
+    if (!writable()) return;
     await recordProblem();
     if (!problem && !appended && s.head && (anchor?.seq !== s.head.seq || anchor.hash !== s.head.hash)) {
       await core.anchors.set(libraryAnchorKey(core), s.head, at).catch(() => {});

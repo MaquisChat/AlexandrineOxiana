@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { appendFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { verifyChain, type Project } from "@ao/core";
+import { verifyChain, type AuditEvent, type Project } from "@ao/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Deps } from "../deps.js";
 import { FAST, PASS, PSEUDO_GOV, auditEvents, makeKit, makeProject, walk, type Kit } from "../export/test-kit.js";
@@ -68,6 +68,19 @@ vi.mock("./txn.js", async (orig) => {
   };
 });
 
+/** Called after each entry of the work folder that the opening removes (this file only). */
+const swept = vi.hoisted(() => ({ after: undefined as undefined | ((path: string) => unknown) }));
+vi.mock("../destroy-jobs.js", async (orig) => {
+  const m = await orig<typeof import("../destroy-jobs.js")>();
+  return {
+    ...m,
+    removeStaleEntry: async (path: string) => {
+      await m.removeStaleEntry(path);
+      swept.after?.(path);
+    },
+  };
+});
+
 const TRIMMED = "audit.trimmed-incomplete-line";
 const STORE = { action: "store" as const, store: { identifiable: false, hasLocation: false } };
 let hook: ((repo: Repo) => Promise<void>) | undefined;
@@ -81,7 +94,7 @@ let kit: Kit;
 const libs: Library[] = [];
 afterEach(async () => {
   hook = after = projectHook = undefined;
-  io.before = recovery.at = look.markers = look.leftover = kept.after = undefined;
+  io.before = recovery.at = look.markers = look.leftover = kept.after = swept.after = undefined;
   seams.crashAt = undefined;
   for (const l of libs.splice(0)) await l.close().catch(() => {});
   await kit.close().catch(() => {});
@@ -564,6 +577,81 @@ describe("FR-1131: the lock lost while the library opens", () => {
     const r = await open(l);
     expect(await read()).toEqual(then);
     expect(r.integrityWarnings.filter((w) => w.projectId === "*").map((w) => w.kind)).toEqual(["incomplete-audit-line-pending", "anchor-missing"]);
+    expect(r.integrityWarnings.find((w) => w.projectId === "*" && w.kind === "incomplete-audit-line-pending")?.detail).toMatch(/; it will be removed when the library is opened read-write$/u);
+  });
+
+  /** A library with an entry in its own log and one project. */
+  const withOwnLog = async () => {
+    kit = await makeKit("ao-fr1131-");
+    await makeProject(kit, undefined, false, "A1");
+    await expect(kit.repo.createProject({ name: "No", governanceYaml: "identifiability:\n  containsIdentifiable: true\nencryption:\n  atRest: required\n", encryption: { enabled: false } })).rejects.toThrow();
+    await kit.lib.close();
+  };
+  const OWN = "audit/0001.jsonl", MONTH = "changes/2026-11.jsonl", REASONS = "audit-reasons.jsonl";
+  const isOwn = (path: string) => path === join(kit.lib.root, OWN);
+  const ownLog = async () => (await readFile(join(kit.lib.root, OWN), "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l) as AuditEvent);
+  const ownSaid = (r: Repo) => r.integrityWarnings.filter((w) => w.projectId === "*").map((w) => [w.kind, w.file]);
+
+  for (const at of ["cut", "append"] as const) {
+    it(`lost at the ${at === "cut" ? "cut" : "entry"} of the library's own log: that line has its entry, and the other lines at the library's root stay and are said`, async () => {
+      await withOwnLog();
+      for (const f of [OWN, MONTH, REASONS]) await cutLine(f);
+      const l = await handle();
+      io.before = (what, path) => {
+        if (what === at && isOwn(path)) void markOffline(l);
+      };
+      const r = await open(l);
+      io.before = undefined;
+      expect(l.mode).toBe("read-only");
+      expect(await Promise.all([OWN, MONTH, REASONS].map(isCut))).toEqual([true, false, false]);
+      expect((await ownLog()).filter((e) => e.action === TRIMMED).map((e) => e.details?.file)).toEqual([OWN]);
+      expect(ownSaid(r)).toEqual([["trimmed-incomplete-audit-line", OWN], ["incomplete-audit-line-pending", MONTH]]);
+      expect(r.integrityWarnings.find((w) => w.file === MONTH)?.detail).toMatch(/; it will be removed when the library is opened read-write$/u);
+      await l.close();
+      const again = await open(await handle());
+      expect(ownSaid(again)).toEqual([["trimmed-incomplete-audit-line", MONTH]]);
+      expect(await Promise.all([OWN, MONTH, REASONS].map(isCut))).toEqual([true, true, true]);
+      expect((await ownLog()).filter((e) => e.action === TRIMMED)).toHaveLength(1);
+      expect(verifyChain(await ownLog())).toMatchObject({ ok: true });
+    });
+  }
+
+  for (const by of [MONTH, REASONS]) {
+    it(`lost at the cut of ${by}: what the comparison of the library's own log found is recorded by the next opening`, async () => {
+      await withOwnLog();
+      await cutLine(by);
+      await forget({ id: "*" });
+      const anchors = () => readFile(join(kit.tmp, "config", "audit-anchors.json"), "utf8");
+      const then = [await ownLog(), await anchors()];
+      const l = await handle();
+      io.before = (what, path) => {
+        if (what === "cut" && path === join(l.root, by)) void markOffline(l);
+      };
+      const r = await open(l);
+      io.before = undefined;
+      expect(l.mode).toBe("read-only");
+      expect(await isCut(by)).toBe(true);
+      expect([await ownLog(), await anchors()]).toEqual(then);
+      expect(ownSaid(r).at(-1)).toEqual(["anchor-missing", undefined]);
+      await l.close();
+      await open(await handle());
+      expect((await ownLog()).slice(then[0]!.length).map((e) => e.action)).toEqual(["audit.anchor-missing"]);
+    });
+  }
+
+  it("an entry of the library's own log that fails as the library is lost is still said, and nothing else is cut there", async () => {
+    await withOwnLog();
+    for (const f of [OWN, REASONS]) await cutLine(f);
+    const l = await handle();
+    io.before = (what, path) => {
+      if (what !== "append" || !isOwn(path)) return;
+      void markOffline(l);
+      throw new Error("the drive is gone");
+    };
+    const r = await open(l);
+    io.before = undefined;
+    expect(ownSaid(r)).toEqual([["trimmed-incomplete-audit-line", OWN], ["audit-append-failed-at-open", undefined]]);
+    expect(await isCut(REASONS)).toBe(false);
   });
 
   it("lost, and the handle read-write again before the opening has ended: it still writes nothing, and takes no change", async () => {
@@ -612,16 +700,34 @@ describe("FR-1131: the lock lost while the library opens", () => {
     await broken();
     const temp = join(kit.lib.root, `tags.json.tmp-${"0".repeat(16)}`);
     await writeFile(temp, "synthetic");
-    await writeFile(join(kit.lib.root, ".tmp", "unknown.txt"), "synthetic");
+    // The copy of a replaced file whose change is gone: looked at before it is removed.
+    const copy = join(kit.lib.root, ".tmp", `txn-${"0".repeat(8)}.orig-0`);
+    await writeFile(copy, "synthetic");
     const l = await handle();
     look.leftover = () => void markOffline(l);
     await open(l);
     look.leftover = undefined;
     expect(l.mode).toBe("read-only");
-    expect(existsSync(temp)).toBe(true);
+    expect([existsSync(temp), existsSync(copy)]).toEqual([true, true]);
     await l.close();
     await open(await handle());
-    expect(existsSync(temp)).toBe(false);
+    expect([existsSync(temp), existsSync(copy)]).toEqual([false, false]);
+  });
+
+  it("lost at the first of several leftovers in the work folder: the others stay, for they may be another computer's by then", async () => {
+    await broken();
+    for (const n of ["capture-p", "capture-q", "capture-r"]) await mkdir(join(kit.lib.root, ".tmp", n), { recursive: true });
+    const left = () => readdirSync(join(kit.lib.root, ".tmp")).filter((n) => n.startsWith("capture-")).length;
+    expect(left()).toBe(4);
+    const l = await handle();
+    swept.after = () => void markOffline(l);
+    await open(l);
+    swept.after = undefined;
+    expect(l.mode).toBe("read-only");
+    expect(left()).toBe(3);
+    await l.close();
+    await open(await handle());
+    expect(left()).toBe(0);
   });
 
   it("lost just after the kept warnings were written: each is said once", async () => {
@@ -668,6 +774,34 @@ describe("FR-1131: the lock lost while the library opens", () => {
     // An ordinary opening records the unlock as ever.
     await again.unlockProject(p.id, PASS);
     expect((await chainOf(p)).slice(then.length).map((e) => e.action)).toEqual(["key.unlock"]);
+  });
+
+  it("lost after an encrypted project was held back, and the handle read-write again later: it is unlocked as in a library open read-only, by passphrase and by a key carried over", async () => {
+    kit = await makeKit("ao-fr1131-");
+    const p = await makeProject(kit, PSEUDO_GOV, true, "A1");
+    const keyId = p.encryption.keyId!;
+    const carried = Buffer.from(kit.ring.get(keyId)!);
+    await kit.lib.close();
+    kit.ring.clear();
+    await cutLine(`${p.folder}/audit/0001.jsonl`);
+    const l = await handle();
+    io.before = (what, path) => {
+      if (what === "cut" && isLogOf(p, path)) throw new Error("simulated trim failure");
+    };
+    hook = async () => void markOffline(l);
+    const r = await open(l);
+    io.before = hook = undefined;
+    await markOnline(l);
+    expect(l.mode).toBe("read-write");
+    const read = () => readFile(join(l.root, p.folder, "audit", "0001.jsonl"), "utf8");
+    const then = await read();
+    await r.unlockProject(p.id, PASS);
+    expect(r.isUnlocked(p.id)).toBe(true);
+    await r.lockProject(p.id);
+    expect(r.isUnlocked(p.id)).toBe(false);
+    await r.unlockProjectWithKey(p.id, keyId, carried);
+    expect(r.isUnlocked(p.id)).toBe(true);
+    expect(await read()).toBe(then);
   });
 
   it("a move's own opening follows the handle too, and still tidies nothing (FR-1113)", async () => {
