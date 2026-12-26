@@ -16,10 +16,9 @@
  */
 import { SourceType, normalizeTitle } from "@ao/core";
 import { InvalidInputError } from "../repo/errors.js";
-import { parseName } from "../extract/names.js";
 import { isSensitive, providerAllowed, stopOf, type LookupContext } from "../lookup/context.js";
 import { LookupHttpError } from "../lookup/http.js";
-import { mapOpenAlex } from "../lookup/openalex.js";
+import { plainText } from "../lookup/plain-text.js";
 import type { WorkCandidate } from "./candidates.js";
 import { cleanText, segmentsOf, tokensOf, type Reference } from "./reference.js";
 import { BadAnswer, canonDoi, decideMatch, fetchItems, isOpenAlexBudgetSpent, openAlexCandidate, openAlexSearchPaused, pauseOpenAlexSearches, scoreCandidate } from "./search.js";
@@ -99,10 +98,10 @@ function cut(s: string, max: number): string {
   if (c >= 0xd800 && c <= 0xdbff) end--;
   return s.slice(0, end).trimEnd();
 }
-/** A string from the service: cut, cleaned of control and invisible characters, cut again; undefined when empty. */
+/** A string from the service: cut, cleaned of tags (FR-1038), control and invisible characters, cut again; undefined when empty. */
 function text(v: unknown, max: number): string | undefined {
   if (typeof v !== "string") return undefined;
-  const t = cut(cleanText(cut(v, RAW_MAX)), max);
+  const t = cut(cleanText(plainText(cut(v, RAW_MAX))), max);
   return t || undefined;
 }
 const firstRecord = (v: unknown): Record<string, unknown> | undefined => (Array.isArray(v) ? v.slice(0, 5).find(isRecord) : undefined);
@@ -156,21 +155,20 @@ function personWorkOf(v: unknown): WorkCandidate | null {
   if (!id || !title) return null;
   const date = typeof v.publication_date === "string" && DATE.test(v.publication_date) ? v.publication_date : undefined;
   const year = typeof v.publication_year === "number" && Number.isInteger(v.publication_year) && v.publication_year >= 1000 && v.publication_year <= 9999 ? String(v.publication_year) : undefined;
-  const type = mapOpenAlex({ title: "x", type: typeof v.type === "string" && v.type.length <= 60 ? v.type : null })!.type;
-  const source = isRecord(v.primary_location) && isRecord(v.primary_location.source) ? v.primary_location.source : undefined;
-  const container = text(source?.display_name, FIND_PERSON_VENUE_MAX);
-  const doi = typeof v.doi === "string" ? canonDoi(v.doi.slice(0, FIND_DOI_MAX + 32).replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "")) : undefined;
   const a = firstRecord(v.authorships);
-  const raw = a ? (text(isRecord(a.author) ? a.author.display_name : undefined, RAW_MAX) ?? text(a.raw_author_name, RAW_MAX)) : undefined;
-  const parsed = raw ? parseName(raw) : undefined;
-  const family = parsed?.family ? cut(parsed.family, FIRST_AUTHOR_MAX) : undefined;
-  const literal = !family && parsed?.literal ? cut(parsed.literal, FIRST_AUTHOR_MAX) : undefined;
+  // Its date, its kind, its first author and where it was published are read as a search's are.
+  const read = openAlexCandidate({ title: "x", type: v.type, publication_date: date, publication_date_precision: v.publication_date_precision, publication_year: year && Number(year), primary_location: v.primary_location, parent_works: v.parent_works, authorships: a ? [a] : [] })!;
+  const container = text(read.container, FIND_PERSON_VENUE_MAX);
+  const doi = typeof v.doi === "string" ? canonDoi(v.doi.slice(0, FIND_DOI_MAX + 32).replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "")) : undefined;
+  const first = read.creators[0];
+  const family = first?.family ? cut(first.family, FIRST_AUTHOR_MAX) : undefined;
+  const literal = !family && first?.literal ? cut(first.literal, FIRST_AUTHOR_MAX) : undefined;
   return {
     id,
     title,
     creators: family ? [{ family, role: "author" }] : literal ? [{ literal, role: "author" }] : [],
-    ...(date ?? year ? { issued: (date ?? year)! } : {}),
-    type,
+    ...(read.issued ? { issued: read.issued } : {}),
+    type: read.type,
     ...(container ? { container } : {}),
     identifiers: doi && doi.length <= FIND_DOI_MAX ? { doi } : {},
     providers: ["openalex"],
@@ -550,13 +548,13 @@ export function sameWork(kept: WorkCandidate, fresh: WorkCandidate): boolean {
   const keptDoi = kept.identifiers.doi?.toLowerCase();
   if (keptDoi && fresh.identifiers.doi?.toLowerCase() !== keptDoi) return false;
   const words = (s: string) => normalizeTitle(s.replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")).split(" ").filter(Boolean);
-  const keptTitle = cleanText(kept.title);
-  const a = words(keptTitle);
+  // FR-1038: a title kept from before titles were cleaned may still hold its tags.
+  const a = words(cleanText(plainText(kept.title)));
   const b = words(cleanText(fresh.title));
   if (!a.length) return false;
   // R273 I2: whole titles, word for word. Only a kept title that was cut at the stored limit is compared on its words:
   // without its last word (the cut may have split it) it must be the first words of the fresh title.
-  if (Array.from(keptTitle).length < FIND_PERSON_TITLE_MAX) return a.length === b.length && a.every((w, i) => w === b[i]);
+  if (Array.from(cleanText(kept.title)).length < FIND_PERSON_TITLE_MAX) return a.length === b.length && a.every((w, i) => w === b[i]);
   const head = a.slice(0, -1);
   return head.length > 0 && head.every((w, i) => w === b[i]);
 }

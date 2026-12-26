@@ -10,10 +10,12 @@ import { Agent, MockAgent } from "undici";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_CONCURRENCY, HttpClient, LookupHttpError, USER_AGENT } from "../lookup/http.js";
 import type { LookupContext } from "../lookup/context.js";
+import { CROSSREF_SELECT_FIELDS, crossrefSearchAnswer } from "../../tests/crossref-double.js";
 import type { WorkCandidate } from "./candidates.js";
 import { parseReference, type Reference } from "./reference.js";
 import {
   FIND_MAX_CANDIDATES,
+  crossrefSearchUrl,
   decideMatch,
   openAlexSearchPausedUntil,
   scoreCandidate,
@@ -24,7 +26,7 @@ import {
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/find");
 const fixture = (n: string) => readFileSync(join(FIX, n), "utf8");
 const JSON_HEADERS = { headers: { "content-type": "application/json" } };
-const SELECT = "DOI,title,subtitle,author,editor,issued,type,container-title,publisher,ISBN";
+const SELECT = "DOI,title,subtitle,author,editor,issued,published-print,approved,type,container-title,volume,issue,page,article-number,ISSN,publisher,publisher-location,ISBN";
 
 const crPath = (text: string) => `/works?query.bibliographic=${encodeURIComponent(text)}&rows=5&select=${SELECT}`;
 const oaPath = (text: string) => `/works?search=${encodeURIComponent(text)}&per-page=5`;
@@ -79,7 +81,18 @@ function answer(origin: string, path: string, body: string, status = 200, header
       return { statusCode: status, data: body, responseOptions: { headers: { "content-type": "application/json", ...headers } } };
     });
 }
-const crossref = (text: string, file: string) => answer("https://api.crossref.org", crPath(text), fixture(file));
+/** Crossref's search for `text` when it knows `body`: it answers as the service does, with the fields asked for only (FR-1038). */
+function crossrefSays(text: string, body: unknown) {
+  const origin = "https://api.crossref.org";
+  agent
+    .get(origin)
+    .intercept({ path: (p) => p.startsWith("/works?") && new URL(p, origin).searchParams.get("query.bibliographic") === text, method: "GET" })
+    .reply((opts) => {
+      seen.push({ origin, path: opts.path, headers: headersOf(opts.headers) });
+      return { ...crossrefSearchAnswer(opts.path, body), responseOptions: JSON_HEADERS };
+    });
+}
+const crossref = (text: string, file: string) => crossrefSays(text, JSON.parse(fixture(file)));
 const openalex = (text: string, file: string) => answer("https://api.openalex.org", oaPath(text), fixture(file));
 
 function ref(line: string): Reference {
@@ -570,6 +583,344 @@ describe("what is sent, and to whom", () => {
     const r = await search("?!", ctx(client()));
     expect(r).toEqual({ candidates: [], notes: [] });
     expect(seen).toEqual([]);
+  });
+});
+
+describe("where an article stands: volume, issue, pages, ISSN (FR-1038)", () => {
+  const LINE = "Okafor, Taste and Social Standing in Upland Villages 2019";
+  /** The whole record, as the service holds it (the journal and the people are made up). */
+  const ARTICLE = {
+    DOI: "10.5555/ao.find.taste.2019",
+    type: "journal-article",
+    title: ["Taste and Social Standing in Upland Villages"],
+    author: [{ given: "Amara", family: "Okafor", sequence: "first", affiliation: [] }],
+    issued: { "date-parts": [[2019, 5]] },
+    "container-title": ["Journal of Upland Studies"],
+    publisher: "Fixture University Press",
+    volume: "12",
+    issue: "3",
+    page: "201-219",
+    ISSN: ["2378-0231", "2378-024X"],
+    "is-referenced-by-count": 4,
+  };
+  const oaArticle = (over: Record<string, unknown> = {}) => ({
+    id: "https://openalex.org/W2000000019",
+    doi: "https://doi.org/10.5555/ao.find.taste.2019",
+    title: "Taste and Social Standing in Upland Villages",
+    publication_date: "2019-05-06",
+    publication_year: 2019,
+    type: "article",
+    authorships: [{ author: { display_name: "Amara Okafor" } }],
+    biblio: { volume: "12", issue: "3", first_page: "201", last_page: "219" },
+    primary_location: { source: { display_name: "Journal of Upland Studies", type: "journal", issn_l: "2378-0231", issn: ["2378-0231", "2378-024X"], host_organization_name: "Fixture University Press" } },
+    ...over,
+  });
+  const openalexSays = (text: string, ...results: unknown[]) => answer("https://api.openalex.org", oaPath(text), JSON.stringify({ meta: { count: results.length }, results }));
+
+  it("Crossref is asked only for fields on its published list: with one other name it refuses the whole search", async () => {
+    const asked = new URL(crossrefSearchUrl("x")).searchParams.get("select")!.split(",");
+    expect(asked.filter((f) => !CROSSREF_SELECT_FIELDS.has(f))).toEqual([]);
+    expect(new Set(asked).size).toBe(asked.length);
+    expect(asked).toEqual(expect.arrayContaining(["volume", "issue", "page", "article-number", "ISSN"]));
+    // Names that Crossref's records hold but its list does not.
+    for (const f of ["edition-number", "language", "institution"]) expect(CROSSREF_SELECT_FIELDS.has(f)).toBe(false);
+    // The stand-in refuses as the service does.
+    expect(crossrefSearchAnswer("/works?query.bibliographic=x&select=DOI,edition-number", { message: { items: [ARTICLE] } }).statusCode).toBe(400);
+    expect(JSON.parse(crossrefSearchAnswer("/works?query.bibliographic=x&select=DOI,volume", { message: { items: [ARTICLE] } }).data)).toEqual({ message: { items: [{ DOI: ARTICLE.DOI, volume: "12" }] } });
+  });
+
+  it("an article from Crossref keeps its volume, issue, pages and ISSN", async () => {
+    crossrefSays(LINE, { message: { items: [ARTICLE] } });
+    const { candidates, notes: n } = await search(LINE, ctx(client()), ["crossref"]);
+    expect(n).toEqual([]);
+    expect(candidates[0]).toMatchObject({ container: "Journal of Upland Studies", volume: "12", issue: "3", page: "201-219", identifiers: { doi: ARTICLE.DOI, issn: "2378-0231" } });
+  });
+
+  it("an article that has a number in place of pages keeps the number; where it has both, the pages", async () => {
+    const { page: _p, ...noPages } = ARTICLE;
+    crossrefSays(LINE, { message: { items: [{ ...noPages, "article-number": "2378023119" }] } });
+    const { candidates } = await search(LINE, ctx(client()), ["crossref"]);
+    expect(candidates[0]!.page).toBe("2378023119");
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    crossrefSays(LINE, { message: { items: [{ ...ARTICLE, "article-number": "2378023119" }] } });
+    expect((await search(LINE, ctx(client()), ["crossref"])).candidates[0]!.page).toBe("201-219");
+  });
+
+  it("OpenAlex's volume, issue and pages serve where Crossref has none; Crossref's own win", async () => {
+    // OpenAlex alone.
+    openalexSays(LINE, oaArticle());
+    const alone = await search(LINE, ctx(client()), ["openalex"]);
+    expect(alone.candidates[0]).toMatchObject({ container: "Journal of Upland Studies", volume: "12", issue: "3", page: "201–219", identifiers: { issn: "2378-0231" } });
+    // Crossref's record without them: the gaps are filled.
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    const { volume: _v, issue: _i, page: _p, ...bare } = ARTICLE;
+    crossrefSays(LINE, { message: { items: [bare] } });
+    openalexSays(LINE, oaArticle());
+    const filled = await search(LINE, ctx(client()));
+    expect(filled.candidates).toHaveLength(1);
+    expect(filled.candidates[0]).toMatchObject({ providers: ["crossref", "openalex"], volume: "12", issue: "3", page: "201–219", identifiers: { issn: "2378-0231" } });
+    // Both have them: Crossref's stay.
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    crossrefSays(LINE, { message: { items: [ARTICLE] } });
+    openalexSays(LINE, oaArticle({ biblio: { volume: "99", issue: "9", first_page: "9", last_page: "10" } }));
+    expect((await search(LINE, ctx(client()))).candidates[0]).toMatchObject({ volume: "12", issue: "3", page: "201-219" });
+  });
+
+  it("an answer kept from before these fields were asked for is not used again", async () => {
+    // What an earlier version kept for a week: the same words, asked with the shorter list.
+    const old = "DOI,title,subtitle,author,editor,issued,type,container-title,publisher,ISBN";
+    const http = client();
+    const { volume: _v, issue: _i, page: _p, ISSN: _s, ...short } = ARTICLE;
+    answer("https://api.crossref.org", `/works?query.bibliographic=${encodeURIComponent(LINE)}&rows=5&select=${old}`, JSON.stringify({ message: { items: [short] } }));
+    await http.getText(`https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(LINE)}&rows=5&select=${old}`, { cacheKey: `find:crossref:works:${LINE}`, ttlDays: 7, sensitive: false });
+    crossrefSays(LINE, { message: { items: [ARTICLE] } });
+    const { candidates } = await search(LINE, ctx(http), ["crossref"]);
+    expect(candidates[0]!.volume).toBe("12");
+  });
+
+  it("strings of 100,000 characters are left out, never cut to something that looks like a number", async () => {
+    const huge = "9".repeat(100_000);
+    crossrefSays(LINE, { message: { items: [{ ...ARTICLE, volume: huge, issue: huge, page: huge, ISSN: [huge] }] } });
+    openalexSays(LINE, oaArticle({ doi: null, title: "Another title of the same length", biblio: { volume: huge, issue: huge, first_page: huge, last_page: huge }, primary_location: { source: { display_name: "J", type: "journal", issn_l: huge } } }));
+    const { candidates } = await search(LINE, ctx(client()));
+    expect(candidates).toHaveLength(2);
+    for (const c of candidates) {
+      for (const k of ["volume", "issue", "page"] as const) expect(c[k]).toBeUndefined();
+      expect(c.identifiers.issn).toBeUndefined();
+    }
+  });
+});
+
+describe("what a book and a chapter appeared in (FR-1038)", () => {
+  const LINE = "Okafor, Roads and Markets of Upland Towns 2019";
+  const SERIES = "Studies in Upland Life";
+  const BOOK = "The Handbook of Upland Studies";
+  const DOI = "10.5555/ao.find.roads.2019";
+  const cr = (type: string, containers: string[]) => ({ DOI, type, title: ["Roads and Markets of Upland Towns"], author: [{ given: "Amara", family: "Okafor" }], issued: { "date-parts": [[2019]] }, "container-title": containers, publisher: "Invented University Press", ISBN: ["9780000000002"] });
+  const oa = (type: string, source: object | null, over: object = {}) => ({ id: "https://openalex.org/W2000000060", doi: `https://doi.org/${DOI}`, title: "Roads and Markets of Upland Towns", publication_date: "2019-05-06", publication_year: 2019, type, authorships: [{ author: { display_name: "Amara Okafor" } }], primary_location: source ? { source } : null, ...over });
+  const both = async (c: unknown, o: unknown, sources?: Parameters<typeof search>[2]) => {
+    crossrefSays(LINE, { message: { items: [c] } });
+    answer("https://api.openalex.org", oaPath(LINE), JSON.stringify({ meta: { count: 1 }, results: [o] }));
+    const { candidates } = await search(LINE, ctx(client()), ...(sources ? [sources] : []));
+    expect(candidates).toHaveLength(1);
+    return candidates[0]!;
+  };
+
+  it("a whole book from both services stands in nothing, and keeps its series", async () => {
+    const platform = { display_name: "Invented University Press eBooks", type: "ebook platform", host_organization_name: "Invented University Press" };
+    const plain = await both(cr("monograph", []), oa("book", platform));
+    expect(plain.container).toBeUndefined();
+    expect(plain.collectionTitle).toBeUndefined();
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    const inSeries = await both(cr("monograph", [SERIES]), oa("book", platform));
+    expect(inSeries.container).toBeUndefined();
+    expect(inSeries.collectionTitle).toBe(SERIES);
+  });
+
+  it("a chapter with two container titles: the last is the book, unless OpenAlex names that one as the series, whichever service comes first", async () => {
+    const series = { display_name: SERIES, type: "book series" };
+    const parents = { parent_works: [{ id: "https://openalex.org/W5", display_name: BOOK, link_type: "subwork" }] };
+    for (const [containers, more, sources] of [
+      [[SERIES, BOOK], {}, undefined],
+      [[BOOK, SERIES], {}, undefined],
+      [[BOOK, SERIES], {}, ["openalex", "crossref"]],
+      [[SERIES], parents, undefined],
+      [[SERIES], parents, ["openalex", "crossref"]],
+    ] as Array<[string[], object, Parameters<typeof search>[2]]>) {
+      const c = await both(cr("book-chapter", containers), oa("book-chapter", series, more), sources);
+      expect([containers, c.container, c.collectionTitle]).toEqual([containers, BOOK, SERIES]);
+      await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    }
+  });
+
+  it("what Crossref says an article or a chapter stands in is no series, where OpenAlex calls the work a book", async () => {
+    for (const [type, name] of [["journal-article", "Upland Studies"], ["book-chapter", BOOK]] as const) {
+      for (const sources of [["crossref", "openalex"], ["openalex", "crossref"]] as const) {
+        const m = await both(cr(type, [name]), oa("book", null), [...sources]);
+        expect([type, sources[0], m.container, m.collectionTitle]).toEqual([type, sources[0], name, undefined]);
+        await rm(join(tmp, "Lib"), { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("a report's series stays a series where OpenAlex, asked first, calls it a book", async () => {
+    const m = await both(cr("report", [SERIES]), oa("book", null), ["openalex", "crossref"]);
+    expect([m.type, m.container, m.collectionTitle]).toEqual(["book", undefined, SERIES]);
+  });
+
+  it("a series that no service gives a book for is kept once, as the series; a whole book stands in nothing", async () => {
+    const series = { display_name: SERIES, type: "book series" };
+    for (const [c, o, type, container] of [
+      [cr("book-chapter", [SERIES]), oa("book-chapter", series), "chapter", undefined],
+      // Crossref's kind has none here; OpenAlex says what it is.
+      [cr("proceedings", [SERIES]), oa("book", series), "book", undefined],
+      [cr("proceedings", [SERIES]), oa("book", null), "book", undefined],
+      [{ ...cr("other", [SERIES, BOOK]), ISBN: [] }, oa("book-chapter", series), "chapter", BOOK],
+    ] as const) {
+      for (const sources of [["crossref", "openalex"], ["openalex", "crossref"]] as const) {
+        const m = await both(c, o, [...sources]);
+        expect([m.type, m.container, m.collectionTitle]).toEqual([type, container, SERIES]);
+        await rm(join(tmp, "Lib"), { recursive: true, force: true });
+      }
+    }
+    // A journal's article keeps its journal, whatever OpenAlex calls it, and the name stands once.
+    const article = await both(cr("journal-article", [SERIES]), oa("article", series));
+    expect([article.container, article.collectionTitle]).toEqual([SERIES, undefined]);
+  });
+});
+
+describe("dates (FR-1038)", () => {
+  it("an article has its printed date; a thesis its approval date, and is sure with its year", async () => {
+    const line = "Okafor, Roads and Markets of Upland Towns 2021";
+    const base = { DOI: "10.5555/ao.find.dates", title: ["Roads and Markets of Upland Towns"], author: [{ given: "Amara", family: "Okafor" }] };
+    crossrefSays(line, { message: { items: [{ ...base, type: "journal-article", issued: { "date-parts": [[2020, 11, 28]] }, "published-online": { "date-parts": [[2020, 11, 28]] }, "published-print": { "date-parts": [[2021, 2]] } }] } });
+    expect((await search(line, ctx(client()), ["crossref"])).candidates[0]!.issued).toBe("2021-02");
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    crossrefSays(line, { message: { items: [{ ...base, type: "dissertation", issued: { "date-parts": [[null]] }, approved: { "date-parts": [[2021, 5]] } }] } });
+    const { candidates } = await search(line, ctx(client()), ["crossref"]);
+    expect(candidates[0]!.issued).toBe("2021-05");
+    expect(decideMatch(ref(line), candidates).kind).toBe("sure");
+  });
+});
+
+describe("a book review stays known as one (FR-1038)", () => {
+  it("in the candidate, also when Crossref's record of it comes first", async () => {
+    const line = "Okafor, Upland Roads 2019";
+    const doi = "10.5555/ao.find.review";
+    crossrefSays(line, { message: { items: [{ DOI: doi, type: "journal-article", title: ["Upland Roads"], author: [{ given: "Amara", family: "Okafor" }], issued: { "date-parts": [[2019]] } }] } });
+    answer("https://api.openalex.org", oaPath(line), JSON.stringify({ results: [{ doi: `https://doi.org/${doi}`, title: "Upland Roads", type: "book-review", publication_year: 2019, authorships: [] }] }));
+    const { candidates } = await search(line, ctx(client()));
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ type: "article-journal", bookReview: true });
+  });
+});
+
+describe("the publisher's place (FR-1038)", () => {
+  it("is kept in the candidate", async () => {
+    const line = "Okafor, Upland Roads 2019";
+    crossrefSays(line, { message: { items: [{ type: "monograph", title: ["Upland Roads"], issued: { "date-parts": [[2019]] }, publisher: "Oxford University PressNew York" }, { type: "monograph", title: ["Other Roads"], issued: { "date-parts": [[2019]] }, publisher: "Harbour Books", "publisher-location": "Lagos" }] } });
+    const { candidates } = await search(line, ctx(client()), ["crossref"]);
+    expect(candidates.map((c) => [c.publisher, c.publisherPlace])).toEqual([["Oxford University Press", "New York"], ["Harbour Books", "Lagos"]]);
+  });
+
+  it("is not kept for an article: a style would print it behind the journal's name", async () => {
+    const line = "Okafor, Upland Roads 2019";
+    const DOI = "10.5555/ao.find.place";
+    const item = { DOI, title: ["Upland Roads"], issued: { "date-parts": [[2019]] }, "container-title": ["Upland Studies"], publisher: "Harbour Books", "publisher-location": "Lagos" };
+    crossrefSays(line, { message: { items: [{ ...item, type: "journal-article" }] } });
+    const [one] = (await search(line, ctx(client()), ["crossref"])).candidates;
+    expect(one).toMatchObject({ publisher: "Harbour Books" });
+    expect(one!.publisherPlace).toBeUndefined();
+    // Also where only the other service knows that it is one.
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    crossrefSays(line, { message: { items: [{ ...item, type: "component" }] } });
+    answer("https://api.openalex.org", oaPath(line), JSON.stringify({ results: [{ doi: `https://doi.org/${DOI}`, title: "Upland Roads", type: "article", publication_year: 2019, authorships: [] }] }));
+    const [both] = (await search(line, ctx(client()))).candidates;
+    expect(both).toMatchObject({ type: "article-journal", publisher: "Harbour Books" });
+    expect(both!.publisherPlace).toBeUndefined();
+  });
+});
+
+describe("a review is never taken for the book by itself (FR-1047)", () => {
+  // A recorded real answer: 10.2307/3089465 is a review in a journal, under the book's own title, with the book's author as its second author.
+  const recorded = JSON.parse(readFileSync(join(FIX, "../lookup/crossref-find-lamont-boundaries.json"), "utf8")) as unknown;
+  const TITLE = "The Dignity of Working Men: Morality and the Boundaries of Race, Class, and Immigration";
+  const REVIEW = "10.2307/3089465";
+  const oa = (type: string, year: number, names: string[], doi: string | null = null) => ({ id: "https://openalex.org/W2000000070", doi: doi && `https://doi.org/${doi}`, title: TITLE, type, publication_year: year, authorships: names.map((n) => ({ author: { display_name: n } })), primary_location: null });
+  const openalexSays = (text: string, ...results: unknown[]) => answer("https://api.openalex.org", oaPath(text), JSON.stringify({ meta: { count: results.length }, results }));
+
+  it.each([`Lamont, ${TITLE}`, `Lamont, ${TITLE}, 2002`])("%s: the name fits only a later author of an article: asks", async (line) => {
+    crossrefSays(line, recorded);
+    const { candidates } = await search(line, ctx(client()), ["crossref"]);
+    expect(candidates[0]!.identifiers.doi).toBe(REVIEW);
+    expect(decideMatch(ref(line), candidates)).toMatchObject({ kind: "choose" });
+  });
+
+  it("OpenAlex calls it a review: asks, whoever is its first author", async () => {
+    const line = `Fantasia, ${TITLE}, 2002`;
+    crossrefSays(line, recorded);
+    openalexSays(line, oa("book-review", 2002, ["Rick Fantasia", "Michèle Lamont"], REVIEW));
+    const { candidates } = await search(line, ctx(client()));
+    expect(decideMatch(ref(line), candidates).kind).toBe("choose");
+    // The same work where nobody calls it a review: its own first author typed is sure, as before.
+    const { bookReview: _r, ...article } = candidates[0]!;
+    expect(decideMatch(ref(line), [article]).kind).toBe("sure");
+  });
+
+  it("a book by a later author, and an article by its first, are sure as before", () => {
+    const names = [{ given: "Virág", family: "Molnár", role: "author" as const }, { given: "Michèle", family: "Lamont", role: "author" as const }];
+    const line = ref("Lamont, Upland Roads and Markets");
+    expect(decideMatch(line, [cand({ title: "Upland Roads and Markets", type: "book", creators: names })]).kind).toBe("sure");
+    expect(decideMatch(line, [cand({ title: "Upland Roads and Markets", type: "article-journal", creators: [...names].reverse() })]).kind).toBe("sure");
+    expect(decideMatch(line, [cand({ title: "Upland Roads and Markets", type: "article-journal", creators: names })]).kind).toBe("choose");
+  });
+
+  it.each(["", ", 2002"])("in the list the book stands before the review of it (typed%j)", async (year) => {
+    const line = `Lamont, ${TITLE}${year}`;
+    crossrefSays(line, recorded);
+    openalexSays(line, oa("book-review", 2002, ["Rick Fantasia", "Michèle Lamont"], REVIEW), oa("book", 2000, ["Michèle Lamont"]));
+    const { candidates } = await search(line, ctx(client()));
+    expect(candidates.slice(0, 2).map((c) => c.type)).toEqual(["book", "article-journal"]);
+    const d = decideMatch(ref(line), candidates);
+    expect(d).toMatchObject({ kind: "choose" });
+    expect((d as { ids: string[] }).ids.slice(0, 2)).toEqual(candidates.slice(0, 2).map((c) => c.id));
+  });
+
+  it("a book of another title, or by another author, does not pass the article that was typed", () => {
+    const article = cand({ id: "a", title: "Upland Roads and Markets", type: "article-journal", creators: [{ given: "Virág", family: "Molnár", role: "author" }, { given: "Amara", family: "Okafor", role: "author" }] });
+    const other = cand({ id: "b", title: "Rivers of Memory", type: "book", creators: [{ given: "Amara", family: "Okafor", role: "author" }] });
+    const same = cand({ id: "c", title: "Upland Roads and Markets", type: "book", creators: [{ given: "Joan", family: "Rivers", role: "author" }] });
+    expect(decideMatch(ref("Okafor, Upland Roads and Markets"), [other, same, article])).toMatchObject({ kind: "choose", ids: ["a", "c", "b"] });
+  });
+});
+
+describe("titles with tags and coded signs (FR-1038)", () => {
+  const work = (title: string, more: Record<string, unknown> = {}) => ({
+    DOI: "10.5555/ao.find.hamra.2019",
+    type: "journal-article",
+    title: [title],
+    author: [{ given: "Amara", family: "Okafor", sequence: "first", affiliation: [] }],
+    issued: { "date-parts": [[2019, 5]] },
+    "container-title": ["Journal of Race &amp; Class"],
+    publisher: "Harbour &amp; Sons",
+    ...more,
+  });
+  const oaWork = (title: string) => ({ id: "https://openalex.org/W2000000050", doi: null, title, publication_date: "2019-05-06", publication_year: 2019, type: "article", authorships: [{ author: { display_name: "Amara Okafor" } }], primary_location: null });
+  const openalexSays = (text: string, ...results: unknown[]) => answer("https://api.openalex.org", oaPath(text), JSON.stringify({ meta: { count: results.length }, results }));
+
+  it.each([
+    ["Okafor, The Upland Hamra Trade at 50", "The Upland<i>Hamra</i>Trade at 50", "The Upland Hamra Trade at 50"],
+    ["Okafor, Reading Standing Stones in Madrid", "Reading <i>Standing Stones</i> in Madrid", "Reading Standing Stones in Madrid"],
+    ["Okafor, Race, Class & Gender in Upland Towns", "Race, Class &amp; Gender in Upland Towns", "Race, Class & Gender in Upland Towns"],
+    // The service's tag stood inside a word: the typed line shows that it is one.
+    ["Okafor, Postmodernism in Upland Towns", "Post<i>modern</i>ism in Upland Towns", "Postmodernism in Upland Towns"],
+    ["Okafor, Latinx Workers in Upland Towns", "Latin<i>x</i> Workers in Upland Towns", "Latinx Workers in Upland Towns"],
+    ["Okafor, The Distinction of Towns", "T<scp>he</scp> D<scp>istinction</scp> of Towns", "The Distinction of Towns"],
+  ])("%s: found and sure, and the record's title is plain text", async (line, given, plain) => {
+    crossrefSays(line, { message: { items: [work(given)] } });
+    const { candidates } = await search(line, ctx(client()), ["crossref"]);
+    expect(candidates[0]).toMatchObject({ title: plain, container: "Journal of Race & Class", publisher: "Harbour & Sons" });
+    expect(decideMatch(ref(line), candidates)).toEqual({ kind: "sure", id: candidates[0]!.id });
+  });
+
+  it("OpenAlex's title is read by the typed line too", async () => {
+    const line = "Okafor, Latinx Workers in Upland Towns";
+    openalexSays(line, oaWork("Latin<i>x</i> Workers in<i>Upland</i>Towns"));
+    expect((await search(line, ctx(client()), ["openalex"])).candidates[0]!.title).toBe("Latinx Workers in Upland Towns");
+  });
+
+  it("the same work from both services is one candidate, whichever of them kept the blanks", async () => {
+    const line = "Okafor, Hamra Trade 2019";
+    crossrefSays(line, { message: { items: [work("Old Up<i>land</i>Hamra Trade", { DOI: undefined })] } });
+    openalexSays(line, oaWork("Old Upland <i>Hamra</i> Trade"));
+    const { candidates } = await search(line, ctx(client()));
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]!.providers).toEqual(["crossref", "openalex"]);
+  });
+
+  it("a typed word is not explained by title words that stand apart from each other", () => {
+    const c = cand({ title: "The Post in Modern Towns", creators: [{ given: "Amara", family: "Okafor", role: "author" }] });
+    expect(scoreCandidate(ref("Okafor, Postmodern Towns"), c).titleCover).toBeCloseTo(1 / 5);
   });
 });
 

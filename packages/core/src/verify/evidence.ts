@@ -51,13 +51,26 @@ function tokens(normalized: string): Set<string> {
   return out;
 }
 
+/** A title's letters and digits without its blanks. */
+const lettersOf = (s: string) => normalizeTitle(s).replace(/ /gu, "");
+
+/**
+ * Two titles are the same but for case, accents, signs and blanks (FR-1038). A lookup service's title may hold a tag where
+ * the printed one has a blank, or where it has nothing: read either way it is one title.
+ */
+export function sameLetters(a: string, b: string): boolean {
+  const x = lettersOf(a);
+  return x !== "" && x === lettersOf(b);
+}
+
 /**
  * Token-set similarity in [0,1]: Dice coefficient 2*|A ∩ B| / (|A| + |B|) over the sets of
  * normalized tokens. Tokens are whitespace-separated words, except words containing
  * Han/kana/Thai/etc. (scripts written without spaces), which are replaced by their character
- * bigrams (a single character stays as itself). Either side empty gives 0.
+ * bigrams (a single character stays as itself). Either side empty gives 0. Titles of the same letters (sameLetters) give 1.
  */
 export function titleSimilarity(a: string, b: string): number {
+  if (sameLetters(a, b)) return 1;
   const A = tokens(normalizeTitle(a));
   const B = tokens(normalizeTitle(b));
   if (A.size === 0 || B.size === 0) return 0;

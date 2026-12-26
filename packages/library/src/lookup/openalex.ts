@@ -1,19 +1,24 @@
 /** OpenAlex: `https://api.openalex.org/works/doi:{doi}` and title search. */
-import { biblioOf, type SourceType } from "@ao/core";
+import { biblioOf, type Creator, type SourceType } from "@ao/core";
 import { clean, normalizeDate, parseName } from "../extract/names.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 import { cleanBiblio, encodeDoi } from "./crossref.js";
+import { plainName, plainText } from "./plain-text.js";
 
 interface OpenAlexWork {
   doi?: string | null;
   title?: string | null;
   display_name?: string | null;
   publication_date?: string | null;
+  /** How much of `publication_date` the record states: "day", "month" or "year"; the rest is filled up with the first. */
+  publication_date_precision?: string | null;
   publication_year?: number | null;
   type?: string | null;
-  authorships?: Array<{ author?: { display_name?: string | null } | null; raw_author_name?: string | null }> | null;
+  authorships?: Array<{ author?: { display_name?: string | null; type?: string | null } | null; raw_author_name?: string | null }> | null;
   biblio?: { volume?: string | null; issue?: string | null; first_page?: string | null; last_page?: string | null } | null;
-  primary_location?: { source?: { display_name?: string | null; host_organization_name?: string | null } | null } | null;
+  /** The works this one is part of: a chapter's book ("subwork"), a figure's article ("component"). */
+  parent_works?: Array<{ display_name?: string | null; link_type?: string | null }> | null;
+  primary_location?: { source?: { display_name?: string | null; type?: string | null; host_organization_name?: string | null; issn_l?: string | null; issn?: string[] | null } | null } | null;
 }
 
 const TYPES: Record<string, SourceType> = {
@@ -21,38 +26,74 @@ const TYPES: Record<string, SourceType> = {
   review: "article-journal",
   letter: "article-journal",
   editorial: "article-journal",
+  "conference-paper": "article-journal",
+  "book-review": "article-journal",
+  "data-paper": "article-journal",
   book: "book",
   "book-chapter": "chapter",
+  "reference-entry": "chapter",
   preprint: "preprint",
   dissertation: "thesis",
   dataset: "dataset",
   report: "report",
 };
 
-export function mapOpenAlex(w: OpenAlexWork): LookupResult | null {
-  const title = clean(w.title ?? w.display_name ?? "");
+/**
+ * FR-1038: what the work appeared in, and the series. OpenAlex's source is what hosts the work: only a journal or a
+ * conference is what it appeared in; a book series is its series; an ebook platform or a repository is neither. A
+ * chapter's book, and a conference paper's proceedings, are its parent work.
+ */
+function appearedIn(w: OpenAlexWork, type: SourceType): { container?: string; collectionTitle?: string } {
+  const source = w.primary_location?.source;
+  const name = plainText(source?.display_name ?? "");
+  const book = type === "chapter" || w.type === "conference-paper" ? plainText((w.parent_works ?? []).find((p) => p.link_type !== "component" && p.link_type !== "data-series" && p.display_name)?.display_name ?? "") : "";
+  const container = book || (source?.type === "journal" || source?.type === "conference" ? name : "");
+  return { ...(container ? { container } : {}), ...(source?.type === "book series" && name ? { collectionTitle: name } : {}) };
+}
+
+/** FR-1038: only as much of the date as is known. Where OpenAlex does not say how much, 1 January is a year only. */
+function issuedOf(w: OpenAlexWork): string | undefined {
+  const date = normalizeDate(w.publication_date);
+  if (!date) return w.publication_year ? String(w.publication_year) : undefined;
+  const p = w.publication_date_precision;
+  if (p === "year") return date.slice(0, 4);
+  if (p === "month") return date.slice(0, 7);
+  return p !== "day" && date.endsWith("-01-01") ? date.slice(0, 4) : date;
+}
+
+/** `words`: the item's own title or the typed line (see plainText). */
+export function mapOpenAlex(w: OpenAlexWork, words?: string): LookupResult | null {
+  const title = plainText(w.title ?? w.display_name ?? "", words);
   if (!title) return null;
   const doi = w.doi ? w.doi.replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "").toLowerCase() : undefined;
-  const issued = normalizeDate(w.publication_date) ?? (w.publication_year ? String(w.publication_year) : undefined);
+  const issued = issuedOf(w);
   const source = w.primary_location?.source;
-  const creators = (w.authorships ?? []).flatMap((a) => {
-    const c = parseName(a.author?.display_name ?? a.raw_author_name ?? "");
+  const creators = (w.authorships ?? []).flatMap((a): Creator[] => {
+    const name = a.author?.display_name ?? a.raw_author_name ?? "";
+    const literal = a.author?.type === "organization" ? plainText(name) : "";
+    if (literal) return [{ literal, role: "author" as const }];
+    const c = parseName(plainName(name));
     return c ? [c] : [];
   });
   const b = w.biblio;
   const first = b?.first_page?.trim();
   const last = b?.last_page?.trim();
   const page = first && last && last !== first ? `${first}–${last}` : first || undefined;
+  // An own property only: a kind such as "constructor" or "__proto__" is "other" (R271 M1).
+  const type = typeof w.type === "string" && Object.hasOwn(TYPES, w.type) ? TYPES[w.type]! : "other";
+  const { container, collectionTitle } = appearedIn(w, type);
+  // Not that of a repository or a platform, which only hosts the work.
+  const issn = ["journal", "conference", "book series"].includes(source?.type ?? "") ? (source?.issn_l ?? source?.issn?.[0]) : undefined;
   return {
     title,
     creators,
     ...(issued ? { issued } : {}),
-    ...cleanBiblio(biblioOf({ volume: b?.volume, issue: b?.issue, page })),
-    ...(source?.display_name ? { container: clean(source.display_name) } : {}),
-    ...(source?.host_organization_name ? { publisher: clean(source.host_organization_name) } : {}),
-    // An own property only: a kind such as "constructor" or "__proto__" is "other" (R271 M1).
-    type: typeof w.type === "string" && Object.hasOwn(TYPES, w.type) ? TYPES[w.type]! : "other",
-    identifiers: doi ? { doi } : {},
+    ...cleanBiblio(biblioOf({ volume: b?.volume, issue: b?.issue, page, collectionTitle })),
+    ...(container ? { container } : {}),
+    ...(source?.host_organization_name ? { publisher: plainText(source.host_organization_name) } : {}),
+    type,
+    ...(w.type === "book-review" ? { bookReview: true as const } : {}),
+    identifiers: { ...(doi ? { doi } : {}), ...(issn ? { issn } : {}) },
     provider: "openalex",
   };
 }
@@ -63,7 +104,7 @@ export async function openAlexWork(doi: string, ctx: LookupContext): Promise<Loo
     ttlDays: 30,
     ...requestRules(ctx),
   });
-  return w ? mapOpenAlex(w) : null;
+  return w ? mapOpenAlex(w, ctx.ownTitle) : null;
 }
 
 export async function openAlexSearch(title: string, creator: string | undefined, ctx: LookupContext): Promise<LookupResult[]> {
@@ -75,5 +116,5 @@ export async function openAlexSearch(title: string, creator: string | undefined,
     ttlDays: 30,
     ...requestRules(ctx),
   });
-  return (res?.results ?? []).map(mapOpenAlex).filter((r): r is LookupResult => r !== null);
+  return (res?.results ?? []).map((w) => mapOpenAlex(w, title)).filter((r): r is LookupResult => r !== null);
 }

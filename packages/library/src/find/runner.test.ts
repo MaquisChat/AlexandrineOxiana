@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { DEFAULT_GOVERNANCE, findDuplicate, newId, type Project, type SourceDraft } from "@ao/core";
+import { DEFAULT_GOVERNANCE, findDuplicate, newId, primary, type Project, type SourceDraft } from "@ao/core";
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
+import { crossrefSearchAnswer } from "../../tests/crossref-double.js";
 import { activeTemp } from "../tmp-registry.js";
 import { FIND_HELD_MAX, holdMismatchedFile, readReviewEntries, resolveHeldFile } from "../repo/review.js";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -269,7 +270,9 @@ function mockServices(): void {
         // OpenAlex's free daily allowance is spent (F2 pauses OpenAlex until 00:00 UTC by the client's clock).
         if (a === "budget") return { statusCode: 429, data: JSON.stringify({ error: "Rate limit exceeded", message: "You have exceeded your daily budget." }) };
         const body = a ?? (service === "crossref" ? cr() : OA_EMPTY);
-        return { statusCode: 200, data: JSON.stringify(body), responseOptions: { headers: { "content-type": "application/json" } } };
+        // FR-1038: Crossref gives only the fields asked for, and refuses a name it does not know.
+        const said = service === "crossref" ? crossrefSearchAnswer(String(o.path), body) : { statusCode: 200, data: JSON.stringify(body) };
+        return { ...said, responseOptions: { headers: { "content-type": "application/json" } } };
       })
       .persist();
   }
@@ -360,7 +363,7 @@ const project = async (o: { encrypted?: boolean; gov?: string; name?: string } =
   ).project;
 
 // Made-up works in the services' shapes (10.5555 is a test prefix; the people are invented).
-type Work = { doi?: string; title: string; family: string; given?: string; year: number; type?: string; noContainer?: boolean };
+type Work = { doi?: string; title: string; family: string; given?: string; year: number; type?: string; noContainer?: boolean; more?: Record<string, unknown> };
 const crItem = (w: Work) => ({
   ...(w.doi ? { DOI: w.doi } : {}),
   type: w.type ?? "journal-article",
@@ -368,6 +371,7 @@ const crItem = (w: Work) => ({
   author: [{ given: w.given ?? "Mirabel", family: w.family }],
   issued: { "date-parts": [[w.year]] },
   ...(w.noContainer ? {} : { "container-title": ["Journal of Invented Studies"] }),
+  ...w.more,
 });
 const cr = (...ws: Work[]) => ({ status: "ok", "message-type": "work-list", message: { "total-results": ws.length, items: ws.map(crItem) } });
 const OA_EMPTY = { meta: { count: 0, page: 1, per_page: 5 }, results: [] };
@@ -538,6 +542,65 @@ describe("a typed line becomes a record", () => {
     // One event for the record's line, one for the copy part's rest (each sent once its line is committed).
     await until(() => changes.filter((c) => c.entryId === e.id).length >= 3, "the copy part's event");
     expect(changes.filter((c) => c.entryId === e.id).map((c) => c.state)).toEqual(["looking-up", "record-complete", "record-complete"]);
+  });
+
+  it("the record of an article holds its volume, issue, pages and ISSN, sure or chosen, each with where it came from (FR-1038)", async () => {
+    const where = { volume: "28", issue: "1", page: "167-195", ISSN: ["2378-0231", "2378-024X"], publisher: "Fixture University Press" };
+    const article: Work = { ...ZORBLATT, more: where };
+    const numbered: Work = { doi: "10.5555/ao.f4.zorblatt.2", title: "Zorblatt Grammar of Habitus Revisited", family: "Quillfeather", year: 2001, more: { volume: "8", "article-number": "2378023120", ISSN: ["2378-024X"] } };
+    know(LINE, cr(article));
+    know("Quillfeather, Zorblatt Grammar", cr(article, numbered));
+    const [p, q] = [await project(), await project()];
+    const r = runner();
+    const sure = (await r.add(p.id, [LINE])).added[0]!;
+    await settled(p, sure.id);
+    const [made] = await sourcesOf(p);
+    expect(made!.source).toMatchObject({ volume: "28", issue: "1", page: "167-195", publisher: "Fixture University Press", identifiers: { doi: article.doi, issn: "2378-0231" } });
+    const from = (field: string, sf = made!) => sf.fieldEvidence.filter((f) => f.field === field).map((f) => [f.value, f.source.provider]);
+    expect(from("/volume")).toEqual([["28", "crossref"]]);
+    expect(from("/issue")).toEqual([["1", "crossref"]]);
+    expect(from("/page")).toEqual([["167-195", "crossref"]]);
+    expect(from("/identifiers/issn")).toEqual([["2378-0231", "crossref"]]);
+    // Chosen from the list, which the queue has kept in its file meanwhile.
+    const listed = (await r.add(q.id, ["Quillfeather, Zorblatt Grammar"])).added[0]!;
+    await settled(q, listed.id);
+    const e = (await entryOf(q, listed.id))!;
+    expect(e.state).toBe("choose");
+    await r.choose(q.id, e.id, e.candidates!.find((c) => c.identifiers.doi === numbered.doi)!.id);
+    const [picked] = await sourcesOf(q);
+    expect(picked!.source).toMatchObject({ volume: "8", page: "2378023120", identifiers: { doi: numbered.doi, issn: "2378-024X" } });
+    expect(picked!.source.issue).toBeUndefined();
+  });
+
+  it("a chapter's record holds its book and the book's series; a whole book's holds its series and no container (FR-1038)", async () => {
+    const two = ["Studies in Invented Life", "The Handbook of Invented Grammar"];
+    know(LINE, cr({ ...ZORBLATT, type: "book-chapter", more: { "container-title": two } }));
+    const [p, q] = [await project(), await project()];
+    const r = runner();
+    await settled(p, (await r.add(p.id, [LINE])).added[0]!.id);
+    const [chapter] = await sourcesOf(p);
+    expect(primary(chapter!.source.container!)).toBe(two[1]);
+    expect(chapter!.source.collectionTitle).toBe(two[0]);
+    expect(chapter!.fieldEvidence.filter((f) => f.field === "/collectionTitle").map((f) => [f.value, f.source.provider])).toEqual([[two[0], "crossref"]]);
+    const line = "Quillfeather, Zorblatt Book of Habitus 1998";
+    know(line, cr({ ...ZORBLATT, title: "Zorblatt Book of Habitus", doi: "10.5555/ao.f4.zorblatt.book", type: "monograph", more: { "container-title": [two[0]] } }));
+    await settled(q, (await r.add(q.id, [line])).added[0]!.id);
+    const [book] = await sourcesOf(q);
+    expect(book!.source.type).toBe("book");
+    expect(book!.source.container).toBeUndefined();
+    expect(book!.source.collectionTitle).toBe(two[0]);
+  });
+
+  it("a title that comes with tags and coded signs is stored as plain text, and completes by itself (FR-1038)", async () => {
+    const line = "Quillfeather, Race & Habitus in the Zorblatt Grammar 1998";
+    know(line, cr({ ...ZORBLATT, title: "Race &amp;<i>Habitus</i>in the Zorblatt<b>Grammar</b>", more: { "container-title": ["Journal of Race &amp; Class"], publisher: "Harbour &amp; Sons" } }));
+    const p = await project();
+    const e = (await runner().add(p.id, [line])).added[0]!;
+    await settled(p, e.id);
+    const [sf] = await sourcesOf(p);
+    expect(primary(sf!.source.title)).toBe("Race & Habitus in the Zorblatt Grammar");
+    expect(primary(sf!.source.container!)).toBe("Journal of Race & Class");
+    expect(sf!.source.publisher).toBe("Harbour & Sons");
   });
 
   it("identical normalised lines in one Add give one entry; a bad line or more than 50 lines are refused with nothing written", async () => {
@@ -2440,7 +2503,7 @@ describe("F8: an author alone — the person, then their works", () => {
     publication_date: date,
     type: "article",
     ...(doi ? { doi: `https://doi.org/${doi}` } : {}),
-    primary_location: { source: { display_name: "Journal of Invented Studies" } },
+    primary_location: { source: { display_name: "Journal of Invented Studies", type: "journal" } },
     authorships: [{ author: { display_name: NAME } }],
   });
   /** A person's works, newest first: W1000 is the newest. */

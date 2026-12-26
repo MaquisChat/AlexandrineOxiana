@@ -83,7 +83,7 @@ import type { AcquiredFrom, Asset, SourceFile } from "@ao/core";
 import { heldWaitingCountIn, holdMismatchedFileIn, removeFindEntryIn, resolveHeldFileIn, wouldRefuse } from "../repo/repo.js";
 import { originalsReach } from "../repo/linked-file.js";
 import { FIND_HELD_MAX, HeldFileEntryGoneError, HeldFileLimitError, HeldFileSourceHasFileError, sourceHasFile, type HeldFileFacts } from "../repo/review.js";
-import type { WorkCandidate } from "./candidates.js";
+import { ISSN_MAX, WORK_DETAILS, detailsOf, type WorkCandidate } from "./candidates.js";
 import { FETCH_FILE_DEADLINE_MS, FetchFileError, downloadFailurePasses, fetchFile, fileTypeByBytes, holdFindTemp } from "./fetch-file.js";
 import { checkFileAgainstRecord, type FileCheckResult } from "./file-check.js";
 import { FREE_COPY_ELSEWHERE_MAX, FREE_COPY_MAX_BYTES, FREE_COPY_SOURCES, findFreeCopies, type CopyOffer, type FreeCopySource } from "./free-copy.js";
@@ -934,6 +934,7 @@ const sameVersion = (a: FindEntry, b: FindEntry) => a.state === b.state && a.upd
 function boundCandidate(c: WorkCandidate): WorkCandidate {
   const isbn = (c.identifiers.isbn ?? []).filter((i) => i.length <= 20).slice(0, 20);
   const doi = c.identifiers.doi && c.identifiers.doi.length <= FIND_DOI_MAX ? c.identifiers.doi : undefined;
+  const issn = c.identifiers.issn && c.identifiers.issn.length <= ISSN_MAX ? c.identifiers.issn : undefined;
   const cut = (s: string | undefined, n: number) => (s === undefined ? undefined : s.length <= n ? s : undefined);
   const out: WorkCandidate = {
     id: c.id.slice(0, 200),
@@ -944,13 +945,13 @@ function boundCandidate(c: WorkCandidate): WorkCandidate {
       return y as WorkCandidate["creators"][number];
     }),
     type: c.type,
-    identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}) },
+    identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}), ...(issn ? { issn } : {}) },
     providers: c.providers.filter((p) => p.length <= 40).slice(0, 10),
   };
   const issued = cut(c.issued, 40);
   const container = cut(c.container, 1000);
   const publisher = cut(c.publisher, 1000);
-  return { ...out, ...(issued ? { issued } : {}), ...(container ? { container } : {}), ...(publisher ? { publisher } : {}) };
+  return { ...out, ...(issued ? { issued } : {}), ...(container ? { container } : {}), ...(publisher ? { publisher } : {}), ...detailsOf(c) };
 }
 
 /**
@@ -1016,7 +1017,8 @@ function draftFor(c: WorkCandidate, collectionIds: string[]): SourceDraft {
     ...(c.container ? { container: mt(c.container) } : {}),
     ...(c.publisher ? { publisher: c.publisher } : {}),
     ...(issued ? { issued } : {}),
-    identifiers: { ...(c.identifiers.doi ? { doi: c.identifiers.doi } : {}), ...(c.identifiers.isbn?.length ? { isbn: c.identifiers.isbn } : {}) },
+    ...detailsOf(c),
+    identifiers: { ...(c.identifiers.doi ? { doi: c.identifiers.doi } : {}), ...(c.identifiers.isbn?.length ? { isbn: c.identifiers.isbn } : {}), ...(c.identifiers.issn ? { issn: c.identifiers.issn } : {}) },
   });
 }
 
@@ -1030,8 +1032,10 @@ function evidenceFor(draft: SourceDraft, c: WorkCandidate, at: string): FieldEvi
   if (draft.issued) add("/issued", draft.issued);
   if (draft.container) add("/container", primary(draft.container));
   if (draft.publisher) add("/publisher", draft.publisher);
+  for (const k of WORK_DETAILS) if (draft[k]) add(`/${k}`, draft[k]);
   if (draft.identifiers.doi) add("/identifiers/doi", draft.identifiers.doi);
   if (draft.identifiers.isbn?.length) add("/identifiers/isbn", draft.identifiers.isbn);
+  if (draft.identifiers.issn) add("/identifiers/issn", draft.identifiers.issn);
   add("/type", draft.type);
   return out;
 }

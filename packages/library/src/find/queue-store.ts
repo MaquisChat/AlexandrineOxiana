@@ -55,7 +55,7 @@ import { openLine, readMaybe, sealLine } from "../repo/io.js";
 import { CHANGE_LOG_MODE, runMutation, type Tx } from "../repo/mutate.js";
 import { PURPOSE_FIND_QUEUE } from "../repo/sealed-purposes.js";
 import { lockPurges, type ProjectState, type RepoCore } from "../repo/state.js";
-import type { WorkCandidate } from "./candidates.js";
+import { ISSN_MAX, WORK_DETAIL_MAX, WORK_DETAILS, type WorkCandidate } from "./candidates.js";
 import { FIND_DOI_MAX, FIND_LINE_MAX_BYTES, FIND_QUEUE_MAX, FIND_QUEUE_OPS, FIND_STATES, FIND_TYPED_MAX, type FindEntry, type FindState, type OfferLink, type PersonCandidate } from "./types.js";
 import { KeyNotAvailableError } from "../crypto/format.js";
 
@@ -161,11 +161,13 @@ function workOf(x: unknown): WorkCandidate {
   let identifiers: Record<string, unknown> = {};
   identifiers = put(identifiers, "doi", opt(ids.doi, (v) => str(v, FIND_DOI_MAX)));
   identifiers = put(identifiers, "isbn", opt(ids.isbn, (v) => list(v, 20, (i) => str(i, 20))));
+  identifiers = put(identifiers, "issn", opt(ids.issn, (v) => str(v, ISSN_MAX)));
   let out: Record<string, unknown> = { id: str(w.id, 200, 1), title: str(w.title, TITLE_MAX), creators: list(w.creators, CREATORS_MAX, creatorOf) };
   out = put(out, "issued", opt(w.issued, (v) => str(v, 40)));
   out.type = type;
   out = put(out, "container", opt(w.container, (v) => str(v, TITLE_MAX)));
   out = put(out, "publisher", opt(w.publisher, (v) => str(v, TITLE_MAX)));
+  for (const k of WORK_DETAILS) out = put(out, k, opt(w[k], (v) => str(v, WORK_DETAIL_MAX[k])));
   out.identifiers = identifiers;
   out.providers = list(w.providers, 10, (p) => str(p, 40));
   return out as unknown as WorkCandidate;

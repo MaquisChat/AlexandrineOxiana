@@ -35,6 +35,15 @@ export function parseName(raw: string, role: Role = "author"): Creator | undefin
   return { given: parts.slice(0, -1).join(" "), family: parts[parts.length - 1]!, role };
 }
 
+/**
+ * An organisation's name as a catalogue writes it, as one name (FR-1038): without the punctuation a catalogue puts at the
+ * end ("Bureau of the Census."), but with the full stop of an abbreviation ("Harbour Books Inc.").
+ */
+export function organisationName(raw: string): string {
+  const s = clean(raw.slice(0, MAX_NAME_CHARS)).replace(/[ ,;:]+$/u, "");
+  return /\p{Ll}{4}\.$/u.test(s) ? s.slice(0, -1) : s;
+}
+
 /** Splits a free-text author list ("A; B", "A and B", "A & B") into Creators. */
 export function parseNameList(raw: string, role: Role = "author"): Creator[] {
   // Whitespace collapsed first, so the separator pattern never rescans a long run of spaces.

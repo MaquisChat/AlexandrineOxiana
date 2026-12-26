@@ -9,7 +9,7 @@
       "publication_date": "2021-03-04",
       "type": "article",
       "authorships": [{ "author": { "display_name": "Amara Okafor" } }, { "author": { "display_name": "Henrik Lindqvist" } }],
-      "primary_location": { "source": { "display_name": "Journal of Upland Studies" } }
+      "primary_location": { "source": { "type": "journal", "display_name": "Journal of Upland Studies" } }
     },
     {
       "id": "https://openalex.org/W1000000002",

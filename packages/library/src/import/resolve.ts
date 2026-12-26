@@ -21,7 +21,7 @@
  * R49(e): an identifier lookup scores 0.97 only when its title agrees (titleSimilarity ≥ 0.9) with
  * at least one local title (reference, embedded, file name), when any exists. An identifier found
  * in the file (not given as reference metadata) is confirmed by an embedded or file-name title only
- * when the two are equal after normalizeTitle (R58: a review titled "Review: <work>" citing the
+ * when the two are equal after normalizeTitle, blanks aside (FR-1038; R58: a review titled "Review: <work>" citing the
  * work's DOI is not the work); a reference title keeps the ≥ 0.9 rule. A near match (≥ 0.9, not
  * equal) keeps the local values, leaves the identifier a hint and caps the confidence at 0.6, so
  * the item goes to review. Otherwise the local
@@ -59,9 +59,11 @@ import {
   SourceDraft,
   applyVerification,
   groundedIn,
+  NO_SPACE_SCRIPT,
   normalizeTitle,
   parseFileName,
   primary,
+  sameLetters,
   scoreConfidence,
   titleSimilarity,
   titlesAgree,
@@ -151,6 +153,49 @@ function embeddedAgainstReference(reference: string, embedded: string): "same" |
   // part way holds: a title that leaves out a trailing year or volume and is a part of the other is still a part.
   if (withoutSubtitle(embedded, reference) || runOfRealWords(embedded, reference) || withoutSubtitle(reference, embedded)) return "part";
   return "other";
+}
+
+/** "Müller" and "Mueller", "Sørensen" and "Sorensen" are one spelling. */
+const foldName = (n: string): string =>
+  normalizeTitle(n.replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")).replace(/ø/gu, "o").replace(/æ/gu, "a").replace(/ł/gu, "l").replace(/ß/gu, "ss").replace(/([aou])e/gu, "$1");
+/** The words of a name, folded; parts of names ("de", "van") and single letters aside. */
+const nameWords = (...names: Array<string | undefined>): string[] =>
+  names.flatMap((n) => (n ? foldName(n).split(" ") : [])).filter((w) => (w.length > 1 || NO_SPACE_SCRIPT.test(w)) && !NAME_PARTS.has(w));
+const NAME_PARTS = new Set(["de", "da", "di", "du", "del", "della", "der", "den", "des", "van", "von", "la", "le", "el", "al", "et", "and"]);
+
+/** The same person, as far as the family names tell: one's family name stands in the other's whole name. */
+function samePerson(a: Creator, b: Creator): boolean {
+  const all = (c: Creator) => nameWords(c.family, c.given, c.literal);
+  const family = (c: Creator) => nameWords(c.family ?? c.literal);
+  const within = (x: string[], y: string[]) => x.some((w) => y.includes(w) || (NO_SPACE_SCRIPT.test(w) && y.some((v) => v.includes(w))));
+  return within(family(a), all(b)) || within(family(b), all(a));
+}
+
+/**
+ * FR-1047: a work found by its title is not taken by itself when it is a review of a book (a review bears the book's own
+ * title): OpenAlex says so, or an article names the file's author only after another.
+ */
+function mayBeAReview(r: LookupResult, own: Creator[]): boolean {
+  if (r.bookReview) return true;
+  if (r.type !== "article-journal") return false;
+  const at = r.creators.findIndex((c) => own.some((o) => samePerson(o, c)));
+  return at > 0;
+}
+
+const NAME_SCRIPTS = [/\p{Script=Latin}/u, /\p{Script=Cyrillic}/u, /\p{Script=Greek}/u, /\p{Script=Arabic}/u, /\p{Script=Hebrew}/u, /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u];
+
+/**
+ * FR-1048: a work of the same title that is certainly by someone else, or of another year, than the item itself says.
+ * What either side leaves out contradicts nothing; names in different scripts cannot be compared; one year apart is the
+ * same work (online and in print), as in Find.
+ */
+function isAnother(r: LookupResult, own: { creators: Creator[]; years: number[] }): boolean {
+  // The script of the family name; none where nothing of the name can be compared ("Le").
+  const script = (c: Creator) => (nameWords(c.family ?? c.literal).length ? NAME_SCRIPTS.findIndex((s) => s.test(c.family ?? c.literal ?? "")) : -1);
+  const pairs = own.creators.flatMap((o) => r.creators.filter((c) => script(o) >= 0 && script(o) === script(c)).map((c) => [o, c] as const));
+  if (pairs.length && !pairs.some(([o, c]) => samePerson(o, c))) return true;
+  const year = Number(r.issued?.slice(0, 4));
+  return own.years.length > 0 && year > 0 && !own.years.some((y) => Math.abs(y - year) <= 1);
 }
 
 export interface ResolveInput {
@@ -422,7 +467,20 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
       return empty;
     }
   };
+  /** The people the item itself names: its reference metadata, the file's own details, a sidecar, the file name. */
+  const ownCreators: Creator[] = [...(ref.creators ?? []), ...(extracted.creators ?? [])];
+  const fileNameCreator = parsedName?.creator ? parseName(parsedName.creator) : undefined;
+  if (fileNameCreator) ownCreators.push(fileNameCreator);
+  /** The years it names, from the same places. */
+  const ownYears: number[] = [];
+  const nameYear = (issued: string | undefined) => {
+    const y = /^\d{4}/u.exec(issued ?? "");
+    if (y) ownYears.push(Number(y[0]));
+  };
+  for (const y of [ref.issued, extracted.issued, parsedName?.year]) nameYear(y);
   const searched = new Set<string>();
+  /** The works the title searches took. */
+  const taken: LookupResult[] = [];
   /**
    * R379 (i): an audio, video or image file is never searched for by title (steps 5 and 6): its
    * name and embedded title may name a participant, and a bibliographic search means nothing for
@@ -431,7 +489,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
    * project's rules say it holds no identifiable data). Identifier look-ups (step 3) stay.
    */
   const titleSearch = lookup?.titleSearchAllowed === true && !LOCATED_MEDIA.test(mime);
-  /** Title search; returns the best result and its similarity (results kept as candidates, best first). */
+  /** Title search; returns the best result that may be the item, and its similarity (results kept as candidates, best first). */
   const search = async (title: string, creator: string | undefined): Promise<{ best?: LookupResult; sim: number }> => {
     const q = `${title}\u0000${creator ?? ""}`.toLowerCase();
     if (!lookup || !titleSearch || searched.has(q)) return { sim: 0 };
@@ -439,7 +497,11 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     const rs = await ask(() => searchTitle(title, creator, lookup), [] as LookupResult[], { title, ...(creator ? { creator } : {}) });
     const ranked = rs.map((r) => ({ r, sim: titleSimilarity(title, r.title) })).sort((a, b) => b.sim - a.sim);
     for (const { r } of ranked) addCandidate(r);
-    return ranked[0] ? { best: ranked[0].r, sim: ranked[0].sim } : { sim: 0 };
+    // The others stay suggestions (FR-1047, FR-1048).
+    const best = ranked.find(({ r }) => titlesAgree(title, r.title) && !mayBeAReview(r, ownCreators) && !isAnother(r, { creators: ownCreators, years: ownYears }));
+    if (!best) return { sim: 0 };
+    taken.push(best.r);
+    return { best: best.r, sim: best.sim };
   };
 
   // 1. Reference metadata.
@@ -494,7 +556,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     let nearMatch: Hit | undefined;
     if (lookup) {
       for (const id of ids.slice(0, MAX_IDENTIFIER_LOOKUPS)) {
-        const r = await ask(() => (id.kind === "doi" ? lookupDoi(id.id, lookup) : lookupIsbn(id.id, lookup)), null, { identifier: id.arxiv ? `arxiv:${id.arxiv}` : `${id.kind}:${id.id}` });
+        const r = await ask(() => (id.kind === "doi" ? lookupDoi(id.id, { ...lookup, ownTitle: localTitles.join(" ") }) : lookupIsbn(id.id, lookup)), null, { identifier: id.arxiv ? `arxiv:${id.arxiv}` : `${id.kind}:${id.id}` });
         if (!r) continue;
         lookups.push({ provider: r.provider, matchedIdentifier: id.id, title: r.title, ...(r.creators.length ? { creators: r.creators } : {}), ...(r.issued ? { issued: r.issued } : {}) });
         addCandidate(r);
@@ -504,11 +566,10 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
           if (localTitles.some((l) => titlesAgree(l, r.title))) {
             // R58: an identifier from the file needs a reference title that agrees, or an embedded
             // or file-name title equal to the lookup's after normalization.
-            const lookupNorm = normalizeTitle(r.title);
             const confirmedBy =
               id.trusted ||
               (!!refFields.title && titlesAgree(refFields.title, r.title)) ||
-              fileTitles.some((t) => normalizeTitle(t) === lookupNorm);
+              fileTitles.some((t) => sameLetters(t, r.title));
             if (confirmedBy) {
               accepted = hit;
               break;
@@ -588,6 +649,8 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
       const m = await readSidecar(p);
       if (!m) continue;
       step(scoreConfidence({ method: "sidecar" }), { method: "sidecar" }, fromSidecar(m), { kind: "refman", ref: `sidecar${extname(p).toLowerCase()}` });
+      ownCreators.push(...(m.creators ?? []));
+      nameYear(m.issued);
       if (m.doubt) doubts.push(m.doubt);
       break;
     }
@@ -595,16 +658,15 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
 
   // 5. File name (+ lookup).
   if (!done() && !titleConflict && parsedName) {
-    const creator = parsedName.creator ? parseName(parsedName.creator) : undefined;
     const fields: Fields = {
       ...(parsedName.title ? { title: parsedName.title } : {}),
-      ...(creator ? { creators: [creator] } : {}),
+      ...(fileNameCreator ? { creators: [fileNameCreator] } : {}),
       ...(parsedName.year && EdtfLite.safeParse(parsedName.year).success ? { issued: parsedName.year } : {}),
     };
     step(scoreConfidence({ method: "filename" }), { method: "filename" }, fields, { kind: "filename" });
     if (parsedName.title) {
       const { best, sim } = await search(parsedName.title, parsedName.creator);
-      if (best && titlesAgree(parsedName.title, best.title)) {
+      if (best) {
         const e: Evidence = { method: "filename+lookup", titleSimilarity: sim };
         // A title search never names the item's identifiers (R57): they stay with the candidate.
         const { doi: _d, isbn: _i, issn: _s, ...rest } = fromLookup(best);
@@ -619,7 +681,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
   //    identifier, which would only find the cited work again (FR-123).
   if (!done() && !titleConflict && values.title && values.title !== textLookupTitle) {
     const { best, sim } = await search(values.title, firstCreatorName(values.creators));
-    if (best && titlesAgree(values.title, best.title)) {
+    if (best) {
       const e: Evidence = { method: "lookup-title-match", titleSimilarity: sim };
       const { doi: _d, isbn: _i, issn: _s, ...rest } = fromLookup(best);
       step(scoreConfidence(e), e, rest, { kind: "lookup", provider: best.provider });
@@ -661,6 +723,11 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     },
   });
 
+  // The work that was taken is always among those kept: its identifiers stand nowhere else (R57).
+  let kept = candidates.slice(0, MAX_CANDIDATES);
+  const own = taken.at(-1);
+  if (own && !kept.some((c) => candidateKeyOf(c) === candidateKeyOf(own))) kept = [own, ...kept.slice(0, MAX_CANDIDATES - 1)];
+
   const fieldEvidence = [...evidence.values()].flat();
   const report = verifyDraft(draft, fieldEvidence, { ...(extracted.text ? { documentText: extracted.text } : {}), lookups });
   if (titleConflict && report.fields["/title"]?.status !== "conflict") {
@@ -684,7 +751,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     draft,
     confidence: Math.min(applyVerification(confidence, report), cap),
     evidence: method,
-    candidates: candidates.slice(0, MAX_CANDIDATES),
+    candidates: kept,
     needsOcr: extracted.needsOcr === true,
     fieldEvidence,
     verification: report,

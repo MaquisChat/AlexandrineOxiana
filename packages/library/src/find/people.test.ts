@@ -93,7 +93,7 @@ const oaWork = (w: W) => ({
   publication_date: w.date,
   type: w.type ?? "article",
   ...(w.doi ? { doi: `https://doi.org/${w.doi}` } : {}),
-  primary_location: { source: { display_name: w.venue ?? "Journal of Invented Studies" } },
+  primary_location: { source: { display_name: w.venue ?? "Journal of Invented Studies", type: "journal" } },
   authorships: [{ author: { display_name: w.author ?? "Arlie Hochschild" } }],
 });
 const page = (list: unknown[], count: number, n = 1) => ({ meta: { count, page: n, per_page: 100 }, results: list });
@@ -299,6 +299,34 @@ describe("worksOf and fetchWork", () => {
     expect(r.works.filter((w) => w.identifiers.doi)).toHaveLength(99);
     const dates = r.works.map((w) => w.issued!);
     expect([...dates].sort().reverse()).toEqual(dates);
+  });
+
+  it("a work's title and where it was published are plain text (FR-1038)", async () => {
+    answer(pathOf(personWorksUrl("A1", 1)), page([oaWork({ n: 1, title: "The Upland<i>Hamra</i>Trade", date: "2001-02-03", venue: "Journal of Race &amp; Class", author: "Arlie <scp>Hochschild</scp>" })], 1));
+    const r = await worksOf("A1", ctx());
+    expect(r.works[0]).toMatchObject({ title: "The Upland Hamra Trade", container: "Journal of Race & Class", creators: [{ family: "Hochschild" }] });
+  });
+
+  it("the website that hosts a book is not where it was published; a chapter names its book (FR-1038)", async () => {
+    const hosted = (n: number, type: string, source: object, over: object = {}) => ({ ...oaWork({ n, title: `Work ${n}`, date: `200${9 - n}-02-03`, type }), primary_location: { source }, ...over });
+    const platform = { display_name: "Invented University Press eBooks", type: "ebook platform" };
+    const parents = [{ id: "https://openalex.org/W5", display_name: "The Handbook of Upland Studies", link_type: "subwork" }];
+    answer(pathOf(personWorksUrl("A1", 1)), page([hosted(1, "book", platform), hosted(2, "book-chapter", platform, { parent_works: parents }), hosted(3, "book-chapter", { display_name: "Studies in Upland Life", type: "book series" }), hosted(4, "report", { display_name: "Invented Repository", type: "repository" })], 4));
+    const r = await worksOf("A1", ctx());
+    expect(r.works.map((w) => w.container)).toEqual([undefined, "The Handbook of Upland Studies", undefined, undefined]);
+  });
+
+  it("a date that OpenAlex filled up to 1 January is a year (FR-1038)", async () => {
+    answer(pathOf(personWorksUrl("A1", 1)), page([{ ...oaWork({ n: 1, title: "Work 1", date: "2003-01-01" }), publication_date_precision: "day" }, { ...oaWork({ n: 2, title: "Work 2", date: "2002-03-01" }), publication_date_precision: "month" }, oaWork({ n: 3, title: "Work 3", date: "2001-01-01" })], 3));
+    expect((await worksOf("A1", ctx())).works.map((w) => w.issued)).toEqual(["2003-01-01", "2002-03", "2001"]);
+  });
+
+  it("a first author that is an organisation is one name, in the list and in the full record (FR-1038)", async () => {
+    const w = { ...oaWork({ n: 1, title: "Upland Counts", date: "2003-02-01" }), authorships: [{ author: { display_name: "Upland Research Center", type: "organization" } }] };
+    answer(pathOf(personWorksUrl("A1", 1)), page([w], 1));
+    expect((await worksOf("A1", ctx())).works[0]!.creators).toEqual([{ literal: "Upland Research Center", role: "author" }]);
+    answer("/works/W101", w);
+    expect((await fetchWork("W101", ctx()))!.creators).toEqual([{ literal: "Upland Research Center", role: "author" }]);
   });
 
   it("one page that is not full: one request only", async () => {
@@ -542,6 +570,9 @@ describe("round 2: a single work (R271 M3, M4)", () => {
     expect(sameWork({ ...kept, title: cutKept }, { ...fresh, title: `Another Title ${long}` })).toBe(false);
     // Punctuation and case are not a difference.
     expect(sameWork(kept, { ...fresh, title: "the managed heart." })).toBe(true);
+    // FR-1038: a title kept with its tags, from before titles were cleaned, is still the work's.
+    expect(sameWork({ ...kept, title: "The Managed<i>Heart</i>&amp; Other Essays" }, { ...fresh, title: "The Managed Heart & Other Essays" })).toBe(true);
+    expect(sameWork({ ...kept, title: `<i>${long}</i>`.slice(0, 300) }, { ...fresh, title: long })).toBe(true);
   });
   it("sameWork (R273 I2): titles are compared whole; only a title cut at the stored limit is compared on its words", () => {
     const kept: WorkCandidate = { id: "W1", title: "The State", creators: [], type: "book", identifiers: {}, providers: ["openalex"] };

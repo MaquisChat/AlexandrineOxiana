@@ -10,6 +10,8 @@ export interface LookupResult extends Biblio {
   container?: string;
   publisher?: string;
   type: SourceType;
+  /** FR-1038: the service calls the work a review of a book (it often bears the book's own title). */
+  bookReview?: true;
   identifiers: { doi?: string; isbn?: string[]; issn?: string };
   provider: string;
 }
@@ -39,6 +41,8 @@ export interface LookupContext {
    * Look-ups by identifier (DOI, ISBN, arXiv) are not affected. `lookupContextFor` sets it.
    */
   titleSearchAllowed?: boolean;
+  /** FR-1038: the item's own title, where it has one: how it writes a word that a service's title holds a tag in (plainText). Never sent. */
+  ownTitle?: string;
   /** Receives a short note when a provider is skipped (denied by policy, or unavailable). */
   debug?: (note: string) => void;
   /**

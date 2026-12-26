@@ -29,12 +29,12 @@
  * while another source answered).
  */
 import { createHash } from "node:crypto";
-import { normalizeTitle, titleSimilarity, type Creator } from "@ao/core";
+import { normalizeTitle, sameLetters, titleSimilarity, type Creator } from "@ao/core";
 import { isSensitive, providerAllowed, stopOf, type LookupContext, type LookupResult } from "../lookup/context.js";
 import { mapCrossref } from "../lookup/crossref.js";
 import { LookupHttpError, retryAfterMs, type GetOptions, type HttpClient, type RateLimitAnswer } from "../lookup/http.js";
 import { mapOpenAlex } from "../lookup/openalex.js";
-import type { WorkCandidate } from "./candidates.js";
+import { ISSN_MAX, WORK_DETAIL_MAX, detailsOf, type WorkCandidate } from "./candidates.js";
 import { elicitAsk } from "./elicit.js";
 import { FIND_DOI_MAX } from "./types.js";
 import { cleanText, parseReference, segmentTokens, segmentsOf, tokensOf, type Reference, type Segment } from "./reference.js";
@@ -65,7 +65,12 @@ export const STOP_WORDS: ReadonlySet<string> = new Set(["and", "et", "al", "by",
 /** Parts of a family name that do not identify it on their own ("de" Beauvoir, "van" Gennep). */
 const PARTICLES: ReadonlySet<string> = new Set(["de", "da", "di", "du", "del", "della", "der", "den", "des", "van", "von", "la", "le", "y", "bin", "ibn", "al", "el", "ten", "ter"]);
 
-const CROSSREF_SELECT = "DOI,title,subtitle,author,editor,issued,type,container-title,publisher,ISBN";
+/**
+ * What Crossref is asked for, by its own names (FR-1038): only names on its published list, which
+ * tests/crossref-double.ts holds. One other name gets the whole search refused (HTTP 400).
+ */
+const CROSSREF_SELECT =
+  "DOI,title,subtitle,author,editor,issued,published-print,approved,type,container-title,volume,issue,page,article-number,ISSN,publisher,publisher-location,ISBN";
 
 /** Percent-encodes every character outside the URL-unreserved set (so the URL parser changes nothing). */
 const enc = (s: string) => encodeURIComponent(s).replace(/[!'()*]/gu, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -208,11 +213,13 @@ function crossrefItem(v: unknown): CrossrefWorkIn | null {
     Array.isArray(a) ? a.slice(0, FIND_CREATORS_MAX).map(crossrefPerson).filter((p): p is NonNullable<typeof p> => p !== null) : undefined;
   const title = firstStr(v.title);
   const subtitle = firstStr(v.subtitle);
-  const container = firstStr(v["container-title"]);
-  const issued = isRecord(v.issued) && Array.isArray(v.issued["date-parts"]) && Array.isArray(v.issued["date-parts"][0])
-    ? [(v.issued["date-parts"][0] as unknown[]).slice(0, 3).map((n) => (typeof n === "number" ? n : null))]
-    : undefined;
+  const containers = Array.isArray(v["container-title"]) ? v["container-title"].slice(0, 5).flatMap((x) => str(x) ?? []) : [];
+  const date = (d: unknown) =>
+    isRecord(d) && Array.isArray(d["date-parts"]) && Array.isArray(d["date-parts"][0])
+      ? { "date-parts": [(d["date-parts"][0] as unknown[]).slice(0, 3).map((n) => (typeof n === "number" ? n : null))] }
+      : undefined;
   const isbn = Array.isArray(v.ISBN) ? v.ISBN.slice(0, ISBN_MAX).filter((s): s is string => typeof s === "string" && s.length <= 40) : undefined;
+  const issn = Array.isArray(v.ISSN) ? v.ISSN.slice(0, 5).filter((s): s is string => typeof s === "string" && s.length <= ISSN_MAX) : undefined;
   return defined({
     DOI: short(v.DOI, DOI_MAX),
     type: short(v.type, 60),
@@ -220,31 +227,53 @@ function crossrefItem(v: unknown): CrossrefWorkIn | null {
     subtitle: subtitle ? [subtitle] : undefined,
     author: people(v.author),
     editor: people(v.editor),
-    issued: issued ? { "date-parts": issued } : undefined,
-    "container-title": container ? [container] : undefined,
+    issued: date(v.issued),
+    "published-print": date(v["published-print"]),
+    approved: date(v.approved),
+    "container-title": containers.length ? containers : undefined,
     publisher: str(v.publisher),
+    "publisher-location": str(v["publisher-location"]),
+    volume: short(v.volume, WORK_DETAIL_MAX.volume),
+    issue: short(v.issue, WORK_DETAIL_MAX.issue),
+    page: short(v.page, WORK_DETAIL_MAX.page),
+    "article-number": short(v["article-number"], WORK_DETAIL_MAX.page),
     ISBN: isbn,
+    ISSN: issn,
   });
 }
 
-/** One OpenAlex result reduced to the fields mapOpenAlex reads (no biblio), each bounded. */
+/** One OpenAlex result reduced to the fields mapOpenAlex reads, each bounded. */
 function openAlexItem(v: unknown): OpenAlexWorkIn | null {
   if (!isRecord(v)) return null;
   const authorships = Array.isArray(v.authorships)
     ? v.authorships.slice(0, FIND_CREATORS_MAX).flatMap((a) =>
-        isRecord(a) ? [{ author: isRecord(a.author) ? { display_name: str(a.author.display_name, 1000) ?? null } : null, raw_author_name: str(a.raw_author_name, 1000) ?? null }] : [],
+        isRecord(a) ? [{ author: isRecord(a.author) ? { display_name: str(a.author.display_name, 1000) ?? null, type: short(a.author.type, 60) ?? null } : null, raw_author_name: str(a.raw_author_name, 1000) ?? null }] : [],
       )
     : undefined;
   const source = isRecord(v.primary_location) && isRecord(v.primary_location.source) ? v.primary_location.source : undefined;
+  const b = isRecord(v.biblio) ? v.biblio : undefined;
+  const parents = Array.isArray(v.parent_works) ? v.parent_works.slice(0, 10).filter(isRecord) : undefined;
   return defined({
     doi: short(v.doi, DOI_MAX),
     title: str(v.title),
     display_name: str(v.display_name),
     publication_date: short(v.publication_date, 50),
+    publication_date_precision: short(v.publication_date_precision, 20),
     publication_year: typeof v.publication_year === "number" && Number.isInteger(v.publication_year) ? v.publication_year : undefined,
     type: short(v.type, 60),
     authorships,
-    primary_location: source ? { source: { display_name: str(source.display_name) ?? null, host_organization_name: str(source.host_organization_name) ?? null } } : undefined,
+    biblio: b
+      ? {
+          volume: short(b.volume, WORK_DETAIL_MAX.volume) ?? null,
+          issue: short(b.issue, WORK_DETAIL_MAX.issue) ?? null,
+          first_page: short(b.first_page, WORK_DETAIL_MAX.page) ?? null,
+          last_page: short(b.last_page, WORK_DETAIL_MAX.page) ?? null,
+        }
+      : undefined,
+    parent_works: parents?.map((p) => ({ display_name: str(p.display_name) ?? null, link_type: short(p.link_type, 60) ?? null })),
+    primary_location: source
+      ? { source: { display_name: str(source.display_name) ?? null, type: short(source.type, 60) ?? null, host_organization_name: str(source.host_organization_name) ?? null, issn_l: short(source.issn_l, ISSN_MAX) ?? null } }
+      : undefined,
   });
 }
 
@@ -274,17 +303,27 @@ function toCandidate(r: LookupResult, provider: SearchSource): WorkCandidate | n
   const isbn = (r.identifiers.isbn ?? []).slice(0, ISBN_MAX);
   const container = r.container ? cut(cleanText(r.container), CONTAINER_MAX) : "";
   const publisher = r.publisher ? cut(cleanText(r.publisher), FIND_NAME_MAX) : "";
-  return {
+  const issn = r.identifiers.issn;
+  return withoutArticlePlace({
     id: "",
     title,
     creators: r.creators.slice(0, FIND_CREATORS_MAX).map(boundCreator).filter((c): c is Creator => c !== null),
     ...(r.issued ? { issued: r.issued } : {}),
     type: r.type,
+    ...(r.bookReview ? { bookReview: true as const } : {}),
     ...(container ? { container } : {}),
     ...(publisher ? { publisher } : {}),
-    identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}) },
+    ...detailsOf(r),
+    identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}), ...(issn && issn.length <= ISSN_MAX ? { issn } : {}) },
     providers: [provider],
-  };
+  });
+}
+
+/** FR-1038: an article is kept without its publisher's place: a style prints that behind the journal's name. */
+function withoutArticlePlace(c: WorkCandidate): WorkCandidate {
+  if (c.type !== "article-journal") return c;
+  const { publisherPlace: _p, ...rest } = c;
+  return rest;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -334,11 +373,12 @@ export async function fetchItems(ctx: LookupContext, url: string, opts: GetOptio
 const crossrefItems = (json: unknown) => (isRecord(json) && isRecord(json.message) && Array.isArray(json.message.items) ? json.message.items : null);
 const openAlexResults = (json: unknown) => (isRecord(json) && Array.isArray(json.results) ? json.results : null);
 
+/** The key's "works-2" (FR-1038): an answer kept from before volume, pages and ISSN were asked for is not used again. */
 async function askCrossref(ref: Reference, ctx: LookupContext): Promise<Asked> {
   if (!providerAllowed(ctx, "crossref")) return { found: [] };
   let items: unknown[] | null;
   try {
-    items = await fetchItems(ctx, crossrefSearchUrl(ref.text), { cacheKey: `find:crossref:works:${ref.text}`, ttlDays: SEARCH_TTL_DAYS, sensitive: isSensitive(ctx) }, crossrefItems);
+    items = await fetchItems(ctx, crossrefSearchUrl(ref.text), { cacheKey: `find:crossref:works-2:${ref.text}`, ttlDays: SEARCH_TTL_DAYS, sensitive: isSensitive(ctx) }, crossrefItems);
   } catch (e) {
     return e instanceof BadAnswer ? badShape(ctx, "crossref") : failed(ctx, "crossref", e);
   }
@@ -346,7 +386,7 @@ async function askCrossref(ref: Reference, ctx: LookupContext): Promise<Asked> {
   const found: WorkCandidate[] = [];
   for (const item of items.slice(0, PER_SERVICE)) {
     const w = crossrefItem(item);
-    const r = w ? mapCrossref(w, "") : null;
+    const r = w ? mapCrossref(w, "", ref.text) : null;
     const c = r ? toCandidate(r, "crossref") : null;
     if (c) found.push(c);
   }
@@ -385,7 +425,7 @@ async function askOpenAlex(ref: Reference, ctx: LookupContext): Promise<Asked> {
   const found: WorkCandidate[] = [];
   for (const item of results.slice(0, PER_SERVICE)) {
     const w = openAlexItem(item);
-    const r = w ? mapOpenAlex(w) : null;
+    const r = w ? mapOpenAlex(w, ref.text) : null;
     const c = r ? toCandidate(r, "openalex") : null;
     if (c) found.push(c);
   }
@@ -442,7 +482,26 @@ function sameWork(a: WorkCandidate, b: WorkCandidate): boolean {
   const ia = a.identifiers.isbn ?? [];
   const ib = b.identifiers.isbn ?? [];
   if (ia.length && ib.length && disjoint(ia, ib)) return false;
-  return normalizeTitle(a.title) !== "" && firstFamily(a) !== "" && mergeKey(a) === mergeKey(b);
+  return sameLetters(a.title, b.title) && firstFamily(a) !== "" && firstFamily(a) === firstFamily(b) && yearOf(a.issued) === yearOf(b.issued);
+}
+
+/**
+ * FR-1038: the merged candidate `m` of `a` and `b` with its book and series put right. Where Crossref gives as the book
+ * what OpenAlex calls the book series (one real answer names the two the other way round), OpenAlex's word counts; the
+ * series is never kept as the book too, and what Crossref says a whole book stands in is its series.
+ */
+function bookAndSeries(m: WorkCandidate, a: WorkCandidate, b: WorkCandidate): WorkCandidate {
+  const only = (c: WorkCandidate, p: SearchSource) => c.providers.length === 1 && c.providers[0] === p;
+  const [cr, oa] = only(a, "crossref") ? [a, b] : [b, a];
+  if (!only(cr, "crossref") || !only(oa, "openalex") || !cr.container) return m;
+  const isSeries = !!oa.collectionTitle && sameLetters(cr.container, oa.collectionTitle);
+  // Not where Crossref's own kind says what it stands in: an article's journal or a chapter's book is no series of OpenAlex's "book".
+  if (!isSeries && (m.type !== "book" || cr.type === "article-journal" || cr.type === "chapter")) return m;
+  const { container: _c, collectionTitle: known, ...rest } = m;
+  const book = m.type === "book" ? undefined : (cr.collectionTitle ?? oa.container);
+  // An article's journal stays what it appeared in, whatever OpenAlex calls it.
+  if (!book && m.type === "article-journal") return { ...rest, container: cr.container };
+  return { ...rest, ...(book ? { container: book } : {}), collectionTitle: isSeries ? cr.container : (known ?? cr.container) };
 }
 
 /** `a` with what only `b` knows: the first service's values win. */
@@ -452,16 +511,21 @@ function merge(a: WorkCandidate, b: WorkCandidate): WorkCandidate {
   const issued = a.issued ?? b.issued;
   const container = a.container ?? b.container;
   const publisher = a.publisher ?? b.publisher;
-  return {
+  const issn = a.identifiers.issn ?? b.identifiers.issn;
+  const merged: WorkCandidate = {
     ...a,
     creators: a.creators.length ? a.creators : b.creators,
     ...(issued ? { issued } : {}),
     type: a.type === "other" ? b.type : a.type,
+    ...(a.bookReview || b.bookReview ? { bookReview: true as const } : {}),
     ...(container ? { container } : {}),
     ...(publisher ? { publisher } : {}),
-    identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}) },
+    ...detailsOf(b),
+    ...detailsOf(a),
+    identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}), ...(issn ? { issn } : {}) },
     providers: [...new Set([...a.providers, ...b.providers])],
   };
+  return withoutArticlePlace(bookAndSeries(merged, a, b));
 }
 
 /**
@@ -514,9 +578,13 @@ export async function searchWorks(
     else merged[i] = merge(merged[i]!, c);
   }
   const prep = prepare(ref);
-  const ranked = merged
-    .map((c, i) => ({ c, i, s: scoreWith(prep, c).score }))
-    .sort((x, y) => y.s - x.s || y.c.providers.length - x.c.providers.length || x.i - y.i)
+  const scored = merged
+    .map((c, i) => {
+      const t = titleInfo(c, prep);
+      return { c, i, t, s: scoreWith(prep, c, t) };
+    })
+    .sort((x, y) => y.s.score - x.s.score || y.c.providers.length - x.c.providers.length || x.i - y.i);
+  const ranked = booksFirst(scored)
     .slice(0, FIND_MAX_CANDIDATES)
     .map((x) => x.c);
   return { candidates: withIds(ranked), notes: asked.flatMap((a) => (a.note ? [a.note] : [])) };
@@ -618,13 +686,38 @@ interface TitleInfo {
   numbers: Set<number>;
   /** The values of the numbers in the part after the main title (empty without a subtitle). */
   subtitleNumbers: Set<number>;
+  /** See joinedWords. */
+  joined: string[];
+  /** The typed words, and `joined`. */
+  typed: Set<string>;
 }
 
-function titleInfo(c: WorkCandidate): TitleInfo {
+/**
+ * FR-1038: the typed words that neighbouring words of the title make when written together, each with those words
+ * ("postmodernism" for "Post modern ism"). A title kept from before the typed line was read with it (plainText) may hold
+ * a blank where a service's tag stood in a word: it counts as the same title.
+ */
+function joinedWords(segs: Segment[], typed: ReadonlySet<string>): string[] {
+  const longest = Math.max(0, ...[...typed].map((w) => w.length));
+  const out: string[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    let run = "";
+    for (let j = i; j < segs.length && run.length < longest; j++) {
+      const seg = segs[j]!;
+      if (!("word" in seg)) break;
+      run += seg.word;
+      if (j > i && typed.has(run)) out.push(run, ...segs.slice(i, j + 1).map((s) => (s as { word: string }).word));
+    }
+  }
+  return out;
+}
+
+function titleInfo(c: WorkCandidate, p: Prepared): TitleInfo {
   const full = cut(c.title, FIND_TITLE_MAX);
   const main = mainTitle(full);
   const segs = segmentsOf(full);
   const subtitle = main ? full.slice(full.indexOf(main) + main.length) : "";
+  const joined = joinedWords(segs, p.typed);
   return {
     full,
     main,
@@ -634,6 +727,8 @@ function titleInfo(c: WorkCandidate): TitleInfo {
     numbers: new Set(numbersIn(segs).map((n) => n.value)),
     // A 4-digit number from 1000 to 2099 in a subtitle is a year, not a volume (M1).
     subtitleNumbers: new Set(subtitle ? numbersIn(segmentsOf(subtitle)).filter((n) => !isYearWord(n.word)).map((n) => n.value) : []),
+    joined,
+    typed: new Set([...p.typed, ...joined]),
   };
 }
 
@@ -696,8 +791,8 @@ function yearMatches(p: Prepared, c: WorkCandidate): boolean {
   return y !== undefined && Math.abs(y - p.year) <= 1;
 }
 
-function scoreWith(p: Prepared, c: WorkCandidate, t: TitleInfo = titleInfo(c)): CandidateScore {
-  const titleCover = Math.max(coverOf(t.fullTokens, p.typed), t.mainTokens ? coverOf(t.mainTokens, p.typed) : 0);
+function scoreWith(p: Prepared, c: WorkCandidate, t: TitleInfo = titleInfo(c, p)): CandidateScore {
+  const titleCover = Math.max(coverOf(t.fullTokens, t.typed), t.mainTokens ? coverOf(t.mainTokens, t.typed) : 0);
   const creator = creatorTyped(p, c, t);
   const year = yearMatches(p, c);
   const score = Math.round((0.6 * titleCover + 0.3 * (creator ? 1 : 0) + 0.1 * (year ? 1 : 0)) * 1e6) / 1e6;
@@ -730,7 +825,7 @@ const ROLE_WORDS: ReadonlySet<string> = new Set(["ed", "eds", "editor", "editors
  * Typed numbers are judged separately (see isSure), by their value.
  */
 function unexplained(p: Prepared, c: WorkCandidate, t: TitleInfo): { count: number; contradiction: boolean } {
-  const known = new Set<string>([...t.fullTokens, ...STOP_WORDS]);
+  const known = new Set<string>([...t.fullTokens, ...t.joined, ...STOP_WORDS]);
   const byFamily = new Map<string, Creator[]>();
   for (const person of creatorsOf(c)) {
     for (const n of [person.family, person.given, person.literal]) if (n) for (const tok of tokensOf(cut(n, FIND_NAME_MAX))) known.add(tok);
@@ -829,12 +924,30 @@ type Scored = { c: WorkCandidate; i: number; s: CandidateScore; t: TitleInfo };
  */
 const BOOK_TYPES: ReadonlySet<string> = new Set(["book"]);
 
+/**
+ * FR-1047: the likeliest first, but a book before an article of the same title: a journal registers a review under the
+ * book's own title. Only a book that fits the typed name, or beside an article that does not either.
+ */
+function booksFirst<T extends Pick<Scored, "c" | "s" | "t">>(list: T[]): T[] {
+  const out = [...list];
+  for (const b of list) {
+    if (!BOOK_TYPES.has(b.c.type)) continue;
+    const from = out.indexOf(b);
+    const to = out.findIndex((a, i) => i < from && a.c.type === "article-journal" && (b.s.creator || !a.s.creator) && closeTitles(a.t, b.t) >= 0.8);
+    if (to >= 0) out.splice(to, 0, ...out.splice(from, 1));
+  }
+  return out;
+}
+
 function isSure(p: Prepared, best: Scored, all: Scored[]): boolean {
   const { c, s, t } = best;
   if (!c.providers.length || c.providers.every((x) => x === "elicit")) return false;
   if (s.titleCover < 0.9) return false; // 1
-  const byMainTitleOnly = coverOf(t.fullTokens, p.typed) < 0.9;
+  const byMainTitleOnly = coverOf(t.fullTokens, t.typed) < 0.9;
   if (!s.creator) return false; // 2
+  // FR-1047: a review bears the title of its book and often names the book's author as a later author.
+  if (c.bookReview) return false;
+  if (c.type === "article-journal" && !creatorTyped(p, { ...c, creators: c.creators.slice(0, 1) }, t)) return false;
   const u = unexplained(p, c, t);
   if (u.contradiction) return false; // negations, a word beside the name
   for (const n of p.numbers) {
@@ -868,12 +981,12 @@ export function decideMatch(ref: Reference, candidates: WorkCandidate[]): MatchD
   const p = prepare(ref);
   const scored: Scored[] = candidates
     .map((c, i) => {
-      const t = titleInfo(c);
+      const t = titleInfo(c, p);
       return { c, i, s: scoreWith(p, c, t), t };
     })
     .sort((x, y) => y.s.score - x.s.score || x.i - y.i);
   const best = scored[0]!;
   if (best.s.score < 0.4) return { kind: "none" };
   if (isSure(p, best, scored)) return { kind: "sure", id: best.c.id };
-  return { kind: "choose", ids: scored.map((x) => x.c.id) };
+  return { kind: "choose", ids: booksFirst(scored).map((x) => x.c.id) };
 }

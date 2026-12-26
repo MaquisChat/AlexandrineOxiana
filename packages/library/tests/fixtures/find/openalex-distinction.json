@@ -9,7 +9,7 @@
       "publication_date": "1984-01-01",
       "type": "book",
       "authorships": [{ "author": { "display_name": "Pierre Bourdieu" } }],
-      "primary_location": { "source": { "display_name": null, "host_organization_name": "Fixture University Press" } }
+      "primary_location": { "source": { "type": "journal", "display_name": null, "host_organization_name": "Fixture University Press" } }
     },
     {
       "id": "https://openalex.org/W2000000002",
@@ -19,7 +19,7 @@
       "publication_date": "2001-06-01",
       "type": "article",
       "authorships": [{ "author": { "display_name": "Henrik Lindqvist" } }],
-      "primary_location": { "source": { "display_name": "Journal of Upland Studies" } }
+      "primary_location": { "source": { "type": "journal", "display_name": "Journal of Upland Studies" } }
     }
   ]
 }

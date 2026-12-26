@@ -305,7 +305,14 @@ export type FindWorkCandidate = {
   type: FindSourceType;
   container?: string;
   publisher?: string;
-  identifiers: { doi?: string; isbn?: string[] };
+  /** FR-1038: where an article stands in its journal; `page` is the article's number where it has no pages. */
+  volume?: string;
+  issue?: string;
+  page?: string;
+  /** The series of a book, or of a chapter's book. */
+  collectionTitle?: string;
+  publisherPlace?: string;
+  identifiers: { doi?: string; isbn?: string[]; issn?: string };
   providers: string[];
 };
 

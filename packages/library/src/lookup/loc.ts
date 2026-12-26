@@ -4,8 +4,8 @@
  * (documented base URL, not reachable from the build sandbox: unverified).
  */
 import { toIsbn13, type Creator } from "@ao/core";
-import { clean, decodeEntities, normalizeDate, parseName } from "../extract/names.js";
-import { elements, firstElement, textOf } from "../extract/scan.js";
+import { clean, decodeEntities, normalizeDate, organisationName, parseName } from "../extract/names.js";
+import { elements, firstElement, tagIs, textOf, tokens } from "../extract/scan.js";
 import { LookupHttpError } from "./http.js";
 import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 
@@ -32,6 +32,30 @@ const text = (xml: string | undefined, tag: string): string | undefined => {
 };
 const all = (xml: string, tag: string): Array<{ attrs: string; inner: string }> => [...elements(xml, tag)];
 
+/** The complete `<tag>` elements that stand directly in `xml`, not inside another element (FR-1038). Linear time. */
+function direct(xml: string, tag: string): Array<{ attrs: string; inner: string }> {
+  const out: Array<{ attrs: string; inner: string }> = [];
+  let depth = 0;
+  let open: { attrs: string; stop: number } | undefined;
+  for (const t of tokens(xml)) {
+    if (t.kind !== "tag" || t.self) continue;
+    if (!t.end) {
+      if (depth++ === 0) open = tagIs(t, tag) ? { attrs: t.attrs, stop: t.stop } : undefined;
+    } else if (depth > 0 && --depth === 0 && open) {
+      out.push({ attrs: open.attrs, inner: xml.slice(open.stop, t.start) });
+      open = undefined;
+    }
+  }
+  return out;
+}
+
+/** Without the commas and blanks at its end. Linear time, also on a long run of them. */
+function withoutEndComma(s: string): string {
+  let end = s.length;
+  while (end > 0 && /[\s,]/u.test(s[end - 1]!)) end--;
+  return s.slice(0, end);
+}
+
 /** Only the first 512 KB of a response is scanned (R52); a MODS record is a few KB. */
 export const MAX_LOC_XML = 512 * 1024;
 
@@ -48,20 +72,35 @@ export function mapLocMods(xml: string, isbn13: string): LookupResult | null {
   const title = clean(`${nonSort ? decodeEntities(nonSort) : ""}${main}`) + (sub ? `: ${sub}` : "");
 
   const creators: Creator[] = [];
-  for (const n of all(mods, "name")) {
-    if (!/type="personal"/u.test(n.attrs)) continue;
-    const part = all(n.inner, "namePart").find((p) => !/type=/u.test(p.attrs));
+  // Only the names of the record itself: those in <subject> and <relatedItem> are not the book's authors (FR-1038).
+  const names = direct(mods, "name");
+  const isMain = (n: { attrs: string }) => /\busage="primary"/u.test(n.attrs);
+  const hasAuthor = names.some((n) => isMain(n) || /type="personal"/u.test(n.attrs));
+  for (const n of names) {
+    const organisation = /type="corporate"/u.test(n.attrs);
+    if (!organisation && !/type="personal"/u.test(n.attrs)) continue;
+    // An added entry of the catalogue (the collection a copy stands in, a sponsor) has often no role and is no author.
+    if (organisation && hasAuthor && !isMain(n) && !text(n.inner, "roleTerm")) continue;
+    const parts = all(n.inner, "namePart").filter((p) => !/type=/u.test(p.attrs));
+    const part = parts[0];
     const roleText = (text(n.inner, "roleTerm") ?? "author").toLowerCase().replace(/[^a-z]/gu, "");
-    const c = part ? parseName(decodeEntities(textOf(part.inner)), ROLES[roleText] ?? "contributor") : undefined;
+    const role = ROLES[roleText] ?? "contributor";
+    if (organisation) {
+      const literal = organisationName(parts.map((p) => decodeEntities(textOf(p.inner))).join(" "));
+      if (literal) creators.push({ literal, role });
+      continue;
+    }
+    const c = part ? parseName(decodeEntities(textOf(part.inner)), role) : undefined;
     if (c) creators.push(c);
   }
 
-  const isbns = all(mods, "identifier")
+  // The same for the numbers: one in a <relatedItem> is that of another edition or of the series.
+  const isbns = direct(mods, "identifier")
     .filter((i) => /type="isbn"/u.test(i.attrs))
     .map((i) => toIsbn13(clean(textOf(i.inner)).split(/\s/u)[0] ?? ""))
     .filter((i): i is string => !!i);
   const issued = normalizeDate(text(mods, "dateIssued"));
-  const publisher = text(mods, "publisher");
+  const publisher = withoutEndComma(text(mods, "publisher") ?? "");
   return {
     title,
     creators,
