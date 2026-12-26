@@ -329,6 +329,16 @@ describe("captureUrl", () => {
     expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
+  it("a TikTok picture post that is gone, needs a sign-in or is closed here says so, although the tool ends with status 0 (FR-1029)", async () => {
+    const p = await project();
+    const TTP = "https://www.tiktok.com/@fake.dancer/photo/7000000000000000002";
+    for (const [mode, code] of [["ttgone", "NOT_FOUND_OR_REMOVED"], ["ttlogin", "LOGIN_REQUIRED"], ["ttregion", "GEO_BLOCKED"]] as const) {
+      process.env.FAKE_TOOL_MODE = mode;
+      expect(await capture.captureUrl(p.id, TTP, { transcribe: false })).toEqual({ url: TTP, status: "failed", errorCode: code, reason: plainReason(code) });
+    }
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
   it("FR-665: a link whose address held a secret the app does not keep: its fetch's failure says so; the secret is kept nowhere", async () => {
     const p = await project();
     const SECRET = "SeCrEtVaLuE0123456789abcdefXYZ";

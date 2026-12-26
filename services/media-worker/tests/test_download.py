@@ -438,6 +438,36 @@ def test_words_of_the_person_or_the_post_do_not_decide(stderr, code):
     assert map_error(stderr) == code
 
 
+TIKTOK_POST = "https://www.tiktok.com/@fake.dancer/video/7000000000000000002"
+
+
+@pytest.mark.parametrize("line,code", [
+    ("Requested post not available", "NOT_FOUND_OR_REMOVED"),
+    ("Login required to access this post", "LOGIN_REQUIRED"),
+    ("Region locked - Try downloading with a VPN/proxy connection", "GEO_BLOCKED"),
+    ("Failed to extract post (AuthorizationError: HTTP redirect to login page ('https://www.tiktok.com/login'))", "LOGIN_REQUIRED"),
+    ("Received unknown error code 10999 ('')", "EXTRACTOR_ERROR"),
+])
+@pytest.mark.parametrize("params", [{}, {"metadataOnly": True}])
+def test_a_refusal_that_ends_with_status_0_is_a_failure(worker, tmp_path, monkeypatch, line, code, params):
+    job = picture_job(worker, monkeypatch, tmp_path / "c", f"[tiktok][error] {TIKTOK_POST}: {line}\n[tiktok][info] No results for {TIKTOK_POST}", exit_code=0, **params)
+    assert job["status"] == "failed" and job["error"]["code"] == code
+
+
+def test_status_0_with_files_or_without_an_error_line_stays_what_it_was(worker, tmp_path, monkeypatch):
+    line = f"[tiktok][error] {TIKTOK_POST}: Requested post not available"
+    kept = picture_job(worker, monkeypatch, tmp_path / "c", line, exit_code=0, written="1.jpg,1.jpg.json")
+    assert kept["status"] == "done" and kept["result"]["meta"]["partial"] is False
+    empty = picture_job(worker, monkeypatch, tmp_path / "d", "[instagram][info] No results for https://www.instagram.com/river.photos/posts/", exit_code=0)
+    assert empty["status"] == "done" and empty["result"]["meta"]["files"] == []
+
+
+def test_after_a_slow_down_a_post_that_is_not_there_is_not_believed():
+    gone = f"[tiktok][error] {TIKTOK_POST}: Requested post not available"
+    assert map_error(gone) == "NOT_FOUND_OR_REMOVED"
+    assert map_error("[tiktok][info] Waiting for 1 minutes until 05:29:26 (429 Too Many Requests)\n" + gone) == "RATE_LIMITED"
+
+
 def test_a_list_of_the_picture_tool_says_more_and_only_its_error_lines_are_kept(worker, tmp_path, monkeypatch, caplog):
     from ao_worker.download import build_gallerydl_args
 

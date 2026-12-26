@@ -10,6 +10,7 @@
   {"stderr": "ERROR: [pbs] We're sorry, but this video is not available in your region due to right restrictions.\nThis video is available in United States.\nYou might want to use a VPN or a proxy server (with --proxy) to workaround.", "code": "GEO_BLOCKED", "why": "not available in your region, with the countries on a line of their own"},
   {"stderr": "ERROR: [vk] Video -1_100000001 is not available in your region.", "code": "GEO_BLOCKED", "why": "VK: not available in your region"},
   {"stderr": "ERROR: [Radiko] This video is not available from your location due to geo restriction\nThis video is available in Japan.\nYou might want to use a VPN or a proxy server (with --proxy) to workaround.", "code": "GEO_BLOCKED", "why": "yt-dlp's own words for a region: found only by 'geo restriction'"},
+  {"stderr": "[tiktok][error] https://www.tiktok.com/@fake.dancer/video/7000000000000000002: Region locked - Try downloading with a VPN/proxy connection\n[tiktok][info] No results for https://www.tiktok.com/@fake.dancer/photo/7000000000000000002", "code": "GEO_BLOCKED", "why": "gallery-dl: a TikTok post that is locked in this region (exit status 0)"},
 
   {"stderr": "ERROR: [generic] s429: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)", "code": "RATE_LIMITED", "why": "HTTP 429 on a page is a slow-down, never a lost connection"},
   {"stderr": "ERROR: unable to download video data: HTTP Error 429: Too Many Requests", "code": "RATE_LIMITED", "why": "HTTP 429 on the video's file"},
@@ -90,6 +91,7 @@
   {"stderr": "ERROR: unable to download video data: HTTP Error 404: Not Found", "code": "NOT_FOUND_OR_REMOVED", "why": "HTTP 404 on the video's file"},
   {"stderr": "[cookies][info] Extracted 1 cookies from Firefox\n[instagram][error] HttpError: '404 Not Found' for 'https://www.instagram.com/api/v1/media/3275761100390882677/info/'", "code": "NOT_FOUND_OR_REMOVED", "why": "gallery-dl: HTTP 404 at a post"},
   {"stderr": "[instagram][error] HttpError: '400 Bad Request' for 'https://www.instagram.com/api/v1/media/3700000000000000000/info/'", "code": "NOT_FOUND_OR_REMOVED", "why": "gallery-dl: HTTP 400 at a post's details: Instagram's answer for a post that is gone"},
+  {"stderr": "[tiktok][error] https://www.tiktok.com/@fake.dancer/video/7000000000000000002: Requested post not available\n[tiktok][info] No results for https://www.tiktok.com/@fake.dancer/photo/7000000000000000002", "code": "NOT_FOUND_OR_REMOVED", "why": "gallery-dl: a TikTok post that is gone (exit status 0)"},
   {"stderr": "ERROR: [vk] Video -1_100000001 does not exist.", "code": "NOT_FOUND_OR_REMOVED", "why": "VK: does not exist"},
   {"stderr": "ERROR: [vk] Video -1_100000001 is no longer available, because it has been deleted.", "code": "NOT_FOUND_OR_REMOVED", "why": "VK: deleted"},
   {"stderr": "ERROR: [twitter] 1700000000000000001: Requested tweet is unavailable", "code": "NOT_FOUND_OR_REMOVED", "why": "X: a post that is unavailable"},

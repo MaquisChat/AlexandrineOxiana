@@ -85,7 +85,7 @@ ERROR_CODES = ("LOGIN_REQUIRED", "RATE_LIMITED", "NOT_FOUND_OR_REMOVED", "GEO_BL
 _ERROR_PATTERNS = [
     ("TOOL_NOT_INSTALLED", re.compile(r"ffmpeg not found", re.I)),
     ("PRIVATE", re.compile(r"private video|this (account|profile|user) is private|is private\b|private (account|profile|post)", re.I)),
-    ("GEO_BLOCKED", re.compile(r"not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)", re.I)),
+    ("GEO_BLOCKED", re.compile(r"not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)|region locked", re.I)),
     # 5xx: the server asks to be tried later. Placed before NOT_FOUND_OR_REMOVED ("Service Unavailable").
     ("RATE_LIMITED", re.compile(
         r"\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later", re.I)),
@@ -101,7 +101,7 @@ _ERROR_PATTERNS = [
         r"getaddrinfo failed|Remote end closed connection|IncompleteRead|"
         r"Did not get any data blocks|fragment \d+ not found", re.I)),
     ("NOT_FOUND_OR_REMOVED", re.compile(
-        r"video unavailable|has been removed|\b404\b|not found|does not exist|no longer available|"
+        r"video unavailable|requested post not available|has been removed|\b404\b|not found|does not exist|no longer available|"
         r"has been deleted|account (has been )?(terminated|suspended)|unavailable", re.I)),
 ]
 
@@ -162,6 +162,8 @@ _CAUSE_RE = re.compile(
     r"WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$")
 
 
+# gallery-dl's own words for a post that is not there: after "429 Too Many Requests" they are not to be believed.
+_GONE_WORDS_RE = re.compile(r"\[[^\]\s]+\]\[error\] .*Requested post not available$")
 # Two answers of Instagram of which gallery-dl writes only the number. 401 is "Please wait a few minutes before you try
 # again" for a person who is signed in; 400 at a post's details means that the post is gone.
 _IG_401_RE = re.compile(r"(?:\[instagram\]\[error\] |gallery_dl\.exception\.)HttpError: '401 Unauthorized'")
@@ -177,13 +179,16 @@ def map_error(stderr: str, signed_in: bool = False) -> str:
     lines = [l for l in every if _GDL_ERROR_RE.match(l)] or [l for l in every if "ERROR" in l]
     named = [l for l in lines if not _NAMELESS_RE.match(l)]
     code = _code_of(_NOT_THE_TOOLS_RE.sub("", "\n".join(named)) if named else stderr) if named or not lines else "EXTRACTOR_ERROR"
+    slowed = any(_SLOWED_RE.match(l) for l in every)
+    if slowed and code == "NOT_FOUND_OR_REMOVED" and any(_GONE_WORDS_RE.match(l) for l in named):
+        return "RATE_LIMITED"
     if code == "EXTRACTOR_ERROR" and any(_IG_400_RE.match(l) for l in named):
         return "NOT_FOUND_OR_REMOVED"
     if code == "EXTRACTOR_ERROR" and any(_IG_401_RE.match(l) for l in every):
         return "RATE_LIMITED" if signed_in else "LOGIN_REQUIRED"
     if code != "EXTRACTOR_ERROR" or len(named) == len(lines):
         return code
-    if any(_SLOWED_RE.match(l) for l in every):
+    if slowed:
         return "RATE_LIMITED"
     # Each of these lines has its own cause: the last one before it. One lost connection among several pictures counts.
     causes, cause = set(), None
@@ -684,7 +689,9 @@ def run(job: Job, ctx: JobContext) -> dict:
     if comments_wanted and tool != "yt-dlp":
         meta["commentsUnsupported"] = True
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
-    if rc != 0:
+    # A post that TikTok refuses ends gallery-dl with exit status 0: only its error line says so.
+    refused = tool == "gallery-dl" and not files and not infos and any(_GDL_ERROR_RE.match(l) for l in stderr.splitlines())
+    if rc != 0 or refused:
         code = map_error(stderr, signed_in=bool(params.get("cookiesFromBrowser")))
         said = stderr.strip().splitlines()
         if "--verbose" in argv:  # it also writes whole pages, tokens and the browser's folders: only its error lines are kept

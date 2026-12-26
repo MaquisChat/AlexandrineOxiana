@@ -28,6 +28,12 @@ if (mode === "notfound") {
   console.error("[instagram][error] HttpError: '404 Not Found' for 'https://www.instagram.com/api/v1/media/3275761100390882677/info/'");
   process.exit(4);
 }
+// What TikTok refuses ends with exit status 0; only the error line says so.
+const refusals = { ttgone: "Requested post not available", ttlogin: "Login required to access this post", ttregion: "Region locked - Try downloading with a VPN/proxy connection" };
+if (refusals[mode]) {
+  console.error(`[tiktok][error] ${url.replace("/photo/", "/video/")}: ${refusals[mode]}\n[tiktok][info] No results for ${url}`);
+  process.exit(0);
+}
 /** Instagram asks it to slow down: it waits a minute four times. */
 function waits() {
   for (const at of ["05:29:26", "05:30:27", "05:31:28", "05:32:29"]) console.error(`[instagram][info] Waiting for 1 minutes until ${at} (429 Too Many Requests)`);
