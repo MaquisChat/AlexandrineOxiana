@@ -210,8 +210,9 @@ describe("fileHostAllowed: one rule, on the parsed address", () => {
     ["https://arxiv.org/pdf/2101.00001", true],
     ["https://export.arxiv.org/pdf/2101.00001", true],
     ["https://europepmc.org/articles/PMC1?pdf=render", true],
-    ["https://pmc.ncbi.nlm.nih.gov/articles/PMC1/pdf/", true],
-    ["https://www.ncbi.nlm.nih.gov/pmc/articles/PMC1/pdf/", true],
+    // FR-1040: PubMed Central answers a program with a web page and allows no such downloads: a link only.
+    ["https://pmc.ncbi.nlm.nih.gov/articles/PMC1/pdf/", false],
+    ["https://www.ncbi.nlm.nih.gov/pmc/articles/PMC1/pdf/", false],
     ["https://library.oapen.org/bitstream/x.pdf", true],
     ["https://directory.doabooks.org/rest/bitstreams/x/retrieve", true],
     ["https://archive.org/download/x/x.pdf", true],
@@ -280,7 +281,7 @@ describe("fileHostAllowed: one rule, on the parsed address", () => {
   });
 
   it("the listed hosts are exactly the plan's", () => {
-    expect([...FREE_COPY_FILE_HOSTS]).toEqual(["arxiv.org", "export.arxiv.org", "europepmc.org", "pmc.ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov", "library.oapen.org", "directory.doabooks.org", "archive.org"]);
+    expect([...FREE_COPY_FILE_HOSTS]).toEqual(["arxiv.org", "export.arxiv.org", "europepmc.org", "library.oapen.org", "directory.doabooks.org", "archive.org"]);
     expect(Object.isFrozen(FREE_COPY_FILE_HOSTS)).toBe(true);
   });
 });
@@ -312,14 +313,14 @@ describe("findFreeCopies: the services", () => {
       locations: [
         { is_oa: false, pdf_url: "https://europepmc.org/closed.pdf", version: "publishedVersion" },
         { is_oa: true, pdf_url: "https://europepmc.org/articles/PMC77?pdf=render", version: "publishedVersion", license: "x".repeat(101) },
-        { is_oa: true, pdf_url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC77/pdf/a.pdf", version: "acceptedVersion", license: "cc-by-nc" },
-        { is_oa: true, pdf_url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC77/pdf/b.pdf", version: "draft-of-sorts" },
+        { is_oa: true, pdf_url: "https://library.oapen.org/bitstream/77/a.pdf", version: "acceptedVersion", license: "cc-by-nc" },
+        { is_oa: true, pdf_url: "https://library.oapen.org/bitstream/77/b.pdf", version: "draft-of-sorts" },
       ],
     });
     const got = await findFreeCopies(ARTICLE, ctx(), ["openalex"]);
     expect(got.offers).toEqual([
       { source: "openalex", url: "https://europepmc.org/articles/PMC77?pdf=render", kind: "pdf", version: "published" },
-      { source: "openalex", url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC77/pdf/a.pdf", kind: "pdf", version: "accepted", licence: "cc-by-nc" },
+      { source: "openalex", url: "https://library.oapen.org/bitstream/77/a.pdf", kind: "pdf", version: "accepted", licence: "cc-by-nc" },
       { source: "openalex", url: "https://arxiv.org/pdf/2101.00001v1", kind: "pdf", version: "submitted", licence: "cc-by" },
     ]);
     expect(got.elsewhere).toEqual([]);
@@ -452,10 +453,24 @@ describe("findFreeCopies: the services", () => {
   });
 
   it("Semantic Scholar: openAccessPdf, through the host rule", async () => {
-    s2({ paperId: "abc", openAccessPdf: { url: "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5/pdf/x.pdf", status: "GREEN", license: "CCBY" } });
+    s2({ paperId: "abc", openAccessPdf: { url: "https://arxiv.org/pdf/2101.00005", status: "GREEN", license: "CCBY" } });
     expect((await findFreeCopies(ARTICLE, ctx(), ["semanticscholar"])).offers).toEqual([
-      { source: "semanticscholar", url: "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5/pdf/x.pdf", kind: "pdf", licence: "CCBY" },
+      { source: "semanticscholar", url: "https://arxiv.org/pdf/2101.00005", kind: "pdf", licence: "CCBY" },
     ]);
+  });
+
+  it("a copy in PubMed Central is a link, on either of its hosts; the file is offered from Europe PMC, which has it (FR-1040)", async () => {
+    openalex({ locations: [{ is_oa: true, pdf_url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/pdf/x.pdf", version: "publishedVersion" }] });
+    s2({ openAccessPdf: { url: "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC7654321/pdf/x.pdf" } });
+    epmc({ resultList: { result: [{ doi: DOI, pmcid: "PMC7654321", isOpenAccess: "Y" }] } });
+    expect(await findFreeCopies(ARTICLE, ctx(), ["openalex", "europepmc", "semanticscholar"])).toEqual({
+      offers: [{ source: "europepmc", url: "https://europepmc.org/articles/PMC7654321?pdf=render", kind: "pdf" }],
+      elsewhere: [
+        { host: "pmc.ncbi.nlm.nih.gov", url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/pdf/x.pdf" },
+        { host: "www.ncbi.nlm.nih.gov", url: "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC7654321/pdf/x.pdf" },
+      ],
+      failed: [],
+    });
   });
 
   it("DOAB (books, by title): the file's address stands in dc.identifier; every other address there is a link, another work is not", async () => {
@@ -641,7 +656,7 @@ describe("findFreeCopies: bounds, failures and order", () => {
     unpaywall({ oa_locations: many("europepmc.org") });
     arxiv(ARTICLE_TITLE_Q, atom([1, 2, 3, 4].map((n) => ({ id: `2101.0000${n}`, title: "x", authors: ["y"], doi: DOI }))));
     epmc({ resultList: { result: [9, 10, 11, 12].map((n) => ({ doi: DOI, pmcid: `PMC${n}`, isOpenAccess: "Y" })) } });
-    s2({ openAccessPdf: { url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC9/pdf/s.pdf" } });
+    s2({ openAccessPdf: { url: "https://library.oapen.org/bitstream/9/s.pdf" } });
     const got = await findFreeCopies(ARTICLE, ctx(), [...ALL].reverse(), EMAIL);
     expect(got.offers).toHaveLength(FREE_COPY_OFFERS_MAX);
     expect(got.offers.map((o) => o.source)).toEqual([...Array(3).fill("openalex"), ...Array(3).fill("unpaywall"), ...Array(3).fill("arxiv"), ...Array(3).fill("europepmc")]);

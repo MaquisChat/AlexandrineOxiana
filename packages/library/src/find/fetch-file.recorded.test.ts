@@ -104,8 +104,8 @@ describe("fetchFile with the fixtures switch on: a recorded file is downloaded t
   it("a redirect to another recorded address is followed under the host rule", async () => {
     await record(
       {
-        "https://europepmc.org/articles/PMC955550001?pdf=render": { status: 302, location: "https://www.ncbi.nlm.nih.gov/pmc/955550001.pdf" },
-        "https://www.ncbi.nlm.nih.gov/pmc/955550001.pdf": { status: 200, file: "made-up-handbuilt.pdf" },
+        "https://europepmc.org/articles/PMC955550001?pdf=render": { status: 302, location: "https://europepmc.org/api/getPdf?pmcid=PMC955550001" },
+        "https://europepmc.org/api/getPdf?pmcid=PMC955550001": { status: 200, file: "made-up-handbuilt.pdf" },
       },
       { "made-up-handbuilt.pdf": PDF },
     );

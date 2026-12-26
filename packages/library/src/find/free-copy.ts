@@ -86,13 +86,14 @@ const LICENCE_MAX = 100;
 const TITLE_QUERY_MAX = 300;
 const TTL_DAYS = 7;
 
-/** The only hosts a free copy is downloaded from (with the Internet Archive's `ia<digits>.us` and `dn<digits>.ca`, see `fileHostAllowed`). */
+/**
+ * The only hosts a free copy is downloaded from. PubMed Central's two are not among them (FR-1040): it answers a program
+ * with a web page and allows no such downloads; a copy there is a link, and Europe PMC gives the file. (With the Internet Archive's `ia<digits>.us` and `dn<digits>.ca`, see `fileHostAllowed`.)
+ */
 export const FREE_COPY_FILE_HOSTS: readonly string[] = Object.freeze([
   "arxiv.org",
   "export.arxiv.org",
   "europepmc.org",
-  "pmc.ncbi.nlm.nih.gov",
-  "www.ncbi.nlm.nih.gov",
   "library.oapen.org",
   "directory.doabooks.org",
   "archive.org",
