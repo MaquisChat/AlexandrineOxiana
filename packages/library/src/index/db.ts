@@ -744,11 +744,11 @@ export function indexSource(db: IndexDb, sf: SourceFile, extractedText?: string,
       // inherit an unlocked project's content, even if the project changes.
       deleteSourceFrom(db, TEMP, s.id);
     }
-    const unread = !!sf.annotationCount && !sf.annotationsSha256;
+    const unread = sf.annotationCount !== undefined && !sf.annotationsSha256;
     const anew = unread && sf.annotations.length > 0;
     const held = unread ? (db.prepare(`SELECT annotations_partial AS partial FROM ${S.sources} WHERE id = ?`).get(s.id) as { partial: number } | undefined) : undefined;
     putSource(db, S, detail, fts, extractedText);
-    const keep = unread && !anew && !((held?.partial ?? 0) & ANNOTATIONS_ANEW);
+    const keep = unread && !!sf.annotationCount && !anew && !((held?.partial ?? 0) & ANNOTATIONS_ANEW);
     if (keep) db.prepare(`UPDATE ${S.sources} SET annotations_partial = ? WHERE id = ?`).run(held?.partial ?? 0, s.id);
     else putChunks(db, S, s.id, projectId, "annotation", annotationChunks(sf.annotations));
     if (unread) db.prepare(`UPDATE ${S.sources} SET annotations_partial = annotations_partial | ? WHERE id = ?`).run(ANNOTATIONS_UNREAD | (anew ? ANNOTATIONS_ANEW : 0), s.id);

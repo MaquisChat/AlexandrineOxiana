@@ -485,6 +485,137 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       expect(["quokka", "numbat", "bilby"].map(found)).toEqual([1, 0, 1]);
     });
 
+    it("a good copy that arrives in the middle of a change: an imported highlight deleted from the new list, by that change or before it, does not come back; one with a person's note does", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const keys = ["zotero:BEFORE01", "zotero:DURING01", "zotero:NOTED001"];
+      await bring(f, ...keys.map((k) => fromZotero(f, k, k, k === keys[2] ? { body: "mine", modifiedAt: NOW, modifiedBy: "tester" } : {})));
+      const bytes = await readFile(f.file);
+      await writeFile(f.file, BAD);
+      const twins = keys.map((k) => fromZotero(f, k, k));
+      await bring(f, ...twins, imported(f, "numbat", "zotero:NUMBAT01"));
+      await repo.deleteAnnotation(f.pid, f.sid, twins[0]!.id);
+      await repo.deleteAnnotation(f.pid, f.sid, twins[2]!.id);
+      await change(f, async (ops) => {
+        const cur = await ops.readSource(f.sid);
+        await writeFile(f.file, bytes);
+        await ops.writeSource(cur, { ...cur, annotations: cur.annotations.filter((x) => x.id !== twins[1]!.id), deletedAnnotationKeys: [...(cur.deletedAnnotationKeys ?? []), keys[1]!] });
+      });
+      expect(await inFile(f)).toEqual(["quokka", keys[2], "numbat"]);
+      expect(["quokka", "BEFORE01", "DURING01", "NOTED001", "numbat"].map(found)).toEqual([1, 0, 0, 1, 1]);
+    });
+
+    it.each([["and no change follows", "none"], ["and a change follows", "after"], ["in the middle of a change", "during"]] as const)("every one of the new list was deleted, then the good copy arrives %s: the imported one nobody changed stays deleted, the others are there", async (_when, when) => {
+      const f = await fixture(encrypted, ["quokka"]);
+      await bring(f, fromZotero(f, "wombat", "zotero:WOMBAT01"), fromZotero(f, "bilby", "zotero:BILBY001", { body: "mine", modifiedAt: NOW, modifiedBy: "tester" }));
+      const bytes = await readFile(f.file);
+      await writeFile(f.file, BAD);
+      const twins = [fromZotero(f, "wombat", "zotero:WOMBAT01"), fromZotero(f, "bilby", "zotero:BILBY001")];
+      await bring(f, ...twins);
+      for (const t of twins) await repo.deleteAnnotation(f.pid, f.sid, t.id);
+      if (when === "during") {
+        await change(f, async (ops) => {
+          const cur = await ops.readSource(f.sid);
+          await writeFile(f.file, bytes);
+          await ops.writeSource(cur, { ...cur, source: { ...cur.source, publisher: "Somebody" } });
+        });
+      } else await writeFile(f.file, bytes);
+      expect(await shown(f)).toEqual(["quokka", "bilby"]);
+      if (when === "after") await retitle(f, "Renamed");
+      expect(await shown(f)).toEqual(["quokka", "bilby"]);
+      if (when === "none") return;
+      expect(await inFile(f)).toEqual(["quokka", "bilby"]);
+      expect(["quokka", "wombat", "bilby"].map(found)).toEqual([1, 0, 1]);
+    });
+
+    it("the only one the good copy holds was deleted from the new list, in the middle of whose change it arrives: nothing is left to show or to count", async () => {
+      const f = await fixture(encrypted, []);
+      await bring(f, fromZotero(f, "wombat", "zotero:WOMBAT01"));
+      const bytes = await readFile(f.file);
+      await writeFile(f.file, BAD);
+      const twin = fromZotero(f, "wombat", "zotero:WOMBAT01");
+      await bring(f, twin);
+      await repo.deleteAnnotation(f.pid, f.sid, twin.id);
+      await change(f, async (ops) => {
+        const cur = await ops.readSource(f.sid);
+        await writeFile(f.file, bytes);
+        await ops.writeSource(cur, { ...cur, source: { ...cur.source, publisher: "Somebody" } });
+      });
+      expect(await shown(f)).toEqual([]);
+      expect(await counted(f)).toEqual({ annotationCount: undefined, annotationsSha256: undefined });
+      expect(found("wombat")).toBe(0);
+    });
+
+    describe.each([["with a new list", true], ["without a new list", false]] as const)("a record that has lost its count, as earlier versions left it, %s, beside the set-aside file", (_list, begun) => {
+      const NEW = begun ? ["numbat"] : [];
+      /** The good copy's bytes, still to arrive; `old`: the index too is one an earlier version made. */
+      const lost = async (f: Fx, old = false): Promise<Buffer> => {
+        const bytes = await readFile(f.file);
+        await writeFile(f.file, BAD);
+        await retitle(f, "Renamed");
+        if (begun) await mark(f, "numbat");
+        const { annotationCount: _c, annotationsSha256: _s, ...rec } = JSON.parse(await plain(f, recordFile(f))) as SourceFile;
+        await store(f, recordFile(f), JSON.stringify(rec));
+        await rebuildIndex(handle, ring, lib);
+        if (old) handle.db.prepare("UPDATE main.sources SET annotations_partial = 0").run();
+        await restart(f, encrypted);
+        return bytes;
+      };
+
+      it.each([["", false], [", the index made by an earlier version", true]] as const)("the good copy is shown and found before any change, without a warning%s", async (_what, old) => {
+        const f = await fixture(encrypted, ["quokka", "wombat"]);
+        const bytes = await lost(f, old);
+        expect(await shown(f)).toEqual(NEW);
+        expect(await rebuildIndexIfNeeded(handle, ring, lib)).toBeUndefined();
+        await writeFile(f.file, bytes);
+        expect(await shown(f)).toEqual(["quokka", "wombat", ...NEW]);
+        expect(warnings()).toBe(0);
+        await restart(f, encrypted);
+        await rebuildIndexIfNeeded(handle, ring, lib);
+        expect(["quokka", "wombat", "numbat"].map(found)).toEqual([1, 1, begun ? 1 : 0]);
+        expect(await inFile(f)).toEqual(["quokka", "wombat"]); // nothing was written
+        await retitle(f, "Renamed again");
+        expect(await shown(f)).toEqual(["quokka", "wombat", ...NEW]);
+        expect(await counted(f)).toMatchObject({ annotationCount: 2 + NEW.length });
+      });
+
+      it("one of the good copy deleted here, before any other change, stays deleted", async () => {
+        const f = await fixture(encrypted, ["quokka", "wombat"]);
+        await writeFile(f.file, await lost(f));
+        await repo.deleteAnnotation(f.pid, f.sid, (await all(f))[0]!.id);
+        expect(await shown(f)).toEqual(["wombat", ...NEW]);
+        expect(await inFile(f)).toEqual(["wombat", ...NEW]);
+      });
+
+      it("the good copy arrives in the middle of a change: all are kept, counted and found", async () => {
+        const f = await fixture(encrypted, ["quokka"]);
+        const bytes = await lost(f);
+        await change(f, async (ops) => {
+          const cur = await ops.readSource(f.sid);
+          await writeFile(f.file, bytes);
+          await ops.writeSource(cur, { ...cur, source: { ...cur.source, publisher: "Somebody" } });
+        });
+        expect(await shown(f)).toEqual(["quokka", ...NEW]);
+        expect(await counted(f)).toMatchObject({ annotationCount: 1 + NEW.length });
+        expect(found("quokka")).toBe(1);
+      });
+
+      it("a damaged copy arrives: the warning says so, and what the record holds is shown", async () => {
+        const f = await fixture(encrypted, ["quokka"]);
+        await lost(f);
+        await writeFile(f.file, "[{ nor this");
+        expect(await shown(f)).toEqual(NEW);
+        expect(warnings()).toBe(1);
+      });
+
+      if (begun) it("the only one of the new list deleted, of whose words an earlier version's index knows: they are no longer found", async () => {
+        const f = await fixture(encrypted, ["quokka"]);
+        await lost(f, true);
+        await repo.deleteAnnotation(f.pid, f.sid, (await all(f))[0]!.id);
+        expect(await shown(f)).toEqual([]);
+        expect(found("numbat")).toBe(0);
+      });
+    });
+
     it("a second damaged copy arrives after the new list was begun: it is set aside too, and the list stays", async () => {
       const f = await fixture(encrypted, ["quokka"]);
       await writeFile(f.file, BAD);

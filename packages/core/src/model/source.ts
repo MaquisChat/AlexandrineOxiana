@@ -226,6 +226,7 @@ export const SourceFile = z.object({
    * that still holds them inline is read as is and moved on its next write.
    * FR-1005: in memory the hash is there only when the annotations were read. A count without it
    * says that there are some which could not be read now; the empty list then does not mean "none".
+   * A count of 0 says so where the record has lost its count and only the set-aside file tells of them.
    * On disk, annotations beside a count are a list begun anew while the file of the counted ones was
    * damaged and set aside; it is joined with that file once a good copy is there.
    */

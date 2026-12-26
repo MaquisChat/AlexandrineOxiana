@@ -29,7 +29,7 @@ import {
 } from "@ao/core";
 import { AnnotationsUnreadableError, GovernanceViolationError, ImmutableProvenanceError, NotFoundError } from "./errors.js";
 import { hashSource } from "../fs/atomic.js";
-import { joinAnnotations } from "./joined-annotations.js";
+import { SET_ASIDE, joinAnnotations, setAsideFiles } from "./joined-annotations.js";
 import { decryptBytes, deepEqual, foldName, kindFor, mimeFor, namesIn, readMaybe } from "./io.js";
 import { runMutation, type RefuseHook, type InternalMutateOptions, type MutateRequest, type Tx } from "./mutate.js";
 import { legalBasisFor, pastedPageBasis, type LegalChoice } from "../capture/legal-basis.js";
@@ -288,16 +288,23 @@ async function readSourcePair(core: RepoCore, st: ProjectState, id: string): Pro
   // and an integrity warning; a file whose hash differs from the recorded one is read, with a warning.
   // FR-1005: the count stays in the source given, and the hash only when the annotations were read (see SourceFile).
   // Those the record holds beside the count (a list begun anew) are given too, joined with the file's once it is there.
+  // A set-aside file says the same where the record has lost its count (earlier versions dropped it), or where every one
+  // of the list begun anew was deleted again.
   let problem: AnnotationProblem | undefined;
-  if (sf.annotationCount) {
-    const inside = sf.annotations;
+  const inside = sf.annotations;
+  const deleted = sf.deletedAnnotationKeys ?? [];
+  const counted = !!sf.annotationCount;
+  const aside = (!counted || (!inside.length && deleted.length > 0)) && (await setAsideFiles(core.abs(folder))).length > 0;
+  if (counted || aside) {
     const rel = annotationsRel(folder, encrypted);
-    let anns: string | null = null;
+    let missing = false;
     try {
-      anns = await read(rel);
+      const anns = await read(rel);
+      missing = anns === null;
       if (anns === null) throw new Error("missing");
       const held = Annotation.array().parse(JSON.parse(anns));
-      sf.annotations = inside.length ? joinAnnotations(held, inside, inside, sf.deletedAnnotationKeys ?? [], true) : held;
+      sf.annotations = inside.length || aside ? joinAnnotations(held, inside, inside, deleted, true) : held;
+      if (!counted) sf.annotationCount = held.length;
       const sha = createHash("sha256").update(anns).digest("hex");
       if (sf.annotationsSha256 && sha !== sf.annotationsSha256) {
         problem = { file: rel, kind: "annotations-hash-mismatch", detail: "The annotations file of a source was changed outside the app; it was read as it is." };
@@ -306,7 +313,8 @@ async function readSourcePair(core: RepoCore, st: ProjectState, id: string): Pro
     } catch {
       sf.annotations = inside;
       delete sf.annotationsSha256;
-      problem = { file: rel, kind: "annotations-unreadable", detail: "The annotations file of a source is missing or damaged; the source is shown without annotations." };
+      if (!counted) sf.annotationCount = 0; // some, nobody knows how many (see SourceFile)
+      if (counted || !missing) problem = { file: rel, kind: "annotations-unreadable", detail: "The annotations file of a source is missing or damaged; the source is shown without annotations." };
     }
   }
   return problem ? { sf, problem } : { sf };
@@ -332,18 +340,6 @@ async function annotationsOnDisk(core: RepoCore, tx: Tx, rel: string): Promise<{
     return { status: "ok", sha: createHash("sha256").update(text).digest("hex"), held };
   } catch {
     return { status: "unreadable" };
-  }
-}
-
-/** A damaged annotations file set aside under its own name (see writeSourceFile), as long as no readable one took its place. */
-const SET_ASIDE = /^annotations\.unreadable-([\dTZ-]+)\.json(\.enc)?$/u;
-
-async function setAsideFiles(core: RepoCore, folder: string): Promise<string[]> {
-  try {
-    return (await fsp.readdir(core.abs(folder))).filter((n) => SET_ASIDE.test(n));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw err;
   }
 }
 
@@ -421,14 +417,15 @@ export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): P
   const inside = stored?.annotations ?? []; // a record from before, or a list begun anew: the caller did read these
   const counted = stored?.annotationCount ?? 0;
   const older = counted ? { annotationCount: counted, ...(stored?.annotationsSha256 ? { annotationsSha256: stored.annotationsSha256 } : {}) } : {};
-  const read = counted > 0 && full.annotationsSha256 !== undefined;
-  const aside = disk.status !== "missing" || full.annotations.length || inside.length ? await setAsideFiles(core, folder) : [];
-  // Begun while the file was set aside: beside the count of the older ones, or beside the set-aside file where none were counted.
-  const anew = inside.length > 0 && (counted > 0 || aside.length > 0);
+  const aside = disk.status !== "missing" || full.annotations.length || inside.length ? await setAsideFiles(core.abs(folder)) : [];
+  const read = (counted > 0 || aside.length > 0) && full.annotationsSha256 !== undefined;
+  // Begun while the file was set aside: beside the count of the older ones, or beside the set-aside file (whether or not
+  // any is left in it, and where none were counted).
+  const anew = aside.length > 0 || (inside.length > 0 && counted > 0);
   let annotations = full.annotations;
   let join = anew && disk.status === "ok";
   let begins = false;
-  if (!read && (annotations.length || inside.length)) {
+  if (!read && (annotations.length || inside.length || join)) {
     if (disk.status === "ok") {
       const held = disk.held;
       // Counted, but not seen by the caller: a new one under a key the file holds was made in ignorance of it.
@@ -455,7 +452,7 @@ export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): P
       await tx.writeFile(annRel, annJson, tx.encrypted ? { encrypt: true } : { mode: fileMode(core, tx.state, full.source.provenance.identifiable) });
     }
     meta = { annotationCount: annotations.length, annotationsSha256: sha };
-  } else if (read || inside.length) {
+  } else if (read || inside.length || join) {
     if (disk.status === "ok") await tx.trash(annRel);
   } else if (counted) {
     meta = older;
