@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import math
 import os
+import threading
+from contextlib import ExitStack
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image, UnidentifiedImageError
 
@@ -33,9 +36,14 @@ KEEP_EXIF = (
 )
 
 # The largest picture that is opened, in points (Pillow's own limit is 179 million): a phone's 200 megapixels and an A1
-# page at 600 dpi (279 million) fit. Measured at this limit: 1.7 to 2.9 GB of memory, by the kind of picture.
+# page at 600 dpi (279 million) fit. Measured near this limit: 1.7 to 3.5 GB of memory by the kind of picture, and 4.5 GB
+# for a WebP with transparency (16383 x 16383, the largest there is).
 MAX_POINTS = 300_000_000
 Image.MAX_IMAGE_PIXELS = MAX_POINTS // 2  # Pillow refuses above twice this number, before it asks for any memory
+
+# A larger picture than this is opened alone: two jobs run at once, and two at the limit need more than 8 GB together.
+LARGE_POINTS = 50_000_000
+_large = threading.Lock()
 
 # What Pillow and its readers raise for a file that is no picture, is too large, is damaged or was cut off.
 NOT_A_PICTURE = (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, EOFError, SyntaxError)
@@ -61,6 +69,8 @@ def _grey_to_8_bits(img: Image.Image) -> Image.Image:
     import numpy as np
 
     tags = getattr(img, "tag_v2", {})  # a TIFF's own description of its points
+    # Pillow reads these as numbers with a sign: above half of their range they would come out below zero
+    unsigned = img.format == "TIFF" and img.mode == "I" and tags.get(0x0102) == (32,) and tags.get(0x0153, (1,))[0] == 1
     if img.mode.startswith("I;16"):
         low, high = 0, 2 ** (tags.get(0x0102, (16,))[0]) - 1
     elif img.format == "PPM" and img.mode == "I":
@@ -71,7 +81,8 @@ def _grey_to_8_bits(img: Image.Image) -> Image.Image:
 
     def bands():  # a very large picture is never held a second time as a whole
         for y in range(0, height, 256):
-            yield y, np.asarray(img.crop((0, y, width, min(y + 256, height))))
+            band = np.asarray(img.crop((0, y, width, min(y + 256, height))))
+            yield y, band.astype(np.uint32) if unsigned else band
 
     if low is None:
         ends = [(band[ok].min(), band[ok].max()) for _, band in bands() if (ok := np.isfinite(band)).any()]
@@ -95,8 +106,17 @@ def _inner_part(exif: Image.Exif, tag: int) -> dict:
         return {}
 
 
-def _open(path: Path) -> tuple[Image.Image, Image.Exif, str]:
-    """(RGB-ish image with orientation still unapplied, source EXIF, source format)."""
+def _alone(size: tuple[int, int], ctx: JobContext, held: ExitStack) -> None:
+    """Before a large picture is read into memory: waits until no other one is held. `held` lets go at the job's end."""
+    if size[0] * size[1] <= LARGE_POINTS:
+        return
+    while not _large.acquire(timeout=0.2):
+        ctx.check_cancelled()
+    held.callback(_large.release)
+
+
+def _open(path: Path, before_load: Callable[[tuple[int, int]], None]) -> tuple[Image.Image, Image.Exif, str]:
+    """(RGB-ish image with orientation still unapplied, source EXIF with its inner parts read, source format)."""
     ext = path.suffix.lower()
     if ext in RAW_EXTS:
         import rawpy
@@ -122,10 +142,14 @@ def _open(path: Path) -> tuple[Image.Image, Image.Exif, str]:
     _register_heif()
     try:
         img = Image.open(path)
+        before_load(img.size)
         img.load()
     except NOT_A_PICTURE as e:
         raise JobError("UNSUPPORTED_INPUT", "the input is not a supported image") from e
-    return img, img.getexif(), img.format or "UNKNOWN"
+    exif = img.getexif()
+    for part in (IFD_EXIF, IFD_GPS):
+        _inner_part(exif, part)
+    return img, exif, img.format or "UNKNOWN"
 
 
 def _place_axis(dms, ref, letters: str, limit: int) -> float:
@@ -185,12 +209,17 @@ def build_exif(src: Image.Exif, mode: str) -> Image.Exif:
 
 
 def run(job: Job, ctx: JobContext) -> dict:
+    with ExitStack() as held:
+        return _make_copy(job, ctx, held)
+
+
+def _make_copy(job: Job, ctx: JobContext, held: ExitStack) -> dict:
     p = {**DEFAULTS, **job.params}
     src = Path(job.input)
     out = Path(job.output)
     if not src.is_file():
         raise JobError("INPUT_NOT_FOUND", "the input file does not exist")
-    img, exif, fmt = _open(src)
+    img, exif, fmt = _open(src, lambda size: _alone(size, ctx, held))
     ctx.check_cancelled()
     ctx.progress(0.3)
     orig = img

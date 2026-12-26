@@ -1,4 +1,6 @@
 import struct
+import threading
+import time
 
 import pytest
 from PIL import Image, UnidentifiedImageError
@@ -313,6 +315,10 @@ BROKEN_PLACES = {
     "no letters": {2: GOOD_PLACE[2], 4: GOOD_PLACE[4]},
     "empty letters": {**GOOD_PLACE, 1: (ASCII, ""), 3: (ASCII, "")},
     "letters of the other axis": {**GOOD_PLACE, 1: (ASCII, "W"), 3: (ASCII, "N")},
+    "only the degrees of the latitude are 0/0": {**GOOD_PLACE, 2: (RATIONAL, (NOTHING, 42, 46.08))},
+    "only the degrees of the longitude are 0/0": {**GOOD_PLACE, 4: (RATIONAL, (NOTHING, 0, 21.6))},
+    "only the latitude has a letter of the other axis": {**GOOD_PLACE, 1: (ASCII, "W")},
+    "only the longitude has a letter of the other axis": {**GOOD_PLACE, 3: (ASCII, "N")},
     "letters that are numbers": {**GOOD_PLACE, 1: (SHORT, (78,)), 3: (SHORT, (87,))},
     "minutes over 60": {**GOOD_PLACE, 4: (RATIONAL, (74, 3601, 0))},
     "seconds over 60": {**GOOD_PLACE, 2: (RATIONAL, (40, 42, 4608))},
@@ -366,6 +372,53 @@ def test_rounded_place_holds_nothing_finer_than_a_tenth_of_a_degree(worker, tmp_
     assert ((got[1], *map(float, got[2])), (got[3], *map(float, got[4]))) == rounded
 
 
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("kind", ["P", "LA", "RGB"])
+def test_first_page_of_several_keeps_its_date_and_place(worker, tmp_path, kind, mode):
+    """Pillow has not read the inner parts of such a TIFF when the picture is loaded: they must be read before it is closed."""
+    exif = Image.Exif()
+    exif.get_ifd(EXIF_IFD)[0x9003] = TAKEN
+    exif.get_ifd(GPS).update({1: "N", 2: (40.0, 42.0, 46.08), 3: "W", 4: (74.0, 0.0, 21.6)})
+    src = tmp_path / "scan.tif"
+    page = Image.new(kind, (64, 48))
+    page.save(src, save_all=True, append_images=[page], exif=exif.tobytes())
+    with Image.open(src) as im:
+        assert im.n_frames == 2 and im.mode == kind
+        assert im.getexif().get_ifd(EXIF_IFD) and im.getexif().get_ifd(GPS)
+    out = tmp_path / "o.jpg"
+    job = worker.run("image.proxy", str(src), str(out), {"location": mode})
+    assert job["status"] == "done", job
+    with Image.open(out) as im:
+        got = im.getexif()
+        assert got.get_ifd(EXIF_IFD).get(0x9003) == TAKEN
+        gps = got.get_ifd(GPS)
+        if mode == "strip":
+            assert GPS not in got and not gps
+        else:
+            assert _gps_decimal(gps) == ((40.7, -74.0) if mode == "coarsen" else (40.7128, -74.006))
+
+
+# The colours of the corners once the picture is upright, from the top left clockwise; stored: red, green, blue, white.
+@pytest.mark.parametrize("orientation, corners", [(1, "RGBW"), (2, "GRWB"), (3, "BWRG"), (4, "WBGR"), (5, "RWBG"), (6, "WRGB"), (7, "BGRW"), (8, "GBWR")])
+def test_picture_is_turned_upright(worker, tmp_path, orientation, corners):
+    colours = {"R": (255, 0, 0), "G": (0, 255, 0), "B": (0, 0, 255), "W": (255, 255, 255)}
+    img = Image.new("RGB", (64, 48))
+    for letter, at in zip("RGBW", [(0, 0), (32, 0), (32, 24), (0, 24)]):
+        img.paste(colours[letter], (*at, at[0] + 32, at[1] + 24))
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    src = tmp_path / "a.jpg"
+    img.save(src, exif=exif, quality=95)
+    out = tmp_path / "o.jpg"
+    assert worker.run("image.proxy", str(src), str(out), {})["status"] == "done"
+    with Image.open(out) as im:
+        w, h = im.size
+        assert (w, h) == ((64, 48) if orientation < 5 else (48, 64))
+        points = [im.getpixel(at) for at in [(6, 6), (w - 7, 6), (w - 7, h - 7), (6, h - 7)]]
+    got = "".join(min(colours, key=lambda c: sum(abs(a - b) for a, b in zip(colours[c], p))) for p in points)
+    assert got == corners
+
+
 # ---------- FR-1057: very large pictures, and files that were cut off ----------
 
 # A white page in the code of fax machines and scanners (CCITT group 4) needs one bit for each row: the file stays tiny.
@@ -391,6 +444,61 @@ def test_picture_above_the_limit_is_not_a_supported_image(worker, tmp_path):
     assert job["status"] == "failed"
     assert (job["error"]["code"], job["error"]["message"]) == ("UNSUPPORTED_INPUT", "the input is not a supported image")
     assert not (tmp_path / "o.jpg").exists()
+
+
+def _held_open(monkeypatch):
+    """Every copy waits near its end until `go` is set; `inside` counts those that are there at the same time."""
+    from ao_worker import image_proxy
+
+    monkeypatch.setattr(image_proxy, "LARGE_POINTS", 64 * 48, raising=False)
+    go, inside, build = threading.Event(), [], image_proxy.build_exif
+
+    def waits(src, mode):
+        inside.append(1)
+        go.wait(30)
+        return build(src, mode)
+
+    monkeypatch.setattr(image_proxy, "build_exif", waits)
+    return go, inside
+
+
+def _until(true, seconds=10.0):
+    end = time.monotonic() + seconds
+    while not true() and time.monotonic() < end:
+        time.sleep(0.02)
+    return true()
+
+
+@pytest.mark.parametrize("size, together", [((64, 48), 2), ((64, 49), 1)], ids=["others", "large"])
+def test_large_pictures_are_opened_one_at_a_time(worker, tmp_path, monkeypatch, size, together):
+    """Two jobs run at once, and the memory of two very large pictures is more than a computer of 8 GB has."""
+    go, inside = _held_open(monkeypatch)
+    src = tmp_path / "a.png"
+    Image.new("RGBA", size).save(src)
+    ids = [worker.submit("image.proxy", str(src), str(tmp_path / f"{i}.jpg")) for i in range(2)]
+    try:
+        assert _until(lambda: len(inside) >= together)
+        time.sleep(0.5)
+        assert len(inside) == together
+    finally:
+        go.set()
+    assert [worker.wait(i)["status"] for i in ids] == ["done", "done"]
+
+
+def test_large_picture_that_waits_can_be_cancelled(worker, tmp_path, monkeypatch):
+    go, inside = _held_open(monkeypatch)
+    src = tmp_path / "a.png"
+    Image.new("RGB", (64, 49)).save(src)
+    first, second = (worker.submit("image.proxy", str(src), str(tmp_path / f"{i}.jpg")) for i in range(2))
+    try:
+        assert _until(lambda: len(inside) == 1)
+        waiting = second if worker.get(second)["progress"] == 0 else first
+        worker.request("POST", f"/jobs/{waiting}/cancel")
+        assert worker.wait(waiting, timeout=5)["status"] == "cancelled"
+    finally:
+        go.set()
+    assert worker.wait(first if waiting == second else second)["status"] == "done"
+    assert worker.run("image.proxy", str(src), str(tmp_path / "next.jpg"))["status"] == "done"  # the place is free again
 
 
 def _ends_too_early(path):
@@ -439,6 +547,8 @@ def _grey_picture(path, kind):
         return tiff(16, "h", [v // 32 - 500 for v in RAMP], sample_format=2)
     if kind == "32 bits":
         return tiff(32, "i", [v // 64 for v in RAMP], sample_format=2)
+    if kind == "32 bits without a sign":
+        return tiff(32, "I", [v * 65537 for v in RAMP])
     if kind == "floating point, 0 to 1":
         return tiff(32, "f", [v / 65535 for v in RAMP], sample_format=3)
     if kind == "floating point, white is zero":
@@ -462,6 +572,7 @@ def _grey_picture(path, kind):
     ("16 bits in a PNG", "scan.png"),
     ("16 bits with a sign", "heights.tif"),
     ("32 bits", "counts.tif"),
+    ("32 bits without a sign", "counts.tif"),
     ("floating point, 0 to 1", "microscope.tif"),
     ("floating point, white is zero", "microscope.tif"),
     ("floating point with holes", "microscope.tif"),
@@ -474,6 +585,16 @@ def test_grey_picture_of_more_than_8_bits_keeps_its_greys(worker, tmp_path, kind
         assert im.mode == "RGB" and im.size == (256, 64)
         got = [im.getpixel((x, 32)) for x in range(256)]
     assert max(abs(v - x) for x, point in enumerate(got) for v in point) <= 3, got[::16]
+
+
+def test_dark_16_bit_pgm_stays_dark(worker, tmp_path):
+    """Its white is fixed, as in every file of whole numbers of 16 bits: the values that it uses do not decide."""
+    src = tmp_path / "scan.pgm"
+    src.write_bytes(b"P5 256 64 65535\n" + struct.pack(f">{256 * 64}H", *([v // 2 for v in RAMP] * 64)))
+    out = tmp_path / "o.jpg"
+    assert worker.run("image.proxy", str(src), str(out), {"quality": 100})["status"] == "done"
+    with Image.open(out) as im:
+        assert all(abs(im.getpixel((x, 32))[0] - x / 2) <= 3 for x in range(256))
 
 
 @pytest.mark.parametrize("value", [0.5, NAN])
