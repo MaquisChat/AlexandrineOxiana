@@ -3,6 +3,7 @@
 // notfound. Writes one image plus one metadata JSON (gallery-dl --write-metadata) per item of the
 // matching fixture (see below).
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON.
+// The error lines are the real program's own, word for word (gallery-dl 1.32.19, FR-1029).
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,7 +26,13 @@ if (mode === "login") {
   process.exit(4);
 }
 if (mode === "notfound") {
-  console.error("[instagram][error] NotFoundError: Requested post could not be found (404)");
+  console.error("[instagram][error] HttpError: '404 Not Found' for 'https://www.instagram.com/api/v1/media/3275761100390882677/info/'");
+  process.exit(4);
+}
+/** Instagram asks it to slow down at `address`: it waits a minute four times, then gives up. */
+function slowDown(address) {
+  for (const at of ["05:29:26", "05:30:27", "05:31:28", "05:32:29"]) console.error(`[instagram][info] Waiting for 1 minutes until ${at} (429 Too Many Requests)`);
+  console.error(`[instagram][error] HttpError: '429 Too Many Requests' for '${address}'`);
   process.exit(4);
 }
 // A synthetic Instagram profile (FAKE_PROFILE_FILE with platform "instagram"): the profile link
@@ -51,10 +58,7 @@ function profileRun(prof) {
   if (code) {
     const pos = prof.items.findIndex((it) => it.id === code);
     if (pos < 0) return;
-    if (mode === "ratelimit" && pos >= (prof.rateLimitAfter ?? 3)) {
-      console.error("[instagram][error] HttpError: '429 Too Many Requests'");
-      process.exit(4);
-    }
+    if (mode === "ratelimit" && pos >= (prof.rateLimitAfter ?? 3)) slowDown("https://www.instagram.com/api/v1/media/3700000000000000000/info/");
     const it = prof.items[pos];
     if (!args.includes("--no-download")) writeFileSync(join(out, `${it.id}_1.jpg`), Buffer.from(`\xff\xd8\xff\xe0 fake jpeg ${it.id}`, "latin1"));
     writeFileSync(join(out, `${it.id}_1.jpg.json`), JSON.stringify({ ...meta(it), num: 1 }));
@@ -70,10 +74,7 @@ function profileRun(prof) {
   const range = args.indexOf("--range");
   if (range >= 0) files = files.slice(0, Number(args[range + 1].split("-")[1]));
   for (const [it, n] of files) writeFileSync(join(out, `${it.id}_${n}.jpg.json`), JSON.stringify({ ...meta(it), num: n }));
-  if (mode === "enumpartial" || mode === "enumratelimit") {
-    console.error("[instagram][error] HttpError: '429 Too Many Requests'");
-    process.exit(4);
-  }
+  if (mode === "enumpartial" || mode === "enumratelimit") slowDown("https://www.instagram.com/graphql/query");
   process.exit(0);
 }
 
@@ -86,7 +87,7 @@ for (const f of readdirSync(fixtures).filter((n) => n.endsWith(".json") && !n.en
   if (key && url.includes(String(key))) post = j;
 }
 if (!post) {
-  console.error("[gallery-dl][error] No suitable extractor found");
+  console.error(`[gallery-dl][error] Unsupported URL '${url}'`);
   process.exit(64);
 }
 const key = post.post_shortcode ?? post.id;

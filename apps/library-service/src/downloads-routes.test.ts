@@ -976,7 +976,7 @@ describe("stop, discard and the problems", () => {
     expect(await runOf(pid, a.json.queueId)).toMatchObject({ state: "finished", done: 2, failed: 1, notCompleted: 1 });
     const r = await call({ url: `/projects/${pid}/downloads/${a.json.queueId}/problems` });
     expect(r.status, r.body).toBe(200);
-    expect(r.json).toEqual({ platform: "tiktok", problems: [{ title: "Dance number 2 at the market", url: expect.stringContaining(`/video/${idA(2)}`), reason: "This video is private.", platformReason: "Private video. Sign in if you've been granted access to this video" }] });
+    expect(r.json).toEqual({ platform: "tiktok", problems: [{ title: "Dance number 2 at the market", url: expect.stringContaining(`/video/${idA(2)}`), reason: "This video needs a sign-in the app does not have.", platformReason: "You do not have permission to view this post. Log into an account that has access." }] });
     expect((await call({ url: `/projects/${pid}/downloads/nope/problems` })).status).toBe(404);
   });
 

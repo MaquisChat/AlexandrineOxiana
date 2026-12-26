@@ -100,31 +100,8 @@ def test_ytdlp_quality_selects_a_format(monkeypatch):
     assert validate_params("https://x.test/p", {"quality": "720p", "tool": "gallery-dl"}) is not None
 
 
-@pytest.mark.parametrize("stderr,code", [
-    ("ERROR: [youtube] x: Sign in to confirm you're not a bot", "LOGIN_REQUIRED"),
-    ("ERROR: [instagram] x: login required to access this", "LOGIN_REQUIRED"),
-    ("ERROR: unable to download webpage: HTTP Error 429: Too Many Requests", "RATE_LIMITED"),
-    ("ERROR: [youtube] x: Video unavailable. This video has been removed by the uploader", "NOT_FOUND_OR_REMOVED"),
-    ("ERROR: HTTP Error 404: Not Found", "NOT_FOUND_OR_REMOVED"),
-    ("ERROR: [youtube] x: The uploader has not made this video available in your country", "GEO_BLOCKED"),
-    ("ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video", "PRIVATE"),
-    ("ERROR: [tiktok] x: Unable to extract universal data for rehydration", "EXTRACTOR_ERROR"),
-    ("ERROR: unable to write data: [Errno 28] No space left on device", "DISK_FULL"),
-    ("ERROR: [youtube] x: Unable to download webpage: <urlopen error timed out>", "NETWORK_LOST"),
-    ("ERROR: [youtube] x: Read timed out.", "NETWORK_LOST"),
-    ("ERROR: unable to download video data: Connection reset by peer", "NETWORK_LOST"),
-    ("ERROR: [youtube] x: Temporary failure in name resolution", "NETWORK_LOST"),
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)", "NOT_FOUND_OR_REMOVED"),
-    ("ERROR: unable to download video data: HTTP Error 403: Forbidden", "EXTRACTOR_ERROR"),
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 429: Too Many Requests", "RATE_LIMITED"),
-    ("ERROR: [youtube] abc: Unable to download webpage: <urlopen error [Errno -3] Temporary failure in name resolution> (caused by URLError(...))", "NETWORK_LOST"),
-    ("ERROR: [youtube] abc: Unable to download webpage: <urlopen error [Errno 8] nodename nor servname provided, or not known>", "NETWORK_LOST"),
-    ("ERROR: unable to download video data: [Errno 104] Connection reset by peer", "NETWORK_LOST"),
-    ("ERROR: [youtube] abc: Unable to download webpage: The read operation timed out", "NETWORK_LOST"),
-    ("ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader", "NOT_FOUND_OR_REMOVED"),
-])
-def test_map_error(stderr, code):
-    assert map_error(stderr) == code
+# Which text of a downloader means which code (`map_error`) is in fixtures/download-error-cases.json, in the
+# real tools' own words, and tested by test_download_error_cases.py (FR-773, FR-1029).
 
 
 def test_ffmpeg_location_is_handed_to_ytdlp_when_found(worker, tmp_path, monkeypatch):
@@ -278,7 +255,7 @@ def test_failure_json_carries_platform_reason(worker, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_YTDLP_MODE", "login")
     job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
     assert job["status"] == "failed"
-    assert job["error"]["platformReason"].startswith("Sign in to confirm you're not a bot.")
+    assert job["error"]["platformReason"].startswith("Sign in to confirm you’re not a bot.")
     assert "://" not in job["error"]["platformReason"]
     # a job that fails for another reason carries no such key
     from ao_worker.jobs import JobError
@@ -367,27 +344,6 @@ def test_downloads_abort_on_unavailable_fragments():
     assert "--abort-on-unavailable-fragments" not in build_ytdlp_args("https://x.test/p", "/out", {"flatList": True})
 
 
-GDL_WARN = "[urllib3.connectionpool][warning] Retrying (Retry(total=3)) after connection broken by 'ReadTimeoutError(\"Read timed out. (read timeout=30)\")'"
-
-
-@pytest.mark.parametrize("stderr,code", [
-    (GDL_WARN + "\n[instagram][error] HttpError: '404 Not Found' for 'https://www.instagram.com/p/abc/'", "NOT_FOUND_OR_REMOVED"),
-    ("[instagram][error] HttpError: '429 Too Many Requests' for 'https://www.instagram.com/p/abc/'", "RATE_LIMITED"),
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 504: Gateway Time-out (caused by <HTTPError 504: Gateway Time-out>); the read operation timed out", "RATE_LIMITED"),
-    # the HTTP guard: an answer with a timeout word in it is still not a lost connection
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 404: Not Found (caused by timed out)", "NOT_FOUND_OR_REMOVED"),
-    ("ERROR: [youtube] abc: HTTP Error 403: Forbidden; Connection reset by peer", "EXTRACTOR_ERROR"),
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 503: Service Unavailable", "RATE_LIMITED"),
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 500: Internal Server Error", "RATE_LIMITED"),
-    ("ERROR: [youtube] abc: Video unavailable. This content isn't available, try again later.", "RATE_LIMITED"),
-    ("ERROR: [youtube] abc: Video unavailable", "NOT_FOUND_OR_REMOVED"),
-    ("ERROR: Did not get any data blocks", "NETWORK_LOST"),
-    ("ERROR: fragment 3 not found, unable to continue", "NETWORK_LOST"),
-])
-def test_map_error_gallery_dl_http_answers_and_fragments(stderr, code):
-    assert map_error(stderr) == code
-
-
 def test_a_missing_ffmpeg_during_the_job_is_a_missing_tool_not_a_removed_video(worker, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: Postprocessing: ffprobe and ffmpeg not found. Please install or provide the path using --ffmpeg-location")
     assert map_error(os.environ["FAKE_YTDLP_STDERR"]) == "TOOL_NOT_INSTALLED"
@@ -398,12 +354,6 @@ def test_a_missing_ffmpeg_during_the_job_is_a_missing_tool_not_a_removed_video(w
 
 
 FIRST = "abc123.info.json,abc123.en.vtt,abc123.webp,abc123.mp4.part"
-
-
-def test_a_gallery_dl_failure_is_not_named_after_a_retry_warning_before_it():
-    text = GDL_WARN + "\n[instagram][error] NotFoundError: Requested user could not be found"
-    assert map_error(text) != "NETWORK_LOST"
-    assert map_error(text) == "EXTRACTOR_ERROR"
 
 
 @pytest.mark.parametrize("stderr,written,code", [

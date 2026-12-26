@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fake yt-dlp for tests. Mode from FAKE_YTDLP_MODE: ok (default), login, ratelimit-partial, ratelimit-flat (the info JSON
-only, then 429), hang; FAKE_YTDLP_STDERR (fail with that stderr); FAKE_ENV_FILE dumps the env. With --write-comments the info JSON carries `comments` (as yt-dlp's does)."""
+only, then 429), hang; FAKE_YTDLP_STDERR (fail with that stderr); FAKE_ENV_FILE dumps the env. With --write-comments the info JSON carries `comments` (as yt-dlp's does).
+The error lines are the real program's own (yt-dlp 2026.11.23, FR-1029)."""
 import json, os, subprocess, sys, time
 from pathlib import Path
 
@@ -30,7 +31,9 @@ if os.environ.get("FAKE_YTDLP_STDERR"):  # fails with exactly this stderr, after
     sys.exit(1)
 if mode == "login":
     print("[youtube] Extracting URL: " + url)
-    print("ERROR: [youtube] abc123: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.", file=sys.stderr)
+    sys.stderr.buffer.write(("ERROR: [youtube] abc123: Sign in to confirm you\u2019re not a bot. Use --cookies-from-browser or --cookies for the authentication. "
+                             "See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. "
+                             "Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies\n").encode("utf-8"))
     sys.exit(1)
 if mode == "hang":
     child = subprocess.Popen(["sleep", "300"])
@@ -43,13 +46,13 @@ if "--write-comments" in args:
     info.update(comment_count=1, comments=[{"id": "c1", "author": "someone", "text": "Nice video"}])
 (out / "abc123.info.json").write_text(json.dumps(info))
 if mode == "ratelimit-flat":
-    print("ERROR: [youtube:tab] someone: HTTP Error 429: Too Many Requests", file=sys.stderr)
+    print("ERROR: [youtube:tab] someone: Unable to download API page: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)", file=sys.stderr)
     sys.exit(1)
 (out / "abc123.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
 for pct in (25.0, 50.0, 100.0):
     print(f"[download] {pct:5.1f}% of 1.00MiB at 1.00MiB/s ETA 00:00", flush=True)
 if mode == "ratelimit-partial":
-    print("ERROR: [instagram] def456: HTTP Error 429: Too Many Requests", file=sys.stderr)
+    print("ERROR: unable to download video data: HTTP Error 429: Too Many Requests", file=sys.stderr)  # a second file of the post
     sys.exit(1)
 (out / "abc123.en.vtt").write_text("WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n")
 (out / "abc123.webp").write_bytes(b"RIFFfakeWEBP")

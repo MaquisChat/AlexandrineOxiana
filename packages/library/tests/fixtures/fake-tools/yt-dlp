@@ -2,6 +2,7 @@
 // Fake yt-dlp for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, partial,
 // notfound, infoonly. FAKE_FIXTURE names the fixture for links without an id (short links). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON (FAKE_ARGV_LOG: appended, one line per run).
+// The error lines are the real program's own, word for word (yt-dlp 2026.11.23, FR-1029).
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,10 +20,19 @@ mkdirSync(out, { recursive: true });
 const url = args[args.length - 1];
 const mode = process.env.FAKE_TOOL_MODE || "ok";
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "..", "capture");
+const PASS_COOKIES = "Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies";
+const PASS_COOKIES_YOUTUBE = `${PASS_COOKIES}. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies`;
+const SLOW_DOWN = "HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)";
+const REPORT = "please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U";
+/** The words for a connection that is lost at `host`: no name is found. */
+function lost(host) {
+  const words = `HTTPSConnection(host='${host}', port=443): Failed to resolve '${host}' ([Errno -3] Temporary failure in name resolution)`;
+  return `${words} (caused by TransportError("${words}"))`;
+}
 
 if (mode === "login") {
   console.log(`[youtube] Extracting URL`);
-  console.error("ERROR: [youtube] aoTest00001: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.");
+  console.error(`ERROR: [youtube] aoTest00001: Sign in to confirm you’re not a bot. ${PASS_COOKIES_YOUTUBE}`);
   process.exit(1);
 }
 if (mode === "notfound") {
@@ -35,8 +45,9 @@ if (mode === "notfound") {
 // (only the first `cutAfter` entries, default 7, then 429), enumbroken (the same, then an extractor
 // error), enumshort (the same, but no error: a list silently shorter than the profile), enumratelimit
 // (the enumeration fails with 429), enumnetwork (the enumeration fails with a lost connection). Items may have `listing` (YouTube: videos | shorts) and `noMedia`,
-// `duration` (seconds, carried on the flat entry) and `error` (private | removed | network | disk:
-// the item's download prints the matching ERROR line and exits 1). With `-x` (audio only) an item
+// `duration` (seconds, carried on the flat entry) and `error` (private | removed (YouTube) | network | ratelimit | disk:
+// the item's download prints the matching ERROR line and exits 1; TikTok answers a private video as one that needs a
+// sign-in). With `-x` (audio only) an item
 // writes `<id>.m4a` instead of `<id>.mp4`.
 // YouTube: `<channel>/videos` and `/shorts` list their tab (flat entries carry a truncated
 // description, as YouTube's listings do); the bare channel lists its tabs as nested playlists.
@@ -54,20 +65,25 @@ function profileRun(prof) {
   const pos = id === undefined ? -1 : prof.items.findIndex((it) => it.id === id);
   if (id !== undefined && pos < 0) return; // not one of the profile's posts: the fixtures below
   if (id === undefined && !url.toLowerCase().includes(`@${prof.handle}`.toLowerCase())) return;
+  const host = yt ? "www.youtube.com" : "www.tiktok.com";
   if (pos >= 0) {
+    const tag = `[${yt ? "youtube" : "TikTok"}] ${id}:`;
+    const page = `Unable to download ${yt ? "API page" : "webpage"}`;
+    const lines = {
+      private: yt
+        ? `ERROR: ${tag} Private video. Sign in if you've been granted access to this video. ${PASS_COOKIES_YOUTUBE}`
+        : `ERROR: ${tag} You do not have permission to view this post. Log into an account that has access. ${PASS_COOKIES}`,
+      removed: `ERROR: ${tag} Video unavailable. This video has been removed by the uploader`,
+      network: `ERROR: ${tag} ${page}: ${lost(host)}`,
+      ratelimit: `ERROR: ${tag} ${page}: ${SLOW_DOWN}`,
+      disk: `\n\nERROR: unable to write data: [Errno 28] No space left on device`,
+    };
     if (mode === "ratelimit" && pos >= (prof.rateLimitAfter ?? 3)) {
-      console.error(`ERROR: [${yt ? "youtube" : "TikTok"}] ${id}: HTTP Error 429: Too Many Requests`);
+      console.error(lines.ratelimit);
       process.exit(1);
     }
     const it = prof.items[pos];
     if (it.error) {
-      const tag = `[${yt ? "youtube" : "TikTok"}] ${id}:`;
-      const lines = {
-        private: `ERROR: ${tag} Private video. Sign in if you've been granted access to this video`,
-        removed: `ERROR: ${tag} Video unavailable. This video has been removed by the uploader`,
-        network: `ERROR: ${tag} Unable to download webpage: <urlopen error timed out> (caused by URLError(TimeoutError('timed out')))`,
-        disk: `ERROR: unable to write data: [Errno 28] No space left on device`,
-      };
       console.error(lines[it.error] ?? `ERROR: ${tag} ${it.error}`);
       process.exit(1);
     }
@@ -91,11 +107,11 @@ function profileRun(prof) {
     process.exit(0);
   }
   if (mode === "enumratelimit") {
-    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: HTTP Error 429: Too Many Requests`);
+    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: Unable to download API page: ${SLOW_DOWN}`);
     process.exit(1);
   }
   if (mode === "enumnetwork") {
-    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: Unable to download webpage: <urlopen error timed out>`);
+    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: Unable to download API page: ${lost(host)}`);
     process.exit(1);
   }
   const base = url.replace(/\/(videos|shorts)\/?$/, "");
@@ -122,11 +138,11 @@ function profileRun(prof) {
   };
   writeFileSync(join(out, `${playlist.id}.info.json`), JSON.stringify(playlist));
   if (mode === "enumbroken") {
-    console.error(`ERROR: [tiktok:user] ${prof.handle}: Unable to extract secondary user info`);
+    console.error(`ERROR: ${prof.handle}: Failed to parse JSON (caused by JSONDecodeError("Expecting value in '': line 1 column 1 (char 0)")); ${REPORT}`);
     process.exit(1);
   }
   if (mode === "enumpartial") {
-    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: HTTP Error 429: Too Many Requests`);
+    console.error(`ERROR: ${prof.handle}: Unable to download ${yt ? "API page" : "JSON metadata"}: ${SLOW_DOWN}`);
     process.exit(1);
   }
   process.exit(0);
@@ -139,7 +155,8 @@ for (const f of readdirSync(fixtures).filter((n) => n.endsWith(".info.json"))) {
 }
 if (!info && process.env.FAKE_FIXTURE) info = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8")); // short links
 if (!info) {
-  console.error("ERROR: Unsupported URL: no fake fixture for this link");
+  console.error("WARNING: [generic] Falling back on generic information extractor");
+  console.error(`ERROR: Unsupported URL: ${url}`);
   process.exit(1);
 }
 const id = info.id;
@@ -149,7 +166,7 @@ if (mode === "infoonly") process.exit(0); // the post's data but no media file
 writeFileSync(join(out, `${id}.${args.includes("-x") ? "m4a" : "mp4"}`), Buffer.from("\0\0\0\x18ftypmp42 fake video bytes " + id));
 for (const pct of [25, 50, 100]) console.log(`[download] ${pct.toFixed(1).padStart(5)}% of 1.00MiB at 1.00MiB/s ETA 00:00`);
 if (mode === "partial") {
-  console.error(`ERROR: [youtube] ${id}: HTTP Error 429: Too Many Requests`);
+  console.error("ERROR: unable to download video data: HTTP Error 429: Too Many Requests"); // a second file of the post
   process.exit(1);
 }
 writeFileSync(join(out, `${id}.en.vtt`), "WEBVTT\n\n00:00.000 --> 00:01.000\nplatform caption words\n");

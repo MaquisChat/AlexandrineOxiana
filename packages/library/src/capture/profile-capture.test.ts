@@ -1102,7 +1102,7 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
     expect(r.status).toBe("paused");
     expect(told.map((o) => [idOfUrl(o.url), o.status, o.errorCode])).toEqual([
       [prof.items[0]!.id, "created", undefined],
-      [prof.items[1]!.id, "failed", "PRIVATE"],
+      [prof.items[1]!.id, "failed", "LOGIN_REQUIRED"], // how TikTok answers for a private video
       [prof.items[2]!.id, "created", undefined],
     ]);
     expect(progress).toEqual(told);
@@ -1385,8 +1385,8 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
 
   it("the 12 hours start again after a successful video (R674 D2)", async () => {
     const prof = synthetic();
-    prof.items[1]!.error = "HTTP Error 429: Too Many Requests";
-    prof.items[3]!.error = "HTTP Error 429: Too Many Requests";
+    prof.items[1]!.error = "ratelimit";
+    prof.items[3]!.error = "ratelimit";
     await setProfile(prof);
     const p = await project();
     const asked: number[] = [];
