@@ -316,6 +316,11 @@ describe("worksOf and fetchWork", () => {
     expect(r.works.map((w) => w.container)).toEqual([undefined, "The Handbook of Upland Studies", undefined, undefined]);
   });
 
+  it("a date that OpenAlex filled up to 1 January is a year (FR-1038)", async () => {
+    answer(pathOf(personWorksUrl("A1", 1)), page([{ ...oaWork({ n: 1, title: "Work 1", date: "2003-01-01" }), publication_date_precision: "day" }, { ...oaWork({ n: 2, title: "Work 2", date: "2002-03-01" }), publication_date_precision: "month" }, oaWork({ n: 3, title: "Work 3", date: "2001-01-01" })], 3));
+    expect((await worksOf("A1", ctx())).works.map((w) => w.issued)).toEqual(["2003-01-01", "2002-03", "2001"]);
+  });
+
   it("one page that is not full: one request only", async () => {
     answer(pathOf(personWorksUrl("A1", 1)), page([oaWork({ n: 1, title: "Only Work", date: "2001-02-03", type: "book" })], 1));
     const r = await worksOf("A1", ctx());

@@ -214,9 +214,10 @@ function crossrefItem(v: unknown): CrossrefWorkIn | null {
   const title = firstStr(v.title);
   const subtitle = firstStr(v.subtitle);
   const containers = Array.isArray(v["container-title"]) ? v["container-title"].slice(0, 5).flatMap((x) => str(x) ?? []) : [];
-  const issued = isRecord(v.issued) && Array.isArray(v.issued["date-parts"]) && Array.isArray(v.issued["date-parts"][0])
-    ? [(v.issued["date-parts"][0] as unknown[]).slice(0, 3).map((n) => (typeof n === "number" ? n : null))]
-    : undefined;
+  const date = (d: unknown) =>
+    isRecord(d) && Array.isArray(d["date-parts"]) && Array.isArray(d["date-parts"][0])
+      ? { "date-parts": [(d["date-parts"][0] as unknown[]).slice(0, 3).map((n) => (typeof n === "number" ? n : null))] }
+      : undefined;
   const isbn = Array.isArray(v.ISBN) ? v.ISBN.slice(0, ISBN_MAX).filter((s): s is string => typeof s === "string" && s.length <= 40) : undefined;
   const issn = Array.isArray(v.ISSN) ? v.ISSN.slice(0, 5).filter((s): s is string => typeof s === "string" && s.length <= ISSN_MAX) : undefined;
   return defined({
@@ -226,7 +227,9 @@ function crossrefItem(v: unknown): CrossrefWorkIn | null {
     subtitle: subtitle ? [subtitle] : undefined,
     author: people(v.author),
     editor: people(v.editor),
-    issued: issued ? { "date-parts": issued } : undefined,
+    issued: date(v.issued),
+    "published-print": date(v["published-print"]),
+    approved: date(v.approved),
     "container-title": containers.length ? containers : undefined,
     publisher: str(v.publisher),
     volume: short(v.volume, WORK_DETAIL_MAX.volume),
@@ -254,6 +257,7 @@ function openAlexItem(v: unknown): OpenAlexWorkIn | null {
     title: str(v.title),
     display_name: str(v.display_name),
     publication_date: short(v.publication_date, 50),
+    publication_date_precision: short(v.publication_date_precision, 20),
     publication_year: typeof v.publication_year === "number" && Number.isInteger(v.publication_year) ? v.publication_year : undefined,
     type: short(v.type, 60),
     authorships,

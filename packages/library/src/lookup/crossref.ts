@@ -20,6 +20,9 @@ interface CrossrefWork {
   "container-title"?: string[];
   publisher?: string;
   issued?: { "date-parts"?: Array<Array<number | null>> };
+  "published-print"?: { "date-parts"?: Array<Array<number | null>> };
+  /** A thesis has often this date alone. */
+  approved?: { "date-parts"?: Array<Array<number | null>> };
   published?: { "date-parts"?: Array<Array<number | null>> };
   ISSN?: string[];
   ISBN?: string[];
@@ -102,7 +105,12 @@ export function mapCrossref(w: CrossrefWork, doi: string): LookupResult | null {
   const sub = plainText(w.subtitle?.[0] ?? "");
   const issn = w.ISSN?.[0];
   const isbns = [...new Set((w.ISBN ?? []).map((i) => toIsbn13(i)).filter((i): i is string => !!i))];
-  const issued = datePartsToEdtf(w.issued?.["date-parts"]) ?? datePartsToEdtf(w.published?.["date-parts"]);
+  // `issued` is the earliest of all dates, often the day an article went online: the printed date first (FR-1038).
+  const issued =
+    datePartsToEdtf(w["published-print"]?.["date-parts"]) ??
+    datePartsToEdtf(w.issued?.["date-parts"]) ??
+    datePartsToEdtf(w.published?.["date-parts"]) ??
+    (w.type === "dissertation" ? datePartsToEdtf(w.approved?.["date-parts"]) : undefined);
   // A part of a book may come as "other": with an ISBN and a container it is a chapter (FR-1038).
   const type = w.type === "other" && isbns.length && w["container-title"]?.length ? "chapter" : (TYPES[w.type ?? ""] ?? "other");
   const { container, collectionTitle } = appearedIn(w, type);

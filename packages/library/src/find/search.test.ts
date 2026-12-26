@@ -734,6 +734,20 @@ describe("what a book and a chapter appeared in (FR-1038)", () => {
   });
 });
 
+describe("dates (FR-1038)", () => {
+  it("an article has its printed date; a thesis its approval date, and is sure with its year", async () => {
+    const line = "Okafor, Roads and Markets of Upland Towns 2021";
+    const base = { DOI: "10.5555/ao.find.dates", title: ["Roads and Markets of Upland Towns"], author: [{ given: "Amara", family: "Okafor" }] };
+    crossrefSays(line, { message: { items: [{ ...base, type: "journal-article", issued: { "date-parts": [[2020, 11, 28]] }, "published-online": { "date-parts": [[2020, 11, 28]] }, "published-print": { "date-parts": [[2021, 2]] } }] } });
+    expect((await search(line, ctx(client()), ["crossref"])).candidates[0]!.issued).toBe("2021-02");
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    crossrefSays(line, { message: { items: [{ ...base, type: "dissertation", issued: { "date-parts": [[null]] }, approved: { "date-parts": [[2021, 5]] } }] } });
+    const { candidates } = await search(line, ctx(client()), ["crossref"]);
+    expect(candidates[0]!.issued).toBe("2021-05");
+    expect(decideMatch(ref(line), candidates).kind).toBe("sure");
+  });
+});
+
 describe("titles with tags and coded signs (FR-1038)", () => {
   const work = (title: string, more: Record<string, unknown> = {}) => ({
     DOI: "10.5555/ao.find.hamra.2019",

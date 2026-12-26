@@ -508,7 +508,7 @@ describe("searchTitle", () => {
     expect(new URL(seen, "https://x").searchParams.get("search")).toBe("Rivers and Memory Okafor");
     expect(rs.map((r) => [r.title, r.type, r.identifiers.doi, r.issued])).toEqual([
       ["Rivers and Memory in Upland Villages", "article-journal", DOI, "2021-03-04"],
-      ["Rivers of Memory", "book", undefined, "1999-01-01"],
+      ["Rivers of Memory", "book", undefined, "1999"],
     ]);
     expect(rs[1]!.creators).toEqual([{ given: "Joan", family: "Rivers", role: "author" }]);
   });
@@ -647,6 +647,33 @@ describe("what a work appeared in (FR-1038)", () => {
     expect(mapCrossref(other, "10.1/x")).toMatchObject({ type: "chapter", container: "The Handbook of Upland Studies", collectionTitle: "Studies in Upland Life" });
     expect(mapCrossref({ ...other, ISBN: [] }, "10.1/x")!.type).toBe("other");
     expect(mapCrossref({ ...other, "container-title": [] }, "10.1/x")!.type).toBe("other");
+  });
+});
+
+describe("dates (FR-1038)", () => {
+  type OpenAlexIn = Parameters<typeof mapOpenAlex>[0];
+  it("OpenAlex: only as much of the date as its record states; where it does not say, 1 January is a year only", () => {
+    const issued = (publication_date: string, publication_date_precision?: string | null) => mapOpenAlex({ title: "Upland Roads", type: "book", publication_date, publication_year: 2020, publication_date_precision } as OpenAlexIn)!.issued;
+    expect(issued("2020-01-01", "year")).toBe("2020");
+    expect(issued("2020-03-01", "month")).toBe("2020-03");
+    expect(issued("2020-01-01", "month")).toBe("2020-01");
+    expect(issued("2020-01-01", "day")).toBe("2020-01-01");
+    expect(issued("2020-03-04", "day")).toBe("2020-03-04");
+    for (const p of [undefined, null, "decade"]) {
+      expect(issued("2020-01-01", p)).toBe("2020");
+      expect(issued("2020-03-01", p)).toBe("2020-03-01");
+    }
+  });
+
+  it("Crossref: the printed date before the earliest; a thesis has its approval date where it has no other", () => {
+    const parts = (...n: Array<number | null>) => ({ "date-parts": [n] });
+    const issued = (w: object) => mapCrossref({ type: "journal-article", title: ["Upland Roads"], ...w }, "10.1/x")!.issued;
+    expect(issued({ issued: parts(2020, 11, 28), "published-online": parts(2020, 11, 28), "published-print": parts(2021, 2) })).toBe("2021-02");
+    expect(issued({ issued: parts(2020, 11, 28), "published-online": parts(2020, 11, 28) })).toBe("2020-11-28");
+    expect(issued({ issued: parts(2020, 11, 28), "published-print": parts(null) })).toBe("2020-11-28");
+    expect(issued({ type: "dissertation", issued: parts(null), approved: parts(2009, 5) })).toBe("2009-05");
+    expect(issued({ type: "dissertation", issued: parts(2010), approved: parts(2009, 5) })).toBe("2010");
+    expect(issued({ issued: parts(null), approved: parts(2009, 5) })).toBeUndefined();
   });
 });
 

@@ -10,6 +10,8 @@ interface OpenAlexWork {
   title?: string | null;
   display_name?: string | null;
   publication_date?: string | null;
+  /** How much of `publication_date` the record states: "day", "month" or "year"; the rest is filled up with the first. */
+  publication_date_precision?: string | null;
   publication_year?: number | null;
   type?: string | null;
   authorships?: Array<{ author?: { display_name?: string | null } | null; raw_author_name?: string | null }> | null;
@@ -45,11 +47,21 @@ function appearedIn(w: OpenAlexWork, type: SourceType): { container?: string; co
   return { ...(container ? { container } : {}), ...(source?.type === "book series" && name ? { collectionTitle: name } : {}) };
 }
 
+/** FR-1038: only as much of the date as is known. Where OpenAlex does not say how much, 1 January is a year only. */
+function issuedOf(w: OpenAlexWork): string | undefined {
+  const date = normalizeDate(w.publication_date);
+  if (!date) return w.publication_year ? String(w.publication_year) : undefined;
+  const p = w.publication_date_precision;
+  if (p === "year") return date.slice(0, 4);
+  if (p === "month") return date.slice(0, 7);
+  return p !== "day" && date.endsWith("-01-01") ? date.slice(0, 4) : date;
+}
+
 export function mapOpenAlex(w: OpenAlexWork): LookupResult | null {
   const title = plainText(w.title ?? w.display_name ?? "");
   if (!title) return null;
   const doi = w.doi ? w.doi.replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "").toLowerCase() : undefined;
-  const issued = normalizeDate(w.publication_date) ?? (w.publication_year ? String(w.publication_year) : undefined);
+  const issued = issuedOf(w);
   const source = w.primary_location?.source;
   const creators = (w.authorships ?? []).flatMap((a) => {
     const c = parseName(plainText(a.author?.display_name ?? a.raw_author_name ?? ""));

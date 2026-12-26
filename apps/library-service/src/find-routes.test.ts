@@ -1332,7 +1332,7 @@ describe("F8: an author alone", () => {
     expect(o2.json.person).toEqual({ name: NAME, affiliation: "Vexmoor Institute of Made-up Things", subjects: ["Vexmoor Coastal Ledgers"] });
     expect(o2.json.works).toHaveLength(60);
     expect(o2.json.works.filter((w: { added?: true }) => w.added).map((w: { id: string }) => w.id)).toEqual(["W1000", "W1002"]);
-    expect(o2.json.works[0]).toMatchObject({ id: "W1000", title: "Vexmoor Ledger 0", issued: "2024-01-01", type: "article-journal", container: "Vexmoor Review of Invented Studies", identifiers: { doi: "10.5555/ao.f8.r1000" } });
+    expect(o2.json.works[0]).toMatchObject({ id: "W1000", title: "Vexmoor Ledger 0", issued: "2024", type: "article-journal", container: "Vexmoor Review of Invented Studies", identifiers: { doi: "10.5555/ao.f8.r1000" } });
     // Each work ticked goes on to a record of its own.
     for (const k of t.json.added as FindEntryView[]) expect(MADE).toContain((await settled(pid, k.id)).state);
     // Nothing typed, no name, title or OpenAlex id in a log line (the events are checked after every test).
