@@ -128,16 +128,32 @@ At most 2 jobs run at once; more are queued. A transcription counts as one job a
 
 | Type | Params (defaults) | Output | `meta` |
 | --- | --- | --- | --- |
-| `audio.transcribe` | `model: large-v3\|medium\|small\|tiny` (`large-v3`), `language: 'auto'\|one of faster-whisper's codes`, `multilingual` (true), `vad` (true), `computeType: int8\|float16` (`int8`), `wordTimestamps` (true), `returnText` (false) | dir with `transcript.vtt`, `segments.json`; with `returnText`, nothing is written and the result carries `texts: { "segments.json", "transcript.vtt" }` (the two files' texts; the app asks for it in an encrypted project and seals them from memory) | `{ model, detectedLanguages, durationSec, flaggedCount }` |
+| `audio.transcribe` | `model: large-v3\|medium\|small\|tiny` (`medium`), `language: 'auto'\|one of faster-whisper's codes`, `multilingual` (true), `vad` (true), `computeType: int8\|float16` (`int8`), `wordTimestamps` (true), `returnText` (false) | dir with `transcript.vtt`, `segments.json`; with `returnText`, nothing is written and the result carries `texts: { "segments.json", "transcript.vtt" }` (the two files' texts; the app asks for it in an encrypted project and seals them from memory) | `{ model, detectedLanguages, durationSec, flaggedCount }` |
 | `capture.download` | `tool: yt-dlp\|gallery-dl`, `cookiesFromBrowser?`, `archiveFile?`, `flatList?`, `maxItems?`, `dateAfter?`/`dateBefore?` (`YYYYMMDD`), `metadataOnly?`, `quality?: best\|1080p\|720p` (yt-dlp `-f`), `includeComments?` (yt-dlp `--write-comments`, moved to `<id>.comments.json`; comments that a site sends unasked are not kept; gallery-dl: ignored, `commentsUnsupported: true`) | dir | `{ files, infoJson, comments, commentsUnsupported?, tool, toolVersion, partial, errorCode?, errorDetail? }` (an enumeration — `flatList`/`metadataOnly` — cut short after writing metadata is `partial`, not failed; a yt-dlp list only when at least one post came. A list that yt-dlp calls whole but warns about is `partial` too, with `EXTRACTOR_ERROR`) |
 | `image.proxy` | `maxEdge` (2560), `quality` (85), `location: keep\|coarsen\|strip` (`keep`) | JPEG file | `{ width, height, sourceFormat, location }` |
 | `video.proxy` | `maxHeight` (1080), `crf` (23), `location` (`keep`) | MP4 file | `{ durationSec, width, height, location }` |
 | `pdf.ocr` | `languages` (`['eng']`) | PDF file, plus `<output>.txt` | `{ sidecarText, pages }` |
 
+The sound is read by the worker's own loop (`sound.py`, FR-1051), packet by packet to the end of the file: damaged packets
+are passed over, and where the time stamps show that time is missing, silence stands in its place, so the times are those
+of the recording. MP3 and raw AAC, AC-3 and DTS files hold no time stamps: there only a damaged packet that is still found
+as one keeps its time, and what follows a larger damaged stretch comes earlier by the stretch's length. Files joined end to
+end (`cat`) are read on where the form is a stream of packets (MP3, AAC, Ogg, and FLAC files of one rate and number of
+channels); of joined M4A or WAV files only the first is read, and of joined WebM or Matroska files the first two. In joined MP3 files a
+cover picture in an APE tag, or empty bytes after an ID3 tag, can move what follows some seconds later. Channels
+that cancel each other when mixed are read apart, and the louder one is taken. `durationSec` is the length read; when it is
+much less than the file states, both go to the log.
+A recording longer than 25 minutes goes to the speech library in pieces of 20 to 25 minutes, cut at silences, because the
+library needs about 3.3 GB of memory for each hour that it is given at once.
+
 `segments.json` is `Array<{ start, end, text, lang, avgLogprob, noSpeechProb, compressionRatio, flags, words? }>`.
 Language is detected per 30 s window of VAD speech (faster-whisper's `multilingual` mode decodes
-each window in its own language). `flags` (see `hallucination.py`): `low-confidence`
-(avgLogprob < -1.0), `no-speech` (noSpeechProb > 0.6 with text), `repetition` (compression ratio
+each window in its own language). Speech of 2 seconds or more (pauses of 0.3
+seconds not counted) that got no line is read once more on its own, and its lines carry the
+language found in it (or the one named in `language`). A line
+is split where two of its words lie more than 3 seconds apart. `flags` (see `hallucination.py`): `low-confidence`
+(avgLogprob < -1.0), `no-speech` (noSpeechProb > 0.6 with text, and < 50 % overlap
+with Silero VAD speech), `repetition` (compression ratio
 > 2.4, or the same text in ≥ 3 consecutive segments), `outside-speech` (< 20 % overlap with
 Silero VAD speech), `known-phrase` (a stock phrase from `ao_worker/known_phrases.txt`, only when
 also `no-speech` or `outside-speech`). Flagged segments also carry a `NOTE flags:` line in the VTT.

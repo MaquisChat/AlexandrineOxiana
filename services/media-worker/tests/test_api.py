@@ -474,10 +474,9 @@ def test_return_text_leaves_no_word_in_the_log_or_on_disk(worker, tmp_path, monk
     file under the job's folders hold no word of the transcript; the words travel only in the done answer."""
     from types import SimpleNamespace
 
-    import faster_whisper
     import numpy as np
 
-    from ao_worker import transcribe
+    from ao_worker import sound, transcribe
 
     words = "FR825-worker-words-Qp4Zr8"
 
@@ -490,8 +489,8 @@ def test_return_text_leaves_no_word_in_the_log_or_on_disk(worker, tmp_path, monk
         def detect_language(self, _speech):
             return "en", 0.99, []
 
-    audio = np.zeros(10 * transcribe.SAMPLE_RATE, dtype=np.float32)
-    monkeypatch.setattr(faster_whisper, "decode_audio", lambda _p, sampling_rate: audio)
+    audio = np.zeros(10 * transcribe.SAMPLE_RATE, dtype=np.int16)
+    monkeypatch.setattr(sound, "read_sound", lambda _p, _check: audio)
     monkeypatch.setattr(transcribe, "speech_regions", lambda a: [(0.0, len(a) / transcribe.SAMPLE_RATE)])
     monkeypatch.setattr(transcribe, "_load_model", lambda name, compute_type: Model())
     caplog.set_level(logging.DEBUG, logger="ao_worker")
