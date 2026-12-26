@@ -418,13 +418,23 @@ def component_status(c: Component, base: Path | None = None) -> Status:
 
 def list_langs(tesseract: str, tessdata: str | None = None) -> list[str] | None:
     """The languages `tesseract` has data for (in `tessdata`, else where it looks itself); None when it does not run."""
+    try:
+        return ask_langs(tesseract, tessdata)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def ask_langs(tesseract: str, tessdata: str | None = None) -> list[str] | None:
+    """As `list_langs`, but raises when there is no answer just now: too slow, stopped, or it could not be started."""
     env = child_env()
     if tessdata:
         env["TESSDATA_PREFIX"] = tessdata
     try:
         r = subprocess.run([tesseract, "--list-langs"], capture_output=True, text=True, timeout=CHECK_TIMEOUT_SEC, env=env, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
+    except (FileNotFoundError, PermissionError):
         return None
+    if r.returncode < 0:
+        raise ChildProcessError("tesseract was stopped")
     if r.returncode != 0:
         return None
     return [l.strip() for l in r.stdout.splitlines()[1:] if l.strip()]

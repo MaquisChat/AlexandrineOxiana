@@ -1,5 +1,8 @@
 import json
+import os
 import subprocess
+
+import pytest
 
 
 def probe(path):
@@ -113,3 +116,23 @@ def test_apple_location_key_stripped(worker, tmp_path):
     t = tags(probe(out))
     assert not any("location" in k or "xyz" in k for k in t), t
     assert b"+40.7128" not in out.read_bytes()
+
+
+@pytest.mark.parametrize("ends, code", [
+    ("kill -9 $$", "FFMPEG_FAILED"),
+    ("echo 'a.mov: Input/output error' >&2; exit 1", "FFMPEG_FAILED"),
+    ("echo 'a.mov: Cannot allocate memory' >&2; exit 1", "FFMPEG_FAILED"),
+    ("echo 'a.mov: Invalid data found when processing input' >&2; exit 1", "UNSUPPORTED_INPUT"),
+])
+def test_only_a_file_that_cannot_be_read_is_called_unreadable(worker, tmp_path, monkeypatch, ends, code):
+    """FR-1059: UNSUPPORTED_INPUT is final in the library; what may pass gets another attempt."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    for name in ("ffmpeg", "ffprobe"):
+        (bin_ / name).write_text(f"#!/bin/sh\n{ends}\n")
+        (bin_ / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+    src = tmp_path / "a.mov"
+    src.write_bytes(b"video")
+    job = worker.run("video.proxy", str(src), str(tmp_path / "o.mp4"), {})
+    assert job["error"]["code"] == code, job

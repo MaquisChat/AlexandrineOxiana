@@ -248,3 +248,28 @@ def test_dpi_and_jfif_extras_do_not_break_the_proxy(worker, tmp_path):
     with Image.open(out) as im:
         assert im.format == "JPEG" and im.size == (120, 80)
     _no_free_text(out)
+
+
+@pytest.mark.parametrize("name, wrong", [("a.jpg", OSError(5, "Input/output error")), ("a.dng", OSError(12, "Cannot allocate memory")), ("b.dng", MemoryError()), ("c.dng", "LibRawUnsufficientMemoryError")])
+def test_a_read_error_or_no_memory_is_not_called_an_unsupported_picture(worker, tmp_path, monkeypatch, name, wrong):
+    """FR-1059: UNSUPPORTED_INPUT is final in the library; what may pass gets another attempt."""
+    import rawpy
+
+    src = tmp_path / name
+    Image.new("RGB", (30, 20)).save(src, "JPEG")
+    if isinstance(wrong, str):
+        wrong = getattr(rawpy, wrong)(-100007)
+
+    def fails(*_a, **_k):
+        raise wrong
+
+    monkeypatch.setattr(rawpy, "imread", fails)
+    monkeypatch.setattr(Image.Image, "load", fails)
+    job = worker.run("image.proxy", str(src), str(tmp_path / "o.jpg"), {})
+    assert job["status"] == "failed" and job["error"]["code"] != "UNSUPPORTED_INPUT", job
+
+
+def test_an_unreadable_raw_file_is_unsupported(worker, tmp_path):
+    src = tmp_path / "bad.dng"
+    src.write_bytes(b"not a raw file")
+    assert worker.run("image.proxy", str(src), str(tmp_path / "o.jpg"), {})["error"]["code"] == "UNSUPPORTED_INPUT"

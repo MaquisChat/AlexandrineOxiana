@@ -1156,6 +1156,10 @@ def test_on_a_mac_programs_from_homebrew_are_found_without_path(homebrew):
     by = {t["id"]: t for t in tools.catalogue()["tools"]}
     for tid in ("ocr", "ffmpeg"):
         assert by[tid]["installed"] and by[tid]["usable"] and not by[tid]["managed"], by[tid]
+    # What the tools' own cards are made from, deno's too.
+    for cid in ("tesseract", "ffmpeg", "deno"):
+        s = tools.component_status(toolpins.COMPONENTS[cid])
+        assert (s.installed, s.usable, s.source) == (True, True, "system"), cid
 
 
 def test_path_comes_before_homebrews_folders_and_the_apps_own_copy_before_both(homebrew, worker_env):

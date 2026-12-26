@@ -64,6 +64,7 @@ def stand_in(monkeypatch, tmp_path, *answers: dict):
     return lambda: [json.loads(l) for l in calls.read_text().splitlines()] if calls.exists() else []
 
 
+STAMP = "Digitised by the town library, 2019"
 REFUSES_FORM = {"exit": 2, "stderr": "This PDF has a user fillable form. --redo-ocr (or --mode redo) is not currently possible on such files."}
 
 
@@ -137,7 +138,7 @@ def test_a_scan_with_a_typed_line_on_every_page_is_read(worker, tmp_path):
 def test_a_scan_with_a_form_to_fill_in_is_read_as_before(worker, tmp_path):
     """The program refuses to read around typed text in such a file: it is asked again in the old way."""
     require_binaries("tesseract")
-    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None), (None, "A typed page")], form="text")
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None), (None, "A typed page"), ("LEDGER", STAMP)], form="text")
     job = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"), {}, timeout=300)
     assert job["status"] == "done", job
     text = job["result"]["meta"]["sidecarText"]
@@ -145,7 +146,7 @@ def test_a_scan_with_a_form_to_fill_in_is_read_as_before(worker, tmp_path):
 
 
 def test_typed_text_is_kept_and_only_a_refusal_goes_back_to_passing_over_it(worker, tmp_path, monkeypatch):
-    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", STAMP)])
     calls = stand_in(monkeypatch, tmp_path, {"exit": 0, "text": "read"})
     assert worker.run("pdf.ocr", str(src), str(tmp_path / "a.pdf"))["result"]["meta"]["sidecarText"] == "read"
     assert len(calls()) == 1 and "--redo-ocr" in calls()[0] and "--skip-text" not in calls()[0]
@@ -188,7 +189,7 @@ def test_a_digitally_signed_scan_is_read_and_stays_as_it_was(worker, tmp_path):
 
 
 def test_the_program_is_told_that_a_signature_need_not_hold(worker, tmp_path, monkeypatch):
-    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", STAMP)])
     calls = stand_in(monkeypatch, tmp_path, REFUSES_FORM, {"exit": 0, "text": "read"})
     assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["status"] == "done"
     assert ["--invalidate-digital-signatures" in c for c in calls()] == [True, True]
@@ -250,3 +251,162 @@ def test_a_failed_run_on_a_good_file_stays_a_failed_run(worker, tmp_path, monkey
     stand_in(monkeypatch, tmp_path, {"exit": 15, "stderr": "out of memory"})
     error = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]
     assert (error["code"], error["message"]) == ("OCR_FAILED", "OCR failed")
+
+
+# ---------- FR-1059: which pages are read, and which failures may pass ----------
+
+
+def _unseen(path: Path, how: str) -> Path:
+    """Two scans that a recognition has read already: the words unseen over the picture, or beneath it."""
+    import pikepdf
+
+    made_pdf(path, [("ARCHIVE", "x"), ("LEDGER", "x")])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        for page in pdf.pages:
+            words = f"BT /F1 20 Tf {how if how != 'beneath' else 0} Tr 60 500 Td (Letters) Tj ET\n".encode()
+            picture = b"q 612 0 0 792 0 0 cm /Im Do Q\n"
+            page.Contents = pdf.make_stream(words + picture if how == "beneath" else picture + words)
+        pdf.save(path)
+    return path
+
+
+def _way(call: list[str]) -> list[str]:
+    """The first words of a call, which say how and on what pages the program works."""
+    return call[: call.index("--output-type")]
+
+
+TYPED = (None, "A typed page")
+PROSE = (None, "The archive of the town council was opened to readers in 1921. " * 5)
+
+
+@pytest.mark.parametrize("pages, way", [
+    # The old way reads every page without text and passes over the typed ones.
+    ([TYPED, ("ARCHIVE", None), TYPED], ["--skip-text"]),
+    ([TYPED, (None, None)], ["--skip-text"]),
+    # A picture under a page of prose (a paper's texture) is no scan.
+    ([("ARCHIVE", PROSE[1])], ["--skip-text"]),
+    # A scan with a typed line on it needs the other way: for it and the pages without text, not for the typed ones.
+    ([("ARCHIVE", STAMP), ("LEDGER", STAMP)], ["--redo-ocr"]),
+    ([PROSE, TYPED, ("ARCHIVE", STAMP), ("LEDGER", None), TYPED, ("ARCHIVE", None), PROSE], ["--redo-ocr", "--pages", "3-4,6"]),
+])
+def test_only_the_pages_that_need_it_are_read(worker, tmp_path, monkeypatch, pages, way):
+    src = made_pdf(tmp_path / "in.pdf", pages)
+    calls = stand_in(monkeypatch, tmp_path, {"exit": 0, "text": "read"})
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["status"] == "done"
+    assert [_way(c) for c in calls()] == [way]
+
+
+@pytest.mark.parametrize("how", ["3", "7", "beneath"])
+def test_scans_read_before_are_not_read_again(worker, tmp_path, monkeypatch, how):
+    src = _unseen(tmp_path / "in.pdf", how)
+    calls = stand_in(monkeypatch, tmp_path, {"exit": 0, "text": "read"})
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["status"] == "done"
+    assert [_way(c) for c in calls()] == [["--skip-text"]]
+
+
+def test_a_typed_line_above_the_scan_does_not_count_as_words_beneath_it(worker, tmp_path, monkeypatch):
+    """The line is written first; the scan lies in a form (another program's page put in whole) with a matrix of its own."""
+    import pikepdf
+    from pikepdf import Array, Dictionary, Name
+
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", STAMP)])
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[0]
+        page.Resources.XObject.Fm = pdf.make_stream(b"q 100 0 0 100 0 0 cm /Im Do Q", Type=Name.XObject, Subtype=Name.Form, BBox=Array([0, 0, 100, 100]), Matrix=Array([5.4, 0, 0, 7, 36, 40]), Resources=Dictionary(XObject=Dictionary(Im=page.Resources.XObject.Im)))
+        page.Contents = pdf.make_stream(b"BT /F1 14 Tf 1 0 0 1 50 780 Tm (Annex 2: letter of 3 May 1921) Tj ET /Fm Do")
+        pdf.save(src)
+    calls = stand_in(monkeypatch, tmp_path, {"exit": 0, "text": "read"})
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["status"] == "done"
+    assert [_way(c) for c in calls()] == [["--redo-ocr"]]
+
+
+def test_chosen_pages_keep_their_numbers_with_the_real_program(worker, tmp_path):
+    require_binaries("tesseract")
+    src = made_pdf(tmp_path / "in.pdf", [TYPED, ("ARCHIVE", STAMP), TYPED, TYPED, ("LEDGER", None), TYPED])
+    job = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"), {}, timeout=300)
+    assert job["status"] == "done", job
+    pages = job["result"]["meta"]["sidecarText"].split("\f")
+    assert "ARCHIVE" in pages[1] and "LEDGER" in pages[4], pages
+    assert [bool(p) for p in pages] == [False, True, False, False, True, False]
+
+
+@pytest.mark.parametrize("failure", [{"exit": 15, "stderr": "busy"}, {"exit": 7}, {"exit": 2, "stderr": "InputFileError: [Errno 28] No space left on device"}])
+def test_a_failure_that_may_pass_does_not_end_as_a_text_without_words(worker, tmp_path, monkeypatch, failure):
+    """Read in the old way, scans with a typed line give an empty text, which would be stored for good."""
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", STAMP), ("LEDGER", STAMP)])
+    calls = stand_in(monkeypatch, tmp_path, failure, {"exit": 0, "text": "[OCR skipped on page(s) 1-2]"})
+    job = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))
+    assert job["status"] == "failed" and job["error"]["code"] == "OCR_FAILED", job
+    assert len(calls()) == 1
+
+
+def test_a_full_disk_is_not_called_a_broken_file(worker, tmp_path, monkeypatch):
+    """The program ends with 2 for whatever stops it while it copies the file, and for a file it cannot read."""
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    stand_in(monkeypatch, tmp_path, {"exit": 2, "stderr": "InputFileError: [Errno 28] No space left on device: 'x'"})
+    error = worker.run("pdf.ocr", str(src), str(tmp_path / "a.pdf"))["error"]
+    assert (error["code"], error["message"]) == ("OCR_FAILED", "OCR failed")
+    Path(os.environ["FAKE_OCR_ANSWERS"]).write_text(json.dumps([{"exit": 2, "stderr": "This PDF contains dynamic XFA forms created by Adobe LiveCycle Designer"}]))
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "b.pdf"))["error"]["code"] == "UNSUPPORTED_INPUT"
+
+
+def test_a_read_error_while_the_file_is_looked_at_does_not_make_it_a_broken_one(worker, tmp_path, monkeypatch):
+    import errno
+
+    import pikepdf
+
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    stand_in(monkeypatch, tmp_path, {"exit": 15})
+
+    def fails(*_a, **_k):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(pikepdf, "open", fails)
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]["code"] == "OCR_FAILED"
+
+
+def test_a_file_with_a_damaged_page_is_refused_at_once_by_the_real_program(worker, tmp_path):
+    require_binaries("tesseract")
+    import pikepdf
+
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None), ("LEDGER", None)])
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        pdf.pages[1].Contents = pdf.make_stream(b"garbage", Filter=pikepdf.Name.FlateDecode)
+        pdf.save(src)
+    error = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]
+    assert (error["code"], error["message"]) == ("UNSUPPORTED_INPUT", "the input is not a readable PDF")
+
+
+def test_a_password_is_not_tried_a_second_way(worker, tmp_path, monkeypatch):
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", STAMP)])
+    calls = stand_in(monkeypatch, tmp_path, {"exit": 8}, {"exit": 0, "text": "read"})
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]["code"] == "ENCRYPTED_PDF"
+    assert len(calls()) == 1
+
+
+@pytest.mark.parametrize("exit_code", [3, 7])
+def test_a_tesseract_that_answers_too_slowly_is_not_called_missing(worker, tmp_path, monkeypatch, exit_code):
+    from ao_worker import tools
+
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    stand_in(monkeypatch, tmp_path, {"exit": exit_code})
+    (tmp_path / "bin" / "tesseract").write_text("#!/bin/sh\nexec sleep 20\n")
+    monkeypatch.setattr(tools, "CHECK_TIMEOUT_SEC", 0.5)
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]["code"] == "OCR_FAILED"
+
+
+def test_missing_language_data_is_looked_for_in_the_apps_own_folder(worker, worker_env, tmp_path, monkeypatch):
+    from ao_worker import toolpins, tools
+
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    stand_in(monkeypatch, tmp_path, {"exit": 7})
+    for cid in ("tesseract", "tessdata"):
+        folder = worker_env["tools"] / toolpins.COMPONENTS[cid].folder
+        (folder / "bin").mkdir(parents=True)
+        (folder / tools.MARKER).write_text("{}")
+    own = worker_env["tools"] / toolpins.COMPONENTS["tesseract"].folder / "bin" / "tesseract"
+    # As the real one: the languages of the folder it is told to use, else those of its own.
+    own.write_text("#!/bin/sh\necho 'List:'\nif [ -n \"$TESSDATA_PREFIX\" ]; then ls \"$TESSDATA_PREFIX\" | sed -n 's/.traineddata$//p'; else echo eng; fi\n")
+    own.chmod(0o755)
+    error = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]
+    assert (error["code"], error["message"]) == ("MISSING_DEPENDENCY", "OCR configuration error (missing language data?)")

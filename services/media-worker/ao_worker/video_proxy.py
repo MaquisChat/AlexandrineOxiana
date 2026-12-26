@@ -33,6 +33,9 @@ PERMITTED_TAGS = (
 )
 LOCATION_TAGS = ("location", "com.apple.quicktime.location.iso6709")
 
+# What ffprobe says when the computer failed it, not the file.
+MAY_PASS = ("Input/output error", "Cannot allocate memory", "Too many open files")
+
 
 def _program(name: str) -> str:
     from .tools import not_installed, which
@@ -46,8 +49,11 @@ def _program(name: str) -> str:
 def probe(path: Path) -> dict:
     r = subprocess.run(
         [_program("ffprobe"), "-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams", str(path)],
-        capture_output=True, text=True, env=child_env(),
+        capture_output=True, text=True, errors="replace", env=child_env(),
     )
+    if r.returncode < 0 or r.returncode != 0 and any(s in r.stderr for s in MAY_PASS):
+        # Stopped, or the computer failed it, not the file (FR-1059: the library tries again, but not after UNSUPPORTED_INPUT).
+        raise JobError("FFMPEG_FAILED", "ffmpeg could not convert the video")
     if r.returncode != 0:
         raise JobError("UNSUPPORTED_INPUT", "the input is not a readable video file")
     return json.loads(r.stdout or "{}")

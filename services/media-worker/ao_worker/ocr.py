@@ -1,9 +1,9 @@
-"""pdf.ocr: `ocrmypdf --redo-ocr --output-type pdf --sidecar <output>.txt`.
+"""pdf.ocr: `ocrmypdf --skip-text --output-type pdf --sidecar <output>.txt`.
 
-`--redo-ocr` keeps the typed text of a page and reads its pictures, so a scan with a typed line on it (a library's stamp,
-a court's header) is read too; `--skip-text` passes over every page that has any text (FR-1059). The program refuses
-`--redo-ocr` for some files (a form to fill in): then it is asked again with `--skip-text`. Its remarks about pages it
-passed over ("[OCR skipped on page(s) 2-5]") are taken out of the text.
+`--skip-text` passes over every page that has any text. Where a scan has a typed line on it (a library's stamp, a court's
+header), the program is given the pages that need reading with `--redo-ocr`, which keeps a page's typed text and reads its
+pictures (FR-1059, ocr_pages.py). It refuses that for a file with a form to fill in: then it is asked again with
+`--skip-text`. Its remarks about pages it passed over ("[OCR skipped on page(s) 2-5]") are taken out of the text.
 
 Needs tesseract: the app's own copy in the tools folder (its folder put first on the child's PATH,
 TESSDATA_PREFIX set to the app's language data), else the system's; with neither the job fails with
@@ -20,6 +20,7 @@ from pathlib import Path
 
 from .download import redact
 from .jobs import Job, JobContext, JobError
+from .ocr_pages import as_ranges, pages_to_redo
 
 LANG_RE = re.compile(r"^[a-z]{3}(_[a-z]{3,4})?$")
 DEFAULTS = {"languages": ["eng"]}
@@ -71,9 +72,13 @@ def _missing(tesseract: str, languages: list[str], tessdata: str | None, said: t
     """What is not there when ocrmypdf ends with 3, 7 or 9. It ends with 3 for a missing program, for missing language
     data and for a program too old for it alike, and with 7 where there is no language data at all: so look at what is
     there (FR-1059). `said`: what the exit code stands for otherwise."""
-    from .tools import list_langs
+    from .tools import ask_langs
 
-    langs = list_langs(tesseract, tessdata)
+    try:
+        langs = ask_langs(tesseract, tessdata)
+    except (OSError, subprocess.TimeoutExpired):
+        # It gave no answer just now (too slow, no memory): another attempt may go better.
+        return "OCR_FAILED", said[1] if said != EXIT_CODES[3] else "OCR failed"
     if langs is None:
         return EXIT_CODES[3]
     if not set(languages) <= set(langs):
@@ -90,8 +95,18 @@ def _readable(src: Path) -> bool:
     try:
         with pikepdf.open(src) as pdf:
             return len(pdf.pages) > 0 and "/Size" in pdf.trailer
+    except (OSError, MemoryError):
+        return True  # the disk or the memory failed, not the file
     except Exception:  # noqa: BLE001 - whatever pikepdf says of it, it cannot be read
         return False
+
+
+def _refused_file(stderr: str) -> bool:
+    """Whether exit code 2 stands for the file itself. The program also ends with 2 when the disk is full, or a file cannot
+    be read just then, while it copies its input; then it names the system's error. It says only the error's name when the
+    file is damaged, and names XFA forms, which it cannot read."""
+    lines = stderr.strip().splitlines()
+    return "XFA" in stderr or bool(lines) and lines[-1].strip() == "InputFileError"
 
 
 def run(job: Job, ctx: JobContext) -> dict:
@@ -111,9 +126,9 @@ def run(job: Job, ctx: JobContext) -> dict:
         extra_env["TESSDATA_PREFIX"] = tessdata
     sidecar = Path(str(out) + ".txt")
     out.parent.mkdir(parents=True, exist_ok=True)
-    argv = lambda mode: [  # noqa: E731
+    argv = lambda way: [  # noqa: E731
         *ocrmypdf_cmd(),
-        mode, "--output-type", "pdf", "--sidecar", str(sidecar),
+        *way, "--output-type", "pdf", "--sidecar", str(sidecar),
         # A signed scan is refused otherwise. The library keeps only the text and throws the changed PDF away: the stored
         # original, and its signature, stay as they are.
         "--invalidate-digital-signatures",
@@ -125,22 +140,24 @@ def run(job: Job, ctx: JobContext) -> dict:
     ctx.progress(0.05)
     # ocrmypdf's (and tesseract's/ghostscript's) temporary copies of the input go to the job's
     # private workdir (TMPDIR), which is removed when the job ends, cancelled or not.
-    # Whatever stops the first way is tried in the second, which read these files before FR-1059; a password or a
-    # missing program stops both.
-    for mode in ("--redo-ocr", "--skip-text"):
+    # Only the refusal of a form is answered with the old way: after any other failure that way could end well without
+    # having read the scans with a typed line, and their empty text would be stored for good.
+    redo = pages_to_redo(src, ctx.check_cancelled)
+    for way in ([] if redo is None else [["--redo-ocr", *(["--pages", as_ranges(redo[0])] if redo[1] else [])]]) + [["--skip-text"]]:
         with tempfile.TemporaryFile(mode="w+", dir=ctx.workdir) as errf:
-            proc = ctx.popen(argv(mode), stdout=subprocess.DEVNULL, stderr=errf, text=True, extra_env=extra_env)
+            proc = ctx.popen(argv(way), stdout=subprocess.DEVNULL, stderr=errf, text=True, extra_env=extra_env)
             rc = ctx.wait(proc)
             errf.seek(0)
             stderr = errf.read()
-        if rc in (0, 3, 8):
+        if not (rc == 2 and "user fillable form" in stderr):
             break
     if rc != 0:
         code, message = EXIT_CODES.get(rc, ("OCR_FAILED", "OCR failed"))
         if rc in (3, 7, 9):
             code, message = _missing(tesseract, p["languages"], tessdata, (code, message))
-        elif code == "OCR_FAILED" and not _readable(src):
-            code, message = EXIT_CODES[2]
+        elif rc == 2 or code == "OCR_FAILED":
+            broken = rc == 2 and _refused_file(stderr) or not _readable(src)
+            code, message = EXIT_CODES[2] if broken else ("OCR_FAILED", message if rc != 2 else "OCR failed")
         detail = redact("\n".join(stderr.strip().splitlines()[-10:]).replace(str(src), "<input>"))
         raise JobError(code, message, detail or None)
     text = ""
