@@ -82,6 +82,11 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(downloadKept("yt-dlp", {}, "RATE_LIMITED", ["/o/abc.m4a"], [])).toBe(true);
     // an enumeration keeps what it listed; gallery-dl keeps any file
     expect(downloadKept("yt-dlp", { flatList: true }, "RATE_LIMITED", [], ["/o/p.info.json"])).toBe(true);
+    // details asked for and none written: nothing of what was asked, whatever else came (FR-1028)
+    for (const tool of ["yt-dlp", "gallery-dl"]) {
+      expect([tool, downloadKept(tool, { metadataOnly: true }, "EXTRACTOR_ERROR", ["/o/a.webp"], [])]).toEqual([tool, false]);
+      expect([tool, downloadKept(tool, { metadataOnly: true }, "EXTRACTOR_ERROR", ["/o/a.webp"], ["/o/a.info.json"])]).toEqual([tool, true]);
+    }
     expect(downloadKept("gallery-dl", {}, "NETWORK_LOST", ["/o/1.jpg"], [])).toBe(true);
   });
 

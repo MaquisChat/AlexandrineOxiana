@@ -711,6 +711,17 @@ def test_an_enumeration_cut_short_is_partial_not_failed(worker, tmp_path, monkey
     assert meta["files"] == []
 
 
+def test_details_only_without_a_details_file_has_failed(worker, tmp_path, monkeypatch):
+    """FR-1028: on a full disk the thumbnail is there and the details file, written after it, is not. Nothing asked for came."""
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: Cannot write video metadata to JSON file /somewhere/abc123.info.json")
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.webp")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", "metadataOnly": True})
+    assert job["status"] == "failed" and job["error"]["code"] == "EXTRACTOR_ERROR"
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.webp,abc123.info.json")
+    job = worker.run("capture.download", URL, str(tmp_path / "d"), {"tool": "yt-dlp", "metadataOnly": True})
+    assert job["status"] == "done" and job["result"]["meta"]["partial"] is True
+
+
 def test_a_single_item_with_only_its_info_json_still_fails(worker, tmp_path, monkeypatch):
     # its captions, thumbnail and info JSON are there; the video is refused
     monkeypatch.setenv("FAKE_YTDLP_MODE", "ratelimit-video")

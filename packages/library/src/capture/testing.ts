@@ -180,7 +180,7 @@ function isFinishedMedia(path: string): boolean {
 export function downloadKept(tool: string, p: Record<string, unknown>, code: string, files: string[], infos: string[]): boolean {
   const enumeration = !!(p.flatList || p.metadataOnly);
   if (tool === "yt-dlp" && !enumeration) return !DOWNLOAD_FAILS_ALWAYS.has(code) && files.some(isFinishedMedia);
-  return files.length > 0 || (enumeration && infos.length > 0);
+  return (enumeration ? infos : files).length > 0;
 }
 
 /** The worker's `_name_thumbnails`: TikTok's `<id>.image` gets the ending of what it is. */

@@ -55,8 +55,8 @@ function soundOf(info) {
   return info.vcodec === "none" || wish !== "b" ? " with the song" : " with its own sound";
 }
 
-/** `info`: what the platform says of the post; `noMedia`: no video comes; `refused`: the video is refused with 429. */
-function savePost(info, { noMedia = false, refused = false, bytes = "fake video bytes " } = {}) {
+/** `info`: what the platform says of the post; `noMedia`: no video comes; `refused`: the video is refused with 429; `noDetails`: the disk is full before the details file. */
+function savePost(info, { noMedia = false, refused = false, noDetails = false, bytes = "fake video bytes " } = {}) {
   const captions = args.includes("--write-subs") ? { ...info.subtitles } : {};
   // The author's caption goes before the automatic one of the same name.
   if (args.includes("--write-auto-subs")) for (const [name, forms] of Object.entries(info.automatic_captions ?? {})) captions[name] ??= forms;
@@ -75,6 +75,7 @@ function savePost(info, { noMedia = false, refused = false, bytes = "fake video 
     const ending = /\.([A-Za-z0-9]+)$/.exec(picture.split("?")[0])?.[1] ?? "jpg";
     writeFileSync(join(out, `${info.id}.${ending}`), Buffer.from("\xff\xd8\xff\xe0 fake thumbnail", "latin1"));
   }
+  if (noDetails) fail(`ERROR: Cannot write video metadata to JSON file ${join(out, `${info.id}.info.json`)}`);
   if (args.includes("--write-info-json")) writeFileSync(join(out, `${info.id}.info.json`), JSON.stringify(info));
   if (args.includes("--skip-download") || noMedia) return;
   if (refused) fail("ERROR: unable to download video data: HTTP Error 429: Too Many Requests");
@@ -110,6 +111,7 @@ if (mode === "notfound") {
 // (the enumeration fails with 429), enumnetwork (the enumeration fails with a lost connection). Items may have `listing` (YouTube: videos | shorts) and `noMedia`,
 // `spoken` (YouTube made an automatic caption of it, with its machine translations),
 // `pictures` (TikTok: a picture post, listed as a video like every post, of which only the music comes),
+// `noDetails` (the disk is full when the details file is to be written: the thumbnail before it is there),
 // `duration` (seconds, carried on the flat entry) and `error` (private | removed | network | disk:
 // the item's download prints the matching ERROR line and exits 1). With `-x` (audio only) an item
 // writes `<id>.m4a` instead of `<id>.mp4`.
@@ -173,7 +175,7 @@ function profileRun(prof) {
       console.error(why);
       delete info.comment_count;
     }
-    savePost(info, { noMedia: it.noMedia, bytes: "fake profile video " });
+    savePost(info, { noMedia: it.noMedia, noDetails: it.noDetails, bytes: "fake profile video " });
     process.exit(commentsRefused ? 1 : 0);
   }
   if (mode === "enumratelimit") {

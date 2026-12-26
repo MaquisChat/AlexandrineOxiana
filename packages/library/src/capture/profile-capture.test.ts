@@ -79,6 +79,8 @@ interface Item {
   spoken?: boolean;
   /** TikTok: a picture post, of which the video tool gets only the music. */
   pictures?: boolean;
+  /** The disk is full when the post's details file is to be written: only its thumbnail is there. */
+  noDetails?: boolean;
   /** The fake downloader fails this item with the matching error line (any other text: `ERROR: [x] id: <text>`). */
   error?: "private" | "removed" | "network" | "disk" | (string & {});
 }
@@ -962,6 +964,21 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
     const p = await project();
     expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false, metadataOnly: true, maxItems: 2 })).toMatchObject({ status: "completed", created: 2 });
     for (const sf of await posts(p.id)) expect(sf.assets.map((a) => a.kind).sort()).toEqual(["platform-metadata", "thumbnail"]);
+  });
+
+  it("FR-1028: a post whose details did not come has failed, although its thumbnail came; the next run takes it", async () => {
+    const prof = synthetic();
+    const items = prof.items.slice(0, 3);
+    await setProfile({ ...prof, items: items.map((it, i) => (i === 1 ? { ...it, noDetails: true } : it)) });
+    const p = await project();
+    const opts = { transcribe: false, metadataOnly: true };
+    expect(await capture.captureProfile(p.id, TT_PROFILE, opts)).toMatchObject({ status: "completed", created: 2, incomplete: 0, failed: 1 });
+    expect((await posts(p.id)).map((sf) => sf.source.identifiers.platformPostId).sort()).toEqual([items[0]!.id, items[2]!.id].sort());
+    await setProfile({ ...prof, items });
+    expect(await capture.captureProfile(p.id, TT_PROFILE, opts)).toMatchObject({ created: 1, failed: 0 });
+    const saved = await byPost(p.id, items[1]!.id);
+    expect(saved.assets.map((a) => a.kind).sort()).toEqual(["platform-metadata", "thumbnail"]);
+    expect(saved.source.availability.status).not.toBe("incomplete");
   });
 
   it("FR-1025: YouTube refuses the machine translations of a channel's captions: each video is saved without a wait, and an edit is still checked", async () => {

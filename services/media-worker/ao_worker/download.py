@@ -732,7 +732,8 @@ def run(job: Job, ctx: JobContext) -> dict:
             # refused fail it too: a whole-channel run then waits and asks again.
             keep = not comments_cut and code not in DOWNLOAD_FAILS_ALWAYS and any(_is_finished_media(f) for f in files)
         else:
-            keep = bool(files or (enumeration and infos))
+            # Asked for a list or for details, only a details file is an answer (FR-1028).
+            keep = bool(infos if enumeration else files)
         if keep:
             log.warning("capture job %s partial code=%s", job.id, code)
             meta.update(partial=True, errorCode=code, errorDetail=detail)
