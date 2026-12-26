@@ -334,7 +334,8 @@ describe("FR-718: the pairing's save has a time limit, and a save that lands aft
 
   it("past the limit the extension is told plainly that it is not paired; the save that lands later is taken back and its token refused", async () => {
     await svc.close();
-    await start({ pairing: { confirmPerMinute: 100, now: () => now, saveLimitMs: 50 } });
+    // FR-921: a second, not 50 ms: the pairing made near the end is really saved and must fit in it, on a slow disk too.
+    await start({ pairing: { confirmPerMinute: 100, now: () => now, saveLimitMs: 1_000 } });
     const { release, started } = holdWrite();
     const c = await issue();
     const pending = confirm(c.code);
@@ -357,6 +358,11 @@ describe("FR-718: the pairing's save has a time limit, and a save that lands aft
     expect((await status(c.codeId)).json).toMatchObject({ state: "invalidated", reason: "not-saved" });
     // A pairing made afterwards is kept, and the taken-back one stays gone after a restart.
     const again = await issue();
+    // FR-921: its save takes 100 ms, as on a slow disk, and is still within the limit.
+    write.before = async () => {
+      write.before = undefined;
+      await new Promise((r) => setTimeout(r, 100));
+    };
     const ok = await confirm(again.code);
     expect(ok.statusCode, ok.body).toBe(200);
     expect(await savedOrigins()).toEqual([EXT]);

@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { newId, type Annotation, type SourceFile } from "@ao/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { threadCpu } from "../../tests/thread-cpu.js";
 import { indexSource, openIndexAt, type IndexDb } from "./db.js";
 import { search } from "./search.js";
 import { ANNOTATION_INDEX_BYTES } from "./text.js";
@@ -28,8 +29,10 @@ import { ANNOTATION_INDEX_BYTES } from "./text.js";
 const MEMORY_LIMIT_MB = 64;
 const TIME_LIMIT_MS = 1_000;
 const HELD_LIMIT_BYTES = 12 * 1024 * 1024;
-/** A search of several terms over 2,000 annotated sources: well under a second's wait (N1). */
+/** A search of several terms over 2,000 annotated sources: well under a second of processor time (N1; FR-803, see N5). */
 const SEARCH_LIMIT_MS = 1_000;
+/** A search's times for the log: processor time, then elapsed time. */
+const took = (m: { cpuMs: number; ms: number }) => `${Math.round(m.cpuMs)} / ${Math.round(m.ms)}`;
 
 /**
  * Bytes a store holds for its annotation text: the FTS table's content (text and bigrams), its
@@ -148,18 +151,19 @@ describe("N1: a search of several terms over many annotated sources", () => {
     }
     const timed = (text: string) => {
       const t = performance.now();
+      const cpu = threadCpu();
       const r = search(db, { text, limit: 50 });
-      return { ms: performance.now() - t, total: r.total, first: r.items[0] };
+      return { cpuMs: cpu(), ms: performance.now() - t, total: r.total, first: r.items[0] };
     };
     const common = timed("market vendor");
     const rare = timed("lagos3 note1503x7");
     const mixed = timed("lagos3 kitchen harvest");
-    console.log(`Task 58 N1 search over 2,000 annotated sources (ms): common pair ${Math.round(common.ms)} (${common.total}), title+annotation ${Math.round(rare.ms)} (${rare.total}), three terms ${Math.round(mixed.ms)} (${mixed.total})`);
+    console.log(`Task 58 N1 search over 2,000 annotated sources (ms, processor / elapsed): common pair ${took(common)} (${common.total}), title+annotation ${took(rare)} (${rare.total}), three terms ${took(mixed)} (${mixed.total})`);
     expect(common.total).toBe(2_000);
     expect(rare.total).toBe(1);
     expect(rare.first).toMatchObject({ id: ids[1503], matchedIn: "annotation" });
     expect(mixed.total).toBe(200);
-    for (const m of [common, rare, mixed]) expect(m.ms).toBeLessThan(SEARCH_LIMIT_MS);
+    for (const m of [common, rare, mixed]) expect(m.cpuMs).toBeLessThan(SEARCH_LIMIT_MS);
   }, 120_000);
 });
 
@@ -168,6 +172,9 @@ describe("N5: a search of several words in a project of 5,000 annotated sources 
    * Budget (fix round 3): two common words under TWO_WORDS_MS, six under SIX_WORDS_MS, on the
    * service's one thread. Measured on the development machine (a shared multi-core container, load
    * 1–3); a slower runner has the margin between the measured times (see the log line) and these.
+   * FR-803: it is that thread's own processor time (thread-cpu.ts), the work a search costs. What the search waits for
+   * is no longer counted: a free core on a busy machine, which once turned this red, or the disk its index is read from.
+   * The log line has the elapsed time too, so that a search slow for such a reason can still be seen.
    */
   const TWO_WORDS_MS = 300;
   const SIX_WORDS_MS = 600;
@@ -207,21 +214,22 @@ describe("N5: a search of several words in a project of 5,000 annotated sources 
     const timed = (text: string) => {
       search(big, { text, projectId: P, limit: 50 }); // warm the page cache like a typing user would
       const t = performance.now();
+      const cpu = threadCpu();
       const r = search(big, { text, projectId: P, limit: 50 });
-      return { ms: performance.now() - t, r };
+      return { cpuMs: cpu(), ms: performance.now() - t, r };
     };
     const two = timed("market vendor");
     const six = timed("market vendor street policy memory kitchen");
     const rare = timed("market note4321x7");
-    console.log(`Task 58 N5 search, project of 5,000 annotated sources (ms): two words ${Math.round(two.ms)}, six words ${Math.round(six.ms)}, common+rare ${Math.round(rare.ms)}`);
+    console.log(`Task 58 N5 search, project of 5,000 annotated sources (ms, processor / elapsed): two words ${took(two)}, six words ${took(six)}, common+rare ${took(rare)}`);
     expect(two.r.total).toBe(5_000);
     expect(six.r.total).toBe(5_000);
     expect(two.r.items).toHaveLength(50);
     expect(two.r.items.every((i) => i.matchedIn === "annotation" && i.projectId === P)).toBe(true);
     expect(rare.r.total).toBe(1);
     expect(rare.r.items[0]).toMatchObject({ id: ids[4321], matchedIn: "annotation" });
-    expect(two.ms).toBeLessThan(TWO_WORDS_MS);
-    expect(six.ms).toBeLessThan(SIX_WORDS_MS);
+    expect(two.cpuMs).toBeLessThan(TWO_WORDS_MS);
+    expect(six.cpuMs).toBeLessThan(SIX_WORDS_MS);
   });
 });
 
