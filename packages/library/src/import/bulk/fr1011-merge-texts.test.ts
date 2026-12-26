@@ -3,7 +3,7 @@
  * files or written on them (texts with their versions, highlights and notes, tags, participants, a session), in the one
  * change the decision is; undoing the import takes back exactly that. Synthetic data only.
  */
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { newId, type Annotation, type Asset, type Project, type SourceDraft, type SourceFile } from "@ao/core";
@@ -90,14 +90,14 @@ const BATCH2 = "01919999-0000-7000-8000-00000000b002";
 const BATCH3 = "01919999-0000-7000-8000-00000000b003";
 
 /** A batch as an import leaves it, whose one item waits for review. */
-async function batchOf(p: Project, sourceId: string, id = BATCH): Promise<void> {
+async function batchOf(p: Project, sourceId: string, id = BATCH, more: Record<string, unknown> = {}): Promise<void> {
   const number = [BATCH, BATCH2, BATCH3].indexOf(id) + 1;
   await kit.repo.mutate(p.id, { action: "store", store: { identifiable: false, hasLocation: false } }, async (tx) => {
     const base = `${p.folder}/imports/batch-000${number}`;
     await tx.mkdir(base);
     const enc = tx.encrypted ? { encrypt: true } : {};
     const n = (s: string) => `${base}/${s}${tx.encrypted ? ".enc" : ""}`;
-    await tx.writeFile(n("batch.json"), JSON.stringify({ id, projectId: p.id, number, source: { kind: "folder", location: "Papers" }, options: {}, notes: [], governance: [], startedAt: NOW, counts: { created: 0, merged: 0, skipped: 0, failed: 0, needsReview: 1 }, state: "finished", createdSourceIds: [sourceId], createdCollectionIds: [], createdTagIds: [] }), enc);
+    await tx.writeFile(n("batch.json"), JSON.stringify({ id, projectId: p.id, number, source: { kind: "folder", location: "Papers" }, options: {}, notes: [], governance: [], startedAt: NOW, counts: { created: 0, merged: 0, skipped: 0, failed: 0, needsReview: 1 }, state: "finished", createdSourceIds: [sourceId], createdCollectionIds: [], createdTagIds: [], ...more }), enc);
     await appendJournal(tx, p.folder, `imports/batch-000${number}`, [{ key: "a.pdf", outcome: "needs-review", sourceId }]);
   });
 }
@@ -979,5 +979,49 @@ describe("undoing a merge into a source that was itself merged into another (FR-
     await mergeInto(p, first.source.id, middle.source.id);
     await mergeInto(p, middle.source.id, own.source.id);
     expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual([]);
+  });
+});
+
+describe("an undo that stopped after the deletion records and is run again (FR-1169)", () => {
+  /** How many deletions the project's record counts (open project, at most one key). */
+  const counted = (p: Project): number => {
+    const f = join(kit.lib.root, p.folder, "imports", "deleted-items.json");
+    if (!existsSync(f)) return 0;
+    const t = JSON.parse(readFileSync(f, "utf8")) as { zotero: string[]; counts?: Record<string, number> };
+    return t.zotero.reduce((n, h) => n + (t.counts?.[h] ?? 1), 0);
+  };
+  /** Cuts the undo at the first change that begins once the record counts `n`, then opens the library again. */
+  async function cutOnce(p: Project, n: number): Promise<void> {
+    const now = kit.clock.now;
+    Object.defineProperty(kit.clock, "now", { configurable: true, get: () => (counted(p) === n && (seams.crashAt = "before-changes"), now) });
+    await expect(undoBatch(kit.repo, p.id, BATCH)).rejects.toBeInstanceOf(SimulatedCrash);
+    Object.defineProperty(kit.clock, "now", { configurable: true, writable: true, value: now });
+    seams.crashAt = undefined;
+    await kit.reopen();
+    expect(counted(p)).toBe(n);
+  }
+
+  it("takes back the deletion its review decision recorded once: the person's own deletion stays", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["o.pdf", "%PDF-1.4 o"]]);
+    const byHand = await kit.repo.createSource(p.id, draft("Deleted by hand"), [await file("h.pdf", "%PDF-1.4 h")], { provenance: provenance({ externalKeys: { zoteroKey: "K1" } }) });
+    await kit.repo.deleteSource(p.id, byHand.source.id);
+    const r = await waiting(p, [["talk.mp4", "film"]], {}, { zoteroKey: "K1" });
+    await batchOf(p, r.source.id);
+    await mergeInto(p, r.source.id, own.source.id);
+    expect(counted(p)).toBe(2);
+    await cutOnce(p, 1);
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect(counted(p)).toBe(1);
+    expect((await deletedHere(kit.repo, p.id))!("K1")).toBe(true);
+  });
+
+  it("puts back a record the import had cleared once", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const r = await waiting(p, [["talk.mp4", "film"]]);
+    await batchOf(p, r.source.id, BATCH, { clearedDeletions: ["K1"] });
+    await cutOnce(p, 1);
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect(counted(p)).toBe(1);
   });
 });

@@ -34,7 +34,7 @@ import { zoteroKeysOf } from "../../repo/tombstones.js";
 import type { ImportOps } from "../../repo/import-ops.js";
 import { reviewCauseOf } from "../../repo/review.js";
 import { linkedParticipants } from "../../repo/withdrawn.js";
-import { BOOKKEEPING, PRIVATE_MODE, activeBatches, appendJournal, batchDirs, findBatch, mergesOfOthers, readBatchAt, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord } from "./batch.js";
+import { BOOKKEEPING, PRIVATE_MODE, activeBatches, appendJournal, batchDirs, findBatch, mergesOfOthers, readBatchAt, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord, type BatchRecord } from "./batch.js";
 import { getAt, revertMerge, shareOut, type MergeRecord } from "./merge.js";
 import { asEvidence } from "./update.js";
 import { isDeepStrictEqual } from "node:util";
@@ -281,8 +281,9 @@ function holderNow(repo: Repo, projectId: string, sourceId: string, rec: MergeRe
 }
 
 async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise<UndoResult> {
-  const rec = await findBatch(repo, projectId, batchId);
-  if (!rec) throw new NotFoundError("Import batch", batchId);
+  const found = await findBatch(repo, projectId, batchId);
+  if (!found) throw new NotFoundError("Import batch", batchId);
+  let rec: BatchRecord = found;
   if (rec.state === "undone") throw new BatchRefusedError("This import has already been undone.", false, "finished");
   const projectRel = repo.getProject(projectId).folder;
   const lines = await readJournal(repo, projectId, rec.dir);
@@ -459,7 +460,10 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   //     includeDeleted run cleared go back.
   //     Each review deletion is taken back once (another deletion that recorded the same key keeps
   //     it, R77), and never for a key a surviving source still carries (zoteroKey or merged keys).
-  const written = journal.flatMap((e) => e.tombstoned ?? []);
+  //     Once: the same change notes it in the record, so an undo that stops after it and is run again takes back
+  //     only what decisions recorded since (FR-1169).
+  const decided = journal.flatMap((e) => (e.tombstoned?.length ? [e.tombstoned] : []));
+  const written = decided.slice(rec.releasedDeletions ?? 0);
   const cleared = rec.clearedDeletions ?? [];
   if (written.length || cleared.length) {
     const carried = new Set<string>();
@@ -472,16 +476,19 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
         }
       }
     }
+    const { clearedDeletions: _c, ...noted } = { ...rec, releasedDeletions: decided.length };
     await importChange(
       repo,
       projectId,
       BOOKKEEPING,
       async (ops) => {
-        for (const keys of journal.filter((e) => e.tombstoned?.length).map((e) => e.tombstoned!)) await ops.releaseDeletions(keys, carried);
+        for (const keys of written) await ops.releaseDeletions(keys, carried);
         if (cleared.length) await ops.addDeletions(cleared);
+        await writeBatchRecord(ops.tx, projectRel, noted);
       },
       { op: "import.undo.deleted-records" },
     );
+    rec = noted;
   }
 
   // 4. Profile capture: forget the posts whose sources this undo removed (R44).
