@@ -87,7 +87,10 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(platformReason(signIn.replace("%s", "Use"), "LOGIN_REQUIRED")).toBe("Sign in to confirm you’re not a bot.");
     expect(platformReason(signIn.replace("%s", "use"), "LOGIN_REQUIRED")).toBe("Sign in to confirm you’re not a bot.");
     expect(platformReason("ERROR: [youtube] abc: This video is private --ask the owner", "PRIVATE")).toBe("This video is private");
-    expect(platformReason("ERROR: [youtube] abc: Removed. Please see --help", "NOT_FOUND_OR_REMOVED")).toBe("Removed. Please see");
+    expect(platformReason("ERROR: [youtube] abc: Removed. Please see --help", "NOT_FOUND_OR_REMOVED")).toBe("Removed.");
+    // a refusal that has no code of its own shows its words, a guess of the tool's does not (FR-1029)
+    expect(platformReason("ERROR: [youtube] abc: Premieres in 3 hours", "EXTRACTOR_ERROR")).toBe("Premieres in 3 hours");
+    expect(platformReason("ERROR: [TikTok] 7: Your IP address is blocked from accessing this post", "EXTRACTOR_ERROR")).toBeUndefined();
     expect(platformReason("ERROR: [youtube] abc: The uploader has not made this video available (caused by X)", "GEO_BLOCKED")).toBe("The uploader has not made this video available");
     // the last such line counts
     expect(platformReason("ERROR: [youtube] abc: first\nERROR: [youtube] abc: second", "NOT_FOUND_OR_REMOVED")).toBe("second");

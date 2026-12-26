@@ -85,10 +85,10 @@ ERROR_CODES = ("LOGIN_REQUIRED", "RATE_LIMITED", "NOT_FOUND_OR_REMOVED", "GEO_BL
 _ERROR_PATTERNS = [
     ("TOOL_NOT_INSTALLED", re.compile(r"ffmpeg not found", re.I)),
     ("PRIVATE", re.compile(r"private video|this (account|profile|user) is private|is private\b|private (account|profile|post)", re.I)),
-    ("GEO_BLOCKED", re.compile(r"not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)|region locked", re.I)),
+    ("GEO_BLOCKED", re.compile(r"not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)|region locked|blocked it in your country", re.I)),
     # 5xx: the server asks to be tried later. Placed before NOT_FOUND_OR_REMOVED ("Service Unavailable").
     ("RATE_LIMITED", re.compile(
-        r"\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later", re.I)),
+        r"\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later|captcha challenge", re.I)),
     ("LOGIN_REQUIRED", re.compile(
         r"sign in to confirm|log ?in required|login required|requires? (a )?log ?in|--cookies|authentication|"
         r"age[- ]?restricted|you need to log in|log in to|HTTP redirect to (login|challenge) page", re.I)),
@@ -230,6 +230,18 @@ _REASON_REFUSED = ("Errno", "urlopen", "ConnectionPool", "HTTP Error", "Tracebac
 _DRIVE_RE = re.compile(r"\b[A-Za-z]:[\\/]")
 # Only for these failures is the platform's sentence about the video; for the rest it is yt-dlp's or Python's.
 PLATFORM_REASON_CODES = ("PRIVATE", "GEO_BLOCKED", "NOT_FOUND_OR_REMOVED", "LOGIN_REQUIRED")
+# With EXTRACTOR_ERROR only these are about the video: for members only, a premiere or stream to come, paid, protected.
+# (Other texts there may be yt-dlp's guesses, as "Your IP address is blocked" is for a TikTok post that is gone.)
+_ABOUT_THE_VIDEO_RE = re.compile(
+    r"^(Join this channel to get access|This video is available to this channel.s members|Premieres? (in|will begin)|"
+    r"This live event will begin|This video requires payment|This video is DRM protected)")
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
+
+
+def shown_reason(stderr: str, code: str) -> str | None:
+    """The platform's words to show beside this code's sentence, or None."""
+    reason = platform_reason(stderr) if code in (*PLATFORM_REASON_CODES, "EXTRACTOR_ERROR") else None
+    return reason if reason and (code != "EXTRACTOR_ERROR" or _ABOUT_THE_VIDEO_RE.search(reason)) else None
 
 
 def platform_reason(stderr: str) -> str | None:
@@ -237,8 +249,8 @@ def platform_reason(stderr: str) -> str | None:
 
     Redacted, links and invisible characters removed, cut where yt-dlp starts speaking itself, and
     None when what is left is empty or carries a Python or network detail or a path. At most 200
-    characters, cut at a word and ended with an ellipsis. Callers give it only for the codes in
-    PLATFORM_REASON_CODES."""
+    characters. A cut inside a sentence leaves that sentence out; one that alone is too long is cut at
+    a word and ended with an ellipsis. Which codes show it: `shown_reason`."""
     reason = None
     for line in stderr.splitlines():
         m = _PLATFORM_REASON_RE.search(line)
@@ -253,6 +265,8 @@ def platform_reason(stderr: str) -> str | None:
         cuts.append(option.start())
     if cuts:
         reason = reason[: min(cuts)]
+        if option and option.start() == min(cuts):
+            reason = _whole_sentences(reason) or reason
     reason = re.sub(r" {2,}", " ", _URL_RE.sub("", reason)).strip()
     if not reason or any(bad in reason for bad in _REASON_REFUSED) or _DRIVE_RE.search(reason):
         return None
@@ -265,8 +279,14 @@ def platform_reason(stderr: str) -> str | None:
     if len(reason) > PLATFORM_REASON_MAX:
         head = reason[: PLATFORM_REASON_MAX - 1]
         space = head.rfind(" ")
-        reason = (head[:space] if space > 0 else head).rstrip() + "…"
+        reason = _whole_sentences(head) or (head[:space] if space > 0 else head).rstrip() + "…"
     return reason
+
+
+def _whole_sentences(text: str) -> str:
+    """`text` up to the end of its last whole sentence ("" when it has none)."""
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(text)]
+    return text[: ends[-1]] if ends else ""
 
 
 # ---------- yt-dlp binary management ----------
@@ -733,7 +753,7 @@ def run(job: Job, ctx: JobContext) -> dict:
         else:
             if code == "TOOL_NOT_INSTALLED":  # ffmpeg went away while the job ran
                 raise not_installed("ffmpeg")
-            raise JobError(code, f"{tool} failed ({code})", detail, platform_reason=platform_reason(stderr) if code in PLATFORM_REASON_CODES else None)
+            raise JobError(code, f"{tool} failed ({code})", detail, platform_reason=shown_reason(stderr, code))
     elif tool == "gallery-dl" and not enumeration and files and _MISSING_MEDIA_RE.search(stderr):
         meta.update(partial=True, errorCode="MEDIA_MISSING")
     log.info("capture job %s finished files=%d", job.id, len(files))

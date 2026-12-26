@@ -263,6 +263,32 @@ def test_platform_reason_is_given_only_for_codes_the_platform_explains(worker, t
     assert ("platformReason" in job["error"]) is given
 
 
+@pytest.mark.parametrize("words,shown", [
+    ("Join this channel to get access to members-only content like this video, and other exclusive perks.", True),
+    ("This video is available to this channel's members on level: Supporter (or any higher level). Join this channel to get access to members-only content and other exclusive perks.", True),
+    ("Premieres in 3 hours", True),
+    ("This live event will begin in 2 days.", True),
+    ("This video requires payment to watch.", True),
+    ("This video is DRM protected", True),
+    # the tool's own words or guesses
+    ("Your IP address is blocked from accessing this post", False),
+    ("Requested format is not available. Use --list-formats for a list of available formats", False),
+    ("The page needs to be reloaded.", False),
+])
+def test_a_refusal_without_a_code_of_its_own_shows_the_platforms_words(worker, tmp_path, monkeypatch, words, shown):
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: [youtube] abc: " + words)
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    assert job["error"]["code"] == "EXTRACTOR_ERROR" and job["error"].get("platformReason") == (words if shown else None)
+
+
+def test_the_platforms_words_end_with_a_whole_sentence():
+    from ao_worker.download import platform_reason
+    empty = ("ERROR: [Instagram] CDUMkliABpa: Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in. "
+             "If it is not, then use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ")
+    assert platform_reason(empty) == "Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in."
+    assert platform_reason("ERROR: [youtube] abc: This video is gone. " + " ".join(["wordy"] * 80)) == "This video is gone."
+
+
 def test_failure_json_carries_platform_reason(worker, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_YTDLP_MODE", "login")
     job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})

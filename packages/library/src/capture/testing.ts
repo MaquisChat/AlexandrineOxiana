@@ -43,9 +43,9 @@ export interface ToolWorker {
 export const ERROR_PATTERNS: Array<[string, RegExp]> = [
   ["TOOL_NOT_INSTALLED", /ffmpeg not found/i],
   ["PRIVATE", /private video|this (account|profile|user) is private|is private\b|private (account|profile|post)/i],
-  ["GEO_BLOCKED", /not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)|region locked/i],
+  ["GEO_BLOCKED", /not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)|region locked|blocked it in your country/i],
   // 5xx: the server asks to be tried later (before NOT_FOUND_OR_REMOVED: "Service Unavailable").
-  ["RATE_LIMITED", /\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later/i],
+  ["RATE_LIMITED", /\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later|captcha challenge/i],
   ["LOGIN_REQUIRED", /sign in to confirm|log ?in required|login required|requires? (a )?log ?in|--cookies|authentication|age[- ]?restricted|you need to log in|log in to|HTTP redirect to (login|challenge) page/i],
   ["DISK_FULL", /No space left on device|ENOSPC|disk (is )?full/i],
   [
@@ -215,15 +215,23 @@ const URL_RE = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"<>]+/g;
 const REASON_REFUSED = ["Errno", "urlopen", "ConnectionPool", "HTTP Error", "Traceback", "/Users/", "/home/", "/var/", "/tmp/", "~/"];
 /** Only for these failures is the platform's sentence about the video. */
 const PLATFORM_REASON_CODES = new Set(["PRIVATE", "GEO_BLOCKED", "NOT_FOUND_OR_REMOVED", "LOGIN_REQUIRED"]);
+const ABOUT_THE_VIDEO_RE = /^(Join this channel to get access|This video is available to this channel.s members|Premieres? (in|will begin)|This live event will begin|This video requires payment|This video is DRM protected)/;
 const PLATFORM_REASON_MAX = 200;
 
+/** The worker's `_whole_sentences`. */
+function wholeSentences(text: string): string {
+  const end = [...text.matchAll(/[.!?](?=\s|$)/g)].at(-1);
+  return end ? text.slice(0, end.index + 1) : "";
+}
+
 /**
- * The worker's `platform_reason`, by its visible rule: only for the four codes about the video, the
+ * The worker's `shown_reason`, by its visible rule: only for the four codes about the video (and the known refusals
+ * that have no code of their own), the
  * words after the last `ERROR: [x] id: `, cut where the downloader speaks for itself, links removed,
- * at most 200 characters ending in `…` at a word. (The worker's redaction is not copied.)
+ * at most 200 characters, whole sentences (one that alone is too long ends in `…` at a word). (The worker's redaction is not copied.)
  */
 export function platformReason(stderr: string, code: string): string | undefined {
-  if (!PLATFORM_REASON_CODES.has(code)) return undefined;
+  if (!PLATFORM_REASON_CODES.has(code) && code !== "EXTRACTOR_ERROR") return undefined;
   let reason: string | undefined;
   for (const line of downloaderLines(stderr)) {
     const m = PLATFORM_REASON_RE.exec(line);
@@ -234,14 +242,15 @@ export function platformReason(stderr: string, code: string): string | undefined
   const option = OPTION_CUT_RE.exec(reason);
   if (option) cuts.push(option.index);
   if (cuts.length) reason = reason.slice(0, Math.min(...cuts));
+  if (option && option.index === Math.min(...cuts)) reason = wholeSentences(reason) || reason;
   reason = reason.replace(URL_RE, "").replace(/ {2,}/g, " ").trim();
   if (!reason || REASON_REFUSED.some((bad) => reason!.includes(bad))) return undefined;
   if (reason.length > PLATFORM_REASON_MAX) {
     const head = reason.slice(0, PLATFORM_REASON_MAX - 1);
     const space = head.lastIndexOf(" ");
-    reason = `${(space > 0 ? head.slice(0, space) : head).trimEnd()}…`;
+    reason = wholeSentences(head) || `${(space > 0 ? head.slice(0, space) : head).trimEnd()}…`;
   }
-  return reason;
+  return code !== "EXTRACTOR_ERROR" || ABOUT_THE_VIDEO_RE.test(reason) ? reason : undefined;
 }
 
 function run(cmd: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
