@@ -353,3 +353,95 @@ export const WATCH_PARTS = String.raw`(() => {
   };
   ao.look(false);
 })()`;
+
+/**
+ * The page's elements as they are written down: `ao.copy()` is the document element with the text of open components
+ * and of frames of the same origin put in as ordinary elements, where they stand in the page (FR-1079). The copy
+ * lives in a document of its own, where nothing runs and nothing is fetched. `ao.words()` is the text a reader sees.
+ * What comes from a component or a frame brings no style sheet, title or description of its own.
+ */
+export const COPY_PAGE = String.raw`(() => {
+  const { getter, parentOf, childrenOf, typeOf, nameOf, shadowOf, slotOf, root, rectOf, up, flat } = ao;
+  const XHTML = "http://www.w3.org/1999/xhtml";
+  const spaceOf = getter(Element, "namespaceURI");
+  const textOf = getter(HTMLElement, "innerText");
+  /** The document of a frame that is of the page's own origin and that a reader sees. */
+  const inFrame = el => {
+    if (spaceOf(el) !== XHTML || !/^i?frame$/.test(nameOf(el))) return null;
+    const inner = el.contentDocument; // null for another origin
+    const { width, height } = rectOf(el);
+    return inner?.body && width > 1 && height > 1 && el.checkVisibility({ visibilityProperty: true }) ? inner : null;
+  };
+  const isBlank = node => typeOf(node) !== 1 && !(typeOf(node) === 3 && node.data.trim());
+
+  ao.copy = () => {
+    const make = Reflect.get(Document.prototype, "implementation", document);
+    const inert = Reflect.get(Document.prototype, "contentType", document) === "text/html"
+      ? make.createHTMLDocument("") : make.createDocument(null, null);
+    const element = name => inert.createElementNS(XHTML, name);
+    let copy;
+    const later = [];
+    const stack = [[root, null, {}]];
+    const add = (nodes, to, where) => { for (let i = nodes.length - 1; i >= 0; i--) stack.push([nodes[i], to, where]); };
+    while (stack.length) {
+      const [node, to, where] = stack.pop();
+      const put = made => { if (to) to.append(made); else copy = made; return made; };
+      if (typeOf(node) !== 1) { put(inert.importNode(node, false)); continue; }
+      const html = spaceOf(node) === XHTML;
+      const name = nameOf(node);
+      if (where.inner && name === "script") continue;
+      if (where.inner && (name === "style" || html && /^(?:link|meta|base|title)$/.test(name))) continue;
+      if (html && name === "template") { put(inert.importNode(node, true)); continue; }
+      const framed = inFrame(node);
+      if (framed) {
+        add(childrenOf(framed.body), put(element("div")), { inner: true, frame: true });
+        continue;
+      }
+      if (html && name === "slot" && where.outer) {
+        const given = node.assignedNodes();
+        if (given.length) add(given, to, where.outer); else add(childrenOf(node), to, where);
+        continue;
+      }
+      if (html && name === "frameset") {
+        add(childrenOf(node), put(element(parentOf(node) === root ? "body" : "div")), where);
+        continue;
+      }
+      const made = put(inert.importNode(node, false));
+      if (where.inner && getComputedStyle(node).display === "none") made.setAttribute("hidden", "");
+      if (where.frame) for (const key of ["href", "src"]) {
+        const address = made.hasAttribute(key) && URL.parse(made.getAttribute(key), node.baseURI);
+        if (address) made.setAttribute(key, address.href);
+      }
+      const shadow = shadowOf(node);
+      if (!shadow) { add(childrenOf(node), made, where); continue; }
+      // What the component has no slot for is not shown. It was always in the kept HTML, and stays there, hidden.
+      const unseen = [...childrenOf(node)].filter(child => typeOf(child) === 1 ? !slotOf(child) : typeOf(child) === 3 && !child.assignedSlot);
+      if (unseen.some(child => !isBlank(child))) {
+        const aside = element("div");
+        aside.setAttribute("hidden", "");
+        add(unseen, aside, where);
+        later.push([made, aside]);
+      }
+      // Without its style sheet a component is a run of text. One that stood as a block still does.
+      const block = !/^(?:inline|contents|none)/.test(getComputedStyle(node).display);
+      add(childrenOf(shadow), block ? made.appendChild(element("div")) : made, { ...where, inner: true, outer: where });
+    }
+    for (const [host, aside] of later) host.append(aside);
+    return copy;
+  };
+
+  ao.words = (top = root) => {
+    if (!top || spaceOf(top) !== XHTML) return "";
+    const all = flat(top);
+    let text = top.getClientRects().length ? textOf(top).trim() : "";
+    for (const el of all) {
+      const shadow = shadowOf(el);
+      if (shadow) for (const node of childrenOf(shadow)) {
+        text += " " + (typeOf(node) === 3 ? node.data : typeOf(node) === 1 && spaceOf(node) === XHTML && !/^(?:style|script|template)$/.test(nameOf(node)) ? textOf(node) : "").trim();
+      }
+      const framed = inFrame(el);
+      if (framed) text += " " + ao.words(framed.documentElement);
+    }
+    return text.trim();
+  };
+})()`;

@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { CDPSession, Page } from "playwright-core";
 import { BROWSER_CAPTURE_LIMITS } from "../browser-capture.js";
-import { FIND_BOX, LIFT_BOX, PAGE_TOOLS, PLACE_FIXED_ONCE, WATCH_PARTS } from "./page-view.js";
+import { COPY_PAGE, FIND_BOX, LIFT_BOX, PAGE_TOOLS, PLACE_FIXED_ONCE, WATCH_PARTS } from "./page-view.js";
 
 const PAGE_SCROLL_MS = 10_000;
 // More time than that, for all that a scrolled page is still waiting for together.
@@ -159,16 +159,16 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
     // Match page.content()'s doctype + root, but check the serialized length
     // before crossing the pipe. Avoid named elements shadowing Document fields.
     // Take it before the page is made ready for the picture and the print: it stays as the page was.
+    await evaluate(COPY_PAGE);
     const snapshot = await evaluate(`(() => {
       const field = key => Reflect.get(Document.prototype, key, document);
       const root = field("documentElement");
       const doctype = field("doctype");
       const prefix = doctype ? new XMLSerializer().serializeToString(doctype) : "";
-      const markup = root?.outerHTML ?? "";
-      const text = root instanceof HTMLElement && root.getClientRects().length ? root.innerText.trim() : "";
+      const markup = root ? ao.copy().outerHTML : "";
       return {
         title: field("title").slice(0, ${BROWSER_CAPTURE_LIMITS.fieldChars}),
-        blocked: text.length < 200,
+        blocked: ao.words().length < 200,
         html: prefix.length + markup.length > ${BROWSER_CAPTURE_LIMITS.htmlChars} ? null : prefix + markup
       };
     })()`);
