@@ -47,6 +47,12 @@ function offsetOf(minutes: number): string {
   return `${sign}${String(Math.floor(a / 60)).padStart(2, "0")}:${String(a % 60).padStart(2, "0")}`;
 }
 
+/** Whether an ISO time's year can be a capture time's: 1900 to next year. Anything else is a damaged or empty entry (a real film says 40096, FR-1058). */
+function likelyYear(iso: string): boolean {
+  const year = /^(\d{4})-/u.exec(iso)?.[1];
+  return year !== undefined && Number(year) >= 1900 && Number(year) <= new Date().getUTCFullYear() + 1;
+}
+
 /** ISO text of an ExifTool date, plus its zone when the file states one (not inferred). */
 function dateOf(v: unknown): { iso: string; zone?: string } | undefined {
   if (v === undefined || v === null || v === "") return undefined;
@@ -94,6 +100,7 @@ export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): Media
   let from: unknown;
   for (const [v, source] of candidates) {
     captured = dateOf(v);
+    if (captured && !likelyYear(captured.iso)) captured = undefined; // the next time may be a good one
     if (captured) {
       from = v;
       m.capturedAtSource = source;

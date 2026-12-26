@@ -337,6 +337,16 @@ describe("FR-1058: the time of filming, impossible times and guessed zones", () 
       tzOffset: "-04:00",
     });
   });
+
+  it("a time whose year is not between 1900 and next year is passed over for the next good one, or left out", () => {
+    const next = new Date().getUTCFullYear() + 1;
+    // As the reader hands on a year of five digits (a real public film says 40096).
+    const far = { toISOString: () => "+040096-09-19T03:52:44.000Z", hasZone: true, inferredZone: true, tzoffsetMinutes: 0 };
+    expect(mediaFromTags({ CreateDate: far as never, MediaCreateDate: "2016:11:27 10:00:00" })).toEqual({ capturedAt: "2016-11-27T10:00:00", capturedAtSource: "created" });
+    expect(mediaFromTags({ CreateDate: far as never, Duration: 3 })).toEqual({ durationSec: 3 });
+    for (const year of ["1899", String(next + 1), "9999"]) expect(mediaFromTags({ DateTimeOriginal: `${year}:01:02 03:04:05`, CreationDate: `${year}:01:02 03:04:05+01:00` }), year).toEqual({});
+    for (const year of ["1900", String(next)]) expect(mediaFromTags({ DateTimeOriginal: `${year}:01:02 03:04:05` }).capturedAt, year).toBe(`${year}-01-02T03:04:05`);
+  });
 });
 
 describe("linear-time parsing of hostile markup", () => {
