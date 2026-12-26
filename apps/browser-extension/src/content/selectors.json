@@ -7,11 +7,11 @@
         "post": {
           "fields": {
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }],
-            "handle": [{ "css": "article:has(a[href*='/{postId}/']) header a[role='link'][href]", "read": "attr:href", "pattern": "^/([A-Za-z0-9._]{1,30})/?$" }],
+            "handle": [{ "css": "article:has(a[href*='/{postId}/']) header a[role='link'][href]", "read": "attr:href", "pattern": "^/([A-Za-z0-9._]{1,30})/?$" }, { "css": "body:not(:has(article)) main:has(a[href*='/{postId}/']) a[href*='/{postId}/']", "read": "attr:href", "pattern": "^/([A-Za-z0-9._]{1,30})/[a-z]{1,4}/", "pick": "same" }, { "css": "body:not(:has(article)) main:has(a[href*='/{postId}/']) div:has(+ hr) a[href]", "read": "attr:href", "pattern": "^/([A-Za-z0-9._]{1,30})/?$", "pick": "same" }],
             "displayName": [{ "css": "article:has(a[href*='/{postId}/']) header span.x1lliihq" }],
-            "caption": [{ "css": "article:has(a[href*='/{postId}/']) ul._a9z6 h1._ap3a" }],
-            "postedAt": [{ "css": "article:has(a[href*='/{postId}/']) a[href*='/p/'] time[datetime]", "read": "attr:datetime" }],
-            "likes": [{ "css": "article section a[href$='/{postId}/liked_by/'] span.html-span" }],
+            "caption": [{ "css": "article:has(a[href*='/{postId}/']) ul._a9z6 h1._ap3a" }, { "css": "body:not(:has(article)) main:has(a[href*='/{postId}/']) h1._ap3a" }],
+            "postedAt": [{ "css": "article:has(a[href*='/{postId}/']) a[href*='/p/'] time[datetime]", "read": "attr:datetime" }, { "css": "body:not(:has(article)) main a:is([href$='/{postId}/'], [href$='/{postId}']) time[datetime]", "read": "attr:datetime", "pick": "same" }],
+            "likes": [{ "css": "article section a[href$='/{postId}/liked_by/'] span.html-span" }, { "css": "body:not(:has(article)) main a[href$='/{postId}/liked_by/'] span.html-span" }],
             "mediaUrls": [{ "css": "article:has(a[href*='/{postId}/']) div._aagv img[src]", "read": "attr:src" }]
           }
         },

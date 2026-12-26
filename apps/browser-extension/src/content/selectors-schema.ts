@@ -34,8 +34,11 @@ export interface Alternative {
    * link, or the address the page was loaded with, names the post that is shown (FR-1082).
    */
   loaded?: boolean;
-  /** Several elements may match, and the last one's value counts (a page that repeats a head entry). */
-  pick?: "last";
+  /**
+   * Several elements may match: the last one's value counts ("last": a page that repeats a head entry), or the value they
+   * give counts if it is one and the same ("same": links to one account beside others that the pattern refuses).
+   */
+  pick?: "last" | "same";
   /** Post links only: the card one stands in. A card that links to channels, none of them the page's own, is passed over. */
   card?: string;
 }
@@ -253,7 +256,7 @@ function alternatives(v: unknown, path: string): Alternative[] {
       out.loaded = a.loaded;
     }
     if (a.pick !== undefined) {
-      if (a.pick !== "last") throw new SelectorsError(`${p}.pick`, 'must be "last"');
+      if (a.pick !== "last" && a.pick !== "same") throw new SelectorsError(`${p}.pick`, 'must be "last" or "same"');
       out.pick = a.pick;
     }
     if (a.card !== undefined) {

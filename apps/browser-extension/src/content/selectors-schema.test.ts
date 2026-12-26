@@ -142,7 +142,7 @@ describe("selectors.json schema", () => {
       else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) (k === "pattern" && typeof x === "string" ? shipped.push(x) : walk(x));
     };
     walk(clone());
-    expect(shipped).toHaveLength(3);
+    expect(shipped).toHaveLength(5);
     for (const pattern of shipped) expect(unsafePatternReason(pattern), pattern).toBeUndefined();
     expect(() => validateSelectors(clone())).not.toThrow();
   });
@@ -173,7 +173,7 @@ it("takes \"loaded\" only as true or false (FR-1082)", () => {
   expect(() => validateSelectors(s)).toThrow(/loaded/);
 });
 
-it("knows one way to choose among several elements: the last (FR-1082)", () => {
+it("knows two ways to choose among several elements, and no other (FR-1082, FR-1084)", () => {
   const s = clone();
   expect(validateSelectors(s).platforms.generic.pages.page!.fields.caption![0]!.pick).toBe("last");
   s.platforms.generic.pages.page.fields.caption[0].pick = "first";

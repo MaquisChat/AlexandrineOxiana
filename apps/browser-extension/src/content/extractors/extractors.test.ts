@@ -319,3 +319,35 @@ describe("YouTube channels under every address the app knows (FR-1083)", () => {
     expect(at("c/CoastLab", fixture("youtube-channel.html")).displayName).toBe("Coast Lab Example");
   });
 });
+
+describe("an Instagram post opened by its own address stands in no article (FR-1084)", () => {
+  const URL_ = "https://www.instagram.com/p/C0FAKEPOST1/";
+  const row = (...names: string[]) => `<div>${names.map((n) => `<a role="link" href="/${n}/">${n}</a>`).join(" and ")}<a href="/explore/locations/123/estuary/">Estuary</a></div><hr>`;
+  const own = `<a href="/fieldnotes.example/p/C0FAKEPOST1/"><span><time datetime="2026-03-14T08:21:05.000Z">March 14</time></span></a>`;
+  const comment = `<a href="/visitor.example/">visitor.example</a><a href="/p/C0FAKEPOST1/c/18000000000000001/"><time datetime="2026-03-15T10:00:00.000Z">1d</time></a>`;
+  const more = `<div><span>More posts from</span> <a href="/another.example/">another.example</a></div><a href="/another.example/p/C0OTHERPOST/"><time datetime="2020-01-01T00:00:00.000Z">2020</time></a>`;
+  const main = (inner: string) => page(`<section><main><div><div><div><div><div>${inner}</div></div></div></div></div></main></section>`);
+  const at = (inner: string) => extractPage(main(inner), URL_, selectors);
+
+  it("reads author, words, date and likes of the post, none of a comment or of the posts below", () => {
+    const likes = `<a href="/p/C0FAKEPOST1/liked_by/"><span class="html-span">1,204</span> likes</a>`;
+    expect(at(`${row("fieldnotes.example")}<h1 class="_ap3a">Morning light.</h1>${comment}${own}${likes}${more}`)).toEqual({
+      platform: "instagram", kind: "post", canonicalUrl: URL_, postId: "C0FAKEPOST1", handle: "fieldnotes.example", caption: "Morning light.", postedAt: "2026-03-14T08:21:05.000Z", counts: { likes: 1204 }, mediaUrls: [],
+    });
+  });
+
+  it("takes the author from the row above the line where the post's own link names nobody, if that row names one account", () => {
+    const plain = own.replace("/fieldnotes.example/p/", "/p/");
+    expect(at(row("fieldnotes.example") + plain + more)).toMatchObject({ handle: "fieldnotes.example", postedAt: "2026-03-14T08:21:05.000Z" });
+    expect(at(row("fieldnotes.example", "partner.example") + plain + more)).not.toHaveProperty("handle");
+  });
+
+  it("leaves everything out rather than take it from another post, a comment or a quoted post", () => {
+    const nothing = { platform: "instagram", kind: "post", canonicalUrl: URL_, postId: "C0FAKEPOST1", mediaUrls: [] };
+    expect(at(more)).toEqual(nothing);
+    expect(at(`<div>${comment}</div>${more}`)).toEqual(nothing);
+    // The page still shows the post before, or quotes another one.
+    expect(at(`${row("another.example")}<h1 class="_ap3a">Other words.</h1><a href="/p/C0OTHERPOST/"><time datetime="2020-01-01T00:00:00.000Z">2020</time></a>`)).toEqual(nothing);
+    expect(at(`${own}<h1 class="_ap3a">One</h1><h1 class="_ap3a">Two</h1>`)).not.toHaveProperty("caption");
+  });
+});

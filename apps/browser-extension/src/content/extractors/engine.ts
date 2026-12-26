@@ -88,6 +88,11 @@ export function readAll(doc: ParentNode, alt: Alternative, opts: { limit?: numbe
 /** The value of a single-valued field: the first alternative whose selector matches exactly one element and yields a value. */
 export function readOne(doc: ParentNode, alts: Alternative[] | undefined, shown: ShownPost = {}): string | undefined {
   for (const alt of alts ?? []) {
+    if (alt.pick === "same") {
+      const values = new Set(readAll(doc, alt, { shown }));
+      if (values.size === 1) return [...values][0]!.slice(0, MAX_TEXT);
+      continue;
+    }
     const els = elementsOf(doc, alt, shown);
     if (els.length !== 1 && !(alt.pick === "last" && els.length)) continue;
     const raw = rawValue(els[els.length - 1]!, alt.read);
