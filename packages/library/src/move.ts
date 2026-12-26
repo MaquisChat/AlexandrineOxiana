@@ -1592,6 +1592,8 @@ async function movedAwayKeys(oldRoot: string, meta: LibraryJson, sw: SwitchPlan,
     if (typeof id !== "string" && Array.isArray(meta.movedAway)) for (const k of meta.movedAway) keys.add(k);
     const from = typeof id === "string" ? id : meta.splitFrom;
     if (from !== undefined) await add(f, from);
+    // Its project.json may not be readable now: the mark says which project it is.
+    if (from !== undefined && typeof mark?.projectId === "string") keys.add(movedAwayKey(from, { project: mark.projectId }));
   }
   return [...keys];
 }

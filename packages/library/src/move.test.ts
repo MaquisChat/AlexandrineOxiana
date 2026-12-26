@@ -4071,6 +4071,20 @@ describe("FR-1138: a later split leaves the projects of the earlier ones where t
     expect(seen).toEqual(["C,C2,D,F", "C2,D,E,F", "C2,E,F"]);
   });
 
+  it("a project of the first split whose project.json cannot be read while the second is made stays away, also when its folder is renamed later; so does one listed after a living project with a copied mark", async () => {
+    const f = await fixture();
+    for (const n of ["AA", "C", "D"]) await addProject(f.repo, n);
+    await take(f, "N1", ["A", "B"]);
+    await later();
+    await cp(markOf("Projects/A"), markOf("Projects/AA"));
+    const meta = join(src(), "Projects", "A", "project.json");
+    await rename(meta, join(tmp, "aside.json"));
+    await take(await openAgain(src()), "N2", ["C"]);
+    await rename(join(tmp, "aside.json"), meta);
+    await rename(join(src(), "Projects", "A"), join(src(), "Projects", "Old A"));
+    expect(await listed()).toBe("AA,D");
+  });
+
   it("a mark copied into a living project while the second split was stopped half marked does not hide it after the finishing", async () => {
     await seven();
     await secondHalfMarked();
