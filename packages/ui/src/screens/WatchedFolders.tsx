@@ -885,6 +885,7 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
             projectId={projectId}
             sourceId={openSource.sourceId}
             readOnly={readOnly}
+            privateCopies={project?.privateCopies === true}
             onLocked={markLocked}
             onClose={() => {
               const from = openSource.from;

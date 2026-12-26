@@ -234,5 +234,9 @@ describe("\"Capture queue\"", () => {
     expect(notices()).toEqual([]);
     view.rerender(<CaptureQueue queues={[going("q1")]} />);
     expect(notices()).toEqual([]);
+    // One the service no longer knows is still listed, but nothing of it runs.
+    view.rerender(<CaptureQueue queues={[{ ...going("q1"), forgotten: true }]} privateCopies />);
+    expect(screen.getByRole("region", { name: "Capture queue" })).toBeTruthy();
+    expect(notices()).toEqual([]);
   });
 });
