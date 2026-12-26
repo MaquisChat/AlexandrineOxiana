@@ -3,7 +3,8 @@
 refused with 429), ratelimit-first (of a post with two videos the first is), picture-first (its first part is a picture), ratelimit-flat (a list: its info JSON, then 429), ratelimit-comments (a page of comments is refused),
 hang, hang-caption (the run by an info JSON hangs), live (a stream that is live now: it ends only when the stream does),
 broken-ffmpeg (an ffmpeg that is there and cannot start: picture and sound stay two files, and the run ends well),
-no-ready-made (the platform offers picture and sound apart, and no file ready-made);
+no-ready-made (the platform offers picture and sound apart, and no file ready-made),
+no-video (made up, no such answer is known: everything but the video is written, and the run ends well);
 FAKE_YTDLP_STDERR (fail with that stderr); FAKE_ENV_FILE dumps the env; FAKE_ARGV_FILE receives the arguments (those of a
 run by an info JSON go to `<that file>.caption`). With --write-comments the info JSON carries `comments` (as yt-dlp's does).
 
@@ -139,7 +140,7 @@ def write_post(info, refused=False, picture=False):
             (out / f"{pid}.webp").write_bytes(b"RIFFfakeWEBP")
     if "--write-info-json" in args:
         (out / f"{pid}.info.json").write_text(json.dumps(info))
-    if "--skip-download" in args:
+    if "--skip-download" in args or mode == "no-video":
         return
     if mode == "live":
         time.sleep(300)

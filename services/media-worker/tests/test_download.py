@@ -112,6 +112,12 @@ def test_only_a_finished_download_asks_for_captions(worker, tmp_path, monkeypatc
     monkeypatch.setenv("FAKE_YTDLP_MODE", "ratelimit-video")
     assert worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})["status"] == "failed"
     assert not second.exists()
+    # Nor does one that ended well without a video, though its details list captions.
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "no-video")
+    out = tmp_path / "e"
+    assert worker.run("capture.download", URL, str(out), {"tool": "yt-dlp"})["status"] == "done"
+    assert json.loads((out / "abc123.info.json").read_text())["subtitles"]
+    assert not second.exists()
     # Nor does one that ended with an error after its video was finished: the platform may be refusing requests just then.
     out = tmp_path / "d"
     out.mkdir()
