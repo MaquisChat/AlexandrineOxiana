@@ -11,7 +11,8 @@
  *   `automatic_captions`, `thumbnail(s)`, `manifest_url`, `fragment_base_url`, `fragments`,
  *   gallery-dl's `display_url`/`video_url`;
  * - what a platform says about the person who is signed in (FR-1034, `aboutSignedIn`): whether they liked or
- *   saved the post, whether they follow the account, when they last watched a highlight (`post_date`);
+ *   saved the post, whether they follow the account, whether a picture is for close friends or subscribers only (they
+ *   are one, then), when they last watched a highlight (`post_date`);
  * - the tool's local file paths (`filepath`, `*_filename`, `__*`, and any string value that starts
  *   with the home folder, a temp folder or the library);
  * and every remaining string that is an http(s) URL loses its query and fragment (a platform page
@@ -46,6 +47,7 @@ const KEY_PREFIXES = new Set(["api", "access", "private", "secret"]);
  */
 const SIGNED_IN_KEYS = new Set([
   "liked", "has_liked", "digged", "user_digged", "collected", "saved", "has_saved", "count_saved", "edge_saved_media", "relation", "friendship_status",
+  "audience", "subscription",
 ]);
 const SIGNED_IN_WORDS = new Set(["viewer", "mutual"]);
 /** The names a place has in the details: gallery-dl's four (Instagram), yt-dlp's one (YouTube), TikTok's, and the address in a person's record from Instagram. */

@@ -801,6 +801,9 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     const sf = await byPost(p.id, items[3]!.id);
     const metas = sf.assets.filter((a) => a.kind === "platform-metadata");
     expect(metas).toHaveLength(2);
+    // Sealed with its place, the new details are stored by the decision a photo with a place gets, as the first ones were.
+    const placed = (await auditEvents(p.folder)).filter((e) => e.action === "store" && e.decision?.conditions?.some((c) => (c as { type?: string }).type === "location"));
+    expect(placed).toHaveLength(encrypted ? 2 : 0);
     const texts = await Promise.all(metas.map((a) => readMaybeEncrypted(join(lib.root, a.path))));
     expect(texts[1]).toContain("Another text for the same picture");
     for (const t of [...texts, JSON.stringify(sf.source.provenance.platformSnapshot)]) {
@@ -811,6 +814,19 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     const holding: string[] = [];
     for (const f of await walk(lib.root)) if (/Harbour Test Hall|harbour-test-hall|900000000000099/.test(await readFile(join(lib.root, f), "utf8"))) holding.push(f);
     expect(holding).toEqual([]);
+  });
+
+  it("FR-1036: the new details of an edited Instagram post of several pictures are those of its first picture, whatever the files are called", async () => {
+    const prof = synthetic("instagram");
+    const items = prof.items.slice(0, 3).map((it) => ({ ...it, count: 3 }));
+    await setProfile({ ...prof, items });
+    const p = await project();
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 3 });
+    await setProfile({ ...prof, items: items.map((it, i) => (i === 1 ? { ...it, caption: "Another text for the same pictures" } : it)) });
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 0, edited: 1 });
+    const metas = (await byPost(p.id, items[1]!.id)).assets.filter((a) => a.kind === "platform-metadata");
+    const kept = await Promise.all(metas.map(async (a) => JSON.parse(await readFile(join(lib.root, a.path), "utf8")) as { num: number; description: string }));
+    expect(kept.map((d) => [d.num, d.description]).sort()).toEqual([[1, "Another text for the same pictures"], [1, items[1]!.caption]].sort());
   });
 
   it("a YouTube channel: chosen content types list each tab once, posts are not repeated", async () => {
@@ -985,7 +1001,11 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
       const r = await capture.captureProfile(p.id, IG_PROFILE, REELS);
       expect(r).toMatchObject({ status: "completed", listComplete: false, newlyUnavailable: 1 });
       expect(await gone(p.id)).toEqual([items[1]!.id]);
-      expect(await lastReport(p.folder)).toContain(NOT_WHOLE);
+      // One was marked, so the report does not say that none was.
+      const text = await lastReport(p.folder);
+      expect(text).toContain("(newly noticed): 1");
+      expect(text).not.toContain("no post was marked");
+      expect(text).toContain(plainReason("LIST_INCOMPLETE"));
       // The whole list again: nothing more is missing, and nothing had to be taken back.
       delete process.env.FAKE_TOOL_MODE;
       expect(await capture.captureProfile(p.id, IG_PROFILE, REELS)).toMatchObject({ listComplete: true, newlyUnavailable: 0, reappeared: 0 });
@@ -1006,6 +1026,20 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
       const text = await lastReport(p.folder);
       expect(text).toContain(NOT_WHOLE);
       expect(text).not.toContain("The whole profile was listed");
+    });
+
+    it("a missing reel of the same second as the last one listed, or of an unknown time, is left as it is", async () => {
+      const prof = synthetic("instagram");
+      const items = reels();
+      items[8]!.timestamp = items[7]!.timestamp;
+      await setProfile({ ...prof, items: items.map((it, i) => (i === 3 ? { ...it, timestamp: undefined } : it)) as Item[] });
+      const p = await project();
+      expect(await capture.captureProfile(p.id, IG_PROFILE, REELS)).toMatchObject({ created: 12, listComplete: true });
+      // The list ends between the two of the same second; the one without a time is not in it.
+      await setProfile({ ...prof, items: items.filter((_, i) => i !== 3), cutAfter: 7 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      expect(await capture.captureProfile(p.id, IG_PROFILE, REELS)).toMatchObject({ status: "completed", listComplete: false, newlyUnavailable: 0 });
+      expect(await gone(p.id)).toEqual([]);
     });
 
     it("a private profile, or one whose list comes back empty, is never taken for a whole list", async () => {
@@ -1056,6 +1090,71 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
       ]);
       expect(r).toMatchObject({ status: "completed", created: 1, failed: 1 });
     });
+
+    /** A Resume of `ids`: what each was told. */
+    const resumed = async (contentTypes: Array<"posts" | "reels" | "highlights">, ids: string[]) => {
+      const p = await project();
+      const told: Record<string, string> = {};
+      const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false, contentTypes, onlyIds: ids }, undefined, { hooks: { afterItem: async (e, out) => void (told[e.id] = out.errorCode ?? out.status) } });
+      expect(r.status).toBe("completed");
+      return told;
+    };
+    const told = (ids: string[], what: string) => Object.fromEntries(ids.map((id) => [id, what]));
+    const HIGHLIGHT = { id: "17900000000000031", title: "Market days", pictures: [{ id: "3100000000000000031", timestamp: T0 }] };
+
+    it("a Resume of posts, reels and highlights looks at each list by itself: a highlight that is still there says nothing about the reels beyond the end of theirs", async () => {
+      const prof = synthetic("instagram");
+      const items = prof.items.map((it, i) => (i < 4 ? it : { ...it, listing: "reels" }));
+      const ids = [...items.map((it) => it.id), HIGHLIGHT.id];
+      // One post and one reel are deleted; the list of the reels ends after five without a word.
+      await setProfile({ ...prof, items: items.filter((_, i) => i !== 1 && i !== 5), highlights: [HIGHLIGHT], cutAfter: 5 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      expect(await resumed(["posts", "reels", "highlights"], ids)).toEqual({
+        ...told([0, 2, 3, 4, 6, 7, 8, 9].map((i) => ids[i]!), "created"), [HIGHLIGHT.id]: "created",
+        ...told([ids[1]!, ids[5]!], "NOT_FOUND_OR_REMOVED"),
+      });
+    });
+
+    it("a Resume of reels and then posts tells nothing of the reels beyond the end of theirs, though an older post is still there", async () => {
+      const prof = synthetic("instagram");
+      const items = prof.items.map((it, i) => (i < 8 ? { ...it, listing: "reels" } : it));
+      await setProfile({ ...prof, items, cutAfter: 5 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      const ids = items.map((it) => it.id);
+      expect(await resumed(["reels", "posts"], ids)).toEqual(told(ids.filter((_, i) => i < 5 || i > 7), "created"));
+    });
+
+    it("a Resume tells nothing of an old reel that was pinned when the run began, and so stands first, and is no longer", async () => {
+      const prof = synthetic("instagram");
+      const items = reels();
+      await setProfile({ ...prof, items, cutAfter: 6 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      const ids = [items[11]!, ...items.slice(0, 11)].map((it) => it.id);
+      expect(await resumed(["reels"], ids)).toEqual(told(items.slice(0, 6).map((it) => it.id), "created"));
+    });
+
+    it("a profile without highlights: its posts, whose number Instagram says, are still judged, in a Resume too", async () => {
+      const prof = synthetic("instagram");
+      await setProfile({ ...prof, items: prof.items.filter((_, i) => i !== 4) });
+      const ids = prof.items.map((it) => it.id);
+      expect(await resumed(["posts", "highlights"], ids)).toEqual({ ...told(ids, "created"), [ids[4]!]: "NOT_FOUND_OR_REMOVED" });
+    });
+
+    it("a missing highlight is not marked, and a Resume tells nothing of it: Instagram lists them in an order of its own, which the list does not say", async () => {
+      const prof = synthetic("instagram");
+      // In Instagram's order; the newest picture of the first is the oldest of all.
+      const highlights = [5, 50, 40, 30].map((day, i) => ({ id: `1790000000000004${i}`, title: `Highlight ${i}`, pictures: [{ id: `310000000000000004${i}`, timestamp: T0 + day * 86400 }] }));
+      await setProfile({ ...prof, highlights });
+      const p = await project();
+      const HIGHLIGHTS = { transcribe: false, contentTypes: ["highlights" as const] };
+      expect(await capture.captureProfile(p.id, IG_PROFILE, HIGHLIGHTS)).toMatchObject({ created: 4, listComplete: true });
+      await setProfile({ ...prof, highlights, cutAfter: 2 });
+      process.env.FAKE_TOOL_MODE = "enumshort";
+      expect(await capture.captureProfile(p.id, IG_PROFILE, HIGHLIGHTS)).toMatchObject({ status: "completed", listComplete: false, newlyUnavailable: 0 });
+      expect(await gone(p.id)).toEqual([]);
+      const [first, second, third, fourth] = highlights.map((h) => h.id);
+      expect(await resumed(["highlights"], [second!, third!, fourth!, first!])).toEqual(told([second!, first!], "created"));
+    });
   });
 
   describe("FR-1036: a profile's highlights", () => {
@@ -1080,7 +1179,11 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
       for (const sf of [one!, two!]) for (const f of ["/issued", "/identifiers/platformPostId", "/identifiers/url"]) expect([f, sf.verification[f]?.status]).toEqual([f, "verified"]);
       // When the signed-in person last watched it is stored nowhere (FR-1034).
       const holding: string[] = [];
-      for (const f of await walk(join(lib.root, p.folder))) if ((await readFile(join(lib.root, p.folder, f), "utf8")).includes(new Date(WATCHED * 1000).toISOString().slice(0, 10))) holding.push(f);
+      for (const f of await walk(join(lib.root, p.folder))) {
+        const text = await readFile(join(lib.root, p.folder, f), "utf8");
+        // Nor that the pictures are for close friends or subscribers only, and so that the signed-in person is one.
+        for (const w of [new Date(WATCHED * 1000).toISOString().slice(0, 10), "audience", "besties", "subscribers"]) if (text.includes(w)) holding.push(`${f}: ${w}`);
+      }
       expect(holding).toEqual([]);
       // Captured again, by the profile or by its own link: already there.
       expect(await capture.captureProfile(p.id, IG_PROFILE, HIGHLIGHTS)).toMatchObject({ created: 0, failed: 0, newlyUnavailable: 0 });

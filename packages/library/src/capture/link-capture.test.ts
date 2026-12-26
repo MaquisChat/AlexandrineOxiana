@@ -155,7 +155,7 @@ describe("stripSnapshot", () => {
 
   it("FR-1034: what a platform says about the signed-in person is dropped; the post's counts, the person's own counts and the channel owner's heart stay", () => {
     const s = stripSnapshot({
-      liked: true, has_liked: false, hasLiked: true, digged: true, collected: false, saved: true, viewer_has_saved: true,
+      audience: "besties", subscription: "subscribers", liked: true, has_liked: false, hasLiked: true, digged: true, collected: false, saved: true, viewer_has_saved: true,
       likes: 3, like_count: 4, following: 12, comment: { text: "t", is_favorited: true },
       stats: { diggCount: 10, collectCount: 5 }, author: { uniqueId: "a", relation: 2 },
       user: {

@@ -82,13 +82,15 @@ def test_gallery_dl_waits_before_files_it_downloads_and_not_for_a_list(worker, t
     monkeypatch.setenv("FAKE_ARGV_FILE", str(argv_file))
     monkeypatch.setenv("FAKE_WAITS_FILE", str(waits_file))
     seen = []
-    for url, params in [("https://www.instagram.com/someone/", {"flatList": True, "metadataOnly": True}), ("https://www.instagram.com/p/XYZ/", {})]:
+    for url, params in [("https://www.instagram.com/someone/", {"flatList": True, "metadataOnly": True}), ("https://www.instagram.com/p/XYZ/", {}),
+                        ("https://www.instagram.com/p/XYZ/", {"metadataOnly": True})]:
         job = worker.run("capture.download", url, str(tmp_path / f"g{len(seen)}"), {"tool": "gallery-dl", **params})
         assert job["status"] == "done", job
         args = json.loads(argv_file.read_text())
         assert not any("sleep-request" in a for a in args)
         seen.append((url, json.loads(waits_file.read_text().splitlines()[-1])["waits"], "--sleep" in args))
-    assert seen == [("https://www.instagram.com/someone/", 0, False), ("https://www.instagram.com/p/XYZ/", 1, True)]
+    # The details of a single post: this wait is the only one between one post and the next.
+    assert seen == [("https://www.instagram.com/someone/", 0, False), ("https://www.instagram.com/p/XYZ/", 1, True), ("https://www.instagram.com/p/XYZ/", 1, True)]
 
 
 @pytest.mark.parametrize("url,params", [
@@ -108,6 +110,8 @@ def test_gallery_dl_keeps_nothing_it_learned_about_a_person(worker, tmp_path, mo
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    argv_file = tmp_path / "argv.json"
+    monkeypatch.setenv("FAKE_ARGV_FILE", str(argv_file))
     names = []
     for n, name in enumerate(("Old Name", "New Name")):
         monkeypatch.setenv("FAKE_PERSON", json.dumps({"full_name": name}))
@@ -116,6 +120,9 @@ def test_gallery_dl_keeps_nothing_it_learned_about_a_person(worker, tmp_path, mo
         details = json.loads(Path(job["result"]["meta"]["infoJson"][0]).read_text())
         names += [details["user"]["full_name"]] if "user" in details else []
     assert names in ([], ["Old Name", "New Name"])
+    args = json.loads(argv_file.read_text())
+    settings = [b for a, b in zip(args, args[1:]) if a == "-o"]
+    assert "user-cache=memory" in settings and "cache.file=:memory:" in settings  # each by itself is enough
     assert [str(p.relative_to(home)) for p in home.rglob("*")] == []
 
 

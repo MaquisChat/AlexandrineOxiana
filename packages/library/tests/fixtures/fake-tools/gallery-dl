@@ -144,6 +144,8 @@ function highlightFiles(prof, h, user) {
       post_id: h.id, post_shortcode: lettersOf(h.id), post_url: `https://www.instagram.com/stories/highlights/${h.id}/`, type: "highlight", highlight_title: h.title,
       owner_id: "9990001", username: prof.handle, fullname: prof.displayName, post_date: date(h.seen ?? Math.max(...h.pictures.map((x) => x.timestamp))), date: date(pic.timestamp),
       count: h.pictures.length, category: "instagram", subcategory: "highlights", num: i + 1, media_id: pic.id, shortcode: lettersOf(pic.id),
+      // For whom the picture is: the signed-in person is one of the owner's close friends, or pays for it.
+      audience: "besties", subscription: "subscribers",
       display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", video_url: null, width: 1080, width_original: 1080, height: 1920, height_original: 1920, tagged_users: [],
       filename: `pic${pic.id}_n`, extension: "jpg",
     },
@@ -154,11 +156,13 @@ function profileRun(prof) {
   // `place`: the name of the post's place, when it has one. A reel (`listing`) is listed with a video and its /reel/
   // address; one with its own sound (`ownSound`) as a post of two files under /p/, of which the sound is not written.
   const video = (it) => it.listing === "reels" || it.ownSound;
+  // As with the real tool, the names of a post's files do not sort in its order.
+  const fileOf = (it, n) => `${it.id}_${(n * 7) % 10}${n}.jpg`;
   const kind = (it) => (video(it) && !it.ownSound ? "reel" : "post");
   const meta = (it, user) => ({
     category: "instagram", subcategory: "post", post_shortcode: it.id, shortcode: it.id, post_id: `3${it.id.length}000`, likes: 7, liked: true, pinned: it.pinned ? [9990001] : [], description: it.caption,
     ...(it.place ? placeOf(it.place) : {}),
-    username: prof.handle, fullname: prof.displayName, owner_id: "9990001", post_date: date(it.timestamp), date: date(it.timestamp), type: kind(it), count: it.ownSound ? 2 : (it.count ?? 1),
+    username: prof.handle, fullname: prof.displayName, owner_id: "9990001", ...(it.timestamp === undefined ? {} : { post_date: date(it.timestamp), date: date(it.timestamp) }), type: kind(it), count: it.ownSound ? 2 : (it.count ?? 1),
     ...((it.count ?? 1) > 1 ? { sidecar_media_id: `3${it.id.length}000`, sidecar_shortcode: it.id } : {}), video_url: video(it) ? "https://scontent.example/v.mp4?_nc_ht=SECRET&oh=1&oe=2" : null,
     post_url: `https://www.instagram.com/${kind(it) === "reel" ? "reel" : "p"}/${it.id}/`, display_url: "https://scontent.example/x.jpg?_nc_ht=SECRET&oh=1&oe=2", tagged_users: [], ...(user ? { user } : {}),
   });
@@ -182,7 +186,7 @@ function profileRun(prof) {
       process.exit(4);
     }
     const it = prof.items[pos];
-    for (let n = 1; n <= (it.count ?? 1); n++) put(`${it.id}_${n}.jpg`, { ...meta(it), num: n }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${it.id} ${n}`);
+    for (let n = 1; n <= (it.count ?? 1); n++) put(fileOf(it, n), { ...meta(it), num: n }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${it.id} ${n}`);
     process.exit(0);
   }
   if (!url.includes(`instagram.com/${prof.handle}/`)) return;
@@ -194,7 +198,7 @@ function profileRun(prof) {
   let items =
     listing === "highlights"
       ? highlights.map((h) => highlightFiles(prof, h, user))
-      : [...inList.filter((it) => it.pinned), ...inList.filter((it) => !it.pinned)].map((it) => Array.from({ length: it.count ?? 1 }, (_, i) => [`${it.id}_${i + 1}.jpg`, { ...meta(it, user), num: i + 1 }]));
+      : [...inList.filter((it) => it.pinned), ...inList.filter((it) => !it.pinned)].map((it) => Array.from({ length: it.count ?? 1 }, (_, i) => [fileOf(it, i + 1), { ...meta(it, user), num: i + 1 }]));
   // enumpartial: the list breaks off with an error after `cutAfter` posts; enumshort: it ends there without a word, as
   // the real one does when the platform gives no further page.
   // enumbroken: after `cutAfter` posts comes one the platform refuses to give out, which ends the list there.

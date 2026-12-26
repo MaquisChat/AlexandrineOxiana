@@ -184,7 +184,7 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
       const highlight = d.type === "highlight";
       const id = (highlight ? str(d.post_id) : undefined) ?? str(d.post_shortcode) ?? str(d.shortcode);
       const url = id ? entryLink(platform, id, d.post_url, profile.handle) : undefined;
-      if (!id || !url) continue;
+      if (!id || !url || seen.has(id)) continue;
       // A highlight's post_date is the time the signed-in person last watched it; its own is that of its newest picture.
       const newest = highlight ? Math.max(...docs.flatMap((x) => (isRecord(x) && str(x.post_id) === id ? [gdlTime(x.date) ?? -Infinity] : []))) : undefined;
       const ts = highlight ? (Number.isFinite(newest) ? newest : undefined) : (gdlTime(d.post_date) ?? gdlTime(d.date));

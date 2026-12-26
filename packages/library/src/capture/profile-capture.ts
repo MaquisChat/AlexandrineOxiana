@@ -265,7 +265,8 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
   /**
    * FR-1035: Instagram does not say how many reels or highlights there are, and the tool says nothing when such a list
    * ends early. By listing, the time of the last post it shows (a pinned one comes first whatever its age, so it is no
-   * end): what is older may lie beyond the end of the list, which proves nothing about it.
+   * end): what is older may lie beyond the end of the list, which proves nothing about it. Highlights stand in an order
+   * of Instagram's own, which the tool's files do not tell: nothing says that a missing one lies before the end.
    */
   const ends = new Map<string, number>();
   for (const res of results) {
@@ -279,7 +280,7 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
       incompleteListings.add(res.listing.listing);
     }
     if (tool === "gallery-dl" && reported === undefined) {
-      ends.set(res.listing.listing, Math.min(...en.entries.filter((e) => !e.pinned).map((e) => e.timestamp ?? Infinity)));
+      ends.set(res.listing.listing, res.listing.listing === "highlights" ? Infinity : Math.min(...en.entries.filter((e) => !e.pinned).map((e) => e.timestamp ?? Infinity)));
     }
     for (const e of unique) {
       listedIds.add(e.id);
@@ -287,6 +288,13 @@ function readListings(results: ListingResult[], c: ClassifiedUrl, tool: CaptureT
     }
   }
   return { profile: profile ?? { links: [] }, listed, listedIds, incompleteListings, ends };
+}
+
+/** Instagram's letters for a post are a number that grows with time (a private account's have more behind them). */
+function madeBefore(a: string, b: string): boolean {
+  const all = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const number = (id: string) => [...id.slice(0, 11)].reduce((n, x) => n * 64n + BigInt(Math.max(0, all.indexOf(x))), 0n);
+  return number(a) < number(b);
 }
 
 /** The listed posts within the date limits (`dated`), and also within the maximum (`entries`). */
@@ -768,11 +776,25 @@ export function createProfileCapture(core: CaptureCore) {
       // Only a whole and plausible listing proves an id gone (R678): the same test as the whole list
       // below, without the run's dates and maximum, which no longer cut a Resume's listing (R677).
       // Otherwise an id not listed is told nothing: it stays to do, and the next Resume takes it.
-      const provesGone = incompleteListings.size === 0 && plausible && !(listed.length === 0 && checked.length > 0);
-      // A list without a number (`ends`, FR-1035) proves an id gone only when one that was listed after it is still there.
-      const shown = new Set(listed.filter((e) => !e.pinned).map((e) => e.id));
-      const lookedFor = ends.size ? ids.slice(0, Math.max(0, ...ids.map((id, i) => (shown.has(id) ? i : 0)))) : ids;
-      if (provesGone) unlisted = lookedFor.filter((id) => !listedIds.has(id)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: fallbackListing }));
+      const provesGone = plausible && !(listed.length === 0 && checked.length > 0);
+      const lists = results.map((r) => r.listing.listing);
+      /**
+       * FR-1035: Instagram's lists are looked at one by one. The ids stand list after list, so one that is missing is of
+       * the list of its listed neighbours, or of one between them (a highlight, known by its number, of none of these),
+       * and each of these must prove it gone. A list without a number (`ends`) does so only when a post it listed after
+       * the id is still there, and is older: an old one that was pinned then stands first too.
+       */
+      const goneFrom = (id: string, i: number): boolean => {
+        if (tool !== "gallery-dl") return incompleteListings.size === 0;
+        if (/^\d{14,}$/.test(id)) return false; // a highlight: see `readListings`
+        const after = ids.slice(i + 1).flatMap((x) => pool.get(x) ?? []);
+        const before = ids.slice(0, i).filter((x) => pool.has(x)).at(-1);
+        const from = before === undefined ? 0 : lists.indexOf(pool.get(before)!.listing);
+        const to = after.length ? lists.indexOf(after[0]!.listing) : lists.length - 1;
+        const its = lists.slice(from, to + 1).filter((l) => l !== "highlights");
+        return its.length > 0 && its.every((l) => !incompleteListings.has(l) && (!ends.has(l) || after.some((e) => e.listing === l && !e.pinned && madeBefore(e.id, id))));
+      };
+      if (provesGone) unlisted = ids.filter((id, i) => !listedIds.has(id) && goneFrom(id, i)).map((id) => ({ id, url: postUrl(platform, id, handle) ?? "", raw: {}, listing: fallbackListing }));
     }
     const freshIds = new Set(fresh.map((e) => e.id));
     check();
@@ -1331,7 +1353,10 @@ function reportText(platform: Platform, label: string, r: ProfileCaptureReport, 
       ? "The whole profile was listed, so posts missing from it were checked."
       : wholeList
         ? "The whole profile was listed, but the capture did not finish, so posts missing from it were not checked."
-        : "The profile was not listed completely (cut short, or limited by date, type or number), so no post was marked as no longer available.",
+        : // FR-1035: a list that was not whole can still have shown that a post is gone.
+          r.newlyUnavailable
+          ? plainReason("LIST_INCOMPLETE")
+          : "The profile was not listed completely (cut short, or limited by date, type or number), so no post was marked as no longer available.",
   ];
   const problems = r.items.filter((o) => o.status === "failed" || o.status === "incomplete");
   if (problems.length) {
