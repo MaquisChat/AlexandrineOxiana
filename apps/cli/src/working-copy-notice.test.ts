@@ -1,7 +1,7 @@
 /**
- * Decision 38 (b), task 1, on the command line: `transcribe` and `capture` say once, before the work begins, that the app
+ * Decision 38 (b), task 1, on the command line: `transcribe`, `capture` and `capture-profile` say once, before the work begins, that the app
  * keeps an unencrypted copy in a private folder of this computer, for an encrypted project only. It is a progress line
- * (standard error), so `--json` output stays clean. The media worker is the stand-in that answers transcriptions; each
+ * (standard error), so `--json` output stays clean. The media worker is the stand-in that answers transcriptions and the listing of a channel; each
  * command has a temporary place of its own, where it leaves no working copy behind.
  */
 import { spawn } from "node:child_process";
@@ -14,6 +14,7 @@ import { OPEN_GOV, PASS, addSource, makeKit, makeProject, scratchFile, type Kit 
 const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const NOTICE = "While this job runs, the app keeps a temporary, unencrypted copy in a private folder on this computer. It removes the copy when the job ends or you lock the project.";
 const LINK = "https://www.youtube.com/watch?v=aoTest00001";
+const CHANNEL = "https://www.youtube.com/@aotest";
 
 let kit: Kit;
 let env: NodeJS.ProcessEnv;
@@ -74,10 +75,27 @@ it("capture: once for an encrypted project, before the first link", async () => 
   expect(await left()).toEqual([]);
 });
 
-it("neither says it of a project that is not encrypted", async () => {
+it("capture-profile: once for an encrypted project, before the first video; the output for programs has none of it", async () => {
+  // The stand-in worker lists two videos and downloads neither.
+  const videos = ["Captured 1 of 2 posts", "Captured 2 of 2 posts"];
+  const r = await ao("capture-profile", CHANNEL, "--project", "Sealed");
+  expect(lines(r.stderr)).toEqual([NOTICE, ...videos]);
+  expect(r.stdout).not.toContain("unencrypted copy");
+  expect(await left()).toEqual([]);
+
+  const j = await ao("--json", "capture-profile", CHANNEL, "--project", "Sealed");
+  expect(lines(j.stderr)).toEqual([NOTICE, ...videos]);
+  expect(JSON.parse(j.stdout).items).toHaveLength(2);
+  expect(j.stdout).not.toContain("unencrypted copy");
+  expect(await left()).toEqual([]);
+});
+
+it("none of them says it of a project that is not encrypted", async () => {
   const t = await ao("transcribe", recording.Plain!, "--project", "Plain");
   expect(t.code, t.stderr).toBe(0);
   expect(lines(t.stderr)).toEqual(["Transcribing (this can take a while)..."]);
   const c = await ao("capture", LINK, "--project", "Plain", "--no-transcribe");
   expect(lines(c.stderr)).toEqual(["[1/1] failed"]);
+  const p = await ao("capture-profile", CHANNEL, "--project", "Plain");
+  expect(lines(p.stderr)).toEqual(["Captured 1 of 2 posts", "Captured 2 of 2 posts"]);
 });

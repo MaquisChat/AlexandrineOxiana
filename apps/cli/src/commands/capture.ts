@@ -97,6 +97,7 @@ export function registerCapture(program: Command): void {
         await ensureCookieAcknowledgement(s, project, browser, o.acknowledgeCookies === true);
         const worker = await s.needWorker();
         const capture = createLinkCapture({ repo: s.repo, worker: worker.client, ...(s.index ? { index: s.index } : {}), ...rateLimitWaitOverride() });
+        await sayWorkingCopy(s, project.id, out);
         const tty = Boolean(process.stderr.isTTY);
         const report = await capture.captureProfile(
           project.id,
