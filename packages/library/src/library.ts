@@ -5,7 +5,7 @@ import { basename, join, resolve } from "node:path";
 import { newId } from "@ao/core";
 import type { Deps } from "./deps.js";
 import { beforePlace, writeFileAtomic } from "./fs/atomic.js";
-import { CloseInsideChangeError } from "./repo/errors.js";
+import { CloseInsideChangeError, ReadOnlyLibraryError } from "./repo/errors.js";
 import {
   LockNotWritableError,
   NOT_WRITABLE_CODES,
@@ -756,6 +756,10 @@ export async function confirmLock(lib: Library): Promise<void> {
 export async function holdsLibrary(lib: Library): Promise<boolean> {
   await confirmLock(lib);
   return lib.mode === "read-write" && !lockLost(lib) && lockSure(lib);
+}
+/** `holdsLibrary` for a step that is refused without the lock (FR-1188): awaited directly before it writes. */
+export async function holdLibrary(lib: Pick<Library, "mode" | "readOnlyReason">): Promise<void> {
+  if (!(await holdsLibrary(lib as Library))) throw new ReadOnlyLibraryError(lib.readOnlyReason);
 }
 /** FR-1151, package-internal: a change or an opening was left unfinished for want of an answer: the handle turns read-only. */
 export function giveUpLock(lib: Library): void {

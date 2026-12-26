@@ -24,8 +24,9 @@ import { primary, type SourceFile } from "@ao/core";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import {
   claimedByOlderBuild, errorCode, readJobJournal, updateJobRecords,
-  type JobRecord, type JobStatus, type ProjectKey, type TranscriptionEntryData, type TranscriptionListData,
+  type JobRecord, type JobStatus, type ProjectKey, type TranscriptionEntryData, type TranscriptionListData, type Hold,
 } from "../job-journal.js";
+import { holdLibrary } from "../library.js";
 import { NotFoundError, ReadOnlyLibraryError } from "../repo/errors.js";
 import { authorizeProcessing, projectDataKey, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
 import { recordingOf } from "../transcription-jobs.js";
@@ -63,15 +64,17 @@ interface Place {
   folder: string;
   key: ProjectKey;
 }
+/** Where to write, and what is asked before each write (FR-1188). */
+type WritePlace = Place & { hold: Hold };
 
 function place(repo: Repo, projectId: string): Place {
   return { root: repoLibrary(repo).root, folder: repo.getProject(projectId).folder, key: projectDataKey(repo, projectId) };
 }
 
-function writable(repo: Repo, projectId: string): Place {
+function writable(repo: Repo, projectId: string): WritePlace {
   const library = repoLibrary(repo);
   if (library.mode !== "read-write") throw new ReadOnlyLibraryError(library.readOnlyReason);
-  return place(repo, projectId);
+  return { ...place(repo, projectId), hold: () => holdLibrary(library) };
 }
 
 const positive = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined);
@@ -174,7 +177,7 @@ export async function addToTranscriptionList(repo: Repo, projectId: string, item
     });
     const { data } = listOf(records);
     return [...recs, listRecord(projectId, records, { ...data, total: data.total + fresh.length }, at)];
-  });
+  }, p.hold);
   return { added };
 }
 
@@ -236,7 +239,7 @@ export async function markTranscriptionEntry(
     const rec: JobRecord = { ...base, status: next.status, updatedAt: at, entry, ...(error !== undefined ? { error } : {}) };
     const { data } = listOf(records);
     return [rec, listRecord(projectId, records, moved(data, old.status, next.status), at)];
-  });
+  }, p.hold);
   return moves;
 }
 
@@ -262,7 +265,7 @@ export async function setTranscriptionListState(
     const { data } = listOf(records);
     const why = state === "paused" && extra ? { ...(extra.tool !== undefined ? { tool: extra.tool } : {}), ...(extra.stalled ? { stalled: true } : {}) } : {};
     return [listRecord(projectId, records, { ...plain(data), state, ...why }, repoClock(repo)().toISOString())];
-  });
+  }, p.hold);
 }
 
 /**
@@ -286,6 +289,6 @@ export async function stopTranscriptionList(repo: Repo, projectId: string): Prom
     const emptied: TranscriptionListData = { ...plain(data), state: "running", total: 0, done: 0, failed: 0 };
     if (recs.length === 0 && data.state === "running" && data.total === 0 && data.done === 0 && data.failed === 0 && data.tool === undefined && !data.stalled) return [];
     return [...recs, listRecord(projectId, records, emptied, at)];
-  });
+  }, p.hold);
   return { jobIds };
 }

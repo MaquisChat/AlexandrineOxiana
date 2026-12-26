@@ -5,7 +5,7 @@ import { newId } from "@ao/core";
 import type { KeyRing } from "../crypto/keys.js";
 import { renameWithRetry } from "../fs/atomic.js";
 import { hasNoName, openForOverwrite, overwriteThrough, sameFile } from "../fs/shred.js";
-import type { Library } from "../library.js";
+import { holdLibrary, type Library } from "../library.js";
 import { ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
 import { maySourceFolder, readMaybe } from "../repo/io.js";
 import { REVIEW_FILE, parseReviewFile, reviewRow, type ReviewItemRow } from "../repo/review.js";
@@ -17,7 +17,7 @@ import {
   type IndexDb,
 } from "./db.js";
 import { readIndexTexts, readSource } from "./load.js";
-import { JOBS_FILE, markLegacyJobs, readJobJournal, refreshJobRows, upgradeLegacyJobs, upsertJobRow, type JobRecord } from "../job-journal.js";
+import { JOBS_FILE, markLegacyJobs, readJobJournal, refreshJobRows, upgradeLegacyJobs, upsertJobRow, type Hold, type JobRecord } from "../job-journal.js";
 import { indexUnlockedProject } from "./sink.js";
 
 export interface RebuildResult {
@@ -347,7 +347,7 @@ async function runRebuild(
   // project now indexed as a locked project is (manifest-level rows). Retries are bounded; then the refusal stands.
   for (let attempt = 0; ; attempt++) {
     try {
-      const result = await rebuildOnce(handle, keyRing, onProgress, opts, projectsAsOpened(library), destructions);
+      const result = await rebuildOnce(handle, keyRing, onProgress, opts, projectsAsOpened(library), destructions, () => holdLibrary(library));
       // The pass outcome is available to the caller without changing the serialized rebuild report.
       Object.defineProperty(result, "dirty", { enumerable: false });
       return result;
@@ -364,6 +364,7 @@ async function rebuildOnce(
   opts: RebuildOptions,
   opened: ProjectsAsOpened | undefined,
   destructions: Promise<void>[],
+  hold: Hold,
 ): Promise<RebuildResult> {
   const root = handle.root;
   const start = handle.writesBegun;
@@ -400,7 +401,7 @@ async function rebuildOnce(
   try {
     const old = handle.isOpen ? handle.db : undefined;
     // Job rows from before the journal are written into the journals first (R31 upgrade).
-    const legacy = old ? await upgradeLegacyJobs(old, root, keyRing) : undefined;
+    const legacy = old ? await upgradeLegacyJobs(old, root, keyRing, hold) : undefined;
     const carried = readCarried(old);
     nextDb = openIndexAt(tmp);
     // Keep the replacement marked through the rename. Only a clean pass clears the live mark.

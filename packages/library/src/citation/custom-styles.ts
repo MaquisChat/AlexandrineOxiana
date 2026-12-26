@@ -53,9 +53,9 @@ import {
   type CslLoader,
   type StyleEntry,
 } from "@ao/core";
-import { writeSmallFileAtomic } from "../fs/atomic.js";
+import { beforePlace, writeSmallFileAtomic } from "../fs/atomic.js";
 import { prescanXml } from "../import/zotero-rdf.js";
-import type { Library } from "../library.js";
+import { holdLibrary, type Library } from "../library.js";
 import { makeInside } from "../repo/io.js";
 import { appendLibraryEvent, authorizeProcessing, type Repo } from "../repo/repo.js";
 import { HelperBudget } from "./sandbox-input.js";
@@ -500,9 +500,10 @@ export async function addCustomStyle(repo: Repo, projectId: string, xml: string,
     }
 
     await authorizeProcessing(repo, projectId, { action: "store", store: { identifiable: false, hasLocation: false } }, { op: "style.add" });
+    await holdLibrary(lib);
     await makeInside(lib.root, dir, 0o700);
     const target = join(dir, `${id}.csl`);
-    await writeSmallFileAtomic(target, xml, { mode: 0o600 });
+    await writeSmallFileAtomic(target, xml, { mode: 0o600, [beforePlace]: () => holdLibrary(lib) }); // FR-1188
     // Audited once the file exists: a failed write imported nothing.
     await appendLibraryEvent(repo, projectId, "style.add", { styleId: id, sha256: hash, bytes: Buffer.byteLength(xml, "utf8") });
     return id;

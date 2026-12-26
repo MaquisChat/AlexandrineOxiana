@@ -156,7 +156,7 @@ import {
 } from "./export/backup.js";
 import { DESTRUCTION_CERTIFICATE, amendmentNumber, goesWithDestroyed } from "./repo/destroy.js";
 import { DestroyPlanStaleError, LibraryClosedError, NotFoundError } from "./repo/errors.js";
-import { closingSignal, isClosed, MOVED_MARKER, onClose, projectMovedAway, type Library } from "./library.js";
+import { closingSignal, holdsLibrary, isClosed, MOVED_MARKER, onClose, projectMovedAway, type Library } from "./library.js";
 import { SimulatedCrash } from "./repo/seams.js";
 import {
   amendProjectDestruction,
@@ -1161,7 +1161,8 @@ async function resumeLocked(repo: Repo, hold: MaintenanceHold, projectId: string
   const lib = repoLibrary(repo);
   // Nothing can be recorded in a read-only library, nor read or recorded in a locked project. Nor in a closed one
   // (R551 M6): the pass ends there, recording nothing — no finding, no failure, no attempt.
-  if (isClosed(lib) || lib.mode !== "read-write" || !repo.isUnlocked(projectId)) return [];
+  // Nor (FR-1188) in one whose lock is not surely this computer's: the next pass, or the other computer's, does it.
+  if (isClosed(lib) || !(await holdsLibrary(lib)) || !repo.isUnlocked(projectId)) return [];
   const dirRel = `${repo.getProject(projectId).folder}/retention`;
   const view = await scan(repo, projectId).catch((err: unknown) => {
     if (err instanceof LibraryClosedError) return undefined; // closed while it began: as above
@@ -1963,7 +1964,7 @@ async function syncOldCopies(
  */
 export function recordOldCopyDeleted(repo: Repo, projectId: string, id: string): Promise<void> {
   return withProjectMaintenance(repo, projectId, async () => {
-    if (isClosed(repoLibrary(repo)) || repoLibrary(repo).mode !== "read-write" || !repo.isUnlocked(projectId)) return;
+    if (isClosed(repoLibrary(repo)) || !(await holdsLibrary(repoLibrary(repo))) || !repo.isUnlocked(projectId)) return;
     const view = await scan(repo, projectId);
     if (!view.list.some((a) => a.oldCopies.has(id))) return;
     let holds: boolean | undefined;

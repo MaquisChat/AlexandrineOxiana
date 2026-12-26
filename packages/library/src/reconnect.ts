@@ -27,6 +27,7 @@ import {
   markOnline,
   openLibrary,
   readLibraryMeta,
+  holdLibrary,
   holdsLibrary,
   type Library,
   type OpenOptions,
@@ -895,7 +896,7 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
         };
         try {
           if (!(await holdsLock(library))) throw new Error("not held");
-          await writeAttention(root, rel, rec);
+          await writeAttention(root, rel, rec, () => holdLibrary(library));
           marked++;
         } catch {
           try {

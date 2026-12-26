@@ -23,7 +23,7 @@
 import * as fsp from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { LibraryRelativePath, type EntityType } from "@ao/core";
-import { isTempNameOf, writeFileAtomic } from "./fs/atomic.js";
+import { beforePlace, isTempNameOf, writeFileAtomic } from "./fs/atomic.js";
 import type { KeyRing } from "./crypto/keys.js";
 import { getMeta, setMeta, type IndexDb } from "./index/db.js";
 import { listProjectEntries, projectKey } from "./index/changes.js";
@@ -374,25 +374,34 @@ function encode(rec: JobRecord, key: ProjectKey): string {
 }
 
 /**
+ * FR-1188: awaited directly before each step that writes into a journal: throws unless the library is surely this
+ * computer's still (`holdLibrary`; asleep since, the lock is asked again).
+ */
+export type Hold = () => Promise<void>;
+
+/**
  * Removes what a crash during compaction left in `jobs/`: regular files named exactly as
  * `writeFileAtomic` names its temporary copy of the journal. Called in the file's turn, when no
  * compaction of this process is writing one (the library lock makes it the only writer).
  */
-async function sweepCompactionTemps(root: string, projectRel: string): Promise<void> {
+async function sweepCompactionTemps(root: string, projectRel: string, hold?: Hold): Promise<void> {
   const dir = join(root, ...projectRel.split("/"), "jobs");
   const names = await fsp.readdir(dir).catch(() => [] as string[]);
   for (const n of names) {
     // A temporary file of `writeFileAtomic` for the journal: the writer's own pattern (FR-784, R736 2).
     if (!isTempNameOf(n, basename(JOBS_FILE))) continue;
     const st = await fsp.lstat(join(dir, n)).catch(() => null);
-    if (st?.isFile()) await fsp.rm(join(dir, n), { force: true }).catch(() => {});
+    if (!st?.isFile()) continue;
+    await hold?.(); // another computer that has the library now may be writing one
+    await fsp.rm(join(dir, n), { force: true }).catch(() => {});
   }
 }
 
-async function prepare(root: string, projectRel: string): Promise<string> {
+async function prepare(root: string, projectRel: string, hold?: Hold): Promise<string> {
   const projectDir = join(root, ...projectRel.split("/"));
   const path = journalPath(root, projectRel);
   await assertContained(projectDir, join(projectDir, "jobs"));
+  await hold?.();
   await makeInside(projectDir, join(projectDir, "jobs"), 0o700);
   await assertContained(projectDir, path);
   return path;
@@ -402,19 +411,22 @@ async function prepare(root: string, projectRel: string): Promise<string> {
  * Appends records durably (one write, one fsync for all of them). An incomplete last line left by
  * an earlier failed append is cut off first (it was never a record, R28).
  */
-export async function appendJobRecords(root: string, projectRel: string, key: ProjectKey, recs: JobRecord[]): Promise<void> {
+export async function appendJobRecords(root: string, projectRel: string, key: ProjectKey, recs: JobRecord[], hold?: Hold): Promise<void> {
   if (recs.length === 0) return;
-  await serialize(journalPath(root, projectRel), () => appendNow(root, projectRel, key, recs));
+  await serialize(journalPath(root, projectRel), () => appendNow(root, projectRel, key, recs, hold));
 }
 
 /** The append itself; callers hold the file's turn in `serialize`. */
-async function appendNow(root: string, projectRel: string, key: ProjectKey, recs: JobRecord[]): Promise<void> {
+async function appendNow(root: string, projectRel: string, key: ProjectKey, recs: JobRecord[], hold?: Hold): Promise<void> {
   if (recs.length === 0) return;
   const text = recs.map((r) => `${encode(r, key)}\n`).join("");
-  const path = await prepare(root, projectRel);
+  const path = await prepare(root, projectRel, hold);
   const torn = await incompleteTail(path);
-  if (torn) await truncateDurable(path, torn.keep);
-  await appendDurable(path, text, FILE_MODE);
+  if (torn) {
+    await hold?.();
+    await truncateDurable(path, torn.keep);
+  }
+  await appendDurable(path, text, FILE_MODE, hold, hold && (() => hold().then(() => true, () => false)));
 }
 
 /**
@@ -431,12 +443,13 @@ export async function claimJobRecord(
   key: ProjectKey,
   expected: JobRecord,
   next: JobRecord,
+  hold?: Hold,
 ): Promise<boolean> {
   return serialize(journalPath(root, projectRel), async () => {
     const journal = await readJobJournal(root, projectRel, expected.projectId, key);
     const newest = journal.records.get(expected.id);
     if (!newest || !isPending(newest) || JSON.stringify(newest) !== JSON.stringify(expected)) return false;
-    await appendNow(root, projectRel, key, [next]);
+    await appendNow(root, projectRel, key, [next], hold);
     return true;
   });
 }
@@ -445,11 +458,11 @@ export async function claimJobRecord(
  * Appends the first record of a job whose id the caller chose (Task 62), only if the journal has no
  * record of that id yet (checked and appended in the file's turn). False: the id is taken.
  */
-export async function appendNewJobRecord(root: string, projectRel: string, key: ProjectKey, rec: JobRecord): Promise<boolean> {
+export async function appendNewJobRecord(root: string, projectRel: string, key: ProjectKey, rec: JobRecord, hold?: Hold): Promise<boolean> {
   return serialize(journalPath(root, projectRel), async () => {
     const journal = await readJobJournal(root, projectRel, rec.projectId, key);
     if (journal.records.has(rec.id)) return false;
-    await appendNow(root, projectRel, key, [rec]);
+    await appendNow(root, projectRel, key, [rec], hold);
     return true;
   });
 }
@@ -465,12 +478,13 @@ export async function updateJobRecords(
   projectId: string,
   key: ProjectKey,
   fn: (records: ReadonlyMap<string, JobRecord>) => JobRecord[],
+  hold?: Hold,
 ): Promise<ReadonlyMap<string, JobRecord>> {
   return serialize(journalPath(root, projectRel), async () => {
     const parsed = await readJobJournal(root, projectRel, projectId, key);
     const records = parsed.records;
     const next = fn(records);
-    await appendNow(root, projectRel, key, next);
+    await appendNow(root, projectRel, key, next, hold);
     for (const r of next) {
       records.delete(r.id);
       records.set(r.id, r);
@@ -479,7 +493,7 @@ export async function updateJobRecords(
     const lines = parsed.lines + next.length;
     const superseded = lines - records.size - parsed.unreadable.length;
     if (lines > UPDATE_COMPACT_LINES && superseded * 2 > lines) {
-      const dropped = await compactNow(root, projectRel, projectId, key, UPDATE_COMPACT_LINES, Date.now());
+      const dropped = await compactNow(root, projectRel, projectId, key, UPDATE_COMPACT_LINES, Date.now(), hold);
       for (const id of dropped ?? []) records.delete(id);
     }
     return records;
@@ -558,14 +572,15 @@ export async function compactJobJournal(
   key: ProjectKey,
   minLines = COMPACT_MIN_LINES,
   now = Date.now(),
+  hold?: Hold,
 ): Promise<boolean> {
-  return serialize(journalPath(root, projectRel), async () => (await compactNow(root, projectRel, projectId, key, minLines, now)) !== undefined);
+  return serialize(journalPath(root, projectRel), async () => (await compactNow(root, projectRel, projectId, key, minLines, now, hold)) !== undefined);
 }
 
 /** The compaction itself; callers hold the file's turn in `serialize`. Returns the ids dropped, or undefined when not rewritten. */
-async function compactNow(root: string, projectRel: string, projectId: string, key: ProjectKey, minLines: number, now: number): Promise<Set<string> | undefined> {
+async function compactNow(root: string, projectRel: string, projectId: string, key: ProjectKey, minLines: number, now: number, hold?: Hold): Promise<Set<string> | undefined> {
   const path = journalPath(root, projectRel);
-  await sweepCompactionTemps(root, projectRel);
+  await sweepCompactionTemps(root, projectRel, hold);
   const raw = await readMaybe(path);
   if (!raw) return undefined;
   const parsed = parseJobJournal(raw.toString("utf8"), projectId, key ? key.key : null);
@@ -573,12 +588,12 @@ async function compactNow(root: string, projectRel: string, projectId: string, k
   const kept = parsed.latestLines.size - drop.size + parsed.unreadable.length;
   // R400 (e): a journal that still holds a line with an absolute path is compacted whatever its size.
   if (!parsed.absolutePaths && (parsed.lines <= minLines || (drop.size === 0 && kept * 2 > parsed.lines))) return undefined;
-  await prepare(root, projectRel);
+  await prepare(root, projectRel, hold);
   const lines = [
     ...parsed.unreadable,
     ...[...parsed.latestLines].filter(([id]) => !drop.has(id)).map(([id, l]) => relativeLine(root, parsed.records.get(id)!, key) ?? l),
   ];
-  await writeFileAtomic(path, lines.map((l) => `${l}\n`).join(""), { mode: FILE_MODE });
+  await writeFileAtomic(path, lines.map((l) => `${l}\n`).join(""), { mode: FILE_MODE, ...(hold ? { [beforePlace]: hold } : {}) });
   return drop;
 }
 
@@ -699,7 +714,7 @@ async function legacyJob(row: LegacyRow, key: ProjectKey, root: string): Promise
  * legacy mark is cleared and later calls return at once. Runs at a rebuild, at an unlock and when
  * jobs are resumed at launch. Writes files: call only for a read-write library.
  */
-export async function upgradeLegacyJobs(db: IndexDb, root: string, keyRing: Pick<KeyRing, "get">): Promise<LegacyUpgrade> {
+export async function upgradeLegacyJobs(db: IndexDb, root: string, keyRing: Pick<KeyRing, "get">, hold?: Hold): Promise<LegacyUpgrade> {
   const out: LegacyUpgrade = { migrated: 0, waiting: [], dropped: 0, errors: [] };
   if (getMeta(db, LEGACY_JOBS_META) === undefined) return out;
   const rows = db.prepare("SELECT id, project_id, kind, status, payload_json, created_at FROM jobs ORDER BY created_at, id").all() as LegacyRow[];
@@ -748,7 +763,7 @@ export async function upgradeLegacyJobs(db: IndexDb, root: string, keyRing: Pick
           ...(UNFINISHED.has(status) && !job ? { error: job === null ? "INPUT_NOT_FOUND" : "UNRECOVERABLE" } : {}),
         });
       }
-      await appendJobRecords(root, entry.rel, k, recs);
+      await appendJobRecords(root, entry.rel, k, recs, hold);
       out.migrated += recs.length;
       const after = await readJobJournal(root, entry.rel, projectId, k);
       // The rows become cache rows: no payload left in the database.

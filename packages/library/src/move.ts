@@ -26,7 +26,7 @@ import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { beforePlace, copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
-import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdsLibrary, isClosed, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
+import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdLibrary, holdsLibrary, isClosed, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
 import { acquireLock, lockStamp, peekLock, readLock, releaseLock, startHeartbeat } from "./lock.js";
 import {
@@ -409,6 +409,17 @@ async function readJournal(dest: string): Promise<Journal | null> {
   }
 }
 const writeJournal = (dest: string, j: Journal) => writeFileAtomic(join(dest, MOVE_JOURNAL), JSON.stringify(j));
+/**
+ * FR-1188: the journal of a running switch, written again only while it is still there. Gone, the move was finished while
+ * this computer slept (by another program of it): written anew it would close a library that may be in use by now. The
+ * steps left then run without it; each is made once however often it runs.
+ */
+async function rewriteJournal(dest: string, j: Journal): Promise<void> {
+  const place = join(dest, MOVE_JOURNAL);
+  const gone = new Error("the journal is gone");
+  const there = () => fsp.lstat(place).then(() => {}, (e: NodeJS.ErrnoException) => Promise.reject(e.code === "ENOENT" ? gone : e));
+  await writeFileAtomic(place, JSON.stringify(j), { [beforePlace]: there }).catch((e: unknown) => (e === gone ? undefined : Promise.reject(e)));
+}
 
 /** `.tmp/txn-*.json` write-ahead markers, including ones recovery cannot parse (those block too). */
 async function markerFiles(root: string): Promise<number> {
@@ -932,7 +943,7 @@ async function refuseUnaccepted(lib: Library, dest: string, plan: MovePlan, excl
     let unrecorded = false;
     for (const p of denied) {
       const reason = p.decision.result === "deny" ? p.decision.reason : "";
-      const w = await auditOrMark(lib.root, p.projectId, p.folder, opts.sourceRepo, lib, "move", details, { actor: opts.actor, deps }, { libraryId: lib.id, held: await holdsLock(lib) }, { reason });
+      const w = await auditOrMark(lib.root, p.projectId, p.folder, opts.sourceRepo, lib, "move", details, { actor: opts.actor, deps }, { libraryId: lib.id, held: (await holdsLock(lib)) ? lib : undefined }, { reason });
       if (w?.includes("either")) unrecorded = true;
     }
     const why = denied.map((p) => `${p.name}: ${p.decision.result === "deny" ? p.decision.reason : ""}`).join("; ");
@@ -1497,7 +1508,7 @@ export async function oldCopyMarkedFor(destRoot: string, oldRoot: string, deps: 
   return oldCopyShowsMark(rec, j, "id-or-none").catch(() => false);
 }
 
-/** The old copy's lock, held by this process to mark it, with a heartbeat of its own (FR-1151). */
+/** The old copy's lock, held by this process to mark or delete it, with a heartbeat of its own (FR-1151, FR-1188). */
 interface OldCopyLock {
   /** Awaited directly before each write into the old copy: throws unless the lock is surely ours still (asleep since, it is asked again). */
   held(): Promise<void>;
@@ -1509,11 +1520,20 @@ interface OldCopyLock {
  * when this process already holds it (a library still open here: taking it over would end that hold at its release).
  */
 async function takeOldCopyLock(oldRoot: string, deps: Deps): Promise<OldCopyLock> {
-  const held = await readLock(oldRoot);
-  if (held !== null && held !== "corrupt" && held.deviceId === deps.deviceId && held.pid === deps.pid) {
+  if (await lockOfThisProcess(oldRoot, deps)) {
     throw new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is still open, so the move cannot be finished now");
   }
-  const inUse = () => new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is open on another computer, so the move cannot be finished now");
+  return acquireOldCopyLock(oldRoot, deps, () => new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is open on another computer, so the move cannot be finished now"));
+}
+
+/** Whether the lock file at `oldRoot` names this process. */
+async function lockOfThisProcess(oldRoot: string, deps: Deps): Promise<boolean> {
+  const held = await readLock(oldRoot);
+  return held !== null && held !== "corrupt" && held.deviceId === deps.deviceId && held.pid === deps.pid;
+}
+
+/** The old copy's lock with its heartbeat; `inUse`: what is thrown when another holds it, now or later. */
+async function acquireOldCopyLock(oldRoot: string, deps: Deps, inUse: () => Error): Promise<OldCopyLock> {
   const takenAt = lockStamp(deps);
   const got = await acquireLock(oldRoot, deps);
   if (!got.acquired) throw inUse();
@@ -1545,7 +1565,7 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     sw.done.push(name);
     if (name !== "finalize") {
       failSeam("journal", name);
-      await writeJournal(dest, j);
+      await rewriteJournal(dest, j);
     }
     if (moveSeams.crashAfter === name) {
       moveSeams.crashAfter = undefined;
@@ -1726,7 +1746,8 @@ async function auditOrMark(
   action: string,
   details: Record<string, unknown>,
   who: { actor?: string; deps: Deps },
-  where: { libraryId: string; held: boolean },
+  /** `held`: the library there, whose lock this device was found to hold; asked again as the mark is written (FR-1188). */
+  where: { libraryId: string; held: Library | undefined },
   refusal?: { reason: string },
   cause?: unknown,
 ): Promise<string | undefined> {
@@ -1751,11 +1772,12 @@ async function auditOrMark(
   };
   // Only into a library this device holds the lock for (R154 e); otherwise, or when the project
   // folder cannot take it, the mark waits on this device and is delivered at its next writable open.
-  if (where.held) {
+  const library = where.held;
+  if (library) {
     try {
       const rel = folder ?? (await projectFolderOf(root, projectId));
       if (!rel) throw new Error("the project folder was not found");
-      await writeAttention(root, rel, rec);
+      await writeAttention(root, rel, rec, () => holdLibrary(library));
       return `${what}; the project is marked as needing attention and the event is recorded when the library is next opened`;
     } catch {
       // falls through to the outbox
@@ -1810,7 +1832,7 @@ async function auditIn(
   }
   try {
     // This device may write into the folder only while it holds that library's lock (R154 e).
-    const held = lib !== undefined && lib.id === check.expectId && (await holdsLock(lib));
+    const held = lib !== undefined && lib.id === check.expectId && (await holdsLock(lib)) ? lib : undefined;
     for (const id of projectIds) {
       const w = await auditOrMark(root, id, null, repo, undefined, action, details, { actor: ctx.actor, deps }, { libraryId: check.expectId, held }, undefined, cause);
       if (w) warnings.push(w);
@@ -1931,14 +1953,17 @@ export async function deleteOldCopy(
   }
   // The old folder's lock for the whole deletion; held by this process already (the remaining library is open here) is fine.
   if (await peekLock(root, deps)) throw new MoveNotAllowedError("old-copy-in-use", "The old copy is open on a device; close it there first");
-  const held = await readLock(root);
-  const ours = held !== null && held !== "corrupt" && held.deviceId === deps.deviceId && held.pid === deps.pid;
-  let acquired = false;
-  if (!ours) {
-    const got = await acquireLock(root, deps).catch(() => ({ acquired: false as const }));
-    if (!got.acquired) throw new MoveNotAllowedError("old-copy-in-use", "The old copy is open on a device; close it there first");
-    acquired = true;
-  }
+  const inUse = () => new MoveNotAllowedError("old-copy-in-use", "The old copy is open on a device; close it there first");
+  const own = (await lockOfThisProcess(root, deps)) ? undefined : await acquireOldCopyLock(root, deps, inUse).catch(() => Promise.reject(inUse()));
+  const openHere = opts.remainingRepo && resolve(repoLibrary(opts.remainingRepo).root) === root ? repoLibrary(opts.remainingRepo) : undefined;
+  /**
+   * FR-1188: awaited directly before each step that changes the old folder. Asleep since the last one, another computer may
+   * have opened the library that stayed there: then the deletion ends here, as one that fails part-way does.
+   */
+  const stillHeld = async () => {
+    if (own) return own.held();
+    if (openHere ? !(await holdsLibrary(openHere)) : !(await lockOfThisProcess(root, deps))) throw inUse();
+  };
   if (typeof auth === "string") tokens.delete(auth);
 
   const kept: string[] = [];
@@ -1966,7 +1991,7 @@ export async function deleteOldCopy(
       if (toRemove.length > 0) {
         await (async () => {
           failSeam("moved-away-record");
-          await recordMovedAwayBackups(root, toRemove);
+          await recordMovedAwayBackups(root, toRemove, stillHeld);
         })().catch(() => {});
       }
     }
@@ -2013,6 +2038,7 @@ export async function deleteOldCopy(
           throw new SimulatedMoveCrash("simulated crash before a moved backup is removed");
         }
       }
+      await stillHeld();
       await fsp.unlink(p);
       filesDeleted++;
       if (rec.split && movedBackup(rel)) removedBackups.push(rel.slice("Backups/".length));
@@ -2029,11 +2055,16 @@ export async function deleteOldCopy(
       const p = abs(root, rel);
       if (!(await isFile(p))) return;
       await assertContained(root, p);
+      await stillHeld();
       await fsp.unlink(p);
     };
     if (!rec.split) {
       // SQLite side files of the (checkpointed or rebuildable) index; never copied.
-      for (const n of [`${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`]) if (await isFile(join(root, n))) await fsp.unlink(join(root, n));
+      for (const n of [`${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`]) {
+        if (!(await isFile(join(root, n)))) continue;
+        await stillHeld();
+        await fsp.unlink(join(root, n));
+      }
       // The marker keeps the old copy read-only while anything of it is left.
       if (kept.length === 0 && !hasLeft("")) await removeMarker(MOVED_MARKER);
     } else {
@@ -2041,7 +2072,10 @@ export async function deleteOldCopy(
     }
     // Remove folders that are now empty, deepest first; rmdir never removes content or follows a link.
     const dirs = [...hashes.dirs.filter(inScope), ...(rec.split ? [] : [".tmp"])].sort((a, b) => b.split("/").length - a.split("/").length);
-    for (const d of dirs) await fsp.rmdir(abs(root, d)).catch(() => {});
+    for (const d of dirs) {
+      await stillHeld();
+      await fsp.rmdir(abs(root, d)).catch(() => {});
+    }
     // R772 M4: a backup in the old place's Backups that cannot be matched to a project (no manifest entry, no owner on
     // record) was neither moved nor deleted: said, never touched.
     if (rec.split) {
@@ -2058,7 +2092,7 @@ export async function deleteOldCopy(
       else if (unmatched > 1) warnings.push(`${unmatched} backups in the old library's Backups folder could not be matched to a project and were left where they are.`);
     }
   } finally {
-    if (acquired) await releaseLock(root, deps).catch(() => {});
+    await own?.release().catch(() => {});
   }
   if (!rec.split) rootRemoved = await fsp.rmdir(root).then(() => true, () => false);
   // R772 M1 (a): the library that stayed, when it is open here, forgets the moved backups just removed and the moved

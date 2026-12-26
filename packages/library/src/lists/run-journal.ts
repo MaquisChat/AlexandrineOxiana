@@ -23,8 +23,9 @@
  */
 import {
   DISCARDED_CODE, assertNoSecrets, claimedByOlderBuild, errorCode, readJobJournal, updateJobRecords,
-  type CaptureItemData, type CaptureRunCounts, type CaptureRunData, type JobRecord, type JobStatus, type ProjectKey,
+  type CaptureItemData, type CaptureRunCounts, type CaptureRunData, type JobRecord, type JobStatus, type ProjectKey, type Hold,
 } from "../job-journal.js";
+import { holdLibrary } from "../library.js";
 import { NotFoundError, ReadOnlyLibraryError } from "../repo/errors.js";
 import { projectDataKey, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
 
@@ -47,6 +48,8 @@ interface Place {
   folder: string;
   key: ProjectKey;
 }
+/** Where to write, and what is asked before each write (FR-1188). */
+type WritePlace = Place & { hold: Hold };
 
 function place(repo: Repo, projectId: string): Place {
   const root = repoLibrary(repo).root;
@@ -54,10 +57,10 @@ function place(repo: Repo, projectId: string): Place {
   return { root, folder, key: projectDataKey(repo, projectId) };
 }
 
-function writable(repo: Repo, projectId: string): Place {
+function writable(repo: Repo, projectId: string): WritePlace {
   const library = repoLibrary(repo);
   if (library.mode !== "read-write") throw new ReadOnlyLibraryError(library.readOnlyReason);
-  return place(repo, projectId);
+  return { ...place(repo, projectId), hold: () => holdLibrary(library) };
 }
 
 const isRun = (r: JobRecord | undefined): r is JobRecord & { run: CaptureRunData } => !!r && r.kind === RUN_KIND && !!r.run;
@@ -130,7 +133,7 @@ export async function createRun(repo: Repo, projectId: string, runId: string, da
     const at = new Date(Math.max(repoClock(repo)().getTime(), newest + 1)).toISOString();
     const run: CaptureRunData = { ...data, state: "queued", total: 0, done: 0, failed: 0 };
     return [{ v: 1, id: runId, projectId, kind: RUN_KIND, status: "queued", createdAt: at, updatedAt: at, run }];
-  });
+  }, p.hold);
   return view(records, runId);
 }
 
@@ -167,7 +170,7 @@ export async function setRunItems(
       added.push({ v: 1, id: `${runId}/${index}`, projectId, kind: ITEM_KIND, status: "queued", createdAt: at, updatedAt: at, item });
     }
     return [...added, recount(free === undefined ? run : { ...run, run: { ...run.run, free } }, merged(records, runId, added), at)];
-  });
+  }, p.hold);
   return view(records, runId);
 }
 
@@ -198,7 +201,7 @@ export async function recordRunItem(
       rec = { ...base, status: next.status, updatedAt: at, item: rest };
     }
     return [rec, recount(run, merged(records, runId, [rec]), at)];
-  });
+  }, p.hold);
   return view(records, runId);
 }
 
@@ -217,7 +220,7 @@ export async function requeueFailedItems(repo: Repo, projectId: string, runId: s
         return { ...base, status: "queued" as const, updatedAt: at, item };
       });
     return [...back, recount(run, merged(records, runId, back), at)];
-  });
+  }, p.hold);
   return view(records, runId);
 }
 
@@ -250,7 +253,7 @@ export async function setRunState(
       ...(extra.counts !== undefined ? { counts: extra.counts } : {}),
     };
     return [recount({ ...run, run: data }, itemsOf(records, runId), at)];
-  });
+  }, p.hold);
   return view(records, runId);
 }
 
@@ -262,7 +265,7 @@ export async function setRunTitle(repo: Repo, projectId: string, runId: string, 
     const run = liveRun(records, runId);
     const at = repoClock(repo)().toISOString();
     return [recount({ ...run, run: { ...run.run, title } }, itemsOf(records, runId), at)];
-  });
+  }, p.hold);
   return view(records, runId);
 }
 
@@ -304,6 +307,6 @@ export async function discardRun(repo: Repo, projectId: string, runId: string): 
     if (!isRun(r) || isDiscarded(r)) return [];
     changed = true;
     return [{ ...r, status: "cancelled", error: DISCARDED_CODE, updatedAt: repoClock(repo)().toISOString() }];
-  });
+  }, p.hold);
   return changed;
 }
