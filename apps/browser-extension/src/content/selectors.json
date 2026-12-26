@@ -54,9 +54,9 @@
         "video": {
           "fields": {
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }],
-            "handle": [{ "css": "ytd-watch-metadata ytd-channel-name a[href]", "read": "attr:href", "pattern": "^/@([^/?#]+)/?$" }],
-            "displayName": [{ "css": "ytd-watch-metadata ytd-channel-name a" }],
-            "caption": [{ "css": "ytd-watch-metadata h1 yt-formatted-string" }],
+            "handle": [{ "css": "ytd-watch-metadata ytd-channel-name a[href]", "read": "attr:href", "pattern": "^/@([^/?#]+)/?$" }, { "css": "ytd-shorts yt-reel-channel-bar-view-model a[href]", "read": "attr:href", "pattern": "^/@([^/?#]+)(?:/shorts)?/?$", "pick": "same" }],
+            "displayName": [{ "css": "ytd-watch-metadata ytd-channel-name a" }, { "css": "ytd-shorts yt-reel-channel-bar-view-model a[href]", "pattern": "^([^@].*)$", "pick": "same" }],
+            "caption": [{ "css": "ytd-watch-metadata h1 yt-formatted-string" }, { "css": "ytd-shorts yt-shorts-video-title-view-model" }],
             "postedAt": [{ "css": "[itemtype$='VideoObject'][itemid*='{postId}'] meta[itemprop='datePublished']", "read": "attr:content" }, { "css": "[itemtype$='VideoObject']:not([itemid]) meta[itemprop='datePublished']", "read": "attr:content", "loaded": true }],
             "views": [{ "css": "[itemtype$='VideoObject'][itemid*='{postId}'] meta[itemprop='interactionCount']", "read": "attr:content" }, { "css": "[itemtype$='VideoObject']:not([itemid]) meta[itemprop='interactionCount']", "read": "attr:content", "loaded": true }],
             "likes": [{ "css": "ytd-watch-metadata like-button-view-model button[aria-label]", "read": "attr:aria-label", "pattern": "^like this video along with ([0-9][0-9,.]*) other people$" }],

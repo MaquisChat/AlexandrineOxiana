@@ -142,7 +142,7 @@ describe("selectors.json schema", () => {
       else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) (k === "pattern" && typeof x === "string" ? shipped.push(x) : walk(x));
     };
     walk(clone());
-    expect(shipped).toHaveLength(5);
+    expect(shipped).toHaveLength(7);
     for (const pattern of shipped) expect(unsafePatternReason(pattern), pattern).toBeUndefined();
     expect(() => validateSelectors(clone())).not.toThrow();
   });

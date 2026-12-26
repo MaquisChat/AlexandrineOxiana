@@ -351,3 +351,32 @@ describe("an Instagram post opened by its own address stands in no article (FR-1
     expect(at(`${own}<h1 class="_ap3a">One</h1><h1 class="_ap3a">Two</h1>`)).not.toHaveProperty("caption");
   });
 });
+
+describe("a YouTube Short (FR-1082)", () => {
+  const SHORT = "https://www.youtube.com/shorts/FAKEsho0001";
+  const reel = (title: string, link: string, name: string) =>
+    `<ytd-reel-video-renderer><yt-reel-metapanel-view-model><yt-reel-channel-bar-view-model><a href="${link}"><img alt=""></a><a href="${link}">${name}</a></yt-reel-channel-bar-view-model><yt-shorts-video-title-view-model><h2><span>${title}</span></h2></yt-shorts-video-title-view-model></yt-reel-metapanel-view-model></ytd-reel-video-renderer>`;
+  const block = `<div itemscope itemid="${SHORT}" itemtype="http://schema.org/VideoObject"><meta itemprop="datePublished" content="2026-05-01T08:00:00-07:00"></div>`;
+  const before = `<ytd-watch-metadata><h1><yt-formatted-string>The film watched before</yt-formatted-string></h1><ytd-channel-name><a href="/@another.channel">Another Channel</a></ytd-channel-name></ytd-watch-metadata>`;
+  const at = (watch: string, shorts: string) => extractPage(page(`<ytd-app><ytd-page-manager><ytd-watch-flexy hidden="">${watch}</ytd-watch-flexy><ytd-shorts role="main">${shorts}</ytd-shorts></ytd-page-manager></ytd-app>${block}`), SHORT, selectors);
+
+  it("has the title and channel it shows, never those of the video watched before", () => {
+    const want = { platform: "youtube", kind: "video", canonicalUrl: "https://www.youtube.com/watch?v=FAKEsho0001", postId: "FAKEsho0001", handle: "coastlab.example", caption: "Herons at dawn", postedAt: "2026-05-01T08:00:00-07:00", mediaUrls: [] };
+    for (const watch of ["", "<ytd-watch-metadata></ytd-watch-metadata>", before]) expect(at(watch, reel("Herons at dawn", "/@coastlab.example/shorts", "@coastlab.example"))).toEqual(want);
+    const { handle: _h, caption: _c, ...bare } = want;
+    expect(at(before, "")).toEqual(bare);
+  });
+
+  it("a channel without a handle gives its shown name; two Shorts at once give nothing", () => {
+    const r = at(before, reel("Herons at dawn", "/channel/UCFAKEchannel00000000001", "Coast Lab"));
+    expect(r).toMatchObject({ displayName: "Coast Lab", caption: "Herons at dawn" });
+    expect(r).not.toHaveProperty("handle");
+    const two = at("", reel("One", "/@coastlab.example/shorts", "@coastlab.example") + reel("Two", "/@another.channel/shorts", "@another.channel"));
+    expect([two.caption, two.handle, two.displayName]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it("a watched video is not given the title of a Short left in the background", () => {
+    const doc = page(`<ytd-app><ytd-shorts hidden="">${reel("Herons at dawn", "/@coastlab.example/shorts", "@coastlab.example")}</ytd-shorts><ytd-watch-flexy>${before}</ytd-watch-flexy></ytd-app>`);
+    expect(extractPage(doc, "https://www.youtube.com/watch?v=FAKEvid0001", selectors)).toMatchObject({ caption: "The film watched before", handle: "another.channel" });
+  });
+});
