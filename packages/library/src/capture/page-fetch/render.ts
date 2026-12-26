@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { CDPSession, Page, Request } from "playwright-core";
 import { BROWSER_CAPTURE_LIMITS } from "../browser-capture.js";
-import { COPY_PAGE, FIND_BOX, LIFT_BOX, LOOKS_BLOCKED, PAGE_TOOLS, PLACE_FIXED_ONCE, WATCH_PARTS } from "./page-view.js";
+import { COPY_PAGE, FIND_BOX, FIND_FIXED_ON_SHEET, LIFT_BOX, LOOKS_BLOCKED, PAGE_TOOLS, PLACE_FIXED_ONCE, UNFIX_ON_SHEET, WATCH_PARTS } from "./page-view.js";
 
 const PAGE_SCROLL_MS = 10_000;
 // More time than that, for all that a scrolled page is still waiting for together.
@@ -58,29 +58,33 @@ async function scroll(session: CDPSession, evaluate: (expression: string) => Pro
   const move = (top: number) => evaluate(`window.scrollTo({left:0, top:${top}, behavior:"instant"})`);
   // The text may scroll in a box of its own (FR-1079): then that box is scrolled as well, after the window.
   const hasBox = await evaluate(FIND_BOX);
-  const boxHeight = async () => Number(await evaluate("ao.box.scrollHeight - ao.box.clientHeight")) + 800;
+  const boxHeight = async () => Number(await evaluate("ao.fullHeight(ao.box) - ao.innerHeightOf(ao.box)")) + 800;
   const moveBox = (top: number) => evaluate(`Element.prototype.scrollTo.call(ao.box, {left:0, top:${top}, behavior:"instant"})`);
   // The viewport is 800px tall. Overlap each visit and give observers a turn.
   // Absolute targets bound the work even on pages that keep growing or snap back.
   const end = PAGE_PICTURE_MAX_HEIGHT_PX - 800;
   const through = async (height: () => Promise<number>, move: (top: number) => Promise<unknown>, step: number) => {
     let top = 0;
+    let took = 0;
     while (top < end) {
       const bottom = Math.ceil(await height()) - 800;
-      if (top >= bottom || performance.now() >= until) break;
-      top = Math.min(top + step, bottom, end);
+      const start = performance.now();
+      if (top >= bottom || start >= until) break;
+      // When the time is enough for one more stop only, that is the end of the page.
+      top = Math.min(start + 2 * took > until ? end : top + step, bottom, end);
       await move(top);
       await visit();
+      took = performance.now() - start;
     }
   };
   await through(height, move, 640);
   if (hasBox) {
-    await through(boxHeight, moveBox, Math.max(320, Math.floor(0.8 * Number(await evaluate("Math.min(ao.box.clientHeight, 800)")))));
+    await through(boxHeight, moveBox, Math.max(320, Math.floor(0.8 * Number(await evaluate("Math.min(ao.innerHeightOf(ao.box), 800)")))));
     await moveBox(0);
   }
   await move(0);
   await visit(late + PAGE_TOP_MS);
-  return { until, late };
+  return { until, late: late + Number(await evaluate("ao.spent")) };
 }
 
 // Pictures that a page fetches only when a reader comes to them (FR-1080). The scroll begins to load them and passes on
@@ -172,7 +176,7 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
     await evaluate(PAGE_TOOLS);
     await evaluate(WATCH_PARTS);
     const { until, late } = await scroll(session, evaluate, stop);
-    await pictures.arrive(until, PAGE_LATE_MS - late, stop);
+    await pictures.arrive(until, Math.max(0, PAGE_LATE_MS - late), stop);
     // Freeze site handlers after lazy loading. A beforeprint or afterprint
     // rewrite could otherwise change the page count or the archived DOM.
     await session.send("Emulation.setScriptExecutionDisabled", { value: true }, { signal: stop });
@@ -228,6 +232,12 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
     }
 
     await evaluate(PLACE_FIXED_ONCE);
+    // The width of the sheet (210 mm), for this one look.
+    const size = page.viewportSize()!;
+    await page.setViewportSize({ width: 794, height: 1123 });
+    const fixedOnSheet = await evaluate(FIND_FIXED_ON_SHEET);
+    await page.setViewportSize(size);
+    if (fixedOnSheet) await evaluate(UNFIX_ON_SHEET);
     const pdf = await readPdf(session, stop);
     stop.throwIfAborted();
     if (pdf) {

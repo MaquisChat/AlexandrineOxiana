@@ -41,6 +41,18 @@ describe.skipIf(noBrowser)("pictures that come late", () => {
       expect(result.ms).toBeLessThan(14_000);
     });
 
+  it("waits for a picture that the page asks for again a moment after it came", async () => {
+    const result = await see(`<style>body{margin:0}.p{width:600px;height:400px}</style><div style="height:900px"></div><div class="p"></div><script>
+      const part = document.querySelector(".p");
+      new IntersectionObserver(([entry], watch) => { if (entry.isIntersecting) {
+        watch.disconnect();
+        const image = new Image();
+        image.onload = () => setTimeout(() => { part.style.backgroundImage = "url(/again.svg)"; }, 200);
+        image.src = "/first.svg";
+      } }).observe(part);</script>`, { answer: answerAfter(1000) });
+    expect(await colours(result.png!, [[300, 1100]])).toEqual(["200,40,40"]);
+  });
+
   it("is not held by a picture whose server never answers", async () => {
     const result = await see(ways[1]![1], { answer: answerAfter(300, 5) });
     const seen = await colours(result.png!, points);

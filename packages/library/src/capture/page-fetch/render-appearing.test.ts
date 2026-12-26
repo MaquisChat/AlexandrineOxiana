@@ -80,6 +80,24 @@ describe.skipIf(noBrowser)("parts that appear while a reader scrolls", () => {
     expect(await colours(result.png!, [[1250, 780], [200, 1000], [200, 1600]])).toEqual(["255,255,255", "0,250,0", "255,255,255"]);
   });
 
+  it("does not bring back the first of two pictures when the second has taken its place", async () => {
+    const result = await see(`<style>body{margin:0}.turn{position:absolute;top:900px;left:0;width:500px;height:300px;opacity:0}</style>
+      <div class="turn" id="b" style="background:rgb(0,250,0)"></div><div class="turn" id="a" style="background:rgb(0,0,250)"></div><div style="height:4000px"></div><script>
+      let turn = 0;
+      addEventListener("scroll", () => {
+        if (scrollY > 600 && !turn) { turn = 1; a.style.opacity = 1; }
+        if (scrollY > 2000 && turn === 1) { turn = 2; a.style.opacity = 0; b.style.opacity = 1; }
+      });</script>`);
+    expect(await colours(result.png!, [[200, 1000]])).toEqual(["0,250,0"]);
+  });
+
+  it("comes to the end of a page also when the page takes all the time", async () => {
+    const result = await see(byClass(0) + sections() + sections() + observe(true, `part.classList.add("on");`, "")
+      + `<script>addEventListener("scroll", () => { const start = performance.now(); while (performance.now() < start + 900); });</script>`);
+    expect(result.pngSize!.height).toBe(12_000);
+    expect(await colours(result.png!, [[900, 300], [900, 11_700]])).toEqual([parts[0], parts[9]]);
+  }, 60_000);
+
   it("does not change an ordinary page by one pixel", async () => {
     const result = await see(`<style>.menu{opacity:0;position:absolute}.pale{opacity:.6}</style><div class="menu">menu</div>
       <h1 style="transform:rotate(1deg)">Notes</h1>${lines(20)}<p class="pale">pale words</p><p style="visibility:hidden">hidden</p>${lines(40)}`);
@@ -87,4 +105,20 @@ describe.skipIf(noBrowser)("parts that appear while a reader scrolls", () => {
     // Something hidden may cost a moment, not the three seconds.
     expect(result.ms).toBeLessThan(6_000);
   });
+});
+
+// In a browser of its own: thousands of parts in motion can leave this one unable to take pictures afterwards.
+describe.skipIf(noBrowser)("a text that appears word by word", () => {
+  const { see } = realBrowser();
+
+  it("is held with every word, in little more time", async () => {
+    const words = Array.from({ length: 2000 }, (_, i) => `<span class="part">w${i}. </span>`).join("");
+    for (const once of [false, true]) {
+      const result = await see(`<style>.part{opacity:0;transition:opacity .2s}.on{opacity:1}</style><main>${words}</main>` + observe(once, `part.classList.add("on");`, `part.classList.remove("on");`), { noBefore: true });
+      const text = (await pdfPages(result.pdf)).map((page) => page.text).join(" ");
+      for (let i = 0; i < 2000; i++) expect(text).toContain(`w${i}.`);
+      // The scroll and the print take half a second.
+      expect(result.ms).toBeLessThan(5_000);
+    }
+  }, 60_000);
 });

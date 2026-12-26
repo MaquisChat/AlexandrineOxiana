@@ -42,14 +42,15 @@ export function realBrowser() {
   });
   const open = () => browser.newPage({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 });
 
-  async function see(markup: string, o: { answer?: RequestListener; then?: (page: Page) => Promise<unknown> } = {}): Promise<Seen> {
+  async function see(markup: string, o: { answer?: RequestListener; then?: (page: Page) => Promise<unknown>; noBefore?: boolean } = {}): Promise<Seen> {
     html = markup.startsWith("<!") ? markup : "<!doctype html><title>Marsh</title>" + markup;
     if (o.answer) answer = o.answer;
     const page = await open();
     try {
       await page.goto(`http://127.0.0.1:${(site.address() as AddressInfo).port}/`, { waitUntil: "load" });
       await o.then?.(page);
-      const before = await page.screenshot({ fullPage: true });
+      // With thousands of parts in motion this browser cannot always take the picture of the untouched page.
+      const before = o.noBefore ? Buffer.alloc(0) : await page.screenshot({ fullPage: true });
       const start = performance.now();
       const result = await renderPage(page, new AbortController().signal);
       return { ...result, before, ms: performance.now() - start };
@@ -78,9 +79,9 @@ export function realBrowser() {
   return { see, colours, port: () => (site.address() as AddressInfo).port };
 }
 
-/** The text of each page of a PDF. `top` is the distance from the top of the sheet in the page's own pixels (96 to an inch). */
+/** The text of each page of a PDF, and the colours it is filled with. `top` is the distance from the top of the sheet in the page's own pixels (96 to an inch). */
 export async function pdfPages(pdf: Buffer | undefined) {
-  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const { getDocument, OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const task = getDocument({ data: new Uint8Array(pdf!), useWorkerFetch: false, disableFontFace: true, useWasm: false });
   try {
     const document = await task.promise;
@@ -90,7 +91,9 @@ export async function pdfPages(pdf: Buffer | undefined) {
       const height = page.getViewport({ scale: 1 }).height;
       const items = (await page.getTextContent()).items.flatMap((item) => "str" in item && item.str.trim()
         ? [{ text: item.str, top: (height - item.transform[5]) / 0.75, size: Math.abs(item.transform[3]) / 0.75 }] : []);
-      pages.push({ items, text: items.map((item) => item.text).join(" "), drawn: (await page.getOperatorList()).fnArray.length });
+      const { fnArray, argsArray } = await page.getOperatorList();
+      const fills = fnArray.flatMap((fn, i) => fn === OPS.setFillRGBColor ? [String(argsArray[i])] : []);
+      pages.push({ items, text: items.map((item) => item.text).join(" "), drawn: fnArray.length, fills });
     }
     return pages;
   } finally {

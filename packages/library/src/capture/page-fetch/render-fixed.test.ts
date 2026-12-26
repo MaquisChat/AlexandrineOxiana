@@ -60,4 +60,48 @@ describe.skipIf(noBrowser)("what a page fixes to the window", () => {
     expect(pagesWith(pages, "head-two")[0]).toBeGreaterThan(1);
     expect(pagesWith(pages, "quokka")).toEqual([pages.length]);
   });
+
+  // Light text would stand on white paper without the layer behind it.
+  it.each([
+    ["an element", `<div style="position:fixed;inset:0;background:#112233;z-index:-1"></div>${lines(60)}`],
+    ["drawn from the style sheet", `<style>body::before{content:"";position:fixed;inset:0;background:#112233;z-index:-1}</style>${lines(60)}`],
+    ["an element under text with a place of its own", `<div style="position:fixed;inset:0;background:#112233;pointer-events:none"></div><main style="position:relative">${lines(60)}</main>`],
+    ["drawn from the style sheet under text with a place of its own",
+      `<style>body::before{content:"";position:fixed;inset:0;background:#112233}</style><main style="position:relative;z-index:1">${lines(60)}</main>`],
+  ])("keeps a layer behind the text on every page: %s", async (_, markup) => {
+    const pages = await pdfPages((await see(`<style>body{color:#fff}</style>${markup}`)).pdf);
+    expect(pages.length).toBeGreaterThan(2);
+    for (const page of pages) expect(page.fills).toContain("#112233");
+  });
+
+  it.each([
+    ["an element", `<div style="position:fixed;inset:0;background:#112233;pointer-events:none"></div>`],
+    ["drawn from the style sheet", `<style>body::after{content:"";position:fixed;inset:0;background:#112233}</style>`],
+    ["behind a dialog", `<div style="position:fixed;inset:0;z-index:9"><div style="position:fixed;inset:0;z-index:-1;background:#112233"></div>quokka</div>`],
+    ["behind a dialog, where the text begins below the first window",
+      `<style>main{margin-top:850px}</style><div style="position:fixed;inset:0;z-index:9"><div style="position:fixed;inset:0;z-index:-1;background:#112233"></div>quokka</div>`],
+  ])("prints a layer over the text on the first page only: %s", async (_, markup) => {
+    const pages = await pdfPages((await see(`<main>${lines(60)}</main>${markup}`)).pdf);
+    expect(pages.map((page) => page.fills.includes("#112233"))).toEqual(pages.map((_, i) => i === 0));
+  });
+
+  // The sheet is narrower than the window: there a site shows what it made for small screens.
+  it.each([
+    ["a bar that stands in the page on wide screens", [1], `<style>.bar{height:80px}@media(max-width:991px){.bar{position:fixed;top:0;left:0;right:0}}</style><div class="bar">quokka</div>`],
+    ["a bar that wide screens do not show", [], `<style>.bar{display:none}@media(max-width:991px){.bar{display:block;position:fixed;bottom:0;left:0;right:0}}</style><div class="bar">quokka</div>`],
+    ["a bar in a component", [1], `<x-bar><template shadowrootmode="open"><style>@media(max-width:991px){div{position:fixed;top:0}}</style><div>quokka</div></template></x-bar>`],
+    ["a bar drawn from the style sheet", [], `<style>@media(max-width:991px){main::after{content:"quokka";position:fixed;top:0;left:0}}</style>`],
+    ["a line drawn from the style sheet that stands in the page on wide screens", [1], `<style>.bar::after{content:"quokka"}@media(max-width:991px){.bar::after{position:fixed;top:0;left:0}}</style><div class="bar"></div>`],
+  ])("prints what is fixed on narrow screens only as the picture shows it: %s", async (_, where, markup) => {
+    const pages = await pdfPages((await see(`${markup}<main>${lines(60)}</main>`)).pdf);
+    expect(pages.length).toBeGreaterThan(2);
+    expect(pagesWith(pages, "quokka")).toEqual(where);
+  });
+
+  it("does not let a fixed list that is taller than the first page run on over the second", async () => {
+    const pages = await pdfPages((await see(`<main>${lines(60)}</main><nav style="position:fixed;top:0;right:0;width:160px;background:#fc0">
+      ${Array.from({ length: 60 }, (_, i) => `<div style="height:40px">entry-${i + 1}.</div>`).join("")}</nav>`)).pdf);
+    expect(pagesWith(pages, "entry-1.")).toEqual([1]);
+    for (const page of pages.slice(1)) expect(page.text).not.toContain("entry-");
+  });
 });

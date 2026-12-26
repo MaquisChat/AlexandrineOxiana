@@ -11,7 +11,7 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     ["one box as high as the window", `<style>html,body{margin:0;height:100%}</style><div style="height:100vh;overflow:auto">${text}</div>`],
     ["a head, a list at the side and the text, in rows and columns", `<style>html,body{margin:0;height:100%;overflow:hidden}
       #app{display:flex;flex-direction:column;height:100vh}#row{display:flex;flex:1 1 0;min-height:0}
-      nav{width:250px;overflow:auto}main{flex:1;overflow-y:auto}</style>
+      nav{width:250px;overflow:auto;background:rgb(250,200,10)}main{flex:1;overflow-y:auto}</style>
       <div id="app"><header style="height:60px">head</header><div id="row"><nav>${"<p>entry</p>".repeat(90)}</nav><main>${text}</main></div></div>`],
     ["a grid with a row of a fixed height", `<style>body{margin:0}#app{display:grid;grid-template-rows:60px calc(100vh - 60px);height:100vh;overflow:hidden}</style>
       <div id="app"><header>head</header><main style="overflow:auto">${text}</main></div>`],
@@ -33,8 +33,44 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     const pages = await pdfPages(result.pdf);
     for (const word of ["line-1 ", "line-40 ", "line-80 ", "last-line"]) expect(pagesWith(pages, word), word).toHaveLength(1);
     if (name.includes("dialog")) expect(pagesWith(pages, "quokka")).toEqual([1]);
+    // The list at the side keeps the height of the window.
+    if (name.includes("list")) expect(await colours(result.png!, [[100, 780], [100, 850], [100, 2500]])).toEqual(["250,200,10", "255,255,255", "255,255,255"]);
     // The kept HTML has the page's own limits.
     expect(result.html).not.toContain("!important");
+  });
+
+  it("does not lift a second tall box that holds a third of the text", async () => {
+    const result = await see(`<style>html,body{margin:0;height:100%}#app{display:flex;height:100vh}#app>*{overflow:auto}</style>
+      <div id="app"><main style="flex:1">${text}</main><aside style="width:400px;background:rgb(250,200,10)">${lines(40).replaceAll("line-", "side-")}</aside></div>`);
+    expect(result.pngSize!.height).toBeGreaterThan(3000);
+    expect(await colours(result.png!, [[1000, 795], [1000, 805], [1000, 2500]])).toEqual(["250,200,10", "255,255,255", "255,255,255"]);
+    expect(pagesWith(await pdfPages(result.pdf), "last-line")).toHaveLength(1);
+  });
+
+  it("keeps the head and the bar of a frame in which the box has a place of its own", async () => {
+    const result = await see(`<style>html,body{margin:0;height:100%}#w{position:relative;height:100%}header{height:60px;background:rgb(1,2,250)}
+      main{position:absolute;top:60px;bottom:120px;left:0;right:0;overflow:auto}#bar{position:absolute;bottom:0;left:0;right:0;height:120px;background:rgb(250,200,10)}</style>
+      <div id="w"><header>quokka</header><main>${text}</main><div id="bar">wombat</div></div>`);
+    const { height } = result.pngSize!;
+    expect(height).toBeGreaterThan(3000);
+    expect(await colours(result.png!, [[900, 5], [900, 55], [900, height - 125], [900, height - 115], [900, height - 5]]))
+      .toEqual(["1,2,250", "1,2,250", "10,200,30", "250,200,10", "250,200,10"]);
+    const pages = await pdfPages(result.pdf);
+    for (const word of ["quokka", "wombat", "line-1 ", "last-line"]) expect(pagesWith(pages, word), word).toHaveLength(1);
+  });
+
+  const vendors = `<div role="dialog" style="position:fixed;top:100px;left:240px;width:800px;height:600px;background:rgb(250,200,10)">
+    <div style="height:500px;overflow:auto">${"<p>vendor with some words about it</p>".repeat(700)}</div></div>`;
+  it("does not open the long list of a dialog over an article that scrolls with the window", async () => {
+    const result = await see(lines(40) + vendors);
+    expect(result.png!.equals(result.before)).toBe(true);
+  });
+
+  it("holds the article, not the longer list of the dialog that holds the page still", async () => {
+    const result = await see(`<style>html,body{margin:0;height:100%;overflow:hidden}</style>${text}${vendors}`);
+    expect(result.pngSize!.height).toBeLessThan(5000);
+    expect(await colours(result.png!, [[600, 690], [600, result.pngSize!.height - 10]])).toEqual(["250,200,10", "10,200,30"]);
+    expect(pagesWith(await pdfPages(result.pdf), "line-80 ")).toHaveLength(1);
   });
 
   it("wakes what loads late inside the box", async () => {
@@ -53,6 +89,13 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
       <div style="max-height:150px;overflow:hidden">${lines(8)}</div>
       <div style="height:90px;overflow:auto">${"<span>tag</span> ".repeat(900)}</div>${lines(12)}`);
     expect(result.png!.equals(result.before)).toBe(true);
+  });
+
+  it("leaves a box of code alone that is not the page itself", async () => {
+    const code = (height: string) => `<style>body{margin:0}</style><p>${"short text ".repeat(20)}</p><pre style="height:${height};overflow:auto">${"some code here\n".repeat(200)}</pre>`;
+    const small = await see(code("420px"));
+    expect(small.png!.equals(small.before)).toBe(true);
+    expect((await see(code("700px"))).pngSize!.height).toBeGreaterThan(2000);
   });
 
   it("leaves a small box alone on a page that needs no scrolling", async () => {

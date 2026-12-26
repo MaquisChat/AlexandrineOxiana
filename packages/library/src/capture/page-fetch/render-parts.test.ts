@@ -54,6 +54,42 @@ describe.skipIf(noBrowser)("the text of components and frames in the kept HTML",
     }
   });
 
+  it("keeps the direction and the language of a frame", async () => {
+    const { html } = await see(`<main>${lines(8)}</main><iframe srcdoc="<html dir=rtl lang=ar><body><p>quokka</p>"></iframe>
+      <iframe srcdoc="<html lang=ar><body dir=rtl lang=fa><p>wombat</p>"></iframe>`);
+    expect(stripHtml(html!)).toMatch(/<div dir="rtl" lang="ar"><p>quokka/);
+    expect(stripHtml(html!)).toMatch(/<div dir="rtl" lang="fa"><p>wombat/);
+    const inner = await see(`<!doctype html><html dir="rtl"><main>${lines(8)}</main><iframe srcdoc="<p>quokka</p>"></iframe>`);
+    expect(inner.html).toMatch(/<div dir="ltr"><p>quokka/);
+  });
+
+  it("saves a page whose forms have fields named like what the app calls", async () => {
+    const names = ["matches", "checkVisibility", "getAnimations", "contains", "getRootNode", "setAttribute", "getAttribute", "hasAttribute", "append",
+      "appendChild", "computedStyleMap", "scrollHeight", "clientHeight", "clientWidth", "offsetHeight", "getClientRects", "textContent", "innerText", "baseURI", "style"];
+    const form = (style: string) => `<form dir="ltr" style="${style}">${names.map((name) => `<input name="${name}" value="3">`).join("")}<p>quokka</p><button>Go</button></form>`;
+    // Named forms stand in front of the document's own names in the same way.
+    const forms = form("") + form("position:fixed;top:0;height:90px;overflow:auto") + form("opacity:0;animation:in 1s both")
+      + ["getElementsByTagName", "elementFromPoint", "elementsFromPoint", "getAnimations", "adoptedStyleSheets"].map((name) => `<form name="${name}"></form>`).join("");
+    const page = await see(`<style>@keyframes in{to{opacity:1}}form::before{content:"a";position:fixed;top:0}</style>${lines(8)}${forms}${component(forms)}
+      <iframe srcdoc="${form("").replaceAll('"', "&quot;")}"></iframe>${lines(30)}`);
+    expect(page.html!.split("quokka")).toHaveLength(8);
+    expect(page.pdfPages).toBeGreaterThan(1);
+    expect(page.pngSize!.height).toBeGreaterThan(1500);
+    const box = await see(`<style>body{margin:0}</style><form style="height:100vh;overflow:auto">${names.map((name) => `<input name="${name}">`).join("")}${lines(80)}</form>`);
+    expect(box.pngSize!.height).toBeGreaterThan(3000);
+  });
+
+  it.each([
+    ["written anew", (text: string) => `document.open(); document.write(${JSON.stringify(text)}); document.close();`],
+    ["put in place of the old one", (text: string) => `const next = document.createElement("html"); next.innerHTML = ${JSON.stringify(text)}; document.documentElement.replaceWith(next);`],
+  ])("keeps the page that stands there at the end: %s", async (_, change) => {
+    const page = await see(`${lines(30)}<script>addEventListener("scroll", () => { ${change(`<title>New</title><body>${lines(30).replaceAll("line-", "new-")}`)} }, { once: true });</script>`);
+    expect(page.title).toBe("New");
+    expect(page.html).toContain("new-30 ");
+    expect(page.html).not.toContain("line-30 ");
+    expect(page.notes).toEqual([]);
+  });
+
   it("does not let a component's styles reach the page, and hides what they hid", async () => {
     const { html } = await see(`<style>p{color:rgb(1,2,3)}</style>${lines(8)}` + component(
       `<style>p{color:red}.off{display:none}</style><link rel="stylesheet" href="data:text/css,p{color:lime}"><p>quokka</p><p class="off">wombat</p>`));

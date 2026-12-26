@@ -29,6 +29,8 @@ describe.skipIf(noBrowser)("the note for a page that looks blocked", () => {
     ["a short article with a hidden button", `<h1>Notes</h1><p>${"A short and honest note about reeds. ".repeat(14)}</p><button style="display:none">Accept all</button>`],
     ["an app fixed to the window that holds the text itself", `<style>body{margin:0}</style><div style="position:fixed;inset:0;overflow:auto;background:#fff">${lines(60)}</div>`],
     ["a picture fixed behind the text", `<div style="position:fixed;inset:0;background:url(data:image/gif;base64,R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=)"></div><h1 style="margin-top:700px;position:relative">Marsh</h1>${lines(60)}`],
+    ["a panel over two fifths of the window", `${article}<div style="position:fixed;left:0;right:0;bottom:0;height:40%;background:#eee">Your choice</div>`],
+    ["an article of 2,500 characters with such a button", `<h1>Notes</h1><p>${"A short and honest note about reeds. ".repeat(68)}</p><button>Accept all</button>`],
     ["an empty layer for messages", `${article}<div style="position:fixed;inset:0"></div>`],
   ])("does not come for %s", async (_, markup) => {
     expect(await noted(markup)).toBe(false);
