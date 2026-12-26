@@ -1723,17 +1723,18 @@ processing:
       expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
     });
 
-    it("an undo takes back the title and leaves the highlights it could not read, the older ones among them", async () => {
-      const { p, bulk, run, a, away, back } = await setup();
+    it("an undo is refused and changes nothing, so it can be asked for again; once the file is back it takes back the title and the new note", async () => {
+      const { p, bulk, run, a, record, away, back } = await setup();
       const { id } = await run();
       expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
       await away();
-      await bulk.undoBatch(p.id, id);
-      expect(titleOf(await a())).not.toBe("Renamed in Zotero");
+      const before = await record();
+      await expect(bulk.undoBatch(p.id, id)).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
+      expect(await record()).toBe(before);
       await back();
-      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
-      await repo.updateSource(p.id, (await a()).source.id, { publisher: "Somebody" });
-      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+      expect(await bulk.undoBatch(p.id, id)).toMatchObject({ revertedMerges: 1, kept: [] });
+      expect(titleOf(await a())).not.toBe("Renamed in Zotero");
+      expect(keys(await a())).toEqual(OLDER);
     });
 
     it("an undo that can read them removes what it added, down to the last one: the count and the file go", async () => {

@@ -333,13 +333,22 @@ async function annotationsOnDisk(core: RepoCore, tx: Tx, rel: string): Promise<{
 
 /**
  * FR-1005: the annotations the file holds and, after them, those of `given` it does not hold: the same one (by id) as
- * `given` has it, one imported before (by its key) as the file has it.
+ * `given` has it, one imported before (by its key) as the file has it. `inside`: those the stored record itself holds (one
+ * from before), which the caller did read: one it left out is gone, one it left as it was is as the file has it.
+ * `deletedKeys`: imported ones the record says were deleted.
  */
-function joined(held: Annotation[], given: Annotation[]): Annotation[] {
+function joined(held: Annotation[], given: Annotation[], inside: Annotation[], deletedKeys: string[]): Annotation[] {
   const mine = new Map(given.map((a) => [a.id, a]));
+  const was = new Map(inside.map((a) => [a.id, a]));
   const ids = new Set(held.map((a) => a.id));
   const keys = new Set(held.map((a) => a.externalKey));
-  return [...held.map((a) => mine.get(a.id) ?? a), ...given.filter((a) => !ids.has(a.id) && (a.externalKey === undefined || !keys.has(a.externalKey)))];
+  const deleted = new Set(deletedKeys);
+  const stay = held.filter((a) => mine.has(a.id) || !(was.has(a.id) || (a.externalKey !== undefined && deleted.has(a.externalKey))));
+  const now = (a: Annotation): Annotation => {
+    const m = mine.get(a.id);
+    return m && !deepEqual(m, was.get(a.id)) ? m : a;
+  };
+  return [...stay.map(now), ...given.filter((a) => !ids.has(a.id) && (a.externalKey === undefined || !keys.has(a.externalKey)))];
 }
 
 /** Manifest edits made earlier in the same transaction (state is only updated on commit). */
@@ -385,7 +394,7 @@ export function pauseBetweenSourceFilesForTests(fn: ((folder: string) => Promise
  * FR-1005: only a caller that read the stored annotations (it hands their hash back, see SourceFile) removes or
  * replaces them. From any other, those the record counts stay counted and their file stays, there or not; what it adds
  * is put with what the file holds, or refused while that cannot be read (AnnotationsUnreadableError; nothing is
- * written). Returns the source as written, as a read would give it.
+ * written). A record from before, with its annotations inside, was read with them: what the caller removed goes. Returns the source as written, as a read would give it.
  */
 export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): Promise<SourceFile> {
   const full = SourceFile.parse(sf);
@@ -396,12 +405,17 @@ export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): P
   let meta: { annotationCount?: number; annotationsSha256?: string } = {};
   // Compared with the file as it is on disk now, never with a hash the caller brought (R77).
   let disk = await annotationsOnDisk(core, tx, annRel);
-  const counted = stored?.annotationCount ?? 0;
+  const inside = stored?.annotations ?? []; // a record from before: these are what the caller read, never the file
+  const counted = inside.length ? 0 : (stored?.annotationCount ?? 0);
   const read = counted > 0 && full.annotationsSha256 !== undefined;
   let annotations = full.annotations;
-  if (!read && annotations.length) {
-    if (disk.status === "ok") annotations = joined(disk.held, annotations);
-    else if (counted) throw new AnnotationsUnreadableError();
+  if (!read && (annotations.length || inside.length)) {
+    if (disk.status === "ok") {
+      const held = disk.held;
+      // Counted, but not seen by the caller: a new one under a key the file holds was made in ignorance of it.
+      if (counted && annotations.some((a) => a.externalKey !== undefined && held.some((h) => h.externalKey === a.externalKey && h.id !== a.id))) throw new AnnotationsUnreadableError();
+      annotations = joined(held, annotations, inside, counted ? [] : (full.deletedAnnotationKeys ?? []));
+    } else if (counted) throw new AnnotationsUnreadableError();
   }
   if (disk.status === "unreadable") {
     // A damaged file is set aside, not overwritten or deleted: it may still be recoverable.
@@ -417,7 +431,7 @@ export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): P
       await tx.writeFile(annRel, annJson, tx.encrypted ? { encrypt: true } : { mode: fileMode(core, tx.state, full.source.provenance.identifiable) });
     }
     meta = { annotationCount: annotations.length, annotationsSha256: sha };
-  } else if (read) {
+  } else if (read || inside.length) {
     if (disk.status === "ok") await tx.trash(annRel);
   } else if (counted) {
     meta = { annotationCount: counted, ...(stored?.annotationsSha256 ? { annotationsSha256: stored.annotationsSha256 } : {}) };

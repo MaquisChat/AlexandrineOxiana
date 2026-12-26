@@ -16,7 +16,7 @@ import { IndexHandle, createIndexSink, isIndexStale, rebuildIndex, rebuildIndexI
 import { createLibrary, openLibrary, type Library } from "../library.js";
 import type { ImportOps } from "./import-ops.js";
 import type { Repo } from "./index.js";
-import { decryptBytes, openLine } from "./io.js";
+import { decryptBytes, encryptBytes, openLine } from "./io.js";
 import { importChange, projectDataKey } from "./repo.js";
 import { openTestRepo } from "./testing.js";
 
@@ -129,6 +129,11 @@ async function plain(f: Fx, path: string): Promise<string> {
   const k = projectDataKey(repo, f.pid);
   const raw = await readFile(path);
   return (k ? await decryptBytes((id) => (id === k.keyId ? k.key : undefined), raw) : raw).toString("utf8");
+}
+/** Writes a library file's text, sealed when the project is encrypted. */
+async function store(f: Fx, path: string, value: string): Promise<void> {
+  const k = projectDataKey(repo, f.pid);
+  await writeFile(path, k ? await encryptBytes(k.key, k.keyId, Buffer.from(value)) : value);
 }
 const recordFile = (f: Fx) => join(f.dir, f.file.endsWith(".enc") ? "source.json.enc" : "source.json");
 /** What source.json says of the highlights. */
@@ -258,6 +263,9 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
     expect(await counted(f)).toEqual(before);
     expect(await shown(f)).toEqual([]);
     expect(warnings()).toBe(1);
+    // A new one would take the place of the good copy that may still arrive: refused, also after a restart.
+    await restart(f, encrypted);
+    await expect(mark(f, "numbat")).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
     await writeFile(f.file, bytes);
     expect(await shown(f)).toEqual(["quokka", "wombat"]);
     await retitle(f, "Renamed again");
@@ -359,6 +367,116 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
     expect(log.some((c) => c.entity.id === again.id)).toBe(false);
   });
 
+  describe("a record from before, with its highlights inside, beside a highlights' file that came first from another computer", () => {
+    /** The record as an earlier version wrote it, holding what the file holds now. */
+    const holdInside = async (f: Fx): Promise<Annotation[]> => {
+      const { annotationCount: _c, annotationsSha256: _s, ...rec } = JSON.parse(await plain(f, recordFile(f))) as SourceFile;
+      const annotations = JSON.parse(await plain(f, f.file)) as Annotation[];
+      await store(f, recordFile(f), JSON.stringify({ ...rec, annotations }));
+      return annotations;
+    };
+
+    it("one deleted here stays deleted, and so does the last one: its file goes", async () => {
+      const f = await fixture(encrypted, ["quokka", "wombat"]);
+      const [a, b] = await holdInside(f);
+      await repo.deleteAnnotation(f.pid, f.sid, a!.id);
+      expect(await shown(f)).toEqual(["wombat"]);
+      expect(await inFile(f)).toEqual(["wombat"]);
+      await repo.deleteAnnotation(f.pid, f.sid, b!.id);
+      expect(await readdir(f.dir)).not.toContain(f.file.slice(f.dir.length + 1));
+      await mark(f, "numbat");
+      expect(await shown(f)).toEqual(["numbat"]);
+    });
+
+    it("the only one deleted here: its file goes, and a new one stands alone", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const [a] = await holdInside(f);
+      await repo.deleteAnnotation(f.pid, f.sid, a!.id);
+      expect(await readdir(f.dir)).not.toContain(f.file.slice(f.dir.length + 1));
+      expect(await counted(f)).toEqual({ annotationCount: undefined, annotationsSha256: undefined });
+      await mark(f, "numbat");
+      expect(await shown(f)).toEqual(["numbat"]);
+    });
+
+    it("one deleted here leaves those that only the file holds", async () => {
+      const f = await fixture(encrypted, ["quokka"]);
+      const earlier = await readFile(recordFile(f));
+      const [a] = await holdInside(f);
+      const inside = await readFile(recordFile(f));
+      await writeFile(recordFile(f), earlier);
+      await mark(f, "wombat"); // made on the other computer
+      await writeFile(recordFile(f), inside);
+      await repo.deleteAnnotation(f.pid, f.sid, a!.id);
+      expect(await shown(f)).toEqual(["wombat"]);
+    });
+
+    it("an edit of the source leaves the file as it is, with its newer note; a note changed here is kept as changed here", async () => {
+      const f = await fixture(encrypted, ["quokka", "wombat"]);
+      const earlier = await readFile(recordFile(f));
+      const [a, b] = await holdInside(f);
+      const inside = await readFile(recordFile(f));
+      await writeFile(recordFile(f), earlier);
+      await repo.updateAnnotation(f.pid, f.sid, a!.id, { body: "newer note" });
+      const bytes = await readFile(f.file);
+      await writeFile(recordFile(f), inside);
+      await retitle(f, "Renamed");
+      expect(await readFile(f.file)).toEqual(bytes);
+      await writeFile(recordFile(f), inside);
+      await repo.updateAnnotation(f.pid, f.sid, b!.id, { body: "made here" });
+      expect((await repo.getSource(f.pid, f.sid)).annotations.map((x) => x.body)).toEqual(["newer note", "made here"]);
+    });
+  });
+
+  it("the file arrived before its record, which says that an imported highlight was deleted: a new one does not bring it back", async () => {
+    const f = await fixture(encrypted, []);
+    await change(f, async (ops) => {
+      const cur = await ops.readSource(f.sid);
+      await ops.writeSource(cur, { ...cur, annotations: [imported(f, "wombat", "zotero:WOMBAT01")] });
+    });
+    const bytes = await readFile(f.file);
+    await repo.deleteAnnotation(f.pid, f.sid, (await repo.getSource(f.pid, f.sid)).annotations[0]!.id);
+    await writeFile(f.file, bytes); // the deletion has reached the record only
+    await mark(f, "numbat");
+    expect(await shown(f)).toEqual(["numbat"]);
+  });
+
+  it("a record with a count but no hash: removing the last highlight on purpose works", async () => {
+    const f = await fixture(encrypted, []);
+    const a = await mark(f, "quokka");
+    const { annotationsSha256: _s, ...rec } = JSON.parse(await plain(f, recordFile(f))) as SourceFile;
+    await store(f, recordFile(f), JSON.stringify(rec));
+    await repo.deleteAnnotation(f.pid, f.sid, a.id);
+    expect(await shown(f)).toEqual([]);
+    expect(await counted(f)).toEqual({ annotationCount: undefined, annotationsSha256: undefined });
+    expect(await readdir(f.dir)).not.toContain(f.file.slice(f.dir.length + 1));
+  });
+
+  it("a caller that does not say it read the highlights and changes one: the change is stored, the others stay", async () => {
+    const f = await fixture(encrypted, ["quokka", "wombat"]);
+    await change(f, async (ops) => {
+      const cur = await ops.readSource(f.sid);
+      const { annotationsSha256: _s, ...rest } = cur;
+      await ops.writeSource(cur, { ...rest, annotations: [{ ...cur.annotations[1]!, body: "seen at dusk" }] });
+    });
+    expect((await repo.getSource(f.pid, f.sid)).annotations.map((x) => [x.quote, x.body])).toEqual([["quokka", undefined], ["wombat", "seen at dusk"]]);
+  });
+
+  it("an import that could not see an imported highlight the file holds is refused, not told that its newer version was stored", async () => {
+    const f = await fixture(encrypted, []);
+    await change(f, async (ops) => {
+      const cur = await ops.readSource(f.sid);
+      await ops.writeSource(cur, { ...cur, annotations: [imported(f, "wombat", "zotero:WOMBAT01")] });
+    });
+    const was = await files(f);
+    await expect(change(f, async (ops) => {
+      await away(f);
+      const cur = await ops.readSource(f.sid);
+      await back(f);
+      await ops.writeSource(cur, { ...cur, annotations: [imported(f, "wombat, changed in Zotero", "zotero:WOMBAT01")] });
+    })).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
+    expect(await files(f)).toEqual(was);
+  });
+
   it("an edit while the file is away keeps the highlights' words in the search index; they are still found once it is back", async () => {
     const f = await fixture(encrypted, ["quokka", "wombat"]);
     expect([found("quokka"), found("Renamed")]).toEqual([1, 0]);
@@ -389,6 +507,58 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
     await rebuildIndexIfNeeded(handle, ring, lib);
     expect([found("quokka"), found("wombat")]).toEqual([1, 1]);
     expect(await isIndexStale(lib.root, handle.db, ring)).toBe(false);
+  });
+
+  it.each([["missing", true], ["damaged", false]] as const)("an index made while the file was %s, and no edit after it: the words are found once the file is back", async (_state, missing) => {
+    const f = await fixture(encrypted, ["quokka"]);
+    const bytes = await readFile(f.file);
+    if (missing) await rm(f.file);
+    else await writeFile(f.file, "[{ not json");
+    await rebuildIndex(handle, ring, lib);
+    expect(found("quokka")).toBe(0);
+    await writeFile(f.file, bytes);
+    await restart(f, encrypted);
+    await rebuildIndexIfNeeded(handle, ring, lib);
+    expect(found("quokka")).toBe(1);
+  });
+
+  it("an edit while the file is away, whose words the index holds: the index is not made again when the same file is back", async () => {
+    const f = await fixture(encrypted, ["quokka"]);
+    await away(f);
+    await retitle(f, "Renamed");
+    await back(f);
+    expect(await isIndexStale(lib.root, handle.db, ring)).toBe(false);
+  });
+
+  it("the index holds older words than the record counts: they stay found while the newer file is away, and its words are found once it is there", async () => {
+    const f = await fixture(encrypted, ["quokka"]);
+    const [record, file] = [await readFile(recordFile(f)), await readFile(f.file)];
+    await mark(f, "numbat");
+    const [newerRecord, newerFile] = [await readFile(recordFile(f)), await readFile(f.file)];
+    await writeFile(recordFile(f), record);
+    await writeFile(f.file, file);
+    await rebuildIndex(handle, ring, lib); // of the other computer's change only the change log is here
+    await writeFile(recordFile(f), newerRecord);
+    await rm(f.file);
+    await retitle(f, "Renamed");
+    expect([found("quokka"), found("numbat")]).toEqual([1, 0]);
+    await writeFile(f.file, newerFile);
+    await restart(f, encrypted);
+    await rebuildIndexIfNeeded(handle, ring, lib);
+    expect([found("quokka"), found("numbat")]).toEqual([1, 1]);
+  });
+
+  it("highlights too long to be searchable whole: an edit while their file is away still says that only part is", async () => {
+    const f = await fixture(encrypted, []);
+    await change(f, async (ops) => {
+      const cur = await ops.readSource(f.sid);
+      await ops.writeSource(cur, { ...cur, annotations: Array.from({ length: 30 }, (_, i) => imported(f, `quokka ${"wide open plains ".repeat(12_000)}`, `zotero:LONG${i}`)) });
+    });
+    const partial = () => search(handle.db, { text: "quokka" }).items[0]?.annotationsPartial;
+    expect(partial()).toBe(true);
+    await away(f);
+    await retitle(f, "Renamed");
+    expect(partial()).toBe(true);
   });
 
   it("a highlight made on another computer, whose record came here after the index was made and before its file: once the file is there, its words are found", async () => {

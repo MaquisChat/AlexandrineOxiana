@@ -12,7 +12,7 @@ import { REVIEW_FILE, parseReviewFile, reviewRow, type ReviewItemRow } from "../
 import { projectsAsOpened, type Manifest, type ProjectsAsOpened } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, type Stamps } from "./changes.js";
 import {
-  ANNOTATIONS_UNREAD, INDEX_FILE, IndexHandle, deleteMeta, getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
+  ANNOTATIONS_UNREAD, INDEX_FILE, IndexHandle, deleteMeta, getMeta, holdsAnnotationsOf, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
   type IndexDb,
 } from "./db.js";
 import { readIndexTexts, readSource } from "./load.js";
@@ -727,7 +727,7 @@ async function populate(
  * opened) are compared by newest change id and count of lines (FR-916); locked projects by
  * manifest mtime. Always true while a migration's "rebuild needed" mark is set (R161 a): only a
  * completed rebuild clears it. True too when annotations that could not be read when their source was
- * indexed can be read now (FR-1005): a file that comes back alone changes no change log.
+ * indexed can be read now and hold other words than the index (FR-1005): a file that comes back alone changes no change log.
  */
 export async function isIndexStale(root: string, db: IndexDb, keyRing: KeyRing): Promise<boolean> {
   if (getMeta(db, NEEDS_REBUILD) !== undefined) return true;
@@ -737,12 +737,12 @@ export async function isIndexStale(root: string, db: IndexDb, keyRing: KeyRing):
   return !sameStamps(JSON.parse(recorded) as Stamps, current) || (await unreadAnnotationsAreBack(root, db));
 }
 
-/** Whether annotations the index marks as not read can be read now (plain projects: an encrypted one's are read at every unlock). */
+/** Whether annotations the index marks as not read can be read now, with words it does not hold (plain projects: an encrypted one's are read at every unlock). */
 async function unreadAnnotationsAreBack(root: string, db: IndexDb): Promise<boolean> {
-  const rows = db.prepare("SELECT id, folder FROM main.sources WHERE annotations_partial = ?").all(ANNOTATIONS_UNREAD) as Array<{ id: string; folder: string }>;
+  const rows = db.prepare("SELECT id, folder FROM main.sources WHERE annotations_partial & ?").all(ANNOTATIONS_UNREAD) as Array<{ id: string; folder: string }>;
   for (const { id, folder } of rows) {
     const sf = await readSource(join(root, folder), null).catch(() => null);
-    if (sf?.source.id === id && sf.annotations.length) return true;
+    if (sf?.source.id === id && sf.annotations.length && !holdsAnnotationsOf(db, sf)) return true;
   }
   return false;
 }
