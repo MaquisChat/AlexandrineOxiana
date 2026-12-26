@@ -23,7 +23,7 @@
  * user's files outside the library are never touched.
  */
 import { appendLibraryEvent, clearZoteroWebVersion, hasSource, holdsUnknownSource, importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
-import { AnnotationsUnreadableError, LibraryClosedError, NotFoundError } from "../../repo/errors.js";
+import { AnnotationsUnreadableError, LibraryClosedError, NotFoundError, isLockedRefusal } from "../../repo/errors.js";
 import { onClose } from "../../library.js";
 import { encName, type Change, type SourceFile } from "@ao/core";
 import { decryptBytes, openLine, readMaybe } from "../../repo/io.js";
@@ -34,7 +34,7 @@ import { zoteroKeysOf } from "../../repo/tombstones.js";
 import type { ImportOps } from "../../repo/import-ops.js";
 import { reviewCauseOf } from "../../repo/review.js";
 import { linkedParticipants } from "../../repo/withdrawn.js";
-import { BOOKKEEPING, PRIVATE_MODE, activeBatches, appendJournal, findBatch, mergesOfOthers, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord } from "./batch.js";
+import { BOOKKEEPING, PRIVATE_MODE, activeBatches, appendJournal, batchDirs, findBatch, mergesOfOthers, readBatchAt, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord } from "./batch.js";
 import { getAt, revertMerge, shareOut, type MergeRecord } from "./merge.js";
 import { asEvidence } from "./update.js";
 import { isDeepStrictEqual } from "node:util";
@@ -53,7 +53,7 @@ async function readProjectRel(repo: Repo, projectId: string, rel: string): Promi
 export interface UndoKept {
   /** `availability` (Z5): a source's availability changed after the batch marked it (or took its mark away); kept. */
   kind: "tag" | "collection" | "field" | "annotation" | "availability";
-  /** The tag or collection id, or the field's JSON pointer. */
+  /** The tag or collection id, or the field's JSON pointer ("", the whole source: a merge's parts that moved on with another merge, FR-1169). */
   id: string;
   /** For fields: the source. */
   sourceId?: string;
@@ -222,6 +222,64 @@ async function refuseUnread(repo: Repo, projectId: string, m: MergeRecord, sf: S
   if (away.some((id) => !deleted.has(id))) throw new AnnotationsUnreadableError();
 }
 
+/** FR-1169: a reviewed source that was merged into another: where to, what that merge brought, and whether it was taken back (`own`: by this undo). */
+interface MovedOn {
+  to: string;
+  merge: MergeRecord;
+  own: boolean;
+  undone: boolean;
+}
+
+/** FR-1169: every reviewed source of the project that a decision merged into another, from the imports' journals (`dir`: the import being undone). */
+async function movedOn(repo: Repo, projectId: string, dir: string): Promise<Map<string, MovedOn>> {
+  const moved = new Map<string, MovedOn>();
+  for (const d of await batchDirs(repo, projectId)) {
+    const rec = await readBatchAt(repo, projectId, d.name).catch((err: unknown) => {
+      if (isLockedRefusal(err)) throw err;
+      return undefined;
+    });
+    /** The source each item waited for review as: a decision's line has the item's key, and names only the source it went into. */
+    const waited = new Map<string, string>();
+    for (const e of await readJournal(repo, projectId, `imports/${d.name}`)) {
+      if (e.outcome === "needs-review" && e.sourceId) waited.set(e.key, e.sourceId);
+      const from = waited.get(e.key);
+      if (e.decision === "merge" && e.mergedInto && e.merge && !e.merge.left && from) moved.set(from, { to: e.mergedInto, merge: e.merge, own: `imports/${d.name}` === dir, undone: rec?.state === "undone" });
+    }
+  }
+  return moved;
+}
+
+/** FR-1169: whether the merge `next`, of the source `rec` was merged into, brought along what may be of `rec`. */
+function broughtAlong(rec: MergeRecord, next: MergeRecord): boolean {
+  const both = (a: string[] | undefined, b: string[] | undefined) => !!a?.some((x) => b?.includes(x));
+  return (
+    // Files, highlights and notes get new ids on the way: which of them were this merge's is not recorded.
+    (rec.addedAssetIds.length > 0 && next.addedAssetIds.length > 0) ||
+    ((rec.addedAnnotationIds?.length ?? 0) + (rec.updatedAnnotations?.length ?? 0) > 0 && !!next.addedAnnotationIds?.length) ||
+    both(rec.addedDeletedKeys, next.addedDeletedKeys) ||
+    both(rec.addedTagIds, next.addedTagIds) ||
+    both(rec.addedParticipantIds, next.addedParticipantIds) ||
+    (rec.addedSessionId !== undefined && rec.addedSessionId === next.addedSessionId) ||
+    rec.filled.some((f) => next.filled.some((n) => n.path === f.path && isDeepStrictEqual(n.after, f.after)))
+  );
+}
+
+/**
+ * FR-1169: the source that holds now what the merge `rec` brought into `sourceId`, which is no longer there: followed
+ * from merge to merge. Undefined when nothing of it is anywhere, when the merge that took it on is taken back (its own
+ * undo takes away all it brought), or when no journal says where it went.
+ */
+function holderNow(repo: Repo, projectId: string, sourceId: string, rec: MergeRecord, moved: ReadonlyMap<string, MovedOn>): string | undefined {
+  let at = sourceId;
+  for (const seen = new Set<string>(); !hasSource(repo, projectId, at); seen.add(at)) {
+    const m = seen.has(at) ? undefined : moved.get(at);
+    if (!m || m.own || m.undone || !broughtAlong(rec, m.merge)) return undefined;
+    at = m.to;
+    rec = m.merge;
+  }
+  return at;
+}
+
 async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise<UndoResult> {
   const rec = await findBatch(repo, projectId, batchId);
   if (!rec) throw new NotFoundError("Import batch", batchId);
@@ -249,9 +307,19 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   const undone = journal.some((e) => e.merge?.availability?.marks?.length) ? await undoneBatchIds(repo, projectId) : new Set<string>();
   const others = mergesOfOthers(repo, projectId, rec.dir);
   let revertedMerges = 0;
+  let moved: Map<string, MovedOn> | undefined;
   const reverted: UndoResult["reverted"] = { merged: 0, updated: 0, unmarked: 0, remarked: 0 };
   for (const e of [...journal].reverse()) {
-    if (!e.mergedInto || !e.merge || !hasSource(repo, projectId, e.mergedInto)) continue;
+    if (!e.mergedInto || !e.merge) continue;
+    if (!hasSource(repo, projectId, e.mergedInto)) {
+      // FR-1169: merged into another source since. Which of that one's parts were this merge's cannot be told, so it is
+      // left as it is, and said; undoing the import of the merge that took them there takes them away.
+      moved ??= await movedOn(repo, projectId, rec.dir);
+      const at = holderNow(repo, projectId, e.mergedInto, e.merge, moved);
+      if (at === undefined || kept.some((k) => k.kind === "field" && k.id === "" && k.sourceId === at) || goes(await repo.getSource(projectId, at))) continue;
+      kept.push({ kind: "field", id: "", sourceId: at, reason: "changed after the import; kept" });
+      continue;
+    }
     const cur = await repo.getSource(projectId, e.mergedInto);
     const p = cur.source.provenance;
     let conflictsOff = false;

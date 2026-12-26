@@ -929,3 +929,55 @@ describe("undos of merges in one project run one after the other (FR-1169)", () 
     expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
   });
 });
+
+describe("undoing a merge into a source that was itself merged into another (FR-1169)", () => {
+  /** An import merged into a source of `via` that waits for review; that one merged into a third. */
+  async function chain(via = BATCH2): Promise<{ p: Project; own: SourceFile; merged: SourceFile }> {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["o.pdf", "%PDF-1.4 o"]]);
+    const first = await waiting(p, [["talk.mp4", "film"]]);
+    const middle = await waiting(p, [["scan.pdf", "%PDF-1.4 scan"]], {}, { batch: via });
+    await batchOf(p, first.source.id);
+    if (via === BATCH) {
+      await kit.repo.mutate(p.id, { action: "store", store: { identifiable: false, hasLocation: false } }, (tx) => appendJournal(tx, p.folder, "imports/batch-0001", [{ key: "b.pdf", outcome: "needs-review", sourceId: middle.source.id }]));
+    } else await batchOf(p, middle.source.id, via);
+    await mergeInto(p, first.source.id, middle.source.id);
+    const merged = await mergeInto(p, middle.source.id, own.source.id);
+    expect(merged.assets).toHaveLength(3);
+    return { p, own, merged };
+  }
+
+  it("it leaves everything where it is now and says that it was kept; the other import's undo takes it away", async () => {
+    const { p, own, merged } = await chain();
+    const u = await undoBatch(kit.repo, p.id, BATCH);
+    expect(u).toMatchObject({ revertedMerges: 0, kept: [{ kind: "field", id: "", sourceId: own.source.id, reason: "changed after the import; kept" }] });
+    expect(u.kept).toHaveLength(1);
+    expect(await kit.repo.getSource(p.id, own.source.id)).toEqual(merged);
+    expect((await undoBatch(kit.repo, p.id, BATCH2)).kept).toEqual([]);
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
+  it("nothing is said to be kept when nothing is: the other import undone before, the last source deleted, or both merges of one import", async () => {
+    const a = await chain();
+    await undoBatch(kit.repo, a.p.id, BATCH2);
+    expect((await undoBatch(kit.repo, a.p.id, BATCH)).kept).toEqual([]);
+    const b = await chain();
+    await kit.repo.deleteSource(b.p.id, b.own.source.id);
+    expect((await undoBatch(kit.repo, b.p.id, BATCH)).kept).toEqual([]);
+    const c = await chain(BATCH);
+    expect(await undoBatch(kit.repo, c.p.id, BATCH)).toMatchObject({ revertedMerges: 1, kept: [] });
+    expect(settled(await kit.repo.getSource(c.p.id, c.own.source.id))).toEqual(settled(c.own));
+  });
+
+  it("nothing is said of a merge of which the next one carried nothing on", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["talk.mp4", "film"]]);
+    const first = await waiting(p, [["talk.mp4", "film"]]);
+    const middle = await waiting(p, [["talk.mp4", "film"]], {}, { batch: BATCH2 });
+    await batchOf(p, first.source.id);
+    await batchOf(p, middle.source.id, BATCH2);
+    await mergeInto(p, first.source.id, middle.source.id);
+    await mergeInto(p, middle.source.id, own.source.id);
+    expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual([]);
+  });
+});
