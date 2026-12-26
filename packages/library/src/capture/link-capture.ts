@@ -216,6 +216,9 @@ const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typ
 function toolFor(c: ClassifiedUrl): CaptureTool {
   if (c.platform === "instagram" && (c.kind === "post" || c.kind === "story-highlight")) return "gallery-dl";
   if (c.platform === "tiktok" && c.kind === "carousel") return "gallery-dl";
+  // Instagram's share links, by what they say they lead to: a reel goes where reels go, a post or a highlight to the
+  // picture tool, which alone reads a shared highlight (FR-1031).
+  if (c.platform === "instagram" && c.kind === "unknown" && /^\/(share\/(?!(reels?|tv)\/)|s\/)/.test(new URL(c.canonicalUrl).pathname)) return "gallery-dl";
   return "yt-dlp";
 }
 

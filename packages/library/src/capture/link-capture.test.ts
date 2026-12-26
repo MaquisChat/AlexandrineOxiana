@@ -552,7 +552,7 @@ describe("FR-1026: one link, one post", () => {
 
   it.each([
     "https://www.youtube.com/results?search_query=market+dance", "https://www.youtube.com/feed/trending", "https://www.youtube.com/hashtag/market", "https://www.youtube.com/",
-    "https://www.tiktok.com/tag/market", "https://www.instagram.com/explore/tags/market/",
+    "https://www.tiktok.com/tag/market", "https://www.instagram.com/explore/tags/market/", "https://www.instagram.com/reels/audio/123456/",
   ])("%s holds many people's posts: refused, and the platform is asked nothing", async (url) => {
     const p = await project();
     expect(await capture.captureUrl(p.id, url, { transcribe: false })).toEqual({
@@ -642,6 +642,34 @@ describe("FR-1027: TikTok", () => {
     expect(await capture.captureUrls(p.id, [AS_VIDEO], { transcribe: false }, () => {}, { cancelled: () => ended })).toMatchObject([{ status: "failed", errorCode: "CANCELLED" }]);
     expect(asked()).toEqual([["yt-dlp", AS_VIDEO]]);
     expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+});
+
+describe("FR-1031: Instagram's share links", () => {
+  const asked = () => worker.submitted.map((j) => [j.params.tool, j.input]);
+
+  it.each([
+    ["https://www.instagram.com/share/reel/BALfake123X", "yt-dlp", "instagram-reel.info.json", "https://www.instagram.com/reel/CrEeLsolo0z/"],
+    ["https://www.instagram.com/share/p/BACfake12QV/", "gallery-dl", "instagram-carousel.json", "https://www.instagram.com/p/CfAkEcArO01/"],
+    ["https://www.instagram.com/share/BAfakecode12", "gallery-dl", "instagram-carousel.json", "https://www.instagram.com/p/CfAkEcArO01/"],
+  ])("%s goes unchanged to the tool that follows it (%s); the post's own number is known after the download", async (link, tool, fixture, post) => {
+    process.env.FAKE_FIXTURE = fixture;
+    const p = await project();
+    const out = await capture.captureUrl(p.id, `${link}?igsh=abcdef`, { transcribe: false });
+    expect(out).toMatchObject({ status: "created" });
+    expect(asked()).toEqual([[tool, link]]);
+    const { source } = await repo.getSource(p.id, out.sourceId!);
+    expect(source).toMatchObject({ type: "social-post", identifiers: { platform: "instagram", platformPostId: post.split("/").at(-2), url: post }, provenance: { originalUrl: link } });
+    // The post by its own address is the same one, and so is the share link once the tool has followed it.
+    for (const again of [post, link]) expect(await capture.captureUrl(p.id, again, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(asked()).toEqual([[tool, link], [tool, link]]);
+  });
+
+  it("a shared highlight goes unchanged to the picture tool, the one that reads it", async () => {
+    const p = await project();
+    const link = "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3OTAwMDAwMDAwMDAwMDAy?story_media_id=3100000000000000001";
+    expect(await capture.captureUrl(p.id, `${link}&igsh=abcdef`, { transcribe: false })).toMatchObject({ status: "failed" }); // no made-up highlight to find
+    expect(asked()).toEqual([["gallery-dl", link]]);
   });
 });
 

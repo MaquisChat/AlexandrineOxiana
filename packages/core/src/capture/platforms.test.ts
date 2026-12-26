@@ -44,6 +44,13 @@ const PLATFORM_FORMS: Array<[string, Platform, LinkKind]> = [
   ["https://www.tiktok.com/@some-one", "tiktok", "profile"],
   ["https://www.tiktok.com/@some.one/video/7234567890", "tiktok", "video"],
   ["https://www.instagram.com/explore/", "instagram", "unknown"],
+  // A share link: its code is not the post's, and "share" is nobody's name. A sound's page: "audio" is no post (FR-1031).
+  ["https://www.instagram.com/share/p/BACfake12QV/", "instagram", "unknown"],
+  ["https://www.instagram.com/share/reel/BALfake123X", "instagram", "unknown"],
+  ["https://www.instagram.com/share/BAfakecode12", "instagram", "unknown"],
+  ["https://www.instagram.com/share/", "instagram", "unknown"],
+  ["https://www.instagram.com/reels/audio/123456/", "instagram", "unknown"],
+  ["https://www.instagram.com/reel/audio/123456/", "instagram", "unknown"],
   ["https://www.instagram.com/accounts/login/", "instagram", "unknown"],
   // TikTok
   ["https://www.tiktok.com/@someone/video/7234567890", "tiktok", "video"],
@@ -125,7 +132,7 @@ describe("leadsToOnePost: what the download tool may be asked for as one post (F
     "https://www.instagram.com/stories/highlights/1789/", "https://www.tiktok.com/@someone/photo/7234567890",
     // short links, share links, clips: only the tool can tell
     "https://vm.tiktok.com/ZMabc/", "https://vt.tiktok.com/ZSabc", "https://www.tiktok.com/t/ZTabc/", "https://www.youtube.com/clip/UgkxFakeClip0001",
-    "https://www.instagram.com/share/BAFakeShare1", "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3ODk", "https://m.tiktok.com/share/video/7234567890",
+    "https://www.instagram.com/share/BAFakeShare1", "https://www.instagram.com/share/p/BACfake12QV/", "https://www.instagram.com/share/reel/BALfake123X", "https://www.instagram.com/s/aGlnaGxpZ2h0OjE3ODk", "https://m.tiktok.com/share/video/7234567890",
     // older and embedded forms, a story, a stream
     "https://www.youtube.com/v/dQw4w9WgXcQ", "https://www.youtube.com/e/dQw4w9WgXcQ", "https://www.youtube.com/?v=dQw4w9WgXcQ", "https://www.youtube.com/watch_popup?a=1&v=dQw4w9WgXcQ",
     "https://www.instagram.com/someone/tv/Ctv1/", "https://www.instagram.com/stories/someone/123/",
@@ -138,7 +145,7 @@ describe("leadsToOnePost: what the download tool may be asked for as one post (F
     // searches, feeds, hashtags, sounds, home pages
     "https://www.youtube.com/results?search_query=market", "https://www.youtube.com/feed/trending", "https://www.youtube.com/hashtag/market", "https://www.youtube.com/", "https://www.youtube.com/?hl=en",
     "https://www.youtube.com/source/dQw4w9WgXcQ/shorts", "https://www.youtube.com/shorts/", "https://music.youtube.com/search?q=market",
-    "https://www.instagram.com/", "https://www.instagram.com/explore/tags/market/", "https://www.instagram.com/reels/", "https://www.instagram.com/accounts/login/",
+    "https://www.instagram.com/", "https://www.instagram.com/share/", "https://www.instagram.com/reels/audio/123456/", "https://www.instagram.com/explore/tags/market/", "https://www.instagram.com/reels/", "https://www.instagram.com/accounts/login/",
     "https://www.tiktok.com/", "https://vm.tiktok.com/", "https://www.tiktok.com/foryou", "https://www.tiktok.com/tag/market", "https://www.tiktok.com/music/a-song-7234567890", "https://www.tiktok.com/search?q=market",
     // lists, and a channel by its old short name
     "https://www.youtube.com/watch?list=PL1234567", "https://www.youtube.com/v/videoseries?list=PL1234567", "https://www.youtube.com/someone",
@@ -172,6 +179,7 @@ describe("classifyUrl: canonical form", () => {
     ["https://www.youtube.com/@amatest_fake/videos", { platform: "youtube", kind: "profile", canonicalUrl: "https://www.youtube.com/@amatest_fake", handle: "@amatest_fake" }],
     ["https://www.youtube.com/channel/UCfakeChannel000000000001", { platform: "youtube", kind: "profile", canonicalUrl: "https://www.youtube.com/channel/UCfakeChannel000000000001" }],
     ["https://www.instagram.com/p/CfAkEcArO01/?igsh=abcdef", { platform: "instagram", kind: "post", canonicalUrl: "https://www.instagram.com/p/CfAkEcArO01/", postId: "CfAkEcArO01" }],
+    ["https://www.instagram.com/share/reel/BALfake123X?igsh=abcdef", { platform: "instagram", kind: "unknown", canonicalUrl: "https://www.instagram.com/share/reel/BALfake123X" }],
     ["https://instagram.com/reel/CrEeL000001", { platform: "instagram", kind: "reel", canonicalUrl: "https://www.instagram.com/reel/CrEeL000001/", postId: "CrEeL000001" }],
     ["https://www.instagram.com/reels/CrEeL000001/?igsh=x", { platform: "instagram", kind: "reel", canonicalUrl: "https://www.instagram.com/reel/CrEeL000001/", postId: "CrEeL000001" }],
     ["https://www.instagram.com/stories/highlights/17900000000000001/", { platform: "instagram", kind: "story-highlight", canonicalUrl: "https://www.instagram.com/stories/highlights/17900000000000001/", postId: "17900000000000001" }],

@@ -3,6 +3,7 @@
 // notfound. Writes one image plus one metadata JSON (gallery-dl --write-metadata) per item of the
 // matching fixture (see below).
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON.
+// FAKE_FIXTURE names the post that an Instagram share link leads to (the code in the link is not the post's; the real tool asks Instagram).
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -85,6 +86,7 @@ for (const f of readdirSync(fixtures).filter((n) => n.endsWith(".json") && !n.en
   const key = j.post_shortcode ?? j.id;
   if (key && url.includes(String(key))) post = j;
 }
+if (/instagram\.com\/share\/./.test(url) && process.env.FAKE_FIXTURE) post = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8"));
 if (!post) {
   console.error("[gallery-dl][error] No suitable extractor found");
   process.exit(64);
