@@ -48,6 +48,24 @@ describe("a source's record that is replaced while a file is copied into it (fau
     expect(now.source.title.variants[0]!.value).toBe("Paper, corrected");
   });
 
+  it("the record gives another file the very name of the copy by then: refused, and that record stays", async () => {
+    await setup();
+    const record = abs(`${sf.source.folder}/source.json`);
+    // What the other computer adds under the same label, first as it will arrive, then taken back.
+    const before = readFileSync(record, "utf8");
+    const theirs = await kit.repo.addOriginalAsset(p.id, sf.source.id, original());
+    const arriving = readFileSync(record, "utf8").replaceAll("second.pdf", "SECOND.pdf");
+    writeFileSync(record, before);
+    await rm(abs(theirs.path));
+    const adding = kit.repo.addOriginalAsset(p.id, sf.source.id, duringCopy(() => writeFileSync(record, arriving)));
+    await expect(adding).rejects.toThrow("This record changed while it was being saved; nothing was changed. Try again");
+    expect(await readFile(record, "utf8")).toBe(arriving);
+    await expect(readFile(abs(theirs.path))).rejects.toThrow("ENOENT");
+    // Tried again, it gets a name of its own.
+    const again = await kit.repo.addOriginalAsset(p.id, sf.source.id, original());
+    expect(again.path.toLowerCase()).not.toBe(theirs.path.toLowerCase());
+  });
+
   it("the record names another folder by then: refused, and nothing of the change stays", async () => {
     await setup();
     const record = abs(`${sf.source.folder}/source.json`);

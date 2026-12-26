@@ -504,7 +504,8 @@ export async function addOriginalInTx(core: RepoCore, tx: Tx, sourceId: string, 
   });
   // Fault 26: the copy can take long, and a synced folder can bring a newer record meanwhile. The file is added to that one.
   cur = await readSourceFile(core, st, sourceId);
-  if (cur.source.folder !== folder) throw new InvalidInputError(CHANGED_MEANWHILE);
+  // Nor may it take the name that record gives another file by then: two entries of the source would name one file.
+  if (cur.source.folder !== folder || cur.assets.some((a) => foldName(a.path) === foldName(rel))) throw new InvalidInputError(CHANGED_MEANWHILE);
   const asset = Asset.parse({
     id: newId(),
     sourceId,
