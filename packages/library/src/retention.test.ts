@@ -502,3 +502,84 @@ describe("FR-832's test gap (design FR837R892 G3): a destruction's pending viewi
     expect(Object.keys(await kit.repo.getSource(p.id, sf.source.id))).not.toContain("pendingProxies");
   });
 });
+
+describe("FR-1142: a backup of which the log cannot tell whether it was finished", () => {
+  it.each(["before-commit", "before-manifest"] as const)("(%s) is named by a destruction as one that may hold the data, and is removed as one that does", async (point) => {
+    const p = await makeProject(kit, GOV(false), false, "Unsure");
+    const sf = await rawSource(p);
+    backupSeams.crashAt = point;
+    await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(SimulatedCrash);
+    const log = abs(`${p.folder}/audit/0001.jsonl`);
+    const lines = (await readFile(log, "utf8")).trimEnd().split("\n");
+    lines[lines.length - 1] = "{ damaged"; // before-manifest: the backup's own entry; else the line it would follow
+    await writeFile(log, `${lines.join("\n")}\n`);
+    const again = await kit.reopen();
+    const left = (await readdir(abs("Backups"))).filter((n) => n.includes(" - backup - modified "));
+    expect(left).toHaveLength(1);
+    expect(left[0]).not.toContain(".tmp-");
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const r = await destroyRaw(again, p.id, [sf.assets[0]!.id], "tester");
+    expect(r.original.backups).toMatchObject({ status: "unknown-pending", containing: [`Backups/${left[0]}`] });
+    expect(r.certificate.backups).toMatchObject({ status: "deleted", deleted: [`Backups/${left[0]}`] });
+    expect(existsSync(abs(`Backups/${left[0]}`))).toBe(false);
+  });
+
+  const backupsNow = async () => (await readdir(abs("Backups"))).filter((n) => n.includes(" - backup - modified ")).sort();
+  /** A project with one listed backup from before its recording, and a second one, with it, that stopped at `point` and cannot be told. */
+  async function undecided(point: "before-commit" | "before-manifest", before: (name: string) => Promise<void> = async () => {}) {
+    const p = await makeProject(kit, GOV(false), false, "Unsure");
+    await backupProject(kit.repo, p.id);
+    const listed = await backupsNow();
+    kit.clock.now = new Date(kit.clock.now.getTime() + 3_600_000);
+    const sf = await rawSource(p);
+    backupSeams.crashAt = point;
+    await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(SimulatedCrash);
+    const name = (await backupsNow()).find((n) => !n.includes(".tmp-") && !listed.includes(n))!;
+    const digest = sha(await readFile(abs(`Backups/${name}`)));
+    await before(name);
+    const log = abs(`${p.folder}/audit/0001.jsonl`);
+    const lines = (await readFile(log, "utf8")).trimEnd().split("\n");
+    lines[lines.length - 1] = "{ damaged";
+    await writeFile(log, `${lines.join("\n")}\n`);
+    return { p, sf, listed, name, digest, again: await kit.reopen() };
+  }
+
+  it("another file has its name: it is given the next one, and a destruction names and removes it there", async () => {
+    const u = await undecided("before-commit", async (name) => {
+      await rm(abs(`Backups/${name}`));
+      await writeFile(abs(`Backups/${name}`), "another file");
+    });
+    const next = u.name.replace(/\.zip$/u, " (2).zip");
+    expect(await backupsNow()).toEqual([...u.listed, u.name, next].sort());
+    expect(sha(await readFile(abs(`Backups/${next}`)))).toBe(u.digest);
+    // And at a later opening it is where it was.
+    const again = await kit.reopen();
+    expect(await backupsNow()).toEqual([...u.listed, u.name, next].sort());
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const r = await destroyRaw(again, u.p.id, [u.sf.assets[0]!.id], "tester");
+    expect(r.original.backups).toMatchObject({ status: "unknown-pending", containing: [`Backups/${next}`] });
+    expect(r.certificate.backups).toMatchObject({ status: "deleted", deleted: [`Backups/${next}`] });
+    expect(existsSync(abs(`Backups/${next}`))).toBe(false);
+    expect(await readFile(abs(`Backups/${u.name}`), "utf8")).toBe("another file");
+  });
+
+  it("its bytes are not the recorded ones: a destruction names it all the same", async () => {
+    const u = await undecided("before-manifest", async (name) => {
+      await writeFile(abs(`Backups/${name}`), Buffer.concat([await readFile(abs(`Backups/${name}`)), Buffer.from("x")]));
+    });
+    expect(await backupsNow()).toEqual([...u.listed, u.name].sort());
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const r = await destroyRaw(u.again, u.p.id, [u.sf.assets[0]!.id], "tester");
+    expect(r.original.backups).toMatchObject({ status: "unknown-pending", containing: [`Backups/${u.name}`] });
+  });
+
+  it("a destruction in another project does not name it", async () => {
+    const u = await undecided("before-manifest");
+    const other = await makeProject(kit, GOV(false), false, "Other");
+    const sf = await rawSource(other);
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const r = await destroyRaw(u.again, other.id, [sf.assets[0]!.id], "tester");
+    expect(r.original.backups).toMatchObject({ status: "none", containing: [] });
+    expect(await backupsNow()).toContain(u.name);
+  });
+});

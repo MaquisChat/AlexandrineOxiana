@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import fsp, { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import fsp, { appendFile, chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -4777,4 +4777,286 @@ describe("FR-1112: an old copy nobody touched is not said to be cut short", () =
       expect(warningsOf((await openAgain(f.lib.root)).repo)).toEqual([[f.a.id, "empty"]]);
     });
   }
+});
+
+describe("FR-1142: a split loses no finished backup that was not listed yet, and no waiting entry about removed backups", () => {
+  const UNFINISHED = "The backup was interrupted before it was finished; nothing of it was kept.";
+  const dirOf = (root: string) => join(root, "Backups");
+  /** Every backup of a project in the Backups folder at `root`, temporary files included. */
+  const filesOf = async (root: string, name = "A") => (await readdir(dirOf(root)).catch(() => [] as string[])).filter((n) => n.startsWith(`${name} - backup - modified `)).sort();
+  type State = { pending: Record<string, { kind: string; projectId: string; files?: string[] }>; failures: Record<string, { reason: string }> };
+  const stateOf = async (root: string) => JSON.parse(await readFile(join(dirOf(root), "backups-state.json"), "utf8")) as State;
+  /** The records not settled yet in the state file at `root` (none without the file). */
+  const pendingOf = async (root: string) => ((await readdir(dirOf(root)).catch(() => [] as string[])).includes("backups-state.json") ? Object.values((await stateOf(root)).pending).map((p) => [p.kind, p.projectId]) : []);
+  const removals = async (root: string, folder: string) => (await auditOf(root, folder)).filter((e) => e.action === "backup.prune");
+  const later = () => void (now = new Date(now.getTime() + 3_600_000));
+  /** Two listed backups of A, one of B, and a third of A that stopped at `point`. */
+  async function cutBackup(f: Fixture, point: "after-zip" | "before-commit" | "after-commit" | "before-manifest") {
+    for (const id of [f.a.id, f.b.id, f.a.id]) {
+      later();
+      await backupProject(f.repo, id, { locationEnv: env });
+    }
+    later();
+    backupSeams.crashAt = point;
+    await expect(backupProject(f.repo, f.a.id, { locationEnv: env })).rejects.toBeInstanceOf(SimulatedCrash);
+  }
+  /** Two backups of a project, and the removal of the older one whose audit entry could not be written. */
+  async function removalNotRecorded(f: Fixture, id: string) {
+    for (let i = 0; i < 2; i++) {
+      later();
+      await backupProject(f.repo, id, { locationEnv: env });
+    }
+    seams.failAuditAppendFor = id;
+    await expect(pruneBackups(f.repo, id, 1)).rejects.toMatchObject({ name: "PruneNotRecordedError" });
+    seams.failAuditAppendFor = undefined;
+  }
+  const split = (f: Fixture, dest: string) => executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+
+  it.each(["after-commit", "before-manifest"] as const)("(a) a finished backup whose listing was cut short (%s) goes with its project, stays at the old place until 'Delete the old copy', and is listed at the new one", async (point) => {
+    const f = await fixture();
+    await cutBackup(f, point);
+    const finished = (await filesOf(f.lib.root)).filter((n) => !n.includes(".tmp-"));
+    expect(finished).toHaveLength(3);
+    const before = Object.fromEntries(await Promise.all(finished.map(async (n) => [n, await sha(join(dirOf(f.lib.root), n))] as const)));
+    const dest = join(tmp, "Dest");
+    const res = await split(f, dest);
+    // The split opened the old library: all three are still there, whole; and at every later opening.
+    expect(await filesOf(f.lib.root)).toEqual(finished);
+    // It is not listed there (its project is not there any more), and its record stays while the file does.
+    expect(await pendingOf(f.lib.root)).toEqual([["create", f.a.id]]);
+    const listedAtOld = (JSON.parse(await readFile(join(dirOf(f.lib.root), "backups-manifest.json"), "utf8")) as { backups: { projectId: string }[] }).backups;
+    expect(listedAtOld.filter((b) => b.projectId === f.a.id)).toHaveLength(2);
+    const old = await openAgain(f.lib.root);
+    expect(await filesOf(f.lib.root)).toEqual(finished);
+    for (const n of finished) expect([await sha(join(dirOf(f.lib.root), n)), await sha(join(dirOf(dest), n))]).toEqual([before[n], before[n]]);
+    expect((await listBackups(old.repo, f.b.id))).toHaveLength(1);
+    // The new place finishes its listing.
+    const moved = await openAgain(dest);
+    expect((await listBackups(moved.repo, f.a.id)).map((b) => b.file).sort()).toEqual(finished);
+    expect(await pendingOf(dest)).toEqual([]);
+    expect(await projectWarnings(moved.repo, f.a.id)).not.toContain("backup-failed");
+    // "Delete the old copy" removes it there like the listed ones, and the next opening keeps no record of it.
+    await old.lib.close();
+    expect((await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: moved.repo })).kept).toEqual([]);
+    expect(await filesOf(f.lib.root)).toEqual([]);
+    expect(await filesOf(f.lib.root, "B")).toHaveLength(1);
+    await openAgain(f.lib.root);
+    expect(await pendingOf(f.lib.root)).toEqual([]);
+    expect(await filesOf(dest)).toEqual(finished);
+  });
+
+  it.each(["after-zip", "before-commit"] as const)("(a) an unfinished backup (%s) is still cleared by the split's opening of the old library and is not carried; its project says so at the new place", async (point) => {
+    const f = await fixture();
+    await cutBackup(f, point);
+    const dest = join(tmp, "Dest");
+    await split(f, dest);
+    expect(await filesOf(f.lib.root)).toHaveLength(2);
+    expect(await pendingOf(f.lib.root)).toEqual([]);
+    expect(await filesOf(dest)).toHaveLength(2);
+    const moved = await openAgain(dest);
+    expect(await listBackups(moved.repo, f.a.id)).toHaveLength(2);
+    expect(await pendingOf(dest)).toEqual([]);
+    expect((await stateOf(dest)).failures[f.a.id]?.reason).toBe(UNFINISHED);
+  });
+
+  it("(a) the moved project's folder is gone from the old place before the old library opens: a finished backup still there stays", async () => {
+    const f = await fixture();
+    await cutBackup(f, "before-manifest");
+    const finished = await filesOf(f.lib.root);
+    moveSeams.crashAfter = "mark-old";
+    await expect(split(f, join(tmp, "Dest"))).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    await rm(join(f.lib.root, f.a.folder), { recursive: true });
+    await openAgain(f.lib.root);
+    expect(await filesOf(f.lib.root)).toEqual(finished);
+  });
+
+  it("(b) a removal of old backups whose entry still waits goes with its project: recorded once at the new place, by the first ordinary opening", async () => {
+    const f = await fixture();
+    await removalNotRecorded(f, f.a.id);
+    const dest = join(tmp, "Dest");
+    await split(f, dest);
+    expect(await pendingOf(dest)).toEqual([["prune", f.a.id]]);
+    expect(await pendingOf(f.lib.root)).toEqual([]);
+    expect(await removals(dest, f.a.folder)).toEqual([]);
+    for (let i = 0; i < 2; i++) {
+      const { lib } = await openAgain(dest);
+      const late = await removals(dest, f.a.folder);
+      expect(late).toHaveLength(1);
+      expect(late[0]!.details).toMatchObject({ recovered: true, keep: 1 });
+      expect((late[0]!.details as { files: string[] }).files).toHaveLength(1);
+      await lib.close();
+    }
+    expect(await pendingOf(dest)).toEqual([]);
+    expect(await removals(f.lib.root, f.a.folder)).toEqual([]);
+  });
+
+  it("(b) one of the project that stays is recorded there, once, and does not go along (green before FR-1142 too)", async () => {
+    const f = await fixture();
+    await removalNotRecorded(f, f.b.id);
+    const dest = join(tmp, "Dest");
+    await split(f, dest);
+    // Before any opening of the new place, which would sort it out.
+    expect(await pendingOf(dest)).toEqual([]);
+    await openAgain(f.lib.root);
+    expect(await removals(f.lib.root, f.b.folder)).toHaveLength(1);
+    expect(await pendingOf(f.lib.root)).toEqual([]);
+    await openAgain(dest);
+    expect(await pendingOf(dest)).toEqual([]);
+  });
+
+  /** Makes the last line of A's log at the old place that `like` matches unreadable. */
+  async function damageLog(f: Fixture, like: string) {
+    const log = join(f.lib.root, ...f.a.folder.split("/"), "audit", "0001.jsonl");
+    const lines = (await readFile(log, "utf8")).split("\n");
+    lines[lines.map((l) => l.includes(like)).lastIndexOf(true)] = "{ damaged";
+    await writeFile(log, lines.join("\n"));
+  }
+
+  it("(a) a backup of which the log cannot tell whether it was finished goes along, and 'Delete the old copy' leaves nothing of it behind", async () => {
+    const f = await fixture();
+    await cutBackup(f, "after-commit");
+    await damageLog(f, '"action":"backup.create"');
+    const named = (await filesOf(f.lib.root)).filter((n) => !n.includes(".tmp-"));
+    expect(named).toHaveLength(3);
+    const dest = join(tmp, "Dest");
+    const res = await split(f, dest);
+    expect(await filesOf(f.lib.root)).toEqual(named);
+    expect(await filesOf(dest)).toEqual(named);
+    const moved = await openAgain(dest);
+    expect(await filesOf(dest)).toEqual(named);
+    const gone = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: moved.repo });
+    expect([gone.kept, gone.leftovers, gone.warnings]).toEqual([[], [], []]);
+    await openAgain(f.lib.root);
+    expect(await filesOf(f.lib.root)).toEqual([]);
+    expect(await pendingOf(f.lib.root)).toEqual([]);
+  });
+
+  it("(a) an unfinished backup with only its temporary file, of a project whose log cannot be read whole: nothing of it stays at the old place", async () => {
+    const f = await fixture();
+    await cutBackup(f, "after-zip");
+    await damageLog(f, '"action"');
+    await split(f, join(tmp, "Dest"));
+    expect((await filesOf(f.lib.root)).filter((n) => n.includes(".tmp-"))).toEqual([]);
+    expect(await pendingOf(f.lib.root)).toEqual([]);
+  });
+
+  it("(a) another file under the name of a backup not listed yet is not taken for it: it stays, and is said to match no project", async () => {
+    const f = await fixture();
+    const known = new Set<string>();
+    await cutBackup(f, "before-manifest");
+    const m = JSON.parse(await readFile(join(dirOf(f.lib.root), "backups-manifest.json"), "utf8")) as { backups: { file: string }[] };
+    for (const b of m.backups) known.add(b.file);
+    const [name] = (await filesOf(f.lib.root)).filter((n) => !known.has(n));
+    await writeFile(join(dirOf(f.lib.root), name!), "another file");
+    const dest = join(tmp, "Dest");
+    const res = await split(f, dest);
+    expect(await filesOf(dest)).not.toContain(name);
+    const moved = await openAgain(dest);
+    const gone = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: moved.repo });
+    expect(gone.warnings).toEqual(["1 backup in the old library's Backups folder could not be matched to a project and was left where it is."]);
+    expect(await readFile(join(dirOf(f.lib.root), name!), "utf8")).toBe("another file");
+  });
+
+  it("(a) one that cannot be told, whose archive was changed and has no temporary name left, goes along by its record, and 'Delete the old copy' removes it", async () => {
+    const f = await fixture();
+    await cutBackup(f, "before-manifest");
+    const m = JSON.parse(await readFile(join(dirOf(f.lib.root), "backups-manifest.json"), "utf8")) as { backups: { file: string }[] };
+    const [name] = (await filesOf(f.lib.root)).filter((n) => !m.backups.some((b) => b.file === n));
+    await appendFile(join(dirOf(f.lib.root), name!), "x");
+    const digest = await sha(join(dirOf(f.lib.root), name!));
+    await damageLog(f, '"action":"backup.create"');
+    const dest = join(tmp, "Dest");
+    const res = await split(f, dest);
+    const moved = await openAgain(dest);
+    expect(await sha(join(dirOf(dest), name!))).toBe(digest);
+    expect(await pendingOf(dest)).toEqual([["create", f.a.id]]);
+    const gone = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: moved.repo });
+    expect([gone.kept, gone.leftovers]).toEqual([[], []]);
+    expect(await filesOf(f.lib.root)).toEqual([]);
+  });
+
+  it.each(["another file has its name", "nothing has its name"] as const)("(a) one that cannot be told, with its temporary name alone (%s), goes along too, and 'Delete the old copy' removes it", async (what) => {
+    const f = await fixture();
+    await cutBackup(f, "before-commit");
+    const temp = (await filesOf(f.lib.root)).find((n) => n.includes(".tmp-"))!;
+    const name = temp.replace(/\.tmp-.*$/u, "");
+    const digest = await sha(join(dirOf(f.lib.root), temp));
+    await rm(join(dirOf(f.lib.root), name));
+    const taken = what === "another file has its name";
+    if (taken) await writeFile(join(dirOf(f.lib.root), name), "another file");
+    await damageLog(f, '"action"');
+    const dest = join(tmp, "Dest");
+    const res = await split(f, dest);
+    // The split's opening of the old library leaves it there, whole, by the name it went along with.
+    await (await openAgain(f.lib.root)).lib.close();
+    expect(await sha(join(dirOf(f.lib.root), temp))).toBe(digest);
+    const moved = await openAgain(dest);
+    expect(await filesOf(dest)).toHaveLength(3);
+    expect(await sha(join(dirOf(dest), name))).toBe(digest);
+    expect(await pendingOf(dest)).toEqual([["create", f.a.id]]);
+    const gone = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: moved.repo });
+    expect([gone.kept, gone.leftovers]).toEqual([[], []]);
+    await openAgain(f.lib.root);
+    expect(await filesOf(f.lib.root)).toEqual(taken ? [name] : []);
+    if (taken) expect(await readFile(join(dirOf(f.lib.root), name), "utf8")).toBe("another file");
+  });
+
+  it("(b) a file the waiting entry names and that is still at the old place, of no known project, is not said to be removed", async () => {
+    const f = await fixture();
+    await removalNotRecorded(f, f.a.id);
+    const still = "Gone - backup - modified 2020-01-01 0000.zip";
+    await writeFile(join(dirOf(f.lib.root), still), "not a backup");
+    const st = await stateOf(f.lib.root);
+    const op = Object.values(st.pending)[0]!;
+    const removed = [...op.files!];
+    const kept = (await filesOf(f.lib.root))[0]!;
+    op.files!.push(still, kept);
+    await writeFile(join(dirOf(f.lib.root), "backups-state.json"), JSON.stringify(st));
+    const dest = join(tmp, "Dest");
+    await split(f, dest);
+    // One that goes along stays in the record: the new place looks for itself whether it is there.
+    expect(Object.values((await stateOf(dest)).pending).map((p) => p.files)).toEqual([[...removed, kept]]);
+    await openAgain(dest);
+    expect((await removals(dest, f.a.folder)).map((e) => (e.details as { files: string[] }).files)).toEqual([removed]);
+  });
+
+  it("(b) the old library is opened only after the moved project's folder is gone from it: the waiting entry does not wait there for ever", async () => {
+    const f = await fixture();
+    await removalNotRecorded(f, f.a.id);
+    moveSeams.crashAfter = "mark-old";
+    await expect(split(f, join(tmp, "Dest"))).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    await rm(join(f.lib.root, f.a.folder), { recursive: true });
+    await openAgain(f.lib.root);
+    expect(await pendingOf(f.lib.root)).toEqual([]);
+  });
+
+  it("(a, b) a split cut after its marking, the old library opened in between, then finished: the backup and the waiting entry are both at the new place, the entry once", async () => {
+    const f = await fixture();
+    await removalNotRecorded(f, f.a.id);
+    later();
+    // Making the next backup records this removal, so its record is put back under a new id, as one more that waits.
+    const path = join(dirOf(f.lib.root), "backups-state.json");
+    const [waiting] = Object.values((await stateOf(f.lib.root)).pending);
+    backupSeams.crashAt = "before-manifest";
+    await expect(backupProject(f.repo, f.a.id, { locationEnv: env })).rejects.toBeInstanceOf(SimulatedCrash);
+    const st = await stateOf(f.lib.root);
+    await writeFile(path, JSON.stringify({ ...st, pending: { ...st.pending, [newId()]: waiting } }));
+    const already = (await removals(f.lib.root, f.a.folder)).length;
+    const finished = await filesOf(f.lib.root);
+    expect(finished).toHaveLength(2);
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "mark-old";
+    await expect(split(f, dest)).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    await (await openAgain(f.lib.root)).lib.close();
+    expect(await filesOf(f.lib.root)).toEqual(finished);
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    const moved = await openAgain(dest);
+    expect((await listBackups(moved.repo, f.a.id)).map((b) => b.file).sort()).toEqual(finished);
+    expect(await removals(dest, f.a.folder)).toHaveLength(already + 1);
+    expect(await removals(f.lib.root, f.a.folder)).toHaveLength(already);
+    expect(await pendingOf(dest)).toEqual([]);
+  });
 });
