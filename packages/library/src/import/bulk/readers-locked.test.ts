@@ -10,15 +10,18 @@ import type { Project } from "@ao/core";
 import { MockAgent } from "undici";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { OPEN_GOV, PASS, makeKit, makeProject, type Kit } from "../../export/test-kit.js";
+import { buildPdf } from "../../../../../tests/fixtures/generate.mjs";
+import { buildCalibreLibrary } from "../../../tests/fixtures/refman/calibre.mjs";
 import { IndexHandle } from "../../index/db.js";
 import { createIndexSink } from "../../index/sink.js";
 import { HttpClient } from "../../lookup/index.js";
 import { ProjectLockedError } from "../../repo/errors.js";
 import { openingSeam } from "../../repo/testing.js";
+import { calibreAdapter } from "../calibre.js";
 import { bibtexAdapter } from "../refman.js";
 import { findBatch, undoneBatchIds } from "./batch.js";
 import { createBulkImport, type BulkImport } from "./index.js";
-import { knownVersions } from "./run.js";
+import { knownVersions, loadOriginals } from "./run.js";
 
 /** No lookups: nothing is asked of the network. */
 const GOV = `${OPEN_GOV}processing:\n  metadata_lookup: []\n`;
@@ -95,4 +98,25 @@ describe("FR-700: knownVersions (an incremental import's items already in)", () 
     await mkdir(join(kit.lib.root, kit.repo.getProject(p.id).folder, "imports", "batch-0001"), { recursive: true });
     expect(await knownVersions(kit.repo, p.id, "zotero-web")).toEqual(new Map());
   });
+});
+
+describe("FR-1024: loadOriginals (Calibre books that came in converted)", () => {
+  it("a lock landing mid-read is the project's locked error, never a batch left out (its books taken as new)", async () => {
+    const pdf = await buildPdf({ extra: "converted" });
+    const calibre = buildCalibreLibrary(join(kit.lib.root, "..", "Calibre Library"), { pdf });
+    const gov = GOV.replace("refman_import", "refman_import, calibre_import");
+    const p = await makeProject(kit, gov, true);
+    await (await bulk.startBatch(p.id, calibreAdapter(calibre.dir))).done;
+    const read = async () => {
+      const held: string[] = [];
+      await loadOriginals(kit.repo, p.id, { addOriginal: (sha, id) => void held.push(`${sha} ${id}`) });
+      return held;
+    };
+    const unlocked = await read();
+    expect(unlocked).toEqual([expect.stringMatching(/^[0-9a-f]{64} \S+$/u)]); // the one converted book
+    lockAtNextOpening(p);
+    await expect(read()).rejects.toBeInstanceOf(ProjectLockedError);
+    await kit.repo.unlockProject(p.id, PASS);
+    expect(await read()).toEqual(unlocked);
+  }, 120_000);
 });

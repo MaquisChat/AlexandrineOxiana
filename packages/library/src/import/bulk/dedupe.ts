@@ -60,6 +60,8 @@ export class BatchDedupe {
 
   /** Sources whose keys are in the in-batch keys. */
   private readonly added = new Set<string>();
+  /** FR-1024: the hash of an original that was not stored → the sources that came in with its converted file, the latest last. */
+  private readonly originals: Keys = new Map();
   /** The connection the project's sources were last compared with. */
   private compared: IndexDb | undefined;
 
@@ -193,6 +195,22 @@ export class BatchDedupe {
   storedBySha(sha256: string): Promise<string | undefined> {
     const h = sha256.toLowerCase();
     return this.find(this.sha, h, { sha256: h }, true);
+  }
+
+  /** FR-1024: `id` came in converted; the file with this hash is the original it was converted from. */
+  addOriginal(sha256: string, id: string): void {
+    this.hold(this.originals, sha256, id);
+  }
+
+  /** The source that came in with the converted file of one of these originals, unless its files were destroyed here since. */
+  async byOriginal(sha256s: string[]): Promise<string | undefined> {
+    for (const h of sha256s)
+      for (const id of [...(this.originals.get(h) ?? [])].reverse()) {
+        if (!this.alive(id)) continue;
+        const rec = await this.project.read(id);
+        if (!rec || duplicateHashes(rec).length) return id;
+      }
+    return undefined;
   }
 
   private async loadBuckets(): Promise<Map<string, Existing[]>> {

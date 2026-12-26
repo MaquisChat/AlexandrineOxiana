@@ -16,6 +16,7 @@ import { writeCraftedJournal } from "../../tests/fixtures/sqlite/crafted-journal
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { shutdownExtractors } from "../extract/index.js";
+import { destroyRaw } from "../retention.js";
 import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
 import { createLibrary, type Library } from "../library.js";
@@ -1368,6 +1369,96 @@ processing:
     await rm(original);
     await writeFile(epub, pdfs["files/adebayo-notes.pdf"]!);
     expect(await again()).toEqual({ dry: [0, pdfs["files/adebayo-notes.pdf"]!.length], duplicates: 0, failed: 0, files: [1, 1, 1], notes: [] });
+  });
+
+  describe("FR-1024 (5): a book that came in already converted is known by its original later on", () => {
+    const [A, B, C] = ["files/13/okafor2024feeding.pdf", "files/15/adebayo2019markets.pdf", "files/okafor2024feeding.pdf"] as const;
+    /** A library with one book, converted (B, its original A), and its first import. `again` imports it once more, after a preview. */
+    const cameIn = async () => {
+      const calibre = buildCalibreLibrary(join(tmp, "Calibre Library"), { pdf: pdfs[C]! });
+      const db = new Database(calibre.db);
+      db.exec(`DELETE FROM books WHERE id <> 6; UPDATE books SET title = 'Harbour Songs', path = 'x/Harbour Songs (6)', pubdate = '2019-06-01 00:00:00+00:00';
+        UPDATE books_authors_link SET author = 1 WHERE book = 6;
+        DELETE FROM data; INSERT INTO data (book, format, uncompressed_size, name) VALUES (6, 'ORIGINAL_EPUB', 1, 'Harbour Songs'), (6, 'EPUB', 1, 'Harbour Songs');`);
+      const epub = join(calibre.dir, "x", "Harbour Songs (6)", "Harbour Songs.epub");
+      const original = epub.replace(/epub$/u, "original_epub");
+      await mkdir(dirname(epub), { recursive: true });
+      await writeFile(original, pdfs[A]!);
+      await writeFile(epub, pdfs[B]!);
+      const p = await project();
+      const bulk = bulkImport();
+      const first = await bulk.startBatch(p.id, calibreAdapter(calibre.dir));
+      await first.done;
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      const again = async () => {
+        const dry = await bulk.dryRun(p.id, calibreAdapter(calibre.dir));
+        const h = await bulk.startBatch(p.id, calibreAdapter(calibre.dir));
+        const { counts } = await h.done;
+        return { known: dry.alreadyImported, bytes: dry.totalBytes, duplicates: counts.duplicates, failed: counts.failed, sources: repo.listSourceIds(p.id).length, batchId: h.batchId };
+      };
+      /** "Restore the original" in Calibre: the file from before has its place again, and is kept no more. */
+      const restore = async () => {
+        await writeFile(epub, pdfs[A]!);
+        await rm(original);
+        db.exec("DELETE FROM data WHERE format = 'ORIGINAL_EPUB'");
+      };
+      return { p, bulk, first, again, restore, epub, db };
+    };
+
+    it("after the original was restored in Calibre", async () => {
+      const { again, restore, db, p } = await cameIn();
+      await restore();
+      db.close();
+      expect(await again()).toMatchObject({ known: 1, bytes: 0, duplicates: 1, failed: 0, sources: 1 });
+      // Only for this program: the same file from a folder is not in the project, and comes in.
+      const folder = join(tmp, "Papers");
+      await mkdir(folder);
+      await writeFile(join(folder, "songs.pdf"), pdfs[A]!);
+      await (await bulkImport().startBatch(p.id, folderAdapter(folder))).done;
+      expect(repo.listSourceIds(p.id)).toHaveLength(2);
+    });
+
+    it("after it was converted again", async () => {
+      const { again, epub, db } = await cameIn();
+      db.close();
+      await writeFile(epub, pdfs[C]!);
+      expect(await again()).toMatchObject({ known: 1, bytes: 0, duplicates: 1, failed: 0, sources: 1 });
+    });
+
+    it("not when the import was undone, nor when the source's file was destroyed here", async () => {
+      const undone = await cameIn();
+      await undone.restore();
+      undone.db.close();
+      await undone.bulk.undoBatch(undone.p.id, undone.first.batchId);
+      expect(repo.listSourceIds(undone.p.id)).toHaveLength(0);
+      expect(await undone.again()).toMatchObject({ known: 0, duplicates: 0, failed: 0, sources: 1 });
+      await rm(join(tmp, "Calibre Library"), { recursive: true });
+
+      const gone = await cameIn();
+      await gone.restore();
+      gone.db.close();
+      const [id] = repo.listSourceIds(gone.p.id);
+      await destroyRaw(repo, gone.p.id, (await repo.getSource(gone.p.id, id!)).assets.map((a) => a.id), "tester");
+      expect(await gone.again()).toMatchObject({ known: 0, duplicates: 0, failed: 0, sources: 2 });
+    });
+
+    it("after the source was merged into another one in the review", async () => {
+      const { again, restore, epub, db, p, bulk } = await cameIn();
+      // Another file and another original: a second source, a likely duplicate of the first, merged into it.
+      const original = epub.replace(/epub$/u, "original_epub");
+      await writeFile(original, pdfs["files/adebayo-notes.pdf"]!);
+      await writeFile(epub, pdfs[C]!);
+      const [first] = repo.listSourceIds(p.id);
+      const second = await again();
+      expect(second).toMatchObject({ duplicates: 0, sources: 2 });
+      const [entry] = await bulk.listReview(p.id, second.batchId);
+      await bulk.decideReview(p.id, entry!.id, { action: "merge", sourceId: first! });
+      expect(repo.listSourceIds(p.id)).toEqual([first]);
+      await restore();
+      await writeFile(epub, pdfs["files/adebayo-notes.pdf"]!);
+      db.close();
+      expect(await again()).toMatchObject({ known: 1, duplicates: 1, failed: 0, sources: 1 });
+    });
   });
 
   it("FR-1024 (5): a file that only says which item this is is read under the rules of an item's own files, and passed by when it cannot be read", async () => {

@@ -135,6 +135,7 @@ import {
   latestByKey,
   readBatchAt,
   readJournal,
+  readOriginals,
   readParts,
   readCols,
   readColKeys,
@@ -957,6 +958,8 @@ class Run {
   private annotationsDropped = new Map<string, number>();
   /** Item key → its identity and version token (journaled with its outcome). */
   private versions = new Map<string, NonNullable<ScanItem["version"]>>();
+  /** FR-1024: item key → the hashes of its converted files' originals, for its journal line (JournalEntry.originals). */
+  private originals = new Map<string, string[]>();
   private structureCache = new Map<string, { collectionIds: string[]; tagIds: string[] }>();
   private projectTags: { collections: Array<{ id: string; name: string; parentId?: string }>; tags: Array<{ id: string; name: string }> } | null = null;
   private snapshots = 0;
@@ -1239,6 +1242,7 @@ class Run {
         this.known = await knownVersions(this.repo, this.projectId, this.rec.source.kind, this.marks);
         await this.refreshDeleted();
       }
+      if (this.rec.source.kind === "calibre") await loadOriginals(this.repo, this.projectId, dedupe);
       // R392: the total is the source's own (its count, or what its scan tells), else the one this batch recorded
       // (a resume); never guessed. One that proves too small grows with `done`.
       let total: number | undefined = this.rec.total;
@@ -1731,7 +1735,8 @@ class Run {
     const ext = v ? { id: v.id, version: v.version, ...(parts ? { parts } : {}), ...(cols ? { cols } : {}), ...(colKeys ? { colKeys } : {}) } : undefined;
     if (ext) this.known.set(ext.id, { sourceId: e.sourceId!, version: ext.version, ...(parts ? { parts } : {}), ...(cols ? { cols } : {}), ...(colKeys ? { colKeys } : {}) });
     const dropped = e.outcome === "created" || e.outcome === "needs-review" ? this.annotationsDropped.get(e.key) : undefined;
-    return { ...e, ...(notes?.length ? { notes } : {}), ...(ext ? { ext } : {}), ...(dropped ? { annotationsDropped: dropped } : {}) };
+    const originals = ["created", "needs-review", "merged"].includes(e.outcome) ? this.originals.get(e.key) : undefined;
+    return { ...e, ...(notes?.length ? { notes } : {}), ...(ext ? { ext } : {}), ...(originals ? { originals } : {}), ...(dropped ? { annotationsDropped: dropped } : {}) };
   }
 
   /**
@@ -2039,6 +2044,10 @@ class Run {
     if (r.unreadable) return this.queue({ key: item.key, outcome: "failed", reason: REASONS.unreadable });
 
     prep.knownShas = await this.hashesOfKnown(item);
+    if (prep.knownShas.length) this.originals.set(item.key, prep.knownShas);
+    // FR-1024: a book that came in converted, its original restored since, or converted anew.
+    const converted = await dedupe.byOriginal([...shas, ...prep.knownShas]);
+    if (converted) return this.queue({ key: item.key, outcome: "duplicate", sourceId: converted, reason: REASONS.duplicateFile });
     let key = candidateKey(r, [...shas, ...prep.knownShas]);
     let dup: DupMatch | null = findDuplicate(key, await dedupe.candidates(key));
     if (!dup && item.formerFamily) {
@@ -3023,6 +3032,29 @@ export async function knownVersions(repo: Repo, projectId: string, kind: ImportB
 }
 
 /**
+ * FR-1024: tells `dedupe` the originals of the Calibre books that came in converted, from the journals of the project's
+ * Calibre batches that were not undone. An item's newest line names its source (a review can have merged it into another).
+ */
+export async function loadOriginals(repo: Repo, projectId: string, dedupe: Pick<BatchDedupe, "addOriginal">): Promise<void> {
+  for (const d of await batchDirs(repo, projectId)) {
+    let rec: BatchRecord | undefined;
+    try {
+      rec = await readBatchAt(repo, projectId, d.name);
+    } catch (err) {
+      if (isLockedRefusal(err)) throw new ProjectLockedError(projectId); // as knownVersions (FR-700)
+      continue;
+    }
+    if (!rec || rec.source.kind !== "calibre" || rec.state === "undone") continue;
+    const journal = await readJournal(repo, projectId, rec.dir);
+    const latest = latestByKey(journal);
+    for (const e of journal) {
+      const id = latest.get(e.key)?.sourceId;
+      if (id) for (const h of readOriginals(e.originals)) dedupe.addOriginal(h, id);
+    }
+  }
+}
+
+/**
  * Whether any of `versionIds` came in before, in a batch of `kind` that is not undone: `knownVersions(...).has(id)` for
  * any of them, without reading every journal (FR-726, R482 c). The journals are read newest first, and the reading
  * stops at the first line that knows one of them; the answer is the same, since a later line never takes an item out of
@@ -3458,7 +3490,7 @@ export async function dryRun(
     for (const path of item.knownFiles ?? []) {
       const real = await readable(path);
       const sha = real && (await fsp.stat(real).catch(() => null))?.isFile() ? await shaOf(real).catch(unreadable) : undefined;
-      if (sha && (await dedupe.bySha(sha))) return true;
+      if (sha && ((await dedupe.bySha(sha)) || (await dedupe.byOriginal([sha])))) return true;
     }
     return false;
   };
@@ -3467,6 +3499,7 @@ export async function dryRun(
   try {
     // FR-831: locked while the policy was read (before the listener): the scan is never asked.
     if (lockStop.aborted) throw locked();
+    if (adapter.kind === "calibre") await loadOriginals(repo, projectId, dedupe);
     const scan = adapter.scan(AbortSignal.any([ac.signal, lockStop]), {
       workDir: async () => {
         // FR-831: after the lock the place is held; nothing makes the folder again.
@@ -3549,7 +3582,7 @@ export async function dryRun(
       // R436 b: the total counts only what the run would copy (prepareFiles, importItem): files of a kind that is
       // imported, each real file once over the scan, and nothing of an item whose first such file is already in the
       // project or is a second copy of a file earlier in the scan (the run takes it for a duplicate and copies nothing).
-      const isKnown = await known(item, async (path) => {
+      let isKnown = await known(item, async (path) => {
         const { real, ok } = policy ? await policy.check(path) : { real: await realOrNearest(path), ok: true };
         return ok && !(await inLibrary({ path }, real)) ? real : undefined;
       });
@@ -3565,6 +3598,7 @@ export async function dryRun(
         fileOwners.set(real, item.key);
         counted.push({ path: real, bytes: st.size, link: x.link === true && !item.key.includes("!/") });
       }
+      if (adapter.kind === "calibre" && !isKnown) isKnown = !!(await dedupe.byOriginal(await Promise.all(counted.map((c) => shaOf(c.path)))));
       if (counted.length) {
         const sha = await shaOf(counted[0]!.path);
         if (!isKnown && !(await dedupe.bySha(sha)) && !copiedShas.has(sha)) {
