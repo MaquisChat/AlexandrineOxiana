@@ -468,6 +468,16 @@ def renamed(pdf):
     return Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica, Encoding=Dictionary(Type=Name.Encoding, Differences=Array([1, Name.space, 32, Name.A])))
 
 
+def one_byte(encoding: str | None = None, **parts):
+    """A font of one byte for each letter, with a named encoding or one of its own."""
+    def make(pdf):
+        from pikepdf import Array, Dictionary, Name
+
+        own = {k: Array([Name(x) if isinstance(x, str) else x for x in v]) if k == "Differences" else Name(v) for k, v in parts.items()}
+        return Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica, Encoding=Name(encoding) if encoding else Dictionary(Type=Name.Encoding, **own))
+    return make
+
+
 HEADING = b"BT /F1 14 Tf 50 775 Td (Annex 2: letter of 3 May 1921) Tj ET\n"
 SPACE = b"1 beginbfchar <0003> <0020> endbfchar"
 
@@ -503,9 +513,19 @@ def test_scans_with_a_lone_space_are_read_by_the_real_program(worker, tmp_path):
     (two_bytes(ordering="Japan1"), b"<0001>"),
     (two_bytes(ordering="Japan1", encoding="/UniJIS-UCS2-H"), b"<00203000>"),
     (renamed, b"<01>"),
+    # Two names after one number: the second has the next number.
+    (one_byte(Differences=[1, "/A", "/space"]), b"<02>"),
+    # Fonts that keep no list of their letters.
+    *((one_byte("/WinAnsiEncoding"), b) for b in (b"<A0>", b"<0D>", b"<0A>", b"<09>")),
+    (one_byte("/MacRomanEncoding"), b"<CA>"),
+    (one_byte(BaseEncoding="/MacRomanEncoding", Differences=[1, "/A"]), b"<CA>"),
+    (two_bytes(ordering="Japan1", encoding="/90ms-RKSJ-H"), b"<8140>"),
+    (two_bytes(ordering="GB1", encoding="/GBK-EUC-H"), b"<A1A1>"),
+    (two_bytes(ordering="CNS1", encoding="/ETen-B5-H"), b"<A140>"),
+    (two_bytes(ordering="Japan1"), b"<0279>"),
 ])
 def test_a_space_beneath_a_scan_is_not_a_word_read_before(worker, tmp_path, monkeypatch, font, space):
-    piece = (b"BT /F2 11 Tf" if font else b"BT /F1 11 Tf") + b" 60 500 Td " + space + b" Tj ET\n"
+    piece = (b"BT /F2 11 Tf" if font else b"BT /F1 11 Tf") + b" 60 500 Td " + (space + b" Tj ") * 5 + b"ET\n"
     src = drawn(tmp_path / "in.pdf", HEADING + piece + BELOW, fonts={"F2": font} if font else None)
     assert way_for(worker, monkeypatch, tmp_path, src) == ["--redo-ocr"]
 
@@ -516,10 +536,44 @@ def test_a_space_beneath_a_scan_is_not_a_word_read_before(worker, tmp_path, monk
     (two_bytes(), b"<0003>"),
     (two_bytes(b"1 beginbfchar <0003> <ZZ> endbfchar"), b"<0004>"),
     (renamed, b"( )"),
+    (one_byte("/MacRomanEncoding"), b"<A0>"),
 ])
 def test_a_letter_beneath_a_scan_is_a_word_read_before(worker, tmp_path, monkeypatch, font, letter):
-    src = drawn(tmp_path / "in.pdf", HEADING + b"BT /F2 11 Tf 60 500 Td " + letter + b" Tj ET\n" + BELOW, fonts={"F2": font})
+    src = drawn(tmp_path / "in.pdf", HEADING + b"BT /F2 11 Tf 60 500 Td " + (letter + b" Tj ") * 5 + b"ET\n" + BELOW, fonts={"F2": font})
     assert way_for(worker, monkeypatch, tmp_path, src) == ["--skip-text"]
+
+
+@pytest.mark.parametrize("mode, letters, way", [(0, 3, "--redo-ocr"), (0, 4, "--skip-text"), (3, 3, "--redo-ocr"), (3, 4, "--skip-text")])
+def test_a_few_unseen_letters_are_no_sign_of_an_earlier_recognition(worker, tmp_path, monkeypatch, mode, letters, way):
+    """They may be blanks of a kind that is not known: read once more, the page keeps no empty text."""
+    piece = b"BT /F1 11 Tf %d Tr 60 500 Td " % mode + b"(x) Tj " * letters + b"0 Tr ET\n"
+    assert way_for(worker, monkeypatch, tmp_path, drawn(tmp_path / "in.pdf", HEADING + piece + BELOW)) == [way]
+
+
+def test_scans_with_a_blank_of_another_kind_are_read_by_the_real_program(worker, tmp_path):
+    require_binaries("tesseract")
+    src = drawn(tmp_path / "in.pdf", b"BT /F2 11 Tf 60 500 Td <A0> Tj ET\n" + SCAN, fonts={"F2": one_byte("/WinAnsiEncoding")})
+    job = worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"), {}, timeout=300)
+    assert job["status"] == "done" and "ARCHIVE" in job["result"]["meta"]["sidecarText"], job
+
+
+def test_the_font_from_before_comes_back_with_the_rest(worker, tmp_path, monkeypatch):
+    """Beneath the scan stands number 32: a space in Helvetica, a letter in the font that was used in between."""
+    piece = b"BT /F1 11 Tf ET q BT /F2 11 Tf ET Q BT 60 500 Td " + b"( ) Tj " * 5 + b"ET\n"
+    src = drawn(tmp_path / "in.pdf", HEADING + piece + BELOW, fonts={"F2": renamed})
+    assert way_for(worker, monkeypatch, tmp_path, src) == ["--redo-ocr"]
+
+
+def test_an_older_encoding_has_two_bytes_for_most_letters(worker, tmp_path, monkeypatch):
+    note = b"BT /F2 5 Tf 50 14 Td <" + b"8AC0" * 150 + b"> Tj ET\n"
+    src = drawn(tmp_path / "in.pdf", SCAN + note, fonts={"F2": two_bytes(ordering="Japan1", encoding="/90ms-RKSJ-H")})
+    assert way_for(worker, monkeypatch, tmp_path, src) == ["--redo-ocr"]
+
+
+def test_a_failures_detail_does_not_name_the_files_place(worker, tmp_path, monkeypatch):
+    src = made_pdf(tmp_path / "in.pdf", [("ARCHIVE", None)])
+    stand_in(monkeypatch, tmp_path, {"exit": 15, "stderr": f"{src}: busy"})
+    assert worker.run("pdf.ocr", str(src), str(tmp_path / "ocr.pdf"))["error"]["detail"] == "<input>: busy"
 
 
 @pytest.mark.parametrize("letters, spaces, way", [(150, 0, "--redo-ocr"), (180, 28, "--redo-ocr"), (220, 0, "--skip-text")])

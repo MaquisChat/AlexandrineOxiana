@@ -13,6 +13,9 @@ from pathlib import Path
 
 LITTLE_TEXT_CHARS = 200
 COVERS_MOST = 0.6
+# Fewer unseen letters than this are no sign of an earlier recognition: they may be blanks of a kind not known here. The
+# page is then read once more, which costs seconds; taken for one read before, it would keep an empty text for good.
+FEW_LETTERS = 4
 # The page is measured in this many rows and columns.
 GRID = 40
 # Forms within forms, and the operators of one page, that are looked at.
@@ -23,6 +26,11 @@ OPERATORS = "q Q cm Do BT Td TD TL Tm T* Tr Tf Tj TJ ' \" BI ID EI"
 
 # The spaces as text.
 SPACES = "\t\n\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+
+# The blanks of the fonts of one byte that keep no list of their letters (0xA0 is one in Windows' letters, 0xCA in the
+# Mac's), and the wide space of the older encodings of two bytes: Japanese (Shift-JIS), Chinese and Korean, Big5.
+ONE_BYTE_BLANKS = {0x09, 0x0A, 0x0D, 0x20, 0xA0}
+WIDE_BLANKS = (b"\x81\x40", b"\xa1\xa1", b"\xa1\x40")
 
 Matrix = tuple[float, float, float, float, float, float]
 
@@ -46,7 +54,7 @@ class _Font:
     def __init__(self, font):
         import pikepdf
 
-        self.width, self.halved, self.spaces = 1, False, {0x20}
+        self.width, self.halved, self.spaces = 1, False, set(ONE_BYTE_BLANKS)
         if font is None:
             return
         try:
@@ -64,10 +72,12 @@ class _Font:
                 self.width, self.spaces = 2, {0x20, 0xA0, 0x3000}
                 # Adobe's own lists of Chinese, Japanese and Korean letters begin with the space.
                 if "Identity" in name and str(font.DescendantFonts[0].CIDSystemInfo.Ordering) in ("Japan1", "GB1", "CNS1", "Korea1", "KR"):
-                    self.spaces = {1}
+                    self.spaces = {1, 633} if "Japan1" in str(font.DescendantFonts[0].CIDSystemInfo.Ordering) else {1}
             else:
                 self.halved = True  # one or two bytes for a letter: most have two
-        elif isinstance(encoding, pikepdf.Dictionary):
+        elif "MacRoman" in str(encoding.get("/BaseEncoding", "") if isinstance(encoding, pikepdf.Dictionary) else encoding):
+            self.spaces = self.spaces - {0xA0} | {0xCA}
+        if isinstance(encoding, pikepdf.Dictionary):
             code = 0
             for x in encoding.get("/Differences", []):
                 if isinstance(x, pikepdf.Name):
@@ -105,6 +115,9 @@ class _Font:
                     self._shows(int(first, 16), int(last, 16), text(to))
 
     def letters(self, shown: bytes) -> int:
+        if self.halved:
+            for blank in WIDE_BLANKS:
+                shown = shown.replace(blank, b"")
         w = self.width
         n = sum(int.from_bytes(shown[i : i + w]) not in self.spaces for i in range(0, len(shown), w))
         return n // 2 if self.halved and n > 1 else n
@@ -118,7 +131,8 @@ class _Page:
         self.chars = 0
         self.shows = False  # a piece of text, be it a space or empty: `--skip-text` passes over the page
         self.unseen = False  # text nobody sees: a recognition was here before
-        self.places: list[tuple[float, float]] = []  # where text was written so far
+        self.invisible = 0  # letters written so
+        self.places: list[tuple[float, float, int]] = []  # where text was written so far, and how many letters
         self.left = MAX_OPERATORS
         self._walk(page, page.resources, (1, 0, 0, 1, 0, 0), 0)
 
@@ -144,8 +158,9 @@ class _Page:
         across = range(cell(min(xs), x0, x1), cell(max(xs), x0, x1))
         up = range(cell(min(ys), y0, y1), cell(max(ys), y0, y1))
         self.cells.update(y * GRID + x for x in across for y in up)
-        if len(across) * len(up) >= COVERS_MOST * GRID * GRID and any(min(xs) <= x <= max(xs) and min(ys) <= y <= max(ys) for x, y in self.places):
-            self.unseen = True
+        if len(across) * len(up) >= COVERS_MOST * GRID * GRID:
+            beneath = sum(n for x, y, n in self.places if min(xs) <= x <= max(xs) and min(ys) <= y <= max(ys))
+            self.unseen = self.unseen or beneath >= FEW_LETTERS
 
     def _walk(self, stream, resources, m: Matrix, depth: int) -> None:
         import pikepdf
@@ -198,9 +213,11 @@ class _Page:
                 letters = sum(font.letters(bytes(s)) for s in shown if isinstance(s, pikepdf.String))
                 if letters:
                     self.chars += letters
-                    self.unseen = self.unseen or mode in (3, 7)
+                    if mode in (3, 7):
+                        self.invisible += letters
+                        self.unseen = self.unseen or self.invisible >= FEW_LETTERS
                     if self.chars < LITTLE_TEXT_CHARS:
-                        self.places.append(_times(m, line)[4:])
+                        self.places.append((*_times(m, line)[4:], letters))
 
 
 def _shows_text(page) -> bool:

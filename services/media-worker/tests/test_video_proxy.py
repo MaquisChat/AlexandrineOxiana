@@ -180,3 +180,10 @@ def test_a_read_error_that_has_passed_is_not_held_against_the_video(worker_env, 
     src = tmp_path / "a.mkv"
     src.write_bytes(b"video")
     assert video_proxy.probe(src) == {}
+
+
+def test_a_second_look_that_was_stopped_does_not_make_the_failure_final(worker, tmp_path, monkeypatch):
+    _ffprobe(monkeypatch, tmp_path, f"[ -e '{tmp_path}/once' ] && kill -9 $$\ntouch '{tmp_path}/once'\n{IO_ERROR}")
+    src = tmp_path / "a.mkv"
+    src.write_bytes(b"video")
+    assert worker.run("video.proxy", str(src), str(tmp_path / "o.mp4"), {})["error"]["code"] == "FFMPEG_FAILED"
