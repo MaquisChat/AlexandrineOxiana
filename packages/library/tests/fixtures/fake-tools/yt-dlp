@@ -171,10 +171,21 @@ if (mode === "notfound") {
 // tabs as nested playlists. A profile with `playlist` (the id) is a playlist: its own `title`, the owner's name and handle, and
 // YouTube's own count (`count`); `makerless`: YouTube names no maker. A channel answers at `/channel/UCfakeProfile0000000001` too.
 // A post that no profile has is told as the real tool tells it.
+// Comments (Instagram's reels and YouTube): `reportedComments` is the site's own count, `comments` the rows it sends. `countStays`: they
+// come with the post itself, asked for or not (Instagram without a sign-in), and the count is not written over. `parts` (a reel): as many
+// videos in one post, each with the count and the comments.
 // The file may hold one profile or a list of them (two channels at once); the first that knows the link answers.
 if (process.env.FAKE_PROFILE_FILE) {
   const read = JSON.parse(readFileSync(process.env.FAKE_PROFILE_FILE, "utf8"));
   for (const prof of Array.isArray(read) ? read : [read]) prof.platform === "instagram" ? reelRun(prof) : profileRun(prof);
+}
+
+/** --parse-metadata, which the real tool does before it fetches the comments and writes their number over the site's count (2026.11.23, FR-840). */
+function setAside(info) {
+  const at = args.indexOf("--parse-metadata");
+  if (at < 0) return;
+  const [, template, pattern] = /^([^:]+):(.+)$/.exec(args[at + 1]);
+  Object.assign(info, new RegExp(pattern.replace("(?P<", "(?<")).exec(template.replace("%(comment_count)s", info.comment_count ?? "NA"))?.groups);
 }
 
 // One reel of an Instagram profile, by its own address (the lists are gallery-dl's).
@@ -183,9 +194,15 @@ function reelRun(prof) {
   if (!it || it.id === "CfAkEReEl01") return; // that one has a fixture of its own (its comments, FR-1007)
   const info = {
     id: it.id, title: `Video by ${prof.handle}`, description: it.caption, channel: prof.handle, uploader: prof.displayName, uploader_id: "9990001",
-    timestamp: it.timestamp, webpage_url: url, original_url: url, extractor: "Instagram", extractor_key: "Instagram", ext: "mp4",
+    timestamp: it.timestamp, webpage_url: url, original_url: url, extractor: "Instagram", extractor_key: "Instagram", ext: "mp4", comment_count: it.reportedComments,
   };
-  writeFileSync(join(out, `${it.id}.info.json`), JSON.stringify(info));
+  const post = { ...info, _type: "playlist" };
+  setAside(info);
+  if (it.countStays) info.comments = it.comments;
+  else if (args.includes("--write-comments")) Object.assign(info, { comments: it.comments ?? [], comment_count: it.comments?.length ?? 0 });
+  writeFileSync(join(out, `${it.id}.info.json`), JSON.stringify(it.parts ? post : info));
+  for (let i = 1; i <= (it.parts ?? 0); i++) writeFileSync(join(out, `${it.id}_${i}.info.json`), JSON.stringify({ ...info, id: `${it.id}_${i}` }));
+  if (it.noMedia) process.exit(0);
   if (!args.includes("--skip-download")) writeFileSync(join(out, `${it.id}.mp4`), Buffer.from("\0\0\0\x18ftypmp42 fake reel " + it.id));
   process.exit(0);
 }
@@ -252,12 +269,14 @@ function profileRun(prof) {
       const asr = `https://www.youtube.com/api/timedtext?v=${it.id}&caps=asr&kind=asr&lang=en&signature=SECRET&fmt=vtt`;
       info.automatic_captions = Object.fromEntries([["ab", `${asr}&tlang=ab`], ["en-orig", asr], ["en", asr]].map(([n, u]) => [n, [{ ext: "vtt", url: u }]]));
     }
+    if (it.reportedComments !== undefined) info.comment_count = it.reportedComments;
+    setAside(info);
     if (yt && args.includes("--write-comments")) {
-      info.comment_count = 2;
-      info.comments = [
+      info.comments = it.comments ?? [
         { id: "c1", author: "commenter_one", author_id: "111", text: "Lovely!", timestamp: it.timestamp + 60, author_thumbnail: "https://p16.example/a.jpg?x-expires=1&signature=SECRET" },
         { id: "c2", author: "commenter_two", author_id: "222", text: "Where is this?", timestamp: it.timestamp + 120 },
       ];
+      if (!it.countStays) info.comment_count = info.comments.length;
     }
     const commentsRefused = yt && args.includes("--write-comments") && mode === "ratelimit-comments" && pos >= (prof.rateLimitAfter ?? 3);
     if (commentsRefused) {

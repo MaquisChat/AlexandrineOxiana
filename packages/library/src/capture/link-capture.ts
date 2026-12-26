@@ -47,6 +47,7 @@ import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, isLockedRefu
 import { freshComments, pageLabel, type SourceInputFile } from "../repo/sources.js";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { WorkerJobError, WorkerToolError, WorkerUnavailableError, type JobResult, type WorkerClient } from "../worker-client.js";
+import { parseSavedComments } from "./comment-original.js";
 import { AcknowledgementRequiredError, CaptureCancelledError, incompleteReason, noteHeldSecret, plainReason, toolMissingReason, transcriptToolMissingNote } from "./errors.js";
 import { storeTranscript } from "../transcript-store.js";
 import { addressHeldSecret, classifyUrl, isCollectionLink, leadsToOnePost, type ClassifiedUrl, type Platform } from "./platforms.js";
@@ -258,6 +259,18 @@ function captionLang(track: string): string {
 const LEGAL_CATEGORY = "social-media";
 const REVIEW_NOTE = "Some details could not be confirmed, so the source is in the review queue.";
 const COMMENTS_UNSUPPORTED_NOTE = "Comments cannot be saved for this kind of post, so none were saved.";
+
+/**
+ * FR-840 (CM6): said of an Instagram video whose count is larger than the comments that came; the count may include
+ * replies, which are never fetched. `sent`: the rows of Instagram's one answer; `saved`: those of them the app can read;
+ * `reported`: Instagram's own count (`comment_count`, which the worker keeps). Nothing is said without a count, when no
+ * fewer came than Instagram counts, or when none was saved. comment-completeness.ts answers another question (whether a
+ * thread is whole) and stays "uncertain" here; this only says that something Instagram counts was not saved.
+ */
+function partlySavedNote(sent: number, saved: number, reported: unknown): string | undefined {
+  if (typeof reported !== "number" || reported <= sent || saved === 0) return undefined;
+  return `${saved.toLocaleString("en-US")} of ${reported.toLocaleString("en-US")} comments were saved: Instagram sends only the first part of a post's comments.`;
+}
 
 function failed(url: string, code: string, reason = plainReason(code)): CaptureOutcome {
   return { url, status: "failed", errorCode: code, reason };
@@ -692,13 +705,21 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       }
       // Comments (third-party personal data): stripped like the snapshot, a separate original.
       const commentFiles = (Array.isArray(meta.comments) ? meta.comments : []).filter((f): f is string => typeof f === "string").sort();
+      /** Asked for in this run and fetched by the video downloader. */
+      const videoComments = item?.includeComments === true && toolFor(c) === "yt-dlp" && toolName === "yt-dlp";
+      let partlySaved: string | undefined;
       for (const [i, f] of commentFiles.entries()) {
         const list = await readAny(f, result.encrypted, projectId);
         if (!Array.isArray(list)) continue;
-        const path = await writeSnapshot(work, `comments-${i}.platform-comments.json`, stripSnapshot(list, { localPrefixes: [root] }), projectId, result.encrypted);
+        const rows = stripSnapshot(list, { localPrefixes: [root] });
+        // FR-840: one info file and one list only (a post of several parts repeats its count in each part).
+        if (videoComments && platform === "instagram" && infoFiles.length === 1 && commentFiles.length === 1) {
+          partlySaved = partlySavedNote(list.length, parseSavedComments(rows).length, raw?.comment_count);
+        }
+        const path = await writeSnapshot(work, `comments-${i}.platform-comments.json`, rows, projectId, result.encrypted);
         inputs.push({
           path, role: "original", handling: "copy", kind: "platform-comments", metadata: { capturedAt: at }, ...enc,
-          ...(item?.includeComments === true && toolFor(c) === "yt-dlp" && toolName === "yt-dlp" ? { [freshComments]: true } : {}),
+          ...(videoComments ? { [freshComments]: true } : {}),
         });
       }
       // FR-1166: subtitles that arrive with nothing else have no file to name as their origin. They are then the raw files of
@@ -760,6 +781,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       // 7. Captions and transcript. The source exists now: a failure here is reported, never as "nothing saved".
       const notes: string[] = [];
       if (item?.includeComments && meta.commentsUnsupported === true) notes.push(COMMENTS_UNSUPPORTED_NOTE);
+      if (partlySaved) notes.push(partlySaved);
       const firstMedia = sf.assets.find((a) => a.role === "original" && (a.kind === "video" || a.kind === "audio"));
       // The subtitles' origin, which a destruction of the post's files follows (FR-839): when nothing else was saved with
       // them, the platform's data file. The little preview picture is not where they come from.

@@ -6,7 +6,8 @@ broken-ffmpeg (an ffmpeg that is there and cannot start: picture and sound stay 
 no-ready-made (the platform offers picture and sound apart, and no file ready-made),
 no-video (made up, no such answer is known: everything but the video is written, and the run ends well);
 FAKE_YTDLP_STDERR (end with that stderr and FAKE_YTDLP_EXIT, default 1); FAKE_YTDLP_STDOUT (lines before anything else); FAKE_ENV_FILE dumps the env; FAKE_ARGV_FILE receives the arguments (those of a
-run by an info JSON go to `<that file>.caption`). With --write-comments the info JSON carries `comments` (as yt-dlp's does).
+run by an info JSON go to `<that file>.caption`). With --write-comments the info JSON carries `comments` (as yt-dlp's does);
+FAKE_YTDLP_COMMENTS (JSON) names the site and them: {"extractor_key", "reported" (null: the site gives no number), "rows" (null: no comments at all)}.
 
 A post is written in the real tool's order (yt-dlp 2026.11.23, YoutubeDL.process_info): the captions asked for, the
 thumbnail, the info JSON; with --skip-download the run ends there; then the video. The video abc123 has captions of its
@@ -148,8 +149,17 @@ def write_post(info, refused=False, picture=False):
         print("[download] Test video does not pass filter (!is_live), skipping ..")
         return
     pid = info["id"]
-    if "--write-comments" in args:  # they are read before anything is written
-        info = {**info, "comment_count": 1, "comments": [{"id": "c1", "author": "someone", "text": "Nice video"}]}
+    site = json.loads(os.environ.get("FAKE_YTDLP_COMMENTS") or "{}")
+    if site:
+        info = {**info, "extractor_key": site["extractor_key"], "comment_count": site["reported"]}
+    if "--parse-metadata" in args:  # before the comments, whose number is then written over the site's own (2026.11.23, FR-840)
+        template, pattern = args[args.index("--parse-metadata") + 1].split(":", 1)
+        count = info.get("comment_count")
+        found = re.search(pattern, template.replace("%(comment_count)s", "NA" if count is None else str(count)))
+        info = {**info, **(found.groupdict() if found else {})}
+    rows = site.get("rows", [{"id": "c1", "author": "someone", "text": "Nice video"}])
+    if "--write-comments" in args and rows is not None:  # they are read before anything is written
+        info = {**info, "comment_count": len(rows), "comments": rows}
         if mode == "ratelimit-comments":
             why = "ERROR: Unable to download API page: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)"
             if "--ignore-errors" not in args:

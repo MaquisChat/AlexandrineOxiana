@@ -3,7 +3,7 @@
  * names, the same arguments per quality, the same refusals and the same platform reasons as
  * services/media-worker/ao_worker/download.py, so that the tests built on it prove what the app does.
  */
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -83,6 +83,14 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
       expect(args.filter((a) => a.includes("sub") || a === "--abort-on-error" || a === "!is_live")).toEqual([]);
       expect(args.filter((a) => a.endsWith("-playlist"))).toEqual([p.flatList ? "--flat-playlist" : "--no-playlist"]); // FR-1026
     }
+  });
+
+  it("with comments, the site's own count is set aside with the worker's own option, word for word; without them it is not (FR-840)", () => {
+    const a = ytdlpArgs("https://x.test/p", "/out", { includeComments: true, metadataOnly: true }, true);
+    const at = a.indexOf("--write-comments");
+    expect(a.slice(at + 1, at + 3)).toEqual(["--parse-metadata", String.raw`%(comment_count)s:^(?P<ao_reported_comment_count>\d+)$`]);
+    expect(at + 2).toBeLessThan(a.indexOf("--"));
+    expect(ytdlpArgs("https://x.test/p", "/out", { metadataOnly: true }, true)).not.toContain("--parse-metadata");
   });
 
   it("a failure in the middle of a download is a failure unless a finished media file was written", () => {
@@ -170,7 +178,7 @@ describe("the stand-in worker's jobs (R674 B)", () => {
     const h = { Authorization: `Bearer ${STUB_TOKEN}`, "Content-Type": "application/json" };
     const r = await fetch(`${worker.baseUrl}/jobs`, { method: "POST", headers: h, body: JSON.stringify({ type: "capture.download", input, output: join(tmp, `o${Math.random()}`), params }) });
     const { id } = (await r.json()) as { id: string };
-    return (await (await fetch(`${worker.baseUrl}/jobs/${id}`, { headers: h })).json()) as { status: string; error?: Record<string, unknown> };
+    return (await (await fetch(`${worker.baseUrl}/jobs/${id}`, { headers: h })).json()) as { status: string; error?: Record<string, unknown>; result?: { meta: { infoJson: string[]; comments: string[] } } };
   };
 
   it("without ffmpeg a download in better quality is refused naming ffmpeg; ready, and listings, still run", async () => {
@@ -184,6 +192,28 @@ describe("the stand-in worker's jobs (R674 B)", () => {
     // nothing reached the downloader for the refused ones
     const asked = w.submitted.filter((j) => j.params.quality !== undefined).map((j) => j.params.quality);
     expect(asked).toEqual(["best", "1080p", "720p", "audio", "ready", "720p"]);
+  });
+
+  it("Instagram's own comment count stands beside its comments again; another site's stays as the downloader wrote it (FR-840)", async () => {
+    w = await startToolWorker();
+    const profile = join(tmp, "profile.json");
+    process.env.FAKE_PROFILE_FILE = profile;
+    try {
+      for (const [platform, id, input, count, lists] of [
+        ["instagram", "CrFaKe00001", "https://www.instagram.com/reel/CrFaKe00001/", 500, [2]],
+        ["youtube", "CrFaKe00001", "https://www.youtube.com/watch?v=CrFaKe00001", 2, [2]],
+        ["tiktok", "7100000000000000001", "https://www.tiktok.com/@fake/video/7100000000000000001", 500, []],
+      ] as const) {
+        await writeFile(profile, JSON.stringify({ platform, handle: "fake", displayName: "Fake", items: [{ id, caption: "c", timestamp: 1767312000, reportedComments: 500, comments: [{ id: "c1", text: "a" }, { id: "c2", text: "b" }] }] }));
+        const { infoJson, comments } = (await job(w, { tool: "yt-dlp", includeComments: true, metadataOnly: true }, input)).result!.meta;
+        const info = JSON.parse(await readFile(infoJson[0]!, "utf8")) as Record<string, unknown>;
+        expect([platform, info.comment_count]).toEqual([platform, count]);
+        expect(Object.keys(info).filter((k) => k === "comments" || k.startsWith("ao_"))).toEqual([]);
+        expect(await Promise.all(comments.map(async (f) => (JSON.parse(await readFile(f, "utf8")) as unknown[]).length))).toEqual(lists);
+      }
+    } finally {
+      delete process.env.FAKE_PROFILE_FILE;
+    }
   });
 
   it("a failure carries the tool's last lines, and the platform's reason for the codes about the video", async () => {

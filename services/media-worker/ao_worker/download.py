@@ -12,6 +12,8 @@ with `TOOL_NOT_INSTALLED` (tool `image-downloader`).
 Comments (`includeComments`): yt-dlp `--write-comments` puts them in the info JSON; the worker moves
 them to `<id>.comments.json` next to it (listed in `meta.comments`, never in `files` or `infoJson`).
 Comments that a site sends unasked are taken out and not kept (FR-1007).
+yt-dlp then gives the number it fetched as `comment_count`. Of a post's comments it gets only the first part from
+Instagram, so for Instagram the worker keeps Instagram's own number there (FR-840).
 gallery-dl has no comment support for the platforms used here: the option is ignored and
 `meta.commentsUnsupported` is true.
 
@@ -561,7 +563,7 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
     if params.get("metadataOnly"):
         args.append("--skip-download")
     if params.get("includeComments"):
-        args.append("--write-comments")
+        args += ["--write-comments", "--parse-metadata", KEEP_REPORTED_COUNT]
     if params.get("cookiesFromBrowser"):
         args += ["--cookies-from-browser", params["cookiesFromBrowser"]]
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
@@ -747,6 +749,10 @@ _SKIP_SUFFIXES = (".part", ".ytdl", ".temp", ".tmp")
 
 
 COMMENTS_SUFFIX = ".comments.json"
+# When yt-dlp has fetched the comments, it writes their number over the site's own `comment_count`. Its `--parse-metadata`
+# runs before that and sets the site's number aside under a name of our own; without a number ("NA") it sets nothing aside.
+REPORTED_COUNT = "ao_reported_comment_count"
+KEEP_REPORTED_COUNT = rf"%(comment_count)s:^(?P<{REPORTED_COUNT}>\d+)$"
 
 
 def _list_outputs(out: Path, tool: str, archive: str | None) -> tuple[list[str], list[str], list[str]]:
@@ -880,13 +886,16 @@ def _without_comments(value: object) -> object:
 def _take_out_comments(out: Path, wanted: bool) -> None:
     """Takes people's comments out of every info JSON of yt-dlp (FR-1007): the tool sends them for some sites whether they
     were asked for or not. Asked for (`wanted`), a post's comments go to `<id>.comments.json` next to it; otherwise nothing
-    of them is kept."""
+    of them is kept. The number set aside (KEEP_REPORTED_COUNT) goes too: Instagram's becomes `comment_count` again (FR-840)."""
     for p in sorted(out.rglob("*.info.json")):
         try:
             info = json.loads(p.read_text(encoding="utf-8"))
         except ValueError:  # cut off while it was written: nothing can be read from it
             continue
         rest = _without_comments(info)
+        reported = rest.pop(REPORTED_COUNT, None) if isinstance(rest, dict) else None
+        if reported is not None and rest.get("extractor_key") == "Instagram":
+            rest["comment_count"] = int(reported)
         if rest == info:
             continue
         if wanted and isinstance(info, dict) and isinstance(info.get("comments"), list):

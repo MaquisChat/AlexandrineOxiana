@@ -3,7 +3,7 @@
  * the media worker's HTTP API that runs `capture.download` with whatever `yt-dlp` / `gallery-dl` is
  * first on PATH (the fake tools in tests/fixtures/fake-tools), mirroring the Python worker's
  * arguments, refusals, output listing (comments split out, partial results) and error mapping (as of
- * FR-1029; see "The worker's own rules" below and testing.test.ts), and answers `audio.transcribe` with a canned
+ * FR-1029 and FR-840; see "The worker's own rules" below and testing.test.ts), and answers `audio.transcribe` with a canned
  * transcript (one of two segments flagged).
  */
 import { spawn } from "node:child_process";
@@ -32,7 +32,7 @@ export interface ToolWorker {
   close(): Promise<void>;
 }
 
-// ---- The worker's own rules (services/media-worker/ao_worker/download.py as of FR-1029, R674 B and R678):
+// ---- The worker's own rules (services/media-worker/ao_worker/download.py as of FR-1029 and FR-840, R674 B and R678):
 // how the downloaders' lines are read (the error patterns in the same order with the same guards),
 // the arguments per quality, the ffmpeg refusal, when a failed download is kept as partial, and the
 // platform's reason. Not copied: the worker's redaction of the reason, all of the redaction of the error detail but the
@@ -141,6 +141,9 @@ const QUALITY_WITHOUT_FFMPEG = new Set(["ready"]);
 /** Asked for nothing and ffmpeg is there: the app's default quality; without ffmpeg "ready". */
 const DEFAULT_QUALITY = "720p";
 
+/** The worker's name for the site's own comment count while yt-dlp fetches the comments (its REPORTED_COUNT, FR-840). */
+const REPORTED_COUNT = "ao_reported_comment_count";
+
 /** The worker's `_on_tiktok`. */
 const onTikTok = (url: string) => /^(.+\.)?tiktok\.com$/.test(new URL(url).hostname);
 const onInstagram = (url: string) => /^(.+\.)?instagram\.com$/.test(new URL(url).hostname);
@@ -162,7 +165,7 @@ export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, 
   if (p.dateAfter) args.push("--dateafter", String(p.dateAfter));
   if (p.dateBefore) args.push("--datebefore", String(p.dateBefore));
   if (p.metadataOnly) args.push("--skip-download");
-  if (p.includeComments) args.push("--write-comments");
+  if (p.includeComments) args.push("--write-comments", "--parse-metadata", `%(comment_count)s:^(?P<${REPORTED_COUNT}>\\d+)$`);
   if (p.cookiesFromBrowser) args.push("--cookies-from-browser", String(p.cookiesFromBrowser));
   const enumeration = !!(p.flatList || p.metadataOnly);
   const quality = (typeof p.quality === "string" && p.quality) || (ffmpeg ? DEFAULT_QUALITY : "ready");
@@ -365,12 +368,14 @@ const withoutComments = (v: unknown): unknown =>
   Array.isArray(v) ? v.map(withoutComments)
   : v !== null && typeof v === "object" ? Object.fromEntries(Object.entries(v).filter(([k, x]) => !(k === "comments" && Array.isArray(x))).map(([k, x]) => [k, withoutComments(x)]))
   : v;
-/** As the worker does (FR-1007): people's comments leave every info JSON, and go to <id>.comments.json only when asked for. */
+/** As the worker does (FR-1007): people's comments leave every info JSON, and go to <id>.comments.json only when asked for; the count set aside becomes Instagram's `comment_count` again (FR-840). */
 async function takeOutComments(out: string, wanted: boolean): Promise<void> {
   for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
     const info = JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>;
     if (wanted && Array.isArray(info.comments)) await writeFile(join(out, n.replace(/\.info\.json$/, ".comments.json")), JSON.stringify(info.comments));
-    await writeFile(join(out, n), JSON.stringify(withoutComments(info)));
+    const { [REPORTED_COUNT]: reported, ...rest } = withoutComments(info) as Record<string, unknown>;
+    if (reported !== undefined && rest.extractor_key === "Instagram") rest.comment_count = Number(reported);
+    await writeFile(join(out, n), JSON.stringify(rest));
   }
 }
 
