@@ -233,14 +233,18 @@ describe("FR-1137: the removal of a cut-off line is recorded directly after it",
   it("an entry of the library's own log cannot be written: that is said", async () => {
     await library();
     await cutAll("");
+    const change = "changes/2026-11.jsonl";
+    await cutOff(change, '{"at":');
     const log = join(kit.lib.root, "audit", "0001.jsonl");
     io.before = (what, path) => {
       if (what === "append" && path === log) throw new Error("simulated full disk");
     };
     const r = await reopen();
     io.before = undefined;
-    expect(r.integrityWarnings.map((w) => [w.projectId, w.kind])).toEqual([["*", "trimmed-incomplete-audit-line"], ["*", "audit-append-failed-at-open"]]);
+    expect(r.integrityWarnings.map((w) => [w.projectId, w.kind])).toEqual([["*", "trimmed-incomplete-audit-line"], ["*", "trimmed-incomplete-audit-line"], ["*", "audit-append-failed-at-open"]]);
     expect(await removals("")).toEqual([]);
+    // The workspace change log has no audit log, so its own cut-off line goes all the same.
+    expect(await readFile(join(kit.lib.root, change), "utf8")).not.toContain('{"at":');
   });
 
   it("a log whose chain does not verify: its lines are cut and said, and no entry says so, as ever", async () => {
