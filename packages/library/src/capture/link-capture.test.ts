@@ -46,6 +46,7 @@ const YT = "https://www.youtube.com/watch?v=aoTest00001&si=trackme&utm_source=sh
 const YT_CONFLICT = "https://youtu.be/aoTest00002";
 const IG = "https://www.instagram.com/p/CfAkEcArO01/?igsh=abcdef";
 const TT = "https://www.tiktok.com/@fake.dancer/video/7000000000000000001?is_from_webapp=1";
+const TT_PHOTO = "https://www.tiktok.com/@fake.dancer/photo/7000000000000000002";
 const LOGIN_SENTENCE = "This post needs a signed-in session. Try again with 'Use my browser session'.";
 
 let tmp: string;
@@ -316,6 +317,32 @@ describe("captureUrl", () => {
     for (const f of REQUIRED_FIELDS["social-post"]) expect([f, sf.verification[f]?.status]).toEqual([f, "verified"]);
     expect(worker.submitted.find((j) => j.type === "capture.download")!.params).toMatchObject({ tool: "gallery-dl" });
     expect(worker.submitted.some((j) => j.type === "audio.transcribe")).toBe(false); // project default: off
+  });
+
+  it("FR-1036: the pictures of a post are stored in the order the post shows them, with the details of the first; a song comes last", async () => {
+    const p = await project();
+    for (const [url, song] of [[IG, false], [TT_PHOTO, true]] as const) {
+      const out = await capture.captureUrl(p.id, url, { transcribe: false });
+      const sf = await repo.getSource(p.id, out.sourceId!);
+      const media = sf.assets.filter((a) => a.role === "original" && a.kind !== "platform-metadata");
+      const texts = await Promise.all(media.map(async (a) => (await readFile(join(lib.root, a.path))).toString("latin1").replace(/^\W*(ÿØÿà )?/, "")));
+      expect(texts).toEqual(["fake jpeg 1", "fake jpeg 2", "fake jpeg 3", ...(song ? ["ID3 fake song"] : [])]);
+      const [meta] = fileOf(sf, "platform-metadata");
+      expect(JSON.parse(await readFile(join(lib.root, meta!.path), "utf8"))).toMatchObject({ num: 1, ...(song ? { type: "image" } : { tagged_users: [{ username: "fake_tagged_person" }] }) });
+      // A later look at the post keeps the details of the same picture.
+      expect(await capture.captureUrl(p.id, url, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed" });
+      const later = fileOf(await repo.getSource(p.id, out.sourceId!), "platform-metadata").find((a) => a.id !== meta!.id)!;
+      expect(JSON.parse(await readFile(join(lib.root, later.path), "utf8"))).toMatchObject({ num: 1 });
+    }
+  });
+
+  it("FR-1036: a TikTok picture post without a caption is named after its pictures, not after its song", async () => {
+    process.env.FAKE_NO_CAPTION = "1";
+    onTestFinished(() => void delete process.env.FAKE_NO_CAPTION);
+    const p = await project();
+    const out = await capture.captureUrl(p.id, TT_PHOTO, { transcribe: false });
+    expect(out.status).toBe("created");
+    expect((await repo.getSource(p.id, out.sourceId!)).source.title.variants[0]!.value).toBe("TikTok photo #7000000000000000002");
   });
 
   it("titles a TikTok from the caption's first line; an invalid language tag becomes und", async () => {
@@ -594,7 +621,6 @@ encryption:
   atRest: required
 captureMethods: [downloader]
 ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}`;
-  const TT_PHOTO = "https://www.tiktok.com/@fake.dancer/photo/7000000000000000002";
   const SECRETS = ["sig=", "si=", "expire=", "ip=", "oh=", "oe=", "signature", "x-expires", "_nc_", "FAKECOOKIE", "tt_chain_token", "/home/someone", "googlevideo"];
   const noSecrets = (label: string, text: string) => {
     for (const s of SECRETS) expect([label, s, text.includes(s)]).toEqual([label, s, false]);
@@ -1078,7 +1104,6 @@ describe("FR-825 point 4: a link capture's transcription in an encrypted project
 });
 
 describe("FR-1034: the signed-in person and the place of a post", () => {
-  const TT_PHOTO = "https://www.tiktok.com/@fake.dancer/photo/7000000000000000002";
   /** What the made-up posts say of their place: its name, its number, its short name, its address. */
   const PLACE: Record<string, string[]> = {
     [IG]: ["Riverside Market Hall", "900000000000077", "riverside-market-hall", "location_"],

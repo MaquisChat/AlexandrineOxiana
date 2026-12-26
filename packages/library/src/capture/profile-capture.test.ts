@@ -1097,6 +1097,14 @@ describe("captureProfile fix round 1 (R43)", { timeout: 120_000 }, () => {
     });
   });
 
+  it("FR-1036: the posts of an Instagram profile are saved newest first, a pinned one before them, as the profile shows them", async () => {
+    const prof = synthetic("instagram");
+    await setProfile({ ...prof, items: prof.items.slice(0, 5).map((it, i) => (i === 3 ? { ...it, pinned: true, count: 2 } : it)) });
+    const p = await project();
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 5 });
+    expect(worker.submitted.slice(1).map((j) => new URL(j.input).pathname)).toEqual([9, 12, 11, 10, 8].map((n) => `/p/${igId(n)}/`));
+  });
+
   it("I1: a list that barely overlaps the known posts marks nothing (sanity guard)", async () => {
     const p = await project();
     await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });

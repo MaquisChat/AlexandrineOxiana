@@ -58,6 +58,14 @@ const LOCAL_PATH = /^(\/home\/|\/Users\/|\/root\/|\/tmp\/|\/var\/folders\/|\/pri
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 
+/**
+ * FR-1036: where a file of the picture tool stands in its post, by the file's details: the pictures by their number, a
+ * song after them (a TikTok post's has the number 0). The files' names do not sort in the order of the post.
+ */
+export function placeInPost(details: unknown): number {
+  return isRecord(details) && details.type !== "audio" && typeof details.num === "number" ? details.num : Number.MAX_SAFE_INTEGER;
+}
+
 /** The words of a key: split on `_`, `-`, `.` and camelCase, lower-cased. */
 export function keyWords(k: string): string[] {
   return k

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fake gallery-dl for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, partial,
 // notfound. Writes one image plus one metadata JSON (gallery-dl --write-metadata) per item of the
-// matching fixture (see below).
+// matching fixture (see below); FAKE_NO_CAPTION (optional): the post has no caption.
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON.
 // As the real tool does (1.32.19, run offline beside this one, FR-1033):
 // - it remembers what it learned about a person, without an end, and Instagram's query numbers in its own file
@@ -237,18 +237,27 @@ for (const f of readdirSync(fixtures).filter((n) => n.endsWith(".json") && !n.en
   const key = j.post_shortcode ?? j.id;
   if (key && url.includes(String(key))) post = j;
 }
+if (post && process.env.FAKE_NO_CAPTION) post = { ...post, ...("desc" in post ? { desc: "" } : { description: "" }) };
 if (!post) {
   console.error("[gallery-dl][error] No suitable extractor found");
   process.exit(64);
 }
+// As the real tool names them, the files do not sort in the order of the post: each part has its place in `num`, and
+// Instagram's its own tagged people. A song under a TikTok post is one more file, with the number 0.
 const key = post.post_shortcode ?? post.id;
 const total = post.count ?? 1;
 const n = mode === "partial" ? 1 : total;
-for (let i = 1; i <= n; i++) {
-  const name = `${key}_${i}.jpg`;
-  const extra = post.post_shortcode ? { shortcode: `${key}x${i}` } : {};
-  put(name, { ...post, ...extra, num: i, filename: `${key}_${i}` }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${i}`);
+const write = (name, details, bytes) => {
+  put(name, details, args.includes("--no-download") ? undefined : bytes);
   console.log(join(out, name));
+};
+for (let i = 1; i <= n; i++) {
+  const filename = `${key}_${(i * 7) % 10}${i}`;
+  const extra = post.post_shortcode ? { shortcode: `${key}x${i}`, ...(i > 1 ? { tagged_users: [] } : {}) } : { type: "image", title: post.desc || `TikTok photo #${post.id}` };
+  write(`${filename}.jpg`, { ...post, ...extra, num: i, filename }, `\xff\xd8\xff\xe0 fake jpeg ${i}`);
+}
+if (post.music && mode !== "partial") {
+  write(`${key}_0.mp3`, { ...post, type: "audio", title: post.desc || `TikTok audio #${post.id}`, num: 0, filename: `${key}_0`, extension: "mp3", file_id: "fakesong" }, "ID3 fake song");
 }
 if (mode === "partial") {
   console.error("[instagram][error] HttpError: '429 Too Many Requests'");

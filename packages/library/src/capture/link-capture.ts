@@ -51,7 +51,7 @@ import { AcknowledgementRequiredError, CaptureCancelledError, incompleteReason, 
 import { storeTranscript } from "../transcript-store.js";
 import { addressHeldSecret, classifyUrl, isCollectionLink, type ClassifiedUrl, type Platform } from "./platforms.js";
 import { createProfileCapture, type ProfileCaptureOptions, type ProfileCaptureReport, type ProfileListing, type RunHooks } from "./profile-capture.js";
-import { buildDraft, hasPlace, stripSnapshot, verificationSnapshot, withoutPlace, type CaptureTool } from "./snapshot.js";
+import { buildDraft, hasPlace, placeInPost, stripSnapshot, verificationSnapshot, withoutPlace, type CaptureTool } from "./snapshot.js";
 
 export type BrowserName = "chrome" | "firefox" | "safari" | "edge" | "brave";
 
@@ -568,7 +568,15 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const toolName = typeof meta.tool === "string" ? meta.tool : toolFor(c);
       const toolVersion = typeof meta.toolVersion === "string" && meta.toolVersion ? meta.toolVersion : "unknown";
       const tool = (toolName === "gallery-dl" ? "gallery-dl" : "yt-dlp") as CaptureTool;
-      const raw = infoFiles.length ? await readJson(infoFiles[0]!, result.encrypted, projectId) : undefined;
+      const details = await Promise.all((tool === "gallery-dl" ? infoFiles : infoFiles.slice(0, 1)).map((f) => readJson(f, result.encrypted, projectId)));
+      if (tool === "gallery-dl") {
+        // The pictures of a post as the post shows them, each with its details beside it; kept are those of the first (FR-1036).
+        const places = new Map(details.map((d, i) => [infoFiles[i]!, placeInPost(d)]));
+        const placeOf = (file: string) => places.get(`${file}.json`) ?? Number.MAX_SAFE_INTEGER;
+        files.sort((a, b) => placeOf(a) - placeOf(b));
+        details.sort((a, b) => placeInPost(a) - placeInPost(b));
+      }
+      const raw = details[0];
       // FR-848: the raw info has been read for the last time (into memory); every info file leaves the work folder now,
       // read or not, and whether it could be read or not.
       await dropStoredCopies({ root, projectId, work, paths: infoFiles });
@@ -739,7 +747,8 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
         throw err;
       }
       const infos = (Array.isArray(r.meta.infoJson) ? r.meta.infoJson : []).filter((f): f is string => typeof f === "string").sort();
-      const raw = infos.length ? await readJson(infos[0]!, r.encrypted, projectId) : undefined;
+      const details = await Promise.all((toolFor(c) === "gallery-dl" ? infos : infos.slice(0, 1)).map((f) => readJson(f, r.encrypted, projectId)));
+      const raw = details.sort((a, b) => placeInPost(a) - placeInPost(b))[0]; // the first picture's, as when it was captured
       return raw ? stripSnapshot(raw, { localPrefixes: [repoLibrary(repo).root] }) : undefined;
     } finally {
       await done();

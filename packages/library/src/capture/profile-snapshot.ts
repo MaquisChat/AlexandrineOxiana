@@ -8,7 +8,7 @@
  */
 import type { ClassifiedUrl, Platform } from "./platforms.js";
 import { classifyUrl } from "./platforms.js";
-import { stripSnapshot, type CaptureTool } from "./snapshot.js";
+import { placeInPost, stripSnapshot, type CaptureTool } from "./snapshot.js";
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : typeof v === "number" ? String(v) : undefined);
@@ -85,7 +85,7 @@ const linksOf = (v: unknown): string[] =>
 
 /**
  * The profile and its posts from the enumeration's metadata files (already parsed). Posts keep the
- * listing's order; a post listed twice (gallery-dl writes one file per image of a carousel) once.
+ * listing's order (of Instagram's list: pinned first, then newest first); a post listed twice (gallery-dl writes one file per image of a carousel) once.
  */
 export interface Enumeration {
   profile: ProfileMeta;
@@ -154,7 +154,7 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
       }
     }
   } else {
-    for (const d of docs) {
+    for (const d of [...docs].sort((a, b) => placeInPost(a) - placeInPost(b))) {
       if (!isRecord(d)) continue;
       const user = isRecord(d.user) ? d.user : {};
       const count = (k: string, edge: string) => num(user[k]) ?? (isRecord(user[edge]) ? num((user[edge] as Record<string, unknown>).count) : undefined);
@@ -190,7 +190,11 @@ export function readEnumeration(docs: unknown[], c: ClassifiedUrl, tool: Capture
       });
     }
   }
-  if (tool === "gallery-dl") reportedCount = profile.posts;
+  if (tool === "gallery-dl") {
+    reportedCount = profile.posts;
+    // The tool writes one file for each picture, whose names say nothing of the list: pinned posts first, then the newest (FR-1036).
+    entries.sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true) || (b.timestamp ?? 0) - (a.timestamp ?? 0));
+  }
   return { profile, entries, nested, ...(reportedCount !== undefined ? { reportedCount } : {}) };
 }
 
