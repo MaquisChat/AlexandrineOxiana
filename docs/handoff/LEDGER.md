@@ -6488,4 +6488,6 @@ Written 14:21 UTC.
 4. **Waits for the owner (G13):** steps 1, 2, 3 and 5. They change the form of files for good and are larger work. Step 6 waits for FR-1151.
 5. **For the owner:** G13 to G18. 70 questions wait.
 
+6. **The full verification alone** of `wip/r1166-join` at `52d6f0a5` (ended before 14:48 UTC): types, builds, style checks, scripts, the tests as an ordinary user and the extension in a browser passed. Of 20,453 tests one failed, 102 were skipped. The one (`fr825-private-copies.test.ts`, 5) still expected the files of the older stand-in for the downloader; GitHub's run of the same state failed on the same test only, and therefore did not reach its browser and Python steps. The expectation is put right and the file passes. In the browser 154 passed; the 129 that failed all need WebKit, which this machine cannot start. In Python 1,583 passed, with the known local gaps (no speech model: 6 errors; no tesseract: 1 failure). **Not proven by a whole run yet:** WebKit, and the repaired state; GitHub's new run decides.
+
 Next ruling R1177. Next list number FR-1182.
