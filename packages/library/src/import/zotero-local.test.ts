@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -36,7 +36,7 @@ import { ProxyQueue } from "./proxies.js";
 import { proxyStub } from "./proxy-testing.js";
 import { WorkerClient } from "../worker-client.js";
 import { stubWorker } from "../worker-testing.js";
-import { bibtexAdapter } from "./refman.js";
+import { FILE_NOTES, bibtexAdapter } from "./refman.js";
 import { IMAGE_PLACEHOLDER, MAX_NOTE_CHARS, encodeHref, noteToMarkdown } from "./note-html.js";
 import { planAnnotations } from "./bulk/update.js";
 import { writeCraftedJournal } from "../../tests/fixtures/sqlite/crafted-journal.mjs";
@@ -694,6 +694,28 @@ describe("FR-1022: what Zotero holds and the app has a place for", () => {
   });
 });
 
+describe("FR-1044: a file that has not arrived in Zotero's folder", () => {
+  it("shows in the version token of its item; an item whose files are all there keeps the token it had", async () => {
+    const tokens = async () => Object.fromEntries((await collect(zoteroLocalAdapter(dataDir))).map((i) => [i.externalKeys!.zoteroKey!, i.version!.version]));
+    // Frozen from the code before FR-1044: a library that came in then is not offered as changed as a whole.
+    const before = {
+      AAAA1111: "v5-f8231b1bac3b3b4d",
+      BBBB2222: "v3-b08a9bcc47d0d712",
+      CCCC3333: "v1-b51db532682a12ef",
+      DDDD4444: "v1-a1a99c5d163953f9",
+      EEEE5555: "v1-b75e0a8f7f328f94",
+    };
+    expect(await tokens()).toEqual(before);
+    await rm(fx.storagePdf);
+    const without = await tokens();
+    expect(without.AAAA1111).not.toBe(before.AAAA1111);
+    expect({ ...without, AAAA1111: before.AAAA1111 }).toEqual(before);
+    expect(await tokens()).toEqual(without); // the same as long as nothing arrives
+    await rm(fx.linkedPdf); // a linked file, e.g. on a drive that is not connected
+    expect((await tokens()).BBBB2222).not.toBe(before.BBBB2222);
+  });
+});
+
 describe("Zotero RDF wording (R71)", () => {
   it("the too-many message points to the direct Zotero import", () => {
     expect(RDF_REASONS.tooMany).toMatch(/split it into smaller files, or import directly from Zotero/u);
@@ -1237,6 +1259,57 @@ processing:
     zoteroChange(106, 3, (db) => db.prepare("DELETE FROM itemCreators WHERE itemID = 106 AND orderIndex = 1").run());
     await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
     expect(byZoteroKey(await sources(p), "VIDEO222").source.creators).toEqual([{ family: "Nwosu", given: "Ada", role: "author" }]);
+  });
+
+  it("FR-1044: a PDF that was missing at the first import comes in once it has arrived, and its highlights get their places", async () => {
+    const p = await project();
+    const bulk = bulkImport();
+    const run = async () => {
+      const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+      return { id: h.batchId, counts: (await h.done).counts };
+    };
+    const pdf = await readFile(fx.storagePdf);
+    await rm(fx.storagePdf);
+    const first = await run();
+    expect((await bulk.batchReport(p.id, first.id)).fileNotes).toEqual([{ item: "zotero:AAAA1111", note: FILE_NOTES.missing }]);
+    const a0 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(a0.assets).toEqual([]);
+    expect(a0.annotations.flatMap((a) => a.anchors)).toEqual([]);
+    // Still missing: nothing to do.
+    expect((await run()).counts).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+
+    // It arrives as Zotero brings it: three columns of the attachment change, and neither a time nor a version of any item.
+    await mkdir(dirname(fx.storagePdf), { recursive: true });
+    await writeFile(fx.storagePdf, pdf);
+    zoteroEdit((db) => db.prepare("UPDATE itemAttachments SET syncState = 2, storageModTime = 1717228800000, storageHash = ? WHERE itemID = 7").run(createHash("md5").update(pdf).digest("hex")));
+    expect((await run()).counts).toMatchObject({ created: 0, updated: 1, unchanged: 4, failed: 0 });
+    const a1 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(a1.source.id).toBe(a0.source.id);
+    expect(a1.assets).toHaveLength(1);
+    const places = (k: string) => a1.annotations.find((x) => x.externalKey === `zotero:${k}`)!.anchors;
+    expect(places("ANNO0001")).toEqual([expect.objectContaining({ kind: "pdf", assetId: a1.assets[0]!.id, page: 1 })]);
+    expect(places("ANNO0002")).toEqual([expect.objectContaining({ kind: "pdf", assetId: a1.assets[0]!.id, page: 3 })]);
+    expect((await run()).counts).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+  });
+
+  it("FR-1044: a file that is no longer in Zotero's folder takes nothing away here, also when its item changed in Zotero", async () => {
+    const p = await project();
+    const bulk = bulkImport();
+    const run = async () => (await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done).counts;
+    await run();
+    const a0 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(a0.annotations.filter((a) => a.anchors.length)).toHaveLength(2);
+    await rm(fx.storagePdf);
+    expect(await run()).toMatchObject({ created: 0, updated: 0, unchanged: 5, failed: 0 });
+    zoteroEdit((db) => {
+      setTitle(db, 1, "Feeding the City, revised");
+      db.prepare("UPDATE items SET version = 6, clientDateModified = '2024-06-01 08:00:00' WHERE itemID = 1").run();
+    });
+    expect(await run()).toMatchObject({ created: 0, updated: 1, unchanged: 4, failed: 0 });
+    const a1 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(titleOf(a1)).toBe("Feeding the City, revised");
+    expect(a1.assets).toEqual(a0.assets);
+    expect(a1.annotations).toEqual(a0.annotations); // the highlights keep their places
   });
 
   const DELETED_NOTE = /^1 item you deleted here was not re-imported/u;

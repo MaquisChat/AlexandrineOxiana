@@ -549,16 +549,17 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
       }
       const att = snap.attachments.get(it.id);
 
-      // Version token: Zotero's version (raised on sync only) plus modification times of the item and everything under it.
+      // Version token: Zotero's version (raised on sync only) plus modification times of the item and everything under it,
+      // and the files that could not be had (FR-1044).
       const stamp: string[] = [`${it.id}:${it.clientModified ?? ""}`];
       const children = att ? [att] : (snap.childAttachments.get(it.id) ?? []).filter((a) => !gone(a.id));
-      const links: Array<{ path: string; link: boolean } | { note: string }> = [];
+      const links: Array<{ id: number; path: string; link: boolean } | { note: string }> = [];
       const anns: ScanAnnotation[] = [];
       for (const a of children) {
         const row = snap.byId.get(a.id)!;
         if (a !== att) stamp.push(`${a.id}:${row.clientModified ?? ""}`);
         const f = fileOf(a, row.key);
-        if (f) links.push(f);
+        if (f) links.push("path" in f ? { ...f, id: a.id } : f);
         for (const ref of snap.annotations.get(a.id) ?? []) if (!snap.deleted.has(ref.id)) stamp.push(`${ref.id}:${ref.modified ?? ""}`);
         anns.push(...annotationsOf(a.id, f && "path" in f ? f.path : undefined));
       }
@@ -592,11 +593,14 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
 
       // FR-780 (R724 I1): each attachment's stat and type sniff is let go at once at the scan's stop.
       const checked = await checkFiles(links.map((l) => ("note" in l ? l : { paths: [l.path] })), signal);
-      const linked = new Set(links.filter((l): l is { path: string; link: boolean } => "path" in l && l.link).map((l) => l.path));
+      const linked = new Set(links.flatMap((l) => ("path" in l && l.link ? [l.path] : [])));
       const files: ScanFile[] = checked.files.map((f) => (linked.has(f.path) ? { ...f, link: true } : f));
-      // An annotation keeps its anchor only if its file is attached.
+      // An annotation keeps its anchor only if its file is attached (one an earlier import stored keeps the place it has).
       const attached = new Set(files.map((f) => f.path));
-      const annotations = anns.map((a) => (a.file && !attached.has(a.file) ? (({ file: _f, anchor: _a, ...rest }) => rest)(a) : a));
+      const annotations = anns.map((a) => (a.file && !attached.has(a.file) ? (({ file: _f, anchor: _a, ...rest }) => ({ ...rest, fileMissing: true as const }))(a) : a));
+      // FR-1044: when a missing file arrives, Zotero changes neither a time nor the item's version, so the token names each one
+      // (as the Web import does for a failed download). An item whose files are all there keeps the token it had before.
+      for (const l of links) if ("path" in l && !attached.has(l.path)) stamp.push(`file-missing:${l.id}`);
       if (!fields.title && !files.length && !annotations.length) {
         ctx.total?.(--told); // an empty standalone attachment: not an item after all
         continue;

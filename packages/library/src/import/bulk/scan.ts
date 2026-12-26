@@ -89,6 +89,11 @@ export interface ScanAnnotation {
    * page kept as the label), and one already stored keeps the anchor it has.
    */
   assetSha256?: string;
+  /**
+   * FR-1044: the file it belongs to was not there when the source was read, so it comes without `file` and `anchor`. A new
+   * one is stored without a place; one already stored keeps the anchor it has.
+   */
+  fileMissing?: true;
 }
 
 export interface ScanItem {

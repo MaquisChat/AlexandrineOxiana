@@ -303,10 +303,10 @@ export function planAnnotations(sf: SourceFile, scanned: ScanAnnotation[], make:
       continue;
     }
     let next = make(s);
-    if (ex && s.assetSha256 && s.anchor && !next.anchors.length && ex.anchors.length) {
+    if (ex && (s.fileMissing || (s.assetSha256 && s.anchor)) && !next.anchors.length && ex.anchors.length) {
       // Z4: the stored file it is anchored in is not among the source's assets (removed here, or a hash that
-      // matches none). No asset is guessed: the one stored here keeps the anchors it has, and only what Zotero
-      // says of its content is compared.
+      // matches none), or (FR-1044) its file is not in Zotero's folder now. No asset is guessed: the one stored
+      // here keeps the anchors it has, and only what Zotero says of its content is compared.
       // (The page is a label only when there is no anchor: with the anchors kept, only Zotero's own label stays.)
       const { pageLabel: _page, ...rest } = next;
       const base: Annotation = s.pageLabel ? { ...rest, pageLabel: s.pageLabel.slice(0, 64) } : rest;
