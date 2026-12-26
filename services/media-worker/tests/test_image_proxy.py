@@ -416,3 +416,79 @@ def test_picture_that_was_cut_off_is_not_a_supported_image(worker, tmp_path, nam
     job = worker.run("image.proxy", str(src), str(tmp_path / "o.jpg"), {})
     assert job["status"] == "failed"
     assert (job["error"]["code"], job["error"]["message"]) == ("UNSUPPORTED_INPUT", "the input is not a supported image")
+
+
+# ---------- FR-1057: grey pictures of more than 8 bits ----------
+
+NAN, INF = float("nan"), float("inf")
+RAMP = [round(x * 65535 / 255) for x in range(256)]  # from black to white
+
+
+def _grey_picture(path, kind):
+    """The same ramp from black to white in each form."""
+    rows = 64
+
+    def tiff(bits, fmt, points, **more):
+        return write_grey_tiff(path, 256, rows, bits, struct.pack(f"<{256 * rows}{fmt}", *(points * rows)), **more)
+
+    if kind == "whole numbers of 16 bits":
+        return tiff(16, "H", RAMP)
+    if kind == "16 bits, white is zero":
+        return tiff(16, "H", [65535 - v for v in RAMP], white_is_zero=True)
+    if kind == "16 bits with a sign":
+        return tiff(16, "h", [v // 32 - 500 for v in RAMP], sample_format=2)
+    if kind == "32 bits":
+        return tiff(32, "i", [v // 64 for v in RAMP], sample_format=2)
+    if kind == "floating point, 0 to 1":
+        return tiff(32, "f", [v / 65535 for v in RAMP], sample_format=3)
+    if kind == "floating point, white is zero":
+        return tiff(32, "f", [1 - v / 65535 for v in RAMP], sample_format=3, white_is_zero=True)
+    if kind == "floating point with holes":
+        return tiff(32, "f", [-INF, NAN, *(v / 65535 for v in RAMP[2:255]), INF], sample_format=3)
+    if kind == "12 bits":
+        twelve = [v >> 4 for v in RAMP]
+        row = b"".join(bytes((a >> 4, (a & 15) << 4 | b >> 8, b & 255)) for a, b in zip(twelve[::2], twelve[1::2]))
+        return write_grey_tiff(path, 256, rows, 12, row * rows)
+    order = "I;16B" if kind == "16 bits, the high byte first" else "I;16"
+    Image.frombytes(order, (256, rows), struct.pack(f"{'>' if order == 'I;16B' else '<'}{256 * rows}H", *(RAMP * rows))).save(path)
+    return path
+
+
+@pytest.mark.parametrize("kind, name", [
+    ("whole numbers of 16 bits", "scan.tif"),
+    ("16 bits, the high byte first", "scan.tif"),
+    ("16 bits, white is zero", "scan.tif"),
+    ("12 bits", "scan.tif"),
+    ("16 bits in a PNG", "scan.png"),
+    ("16 bits with a sign", "heights.tif"),
+    ("32 bits", "counts.tif"),
+    ("floating point, 0 to 1", "microscope.tif"),
+    ("floating point, white is zero", "microscope.tif"),
+    ("floating point with holes", "microscope.tif"),
+])
+def test_grey_picture_of_more_than_8_bits_keeps_its_greys(worker, tmp_path, kind, name):
+    out = tmp_path / "o.jpg"
+    job = worker.run("image.proxy", str(_grey_picture(tmp_path / name, kind)), str(out), {"quality": 100})
+    assert job["status"] == "done", job
+    with Image.open(out) as im:
+        assert im.mode == "RGB" and im.size == (256, 64)
+        got = [im.getpixel((x, 32)) for x in range(256)]
+    assert max(abs(v - x) for x, point in enumerate(got) for v in point) <= 3, got[::16]
+
+
+def test_grey_picture_that_lies_on_its_side_is_turned_and_keeps_its_greys(worker, tmp_path):
+    """Its white is zero, which only the opened file says, not the turned picture."""
+    points = struct.pack("<16384H", *([65535 - v for v in RAMP] * 64))
+    src = write_grey_tiff(tmp_path / "scan.tif", 256, 64, 16, points, white_is_zero=True, orientation=6)
+    out = tmp_path / "o.jpg"
+    assert worker.run("image.proxy", str(src), str(out), {"quality": 100})["status"] == "done"
+    with Image.open(out) as im:
+        assert im.size == (64, 256)
+        assert all(abs(im.getpixel((32, y))[0] - y) <= 3 for y in range(256))
+
+
+@pytest.mark.parametrize("value", [0.5, NAN])
+def test_floating_point_picture_of_one_value_gets_a_copy(worker, tmp_path, value):
+    src = write_grey_tiff(tmp_path / "flat.tif", 40, 30, 32, struct.pack("<1200f", *[value] * 1200), sample_format=3)
+    job = worker.run("image.proxy", str(src), str(tmp_path / "o.jpg"), {})
+    assert job["status"] == "done", job

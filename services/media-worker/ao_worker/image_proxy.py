@@ -54,6 +54,38 @@ def _register_heif() -> None:
         _heif_registered = True
 
 
+def _grey_to_8_bits(img: Image.Image) -> Image.Image:
+    """A grey picture of more than 8 bits in 8 bits; Pillow's own conversion cuts everything above 255 off to white.
+    Whole numbers of 16 bits go from black to white over all their values. Numbers with a sign, of 32 bits or with a
+    floating point have no fixed white: they go from the smallest to the largest value that the picture holds."""
+    import numpy as np
+
+    tags = getattr(img, "tag_v2", {})  # a TIFF's own description of its points
+    if img.mode.startswith("I;16"):
+        low, high = 0, 2 ** (tags.get(0x0102, (16,))[0]) - 1
+    elif img.format == "PPM" and img.mode == "I":
+        low, high = 0, 65535  # Pillow has scaled it to 16 bits
+    else:
+        low, high = None, None
+    width, height = img.size
+
+    def bands():  # a very large picture is never held a second time as a whole
+        for y in range(0, height, 256):
+            yield y, np.asarray(img.crop((0, y, width, min(y + 256, height))))
+
+    if low is None:
+        ends = [(band[ok].min(), band[ok].max()) for _, band in bands() if (ok := np.isfinite(band)).any()]
+        low, high = (float(min(a for a, _ in ends)), float(max(b for _, b in ends))) if ends else (0.0, 0.0)
+    span = high - low or 1.0
+    grey = np.empty((height, width), dtype=np.uint8)
+    for y, band in bands():
+        share = (np.nan_to_num(band.astype(np.float64), nan=low, posinf=high, neginf=low) - low) / span
+        grey[y : y + len(band)] = np.rint(share * 255)
+    if tags.get(0x0106) == 0:  # white is zero: Pillow turns only pictures of 8 bits and less round
+        np.subtract(255, grey, out=grey)
+    return Image.fromarray(grey)
+
+
 def _inner_part(exif: Image.Exif, tag: int) -> dict:
     """An inner part of the picture's details (EXIF, GPS); empty when it is missing or cannot be read. Pillow reads it
     from the file at the first call and remembers it, so that call must come while the file is open."""
@@ -164,6 +196,8 @@ def run(job: Job, ctx: JobContext) -> dict:
     orig = img
     icc = img.info.get("icc_profile")
     try:
+        if img.mode in ("I", "F") or img.mode.startswith("I;16"):
+            img = _grey_to_8_bits(img)  # before it is turned: only the picture as opened knows its format and its white
         if fmt != "RAW":
             # Not ImageOps.exif_transpose: it writes all details anew, and stops at a place block it cannot write.
             turn = UPRIGHT.get(exif.get(ORIENTATION))
