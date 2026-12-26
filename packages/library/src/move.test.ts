@@ -2145,6 +2145,148 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     expect(await hashes(f.dest)).toEqual(destAt);
   });
 
+  // FR-1188 (5, 6, 8): what a stopped split's finishing compares in the projects this move has not marked yet.
+  const markPath = (f: Awaited<ReturnType<typeof splitFixture>>, folder: string) => join(f.lib.root, folder, "MOVED.json");
+  /** A split of A and B stopped after A's mark; the old library stays open here unless `close`. */
+  async function halfMarked(f: Awaited<ReturnType<typeof splitFixture>>, close = true) {
+    moveSeams.fail = { at: "split-mark", afterFolders: 1 };
+    await expect(moveSplit(f)).rejects.toMatchObject({ code: "ENOSPC" });
+    if (close) await f.lib.close();
+    return f;
+  }
+  /** The finishing refuses with the words for work done at the old place, and nothing is written on either side. */
+  async function refusedAsChanged(f: Awaited<ReturnType<typeof splitFixture>>) {
+    const was = [await hashes(f.lib.root), await hashes(f.dest)];
+    await expect(finishMoveAt(f.dest, mkDeps())).rejects.toMatchObject({ kind: "source-changed", detail: { oldRoot: f.lib.root } });
+    expect([await hashes(f.lib.root), await hashes(f.dest)]).toEqual(was);
+  }
+  /** A mark of this library left in `folder` by an earlier move; the project was worked in since, so it is living. */
+  const earlierMark = (f: Awaited<ReturnType<typeof splitFixture>>, folder: string, over: Record<string, unknown> = {}) =>
+    writeFile(markPath(f, folder), JSON.stringify({ libraryId: f.lib.id, movedAt: "2026-01-01T00:00:00.000Z", toHint: "host-A:Before", moveId: newId(), projectSha256: "0".repeat(64), ...over }));
+
+  for (const [what, lay] of [
+    ["a file at the project's top", (dir: string) => writeFile(join(dir, "by-hand.txt"), "mine")],
+    ["a file in a new folder", async (dir: string) => void (await mkdir(join(dir, "Laid", "deep"), { recursive: true }), await writeFile(join(dir, "Laid", "deep", "by-hand.txt"), "mine"))],
+    ["a link", (dir: string) => symlink("project.json", join(dir, "link.json"))],
+    ["a file whose name only begins like the mark's", (dir: string) => writeFile(join(dir, "MOVED.json.txt"), "mine")],
+  ] as const) {
+    it(`FR-1188 (5): ${what}, laid by hand into the project not marked yet, does not stay behind silently: refused at the opening and at the move asked again; taken away, the split ends`, async () => {
+      const f = await halfMarked(await splitFixture());
+      const dir = join(f.lib.root, f.b.folder);
+      const before = await readdir(dir);
+      await lay(dir);
+      await refusedAsChanged(f);
+      const again = await openLibrary(f.lib.root, mkDeps());
+      await expect(executeMove(again, f.dest, { deps: mkDeps(), env, excludeProjectIds: [f.c.id] })).rejects.toBeInstanceOf(MoveVerificationError);
+      await again.close();
+      expect(await marked(f.lib.root, f.b.folder)).toBe(false);
+      for (const n of await readdir(dir)) if (!before.includes(n)) await rm(join(dir, n), { recursive: true });
+      expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+      await assertSplitFinished(f);
+    });
+  }
+
+  it("FR-1188 (5): the Finder's own files, an empty folder and what a cut-off writing of the mark left are no work: the split ends", async () => {
+    const f = await halfMarked(await splitFixture());
+    const dir = join(f.lib.root, f.b.folder);
+    await writeFile(join(dir, ".DS_Store"), "finder");
+    await writeFile(join(dir, "Sources", ".DS_Store"), "finder");
+    await mkdir(join(dir, "Empty"));
+    await writeFile(join(dir, "MOVED.json.tmp-0123456789abcdef"), "{");
+    expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+    await assertSplitFinished(f);
+  });
+
+  it("FR-1188 (5): a file laid into the project that stays, or into the one marked already, does not stop the split", async () => {
+    const f = await halfMarked(await splitFixture());
+    for (const p of [f.a, f.c]) await writeFile(join(f.lib.root, p.folder, "by-hand.txt"), "mine");
+    expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+    await assertSplitFinished(f);
+  });
+
+  for (const [which, over] of [
+    ["with its move's id", {}],
+    ["without an id, as older versions wrote it", { moveId: undefined }],
+  ] as const) {
+    it(`FR-1188 (6): an earlier move's mark ${which} does not make a project count as marked: work done there is seen; without any, the split ends with its own mark`, async () => {
+      const f = await splitFixture();
+      await earlierMark(f, f.b.folder, over);
+      await halfMarked(f);
+      const own = join(f.lib.root, f.b.folder, "project.json");
+      const was = await readFile(own);
+      await writeFile(own, `${was.toString("utf8")}\n`);
+      await refusedAsChanged(f);
+      await writeFile(own, was);
+      expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+      const ids = await Promise.all([f.a, f.b].map(async (p) => JSON.parse(await readFile(markPath(f, p.folder), "utf8")).moveId));
+      expect(ids[1]).toBe(ids[0]);
+      await assertSplitFinished(f);
+    });
+
+    it(`FR-1188 (6): an earlier move's mark ${which} in a project to be moved, the split stopped before its first own mark: the old library is still the library`, async () => {
+      const f = await splitFixture();
+      await earlierMark(f, f.b.folder, over);
+      moveSeams.crashAfter = "switching-journal";
+      await expect(moveSplit(f)).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      expect(await finishMoveAt(f.dest, mkDeps())).toBeUndefined();
+      const old = await openLibrary(f.lib.root, mkDeps());
+      expect(old.mode).toBe("read-write");
+      await old.close();
+    });
+
+    it(`FR-1188 (6): the split's own mark, recorded as made, replaced by an earlier move's ${which}: it is no longer there, and the split is not finished`, async () => {
+      const f = await splitFixture();
+      moveSeams.crashAfter = "mark-old";
+      await expect(moveSplit(f)).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      await earlierMark(f, f.b.folder, over);
+      await expect(finishMoveAt(f.dest, mkDeps())).rejects.toMatchObject({ kind: "mark-missing" });
+    });
+  }
+
+  for (const cut of ["half", "mark-old"] as const) {
+    it(`FR-1188 (6): this split's own marks as older versions wrote them (no id) still count (green before too), cut at "${cut}": what was changed in the marked project does not stop it, and the old library is read-only`, async () => {
+      const f = await splitFixture();
+      if (cut === "half") await halfMarked(f);
+      else {
+        moveSeams.crashAfter = "mark-old";
+        await expect(moveSplit(f)).rejects.toBeInstanceOf(SimulatedMoveCrash);
+        await f.lib.close();
+      }
+      for (const p of cut === "half" ? [f.a] : [f.a, f.b]) {
+        const { libraryId, movedAt, toHint } = JSON.parse(await readFile(markPath(f, p.folder), "utf8"));
+        await writeFile(markPath(f, p.folder), JSON.stringify({ libraryId, movedAt, toHint }));
+      }
+      await writeFile(join(f.lib.root, f.a.folder, "by-hand.txt"), "mine");
+      if (cut === "half") {
+        const old = await openLibrary(f.lib.root, mkDeps());
+        expect([old.mode, old.readOnlyReason]).toEqual(["read-only", "moved"]);
+        await old.close();
+      }
+      expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+      await assertSplitFinished(f);
+    });
+  }
+
+  it("FR-1188 (8): the library still open for writing here after the split stopped: the move asked again compares too; what was saved since is not left behind", async () => {
+    const f = await halfMarked(await splitFixture(), false);
+    expect(f.lib.mode).toBe("read-write");
+    await f.repo.createSource(f.b.id, draft("Late"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+    const was = [await hashes(f.lib.root), await hashes(f.dest)];
+    await expect(moveSplit(f)).rejects.toBeInstanceOf(MoveVerificationError);
+    expect([await hashes(f.lib.root), await hashes(f.dest)]).toEqual(was);
+    expect([f.lib.mode, isClosed(f.lib), await marked(f.lib.root, f.b.folder)]).toEqual(["read-write", false, false]);
+    await f.lib.close();
+    await expect(finishMoveAt(f.dest, mkDeps())).rejects.toMatchObject({ name: "MoveFinishRefusedError" });
+  });
+
+  it("FR-1188 (8): the same with nothing changed since: the move asked again ends", async () => {
+    const f = await halfMarked(await splitFixture(), false);
+    expect((await moveSplit(f)).verified).toBe(true);
+    await assertSplitFinished(f);
+  });
+
   async function stopped() {
     const f = await fixture();
     const dest = join(tmp, "Dest");
