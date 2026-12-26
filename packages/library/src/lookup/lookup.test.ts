@@ -745,6 +745,25 @@ describe("an organisation as author (FR-1038)", () => {
   });
 });
 
+describe("OpenAlex's kinds of work (FR-1038)", () => {
+  // The 25 kinds of its documentation, each with the kind stored.
+  it.each([
+    ["article", "article-journal"], ["book", "book"], ["book-chapter", "chapter"], ["book-review", "article-journal"], ["conference-abstract", "other"], ["conference-paper", "article-journal"], ["data-paper", "article-journal"],
+    ["dataset", "dataset"], ["dissertation", "thesis"], ["editorial", "article-journal"], ["erratum", "other"], ["letter", "article-journal"], ["other", "other"], ["paratext", "other"], ["peer-review", "other"],
+    ["preprint", "preprint"], ["reference-entry", "chapter"], ["report", "report"], ["retraction", "other"], ["review", "article-journal"], ["software", "other"], ["software-paper", "other"], ["standard", "other"],
+    ["study-registration", "other"], ["supplementary-materials", "other"],
+  ])("%s is stored as %s", (kind, stored) => {
+    expect(mapOpenAlex({ title: "Upland Roads", type: kind })!.type).toBe(stored);
+  });
+
+  it("a book review from a journal reads as a journal article, and is known as a review; a review of research is not one", () => {
+    const works = (JSON.parse(fixture("openalex-find-stark-works-handbuilt.json")) as { results: Array<Parameters<typeof mapOpenAlex>[0]> }).results;
+    const review = mapOpenAlex(works.find((w) => w.type === "book-review")!)!;
+    expect(review).toMatchObject({ type: "article-journal", container: "Contemporary Sociology A Journal of Reviews", bookReview: true });
+    expect(mapOpenAlex({ title: "Upland Roads", type: "review" })!.bookReview).toBeUndefined();
+  });
+});
+
 describe("lookupContextFor", () => {
   it("takes the project's policy, and marks encrypted projects sensitive", async () => {
     const deps: Deps = {

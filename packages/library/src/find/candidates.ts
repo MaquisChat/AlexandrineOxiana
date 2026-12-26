@@ -32,6 +32,8 @@ export type WorkCandidate = {
   creators: Creator[];
   issued?: string;
   type: SourceType;
+  /** A service calls it a review of a book. For the search's own judgement: the queue does not keep it. */
+  bookReview?: true;
   container?: string;
   publisher?: string;
   volume?: string;

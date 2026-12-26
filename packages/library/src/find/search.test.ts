@@ -748,6 +748,18 @@ describe("dates (FR-1038)", () => {
   });
 });
 
+describe("a book review stays known as one (FR-1038)", () => {
+  it("in the candidate, also when Crossref's record of it comes first", async () => {
+    const line = "Okafor, Upland Roads 2019";
+    const doi = "10.5555/ao.find.review";
+    crossrefSays(line, { message: { items: [{ DOI: doi, type: "journal-article", title: ["Upland Roads"], author: [{ given: "Amara", family: "Okafor" }], issued: { "date-parts": [[2019]] } }] } });
+    answer("https://api.openalex.org", oaPath(line), JSON.stringify({ results: [{ doi: `https://doi.org/${doi}`, title: "Upland Roads", type: "book-review", publication_year: 2019, authorships: [] }] }));
+    const { candidates } = await search(line, ctx(client()));
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ type: "article-journal", bookReview: true });
+  });
+});
+
 describe("titles with tags and coded signs (FR-1038)", () => {
   const work = (title: string, more: Record<string, unknown> = {}) => ({
     DOI: "10.5555/ao.find.hamra.2019",

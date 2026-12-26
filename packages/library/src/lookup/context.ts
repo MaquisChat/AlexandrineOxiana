@@ -10,6 +10,8 @@ export interface LookupResult extends Biblio {
   container?: string;
   publisher?: string;
   type: SourceType;
+  /** FR-1038: the service calls the work a review of a book (it often bears the book's own title). */
+  bookReview?: true;
   identifiers: { doi?: string; isbn?: string[]; issn?: string };
   provider: string;
 }
