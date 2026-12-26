@@ -15,7 +15,7 @@ import { buildHeader, CHUNK_SIZE } from "./crypto/format.js";
 import type { Deps } from "./deps.js";
 import { backupProject, restoreBackup } from "./export/backup.js";
 import { addSource, makeKit, makeProject, PASS, scratchFile, type Kit } from "./export/test-kit.js";
-import { openLibrary, type Library } from "./library.js";
+import { createLibrary, openLibrary, type Library } from "./library.js";
 import type { LocationEnv } from "./location.js";
 import { deleteOldCopy, executeMove, moveSeams } from "./move.js";
 import { addPendingOldCopy, listPendingOldCopies, markPendingComplete, markPendingDeleted, type PendingOldCopy } from "./old-copies.js";
@@ -1682,6 +1682,59 @@ describe("FR-1132: after a split, the old copies made before it are found by the
     await writeFile(copiesList(), good);
     await resumeDestruction(x.repo, x.stays.id);
     expect(await warned(x.repo, x.stays.id)).toBe(false);
+  });
+
+  it("a file in the trash of the library a split left in place is said as holding at the destruction itself (R409 c)", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    const g = (await rawSource(goes)).assets[0]!;
+    await rawSource(stays);
+    const [A, N] = [kit.lib.root, join(kit.tmp, "N")];
+    await moveTo(kit.lib, kit.repo, N, [stays]);
+    await rm(inPlace(A, goes.folder), { recursive: true });
+    await mkdir(join(A, ".tmp", "trash-01"), { recursive: true });
+    await writeFile(join(A, ".tmp", "trash-01", basename(g.path)), "RAW");
+    const repo = await openAt(N);
+    kit.clock.now = DUE;
+    expect(saidOf(await destroyRaw(repo, goes.id, [g.id], "tester")).note).toContain("still holds the destroyed data and was not destroyed");
+  });
+
+  it("so is a backup there told by its name only", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    const g = (await rawSource(goes)).assets[0]!;
+    await rawSource(stays);
+    const [A, N] = [kit.lib.root, join(kit.tmp, "N")];
+    await moveTo(kit.lib, kit.repo, N, [stays]);
+    await rm(inPlace(A, goes.folder), { recursive: true });
+    await mkdir(join(A, "Backups"), { recursive: true });
+    await writeFile(join(A, "Backups", "Goes - backup - modified 2026-11-10 0930.zip"), "a backup of that name");
+    const repo = await openAt(N);
+    kit.clock.now = DUE;
+    expect(saidOf(await destroyRaw(repo, goes.id, [g.id], "tester")).note).toContain("still holds the destroyed data and was not destroyed");
+  });
+
+  it("a copy restored in a third library, whose own Backups hold one that cannot be told: the warning ends when the folder the split left is gone", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    const g = (await rawSource(goes)).assets[0]!;
+    await rawSource(stays);
+    const [A, N] = [kit.lib.root, join(kit.tmp, "N")];
+    await moveTo(kit.lib, kit.repo, N, [stays]);
+    const repo = await openAt(N);
+    kit.clock.now = DUE;
+    await destroyRaw(repo, goes.id, [g.id], "tester");
+    const backup = await backupProject(repo, goes.id);
+    const third = join(kit.tmp, "Third");
+    await (await createLibrary(third, "Third", deps())).close();
+    const there = await openAt(third);
+    const copy = await restoreBackup(there, backup.path);
+    expect(await warned(there, copy.projectId)).toBe(true);
+    await mkdir(join(third, "Backups"), { recursive: true });
+    await writeFile(join(third, "Backups", "Renamed - backup - modified 2026-11-10 0930.zip"), "not to be told");
+    await rm(inPlace(A, goes.folder), { recursive: true });
+    await resumeDestruction(there, copy.projectId);
+    expect(await warned(there, copy.projectId)).toBe(false);
   });
 });
 
