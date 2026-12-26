@@ -1800,6 +1800,8 @@ Found 25 December 2026 UTC in the server's source. The server refuses a list tha
 
 Found 25 December 2026 UTC. (1) A typed date is cut to its year or dropped, though the server gives the date it understood. (2) Text files are called web pages. (3) After several wrong keys the app blames the internet connection. (4) A waiting time that is not a whole number is not kept. (5) Withdrawn: a second reader refuted it (R1169). (6) A page of the list that is too large to read ends the sync. Being repaired.
 
+**Ruling of the coordinator, 26 December 2026, 06:10 UTC.** (1) Zotero's server always reads a numeric date month first. So its reading is taken only where the typed text allows no other: a numeric date whose day and month are both 12 or less, and that does not begin with the year, keeps only the year, as before this change. (3) A lasting 429 at the first, cheap question of a sync says that the service answered with an error, too (the existing sentence).
+
 ### FR-1022 — Zotero, both ways: dates, authors, numbers and colleagues' names are lost without a word
 
 Found 25 December 2026 UTC with a file made by the real Zotero 10. The dates of court cases, laws and patents; the author of some videos and radio programmes, who is kept only as a contributor; most number fields and the date of access; the name of the colleague who made a highlight in a group library; the line breaks of comments. A Better BibTeX file that was left behind wins over the citation key that Zotero shows. Being repaired on `wip/fr1022-zotero-fields`.
@@ -1816,9 +1818,13 @@ Found 25 December 2026 UTC with a library made by the real Calibre. East of Gree
 
 Found 25 December 2026 UTC by running the real yt-dlp offline with made-up answers; the coordinator read the command. **Severe.** The app asks for the captions in all languages, automatic ones too (`services/media-worker/ao_worker/download.py:410`). That includes every machine translation: 157 files for one automatic caption track, and 469 when the author gave two tracks of their own. YouTube refuses such requests; yt-dlp's own open reports say so. The first refusal ends the job before the video is fetched. The person reads "The platform is limiting requests right now. Wait a while, then try again.", nothing is saved, and the next try ends the same way. A whole channel stops at its first such video. No live site was asked, and the owner's check O1 (one real YouTube video) is still open. The stand-in wrote one caption, after the video. Being repaired on `wip/fr1025-video-tool`, with FR-1026 to FR-1028, FR-1030 and FR-1031.
 
+**Ruling of the coordinator, 26 December 2026, 06:10 UTC.** (a) A post with several parts keeps every part that can be saved, as before: `--abort-on-error` is not sent for it, also when its first part is a picture or fails. Whether ffmpeg starts is found out in another way, or that case is left as it was. (b) The captions are asked for with the same sign-in that the person chose for the post, no other.
+
 ### FR-1026 — One link can bring a whole list as one source
 
 Found 25 December 2026 UTC, run offline. A link to one video that carries `list=`, as every link copied while a list plays, stores all videos of the list in one source under the first one's title. The same happens with a link to search results, a feed or a hashtag. Being repaired.
+
+**Ruling of the coordinator, 26 December 2026, 06:10 UTC.** A link to all current stories of a person (`/stories/<name>/` without a number) is a list, so it is refused with the existing sentence, like the other lists. A picture story is known by the story's own number, never by the number of the person that the picture tool writes: a second story of the same person must be saved.
 
 ### FR-1027 — TikTok: pictures missing, the song in place of the sound, short links
 
