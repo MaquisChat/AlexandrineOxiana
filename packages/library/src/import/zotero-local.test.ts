@@ -1832,6 +1832,53 @@ processing:
         expect(now.annotations.find((x) => x.externalKey === "zotero:ANNO0001")!.body).toBe("changed in Zotero");
       });
 
+      it.each([["a change", true], ["no change", false]] as const)("%s between the join and a person's note taken off again: the undo of the newer import leaves the older highlight", async (_what, write) => {
+        const { p, bulk, run, a, file } = await setup(encrypted);
+        const was = (await a()).annotations.map((x) => x.id);
+        const sid = (await a()).source.id;
+        const of = async () => (await a()).annotations.find((x) => x.externalKey === "zotero:ANNO0001")!;
+        const before = (await of()).body ?? "";
+        const good = await readFile(file);
+        await writeFile(file, "[{ not json");
+        const { id } = await run();
+        await repo.updateAnnotation(p.id, sid, (await of()).id, { body: "for a moment" });
+        await writeFile(file, good);
+        if (write) await repo.updateSource(p.id, sid, { publisher: "Someone" });
+        expect((await of()).body).toBe("for a moment");
+        await repo.updateAnnotation(p.id, sid, (await of()).id, { body: before });
+        await bulk.undoBatch(p.id, id);
+        expect((await a()).annotations.map((x) => x.id)).toEqual(was);
+      });
+
+      it.each([["is no longer in Zotero's folder", "gone"], ["was saved again with other bytes", "other"]] as const)("the PDF %s at the newer import: the older highlights keep their place in the first one, also after the undo, and still follow Zotero", async (_what, how) => {
+        const { p, bulk, run, a, file } = await setup(encrypted);
+        const before = await a();
+        const places = (sf: SourceFile, asset?: string) => sf.annotations.filter((x) => x.externalKey?.includes("ANNO")).map((x) => [x.externalKey, x.anchors.filter((y) => !asset || y.assetId === asset).map((y) => y.assetId)]);
+        const first = before.annotations.find((x) => x.anchors.length)!.anchors[0]!.assetId;
+        const was = places(before);
+        const pdf = join(dataDir, "storage", "ATTPDF01", "okafor.pdf");
+        const bytes = await readFile(pdf);
+        const good = await readFile(file);
+        await writeFile(file, "[{ not json");
+        if (how === "gone") await rm(pdf);
+        else await writeFile(pdf, Buffer.concat([bytes, Buffer.from("\n% saved again\n")]));
+        const { id } = await run();
+        await writeFile(file, good);
+        expect(places(await a(), first)).toEqual(was);
+        await repo.updateSource(p.id, before.source.id, { publisher: "Someone" });
+        expect(places(await a(), first)).toEqual(was);
+        await bulk.undoBatch(p.id, id);
+        expect(places(await a())).toEqual(was);
+        await writeFile(pdf, bytes);
+        zoteroEdit((db) => {
+          db.prepare("UPDATE itemAnnotations SET comment = 'later words' WHERE itemID = (SELECT itemID FROM items WHERE key = 'ANNO0001')").run();
+          db.prepare("UPDATE items SET version = 99, clientDateModified = '2024-06-03 08:00:00' WHERE itemID = 1").run();
+        });
+        expect((await run()).counts).toMatchObject({ failed: 0 });
+        expect((await a()).annotations.find((x) => x.externalKey === "zotero:ANNO0001")!.body).toBe("later words");
+        expect(places(await a(), first)).toEqual(was);
+      });
+
       it("a person's note in the good copy stays though its bare twin was deleted meanwhile; a twin nobody had changed stays deleted", async () => {
         const { p, run, a, file } = await setup(encrypted);
         const of = async (key: string) => (await a()).annotations.find((x) => x.externalKey === key);

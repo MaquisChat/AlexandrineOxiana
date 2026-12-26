@@ -300,7 +300,11 @@ export function revertMerge(
       annotations: cur.annotations
         .filter((a) => !annIds.has(a.id))
         .map((a) => restore.get(a.id) ?? a)
-        .map((a) => ({ ...a, anchors: a.anchors.filter((x) => !ids.has(x.assetId)) })),
+        .map((a) => {
+          const left = { ...a, anchors: a.anchors.filter((x) => !ids.has(x.assetId)) };
+          // Nobody changed it here: it is still an import's, without that place.
+          return left.anchors.length < a.anchors.length && a.externalHash && unedited(a) ? { ...left, externalHash: annotationHash(left) } : left;
+        }),
       fieldEvidence: cur.fieldEvidence.filter((e) => !drop.has(JSON.stringify(e))),
     },
     removed,

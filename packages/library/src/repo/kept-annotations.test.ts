@@ -578,6 +578,19 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
         expect(await counted(f)).toMatchObject({ annotationCount: 2 + NEW.length });
       });
 
+      it("indexed anew after the index's one look through the folders: the good copy that arrives without a change is found at the next start", async () => {
+        const f = await fixture(encrypted, ["quokka", "wombat"]);
+        const bytes = await lost(f);
+        await rebuildIndexIfNeeded(handle, ring, lib);
+        const sf = await repo.getSource(f.pid, f.sid);
+        await createIndexSink(handle, { root: lib.root, keyRing: ring }).indexSource(sf);
+        await restart(f, encrypted);
+        await writeFile(f.file, bytes);
+        await restart(f, encrypted);
+        await rebuildIndexIfNeeded(handle, ring, lib);
+        expect(["quokka", "wombat"].map(found)).toEqual([1, 1]);
+      });
+
       it("one of the good copy deleted here, before any other change, stays deleted", async () => {
         const f = await fixture(encrypted, ["quokka", "wombat"]);
         await writeFile(f.file, await lost(f));

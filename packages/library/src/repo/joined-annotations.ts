@@ -4,7 +4,7 @@
  */
 import * as fsp from "node:fs/promises";
 import type { Annotation } from "@ao/core";
-import { unedited } from "../import/bulk/merge.js";
+import { annotationHash, unedited } from "../import/bulk/merge.js";
 import { deepEqual } from "./io.js";
 
 /** A damaged annotations file set aside under its own name (see writeSourceFile), as long as no readable one took its place. */
@@ -34,8 +34,9 @@ const lastChanged = (a: Annotation): number => Date.parse(a.modifiedAt ?? a.crea
  * The same for one imported on both sides (the same key, another id): with a record from before only one that was changed
  * here is compared, any other is as the file has it.
  * `anew`: the record's list was begun while the file was set aside, so neither is the later state of the other; of two
- * persons' versions, or two imports', the newer one stands. An import's keeps the id the file has for it, so that an undo
- * of that import does not remove what an earlier one had brought. One in the file that a person changed also stays though
+ * persons' versions, or two imports', the newer one stands. It keeps the id the file has for it, also with a person's
+ * change (which may be taken back later), so that an undo of that import does not remove what an earlier one had brought,
+ * and the places that only the file's has, each in another file of the source. One in the file that a person changed also stays though
  * its key is among `deletedKeys`: the one deleted from the new list was another, which did not show that change.
  */
 export function joinAnnotations(held: Annotation[], given: Annotation[], inside: Annotation[], deletedKeys: string[], anew: boolean): Annotation[] {
@@ -60,7 +61,10 @@ export function joinAnnotations(held: Annotation[], given: Annotation[], inside:
     const m = mine.get(a.id) ?? (a.externalKey !== undefined ? sameKey.get(a.externalKey) : undefined);
     if (!m) return a;
     const one = stands(a, m);
-    return anew && one === m && unedited(m) ? { ...m, id: a.id } : one;
+    if (!anew || one !== m || m.id === a.id) return one;
+    const places = a.anchors.filter((x) => !m.anchors.some((y) => y.assetId === x.assetId));
+    const both = { ...m, id: a.id, anchors: [...m.anchors, ...places] };
+    return places.length && m.externalHash && unedited(m) ? { ...both, externalHash: annotationHash(both) } : both;
   };
   return [...stay.map(now), ...given.filter((a) => !ids.has(a.id) && (a.externalKey === undefined || !keys.has(a.externalKey)))];
 }
