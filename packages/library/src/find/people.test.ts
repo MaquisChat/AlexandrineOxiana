@@ -3,6 +3,7 @@
  * MockAgent with `disableNetConnect`: nothing reaches the network. The people and works are invented (the shapes are
  * OpenAlex's as documented; see the report for which were taken from memory).
  */
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,6 +43,11 @@ import { FIND_LINE_MAX_BYTES, type FindEntry, type PersonCandidate } from "./typ
 
 const OA = "https://api.openalex.org";
 const JSON_HEADERS = { headers: { "content-type": "application/json" } };
+/** OpenAlex's refusals (429) as its published request code builds them: headers and body (see the file). */
+const OA_429 = JSON.parse(readFileSync(new URL("../../tests/fixtures/find/openalex-429s-handbuilt.json", import.meta.url), "utf8")) as Record<
+  "daily" | "firstDollar" | "perSecond",
+  { headers: Record<string, string>; body: Record<string, unknown> }
+>;
 
 let tmp: string;
 let agent: MockAgent;
@@ -196,7 +202,7 @@ describe("searchPeople", () => {
 
   it("the daily allowance spent: the search is paused for every OpenAlex search, and nothing is guessed", async () => {
     const http = client();
-    answer(pathOf(peopleSearchUrl("Arlie Hochschild")), { error: "Rate limit exceeded", message: "You have exceeded your daily budget." }, 429);
+    answer(pathOf(peopleSearchUrl("Arlie Hochschild")), OA_429.daily.body, 429, OA_429.daily.headers);
     await expect(searchPeople(ref("Arlie Hochschild"), ctx(http))).rejects.toMatchObject({ name: "FindPeopleError", code: "budget" });
     expect(openAlexSearchPausedUntil(http)).toBe(Date.parse("2026-11-14T00:00:00Z"));
     // Paused: neither the people search nor a person's works are asked.
@@ -524,8 +530,23 @@ describe("round 2: a full page with no count means more (R271 M2)", () => {
 
 describe("round 2: a single work (R271 M3, M4)", () => {
   it("a 429 that shows the allowance spent is the budget, not a failure", async () => {
-    answer("/works/W101", { error: "Rate limit exceeded", message: "You have exceeded your daily budget." }, 429);
+    answer("/works/W101", OA_429.daily.body, 429, OA_429.daily.headers);
     await expect(fetchWork("W101", ctx())).rejects.toMatchObject({ name: "FindPeopleError", code: "budget" });
+  });
+  it("a new account's pace (429, a short wait) is not the spent allowance: the people, the works and the single work are asked again (FR-1039)", async () => {
+    const http = new HttpClient({ libraryRoot: join(tmp, "Lib"), dispatcher: agent, clock: () => now, sleep: async (ms) => void (now += ms), env: {} });
+    const twice = (path: string, body: unknown) => {
+      answer(path, OA_429.firstDollar.body, 429, OA_429.firstDollar.headers);
+      answer(path, body);
+    };
+    twice(pathOf(peopleSearchUrl("Arlie Hochschild")), people([person({ n: 1, name: "Arlie Hochschild" })]));
+    twice(pathOf(personWorksUrl("A5001", 1)), page([oaWork({ n: 1, title: "The Managed Heart", date: "1983-01-01" })], 1));
+    twice("/works/W101", oaWork({ n: 1, title: "The Managed Heart", date: "1983-01-01" }));
+    expect((await searchPeople(ref("Arlie Hochschild"), ctx(http))).people.map((x) => x.id)).toEqual(["A5001"]);
+    expect((await worksOf("A5001", ctx(http))).works).toHaveLength(1);
+    expect(await fetchWork("W101", ctx(http))).toMatchObject({ title: "The Managed Heart" });
+    expect(openAlexSearchPausedUntil(http)).toBeUndefined();
+    agent.assertNoPendingInterceptors();
   });
   it("sameWork: the DOI kept must be the fresh one's; the title kept must begin the fresh one's (compared on the kept length)", () => {
     const kept: WorkCandidate = { id: "W1", title: "The Managed Heart", creators: [], type: "book", identifiers: { doi: "10.5555/ao.f8.mh" }, providers: ["openalex"] };

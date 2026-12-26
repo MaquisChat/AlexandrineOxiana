@@ -1,0 +1,112 @@
+{
+  "about": "OpenAlex's refusals with status 429, built by hand from its published request code (openalex-api-proxy, src/index.ts, the main limit check, and src/firstDollar.ts; December 2026). The header names, the fields and their order, and the sentences are that code's; the advice at the end of the first message is shortened. Only `reason` says which limit was met: every one of them names the budget and carries X-RateLimit-Reset. The times fit a clock at 10:00 UTC and a budget that comes back at 00:27 UTC.",
+  "daily": {
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "52020",
+      "x-ratelimit-limit-usd": "0.1",
+      "x-ratelimit-remaining-usd": "0",
+      "x-ratelimit-prepaid-remaining-usd": "0",
+      "x-ratelimit-cost-required-usd": "0.001",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "0",
+      "x-ratelimit-onetime-remaining": "0",
+      "x-ratelimit-credits-required": "10",
+      "x-ratelimit-reset": "52020"
+    },
+    "body": {
+      "error": "Rate limit exceeded",
+      "message": "Insufficient budget. This request has no API key, so it counts against the free daily budget shared by everyone on your network's IP address, and that budget is used up ($0 remaining; resets at 00:27 UTC). Use your own key instead: add ?api_key=YOUR_KEY to the URL, or send it as an \"Authorization: Bearer YOUR_KEY\" header. Keys are free and have their own budget: https://help.openalex.org/api/authentication/",
+      "reason": "daily_budget",
+      "retryAfter": 52020,
+      "costUsd": 0.001,
+      "dailyRemainingUsd": 0,
+      "prepaidRemainingUsd": 0,
+      "creditsRequired": 10,
+      "creditsRemaining": 0,
+      "onetimeCreditsRemaining": 0
+    }
+  },
+  "dailyWithKey": {
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "52020",
+      "x-ratelimit-limit-usd": "1",
+      "x-ratelimit-remaining-usd": "0.0005",
+      "x-ratelimit-prepaid-remaining-usd": "0",
+      "x-ratelimit-cost-required-usd": "0.001",
+      "x-ratelimit-limit": "10000",
+      "x-ratelimit-remaining": "5",
+      "x-ratelimit-onetime-remaining": "0",
+      "x-ratelimit-credits-required": "10",
+      "x-ratelimit-reset": "52020"
+    },
+    "body": {
+      "error": "Rate limit exceeded",
+      "message": "Insufficient budget. This request costs $0.001 but you only have $0.0005 remaining. Resets at 00:27 UTC. Need more? Add funds at https://openalex.org/pricing",
+      "reason": "daily_budget",
+      "retryAfter": 52020,
+      "costUsd": 0.001,
+      "dailyRemainingUsd": 0.0005,
+      "prepaidRemainingUsd": 0,
+      "creditsRequired": 10,
+      "creditsRemaining": 5,
+      "onetimeCreditsRemaining": 0
+    }
+  },
+  "perSecond": {
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "1",
+      "x-ratelimit-limit-usd": "1",
+      "x-ratelimit-remaining-usd": "0.95",
+      "x-ratelimit-prepaid-remaining-usd": "0",
+      "x-ratelimit-cost-required-usd": "0.001",
+      "x-ratelimit-limit": "10000",
+      "x-ratelimit-remaining": "9500",
+      "x-ratelimit-onetime-remaining": "0",
+      "x-ratelimit-credits-required": "10",
+      "x-ratelimit-reset": "52020"
+    },
+    "body": {
+      "error": "Rate limit exceeded",
+      "message": "Rate limit exceeded: this key can send 30 requests per second. Your daily budget is not affected ($0.95 left today). Retry after 1s. Limits: https://help.openalex.org/api/authentication/#rate-limits",
+      "reason": "requests_per_second",
+      "perSecondLimit": 30,
+      "retryAfter": 0.012,
+      "costUsd": 0.001,
+      "dailyRemainingUsd": 0.95,
+      "prepaidRemainingUsd": 0,
+      "creditsRequired": 10,
+      "creditsRemaining": 9500,
+      "onetimeCreditsRemaining": 0
+    }
+  },
+  "firstDollar": {
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "3",
+      "x-ratelimit-limit-usd": "1",
+      "x-ratelimit-remaining-usd": "0.89",
+      "x-ratelimit-prepaid-remaining-usd": "0",
+      "x-ratelimit-cost-required-usd": "0.001",
+      "x-ratelimit-limit": "10000",
+      "x-ratelimit-remaining": "8900",
+      "x-ratelimit-onetime-remaining": "0",
+      "x-ratelimit-credits-required": "10",
+      "x-ratelimit-reset": "52020"
+    },
+    "body": {
+      "error": "Rate limit exceeded",
+      "message": "New accounts spend their first $1 at up to $0.10 every 5 minutes, so a new key can't be emptied in a minute. Your daily budget is unchanged: retry in 3 seconds. Once the account has spent its first $1, this limit no longer applies. https://help.openalex.org/api/authentication/#new-accounts",
+      "reason": "first_dollar",
+      "retryAfter": 3,
+      "costUsd": 0.001,
+      "dailyRemainingUsd": 0.89,
+      "prepaidRemainingUsd": 0,
+      "creditsRequired": 10,
+      "creditsRemaining": 8900,
+      "onetimeCreditsRemaining": 0
+    }
+  }
+}

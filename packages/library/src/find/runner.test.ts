@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createBulkImport } from "../import/bulk/index.js";
 import { bibtexAdapter } from "../import/refman.js";
@@ -71,6 +72,11 @@ vi.mock("./file-check.js", async (orig) => {
 // The world: a library with an index, made-up search services, a fake clock and fake timers.
 
 const NOW = Date.parse("2026-11-13T10:00:00.000Z");
+/** OpenAlex's refusals (429) as its published request code builds them: headers and body (see the file). */
+const OA_429 = JSON.parse(readFileSync(new URL("../../tests/fixtures/find/openalex-429s-handbuilt.json", import.meta.url), "utf8")) as Record<
+  "daily" | "firstDollar",
+  { headers: Record<string, string>; body: unknown }
+>;
 const GOV = (extra = "") => `identifiability:
   containsIdentifiable: false
 encryption:
@@ -203,7 +209,8 @@ function mockServices(): void {
   agent = new MockAgent();
   agent.disableNetConnect();
   const json = (body: unknown) => ({ statusCode: 200, data: JSON.stringify(body), responseOptions: { headers: { "content-type": "application/json" } } });
-  const BUDGET = { statusCode: 429, data: JSON.stringify({ error: "Rate limit exceeded", message: "You have exceeded your daily budget." }) };
+  const refused = (r: { headers: Record<string, string>; body: unknown }) => ({ statusCode: 429, data: JSON.stringify(r.body), responseOptions: { headers: r.headers } });
+  const BUDGET = refused(OA_429.daily);
   const oa = agent.get("https://api.openalex.org");
   oa.intercept({ path: (p: string) => p.startsWith("/authors?"), method: "GET" })
     .reply((o) => {
@@ -250,7 +257,12 @@ function mockServices(): void {
         // FR-765: a same-site redirect (followed by the client) to the search for "<text> onward".
         if (a === "moved") return { statusCode: 302, data: "", responseOptions: { headers: { location: `/works?search=${encodeURIComponent(`${text} onward`)}` } } };
         // OpenAlex's free daily allowance is spent (F2 pauses OpenAlex until 00:00 UTC by the client's clock).
-        if (a === "budget") return { statusCode: 429, data: JSON.stringify({ error: "Rate limit exceeded", message: "You have exceeded your daily budget." }) };
+        if (a === "budget") return BUDGET;
+        // FR-1039: a new OpenAlex account's pace: refused once with a short wait, then the service has nothing.
+        if (a === "pace") {
+          answers.set(text, { ...answers.get(text), [service]: undefined });
+          return refused(OA_429.firstDollar);
+        }
         const body = a ?? (service === "crossref" ? cr() : OA_EMPTY);
         return { statusCode: 200, data: JSON.stringify(body), responseOptions: { headers: { "content-type": "application/json" } } };
       })
@@ -2008,6 +2020,23 @@ describe("last round", () => {
     expect(openAlexAsked()).toBe(before + 1);
     expect((await entryOf(p, id))!.state).toBe("not-found");
     expect((await entryOf(p, id))!.reason).toBeUndefined();
+  });
+
+  it("FR-1039: a new OpenAlex account's pace (429, wait 3 seconds) is no spent allowance: the entry is not put off till the day's reset", async () => {
+    // The client gives up at once here (no retries of its own), so the entry goes the ordinary way: a minute, then again.
+    know(LINE, cr(), "pace");
+    const p = await project();
+    const r = runner();
+    const { added } = await r.add(p.id, [LINE]);
+    const id = added[0]!.id;
+    await until(async () => !!(await entryOf(p, id))?.nextTryAt && timers.pending.size === 1, "the wait");
+    const e = (await entryOf(p, id))!;
+    expect(e).toMatchObject({ state: "looking-up", attempts: 1, nextTryAt: new Date(NOW + FIND_RETRY_DELAYS_MS[0]!).toISOString() });
+    expect(e.reason?.code).not.toBe("budget");
+    timers.advance(FIND_RETRY_DELAYS_MS[0]!);
+    await settled(p, id);
+    expect(gated.sent.filter((x) => x.service === "openalex")).toHaveLength(2);
+    expect((await entryOf(p, id))!.state).toBe("not-found");
   });
 
   it("N3: a source that failed and the rest finding nothing follows the ordinary retries", async () => {

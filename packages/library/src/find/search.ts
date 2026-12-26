@@ -104,23 +104,30 @@ export function openAlexSearchPausedUntil(http: HttpClient): number | undefined 
   return pauseOf(http);
 }
 
-const BUDGET_WORD = /\b(?:daily|budget|per[ -]day)\b/iu;
-const SPENT_WORD = /\b(?:exceeded|exhausted|used up|spent|depleted|run out|ran out)\b/iu;
-/** A Retry-After this short (or shorter) says the limit is per second, not per day. */
-const SHORT_RETRY_MS = 60_000;
+/** A wait this long (or shorter) is a limit of the moment, not of the day. */
+const SHORT_WAIT_MS = 60_000;
+
+/** X-RateLimit-Reset as a time (ms since the epoch): whole seconds from now; epoch seconds from 1e9; epoch ms from 1e12. */
+const resetTime = (reset: number, now: number): number => (reset >= 1e12 ? reset : reset >= 1e9 ? reset * 1000 : now + reset * 1000);
+
+/** Why OpenAlex refused, as its answer's body names it (`reason`), or undefined when it names none. */
+const reasonOf = (body: string): string | undefined => /"reason"\s*:\s*"([^"\\]*)"/u.exec(body)?.[1];
 
 /**
- * A 429 that positively shows the daily allowance spent, so retrying cannot help today. Exactly:
- *  (a) the start of the body names the daily allowance ("daily", "budget" or "per day") AND says
- *      it is used ("exceeded", "exhausted", "used up", "spent", "depleted", "run out", "ran out"); or
- *  (b) X-RateLimit-Remaining is exactly the number 0 AND there is no Retry-After of 60 s or less.
- * Every other 429 is ordinary: the client retries it as before, and nothing is paused.
+ * A 429 that positively shows the day's free allowance spent, so that asking again cannot help before it comes back
+ * (FR-1039). OpenAlex names the limit that was met in the body's `reason`, and only "daily_budget" is the day's: the
+ * others ("requests_per_second", a new account's "first_dollar", "broad_boolean_query" …) ask for a short wait, though
+ * their sentences name the budget too and they carry the day's X-RateLimit-Reset. Without a `reason` it is the day's
+ * only when X-RateLimit-Remaining is exactly 0 together with a wait of more than a minute (Retry-After; without a
+ * readable one, X-RateLimit-Reset). Every other 429 is ordinary: the client waits as told and asks again, and nothing
+ * is paused.
  */
 export function isOpenAlexBudgetSpent(a: RateLimitAnswer, now: number = Date.now()): boolean {
-  if (BUDGET_WORD.test(a.body) && SPENT_WORD.test(a.body)) return true;
+  const reason = reasonOf(a.body);
+  if (reason !== undefined) return reason === "daily_budget";
   if (a.remaining !== 0) return false;
-  const retry = retryAfterMs(a.retryAfter, now);
-  return retry === undefined || retry > SHORT_RETRY_MS;
+  const wait = retryAfterMs(a.retryAfter, now) ?? (a.reset === undefined ? 0 : resetTime(a.reset, now) - now);
+  return wait > SHORT_WAIT_MS;
 }
 
 /**
@@ -132,7 +139,7 @@ function budgetResetAt(reset: number | undefined, now: number): number {
   const d = new Date(now);
   const midnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
   if (reset === undefined) return midnight;
-  const t = reset >= 1e12 ? reset : reset >= 1e9 ? reset * 1000 : now + reset * 1000;
+  const t = resetTime(reset, now);
   return t <= now ? midnight : Math.min(t, midnight);
 }
 

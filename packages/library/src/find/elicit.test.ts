@@ -30,6 +30,8 @@ import { DEFAULT_SEARCH_SETTINGS } from "./types.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/find");
 const fixture = (n: string) => readFileSync(join(FIX, n), "utf8");
+/** OpenAlex's refusals (429) as its published request code builds them: headers and body (see the file). */
+const OA_429 = JSON.parse(fixture("openalex-429s-handbuilt.json")) as { daily: { headers: Record<string, string>; body: unknown } };
 const OA_KEY = "oakey-RECOGNISABLE-7f3a9c";
 const ELICIT_KEY = "elk-RECOGNISABLE-55e1b0";
 const EMAIL = "test-only@example.invalid";
@@ -386,7 +388,7 @@ describe("the keys' reach (R290 a): over every request a search, a people lookup
     let key: string | undefined;
     const http = client({ keyFor: (h) => (h === "api.openalex.org" ? key : undefined) });
     const oaPath = (t: string) => `/works?search=${enc(t)}&per-page=5`;
-    agent.get("https://api.openalex.org").intercept({ path: oaPath(LINE), method: "GET" }).reply(429, fixture("openalex-budget-429.json"), { headers: { "x-ratelimit-remaining": "0" } });
+    agent.get("https://api.openalex.org").intercept({ path: oaPath(LINE), method: "GET" }).reply(429, JSON.stringify(OA_429.daily.body), { headers: OA_429.daily.headers });
     const r1 = await searchWorks(ref(LINE), ctx(http), { sources: ["openalex"] });
     expect(r1.notes).toEqual(["openalex-budget"]);
     expect(openAlexSearchPaused(ctx(http))).toBe(true);
@@ -395,7 +397,7 @@ describe("the keys' reach (R290 a): over every request a search, a people lookup
     key = OA_KEY;
     expect(openAlexSearchPaused(ctx(http))).toBe(false);
     expect(openAlexSearchPausedUntil(http)).toBeUndefined();
-    agent.get("https://api.openalex.org").intercept({ path: oaPath(LINE), method: "GET" }).reply(429, fixture("openalex-budget-429.json"), { headers: { "x-ratelimit-remaining": "0" } });
+    agent.get("https://api.openalex.org").intercept({ path: oaPath(LINE), method: "GET" }).reply(429, JSON.stringify(OA_429.daily.body), { headers: OA_429.daily.headers });
     const r2 = await searchWorks(ref(LINE), ctx(http), { sources: ["openalex"] });
     expect(r2.notes).toEqual(["openalex-budget"]);
     // Changed again: lifted; back to the first key: still paused.
