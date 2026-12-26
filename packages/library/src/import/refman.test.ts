@@ -507,6 +507,21 @@ describe("calibreAdapter", () => {
     expect(book!.tags).toEqual(["food|street", "Lagos"]);
   });
 
+  it('FR-1024 (3): "Unknown" as the only author, which Calibre writes for a book without one, is no author; any other name is one', async () => {
+    const creators = async () => (await collect(calibreAdapter(calibre.dir))).map((i) => i.referenceMetadata?.creators);
+    expect((await creators()).slice(2)).toEqual([undefined, undefined, undefined, undefined]);
+
+    const db = new Database(calibre.db);
+    // Beside another author it is what someone typed; so is any other word, or spelling.
+    db.exec("INSERT INTO books_authors_link (book, author) VALUES (2, 4)");
+    expect((await creators())[1]).toEqual([{ family: "Adebayo", given: "Tunde", role: "author" }, { literal: "Unknown", role: "author" }]);
+    db.exec("UPDATE authors SET name = 'unknown' WHERE id = 4");
+    expect((await creators())[2]).toEqual([{ literal: "unknown", role: "author" }]);
+    db.exec("UPDATE authors SET name = 'Unknown Traveller' WHERE id = 4");
+    expect((await creators())[2]).toEqual([{ family: "Traveller", given: "Unknown", role: "author" }]);
+    db.close();
+  });
+
   it("R75 I1: a torn metadata.db is never read: the hot -journal is copied and rolled back", async () => {
     const seed = new Database(calibre.db);
     const ins = seed.prepare("INSERT INTO tags (name) VALUES (?)");
@@ -1199,6 +1214,7 @@ processing:
     // The traversal books import metadata-only; nothing outside the library was read.
     const outside = sfs.find((sf) => sf.source.title.variants[0]?.value === "Outside the Library")!;
     expect(outside.assets).toHaveLength(0);
+    expect(outside.source.creators).toEqual([]); // FR-1024 (3): never the author "Unknown"
     const report = await bulkImport().batchReport(p.id, h.batchId);
     expect(report.fileNotes.filter((n) => n.note === "attached file is outside the Calibre library")).toHaveLength(3);
     expect(report.fileNotes.filter((n) => n.note === "attached file not found")).toHaveLength(1);

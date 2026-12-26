@@ -6,15 +6,16 @@
 //
 // Dates have the form in which Calibre 9.21.0 itself writes them (FR-1024): the publication date is the computer's own
 // midnight of that day, written in UTC. This library was written in Lagos (UTC+1), so a test that looks at a book's date
-// sets the time zone Africa/Lagos. A comma in an author's name or in an identifier is kept as a bar.
+// sets the time zone Africa/Lagos. A comma in an author's name or in an identifier is kept as a bar. A book without an
+// author has the author "Unknown".
 //
 // Books:
 //   1  "Feeding the City"   Ngozi Okafor, Jan Müller   1 March 2024; PDF + EPUB present, ISBN + DOI, two tags
 //   2  "Markets and Memory" "Adebayo, Tunde"           1 January 2019; no formats (metadata only); a web address with a comma
-//   3  "Outside the Library"                           path "../outside" (traversal)
-//   4  "Absolute Path"                                 path is absolute
-//   5  "Sneaky Name"                                   data.name "../../escape"
-//   6  "Lost Format"                                   PDF row, file missing
+//   3  "Outside the Library" Unknown                   path "../outside" (traversal)
+//   4  "Absolute Path"      Unknown                    path is absolute
+//   5  "Sneaky Name"        Unknown                    data.name "../../escape"
+//   6  "Lost Format"        Unknown                    PDF row, file missing
 import { createRequire } from "node:module";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -64,6 +65,7 @@ export function buildCalibreLibrary(dir, files) {
       author.run(1, "Ngozi Okafor", "Okafor, Ngozi");
       author.run(2, "Jan Müller", "Müller, Jan");
       author.run(3, "Adebayo| Tunde", "Adebayo, Tunde");
+      author.run(4, "Unknown", "Unknown");
       tag.run(1, "food systems");
       tag.run(2, "Lagos");
 
@@ -81,17 +83,21 @@ export function buildCalibreLibrary(dir, files) {
       bal.run(2, 3);
       ident.run(2, "url", "https://example.org/markets|memory");
 
-      book.run(3, "Outside the Library", "Outside the Library", ts, UNDEFINED_DATE, "", "../outside", "33333333-3333-4333-8333-333333333333");
+      book.run(3, "Outside the Library", "Outside the Library", ts, UNDEFINED_DATE, "Unknown", "../outside", "33333333-3333-4333-8333-333333333333");
+      bal.run(3, 4);
       data.run(3, "PDF", files.pdf.length, "secret");
 
-      book.run(4, "Absolute Path", "Absolute Path", ts, UNDEFINED_DATE, "", resolve(dir, "..", "abs"), "44444444-4444-4444-8444-444444444444");
+      book.run(4, "Absolute Path", "Absolute Path", ts, UNDEFINED_DATE, "Unknown", resolve(dir, "..", "abs"), "44444444-4444-4444-8444-444444444444");
+      bal.run(4, 4);
       data.run(4, "PDF", files.pdf.length, "secret");
 
-      book.run(5, "Sneaky Name", "Sneaky Name", ts, UNDEFINED_DATE, "", "Sneaky/Sneaky Name (5)", "55555555-5555-4555-8555-555555555555");
+      book.run(5, "Sneaky Name", "Sneaky Name", ts, UNDEFINED_DATE, "Unknown", "Unknown/Sneaky Name (5)", "55555555-5555-4555-8555-555555555555");
+      bal.run(5, 4);
       data.run(5, "PDF", files.pdf.length, "../../../escape");
 
-      book.run(6, "Lost Format", "Lost Format", ts, UNDEFINED_DATE, "", "Lost/Lost Format (6)", "66666666-6666-4666-8666-666666666666");
-      data.run(6, "PDF", files.pdf.length, "Lost Format");
+      book.run(6, "Lost Format", "Lost Format", ts, UNDEFINED_DATE, "Unknown", "Unknown/Lost Format (6)", "66666666-6666-4666-8666-666666666666");
+      bal.run(6, 4);
+      data.run(6, "PDF", files.pdf.length, "Lost Format - Unknown");
     })();
   } finally {
     db.close();

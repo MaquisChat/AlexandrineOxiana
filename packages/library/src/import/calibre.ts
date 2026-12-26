@@ -79,6 +79,9 @@ const withCommas = (kept: string) => kept.replaceAll("|", ",");
 /** A web address: a bar in its first eight characters is the colon, which older versions of Calibre kept as a bar too. */
 const addressOf = (kept: string) => withCommas(kept.slice(0, 8).replaceAll("|", ":") + kept.slice(8));
 
+/** The author Calibre writes for a book that has none (when its window is in English). */
+const NO_AUTHOR = "Unknown";
+
 export interface CalibreCopy {
   path: string;
   remove(): Promise<void>;
@@ -149,7 +152,9 @@ function readBooks(dbPath: string): CalibreBook[] {
       const f: RecordFields = { type: "book" };
       const title = text(b.title);
       if (title) f.title = title;
-      const creators = (authors.get(b.id) ?? []).map((a) => parseName(withCommas(text(a.name)))).filter((c): c is Creator => !!c);
+      const names = (authors.get(b.id) ?? []).map((a) => text(a.name));
+      const known = names.length === 1 && names[0] === NO_AUTHOR ? [] : names;
+      const creators = known.map((n) => parseName(withCommas(n))).filter((c): c is Creator => !!c);
       if (creators.length) f.creators = creators;
       const issued = issuedOf(text(b.pubdate));
       if (issued) f.issued = issued;
