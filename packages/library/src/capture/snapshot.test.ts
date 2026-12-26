@@ -41,8 +41,8 @@ describe("a YouTube video's creators", () => {
 });
 
 describe("one Instagram story from the video tool", () => {
-  const url = "https://www.instagram.com/stories/fake.photographer/3100000000000000001/";
-  const idOf = (id: string) => {
+  const idOf = (id: string, number = "3100000000000000001") => {
+    const url = `https://www.instagram.com/stories/fake.photographer/${number}/`;
     const c = classifyUrl(url);
     const raw = { id, webpage_url: url, timestamp: 1604916000 };
     const snap = verificationSnapshot(raw, c, "yt-dlp");
@@ -52,5 +52,8 @@ describe("one Instagram story from the video tool", () => {
   it("has the number of its address, which the tool gives in letters; another story than asked for is marked for review", () => {
     expect(idOf("CsFaZNTtgAB")).toEqual(["3100000000000000001", "verified"]);
     expect(idOf("CsFaZNTtgAC")).toEqual(["CsFaZNTtgAC", "conflict"]);
+    // The last two signs of Instagram's letters.
+    expect(idOf("CsFaZNTtgA-", "3100000000000000062")).toEqual(["3100000000000000062", "verified"]);
+    expect(idOf("CsFaZNTtgA_", "3100000000000000063")).toEqual(["3100000000000000063", "verified"]);
   });
 });
