@@ -209,7 +209,7 @@ describe("decision 38 (b), service: who waits for the clearing", () => {
 });
 
 describe("decision 38 (b), service: the screens are told whose working copies lie in the private folder", () => {
-  it("an encrypted project says so, and each of its transcriptions; a project that is not encrypted, or whose copies stay in the library's folder (design paper, section 6), does not", async () => {
+  it("an encrypted project says so, and each of its transcriptions; a project that is not encrypted, or whose copies stay in the library's folder (design paper, section 6), does not; one that is run again after a lock says the same", async () => {
     library = join(kit.tmp, "Second");
     await start({ worker: provider(), autoStartWorker: true });
     expect((await call({ method: "POST", url: "/libraries", body: { path: library, name: "Second" } })).status).toBe(200);
@@ -247,7 +247,17 @@ describe("decision 38 (b), service: the screens are told whose working copies li
       expect([k, ...shown.map((j) => ({ status: j.status, ...("privateCopy" in j ? { privateCopy: j.privateCopy } : {}) }))]).toEqual([k, { status: "running", ...expected }, { status: "running", ...expected }]);
       // What is said is where the copy lies.
       expect([k, helper.jobs[before]!.body.output.startsWith(join(temp.dir, "ao-copies-"))]).toEqual([k, k === "sealed"]);
-      helper.jobs[before]!.released = true;
+      if (k !== "open") {
+        // Locked and unlocked in the middle: the transcription is run again, and says the same of its new copy.
+        expect((await call({ method: "POST", url: `/projects/${projectId}/lock` })).status).toBe(200);
+        expect((await call({ method: "POST", url: `/projects/${projectId}/unlock`, body: { secret: PASS } })).status).toBe(200);
+        await until(() => (helper.jobs[before + 1]?.polls ?? 0) > 0, 20_000);
+        const again = async () => ((await call({ url: "/jobs" })).json.transcriptions as Array<Record<string, unknown>>).find((t) => t.projectId === projectId && t.status === "running");
+        await until(async () => !!(await again()), 20_000);
+        expect([k, (await again())?.privateCopy]).toEqual([k, k === "sealed" ? true : undefined]);
+        expect([k, helper.jobs[before + 1]!.body.output.startsWith(join(temp.dir, "ao-copies-"))]).toEqual([k, k === "sealed"]);
+      }
+      for (const j of helper.jobs.slice(before)) j.released = true;
       await until(async () => ((await call({ url: "/jobs" })).json.transcriptions as unknown[]).length === 0, 20_000);
     }
   }, 120_000);

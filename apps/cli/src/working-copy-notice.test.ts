@@ -5,9 +5,9 @@
  * command has a temporary place of its own, where it leaves no working copy behind.
  */
 import { spawn } from "node:child_process";
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { OPEN_GOV, PASS, addSource, makeKit, makeProject, scratchFile, type Kit } from "../../../packages/library/src/export/test-kit.js";
 
@@ -22,8 +22,8 @@ const recording: Record<string, string> = {};
 
 beforeAll(async () => {
   kit = await makeKit("ao-cli-copies-");
-  for (const [name, encrypted] of [["Sealed", true], ["Plain", false]] as const) {
-    const project = await makeProject(kit, OPEN_GOV, encrypted, name);
+  for (const [name, encrypted, gov] of [["Sealed", true, OPEN_GOV], ["Plain", false, OPEN_GOV], ["Stays", true, `${OPEN_GOV}residency:\n  allowed: [removable]\n`]] as const) {
+    const project = await makeProject(kit, gov, encrypted, name);
     const sf = await addSource(kit, project, { type: "interview", title: "Interview", files: [{ path: await scratchFile(kit, `${name}.mp3`, "synthetic sound"), role: "original", handling: "copy" }] });
     recording[name] = sf.source.id;
   }
@@ -42,8 +42,10 @@ beforeAll(async () => {
 afterAll(() => kit.close());
 
 /** Runs the command (from source, through tsx) on the library. */
-function ao(...args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  const child = spawn(process.execPath, ["--import", "tsx", join(REPO_ROOT, "apps/cli/src/index.ts"), "--library", kit.lib.root, ...args], { cwd: REPO_ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
+const ao = (...args: string[]) => aoWith([], ...args);
+/** The same, with these modules loaded first. */
+function aoWith(first: string[], ...args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const child = spawn(process.execPath, ["--import", "tsx", ...first.flatMap((m) => ["--import", m]), join(REPO_ROOT, "apps/cli/src/index.ts"), "--library", kit.lib.root, ...args], { cwd: REPO_ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
   const text = { stdout: "", stderr: "" };
   child.stdout.on("data", (d: Buffer) => (text.stdout += d.toString("utf8")));
   child.stderr.on("data", (d: Buffer) => (text.stderr += d.toString("utf8")));
@@ -98,4 +100,21 @@ it("none of them says it of a project that is not encrypted", async () => {
   expect(lines(c.stderr)).toEqual(["[1/1] failed"]);
   const p = await ao("capture-profile", CHANNEL, "--project", "Plain");
   expect(lines(p.stderr)).toEqual(["Captured 1 of 2 posts", "Captured 2 of 2 posts"]);
+});
+
+it("none of them says it of an encrypted project whose copies stay in the library's folder: its rules leave out this computer, and the library is on a drive (design paper, section 6)", async () => {
+  // The command is told that the library lies on a drive.
+  const drive = join(kit.tmp, "on-a-drive.mts");
+  const places = { homeDir: "/home/person", platform: "linux", mounts: [{ path: "/", removable: true, network: false }], mountsKnown: true };
+  await writeFile(drive, `import { workingCopySeams } from ${JSON.stringify(new URL("../../../packages/library/src/working-copies.ts", import.meta.url).href)};\nworkingCopySeams.locationEnv = ${JSON.stringify(places)};\n`);
+  const on = [pathToFileURL(drive).href];
+  const t = await aoWith(on, "transcribe", recording.Stays!, "--project", "Stays");
+  expect(t.code, t.stderr).toBe(0);
+  expect(lines(t.stderr)).toEqual(["Transcribing (this can take a while)..."]);
+  const c = await aoWith(on, "capture", LINK, "--project", "Stays", "--no-transcribe");
+  expect(lines(c.stderr)).toEqual(["[1/1] failed"]);
+  const p = await aoWith(on, "capture-profile", CHANNEL, "--project", "Stays");
+  expect(lines(p.stderr)).toEqual(["Captured 1 of 2 posts", "Captured 2 of 2 posts"]);
+  // The same drive, and rules that allow this computer: the copy is private, and it is said.
+  expect(lines((await aoWith(on, "transcribe", recording.Sealed!, "--project", "Sealed")).stderr)).toContain(NOTICE);
 });
