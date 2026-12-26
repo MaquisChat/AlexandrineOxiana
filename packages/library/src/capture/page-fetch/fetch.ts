@@ -1,6 +1,8 @@
 import cp from "node:child_process";
 import { addAbortListener } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Request, Response } from "playwright-core";
+import { socialAddress } from "../page-parent.js";
 import { PAGE_FETCH_PORTS } from "./address.js";
 import type { BrowserStartFailure } from "./browser.js";
 import type { BrowserFound } from "./locate.js";
@@ -10,6 +12,9 @@ import { renderPage, type RenderedPage, type RenderNote } from "./render.js";
 
 const PAGE_NAV_TIMEOUT_MS = 30_000;
 const PAGE_SETTLE_MS = 5_000;
+const PAGE_FURTHER_DOCUMENTS = 5;
+const PAGE_REFRESH_MAX_S = 10;
+const PAGE_REFRESH_GRACE_MS = 1_000;
 const PAGE_CAPTURE_BUDGET_MS = 90_000;
 const PAGE_MAX_BYTES = 100 * 1024 * 1024;
 const PAGE_MAX_REQUESTS = 2_000;
@@ -25,7 +30,7 @@ export interface FetchedPage extends Omit<RenderedPage, "notes"> {
   browserVersion: string;
 }
 export type FetchEnd = "private-address" | "port" | "no-answer" | "budget" | "memory" |
-  "download" | "crashed" | "start-failed" | "stopped" | "locked" | "closed";
+  "download" | "crashed" | "start-failed" | "stopped" | "locked" | "closed" | "platform";
 export class PageFetchEnded extends Error {
   constructor(readonly end: FetchEnd, readonly detail?: BrowserStartFailure) {
     super(end);
@@ -129,16 +134,47 @@ function refusal(proxy: FetchProxy, url: string): PageFetchEnded | undefined {
   if (reason) return new PageFetchEnded(reason === "port" || reason === "private-address" ? reason : "no-answer");
 }
 
+function sameAddress(a: string, b: string): boolean {
+  try { return withoutFragment(a) === withoutFragment(b); }
+  catch { return false; }
+}
+
+/** The seconds and the target of a meta refresh or a Refresh header, as browsers read them. */
+function readRefresh(value: string, base: string): { seconds: number; target: string } | undefined {
+  const found = /^\s*(\d+)[\d.]*(?:\s*[;,\s]\s*(?:url\s*=\s*)?(?:"([^"]*)"?|'([^']*)'?|(.*)))?/is.exec(value);
+  if (!found) return undefined;
+  const target = URL.parse((found[2] ?? found[3] ?? found[4] ?? "").trim(), base);
+  return { seconds: Number(found[1]), target: target?.href ?? base };
+}
+
+/** One document of the main frame, from the request that asks for it (its redirects included). */
+interface PageDocument {
+  request: Request;
+  redirects: number;
+  response?: Response;
+  /** The answered address, with the page's present fragment. */
+  address: string;
+  failed?: PageFetchEnded;
+}
+
 async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: FetchProxy,
   stop: AbortSignal, end: End, closeProxy: () => void, fixturePort?: number): Promise<FetchedPage> {
   const { page } = browser;
   const notes = new Set<PageNote>();
   let requests = 0;
-  let request: Request | undefined;
-  let response: Response | undefined;
-  let failed: PageFetchEnded | undefined;
-  let committed = false;
+  // R1170: a page may rewrite its own address, and up to five further documents are followed until the picture
+  // begins. The last one is saved. `started` is every document asked for, the newest first, `pending` the one not yet shown.
+  const started: PageDocument[] = [];
+  let pending: PageDocument | undefined;
+  let shown: PageDocument | undefined;
+  const answered: string[] = [];
+  let committed = 0;
   let redirects = 0;
+  let picture = false;
+  let wake = () => {};
+  const change = (ms: number) => Promise.race([
+    new Promise<void>(resolve => { wake = resolve; }), delay(Math.max(1, ms), undefined, { signal: stop }),
+  ]);
 
   // A CONNECT is one request to the proxy but may carry many HTTP requests.
   // Cut existing tunnels too, including those shared by frames and workers.
@@ -148,16 +184,27 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
       notes.add("data-limit");
       closeProxy();
     }
-    if (!candidate.isNavigationRequest()) return;
+    if (picture || !candidate.isNavigationRequest()) return;
     try {
       if (candidate.frame() !== page.mainFrame()) return;
+      // A mail address or another program's scheme leaves the page as it is.
+      if (started.length && !/^https?:/i.test(candidate.url())) return;
       address(candidate.url());
-      if (request) {
-        if (committed || candidate.redirectedFrom() !== request) return end("no-answer");
-        redirects++;
+      const before = candidate.redirectedFrom();
+      if (before) {
+        const same = started.find(item => item.request === before);
+        if (!same) return;
+        same.redirects++;
+        same.request = candidate;
+        delete same.response;
+        delete same.failed;
+        return;
       }
-      request = candidate;
-      response = undefined;
+      // The pasted address was checked before this run; a further one is checked before it is opened.
+      if (started.length && socialAddress(candidate.url())) return end("platform");
+      pending = { request: candidate, redirects: 0, address: candidate.url() };
+      started.unshift(pending);
+      wake();
     } catch { end("no-answer"); }
   });
   // Chromium blocks some ports before the proxy sees the request. Use
@@ -169,41 +216,101 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
     return port !== fixturePort && !PAGE_FETCH_PORTS.includes(port);
   }
   page.on("requestfailed", candidate => {
-    if (candidate !== request && blockedPort(candidate.url())) notes.add("parts-refused");
+    const main = started.some(item => item.request === candidate);
+    if (!main && blockedPort(candidate.url())) notes.add("parts-refused");
+    // A download or an answer without a page leaves the shown document in place. Any other failure
+    // shows the browser's own error page, which arrives below.
+    if (pending?.request === candidate && candidate.failure()?.errorText === "net::ERR_ABORTED") dropPending();
   });
+  function dropPending() {
+    pending = undefined;
+    wake();
+  }
   page.on("response", candidate => {
-    if (candidate.request() !== request) return;
-    response = candidate;
+    const item = started.find(one => one.request === candidate.request());
+    if (!item) return;
+    item.response = candidate;
     // R855: only query a failed navigation or the proxy's plain HTTP
     // status. Check now, before later requests can change the record.
     if (candidate.url().startsWith("http:")) {
-      if (candidate.status() === 403) failed = refusal(proxy, candidate.url());
-      if (candidate.status() === 502 && proxy.isBadGateway?.(candidate.url())) failed = new PageFetchEnded("no-answer");
+      if (candidate.status() === 403) item.failed = refusal(proxy, candidate.url());
+      if (candidate.status() === 502 && proxy.isBadGateway?.(candidate.url())) item.failed = new PageFetchEnded("no-answer");
     }
   });
+  function refused(item: PageDocument | undefined): PageFetchEnded {
+    const target = item?.request.url() ?? requestedUrl;
+    return item?.failed ?? refusal(proxy, target) ?? new PageFetchEnded(blockedPort(target) ? "port" : "no-answer");
+  }
   // Unlike Playwright's framenavigated, CDP reports in-document history
-  // changes separately. A second document is never part of this capture,
-  // even when it has the same URL or made no network request.
+  // changes separately.
   const session = await page.context().newCDPSession(page);
+  const { frameTree: { frame: { id: mainFrame } } } = await session.send("Page.getFrameTree");
   session.on("Page.frameNavigated", ({ frame }) => {
     if (frame.parentId) return;
-    if (committed) return end("no-answer");
-    committed = true;
+    // What was held back below never gets here. An empty document needs no request, so nothing can hold it.
+    if (picture) return end("no-answer");
+    const url = frame.unreachableUrl ?? frame.url;
+    const item = started.find(one => frame.unreachableUrl
+      ? sameAddress(one.request.url(), url) : one.response && sameAddress(one.response.url(), url));
+    if (committed && frame.unreachableUrl) return end(refused(item ?? pending).end);
+    if (shown) answered.push(shown.address);
+    shown = item;
+    if (!item || item === pending) pending = undefined;
+    if (committed++ > PAGE_FURTHER_DOCUMENTS) return end("no-answer");
+    if (committed > 1) redirects++;
+    if (item) {
+      redirects += item.redirects;
+      item.address = url + (frame.urlFragment ?? "");
+      if (socialAddress(url)) return end("platform");
+    }
+    wake();
+  });
+  // The page's own script may write any address of its site. Only the answered one is kept.
+  session.on("Page.navigatedWithinDocument", ({ frameId, url }) => {
+    if (frameId !== mainFrame) return;
+    if (socialAddress(url)) return end("platform");
+    if (shown?.response && sameAddress(url, shown.response.url())) shown.address = url;
+  });
+  session.on("Fetch.requestPaused", ({ requestId, frameId }) => {
+    void (picture && frameId === mainFrame
+      ? session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" })
+      : session.send("Fetch.continueRequest", { requestId })).catch(() => {});
   });
   await session.send("Page.enable");
-  page.on("framenavigated", frame => {
-    if (frame !== page.mainFrame() || !response) return;
-    try {
-      if (withoutFragment(frame.url()) !== withoutFragment(response.url())) end("no-answer");
-    } catch { end("no-answer"); }
-  });
   page.on("crash", () => end("crashed"));
   page.on("close", () => end("crashed"));
-  // Downloads stay disabled. A child download after the main document
+  // Downloads stay disabled. A download after the main document
   // commits does not turn the requested address into a download.
   page.on("download", () => { if (!committed) end("download"); });
   void browser.exited.then(() => end("crashed"));
 
+  /** The document on the screen, or the end for one that is no page. */
+  function current(): PageDocument & { response: Response } {
+    if (shown?.failed) throw shown.failed;
+    if (!shown?.response) throw new PageFetchEnded("no-answer");
+    return shown as PageDocument & { response: Response };
+  }
+  /** How long to wait for a refresh that the document itself announces, in milliseconds; 0 for none. */
+  async function announced(item: PageDocument & { response: Response }): Promise<number> {
+    const { executionContextId: contextId } = await session.send("Page.createIsolatedWorld", { frameId: mainFrame });
+    const { result } = await session.send("Runtime.evaluate", {
+      expression: `[...document.querySelectorAll('meta[http-equiv="refresh" i][content]')].map(meta => meta.getAttribute("content").slice(0, 9999))`,
+      contextId, returnByValue: true,
+    });
+    if (committed > PAGE_FURTHER_DOCUMENTS) return 0;
+    const header = item.response.headers().refresh;
+    const written: unknown[] = Array.isArray(result.value) ? result.value : [];
+    const waits = [...(header ? [header] : []), ...written].flatMap(value => {
+      const refresh = readRefresh(String(value), item.response.url());
+      // Pages that lead back to each other, or a page to itself, are not waited for again and again.
+      return refresh && refresh.seconds <= PAGE_REFRESH_MAX_S &&
+        [...answered, item.address].filter(url => sameAddress(url, refresh.target)).length < 2
+        ? [refresh.seconds * 1000 + PAGE_REFRESH_GRACE_MS] : [];
+    });
+    return waits.length ? Math.min(...waits) : 0;
+  }
+
+  const loadUntil = performance.now() + PAGE_NAV_TIMEOUT_MS;
   try {
     await page.goto(requestedUrl, { waitUntil: "load", timeout: PAGE_NAV_TIMEOUT_MS });
   } catch (error) {
@@ -213,30 +320,61 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
     }
     if (page.isClosed()) throw new PageFetchEnded("crashed");
     if (!committed || !(error instanceof Error && error.name === "TimeoutError")) {
-      const target = request?.url() ?? requestedUrl;
-      const refused = failed ?? refusal(proxy, target);
-      if (refused) throw refused;
-      throw new PageFetchEnded(blockedPort(target) ? "port" : "no-answer");
+      throw refused(pending ?? shown ?? started[0]);
     }
     notes.add("still-loading");
   }
-  if (failed) throw failed;
-  if (!committed || !response) throw new PageFetchEnded("no-answer");
-  const source = withoutFragment(response.url());
-  if (withoutFragment(page.url()) !== source) throw new PageFetchEnded("no-answer");
-  const status = response.status();
+  let final = current();
+  for (;;) {
+    while (pending && performance.now() < loadUntil) await change(loadUntil - performance.now());
+    if (pending) throw refused(pending);
+    const item = final = current();
+    const moved = () => !!pending || shown !== item;
+    if (committed > 1) {
+      // Playwright hears of a new document through a session of its own. This answer comes after both have.
+      await session.send("Page.getFrameTree");
+      try {
+        await page.waitForLoadState("load", { timeout: Math.max(1, loadUntil - performance.now()) });
+      } catch (error) {
+        if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
+        notes.add("still-loading");
+      }
+    }
+    try {
+      await page.waitForLoadState("networkidle", { timeout: PAGE_SETTLE_MS });
+    } catch (error) {
+      if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
+    }
+    stop.throwIfAborted();
+    if (moved()) continue;
+    let wait: number;
+    try { wait = await announced(item); }
+    catch (error) {
+      // The document can leave while it is asked.
+      stop.throwIfAborted();
+      await change(PAGE_REFRESH_GRACE_MS);
+      if (moved()) continue;
+      throw error;
+    }
+    if (wait) {
+      const until = Math.min(performance.now() + wait, loadUntil);
+      while (!moved() && performance.now() < until) await change(until - performance.now());
+      if (moved()) continue;
+      if (until === loadUntil) notes.add("still-loading");
+    }
+    // From here on a further document is held back: its request fails, and the page stays.
+    await session.send("Fetch.enable", { patterns: [{ resourceType: "Document" }] });
+    if (!moved()) break;
+    await session.send("Fetch.disable");
+  }
+  picture = true;
+  const status = final.response.status();
   if (status >= 400) notes.add("error-status");
   if ([401, 403, 407, 429, 451].includes(status)) notes.add("looks-blocked");
-  try {
-    await page.waitForLoadState("networkidle", { timeout: PAGE_SETTLE_MS });
-  } catch (error) {
-    if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
-  }
   stop.throwIfAborted();
   const rendered = await renderPage(page, stop);
   if (page.isClosed()) throw new PageFetchEnded("crashed");
-  const finalUrl = page.url();
-  if (withoutFragment(finalUrl) !== source) throw new PageFetchEnded("no-answer");
+  const finalUrl = final.address;
   for (const { reason } of proxy.stats().refused) {
     if (reason === "too-many-requests" || reason === "too-much-data") notes.add("data-limit");
     if (reason === "private-address" || reason === "port") notes.add("parts-refused");

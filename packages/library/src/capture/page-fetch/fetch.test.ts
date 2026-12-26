@@ -99,8 +99,14 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
       title: "Article", redirects: 0, status: 200, notes: [] });
   });
 
-  it.each([["/port", "port"], ["/rewrite", "no-answer"], ["/reload", "no-answer"],
-    ["/download", "download"], ["/disconnect", "no-answer"], ["/replacement", "no-answer"],
+  // R1170 changed R1061 (2): a page may rewrite its own address and lead to further documents while it opens.
+  it.each([["/rewrite", "/rewrite", 0], ["/replacement", "/article", 1]])("saves %s, which moves while it opens", async (path, final, redirects) => {
+    expect(await run(path)).toMatchObject({ finalUrl: base + final, title: "Article", status: 200, redirects, notes: [] });
+  });
+
+  // "/reload" loads itself again without end.
+  it.each([["/port", "port"], ["/reload", "no-answer"],
+    ["/download", "download"], ["/disconnect", "no-answer"],
     ["/blank", "no-answer"], ["/private", "private-address"]])("rejects %s", async (path, end) => {
     await expect(run(path)).rejects.toMatchObject({ name: "PageFetchEnded", end, message: end });
   });

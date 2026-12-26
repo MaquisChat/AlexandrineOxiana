@@ -1,0 +1,172 @@
+import { once } from "node:events";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { fetchPage } from "./fetch.js";
+import * as owner from "./owned-browser.js";
+import * as proxy from "./proxy.js";
+import { checkBrowserBeforeStart } from "./verify.js";
+import { pageWorkRoot } from "./work.js";
+
+// What real pages do while they open (FR-1077, R1170).
+const words = "example ".repeat(40);
+type Answer = (res: ServerResponse, req: IncomingMessage) => unknown;
+const html = (title: string, more = "", headers = {}): Answer => res =>
+  res.writeHead(200, { "Content-Type": "text/html", ...headers }).end(`<!doctype html><title>${title}</title><p>${words}</p>${more}`);
+const script = (code: string) => `<script>${code}</script>`;
+const loaded = (code: string, ms: number) => script(`addEventListener("load",()=>setTimeout(()=>{${code}},${ms}))`);
+
+/** Serves the pages by path and opens the first of them. */
+async function visit(pages: Record<string, Answer>, first = Object.keys(pages)[0]!) {
+  const dir = mkdtempSync(join(tmpdir(), "moving page "));
+  const seen: string[] = [];
+  const site = createServer((req, res) => {
+    seen.push(req.url!);
+    const answer = pages[req.url!];
+    if (answer) answer(res, req); else res.writeHead(404).end();
+  });
+  site.listen(0, "127.0.0.1");
+  onTestFinished(() => {
+    site.close();
+    site.closeAllConnections();
+    try { expect(readdirSync(pageWorkRoot(dir))).toEqual([]); }
+    finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  await once(site, "listening");
+  const at = site.address();
+  if (!at || typeof at === "string") throw Error();
+  const base = "http://127.0.0.1:" + at.port;
+  const check = await checkBrowserBeforeStart(dir, process.env);
+  if (!check.ok) throw Error(check.code);
+  const run = () => fetchPage(base + first, {
+    found: check.found, workRoot: pageWorkRoot(dir), allowLoopback: true, stop: new AbortController().signal,
+  });
+  return { base, port: at.port, seen, run };
+}
+
+afterEach(() => { vi.restoreAllMocks(); });
+
+describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOOPBACK !== "1")("a page that moves while it opens", () => {
+  // R1170: the first is the shape of Wikipedia's view of a redirect title.
+  it.each([
+    ["a redirect title", "/wiki/UK", 'history.replaceState(history.state,"","/wiki/United_Kingdom#History")'],
+    ["campaign words", "/net/http?utm_source=letter", 'const u=new URL(location);u.searchParams.delete("utm_source");history.replaceState(null,"",u)'],
+    ["a router", "/start", 'setTimeout(()=>history.pushState({},"","/start/first"),200)'],
+    ["an address that follows the text", "/long", 'document.body.style.height="4000px";onscroll=()=>history.replaceState(null,"","/long/"+Math.round(scrollY))'],
+  ])("keeps the address that answered when the page rewrites it: %s", async (_, path, code) => {
+    const { base, seen, run } = await visit({ [path]: html("Article", script(code)) });
+    const page = await run();
+    expect(page).toMatchObject({ finalUrl: base + path, title: "Article", status: 200, redirects: 0, notes: [] });
+    expect(page.png && page.pdf && page.html).toBeTruthy();
+    expect(seen.filter(url => url !== "/favicon.ico")).toEqual([path]);
+  });
+
+  it.each<[string, Answer]>([
+    ["meta refresh", res => res.setHeader("Content-Type", "text/html").end('<meta http-equiv="refresh" content="0;url=/next">Moving')],
+    ["Refresh header", res => res.writeHead(200, { "Content-Type": "text/html", Refresh: "0; url=/next" }).end("Moving")],
+    ["location.replace", html("Moving", script('location.replace("/next")'))],
+    ["location.assign after loading", html("Moving", loaded('location.assign("/next")', 200))],
+    ["meta refresh after two seconds", html("Moving", '<meta http-equiv="refresh" content="2; URL=\'/next\'">')],
+    ["Refresh header after one second", html("Moving", "", { Refresh: "1;url=/next" })],
+  ])("saves the document that a page leads to: %s", async (_, moving) => {
+    const { base, run } = await visit({
+      "/moving": moving,
+      "/next": res => res.writeHead(302, { Location: "/article" }).end(),
+      "/article": res => { res.statusCode = 404; res.setHeader("Content-Type", "text/html"); res.end(`<title>Article</title>${words}`); },
+    });
+    const page = await run();
+    expect(page).toMatchObject({
+      requestedUrl: base + "/moving", finalUrl: base + "/article", title: "Article", status: 404, redirects: 2, notes: ["error-status"],
+    });
+    expect(page.html).not.toContain("Moving");
+  });
+
+  it("follows a cookie check that loads the page once more", async () => {
+    const { base, run } = await visit({ "/article": (res, req) => (req.headers.cookie
+      ? html("Article") : html("Checking", script('document.cookie="seen=1";location.reload()')))(res, req) });
+    expect(await run()).toMatchObject({ finalUrl: base + "/article", title: "Article", redirects: 1, notes: [] });
+  });
+
+  it("waits for no refresh of more than ten seconds, and only once for a page that keeps refreshing itself", async () => {
+    const late = await visit({ "/late": html("Late", '<meta http-equiv="refresh" content="11;url=/next">'), "/next": html("Next") });
+    const start = performance.now();
+    expect(await late.run()).toMatchObject({ title: "Late", redirects: 0 });
+    expect(performance.now() - start).toBeLessThan(9_000);
+    const board = await visit({ "/board": html("Board", '<meta http-equiv="refresh" content="2">') });
+    expect(await board.run()).toMatchObject({ title: "Board", finalUrl: board.base + "/board", redirects: 1, notes: [] });
+  });
+
+  it("follows five further documents and ends at the sixth", async () => {
+    const steps = Object.fromEntries([1, 2, 3, 4, 5, 6].map(n => ["/" + n, html("Step " + n, script(`location.replace("/${n + 1}")`))]));
+    const last = { "/7": html("End") };
+    const five = await visit({ ...steps, ...last }, "/2");
+    expect(await five.run()).toMatchObject({ title: "End", redirects: 5 });
+    const six = await visit({ ...steps, ...last }, "/1");
+    await expect(six.run()).rejects.toMatchObject({ end: "no-answer" });
+  });
+
+  it.each([
+    ["http://192.0.2.1/", "private-address"], ["https://192.0.2.1/", "private-address"], ["http://127.0.0.1:25/", "port"],
+    ["/closed", "no-answer"], ["about:blank", "no-answer"], ["https://www.youtube.com./watch?v=abc", "platform"],
+  ])("refuses a further document as it would the first: %s", async (target, end) => {
+    const { run } = await visit({ "/moving": html("Moving", loaded(`location="${target}"`, 50)), "/closed": res => res.destroy() });
+    await expect(run()).rejects.toMatchObject({ name: "PageFetchEnded", end });
+  });
+
+  it("ends for a platform by the address that answered, also behind a redirect", async () => {
+    const start = proxy.startFetchProxy;
+    const { port, run } = await visit({
+      "/moving": html("Moving", loaded('location="/out"', 50)),
+      "/out": res => res.writeHead(302, { Location: `http://www.youtube.com:${port}/watch?v=abc` }).end(),
+      "/watch?v=abc": html("Video"),
+    });
+    vi.spyOn(proxy, "startFetchProxy").mockImplementation(o => start({ ...o, resolve: async () => ["127.0.0.1"] }));
+    await expect(run()).rejects.toMatchObject({ end: "platform" });
+  });
+
+  it("shares the 30 seconds to load among all documents", async () => {
+    const { run } = await visit({ "/moving": html("Moving", loaded('location="/never"', 50)), "/never": () => {} });
+    const start = owner.startOwnedBrowser;
+    vi.spyOn(owner, "startOwnedBrowser").mockImplementation(async options => {
+      const browser = await start(options);
+      const goto = browser.page.goto.bind(browser.page);
+      vi.spyOn(browser.page, "goto").mockImplementation(async (url, opts) => {
+        const response = await goto(url, opts);
+        const now = performance.now.bind(performance);
+        vi.spyOn(performance, "now").mockImplementation(() => now() + 28_000); // the first took 28 seconds
+        return response;
+      });
+      return browser;
+    });
+    await expect(run()).rejects.toMatchObject({ end: "no-answer" });
+  });
+
+  it.each([
+    ["a download", 'location="/file"'], ["a link to write a mail", 'location="mailto:someone@example.org"'],
+    ["another scheme", 'location="exampleapp://open"'], ["an answer without a page", 'location="/nothing"'],
+  ])("keeps the page when it opens %s after loading", async (_, code) => {
+    const { base, run } = await visit({
+      "/article": html("Article", loaded(code, 100)),
+      "/file": res => res.writeHead(200, { "Content-Disposition": "attachment" }).end("payload"),
+      "/nothing": res => res.writeHead(204).end(),
+    });
+    expect(await run()).toMatchObject({ finalUrl: base + "/article", title: "Article", status: 200, redirects: 0, notes: [] });
+  });
+
+  it("holds back a document that begins once the picture has begun", async () => {
+    const { base, seen, run } = await visit({
+      "/long": html("Long", '<div style="height:4000px"></div>' + script('onscroll=()=>{onscroll=null;location="/next"}')), "/next": html("Next"),
+    });
+    const page = await run();
+    expect(page).toMatchObject({ finalUrl: base + "/long", title: "Long", redirects: 0, notes: [] });
+    expect(page.png && page.pdf && page.html).toBeTruthy();
+    expect(seen).not.toContain("/next");
+  });
+
+  it("ends when an empty document replaces the page during the picture", async () => {
+    const { run } = await visit({ "/long": html("Long", '<div style="height:4000px"></div>' + script('onscroll=()=>{location="about:blank"}')) });
+    await expect(run()).rejects.toMatchObject({ end: "no-answer" });
+  });
+});
