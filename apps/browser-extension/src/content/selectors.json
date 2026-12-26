@@ -59,7 +59,7 @@
             "caption": [{ "css": "ytd-watch-metadata h1 yt-formatted-string" }, { "css": "ytd-shorts yt-shorts-video-title-view-model" }],
             "postedAt": [{ "css": "[itemtype$='VideoObject'][itemid*='{postId}'] meta[itemprop='datePublished']", "read": "attr:content" }, { "css": "[itemtype$='VideoObject']:not([itemid]) meta[itemprop='datePublished']", "read": "attr:content", "loaded": true }],
             "views": [{ "css": "[itemtype$='VideoObject'][itemid*='{postId}'] meta[itemprop='interactionCount']", "read": "attr:content" }, { "css": "[itemtype$='VideoObject']:not([itemid]) meta[itemprop='interactionCount']", "read": "attr:content", "loaded": true }],
-            "likes": [{ "css": "ytd-watch-metadata like-button-view-model button[aria-label]", "read": "attr:aria-label", "pattern": "^like this video along with ([0-9][0-9,.]*) other people$" }],
+            "likes": [{ "css": "ytd-watch-metadata like-button-view-model button[aria-label]", "read": "attr:aria-label", "pattern": "^[^0-9]*([0-9]{1,3}(?:[,.\\s][0-9][0-9][0-9]){1,2})(?![0-9A-Za-z])(?!\\s?[十百千万萬億亿천만억])(?![^0-9]{0,19}[0-9])" }, { "css": "ytd-watch-metadata like-button-view-model button[aria-label]", "pattern": "^([0-9]{1,6})$" }],
             "comments": [{ "css": "ytd-comments #count .count-text span:first-child" }],
             "mediaUrls": [{ "css": "[itemtype$='VideoObject'][itemid*='{postId}'] link[itemprop='thumbnailUrl']", "read": "attr:href" }, { "css": "[itemtype$='VideoObject']:not([itemid]) link[itemprop='thumbnailUrl']", "read": "attr:href", "loaded": true }]
           }

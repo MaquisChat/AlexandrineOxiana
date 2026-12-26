@@ -445,3 +445,27 @@ describe("TikTok's present pages (FR-1088)", () => {
     expect(extractPage(photo("/@riverwatch.example"), PHOTO, selectors, VIDEO)).not.toHaveProperty("caption");
   });
 });
+
+it("the number of YouTube likes does not depend on the language of the page, and is never a wrong one (FR-1085)", () => {
+  const likes = (label: string, shown: string) =>
+    extractPage(page(`<ytd-watch-metadata><like-button-view-model><button aria-label="${label}"><div aria-hidden="true"><yt-icon></yt-icon></div><div>${shown}</div></button></like-button-view-model></ytd-watch-metadata>`), "https://www.youtube.com/watch?v=FAKEvid0001", selectors).counts?.likes;
+  for (const [label, shown, want] of [
+    ["like this video along with 110,191 other people", "110K", 110191],
+    ["Ich mag das Video (wie auch 110.191 andere Personen)", "110.191", 110191],
+    ["J’aime cette vidéo, comme 1\u202f110\u202f191 autres personnes", "1,1 M", 1110191],
+    ["他 110,191 人もこの動画を高く評価しました", "11万", 110191],
+    ["110,191명이 이 동영상을 좋아함", "11만", 110191],
+    // Fewer than a thousand: the button itself shows the whole number.
+    ["like this video along with 27 other people", "27", 27],
+    ["wie auch 5 andere Personen", "5", 5],
+    // Nothing whole to read: left out.
+    ["like this video along with 110 thousand other people", "110K", undefined],
+    ["他 11万 人", "11万", undefined],
+    ["1,234万", "1,234万", undefined],
+    ["mil 1,2 mil", "1,2 mil", undefined],
+    ["1,10,191 other people", "1.1 lakh", undefined],
+    ["12 of 110,191 people", "110K", undefined],
+    ["110,191 of 200,000 people", "110K", undefined],
+    ["I like this", "Like", undefined],
+  ] as const) expect(likes(label, shown), label).toBe(want);
+});
