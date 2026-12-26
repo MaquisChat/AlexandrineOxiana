@@ -9,6 +9,7 @@
  */
 import type { ExtractedPage } from "../types.js";
 import { extractPage } from "./extractors/index.js";
+import { copyWithParts } from "./page-copy.js";
 import { ProfileCollector, ProfileOverlay } from "./profile-scroll.js";
 import { PageScroller, type PageMetrics } from "./screenshot.js";
 import { validateSelectors } from "./selectors-schema.js";
@@ -22,13 +23,13 @@ const NO_WEB_PAGE = /^(?:application\/pdf$|(?:image|video|audio)\/)/i;
 const URL_ATTRS = ["href", "src", "action", "formaction", "xlink:href", "poster", "data", "background"];
 
 /**
- * document.documentElement.outerHTML of a copy without scripts, event handlers or javascript: URLs.
+ * document.documentElement.outerHTML of a copy without scripts, event handlers or javascript: URLs. The text of open
+ * components and of frames of the same origin stands in it as ordinary elements (page-copy.ts).
  * The copy lives in an inert document (no browsing context): a copy made inside the live page would
  * start fetching its images, video and audio again (R112).
  */
 export function snapshotHtml(doc: Document): string {
-  const inert = doc.implementation.createHTMLDocument("");
-  const root = inert.importNode(doc.documentElement, true) as HTMLElement;
+  const root = copyWithParts(doc);
   for (const el of Array.from(root.querySelectorAll("script, noscript"))) el.remove();
   for (const el of [root, ...Array.from(root.querySelectorAll("*"))]) {
     for (const a of Array.from(el.attributes)) {

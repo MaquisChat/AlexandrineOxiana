@@ -302,3 +302,22 @@ test("a page that scrolls as a whole keeps its small boxes as they are (FR-1079)
   expect(at(picture.columns[0]!, "10,200,30").length).toBeLessThanOrEqual(1);
   await page.close();
 });
+
+test("the kept HTML holds the text of components and of frames of the same site, and nothing that is removed from a page (FR-1079)", async () => {
+  serve("/frame", `<!doctype html><title>Frame</title><style>p{color:red}</style><base href="/deep/"><body onload="void 'frameHandler'"><script>window.frameScript=1</script><p>wombat words <a href="notes">link</a></p><x-in><template shadowrootmode="open">bilby words</template></x-in>`);
+  serve("/frame", "<!doctype html><p>foreign words</p>", "other.example");
+  serve(
+    "/parts",
+    `<!doctype html><title>Parts</title><p>first</p><x-card><template shadowrootmode="open"><style>.gone{display:none}</style><script>window.shadowScript=1</script>
+      <h2>quokka <slot name="who">nobody</slot></h2><p onclick="void 'shadowHandler'"><slot></slot></p></template><b slot="who">numbat</b> dingo</x-card>
+      <iframe src="/frame"></iframe><iframe src="http://other.example/frame"></iframe><iframe src="/frame" style="display:none"></iframe>
+      <x-shut></x-shut><p>last</p><script>document.querySelector("x-shut").attachShadow({mode:"closed"}).innerHTML="<p>closed words</p>"</script>`,
+  );
+  const page = await open(`${SITE}/parts`);
+  const { html } = await capture(`${SITE}/parts`);
+  const text = await reader.evaluate((h) => new DOMParser().parseFromString(h, "text/html").body.textContent!.replace(/\s+/g, " ").trim(), html);
+  expect(text).toBe("first quokka numbat dingo wombat words linkbilby words last");
+  expect(html).toContain(`href="${SITE}/deep/notes"`);
+  expect(html).not.toMatch(/<script|<style|onclick|onload|Handler|foreign words|closed words/);
+  await page.close();
+});

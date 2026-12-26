@@ -190,3 +190,48 @@ it("a tab that shows a PDF, a picture, a film or a sound by itself is not read a
   for (const type of ["application/pdf", "image/png", "image/svg+xml", "video/mp4", "audio/mpeg"]) expect(collect(type), type).toThrow(/^Cannot access/);
   for (const type of ["text/html", "application/xhtml+xml", "text/plain", "application/json", "application/xml"]) expect(collect(type), type).not.toThrow();
 });
+
+describe("snapshotHtml: open components (FR-1079)", () => {
+  const page = (light: string, shadow: string, mode: ShadowRootMode = "open") => {
+    document.open();
+    document.write(`<p>before </p><x-card>${light}</x-card><p> after</p>`);
+    document.close();
+    document.querySelector("x-card")!.attachShadow({ mode }).innerHTML = shadow;
+    return document;
+  };
+  const words = (html: string) => new DOMParser().parseFromString(html, "text/html").body.textContent!.replace(/\s+/g, " ").trim();
+
+  it("writes a component's text in its place, with what is put into its slots where the slots stand", () => {
+    const html = snapshotHtml(page(`<b slot="name">quokka</b> numbat`, `<h2>head <slot name="name">nobody</slot> </h2><p>text <slot></slot> end </p><slot name="empty">fallback</slot>`));
+    expect(words(html)).toBe("before head quokka text numbat end fallback after");
+    expect(html).not.toMatch(/<slot/);
+  });
+
+  it("brings nothing back that is removed from a page, nor a component's style sheet", () => {
+    const html = snapshotHtml(
+      page("", `<style>p{color:red}</style><link rel="stylesheet" href="/c.css"><script>secretScript()</script><noscript><img src="/track"></noscript><p onclick="steal()">wombat</p><a href=" javascript:alert(1)">link</a>`),
+    );
+    expect(html).toContain("wombat");
+    expect(html).not.toMatch(/<script|<noscript|<style|<link|onclick|javascript:|steal|track/i);
+  });
+
+  it("goes into a component within a component, and leaves the page as it is", () => {
+    const doc = page("", `<x-inner><i>slotted</i></x-inner>`);
+    doc.querySelector("x-card")!.shadowRoot!.querySelector("x-inner")!.attachShadow({ mode: "open" }).innerHTML = "deep <slot></slot>";
+    const before = doc.documentElement.outerHTML;
+    expect(words(snapshotHtml(doc))).toBe("before deep slotted after");
+    expect(doc.documentElement.outerHTML).toBe(before);
+  });
+
+  it("keeps, hidden, what a component has no slot for, and knows nothing of a closed component", () => {
+    expect(snapshotHtml(page("<i>loading</i>", "<p>ready</p>"))).toMatch(/ready.*<div hidden=""><i>loading<\/i><\/div>/s);
+    expect(snapshotHtml(page("", "<p>closed words</p>", "closed"))).not.toContain("closed words");
+  });
+
+  it("counts a component's text in the size that is measured", () => {
+    const doc = page("", `<p>${"x".repeat(5 * 1024 * 1024)}</p>`);
+    const collected = createContentApi({ document: doc, location: { href: "https://example.org/x" } } as unknown as Window, { finish: async () => undefined, cancel: () => {} }).collect(rawSelectors);
+    expect(collected.html).toBeUndefined();
+    expect(collected.htmlNote).toBe("The page's HTML is larger than 5 MB, so only the screenshot was kept.");
+  });
+});
