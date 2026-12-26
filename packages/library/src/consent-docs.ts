@@ -22,11 +22,11 @@ import { fileTypeFromFile } from "file-type";
 import type { ConsentRecord, SourceFile } from "@ao/core";
 import { extractMetadata } from "./extract/index.js";
 import { acceptedType } from "./import/attach.js";
-import { locationRule, sha256File, storeInputs } from "./import/common.js";
+import { MANUAL_UPLOAD_CATEGORY, locationRule, missingDefaultBasis, sha256File, storeInputs } from "./import/common.js";
 import { serialStore } from "./import/project-queue.js";
 import { pendingFor, proxyQueueFor, proxyTypeFor, type ProxyPlan, type ProxyQueue } from "./import/proxies.js";
 import { LOCATED_MEDIA, locationUnread, mayHaveLocation } from "./import/resolve.js";
-import { InvalidInputError, LibraryClosedError, NotFoundError, ProjectLockedError } from "./repo/errors.js";
+import { InvalidInputError, LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError } from "./repo/errors.js";
 import { DETACHED_FORM, DETACH_FIRST } from "./repo/fieldwork.js";
 import { createSourceRefusing, onProjectOpened, repoLibrary, setConsentDocumentAsset, type Repo } from "./repo/repo.js";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
@@ -170,7 +170,12 @@ async function attachForm(
       },
       rule.hook,
     ),
-  );
+  ).catch(async (err: unknown): Promise<never> => {
+    // FR-845: a form given no legal basis of its own: the refusal says when the project's default is all that is missing.
+    if (!(err instanceof PolicyDeniedError) || opts.legalBasis !== undefined) throw err;
+    const file = { method: "manual_upload" as const, identifiable: true, hasLocation, locationUnread: unread };
+    throw new PolicyDeniedError(err.reason, err.action, await missingDefaultBasis(repo, projectId, MANUAL_UPLOAD_CATEGORY, file));
+  });
   const asset = sf.assets.find((a) => a.role === "original");
   if (!asset) throw new InvalidInputError(`${name} could not be stored`);
   let note: string | undefined;

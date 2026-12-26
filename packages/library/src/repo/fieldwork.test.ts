@@ -6,7 +6,7 @@
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
+import { LOCATION_NEEDS_ENCRYPTION, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
 import { setExifReaderForTests } from "../extract/exif.js";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { decryptStream } from "../crypto/format.js";
@@ -19,7 +19,7 @@ import { mkdir, truncate } from "node:fs/promises";
 import { openRepo } from "./repo.js";
 import { addProtocolDocuments, listProtocolDocuments, protocolSeams } from "../protocol-docs.js";
 import { seams } from "./seams.js";
-import { FieldworkInUseError, InvalidInputError, NotFoundError, type Repo } from "./index.js";
+import { FieldworkInUseError, InvalidInputError, NotFoundError, PolicyDeniedError, type Repo } from "./index.js";
 import { projectReviewEntries, setProjectTimeZone } from "./repo.js";
 import { openTestRepo } from "./testing.js";
 
@@ -518,6 +518,68 @@ describe("consent forms follow attach's rules (R117 I4)", () => {
     await writeFile(png, tinyPng());
     await expect(attachConsentDocument(repo, off, c.id, png)).rejects.toThrow(LOCATION_UNREAD_REFUSAL);
     expect(repo.listSourceIds(off)).toEqual([]);
+  });
+});
+
+// FR-845: a signed form always identifies a person, so a project that asks for a legal basis and has no default one refuses
+// it, whatever the project says it holds. The refusal says inside the program that only the default is missing. Its words
+// and its audit entry are as before.
+describe("FR-845: a signed form refused only for want of a default legal basis carries that mark", () => {
+  const NO_BASIS = "Record a legal basis for identifiable data before storing it";
+  const USUAL = "consent:\n  requireLegalBasis: true\n";
+  const PLAIN = `${USUAL}identifiability:\n  pseudonymizeFileNames: false\nencryption:\n  atRest: optional\n`;
+
+  async function consentIn(yaml: string, encrypted: boolean) {
+    const id = (await repo.createProject({ name: `C${Math.random().toString(36).slice(2, 7)}`, governanceYaml: yaml, encryption: encrypted ? { enabled: true, passphrase: PASS } : { enabled: false } })).project.id;
+    const p = await repo.createParticipant(id, {});
+    const c = await repo.createConsent(id, { participantId: p.id, scope: "audio", date: "2026-03-14" });
+    return { id, consent: c.id };
+  }
+  const denies = async (id: string) =>
+    (await auditEvents(repo.getProject(id).folder)).filter((e) => e.decision?.result === "deny").map((e) => [e.action, e.decision?.reason, e.details?.op]);
+  async function refusal(id: string, consent: string, path: string, opts?: { legalBasis?: string }): Promise<PolicyDeniedError> {
+    const err = await attachConsentDocument(repo, id, consent, path, opts).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(PolicyDeniedError);
+    return err as PolicyDeniedError;
+  }
+
+  for (const [what, yaml, encrypted] of [
+    ["a usual project", USUAL, true],
+    ["a project without identifiable information", `${USUAL}identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\n`, true],
+  ] as const) {
+    it(`${what}: the engine's sentence and one refused "store" entry, as before, with the mark; with a default set the form comes in`, async () => {
+      const { id, consent } = await consentIn(yaml, encrypted);
+      const e = await refusal(id, consent, pdf);
+      expect({ name: e.name, message: e.message, reason: e.reason, action: e.action }).toEqual({ name: "PolicyDeniedError", message: NO_BASIS, reason: NO_BASIS, action: "store" });
+      expect(e.missingDefaultBasis).toBe("manual-upload");
+      expect(await denies(id)).toEqual([["store", NO_BASIS, "source.create"]]);
+      expect(repo.listSourceIds(id)).toEqual([]);
+      await writeFile(join(lib.root, repo.getProject(id).folder, "governance.yaml"), yaml.replace("requireLegalBasis: true", 'requireLegalBasis: true\n  defaultLegalBasis: { manual-upload: "consent" }'));
+      const r = await attachConsentDocument(repo, id, consent, pdf);
+      expect((await repo.getSource(id, r.sourceId)).source.provenance.legal.basis).toBe("consent");
+    });
+  }
+
+  it("no mark for a refusal the default would not lift: a missing protocol number, a photo's location, a basis given with the form", async () => {
+    const irb = await consentIn(`profiles: [irb]\n${USUAL}`, true);
+    const e = await refusal(irb.id, irb.consent, pdf);
+    expect([e.reason, e.action, e.missingDefaultBasis]).toEqual(["An approved protocol number is required before capture", "capture", undefined]);
+
+    const plain = await consentIn(PLAIN, false);
+    const tif = join(tmp, "IMG_0845.tif");
+    await buildCameraTiff(tif);
+    const photo = await refusal(plain.id, plain.consent, tif);
+    expect([photo.reason, photo.missingDefaultBasis]).toEqual([NO_BASIS, undefined]);
+    const given = await refusal(plain.id, plain.consent, tif, { legalBasis: "consent" });
+    expect([given.reason, given.missingDefaultBasis]).toEqual([LOCATION_NEEDS_ENCRYPTION, undefined]);
+    // A blank basis given with the form is refused as none, and the default would not take its place.
+    const blank = await refusal(plain.id, plain.consent, pdf, { legalBasis: "\u200b" });
+    expect([blank.reason, blank.missingDefaultBasis]).toEqual([NO_BASIS, undefined]);
+    // The same project, a form without a location: the default is all that is missing.
+    expect((await refusal(plain.id, plain.consent, pdf)).missingDefaultBasis).toBe("manual-upload");
   });
 });
 

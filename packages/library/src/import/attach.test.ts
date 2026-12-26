@@ -26,7 +26,7 @@ import { openTestRepo } from "../repo/testing.js";
 import { WorkerClient } from "../worker-client.js";
 import { stubWorker } from "../worker-testing.js";
 import { decryptBytes } from "../repo/io.js";
-import { ACCEPTED_EXTENSIONS, LOCATION_REASON, LOCATION_UNREAD_REASON, NOT_DOWNLOADED_REASON, acceptedType, createAttach, type Attach } from "./attach.js";
+import { ACCEPTED_EXTENSIONS, ATTACH_REASONS, LOCATION_REASON, LOCATION_UNREAD_REASON, NOT_DOWNLOADED_REASON, acceptedType, createAttach, type Attach } from "./attach.js";
 import { findSidecars } from "./sidecar.js";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import { ProxyQueue } from "./proxies.js";
@@ -1487,6 +1487,83 @@ describe("cloud-drive folders: attach's collection and origin (Task W3)", () => 
     expect(after.assets.filter((a) => a.role === "original")).toHaveLength(2);
     expect(after.source.provenance).toEqual(before.source.provenance);
     expect(after.source.collectionIds).toEqual(before.source.collectionIds);
+  });
+});
+
+// FR-845: a watched folder asks the rules again about the files they refused, so the answer for its file says that the
+// rules refused it, and whether as a file with a location. A drop's answer has nothing of it: it is compared whole here.
+describe("FR-845: a watched folder's file says what the rules refused it as", () => {
+  const NO_BASIS = "Record a legal basis for identifiable data before storing it";
+  const USUAL = "consent:\n  requireLegalBasis: true\n";
+  /** No location without encryption: a located photo is refused inside the change that would store it. */
+  const NO_LOCATION = NO_LOOKUP_GOV.replace("atRest: optional", 'atRest: "off"');
+  const watched = { origin: { watchId: "01900000-0000-7000-8000-000000000845" } };
+
+  it("refused before it is read: as a file without a location; a drop's answer, the words and the audit entry are as before", async () => {
+    const p = await project(USUAL, true);
+    const path = await put("notes.pdf", await slidesPdf());
+    expect(await attach.attachFiles(p.id, [path], watched)).toStrictEqual([{ path, outcome: "failed", reason: NO_BASIS, refusedByRules: { hasLocation: false } }]);
+    expect(await attach.attachFiles(p.id, [path])).toStrictEqual([{ path, outcome: "failed", reason: NO_BASIS }]);
+    // Refused at the way in, before the store is asked about: the same.
+    await writeFile(join(lib.root, p.folder, "governance.yaml"), `${USUAL}protocol:\n  requireBeforeCapture: true\n`);
+    const reason = "An approved protocol number is required before capture";
+    expect(await attach.attachFiles(p.id, [path], watched)).toStrictEqual([{ path, outcome: "failed", reason, refusedByRules: { hasLocation: false } }]);
+    const denies = (await auditEvents(p.folder)).filter((e) => e.decision?.result === "deny").map((e) => [e.action, e.decision?.reason, e.details]);
+    expect(denies).toEqual([
+      ["store", NO_BASIS, { op: "attach" }],
+      ["store", NO_BASIS, { op: "attach" }],
+      ["capture", reason, { op: "attach" }],
+    ]);
+  });
+
+  it("a photo refused for its location: as a file with one; one whose details could not be read counts as having one", async () => {
+    const p = await project(NO_LOCATION);
+    const tif = join(files, "IMG_0845.tif");
+    await buildCameraTiff(tif);
+    expect(await attach.attachFiles(p.id, [tif], watched)).toStrictEqual([{ path: tif, outcome: "failed", reason: LOCATION_REFUSAL, refusedByRules: { hasLocation: true } }]);
+    expect(await attach.attachFiles(p.id, [tif])).toStrictEqual([{ path: tif, outcome: "failed", reason: LOCATION_REFUSAL }]);
+    setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+    try {
+      const png = await put("photo.png", tinyPng());
+      expect(await attach.attachFiles(p.id, [png], watched)).toStrictEqual([{ path: png, outcome: "failed", reason: LOCATION_UNREAD_REFUSAL, refusedByRules: { hasLocation: true, locationUnread: true } }]);
+      expect(await attach.attachFiles(p.id, [png])).toStrictEqual([{ path: png, outcome: "failed", reason: LOCATION_UNREAD_REFUSAL }]);
+    } finally {
+      setExifReaderForTests(undefined);
+    }
+  });
+
+  it("refused inside the change (the rules were changed while it was looked up): as a file without a location, also where it goes to a collection", async () => {
+    const p = await project();
+    const c = await repo.createCollection(p.id, "From the drive");
+    crossref()
+      .intercept({ path: `/works/${FIXTURE_DOI}`, method: "GET" })
+      .reply(() => {
+        writeFileSync(join(lib.root, p.folder, "governance.yaml"), NO_UPLOAD_GOV);
+        return { statusCode: 200, data: fixture("crossref-work.json"), responseOptions: JSON_HEADERS };
+      });
+    const path = await put("doi-article.pdf", await buildDoiPdf());
+    const reason = "Capture method manual_upload is not enabled for this project";
+    expect(await attach.attachFiles(p.id, [path], { ...watched, collectionId: c.id })).toStrictEqual([{ path, outcome: "failed", reason, refusedByRules: { hasLocation: false } }]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("no mark where the rules did not refuse it (an unsupported file, one that is gone, a locked project), nor for a file put onto a source", async () => {
+    const p = await project(USUAL, true);
+    const txt = await put("notes.txt", "just some plain text");
+    expect(await attach.attachFiles(p.id, [txt], watched)).toStrictEqual([{ path: txt, outcome: "failed", reason: ATTACH_REASONS.unsupported }]);
+    const gone = join(files, "gone.pdf");
+    expect(await attach.attachFiles(p.id, [gone], watched)).toStrictEqual([{ path: gone, outcome: "failed", reason: ATTACH_REASONS.missing }]);
+    repo.lockProject(p.id);
+    const path = await put("notes.pdf", await slidesPdf());
+    expect(await attach.attachFiles(p.id, [path], watched)).toStrictEqual([{ path, outcome: "failed", reason: ATTACH_REASONS.locked }]);
+
+    const open = await project(NO_LOOKUP_GOV);
+    const [made] = await attach.attachFiles(open.id, [path]);
+    await writeFile(join(lib.root, open.folder, "governance.yaml"), NO_UPLOAD_GOV);
+    const png = await put("figure.png", tinyPng());
+    expect(await attach.attachFiles(open.id, [png], { ...watched, toSourceId: made!.sourceId! })).toStrictEqual([
+      { path: png, outcome: "failed", reason: "Capture method manual_upload is not enabled for this project" },
+    ]);
   });
 });
 

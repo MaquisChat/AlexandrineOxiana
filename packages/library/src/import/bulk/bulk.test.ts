@@ -2913,3 +2913,91 @@ describe("FR-807: the label of an original added by a merge", () => {
     });
   }
 });
+
+// FR-845: a project as the "New project" box makes it holds identifiable information and has no default legal basis, so
+// every kind of import is refused. The refusal says inside the program that only the default is missing, and for which
+// kind of import. Nothing a person reads, and nothing the audit log holds, is different for it.
+describe("FR-845: an import refused only for want of a default legal basis carries that mark and its kind", () => {
+  const NO_BASIS = "Record a legal basis for identifiable data before storing it";
+  /** The usual rules; the defaults for social media and web pages never count for an import. */
+  const USUAL = 'consent:\n  requireLegalBasis: true\n  defaultLegalBasis: { social-media: "public task", web-page: "public task" }\n';
+  const KINDS: Array<[ImportSourceAdapter["kind"], string]> = [
+    ["folder", "manual-upload"],
+    ["zip", "manual-upload"],
+    ["zotero-local", "zotero-import"],
+    ["zotero-web", "zotero-import"],
+    ["zotero-rdf", "zotero-import"],
+    ["bibtex", "refman-import"],
+    ["ris", "refman-import"],
+    ["csl-json", "refman-import"],
+    ["calibre", "calibre-import"],
+    ["device", "device-import"],
+  ];
+  /** A source of this kind that yields nothing until it is stopped. */
+  const waiting = (kind: ImportSourceAdapter["kind"]): ImportSourceAdapter => ({
+    kind,
+    location: join(tmp, "Elsewhere", "source"),
+    scan: async function* (signal) {
+      await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener("abort", () => r(), { once: true })));
+    },
+  });
+  const setRules = (p: Project, yaml: string) => writeFile(join(lib.root, p.folder, "governance.yaml"), yaml);
+  const refusal = async (what: Promise<unknown>): Promise<BatchRefusedError> => {
+    const err = await what.then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(BatchRefusedError);
+    return err as BatchRefusedError;
+  };
+  const said = (e: BatchRefusedError) => ({ name: e.name, message: e.message, reason: e.reason, denied: e.denied, kind: e.kind });
+  const asToday = { name: "BatchRefusedError", message: NO_BASIS, reason: NO_BASIS, denied: true, kind: "denied" };
+
+  for (const [kind, category] of KINDS) {
+    it(`${kind}: "Scan", start and resume; the words and the audit entries are today's`, async () => {
+      const p = await project("consent:\n  requireLegalBasis: false\n", true);
+      const h = await bulk.startBatch(p.id, waiting(kind));
+      h.cancel();
+      expect((await h.done).state).toBe("cancelled");
+      await setRules(p, USUAL);
+      const before = (await auditEvents(p)).length;
+      const since = async () => (await auditEvents(p)).slice(before).map((e) => [e.action, e.decision?.result, e.decision?.reason, e.details?.op]);
+
+      const scan = await refusal(bulk.dryRun(p.id, waiting(kind)));
+      expect(said(scan)).toEqual(asToday);
+      expect(scan.missingDefaultBasis).toBe(category);
+      expect(await since()).toEqual([]);
+
+      const entry = ["store", "deny", NO_BASIS, "import.batch"];
+      const start = await refusal(bulk.startBatch(p.id, waiting(kind)));
+      expect(said(start)).toEqual(asToday);
+      expect(start.missingDefaultBasis).toBe(category);
+      expect(await since()).toEqual([entry]);
+
+      const resume = await refusal(bulk.resumeBatch(p.id, h.batchId, waiting(kind)));
+      expect(said(resume)).toEqual(asToday);
+      expect(resume.missingDefaultBasis).toBe(category);
+      expect(await since()).toEqual([entry, entry]);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+    });
+  }
+
+  it("a refusal for anything else carries no mark: a missing protocol number, a switched-off way, rules that cannot be read, files to be linked, a locked project", async () => {
+    const p = await project(USUAL, true);
+    const both = async () => [await refusal(bulk.dryRun(p.id, waiting("folder"))), await refusal(bulk.startBatch(p.id, waiting("folder")))];
+    for (const [yaml, reason] of [
+      [`profiles: [irb]\n${USUAL}`, "An approved protocol number is required before capture"],
+      [`${USUAL}captureMethods: [zotero_import]\n`, "Capture method manual_upload is not enabled for this project"],
+    ] as const) {
+      await setRules(p, yaml);
+      for (const e of await both()) expect([e.reason, e.missingDefaultBasis]).toEqual([reason, undefined]);
+    }
+    await setRules(p, "captureMethods: [");
+    for (const e of await both()) expect([e.denied, e.missingDefaultBasis]).toEqual([true, undefined]);
+    await setRules(p, USUAL);
+    const link = await refusal(bulk.startBatch(p.id, waiting("folder"), { fileHandling: "link" }));
+    expect([link.denied, link.missingDefaultBasis]).toEqual([true, undefined]);
+    repo.lockProject(p.id);
+    for (const e of await both()) expect([e.kind, e.missingDefaultBasis]).toEqual(["locked", undefined]);
+  });
+});
