@@ -1109,6 +1109,60 @@ describe("undoing a merge into a source that was itself merged into another (FR-
     expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
   });
 
+  it.each([true, false])("over three merges, the last of which carried on only what the middle import brought itself: nothing is said, unless the last source got the tag too (%s)", async (lacks) => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const tagIds = [(await kit.repo.createTag(p.id, "field")).id];
+    const own = await plain(p, PAGE, lacks ? {} : { tagIds });
+    const first = await waiting(p, PAGE, { tagIds });
+    const second = await waiting(p, PAGE, {}, { batch: BATCH3 });
+    const third = await waiting(p, [["talk.mp4", "film"]], {}, { batch: BATCH2 });
+    await batchOf(p, first.source.id);
+    await batchOf(p, third.source.id, BATCH2);
+    await batchOf(p, second.source.id, BATCH3);
+    await mergeInto(p, first.source.id, second.source.id);
+    await mergeInto(p, second.source.id, third.source.id);
+    await mergeInto(p, third.source.id, own.source.id);
+    expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual(lacks ? keptIn(own) : []);
+  });
+
+  it("a film left by an import undone before is still seen as the other's after two more merges", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, PAGE);
+    const [b, c] = [await waiting(p, PAGE, {}, { batch: BATCH2 }), await waiting(p, PAGE, {}, { batch: BATCH2 })];
+    await batchOf(p, b.source.id, BATCH2);
+    await kit.repo.mutate(p.id, { action: "store", store: { identifiable: false, hasLocation: false } }, (tx) => appendJournal(tx, p.folder, "imports/batch-0002", [{ key: "b.pdf", outcome: "needs-review", sourceId: c.source.id }]));
+    for (const batch of [BATCH, BATCH3]) {
+      const r = await waiting(p, [["talk.mp4", "film"]], {}, { batch });
+      await batchOf(p, r.source.id, batch);
+      await mergeInto(p, r.source.id, b.source.id);
+    }
+    expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual([]);
+    await mergeInto(p, b.source.id, c.source.id);
+    expect((await mergeInto(p, c.source.id, own.source.id)).assets).toHaveLength(2);
+    expect((await undoBatch(kit.repo, p.id, BATCH3)).kept).toEqual(keptIn(own));
+  });
+
+  it("two items of one import that ended in the same source are said once", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, PAGE);
+    const [a, b] = [await waiting(p, [["talk.mp4", "film"]]), await waiting(p, [["scan.pdf", "%PDF-1.4 scan"]])];
+    const middle = await waiting(p, PAGE, {}, { batch: BATCH2 });
+    await batchOf(p, a.source.id);
+    await kit.repo.mutate(p.id, { action: "store", store: { identifiable: false, hasLocation: false } }, (tx) => appendJournal(tx, p.folder, "imports/batch-0001", [{ key: "b.pdf", outcome: "needs-review", sourceId: b.source.id }]));
+    await batchOf(p, middle.source.id, BATCH2);
+    await mergeInto(p, a.source.id, middle.source.id);
+    await mergeInto(p, b.source.id, middle.source.id);
+    expect((await mergeInto(p, middle.source.id, own.source.id)).assets).toHaveLength(3);
+    expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual(keptIn(own));
+  });
+
+  it("another import's damaged record does not stop the undo: what moved on is still named", async () => {
+    const { p, own } = await chain();
+    await writeFile(join(kit.lib.root, p.folder, "imports", "batch-0002", "batch.json"), "{ torn");
+    expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual(keptIn(own));
+    await expect(undoBatch(kit.repo, p.id, BATCH)).rejects.toThrow("already been undone");
+  });
+
   it("nothing is said of a last source that this undo itself deletes", async () => {
     const p = await makeProject(kit, OPEN_GOV);
     const last = await waiting(p, PAGE);
@@ -1195,6 +1249,27 @@ describe("an undo that stopped after the deletion records and is run again (FR-1
     expect(counted(p)).toBe(1);
     await undoBatch(kit.repo, p.id, BATCH);
     expect(counted(p)).toBe(0);
+  });
+
+  it("cut twice, with a decision between: the third run takes back neither deletion again", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["o.pdf", "%PDF-1.4 o"]]);
+    const r = await waiting(p, [["talk.mp4", "film"]], {}, { zoteroKey: "K1" });
+    await batchOf(p, r.source.id);
+    await mergeInto(p, r.source.id, own.source.id);
+    await cutOnce(p, 0);
+    const more = await waiting(p, [["m.pdf", "%PDF-1.4 m"]], {}, { zoteroKey: "K2" });
+    await kit.repo.mutate(p.id, { action: "store", store: { identifiable: false, hasLocation: false } }, (tx) => appendJournal(tx, p.folder, "imports/batch-0001", [{ key: "b.pdf", outcome: "needs-review", sourceId: more.source.id }]));
+    const item = (await projectReviewEntries(kit.repo, p.id)).find((e) => e.kind === "import" && e.sourceId === more.source.id)!.id;
+    await decideReview(kit.repo, p.id, item, { action: "skip" });
+    expect(counted(p)).toBe(1);
+    await cutOnce(p, 0);
+    const byHand = await kit.repo.createSource(p.id, draft("Deleted by hand"), [await file("h.pdf", "%PDF-1.4 h")], { provenance: provenance({ externalKeys: { zoteroKey: "K2" } }) });
+    await kit.repo.deleteSource(p.id, byHand.source.id);
+    expect(counted(p)).toBe(1);
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect(counted(p)).toBe(1);
+    expect((await deletedHere(kit.repo, p.id))!("K2")).toBe(true);
   });
 
   it("puts back a record the import had cleared once", async () => {

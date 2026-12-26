@@ -275,10 +275,10 @@ function brought(rec: MergeRecord, to: string, moved: Moves): SharedParts {
   return parts;
 }
 
-/** FR-1169: whether the merge `m`, of the source `at` that `rec` went into, brought along what may be of `rec`. */
-function broughtAlong(rec: MergeRecord, at: string, m: MovedOn, moved: Moves): boolean {
+/** FR-1169: whether the merge `m`, of the source `to` that `rec` went into or of a later one, brought along what may be of `rec`. */
+function broughtAlong(rec: MergeRecord, to: string, m: MovedOn, moved: Moves): boolean {
   const next = m.merge;
-  const had = brought(rec, at, moved);
+  const had = brought(rec, to, moved);
   const has = brought(next, m.to, moved);
   const both = (a: string[] | undefined, b: string[] | undefined) => !!a?.some((x) => b?.includes(x));
   return (
@@ -297,18 +297,18 @@ function broughtAlong(rec: MergeRecord, at: string, m: MovedOn, moved: Moves): b
 
 /**
  * FR-1169: the source that holds now what the merge `rec` brought into `sourceId`, which is no longer there: followed
- * from merge to merge. Undefined when nothing of it is anywhere, when the merge that took it on is taken back (its own
- * undo takes away all it brought), or when no journal says where it went.
+ * from merge to merge, each measured by `rec` itself: what the sources between had of their own is not of it.
+ * Undefined when nothing of it is anywhere, when the merge that took it on is taken back (its own undo takes away
+ * all it brought), or when no journal says where it went.
  */
 function holderNow(repo: Repo, projectId: string, sourceId: string, rec: MergeRecord, moved: Moves): string | undefined {
   let at = sourceId;
   const seen = new Set<string>();
   while (!hasSource(repo, projectId, at)) {
     const m = seen.has(at) ? undefined : moved.on.get(at);
-    if (!m || m.own || m.undone || !broughtAlong(rec, at, m, moved)) return undefined;
+    if (!m || m.own || m.undone || !broughtAlong(rec, sourceId, m, moved)) return undefined;
     seen.add(at);
     at = m.to;
-    rec = m.merge;
   }
   return at;
 }
