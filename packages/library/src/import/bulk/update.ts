@@ -277,7 +277,8 @@ function withSortIndex(ex: Annotation, next: Annotation): Annotation | undefined
  * its source, and it stays as stored when something else of the annotation did.
  */
 function asStored(ex: Annotation, next: Annotation, s: ScanAnnotation): Annotation {
-  if (s.formerBody === undefined) return next;
+  // Still the comment last imported: unchanged, whatever was made of it here.
+  if (s.formerBody === undefined || ex.externalHash === next.externalHash) return next;
   const former = { ...next, body: s.formerBody };
   const externalHash = annotationHash(former);
   return ex.body === s.formerBody || ex.externalHash === externalHash ? { ...former, externalHash } : next;

@@ -147,6 +147,15 @@ describe("planAnnotations", () => {
     expect(changed.updated.map((u) => u.after.body)).toEqual(["key\nclaims"]);
   });
 
+  it("FR-1022: a comment edited here into its former one-line form is not reported while Zotero's is the one last imported", () => {
+    const now = highlight({ body: "first point\nsecond point", formerBody: "first point second point" });
+    const joined = { ...make(now), body: "first point second point" };
+    expect(planAnnotations(fileWith([joined]), [now], make)).toMatchObject({ added: [], updated: [], kept: [], backfilled: [] });
+    // Changed in Zotero as well: kept here, and reported.
+    const changed = highlight({ body: "first point\nthird point", formerBody: "first point third point" });
+    expect(planAnnotations(fileWith([joined]), [changed], make)).toMatchObject({ updated: [], kept: ["zotero:ANNO0001"] });
+  });
+
   it("a changed-at-source, unedited annotation is still updated, now with its new sort index", () => {
     const ex = storedBefore();
     const plan = planAnnotations(fileWith([ex]), [highlight({ quote: "informal markets in Lagos" })], make);
